@@ -370,7 +370,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
-    bool spirv_compute_store;
+    bool spirv_compute_store, d16_upload, d16_readback;
     bool spirv_raster_state, spirv_output_state;
 
     bool pending() const
@@ -627,6 +627,20 @@ static inline NTSTATUS osvgpu_submit_wddm_rgba8_4x_clear(osvgpu_wddm_probe_state
     if (!target || osvgpu_init_wddm_rgba8_4x_clear(&packet, width, height, rgba))
         return STATUS_INVALID_PARAMETER;
     return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), &target, 1, 0);
+}
+
+static inline NTSTATUS osvgpu_submit_wddm_d16_transfer(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, osvgpu_wddm_d16_upload packet,
+    D3DKMT_HANDLE source, D3DKMT_HANDLE destination, bool readback)
+{
+    if (!(readback ? state.d16_readback : state.d16_upload)) return STATUS_NOT_SUPPORTED;
+    if (!source || !destination || source == destination) return STATUS_INVALID_HANDLE;
+    packet.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    packet.version = OSVGPU_WDDM_COMMAND_VERSION;
+    packet.size = sizeof(packet);
+    packet.operation = readback ? OSVGPU_WDDM_COMMAND_READBACK_D16 : OSVGPU_WDDM_COMMAND_UPLOAD_D16;
+    const D3DKMT_HANDLE handles[] = {source, destination};
+    return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), handles, 2, 1);
 }
 
 static inline NTSTATUS osvgpu_submit_wddm_depth_clear(osvgpu_wddm_probe_state &state,
@@ -958,6 +972,10 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW);
     state.spirv_depth_bias = state.spirv_depth_draw &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS);
+    state.d16_upload = state.spirv_depth_draw &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_D16_UPLOAD);
+    state.d16_readback = state.spirv_depth_draw &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_D16_READBACK);
     state.spirv_compute_store = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) != 0;
     state.spirv_raster_state = state.spirv_graphics_uniform &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE);

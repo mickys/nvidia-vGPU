@@ -49,8 +49,8 @@ static void *allocate_pool(SIZE_T bytes)
 #define ExSetTimer(timer,due,period,params) (++rearms, TRUE)
 #define ExDeleteTimer(timer,cancel,wait,params) (++deletions, TRUE)
 #undef WRITE_REGISTER_ULONG
-static void doorbell(void);
-#define WRITE_REGISTER_ULONG(reg,value) do { CHECK(locks && value); doorbell(); } while (0)
+static void doorbell(ULONG token);
+#define WRITE_REGISTER_ULONG(reg,value) do { CHECK(locks && value); doorbell(value); } while (0)
 /* Kernel clocks and IRQL are supplied by the CPU-only harness. */
 static LARGE_INTEGER query_performance_counter(PLARGE_INTEGER frequency)
 {
@@ -106,6 +106,8 @@ static NTSTATUS APIENTRY synchronize(HANDLE h,PKSYNCHRONIZE_ROUTINE callback,PVO
     *ran=callback(context);
     return STATUS_SUCCESS;
 }
+static UINT scheduler_matrix_last_fence = 67;
+
 static VOID APIENTRY notify(HANDLE h,DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
 {
     CHECK(!h && !locks);
@@ -113,7 +115,7 @@ static VOID APIENTRY notify(HANDLE h,DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
         ++notifications;
         notified_fence=data->DmaCompleted.SubmissionFenceId;
         if (scheduler_matrix) {
-            CHECK(notified_fence >= 63 && notified_fence <= 65);
+            CHECK(notified_fence >= 63 && notified_fence <= scheduler_matrix_last_fence);
             const UINT bit = 1u << (notified_fence - 63);
             CHECK(!(reported_in_case & bit));
             reported_in_case |= bit;
@@ -226,9 +228,11 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         const UCHAR *payload = (const UCHAR *)a->message_page + OSVGPU_RPC_HEADER_BYTES;
         CHECK(!locks && compute_mock_u32((const UCHAR *)a->message_page + 24) == sequence);
         if (function == OSVGPU_FN_FREE) {
+            const BOOLEAN d16 = a->d16_active_source != NULL;
             CHECK(length == OSVGPU_FREE_MESSAGE &&
-                compute_mock_u32(payload + 8) == (scheduler_compute ?
-                    OSVGPU_COMPUTE_CHANNEL_H_OBJECT : OSVGPU_CHANNEL_H_OBJECT));
+                compute_mock_u32(payload + 4) == (d16 ? OSVGPU_CE_TSG_H_OBJECT : OSVGPU_TSG_H_OBJECT) &&
+                compute_mock_u32(payload + 8) == (d16 ? OSVGPU_CE_CHANNEL_H_OBJECT :
+                    (scheduler_compute ? OSVGPU_COMPUTE_CHANNEL_H_OBJECT : OSVGPU_CHANNEL_H_OBJECT)));
             ++host_frees;
             return fail_host_free ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
         }
@@ -461,7 +465,7 @@ static struct test_submission resolve_packets[2];
 static UINT resolve_doorbells, resolve_expected[3] = {0, 1, 0};
 #endif
 static UINT published;
-static void doorbell(void)
+static void doorbell(ULONG token)
 {
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
     if (adapter.graphics_queue[adapter.graphics_queue_head].diagnostic_kind ==
@@ -476,6 +480,9 @@ static void doorbell(void)
         return;
     }
 #endif
+    if (adapter.graphics_queue[adapter.graphics_queue_head].diagnostic_kind ==
+        OSVGPU_WDDM_D16_KIND)
+        CHECK(token == 0x61 && adapter.ce_busy);
     if (scheduler_matrix ||
         (OSVGPU_INTERNAL_SPIRV_COMPUTE && adapter.graphics_queue[adapter.graphics_queue_head].
          diagnostic_kind == OSVGPU_WDDM_COMPUTE_KIND)) { ++doorbells; return; }
@@ -2331,8 +2338,230 @@ static void resolve_scheduler(void)
 #endif
 }
 
+static void d16_submission(BOOLEAN readback)
+{
+    static ULONG ce_push[PAGE_SIZE / sizeof(ULONG)], ce_userd[PAGE_SIZE / sizeof(ULONG)];
+    static ULONG ce_fifo[OSVGPU_CHANNEL_ENTRIES * 2];
+    struct test_submission *p = &packets[0];
+    struct { MDL mdl; PFN_NUMBER pfns[2]; } source_mdl = {
+        {.ByteCount = 2 * PAGE_SIZE}, {50, 51}
+    }, image_mdl = {{.ByteCount = 2 * PAGE_SIZE}, {60, 51}};
+    osvgpu_wddm_allocation buffer = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &source_mdl.mdl,
+        .backing_system_address = &source_mdl, .page_count = 2,
+        .memory_registered = TRUE, .virtual_reserved = TRUE,
+        .gpu_virtual_address = 0x3400000000ull,
+        .desc = {.width = 512, .height = 1, .pitch = 2 * PAGE_SIZE,
+            .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = 2 * PAGE_SIZE},
+    }, image = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &image_mdl.mdl,
+        .page_count = 2, .memory_registered = TRUE, .virtual_reserved = TRUE,
+        .gpu_virtual_address = 0x3500000000ull,
+        .desc = {.width = 32, .height = 8, .pitch = 64,
+            .flags = OSVGPU_UMD_RESOURCE_DEPTH, .format = OSVGPU_DXGI_FORMAT_D16_UNORM,
+            .allocation_bytes = 2 * PAGE_SIZE},
+    };
+    osvgpu_wddm_allocation *read = readback ? &image : &buffer;
+    osvgpu_wddm_allocation *write = readback ? &buffer : &image;
+    DXGK_ALLOCATIONLIST refs[2] = {{.hDeviceSpecificAllocation = read},
+        {.hDeviceSpecificAllocation = write, .WriteOperation = 1}};
+    osvgpu_wddm_d16_upload command = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(command), .operation = readback ? OSVGPU_WDDM_COMMAND_READBACK_D16 : OSVGPU_WDDM_COMMAND_UPLOAD_D16,
+        .buffer_offset_bytes = 4, .buffer_row_pitch_bytes = 64,
+        .image_x = 4, .image_y = 1, .width = 5, .height = 2,
+    };
+    DXGKARG_RENDER render = {
+        .pCommand = &command, .CommandLength = sizeof(command),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = refs, .AllocationListSize = 2,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    if (!(readback ? OSVGPU_INTERNAL_D16_READBACK : OSVGPU_INTERNAL_D16_UPLOAD)) {
+        check_render_failure(&render, STATUS_INVALID_PARAMETER);
+        printf("D16_%s_DISABLED=PASS\n", readback ? "READBACK" : "WDDM");
+        return;
+    }
+    CHECK(MmGetMdlPfnArray(&source_mdl.mdl) == source_mdl.pfns);
+    refs[1].WriteOperation = 0;
+    check_render_failure(&render, STATUS_INVALID_PARAMETER);
+    refs[1].WriteOperation = 1;
+    render.AllocationListSize = 1;
+    check_render_failure(&render, STATUS_INVALID_PARAMETER);
+    render.AllocationListSize = 2;
+    /* Aliased padding with disjoint GPU addresses and disjoint CPU backing. */
+    buffer.desc.user_address = 0x10000;
+    image.desc.user_address = 0x20000;
+    check_render_failure(&render, STATUS_INVALID_PARAMETER);
+    image_mdl.pfns[1] = 61;
+    command.buffer_offset_bytes = 480;
+    check_render_failure(&render, STATUS_INVALID_PARAMETER);
+    command.buffer_offset_bytes = 4;
+    refs[0].hDeviceSpecificAllocation = write;
+    refs[1].hDeviceSpecificAllocation = read;
+    check_render_failure(&render, STATUS_INVALID_PARAMETER);
+    refs[0].hDeviceSpecificAllocation = read;
+    refs[1].hDeviceSpecificAllocation = write;
+    buffer.desc.width = 77;
+    check_render_failure(&render, STATUS_INVALID_PARAMETER);
+    buffer.desc.width = 78;
+    CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
+    CHECK(render.pPatchLocationListOut == sites + 2 && sites[0].AllocationIndex == 0 &&
+        sites[1].AllocationIndex == 1);
+    const UINT bytes = p->private.dma_bytes;
+    CHECK(render.pDmaBuffer == (PUCHAR)p->dma + bytes &&
+        render.pDmaBufferPrivateData == &p->private + 1);
+    DXGKARG_PATCH patch = {
+        .pDmaBuffer = p->dma, .DmaBufferSize = bytes, .DmaBufferSubmissionEndOffset = bytes,
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private),
+        .pAllocationList = refs, .AllocationListSize = 2,
+        .pPatchLocationList = sites, .PatchLocationListSize = 2,
+        .PatchLocationListSubmissionLength = 2,
+    };
+    DXGKARG_SUBMITCOMMAND copy = {
+        .hContext = &context, .DmaBufferSize = bytes, .DmaBufferSubmissionEndOffset = bytes,
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private), .SubmissionFenceId = 64,
+    };
+    const UINT before = doorbells;
+    DXGKARG_SUBMITCOMMAND graphics = scheduler_submit_head(0);
+    adapter.ce_stage = 10;
+    adapter.ce_work_token = 0x61;
+    adapter.ce_push_page = ce_push;
+    adapter.ce_userd_page = ce_userd;
+    adapter.ce_gpfifo_page = ce_fifo;
+    ULONG *ce_put = (ULONG *)((PUCHAR)ce_userd + OSVGPU_USERD_GPPUT_OFF);
+    ULONG *ce_get = (ULONG *)((PUCHAR)ce_userd + OSVGPU_USERD_GPGET_OFF);
+    ULONG *ce_sema = (ULONG *)((PUCHAR)ce_push + OSVGPU_WDDM_D16_SEMA_OFF);
+    *ce_get = *ce_put = OSVGPU_CHANNEL_ENTRIES - 1;
+    *ce_sema = OSVGPU_WDDM_D16_RELEASE;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_patch_dma_buffer(&adapter, &patch) == STATUS_SUCCESS);
+    refs[1].hDeviceSpecificAllocation = read;
+    CHECK(osvgpu_wddm_patch_dma_buffer(&adapter, &patch) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_INVALID_PARAMETER);
+    refs[1].hDeviceSpecificAllocation = write;
+    CHECK(osvgpu_wddm_patch_dma_buffer(&adapter, &patch) == STATUS_SUCCESS);
+    adapter.ce_busy = 1; /* The synchronous legacy copy owns COPY0. */
+    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_DEVICE_BUSY &&
+        adapter.graphics_queue_count == 1);
+    adapter.ce_busy = 0;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_SUCCESS);
+    graphics.SubmissionFenceId = 65;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &graphics) == STATUS_SUCCESS);
+    CHECK(doorbells == before + 1 && *ce_put == OSVGPU_CHANNEL_ENTRIES - 1 &&
+        !adapter.d16_active_source && adapter.ce_busy && adapter.d16_queued == 1 &&
+        adapter.graphics_queue_count == 3);
+    const osvgpu_wddm_d16_batch expected = p->private.d16;
+    memset(&p->private, 0, sizeof(p->private)); /* Queue owns its immutable image. */
+    *gpget = *gpput;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(doorbells == before + 1);
+    complete();
+    CHECK(doorbells == before + 2 && adapter.graphics_pending_fence_id == 64 &&
+        notified_fence == 63 && *ce_put == 0 && *ce_sema == 0 && adapter.ce_busy &&
+        adapter.d16_active_source == read && adapter.d16_active_destination == write);
+    CHECK(!memcmp((PUCHAR)ce_push + OSVGPU_WDDM_D16_PUSH_OFF, expected.push,
+        sizeof(expected.push)) && !memcmp(ce_fifo + 2 * (OSVGPU_CHANNEL_ENTRIES - 1),
+        expected.entry, sizeof(expected.entry)));
+    /* A release alone and ring progress alone are both insufficient. */
+    *ce_sema = OSVGPU_WDDM_D16_RELEASE;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    *ce_sema = 0;
+    *ce_get = *ce_put;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(doorbells == before + 2 && notified_fence == 63 && adapter.ce_busy &&
+        adapter.d16_active_destination == write);
+    *ce_sema = OSVGPU_WDDM_D16_RELEASE;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(doorbells == before + 3 && notified_fence == 64 &&
+        adapter.graphics_pending_fence_id == 65 && !adapter.ce_busy &&
+        !adapter.d16_active_source && !adapter.d16_active_destination);
+    complete();
+    CHECK(notified_fence == 65 && !adapter.graphics_queue_count);
+
+    if (OSVGPU_INTERNAL_D16_UPLOAD && OSVGPU_INTERNAL_D16_READBACK && !readback) {
+        /* Queue an upload and a dependent readback of the same image.
+         * The readback may reuse the COPY0 scratch only after retirement. */
+        p->private = (osvgpu_wddm_dma_private){
+            .magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC, .size = sizeof(p->private),
+            .dma_bytes = bytes, .reserved = OSVGPU_WDDM_D16_KIND, .d16 = expected,
+        };
+        copy.SubmissionFenceId = 66;
+        CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_SUCCESS);
+        const UINT upload_doorbells = doorbells;
+        command.operation = OSVGPU_WDDM_COMMAND_READBACK_D16;
+        refs[0].hDeviceSpecificAllocation = &image;
+        refs[1].hDeviceSpecificAllocation = &buffer;
+        render.pDmaBuffer = p->dma;
+        render.pDmaBufferPrivateData = &p->private;
+        render.pPatchLocationListOut = sites;
+        CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_patch_dma_buffer(&adapter, &patch) == STATUS_SUCCESS);
+        const osvgpu_wddm_d16_batch readback_batch = p->private.d16;
+        copy.SubmissionFenceId = 67;
+        CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_SUCCESS);
+        CHECK(doorbells == upload_doorbells && adapter.d16_queued == 2 &&
+            adapter.d16_active_source == &buffer && adapter.d16_active_destination == &image &&
+            !memcmp((PUCHAR)ce_push + OSVGPU_WDDM_D16_PUSH_OFF,
+                expected.push, sizeof(expected.push)));
+        *ce_sema = OSVGPU_WDDM_D16_RELEASE;
+        *ce_get = *ce_put;
+        osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+        CHECK(doorbells == upload_doorbells + 1 && notified_fence == 66 &&
+            adapter.d16_queued == 1 && adapter.ce_busy && *ce_sema == 0 &&
+            adapter.d16_active_source == &image && adapter.d16_active_destination == &buffer &&
+            !memcmp((PUCHAR)ce_push + OSVGPU_WDDM_D16_PUSH_OFF,
+                readback_batch.push, sizeof(readback_batch.push)));
+        *ce_get = *ce_put;
+        *ce_sema = OSVGPU_WDDM_D16_RELEASE;
+        osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+        CHECK(notified_fence == 67 && !adapter.graphics_queue_count && !adapter.ce_busy);
+        printf("D16_UPLOAD_READBACK_PAIR=PASS\n");
+    }
+    const UINT completed_before_timeout = notified_fence;
+    scheduler_matrix_last_fence = 69;
+    /* Reuse the previously validated packet for the timeout controls. */
+    p->private = (osvgpu_wddm_dma_private){
+        .magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC, .size = sizeof(p->private),
+        .dma_bytes = bytes, .reserved = OSVGPU_WDDM_D16_KIND, .d16 = expected,
+    };
+    copy.SubmissionFenceId = 68;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_SUCCESS);
+    now += OSVGPU_HEAD_TIMEOUT_100NS;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(!adapter.graphics_accepting_submissions && adapter.graphics_submit_active &&
+        adapter.graphics_completed_fence_id == completed_before_timeout);
+    const UINT frees_before = host_frees;
+    DXGKARG_RESETENGINE reset = {0};
+    fail_host_free = TRUE;
+    CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_UNSUCCESSFUL &&
+        host_frees == frees_before + 1 && adapter.ce_busy &&
+        adapter.d16_active_source == read && adapter.d16_active_destination == write &&
+        adapter.graphics_queue_count == 1 && !adapter.graphics_accepting_submissions);
+    fail_host_free = FALSE;
+    CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS &&
+        host_frees == frees_before + 2 && reset.LastAbortedFenceId == 68 &&
+        !adapter.ce_busy && !adapter.d16_active_source && !adapter.d16_active_destination &&
+        !adapter.ce_work_token && adapter.graphics_accepting_submissions &&
+        !adapter.graphics_queue_count);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_DEVICE_NOT_READY);
+    graphics.SubmissionFenceId = 69;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &graphics) == STATUS_SUCCESS);
+    complete();
+    CHECK(!adapter.graphics_queue_count);
+    printf("D16_%s=PASS (PFN alias, two Patch refs, ordered COPY0 publication, paired completion, failed/successful FREE recovery)\n",
+        readback ? "READBACK" : "WDDM");
+}
+
 void mainCRTStartup(void)
 {
+    if (getenv("OSVGPU_C6_D16") || getenv("OSVGPU_C6_D16_READBACK")) {
+        d16_submission(getenv("OSVGPU_C6_D16_READBACK") != NULL);
+        ExitProcess(0);
+    }
     adapter.dxgk.DxgkCbSynchronizeExecution=synchronize;
     adapter.dxgk.DxgkCbNotifyInterrupt=notify;
     adapter.dxgk.DxgkCbQueueDpc=queue_dpc;

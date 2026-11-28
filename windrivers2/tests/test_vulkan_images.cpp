@@ -1757,7 +1757,8 @@ static void test_depth_attachment()
     depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkFormatProperties features{};
     vkGetPhysicalDeviceFormatProperties(physical, depth.format, &features);
-    CHECK(features.optimalTilingFeatures == (enabled ? VkFormatFeatureFlags{VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT} : 0u));
+    CHECK(features.optimalTilingFeatures == (enabled ? VkFormatFeatureFlags{
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT} : 0u));
     CHECK(!features.linearTilingFeatures && !features.bufferFeatures);
     VkImageFormatProperties properties{};
     CHECK(query_image_format(depth.format, depth.imageType, depth.tiling, depth.usage, 0, properties) ==
@@ -1769,7 +1770,7 @@ static void test_depth_attachment()
         return;
     }
     CHECK(query_image_format(depth.format, depth.imageType,
-        depth.tiling, depth.usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, properties) ==
+        depth.tiling, depth.usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, properties) ==
         VK_ERROR_FORMAT_NOT_SUPPORTED);
     REQUIRE(query_image_format(depth.format, depth.imageType, depth.tiling, depth.usage, 0, properties) == VK_SUCCESS);
     CHECK(properties.maxResourceSize >= (VkDeviceSize{1} << 31));

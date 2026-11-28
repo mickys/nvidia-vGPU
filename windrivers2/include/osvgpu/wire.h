@@ -4035,6 +4035,41 @@ int osvgpu_encode_ce_dma_copy(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp[2
                               uint64_t source_va, uint64_t destination_va,
                               uint32_t bytes, uint32_t completion_value);
 
+/* A C7B5 copy from pitched 16-bit texels into a single-sample
+ * C997 Z16 target. The submitter owns residency, physical alias checks,
+ * cache transitions and completion. Coordinates are in texels. */
+#define OSVGPU_CE_D16_UPLOAD_DWORDS 24u
+int osvgpu_encode_ce_d16_upload(const osvgpu_twod_buffer *source,
+    uint32_t source_offset, uint32_t source_pitch, uint64_t destination_va,
+    uint32_t destination_bytes, uint32_t destination_width, uint32_t destination_height,
+    uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+    uint32_t *push, size_t capacity, size_t *written);
+
+typedef struct osvgpu_ce_d16_upload_region {
+    uint32_t buffer_offset_bytes, buffer_row_pitch_bytes;
+    uint32_t image_x, image_y, width, height;
+} osvgpu_ce_d16_upload_region;
+
+#define OSVGPU_CE_D16_BATCH_DWORDS (OSVGPU_CE_D16_UPLOAD_DWORDS + OSVGPU_HOST_SEMA_DWORDS)
+/* Prepare one GPFIFO entry with the upload followed by a wait-for-idle host
+ * release. The queue must wait for prior producers before publishing it and
+ * observe the release before dispatching dependent work. The caller owns
+ * physical alias checks, cache transitions and the lifetime of all mappings
+ * and the private completion slot through retirement. */
+int osvgpu_encode_ce_d16_batch(const osvgpu_twod_buffer *source,
+    uint32_t buffer_bytes, const osvgpu_twod_buffer *destination,
+    uint32_t image_width, uint32_t image_height, const osvgpu_ce_d16_upload_region *region,
+    uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
+    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2]);
+
+/* Inverse D16 transfer. The buffer's logical length bounds the last
+ * destination row. The same queue, alias and cache obligations apply. */
+int osvgpu_encode_ce_d16_readback_batch(const osvgpu_twod_buffer *image,
+    const osvgpu_twod_buffer *buffer, uint32_t buffer_bytes,
+    uint32_t image_width, uint32_t image_height, const osvgpu_ce_d16_upload_region *region,
+    uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
+    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2]);
+
 /* Same method shape as osvgpu_encode_ce_dma. The GPFIFO entry
  * addresses byte 0x88. Slots 0 and 1 are left alone. */
 int osvgpu_encode_ce_dma2(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp[2]);

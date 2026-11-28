@@ -8434,6 +8434,172 @@ static void test_ce_dma_copy(void)
                OSVGPU_ERR_RANGE);
 }
 
+static void test_ce_d16_upload(void)
+{
+    /* A padded source and an odd rectangle crossing both GOB axes. The
+     * final row ends exactly at byte 116 and has no trailing pitch padding. */
+    osvgpu_twod_buffer source = {UINT64_C(0x100000000), 116u};
+    const uint64_t depth = UINT64_C(0x100100000);
+    uint32_t push[OSVGPU_CE_D16_UPLOAD_DWORDS];
+    size_t words = 0;
+    const uint32_t expected[] = {
+        0x20018000u, 0xc7b5u,
+        0x200581c3u, 0x1000u, 64u, 11u, 1u, 0u,
+        0x200281d3u, 30u, 6u,
+        0x200181c2u, 0x10000u,
+        0x20088100u, 1u, 4u, 1u, 0x100000u, 34u, 0u, 5u, 4u,
+        0x200180c0u, 0x686u,
+    };
+    expect_int("D16 upload", osvgpu_encode_ce_d16_upload(&source, 4, 34, depth,
+        2048, 35, 11, 30, 6, 5, 4, push, OSVGPU_CE_D16_UPLOAD_DWORDS, &words),
+        OSVGPU_OK);
+    expect_u32("D16 upload words", (uint32_t)words,
+        (uint32_t)(sizeof(expected) / sizeof(expected[0])));
+    expect_int("D16 upload methods", memcmp(push, expected, sizeof(expected)), 0);
+
+    source.allocation_bytes = 115;
+    expect_int("D16 upload truncated source", osvgpu_encode_ce_d16_upload(&source,
+        4, 34, depth, 2048, 35, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+    expect_u32("D16 rejection words", (uint32_t)words, 0);
+    expect_int("D16 rejected push untouched", memcmp(push, expected, sizeof(expected)), 0);
+
+    source.allocation_bytes = 116;
+    expect_int("D16 upload truncated target", osvgpu_encode_ce_d16_upload(&source,
+        4, 34, depth, 2047, 35, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+    expect_int("D16 upload logical right edge", osvgpu_encode_ce_d16_upload(&source,
+        4, 34, depth, 2048, 34, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+    expect_int("D16 upload logical bottom edge", osvgpu_encode_ce_d16_upload(&source,
+        4, 34, depth, 2048, 35, 9, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+    expect_int("D16 upload short pitch", osvgpu_encode_ce_d16_upload(&source,
+        4, 8, depth, 2048, 35, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+    expect_int("D16 upload unaligned offset", osvgpu_encode_ce_d16_upload(&source,
+        2, 34, depth, 2048, 35, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+    expect_int("D16 upload short push", osvgpu_encode_ce_d16_upload(&source,
+        4, 34, depth, 2048, 35, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS - 1, &words), OSVGPU_ERR_RANGE);
+    expect_int("D16 upload VA alias", osvgpu_encode_ce_d16_upload(&source,
+        4, 34, source.gpu_va, 2048, 35, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+    expect_int("D16 upload target VA overflow", osvgpu_encode_ce_d16_upload(&source,
+        4, 34, (UINT64_C(1) << 49) - 512, 2048, 35, 11, 30, 6, 5, 4, push,
+        OSVGPU_CE_D16_UPLOAD_DWORDS, &words), OSVGPU_ERR_RANGE);
+}
+
+static void test_ce_d16_batch(void)
+{
+    const osvgpu_twod_buffer source = {UINT64_C(0x100000000), 4096u};
+    const osvgpu_twod_buffer destination = {UINT64_C(0x100100000), 4096u};
+    const osvgpu_ce_d16_upload_region region = {4, 34, 30, 6, 5, 4};
+    const uint64_t push_va = UINT64_C(0x210000fe0);
+    const uint64_t completion_va = UINT64_C(0x210001060);
+    const uint32_t ticket = 91u;
+    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], gp[2];
+    uint32_t copy[OSVGPU_CE_D16_UPLOAD_DWORDS];
+    size_t copy_words;
+
+    expect_int("D16 batch encode", osvgpu_encode_ce_d16_batch(&source, 116,
+        &destination, 35, 11, &region, push_va, completion_va, ticket, push, gp), OSVGPU_OK);
+    expect_int("D16 batch copy fixture", osvgpu_encode_ce_d16_upload(&source, 4,
+        34, destination.gpu_va, destination.allocation_bytes, 35, 11, 30, 6, 5, 4,
+        copy, OSVGPU_CE_D16_UPLOAD_DWORDS, &copy_words), OSVGPU_OK);
+    expect_int("D16 batch copies before release", memcmp(push, copy, sizeof(copy)), 0);
+    const uint32_t release[] = {0x20040004u, 2u, 0x10001060u, ticket, 0x01000002u};
+    expect_int("D16 batch wait-for-idle release",
+        memcmp(push + OSVGPU_CE_D16_UPLOAD_DWORDS, release, sizeof(release)), 0);
+    expect_u32("D16 batch GP address", gp[0], (uint32_t)push_va);
+    expect_u32("D16 batch GP length", gp[1],
+        (OSVGPU_CE_D16_BATCH_DWORDS << OSVGPU_GPFIFO_LENGTH_SHIFT) | 2u);
+
+    uint32_t saved_push[OSVGPU_CE_D16_BATCH_DWORDS], saved_gp[2];
+    memcpy(saved_push, push, sizeof(push));
+    memcpy(saved_gp, gp, sizeof(gp));
+    expect_int("D16 batch rejects logical overread into backing padding",
+        osvgpu_encode_ce_d16_batch(&source, 115, &destination, 35, 11, &region,
+            push_va, completion_va, ticket, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejects completion in source padding",
+        osvgpu_encode_ce_d16_batch(&source, 116, &destination, 35, 11, &region,
+            push_va, source.gpu_va + 128, ticket, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejects push overlapping target",
+        osvgpu_encode_ce_d16_batch(&source, 116, &destination, 35, 11, &region,
+            destination.gpu_va - 4, completion_va, ticket, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejects release overlapping push",
+        osvgpu_encode_ce_d16_batch(&source, 116, &destination, 35, 11, &region,
+            push_va, push_va + 16, ticket, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejects push crossing GPFIFO address limit",
+        osvgpu_encode_ce_d16_batch(&source, 116, &destination, 35, 11, &region,
+            OSVGPU_GPFIFO_GPU_VA_LIMIT - 4, completion_va, ticket, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejects unaligned GPFIFO address",
+        osvgpu_encode_ce_d16_batch(&source, 116, &destination, 35, 11, &region,
+            push_va + 1, completion_va, ticket, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejects unaligned completion slot",
+        osvgpu_encode_ce_d16_batch(&source, 116, &destination, 35, 11, &region,
+            push_va, completion_va + 4, ticket, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejects idle ticket",
+        osvgpu_encode_ce_d16_batch(&source, 116, &destination, 35, 11, &region,
+            push_va, completion_va, 0, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 batch rejected push untouched", memcmp(push, saved_push, sizeof(push)), 0);
+    expect_int("D16 batch rejected GP entry untouched", memcmp(gp, saved_gp, sizeof(gp)), 0);
+}
+
+static void test_ce_d16_readback_batch(void)
+{
+    const osvgpu_twod_buffer image = {UINT64_C(0x3500010000), 4096};
+    const osvgpu_twod_buffer buffer = {UINT64_C(0x3400020000), 8192};
+    const osvgpu_ce_d16_upload_region region = {4, 34, 30, 6, 5, 4};
+    const uint64_t push_va = UINT64_C(0x210000fe0);
+    const uint64_t completion_va = UINT64_C(0x210001060);
+    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], gp[2];
+    const uint32_t expected[] = {
+        OSVGPU_CE_DMA_SET_HDR, OSVGPU_CE_DMA_SET_DATA,
+        0x200581cau, 0x1000u, 64, 11, 1, 0,
+        0x200281d1u, 30, 6, 0x200181c2u, 0x10000u,
+        OSVGPU_CE_DMA_OFF_HDR, 0x35, 0x10000, 0x34, 0x20004,
+        0, 34, 5, 4, OSVGPU_CE_DMA_LAUNCH_HDR, 0x706,
+        0x20040004u, 2, 0x10001060, 91, 0x01000002u,
+    };
+    expect_int("D16 readback exact logical destination end",
+        osvgpu_encode_ce_d16_readback_batch(&image, &buffer, 116, 35, 11,
+            &region, push_va, completion_va, 91, push, gp), OSVGPU_OK);
+    expect_int("D16 readback COPY0 and release words", memcmp(push, expected, sizeof(push)), 0);
+    expect_u32("D16 readback GPFIFO address", gp[0], (uint32_t)push_va);
+    expect_u32("D16 readback GPFIFO length", gp[1],
+        (OSVGPU_CE_D16_BATCH_DWORDS << OSVGPU_GPFIFO_LENGTH_SHIFT) | 2u);
+    uint32_t saved_gp[2];
+    memcpy(saved_gp, gp, sizeof(gp));
+
+    expect_int("D16 readback rejects logical overflow into allocation padding",
+        osvgpu_encode_ce_d16_readback_batch(&image, &buffer, 115, 35, 11,
+            &region, push_va, completion_va, 91, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 readback rejects allocation VA overlap",
+        osvgpu_encode_ce_d16_readback_batch(&image, &image, 116, 35, 11,
+            &region, push_va, completion_va, 91, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 readback rejects completion in destination padding",
+        osvgpu_encode_ce_d16_readback_batch(&image, &buffer, 116, 35, 11,
+            &region, push_va, buffer.gpu_va + 128, 91, push, gp), OSVGPU_ERR_RANGE);
+    osvgpu_ce_d16_upload_region bad = region;
+    bad.buffer_row_pitch_bytes = 8;
+    expect_int("D16 readback rejects undersized pitch",
+        osvgpu_encode_ce_d16_readback_batch(&image, &buffer, 116, 35, 11,
+            &bad, push_va, completion_va, 91, push, gp), OSVGPU_ERR_RANGE);
+    bad.buffer_row_pitch_bytes = UINT32_MAX - 1;
+    expect_int("D16 readback rejects large pitch without wraparound",
+        osvgpu_encode_ce_d16_readback_batch(&image, &buffer, 116, 35, 11,
+            &bad, push_va, completion_va, 91, push, gp), OSVGPU_ERR_RANGE);
+    bad = region;
+    bad.image_x++;
+    expect_int("D16 readback rejects source rectangle outside image",
+        osvgpu_encode_ce_d16_readback_batch(&image, &buffer, 116, 35, 11,
+            &bad, push_va, completion_va, 91, push, gp), OSVGPU_ERR_RANGE);
+    expect_int("D16 readback rejected push untouched", memcmp(push, expected, sizeof(push)), 0);
+    expect_int("D16 readback rejected GP untouched", memcmp(gp, saved_gp, sizeof(gp)), 0);
+}
+
 static void test_host_copy(void)
 {
     uint32_t push[OSVGPU_COPY_DWORDS];
@@ -8988,6 +9154,9 @@ int main(void)
     test_alloc_i2m();
     test_host_copy();
     test_ce_dma_copy();
+    test_ce_d16_upload();
+    test_ce_d16_batch();
+    test_ce_d16_readback_batch();
     test_twod_present();
     test_alloc_gr();
     test_host_gr_copy();

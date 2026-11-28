@@ -409,7 +409,7 @@ struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
 struct osvgpu_descriptor_payload;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, image_resolve, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end, copy_query_results, buffer_marker };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, upload_d16, readback_d16, image_to_buffer, image_copy, image_blit, image_resolve, clear_image, clear_depth_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end, copy_query_results, buffer_marker };
 struct osvgpu_pending_staging;
 static constexpr uint32_t osvgpu_max_push_ranges = 6;
 
@@ -430,6 +430,8 @@ struct VkRecordedCommand {
     // Discarded while a conditional rendering predicate says so.
     bool conditional_applies;
     VkBuffer source, destination;
+    uint64_t d16_buffer_generation, d16_image_id;
+    osvgpu_wddm_d16_upload d16_transfer;
     VkShaderStageFlags push_stages;
     VkImage image;
     VkImage image2;
@@ -3602,8 +3604,8 @@ static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
-    bool raster = false, bool output = false, bool depth = false);
-static bool physical_depth_enabled(VkPhysicalDevice physical);
+    bool raster = false, bool output = false, bool depth = false, bool d16_readback = false);
+static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
 #ifndef OSVGPU_VULKAN_TEST_COMPUTE
@@ -3814,7 +3816,7 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 #endif
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
-    bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth)
+    bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth, bool d16_readback)
 {
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
@@ -3843,6 +3845,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         (!depth || ((info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY) &&
             (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW) &&
             (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT))) &&
+        (!d16_readback || (info.reserved & OSVGPU_UMD_FEATURE2_D16_READBACK)) &&
         (!uniform || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM)) &&
         (!raster || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE)) &&
         (!output || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE)) &&
@@ -3861,9 +3864,9 @@ static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, b
 
 #include "vulkan/draw_extensions.inc"
 
-static bool physical_depth_enabled(VkPhysicalDevice physical)
+static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback)
 {
-    return (physical_shader_queue_flags(physical, true, true, true, false, false, false, true) &
+    return (physical_shader_queue_flags(physical, true, true, true, false, false, false, true, readback) &
         VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
@@ -3877,6 +3880,9 @@ static osvgpu_mip_level d16_attachment_layout(VkExtent3D extent)
 
 static constexpr VkImageUsageFlags rgba8_usage =
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+// Transfer destination supports depth clear independently of upload qualification.
+static constexpr VkImageUsageFlags d16_usage =
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
 static bool physical_output_enabled(VkPhysicalDevice physical); // vulkan/output_state.inc
 static bool physical_blit_supported(VkPhysicalDevice physical); // vulkan/image_blit.inc
@@ -3887,8 +3893,13 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     VkPhysicalDevice physical, VkFormat format, VkFormatProperties *out)
 {
     *out = {};
-    if (format == VK_FORMAT_D16_UNORM && physical_depth_enabled(physical))
-        out->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (format == VK_FORMAT_D16_UNORM) {
+        if (physical_depth_enabled(physical, true))
+            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+        if (out->optimalTilingFeatures || physical_depth_enabled(physical))
+            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    }
     if (format == VK_FORMAT_R8G8B8A8_UNORM && physical_graphics_enabled(physical))
         out->linearTilingFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
@@ -3933,7 +3944,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     }
     if (format == VK_FORMAT_D16_UNORM && type == VK_IMAGE_TYPE_2D &&
         tiling == VK_IMAGE_TILING_OPTIMAL && !flags &&
-        usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT && physical_depth_enabled(physical)) {
+        usage && !(usage & ~(d16_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
+        physical_depth_enabled(physical, (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0)) {
         out->maxExtent = graphics_max_extent(true);
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
@@ -8534,7 +8546,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     const bool d16 = graphics_enabled(device) && device->transfer->backend.spirv_depth_draw &&
         info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && !info->flags &&
         info->format == VK_FORMAT_D16_UNORM && info->imageType == VK_IMAGE_TYPE_2D &&
-        info->tiling == VK_IMAGE_TILING_OPTIMAL && info->usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT &&
+        info->tiling == VK_IMAGE_TILING_OPTIMAL && info->usage &&
+        !(info->usage & ~(d16_usage | (device->transfer->backend.d16_readback ?
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0))) &&
         info->extent.width && info->extent.width <= graphics_extent.width &&
         info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
         info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -9627,9 +9641,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
             static_cast<UINT>(requirements_size), buffer->attachment_extent.width,
             buffer->attachment_extent.height, allocation, owned, transfer_calls()) :
         osvgpu_create_wddm_buffer(device->transfer->backend.device, backing, static_cast<UINT>(requirements_size), allocation, owned, transfer_calls(),
-        &gpu_address, device->transfer->backend.spirv_extended &&
+        &gpu_address, ((device->transfer->backend.spirv_extended &&
             (buffer->usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) ?
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))) || (device->transfer->backend.d16_upload &&
+            (buffer->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) ||
+            (device->transfer->backend.d16_readback &&
+                (buffer->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))) ?
             static_cast<UINT>(buffer->size) : 0);
     if (buffer->attachment_extent.width)
         std::fprintf(stderr, "osvgpu graphics: attachment allocation NTSTATUS=0x%08lx\n",
@@ -10192,12 +10209,15 @@ static osvgpu_command_class recorded_command_class(osvgpu_recorded_command_type 
 {
     switch (type) {
     case osvgpu_recorded_command_type::copy:
+    case osvgpu_recorded_command_type::upload_d16:
+    case osvgpu_recorded_command_type::readback_d16:
     case osvgpu_recorded_command_type::buffer_to_image:
     case osvgpu_recorded_command_type::image_to_buffer:
     case osvgpu_recorded_command_type::image_copy:
     case osvgpu_recorded_command_type::image_blit:
     case osvgpu_recorded_command_type::image_resolve:
     case osvgpu_recorded_command_type::clear_image:
+    case osvgpu_recorded_command_type::clear_depth_image:
     case osvgpu_recorded_command_type::update:
     case osvgpu_recorded_command_type::fill:
     case osvgpu_recorded_command_type::set_event:
@@ -11243,6 +11263,7 @@ osvgpu_vulkan_fixture_cmd_copy_buffer2_khr(VkCommandBuffer buffer,
 #include "vulkan/pipeline_introspection.inc"
 #include "vulkan/raster_state.inc"
 #include "vulkan/spirv_graphics.inc"
+#include "vulkan/clear_depth_stencil.inc"
 
 static bool valid_copy_image_layout(VkImageLayout layout)
 {
@@ -11261,7 +11282,8 @@ static bool valid_r8_subresource(const VkImageSubresourceLayers &subresource)
 static bool valid_image_rectangle(VkImage image, int32_t x, int32_t y, int32_t z,
     const VkExtent3D &extent)
 {
-    return image && image->live && x >= 0 && y >= 0 && z == 0 && extent.width &&
+    return image && image->live && image->format != VK_FORMAT_D16_UNORM &&
+        x >= 0 && y >= 0 && z == 0 && extent.width &&
         extent.height && extent.depth == 1 &&
         static_cast<uint32_t>(x) <= image->extent.width &&
         extent.width <= image->extent.width - static_cast<uint32_t>(x) &&
@@ -11299,6 +11321,8 @@ static bool valid_buffer_image_region(VkBuffer buffer, VkImage image,
         end_texel <= (buffer->size - region.bufferOffset) / texel;
 }
 
+#include "vulkan/transfer_d16.inc"
+
 static void save_buffer_image_copy(VkCommandBuffer command_buffer,
     osvgpu_recorded_command_type type, VkBuffer buffer, VkImage image,
     VkImageLayout layout, uint32_t count, const VkBufferImageCopy *regions)
@@ -11315,6 +11339,10 @@ static void save_buffer_image_copy(VkCommandBuffer command_buffer,
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) || count > SIZE_MAX / sizeof(VkBufferImageCopy)) {
         if (command_buffer && command_buffer->state == osvgpu_command_state::recording)
             command_buffer->bad_command = true;
+        return;
+    }
+    if (image->format == VK_FORMAT_D16_UNORM) {
+        record_d16_transfer(command_buffer, buffer, image, layout, count, regions, !buffer_to_image);
         return;
     }
     for (uint32_t i = 0; i < count; ++i) {
@@ -12023,11 +12051,17 @@ static bool valid_barrier_image_range(VkImage image, const VkImageSubresourceRan
 
 static bool valid_image_layout(VkImage image, VkImageLayout layout, bool new_layout)
 {
-    if (image->format == VK_FORMAT_D16_UNORM)
+    if (image->format == VK_FORMAT_D16_UNORM) {
+        if (layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+            layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+            return (image->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        if (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+            return (image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+        if (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            return (image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
         return layout == VK_IMAGE_LAYOUT_GENERAL ||
-            layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
-            layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
             (!new_layout && layout == VK_IMAGE_LAYOUT_UNDEFINED);
+    }
     if (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
         return image->owner->transfer && image->owner->transfer->backend.spirv_depth_draw &&
             (image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -13261,6 +13295,11 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
                     take_staging(submission, command) : nullptr);
         } else if (command->type == osvgpu_recorded_command_type::clear_image) {
             status = execute_clear_color_image(device, command, take_staging(submission, command));
+        } else if (command->type == osvgpu_recorded_command_type::clear_depth_image) {
+            status = execute_depth_image_clear(device, submission, *command);
+        } else if (command->type == osvgpu_recorded_command_type::upload_d16 ||
+            command->type == osvgpu_recorded_command_type::readback_d16) {
+            status = execute_d16_transfer(device, submission, *command);
         } else if (command->type == osvgpu_recorded_command_type::image_blit) {
             status = execute_image_blit(device, command, take_staging(submission, command));
         } else if (command->type == osvgpu_recorded_command_type::update ||
@@ -14153,6 +14192,13 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     range.levelCount != 1 || range.baseArrayLayer != 0 || range.layerCount != 1)
                     return VK_ERROR_INITIALIZATION_FAILED;
             }
+        } else if (command->type == osvgpu_recorded_command_type::clear_depth_image) {
+            const VkResult result = validate_depth_image_clear(device, submission, *command);
+            if (result != VK_SUCCESS) return result;
+        } else if (command->type == osvgpu_recorded_command_type::upload_d16 ||
+            command->type == osvgpu_recorded_command_type::readback_d16) {
+            const VkResult result = validate_d16_transfer(device, submission, *command);
+            if (result != VK_SUCCESS) return result;
         } else if (command->type == osvgpu_recorded_command_type::image_blit) {
             VkImage source = command->image, destination = command->image2;
             auto *source_plan = source && source->owner == device && source->live ? submission_layout(submission, source) : nullptr;
@@ -15618,6 +15664,9 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         if (auto command = spirv_graphics_proc_addr(name, device->transfer->backend.spirv_indexed, attachment_work_enabled(device)))
             return command;
     if (auto command = introspection_device_proc_addr(device, name)) return command;
+    if (!std::strcmp(name, "vkCmdClearDepthStencilImage"))
+        return depth_clear_image_enabled(device) ?
+            reinterpret_cast<PFN_vkVoidFunction>(cmd_clear_depth_stencil_image) : nullptr;
     if (compute_enabled(device))
         if (auto command = spirv_compute_proc_addr(name)) return command;
     if (debug_utils_device_enabled(device))
@@ -16144,6 +16193,19 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
 #endif
     }
     if (auto command = introspection_instance_proc_addr(instance, name)) return command;
+    if (!std::strcmp(name, "vkCmdClearDepthStencilImage")) {
+        discovery_lock_guard guard(instance->discovery_lock);
+#if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+        if (discover_instance_adapters(instance) == VK_SUCCESS)
+            for (uint32_t i = 0; i < instance->physical_count; ++i) {
+                auto *physical = instance->physical_devices[i];
+                if (physical->seen_generation == instance->adapter_generation &&
+                    physical_depth_enabled(physical))
+                    return reinterpret_cast<PFN_vkVoidFunction>(cmd_clear_depth_stencil_image);
+            }
+#endif
+        return nullptr;
+    }
     const auto compute_proc = spirv_compute_proc_addr(name);
     if (auto command = spirv_graphics_proc_addr(name, true, true); command || compute_proc) {
         discovery_lock_guard guard(instance->discovery_lock);

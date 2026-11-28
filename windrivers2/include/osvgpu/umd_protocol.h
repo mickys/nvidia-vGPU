@@ -178,6 +178,17 @@ static inline uint32_t osvgpu_umd_layer_count(uint32_t flags)
 #define OSVGPU_WDDM_COMMAND_COPY_COLOR 12u
 #define OSVGPU_WDDM_COMMAND_COPY_BUFFER 18u
 #define OSVGPU_WDDM_COMMAND_FILL_RECT 19u
+#define OSVGPU_WDDM_COMMAND_UPLOAD_D16 40u
+#define OSVGPU_WDDM_COMMAND_READBACK_D16 36u
+
+/* Upload slots: buffer read, D16 image write. Readback uses the same
+ * payload with slots D16 image read, buffer write. */
+typedef struct osvgpu_wddm_d16_upload {
+    uint32_t magic, version, size, operation;
+    uint32_t buffer_offset_bytes, buffer_row_pitch_bytes;
+    uint32_t image_x, image_y, width, height;
+} osvgpu_wddm_d16_upload;
+typedef osvgpu_wddm_d16_upload osvgpu_wddm_d16_readback;
 #define OSVGPU_VULKAN_COPY_PAGE_BYTES 4096u
 /* Bytes the Vulkan ICD puts in one COPY_BUFFER packet; longer transfers are
  * split. Every miniport accepts it. The miniport's own limit stays
@@ -275,6 +286,11 @@ typedef struct osvgpu_umd_adapter_info {
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW 256u
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW 4096u
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT 2048u
+/* Reserved for qualified D16 upload ordering, lifetime and visibility.
+ * The experimental miniport opcode alone does not advertise this bit. */
+#define OSVGPU_UMD_FEATURE2_D16_UPLOAD 8192u
+/* Reserved for qualified D16 readback layout and visibility. */
+#define OSVGPU_UMD_FEATURE2_D16_READBACK 16384u
 
 /* Cull mode, front face, triangle list/strip/fan and a vertex buffer offset:
  * OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW. */

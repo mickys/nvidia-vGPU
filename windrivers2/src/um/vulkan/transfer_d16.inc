@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT
+
+static bool d16_transfer_enabled(VkDevice device, bool readback)
+{
+    return depth_clear_image_enabled(device) && (readback ? device->transfer->backend.d16_readback :
+        device->transfer->backend.d16_upload);
+}
+
+static void record_d16_transfer(VkCommandBuffer buffer, VkBuffer linear, VkImage image,
+    VkImageLayout layout, uint32_t count, const VkBufferImageCopy *regions, bool readback)
+{
+    const auto &region = regions[0];
+    const auto &subresource = region.imageSubresource;
+    const auto &offset = region.imageOffset;
+    const auto &extent = region.imageExtent;
+    const uint64_t row_length = region.bufferRowLength ? region.bufferRowLength : extent.width;
+    const uint64_t row_pitch = row_length * 2;
+    const VkImageLayout transfer_layout = readback ?
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    if (!d16_transfer_enabled(buffer->owner, readback) || buffer->graphics_target || count != 1 ||
+        image->destroy_requested || image->destroying || !linear->generation ||
+        (layout != VK_IMAGE_LAYOUT_GENERAL && layout != transfer_layout) ||
+        subresource.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT || subresource.mipLevel ||
+        subresource.baseArrayLayer || subresource.layerCount != 1 ||
+        offset.x < 0 || offset.y < 0 || offset.z || extent.depth != 1 ||
+        !extent.width || !extent.height ||
+        uint64_t{static_cast<uint32_t>(offset.x)} + extent.width > image->extent.width ||
+        uint64_t{static_cast<uint32_t>(offset.y)} + extent.height > image->extent.height ||
+        row_length < extent.width || row_pitch > UINT32_MAX ||
+        (region.bufferImageHeight && region.bufferImageHeight < extent.height) ||
+        (region.bufferOffset & 3u) || region.bufferOffset > UINT32_MAX ||
+        region.bufferOffset > linear->size ||
+        (extent.height - 1) * row_pitch + uint64_t{extent.width} * 2 >
+            linear->size - region.bufferOffset) {
+        buffer->bad_command = true;
+        return;
+    }
+    auto *command = allocate_recorded_command(buffer, readback ?
+        osvgpu_recorded_command_type::readback_d16 : osvgpu_recorded_command_type::upload_d16);
+    if (!command) return;
+    if (readback) command->destination = linear;
+    else command->source = linear;
+    command->d16_buffer_generation = linear->generation;
+    command->d16_image_id = image->graphics_id;
+    command->image_layout = layout;
+    command->d16_transfer = {0, 0, 0, 0, static_cast<uint32_t>(region.bufferOffset),
+        static_cast<uint32_t>(row_pitch), static_cast<uint32_t>(offset.x),
+        static_cast<uint32_t>(offset.y), extent.width, extent.height};
+}
+
+// Called under sync_lock. Resolve the recorded identities before using either
+// handle and pin both allocation owners through the completion wait.
+static VkResult validate_d16_transfer(VkDevice device, osvgpu_submission &submission,
+    const VkRecordedCommand &command)
+{
+    const bool readback = command.type == osvgpu_recorded_command_type::readback_d16;
+    if (!d16_transfer_enabled(device, readback)) return VK_ERROR_INITIALIZATION_FAILED;
+    VkBuffer linear = find_bound_buffer(device, readback ? command.destination : command.source,
+        readback ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    VkImage image = find_d16_transfer_image(device, command.d16_image_id,
+        readback ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!linear || linear->generation != command.d16_buffer_generation ||
+        !linear->allocation || linear->destroying || !image || !image->storage ||
+        !image->storage->live || image->storage->destroy_requested ||
+        image->storage->destroying || !image->storage->allocation ||
+        !image->memory || image->memory->freed)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (linear->memory == image->memory) {
+        // KMD rejects shared pages anywhere in the referenced allocations,
+        // even when the texels being copied do not overlap.
+        const auto buffer_start = linear->memory_offset;
+        const auto buffer_bytes = (linear->size + 4095u) & ~VkDeviceSize{4095};
+        const auto image_start = image->storage->memory_offset;
+        if (buffer_start < image_start + image->size && image_start < buffer_start + buffer_bytes)
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const auto *planned = submission_layout(submission, image);
+    if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (planned->layout != command.image_layout) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult result = pin_submission_buffer(submission, linear);
+    if (result == VK_SUCCESS) result = pin_submission_image(submission, image);
+    if (result == VK_SUCCESS) result = pin_submission_buffer(submission, image->storage);
+    return result;
+}
+
+static NTSTATUS execute_d16_transfer(VkDevice device, const osvgpu_submission &submission,
+    const VkRecordedCommand &command)
+{
+    for (auto *pin = submission.resources; pin; pin = pin->next) {
+        if (!pin->image) continue;
+        const auto image = static_cast<VkImage>(pin->object);
+        if (image->graphics_id != command.d16_image_id) continue;
+        const bool readback = command.type == osvgpu_recorded_command_type::readback_d16;
+        const auto source = readback ? image->storage->allocation : command.source->allocation;
+        const auto destination = readback ? command.destination->allocation : image->storage->allocation;
+        return osvgpu_submit_wddm_d16_transfer(device->transfer->backend, transfer_calls(),
+            command.d16_transfer, source, destination, readback);
+    }
+    return STATUS_INVALID_HANDLE;
+}

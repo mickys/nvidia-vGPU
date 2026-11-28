@@ -151,6 +151,8 @@ OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
 # Primitive restart, polygon mode and colour blend packet; needs the raster one.
 OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
+OSVGPU_INTERNAL_D16_UPLOAD ?= 0
+OSVGPU_INTERNAL_D16_READBACK ?= 0
 OSVGPU_DDI_TRACE ?= 0
 OSVGPU_EXPERIMENTAL_D3D10_1 ?= 1
 WDK_SHARED ?=
@@ -170,7 +172,7 @@ WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltp
 endif
 override SYS_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER \
-	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_SPIRV_COMPUTE OSVGPU_INTERNAL_VULKAN_BUFFER_COPY \
+	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_SPIRV_COMPUTE OSVGPU_INTERNAL_VULKAN_BUFFER_COPY OSVGPU_INTERNAL_D16_UPLOAD OSVGPU_INTERNAL_D16_READBACK \
 	OSVGPU_INTERNAL_SPIRV_RASTER_STATE OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE \
 	OSVGPU_INTERNAL_RG32_ARRAY_STORAGE OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR \
 	OSVGPU_INTERNAL_BC3_SCENE_DRAW OSVGPU_INTERNAL_RG32_SCENE_DRAW \
@@ -272,7 +274,7 @@ $(BUILD)/c6-queue.inc: tests/extract_c6_queue.py src/kmd/wddm.c
 
 # Force the opt-in branch even when the normal SYS configuration leaves it off.
 C6_WDDM_CFLAGS = $(WDDM_CFLAGS) -UOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=1 -DOSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
-$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/umd_protocol.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -c -o $(BUILD)/c6-callbacks.obj $<
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-shader.obj src/shader.c
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-wire.obj src/wire.c
@@ -1142,6 +1144,23 @@ $(BUILD)/test_vulkan_linear_formats_fixture.exe: tests/test_vulkan_linear_format
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
+
+# vkCmdClearDepthStencilImage: a fixture that links the ICD with a fake WDDM
+# backend. The fake runs the miniport's depth clear encoder from src/draw.c.
+.PHONY: vulkan-clear-depth-stencil-test
+vulkan-clear-depth-stencil-test: $(BUILD)/test_vulkan_clear_depth_stencil_fixture.exe
+
+CLEAR_DEPTH_ENCODER := $(BUILD)/vulkan_clear_depth_draw.o $(BUILD)/vulkan_fake_wire.o
+
+$(BUILD)/vulkan_clear_depth_draw.o: src/draw.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h $(DRAW_INTERNAL_HEADERS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCC) -std=c11 -O2 -Iinclude -DOSVGPU_INTERNAL_SPIRV_SUBMIT=1 -DOSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 -c -o "$@" "$<"
+
+$(BUILD)/test_vulkan_clear_depth_stencil_fixture.exe: tests/test_vulkan_clear_depth_stencil.cpp $(CLEAR_DEPTH_ENCODER) src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp $(CLEAR_DEPTH_ENCODER) -x c++ src/shader.c -ldxgi -ldxguid
 
 # Native diagnosis helpers: what a loader enumerates, and the discovery probe
 # with every KMT call logged.

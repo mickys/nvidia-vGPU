@@ -91,6 +91,9 @@ typedef struct {
     int64_t source_identity_start;
     PVOID graphics_push_page, graphics_userd_page;
     PVOID compute_push_page, compute_userd_page;
+    PVOID ce_push_page, ce_userd_page, d16_active_source, d16_active_destination;
+    LONG ce_busy;
+    ULONG d16_queued;
     pthread_mutex_t graphics_submit_lock;
     UINT graphics_queue_head, graphics_queue_count;
     osvgpu_wddm_submit_packet graphics_queue[2];
@@ -975,7 +978,10 @@ def fixture(source):
         line for line in source.splitlines()
         if line.startswith(("#define OSVGPU_COMPUTE_CONTROL_OFFSET ",
                             "#define OSVGPU_WDDM_COMPUTE_KIND ",
-                            "#define OSVGPU_COMPUTE_RELEASE_VALUE "))
+                            "#define OSVGPU_COMPUTE_RELEASE_VALUE ",
+                            "#define OSVGPU_WDDM_D16_KIND ",
+                            "#define OSVGPU_WDDM_D16_RELEASE ",
+                            "#define OSVGPU_WDDM_D16_SEMA_OFF "))
     )
     state = source.split("typedef enum osvgpu_wddm_completion_state", 1)[1]
     state = "typedef enum osvgpu_wddm_completion_state" + state.split("} osvgpu_wddm_completion_state;", 1)[0] + "} osvgpu_wddm_completion_state;\n"
