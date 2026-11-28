@@ -1375,6 +1375,16 @@ $(BUILD)/test_vulkan_dispatch_indirect_fixture.exe $(BUILD)/test_vulkan_dispatch
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_VULKAN_TEST_COMPUTE=$(dispatch_compute_gate) -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# vkCmdDispatchIndirect, headless surfaces and queue synchronization through
+# the loader on a compute-profile miniport; compute.spv in its working directory.
+.PHONY: vulkan-compute-sync-native-test
+vulkan-compute-sync-native-test: $(BUILD)/test_vulkan_compute_sync_native.exe
+
+$(BUILD)/test_vulkan_compute_sync_native.exe: tests/test_vulkan_compute_sync_native.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 .PHONY: vulkan-transfer-commands-test
 vulkan-transfer-commands-test: $(BUILD)/test_vulkan_transfer_commands.exe
 
