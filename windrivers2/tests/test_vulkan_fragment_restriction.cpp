@@ -2485,9 +2485,24 @@ static void test_gating()
     CHECK(features.pNext == &state3 && state3.pNext == &color && !color.pNext);
     CHECK(color.colorWriteEnable == VK_TRUE);
     CHECK(state3.extendedDynamicState3SampleMask == VK_TRUE);
+    // With the miniport's output state (the driver then also lists
+    // VK_EXT_extended_dynamic_state2) the polygon mode and color blend features
+    // of vulkan/output_state.inc are offered next to the sample mask.
+    const bool output_features = contains(
+        listed_extensions(vkEnumerateDeviceExtensionProperties, physical),
+        VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+    std::printf("output state features expected: %s\n", output_features ? "yes" : "no");
+    const auto output_feature = [output_features](VkBool32 State3::*member) {
+        return output_features &&
+            (member == &State3::extendedDynamicState3PolygonMode ||
+             member == &State3::extendedDynamicState3ColorBlendEnable ||
+             member == &State3::extendedDynamicState3ColorBlendEquation ||
+             member == &State3::extendedDynamicState3ColorWriteMask);
+    };
     for (const State3Feature &feature : state3_features) {
         const VkBool32 wanted =
-            feature.member == &State3::extendedDynamicState3SampleMask ? VK_TRUE : VK_FALSE;
+            feature.member == &State3::extendedDynamicState3SampleMask ||
+            output_feature(feature.member) ? VK_TRUE : VK_FALSE;
         if (state3.*feature.member != wanted) {
             std::printf("FAIL line %d: extendedDynamicState3%s reported %u\n", __LINE__,
                 feature.name, state3.*feature.member);
@@ -2541,12 +2556,19 @@ static void test_gating()
     OK(try_device(7, &wrapped, &created));
     destroy_created(created);
     // Requesting a feature that is reported false must fail with
-    // VK_ERROR_FEATURE_NOT_PRESENT: each of the 30, one at a time.
-    unsigned unsupported = 0;
+    // VK_ERROR_FEATURE_NOT_PRESENT: each of the 30 besides the sample mask (26
+    // with the output state), one at a time. A reported one is accepted.
+    unsigned unsupported = 0, offered = 0;
     for (const State3Feature &feature : state3_features) {
         if (feature.member == &State3::extendedDynamicState3SampleMask) continue;
         State3 other{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
         other.*feature.member = VK_TRUE;
+        if (output_feature(feature.member)) {
+            OK(try_device(7, &other, &created));
+            destroy_created(created);
+            ++offered;
+            continue;
+        }
         const VkResult result = try_device(7, &other, &created);
         if (result != VK_ERROR_FEATURE_NOT_PRESENT || created) {
             std::printf("FAIL line %d: extendedDynamicState3%s requested, result %d\n",
@@ -2555,7 +2577,7 @@ static void test_gating()
         }
         ++unsupported;
     }
-    CHECK(unsupported == 30);
+    CHECK(offered == (output_features ? 4u : 0u) && unsupported + offered == 30);
 
     // Invalid requests from here on: a structure of an extension that is not
     // enabled. Only this driver's policy; the specification requires nothing.

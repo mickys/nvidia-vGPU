@@ -11,10 +11,10 @@
 // driven through the loader; the name lookups are also made on the ICD's own
 // entry points. The fixture links the ICD with controlled WDDM callbacks.
 //
-// It expects the device to report Vulkan 1.0 with one transfer-only queue
-// family (the released miniport, and the fixture). Only objects that may be
-// created on such a device are created here (so no events, samplers, views,
-// render passes or query pools).
+// It expects the device to report Vulkan 1.0 with one queue family: transfer
+// only (the released miniport, and the fixture) or graphics. Only objects that
+// may be created on a transfer-only device are created here (so no events,
+// samplers, views, render passes or query pools).
 //
 // Every assertion names the command it exercises. The final table lists the
 // assertion and failure counts per command.
@@ -1631,7 +1631,12 @@ void absent_name_checks()
             properties.deviceName, VK_API_VERSION_MAJOR(properties.apiVersion),
             VK_API_VERSION_MINOR(properties.apiVersion), families, family[0].queueFlags);
         CHECK("setup", properties.apiVersion == VK_API_VERSION_1_0);
-        CHECK("setup", families == 1 && family[0].queueFlags == VK_QUEUE_TRANSFER_BIT);
+        // One family: transfer only (released miniport), or graphics with
+        // transfer and optionally compute (internal SPIR-V submit miniports).
+        CHECK("setup", families == 1 &&
+            (family[0].queueFlags == VK_QUEUE_TRANSFER_BIT ||
+             (family[0].queueFlags & ~static_cast<VkQueueFlags>(VK_QUEUE_COMPUTE_BIT)) ==
+                 (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)));
     }
     const auto list = device_extensions(instance);
     Names names;
