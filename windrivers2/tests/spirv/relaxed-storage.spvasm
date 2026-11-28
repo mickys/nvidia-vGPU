@@ -1,0 +1,27 @@
+; SPDX-License-Identifier: MIT
+; The vec2 starts at byte 4. Its second component is stored at byte 8.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "writeResult"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 4
+OpDecorate %storage DescriptorSet 0
+OpDecorate %storage Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%vec2 = OpTypeVector %uint 2
+%block = OpTypeStruct %vec2
+%block_ptr = OpTypePointer StorageBuffer %block
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%storage = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%value = OpConstant %uint 60
+%main = OpFunction %void None %fn
+%label = OpLabel
+%address = OpAccessChain %uint_ptr %storage %zero %one
+OpStore %address %value
+OpReturn
+OpFunctionEnd

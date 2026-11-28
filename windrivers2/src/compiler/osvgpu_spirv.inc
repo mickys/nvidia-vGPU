@@ -131,7 +131,7 @@ static unsigned spv_alignment(unsigned components)
 
 static int spv_block_layout(const uint32_t *annotations, const uint32_t *end,
     const struct spv_id *ids, unsigned id, unsigned storage,
-    struct spv_member members[32])
+    struct spv_member members[32], bool relaxed)
 {
     const uint32_t *block = ids[id].declaration;
     const unsigned count = (block[0] >> 16) - 2;
@@ -178,6 +178,9 @@ static int spv_block_layout(const uint32_t *annotations, const uint32_t *end,
         }
         const unsigned bytes = matrix ? ids[type].components * member->stride :
             spv_member_bytes(ids, type, 0);
+        const bool vector = !matrix && !runtime && ids[type].components > 1;
+        if (relaxed && vector && member->offset % 16 + bytes <= 16)
+            alignment = 4;
         if (!member->has_offset || member->offset % alignment ||
             member->offset > limit || bytes > limit - member->offset)
             return OSVGPU_COMPILE_INVALID;
@@ -264,6 +267,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         return OSVGPU_COMPILE_UNSUPPORTED;
 
     const bool fragment = in->stage == OSVGPU_SPIRV_FRAGMENT;
+    const bool relaxed = code[1] >= 0x00010300;
     struct spv_id ids[SPV_MAX_IDS] = {0};
     struct spv_entry entries[SPV_MAX_ENTRIES] = {0};
     const uint32_t *entry_words[SPV_MAX_ENTRIES];
@@ -486,7 +490,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             /* Validate even unused types. Variables apply their storage
              * class's stricter alignment or range below. */
             int status = spv_block_layout(annotations, annotation_end,
-                ids, w[1], SpvStorageClassMax, layout);
+                ids, w[1], SpvStorageClassMax, layout, relaxed);
             if (status) return status;
             kind = SPV_STRUCT; result = w[1]; break;
         }
@@ -597,7 +601,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                             REQUIRE(ids[id].set != var->set || ids[id].binding != var->binding);
                 }
                 struct spv_member layout[32] = {0};
-                int status = spv_block_layout(annotations, annotation_end, ids, block, storage_buffer ? SpvStorageClassStorageBuffer : w[3], layout);
+                int status = spv_block_layout(annotations, annotation_end, ids, block, storage_buffer ? SpvStorageClassStorageBuffer : w[3], layout, relaxed);
                 if (status) return status;
                 var->storage = w[3];
                 var->storage_buffer = storage_buffer;
@@ -671,7 +675,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                     const unsigned index = ids[w[j]].literal;
                     struct spv_member layout[32] = {0};
                     int status = spv_block_layout(annotations, annotation_end,
-                        ids, type, ids[root].storage_buffer ? SpvStorageClassStorageBuffer : ids[root].storage, layout);
+                        ids, type, ids[root].storage_buffer ? SpvStorageClassStorageBuffer : ids[root].storage, layout, relaxed);
                     if (status) return status;
                     offset += layout[index].offset;
                     stride = layout[index].stride;
