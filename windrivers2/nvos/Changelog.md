@@ -1,3 +1,7 @@
+## Vulkan · multi-draw and D16 coexistence (offline)
+
+Code commit `00310227` · 2026-11-28T04:59:23+02:00. Approved patch SHA-256: `98961d0fc34a59db53f5c959cdf9953ecda9ca4ba701d703384364e9d383f85d`. Mocked WDDM replay covers `vkCmdDrawMultiEXT` and `vkCmdDrawMultiIndexedEXT`; non-indexed D16 coexistence is checked, while indexed depth-tested draws remain outside the existing depth packet profile. Native implementation qualification remains open. See evidence.html#vulkan-multidraw-00310227.
+
 ## Vulkan · fragment restrictions and D16 (offline)
 
 Code commit `862d56e8` · 2026-11-28T04:45:22+02:00. Approved patch SHA-256: `50021cb3245929e83206d27fdb5fd7ffed43ce5b647d9647bfedb16ba1d4669a`. Mocked WDDM replay covers the five fragment restriction commands and the graphics create-chain regression, including bounded D16 packet and pixel checks. Native implementation qualification remains open; multi-draw is separate. See evidence.html#vulkan-fragment-restrictions-862d56e8.
