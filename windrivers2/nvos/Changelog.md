@@ -1,3 +1,7 @@
+## Vulkan · dedicated allocation on the 1.1 preview (c04)
+
+Code commit `b789915e`. Dedicated allocations record the target resource and are checked at bind. Independent review approved the results on signed preview 2026.11.28.16026 on round child c04 (trial-only 1.1 overlay): VkMemoryDedicatedRequirements reported FALSE for both fields on a storage buffer and a linear R8 image (overwriting TRUE sentinels), and VkMemoryDedicatedAllocateInfo allocations for that buffer and image allocated and bound at offset zero. Successful allocation and binding only; ownership enforcement on invalid input is not a native claim. The reviewed items are structures without catalog rows, so no row changes. See evidence.html#vulkan-dedicated-allocation-preview-b789915e.
+
 ## Vulkan · core 1.1 device commands on the 1.1 preview (c04)
 
 Code commit `31565305`. Core Vulkan 1.1 device-command names (memory binding and requirements, queue, trim, descriptor templates and layout support, sampler Y′CbCr lookup) resolve at the 1.1 API gate; the default driver still reports 1.0. Independent review approved the results on signed preview 2026.11.28.16028 on round child c04 (trial-only 1.1 overlay), including dedicated-requirement chains, a singleton image bind with zero group counts and a guarded submission after trimming a used pool. The thirteen rows keep their status; the preview evidence is added to their descriptions, with call-coverage-only or lookup-only scope where the review says so. See evidence.html#vulkan-core11-device-commands-preview-31565305.
