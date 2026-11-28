@@ -289,7 +289,8 @@ typedef struct osvgpu_umd_adapter_info {
 /* Reserved for qualified D16 upload ordering, lifetime and visibility.
  * The experimental miniport opcode alone does not advertise this bit. */
 #define OSVGPU_UMD_FEATURE2_D16_UPLOAD 8192u
-/* Reserved for qualified D16 readback layout and visibility. */
+/* D16 readback layout and visibility. Set by miniports built with
+ * OSVGPU_INTERNAL_D16_READBACK=1, together with the depth draw bit. */
 #define OSVGPU_UMD_FEATURE2_D16_READBACK 16384u
 
 /* Cull mode, front face, triangle list/strip/fan and a vertex buffer offset:

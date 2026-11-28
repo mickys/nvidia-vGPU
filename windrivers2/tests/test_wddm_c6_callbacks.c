@@ -2437,7 +2437,13 @@ static void d16_submission(BOOLEAN readback)
     ULONG *ce_sema = (ULONG *)((PUCHAR)ce_push + OSVGPU_WDDM_D16_SEMA_OFF);
     *ce_get = *ce_put = OSVGPU_CHANNEL_ENTRIES - 1;
     *ce_sema = OSVGPU_WDDM_D16_RELEASE;
-    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_INVALID_PARAMETER);
+    /* Windows need not call Patch. An unpatched record passes validation and
+     * reaches the engine check; nothing is queued while COPY0 is taken. */
+    adapter.ce_busy = 1;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &copy) == STATUS_DEVICE_BUSY &&
+        adapter.graphics_queue_count == 1);
+    adapter.ce_busy = 0;
+    /* A record that Patch refused is not submitted. */
     CHECK(osvgpu_wddm_patch_dma_buffer(&adapter, &patch) == STATUS_SUCCESS);
     refs[1].hDeviceSpecificAllocation = read;
     CHECK(osvgpu_wddm_patch_dma_buffer(&adapter, &patch) == STATUS_INVALID_PARAMETER);
@@ -2602,6 +2608,10 @@ void mainCRTStartup(void)
     CHECK(c6_query_private(&query) == STATUS_SUCCESS);
     CHECK((info.reserved & 3u) == (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ? 1u : 0u) +
         (OSVGPU_INTERNAL_SPIRV_COMPUTE ? 2u : 0u));
+    CHECK((info.reserved & (OSVGPU_UMD_FEATURE2_D16_UPLOAD |
+            OSVGPU_UMD_FEATURE2_D16_READBACK)) ==
+        (OSVGPU_INTERNAL_D16_READBACK && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
+            OSVGPU_UMD_FEATURE2_D16_READBACK : 0u));
     printf("C6_ADAPTER_INFO=");
     const uint8_t *bytes = (const uint8_t *)&info;
     for (size_t i = 0; i < sizeof(info); ++i)

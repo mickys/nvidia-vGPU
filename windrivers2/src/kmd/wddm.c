@@ -161,7 +161,11 @@ typedef struct osvgpu_wddm_d16_batch {
     struct osvgpu_wddm_allocation *source, *destination;
     uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS];
     uint32_t entry[2];
-    BOOLEAN patched;
+    /* DxgkDdiPatch refused this record. The batch uses fixed host addresses
+     * and DxgkDdiRender has checked it, so a record that Windows never patches
+     * is complete: Windows did not call Patch for D16 submissions on the
+     * RTX 6000 Ada guest (bugcheck 0x119 while submission required it). */
+    BOOLEAN patch_rejected;
 } osvgpu_wddm_d16_batch;
 C_ASSERT(sizeof(osvgpu_wddm_d16_batch) % sizeof(ULONG) == 0);
 #define OSVGPU_COMPUTE_RELEASE_VALUE 1u
@@ -4084,6 +4088,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                 OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW |
                 OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW |
                 OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS;
+            /* The D16 readback packet, in the builds that accept it. The
+             * upload bit stays reserved. */
+            if (OSVGPU_INTERNAL_D16_READBACK)
+                info->reserved |= OSVGPU_UMD_FEATURE2_D16_READBACK;
         }
         if (OSVGPU_INTERNAL_VULKAN_OCCLUSION && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;
@@ -9812,7 +9820,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
         data->magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC && data->size == sizeof(*data) &&
         data->reserved == OSVGPU_WDDM_D16_KIND;
     if (d16)
-        data->d16.patched = FALSE;
+        data->d16.patch_rejected = TRUE; /* until every check below passes */
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     const BOOLEAN clear_reference =
         data && args->DmaBufferPrivateDataSize >= sizeof(*data) &&
@@ -9854,7 +9862,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
                 patch[i].SplitOffset || patch[i].SlotId)
                 return STATUS_INVALID_PARAMETER;
         }
-        data->d16.patched = TRUE;
+        data->d16.patch_rejected = FALSE;
         return STATUS_SUCCESS;
     }
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
@@ -10310,7 +10318,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
             args->DmaBufferPrivateDataSubmissionEndOffset < sizeof(*dma_private) ||
             args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize ||
             dma_private->dma_bytes != (d16 ? sizeof(dma_private->d16) :
-                sizeof(dma_private->compute)) || (d16 && !dma_private->d16.patched)) {
+                sizeof(dma_private->compute)) || (d16 && dma_private->d16.patch_rejected)) {
             KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
             return osvgpu_wddm_submit_rejected(adapter, args, 3);
         }

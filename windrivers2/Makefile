@@ -1114,6 +1114,15 @@ $(BUILD)/test_vulkan_transfer2_fixture.exe: tests/test_vulkan_transfer2.cpp test
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# vkCmdClearDepthStencilImage on a native adapter: GPU clear and D16 readback.
+.PHONY: vulkan-depth-clear-native-test
+vulkan-depth-clear-native-test: $(BUILD)/test_vulkan_depth_clear_native.exe
+
+$(BUILD)/test_vulkan_depth_clear_native.exe: tests/test_vulkan_depth_clear_native.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 # VK_EXT_host_image_copy. Same native runner and fake KMT arrangement as above.
 .PHONY: vulkan-host-image-copy-test
 vulkan-host-image-copy-test: $(BUILD)/test_vulkan_host_image_copy.exe $(BUILD)/test_vulkan_host_image_copy_fixture.exe
