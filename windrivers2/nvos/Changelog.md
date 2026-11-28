@@ -1,3 +1,7 @@
+## Vulkan · variable pointers and draw parameters reported false on the 1.1 preview (c04)
+
+Code commit `75fedca9`. variablePointersStorageBuffer, variablePointers and shaderDrawParameters are now reported explicitly as VK_FALSE and refused at device creation. Independent review approved this on signed preview 2026.11.28.16022 on round child c04 (trial-only 1.1 overlay): three TRUE sentinels were overwritten, each request was refused (variablePointers also with its prerequisite requested), an all-false request succeeded and both extension names were absent. No shader execution is qualified. The rows keep their status; the preview result is added. See evidence.html#vulkan-variable-draw-features-preview-75fedca9.
+
 ## Vulkan · optional core 1.1 features reported false on the 1.1 preview (c04)
 
 Code commit `b606a5df`. Optional core 1.1 features the driver does not support are now reported explicitly as VK_FALSE, and a device request for any of them is refused. Independent review approved this on signed preview 2026.11.28.16003 on round child c04 (trial-only 1.1 overlay): each of storageBuffer16BitAccess, uniformAndStorageBuffer16BitAccess, storagePushConstant16, storageInputOutput16, protectedMemory and samplerYcbcrConversion read back FALSE and an individual request failed; protectedNoFault read back FALSE; an all-false request succeeded. No positive 16-bit, protected-memory or Y′CbCr claim. The rows keep their status; the preview result is added. See evidence.html#vulkan-optional-features-preview-b606a5df.
