@@ -1237,6 +1237,31 @@ VULKAN_RASTER_DEFINES := -DOSVGPU_INTERNAL_SPIRV_SUBMIT=1 -DOSVGPU_INTERNAL_VULK
 .PHONY: vulkan-raster-state-test vulkan-raster-encoder-test
 vulkan-raster-state-test: $(BUILD)/test_vulkan_raster_state.exe $(BUILD)/test_vulkan_raster_state_fixture.exe
 
+# Replay with a complete, prebuilt x64 compiler bundle. Both the shader
+# inputs and the compiler DLLs belong beside the fixture executable.
+SPIRV_AS ?= spirv-as
+VULKAN_FIXTURE_COMPILER_DIR ?=
+VULKAN_RASTER_REPLAY := $(abspath $(BUILD))/vulkan-raster-replay
+VULKAN_RASTER_SHADERS := vertex fragment push-constant uniform
+
+.PHONY: vulkan-raster-state-replay
+vulkan-raster-state-replay: $(BUILD)/test_vulkan_raster_state_fixture.exe $(addprefix $(VULKAN_RASTER_REPLAY)/,$(addsuffix .spv,$(VULKAN_RASTER_SHADERS)))
+	@test -n "$(VULKAN_FIXTURE_COMPILER_DIR)" || { echo "Set VULKAN_FIXTURE_COMPILER_DIR to the staged x64 shader compiler bundle" >&2; exit 1; }
+	@set -e; for dll in $(OSVGPU_COMPILER_DLLS); do \
+	  test -f "$(VULKAN_FIXTURE_COMPILER_DIR)/$$dll" || { echo "Missing compiler bundle file: $(VULKAN_FIXTURE_COMPILER_DIR)/$$dll" >&2; exit 1; }; \
+	done; \
+	for dll in $(OSVGPU_COMPILER_DLLS); do \
+	  cp "$(VULKAN_FIXTURE_COMPILER_DIR)/$$dll" "$(VULKAN_RASTER_REPLAY)/"; \
+	done
+	cp "$<" "$(VULKAN_RASTER_REPLAY)/"
+	cd "$(VULKAN_RASTER_REPLAY)" && $(WINDOWS_TEST_RUNNER) "./$(<F)"
+	cd "$(VULKAN_RASTER_REPLAY)" && $(WINDOWS_TEST_RUNNER) "./$(<F)" push-constants
+	cd "$(VULKAN_RASTER_REPLAY)" && $(WINDOWS_TEST_RUNNER) "./$(<F)" no-raster-bit
+
+$(VULKAN_RASTER_REPLAY)/%.spv: tests/spirv/%.spvasm
+	@mkdir -p "$(@D)"
+	$(SPIRV_AS) --target-env vulkan1.0 -o "$@" "$<"
+
 $(BUILD)/test_vulkan_raster_state.exe: tests/test_vulkan_raster_state.cpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \

@@ -15,6 +15,9 @@
 // submitted packet is passed to the miniport's encoder and the resulting C997
 // methods are checked. Recording rejections (invalid usage) are tested only here.
 //   test_vulkan_raster_state_fixture.exe [push-constants | no-raster-bit]
+// From windrivers2, run make vulkan-raster-state-replay BUILD=<output-dir>
+// VULKAN_FIXTURE_COMPILER_DIR=<staged-x64-compiler-dir>. It assembles the
+// shaders and stages the compiler and its runtime DLLs beside the executable.
 #include <vulkan/vulkan.h>
 
 #ifdef OSVGPU_WDDM_FIXTURE
