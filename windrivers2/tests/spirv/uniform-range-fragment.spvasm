@@ -1,0 +1,35 @@
+; Fragment stage of the uniform range check: the colour is the sum of the first
+; and the last vec4 of a 65536-byte uniform block.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 65520
+OpDecorate %ubo DescriptorSet 0
+OpDecorate %ubo Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec %vec
+%pblock = OpTypePointer Uniform %block
+%puniform = OpTypePointer Uniform %vec
+%pout = OpTypePointer Output %vec
+%ubo = OpVariable %pblock Uniform
+%color = OpVariable %pout Output
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%shade = OpFunction %void None %fn
+%label = OpLabel
+%pa = OpAccessChain %puniform %ubo %zero
+%a = OpLoad %vec %pa
+%pb = OpAccessChain %puniform %ubo %one
+%b = OpLoad %vec %pb
+%sum = OpFAdd %vec %a %b
+OpStore %color %sum
+OpReturn
+OpFunctionEnd

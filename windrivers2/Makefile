@@ -1497,6 +1497,16 @@ $(BUILD)/test_vulkan_compute_sync_native.exe: tests/test_vulkan_compute_sync_nat
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
+# Graphics limits checked at the reported values, through the loader; vertex.spv,
+# uniform.spv and uniform-range-fragment.spv in its working directory.
+.PHONY: vulkan-limit-values-native-test
+vulkan-limit-values-native-test: $(BUILD)/test_vulkan_limit_values_native.exe
+
+$(BUILD)/test_vulkan_limit_values_native.exe: tests/test_vulkan_limit_values_native.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 # VK_EXT_host_query_reset: a loader program for the target (graphics and
 # transfer-only adapters) and a fixture that links the ICD with controlled WDDM
 # callbacks.
