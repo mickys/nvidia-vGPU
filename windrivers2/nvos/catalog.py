@@ -378,6 +378,10 @@ row[5:]=['Private queue prerequisite only','./evidence.html#accepted-patches']
 row=catalog['Vulkan']['rows']['Public logical device']
 row[3]='Vulkan 1.0 transfer profile'
 row[5:]=['Native Windows loader device lifecycle', './evidence.html#vulkan-core-basics-8f51f319']
+for name, description in {'vkCmdDrawIndirect': 'Offline pass on f8828b4e in the graphics-capable mocked WDDM fixture. Non-indexed draws from a nonzero argument offset and from strided records matched packet and image expectations. The fixture also exercised empty records and late argument reads. Native GPU execution remains unverified.', 'vkCmdDrawIndexedIndirect': 'Offline pass on f8828b4e in the graphics-capable mocked WDDM fixture. Indexed draws with 16-bit and 32-bit indices, strided argument records, and positive and negative vertex offsets matched packet and image expectations. Native GPU execution remains unverified.'}.items():
+    row = catalog['Vulkan']['rows'][name]
+    row[1:3] = [description, 'Offline pass']
+    row[5:] = ['Mocked WDDM indirect-draw replay', './evidence.html#vulkan-amd-indirect-count-f8828b4e']
 # Accepted row evidence is kept separately from registry and SDK extraction.
 # Match exact API and case-preserving row names; leave status and metadata intact.
 overlay = json.loads((Path(__file__).with_name('accepted-row-evidence.json')).read_text())

@@ -12,7 +12,7 @@ Code commit `115daf01`. Patch SHA-256 `7e4b323764e9b09435e246d5e4fe5ea257eb71e31
 
 ## Vulkan · Implement Vulkan AMD indirect-count aliases (G04)
 
-Code commit `f8828b4e`. Patch SHA-256 `6a819c48aece3117870c8aeeeb7b255fa21bc92459b6a90bbf480c5839e3fb33`. The AMD indexed and non-indexed indirect-count commands use the existing count recorders with their own extension gate. All 35 integrated offline fixtures passed, including extension gating, indexed and non-indexed counts, ordering, and invalid cases. Native GPU execution remains unverified. See evidence.html#vulkan-amd-indirect-count-f8828b4e.
+Code commit `f8828b4e`. Patch SHA-256 `6a819c48aece3117870c8aeeeb7b255fa21bc92459b6a90bbf480c5839e3fb33`. The AMD indexed and non-indexed indirect-count commands use the existing count recorders with their own extension gate. All 35 integrated offline fixtures passed, including extension gating, indexed and non-indexed counts, ordering, and invalid cases. Native GPU execution remains unverified. The same full-profile replay verified the core indexed and non-indexed indirect draw commands against expected packets and images. It passed 20 groups and 187 submissions with 168 image comparisons. See evidence.html#vulkan-amd-indirect-count-f8828b4e.
 
 ## Vulkan · Implement Vulkan transfer and query support (G02)
 
