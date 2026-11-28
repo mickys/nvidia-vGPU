@@ -1,3 +1,7 @@
+## Vulkan · singleton device-group render area on the 1.1 preview (c04)
+
+Code commit `9fb4f5c6`. The SPIR-V graphics recorder honours the single per-device render area of a singleton VkDeviceGroupRenderPassBeginInfo with the legacy vkCmdBeginRenderPass. Independent review approved this on signed preview 2026.11.28.16029 on round child c04 (trial-only 1.1 overlay): with a top-level area over all 512 pixels, the per-device area selected 63 blue pixels and left 449 red, every pixel and the trailing guard checked. The reviewed item is a structure without a catalog row, so no row changes. See evidence.html#vulkan-singleton-render-area-preview-9fb4f5c6.
+
 ## Vulkan · variable pointers and draw parameters reported false on the 1.1 preview (c04)
 
 Code commit `75fedca9`. variablePointersStorageBuffer, variablePointers and shaderDrawParameters are now reported explicitly as VK_FALSE and refused at device creation. Independent review approved this on signed preview 2026.11.28.16022 on round child c04 (trial-only 1.1 overlay): three TRUE sentinels were overwritten, each request was refused (variablePointers also with its prerequisite requested), an all-false request succeeded and both extension names were absent. No shader execution is qualified. The rows keep their status; the preview result is added. See evidence.html#vulkan-variable-draw-features-preview-75fedca9.
