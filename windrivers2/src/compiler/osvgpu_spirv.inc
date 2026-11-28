@@ -31,6 +31,9 @@ struct spv_id {
     bool block, has_set, has_binding, buffer_block, storage_buffer;
     uint16_t root;
     uint32_t set, binding, literal, offset, stride;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    bool subpass_data, has_input_attachment_index;
+#endif
     const uint32_t *declaration;
 };
 
@@ -280,7 +283,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
     const uint32_t *annotations = NULL, *annotation_end = NULL;
     struct osvgpu_spirv_resources reads = {0};
 
-    /* Exactly one Shader capability and the Logical GLSL450 memory model. */
+    /* Validate instruction bounds before inspecting the module preamble. */
     for (unsigned at = 5; at < in->dwords;) {
         const unsigned length = code[at] >> 16;
         if (!length || length > in->dwords - at)
@@ -290,13 +293,26 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
     if (in->dwords < 10)
         return OSVGPU_COMPILE_INVALID;
     if (code[5] != ((2u << 16) | SpvOpCapability) ||
-        code[6] != SpvCapabilityShader ||
-        code[7] != ((3u << 16) | SpvOpMemoryModel) ||
-        code[8] != SpvAddressingModelLogical || code[9] != SpvMemoryModelGLSL450)
+        code[6] != SpvCapabilityShader)
+        return OSVGPU_COMPILE_UNSUPPORTED;
+    unsigned preamble = 7;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    bool input_attachment = false;
+    if (sampled && fragment && in->dwords - preamble >= 2 &&
+        code[preamble] == ((2u << 16) | SpvOpCapability) &&
+        code[preamble + 1] == SpvCapabilityInputAttachment) {
+        input_attachment = true;
+        preamble += 2;
+    }
+#endif
+    if (in->dwords - preamble < 3 ||
+        code[preamble] != ((3u << 16) | SpvOpMemoryModel) ||
+        code[preamble + 1] != SpvAddressingModelLogical ||
+        code[preamble + 2] != SpvMemoryModelGLSL450)
         return OSVGPU_COMPILE_UNSUPPORTED;
 
     enum { ENTRY_POINTS, MODES, DECORATIONS, GLOBALS, FUNCTIONS } section = ENTRY_POINTS;
-    for (unsigned at = 10; at < in->dwords;) {
+    for (unsigned at = preamble + 3; at < in->dwords;) {
         const uint32_t *w = code + at;
         const unsigned n = w[0] >> 16;
         const unsigned op = w[0] & 65535;
@@ -384,6 +400,13 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                     REQUIRE(n == 3 && !target->block);
                     target->block = true;
                     break;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+                case SpvDecorationInputAttachmentIndex:
+                    REQUIRE(input_attachment && n == 4 && !target->has_input_attachment_index &&
+                        w[3] == 0);
+                    target->has_input_attachment_index = true;
+                    break;
+#endif
                 case SpvDecorationDescriptorSet:
                     REQUIRE(n == 4 && !target->has_set);
                     target->has_set = true;
@@ -501,6 +524,14 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         case SpvOpTypeImage:
             if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(!function_section && n == 9 && IS(w[2], SPV_FLOAT));
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+            if (w[3] == SpvDimSubpassData) {
+                REQUIRE(input_attachment && !w[4] && !w[5] && !w[6] &&
+                    w[7] == 2 && w[8] == SpvImageFormatUnknown);
+                ids[w[1]].subpass_data = true;
+                kind = SPV_IMAGE; result = w[1]; type = w[2]; break;
+            }
+#endif
             if (w[3] != SpvDim2D || w[4] != 0 || w[5] || w[6] ||
                 w[7] != 1 || w[8] != SpvImageFormatUnknown)
                 return OSVGPU_COMPILE_UNSUPPORTED;
@@ -512,6 +543,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         case SpvOpTypeSampledImage:
             if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(!function_section && n == 3 && IS(w[2], SPV_IMAGE));
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+            REQUIRE(!ids[w[2]].subpass_data);
+#endif
             kind = SPV_SAMPLED_IMAGE; result = w[1]; type = w[2]; break;
         case SpvOpTypePointer:
             REQUIRE(n == 4 && !function_section);
@@ -560,6 +594,14 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 for (unsigned j = 3; j < n; ++j) REQUIRE(VALUE(w[j], ids[w[1]].type));
                 kind = SPV_VALUE; result = w[2]; type = w[1]; break;
             }
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+            if (input_attachment && IS(w[1], SPV_INT_VECTOR)) {
+                REQUIRE(!function_section && n == 5 && ids[w[1]].components == 2);
+                for (unsigned i = 3; i < n; i++)
+                    REQUIRE(VALUE(w[i], ids[w[1]].type));
+                kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+            }
+#endif
             REQUIRE(!function_section &&
                 ((n == 7 && IS(w[1], SPV_VEC4)) ||
                  (sampled && n == 5 && IS(w[1], SPV_VEC2))));
@@ -571,6 +613,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 REQUIRE(n == 4 && IS(w[1], SPV_TEXTURE_PTR) && IS(w[2], SPV_UNDEFINED));
                 const struct spv_id *var = &ids[w[2]];
                 REQUIRE(var->has_set && var->has_binding);
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+                REQUIRE(var->has_input_attachment_index == ids[ids[w[1]].type].subpass_data);
+#endif
                 if (var->set >= 32 || var->binding >= 65536)
                     return OSVGPU_COMPILE_UNSUPPORTED;
                 for (unsigned id = 1; id < bound; id++)
@@ -763,6 +808,16 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             REQUIRE(IS(w[4], SPV_OPAQUE_VALUE) && ids[w[4]].owner == owner &&
                 IS(ids[w[4]].type, SPV_SAMPLER));
             kind = SPV_OPAQUE_VALUE; result = w[2]; type = w[1]; break;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        case SpvOpImageRead:
+            REQUIRE(input_attachment && in_block && !returned && n == 5);
+            REQUIRE(IS(w[1], SPV_VEC4) && IS(w[3], SPV_OPAQUE_VALUE) &&
+                ids[w[3]].owner == owner && ids[ids[w[3]].type].subpass_data);
+            REQUIRE(IS(w[4], SPV_VALUE) && IS(ids[w[4]].type, SPV_INT_VECTOR) &&
+                ids[ids[w[4]].type].components == 2 &&
+                VALUE(w[4], ids[w[4]].type));
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+#endif
         case SpvOpImageSampleImplicitLod:
         case SpvOpImageSampleExplicitLod:
             if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;

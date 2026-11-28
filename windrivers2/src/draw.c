@@ -2008,6 +2008,22 @@ int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *packet
        packet->draw.operation!=OSVGPU_WDDM_COMMAND_TEXTURED_DRAW)
         return reject(reason,1,OSVGPU_DRAW_INVALID);
     struct osvgpu_wddm_draw base=packet->draw;
+#if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (base.flags & OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) {
+        const struct osvgpu_draw_textures *textures = &packet->textures;
+        if (!a || count != 5 || base.target || base.depth_control ||
+            (base.flags & ~OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) != OSVGPU_DRAW_SCISSOR ||
+            textures->allocations[1][0] != 4 || textures->srv_mask[1][0] != 1 ||
+            textures->srv_mask[1][1] || textures->srv_mask[1][2] ||
+            textures->srv_mask[1][3] || textures->srv_mask[0][0] ||
+            textures->srv_mask[0][1] || textures->srv_mask[0][2] ||
+            textures->srv_mask[0][3] || textures->sampler_mask[0] ||
+            textures->sampler_mask[1] || a[4].flags ||
+            a[4].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+            return reject(reason, 11, OSVGPU_DRAW_INVALID);
+        base.flags &= ~OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT;
+    }
+#endif
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
     int status=osvgpu_draw_validate(&base,a,count,reason);
     if(status)return status;
@@ -2032,7 +2048,18 @@ int osvgpu_textured_draw_prepare(const struct osvgpu_wddm_textured_draw *packet,
     if(osvgpu_texture_pool_bind(pool_va,bind,14))return reject(reason,11,OSVGPU_DRAW_INVALID);
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
-    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,NULL,0);
+    const struct c997_vulkan *viewport = NULL;
+#if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    struct c997_vulkan input_viewport = {0};
+    if (base.flags & OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) {
+        base.flags &= ~OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT;
+        input_viewport.scale_y = base.viewport_scale[1] & 0x7fffffffu;
+        input_viewport.scale_z = base.viewport_scale[2];
+        viewport = &input_viewport;
+    }
+#endif
+    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,
+        0,0,NULL,0,NULL,NULL,viewport);
     if(status)return status;
     /* All pool constraints were checked above; immutable inputs guarantee this succeeds. */
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);

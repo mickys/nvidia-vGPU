@@ -11,6 +11,27 @@
 // A load operation runs when the first subpass that uses the attachment begins.
 // Every attachment stays in the color attachment layout until the pass ends.
 
+static bool graphics_subpass_inputs_supported(VkRenderPass pass, uint32_t index)
+{
+    const auto &subpass = pass->subpasses[index];
+    if (!subpass.input_count) return true;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    // An earlier, distinct RGBA8 color write supplies input attachment zero.
+    if (pass->subpass_count != 2 || index != 1 || subpass.input_count != 1 ||
+        pass->subpasses[0].color_count != 1 || subpass.color_count != 1)
+        return false;
+    const auto &input = subpass.inputs[0];
+    return input.attachment != VK_ATTACHMENT_UNUSED &&
+        input.attachment == pass->subpasses[0].colors[0].attachment &&
+        input.attachment != subpass.colors[0].attachment &&
+        (input.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+         input.layout == VK_IMAGE_LAYOUT_GENERAL) &&
+        (!subpass.input_aspects || subpass.input_aspects[0] == VK_IMAGE_ASPECT_COLOR_BIT);
+#else
+    return false;
+#endif
+}
+
 static bool rgba8_color_subpasses(VkRenderPass pass)
 {
     if (!pass || pass->subpass_count < 2 ||
@@ -20,7 +41,7 @@ static bool rgba8_color_subpasses(VkRenderPass pass)
     uint32_t used = 0;
     for (uint32_t i = 0; i < pass->subpass_count; ++i) {
         const auto &subpass = pass->subpasses[i];
-        if (subpass.flags || subpass.input_count || subpass.color_count != 1 ||
+        if (subpass.flags || !graphics_subpass_inputs_supported(pass, i) || subpass.color_count != 1 ||
             subpass.colors[0].attachment == VK_ATTACHMENT_UNUSED ||
             subpass.colors[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
             (subpass.resolves && subpass.resolves[0].attachment != VK_ATTACHMENT_UNUSED) ||
@@ -66,8 +87,16 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
         return false;
     osvgpu_graphics_pass next{};
     next.subpass_count = pass->subpass_count;
-    for (uint32_t i = 0; i < pass->subpass_count; ++i)
+    for (uint32_t i = 0; i < pass->subpass_count; ++i) {
         next.color[i] = pass->subpasses[i].colors[0].attachment;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        if (pass->subpasses[i].input_count) {
+            const auto &input = pass->subpasses[i].inputs[0];
+            next.input[i] = input.attachment + 1;
+            next.input_layout[i] = input.layout;
+        }
+#endif
+    }
     const auto color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     for (uint32_t i = 0; i < pass->attachment_count; ++i) {
         const auto &description = pass->attachments[i];
@@ -114,6 +143,15 @@ static void start_color_subpass(VkCommandBuffer buffer)
     auto &state = buffer->graphics_pass;
     const uint32_t index = state.color[state.subpass];
     const auto &target = state.attachments[index];
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (state.input[state.subpass]) {
+        auto &input = state.attachments[state.input[state.subpass] - 1];
+        input.read_layout = state.input_layout[state.subpass];
+        buffer->graphics_target = input.image;
+        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            input.read_layout);
+    }
+#endif
     buffer->graphics_target = target.image;
     if (state.started & (1u << index)) return;
     state.started |= 1u << index;
@@ -149,9 +187,13 @@ static bool end_color_subpasses(VkCommandBuffer buffer)
     if (state.subpass + 1 != state.subpass_count) buffer->bad_command = true;
     for (uint32_t i = 0; i < osvgpu_max_graphics_subpasses; ++i) {
         if (!(state.started & (1u << i))) continue;
-        buffer->graphics_target = state.attachments[i].image;
-        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            state.attachments[i].final_layout);
+        const auto &target = state.attachments[i];
+        buffer->graphics_target = target.image;
+        VkImageLayout last_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        if (target.read_layout) last_layout = target.read_layout;
+#endif
+        record_attachment_layout(buffer, last_layout, target.final_layout);
     }
     state = {};
     buffer->graphics_target = 0;

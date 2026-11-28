@@ -85,6 +85,25 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     struct osvgpu_texture_usage *usage=data;
     if(instr->type!=nir_instr_type_tex)return false;
     nir_tex_instr *tex=nir_instr_as_tex(instr);
+    bool input_attachment = false;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    input_attachment = usage->sampled && tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS &&
+        tex->op == nir_texop_txf && b->shader->info.stage == MESA_SHADER_FRAGMENT;
+    if (input_attachment) {
+        /* The driver binds a 2D view of the exact framebuffer layer for this
+         * draw. Only the fragment coordinate is needed in that view. */
+        const int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+        if (coord < 0 || tex->coord_components != 3) {
+            usage->invalid = true;
+            return false;
+        }
+        b->cursor = nir_before_instr(instr);
+        nir_src_rewrite(&tex->src[coord].src, nir_trim_vector(b, tex->src[coord].src.ssa, 2));
+        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        tex->is_array = false;
+        tex->coord_components = 2;
+    }
+#endif
     bool buffer=tex->sampler_dim==GLSL_SAMPLER_DIM_BUF;
     const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
     if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube) ||
@@ -111,16 +130,16 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     nir_variable *sv=sd?nir_deref_instr_get_variable(sd):NULL;
     unsigned t, s;
     if (usage->sampled) {
-        if (!sv || buffer || cube || tex->is_array ||
+        if ((!sv && !input_attachment) || buffer || cube || tex->is_array ||
             b->shader->info.stage != MESA_SHADER_FRAGMENT ||
-            (tex->op != nir_texop_tex && tex->op != nir_texop_txl)) {
+            (!input_attachment && tex->op != nir_texop_tex && tex->op != nir_texop_txl)) {
             usage->invalid = true;
             return false;
         }
         t = osvgpu_texture_slot(tv, usage->sampled->images, &usage->image_count,
             OSVGPU_SPIRV_IMAGE_SLOTS);
-        s = osvgpu_texture_slot(sv, usage->sampled->samplers, &usage->sampler_count,
-            OSVGPU_SPIRV_SAMPLER_SLOTS);
+        s = sv ? osvgpu_texture_slot(sv, usage->sampled->samplers, &usage->sampler_count,
+            OSVGPU_SPIRV_SAMPLER_SLOTS) : 0;
         if (t >= OSVGPU_SPIRV_IMAGE_SLOTS || s >= OSVGPU_SPIRV_SAMPLER_SLOTS) {
             usage->invalid = true;
             return false;

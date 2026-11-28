@@ -145,6 +145,7 @@ OSVGPU_INTERNAL_BC3_SRGB_DRAW ?= 0
 OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
 OSVGPU_INTERNAL_VULKAN_OCCLUSION ?= 0
+OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS ?= 0
 # Matched KMD/ICD trial only. The pinned compute profile is not a Vulkan core queue.
 OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
 # Cull, front face and triangle topology packet; needs both switches above/below.
@@ -207,6 +208,7 @@ override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_BGRA_SRGB_ARRAY OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE \
 	OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV OSVGPU_DDI_TRACE \
 	OSVGPU_EXPERIMENTAL_D3D10_1
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
 
 override feature_defines = $(foreach flag,$(1),-D$(flag)=$(strip $($(flag))))
 override feature_values = $(foreach flag,$(1),$(call release_shell_quote,$(flag)=$(strip $($(flag)))))

@@ -507,6 +507,9 @@ static inline int osvgpu_rg32_horizontal_blur_bindings(const struct osvgpu_draw_
 }
 
 #define OSVGPU_WDDM_COMMAND_TEXTURED_DRAW 9u
+/* Private Vulkan input draws reuse the textured packet and request the
+ * Vulkan viewport sign. Only the samplerless single-source draw admits it. */
+#define OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT 0x10000u
 /* Opcodes4/5 and6/7 predate explicit blend state; use9/10 for these layouts. */
 /* Distinct opcode keeps existing draw packets unambiguous. Base header.size
  * must cover this entire packet; kernel dispatch must validate it explicitly. */

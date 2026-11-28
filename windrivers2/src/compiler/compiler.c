@@ -498,6 +498,24 @@ static bool osvgpu_lower_spirv_draw_ids(nir_builder *b, nir_intrinsic_instr *loa
     return true;
 }
 
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+static bool osvgpu_lower_subpass_data(nir_builder *b, nir_intrinsic_instr *load, void *data)
+{
+    (void)data;
+    if (load->intrinsic != nir_intrinsic_image_deref_load ||
+        nir_intrinsic_image_dim(load) != GLSL_SAMPLER_DIM_SUBPASS)
+        return false;
+    b->cursor = nir_before_instr(&load->instr);
+    nir_def *pixel = nir_image_deref_input_attachment_load(b, load->def.num_components,
+        load->def.bit_size, load->src[0].ssa, load->src[1].ssa, load->src[2].ssa,
+        nir_imm_int(b, 0), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+        .image_array = nir_intrinsic_image_array(load), .access = nir_intrinsic_access(load),
+        .dest_type = nir_intrinsic_dest_type(load), .base = 0, .range = 1);
+    nir_def_replace(&load->def, pixel);
+    return true;
+}
+#endif
+
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
     struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask,
@@ -563,12 +581,24 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         *lowering_error = "Unexpected hull patch stores";
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (sampled && stage == OSVGPU_SHADER_PIXEL) {
+        const nir_input_attachment_options input_options = {0};
+        nir_shader_intrinsics_pass(nir, osvgpu_lower_subpass_data,
+            nir_metadata_control_flow, NULL);
+        nir_lower_input_attachments(nir, &input_options);
+    }
+#endif
     /* Resource descriptors need real driver lowering, not a zero binding. */
     nir_foreach_variable_with_modes(var, nir,
         nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_image) {
         if(compute && var->data.mode==nir_var_mem_ssbo)continue;
         if(var->data.mode==nir_var_mem_ubo && (resources || (flags&OSVGPU_COMPILE_BOUND_CBUFS)))continue;
         if(var->data.mode==nir_var_uniform && (sampled || (flags&OSVGPU_COMPILE_BOUND_TEXTURES)))continue;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        if (sampled && var->data.mode == nir_var_image &&
+            glsl_get_sampler_dim(var->type) == GLSL_SAMPLER_DIM_SUBPASS) continue;
+#endif
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
     nak_preprocess_nir(nir, nak);
@@ -604,6 +634,9 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         *lowering_error = "Could not map texture and sampler slots";
         status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
     }
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (sampled && stage == OSVGPU_SHADER_PIXEL) nir_opt_dce(nir);
+#endif
     if(stage==OSVGPU_SHADER_VERTEX && (flags&OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID)){
         nir_shader_intrinsics_pass(nir,osvgpu_lower_zero_based_draw_ids,nir_metadata_control_flow,NULL);
         nir_opt_dce(nir);

@@ -1,0 +1,30 @@
+; SPIR-V 1.0 fragment. The only color source is input attachment zero.
+OpCapability Shader
+OpCapability InputAttachment
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %input DescriptorSet 0
+OpDecorate %input Binding 0
+OpDecorate %input InputAttachmentIndex 0
+OpDecorate %out Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%color = OpTypeVector %float 4
+%int = OpTypeInt 32 1
+%ivec2 = OpTypeVector %int 2
+%image = OpTypeImage %float SubpassData 0 0 0 2 Unknown
+%pimage = OpTypePointer UniformConstant %image
+%pcolor = OpTypePointer Output %color
+%input = OpVariable %pimage UniformConstant
+%out = OpVariable %pcolor Output
+%zero = OpConstant %int 0
+%offset = OpConstantComposite %ivec2 %zero %zero
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%attachment = OpLoad %image %input
+%pixel = OpImageRead %color %attachment %offset
+OpStore %out %pixel
+OpReturn
+OpFunctionEnd
