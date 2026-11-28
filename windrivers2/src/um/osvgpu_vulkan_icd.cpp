@@ -3494,9 +3494,21 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false, bool depth = false);
 static bool physical_depth_enabled(VkPhysicalDevice physical);
 
+// Only matched trial builds and the WDDM replay may expose the pinned profile.
+#ifndef OSVGPU_VULKAN_TEST_COMPUTE
+#ifdef OSVGPU_WDDM_FIXTURE
+#define OSVGPU_VULKAN_TEST_COMPUTE 1
+#else
+#define OSVGPU_VULKAN_TEST_COMPUTE 0
+#endif
+#endif
+static constexpr bool test_compute_queue = OSVGPU_VULKAN_TEST_COMPUTE != 0;
+static constexpr uint32_t pinned_compute_group_count_limit = 65535;
+
 static bool compute_enabled(VkDevice device)
 {
-    return device && device->transfer && device->transfer->backend.spirv_compute_store;
+    return test_compute_queue && device && device->transfer &&
+        device->transfer->backend.spirv_compute_store;
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
@@ -3635,7 +3647,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.discreteQueuePriorities = 1;
             limits.maxComputeWorkGroupInvocations = 1;
             for (unsigned axis = 0; axis < 3; ++axis) {
-                limits.maxComputeWorkGroupCount[axis] = 1;
+                limits.maxComputeWorkGroupCount[axis] = compute ? pinned_compute_group_count_limit : 1;
                 limits.maxComputeWorkGroupSize[axis] = 1;
             }
         }
@@ -3723,7 +3735,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
         (!(indexed || extended) || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED)))
         flags |= VK_QUEUE_GRAPHICS_BIT;
-    if (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) flags |= VK_QUEUE_COMPUTE_BIT;
+    if (test_compute_queue && (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE))
+        flags |= VK_QUEUE_COMPUTE_BIT;
     return flags;
 }
 
@@ -4676,12 +4689,13 @@ static void release_pipeline(VkPipeline pipeline)
     VkResult first_error = VK_SUCCESS;
     for (uint32_t i = 0; i < count; ++i) {
         const VkComputePipelineCreateInfo &info = infos[i];
-        if (info.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO || info.pNext ||
+        if (info.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO ||
+            !skip_create_info_chain(info.pNext) ||
             info.flags || info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
-            !skip_create_info_chain(info.stage.pNext) ||
-            info.stage.flags || info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
-            info.stage.pSpecializationInfo || !info.stage.pName || !info.layout ||
-            info.basePipelineHandle || info.basePipelineIndex != -1) {
+            !skip_create_info_chain(info.stage.pNext) || info.stage.flags ||
+            info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
+            (info.stage.pSpecializationInfo && info.stage.pSpecializationInfo->mapEntryCount) ||
+            !info.stage.pName || !info.layout) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -4877,19 +4891,39 @@ extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
     if (partial != VK_ERROR_FEATURE_NOT_PRESENT || !first_pipeline || pipelines[1] ||
         !third_pipeline) goto fail;
     {
-        VkSpecializationInfo specialization{};
+        const VkSpecializationInfo specialization{};
+        VkValidationFeaturesEXT validation{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
+            nullptr, 0, nullptr, 0, nullptr};
         batch[0] = good;
+        batch[0].pNext = &validation;
+        batch[0].stage.pNext = &validation;
         batch[0].stage.pSpecializationInfo = &specialization;
-        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
-                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
-        batch[0] = good;
         batch[0].basePipelineHandle = first_pipeline;
-        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
-                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
-        batch[0] = good;
         batch[0].basePipelineIndex = 0;
         if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
-                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
+                pipelines) != VK_SUCCESS || !pipelines[0]) goto fail;
+        destroy_pipeline(&device, pipelines[0], nullptr);
+        pipelines[0] = VK_NULL_HANDLE;
+
+        validation.pNext = &validation;
+        VkAllocationCallbacks forbidden_allocations{};
+        bool allocation_requested = false;
+        forbidden_allocations.pUserData = &allocation_requested;
+        forbidden_allocations.pfnAllocation = [](void *user, size_t, size_t,
+                VkSystemAllocationScope) -> void * {
+            *static_cast<bool *>(user) = true;
+            return nullptr;
+        };
+        forbidden_allocations.pfnReallocation = [](void *, void *, size_t, size_t,
+                VkSystemAllocationScope) -> void * { return nullptr; };
+        forbidden_allocations.pfnFree = [](void *, void *) {};
+        for (unsigned stage = 0; stage < 2; ++stage) {
+            batch[0].pNext = stage ? nullptr : &validation;
+            batch[0].stage.pNext = stage ? &validation : nullptr;
+            if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch,
+                    &forbidden_allocations, pipelines) != VK_ERROR_FEATURE_NOT_PRESENT ||
+                pipelines[0] || allocation_requested) goto fail;
+        }
     }
     {
         VkAllocationCallbacks fail_allocation{};
@@ -6435,7 +6469,8 @@ static VKAPI_ATTR void VKAPI_CALL update_descriptor_sets(VkDevice device,
                     write.dstArrayElement, n, write.descriptorType, index)) { valid = false; break; }
             const auto *bytes = static_cast<const uint8_t *>(source) + element_size * n;
             uint64_t generation = 0;
-            if (write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            if (write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                (compute_enabled(device) && write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
                 VkDescriptorBufferInfo info;
                 std::memcpy(&info, bytes, sizeof(info));
                 for (auto *buffer = device->owned_buffers; buffer; buffer = buffer->next) {
@@ -9992,7 +10027,8 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
 #ifndef OSVGPU_WDDM_FIXTURE
     if (!enabled) { buffer->bad_command = true; return; }
 #endif
-    const uint32_t limit = enabled ? 1 : 65535;
+    (void)enabled;
+    constexpr uint32_t limit = pinned_compute_group_count_limit;
     if (group_x > limit || group_y > limit || group_z > limit) {
         buffer->bad_command = true;
         return;

@@ -144,6 +144,7 @@ OSVGPU_INTERNAL_BC3_SRGB_SRV ?= 0
 OSVGPU_INTERNAL_BC3_SRGB_DRAW ?= 0
 OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
+# Matched KMD/ICD trial only. The pinned compute profile is not a Vulkan core queue.
 OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
 OSVGPU_DDI_TRACE ?= 0
@@ -908,10 +909,10 @@ VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_stor
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 
-$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
-	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
+	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ -DOSVGPU_VULKAN_TEST_COMPUTE=$(OSVGPU_INTERNAL_SPIRV_COMPUTE) \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
@@ -947,11 +948,15 @@ $(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_i
 
 # Exercise the production capability gate without a native adapter.
 .PHONY: vulkan-descriptor-bind-points-test
-vulkan-descriptor-bind-points-test: $(BUILD)/test_vulkan_descriptor_bind_points.exe
+vulkan-descriptor-bind-points-test: $(BUILD)/test_vulkan_descriptor_bind_points.exe $(BUILD)/test_vulkan_descriptor_bind_points_compute.exe
 
-$(BUILD)/test_vulkan_descriptor_bind_points.exe: tests/test_vulkan_descriptor_bind_points.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_descriptor_bind_points.exe: private descriptor_compute_gate := 0
+$(BUILD)/test_vulkan_descriptor_bind_points_compute.exe: private descriptor_compute_gate := 1
+
+$(BUILD)/test_vulkan_descriptor_bind_points.exe $(BUILD)/test_vulkan_descriptor_bind_points_compute.exe: tests/test_vulkan_descriptor_bind_points.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY \
+	  -DOSVGPU_VULKAN_TEST_COMPUTE=$(descriptor_compute_gate) \
 	  -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -x c++ src/shader.c -lgdi32 -ldxgi -ldxguid
 

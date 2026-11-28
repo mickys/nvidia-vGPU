@@ -2262,7 +2262,8 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
          (query_override->features & (OSVGPU_UMD_FEATURE_SPIRV_SUBMIT |
              OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS))))) {
         static osvgpu_wddm_spirv_uniform_draw cap_command;
-        static D3DDDI_ALLOCATIONLIST cap_refs[OSVGPU_SPIRV_UNIFORM_MAX_REFS];
+        // The capability fixture also negotiates D16 draws with uniforms.
+        static D3DDDI_ALLOCATIONLIST cap_refs[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
         args->pCommandBuffer = &cap_command;
         args->CommandBufferSize = sizeof(cap_command);
         args->pAllocationList = cap_refs;
@@ -12757,6 +12758,9 @@ int main()
         assert(expected && (std::strcmp(expected, "0") == 0 ||
             std::strcmp(expected, "1") == 0));
         const bool enabled = std::strcmp(expected, "1") == 0;
+        const char *gate = std::getenv("OSVGPU_EXPECT_TEST_COMPUTE_GATE");
+        const bool gate_enabled = !gate || std::strcmp(gate, "1") == 0;
+        const bool exposed = gate_enabled && enabled;
         osvgpu_umd_adapter_info adapter_info{};
         assert(std::strlen(wire) == 2 * sizeof(adapter_info));
         auto *bytes = reinterpret_cast<uint8_t *>(&adapter_info);
@@ -12809,10 +12813,10 @@ int main()
             family_count = 1;
             families(physical, &family_count, &family);
             assert(family_count == 1 && family.queueCount == 1 &&
-                !!(family.queueFlags & VK_QUEUE_COMPUTE_BIT) == enabled &&
+                !!(family.queueFlags & VK_QUEUE_COMPUTE_BIT) == exposed &&
                 !!(family.queueFlags & VK_QUEUE_GRAPHICS_BIT) == graphics);
-            assert(!!gipa(instance, "vkCmdDispatch") == enabled &&
-                !!gipa(instance, "vkCreateComputePipelines") == enabled);
+            assert(!!gipa(instance, "vkCmdDispatch") == exposed &&
+                !!gipa(instance, "vkCreateComputePipelines") == exposed);
             osvgpu_wddm_probe_state negotiated{};
             D3DKMT_CREATECONTEXT context_info{};
             assert(osvgpu_open_wddm_transfer_queue(luid, negotiated, context_info,
@@ -12821,23 +12825,27 @@ int main()
             assert(osvgpu_cleanup_wddm_probe(negotiated, fixture_wddm_calls) == STATUS_SUCCESS);
             VkDevice device = VK_NULL_HANDLE;
             assert(create(physical, &info, nullptr, &device) == VK_SUCCESS);
-            assert(!!osvgpu_vulkan_fixture_native_compute_proc_addr(device, "vkCmdDispatch") == enabled &&
-                !!osvgpu_vulkan_fixture_native_compute_proc_addr(device, "vkCreateComputePipelines") == enabled);
+            assert(!!osvgpu_vulkan_fixture_native_compute_proc_addr(device, "vkCmdDispatch") == exposed &&
+                !!osvgpu_vulkan_fixture_native_compute_proc_addr(device, "vkCreateComputePipelines") == exposed);
             const auto destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(
                 gdpa(device, "vkDestroyDevice"));
             assert(destroy_device);
             destroy_device(device, nullptr);
-            if (enabled) {
+            if (exposed) {
                 VkPhysicalDeviceProperties observed{};
                 properties(physical, &observed);
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    assert(observed.limits.maxComputeWorkGroupCount[axis] == 65535);
                 assert(observed.limits.optimalBufferCopyOffsetAlignment == (graphics ? 4 : 1) &&
                     observed.limits.optimalBufferCopyRowPitchAlignment == (graphics ? 4 : 1));
             }
         }
         query_override = nullptr;
         std::printf("C6_TO_ICD_COMPUTE_CAPABILITY=PASS enabled=%d pitch128=%d\n", enabled, pitch128);
-        assert(osvgpu_vulkan_fixture_compute_view());
-        std::puts("COMPUTE_DESCRIPTOR_PACKET=PASS");
+        if (gate_enabled) {
+            assert(osvgpu_vulkan_fixture_compute_view());
+            std::puts("COMPUTE_DESCRIPTOR_PACKET=PASS");
+        }
     }
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{};

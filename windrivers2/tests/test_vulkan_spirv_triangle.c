@@ -244,13 +244,14 @@ int main(int argc, char **argv)
         limits->minUniformBufferOffsetAlignment == 256 &&
         limits->maxPerStageDescriptorUniformBuffers == 1);
     if (mixed_compute) {
-        CHECK(limits->maxComputeWorkGroupInvocations == 1 &&
+        const uint32_t local_x = limits->maxComputeWorkGroupInvocations;
+        CHECK((local_x == 1 || local_x == 2) &&
             limits->maxPerStageDescriptorStorageBuffers == 1 &&
             limits->maxDescriptorSetStorageBuffers == 1 &&
             limits->maxStorageBufferRange >= 16 && limits->minStorageBufferOffsetAlignment == 4);
         for (unsigned axis = 0; axis < 3; ++axis)
-            CHECK(limits->maxComputeWorkGroupCount[axis] == 1 &&
-                limits->maxComputeWorkGroupSize[axis] == 1);
+            CHECK(limits->maxComputeWorkGroupCount[axis] == (local_x == 2 ? 4u : 65535u) &&
+                limits->maxComputeWorkGroupSize[axis] == (axis == 0 ? local_x : 1u));
     }
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);
     VkQueueFamilyProperties *queues = calloc(count, sizeof(*queues));

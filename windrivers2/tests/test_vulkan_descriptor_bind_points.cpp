@@ -19,6 +19,9 @@ int main()
         {"neither", false, false, false, false, false},
     };
 
+    // The fixture is built separately with each production gate setting.
+    constexpr bool compute_gate = OSVGPU_VULKAN_TEST_COMPUTE != 0;
+    std::printf("descriptor compute gate: %d\n", int(compute_gate));
     bool passed = true;
     for (const auto &profile : profiles) {
         osvgpu_transfer_owner transfer{};
@@ -56,7 +59,8 @@ int main()
             buffer.state = osvgpu_command_state::recording;
             cmd_bind_descriptor_sets(&buffer, point, &layout, 0, 1, &handle, 0, nullptr);
             const bool graphics = point == VK_PIPELINE_BIND_POINT_GRAPHICS;
-            const bool expected = graphics ? profile.expect_graphics : profile.expect_compute;
+            const bool expected = graphics ? profile.expect_graphics :
+                compute_gate && profile.expect_compute;
             const bool match = expected ?
                 !buffer.bad_command && buffer.commands && buffer.commands->bind_point == point :
                 buffer.bad_command && !buffer.commands;

@@ -52,7 +52,7 @@ int main(int argc, char **argv)
     vkGetPhysicalDeviceProperties(physical, &properties);
     CHECK(properties.limits.maxComputeWorkGroupInvocations == 1);
     for (unsigned axis = 0; axis < 3; ++axis)
-        CHECK(properties.limits.maxComputeWorkGroupCount[axis] == 1 &&
+        CHECK(properties.limits.maxComputeWorkGroupCount[axis] == 65535 &&
             properties.limits.maxComputeWorkGroupSize[axis] == 1);
 
     const VkPhysicalDeviceLimits *limits = &properties.limits;
@@ -122,11 +122,6 @@ int main(int argc, char **argv)
     VkDeviceMemory memory;
     VK(vkAllocateMemory(device, &memory_info, NULL, &memory));
     VK(vkBindBufferMemory(device, buffer, memory, bind_offset));
-    void *mapping;
-    VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
-    memset(mapping, 0xa5, (size_t)memory_info.allocationSize);
-    vkUnmapMemory(device, memory);
-
     VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
     VkDescriptorPoolCreateInfo pool_info = INIT(DESCRIPTOR_POOL_CREATE_INFO);
     pool_info.maxSets = 1;
@@ -155,66 +150,80 @@ int main(int argc, char **argv)
     VkCommandBufferAllocateInfo command_allocate = INIT(COMMAND_BUFFER_ALLOCATE_INFO);
     command_allocate.commandPool = command_pool;
     command_allocate.commandBufferCount = 1;
-    VkCommandBuffer command;
-    VK(vkAllocateCommandBuffers(device, &command_allocate, &command));
-    VkCommandBufferBeginInfo begin = INIT(COMMAND_BUFFER_BEGIN_INFO);
-    VK(vkBeginCommandBuffer(command, &begin));
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
-    dispatch(command, 1, 1, 1);
-    VkMemoryBarrier indirect = INIT(MEMORY_BARRIER);
-    indirect.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    indirect.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &indirect, 0, NULL, 0, NULL);
-    VkMemoryBarrier barrier = INIT(MEMORY_BARRIER);
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-        0, 1, &barrier, 0, NULL, 0, NULL);
-    VK(vkEndCommandBuffer(command));
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
     CHECK(queue);
-    VkFenceCreateInfo fence_info = INIT(FENCE_CREATE_INFO);
-    VkFence fence;
-    VK(vkCreateFence(device, &fence_info, NULL, &fence));
-    VkSubmitInfo submit = INIT(SUBMIT_INFO);
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &command;
-    VkSemaphore semaphores[2];
-    VkSemaphoreCreateInfo semaphore_info = INIT(SEMAPHORE_CREATE_INFO);
-    VK(vkCreateSemaphore(device, &semaphore_info, NULL, &semaphores[0]));
-    VK(vkCreateSemaphore(device, &semaphore_info, NULL, &semaphores[1]));
-    VkSubmitInfo signal = INIT(SUBMIT_INFO);
-    signal.signalSemaphoreCount = 2;
-    signal.pSignalSemaphores = semaphores;
-    const VkPipelineStageFlags wait_stages[] = {
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+    const uint32_t scenes[][3] = {
+        {1, 1, 1}, {65534, 1, 1}, {65535, 1, 1}, {1, 65535, 1}, {1, 1, 65535},
+        {65535, 65535, 65535}, {65535, 0, 65535},
     };
-    submit.waitSemaphoreCount = 2;
-    submit.pWaitSemaphores = semaphores;
-    submit.pWaitDstStageMask = wait_stages;
-    const VkSubmitInfo batches[] = {signal, submit};
-    VK(vkQueueSubmit(queue, 2, batches, fence));
-    VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
-    VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
-    const VkDeviceSize store = bind_offset + view_offset + 12;
-    const uint8_t *data = mapping;
-    for (VkDeviceSize i = 0; i < memory_info.allocationSize; ++i) {
-        const uint8_t expected = i == store ? 60 : i > store && i - store < 4 ? 0 : 0xa5;
-        if (data[i] != expected) {
-            fprintf(stderr, "Readback mismatch at %llu: got %u expected %u\n",
-                (unsigned long long)i, data[i], expected);
-            return 1;
+    for (size_t i = 0; i < sizeof(scenes) / sizeof(scenes[0]); ++i) {
+        const uint32_t *groups = scenes[i];
+        void *mapping;
+        VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
+        memset(mapping, 0xa5, (size_t)memory_info.allocationSize);
+        vkUnmapMemory(device, memory);
+        VkCommandBuffer command;
+        VK(vkAllocateCommandBuffers(device, &command_allocate, &command));
+        VkCommandBufferBeginInfo begin = INIT(COMMAND_BUFFER_BEGIN_INFO);
+        VK(vkBeginCommandBuffer(command, &begin));
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+        dispatch(command, groups[0], groups[1], groups[2]);
+        VkMemoryBarrier indirect = INIT(MEMORY_BARRIER);
+        indirect.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        indirect.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &indirect, 0, NULL, 0, NULL);
+        VkMemoryBarrier barrier = INIT(MEMORY_BARRIER);
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &barrier, 0, NULL, 0, NULL);
+        VK(vkEndCommandBuffer(command));
+        VkFenceCreateInfo fence_info = INIT(FENCE_CREATE_INFO);
+        VkFence fence;
+        VK(vkCreateFence(device, &fence_info, NULL, &fence));
+        VkSubmitInfo submit = INIT(SUBMIT_INFO);
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &command;
+        VkSemaphore semaphores[2];
+        VkSemaphoreCreateInfo semaphore_info = INIT(SEMAPHORE_CREATE_INFO);
+        VK(vkCreateSemaphore(device, &semaphore_info, NULL, &semaphores[0]));
+        VK(vkCreateSemaphore(device, &semaphore_info, NULL, &semaphores[1]));
+        VkSubmitInfo signal = INIT(SUBMIT_INFO);
+        signal.signalSemaphoreCount = 2;
+        signal.pSignalSemaphores = semaphores;
+        const VkPipelineStageFlags wait_stages[] = {
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+        };
+        submit.waitSemaphoreCount = 2;
+        submit.pWaitSemaphores = semaphores;
+        submit.pWaitDstStageMask = wait_stages;
+        const VkSubmitInfo batches[] = {signal, submit};
+        VK(vkQueueSubmit(queue, 2, batches, fence));
+        VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
+        VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
+        const VkDeviceSize store = bind_offset + view_offset + 12;
+        const uint8_t *data = mapping;
+        const int writes = groups[0] && groups[1] && groups[2];
+        for (VkDeviceSize i = 0; i < memory_info.allocationSize; ++i) {
+            const uint8_t expected = writes && i >= store && i - store < 4
+                ? (i == store ? 60 : 0) : 0xa5;
+            if (data[i] != expected) {
+                fprintf(stderr, "Readback mismatch at %llu: got %u expected %u\n",
+                    (unsigned long long)i, data[i], expected);
+                return 1;
+            }
         }
+        printf("COMPUTE_READBACK=PASS groups=%u,%u,%u bytes=%llu writes=%d\n",
+            groups[0], groups[1], groups[2], (unsigned long long)memory_info.allocationSize, writes);
+        vkUnmapMemory(device, memory);
+        vkDestroySemaphore(device, semaphores[1], NULL);
+        vkDestroySemaphore(device, semaphores[0], NULL);
+        vkDestroyFence(device, fence, NULL);
+        vkFreeCommandBuffers(device, command_pool, 1, &command);
     }
-    printf("COMPUTE_READBACK=PASS bytes=%llu store=%llu value=60\n",
-        (unsigned long long)memory_info.allocationSize, (unsigned long long)store);
-    vkUnmapMemory(device, memory);
-    vkDestroySemaphore(device, semaphores[1], NULL);
-    vkDestroySemaphore(device, semaphores[0], NULL);
-    vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, command_pool, NULL);
     vkDestroyDescriptorPool(device, pool, NULL);
     vkDestroyBuffer(device, buffer, NULL);

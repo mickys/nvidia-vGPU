@@ -7,6 +7,10 @@ static VkResult pin_submission_buffer(osvgpu_submission &, VkBuffer);
 static VkResult plan_compute_dispatch(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand &command)
 {
+    if (command.dispatch_x > pinned_compute_group_count_limit ||
+        command.dispatch_y > pinned_compute_group_count_limit ||
+        command.dispatch_z > pinned_compute_group_count_limit)
+        return VK_ERROR_INITIALIZATION_FAILED;
     if (!command.dispatch_x || !command.dispatch_y || !command.dispatch_z) return VK_SUCCESS;
     const auto *bind = command.compute_descriptors;
     if (!bind || bind->first_set || bind->descriptor_set_count != 1 ||
@@ -27,7 +31,8 @@ static VkResult plan_compute_dispatch(VkDevice device, osvgpu_submission &submis
     const auto &view = set->payloads[0].buffer;
     VkBuffer storage = device->owned_buffers;
     while (storage && storage != view.buffer) storage = storage->next;
-    if (!storage || !storage->live || storage->destroy_requested || !storage->memory ||
+    if (!storage || !set->payloads[0].buffer_generation ||
+        storage->generation != set->payloads[0].buffer_generation || !storage->live || storage->destroy_requested || !storage->memory ||
         storage->memory->freed || !storage->allocation ||
         !(storage->usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) || view.offset > storage->size)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -41,13 +46,16 @@ static VkResult plan_compute_dispatch(VkDevice device, osvgpu_submission &submis
 
     // WDDM backing starts at the Vulkan memory binding offset, so the packet
     // addresses only the descriptor offset. Whole elements cover the store.
+    // The immutable shader writes the same word with the same value for every
+    // invocation. It reads no invocation inputs. One launch gives the same
+    // readback for any nonempty grid and puts one bounded job on the scheduler.
     const osvgpu_wddm_compute_prepare packet{
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
         sizeof(osvgpu_wddm_compute_prepare), OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE,
         command.pipeline->program.code_bytes, command.pipeline->program.gprs,
         OSVGPU_COMPUTE_STORE_OFFSET, store_end, static_cast<uint32_t>(view.offset / 4),
         static_cast<uint32_t>(range / 4), OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
-        {command.dispatch_x, command.dispatch_y, command.dispatch_z}
+        {1, 1, 1}
     };
     if (osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) != OSVGPU_OK)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -138,6 +146,7 @@ extern "C" bool osvgpu_vulkan_fixture_compute_view()
     buffer.memory = &memory;
     buffer.memory_offset = 4096;
     buffer.allocation = 45;
+    buffer.generation = 3;
     buffer.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     buffer.live = true;
     device.owned_buffers = &buffer;
@@ -145,7 +154,6 @@ extern "C" bool osvgpu_vulkan_fixture_compute_view()
     VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
         VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     osvgpu_descriptor_payload payload{};
-    payload.buffer = {&buffer, 64, VK_WHOLE_SIZE};
     VkDescriptorSet_T set{};
     set.owner = &device;
     set.generation = 2;
@@ -156,7 +164,26 @@ extern "C" bool osvgpu_vulkan_fixture_compute_view()
     VkDescriptorSet handle = &set;
     VkDescriptorPool_T pool{};
     pool.sets = &set;
+    set.pool = &pool;
+    VkDescriptorSet_T source = set;
+    osvgpu_descriptor_payload source_payload{};
+    source.payloads = &source_payload;
+    set.next = &source;
     device.descriptor_pools = &pool;
+
+    const VkDescriptorBufferInfo view{&buffer, 64, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = &source;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &view;
+    VkCopyDescriptorSet copy{};
+    copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+    copy.srcSet = &source;
+    copy.dstSet = &set;
+    copy.descriptorCount = 1;
+    update_descriptor_sets(&device, 1, &write, 1, &copy);
 
     VkPipelineLayout_T layout{};
     layout.generation = 1;
@@ -181,7 +208,9 @@ extern "C" bool osvgpu_vulkan_fixture_compute_view()
     command.type = osvgpu_recorded_command_type::dispatch;
     command.pipeline = &pipeline;
     command.compute_descriptors = &bind;
-    command.dispatch_x = command.dispatch_y = command.dispatch_z = 1;
+    command.dispatch_x = pinned_compute_group_count_limit;
+    command.dispatch_y = pinned_compute_group_count_limit;
+    command.dispatch_z = pinned_compute_group_count_limit;
 
     // The test owns all objects, but production planning is called with this lock.
     AcquireSRWLockExclusive(&device.sync_lock);
@@ -228,6 +257,14 @@ extern "C" bool osvgpu_vulkan_fixture_compute_view()
             !submission.resources && !buffer.pending_uses;
     }
     payload.buffer = {&buffer, 64, 16};
+    ++buffer.generation;
+    valid = valid && plan_compute_dispatch(&device, submission, command) ==
+        VK_ERROR_INITIALIZATION_FAILED && !submission.dispatches && !submission.resources;
+    payload.buffer_generation = buffer.generation;
+    command.dispatch_x = pinned_compute_group_count_limit + 1;
+    valid = valid && plan_compute_dispatch(&device, submission, command) ==
+        VK_ERROR_INITIALIZATION_FAILED && !submission.dispatches && !submission.resources;
+    command.dispatch_x = pinned_compute_group_count_limit;
     bind.descriptor_set_generations[0] = 3;
     valid = valid && plan_compute_dispatch(&device, submission, command) ==
         VK_ERROR_INITIALIZATION_FAILED;

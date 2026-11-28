@@ -909,8 +909,19 @@ static void check_compute_stage(const Device &d, const PipelineObjects &o, const
     VkComputePipelineCreateInfo info = base_info;
     info.pNext = &name;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    stub.clear();
+    WSI_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) ==
+        VK_SUCCESS && pipeline);
+    WSI_CHECK(unnamed == stub.log());
+    vkDestroyPipeline(device, pipeline, nullptr);
+
+    name.pNext = &name;
+    stub.clear();
+    pipeline = reinterpret_cast<VkPipeline>(uintptr_t{1});
     WSI_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) ==
         VK_ERROR_FEATURE_NOT_PRESENT && !pipeline);
+    WSI_CHECK(!stub.log()[0]);
+    std::puts("PASS compute pipeline create chain: ignore inapplicable name, reject loop");
 }
 
 static void check_graphics_stages(const Device &d, const PipelineObjects &o, const Stub &stub)
