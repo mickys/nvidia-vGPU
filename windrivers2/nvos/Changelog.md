@@ -1,3 +1,7 @@
+## Vulkan · D16 depth clears native (c03)
+
+Code commit `095e0da1`. Independent review approved a native pass for vkCmdClearDepthStencilImage on signed D16 depth-only cases with trial driver 2026.11.28.13015 on round child c03. A miniport built with OSVGPU_INTERNAL_D16_READBACK=1 now advertises D16 readback, and submission no longer requires DxgkDdiPatch for D16 records, which Windows never patched (the first readback had bugchecked with 0x119). The new depth runner cleared and read back D16 images across 880 checks and 2,365,792 texels. Limits: D16_UNORM, 2D, one mip and layer, depth aspect only. The row rises from offline to native pass. See evidence.html#vulkan-depth-clear-native-095e0da1.
+
 ## Vulkan · push descriptors native (c02)
 
 Code commit `ef93e885`. Independent review approved native passes for vkCmdPushDescriptorSetKHR and vkCmdPushDescriptorSetWithTemplateKHR on signed trial driver 2026.11.28.12004 on round child c02. The ICD now advertises VK_KHR_push_descriptor (maxPushDescriptors 32) on devices with a descriptor-reading shader path and keeps a per-record snapshot of each pushed set, including its immutable sampler handles. The new descriptor runner rendered and compared six images and two storage buffers from pushed and template-pushed descriptors. Limits: buffer descriptors in set 0 only; immutable-sampler retention is offline evidence. Both rows rise from offline to native pass. See evidence.html#vulkan-push-descriptors-native-ef93e885.
