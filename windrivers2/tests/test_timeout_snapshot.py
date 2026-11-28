@@ -43,9 +43,13 @@ def fixture(source):
     markers = source.split("typedef struct osvgpu_wddm_completion_markers", 1)[1].split(
         "/* Caller holds graphics_submit_lock", 1
     )[0]
-    terminal = source.split("    if (adapter->graphics_escalation_attempts++ == 0) {", 1)[1]
-    terminal = terminal.split("    const BOOLEAN unpublished", 1)[0]
-
+    # Keep the driver's first-attempt guard and attempt accounting together.
+    timer = source.split("static VOID osvgpu_wddm_graphics_completion_timer(", 1)[1]
+    terminal = re.search(
+        r"^    /\* Every overdue obligation.*?(?=^    const BOOLEAN unpublished)",
+        timer, re.M | re.S,
+    )
+    assert terminal is not None, "timeout escalation block not found"
 
     for name in ("stop_device", "remove_device"):
         path = source.split(f"static NTSTATUS NTAPI osvgpu_wddm_{name}(", 1)[1]
@@ -158,8 +162,7 @@ static void terminal_poll(osvgpu_wddm_adapter *adapter)
         .semaphore = 0xfeed, .gp_get = 10, .expected_gpget = 12,
     };
     locked = 1;
-    if (adapter->graphics_escalation_attempts++ == 0) {
-""" + terminal + r"""
+""" + terminal[0] + r"""
     KeReleaseSpinLock(&locked, 0);
 }
 

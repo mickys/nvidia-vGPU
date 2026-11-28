@@ -7,6 +7,8 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/texture.h"
+#include "osvgpu/wddm_compute_launch.h"
+#include "osvgpu/spirv_graphics.h"
 
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 __declspec(dllimport) HANDLE WINAPI CreateFileMappingW(

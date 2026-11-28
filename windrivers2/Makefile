@@ -231,7 +231,7 @@ $(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc
+$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -Werror=incompatible-function-pointer-types -c -o $(BUILD)/test_wddm_stop.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_stop.obj $(WIN_KERNEL32_IMPORT) \
@@ -241,7 +241,7 @@ $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \

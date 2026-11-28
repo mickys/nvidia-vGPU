@@ -28,6 +28,8 @@ static BOOLEAN test_primary_exchange(volatile LONG64 *destination,
 #include "osvgpu/draw.h"
 #include "osvgpu/texture.h"
 #include "osvgpu/wire.h"
+#include "osvgpu/wddm_compute_launch.h"
+#include "osvgpu/wddm_compute_store_profile.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
