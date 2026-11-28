@@ -4,8 +4,8 @@
 //
 //   test_vulkan_limit_values_native.exe <vulkan-1.dll> [--only=<group>] [--icd=<icd.dll>]
 //
-// vertex.spv, uniform.spv and uniform-range-fragment.spv (tests/spirv/) must be
-// in the working directory. Every pixel of every image is compared with the
+// vertex.spv, uniform.spv, uniform-range-fragment.spv and
+// uniform-tail-fragment.spv (tests/spirv/) must be in the working directory. Every pixel of every image is compared with the
 // expected one.
 //
 // Groups:
@@ -20,9 +20,11 @@
 //                   fragment shader adds its first and its last vec4.
 //   uniform-offset  descriptor offsets at multiples of
 //                   minUniformBufferOffsetAlignment, the smallest being one.
-//   probe           only with --only=probe, and not a check: valid uniform
-//                   buffers longer than maxUniformBufferRange, or of a size that
-//                   is no multiple of 16. It prints what the driver returns.
+//   uniform-buffers buffers of any size and ranges of any length up to
+//                   maxUniformBufferRange: a 65540-byte buffer with a 1000-byte
+//                   range, a range of exactly the maximum in a longer buffer, a
+//                   1000-byte buffer, a buffer that also holds the vertices, and
+//                   a range the GPU rewrites earlier in the same command buffer.
 #define VK_NO_PROTOTYPES
 #include <windows.h>
 #include <vulkan/vulkan.h>
@@ -76,7 +78,8 @@ static unsigned checks, failures;
     X(vkResetFences) X(vkWaitForFences) X(vkQueueSubmit) X(vkCmdPipelineBarrier) \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdBindDescriptorSets) \
-    X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdCopyImageToBuffer)
+    X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdCopyImageToBuffer) \
+    X(vkCmdUpdateBuffer)
 
 static PFN_vkGetInstanceProcAddr get_instance_proc;
 static PFN_vkGetInstanceProcAddr direct_icd; // --icd
@@ -111,7 +114,8 @@ struct Env {
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
-    VkShaderModule vertex = VK_NULL_HANDLE, flat = VK_NULL_HANDLE, ends = VK_NULL_HANDLE;
+    VkShaderModule vertex = VK_NULL_HANDLE, flat = VK_NULL_HANDLE, ends = VK_NULL_HANDLE,
+        tail = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
@@ -406,7 +410,8 @@ struct Expected {
 // One render pass around "draws", a copy to the readback buffer, and a wait for
 // the fence. The result of ending or submitting the command buffer comes back.
 static VkResult submit_pass(Env &env, Target &target,
-    const std::function<void(VkCommandBuffer)> &draws)
+    const std::function<void(VkCommandBuffer)> &draws,
+    const std::function<void(VkCommandBuffer)> &before = {})
 {
     std::memset(target.readback.data, 0x5a, size_t(target.extent) * target.extent * 4);
     VkCommandBufferAllocateInfo allocate_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -417,6 +422,7 @@ static VkResult submit_pass(Env &env, Target &target,
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     OK(vkBeginCommandBuffer(command, &begin));
+    if (before) before(command);
     VkClearValue clear{};
     for (int c = 0; c < 4; ++c) clear.color.float32[c] = CLEARED[c] / 255.0f;
     VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -465,9 +471,10 @@ static unsigned compare(const char *what, const Target &target, const Expected &
 }
 
 static void run_and_compare(Env &env, const char *what, Target &target,
-    const std::function<void(VkCommandBuffer)> &draws, const Expected &want)
+    const std::function<void(VkCommandBuffer)> &draws, const Expected &want,
+    const std::function<void(VkCommandBuffer)> &before = {})
 {
-    const VkResult result = submit_pass(env, target, draws);
+    const VkResult result = submit_pass(env, target, draws, before);
     if (result != VK_SUCCESS) std::printf("  %s: result %d\n", what, int(result));
     EXPECT(result == VK_SUCCESS);
     if (result == VK_SUCCESS) EXPECT(!compare(what, target, want));
@@ -670,40 +677,126 @@ static void run_uniform_offset(Env &env)
     destroy_target(env, target);
 }
 
-// Valid usage that is not a limit check: what happens to a uniform buffer longer
-// than maxUniformBufferRange, or of a size that is no multiple of 16.
-static void run_probe(Env &env)
+static void put_float(uint8_t *at, int value)
 {
-    const VkDeviceSize alignment = reported(env).minUniformBufferOffsetAlignment;
-    struct Case { VkDeviceSize bytes, offset, range; };
-    const Case cases[] = {{4096, alignment, 16}, {131072, 0, 16}, {131072, alignment, 65536},
-        {65552, 0, 16}, {1000, alignment, 16}};
-    for (const Case &c : cases) {
-        Target target = create_target(env, 64, env.flat);
-        Buffer uniform = create_buffer(env, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, c.bytes);
-        put_color(uniform.data + c.offset, 90, 80, 70, 255);
+    const float f = value / 255.0f;
+    std::memcpy(at, &f, sizeof(f));
+}
+
+// One draw of a rectangle whose colour comes from [offset, offset + range) of a
+// uniform buffer of "bytes" bytes, the rest of which holds other values.
+struct UniformCase {
+    const char *what;
+    VkDeviceSize bytes, offset, range;
+    VkShaderModule Env::*fragment;
+    uint8_t color[4];
+};
+
+static void run_uniform_buffers(Env &env)
+{
+    const VkPhysicalDeviceLimits limits = reported(env);
+    const VkDeviceSize alignment = limits.minUniformBufferOffsetAlignment;
+    const VkDeviceSize maximum = limits.maxUniformBufferRange;
+    NEED(alignment >= 1 && alignment <= 256 && maximum == 65536);
+    const VkDeviceSize near_end = (65540 - 1000) / alignment * alignment;
+    const UniformCase cases[] = {
+        {"65540-byte buffer, 1000-byte range at the last aligned offset that fits", 65540,
+            near_end, 1000, &Env::tail, {40, 50, 60, 200}},
+        {"65540-byte buffer, 1000-byte range at offset 0", 65540, 0, 1000, &Env::tail,
+            {70, 80, 90, 210}},
+        {"range of exactly maxUniformBufferRange in a 131072-byte buffer", 131072, alignment,
+            maximum, &Env::ends, {203, 120, 97, 255}},
+        {"1000-byte buffer, VK_WHOLE_SIZE from one alignment in", 1000, alignment,
+            VK_WHOLE_SIZE, &Env::flat, {15, 160, 230, 255}},
+        {"20-byte range, no multiple of 16", 4096, alignment, 20, &Env::flat,
+            {99, 11, 188, 255}},
+    };
+    for (const UniformCase &item : cases) {
+        NEED(item.offset < item.bytes && (item.range == VK_WHOLE_SIZE ||
+            (item.range <= maximum && item.range <= item.bytes - item.offset)));
+        const VkDeviceSize length = item.range == VK_WHOLE_SIZE ? item.bytes - item.offset :
+            item.range;
+        NEED(length <= maximum);
+        Target target = create_target(env, 64, env.*(item.fragment));
+        Buffer uniform = create_buffer(env, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, item.bytes);
+        for (VkDeviceSize at = 0; at + 4 <= item.bytes; at += 4)
+            put_float(uniform.data + at, 1);
+        if (item.fragment == &Env::tail) {
+            put_color(uniform.data + item.offset, item.color[0], item.color[1], item.color[2], 0);
+            put_float(uniform.data + item.offset + 996, item.color[3]);
+        } else if (item.fragment == &Env::ends) {
+            put_color(uniform.data + item.offset, 3, 100, 7, 128);
+            put_color(uniform.data + item.offset + 65520, 200, 20, 90, 127);
+        } else {
+            put_color(uniform.data + item.offset, item.color[0], item.color[1], item.color[2],
+                item.color[3]);
+        }
         Buffer vertices = create_buffer(env, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 96);
-        rectangle(reinterpret_cast<float (*)[4]>(vertices.data), 64, 8, 8, 40, 40);
-        const VkDescriptorSet set = create_set(env, uniform, c.offset, c.range);
-        const uint8_t color[4] = {90, 80, 70, 255};
+        rectangle(reinterpret_cast<float (*)[4]>(vertices.data), 64, 6, 7, 55, 49);
         Expected want(64);
-        want.fill(8, 8, 40, 40, color);
-        const VkResult result = submit_pass(env, target, [&](VkCommandBuffer command) {
+        want.fill(6, 7, 55, 49, item.color);
+        const VkDescriptorSet set = create_set(env, uniform, item.offset, item.range);
+        run_and_compare(env, item.what, target, [&](VkCommandBuffer command) {
             bind(env, command, vertices, set);
             vkCmdDraw(command, 6, 1, 0, 0);
-        });
-        std::printf("  probe buffer=%llu offset=%llu range=%llu: result=%d%s\n",
-            (unsigned long long)c.bytes, (unsigned long long)c.offset,
-            (unsigned long long)c.range, int(result), result != VK_SUCCESS ? "" :
-            std::memcmp(target.readback.data, want.pixels.data(), want.pixels.size()) ?
-            " pixels differ" : " pixels as expected");
-        // After a failed submission nothing is pending; the objects are left to
-        // the end of the process, and later cases get fresh ones.
-        if (result == VK_SUCCESS) {
-            destroy_buffer(env, vertices);
-            destroy_buffer(env, uniform);
-            destroy_target(env, target);
-        }
+        }, want);
+        destroy_buffer(env, vertices);
+        destroy_buffer(env, uniform);
+        destroy_target(env, target);
+    }
+    {
+        // One buffer for the vertices and, further in, the uniform data.
+        Target target = create_target(env, 64, env.flat);
+        Buffer both = create_buffer(env, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 4096);
+        rectangle(reinterpret_cast<float (*)[4]>(both.data), 64, 11, 3, 43, 60);
+        put_color(both.data + alignment, 180, 40, 120, 255);
+        const uint8_t color[4] = {180, 40, 120, 255};
+        Expected want(64);
+        want.fill(11, 3, 43, 60, color);
+        const VkDescriptorSet set = create_set(env, both, alignment, 16);
+        run_and_compare(env, "one buffer holds the vertices and the uniform data", target,
+            [&](VkCommandBuffer command) {
+                bind(env, command, both, set);
+                vkCmdDraw(command, 6, 1, 0, 0);
+            }, want);
+        destroy_buffer(env, both);
+        destroy_target(env, target);
+    }
+    {
+        // The GPU rewrites the range earlier in the same command buffer, so the
+        // draw must see what the buffer holds when it runs.
+        Target target = create_target(env, 64, env.tail);
+        Buffer uniform = create_buffer(env, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT, 65540);
+        for (VkDeviceSize at = 0; at + 4 <= 65540; at += 4) put_float(uniform.data + at, 1);
+        put_color(uniform.data + near_end, 250, 0, 0, 0);
+        put_float(uniform.data + near_end + 996, 250);
+        uint8_t update[1000];
+        for (unsigned at = 0; at < sizeof(update); at += 4) put_float(update + at, 1);
+        put_color(update, 20, 220, 130, 0);
+        put_float(update + 996, 140);
+        Buffer vertices = create_buffer(env, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 96);
+        rectangle(reinterpret_cast<float (*)[4]>(vertices.data), 64, 4, 12, 61, 52);
+        const uint8_t color[4] = {20, 220, 130, 140};
+        Expected want(64);
+        want.fill(4, 12, 61, 52, color);
+        const VkDescriptorSet set = create_set(env, uniform, near_end, 1000);
+        run_and_compare(env, "range rewritten by vkCmdUpdateBuffer before the draw", target,
+            [&](VkCommandBuffer command) {
+                bind(env, command, vertices, set);
+                vkCmdDraw(command, 6, 1, 0, 0);
+            }, want, [&](VkCommandBuffer command) {
+                vkCmdUpdateBuffer(command, uniform.buffer, near_end, sizeof(update), update);
+                const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_UNIFORM_READ_BIT};
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0,
+                    nullptr);
+            });
+        destroy_buffer(env, vertices);
+        destroy_buffer(env, uniform);
+        destroy_target(env, target);
     }
 }
 
@@ -739,6 +832,7 @@ static void create_device(Env &env, bool multi_draw)
     env.vertex = load_shader(env, "vertex.spv");
     env.flat = load_shader(env, "uniform.spv");
     env.ends = load_shader(env, "uniform-range-fragment.spv");
+    env.tail = load_shader(env, "uniform-tail-fragment.spv");
     const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
         VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo set_layout{
@@ -763,7 +857,7 @@ static void destroy_device(Env &env)
     vkDestroyDescriptorPool(env.device, env.descriptors, nullptr);
     vkDestroyPipelineLayout(env.device, env.layout, nullptr);
     vkDestroyDescriptorSetLayout(env.device, env.set_layout, nullptr);
-    for (VkShaderModule module : {env.vertex, env.flat, env.ends})
+    for (VkShaderModule module : {env.vertex, env.flat, env.ends, env.tail})
         vkDestroyShaderModule(env.device, module, nullptr);
     vkDestroyFence(env.device, env.fence, nullptr);
     vkDestroyCommandPool(env.device, env.pool, nullptr);
@@ -844,7 +938,7 @@ int main(int argc, char **argv)
 #undef LOAD
     unsigned groups = 0;
     const auto group = [&](const char *name, void (*body)(Env &), bool multi_draw) {
-        if (only ? std::strcmp(only, name) != 0 : body == run_probe) return;
+        if (only && std::strcmp(only, name)) return;
         const unsigned before_checks = checks, before = failures;
         Env env;
         open_instance(env);
@@ -856,9 +950,9 @@ int main(int argc, char **argv)
         } else {
             create_device(env, multi_draw);
             body(env);
-            if (body != run_probe) destroy_device(env);
+            destroy_device(env);
         }
-        if (body != run_probe) vkDestroyInstance(env.instance, nullptr);
+        vkDestroyInstance(env.instance, nullptr);
         ++groups;
         std::printf("%s group %s checks=%u failures=%u\n", failures == before ? "PASS" : "FAIL",
             name, checks - before_checks, failures - before);
@@ -868,7 +962,7 @@ int main(int argc, char **argv)
     group("index-value", run_index_value, false);
     group("uniform-range", run_uniform_range, false);
     group("uniform-offset", run_uniform_offset, false);
-    group("probe", run_probe, false);
+    group("uniform-buffers", run_uniform_buffers, false);
     NEED(groups);
     if (failures)
         std::printf("RESULT FAIL: %u groups, %u checks, %u failures\n", groups, checks, failures);

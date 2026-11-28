@@ -1,0 +1,39 @@
+; Fragment stage of the uniform buffer checks: the colour is the first vec4 of
+; the block plus, in alpha, the float at byte 996, the last four bytes of a
+; 1000-byte range.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 996
+OpDecorate %ubo DescriptorSet 0
+OpDecorate %ubo Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec %float
+%pblock = OpTypePointer Uniform %block
+%pvec = OpTypePointer Uniform %vec
+%pscalar = OpTypePointer Uniform %float
+%pout = OpTypePointer Output %vec
+%ubo = OpVariable %pblock Uniform
+%color = OpVariable %pout Output
+%i0 = OpConstant %uint 0
+%i1 = OpConstant %uint 1
+%zero = OpConstant %float 0
+%shade = OpFunction %void None %fn
+%label = OpLabel
+%pa = OpAccessChain %pvec %ubo %i0
+%a = OpLoad %vec %pa
+%pt = OpAccessChain %pscalar %ubo %i1
+%t = OpLoad %float %pt
+%tail = OpCompositeConstruct %vec %zero %zero %zero %t
+%sum = OpFAdd %vec %a %tail
+OpStore %color %sum
+OpReturn
+OpFunctionEnd

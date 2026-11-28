@@ -644,6 +644,14 @@ struct osvgpu_submission_uniform_draw {
     osvgpu_spirv_uniform_binding bindings[2];
     D3DKMT_HANDLE allocations[2];
     uint8_t push_values[2][128];
+    // A uniform range the draw cannot bind in place, copied into a private
+    // allocation when the draw executes. Zero bytes: none.
+    struct {
+        VkBuffer source;
+        VkDeviceSize offset;
+        uint32_t bytes;
+        void *target;
+    } copies[2];
 };
 struct osvgpu_submission {
     osvgpu_submit_inputs inputs;
@@ -13191,7 +13199,8 @@ static VkResult prepare_all_staged_commands(VkDevice device, osvgpu_submission &
                 release_submission_staging(device, submission);
                 return result;
             }
-    const VkResult push_result = upload_graphics_push(device, submission);
+    VkResult push_result = upload_graphics_push(device, submission);
+    if (push_result == VK_SUCCESS) push_result = prepare_uniform_copies(device, submission);
     if (push_result != VK_SUCCESS) {
         release_submission_staging(device, submission);
         return push_result;
@@ -13658,6 +13667,7 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
     std::memcpy(packet.rgba, command->draw_clear, sizeof(packet.rgba));
     auto *uniform = submission.uniform_draws;
     while (uniform && uniform->command != record) uniform = uniform->next;
+    if (uniform) copy_uniform_ranges(*uniform);
     const bool depth_test = command->draw_depth_compare != 0;
     if (depth_test && packet.draw.state.vertex_count < 3) return STATUS_SUCCESS;
     // One packet, or with a discard rectangle test one for each box of

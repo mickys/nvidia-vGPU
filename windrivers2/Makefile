@@ -1498,7 +1498,8 @@ $(BUILD)/test_vulkan_compute_sync_native.exe: tests/test_vulkan_compute_sync_nat
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
 # Graphics limits checked at the reported values, through the loader; vertex.spv,
-# uniform.spv and uniform-range-fragment.spv in its working directory.
+# uniform.spv, uniform-range-fragment.spv and uniform-tail-fragment.spv in its
+# working directory.
 .PHONY: vulkan-limit-values-native-test
 vulkan-limit-values-native-test: $(BUILD)/test_vulkan_limit_values_native.exe
 

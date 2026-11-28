@@ -43,19 +43,33 @@ static VkResult resolve_graphics_uniforms(VkDevice device, osvgpu_submission &su
             !buffer->live || buffer->destroy_requested || buffer->destroying ||
             !buffer->memory || buffer->memory->freed || !buffer->allocation ||
             !(buffer->usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
-            buffer->size > OSVGPU_SPIRV_UNIFORM_MAX_BYTES || buffer->size % 16 ||
-            descriptor.offset % OSVGPU_SPIRV_UNIFORM_ALIGNMENT || descriptor.offset >= buffer->size ||
-            buffer == draw.source || buffer == draw.draw_indices)
+            descriptor.offset % OSVGPU_SPIRV_UNIFORM_ALIGNMENT || descriptor.offset >= buffer->size)
             return VK_ERROR_INITIALIZATION_FAILED;
         const VkDeviceSize remaining = buffer->size - descriptor.offset;
         const VkDeviceSize range = descriptor.range == VK_WHOLE_SIZE ? remaining : descriptor.range;
-        if (range > remaining || required.offset > range || required.bytes > range - required.offset)
+        // The reported maxUniformBufferRange bounds the range, not the buffer.
+        if (range > remaining || range > OSVGPU_SPIRV_UNIFORM_MAX_BYTES ||
+            required.offset > range || required.bytes > range - required.offset)
             return VK_ERROR_INITIALIZATION_FAILED;
         const VkResult pin = pin_submission_buffer(submission, buffer);
         if (pin != VK_SUCCESS) return pin;
-        resolved.bindings[stage] = {0, pipeline->uniform_slots[stage],
-            static_cast<uint32_t>(descriptor.offset), static_cast<uint32_t>(range)};
-        resolved.allocations[stage] = buffer->allocation;
+        // The miniport binds a buffer in place when its size is at most the
+        // range limit and in 16-byte units, and it has its own place in the
+        // draw's allocation list. A range that ends inside such a unit, and
+        // every other buffer, gets a copy of exactly the range, padded with
+        // zeros to the unit.
+        if (buffer->size <= OSVGPU_SPIRV_UNIFORM_MAX_BYTES && !(buffer->size % 16) &&
+            !(range % 16) && buffer != draw.source && buffer != draw.draw_indices) {
+            resolved.bindings[stage] = {0, pipeline->uniform_slots[stage],
+                static_cast<uint32_t>(descriptor.offset), static_cast<uint32_t>(range)};
+            resolved.allocations[stage] = buffer->allocation;
+        } else {
+            if (!buffer->memory->backing) return VK_ERROR_INITIALIZATION_FAILED;
+            resolved.bindings[stage] = {0, pipeline->uniform_slots[stage], 0,
+                static_cast<uint32_t>((range + 15) & ~VkDeviceSize{15})};
+            resolved.copies[stage] = {buffer, descriptor.offset, static_cast<uint32_t>(range),
+                nullptr};
+        }
     }
     return VK_SUCCESS;
 }

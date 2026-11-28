@@ -71,6 +71,10 @@ struct submission {
     UINT bytes, count;
     std::vector<uint32_t> push;
     int status;
+    // The last reference of a draw with a fragment uniform: its allocation, size
+    // and bytes at submission.
+    D3DKMT_HANDLE uniform;
+    std::vector<unsigned char> uniform_bytes;
 };
 static std::vector<submission> draws; // Only submissions that draw.
 // The color allocation and vertex count of every submission, clears included.
@@ -179,6 +183,12 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     s.status = osvgpu_encode_c997_spirv_submission(&draw, s.bytes, views, s.count,
         write_mask, s.push.data(), s.push.size(), &words);
     s.push.resize(words);
+    if (draw.state.vertex_count && s.count >= 5) {
+        const auto &last = allocations[refs[s.count - 1].hAllocation];
+        const auto *bytes = static_cast<const unsigned char *>(last.backing);
+        s.uniform = refs[s.count - 1].hAllocation;
+        if (bytes) s.uniform_bytes.assign(bytes, bytes + last.desc.width);
+    }
     if (draw.state.vertex_count) draws.push_back(s);
     if (s.count) targets.push_back({refs[0].hAllocation, draw.state.vertex_count});
     if (s.status != OSVGPU_OK) return STATUS_INVALID_PARAMETER;
@@ -1750,6 +1760,126 @@ static void uniform_cases()
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
+// Uniform buffers of any size and ranges of any length up to the limit: bound in
+// place where the miniport takes the buffer, else copied, exactly the range and
+// zeros to the next 16 bytes. Ranges above the limit and misaligned offsets stay
+// refused (invalid usage).
+static void uniform_buffer_cases()
+{
+    current_case = "uniform-buffers";
+    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+        VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo set_info{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    set_info.bindingCount = 1;
+    set_info.pBindings = &binding;
+    VkDescriptorSetLayout set_layout;
+    NEED(p_vkCreateDescriptorSetLayout(device, &set_info, nullptr, &set_layout) == VK_SUCCESS);
+    VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &set_layout;
+    const VkPipelineLayout plain_layout = layout;
+    const VkShaderModule plain_shader = fragment_shader;
+    NEED(p_vkCreatePipelineLayout(device, &layout_info, nullptr, &layout) == VK_SUCCESS);
+    fragment_shader = load_shader("uniform.spv");
+    const VkPipeline pipeline = need_pipeline(pipeline_state{});
+    struct entry {
+        VkDeviceSize bytes, offset, range;
+        bool accepted, copied;
+        uint32_t width;
+    };
+    const entry entries[] = {
+        {256, 0, VK_WHOLE_SIZE, true, false, 256},
+        {65536, 0, 65536, true, false, 65536},
+        {4096, 256, 1000, true, true, 1008},
+        {65540, 64512, 1000, true, true, 1008},
+        {131072, 256, 65536, true, true, 65536},
+        {131072, 130048, VK_WHOLE_SIZE, true, true, 1024},
+        {1000, 256, VK_WHOLE_SIZE, true, true, 752},
+        {65540, 4, 0, false, false, 0}, // offset not aligned
+        {131072, 128, 16, false, false, 0},
+        {131072, 0, 65537, false, false, 0}, // above maxUniformBufferRange
+        {131072, 0, VK_WHOLE_SIZE, false, false, 0},
+    };
+    for (const entry &item : entries) {
+        VkDeviceMemory memory;
+        const VkBuffer buffer = make_buffer(item.bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            memory);
+        void *mapped;
+        NEED(p_vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+        auto *data = static_cast<unsigned char *>(mapped);
+        for (VkDeviceSize i = 0; i < item.bytes; ++i)
+            data[i] = static_cast<unsigned char>(i * 7 + 3);
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool_info.maxSets = pool_info.poolSizeCount = 1;
+        pool_info.pPoolSizes = &size;
+        VkDescriptorPool descriptors;
+        NEED(p_vkCreateDescriptorPool(device, &pool_info, nullptr, &descriptors) == VK_SUCCESS);
+        VkDescriptorSetAllocateInfo allocate_info{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocate_info.descriptorPool = descriptors;
+        allocate_info.descriptorSetCount = 1;
+        allocate_info.pSetLayouts = &set_layout;
+        VkDescriptorSet set;
+        NEED(p_vkAllocateDescriptorSets(device, &allocate_info, &set) == VK_SUCCESS);
+        const VkDeviceSize range = item.range ? item.range : 16;
+        const VkDescriptorBufferInfo buffer_info{buffer, item.offset, range};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo = &buffer_info;
+        p_vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+        begin_commands();
+        bind(pipeline);
+        p_vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set,
+            0, nullptr);
+        vertices_at(at_pair);
+        draw(6);
+        VkResult result = end_commands();
+        // Written after recording: the copy is of the bytes at execution.
+        if (item.offset < item.bytes) data[item.offset] = 0xee;
+        fake::draws.clear();
+        if (result == VK_SUCCESS) {
+            NEED(p_vkResetFences(device, 1, &fence) == VK_SUCCESS);
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &command;
+            result = p_vkQueueSubmit(queue, 1, &submit, fence);
+            if (result == VK_SUCCESS)
+                NEED(p_vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+        }
+        std::printf("uniform buffer=%llu offset=%llu range=%llu result=%d\n",
+            (unsigned long long)item.bytes, (unsigned long long)item.offset,
+            (unsigned long long)range, int(result));
+        CHECK((result == VK_SUCCESS) == item.accepted);
+        CHECK(fake::draws.size() == (item.accepted ? 1u : 0u));
+        if (item.accepted && fake::draws.size() == 1) {
+            const auto &sent = fake::draws[0];
+            CHECK(sent.status == OSVGPU_OK && sent.uniform_bytes.size() == item.width);
+            const VkDeviceSize length = range == VK_WHOLE_SIZE ? item.bytes - item.offset : range;
+            if (item.copied && sent.uniform_bytes.size() == item.width) {
+                CHECK(!std::memcmp(sent.uniform_bytes.data(), data + item.offset, length));
+                bool zeros = true;
+                for (size_t i = length; i < item.width; ++i) zeros &= !sent.uniform_bytes[i];
+                CHECK(zeros);
+            }
+        }
+        p_vkUnmapMemory(device, memory);
+        p_vkDestroyDescriptorPool(device, descriptors, nullptr);
+        p_vkDestroyBuffer(device, buffer, nullptr);
+        p_vkFreeMemory(device, memory, nullptr);
+    }
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    p_vkDestroyShaderModule(device, fragment_shader, nullptr);
+    p_vkDestroyPipelineLayout(device, layout, nullptr);
+    p_vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+    layout = plain_layout;
+    fragment_shader = plain_shader;
+    ++cases_run;
+}
+
 // -------------------------------------------- invalid usage and refusals --
 static void rejected(const char *name, const std::function<void()> &record)
 {
@@ -2132,6 +2262,9 @@ static void capable_suite()
     if (push_cases) {
         push_constant_cases();
         uniform_cases();
+#ifdef OSVGPU_WDDM_FIXTURE
+        uniform_buffer_cases();
+#endif
     }
 #ifdef OSVGPU_WDDM_FIXTURE
     rejection_cases();

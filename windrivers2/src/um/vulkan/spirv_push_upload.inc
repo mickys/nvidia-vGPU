@@ -14,6 +14,49 @@ static osvgpu_submission_staging *allocate_submission_staging(
     return staging;
 }
 
+// One private allocation for each uniform range that is copied, of the padded
+// size. VirtualAlloc zeroes it, so the bytes past the range stay zero.
+static VkResult prepare_uniform_copies(VkDevice device, osvgpu_submission &submission)
+{
+    for (auto *draw = submission.uniform_draws; draw; draw = draw->next) {
+        for (uint32_t stage = 0; stage < 2; ++stage) {
+            if (!draw->copies[stage].bytes) continue;
+            const uint32_t width = draw->bindings[stage].range;
+            auto *staging = allocate_submission_staging(submission, nullptr);
+            if (!staging) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            staging->bytes = (width + 4095u) & ~4095u;
+            staging->backing = VirtualAlloc(nullptr, staging->bytes, MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE);
+            if (!staging->backing) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            bool owned = false;
+            const NTSTATUS status = osvgpu_create_wddm_buffer(device->transfer->backend.device,
+                staging->backing, staging->bytes, staging->allocation, owned, transfer_calls(),
+                nullptr, width);
+            if (!owned) staging->allocation = 0;
+            if (status != STATUS_SUCCESS || !staging->allocation)
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            draw->allocations[stage] = staging->allocation;
+            draw->copies[stage].target = staging->backing;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+// At the draw's turn: every earlier packet of the queue has completed, so the
+// buffer holds what the draw must see, including GPU writes before it.
+static void copy_uniform_ranges(const osvgpu_submission_uniform_draw &draw)
+{
+    bool copied = false;
+    for (uint32_t stage = 0; stage < 2; ++stage) {
+        const auto &copy = draw.copies[stage];
+        if (!copy.bytes) continue;
+        std::memcpy(copy.target, static_cast<const uint8_t *>(copy.source->memory->backing) +
+            copy.source->memory_offset + copy.offset, copy.bytes);
+        copied = true;
+    }
+    if (copied) MemoryBarrier();
+}
+
 // The ordinary staging teardown retains any allocation whose destruction fails.
 static VkResult upload_graphics_push(VkDevice device, osvgpu_submission &submission)
 {
