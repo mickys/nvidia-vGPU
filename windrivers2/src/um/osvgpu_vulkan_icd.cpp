@@ -8840,6 +8840,18 @@ static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements(VkDevice device,
     out->memoryTypeBits = 1u;
 }
 
+static void clear_dedicated_requirements(VkMemoryRequirements2 *out)
+{
+    for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            auto *dedicated = reinterpret_cast<VkMemoryDedicatedRequirements *>(chain);
+            dedicated->prefersDedicatedAllocation = VK_FALSE;
+            dedicated->requiresDedicatedAllocation = VK_FALSE;
+        }
+    }
+}
+
 #ifdef OSVGPU_DEVICE_MEMORY_REQUIREMENTS_FIXTURE
 static VKAPI_ATTR void VKAPI_CALL get_device_buffer_memory_requirements(
     VkDevice device, const VkDeviceBufferMemoryRequirements *info,
@@ -8859,15 +8871,7 @@ static VKAPI_ATTR void VKAPI_CALL get_device_buffer_memory_requirements(
     VkDeviceSize rounded = 0;
     if (!round_buffer_requirements(info->pCreateInfo->size, rounded)) return;
     out->memoryRequirements = {rounded, osvgpu_page_bytes, 1u};
-    for (auto *chain = static_cast<const VkBaseInStructure *>(out->pNext); chain;
-         chain = chain->pNext) {
-        if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-            auto *dedicated = reinterpret_cast<VkMemoryDedicatedRequirements *>(
-                const_cast<VkBaseInStructure *>(chain));
-            dedicated->prefersDedicatedAllocation = VK_FALSE;
-            dedicated->requiresDedicatedAllocation = VK_FALSE;
-        }
-    }
+    clear_dedicated_requirements(out);
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_device_image_memory_requirements(
@@ -8893,15 +8897,7 @@ static VKAPI_ATTR void VKAPI_CALL get_device_image_memory_requirements(
     VkDeviceSize size = 0, rounded = 0;
     if (!image_storage_requirements(create, size, rounded)) return;
     out->memoryRequirements = {rounded, osvgpu_page_bytes, 1u};
-    for (auto *chain = static_cast<const VkBaseInStructure *>(out->pNext); chain;
-         chain = chain->pNext) {
-        if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-            auto *dedicated = reinterpret_cast<VkMemoryDedicatedRequirements *>(
-                const_cast<VkBaseInStructure *>(chain));
-            dedicated->prefersDedicatedAllocation = VK_FALSE;
-            dedicated->requiresDedicatedAllocation = VK_FALSE;
-        }
-    }
+    clear_dedicated_requirements(out);
 }
 #endif
 
@@ -8909,35 +8905,40 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice, VkBuffer,
     VkDeviceMemory, VkDeviceSize);
 static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
 
+template <bool Core = false>
 static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements2(VkDevice device,
     const VkBufferMemoryRequirementsInfo2 *info, VkMemoryRequirements2 *out)
 {
     if (!out) return;
     out->memoryRequirements = {};
-    if (!device || !device->memory_requirements2_enabled || !info ||
+    if (!device || (!Core && !device->memory_requirements2_enabled) || !info ||
         info->sType != VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 ||
         !info->buffer) return;
     get_buffer_memory_requirements(device, info->buffer, &out->memoryRequirements);
+    if constexpr (Core) clear_dedicated_requirements(out);
 }
 
+template <bool Core = false>
 static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements2(VkDevice device,
     const VkImageMemoryRequirementsInfo2 *info, VkMemoryRequirements2 *out)
 {
     if (!out) return;
     out->memoryRequirements = {};
-    if (!device || !device->memory_requirements2_enabled || !info ||
+    if (!device || (!Core && !device->memory_requirements2_enabled) || !info ||
         info->sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 ||
         !info->image || info->pNext) return;
     get_image_memory_requirements(device, info->image, &out->memoryRequirements);
+    if constexpr (Core) clear_dedicated_requirements(out);
 }
 
+template <bool Core = false>
 static VKAPI_ATTR void VKAPI_CALL get_image_sparse_memory_requirements2(
     VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *info,
     uint32_t *count, VkSparseImageMemoryRequirements2 *)
 {
     if (!count) return;
     *count = 0;
-    if (!device || !device->memory_requirements2_enabled || !info ||
+    if (!device || (!Core && !device->memory_requirements2_enabled) || !info ||
         info->sType != VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2 ||
         !info->image || info->image->owner != device || !info->image->live)
         return;
@@ -8957,10 +8958,11 @@ static VKAPI_ATTR void VKAPI_CALL get_image_sparse_memory_requirements(
     // requires zero requirements and no array writes for non-residency images.
 }
 
+template <bool Core = false>
 static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
     uint32_t count, const VkBindBufferMemoryInfo *infos)
 {
-    if (!device || !device->bind_memory2_enabled || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!device || (!Core && !device->bind_memory2_enabled) || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &info = infos[i];
         if (info.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO)
@@ -8971,14 +8973,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
     return VK_SUCCESS;
 }
 
+template <bool Core = false>
 static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory2(VkDevice device,
     uint32_t count, const VkBindImageMemoryInfo *infos)
 {
-    if (!device || !device->bind_memory2_enabled || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!device || (!Core && !device->bind_memory2_enabled) || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &info = infos[i];
-        if (info.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO || info.pNext)
+        if (info.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO || (!Core && info.pNext))
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        if constexpr (Core) {
+            const VkResult chain_result = walk_create_info_chain(info.pNext,
+                [](const VkBaseInStructure &node) {
+                    if (node.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO)
+                        return VK_SUCCESS;
+                    const auto &group = reinterpret_cast<const VkBindImageMemoryDeviceGroupInfo &>(node);
+                    // This ICD creates singleton groups and no split-instance images.
+                    if (group.splitInstanceBindRegionCount || group.deviceIndexCount > 1 ||
+                        (group.deviceIndexCount &&
+                         (!group.pDeviceIndices || group.pDeviceIndices[0] != 0)))
+                        return VK_ERROR_VALIDATION_FAILED;
+                    return VK_SUCCESS;
+                });
+            if (chain_result != VK_SUCCESS) return chain_result;
+        }
         const VkResult result = bind_image_memory(device, info.image, info.memory, info.memoryOffset);
         if (result != VK_SUCCESS) return result;
     }
@@ -15870,11 +15888,52 @@ static thread_local bool fixture_native_compute_dispatch;
 #endif
 #include "vulkan/debug_utils_dispatch.inc"
 
+#ifdef _WIN32
+static VKAPI_ATTR VkResult VKAPI_CALL create_unsupported_ycbcr_conversion(
+    VkDevice, const VkSamplerYcbcrConversionCreateInfo *, const VkAllocationCallbacks *,
+    VkSamplerYcbcrConversion *out)
+{
+    if (out) *out = VK_NULL_HANDLE;
+    return VK_ERROR_VALIDATION_FAILED;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_unsupported_ycbcr_conversion(
+    VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks *)
+{
+    // The disabled feature cannot produce a conversion. A null handle is valid.
+}
+
+static PFN_vkVoidFunction core11_device_proc(const char *name)
+{
+#define PROC(vk_name, function) \
+    if (std::strcmp(name, #vk_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(function)
+    PROC(vkBindBufferMemory2, bind_buffer_memory2<true>);
+    PROC(vkBindImageMemory2, bind_image_memory2<true>);
+    PROC(vkGetBufferMemoryRequirements2, get_buffer_memory_requirements2<true>);
+    PROC(vkGetImageMemoryRequirements2, get_image_memory_requirements2<true>);
+    PROC(vkGetImageSparseMemoryRequirements2, get_image_sparse_memory_requirements2<true>);
+    PROC(vkTrimCommandPool, trim_command_pool_khr);
+    PROC(vkGetDeviceQueue2, get_device_queue2);
+    PROC(vkCreateDescriptorUpdateTemplate, create_descriptor_update_template);
+    PROC(vkDestroyDescriptorUpdateTemplate, destroy_descriptor_update_template);
+    PROC(vkUpdateDescriptorSetWithTemplate, update_descriptor_set_with_template);
+    PROC(vkGetDescriptorSetLayoutSupport, get_descriptor_set_layout_support);
+    PROC(vkCreateSamplerYcbcrConversion, create_unsupported_ycbcr_conversion);
+    PROC(vkDestroySamplerYcbcrConversion, destroy_unsupported_ycbcr_conversion);
+#undef PROC
+    return nullptr;
+}
+#endif
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     VkDevice device, const char *name)
 {
 #ifdef _WIN32
     if (!device || !name) return nullptr;
+    if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        device->physical && device->physical->instance &&
+        device->physical->instance->api_version >= VK_API_VERSION_1_1)
+        if (auto command = core11_device_proc(name)) return command;
     if (!std::strcmp(name, "vkGetDeviceProcAddr"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_proc_addr);
     if (auto command = host_write_proc_addr(device, name)) return command;
@@ -16045,15 +16104,15 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (!std::strcmp(name, "vkBindImageMemory"))
         return reinterpret_cast<PFN_vkVoidFunction>(bind_image_memory);
     if (!std::strcmp(name, "vkGetBufferMemoryRequirements2KHR"))
-        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_buffer_memory_requirements2) : nullptr;
+        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_buffer_memory_requirements2<>) : nullptr;
     if (!std::strcmp(name, "vkGetImageMemoryRequirements2KHR"))
-        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_image_memory_requirements2) : nullptr;
+        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_image_memory_requirements2<>) : nullptr;
     if (!std::strcmp(name, "vkBindBufferMemory2KHR"))
-        return device->bind_memory2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(bind_buffer_memory2) : nullptr;
+        return device->bind_memory2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(bind_buffer_memory2<>) : nullptr;
     if (!std::strcmp(name, "vkBindImageMemory2KHR"))
-        return device->bind_memory2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(bind_image_memory2) : nullptr;
+        return device->bind_memory2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(bind_image_memory2<>) : nullptr;
     if (!std::strcmp(name, "vkGetImageSparseMemoryRequirements2KHR"))
-        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_image_sparse_memory_requirements2) : nullptr;
+        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_image_sparse_memory_requirements2<>) : nullptr;
     if (!std::strcmp(name, "vkGetImageSparseMemoryRequirements"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_image_sparse_memory_requirements);
     if (!std::strcmp(name, "vkGetImageSubresourceLayout"))
@@ -16398,12 +16457,15 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     // VK_EXT_pageable_device_local_memory depends on properties2.
     if (instance->properties2_enabled)
         if (auto command = memory_priority_proc_addr(VK_NULL_HANDLE, name)) return command;
-    PROC(vkGetBufferMemoryRequirements2KHR, get_buffer_memory_requirements2);
-    PROC(vkGetImageMemoryRequirements2KHR, get_image_memory_requirements2);
-    PROC(vkGetImageSparseMemoryRequirements2KHR, get_image_sparse_memory_requirements2);
+    PROC(vkGetBufferMemoryRequirements2KHR, get_buffer_memory_requirements2<>);
+    PROC(vkGetImageMemoryRequirements2KHR, get_image_memory_requirements2<>);
+    PROC(vkGetImageSparseMemoryRequirements2KHR, get_image_sparse_memory_requirements2<>);
     PROC(vkGetImageSparseMemoryRequirements, get_image_sparse_memory_requirements);
-    PROC(vkBindBufferMemory2KHR, bind_buffer_memory2);
-    PROC(vkBindImageMemory2KHR, bind_image_memory2);
+    PROC(vkBindBufferMemory2KHR, bind_buffer_memory2<>);
+    PROC(vkBindImageMemory2KHR, bind_image_memory2<>);
+    if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        instance->api_version >= VK_API_VERSION_1_1)
+        if (auto command = core11_device_proc(name)) return command;
 #if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
     const bool push_constants = !std::strcmp(name, "vkCmdPushConstants");
     if (push_constants || !std::strcmp(name, "vkCmdBindDescriptorSets")) {
