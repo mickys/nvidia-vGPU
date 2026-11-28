@@ -1,3 +1,7 @@
+## Vulkan · encoder and queue-opener profiles native (c02)
+
+Code commit `6efc136f`. Independent review approved native passes for three internal profile rows on signed trial driver 2026.11.28.12006 on round child c02: the bounded Y8 byte-copy encoder (single-rectangle copies), the private Ada QMD completion encoder (single-workgroup launches only) and the guarded WDDM transfer queue opener (success path only). The change adds only the native runner tests/test_vulkan_transfer_native.cpp and its Makefile target; no driver change. The three rows rise from offline to native pass; the private SPIR-V draw-and-copy row stays offline. See evidence.html#vulkan-encoder-profiles-native-6efc136f.
+
 ## Vulkan · 28 advertised extensions native (c01)
 
 Code commit `b447164f`. Independent review approved native passes, each with a bounded scope, for 28 extensions the driver already advertises, on signed trial driver 2026.11.28.11011 on round child c01. Thirteen runner groups (core basics, host objects, events and queries, memory, images, host image copy, fragment restrictions, output state, raster, indirect draws, introspection, query markers, transfer) ran through the installed ICD. The change itself only updates two runner expectations for the graphics-capable trial driver. The 28 rows rise from unassessed to native pass with the review's scope in each. See evidence.html#vulkan-advertised-extensions-native-b447164f.
