@@ -1,3 +1,7 @@
+## Vulkan · integrated replay (offline)
+
+Tested commit `763e3bff`. The integrated tree passed ten multi-draw and pipeline-introspection cases and the expected missing-compiler refusal. All five Copy Commands 2 profiles and the private synchronization2 barrier and event fixture passed. Indirect dispatch and private Submit2 passed all eight adapter and compute-gate combinations. The full dispatch profile reported 21 passing groups and zero live allocations. These mocked WDDM results establish offline behavior. Native GPU execution and visibility remain unverified. See evidence.html#vulkan-integrated-replay-763e3bff.
+
 ## Vulkan · Integrate Vulkan D16 clear and private transfer stack (G03)
 
 Code commit `31dc7d09`. Patch SHA-256 `dcd32e801f6b6270a85a8757d1d26f619096cf105ef82b2b8eb300090ba9845d`. Mocked WDDM coverage includes D16 depth-only clear, one-region buffer uploads and readbacks, layout and range validation, allocation lifetime, and COPY0 completion and recovery. All five ICD profiles passed. Fresh default and gated miniports and callback fixtures passed, including the resolve scheduler in the same build. The private upload packet has a distinct opcode from resolve. Native Z16 placement and cache visibility, stencil, and wider image transfer coverage remain open. See evidence.html#vulkan-d16-clear-transfer-31dc7d09.
