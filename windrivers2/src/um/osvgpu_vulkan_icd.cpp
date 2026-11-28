@@ -396,6 +396,7 @@ extern "C" ICD_EXPORT BOOL WINAPI osvgpu_vulkan_configure_exact_luid(LUID luid)
 }
 static bool production_adapter_at(void *, uint32_t, LUID *, bool *, bool *);
 static NTSTATUS production_probe(void *, LUID);
+static bool production_identity(void *, LUID, unsigned char *, unsigned char *);
 extern "C" NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance, LUID);
 #endif
 
@@ -2880,7 +2881,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&instance->factory));
     if (instance->factory) instance->factory_generation = 1;
 #ifdef OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY
-    instance->discovery_backend = {instance, production_adapter_at, production_probe, nullptr};
+    instance->discovery_backend = {instance, production_adapter_at, production_probe, production_identity};
     instance->has_discovery_backend = true;
 #endif
 #endif
@@ -3270,6 +3271,21 @@ static bool production_adapter_at(void *context, uint32_t index, LUID *luid,
         if (exact_luid_configured && (luid->LowPart != exact_luid.LowPart ||
                 luid->HighPart != exact_luid.HighPart)) *candidate = false;
     }
+    return true;
+}
+
+#include "vulkan/adapter_identity.inc"
+
+static bool production_identity(void *, LUID luid, unsigned char *device_uuid,
+    unsigned char *driver_uuid)
+{
+    // This UUID identifies the ICD implementation independently of its adapter.
+    static constexpr uint8_t implementation[VK_UUID_SIZE] = {
+        0xcb, 0xd8, 0x86, 0x50, 0x23, 0xf2, 0x48, 0x7c,
+        0xa3, 0x54, 0x25, 0x7c, 0xcb, 0x70, 0x71, 0x5d,
+    };
+    if (!query_adapter_uuid(transfer_calls(), luid, device_uuid)) return false;
+    std::memcpy(driver_uuid, implementation, sizeof(implementation));
     return true;
 }
 
