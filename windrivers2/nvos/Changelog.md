@@ -1,3 +1,7 @@
+## Vulkan · draw and uniform-offset limits native (c04)
+
+Code commit `f7629da2`. Independent review approved native passes for three graphics limits, each exercised at its reported value, on signed trial driver 2026.11.28.14021 on round child c04: one vkCmdDrawIndirect of 65,535 records, an indexed draw reaching index 16,777,215 with a vertex offset of -16,777,210, and uniform descriptors at offsets 256, 512 and 3,840. The change adds only the runner tests/test_vulkan_limit_values_native.cpp, its shader and Makefile target. maxUniformBufferRange is held: the backing-buffer restriction prevents promotion on this tree. See evidence.html#vulkan-limit-values-native-f7629da2.
+
 ## Vulkan · private single input attachment (c01, evidence only)
 
 Code commit `211de218`. Evidence only; no checklist row changes. Behind the internal switch OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS, a two-subpass RGBA8 render pass reads the first subpass's output in the second through one fragment input attachment at index zero. Independent review approved the private execution on signed trials 2026.11.28.15521 and 15517 on round child c01: both attachments matched all 4,096 texels after an ordered input read and synchronized transfer readback. The internal profile reports one input descriptor per stage and per layout, below the Vulkan minimum of four, so the public input-attachment row is not promoted. See evidence.html#vulkan-input-attachment-private-211de218.
