@@ -16,7 +16,7 @@ static constexpr uint32_t OSVGPU_MAX_VERTEX_BINDINGS = 16;
 static constexpr uint32_t OSVGPU_MAX_VERTEX_STRIDE = 2048;
 static constexpr uint32_t OSVGPU_MAX_SCOPE_COLORS = 8;
 
-struct osvgpu_vertex_binding {
+struct osvgpu_recorded_vertex_binding {
     VkBuffer buffer;
     VkDeviceSize offset;
     VkDeviceSize size;   // bytes visible from offset; never VK_WHOLE_SIZE
@@ -75,7 +75,7 @@ struct osvgpu_render_scope {
 struct osvgpu_draw_state {
     uint32_t vertex_valid;        // bit per binding
     uint32_t vertex_stride_valid; // stride came from vkCmdBindVertexBuffers2
-    osvgpu_vertex_binding vertex[OSVGPU_MAX_VERTEX_BINDINGS];
+    osvgpu_recorded_vertex_binding vertex[OSVGPU_MAX_VERTEX_BINDINGS];
     bool index_valid;
     osvgpu_index_binding index; // buffer may be null with maintenance6
     osvgpu_render_scope scope;

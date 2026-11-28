@@ -369,8 +369,9 @@ struct osvgpu_wddm_probe_state {
     bool destination_locked;
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
-    bool spirv_depth_uniform_draw;
+    bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store;
+    bool spirv_raster_state, spirv_output_state;
 
     bool pending() const
     {
@@ -525,7 +526,12 @@ static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
  * context. A small submit can be followed by any other negotiated operation. */
 static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &state)
 {
+    if (state.spirv_output_state) return sizeof(osvgpu_wddm_spirv_output_draw);
+    if (state.spirv_raster_state) return sizeof(osvgpu_wddm_spirv_raster_draw);
     if (state.spirv_graphics_uniform) return sizeof(osvgpu_wddm_spirv_uniform_draw);
+    static_assert(sizeof(osvgpu_wddm_spirv_depth_bias_draw) >=
+        sizeof(osvgpu_wddm_spirv_indexed_pass), "depth bias command capacity");
+    if (state.spirv_depth_bias) return sizeof(osvgpu_wddm_spirv_depth_bias_draw);
     if (state.spirv_indexed || state.spirv_attachment_work) return sizeof(osvgpu_wddm_spirv_indexed_pass);
     if (state.spirv_extended) return sizeof(osvgpu_wddm_spirv_render_pass);
     if (state.spirv_render_pass) return sizeof(osvgpu_wddm_spirv_legacy_pass);
@@ -631,32 +637,42 @@ static inline NTSTATUS osvgpu_submit_wddm_depth_draw(osvgpu_wddm_probe_state &st
     D3DKMT_HANDLE tiled, D3DKMT_HANDLE vs, D3DKMT_HANDLE fs, D3DKMT_HANDLE vertex,
     D3DKMT_HANDLE depth, D3DKMT_HANDLE linear,
     const osvgpu_spirv_uniform_binding *uniform = nullptr,
-    const D3DKMT_HANDLE *uniform_allocations = nullptr)
+    const D3DKMT_HANDLE *uniform_allocations = nullptr,
+    osvgpu_spirv_depth_bias bias = {})
 {
     if (!state.spirv_depth_draw) return STATUS_NOT_SUPPORTED;
+    // Without an offset the draw keeps the packet it had before depth bias.
+    const bool biased = osvgpu_spirv_depth_bias_present(&bias);
+    if (biased && !state.spirv_depth_bias) return STATUS_NOT_SUPPORTED;
     packet.draw.magic = OSVGPU_WDDM_COMMAND_MAGIC;
     packet.draw.version = OSVGPU_WDDM_COMMAND_VERSION;
     packet.draw.size = sizeof(packet);
     packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW;
     D3DKMT_HANDLE handles[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS] = {tiled, vs, fs, vertex, depth};
     const uint64_t writes = 1u | (packet.depth_write << 4);
-    if (uniform) {
-        if (!state.spirv_depth_uniform_draw) return STATUS_NOT_SUPPORTED;
+    if (uniform || biased) {
+        if (uniform && !state.spirv_depth_uniform_draw) return STATUS_NOT_SUPPORTED;
         packet.draw.size = sizeof(osvgpu_wddm_spirv_depth_uniform_draw);
         packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW;
-        osvgpu_wddm_spirv_depth_uniform_draw draw{packet, {}};
+        if (biased) {
+            packet.draw.size = sizeof(osvgpu_wddm_spirv_depth_bias_draw);
+            packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW;
+        }
+        osvgpu_wddm_spirv_depth_bias_draw draw{{packet, {}}, bias};
         constexpr UINT first_uniform_ref = 5;
         UINT count = first_uniform_ref;
-        for (unsigned stage = 0; stage < 2; ++stage) {
+        for (unsigned stage = 0; uniform && stage < 2; ++stage) {
             if (!uniform[stage].range) continue;
-            draw.uniform[stage] = uniform[stage];
+            draw.draw.uniform[stage] = uniform[stage];
             UINT ref = first_uniform_ref;
             while (ref < count && handles[ref] != uniform_allocations[stage]) ++ref;
             if (ref == count) handles[count++] = uniform_allocations[stage];
-            draw.uniform[stage].allocation = ref;
+            draw.draw.uniform[stage].allocation = ref;
         }
         handles[count] = linear;
-        return osvgpu_submit_wddm_packet_mask(state, calls, &draw, sizeof(draw), handles,
+        // The unbiased packet is the prefix of the biased one.
+        return osvgpu_submit_wddm_packet_mask(state, calls, &draw,
+            biased ? sizeof(draw) : sizeof(draw.draw), handles,
             count + 1, writes | (1ull << count));
     }
     handles[5] = linear;
@@ -738,9 +754,14 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     D3DKMT_HANDLE index_buffer = 0, osvgpu_spirv_index_binding index = {},
     bool attachment_work = false,
     const osvgpu_spirv_uniform_binding *uniform = nullptr,
-    const D3DKMT_HANDLE *uniform_allocations = nullptr)
+    const D3DKMT_HANDLE *uniform_allocations = nullptr,
+    const osvgpu_spirv_raster_state *raster = nullptr,
+    const osvgpu_spirv_output_state *output = nullptr)
 {
+    if (output && (!state.spirv_output_state || !raster)) return STATUS_NOT_SUPPORTED;
     if (!state.spirv_render_pass || (index_buffer && !state.spirv_indexed)) return STATUS_NOT_SUPPORTED;
+    if (raster && (!state.spirv_raster_state || !attachment_work || !packet.draw.state.vertex_count))
+        return STATUS_NOT_SUPPORTED;
     if (!color || (packet.draw.state.vertex_count &&
             (!vertex_program || !fragment_program || !vertex_buffer)))
         return STATUS_INVALID_PARAMETER;
@@ -751,7 +772,7 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     const D3DKMT_HANDLE allocations[] = {color, vertex_program, fragment_program, vertex_buffer};
     // A single scheduler reference can serve both read roles.
     const UINT indexed_refs = vertex_buffer == index_buffer ? 4 : 5;
-    if (uniform) {
+    if (uniform || raster) {
         if (!state.spirv_graphics_uniform || !attachment_work || !packet.draw.state.vertex_count)
             return STATUS_NOT_SUPPORTED;
         osvgpu_wddm_spirv_uniform_draw draw{};
@@ -763,13 +784,26 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
             color, vertex_program, fragment_program, vertex_buffer, index_buffer,
         };
         UINT count = draw.draw_refs;
-        for (unsigned stage = 0; stage < 2; ++stage) {
+        for (unsigned stage = 0; uniform && stage < 2; ++stage) {
             if (!uniform[stage].range) continue;
             draw.uniform[stage] = uniform[stage];
             UINT ref = draw.draw_refs;
             while (ref < count && handles[ref] != uniform_allocations[stage]) ++ref;
             if (ref == count) handles[count++] = uniform_allocations[stage];
             draw.uniform[stage].allocation = ref;
+        }
+        if (output) {
+            osvgpu_wddm_spirv_output_draw widest{{draw, *raster}, *output};
+            widest.draw.draw.work.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW;
+            widest.draw.draw.work.pass.draw.size = sizeof(widest);
+            return osvgpu_submit_wddm_packet(state, calls, &widest, sizeof(widest), handles,
+                count, 0);
+        }
+        if (raster) {
+            osvgpu_wddm_spirv_raster_draw wide{draw, *raster};
+            wide.draw.work.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW;
+            wide.draw.work.pass.draw.size = sizeof(wide);
+            return osvgpu_submit_wddm_packet(state, calls, &wide, sizeof(wide), handles, count, 0);
         }
         return osvgpu_submit_wddm_packet(state, calls, &draw, sizeof(draw), handles, count, 0);
     }
@@ -907,7 +941,13 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM);
     state.spirv_depth_uniform_draw = state.spirv_depth_draw && state.spirv_graphics_uniform &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW);
+    state.spirv_depth_bias = state.spirv_depth_draw &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS);
     state.spirv_compute_store = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) != 0;
+    state.spirv_raster_state = state.spirv_graphics_uniform &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE);
+    state.spirv_output_state = state.spirv_raster_state &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE);
     if (!state.command_buffer || state.command_buffer_bytes < osvgpu_wddm_command_capacity(state) ||
         !state.allocation_list || state.allocation_list_size < osvgpu_wddm_reference_capacity(state))
         return STATUS_NOT_SUPPORTED;

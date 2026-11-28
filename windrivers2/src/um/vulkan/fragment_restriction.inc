@@ -110,20 +110,12 @@ static VkResult read_restriction_feature(VkPhysicalDevice physical,
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT) {
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
         if (!physical_fragment_restriction_supported(physical)) return VK_SUCCESS;
-        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT features;
-        std::memcpy(&features, &node, sizeof(features));
+        const auto &features = reinterpret_cast<
+            const VkPhysicalDeviceExtendedDynamicState3FeaturesEXT &>(node);
+        if (features.extendedDynamicState3SampleMask > VK_TRUE)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         if (features.extendedDynamicState3SampleMask)
             requested |= OSVGPU_RESTRICT_SAMPLE_MASK_FEATURE;
-        features.extendedDynamicState3SampleMask = VK_FALSE;
-        // Every other member is a feature this device does not offer. The
-        // range ends at the last member: the structure has tail padding.
-        constexpr size_t first = offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
-            extendedDynamicState3TessellationDomainOrigin);
-        constexpr size_t end = offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
-            extendedDynamicState3ShadingRateImageEnable) + sizeof(VkBool32);
-        const auto *bytes = reinterpret_cast<const unsigned char *>(&features);
-        for (size_t at = first; at < end; ++at)
-            if (bytes[at]) return VK_ERROR_FEATURE_NOT_PRESENT;
 #endif
     }
     return VK_SUCCESS;
@@ -151,11 +143,6 @@ static void fill_restriction_features(VkPhysicalDevice physical, void *chain)
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT) {
             auto *features =
                 reinterpret_cast<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *>(item);
-            const auto sType = features->sType;
-            void *next = features->pNext;
-            *features = {};
-            features->sType = sType;
-            features->pNext = next;
             features->extendedDynamicState3SampleMask = VK_TRUE;
         }
 #endif
@@ -274,7 +261,8 @@ static bool restriction_dynamic_state(VkDynamicState state, uint32_t enabled,
 // sample mask. The pipeline's own chain and the color blend state's chain each
 // read the applicable structure of an enabled extension and skip other nodes.
 static bool restriction_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
-    uint32_t enabled, bool restrict_draws, osvgpu_pipeline_fragment_state &out)
+    uint32_t enabled, bool restrict_draws, bool hardware_color_mask,
+    osvgpu_pipeline_fragment_state &out)
 {
     const VkPipelineDiscardRectangleStateCreateInfoEXT *discard = nullptr;
     const VkPipelineColorWriteCreateInfoEXT *color = nullptr;
@@ -302,7 +290,8 @@ static bool restriction_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     // Without attachment work the ICD cannot restore channels (see above).
     const VkColorComponentFlags all = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    out.color_write_mask = info.pColorBlendState->pAttachments[0].colorWriteMask;
+    out.color_write_mask = hardware_color_mask ? all :
+        info.pColorBlendState->pAttachments[0].colorWriteMask;
     if ((out.color_write_mask & ~all) || (!restrict_draws && out.color_write_mask != all))
         return false;
 

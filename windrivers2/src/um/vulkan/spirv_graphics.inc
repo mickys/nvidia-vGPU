@@ -18,20 +18,57 @@ static bool graphics_viewport_axis(float origin, float size, uint32_t limit)
         double(std::min(origin, size)) <= double(limit) - std::max(origin, size);
 }
 
-static bool graphics_viewport(const VkViewport &vp, VkExtent3D extent, osvgpu_spirv_draw &state)
+// What the device and miniport let a viewport be.
+struct osvgpu_viewport_rules {
+    bool negative_height; // VK_KHR_maintenance1: height may be zero or negative.
+    bool depth_range;     // The raster profile: any minDepth and maxDepth.
+};
+
+static osvgpu_viewport_rules graphics_viewport_rules(VkDevice device, bool raster)
+{
+    return {raster && (device->maintenance1_enabled ||
+        osvgpu_device_api_version >= VK_API_VERSION_1_1), raster};
+}
+
+// Every viewport that is valid for the device within the reported limits. A
+// zero height leaves a zero Y scale, which produces no fragments.
+static bool graphics_viewport(const VkViewport &vp, VkExtent3D extent,
+    const osvgpu_viewport_rules &rules, osvgpu_spirv_draw &state, osvgpu_depth_range &depth)
 {
     // The reported viewport coordinate bound is shared by both axes.
-    if (vp.width > extent.width || vp.height > extent.height ||
-        !graphics_viewport_axis(vp.x, vp.width, extent.width) ||
-        !graphics_viewport_axis(vp.y, vp.height, extent.width) ||
-        vp.minDepth != 0 || vp.maxDepth != 1)
+    const float tall = std::fabs(vp.height);
+    if (vp.width > extent.width || !(tall <= extent.height) ||
+        !graphics_viewport_axis(vp.x, vp.width, extent.width))
         return false;
+    if (vp.height > 0) {
+        if (!graphics_viewport_axis(vp.y, vp.height, extent.width)) return false;
+    } else if (!rules.negative_height ||
+        // y and y + height both lie in the bounds; the second is the lower one.
+        !(vp.y >= tall && vp.y <= extent.width)) {
+        return false;
+    }
+    if (rules.depth_range ?
+            !(vp.minDepth >= 0 && vp.minDepth <= 1 && vp.maxDepth >= 0 && vp.maxDepth <= 1) :
+            vp.minDepth != 0 || vp.maxDepth != 1)
+        return false;
+    // Adding zero turns a negative zero into zero.
+    const float near_depth = vp.minDepth + 0.0f, far_depth = vp.maxDepth + 0.0f;
     state.scale[0] = graphics_float_bits(vp.width / 2);
     state.scale[1] = graphics_float_bits(vp.height / 2);
-    state.scale[2] = graphics_float_bits(1);
+    state.scale[2] = graphics_float_bits(far_depth - near_depth);
     state.offset[0] = graphics_float_bits(vp.x + vp.width / 2);
     state.offset[1] = graphics_float_bits(vp.y + vp.height / 2);
+    state.offset[2] = graphics_float_bits(near_depth);
+    depth = {graphics_float_bits(std::min(near_depth, far_depth)),
+        graphics_float_bits(std::max(near_depth, far_depth))};
     return true;
+}
+
+// Whether the transform is the one the operations without raster state have.
+static bool graphics_fixed_transform(const osvgpu_spirv_draw &state)
+{
+    return !(state.scale[1] & 0x80000000u) && state.scale[2] == graphics_float_bits(1) &&
+        !state.offset[2];
 }
 
 static bool graphics_scissor(const VkRect2D &sc, osvgpu_spirv_draw &state)
@@ -48,9 +85,10 @@ static bool graphics_scissor(const VkRect2D &sc, osvgpu_spirv_draw &state)
 }
 
 static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
-    bool extended, bool restrict_draws, uint32_t restriction_enabled,
-    osvgpu_wddm_spirv_draw &packet, bool &dynamic_viewport, bool &dynamic_scissor,
-    osvgpu_pipeline_fragment_state &fragment)
+    bool extended, const osvgpu_pipeline_gates &gates,
+    const osvgpu_viewport_rules &viewport_rules, osvgpu_wddm_spirv_draw &packet,
+    bool &dynamic_viewport, bool &dynamic_scissor, osvgpu_pipeline_raster &fixed,
+    bool restrict_draws, uint32_t restriction_enabled, osvgpu_pipeline_fragment_state &fragment)
 {
     const auto *v = info.pVertexInputState;
     const auto *i = info.pInputAssemblyState;
@@ -58,54 +96,62 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto *r = info.pRasterizationState;
     const auto *m = info.pMultisampleState;
     const auto *b = info.pColorBlendState;
-    if (info.stageCount != 2 || info.subpass ||
+    const bool raster = gates.raster;
+    if (!skip_create_info_chain(info.pNext) || info.subpass ||
         info.pTessellationState ||
         !v || !skip_create_info_chain(v->pNext) || v->flags || v->vertexBindingDescriptionCount != 1 ||
         v->vertexAttributeDescriptionCount != 1 || !i || !skip_create_info_chain(i->pNext) || i->flags ||
-        i->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || i->primitiveRestartEnable ||
-        !p || !skip_create_info_chain(p->pNext) || p->flags || p->viewportCount != 1 || p->scissorCount != 1 ||
-        !r || !skip_create_info_chain(r->pNext) || r->flags || r->depthClampEnable || r->rasterizerDiscardEnable ||
-        r->polygonMode != VK_POLYGON_MODE_FILL || r->cullMode || r->depthBiasEnable ||
-        r->lineWidth != 1.0f || !m || !skip_create_info_chain(m->pNext) || m->flags ||
-        m->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT || m->sampleShadingEnable ||
-        m->alphaToCoverageEnable || m->alphaToOneEnable ||
-        !b || b->flags || b->logicOpEnable || b->attachmentCount != 1 ||
-        b->pAttachments[0].blendEnable)
+        !r || !skip_create_info_chain(r->pNext) || r->flags || r->depthClampEnable)
+        return false;
+    // Without the output state profile this state is fixed.
+    // Without a depth attachment depth bias has nothing to change. A D16 draw
+    // applies it, which needs the miniport's depth bias capability.
+    if (!gates.output && (i->primitiveRestartEnable || r->rasterizerDiscardEnable ||
+            r->polygonMode != VK_POLYGON_MODE_FILL ||
+            (r->depthBiasEnable && !raster && !gates.depth_bias) ||
+            !b || b->flags || b->logicOpEnable ||
+            b->attachmentCount != 1 || !b->pAttachments || b->pAttachments[0].blendEnable))
+        return false;
+    fixed.output = output_default_pipeline();
+    raster_depth_bias_values(*r, fixed);
+    if ((info.pDynamicState && !extended) ||
+        !raster_dynamic_states(info, gates, dynamic_viewport, dynamic_scissor, fixed,
+            restriction_enabled, fragment) ||
+        !raster_pipeline_values(*i, *r, raster, fixed) ||
+        (gates.output && !output_pipeline_values(info, gates, fixed)))
+        return false;
+    // A dynamic line width makes the static one ignored. Without wideLines a
+    // static width is one.
+    if (!fixed.is_dynamic(OSVGPU_DYN_LINE_WIDTH) && r->lineWidth != 1.0f) return false;
+    // Static rasterizer discard: the viewport, multisample and colour blend
+    // state are ignored and a fragment shader is optional.
+    const bool discard = fixed.output.discard;
+    if (info.stageCount != 2 && !(discard && info.stageCount == 1)) return false;
+    if (!discard && (!p || !skip_create_info_chain(p->pNext) || p->flags || !m || !skip_create_info_chain(m->pNext) || m->flags ||
+            m->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT || m->sampleShadingEnable ||
+            m->alphaToCoverageEnable || m->alphaToOneEnable))
         return false;
     const auto &binding = v->pVertexBindingDescriptions[0];
     const auto &attr = v->pVertexAttributeDescriptions[0];
-    if (binding.binding || binding.stride != 16 || binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX ||
+    // A static stride up to maxVertexInputBindingStride makes a legal pipeline;
+    // its alignment matters only to a draw.
+    if (binding.binding || (!fixed.is_dynamic(osvgpu_raster_binding_stride) &&
+            (raster ? binding.stride > 16 : binding.stride != 16)) ||
+        binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX ||
         attr.binding || attr.location || attr.offset || attr.format != VK_FORMAT_R32G32B32A32_SFLOAT)
         return false;
-    const auto extent = graphics_max_extent(extended);
-    if (const auto *dynamic = info.pDynamicState) {
-        if (!extended) return false;
-        // Viewport, scissor and the five states of fragment_restriction.inc.
-        if (!skip_create_info_chain(dynamic->pNext) || dynamic->flags || dynamic->dynamicStateCount > 7 ||
-            (dynamic->dynamicStateCount && !dynamic->pDynamicStates))
-            return false;
-        for (uint32_t i = 0; i < dynamic->dynamicStateCount; ++i) {
-            switch (dynamic->pDynamicStates[i]) {
-            case VK_DYNAMIC_STATE_VIEWPORT:
-                if (dynamic_viewport) return false;
-                dynamic_viewport = true;
-                break;
-            case VK_DYNAMIC_STATE_SCISSOR:
-                if (dynamic_scissor) return false;
-                dynamic_scissor = true;
-                break;
-            default: {
-                bool handled = false;
-                if (!restriction_dynamic_state(dynamic->pDynamicStates[i],
-                        restriction_enabled, fragment, handled) || !handled)
-                    return false;
-            }
-            }
-        }
-    }
-    if (!restriction_pipeline_state(info, restriction_enabled, restrict_draws, fragment))
+    packet.state.stride = 16;
+    fixed.stride = binding.stride;
+    if (discard) return true;
+    if (!restriction_pipeline_state(info, restriction_enabled, restrict_draws,
+            gates.output, fragment)) return false;
+    // A count that is dynamic must be zero in the create info.
+    if (p->viewportCount != (fixed.is_dynamic(OSVGPU_DYN_VIEWPORT_COUNT) ? 0u : 1u) ||
+        p->scissorCount != (fixed.is_dynamic(OSVGPU_DYN_SCISSOR_COUNT) ? 0u : 1u))
         return false;
-    if ((!dynamic_viewport && (!p->pViewports || !graphics_viewport(p->pViewports[0], extent, packet.state))) ||
+    const auto extent = graphics_max_extent(extended);
+    if ((!dynamic_viewport && (!p->pViewports || !graphics_viewport(p->pViewports[0], extent,
+            viewport_rules, packet.state, fixed.depth))) ||
         (!dynamic_scissor && (!p->pScissors || !graphics_scissor(p->pScissors[0], packet.state))))
         return false;
     if (!extended && (packet.state.scissor[2] > static_cast<int32_t>(extent.width) ||
@@ -113,7 +159,6 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
         packet.state.scissor[0] == packet.state.scissor[2] ||
         packet.state.scissor[1] == packet.state.scissor[3]))
         return false;
-    packet.state.stride = 16;
     return true;
 }
 
@@ -123,8 +168,8 @@ extern "C" bool osvgpu_vulkan_fixture_graphics_pipeline_state(const VkGraphicsPi
     osvgpu_wddm_spirv_draw packet{};
     bool dynamic_viewport = false, dynamic_scissor = false;
     osvgpu_pipeline_fragment_state fragment{};
-    return !info.flags && graphics_pipeline_state(info, true, false, 0, packet,
-        dynamic_viewport, dynamic_scissor, fragment);
+    osvgpu_pipeline_raster fixed{};
+    return !info.flags && graphics_pipeline_state(info, true, {}, {}, packet, dynamic_viewport, dynamic_scissor, fixed, false, 0, fragment);
 }
 #endif
 
@@ -200,6 +245,60 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
     return VK_SUCCESS;
 }
 
+// No draw with this pipeline is submitted, so no shader is compiled. A push
+// constant or descriptor layout is accepted as for any pipeline.
+static VkResult create_discard_pipeline(VkDevice device, VkPipelineCache cache,
+    const VkGraphicsPipelineCreateInfo &info, const VkAllocationCallbacks *allocator,
+    const osvgpu_pipeline_raster &fixed, VkPipeline *out)
+{
+    const VkPipelineShaderStageCreateInfo *vertex = nullptr;
+    for (uint32_t i = 0; i < info.stageCount; ++i)
+        if (info.pStages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) vertex = &info.pStages[i];
+    if (!vertex || !vertex->pName) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const size_t name_bytes = std::strlen(vertex->pName);
+    uint8_t identifier[VK_UUID_SIZE]{};
+    AcquireSRWLockShared(&device->sync_lock);
+    const auto layout = find_pipeline_layout(device, info.layout);
+    const auto module = find_shader_module(device, vertex->module);
+    const bool objects = rgba8_subpass(find_render_pass(device, info.renderPass)) &&
+        layout && module && (!cache || find_pipeline_cache(device, cache));
+    const bool valid_shader = objects && name_bytes && name_bytes <= UINT32_MAX &&
+        module->code_size / 4 <= UINT32_MAX;
+    if (valid_shader) {
+        const osvgpu_spirv_request request{sizeof(osvgpu_spirv_request), OSVGPU_SPIRV_ABI,
+            OSVGPU_SPIRV_VERTEX, 89, static_cast<uint32_t>(module->code_size / 4),
+            static_cast<uint32_t>(name_bytes), module->code, vertex->pName};
+        identify_discard_pipeline(*layout, request, fixed, identifier);
+    }
+    ReleaseSRWLockShared(&device->sync_lock);
+    if (!objects) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!valid_shader) return VK_ERROR_INVALID_SHADER_NV;
+    auto effective = effective_pipeline_cache_allocator(device, allocator);
+    auto *pipeline = allocate_vulkan_object<VkPipeline_T>(effective.pfnAllocation ? &effective : nullptr,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!pipeline) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    pipeline->owner = device;
+    pipeline->allocator = effective;
+    pipeline->has_explicit_allocator = allocator != nullptr;
+    pipeline->graphics = true;
+    pipeline->raster = fixed;
+    pipeline->introspection.flags = info.flags;
+    std::memcpy(pipeline->introspection.identifier, identifier, VK_UUID_SIZE);
+    // The viewport and fragment output state of this pipeline are ignored, so
+    // binding it must leave the command buffer's dynamic values alone.
+    pipeline->dynamic_viewport = pipeline->dynamic_scissor = true;
+    pipeline->raster.dynamic |= (uint64_t{1} << OSVGPU_DYN_BLEND_CONSTANTS) |
+        (uint64_t{1} << osvgpu_raster_color_blend_enable) |
+        (uint64_t{1} << osvgpu_raster_color_blend_equation) |
+        (uint64_t{1} << osvgpu_raster_color_write_mask);
+    AcquireSRWLockExclusive(&device->sync_lock);
+    pipeline->next = device->pipelines;
+    device->pipelines = pipeline;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = pipeline;
+    return VK_SUCCESS;
+}
+
 static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     const VkGraphicsPipelineCreateInfo &info, const VkAllocationCallbacks *allocator, VkPipeline *out)
 {
@@ -207,11 +306,16 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     osvgpu_wddm_spirv_draw packet{};
     bool dynamic_viewport = false, dynamic_scissor = false;
     osvgpu_pipeline_fragment_state fragment{};
+    osvgpu_pipeline_raster fixed{};
     if (!info.pStages || !osvgpu_pipeline_flags_supported(device->introspection, info.flags) ||
         !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
-            attachment_work_enabled(device), device->fragment_restriction,
-            packet, dynamic_viewport, dynamic_scissor, fragment))
+            pipeline_gates(device), graphics_viewport_rules(device, raster_enabled(device)),
+            packet, dynamic_viewport, dynamic_scissor, fixed,
+            attachment_work_enabled(device), device->fragment_restriction, fragment))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    // A pipeline whose rasterizer discard is static never reaches the GPU.
+    if (fixed.output.discard)
+        return create_discard_pipeline(device, cache, info, allocator, fixed, out);
     osvgpu_spirv_request requests[2]{};
     VkDescriptorSetLayoutBinding uniform_layout[2]{};
     uint32_t uniform_layout_count = 0;
@@ -221,25 +325,31 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     const auto pass = find_render_pass(device, info.renderPass);
     const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
     const auto *ds = info.pDepthStencilState;
-    const bool depth_test = depth && ds && ds->depthTestEnable;
+    const bool dynamic_depth_test = fixed.is_dynamic(OSVGPU_DYN_DEPTH_TEST_ENABLE);
+    const bool dynamic_depth_compare = fixed.is_dynamic(OSVGPU_DYN_DEPTH_COMPARE_OP);
+    const bool dynamic_depth_write = fixed.is_dynamic(OSVGPU_DYN_DEPTH_WRITE_ENABLE);
+    const bool can_test_depth = depth && ds && (dynamic_depth_test || ds->depthTestEnable);
     const bool valid_depth_state = depth ? ds &&
         ds->sType == VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO &&
         skip_create_info_chain(ds->pNext) && !ds->flags &&
         !ds->depthBoundsTestEnable && !ds->stencilTestEnable &&
-        (!depth_test || (ds->depthCompareOp >= VK_COMPARE_OP_NEVER &&
+        (!can_test_depth || dynamic_depth_compare || (ds->depthCompareOp >= VK_COMPARE_OP_NEVER &&
             ds->depthCompareOp <= VK_COMPARE_OP_ALWAYS)) : true;
     VkResult lookup = VK_ERROR_FEATURE_NOT_PRESENT;
-    if ((depth || rgba8_subpass(pass)) && valid_depth_state)
+    if ((depth || (rgba8_subpass(pass) && (!ds || raster_enabled(device)))) && valid_depth_state)
         lookup = graphics_shader_requests(device, cache, info, requests,
             uniform_layout, uniform_layout_count, push_layout);
     if (lookup == VK_SUCCESS)
         identify_graphics_pipeline(requests, uniform_layout, uniform_layout_count,
             push_layout, packet, dynamic_viewport, dynamic_scissor, depth,
-            depth_test ? static_cast<uint32_t>(ds->depthCompareOp) + 1 : 0,
-            depth_test && ds->depthWriteEnable, fragment, identifier);
+            can_test_depth && !dynamic_depth_compare ? static_cast<uint32_t>(ds->depthCompareOp) + 1 : 0,
+            can_test_depth && !dynamic_depth_write && ds->depthWriteEnable,
+            depth && !dynamic_depth_test && ds->depthTestEnable,
+            depth && dynamic_depth_test, depth && dynamic_depth_write,
+            depth && dynamic_depth_compare, fixed, fragment, identifier);
     ReleaseSRWLockShared(&device->sync_lock);
     if (lookup != VK_SUCCESS) return lookup;
-    if (depth_test && !device->transfer->backend.spirv_depth_uniform_draw &&
+    if (can_test_depth && !device->transfer->backend.spirv_depth_uniform_draw &&
         (uniform_layout_count || push_layout.count))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     auto effective = effective_pipeline_cache_allocator(device, allocator);
@@ -251,9 +361,10 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
     pipeline->depth_attachment = depth;
-    if (depth_test) {
-        pipeline->depth_compare = static_cast<uint32_t>(ds->depthCompareOp) + 1;
-        pipeline->depth_write = ds->depthWriteEnable;
+    if (depth) {
+        pipeline->depth_test = !dynamic_depth_test && ds->depthTestEnable;
+        if (can_test_depth && !dynamic_depth_compare) pipeline->depth_compare = ds->depthCompareOp;
+        pipeline->depth_write = can_test_depth && !dynamic_depth_write && ds->depthWriteEnable;
     }
     pipeline->uniform_layout_count = uniform_layout_count;
     pipeline->graphics_push_layout = push_layout;
@@ -353,6 +464,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->dynamic_viewport = dynamic_viewport;
     pipeline->dynamic_scissor = dynamic_scissor;
     pipeline->fragment = fragment;
+    pipeline->raster = fixed;
     AcquireSRWLockExclusive(&device->sync_lock);
     pipeline->next = device->pipelines;
     device->pipelines = pipeline;
@@ -657,14 +769,71 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buff
 static VKAPI_ATTR void VKAPI_CALL spirv_cmd_bind_vertex_buffers(VkCommandBuffer buffer,
     uint32_t first, uint32_t count, const VkBuffer *vertices, const VkDeviceSize *offsets)
 {
-    if (!command_buffer_recording(buffer)) return;
-    if (first || count != 1 || !vertices || !offsets || !vertices[0] || offsets[0] ||
-        vertices[0]->owner != buffer->owner ||
-        !(vertices[0]->usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) {
-        buffer->bad_command = true;
-        return;
+    record_vertex_binding(buffer, first, count, vertices, offsets, nullptr, nullptr, false);
+}
+
+static bool graphics_vertex_range_fits(uint64_t end, uint32_t stride, VkDeviceSize bytes)
+{
+    return bytes >= 16 && (!stride || end - 1 <= (bytes - 16) / stride);
+}
+
+// Resolve only the depth state consumed by this draw. Zero compare selects
+// the color-only path, including when a D16 attachment is bound.
+static bool resolve_draw_depth(VkPipeline pipeline, const osvgpu_dynamic_state *state,
+    uint32_t &compare, bool &write)
+{
+    const auto &fixed = pipeline->raster;
+    bool test = pipeline->depth_test;
+    if (fixed.is_dynamic(OSVGPU_DYN_DEPTH_TEST_ENABLE)) {
+        if (!state || !state->is_set(OSVGPU_DYN_DEPTH_TEST_ENABLE)) return false;
+        test = state->depth_test_enable;
     }
-    buffer->graphics_vertices = vertices[0];
+    if (!test) return true;
+
+    VkCompareOp op = pipeline->depth_compare;
+    if (fixed.is_dynamic(OSVGPU_DYN_DEPTH_COMPARE_OP)) {
+        if (!state || !state->is_set(OSVGPU_DYN_DEPTH_COMPARE_OP)) return false;
+        op = state->depth_compare_op;
+    }
+    write = pipeline->depth_write;
+    if (fixed.is_dynamic(OSVGPU_DYN_DEPTH_WRITE_ENABLE)) {
+        if (!state || !state->is_set(OSVGPU_DYN_DEPTH_WRITE_ENABLE)) return false;
+        write = state->depth_write_enable;
+    }
+    compare = static_cast<uint32_t>(op) + 1;
+    return true;
+}
+
+// The bias of a D16 draw whose depth test is enabled. All zero means the draw
+// has no offset: bias is disabled, or both factors are zero. False means a
+// dynamic value the draw consumes is unset, or has a value this device cannot
+// draw: depthBiasClamp is FALSE, so an enabled bias has clamp zero, and the
+// packet's constant factor is at most 2^31 in magnitude.
+static bool resolve_draw_depth_bias(VkPipeline pipeline, const osvgpu_dynamic_state *state,
+    osvgpu_spirv_depth_bias &bias)
+{
+    const auto &fixed = pipeline->raster;
+    bool enable = fixed.depth_bias_enable;
+    if (fixed.is_dynamic(OSVGPU_DYN_DEPTH_BIAS_ENABLE)) {
+        if (!state || !state->is_set(OSVGPU_DYN_DEPTH_BIAS_ENABLE)) return false;
+        enable = state->depth_bias_enable != VK_FALSE;
+    }
+    if (!enable) return true;
+
+    float constant = fixed.depth_bias_constant, clamp = fixed.depth_bias_clamp,
+        slope = fixed.depth_bias_slope;
+    if (fixed.is_dynamic(OSVGPU_DYN_DEPTH_BIAS)) {
+        if (!state || !state->is_set(OSVGPU_DYN_DEPTH_BIAS)) return false;
+        constant = state->depth_bias_constant;
+        clamp = state->depth_bias_clamp;
+        slope = state->depth_bias_slope;
+    }
+    // Written so that a NaN fails.
+    if (!(std::fabs(constant) <= 2147483648.0f) || !std::isfinite(slope) || clamp != 0.0f)
+        return false;
+    if (constant == 0.0f && slope == 0.0f) return true;
+    bias = {graphics_float_bits(constant), graphics_float_bits(slope), 0};
+    return true;
 }
 
 // With "deferred", the counts are placeholders that execution replaces with
@@ -688,24 +857,38 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     const uint64_t end = uint64_t(first) + vertices;
     // This pipeline profile accepts only per-vertex input and uses the
     // resource-free compiler export, which does not expose InstanceIndex.
+    osvgpu_raster_draw raster{};
     if (!buffer->graphics_target ||
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
-        buffer->graphics_vertices->size < 16 || !pipeline ||
-        pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
-        (pipeline->depth_compare && indices) ||
-        (!extended && (indices || first || first_instance || vertices != 3 || instances != 1)) ||
+        !pipeline || pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
+        !raster_resolve_draw(buffer, pipeline->raster, raster) ||
+        (!extended && (indices || first || first_instance || vertices != 3 || instances != 1))) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+    // The rules of consuming the bound vertex range. Attribute addresses are
+    // multiples of the four-byte component, and without the raster profile only
+    // offset zero can be encoded. A fetch is 16 bytes at stride times index.
+    const VkDeviceSize offset = buffer->graphics_binding.offset;
+    const VkDeviceSize bound = buffer->graphics_binding.end - offset;
+    if (offset % 4 || raster.stride % 4 || (offset && !raster_enabled(buffer->owner)) ||
+        bound < 16 ||
         (!deferred &&
             (indices ? buffer->graphics_index_offset + end * buffer->graphics_index_element_bytes > indices->size
-                     : end * 16 > buffer->graphics_vertices->size))) {
+                     : !graphics_vertex_range_fits(end, raster.stride, bound)))) {
         buffer->bad_command = true;
         return nullptr;
     }
     auto state = pipeline->draw_packet.state;
     const auto *dynamic = buffer->dynamic_state;
-    if ((pipeline->dynamic_viewport &&
-            (!dynamic || !(dynamic->viewport_mask & 1) || !graphics_viewport(dynamic->viewports[0], graphics_max_extent(extended), state))) ||
+    osvgpu_depth_range depth = pipeline->raster.depth;
+    if (!raster.discard && ((pipeline->dynamic_viewport &&
+            (!dynamic || !(dynamic->viewport_mask & 1) || !graphics_viewport(dynamic->viewports[0],
+                graphics_max_extent(extended),
+                graphics_viewport_rules(buffer->owner, raster_enabled(buffer->owner)), state,
+                depth))) ||
         (pipeline->dynamic_scissor &&
-            (!dynamic || !(dynamic->scissor_mask & 1) || !graphics_scissor(dynamic->scissors[0], state)))) {
+            (!dynamic || !(dynamic->scissor_mask & 1) || !graphics_scissor(dynamic->scissors[0], state))))) {
         buffer->bad_command = true;
         return nullptr;
     }
@@ -717,12 +900,51 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         state.scissor[2] = std::min(state.scissor[2], area.scissor[2]);
         state.scissor[3] = std::min(state.scissor[3], area.scissor[3]);
     }
+    // A zero-height viewport has no area.
+    if (!(state.scale[1] & 0x7fffffffu)) raster.empty = true;
     state.first_vertex = first;
-    state.vertex_count = vertices;
-    osvgpu_draw_fragment_state fragment;
-    if (!resolve_draw_fragment_state(dynamic, pipeline->fragment, fragment)) {
+    state.vertex_count = raster.empty ? 0 : vertices;
+    if (raster_enabled(buffer->owner)) {
+        if (!raster.empty) state.stride = raster.stride;
+        raster.packet.depth_min = depth.low;
+        raster.packet.depth_max = depth.high;
+        raster.uses_packet |= !raster.empty && !graphics_fixed_transform(state);
+        // One buffer for both roles with a narrower vertex range needs the
+        // packet that keeps the two bounds apart.
+        raster.uses_packet |= !raster.empty && indices == buffer->graphics_vertices &&
+            buffer->graphics_binding.end != indices->size;
+    }
+    uint32_t depth_compare = 0;
+    bool depth_write = false;
+    if (pipeline->depth_attachment && !raster.discard &&
+        !resolve_draw_depth(pipeline, dynamic, depth_compare, depth_write)) {
         buffer->bad_command = true;
         return nullptr;
+    }
+    // Only the depth test reads the biased fragment depth.
+    osvgpu_spirv_depth_bias depth_bias{};
+    if (depth_compare && (!resolve_draw_depth_bias(pipeline, dynamic, depth_bias) ||
+            (osvgpu_spirv_depth_bias_present(&depth_bias) &&
+                !buffer->owner->transfer->backend.spirv_depth_bias))) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+    osvgpu_draw_fragment_state fragment{};
+    if (!raster.discard && !resolve_draw_fragment_state(dynamic, pipeline->fragment, fragment)) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+    if (depth_compare && !raster.empty) {
+        // The fixed D16 packet can preserve a static color mask via the
+        // fragment restriction path.
+        if (!pipeline->raster.is_dynamic(osvgpu_raster_color_write_mask)) {
+            fragment.preserve_channels |= 15u & ~raster.output.blend.write_mask;
+            raster.uses_output = raster.output.polygon_mode || raster.output.blend.enable;
+        }
+        if (indices || raster.uses_packet || raster.uses_output) {
+            buffer->bad_command = true;
+            return nullptr;
+        }
     }
     // A draw that cannot change anything is recorded all the same: it is
     // validated at submission, and a sample count stays unknown.
@@ -730,14 +952,29 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     if (!command) return nullptr;
     command->conditional_applies = true;
     command->draw_state = state;
+    if (deferred && raster.empty) fragment.no_coverage = true;
+    command->draw_depth_compare = depth_compare;
+    command->draw_depth_write = depth_write;
+    command->draw_depth_bias = depth_bias;
     command->draw_fragment = fragment;
+    command->draw_vertex_bytes = bound;
+    command->draw_vertex_stride = raster.stride;
     command->draw_instances = instances;
+    command->draw_raster = raster.packet;
+    command->draw_uses_raster = raster.uses_packet;
+    command->draw_output = raster.output;
+    // Restart has an effect only on an indexed draw.
+    const bool restart = raster.restart && indices;
+    if (restart) command->draw_output.flags = OSVGPU_SPIRV_OUTPUT_PRIMITIVE_RESTART;
+    command->draw_uses_output = !raster.empty && (raster.uses_output || restart);
     command->source = buffer->graphics_vertices;
     if (indices) {
         command->draw_indices = indices;
+        // The two views have their own bounds even in one buffer: the indices
+        // end with the buffer, the vertices with the bound range.
         command->draw_index = {static_cast<uint32_t>(buffer->graphics_index_offset),
             buffer->graphics_index_element_bytes, static_cast<uint32_t>(indices->size),
-            static_cast<uint32_t>(command->source->size), vertex_offset};
+            static_cast<uint32_t>(buffer->graphics_binding.end), vertex_offset};
     }
     command->pipeline = pipeline; // The preceding bind record holds the reference.
     buffer->graphics_drew = true;

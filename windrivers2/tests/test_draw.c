@@ -735,6 +735,125 @@ static void test_textured_mrt_draw(void)
     assert(osvgpu_textured_mrt_draw_validate(&packet,sizeof(packet),alloc,6,&reason)==OSVGPU_DRAW_INVALID);
 }
 
+/* The last value a 3D-class (subchannel zero) method gets, and how often. */
+static unsigned c997_method(const uint32_t *push, size_t words, uint32_t method, uint32_t *value)
+{
+    unsigned seen = 0;
+    for (size_t pos = 0; pos < words;) {
+        const uint32_t header = push[pos++], first = (header & 0x1fffu) * 4u;
+        const uint32_t count = (header >> 16) & 0x1fffu;
+        const int mine = !((header >> 13) & 7u);
+        if ((header >> 29) == 4) {
+            if (mine && first == method) { *value = count; ++seen; }
+            continue;
+        }
+        assert(pos + count <= words);
+        if (mine && (header >> 29) == 1 && method >= first && method < first + count * 4u &&
+            !((method - first) % 4u)) {
+            *value = push[pos + (method - first) / 4u];
+            ++seen;
+        }
+        pos += count;
+    }
+    return seen;
+}
+
+/* OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. "plain" is a valid unbiased
+ * packet, and "combined" one with a fragment uniform. */
+static void test_spirv_depth_bias_draw(const struct osvgpu_wddm_spirv_depth_draw *plain,
+    const struct osvgpu_wddm_spirv_depth_uniform_draw *combined,
+    const struct osvgpu_draw_allocation *refs,
+    const struct osvgpu_draw_allocation *combined_refs)
+{
+    uint32_t unbiased[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS], push[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS];
+    const size_t capacity = sizeof(push) / sizeof(push[0]);
+    size_t unbiased_words, words;
+    uint32_t value;
+    assert(osvgpu_encode_c997_spirv_submission(plain, sizeof(*plain), refs, 6, 0x31,
+        unbiased, capacity, &unbiased_words) == OSVGPU_OK);
+    /* Polygon offset off for point, line and fill, and no factor written. */
+    for (uint32_t method = 0x0dc0; method <= 0x0dc8; method += 4)
+        assert(c997_method(unbiased, unbiased_words, method, &value) == 1 && !value);
+    assert(!c997_method(unbiased, unbiased_words, 0x156c, &value) &&
+        !c997_method(unbiased, unbiased_words, 0x15bc, &value) &&
+        !c997_method(unbiased, unbiased_words, 0x187c, &value) &&
+        !c997_method(unbiased, unbiased_words, 0x1110, &value));
+
+    struct osvgpu_wddm_spirv_depth_bias_draw packet = {.draw = {.depth = *plain}};
+    packet.draw.depth.draw.size = sizeof(packet);
+    packet.draw.depth.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW;
+    /* Constant, slope and clamp. The ICD sends no clamp (depthBiasClamp is
+     * FALSE); the backend takes one. The last two are the constant's bounds. */
+    static const struct osvgpu_spirv_depth_bias good[] = {
+        {0x40000000u, 0x3fc00000u, 0}, {0xc0900000u, 0, 0}, {0, 0xbe800000u, 0},
+        {0x40000000u, 0x80000000u, 0xbd800000u}, {0x4f000000u, 0, 0}, {0xcf000000u, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); ++i) {
+        packet.bias = good[i];
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), refs, 6, 0x31,
+            push, capacity, &words) == OSVGPU_OK);
+        assert(words == unbiased_words + 7);
+        assert(c997_method(push, words, 0x0dc0, &value) == 1 && !value);
+        assert(c997_method(push, words, 0x0dc4, &value) == 1 && value == 1);
+        assert(c997_method(push, words, 0x0dc8, &value) == 1 && value == 1);
+        assert(c997_method(push, words, 0x1110, &value) == 1 && value == 1);
+        assert(c997_method(push, words, 0x15bc, &value) == 1 && value == good[i].constant);
+        assert(c997_method(push, words, 0x156c, &value) == 1 && value == good[i].slope);
+        assert(c997_method(push, words, 0x187c, &value) == 1 && value == good[i].clamp);
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), refs, 6, 0x31,
+            push, words - 1, &words) == OSVGPU_DRAW_NO_SPACE && !words);
+    }
+    /* The next unbiased packet turns the offset off again, by the same words. */
+    assert(osvgpu_encode_c997_spirv_submission(plain, sizeof(*plain), refs, 6, 0x31,
+        push, capacity, &words) == OSVGPU_OK && words == unbiased_words &&
+        !memcmp(push, unbiased, words * sizeof(*push)));
+
+    /* No offset, NaN, infinity or a constant beyond 2^31. */
+    static const struct osvgpu_spirv_depth_bias bad[] = {
+        {0, 0, 0}, {0x80000000u, 0x80000000u, 0}, {0, 0, 0x3f800000u},
+        {0x7fc00000u, 0, 0}, {0xff800000u, 0x3f800000u, 0}, {0x4f000001u, 0, 0},
+        {0, 0x7f800000u, 0}, {0x3f800000u, 0x7fc00000u, 0}, {0x3f800000u, 0, 0x7f800000u},
+        {0x3f800000u, 0, 0xffc00000u},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        packet.bias = bad[i];
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), refs, 6, 0x31,
+            push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    }
+    packet.bias = good[0];
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet) - 4, refs, 6, 0x31,
+        push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), refs, 6, 0x21,
+        push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), refs, 5, 0x19,
+        push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    /* An unused binding is all zero. */
+    packet.draw.uniform[0].offset = 256;
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), refs, 6, 0x31,
+        push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    /* The unbiased operations keep their own sizes. */
+    assert(osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW) == sizeof(*plain));
+    assert(osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW) ==
+        sizeof(*combined));
+    assert(osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW) ==
+        sizeof(packet));
+
+    packet.draw = *combined;
+    packet.draw.depth.draw.size = sizeof(packet);
+    packet.draw.depth.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW;
+    packet.bias = good[0];
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), combined_refs, 7,
+        0x51, push, capacity, &words) == OSVGPU_OK);
+    int fragment_cbuf = 0;
+    for (size_t i = 0; i < words; ++i)
+        if (push[i] == (0x80000000u | (0x21u << 16) | (0x2490u >> 2)))
+            fragment_cbuf = 1;
+    assert(fragment_cbuf);
+    assert(c997_method(push, words, 0x15bc, &value) == 1 && value == good[0].constant);
+    assert(c997_method(push, words, 0x0dc8, &value) == 1 && value == 1);
+    puts("SPIR-V depth bias draw: offset methods, unbiased reset, uniforms and rejection checks passed");
+}
+
 static void test_spirv_depth_draw(void)
 {
     struct osvgpu_wddm_spirv_depth_draw packet = {
@@ -801,6 +920,7 @@ static void test_spirv_depth_draw(void)
         if (push[i] == (0x80000000u | (0x21u << 16) | (0x2490u >> 2)))
             fragment_cbuf = 1;
     assert(fragment_cbuf);
+    test_spirv_depth_bias_draw(&packet, &combined, refs, combined_refs);
     assert(osvgpu_encode_c997_spirv_submission(&combined, sizeof(combined),
         combined_refs, 7, 0x71, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
     combined.uniform[1].range = 17;

@@ -211,7 +211,8 @@ static NTSTATUS execute_indirect_draw(VkDevice device, osvgpu_submission &submis
         // Nothing reaches the GPU for a range outside the bound buffer.
         if (indexed ? record->draw_index.offset + end * record->draw_index.element_bytes >
                           record->draw_indices->size
-                    : end * 16 > record->source->size)
+                    : !graphics_vertex_range_fits(end, record->draw_vertex_stride,
+                          record->draw_vertex_bytes))
             return STATUS_INVALID_PARAMETER;
         const NTSTATUS status = submit_graphics_draw(device, submission, record, draw);
         if (status != STATUS_SUCCESS) return status;

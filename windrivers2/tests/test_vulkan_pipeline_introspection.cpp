@@ -72,7 +72,7 @@ extern "C" void WINAPI osvgpu_vulkan_set_discovery_backend(VkInstance,
     const osvgpu_vulkan_discovery_backend *);
 
 namespace fixture {
-static bool graphics = true, compute = true;
+static bool graphics = true, compute = true, raster_output = false;
 static const LUID luid{0x1234, 0};
 static unsigned char command_buffer[4096];
 static D3DDDI_ALLOCATIONLIST allocation_list[16];
@@ -104,6 +104,9 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
             OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
             OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM |
             OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT;
+        if (raster_output)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE |
+                OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS;
         if (compute) info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE;
     }
     return STATUS_SUCCESS;
@@ -311,7 +314,7 @@ struct FeatureChain {
 
 // Extensions in `extensions`, their features set to `features`.
 static VkResult try_create_device(int extensions, int features, bool use_features2,
-    VkDevice *out, bool color_write = false)
+    VkDevice *out, bool color_write = false, bool raster = false)
 {
     static const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -335,10 +338,24 @@ static VkResult try_create_device(int extensions, int features, bool use_feature
     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue;
-    info.enabledExtensionCount = static_cast<uint32_t>(names.size());
-    info.ppEnabledExtensionNames = names.data();
     // A feature structure may be chained only with its extension enabled.
     void *head = chain.link(extensions, color_write ? &color_write_feature : nullptr);
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT raster_feature{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT output_feature{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    if (raster) {
+        names.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+        output_feature.extendedDynamicState2 = VK_TRUE;
+        output_feature.pNext = head;
+        head = &output_feature;
+        names.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        raster_feature.extendedDynamicState = VK_TRUE;
+        raster_feature.pNext = head;
+        head = &raster_feature;
+    }
+    info.enabledExtensionCount = static_cast<uint32_t>(names.size());
+    info.ppEnabledExtensionNames = names.data();
     VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     if (use_features2) {
         features2.pNext = head;
@@ -1519,8 +1536,150 @@ static void check_depth_identifiers(const Objects &o, const Uuid &color_only)
     color_enabled = VK_TRUE;
     CHECK(identifier() == write);
     std::puts("PASS shared introspection/color-write device chain and D16 fragment state");
+    if (fixture::raster_output) {
+        auto &bias = desc.rasterization;
+        bias.depthBiasConstantFactor = 32768.0f;
+        CHECK(identifier() == write);
+        bias.depthBiasEnable = VK_TRUE;
+        const Uuid biased = identifier();
+        CHECK(biased != write);
+        bias.depthBiasConstantFactor = 1.0f;
+        CHECK(identifier() != biased);
+        bias.depthBiasConstantFactor = 32768.0f;
+        bias.depthBiasSlopeFactor = -0.0f;
+        CHECK(identifier() == biased);
+        bias.depthBiasSlopeFactor = 1.0f;
+        CHECK(identifier() != biased);
+        state.depthTestEnable = VK_FALSE;
+        CHECK(identifier() == disabled);
+        state.depthTestEnable = VK_TRUE;
+
+        const VkDynamicState dynamic_states[] = {
+            VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_BIAS};
+        desc.info.pDynamicState = &desc.dynamic;
+        desc.dynamic.dynamicStateCount = 1;
+        desc.dynamic.pDynamicStates = dynamic_states;
+        const Uuid dynamic_enable = identifier();
+        CHECK(dynamic_enable != biased && dynamic_enable != write);
+        bias.depthBiasEnable = VK_FALSE;
+        CHECK(identifier() == dynamic_enable);
+        bias.depthBiasSlopeFactor = 0.0f;
+        CHECK(identifier() != dynamic_enable);
+
+        desc.dynamic.dynamicStateCount = 2;
+        const Uuid both_dynamic = identifier();
+        CHECK(both_dynamic != dynamic_enable);
+        bias.depthBiasEnable = VK_TRUE;
+        bias.depthBiasConstantFactor = 2.0f;
+        CHECK(identifier() == both_dynamic);
+
+        desc.dynamic.dynamicStateCount = 1;
+        desc.dynamic.pDynamicStates = dynamic_states + 1;
+        const Uuid dynamic_factors = identifier();
+        CHECK(dynamic_factors != both_dynamic && dynamic_factors != biased);
+        bias.depthBiasConstantFactor = 32768.0f;
+        CHECK(identifier() == dynamic_factors);
+        std::puts("PASS D16 baked bias and dynamic bias declarations affect pipeline identifiers");
+    }
     d.vkDestroyRenderPass(d.handle, pass, nullptr);
     std::puts("PASS D16 depth attachment, compare and write state affect pipeline identifiers");
+}
+#endif
+
+#ifdef OSVGPU_INTROSPECTION_FIXTURE
+static Uuid check_raster_output_identifiers(const Objects &o)
+{
+    const Device &d = o.d;
+    PipelineDescription desc;
+    desc.fill(o, variant_a, 0);
+    const auto identifier = [&]() {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        OK(d.vkCreateGraphicsPipelines(d.handle, VK_NULL_HANDLE, 1, &desc.info, nullptr, &pipeline));
+        const Uuid id = properties_identifier(d, pipeline);
+        d.vkDestroyPipeline(d.handle, pipeline, nullptr);
+        return id;
+    };
+
+    const Uuid ordinary = identifier();
+    desc.rasterization.cullMode = VK_CULL_MODE_BACK_BIT;
+    const Uuid culled = identifier();
+    CHECK(culled != ordinary);
+    desc.rasterization.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    CHECK(identifier() != culled);
+    desc.rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+
+    const VkDynamicState cull = VK_DYNAMIC_STATE_CULL_MODE_EXT;
+    desc.dynamic.dynamicStateCount = 1;
+    desc.dynamic.pDynamicStates = &cull;
+    desc.info.pDynamicState = &desc.dynamic;
+    const Uuid dynamic_cull = identifier();
+    CHECK(dynamic_cull != culled);
+    desc.rasterization.cullMode = VK_CULL_MODE_NONE;
+    CHECK(identifier() == dynamic_cull);
+    desc.info.pDynamicState = nullptr;
+    CHECK(identifier() == ordinary);
+
+    // These ranges have the same rounded viewport scale and offset, but
+    // their lower depth clamp bounds differ.
+    desc.view.minDepth = 1.0f;
+    desc.view.maxDepth = 0.0f;
+    const Uuid reversed_depth = identifier();
+    desc.view.maxDepth = 0x1p-26f;
+    CHECK(identifier() != reversed_depth);
+    desc.view.minDepth = 0.0f;
+    desc.view.maxDepth = 1.0f;
+
+    desc.binding.stride = 12;
+    CHECK(identifier() != ordinary);
+    desc.binding.stride = 16;
+    desc.assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    const Uuid strip = identifier();
+    CHECK(strip != ordinary);
+    desc.assembly.primitiveRestartEnable = VK_TRUE;
+    CHECK(identifier() != strip);
+    desc.assembly.primitiveRestartEnable = VK_FALSE;
+    desc.assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    desc.blend_attachment.blendEnable = VK_TRUE;
+    desc.blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    desc.blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    const Uuid blended = identifier();
+    CHECK(blended != ordinary);
+    desc.blend.blendConstants[0] = 0.5f;
+    CHECK(identifier() != blended);
+    desc.blend_attachment.blendEnable = VK_FALSE;
+    CHECK(identifier() == ordinary);
+
+    desc.rasterization.rasterizerDiscardEnable = VK_TRUE;
+    desc.info.stageCount = 1;
+    desc.info.pViewportState = nullptr;
+    desc.info.pMultisampleState = nullptr;
+    desc.info.pColorBlendState = nullptr;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    OK(d.vkCreateGraphicsPipelines(d.handle, VK_NULL_HANDLE, 1, &desc.info, nullptr, &pipeline));
+    const Uuid discarded = properties_identifier(d, pipeline);
+    CHECK(discarded != ordinary && discarded != culled);
+    const VkPipelineInfoKHR info = pipeline_info(pipeline);
+    uint32_t executable_count = 7;
+    OK(d.vkGetPipelineExecutablePropertiesKHR(d.handle, &info, &executable_count, nullptr));
+    CHECK(executable_count == 0);
+    d.vkDestroyPipeline(d.handle, pipeline, nullptr);
+    // The registry rejects a destroyed pipeline even when the output type
+    // is correct.
+    VkPipelinePropertiesIdentifierEXT invalid{VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT};
+    CHECK(d.vkGetPipelinePropertiesEXT(d.handle, &info,
+        reinterpret_cast<VkBaseOutStructure *>(&invalid)) == VK_ERROR_UNKNOWN);
+
+    desc.info.stageCount = 2;
+    desc.info.pViewportState = &desc.viewport;
+    desc.info.pMultisampleState = &desc.multisample;
+    desc.info.pColorBlendState = &desc.blend;
+    desc.rasterization.cullMode = VK_CULL_MODE_BACK_BIT;
+    desc.view.width += 4;
+    CHECK(identifier() == discarded);
+    desc.stages[0].pName = variant_b.vertex_entry;
+    CHECK(identifier() != discarded);
+    return discarded;
 }
 #endif
 
@@ -1530,13 +1689,17 @@ static void test_pipeline_properties()
     const int total = dynamic_state_profile() ? 5 : 4;
     std::printf("dynamic viewport/scissor variant: %s\n", total == 5 ? "tested" : "not offered");
     std::vector<Uuid> first;
+#ifdef OSVGPU_INTROSPECTION_FIXTURE
+    Uuid first_discard;
+#endif
     for (int round = 0; round < 2; ++round) {
         // Second round: another device and new module, layout and pass objects,
         // and the pipelines created in the opposite order.
 #ifdef OSVGPU_INTROSPECTION_FIXTURE
         VkDevice handle = VK_NULL_HANDLE;
-        OK(try_create_device(PROPERTIES, PROPERTIES, true, &handle, true));
-        Device d = load_device(handle, PROPERTIES);
+        const int extensions = fixture::raster_output ? PROPERTIES | EXECUTABLES : PROPERTIES;
+        OK(try_create_device(extensions, extensions, true, &handle, true, fixture::raster_output));
+        Device d = load_device(handle, extensions);
 #else
         Device d = make_device(PROPERTIES, PROPERTIES);
 #endif
@@ -1567,6 +1730,11 @@ static void test_pipeline_properties()
         if (resource_layouts) check_layout_identifiers(o, first[0]);
 #ifdef OSVGPU_INTROSPECTION_FIXTURE
         if (!round) check_depth_identifiers(o, first[0]);
+        if (fixture::raster_output) {
+            const Uuid discard = check_raster_output_identifiers(o);
+            if (round) CHECK(discard == first_discard);
+            else first_discard = discard;
+        }
 #endif
         for (auto pipeline : pipelines) d.vkDestroyPipeline(d.handle, pipeline, nullptr);
         destroy_objects(o);
@@ -2132,6 +2300,7 @@ int main(int argc, char **argv)
         else if (!std::strcmp(argv[i], "--transfer-only"))
             fixture::graphics = fixture::compute = false;
         else if (!std::strcmp(argv[i], "--no-compute")) fixture::compute = false;
+        else if (!std::strcmp(argv[i], "--raster-output")) fixture::raster_output = true;
 #endif
         else positional.push_back(argv[i]);
     }

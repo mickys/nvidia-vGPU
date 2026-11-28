@@ -1,0 +1,22 @@
+; SPIR-V 1.0. Writes (204, 102, 51, 153) / 255 to location 0, for blend tests.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %color Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%pout = OpTypePointer Output %vec
+%color = OpVariable %pout Output
+%r = OpConstant %float 0.8
+%g = OpConstant %float 0.4
+%b = OpConstant %float 0.2
+%a = OpConstant %float 0.6
+%value = OpConstantComposite %vec %r %g %b %a
+%shade = OpFunction %void None %fn
+%label = OpLabel
+OpStore %color %value
+OpReturn
+OpFunctionEnd

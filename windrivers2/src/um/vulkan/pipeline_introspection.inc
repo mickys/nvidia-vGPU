@@ -127,22 +127,73 @@ static void finish_pipeline_identifier(osvgpu_sha256 &hash, uint8_t (&out)[VK_UU
     std::memcpy(out, digest, VK_UUID_SIZE);
 }
 
-// The caller holds sync_lock, so the modules behind `requests` are stable.
-// Covers what selects the compiled pipeline in this profile: both shaders and
-// their entry points, the uniform buffer bindings and push constant ranges of
-// the layout, the baked viewport and scissor (zero when dynamic), which of the
-// two are dynamic, and the vertex stride. The profile admits one fixed render
-// pass shape. `push_layout` is sorted by stage, so the order in which the
-// application declared the ranges does not matter.
+// All supported dynamic topologies are in the triangle class. Baked values
+// for dynamic state do not participate in the identifier.
+static void hash_graphics_input(osvgpu_sha256 &hash, const osvgpu_pipeline_raster &fixed)
+{
+    hash.add32(fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_TOPOLOGY) ? 0 : fixed.topology);
+    hash.add32(fixed.is_dynamic(osvgpu_raster_binding_stride) ? 0 : fixed.stride);
+    hash.add32(fixed.output.restart);
+}
+
+static void hash_graphics_output(osvgpu_sha256 &hash, const osvgpu_pipeline_raster &fixed)
+{
+    const auto &output = fixed.output;
+    const auto &blend = output.blend;
+    hash.add32(fixed.cull_mode);
+    hash.add32(fixed.front_face);
+    hash.add32(output.polygon_mode);
+    hash.add32(blend.colorWriteMask);
+    hash.add32(blend.blendEnable);
+
+    const bool can_blend = blend.blendEnable || fixed.is_dynamic(osvgpu_raster_color_blend_enable);
+    const bool dynamic_equation = fixed.is_dynamic(osvgpu_raster_color_blend_equation);
+    bool constants = false;
+    if (can_blend && !dynamic_equation) {
+        uint32_t equation[6]{};
+        output_blend_equation(blend.colorBlendOp, blend.srcColorBlendFactor,
+            blend.dstColorBlendFactor, false, equation[0], equation[1], equation[2], constants);
+        output_blend_equation(blend.alphaBlendOp, blend.srcAlphaBlendFactor,
+            blend.dstAlphaBlendFactor, true, equation[3], equation[4], equation[5], constants);
+        for (uint32_t value : equation) hash.add32(value);
+    }
+    if ((constants || (can_blend && dynamic_equation)) &&
+        !fixed.is_dynamic(OSVGPU_DYN_BLEND_CONSTANTS))
+        for (float value : output.constants) hash.add32(output_constant_bits(value));
+}
+
+// Bias is read only when the draw can run a depth test. Dynamic
+// declarations are already part of fixed.dynamic, including when binding
+// the pipeline changes which previously recorded values remain defined.
+static void hash_graphics_depth_bias(osvgpu_sha256 &hash, const osvgpu_pipeline_raster &fixed)
+{
+    const bool dynamic_enable = fixed.is_dynamic(OSVGPU_DYN_DEPTH_BIAS_ENABLE);
+    const bool dynamic_factors = fixed.is_dynamic(OSVGPU_DYN_DEPTH_BIAS);
+    const bool nonzero = fixed.depth_bias_constant != 0.0f || fixed.depth_bias_slope != 0.0f ||
+        fixed.depth_bias_clamp != 0.0f;
+    const bool active = dynamic_enable || (fixed.depth_bias_enable && (dynamic_factors || nonzero));
+    hash.add32(active);
+    if (active && !dynamic_factors) {
+        for (float value : {fixed.depth_bias_constant, fixed.depth_bias_slope, fixed.depth_bias_clamp}) {
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            hash.add32(value == 0.0f ? 0 : bits);
+        }
+    }
+}
+
+// The caller holds sync_lock, so the modules behind requests are stable.
 static void identify_graphics_pipeline(const osvgpu_spirv_request (&requests)[2],
     const VkDescriptorSetLayoutBinding (&uniforms)[2], uint32_t uniform_count,
     const osvgpu_graphics_push_layout &push_layout, const osvgpu_wddm_spirv_draw &packet,
     bool dynamic_viewport, bool dynamic_scissor, bool depth_attachment,
-    uint32_t depth_compare, bool depth_write, const osvgpu_pipeline_fragment_state &fragment,
+    uint32_t depth_compare, bool depth_write, bool depth_test, bool dynamic_depth_test, bool dynamic_depth_write,
+    bool dynamic_depth_compare, const osvgpu_pipeline_raster &fixed,
+    const osvgpu_pipeline_fragment_state &fragment,
     uint8_t (&out)[VK_UUID_SIZE])
 {
     osvgpu_sha256 hash;
-    static const char domain[] = "osvgpu graphics pipeline 4";
+    static const char domain[] = "osvgpu graphics pipeline 7";
     hash.add(domain, sizeof(domain));
     for (const auto &request : requests) hash_shader_request(hash, request);
     hash.add32(uniform_count);
@@ -153,12 +204,22 @@ static void identify_graphics_pipeline(const osvgpu_spirv_request (&requests)[2]
     for (uint32_t value : packet.state.scale) hash.add32(value);
     for (uint32_t value : packet.state.offset) hash.add32(value);
     for (uint32_t value : packet.state.scissor) hash.add32(value);
-    hash.add32(packet.state.stride);
+    hash.add32(static_cast<uint32_t>(fixed.dynamic));
+    hash.add32(static_cast<uint32_t>(fixed.dynamic >> 32));
+    hash_graphics_input(hash, fixed);
+    hash.add32(fixed.depth.low);
+    hash.add32(fixed.depth.high);
+    hash_graphics_output(hash, fixed);
     hash.add32(dynamic_viewport);
     hash.add32(dynamic_scissor);
     hash.add32(depth_attachment);
     hash.add32(depth_compare);
     hash.add32(depth_write);
+    hash.add32(depth_test);
+    hash.add32(dynamic_depth_test);
+    hash.add32(dynamic_depth_write);
+    hash.add32(dynamic_depth_compare);
+    if (depth_test || dynamic_depth_test) hash_graphics_depth_bias(hash, fixed);
     hash.add32(fragment.dynamic_discard_rectangles);
     hash.add32(fragment.dynamic_discard_enable);
     hash.add32(fragment.dynamic_discard_mode);
@@ -181,14 +242,8 @@ static void identify_graphics_pipeline(const osvgpu_spirv_request (&requests)[2]
     finish_pipeline_identifier(hash, out);
 }
 
-// The application keeps the layout and the module alive during creation.
-static void identify_compute_pipeline(const VkPipelineLayout_T &layout,
-    const osvgpu_spirv_request &request, uint8_t (&out)[VK_UUID_SIZE])
+static void hash_pipeline_layout(osvgpu_sha256 &hash, const VkPipelineLayout_T &layout)
 {
-    osvgpu_sha256 hash;
-    static const char domain[] = "osvgpu compute pipeline 1";
-    hash.add(domain, sizeof(domain));
-    hash_shader_request(hash, request);
     hash.add32(layout.set_layout_count);
     for (uint32_t i = 0; i < layout.set_layout_count; ++i) {
         const auto &set = layout.set_layouts[i];
@@ -199,6 +254,34 @@ static void identify_compute_pipeline(const VkPipelineLayout_T &layout,
     hash.add32(layout.push_constant_range_count);
     for (uint32_t i = 0; i < layout.push_constant_range_count; ++i)
         hash_push_range(hash, layout.push_constant_ranges[i]);
+}
+
+static void identify_discard_pipeline(const VkPipelineLayout_T &layout,
+    const osvgpu_spirv_request &vertex, const osvgpu_pipeline_raster &fixed,
+    uint8_t (&out)[VK_UUID_SIZE])
+{
+    osvgpu_sha256 hash;
+    static const char domain[] = "osvgpu graphics discard pipeline 1";
+    hash.add(domain, sizeof(domain));
+    hash_shader_request(hash, vertex);
+    hash.add32(layout.flags);
+    hash_pipeline_layout(hash, layout);
+    hash.add32(fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_TOPOLOGY));
+    hash.add32(fixed.is_dynamic(osvgpu_raster_binding_stride));
+    hash.add32(fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_RESTART_ENABLE));
+    hash_graphics_input(hash, fixed);
+    finish_pipeline_identifier(hash, out);
+}
+
+// The application keeps the layout and the module alive during creation.
+static void identify_compute_pipeline(const VkPipelineLayout_T &layout,
+    const osvgpu_spirv_request &request, uint8_t (&out)[VK_UUID_SIZE])
+{
+    osvgpu_sha256 hash;
+    static const char domain[] = "osvgpu compute pipeline 1";
+    hash.add(domain, sizeof(domain));
+    hash_shader_request(hash, request);
+    hash_pipeline_layout(hash, layout);
     finish_pipeline_identifier(hash, out);
 }
 
@@ -404,7 +487,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_pipeline_properties(VkDevice device,
     VkResult result = VK_ERROR_UNKNOWN;
     AcquireSRWLockShared(&device->sync_lock);
     const VkPipeline pipeline = find_queryable_pipeline(device, info->pipeline);
-    if (pipeline && pipeline->introspection.executable_count) {
+    // Static discard has an identifier even though it has no executables.
+    if (pipeline) {
         std::memcpy(properties->pipelineIdentifier, pipeline->introspection.identifier,
             VK_UUID_SIZE);
         result = VK_SUCCESS;

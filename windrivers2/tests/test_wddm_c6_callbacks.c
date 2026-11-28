@@ -1451,6 +1451,33 @@ static void spirv_draw(void)
         if (p->dma[i] == (0x80000000u | (0x21u << 16) | (0x2490u >> 2)))
             bound_fragment_uniform = TRUE;
     CHECK(bound_fragment_uniform);
+    struct osvgpu_wddm_spirv_depth_bias_draw biased_draw = {
+        .draw = {.depth = depth_draw}, .bias = {0x40000000u, 0x3fc00000u, 0},
+    };
+    biased_draw.draw.depth.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW;
+    biased_draw.draw.depth.draw.size = sizeof(biased_draw);
+    depth_args = args;
+    depth_args.pCommand = &biased_draw;
+    depth_args.CommandLength = sizeof(biased_draw);
+    depth_args.pAllocationList = depth_refs;
+    depth_args.AllocationListSize = RTL_NUMBER_OF(depth_refs);
+    twod_status = STATUS_DEVICE_NOT_READY;
+    check_render_failure(&depth_args, STATUS_DEVICE_NOT_READY);
+    twod_status = STATUS_SUCCESS;
+    CHECK(osvgpu_wddm_render_clear(&context, &depth_args) == STATUS_SUCCESS);
+    BOOL programmed_bias = FALSE;
+    const size_t bias_words = p->private.dma_bytes / sizeof(p->dma[0]);
+    for (size_t i = 0; i + 1 < bias_words; ++i)
+        if (p->dma[i] == (0x20010000u | (0x15bcu >> 2)) && p->dma[i + 1] == 0x40000000u)
+            programmed_bias = TRUE;
+    CHECK(programmed_bias);
+    biased_draw.bias.constant = 0x7fc00000u;
+    depth_args = args;
+    depth_args.pCommand = &biased_draw;
+    depth_args.CommandLength = sizeof(biased_draw);
+    depth_args.pAllocationList = depth_refs;
+    depth_args.AllocationListSize = RTL_NUMBER_OF(depth_refs);
+    check_render_failure(&depth_args, STATUS_INVALID_PARAMETER);
 
     struct osvgpu_wddm_spirv_depth_clear depth_clear = {
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(depth_clear),

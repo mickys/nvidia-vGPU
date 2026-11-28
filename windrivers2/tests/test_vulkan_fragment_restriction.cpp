@@ -23,6 +23,14 @@
 //     --require-graphics).
 //   test_vulkan_fragment_restriction_fixture.exe
 //       [--profile=full|depth|transfer|no-attachment] [--only=<group>]
+//       [--output-state] [--depth-state=test|write|compare] [--no-depth-bias]
+//     The depth-bias groups check the packet each D16 draw sends; the fake GPU
+//     has no depth buffer, so none of them shows the effect of an offset.
+//     --no-depth-bias is a miniport without the depth bias capability; it takes
+//     the group depth-bias-unavailable.
+//     --output-state also reports the raster and output state capabilities, so
+//     that D16 runs on a device that has them. Use it with the depth groups:
+//     the fake GPU does not execute raster or output state packets.
 //     (-DOSVGPU_FRAGMENT_RESTRICTION_FIXTURE) links the ICD with a fake WDDM
 //     backend. The shader compiler is the real one: its DLLs must be beside
 //     the program. The fake GPU clears and rasterizes what the ICD's packets
@@ -86,6 +94,8 @@ extern "C" void WINAPI osvgpu_vulkan_set_discovery_backend(VkInstance,
 namespace fixture {
 static const LUID luid{0x1234, 0};
 static std::string profile = "full";
+static bool output_state = false;
+static std::string depth_state;
 static unsigned char command_buffer[4096];
 static D3DDDI_ALLOCATIONLIST allocation_list[16];
 struct Allocation { unsigned char *backing; UINT bytes, width, height, pitch; };
@@ -94,6 +104,9 @@ static D3DKMT_HANDLE next_allocation = 100;
 static std::vector<SeenDraw> draws;
 static unsigned depth_clears;
 static unsigned depth_draws;
+static bool depth_bias_capable = true;
+struct SeenDepth { uint32_t first, compare, write, operation, constant, slope, clamp; };
+static std::vector<SeenDepth> depth_packets;
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 {
@@ -119,6 +132,12 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         if (profile == "depth")
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW |
                 OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT;
+        if (profile == "depth" && depth_bias_capable)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS;
+        if (output_state)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM |
+                OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE |
+                OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE;
     }
     return STATUS_SUCCESS;
 }
@@ -273,26 +292,40 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
             args->AllocationCount != 1 || !allocation_list[0].WriteOperation)
             return STATUS_INVALID_PARAMETER;
         ++depth_clears;
-    } else if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW) {
-        osvgpu_wddm_spirv_depth_draw packet{};
-        std::memcpy(&packet, command_buffer, sizeof(packet));
-        if (profile != "depth" || args->CommandLength != sizeof(packet) ||
+    } else if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
+               header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW) {
+        // The biased packet starts with the unbiased one.
+        const bool biased = header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW;
+        osvgpu_wddm_spirv_depth_bias_draw wide{};
+        const size_t bytes = biased ? sizeof(wide) : sizeof(wide.draw.depth);
+        if (args->CommandLength != bytes) return STATUS_INVALID_PARAMETER;
+        std::memcpy(&wide, command_buffer, bytes);
+        const osvgpu_wddm_spirv_depth_draw &packet = wide.draw.depth;
+        const osvgpu_spirv_uniform_binding unused[2]{};
+        if (profile != "depth" || packet.draw.size != bytes ||
+            (biased && (!depth_bias_capable || !osvgpu_spirv_depth_bias_present(&wide.bias) ||
+                std::memcmp(wide.draw.uniform, unused, sizeof(unused)))) ||
             args->AllocationCount != 6 || packet.instances != 1 ||
-            packet.draw.state.vertex_count != 3 || packet.compare != VK_COMPARE_OP_ALWAYS + 1 ||
-            !packet.depth_write || !allocation_list[4].WriteOperation ||
+            packet.draw.state.vertex_count != 3 || packet.depth_write > 1 ||
+            (packet.compare != VK_COMPARE_OP_ALWAYS + 1 && packet.compare != VK_COMPARE_OP_NEVER + 1) ||
+            bool(packet.depth_write) != bool(allocation_list[4].WriteOperation) ||
             !allocation_list[5].WriteOperation)
             return STATUS_INVALID_PARAMETER;
-        // Compare ALWAYS makes the color rasterizer applicable to this test.
-        // The real depth packet stages color through ref 0 and copies back to ref 5.
-        const auto tiled = allocation_list[0];
-        allocation_list[0] = allocation_list[5];
-        osvgpu_wddm_spirv_indexed_pass work{};
-        work.pass.draw = packet.draw;
-        work.pass.instances = packet.instances;
-        const bool ok = attachment_work(work, 4);
-        allocation_list[0] = tiled;
-        if (!ok) return STATUS_INVALID_PARAMETER;
+        depth_packets.push_back({packet.draw.state.first_vertex, packet.compare, packet.depth_write,
+            header[3], wide.bias.constant, wide.bias.slope, wide.bias.clamp});
         ++depth_draws;
+        if (packet.compare == VK_COMPARE_OP_ALWAYS + 1) {
+            // Compare ALWAYS makes the color rasterizer applicable to this test.
+            // The real depth packet stages color through ref 0 and copies back to ref 5.
+            const auto tiled = allocation_list[0];
+            allocation_list[0] = allocation_list[5];
+            osvgpu_wddm_spirv_indexed_pass work{};
+            work.pass.draw = packet.draw;
+            work.pass.instances = packet.instances;
+            const bool ok = attachment_work(work, 4);
+            allocation_list[0] = tiled;
+            if (!ok) return STATUS_INVALID_PARAMETER;
+        }
     } else {
         std::printf("fake GPU: unexpected operation %u\n", header[3]);
         return STATUS_INVALID_PARAMETER;
@@ -549,6 +582,10 @@ struct PipelineOptions {
     VkRect2D scissor{{0, 0}, {WIDTH, HEIGHT}};
     VkViewport viewport{0, 0, WIDTH, HEIGHT, 0, 1};
     VkColorComponentFlags write_mask = 15;
+    VkBool32 depth_test = VK_TRUE, depth_write = VK_TRUE;
+    VkCompareOp depth_compare = VK_COMPARE_OP_ALWAYS;
+    VkBool32 depth_bias = VK_FALSE;
+    float bias_constant = 0, bias_clamp = 0, bias_slope = 0;
 };
 
 static VkResult try_pipeline(const Scene &scene, const PipelineOptions &options,
@@ -582,6 +619,10 @@ static VkResult try_pipeline(const Scene &scene, const PipelineOptions &options,
     VkPipelineRasterizationStateCreateInfo rasterization{
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rasterization.lineWidth = 1.0f;
+    rasterization.depthBiasEnable = options.depth_bias;
+    rasterization.depthBiasConstantFactor = options.bias_constant;
+    rasterization.depthBiasClamp = options.bias_clamp;
+    rasterization.depthBiasSlopeFactor = options.bias_slope;
     VkPipelineMultisampleStateCreateInfo multisample{
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -609,8 +650,9 @@ static VkResult try_pipeline(const Scene &scene, const PipelineOptions &options,
     info.pColorBlendState = &blend;
     VkPipelineDepthStencilStateCreateInfo depth{
         VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE;
-    depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    depth.depthTestEnable = options.depth_test;
+    depth.depthWriteEnable = options.depth_write;
+    depth.depthCompareOp = options.depth_compare;
     info.pDepthStencilState = scene.depth_image ? &depth : nullptr;
     info.pDynamicState = options.dynamic.empty() ? nullptr : &dynamic;
     info.layout = scene.layout;
@@ -2299,6 +2341,8 @@ static VkResult try_device_on(VkPhysicalDevice target, uint32_t extensions, cons
     for (int i = 0; i < 3; ++i)
         if (extensions & (1u << i)) names.push_back(extension_names[i]);
     if (extensions & 8u) names.push_back(VK_EXT_MULTI_DRAW_EXTENSION_NAME);
+    if (extensions & 16u) names.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    if (extensions & 32u) names.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = family;
@@ -2699,6 +2743,7 @@ static void test_depth_restrictions(Scene &scene, bool multi)
     const auto pipeline = pipeline_for(scene, options);
     const auto clears = fixture::depth_clears;
     const auto draws = fixture::depth_draws;
+    fixture::depth_packets.clear();
     Step visible = discard_step(0, EXCLUSIVE, {middle});
     visible.channels = options.write_mask;
     Step second = discard_step(1, EXCLUSIVE, {middle});
@@ -2730,6 +2775,10 @@ static void test_depth_restrictions(Scene &scene, bool multi)
     CHECK(fixture::depth_clears == clears + 1);
     const unsigned packets = multi ? 8 : 4;
     CHECK(fixture::depth_draws == draws + packets);
+    for (const auto &packet : fixture::depth_packets) {
+        CHECK(packet.compare == VK_COMPARE_OP_ALWAYS + 1);
+        CHECK(packet.write == 1);
+    }
     PACKET_COUNT(packets);
     for (unsigned i = 0; i < packets; ++i) {
         const auto &draw = fixture::draws[i];
@@ -2752,6 +2801,539 @@ static void test_depth_direct(Scene &scene)
 static void test_depth_multi(Scene &scene)
 {
     test_depth_restrictions(scene, true);
+}
+
+static void test_dynamic_depth(Scene &scene, PFN_vkCmdDrawMultiEXT multi,
+    PFN_vkCmdDrawIndirect indirect)
+{
+    const auto set_test = reinterpret_cast<PFN_vkCmdSetDepthTestEnableEXT>(
+        vkGetDeviceProcAddr(device, "vkCmdSetDepthTestEnableEXT"));
+    const auto set_write = reinterpret_cast<PFN_vkCmdSetDepthWriteEnableEXT>(
+        vkGetDeviceProcAddr(device, "vkCmdSetDepthWriteEnableEXT"));
+    const auto set_compare = reinterpret_cast<PFN_vkCmdSetDepthCompareOpEXT>(
+        vkGetDeviceProcAddr(device, "vkCmdSetDepthCompareOpEXT"));
+    CHECK(set_test && set_write && set_compare);
+    HostBuffer arguments;
+    if (indirect) {
+        const VkDrawIndirectCommand commands[] = {
+            {LAYER_VERTICES, 1, 0, 0}, {LAYER_VERTICES, 1, LAYER_VERTICES, 0}};
+        arguments = create_buffer(sizeof(commands), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        std::memcpy(arguments.mapped, commands, sizeof(commands));
+    }
+    unsigned cases = 0;
+    for (VkDynamicState state : {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT,
+            VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT}) {
+        const char *name = state == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT ? "test" :
+            state == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT ? "write" : "compare";
+        if (!fixture::depth_state.empty() && fixture::depth_state != name) continue;
+        PipelineOptions options;
+        options.dynamic = {state};
+        if (state == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT) options.depth_test = VK_FALSE;
+        if (state == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT) options.depth_write = VK_FALSE;
+        if (state == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT) options.depth_compare = VK_COMPARE_OP_NEVER;
+        const auto pipeline = pipeline_for(scene, options);
+        fixture::depth_packets.clear();
+        const char *label = state == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT ? "dynamic depth test" :
+            state == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT ? "dynamic depth write" : "dynamic depth compare";
+        const bool disables_depth = state == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT;
+        const bool rejects_second = state == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
+        const unsigned draws_per_call = multi ? 2 : 1;
+        std::printf("D16 %s (%s)\n", label, multi ? "multi" : indirect ? "indirect" : "direct");
+        run(scene, label, [&] {
+            begin_pass(scene);
+            bind(scene, pipeline);
+            for (uint32_t layer = 0; layer < 2; ++layer) {
+                if (state == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT) set_test(scene.cmd, layer == 0);
+                if (state == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT) set_write(scene.cmd, layer == 0);
+                if (state == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT)
+                    set_compare(scene.cmd, layer == 0 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_NEVER);
+                if (multi) {
+                    const VkMultiDrawInfoEXT entries[] = {
+                        {layer * LAYER_VERTICES, LAYER_VERTICES}, {layer * LAYER_VERTICES, LAYER_VERTICES}};
+                    multi(scene.cmd, draws_per_call, entries, 1, 0, sizeof(entries[0]));
+                } else if (indirect) {
+                    indirect(scene.cmd, arguments.buffer, layer * sizeof(VkDrawIndirectCommand), 1, 0);
+                } else {
+                    draw(scene, layer);
+                }
+            }
+            vkCmdEndRenderPass(scene.cmd);
+        }, {draw_step(0), rejects_second ? hidden_step(1) : draw_step(1)}, __LINE__);
+        const unsigned packets_per_layer = 2 * draws_per_call;
+        CHECK(fixture::depth_packets.size() == packets_per_layer * (disables_depth ? 1 : 2));
+        PACKET_COUNT(packets_per_layer + (rejects_second ? 0u :
+            disables_depth ? draws_per_call : packets_per_layer));
+        for (unsigned i = 0; i < fixture::depth_packets.size(); ++i) {
+            const auto &packet = fixture::depth_packets[i];
+            const bool second = i >= packets_per_layer;
+            CHECK(packet.first == (second ? LAYER_VERTICES : 0) + (i % 2) * 3);
+            CHECK(packet.compare == (second && rejects_second ? VK_COMPARE_OP_NEVER : VK_COMPARE_OP_ALWAYS) + 1u);
+            CHECK(packet.write == !(second && state == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT));
+        }
+        std::printf("PASS D16 %s\n", label);
+        ++cases;
+    }
+    CHECK(cases);
+    if (indirect) destroy_buffer(arguments);
+}
+
+static void test_dynamic_depth_direct(Scene &scene) { test_dynamic_depth(scene, nullptr, nullptr); }
+
+static void test_dynamic_depth_multi(Scene &scene)
+{
+    const auto multi = reinterpret_cast<PFN_vkCmdDrawMultiEXT>(
+        vkGetDeviceProcAddr(device, "vkCmdDrawMultiEXT"));
+    CHECK(multi);
+    test_dynamic_depth(scene, multi, nullptr);
+}
+
+static void test_dynamic_depth_indirect(Scene &scene)
+{
+    const auto indirect = reinterpret_cast<PFN_vkCmdDrawIndirect>(
+        vkGetDeviceProcAddr(device, "vkCmdDrawIndirect"));
+    CHECK(indirect);
+    test_dynamic_depth(scene, nullptr, indirect);
+}
+// ---------------------------------------------------------------------------
+// D16 depth bias. The fake GPU has no depth buffer, so these tests check what
+// each draw's packet carries: its operation and the factors' bits.
+
+// The offset a recorded draw must be sent with. Two zeros: no offset.
+struct BiasDraw { int layer; float constant, slope; };
+
+static uint32_t float_bits(float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+// Each draw is one triangle per packet, "calls" times in order.
+static void check_bias_packets(const std::vector<BiasDraw> &draws, unsigned calls, int line)
+{
+    const unsigned per_draw = 2 * calls;
+    if (fixture::depth_packets.size() != draws.size() * per_draw) {
+        std::printf("FAIL line %d: %u depth packets, expected %u\n", line,
+            unsigned(fixture::depth_packets.size()), unsigned(draws.size() * per_draw));
+        std::exit(1);
+    }
+    for (unsigned i = 0; i < fixture::depth_packets.size(); ++i) {
+        const auto &seen = fixture::depth_packets[i];
+        const BiasDraw &draw = draws[i / per_draw];
+        const bool biased = draw.constant != 0 || draw.slope != 0;
+        const uint32_t operation = biased ? OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW :
+            OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW;
+        const uint32_t constant = biased ? float_bits(draw.constant) : 0;
+        const uint32_t slope = biased ? float_bits(draw.slope) : 0;
+        if (seen.first != uint32_t(draw.layer * LAYER_VERTICES) + (i % 2) * 3 ||
+            seen.compare != VK_COMPARE_OP_ALWAYS + 1 || seen.write != 1 ||
+            seen.operation != operation || seen.constant != constant || seen.slope != slope ||
+            seen.clamp != 0) {
+            std::printf("FAIL line %d: draw %u packet %u: first %u operation %u constant %08x "
+                "slope %08x clamp %08x, expected operation %u constant %08x slope %08x\n", line,
+                i / per_draw, i % per_draw, seen.first, seen.operation, seen.constant,
+                seen.slope, seen.clamp, operation, constant, slope);
+            std::exit(1);
+        }
+    }
+}
+#define BIAS_PACKETS(draws, calls) check_bias_packets((draws), (calls), __LINE__)
+
+static std::vector<Step> bias_steps(const std::vector<BiasDraw> &draws)
+{
+    std::vector<Step> steps;
+    for (const BiasDraw &item : draws) steps.push_back(draw_step(item.layer));
+    return steps;
+}
+
+static PipelineOptions bias_options(VkBool32 enable, float constant, float slope,
+    float clamp = 0, std::vector<VkDynamicState> dynamic = {})
+{
+    PipelineOptions options;
+    options.depth_bias = enable;
+    options.bias_constant = constant;
+    options.bias_slope = slope;
+    options.bias_clamp = clamp;
+    options.dynamic = dynamic;
+    return options;
+}
+
+// Static enable and factors, on a device with or without raster and output state.
+static void test_depth_bias_static(Scene &scene)
+{
+    const float nan = std::nanf("");
+    const auto biased = pipeline_for(scene, bias_options(VK_TRUE, 2.0f, 1.5f));
+    // A disabled bias ignores its factors, legal or not.
+    const auto disabled = pipeline_for(scene, bias_options(VK_FALSE, 7.0f, 7.0f, 3.0f));
+    const auto disabled_nan = pipeline_for(scene, bias_options(VK_FALSE, nan, nan, nan));
+    const auto constant = pipeline_for(scene, bias_options(VK_TRUE, -4.5f, 0.0f));
+    const auto slope = pipeline_for(scene, bias_options(VK_TRUE, 0.0f, -0.25f));
+    const auto zero = pipeline_for(scene, bias_options(VK_TRUE, -0.0f, 0.0f, -0.0f));
+    const auto limit = pipeline_for(scene, bias_options(VK_TRUE, -2147483648.0f, 0.0f));
+    const VkPipeline order[] = {biased, disabled, constant, zero, slope, disabled_nan, limit,
+        biased};
+    const std::vector<BiasDraw> expected = {{0, 2.0f, 1.5f}, {1, 0, 0}, {2, -4.5f, 0.0f},
+        {3, 0, 0}, {0, 0.0f, -0.25f}, {1, 0, 0}, {2, -2147483648.0f, 0.0f}, {3, 2.0f, 1.5f}};
+    fixture::depth_packets.clear();
+    run(scene, "static depth bias", [&] {
+        begin_pass(scene);
+        for (unsigned i = 0; i < expected.size(); ++i) {
+            bind(scene, order[i]);
+            draw(scene, expected[i].layer);
+        }
+        vkCmdEndRenderPass(scene.cmd);
+    }, bias_steps(expected), __LINE__);
+    BIAS_PACKETS(expected, 1);
+    std::printf("PASS D16 static depth bias (%u packets)\n",
+        unsigned(fixture::depth_packets.size()));
+
+    // Without the depth test nothing reads the offset: the color-only packet.
+    auto untested = bias_options(VK_TRUE, 2.0f, 1.5f, 1.0f);
+    untested.depth_test = VK_FALSE;
+    const auto no_test = pipeline_for(scene, untested);
+    fixture::depth_packets.clear();
+    run(scene, "static depth bias without the depth test", [&] {
+        begin_pass(scene);
+        bind(scene, no_test);
+        draw(scene, 1);
+        vkCmdEndRenderPass(scene.cmd);
+    }, {draw_step(1)}, __LINE__);
+    CHECK(fixture::depth_packets.empty());
+    PACKET_COUNT(1);
+    std::printf("PASS D16 depth bias without the depth test\n");
+}
+
+struct BiasCommands {
+    PFN_vkCmdSetDepthBias factors;
+    PFN_vkCmdSetDepthBiasEnableEXT enable;
+};
+
+static BiasCommands bias_commands()
+{
+    BiasCommands commands{
+        reinterpret_cast<PFN_vkCmdSetDepthBias>(vkGetDeviceProcAddr(device, "vkCmdSetDepthBias")),
+        reinterpret_cast<PFN_vkCmdSetDepthBiasEnableEXT>(
+            vkGetDeviceProcAddr(device, "vkCmdSetDepthBiasEnableEXT"))};
+    CHECK(commands.factors && commands.enable);
+    return commands;
+}
+
+// One command buffer. Each draw keeps the state at its own record time, through
+// later setters and binds of pipelines that make some of it static.
+static void test_depth_bias_dynamic(Scene &scene, PFN_vkCmdDrawMultiEXT multi,
+    PFN_vkCmdDrawIndirect indirect)
+{
+    const BiasCommands set = bias_commands();
+    HostBuffer arguments;
+    if (indirect) {
+        VkDrawIndirectCommand commands[LAYERS];
+        for (uint32_t layer = 0; layer < LAYERS; ++layer)
+            commands[layer] = {LAYER_VERTICES, 1, layer * LAYER_VERTICES, 0};
+        arguments = create_buffer(sizeof(commands), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        std::memcpy(arguments.mapped, commands, sizeof(commands));
+    }
+    const unsigned calls = multi ? 2 : 1;
+    // Static values of a dynamic state are ignored, even ones no draw could use.
+    const auto both = pipeline_for(scene, bias_options(VK_FALSE, 99.0f, 99.0f, 5.0f,
+        {VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT}));
+    const auto factors = pipeline_for(scene, bias_options(VK_TRUE, 99.0f, 99.0f, 5.0f,
+        {VK_DYNAMIC_STATE_DEPTH_BIAS}));
+    const auto enable = pipeline_for(scene, bias_options(VK_FALSE, 3.0f, 0.5f, 0.0f,
+        {VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT}));
+    std::vector<BiasDraw> expected;
+    const auto emit = [&](int layer, float constant, float slope) {
+        if (multi) {
+            const VkMultiDrawInfoEXT entries[] = {
+                {uint32_t(layer) * LAYER_VERTICES, LAYER_VERTICES},
+                {uint32_t(layer) * LAYER_VERTICES, LAYER_VERTICES}};
+            multi(scene.cmd, calls, entries, 1, 0, sizeof(entries[0]));
+        } else if (indirect) {
+            indirect(scene.cmd, arguments.buffer, layer * sizeof(VkDrawIndirectCommand), 1, 0);
+        } else {
+            draw(scene, layer);
+        }
+        expected.push_back({layer, constant, slope});
+    };
+    begin_commands(scene);
+    begin_pass(scene);
+    bind(scene, both);
+    set.enable(scene.cmd, VK_TRUE);
+    set.factors(scene.cmd, 2.0f, 0.0f, 1.5f);
+    emit(0, 2.0f, 1.5f);
+    set.factors(scene.cmd, -4.0f, 0.0f, -0.25f);
+    emit(1, -4.0f, -0.25f);
+    set.enable(scene.cmd, VK_FALSE);
+    emit(0, 0, 0);
+    set.enable(scene.cmd, VK_TRUE); // The factors survived the disabled draw.
+    emit(1, -4.0f, -0.25f);
+    set.factors(scene.cmd, 0.0f, 0.0f, -0.0f);
+    emit(2, 0, 0);
+    set.factors(scene.cmd, 0.0f, 0.0f, 8.0f);
+    emit(3, 0.0f, 8.0f);
+    set.factors(scene.cmd, 5.0f, 0.0f, 0.0f);
+    bind(scene, factors); // Static enable; the dynamic factors stay set.
+    emit(0, 5.0f, 0.0f);
+    set.factors(scene.cmd, 6.0f, 0.0f, 7.0f);
+    emit(1, 6.0f, 7.0f);
+    bind(scene, enable); // Static factors; a static enable left this one unset.
+    set.enable(scene.cmd, VK_TRUE);
+    emit(2, 3.0f, 0.5f);
+    set.enable(scene.cmd, VK_FALSE);
+    emit(3, 0, 0);
+    bind(scene, both); // The static factors made the dynamic ones undefined.
+    set.enable(scene.cmd, VK_TRUE);
+    set.factors(scene.cmd, 1.0f, 0.0f, 2.0f);
+    emit(0, 1.0f, 2.0f);
+    // No draw consumes these.
+    set.factors(scene.cmd, 123.0f, 0.0f, 123.0f);
+    set.enable(scene.cmd, VK_FALSE);
+    vkCmdEndRenderPass(scene.cmd);
+    end_commands(scene);
+    // Pipeline destruction aside, a second submission replays the same state.
+    for (int submission = 0; submission < 2; ++submission) {
+        fixture::depth_packets.clear();
+        submit(scene);
+        check_image(scene, bias_steps(expected), "dynamic depth bias", __LINE__);
+        BIAS_PACKETS(expected, calls);
+    }
+    std::printf("PASS D16 dynamic depth bias (%s, %u draws, %u packets, 2 submissions)\n",
+        multi ? "multi" : indirect ? "indirect" : "direct", unsigned(expected.size()),
+        unsigned(fixture::depth_packets.size()));
+    if (indirect) destroy_buffer(arguments);
+}
+
+static void test_depth_bias_direct(Scene &scene) { test_depth_bias_dynamic(scene, nullptr, nullptr); }
+
+static void test_depth_bias_multi(Scene &scene)
+{
+    const auto multi = reinterpret_cast<PFN_vkCmdDrawMultiEXT>(
+        vkGetDeviceProcAddr(device, "vkCmdDrawMultiEXT"));
+    CHECK(multi);
+    test_depth_bias_dynamic(scene, multi, nullptr);
+}
+
+static void test_depth_bias_indirect(Scene &scene)
+{
+    const auto indirect = reinterpret_cast<PFN_vkCmdDrawIndirect>(
+        vkGetDeviceProcAddr(device, "vkCmdDrawIndirect"));
+    CHECK(indirect);
+    test_depth_bias_dynamic(scene, nullptr, indirect);
+}
+
+// This driver's policy for state a biased draw cannot be given.
+static void test_depth_bias_rejections(Scene &scene)
+{
+    const BiasCommands set = bias_commands();
+    const auto both = pipeline_for(scene, bias_options(VK_FALSE, 0, 0, 0,
+        {VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT}));
+    const auto factors = pipeline_for(scene, bias_options(VK_TRUE, 1.0f, 1.0f, 0,
+        {VK_DYNAMIC_STATE_DEPTH_BIAS}));
+    const auto fixed = pipeline_for(scene, bias_options(VK_FALSE, 0, 0));
+    unsigned refused = 0;
+    const auto refuse = [&](const char *label, VkPipeline pipeline, auto state, int line) {
+        rejected(scene, label, [&] {
+            begin_pass(scene);
+            bind(scene, pipeline);
+            state();
+            draw(scene, 0);
+            vkCmdEndRenderPass(scene.cmd);
+        }, line);
+        ++refused;
+    };
+    refuse("unset factors, static enable", factors, [] {}, __LINE__);
+    refuse("unset enable", both, [&] { set.factors(scene.cmd, 1, 0, 1); }, __LINE__);
+    refuse("unset factors, dynamic enable", both,
+        [&] { set.enable(scene.cmd, VK_TRUE); }, __LINE__);
+    const float inf = HUGE_VALF, nan = std::nanf("");
+    // Each of constant, clamp and slope, in vkCmdSetDepthBias order.
+    const float values[][3] = {{1, 0.5f, 1}, {1, -0.5f, 0}, {0, 0.5f, 0},
+        {3.0e9f, 0, 0}, {-3.0e9f, 0, 1}, {nan, 0, 0}, {0, nan, 0}, {0, 0, inf}};
+    for (const auto &v : values) {
+        refuse("dynamic value", both, [&] {
+            set.enable(scene.cmd, VK_TRUE);
+            set.factors(scene.cmd, v[0], v[1], v[2]);
+        }, __LINE__);
+        const auto pipeline = pipeline_for(scene, bias_options(VK_TRUE, v[0], v[2], v[1]));
+        refuse("static value", pipeline, [] {}, __LINE__);
+    }
+    refuse("factors stale after a static pipeline", both, [&] {
+        set.enable(scene.cmd, VK_TRUE);
+        set.factors(scene.cmd, 1, 0, 1);
+        bind(scene, fixed);
+        bind(scene, both);
+        set.enable(scene.cmd, VK_TRUE);
+    }, __LINE__);
+
+    // Controls: a disabled draw needs no factors and reads none.
+    const std::vector<BiasDraw> expected = {{0, 0, 0}, {1, 0, 0}};
+    fixture::depth_packets.clear();
+    run(scene, "disabled bias needs no factors", [&] {
+        begin_pass(scene);
+        bind(scene, both);
+        set.enable(scene.cmd, VK_FALSE);
+        draw(scene, 0);
+        set.factors(scene.cmd, 3.0e9f, 1.0f, 1.0f);
+        draw(scene, 1);
+        vkCmdEndRenderPass(scene.cmd);
+    }, bias_steps(expected), __LINE__);
+    BIAS_PACKETS(expected, 1);
+    std::printf("PASS D16 depth bias policy (%u refusals, 2 disabled controls)\n", refused);
+}
+
+// A miniport without the capability: no offset is ever dropped silently.
+static void test_depth_bias_unavailable(Scene &scene)
+{
+    CHECK(!fixture::depth_bias_capable);
+    if (!fixture::output_state) {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        CHECK(try_pipeline(scene, bias_options(VK_TRUE, 2.0f, 1.5f), &pipeline) ==
+            VK_ERROR_FEATURE_NOT_PRESENT && !pipeline);
+        const std::vector<BiasDraw> expected = {{1, 0, 0}};
+        const auto disabled = pipeline_for(scene, bias_options(VK_FALSE, 2.0f, 1.5f));
+        fixture::depth_packets.clear();
+        run(scene, "disabled bias without the capability", [&] {
+            begin_pass(scene);
+            bind(scene, disabled);
+            draw(scene, 1);
+            vkCmdEndRenderPass(scene.cmd);
+        }, bias_steps(expected), __LINE__);
+        BIAS_PACKETS(expected, 1);
+        std::printf("PASS D16 depth bias unavailable: static enable refused at creation\n");
+        return;
+    }
+    const BiasCommands set = bias_commands();
+    const auto biased = pipeline_for(scene, bias_options(VK_TRUE, 2.0f, 1.5f));
+    const auto zero = pipeline_for(scene, bias_options(VK_TRUE, 0, 0));
+    const auto both = pipeline_for(scene, bias_options(VK_FALSE, 0, 0, 0,
+        {VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT}));
+    fixture::depth_packets.clear();
+    const auto sent = fixture::depth_draws;
+    REJECTED("static offset without the capability", [&] {
+        begin_pass(scene);
+        bind(scene, biased);
+        draw(scene, 0);
+        vkCmdEndRenderPass(scene.cmd);
+    });
+    REJECTED("dynamic offset without the capability", [&] {
+        begin_pass(scene);
+        bind(scene, both);
+        set.enable(scene.cmd, VK_TRUE);
+        set.factors(scene.cmd, 0, 0, 1);
+        draw(scene, 0);
+        vkCmdEndRenderPass(scene.cmd);
+    });
+    CHECK(fixture::depth_draws == sent);
+    const std::vector<BiasDraw> expected = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}};
+    run(scene, "no offset without the capability", [&] {
+        begin_pass(scene);
+        bind(scene, zero);
+        draw(scene, 0);
+        bind(scene, both);
+        set.enable(scene.cmd, VK_FALSE);
+        set.factors(scene.cmd, 4, 0, 4);
+        draw(scene, 1);
+        set.enable(scene.cmd, VK_TRUE);
+        set.factors(scene.cmd, 0, 0, 0);
+        draw(scene, 2);
+        vkCmdEndRenderPass(scene.cmd);
+    }, bias_steps(expected), __LINE__);
+    BIAS_PACKETS(expected, 1);
+    std::printf("PASS D16 depth bias unavailable: offsets refused, unbiased draws unchanged\n");
+}
+
+// The user-mode packet builder: layout and reference list with uniforms, which
+// the scenes above do not use.
+namespace wire {
+static unsigned char commands[512], sent[512];
+static D3DDDI_ALLOCATIONLIST references[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
+static UINT bytes, count, renders;
+static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
+{
+    ++renders;
+    bytes = args->CommandLength;
+    count = args->AllocationCount;
+    std::memcpy(sent, commands, bytes);
+    args->pNewCommandBuffer = commands;
+    args->NewCommandBufferSize = sizeof(commands);
+    args->pNewAllocationList = references;
+    args->NewAllocationListSize = OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS;
+    return STATUS_SUCCESS;
+}
+}
+
+static void test_depth_bias_wire()
+{
+    osvgpu_wddm_calls calls{};
+    calls.render = wire::render;
+    calls.signal = fixture::signal;
+    osvgpu_wddm_probe_state state{};
+    state.context = 33;
+    state.command_buffer = wire::commands;
+    state.command_buffer_bytes = sizeof(wire::commands);
+    state.allocation_list = wire::references;
+    state.allocation_list_size = OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS;
+    state.spirv_depth_draw = state.spirv_depth_uniform_draw = state.spirv_depth_bias = true;
+    const osvgpu_spirv_depth_bias none{}, offset{float_bits(2), float_bits(-1), 0},
+        negative_zero{0x80000000u, 0x80000000u, 0};
+    unsigned cases = 0;
+    for (const bool biased : {false, true}) {
+        // No uniforms, one buffer for both stages, two buffers.
+        for (int uniforms = 0; uniforms < 3; ++uniforms) {
+            for (uint32_t write = 0; write < 2; ++write) {
+                osvgpu_wddm_spirv_depth_draw packet{};
+                packet.instances = 1;
+                packet.compare = 2;
+                packet.depth_write = write;
+                const osvgpu_spirv_uniform_binding bindings[2] = {{0, 1, 0, 16}, {0, 2, 256, 32}};
+                const D3DKMT_HANDLE buffers[2] = {7, uniforms == 1 ? 7u : 8u};
+                CHECK(osvgpu_submit_wddm_depth_draw(state, calls, packet, 1, 2, 3, 4, 5, 6,
+                    uniforms ? bindings : nullptr, uniforms ? buffers : nullptr,
+                    biased ? offset : negative_zero) == STATUS_SUCCESS);
+                const UINT extra = uniforms;
+                CHECK(wire::count == 6 + extra);
+                for (UINT i = 0; i < 5; ++i)
+                    CHECK(wire::references[i].hAllocation == i + 1);
+                for (UINT i = 0; i < extra; ++i)
+                    CHECK(wire::references[5 + i].hAllocation == 7 + i &&
+                        !wire::references[5 + i].WriteOperation);
+                CHECK(wire::references[5 + extra].hAllocation == 6);
+                CHECK(wire::references[0].WriteOperation &&
+                    wire::references[5 + extra].WriteOperation &&
+                    wire::references[4].WriteOperation == write);
+                osvgpu_wddm_spirv_depth_bias_draw seen{};
+                std::memcpy(&seen, wire::sent, wire::bytes);
+                const size_t size = biased ? sizeof(seen) :
+                    uniforms ? sizeof(seen.draw) : sizeof(seen.draw.depth);
+                const uint32_t operation = biased ? OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW :
+                    uniforms ? OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW :
+                    OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW;
+                CHECK(wire::bytes == size && seen.draw.depth.draw.size == size &&
+                    seen.draw.depth.draw.operation == operation);
+                const osvgpu_spirv_uniform_binding empty{};
+                const osvgpu_spirv_uniform_binding first{5, 1, 0, 16},
+                    second{uniforms == 1 ? 5u : 6u, 2, 256, 32};
+                if (biased || uniforms) {
+                    CHECK(!std::memcmp(&seen.draw.uniform[0], uniforms ? &first : &empty,
+                        sizeof(empty)));
+                    CHECK(!std::memcmp(&seen.draw.uniform[1], uniforms ? &second : &empty,
+                        sizeof(empty)));
+                }
+                CHECK(!std::memcmp(&seen.bias, biased ? &offset : &none, sizeof(none)));
+                ++cases;
+            }
+        }
+    }
+    const auto renders = wire::renders;
+    state.spirv_depth_bias = false;
+    osvgpu_wddm_spirv_depth_draw packet{};
+    CHECK(osvgpu_submit_wddm_depth_draw(state, calls, packet, 1, 2, 3, 4, 5, 6, nullptr,
+        nullptr, offset) == STATUS_NOT_SUPPORTED && wire::renders == renders);
+    // Every replacement command buffer fits the biased packet.
+    state = {};
+    state.spirv_indexed = state.spirv_attachment_work = true;
+    state.spirv_depth_draw = state.spirv_depth_bias = true;
+    CHECK(osvgpu_wddm_command_capacity(state) >= sizeof(osvgpu_wddm_spirv_depth_bias_draw));
+    std::printf("PASS D16 depth bias wire layout (%u packet cases)\n", cases);
 }
 #endif
 
@@ -2827,13 +3409,17 @@ int main(int argc, char **argv)
         else if (!std::strncmp(argv[i], "--only=", 7)) only = argv[i] + 7;
 #ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
         else if (!std::strncmp(argv[i], "--profile=", 10)) fixture::profile = argv[i] + 10;
+        else if (!std::strncmp(argv[i], "--depth-state=", 14)) fixture::depth_state = argv[i] + 14;
+        else if (!std::strcmp(argv[i], "--output-state")) fixture::output_state = true;
+        else if (!std::strcmp(argv[i], "--no-depth-bias")) fixture::depth_bias_capable = false;
 #endif
         else paths.push_back(argv[i]);
     }
 #ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
     CHECK(paths.empty());
     gipa = vk_icdGetInstanceProcAddr;
-    std::printf("backend: fake WDDM, profile %s\n", fixture::profile.c_str());
+    std::printf("backend: fake WDDM, profile %s%s\n", fixture::profile.c_str(),
+        fixture::output_state ? ", raster and output state" : "");
 #else
     CHECK(paths.size() >= 1 && paths.size() <= 2);
     HMODULE loader = LoadLibraryA(paths[0]);
@@ -2851,6 +3437,13 @@ int main(int argc, char **argv)
     const auto wants = [only](const char *name) { return !only || !std::strcmp(only, name); };
     unsigned groups = 0;
     if (wants("boxes")) { test_boxes(); ++groups; }
+#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
+    if (only && wants("depth-bias-wire")) {
+        test_depth_bias_wire();
+        std::printf("PASS: depth-bias-wire\n");
+        return 0;
+    }
+#endif
 
     instance = make_instance(true);
 #define LOAD(name) name = reinterpret_cast<PFN_##name>(gipa(instance, #name)); CHECK(name);
@@ -2880,10 +3473,24 @@ int main(int argc, char **argv)
     CHECK(queue_properties.queueFlags & VK_QUEUE_GRAPHICS_BIT);
     bool depth = false;
     bool depth_multi = false;
+    bool dynamic_depth = false;
+    bool bias_state2 = false; // The groups that call vkCmdSetDepthBiasEnableEXT.
 #ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
     depth = fixture::profile == "depth";
-    depth_multi = depth && only && wants("depth-multi");
-    CHECK(!depth || (only && (wants("depth-restrictions") || depth_multi)));
+    dynamic_depth = depth && only && (wants("dynamic-depth-direct") ||
+        wants("dynamic-depth-multi") || wants("dynamic-depth-indirect"));
+    const bool dynamic_bias = depth && only && (wants("depth-bias-direct") ||
+        wants("depth-bias-multi") || wants("depth-bias-indirect") ||
+        wants("depth-bias-rejections"));
+    const bool other_bias = depth && only && (wants("depth-bias-static") ||
+        wants("depth-bias-unavailable"));
+    bias_state2 = dynamic_bias || (depth && only && wants("depth-bias-unavailable") &&
+        fixture::output_state);
+    depth_multi = depth && only && (wants("depth-multi") || wants("dynamic-depth-multi") ||
+        wants("depth-bias-multi"));
+    CHECK(!depth || (only && (wants("depth-restrictions") || depth_multi || dynamic_depth ||
+        dynamic_bias || other_bias)));
+    CHECK(!(dynamic_depth || dynamic_bias) || fixture::output_state);
 #endif
     check_attachment_formats(depth);
 
@@ -2904,9 +3511,20 @@ int main(int argc, char **argv)
         color.pNext = &multi_draw;
     }
 
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, &state3};
+    eds.extendedDynamicState = VK_TRUE;
+    const void *features = dynamic_depth ? static_cast<const void *>(&eds) : &state3;
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, &state3};
+    eds2.extendedDynamicState2 = VK_TRUE;
+    if (bias_state2) features = &eds2;
+    const uint32_t extensions = 7u | (depth_multi ? 8u : 0u) | (dynamic_depth ? 16u : 0u) |
+        (bias_state2 ? 32u : 0u);
+
     // core-mask runs on a device with no extension, the rest with all three.
     for (int pass = 0; pass < 2; ++pass) {
-        OK(try_device(pass ? (depth_multi ? 15u : 7u) : 0u, pass ? static_cast<const void *>(&state3) : nullptr,
+        OK(try_device(pass ? extensions : 0u, pass ? features : nullptr,
             &device));
 #define LOAD_DEVICE(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
     if (!name) { std::printf("FAIL: vkGetDeviceProcAddr(%s) is null\n", #name); return 1; }
@@ -2924,6 +3542,15 @@ int main(int argc, char **argv)
             {"create-chains", test_create_chains, 1},
             {"depth-restrictions", test_depth_direct, 1},
             {"depth-multi", test_depth_multi, 1},
+            {"dynamic-depth-direct", test_dynamic_depth_direct, 1},
+            {"dynamic-depth-multi", test_dynamic_depth_multi, 1},
+            {"dynamic-depth-indirect", test_dynamic_depth_indirect, 1},
+            {"depth-bias-static", test_depth_bias_static, 1},
+            {"depth-bias-direct", test_depth_bias_direct, 1},
+            {"depth-bias-multi", test_depth_bias_multi, 1},
+            {"depth-bias-indirect", test_depth_bias_indirect, 1},
+            {"depth-bias-rejections", test_depth_bias_rejections, 1},
+            {"depth-bias-unavailable", test_depth_bias_unavailable, 1},
 #endif
             {"enable-mode", test_enable_mode, 1},
             {"zero-rectangles", test_zero_rectangles, 1},
@@ -2935,7 +3562,9 @@ int main(int argc, char **argv)
         for (const group &item : list)
             if (item.pass == pass && wants(item.name) &&
                 (depth || std::strcmp(item.name, "depth-restrictions")) &&
-                (depth_multi || std::strcmp(item.name, "depth-multi"))) {
+                (depth_multi || std::strcmp(item.name, "depth-multi")) &&
+                (dynamic_depth || std::strncmp(item.name, "dynamic-depth-", 14)) &&
+                ((depth && only) || std::strncmp(item.name, "depth-bias-", 11))) {
                 item.test(scene);
                 destroy_pipelines(scene);
                 ++groups;

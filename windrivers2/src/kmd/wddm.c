@@ -3995,8 +3995,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
                 OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
                 OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW |
-                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW;
+                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW |
+                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS;
         }
+        if (OSVGPU_SPIRV_RASTER_STATE_ENABLED)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE;
+        if (OSVGPU_SPIRV_OUTPUT_STATE_ENABLED)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE;
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
@@ -8725,7 +8730,7 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
 static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_spirv_uniform_draw packet;
+    struct osvgpu_wddm_spirv_output_draw packet; /* The longest SPIR-V packet. */
     struct osvgpu_draw_allocation views[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
     uint64_t write_mask = 0;
     size_t words = 0;
@@ -8734,6 +8739,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS >=
         OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS);
     C_ASSERT(sizeof(packet) >= sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw));
+    C_ASSERT(sizeof(packet) >= sizeof(struct osvgpu_wddm_spirv_depth_bias_draw));
     C_ASSERT((OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS) *
         sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
@@ -8746,6 +8752,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
         args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
         args->MultipassOffset)
         return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&packet, sizeof(packet));
     __try {
         RtlCopyMemory(&packet, args->pCommand, args->CommandLength);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -8770,7 +8777,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     uint32_t *push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         capacity * sizeof(*push), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
-    int result = osvgpu_encode_c997_spirv_submission(&packet.work.pass.draw, args->CommandLength, views,
+    int result = osvgpu_encode_c997_spirv_submission(&packet.draw.draw.work.pass.draw, args->CommandLength, views,
         args->AllocationListSize, write_mask, push, capacity, &words);
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     if (result == OSVGPU_OK) {
@@ -8778,8 +8785,9 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
             status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         } else {
             osvgpu_wddm_adapter *adapter = context->device->adapter;
-            if (packet.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
-                packet.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW) {
+            if (packet.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
+                packet.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW ||
+                packet.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW) {
                 status = osvgpu_wddm_setup_twod(adapter);
             } else {
                 ExAcquireFastMutex(&adapter->escape_mutex);

@@ -146,6 +146,10 @@ OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
 # Matched KMD/ICD trial only. The pinned compute profile is not a Vulkan core queue.
 OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
+# Cull, front face and triangle topology packet; needs both switches above/below.
+OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
+# Primitive restart, polygon mode and colour blend packet; needs the raster one.
+OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
 OSVGPU_DDI_TRACE ?= 0
 OSVGPU_EXPERIMENTAL_D3D10_1 ?= 1
@@ -167,6 +171,7 @@ endif
 override SYS_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER \
 	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_SPIRV_COMPUTE OSVGPU_INTERNAL_VULKAN_BUFFER_COPY \
+	OSVGPU_INTERNAL_SPIRV_RASTER_STATE OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE \
 	OSVGPU_INTERNAL_RG32_ARRAY_STORAGE OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR \
 	OSVGPU_INTERNAL_BC3_SCENE_DRAW OSVGPU_INTERNAL_RG32_SCENE_DRAW \
 	OSVGPU_INTERNAL_RG32_VERTICAL_BLUR OSVGPU_INTERNAL_FP16_CUBE_STORAGE \
@@ -1143,6 +1148,78 @@ $(BUILD)/test_vulkan_objects_fixture.exe: tests/test_vulkan_objects.cpp src/um/o
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_OBJECTS_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+# Cull mode, front face, triangle topology, the vertex binding and
+# VK_EXT_extended_dynamic_state: a loader program for the target, a fixture that
+# runs every submitted packet through the miniport's encoder, and host tests of
+# that encoder's input validation with the raster switch on and off.
+VULKAN_RASTER_DEFINES := -DOSVGPU_INTERNAL_SPIRV_SUBMIT=1 -DOSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1
+
+.PHONY: vulkan-raster-state-test vulkan-raster-encoder-test
+vulkan-raster-state-test: $(BUILD)/test_vulkan_raster_state.exe $(BUILD)/test_vulkan_raster_state_fixture.exe
+
+$(BUILD)/test_vulkan_raster_state.exe: tests/test_vulkan_raster_state.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/raster_draw.o $(BUILD)/raster_wire.o: $(BUILD)/raster_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+	@mkdir -p "$(@D)"
+	$(WINCC) -std=c11 -O2 -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -c -o "$@" "$<"
+
+$(BUILD)/test_vulkan_raster_state_fixture.exe: tests/test_vulkan_raster_state.cpp $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(VULKAN_RASTER_DEFINES) \
+	  -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -static -Wl,--no-insert-timestamp -o "$@" "$<" \
+	  $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+vulkan-raster-encoder-test: $(BUILD)/test_vulkan_raster_encoder_on $(BUILD)/test_vulkan_raster_encoder_off
+	$(BUILD)/test_vulkan_raster_encoder_on
+	$(BUILD)/test_vulkan_raster_encoder_off
+
+$(BUILD)/test_vulkan_raster_encoder_on: RASTER_SWITCH := 1
+$(BUILD)/test_vulkan_raster_encoder_off: RASTER_SWITCH := 0
+$(BUILD)/test_vulkan_raster_encoder_on $(BUILD)/test_vulkan_raster_encoder_off: tests/test_vulkan_raster_encoder.c src/draw.c src/wire.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+	@mkdir -p "$(@D)"
+	$(CC) $(CFLAGS) -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=$(RASTER_SWITCH) \
+	  -o "$@" src/draw.c src/wire.c tests/test_vulkan_raster_encoder.c
+
+# Rasterizer discard, primitive restart, polygon mode, colour blend and
+# VK_EXT_extended_dynamic_state2/3: the same three kinds of test. The loader
+# program and the fixture include test_vulkan_raster_state.cpp for the harness.
+.PHONY: vulkan-output-state-test vulkan-output-encoder-test
+vulkan-output-state-test: $(BUILD)/test_vulkan_output_state.exe $(BUILD)/test_vulkan_output_state_fixture.exe
+
+$(BUILD)/test_vulkan_output_state.exe: tests/test_vulkan_output_state.cpp tests/test_vulkan_raster_state.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/output_draw.o $(BUILD)/output_wire.o: $(BUILD)/output_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+	@mkdir -p "$(@D)"
+	$(WINCC) -std=c11 -O2 -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 -c -o "$@" "$<"
+
+$(BUILD)/test_vulkan_output_state_fixture.exe: tests/test_vulkan_output_state.cpp tests/test_vulkan_raster_state.cpp $(BUILD)/output_draw.o $(BUILD)/output_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(VULKAN_RASTER_DEFINES) \
+	  -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 -static -Wl,--no-insert-timestamp -o "$@" "$<" \
+	  $(BUILD)/output_draw.o $(BUILD)/output_wire.o src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+# Names are raster then output switch: both on, raster only, output without
+# raster (which must leave the packet unknown).
+OUTPUT_ENCODERS := $(BUILD)/test_vulkan_output_encoder_11 $(BUILD)/test_vulkan_output_encoder_10 $(BUILD)/test_vulkan_output_encoder_01
+vulkan-output-encoder-test: $(OUTPUT_ENCODERS)
+	$(BUILD)/test_vulkan_output_encoder_11
+	$(BUILD)/test_vulkan_output_encoder_10
+	$(BUILD)/test_vulkan_output_encoder_01
+
+$(OUTPUT_ENCODERS): $(BUILD)/test_vulkan_output_encoder_%: tests/test_vulkan_output_encoder.c src/draw.c src/wire.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+	@mkdir -p "$(@D)"
+	$(CC) $(CFLAGS) -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=$(if $(filter 1%,$*),1,0) \
+	  -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=$(if $(filter %1,$*),1,0) \
+	  -o "$@" src/draw.c src/wire.c tests/test_vulkan_output_encoder.c
 
 # Commands the shipped ICD must not resolve: unadvertised extensions and core
 # 1.1-1.4 names, from a table generated from vk.xml. test_vulkan_transfer_commands

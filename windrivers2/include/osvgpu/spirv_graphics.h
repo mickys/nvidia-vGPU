@@ -100,6 +100,27 @@ struct osvgpu_wddm_spirv_depth_uniform_draw {
     struct osvgpu_spirv_uniform_binding uniform[2];
 };
 
+/* A D16 draw whose depth bias changes fragment depth. IEEE754 bits of the
+ * Vulkan constant factor, slope factor and clamp. The constant factor counts
+ * minimum resolvable differences of the depth format and is bounded by 2^31 in
+ * magnitude. All three are finite, and the constant or the slope factor is
+ * nonzero: a draw without an offset uses the packets above. Uniform bindings
+ * with a zero range are unused and zero; with neither in use the references are
+ * those of struct osvgpu_wddm_spirv_depth_draw. Needs
+ * OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS. */
+#define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW 39u
+struct osvgpu_spirv_depth_bias {
+    uint32_t constant, slope, clamp;
+};
+static inline int osvgpu_spirv_depth_bias_present(const struct osvgpu_spirv_depth_bias *bias)
+{
+    return ((bias->constant | bias->slope) & 0x7fffffffu) != 0;
+}
+struct osvgpu_wddm_spirv_depth_bias_draw {
+    struct osvgpu_wddm_spirv_depth_uniform_draw draw;
+    struct osvgpu_spirv_depth_bias bias;
+};
+
 /* A full-surface D16 clear with the depth allocation as its sole reference. */
 struct osvgpu_wddm_spirv_depth_clear {
     uint32_t magic, version, size, operation;
@@ -110,6 +131,76 @@ struct osvgpu_wddm_spirv_depth_clear_rect {
     struct osvgpu_wddm_spirv_depth_clear clear;
     int32_t bounds[4]; /* left, top, right, bottom, exclusive end */
 };
+
+/* The uniform packet plus the raster state it cannot express. Uniform
+ * bindings with a zero range are unused; with neither in use the allocation
+ * list ends at draw_refs. Needs OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE. The
+ * packet has attachment-work semantics (no implicit clear) and always draws.
+ * Cull front and cull back together is not encodable: such a draw produces no
+ * fragments, so user mode does not submit it.
+ *
+ * A raster packet also frees the viewport transform of the older operations:
+ * state.scale[1] may be negative (VK_KHR_maintenance1), state.scale[2] is
+ * maxDepth - minDepth of either sign, state.offset[2] is minDepth, and the
+ * raster state carries the smaller and larger of the two depths (the miniport
+ * does no float arithmetic). An indexed raster draw whose one allocation serves
+ * both roles keeps separate bounds: index.vertex_bytes for the vertex stream
+ * and index.index_bytes for the index stream. */
+#define OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW 31u
+#define OSVGPU_SPIRV_RASTER_CULL_FRONT 1u
+#define OSVGPU_SPIRV_RASTER_CULL_BACK 2u
+/* Set: counter-clockwise in framebuffer coordinates is front facing. */
+#define OSVGPU_SPIRV_RASTER_FRONT_CCW 4u
+#define OSVGPU_SPIRV_RASTER_FLAGS_MASK 7u
+#define OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_LIST 0u
+#define OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_STRIP 1u
+#define OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_FAN 2u
+struct osvgpu_spirv_raster_state {
+    uint32_t flags, topology;
+    uint32_t vertex_offset; /* Bytes into the vertex allocation, 4-aligned. */
+    uint32_t depth_min, depth_max; /* IEEE754 bits in [0,1], min <= max. */
+    uint32_t reserved;
+};
+struct osvgpu_wddm_spirv_raster_draw {
+    struct osvgpu_wddm_spirv_uniform_draw draw;
+    struct osvgpu_spirv_raster_state raster;
+};
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED && \
+    defined(OSVGPU_INTERNAL_SPIRV_RASTER_STATE) && OSVGPU_INTERNAL_SPIRV_RASTER_STATE
+#define OSVGPU_SPIRV_RASTER_STATE_ENABLED 1
+#else
+#define OSVGPU_SPIRV_RASTER_STATE_ENABLED 0
+#endif
+
+/* The raster packet plus the output state it cannot express: primitive restart,
+ * polygon mode and the colour blend of the single target. The blend block uses
+ * the D3D encodings and is canonical (see osvgpu_blend_valid). Needs
+ * OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE. Like the raster packet it has
+ * attachment-work semantics and always draws; rasterizer discard produces no
+ * fragments, so user mode does not submit it. */
+#define OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW 32u
+/* Only for an indexed strip or fan. The restart index is all ones in the
+ * index type. */
+#define OSVGPU_SPIRV_OUTPUT_PRIMITIVE_RESTART 1u
+#define OSVGPU_SPIRV_OUTPUT_FLAGS_MASK 1u
+#define OSVGPU_SPIRV_POLYGON_FILL 0u
+#define OSVGPU_SPIRV_POLYGON_LINE 1u
+#define OSVGPU_SPIRV_POLYGON_POINT 2u
+struct osvgpu_spirv_output_state {
+    uint32_t flags, polygon_mode;
+    struct osvgpu_draw_blend blend;
+    uint32_t reserved;
+};
+struct osvgpu_wddm_spirv_output_draw {
+    struct osvgpu_wddm_spirv_raster_draw draw;
+    struct osvgpu_spirv_output_state output;
+};
+#if OSVGPU_SPIRV_RASTER_STATE_ENABLED && \
+    defined(OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE) && OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE
+#define OSVGPU_SPIRV_OUTPUT_STATE_ENABLED 1
+#else
+#define OSVGPU_SPIRV_OUTPUT_STATE_ENABLED 0
+#endif
 
 /* Called by both the Render dispatcher and encoder. Each operation has
  * exactly one wire size. The pass operations share the advertised build gate. */
@@ -129,8 +220,16 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
         return sizeof(struct osvgpu_wddm_spirv_depth_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw);
+    case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW:
+        return sizeof(struct osvgpu_wddm_spirv_depth_bias_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_uniform_draw);
+    case OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW:
+        return OSVGPU_SPIRV_RASTER_STATE_ENABLED ?
+            sizeof(struct osvgpu_wddm_spirv_raster_draw) : 0;
+    case OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW:
+        return OSVGPU_SPIRV_OUTPUT_STATE_ENABLED ?
+            sizeof(struct osvgpu_wddm_spirv_output_draw) : 0;
     case OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS:
         return sizeof(struct osvgpu_wddm_spirv_render_pass);
     case OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK:

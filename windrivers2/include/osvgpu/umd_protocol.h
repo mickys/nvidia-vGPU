@@ -276,6 +276,16 @@ typedef struct osvgpu_umd_adapter_info {
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW 4096u
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT 2048u
 
+/* Cull mode, front face, triangle list/strip/fan and a vertex buffer offset:
+ * OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW. */
+#define OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE 0x00000200u
+/* Primitive restart, polygon mode and colour blend:
+ * OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW. */
+#define OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE 0x00000400u
+
+/* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
+#define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS 0x00040000u
+
 /* In reserved. COPY_BUFFER surfaces use 128-byte aligned bases and pitches.
  * Zero on 2026.11.27.357 and earlier, whose 64-byte geometry stops Windows
  * for some offsets and lengths; see osvgpu_vulkan_wddm.hpp. */

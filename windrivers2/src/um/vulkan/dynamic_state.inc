@@ -22,9 +22,11 @@
 //           only on a device that enabled that extension. The device API
 //           version does not unlock them.
 //   eds3_base  the part of eds3 that needs no further extension.
-// The shipped ICD reports API 1.0. Of the three extensions it can offer only
-// the third, and only on a device with attachment work, which then resolves
-// core10 and eds3_base.
+// The shipped ICD reports API 1.0 and resolves core10. A miniport with the
+// raster state capability adds VK_EXT_extended_dynamic_state (eds1,
+// vulkan/raster_state.inc); one with the output state capability also adds
+// eds2 and eds3_base (vulkan/output_state.inc).
+// Attachment work also exposes the base EDS3 commands for fragment restrictions.
 static constexpr uint32_t osvgpu_dynamic_group_core10 = 1u << 0;
 static constexpr uint32_t osvgpu_dynamic_group_core13 = 1u << 1;
 static constexpr uint32_t osvgpu_dynamic_group_eds1 = 1u << 2;

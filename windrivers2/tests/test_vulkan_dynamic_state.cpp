@@ -1149,17 +1149,32 @@ static unsigned advertised_dynamic_extensions(const Api &api)
 }
 
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
-// The production configuration. On 357 it advertises none of the three
-// extensions and refuses each, and no extension it does advertise unlocks any of
-// the 50 names. With attachment work it advertises the third alone, and that
-// unlocks exactly its ten base commands.
+// The production configuration. What it advertises depends on the miniport:
+// nothing, VK_EXT_extended_dynamic_state with the raster state profile, or all
+// three with the output state profile. An
+// unadvertised extension is refused. An advertised one unlocks its own names,
+// and no other extension it advertises unlocks any of the 50.
 static void test_production_extensions(const Api &api)
 {
-    CHECK(advertised_dynamic_extensions(api) == (attachment_work ? 1u : 0u));
+    const std::vector<VkExtensionProperties> properties = device_extensions(api);
     const auto create_device = reinterpret_cast<PFN_vkCreateDevice>(
         api.gipa(api.instance, "vkCreateDevice"));
     CHECK(create_device);
-    for (const char *extension : dynamic_extensions) {
+    unsigned listed_count = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const char *extension = dynamic_extensions[i];
+        bool listed = false;
+        for (const auto &property : properties)
+            listed |= !std::strcmp(property.extensionName, extension);
+        if (listed) {
+            ++listed_count;
+            Device device;
+            open_device(api, device, {extension});
+            expect_dispatch(api, device.handle, i == 2 ? 1u << 4 : 2u << i);
+            close_device(device);
+            std::printf("PASS advertised %s unlocks its own names\n", extension);
+            continue;
+        }
         const float priority = 1.0f;
         VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         queue.queueCount = 1;
@@ -1170,29 +1185,22 @@ static void test_production_extensions(const Api &api)
         info.enabledExtensionCount = 1;
         info.ppEnabledExtensionNames = &extension;
         VkDevice device = VK_NULL_HANDLE;
-        if (attachment_work && extension == dynamic_extensions[2]) {
-            Device third;
-            open_device(api, third, {extension});
-            expect_dispatch(api, third.handle, 1u << 4);
-            close_device(third);
-            std::printf("PASS %s resolves its ten base commands\n", extension);
-            continue;
-        }
         CHECK(create_device(api.physical, &info, nullptr, &device) ==
             VK_ERROR_EXTENSION_NOT_PRESENT);
         std::printf("PASS device creation refuses %s\n", extension);
     }
-    const std::vector<VkExtensionProperties> properties = device_extensions(api);
+    CHECK(advertised_dynamic_extensions(api) == listed_count);
     std::vector<const char *> names;
     for (const auto &property : properties) {
-        names.push_back(property.extensionName);
         std::printf("advertised device extension %s\n", property.extensionName);
+        if (std::strncmp(property.extensionName, "VK_EXT_extended_dynamic_state", 29))
+            names.push_back(property.extensionName);
     }
     Device device;
     open_device(api, device, names);
-    expect_dispatch(api, device.handle, attachment_work ? 1u << 4 : 0u);
+    expect_dispatch(api, device.handle, 0u);
     close_device(device);
-    std::printf("PASS all %zu advertised extensions enabled, no further name resolves\n",
+    std::printf("PASS %zu other advertised extensions enabled, no further name resolves\n",
         names.size());
 }
 #endif

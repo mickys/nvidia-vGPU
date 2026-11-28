@@ -105,7 +105,7 @@ static void bind_vertex_buffers_common(VkCommandBuffer buffer, uint32_t first,
         return;
     }
     if (!count) return;
-    osvgpu_vertex_binding bindings[OSVGPU_MAX_VERTEX_BINDINGS]{};
+    osvgpu_recorded_vertex_binding bindings[OSVGPU_MAX_VERTEX_BINDINGS]{};
     bool valid = true;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
     for (uint32_t i = 0; valid && i < count; ++i) {

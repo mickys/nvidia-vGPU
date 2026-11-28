@@ -276,9 +276,13 @@ static void test_format_properties()
     VkFormatProperties rgba8{}, float4{};
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &rgba8);
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &float4);
-    CHECK(rgba8.linearTilingFeatures == (graphics_profile ?
+    const VkFormatFeatureFlags attachment = graphics_profile ?
         VkFormatFeatureFlags(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) : 0));
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) : 0;
+    // A miniport with the output state profile can also blend.
+    CHECK(rgba8.linearTilingFeatures == attachment ||
+        (graphics_profile && rgba8.linearTilingFeatures ==
+            (attachment | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)));
     CHECK(!rgba8.optimalTilingFeatures && !rgba8.bufferFeatures);
     CHECK(float4.bufferFeatures == (graphics_profile ?
         VkFormatFeatureFlags(VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) : 0));
