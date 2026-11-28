@@ -1,3 +1,7 @@
+## Vulkan · Integrate private RGBA8 4x Vulkan resolve stack (G02)
+
+Code commit `ee14b4c3`. Patch SHA-256 `48dcc44c849f1115633e53d341b8715923df638a0c6fb4d74f7a9144258cd35b`. The private RGBA8 4× resolve stack covers tiled image storage, four-sample SM89 fetches, WDDM binding and retirement, and fixture-only Vulkan resolve recording and readback. The integrated ICD replay and gated and default miniport builds passed. Mocked callbacks checked staging, completion, failed reset and stop quarantine. Public multisample resolve remains gated. Native Ada cache visibility and resolved pixels remain unverified. See evidence.html#vulkan-private-msaa-resolve-ee14b4c3.
+
 ## Vulkan · Implement private Vulkan synchronization2 event recording (G02)
 
 Code commit `115daf01`. Patch SHA-256 `7e4b323764e9b09435e246d5e4fe5ea257eb71e31728fceb5a31782aa751696f`. The private synchronization2 event fixture validates set, reset and wait through the internal adapter, including dependency identity, stage scopes, ordered execution and rollback. The combined tree passed the focused replay after reconciliation with the Vulkan ICD. Public synchronization2 and native execution remain unverified. See evidence.html#vulkan-sync2-events-115daf01.
