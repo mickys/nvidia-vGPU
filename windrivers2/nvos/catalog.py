@@ -418,6 +418,10 @@ row = catalog['Vulkan']['rows']['vkUpdateDescriptorSets']
 row[5:] = ['Offline descriptor update/payload fixture', './evidence.html#vulkan-descriptor-updates-99a1d72']
 row = catalog['Vulkan']['rows']['vkCmdDispatch']
 row[5:] = ['Offline C6 mapping retry prerequisite', './evidence.html#vulkan-compute-retry-1f34d85']
+for name in ('vkCmdDrawIndirectCountKHR', 'vkCmdDrawIndexedIndirectCountKHR'):
+    row = catalog['Vulkan']['rows'][name]
+    row[1:3] = ['Offline implementation pass on f8828b4e. The mocked WDDM graphics fixture exercised the KHR count recorders and compared submitted draw packets and images. Native GPU execution remains unverified. Earlier native evidence records dispatch absence on the transfer-only release. ' + row[1], 'Offline pass']
+    row[5:] = ['Mocked WDDM indirect-count replay', './evidence.html#vulkan-amd-indirect-count-f8828b4e']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
