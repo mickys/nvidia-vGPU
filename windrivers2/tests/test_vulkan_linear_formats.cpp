@@ -5,8 +5,13 @@
 // format conversion), and copies and blits out of an RGBA8 color attachment.
 //
 // Native:  test_vulkan_linear_formats.exe <vulkan-1.dll> <icd.dll> <profile> [--icd-direct]
+//              [--blend]
 //   Through the Khronos loader with VK_LUNARG_direct_driver_loading;
-//   --icd-direct calls the ICD without the loader.
+//   --icd-direct calls the ICD without the loader. --installed uses the
+//   loader's own discovery of the installed driver; <icd.dll> is then the
+//   installed file. --blend, after any of these, says that the miniport was
+//   built with blend state (OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1): RGBA8 must
+//   then report COLOR_ATTACHMENT_BLEND, and without --blend it must not.
 // Offline: test_vulkan_linear_formats_fixture.exe <profile>, linked with the
 //   fixture ICD. tests/vulkan_image_fake_kmt.hpp performs the copy packets on
 //   the CPU; it executes no render pass, so offline the test itself writes the
@@ -78,6 +83,7 @@ static void end_section(const char *what)
 enum class profile_kind { released, fixed, graphics, compute, both };
 static profile_kind profile;
 static bool copy_fix() { return profile != profile_kind::released; }
+static bool blend_state; // --blend; no profile name implies it
 static bool has_graphics()
 { return profile == profile_kind::graphics || profile == profile_kind::both; }
 static bool has_compute()
@@ -107,6 +113,9 @@ static VkQueue queue;
 static PFN_vkGetDeviceProcAddr gdpa;
 static VkPhysicalDeviceMemoryProperties memory_properties;
 static bool direct_icd;
+// --installed: the loader finds the installed driver itself. <icd.dll> names
+// the file it must have loaded.
+[[maybe_unused]] static bool installed_icd;
 
 #define INSTANCE_FN(name) auto name = reinterpret_cast<PFN_##name>(gipa(instance, #name))
 #define DEVICE_FN(name) auto name = reinterpret_cast<PFN_##name>(gdpa(device, #name))
@@ -166,8 +175,10 @@ static void create_instance_and_pick(const char *loader_path, const char *icd_pa
         gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             reinterpret_cast<void *>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
         REQUIRE(gipa);
-        info.pNext = &list;
-        extensions.push_back(VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
+        if (!installed_icd) {
+            info.pNext = &list;
+            extensions.push_back(VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
+        }
         std::puts("mode=native loader");
     }
     char module_path[MAX_PATH]{};
@@ -668,6 +679,9 @@ static void test_queries()
         VkFormatFeatureFlags expected = copy_bits | blit_bits;
         if (format.value == VK_FORMAT_R8G8B8A8_UNORM && has_graphics())
             expected |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        // --blend: the adapter's miniport was built with blend state.
+        if (format.value == VK_FORMAT_R8G8B8A8_UNORM && has_graphics() && blend_state)
+            expected |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         VkFormatFeatureFlags actual = properties.linearTilingFeatures;
 #ifdef OSVGPU_TEST_FAKE_KMT
         // The fixture build's private sampled profile for R8.
@@ -1473,8 +1487,11 @@ int main(int argc, char **argv)
     }
     const char *loader_path = argv[1], *icd_path = argv[2];
     direct_icd = argc > 4 && !std::strcmp(argv[4], "--icd-direct");
+    installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
 #endif
     const char *wanted = argv[profile_argument];
+    for (int i = profile_argument + 1; i < argc; ++i)
+        if (!std::strcmp(argv[i], "--blend")) blend_state = true;
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;
     else if (!std::strcmp(wanted, "fixed")) profile = profile_kind::fixed;
     else if (!std::strcmp(wanted, "graphics")) profile = profile_kind::graphics;

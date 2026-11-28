@@ -7,6 +7,8 @@
 //   Through the Khronos loader, which loads exactly the named ICD with
 //   VK_LUNARG_direct_driver_loading. --icd-direct calls the ICD without the
 //   loader, which is the only way to see what its instance lookup returns.
+//   --installed uses the loader's own discovery of the installed driver;
+//   <icd.dll> is then the installed file.
 // Offline: test_vulkan_transfer2_fixture.exe <profile>, linked with the fixture
 //   ICD; tests/vulkan_fake_kmt.hpp performs the copies.
 //
@@ -83,6 +85,9 @@ static bool has_compute()
 // bufferOffset of an R8 copy be other than a multiple of four.
 static bool clear_queue() { return has_graphics() || has_compute(); }
 static bool direct_icd;
+// --installed: the loader finds the installed driver itself. <icd.dll> names
+// the file it must have loaded.
+[[maybe_unused]] static bool installed_icd;
 
 static PFN_vkGetInstanceProcAddr gipa;
 static PFN_vkGetInstanceProcAddr icd_physical_lookup; // direct mode only
@@ -156,8 +161,10 @@ static void create_instance_and_pick(const char *loader_path, const char *icd_pa
         gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             reinterpret_cast<void *>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
         REQUIRE(gipa);
-        info.pNext = &list;
-        extensions.push_back(VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
+        if (!installed_icd) {
+            info.pNext = &list;
+            extensions.push_back(VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
+        }
         GetModuleFileNameA(loader, module_path, MAX_PATH);
         std::printf("mode=native loader=%s\n", module_path);
     }
@@ -2260,6 +2267,7 @@ int main(int argc, char **argv)
     }
     const char *loader_path = argv[1], *icd_path = argv[2];
     direct_icd = argc > 4 && !std::strcmp(argv[4], "--icd-direct");
+    installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
 #endif
     const char *wanted = argv[profile_argument];
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;

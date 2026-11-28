@@ -6,7 +6,7 @@
 // vkGetPhysicalDeviceExternalImageFormatPropertiesNV.
 //
 //   test_vulkan_query_marker_priority.exe <vulkan-1.dll> <icd.dll>
-//       <transfer-only|graphics|compute|both> [--icd-direct]
+//       <transfer-only|graphics|compute|both> [--icd-direct|--installed]
 //   test_vulkan_query_marker_priority_fixture.exe
 //       <transfer-only|graphics|compute|both> [--released]
 //
@@ -121,6 +121,9 @@ bool compute() { return profile == Profile::compute || profile == Profile::both;
 PFN_vkGetInstanceProcAddr app_gipa, icd_gipa;
 PFN_vkVoidFunction (VKAPI_CALL *icd_physical_proc)(VkInstance, const char *);
 bool through_loader = false;
+// --installed: the loader finds the installed driver itself. <icd.dll> names
+// the file it must have loaded.
+bool installed_icd = false;
 typedef VkResult (WINAPI *PFN_query_priority)(VkDevice, VkDeviceMemory, uint32_t *, uint32_t *);
 PFN_query_priority query_priority;
 
@@ -206,7 +209,7 @@ Instance open_instance(const Names &requested)
     Names extensions = requested;
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
-    if (through_loader) {
+    if (through_loader && !installed_icd) {
         extensions.push_back(VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
         info.pNext = &list;
     }
@@ -1936,7 +1939,9 @@ int main(int argc, char **argv)
     }
     kind = argv[3];
     through_loader = !(argc > 4 && !std::strcmp(argv[4], "--icd-direct"));
-    say("mode=native profile=%s path=%s\n", kind, through_loader ? "loader" : "icd-direct");
+    installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
+    say("mode=native profile=%s path=%s\n", kind, !through_loader ? "icd-direct" :
+        installed_icd ? "loader-installed" : "loader");
     HMODULE loader = LoadLibraryA(argv[1]);
     HMODULE icd = LoadLibraryA(argv[2]);
     if (!icd || !loader) { say("cannot load the ICD or the loader: %lu\n", GetLastError()); return 2; }
