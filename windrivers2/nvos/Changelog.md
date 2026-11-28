@@ -1,3 +1,7 @@
+## Vulkan · pipeline introspection on the compute-limits base (offline)
+
+Code commit `5abba0e3` · 2026-11-28T07:08:35+02:00. Approved patch SHA-256: `3b64dfa2c8870830d314644d7ed511007ba78c245775c8faf0953b8e2759bc53`. Mocked WDDM replay covers pipeline executable properties, statistics and internal representations, pipeline properties and shader module identifiers for graphics and compute pipelines, with compute limits, D16 and multi-draw regressions unchanged. The separately reviewed joint fixture exercised multi-draw with introspection on this driver; its patch is not included. Native implementation qualification remains open. See evidence.html#vulkan-pipeline-introspection-5abba0e3.
+
 ## Vulkan · compute limits on the D16 base (offline)
 
 Code commit `972ce9c6` · 2026-11-28T05:21:33+02:00. Approved patch SHA-256: `c3efe8018d8bef635283088a8be718ff8fd9424989c5f45c5198dd3b5ed0117c`. Mocked WDDM replay covers the compute gate, 65,535 group-count limits, descriptor binding at both bind points, dispatch visibility and recording, and compute-head scheduler recovery, with D16 and multi-draw regressions unchanged. Native dispatch and readback for this commit remain open. See evidence.html#vulkan-compute-limits-972ce9c6.
