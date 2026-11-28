@@ -1,0 +1,100 @@
+; Vertex stage of the 128-byte push constant check: the position moves by
+; (S.x + S.z, S.y + S.w), where S is the sum of the eight vec4 words of the push
+; block, word i weighted by i + 1.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %move "move" %in %pos
+OpDecorate %in Location 0
+OpDecorate %pos BuiltIn Position
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 16
+OpMemberDecorate %block 2 Offset 32
+OpMemberDecorate %block 3 Offset 48
+OpMemberDecorate %block 4 Offset 64
+OpMemberDecorate %block 5 Offset 80
+OpMemberDecorate %block 6 Offset 96
+OpMemberDecorate %block 7 Offset 112
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec %vec %vec %vec %vec %vec %vec %vec
+%pblock = OpTypePointer PushConstant %block
+%pword = OpTypePointer PushConstant %vec
+%push = OpVariable %pblock PushConstant
+%i0 = OpConstant %uint 0
+%i1 = OpConstant %uint 1
+%i2 = OpConstant %uint 2
+%i3 = OpConstant %uint 3
+%i4 = OpConstant %uint 4
+%i5 = OpConstant %uint 5
+%i6 = OpConstant %uint 6
+%i7 = OpConstant %uint 7
+%f1 = OpConstant %float 1
+%f2 = OpConstant %float 2
+%f3 = OpConstant %float 3
+%f4 = OpConstant %float 4
+%f5 = OpConstant %float 5
+%f6 = OpConstant %float 6
+%f7 = OpConstant %float 7
+%f8 = OpConstant %float 8
+%w1 = OpConstantComposite %vec %f1 %f1 %f1 %f1
+%w2 = OpConstantComposite %vec %f2 %f2 %f2 %f2
+%w3 = OpConstantComposite %vec %f3 %f3 %f3 %f3
+%w4 = OpConstantComposite %vec %f4 %f4 %f4 %f4
+%w5 = OpConstantComposite %vec %f5 %f5 %f5 %f5
+%w6 = OpConstantComposite %vec %f6 %f6 %f6 %f6
+%w7 = OpConstantComposite %vec %f7 %f7 %f7 %f7
+%w8 = OpConstantComposite %vec %f8 %f8 %f8 %f8
+%pin = OpTypePointer Input %vec
+%pout = OpTypePointer Output %vec
+%in = OpVariable %pin Input
+%pos = OpVariable %pout Output
+%zero = OpConstant %float 0
+%move = OpFunction %void None %fn
+%label = OpLabel
+%p0 = OpAccessChain %pword %push %i0
+%v0 = OpLoad %vec %p0
+%m0 = OpFMul %vec %v0 %w1
+%p1 = OpAccessChain %pword %push %i1
+%v1 = OpLoad %vec %p1
+%m1 = OpFMul %vec %v1 %w2
+%p2 = OpAccessChain %pword %push %i2
+%v2 = OpLoad %vec %p2
+%m2 = OpFMul %vec %v2 %w3
+%p3 = OpAccessChain %pword %push %i3
+%v3 = OpLoad %vec %p3
+%m3 = OpFMul %vec %v3 %w4
+%p4 = OpAccessChain %pword %push %i4
+%v4 = OpLoad %vec %p4
+%m4 = OpFMul %vec %v4 %w5
+%p5 = OpAccessChain %pword %push %i5
+%v5 = OpLoad %vec %p5
+%m5 = OpFMul %vec %v5 %w6
+%p6 = OpAccessChain %pword %push %i6
+%v6 = OpLoad %vec %p6
+%m6 = OpFMul %vec %v6 %w7
+%p7 = OpAccessChain %pword %push %i7
+%v7 = OpLoad %vec %p7
+%m7 = OpFMul %vec %v7 %w8
+%s1 = OpFAdd %vec %m0 %m1
+%s2 = OpFAdd %vec %s1 %m2
+%s3 = OpFAdd %vec %s2 %m3
+%s4 = OpFAdd %vec %s3 %m4
+%s5 = OpFAdd %vec %s4 %m5
+%s6 = OpFAdd %vec %s5 %m6
+%s7 = OpFAdd %vec %s6 %m7
+%x = OpCompositeExtract %float %s7 0
+%y = OpCompositeExtract %float %s7 1
+%z = OpCompositeExtract %float %s7 2
+%w = OpCompositeExtract %float %s7 3
+%low = OpCompositeConstruct %vec %x %y %zero %zero
+%high = OpCompositeConstruct %vec %z %w %zero %zero
+%offset = OpFAdd %vec %low %high
+%base = OpLoad %vec %in
+%moved = OpFAdd %vec %base %offset
+OpStore %pos %moved
+OpReturn
+OpFunctionEnd

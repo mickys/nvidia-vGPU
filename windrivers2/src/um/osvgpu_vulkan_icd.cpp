@@ -3792,6 +3792,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
                 limits.maxPerStageDescriptorUniformBuffers = 1;
                 limits.maxDescriptorSetUniformBuffers = 2;
                 limits.maxPerStageResources = 2;
+                // Push constants reach the graphics stages in the same uniform
+                // packet. vkCmdPushConstants and each stage's push state hold
+                // 128 bytes, the Vulkan 1.0 minimum.
+                limits.maxPushConstantsSize = 128;
             }
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
             const auto input_limit = graphics_input_attachment_limit(physical);

@@ -57,6 +57,7 @@ static const char *current_case = "setup";
 // ---------------------------------------------------------------- fake KMT --
 namespace fake {
 static bool raster_bit = true;
+static bool uniform_bit = true;
 static bool occlusion_bit;
 static unsigned reports;
 static bool output_bit = false; // tests/test_vulkan_output_state.cpp sets it.
@@ -93,7 +94,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->reserved = OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 |
         OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
         OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
-        OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM |
+        (uniform_bit ? OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM : 0u) |
         (occlusion_bit ? OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION : 0u) |
         (raster_bit ? OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE : 0u) |
         (output_bit ? OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE : 0u);
@@ -2282,6 +2283,16 @@ int main(int argc, char **argv)
     fake::occlusion_bit = occlusion;
     fake::raster_bit = !absent;
     create_instance(nullptr, nullptr);
+    // maxPushConstantsSize is 128 exactly where a push constant draw can run:
+    // with the graphics uniform packet.
+    for (const bool uniform : {false, true}) {
+        fake::uniform_bit = uniform;
+        VkPhysicalDeviceProperties reported;
+        p_vkGetPhysicalDeviceProperties(physical, &reported);
+        CHECK(reported.limits.maxPushConstantsSize == (uniform ? 128u : 0u));
+        std::printf("fixture graphics uniform=%d maxPushConstantsSize=%u\n", int(uniform),
+            reported.limits.maxPushConstantsSize);
+    }
 #else
     push_cases = argc > 1 && !std::strcmp(argv[1], "raster-push");
     if (argc < 3 || argc > 4 || (!push_cases && std::strcmp(argv[1], "raster") &&

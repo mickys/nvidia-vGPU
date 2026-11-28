@@ -1507,6 +1507,17 @@ $(BUILD)/test_vulkan_limit_values_native.exe: tests/test_vulkan_limit_values_nat
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
+# maxPushConstantsSize on a graphics adapter: a 128-byte range that the vertex
+# and fragment stages both read, through the loader; push-128-vertex.spv and
+# push-128-fragment.spv in its working directory.
+.PHONY: vulkan-push-constants-native-test
+vulkan-push-constants-native-test: $(BUILD)/test_vulkan_push_constants_native.exe
+
+$(BUILD)/test_vulkan_push_constants_native.exe: tests/test_vulkan_push_constants_native.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 # VK_EXT_host_query_reset: a loader program for the target (graphics and
 # transfer-only adapters) and a fixture that links the ICD with controlled WDDM
 # callbacks.

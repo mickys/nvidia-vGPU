@@ -247,7 +247,8 @@ int main(int argc, char **argv)
         limits->discreteQueuePriorities == 1);
     CHECK(limits->optimalBufferCopyOffsetAlignment == 4 &&
         limits->optimalBufferCopyRowPitchAlignment == 4);
-    CHECK(limits->maxBoundDescriptorSets <= 1 && (!mixed_compute || limits->maxBoundDescriptorSets == 1) && limits->maxPushConstantsSize == 0);
+    CHECK(limits->maxBoundDescriptorSets <= 1 && (!mixed_compute || limits->maxBoundDescriptorSets == 1));
+    CHECK(limits->maxPushConstantsSize == (limits->maxUniformBufferRange ? 128u : 0u));
     if (!mixed_compute)
         CHECK(limits->maxBoundDescriptorSets == (limits->maxUniformBufferRange ? 1u : 0u));
     if (uniform) CHECK(limits->maxUniformBufferRange == 65536 &&
