@@ -4713,6 +4713,9 @@ static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator
 static constexpr float osvgpu_max_sampler_lod_bias = 2.0f;
 
 #include "vulkan/create_chain.inc"
+#ifndef OSVGPU_RECORDING_FIXTURE
+#include "vulkan/core11_optional_features.inc"
+#endif
 
 static bool sampler_info_valid(VkDevice device, const VkSamplerCreateInfo *info,
     const VkDebugUtilsObjectNameInfoEXT **debug_name)
@@ -15330,6 +15333,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 ||
                 osvgpu_profile_feature_struct(node.sType)) return VK_SUCCESS;
 #else
+            if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+                requests_unsupported_core11_features(node))
+                return VK_ERROR_FEATURE_NOT_PRESENT;
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
             if (!output_requested_features(node, output_features, dynamic_state2_requested,
                     dynamic_state3_requested, physical_fragment_restriction_supported(physical)))
@@ -15662,6 +15668,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysicalDeviceFeatures2 *out)
 {
     get_features(device, &out->features);
+#ifndef OSVGPU_RECORDING_FIXTURE
+    if (owns_physical(device) && osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        skip_create_info_chain(out->pNext))
+        report_unsupported_core11_features(out->pNext);
+#endif
 #ifdef _WIN32
     if (owns_physical(device)) {
         fill_host_object_features(out->pNext);
@@ -15765,6 +15776,12 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
     get_introspection_properties(out->pNext);
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
+        if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+            chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES) {
+            reinterpret_cast<VkPhysicalDeviceProtectedMemoryProperties *>(chain)->protectedNoFault =
+                VK_FALSE;
+            continue;
+        }
         if (osvgpu_draw_property_query(device, chain)) continue;
 #ifdef _WIN32
         output_report_property(device, chain); // vulkan/output_state.inc
