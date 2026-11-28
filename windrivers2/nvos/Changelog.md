@@ -1,3 +1,7 @@
+## Vulkan · core 1.1 device commands on the 1.1 preview (c04)
+
+Code commit `31565305`. Core Vulkan 1.1 device-command names (memory binding and requirements, queue, trim, descriptor templates and layout support, sampler Y′CbCr lookup) resolve at the 1.1 API gate; the default driver still reports 1.0. Independent review approved the results on signed preview 2026.11.28.16028 on round child c04 (trial-only 1.1 overlay), including dedicated-requirement chains, a singleton image bind with zero group counts and a guarded submission after trimming a used pool. The thirteen rows keep their status; the preview evidence is added to their descriptions, with call-coverage-only or lookup-only scope where the review says so. See evidence.html#vulkan-core11-device-commands-preview-31565305.
+
 ## Vulkan · relaxed StorageBuffer layout specimen on the 1.1 preview (c04)
 
 Code commit `a981adde`. The ICD's SPIR-V validator accepts relaxed block layout in SPIR-V 1.3 modules for vectors that stay within one 16-byte interval and keeps the legacy rules for SPIR-V 1.0. Independent review approved one bounded specimen on signed preview 2026.11.28.16035 on round child c04 (trial-only 1.1 overlay): a SPIR-V 1.3 StorageBuffer with a vec2 at offset 4, written through a scalar access chain and read back byte for byte. The VK_KHR_storage_buffer_storage_class and VK_KHR_relaxed_block_layout rows keep their status, with the specimen recorded; no general relaxed-layout claim. See evidence.html#vulkan-relaxed-storage-preview-a981adde.
