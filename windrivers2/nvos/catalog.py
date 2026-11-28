@@ -37,7 +37,7 @@ for api, name, description, status in [
 ('OpenGL','Fixed-function GL 1.1 rendering','Native ICD rendering with OSVGPU primary after cold boot.','Native pass'),
 ('WGL','Secondary-display ICD selection','With OSVGPU secondary the observed window used GDI Generic.','Blocked'),
 ('Vulkan','Loader and instance negotiation','x64 Windows ICD discovery and negotiation passed offline. The ICD reports zero physical devices.','Offline pass'),
-('Vulkan','Public logical device','Physical-device enumeration returns zero.','Missing'),
+('Vulkan', 'Public logical device', 'Native Windows loader qualification created a Vulkan 1.0 logical device and retrieved its transfer queue on the released 2026.11.27.357 miniport (one transfer-only queue family, flags 0x4). This result covers the tested transfer profile. A separate signed trial exposed GRAPHICS|TRANSFER and rendered a static triangle. Graphics and compute qualification for the integrated driver, and full Vulkan 1.3 conformance, remain open.', 'Native pass'),
 ('Vulkan','Private SPIR-V draw and copy','Offline packet replay and reference pixels cover bounded draw and copy.','Offline pass'),
 ('DirectCompute','Single-store compute shader','Bounded SM89 compilation and constant-buffer setup passed offline.','Offline pass'),
 ('DirectCompute','Native dispatch','Host compute-object allocation and binding remain unqualified.','Blocked'),
@@ -374,6 +374,9 @@ row[5:]=['Private queue prerequisite only','./evidence.html#accepted-patches']
 row=catalog['Vulkan']['rows']['vkCreateDevice']
 row[1]='A guarded private transfer queue opener passed offline, but public vkCreateDevice remains unsupported without qualified device ownership, memory, command and synchronization contracts.'
 row[5:]=['Private queue prerequisite only','./evidence.html#accepted-patches']
+row=catalog['Vulkan']['rows']['Public logical device']
+row[3]='Vulkan 1.0 transfer profile'
+row[5:]=['Native Windows loader device lifecycle', './evidence.html#vulkan-core-basics-8f51f319']
 # Accepted row evidence is kept separately from registry and SDK extraction.
 # Match exact API and case-preserving row names; leave status and metadata intact.
 overlay = json.loads((Path(__file__).with_name('accepted-row-evidence.json')).read_text())
