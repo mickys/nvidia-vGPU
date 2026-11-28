@@ -764,11 +764,49 @@ static void test_spirv_depth_draw(void)
     uint32_t push[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS];
     const size_t capacity = sizeof(push) / sizeof(push[0]);
     size_t words;
+    struct osvgpu_wddm_draw legacy = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(legacy), .operation = OSVGPU_WDDM_COMMAND_DRAW,
+        .target = 0, .vs = 1, .ps = 2, .vs_bytes = 64, .ps_bytes = 288, .vs_gprs = 8, .ps_gprs = 8,
+        .width = 32, .height = 24, .pitch = 128, .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        .topology = 4, .count = 3, .instances = 1, .flags = OSVGPU_DRAW_SCISSOR,
+        .depth_max = 0x3f800000, .depth_control = 5 | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT),
+        .blend = {.write_mask = 15}, .viewport_scale = {0x41800000, 0xc1400000, 0x3f800000},
+        .buffer_count = 1, .attribute_count = 1, .buffers = {{3, 0, 16, 0}},
+        .attributes = {{0, 0, 0, 2, 0, 0}},
+        .viewport_offset = {0x41800000, 0x41400000}, .scissor = {3, 4, 25, 18},
+    };
+    assert(osvgpu_draw_validate(&legacy, refs, 5, NULL) == OSVGPU_OK);
+    refs[4].height = 25;
+    assert(osvgpu_draw_validate(&legacy, refs, 5, NULL) == OSVGPU_DRAW_INVALID);
+    struct osvgpu_wddm_spirv_depth_uniform_draw combined = {
+        .depth = packet, .uniform = {{0}, {5, 2, 256, 16}},
+    };
+    combined.depth.draw.size = sizeof(combined);
+    combined.depth.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW;
+    const struct osvgpu_draw_allocation combined_refs[] = {refs[0], refs[1], refs[2], refs[3],
+        refs[4], {0x160000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 272, 1, 272, 0}, refs[5]};
     if (!OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
+        assert(osvgpu_encode_c997_spirv_submission(&combined, sizeof(combined),
+            combined_refs, 7, 0x51, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
         assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
             refs, 6, 0x31, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
         return;
     }
+
+    assert(osvgpu_encode_c997_spirv_submission(&combined, sizeof(combined),
+        combined_refs, 7, 0x51, push, capacity, &words) == OSVGPU_OK);
+    int fragment_cbuf = 0;
+    for (size_t i = 0; i < words; ++i)
+        if (push[i] == (0x80000000u | (0x21u << 16) | (0x2490u >> 2)))
+            fragment_cbuf = 1;
+    assert(fragment_cbuf);
+    assert(osvgpu_encode_c997_spirv_submission(&combined, sizeof(combined),
+        combined_refs, 7, 0x71, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    combined.uniform[1].range = 17;
+    assert(osvgpu_encode_c997_spirv_submission(&combined, sizeof(combined),
+        combined_refs, 7, 0x51, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    refs[4].height = 24;
 
     packet.instances = 2;
     assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
@@ -837,6 +875,21 @@ static void test_spirv_depth_draw(void)
         1, 0, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
     assert(osvgpu_encode_c997_spirv_submission(&clear, sizeof(clear), &refs[4],
         1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    struct osvgpu_wddm_spirv_depth_clear_rect rect = {
+        {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(rect),
+            OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT, 0x3f800000u},
+        {2, 3, 7, 11},
+    };
+    assert(osvgpu_encode_c997_spirv_submission(&rect, sizeof(rect), &d16,
+        1, 1, push, capacity, &words) == OSVGPU_OK);
+    size_t clear_rect = 0;
+    for (size_t i = 0; i + 2 < words; ++i)
+        if (push[i] == (0x20020000u | (0x0d6cu >> 2))) clear_rect = i;
+    assert(clear_rect && push[clear_rect + 1] == 0x00070002u &&
+        push[clear_rect + 2] == 0x000b0003u);
+    rect.bounds[2] = 33;
+    assert(osvgpu_encode_c997_spirv_submission(&rect, sizeof(rect), &d16,
+        1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
     puts("SPIR-V depth draw: D16 clear, compare/write, ordered color copies, and rejection checks passed");
 }
 
@@ -862,7 +915,7 @@ int main(void)
         {0x130000,4096,1,96,1,96,0},
     };
     struct osvgpu_wddm_draw d=fixture();check(d,a,0,0);
-    d.size--;check(d,a,-1,1);d=fixture();d.flags=0x8000;check(d,a,-1,1);
+    d.size--;check(d,a,-1,1);d=fixture();d.flags=0x80000000u;check(d,a,-1,1);
     d=fixture();d.topology=10;check(d,a,-2,1);
     d=fixture();d.count=0;check(d,a,-1,1);
     d=fixture();d.first=UINT32_MAX;d.count=2;check(d,a,-2,1);

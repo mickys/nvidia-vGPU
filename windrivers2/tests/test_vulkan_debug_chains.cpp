@@ -46,6 +46,9 @@ NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->device_id = 0x26b1;
     info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY |
         OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+    info->reserved = OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
+        OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
+        OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT;
     return STATUS_SUCCESS;
 }
 NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -916,6 +919,12 @@ static void check_graphics_stages(const Device &d, const PipelineObjects &o, con
     const PFN_vkGetDeviceProcAddr gdpa = d.gdpa;
     DEVICE_FN(vkCreateGraphicsPipelines);
     DEVICE_FN(vkDestroyPipeline);
+    DEVICE_FN(vkCreateCommandPool);
+    DEVICE_FN(vkDestroyCommandPool);
+    DEVICE_FN(vkAllocateCommandBuffers);
+    DEVICE_FN(vkBeginCommandBuffer);
+    DEVICE_FN(vkCmdBindPipeline);
+    DEVICE_FN(vkEndCommandBuffer);
     const VkPipelineShaderStageCreateInfo stages[2] = {
         stage_info(VK_SHADER_STAGE_VERTEX_BIT, o.modules[0], "vertex_main"),
         stage_info(VK_SHADER_STAGE_FRAGMENT_BIT, o.modules[1], "fragment_main")};
@@ -1022,12 +1031,153 @@ static void check_graphics_stages(const Device &d, const PipelineObjects &o, con
     WSI_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 2, batch, nullptr, pipelines) ==
         VK_ERROR_FEATURE_NOT_PRESENT && pipelines[0] && !pipelines[1]);
     vkDestroyPipeline(device, pipelines[0], nullptr);
-    // The debug name does not extend the pipeline structure itself.
+    DEVICE_FN(vkCreateRenderPass);
+    DEVICE_FN(vkDestroyRenderPass);
+    DEVICE_FN(vkCreateFramebuffer);
+    DEVICE_FN(vkDestroyFramebuffer);
+    DEVICE_FN(vkCreateImage);
+    DEVICE_FN(vkDestroyImage);
+    DEVICE_FN(vkCreateImageView);
+    DEVICE_FN(vkDestroyImageView);
+    DEVICE_FN(vkGetImageMemoryRequirements);
+    DEVICE_FN(vkBindImageMemory);
+    DEVICE_FN(vkCreateBuffer);
+    DEVICE_FN(vkDestroyBuffer);
+    DEVICE_FN(vkGetBufferMemoryRequirements);
+    DEVICE_FN(vkBindBufferMemory);
+    DEVICE_FN(vkAllocateMemory);
+    DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkCmdBeginRenderPass);
+    DEVICE_FN(vkCmdEndRenderPass);
+    DEVICE_FN(vkCmdBindVertexBuffers);
+    DEVICE_FN(vkCmdDraw);
+
+    const VkAttachmentDescription attachments[] = {
+        {0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+            VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {0, VK_FORMAT_D16_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+            VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+    };
+    const VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkSubpassDescription subpass{0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, nullptr,
+        1, &color_ref, nullptr, &depth_ref, 0, nullptr};
+    const VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr,
+        0, 2, attachments, 1, &subpass, 0, nullptr};
+    VkRenderPass pass = VK_NULL_HANDLE;
+    WSI_CHECK(vkCreateRenderPass(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
+
+    const auto allocate_memory = [&](const VkMemoryRequirements &requirements) {
+        WSI_CHECK(requirements.memoryTypeBits & 1);
+        const VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
+            requirements.size, 0};
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        WSI_CHECK(vkAllocateMemory(device, &info, nullptr, &memory) == VK_SUCCESS);
+        return memory;
+    };
+    VkImage images[2]{};
+    VkImageView views[2]{};
+    VkDeviceMemory memory[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        const VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0,
+            VK_IMAGE_TYPE_2D, attachments[i].format, {32, 24, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+            i ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR,
+            i ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+        WSI_CHECK(vkCreateImage(device, &image, nullptr, &images[i]) == VK_SUCCESS);
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, images[i], &requirements);
+        memory[i] = allocate_memory(requirements);
+        WSI_CHECK(vkBindImageMemory(device, images[i], memory[i], 0) == VK_SUCCESS);
+
+        const VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            nullptr, 0, images[i], VK_IMAGE_VIEW_TYPE_2D, attachments[i].format, {},
+            {i ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        WSI_CHECK(vkCreateImageView(device, &view_info, nullptr, &views[i]) == VK_SUCCESS);
+    }
+    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        nullptr, 0, pass, 2, views, 32, 24, 1};
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    WSI_CHECK(vkCreateFramebuffer(device, &framebuffer_info, nullptr, &framebuffer) == VK_SUCCESS);
+    VkClearValue clears[2]{};
+    clears[1].depthStencil.depth = 1.0f;
+    const VkRenderPassBeginInfo pass_begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        nullptr, pass, framebuffer, scissor, 2, clears};
+
+    const VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0,
+        3 * binding.stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    VkBuffer vertices = VK_NULL_HANDLE;
+    WSI_CHECK(vkCreateBuffer(device, &buffer_info, nullptr, &vertices) == VK_SUCCESS);
+    VkMemoryRequirements vertex_requirements{};
+    vkGetBufferMemoryRequirements(device, vertices, &vertex_requirements);
+    const VkDeviceMemory vertex_memory = allocate_memory(vertex_requirements);
+    WSI_CHECK(vkBindBufferMemory(device, vertices, vertex_memory, 0) == VK_SUCCESS);
+    const VkDeviceSize vertex_offset = 0;
+
+    const VkCommandPoolCreateInfo pool_info{
+        VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+        VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+    VkCommandPool pool = VK_NULL_HANDLE;
+    WSI_CHECK(vkCreateCommandPool(device, &pool_info, nullptr, &pool) == VK_SUCCESS);
+    const VkCommandBufferAllocateInfo allocation{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
+        VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    WSI_CHECK(vkAllocateCommandBuffers(device, &allocation, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+
+    VkPipelineDynamicStateCreateInfo dynamic{};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    VkPipelineDepthStencilStateCreateInfo depth{};
+    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
     VkGraphicsPipelineCreateInfo info = base_info;
-    info.pNext = &names[0];
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    WSI_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) ==
-        VK_ERROR_FEATURE_NOT_PRESENT && !pipeline);
+    info.renderPass = pass;
+    info.pDepthStencilState = &depth;
+
+    // Graphics creation skips inapplicable nodes and refuses looping chains.
+    for (auto chain : {&info.pNext, &vertex.pNext, &assembly.pNext, &view.pNext,
+             &raster.pNext, &samples.pNext, &blending.pNext, &dynamic.pNext, &depth.pNext}) {
+        info.pDynamicState = chain == &dynamic.pNext ? &dynamic : nullptr;
+        *chain = &names[0];
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        stub.clear();
+        WSI_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr,
+            &pipeline) == VK_SUCCESS && pipeline);
+        WSI_CHECK(unnamed == stub.log());
+        WSI_CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        vkCmdBeginRenderPass(cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vertices, &vertex_offset);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+        WSI_CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        vkDestroyPipeline(device, pipeline, nullptr);
+
+        *chain = &loop;
+        pipeline = reinterpret_cast<VkPipeline>(uintptr_t{1});
+        stub.clear();
+        WSI_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr,
+            &pipeline) == VK_ERROR_FEATURE_NOT_PRESENT && !pipeline);
+        WSI_CHECK(!stub.log()[0]);
+        *chain = nullptr;
+    }
+    vkDestroyCommandPool(device, pool, nullptr);
+    vkDestroyBuffer(device, vertices, nullptr);
+    vkFreeMemory(device, vertex_memory, nullptr);
+    vkDestroyFramebuffer(device, framebuffer, nullptr);
+    for (unsigned i = 0; i < 2; ++i) {
+        vkDestroyImageView(device, views[i], nullptr);
+        vkDestroyImage(device, images[i], nullptr);
+        vkFreeMemory(device, memory[i], nullptr);
+    }
+    vkDestroyRenderPass(device, pass, nullptr);
 }
 
 // ---- device creation chain -----------------------------------------------

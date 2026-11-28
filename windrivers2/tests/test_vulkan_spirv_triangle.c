@@ -150,6 +150,16 @@ int main(int argc, char **argv)
         (argc == 2 && !strcmp(argv[1], "indexed32"));
     const int indexed = indexed16 || indexed32;
     const char *mode = argc == 2 ? argv[1] : "dynamic";
+    const int depth_far = !strcmp(mode, "depth-far");
+    const int depth_near_first = !strcmp(mode, "depth-near-first");
+    const int depth_far_first = !strcmp(mode, "depth-far-first");
+    const int depth_read_only = !strcmp(mode, "depth-read-only");
+    const int depth_clear_zero = !strcmp(mode, "depth-clear-zero");
+    const int depth_combined = !strcmp(mode, "depth-combined");
+    const int depth_uniform = !strcmp(mode, "depth-uniform");
+    const int depth_push = !strcmp(mode, "depth-push");
+    const int depth = depth_push || depth_uniform || depth_far || depth_near_first || depth_far_first || depth_read_only ||
+        depth_clear_zero || depth_combined;
     const int multipass = !strcmp(mode, "multipass");
     const int vertex_uniform = !strcmp(mode, "vertex-uniform");
     const int template_uniform = !strcmp(mode, "template-uniform");
@@ -158,26 +168,33 @@ int main(int argc, char **argv)
     const int mixed_push = !strcmp(mode, "mixed-push");
     const int secondary_push = secondary_stale_push || mixed_push || !strcmp(mode, "secondary-repush");
     const int push_incomplete = secondary_stale_push || !strcmp(mode, "push-incomplete");
-    const int push_constants = dual_push || secondary_push || push_incomplete || !strcmp(mode, "push-constants");
-    const int uniform = mixed_push || vertex_uniform || template_uniform || !strcmp(mode, "uniform");
+    const int push_constants = depth_push || dual_push || secondary_push || push_incomplete || !strcmp(mode, "push-constants");
+    const int uniform = depth_uniform || mixed_push || vertex_uniform || template_uniform || !strcmp(mode, "uniform");
     const int tiny_static = !strcmp(mode, "tiny-static");
     const int tiny_dynamic = !strcmp(mode, "tiny-dynamic");
     const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
     const int mixed_scissor = !strcmp(mode, "mixed-scissor") || !strcmp(mode, "stale-viewport");
     const int stale = !strncmp(mode, "stale-", 6);
     const int dynamic = mixed_compute || argc == 1 || !strcmp(mode, "odd") || indexed ||
-        tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform || push_constants;
+        depth || tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform || push_constants;
     const int odd = argc == 2 && !strcmp(argv[1], "odd");
     CHECK(dynamic || tiny_static || !strcmp(mode, "static"));
-    width = odd ? 257 : MAX_DIMENSION;
-    height = odd ? 129 : MAX_DIMENSION;
+    width = depth ? 32 : odd ? 257 : MAX_DIMENSION;
+    height = depth ? 24 : odd ? 129 : MAX_DIMENSION;
     x_origin = width - 32;
     y_origin = height - 24;
     const unsigned pixel_bytes = width * height * 4;
     printf("Target extent %ux%u\n", width, height);
-    static const float vertices[][4] = {
+    float vertices[][4] = {
         {0,0,0,1}, {-1,-1,0.5,1}, {1,-1,0.5,1}, {1,1,0.5,1},
         {-0.75,0.25,0.5,1}, {-0.25,0.25,0.5,1}, {-0.75,0.75,0.5,1}};
+    if (depth) {
+        for (unsigned i = 1; i < 4; ++i) {
+            vertices[i][2] = 0.25f;
+            memcpy(vertices[i+3], vertices[i], sizeof(vertices[i]));
+            vertices[i+3][2] = 0.75f;
+        }
+    }
     VkViewport viewport = {x_origin+2,y_origin+3,24,16,0,1};
     if (tiny_static) viewport.width = FLT_TRUE_MIN;
     if (tiny_dynamic) viewport.height = FLT_TRUE_MIN;
@@ -314,6 +331,39 @@ int main(int argc, char **argv)
     VK(vkCreateImageView(device, &(VkImageViewCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = range},
         NULL, &view));
+    VkImage depth_image = VK_NULL_HANDLE;
+    VkImageView depth_view = VK_NULL_HANDLE;
+    VkDeviceMemory depth_memory = VK_NULL_HANDLE;
+    if (depth) {
+        const VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        CHECK(limits->framebufferDepthSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &format_info);
+        CHECK(format_info.optimalTilingFeatures == VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT &&
+            !format_info.linearTilingFeatures && !format_info.bufferFeatures);
+        VK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_D16_UNORM,
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, depth_usage, 0, &image_info));
+        CHECK(image_info.maxExtent.width == MAX_DIMENSION && image_info.maxExtent.height == MAX_DIMENSION &&
+            image_info.maxMipLevels == 1 && image_info.maxArrayLayers == 1 &&
+            image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
+            image_info.maxResourceSize >= (UINT64_C(1) << 31));
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_LINEAR, depth_usage, 0, &image_info) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+        VK(vkCreateImage(device, &(VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D16_UNORM,
+            .tiling = VK_IMAGE_TILING_OPTIMAL, .extent = {width, height + 1, 1},
+            .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .usage = depth_usage},
+            NULL, &depth_image));
+        vkGetImageMemoryRequirements(device, depth_image, &req);
+        CHECK(req.alignment == 4096 && req.size == 4096);
+        depth_memory = allocate(device, physical, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK(vkBindImageMemory(device, depth_image, depth_memory, 0));
+        VkImageViewCreateInfo depth_view_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = depth_image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_D16_UNORM,
+            .components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A},
+            .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        VK(vkCreateImageView(device, &depth_view_info, NULL, &depth_view));
+    }
     void *mapped;
     VK(vkMapMemory(device, shared_memory, buffer_offset, VK_WHOLE_SIZE, 0, &mapped));
     const uint32_t indices32[] = {1, 1, 4, 2, 3, 7, 5, 6};
@@ -369,17 +419,27 @@ int main(int argc, char **argv)
          .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
          .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
     };
+    const VkAttachmentDescription pass_attachments[] = {
+        {.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
+        {.format = VK_FORMAT_D16_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+    };
     const VkRenderPassCreateInfo pass_info = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-        .attachmentCount = 1, .pAttachments = &(VkAttachmentDescription){
-            .format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
+        .attachmentCount = depth ? 2 : 1, .pAttachments = pass_attachments,
         .subpassCount = 1, .pSubpasses = &(VkSubpassDescription){
             .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
-            .pColorAttachments = &(VkAttachmentReference){0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}},
+            .pColorAttachments = &(VkAttachmentReference){0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+            .pDepthStencilAttachment = depth ?
+                &(VkAttachmentReference){1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL} : NULL},
         .dependencyCount = multipass ? 2 : 1, .pDependencies = pass_dependencies,
     };
     VK(vkCreateRenderPass(device, &pass_info, NULL, &pass));
@@ -387,7 +447,8 @@ int main(int argc, char **argv)
     VkFramebuffer framebuffer;
     VK(vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = framebuffer_pass,
-        .attachmentCount = 1, .pAttachments = &view, .width = width, .height = height, .layers = 1,
+        .attachmentCount = pass_info.attachmentCount, .pAttachments = (VkImageView[]){view, depth_view},
+        .width = width, .height = depth ? height - 1 : height, .layers = 1,
     }, NULL, &framebuffer));
     vkDestroyRenderPass(device, framebuffer_pass, NULL);
 
@@ -464,7 +525,7 @@ int main(int argc, char **argv)
     }
     VkShaderModule vs = shader(device, (dual_push || mixed_push) ? "push-constant-vertex.spv" :
         vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
-    VkShaderModule fs = shader(device, mixed_push ? "uniform-combine.spv" :
+    VkShaderModule fs = shader(device, depth_uniform || mixed_push ? "uniform-combine.spv" :
         dual_push ? "push-constant-combine.spv" :
         vertex_uniform ? "varying-color.spv" :
         uniform ? "uniform.spv" : push_constants ? "push-constant.spv" : "fragment.spv");
@@ -510,6 +571,10 @@ int main(int argc, char **argv)
         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
             .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT},
+        .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable = depth, .depthWriteEnable = depth && !depth_read_only,
+            .depthCompareOp = VK_COMPARE_OP_LESS},
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
             .pAttachments = &(VkPipelineColorBlendAttachmentState){.colorWriteMask = 15}},
@@ -572,9 +637,26 @@ int main(int argc, char **argv)
         dispatch_store(cmd, &store);
         compute_vertex_barrier(cmd, vertex, VK_TRUE);
     }
+    if (depth) {
+        const VkImageMemoryBarrier transition = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = depth_image,
+            .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 0, NULL, 0, NULL, 1, &transition);
+    }
     vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = pass, .framebuffer = framebuffer, .renderArea = {{0,0},{width,height}},
-        .clearValueCount = 1, .pClearValues = &(VkClearValue){.color.float32 = {1,0,1,1}}},
+        .renderPass = pass, .framebuffer = framebuffer,
+        .renderArea = depth ? (VkRect2D){{1,1},{width-2,height-3}} : (VkRect2D){{0,0},{width,height}},
+        .clearValueCount = depth ? 2 : 1, .pClearValues = (VkClearValue[]){
+            {.color.float32 = {1,0,1,1}}, {.depthStencil = {depth_clear_zero || depth_read_only ? 0.0f : 1.0f, 0}}}},
         VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertex, (const VkDeviceSize[]){0});
     if (dynamic) {
@@ -645,6 +727,18 @@ int main(int argc, char **argv)
         vkCmdDraw(cmd, 3, 1, 1, 0);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
         vkCmdDraw(cmd, 3, 1, 4, 0);
+    } else if (depth) {
+        if (depth_read_only)
+            vkCmdClearAttachments(cmd, 1, &(VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                .clearValue.depthStencil = {1.0f, 0}}, 1, &(VkClearRect){{{17,6},{3,3}}, 0, 1});
+        const int near_first = depth_near_first || depth_read_only;
+        if (depth_combined) {
+            // Two complete triangles and no instance-dependent shader inputs.
+            vkCmdDraw(cmd, 6, 2, 1, 1);
+        } else {
+            vkCmdDraw(cmd, 3, 1, near_first ? 1 : 4, 0);
+            if (!depth_far && !depth_clear_zero) vkCmdDraw(cmd, 3, 1, near_first ? 4 : 1, 0);
+        }
     } else {
         printf("draw dynamic=%d vertexCount=%d instanceCount=%d firstVertex=1\n",
             dynamic, dynamic && !mixed_compute ? 6 : 3, dynamic && !mixed_compute ? 2 : 1);
@@ -703,7 +797,19 @@ int main(int argc, char **argv)
         }
         VK(vkQueueSubmit(queue, 1, &submit, fence));
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
-        if (tiny_static || tiny_dynamic) {
+        if (depth) {
+            const unsigned char blue = depth_far || depth_read_only ? 96 : 32;
+            const unsigned char magenta[] = {255,0,255,255};
+            // The green push draw is near. The later blue draw is occluded.
+            const unsigned char drawn[] = {depth_push ? 0 : depth_uniform ? 96 : 48,
+                depth_push ? 255 : depth_uniform ? 143 : 0,
+                depth_push ? 0 : depth_uniform ? 64 : blue, 255};
+            pixel(mapped, 18, 7, depth_clear_zero ? magenta : drawn, 0);
+            pixel(mapped, 1, 1, magenta, 0);
+            pixel(mapped, 24, 3, magenta, 0);
+            if (depth_read_only) pixel(mapped, 21, 7, magenta, 0);
+            printf("PASS %s exact depth pixels\n", mode);
+        } else if (tiny_static || tiny_dynamic) {
             const unsigned char magenta[] = {255,0,255,255};
             pixel(mapped, 0, 0, magenta, 0);
             pixel(mapped, x_origin + 18, y_origin + 7, magenta, 0);
@@ -786,6 +892,11 @@ release_fence:
     vkDestroyFramebuffer(device, framebuffer, NULL);
     vkDestroyRenderPass(device, load_pass, NULL);
     vkDestroyRenderPass(device, pass, NULL);
+    if (depth) {
+        vkDestroyImageView(device, depth_view, NULL);
+        vkDestroyImage(device, depth_image, NULL);
+        vkFreeMemory(device, depth_memory, NULL);
+    }
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, shared_memory, NULL);

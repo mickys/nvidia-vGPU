@@ -3994,7 +3994,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
                 OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
-                OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW;
+                OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW |
+                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW;
         }
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
@@ -8725,14 +8726,14 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
 {
     osvgpu_wddm_context *context = context_handle;
     struct osvgpu_wddm_spirv_uniform_draw packet;
-    struct osvgpu_draw_allocation views[OSVGPU_SPIRV_UNIFORM_MAX_REFS];
+    struct osvgpu_draw_allocation views[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
     uint64_t write_mask = 0;
     size_t words = 0;
     const size_t capacity = OSVGPU_C997_BACKED_DRAW_MAX_DWORDS;
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS * sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS >=
         OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS);
-    C_ASSERT(sizeof(packet) >= sizeof(struct osvgpu_wddm_spirv_depth_draw));
+    C_ASSERT(sizeof(packet) >= sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw));
     C_ASSERT((OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS) *
         sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
@@ -8777,7 +8778,8 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
             status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         } else {
             osvgpu_wddm_adapter *adapter = context->device->adapter;
-            if (packet.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW) {
+            if (packet.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
+                packet.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW) {
                 status = osvgpu_wddm_setup_twod(adapter);
             } else {
                 ExAcquireFastMutex(&adapter->escape_mutex);

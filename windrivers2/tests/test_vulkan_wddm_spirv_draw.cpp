@@ -236,6 +236,102 @@ static void check_mixed_replacement_views(bool compute_first)
     CHECK(mixed_round == 2 && signals == prev_signals + 2);
 }
 
+alignas(osvgpu_wddm_spirv_uniform_draw) static unsigned char depth_commands[2]
+    [sizeof(osvgpu_wddm_spirv_uniform_draw)];
+static D3DDDI_ALLOCATIONLIST depth_refs[2][OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
+static unsigned depth_round;
+
+static NTSTATUS APIENTRY render_depth(D3DKMT_RENDER *args)
+{
+    const unsigned round = depth_round++;
+    const unsigned current = round % 2, next = 1 - current;
+    CHECK(round < 4 && args->hContext == 42);
+    CHECK(args->NewCommandBufferSize == (round < 3 ? sizeof(osvgpu_wddm_spirv_indexed_pass) :
+            sizeof(osvgpu_wddm_spirv_uniform_draw)) &&
+        args->NewAllocationListSize == (round < 3 ? 6 : OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS));
+    if (!round) {
+        osvgpu_wddm_spirv_depth_clear packet{};
+        std::memcpy(&packet, depth_commands[current], sizeof(packet));
+        CHECK(args->AllocationCount == 1 && args->CommandLength == sizeof(packet));
+        CHECK(packet.magic == OSVGPU_WDDM_COMMAND_MAGIC && packet.version == OSVGPU_WDDM_COMMAND_VERSION);
+        CHECK(packet.size == sizeof(packet) && packet.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR);
+        CHECK(packet.value == 0x3f800000 && depth_refs[current][0].hAllocation == 14 &&
+            depth_refs[current][0].WriteOperation);
+    } else if (round == 3) {
+        osvgpu_wddm_spirv_depth_uniform_draw packet{};
+        std::memcpy(&packet, depth_commands[current], sizeof(packet));
+        CHECK(args->AllocationCount == 8 && args->CommandLength == sizeof(packet));
+        CHECK(packet.depth.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW &&
+            packet.depth.draw.size == sizeof(packet) && packet.depth.depth_write == 1);
+        CHECK(packet.uniform[0].allocation == 5 && packet.uniform[0].slot == 1 &&
+            packet.uniform[0].offset == 0 && packet.uniform[0].range == 16);
+        CHECK(packet.uniform[1].allocation == 6 && packet.uniform[1].slot == 2 &&
+            packet.uniform[1].offset == 256 && packet.uniform[1].range == 16);
+        const D3DKMT_HANDLE handles[] = {10, 11, 12, 13, 14, 16, 17, 15};
+        for (unsigned i = 0; i < ARRAYSIZE(handles); ++i) {
+            CHECK(depth_refs[current][i].hAllocation == handles[i]);
+            CHECK(depth_refs[current][i].WriteOperation == (i == 0 || i == 4 || i == 7));
+        }
+    } else {
+        osvgpu_wddm_spirv_depth_draw packet{};
+        std::memcpy(&packet, depth_commands[current], sizeof(packet));
+        CHECK(args->AllocationCount == 6 && args->CommandLength == sizeof(packet));
+        CHECK(packet.draw.magic == OSVGPU_WDDM_COMMAND_MAGIC &&
+            packet.draw.version == OSVGPU_WDDM_COMMAND_VERSION);
+        CHECK(packet.draw.size == sizeof(packet) &&
+            packet.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW);
+        CHECK(packet.compare == 2 && packet.depth_write == round - 1 && packet.instances == 1);
+        CHECK(packet.draw.vertex_inputs == 1 && packet.draw.state.vertex_count == 3 &&
+            packet.draw.state.first_vertex == 4);
+        for (unsigned i = 0; i < 6; ++i) {
+            CHECK(depth_refs[current][i].hAllocation == 10 + i);
+            CHECK(depth_refs[current][i].WriteOperation == (i == 0 || i == 5 || (i == 4 && round == 2)));
+        }
+    }
+    args->pNewCommandBuffer = depth_commands[next];
+    args->pNewAllocationList = depth_refs[next];
+    args->NewCommandBufferSize = sizeof(depth_commands[next]);
+    args->NewAllocationListSize = ARRAYSIZE(depth_refs[next]);
+    return STATUS_SUCCESS;
+}
+
+static void check_depth_packets()
+{
+    osvgpu_wddm_calls calls{};
+    calls.render = render_depth;
+    calls.signal = signal;
+    osvgpu_wddm_probe_state state{};
+    state.context = 42;
+    state.spirv_render_pass = state.spirv_extended = state.spirv_indexed = state.spirv_attachment_work = true;
+    state.command_buffer = depth_commands[0];
+    state.command_buffer_bytes = sizeof(depth_commands[0]);
+    state.allocation_list = depth_refs[0];
+    state.allocation_list_size = 6;
+    CHECK(osvgpu_submit_wddm_depth_clear(state, calls, 14, 0x3f800000) == STATUS_NOT_SUPPORTED);
+    state.spirv_depth_draw = true;
+    const UINT previous_signals = signals;
+    CHECK(osvgpu_submit_wddm_depth_clear(state, calls, 14, 0x3f800000) == STATUS_SUCCESS);
+    osvgpu_wddm_spirv_depth_draw draw{};
+    draw.draw.vertex_inputs = 1;
+    draw.draw.state.vertex_count = 3;
+    draw.draw.state.first_vertex = 4;
+    draw.compare = 2;
+    draw.instances = 1;
+    CHECK(osvgpu_submit_wddm_depth_draw(state, calls, draw, 10, 11, 12, 13, 14, 15) == STATUS_SUCCESS);
+    draw.depth_write = 1;
+    CHECK(osvgpu_submit_wddm_depth_draw(state, calls, draw, 10, 11, 12, 13, 14, 15) == STATUS_SUCCESS);
+    const osvgpu_spirv_uniform_binding uniform[] = {{0, 1, 0, 16}, {0, 2, 256, 16}};
+    const D3DKMT_HANDLE uniform_allocations[] = {16, 17};
+    CHECK(osvgpu_submit_wddm_depth_draw(state, calls, draw, 10, 11, 12, 13, 14, 15,
+        uniform, uniform_allocations) == STATUS_NOT_SUPPORTED);
+    CHECK(depth_round == 3 && signals == previous_signals + 3);
+    state.spirv_graphics_uniform = state.spirv_depth_uniform_draw = true;
+    state.allocation_list_size = OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS;
+    CHECK(osvgpu_submit_wddm_depth_draw(state, calls, draw, 10, 11, 12, 13, 14, 15,
+        uniform, uniform_allocations) == STATUS_SUCCESS);
+    CHECK(depth_round == 4 && signals == previous_signals + 4);
+}
+
 int main()
 {
     test_draw_allocations();
@@ -291,5 +387,6 @@ int main()
     check_mixed_replacement_views(true);
     check_mixed_replacement_views(false);
     std::puts("Vulkan WDDM minimal replacement views: compute-draw and draw-compute passed");
+    check_depth_packets();
     std::puts("Vulkan WDDM draw fixture passed: draw allocation descriptors, packet, allocation roles, replacement views and completion");
 }

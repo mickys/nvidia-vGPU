@@ -1367,6 +1367,32 @@ static void spirv_draw(void)
         (BYTE *)p->dma + p->private.dma_bytes);
     CHECK((const BYTE *)depth_args.pDmaBufferPrivateData ==
         (const BYTE *)&p->private + sizeof(p->private));
+    struct osvgpu_wddm_spirv_depth_uniform_draw depth_uniform = {
+        .depth = depth_draw, .uniform = {{0}, {5, 2, 0, 16}},
+    };
+    depth_uniform.depth.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW;
+    depth_uniform.depth.draw.size = sizeof(depth_uniform);
+    osvgpu_wddm_allocation depth_constant_buffer = backing[3];
+    depth_constant_buffer.gpu_virtual_address = linear.gpu_virtual_address + 4096;
+    depth_constant_buffer.desc.width = depth_constant_buffer.desc.pitch = 256;
+    DXGK_ALLOCATIONLIST combined_refs[] = {depth_refs[0], depth_refs[1], depth_refs[2],
+        depth_refs[3], depth_refs[4], {.hDeviceSpecificAllocation = &depth_constant_buffer}, depth_refs[5]};
+    depth_args = args;
+    depth_args.pCommand = &depth_uniform;
+    depth_args.CommandLength = sizeof(depth_uniform);
+    depth_args.pAllocationList = combined_refs;
+    depth_args.AllocationListSize = RTL_NUMBER_OF(combined_refs);
+    twod_status = STATUS_DEVICE_NOT_READY;
+    check_render_failure(&depth_args, STATUS_DEVICE_NOT_READY);
+    twod_status = STATUS_SUCCESS;
+    CHECK(osvgpu_wddm_render_clear(&context, &depth_args) == STATUS_SUCCESS);
+    BOOL bound_fragment_uniform = FALSE;
+    const size_t depth_words = p->private.dma_bytes / sizeof(p->dma[0]);
+    for (size_t i = 0; i < depth_words; ++i)
+        if (p->dma[i] == (0x80000000u | (0x21u << 16) | (0x2490u >> 2)))
+            bound_fragment_uniform = TRUE;
+    CHECK(bound_fragment_uniform);
+
     struct osvgpu_wddm_spirv_depth_clear depth_clear = {
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(depth_clear),
         OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR, 0x3f800000u

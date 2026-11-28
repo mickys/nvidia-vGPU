@@ -903,7 +903,7 @@ $(BUILD)/test_vulkan_wsi_debug.exe: tests/test_vulkan_wsi_debug.cpp $(VULKAN_WSI
 # Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
 VULKAN_HEADERS ?= /usr/include
 # Parts included by osvgpu_vulkan_icd.cpp.
-VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h
+VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h include/osvgpu/mip_layout.h
 
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json

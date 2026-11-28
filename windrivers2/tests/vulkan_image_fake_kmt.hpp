@@ -15,21 +15,27 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <osvgpu/mip_layout.h>
 #include "../src/um/osvgpu_vulkan_wddm.hpp"
 
 namespace osvgpu_fake_kmt {
 
-struct allocation { unsigned char *backing; UINT bytes; };
+struct allocation { unsigned char *backing; UINT bytes; bool depth; UINT width, height, pitch; };
 static constexpr UINT max_allocations = 16384;
 static allocation allocations[max_allocations];
 static unsigned char command_buffer[4096];
-static D3DDDI_ALLOCATIONLIST allocation_list[4];
+static D3DDDI_ALLOCATIONLIST allocation_list[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
 static unsigned long renders, rejected_renders, live_allocations;
 // Packets outside the shapes that have passed on the released 357 miniport.
 static unsigned long unaligned_packets;
 // Report the SPIR-V submit and render pass features of a graphics miniport.
-static bool graphics_capable;
+static bool graphics_capable, depth_capable, graphics_uniform_capable, depth_uniform_capable;
+static unsigned long depth_allocations, depth_clears;
+static int32_t depth_clear_bounds[3][4];
+static unsigned tiled_creates, tiled_failed_destroys;
+static bool fail_tiled_create, fail_tiled_destroy;
 static unsigned long attachment_allocations;
+static allocation last_attachment;
 // Model a miniport that runs every byte-copy shape. Cleared with the released
 // shape selection. Only an ICD that gates shapes on the capability reads it.
 static bool fixed_copy = true;
@@ -50,6 +56,12 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
     if (graphics_capable)
         info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT | OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+    if (depth_capable)
+        info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
+            OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW |
+            OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT;
+    if (graphics_uniform_capable) info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM;
+    if (depth_uniform_capable) info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW;
 #ifdef OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128
     if (fixed_copy) info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
 #endif
@@ -65,7 +77,7 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
     args->pCommandBuffer = command_buffer;
     args->CommandBufferSize = sizeof(command_buffer);
     args->pAllocationList = allocation_list;
-    args->AllocationListSize = 4;
+    args->AllocationListSize = ARRAYSIZE(allocation_list);
     return STATUS_SUCCESS;
 }
 
@@ -81,18 +93,35 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
         desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM && desc->width && desc->height &&
         desc->pitch >= uint64_t{desc->width} * 4 &&
         uint64_t{desc->pitch} * desc->height <= desc->allocation_bytes;
-    if ((!attachment && desc->flags != OSVGPU_UMD_RESOURCE_BUFFER) || !desc->allocation_bytes ||
+    const bool depth = depth_capable && desc->flags == OSVGPU_UMD_RESOURCE_DEPTH &&
+        desc->format == OSVGPU_DXGI_FORMAT_D16_UNORM &&
+        osvgpu_depth_layout_matches(desc->format, desc->width, desc->height,
+            desc->pitch, desc->allocation_bytes);
+    const bool tiled = depth_capable && desc->flags ==
+        (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
+    if ((!attachment && !depth && !tiled && desc->flags != OSVGPU_UMD_RESOURCE_BUFFER) || !desc->allocation_bytes ||
         (desc->allocation_bytes & 4095u) ||
         (reinterpret_cast<uintptr_t>(info.pSystemMem) & 4095u))
         return STATUS_INVALID_PARAMETER;
     for (UINT i = 1; i < max_allocations; ++i) {
         if (allocations[i].backing) continue;
         allocations[i] = {static_cast<unsigned char *>(const_cast<void *>(info.pSystemMem)),
-            desc->allocation_bytes};
+            desc->allocation_bytes, depth, desc->width, desc->height, desc->pitch};
         info.hAllocation = i;
         desc->gpu_virtual_address = 0x100000000ull + (uint64_t{i} << 24);
         ++live_allocations;
-        if (attachment) ++attachment_allocations;
+        if (attachment) {
+            ++attachment_allocations;
+            last_attachment = allocations[i];
+        }
+        if (depth) ++depth_allocations;
+        if (tiled) {
+            ++tiled_creates;
+            if (fail_tiled_create) {
+                fail_tiled_create = false;
+                return STATUS_NO_MEMORY; // KMT returned a handle despite failure.
+            }
+        }
         return STATUS_SUCCESS;
     }
     return STATUS_NO_MEMORY;
@@ -104,6 +133,11 @@ static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *arg
     const D3DKMT_HANDLE handle = args->phAllocationList[0];
     if (!handle || handle >= max_allocations || !allocations[handle].backing)
         return STATUS_INVALID_HANDLE;
+    if (fail_tiled_destroy) {
+        fail_tiled_destroy = false;
+        ++tiled_failed_destroys;
+        return STATUS_UNSUCCESSFUL;
+    }
     allocations[handle] = {};
     --live_allocations;
     return STATUS_SUCCESS;
@@ -117,6 +151,62 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
 {
     osvgpu_wddm_buffer_copy copy{};
     ++renders;
+    if (depth_capable && args->CommandLength == sizeof(osvgpu_wddm_spirv_depth_clear_rect)) {
+        osvgpu_wddm_spirv_depth_clear_rect packet{};
+        std::memcpy(&packet, command_buffer, sizeof(packet));
+        const auto &clear = packet.clear;
+        const auto slot = allocation_list[0].hAllocation;
+        if (clear.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+            clear.operation != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT ||
+            clear.size != sizeof(packet) || args->AllocationCount != 1 ||
+            !allocation_list[0].WriteOperation || !slot || slot >= max_allocations ||
+            !allocations[slot].depth || clear.value != 0x3f800000u) {
+            ++rejected_renders;
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (depth_clears < ARRAYSIZE(depth_clear_bounds))
+            std::memcpy(depth_clear_bounds[depth_clears], packet.bounds, sizeof(packet.bounds));
+        ++depth_clears;
+        args->pNewCommandBuffer = command_buffer;
+        args->pNewAllocationList = allocation_list;
+        return STATUS_SUCCESS;
+    }
+    if (graphics_capable && (args->CommandLength == sizeof(osvgpu_wddm_spirv_legacy_pass) ||
+            (depth_capable && args->CommandLength == sizeof(osvgpu_wddm_spirv_indexed_pass)))) {
+        const bool bounded = args->CommandLength == sizeof(osvgpu_wddm_spirv_indexed_pass);
+        osvgpu_wddm_spirv_legacy_pass work{};
+        std::memcpy(&work, command_buffer, sizeof(work));
+        const auto slot = allocation_list[0].hAllocation;
+        if (work.draw.operation != (bounded ? OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK :
+                    OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS) ||
+            args->AllocationCount != 1 || !allocation_list[0].WriteOperation ||
+            !slot || slot >= max_allocations || !allocations[slot].backing ||
+            allocations[slot].depth || work.draw.state.vertex_count) {
+            ++rejected_renders;
+            return STATUS_INVALID_PARAMETER;
+        }
+        const auto &target = allocations[slot];
+        const auto rect = work.draw.state.scissor;
+        const UINT left = bounded ? rect[0] : 0, top = bounded ? rect[1] : 0;
+        const UINT right = bounded ? rect[2] : target.width, bottom = bounded ? rect[3] : target.height;
+        if (left >= right || top >= bottom || right > target.width || bottom > target.height) {
+            ++rejected_renders;
+            return STATUS_INVALID_PARAMETER;
+        }
+        unsigned char rgba[4];
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            float value;
+            std::memcpy(&value, work.rgba + channel, sizeof(value));
+            rgba[channel] = value <= 0 ? 0 : value >= 1 ? 255 :
+                static_cast<unsigned char>(value * 255 + 0.5f);
+        }
+        for (UINT y = top; y < bottom; ++y)
+            for (UINT x = left; x < right; ++x)
+                std::memcpy(target.backing + y * target.pitch + x * 4, rgba, sizeof(rgba));
+        args->pNewCommandBuffer = command_buffer;
+        args->pNewAllocationList = allocation_list;
+        return STATUS_SUCCESS;
+    }
     if (args->CommandLength != sizeof(copy) || args->AllocationCount != 2) {
         ++rejected_renders;
         return STATUS_INVALID_PARAMETER;
@@ -155,7 +245,7 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     args->pNewCommandBuffer = command_buffer;
     args->NewCommandBufferSize = sizeof(command_buffer);
     args->pNewAllocationList = allocation_list;
-    args->NewAllocationListSize = 4;
+    args->NewAllocationListSize = ARRAYSIZE(allocation_list);
     return STATUS_SUCCESS;
 }
 

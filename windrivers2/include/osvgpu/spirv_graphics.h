@@ -35,7 +35,9 @@ struct osvgpu_wddm_spirv_draw {
 #define OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK 24u
 #define OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW 28u
 #define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW 29u
+#define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW 34u
 #define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR 30u
+#define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT 33u
 #define OSVGPU_SPIRV_LEGACY_WIDTH 32u
 #define OSVGPU_SPIRV_LEGACY_HEIGHT 24u
 #define OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION 1024u
@@ -90,10 +92,23 @@ struct osvgpu_wddm_spirv_depth_draw {
     uint32_t instances, compare, depth_write;
 };
 
+/* References: tiled RGBA8, VS, FS, vertices, D16, one or two constant
+ * buffers, then linear RGBA8. Both stage bindings may share a read reference. */
+#define OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS 8u
+struct osvgpu_wddm_spirv_depth_uniform_draw {
+    struct osvgpu_wddm_spirv_depth_draw depth;
+    struct osvgpu_spirv_uniform_binding uniform[2];
+};
+
 /* A full-surface D16 clear with the depth allocation as its sole reference. */
 struct osvgpu_wddm_spirv_depth_clear {
     uint32_t magic, version, size, operation;
     uint32_t value;
+};
+
+struct osvgpu_wddm_spirv_depth_clear_rect {
+    struct osvgpu_wddm_spirv_depth_clear clear;
+    int32_t bounds[4]; /* left, top, right, bottom, exclusive end */
 };
 
 /* Called by both the Render dispatcher and encoder. Each operation has
@@ -108,8 +123,12 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
         return sizeof(struct osvgpu_wddm_spirv_legacy_pass);
     case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR:
         return sizeof(struct osvgpu_wddm_spirv_depth_clear);
+    case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT:
+        return sizeof(struct osvgpu_wddm_spirv_depth_clear_rect);
     case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_depth_draw);
+    case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW:
+        return sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_uniform_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS:

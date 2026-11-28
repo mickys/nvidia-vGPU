@@ -51,18 +51,18 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto *r = info.pRasterizationState;
     const auto *m = info.pMultisampleState;
     const auto *b = info.pColorBlendState;
-    if (info.pNext || info.flags || info.stageCount != 2 || info.subpass ||
-        info.pDepthStencilState || info.pTessellationState ||
-        !v || v->pNext || v->flags || v->vertexBindingDescriptionCount != 1 ||
-        v->vertexAttributeDescriptionCount != 1 || !i || i->pNext || i->flags ||
+    if (!skip_create_info_chain(info.pNext) || info.flags || info.stageCount != 2 || info.subpass ||
+        info.pTessellationState ||
+        !v || !skip_create_info_chain(v->pNext) || v->flags || v->vertexBindingDescriptionCount != 1 ||
+        v->vertexAttributeDescriptionCount != 1 || !i || !skip_create_info_chain(i->pNext) || i->flags ||
         i->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || i->primitiveRestartEnable ||
-        !p || p->pNext || p->flags || p->viewportCount != 1 || p->scissorCount != 1 ||
-        !r || r->pNext || r->flags || r->depthClampEnable || r->rasterizerDiscardEnable ||
+        !p || !skip_create_info_chain(p->pNext) || p->flags || p->viewportCount != 1 || p->scissorCount != 1 ||
+        !r || !skip_create_info_chain(r->pNext) || r->flags || r->depthClampEnable || r->rasterizerDiscardEnable ||
         r->polygonMode != VK_POLYGON_MODE_FILL || r->cullMode || r->depthBiasEnable ||
-        r->lineWidth != 1.0f || !m || m->pNext || m->flags ||
+        r->lineWidth != 1.0f || !m || !skip_create_info_chain(m->pNext) || m->flags ||
         m->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT || m->sampleShadingEnable ||
         m->pSampleMask || m->alphaToCoverageEnable || m->alphaToOneEnable ||
-        !b || b->pNext || b->flags || b->logicOpEnable || b->attachmentCount != 1 ||
+        !b || !skip_create_info_chain(b->pNext) || b->flags || b->logicOpEnable || b->attachmentCount != 1 ||
         b->pAttachments[0].blendEnable || b->pAttachments[0].colorWriteMask != 15)
         return false;
     const auto &binding = v->pVertexBindingDescriptions[0];
@@ -73,7 +73,7 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto extent = graphics_max_extent(extended);
     if (const auto *dynamic = info.pDynamicState) {
         if (!extended) return false;
-        if (dynamic->pNext || dynamic->flags || dynamic->dynamicStateCount > 2 ||
+        if (!skip_create_info_chain(dynamic->pNext) || dynamic->flags || dynamic->dynamicStateCount > 2 ||
             (dynamic->dynamicStateCount && !dynamic->pDynamicStates))
             return false;
         for (uint32_t i = 0; i < dynamic->dynamicStateCount; ++i) {
@@ -102,6 +102,15 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     return true;
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" bool osvgpu_vulkan_fixture_graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info)
+{
+    osvgpu_wddm_spirv_draw packet{};
+    bool dynamic_viewport = false, dynamic_scissor = false;
+    return graphics_pipeline_state(info, true, packet, dynamic_viewport, dynamic_scissor);
+}
+#endif
+
 static NTSTATUS upload_graphics_program(VkDevice device, const osvgpu_compiled_program &program,
     osvgpu_pending_staging *&storage)
 {
@@ -128,7 +137,7 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
     osvgpu_graphics_push_layout &push_layout)
 {
     VkPipelineLayout layout = find_pipeline_layout(device, info.layout);
-    if (!single_rgba8_subpass(find_render_pass(device, info.renderPass)) || !layout ||
+    if (!layout ||
         (cache && !find_pipeline_cache(device, cache)))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (layout->push_constant_range_count) {
@@ -160,8 +169,7 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
         const bool vertex = stage.stage == VK_SHADER_STAGE_VERTEX_BIT;
         VkShaderModule module = find_shader_module(device, stage.module);
         if ((!vertex && stage.stage != VK_SHADER_STAGE_FRAGMENT_BIT) || !module ||
-            !skip_create_info_chain(stage.pNext) ||
-            stage.flags || stage.pSpecializationInfo || !stage.pName)
+            !skip_create_info_chain(stage.pNext) || stage.flags || stage.pSpecializationInfo || !stage.pName)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         const size_t name_bytes = std::strlen(stage.pName);
         if (!name_bytes || name_bytes > 255 || module->code_size / 4 > UINT32_MAX)
@@ -188,10 +196,25 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     uint32_t uniform_layout_count = 0;
     osvgpu_graphics_push_layout push_layout{};
     AcquireSRWLockShared(&device->sync_lock);
-    const VkResult lookup = graphics_shader_requests(device, cache, info, requests,
-        uniform_layout, uniform_layout_count, push_layout);
+    const auto pass = find_render_pass(device, info.renderPass);
+    const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
+    const auto *ds = info.pDepthStencilState;
+    const bool depth_test = depth && ds && ds->depthTestEnable;
+    const bool valid_depth_state = depth ? ds &&
+        ds->sType == VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO &&
+        skip_create_info_chain(ds->pNext) && !ds->flags &&
+        !ds->depthBoundsTestEnable && !ds->stencilTestEnable &&
+        (!depth_test || (ds->depthCompareOp >= VK_COMPARE_OP_NEVER &&
+            ds->depthCompareOp <= VK_COMPARE_OP_ALWAYS)) : true;
+    VkResult lookup = VK_ERROR_FEATURE_NOT_PRESENT;
+    if ((depth || rgba8_subpass(pass)) && valid_depth_state)
+        lookup = graphics_shader_requests(device, cache, info, requests,
+            uniform_layout, uniform_layout_count, push_layout);
     ReleaseSRWLockShared(&device->sync_lock);
     if (lookup != VK_SUCCESS) return lookup;
+    if (depth_test && !device->transfer->backend.spirv_depth_uniform_draw &&
+        (uniform_layout_count || push_layout.count))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     auto effective = effective_pipeline_cache_allocator(device, allocator);
     auto *pipeline = allocate_vulkan_object<VkPipeline_T>(effective.pfnAllocation ? &effective : nullptr,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -200,6 +223,11 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->allocator = effective;
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
+    pipeline->depth_attachment = depth;
+    if (depth_test) {
+        pipeline->depth_compare = static_cast<uint32_t>(ds->depthCompareOp) + 1;
+        pipeline->depth_write = ds->depthWriteEnable;
+    }
     pipeline->uniform_layout_count = uniform_layout_count;
     pipeline->graphics_push_layout = push_layout;
     std::memcpy(pipeline->uniform_layout, uniform_layout, sizeof(uniform_layout));
@@ -320,15 +348,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_graphics_pipelines(VkDevice device,
 
 // Caller holds sync_lock. IDs let a recorded pass reject destroyed and
 // recycled framebuffers and attachments without dereferencing old handles.
-static VkImage find_graphics_image(VkDevice device, const VkRecordedCommand &command)
+static VkImage find_graphics_image(VkDevice device, const VkRecordedCommand &command,
+    bool depth = false)
 {
     for (auto *framebuffer = device->framebuffers; framebuffer; framebuffer = framebuffer->next) {
-        if (framebuffer->single_rgba8_id != command.draw_framebuffer_id) continue;
-        auto view = find_live_image_view(device, framebuffer->attachments[0]);
+        if (framebuffer->graphics_id != command.draw_framebuffer_id) continue;
+        if (depth && !framebuffer->graphics_depth) return VK_NULL_HANDLE;
+        auto view = find_live_image_view(device, framebuffer->attachments[depth ? 1 : 0]);
         if (!view) return VK_NULL_HANDLE;
         auto image = view->image;
         return image->live && !image->destroy_requested &&
-            image->graphics_id == command.draw_image_id ? image : VK_NULL_HANDLE;
+            image->graphics_id == (depth ? command.draw_depth_id : command.draw_image_id) ? image : VK_NULL_HANDLE;
     }
     return VK_NULL_HANDLE;
 }
@@ -343,10 +373,33 @@ static bool graphics_rect_inside(const VkRect2D &rect, uint32_t width, uint32_t 
 
 // Caller holds sync_lock.
 static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &info,
-    uint64_t &framebuffer_id, VkAttachmentDescription &attachment, bool attachment_work)
+    uint64_t &framebuffer_id, VkAttachmentDescription &attachment, bool attachment_work,
+    VkImage &depth_image, VkAttachmentDescription &depth_attachment)
 {
     auto pass = find_render_pass(device, info.renderPass);
-    if (!single_rgba8_subpass(pass)) return VK_NULL_HANDLE;
+    const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
+    if (!depth && !rgba8_subpass(pass)) return VK_NULL_HANDLE;
+    if (depth) {
+        const auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depth_attachment = pass->attachments[1];
+        if (depth_attachment.flags ||
+            (depth_attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+             depth_attachment.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) ||
+            (depth_attachment.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+             depth_attachment.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+             depth_attachment.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) ||
+            (depth_attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+             depth_attachment.initialLayout != VK_IMAGE_LAYOUT_GENERAL &&
+             depth_attachment.initialLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+             depth_attachment.initialLayout != layout) ||
+            (depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+             depth_attachment.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) ||
+            (depth_attachment.finalLayout != layout &&
+             depth_attachment.finalLayout != VK_IMAGE_LAYOUT_GENERAL &&
+             depth_attachment.finalLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+            pass->subpasses[0].depth_stencil->layout != layout)
+            return VK_NULL_HANDLE;
+    }
     attachment = pass->attachments[0];
     const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     const bool load = attachment_work && attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -362,7 +415,8 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
         return VK_NULL_HANDLE;
     for (auto *framebuffer = device->framebuffers; framebuffer; framebuffer = framebuffer->next) {
         if (framebuffer != info.framebuffer) continue;
-        if (!framebuffer->single_rgba8_id || framebuffer->layers != 1 ||
+        if (!framebuffer->graphics_id || framebuffer->graphics_depth != depth ||
+            framebuffer->layers != 1 ||
             (attachment_work ?
                 !graphics_rect_inside(info.renderArea, framebuffer->width, framebuffer->height) :
                 (info.renderArea.offset.x || info.renderArea.offset.y ||
@@ -373,8 +427,20 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
         auto image = view->image;
         if (!image->live || image->destroy_requested || !image->graphics_id ||
             !(image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-            framebuffer->width != image->extent.width ||
-            framebuffer->height != image->extent.height) return VK_NULL_HANDLE;
+            framebuffer->width > image->extent.width ||
+            framebuffer->height > image->extent.height ||
+            (!attachment_work && (framebuffer->width != image->extent.width ||
+                framebuffer->height != image->extent.height))) return VK_NULL_HANDLE;
+        if (depth) {
+            const auto view = find_live_image_view(device, framebuffer->attachments[1]);
+            if (!view || view->format != VK_FORMAT_D16_UNORM) return VK_NULL_HANDLE;
+            auto candidate = view->image;
+            if (!candidate->live || candidate->destroy_requested || !candidate->graphics_id ||
+                framebuffer->width > candidate->extent.width ||
+                framebuffer->height > candidate->extent.height)
+                return VK_NULL_HANDLE;
+            depth_image = candidate;
+        }
 #ifdef OSVGPU_RECORDING_FIXTURE
         // VUID-vkCmdBeginRenderPass-initialLayout-00898: checked by the recording
         // fixture, like the references in recording_reference_checks.inc.
@@ -382,7 +448,7 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
                 attachment.finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
             !(image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return VK_NULL_HANDLE;
 #endif
-        framebuffer_id = framebuffer->single_rgba8_id;
+        framebuffer_id = framebuffer->graphics_id;
         return image;
     }
     return VK_NULL_HANDLE;
@@ -403,17 +469,19 @@ static VkRecordedCommand *record_render_pass_work(VkCommandBuffer buffer)
     if (command) {
         command->draw_image_id = buffer->graphics_target;
         command->draw_framebuffer_id = buffer->graphics_framebuffer;
+        command->draw_depth_id = buffer->graphics_depth;
         std::memcpy(command->draw_clear, buffer->graphics_clear, sizeof(command->draw_clear));
     }
     return command;
 }
 
 static void record_attachment_layout(VkCommandBuffer buffer, VkImageLayout old_layout,
-    VkImageLayout new_layout)
+    VkImageLayout new_layout, bool depth = false)
 {
     auto *command = record_render_pass_work(buffer);
     if (!command) return;
     command->draw_layout_transition = true;
+    command->draw_depth_layout = depth;
     command->draw_old_layout = old_layout;
     command->draw_new_layout = new_layout;
 }
@@ -428,6 +496,20 @@ static void record_attachment_clear(VkCommandBuffer buffer, const VkRect2D &rect
         command->draw_clear[i] = graphics_float_bits(color.float32[i]);
 }
 
+static bool valid_depth_clear(float depth)
+{
+    return depth >= 0.0f && depth <= 1.0f;
+}
+
+static void record_depth_clear(VkCommandBuffer buffer, const VkRect2D &rect, float depth)
+{
+    auto *command = record_render_pass_work(buffer);
+    if (!command) return;
+    command->draw_depth_clear = true;
+    graphics_scissor(rect, command->draw_state);
+    command->draw_depth_value = graphics_float_bits(depth == 0.0f ? 0.0f : depth);
+}
+
 // The spirv_ prefix separates these from the general recorders of the same
 // commands (vulkan/draw_recording.inc). spirv_graphics_proc_addr is consulted
 // first, so a graphics-capable device resolves these.
@@ -435,20 +517,26 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     const VkRenderPassBeginInfo *info, VkSubpassContents contents)
 {
     if (!command_buffer_recording(buffer)) return;
-    if (!graphics_enabled(buffer->owner) || buffer->graphics_target || !info || info->pNext ||
+    if (!graphics_enabled(buffer->owner) || buffer->graphics_target || !info || !skip_create_info_chain(info->pNext) ||
         info->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO ||
         contents != VK_SUBPASS_CONTENTS_INLINE) {
         buffer->bad_command = true;
         return;
     }
     const bool attachment_work = attachment_work_enabled(buffer->owner);
-    VkAttachmentDescription attachment{};
+    VkAttachmentDescription attachment{}, depth_attachment{};
+    VkImage depth_image = VK_NULL_HANDLE;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
     const auto image = render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer,
-        attachment, attachment_work);
+        attachment, attachment_work, depth_image, depth_attachment);
     const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
-    if (image && (!clear || (info->clearValueCount && info->pClearValues)))
+    const bool clear_depth = depth_image && depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    if (image && (!clear || (info->clearValueCount && info->pClearValues)) &&
+        (!clear_depth || (info->clearValueCount >= 2 && info->pClearValues &&
+            valid_depth_clear(info->pClearValues[1].depthStencil.depth)))) {
         buffer->graphics_target = image->graphics_id;
+        buffer->graphics_depth = depth_image ? depth_image->graphics_id : 0;
+    }
     ReleaseSRWLockShared(&buffer->owner->sync_lock);
     if (!buffer->graphics_target) {
         buffer->bad_command = true;
@@ -459,6 +547,12 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     if (attachment_work) {
         buffer->graphics_final_layout = attachment.finalLayout;
         record_attachment_layout(buffer, attachment.initialLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (depth_image) {
+            buffer->graphics_depth_final_layout = depth_attachment.finalLayout;
+            record_attachment_layout(buffer, depth_attachment.initialLayout,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
+            if (clear_depth) record_depth_clear(buffer, info->renderArea, info->pClearValues[1].depthStencil.depth);
+        }
         if (clear) record_attachment_clear(buffer, info->renderArea, info->pClearValues[0].color);
     } else {
         for (unsigned i = 0; i < 4; ++i)
@@ -472,10 +566,18 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
 {
     if (!command_buffer_recording(buffer)) return;
     if (!attachment_work_enabled(buffer->owner) || !buffer->graphics_target ||
-        attachment_count != 1 || !attachments || !rect_count || !rects ||
-        attachments[0].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || attachments[0].colorAttachment) {
+        !attachment_count || !attachments || !rect_count || !rects) {
         buffer->bad_command = true;
         return;
+    }
+    for (uint32_t i = 0; i < attachment_count; ++i) {
+        const auto &attachment = attachments[i];
+        const bool depth = attachment.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (depth ? (!buffer->graphics_depth || !valid_depth_clear(attachment.clearValue.depthStencil.depth)) :
+            (attachment.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || attachment.colorAttachment)) {
+            buffer->bad_command = true;
+            return;
+        }
     }
     const auto &area = buffer->graphics_render_area;
     for (uint32_t i = 0; i < rect_count; ++i) {
@@ -489,8 +591,15 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
             return;
         }
     }
-    for (uint32_t i = 0; i < rect_count; ++i)
-        record_attachment_clear(buffer, rects[i].rect, attachments[0].clearValue.color);
+    for (uint32_t a = 0; a < attachment_count; ++a) {
+        const auto &attachment = attachments[a];
+        for (uint32_t i = 0; i < rect_count; ++i) {
+            if (attachment.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT)
+                record_depth_clear(buffer, rects[i].rect, attachment.clearValue.depthStencil.depth);
+            else
+                record_attachment_clear(buffer, rects[i].rect, attachment.clearValue.color);
+        }
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buffer)
@@ -500,7 +609,11 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buff
     else if (attachment_work_enabled(buffer->owner))
         record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, buffer->graphics_final_layout);
     else if (!buffer->graphics_drew) record_render_pass_work(buffer);
+    if (buffer->graphics_depth)
+        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            buffer->graphics_depth_final_layout, true);
     buffer->graphics_target = 0;
+    buffer->graphics_depth = 0;
 }
 
 static VKAPI_ATTR void VKAPI_CALL spirv_cmd_bind_vertex_buffers(VkCommandBuffer buffer,
@@ -538,6 +651,8 @@ static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
     if (!buffer->graphics_target ||
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
         buffer->graphics_vertices->size < 16 || !pipeline ||
+        pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
+        (pipeline->depth_compare && indices) ||
         (!extended && (indices || first || first_instance || vertices != 3 || instances != 1)) ||
         (indices ? buffer->graphics_index_offset + end * buffer->graphics_index_element_bytes > indices->size
                  : end * 16 > buffer->graphics_vertices->size)) {

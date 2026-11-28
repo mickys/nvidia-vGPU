@@ -18,7 +18,7 @@ static bool wait_scope_valid(VkPipelineStageFlags stages, bool compute, bool gra
 {
     auto supported = transfer_wait_stages;
     if (compute) supported |= compute_stages;
-    if (compute && graphics) supported |= graphics_stages | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    if (graphics) supported |= graphics_stages | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
     return stages && !(stages & ~supported);
 }
 

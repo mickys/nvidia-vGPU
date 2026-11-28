@@ -368,7 +368,8 @@ struct osvgpu_wddm_probe_state {
     UINT allocation_list_size;
     bool destination_locked;
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
-    bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform;
+    bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
+    bool spirv_depth_uniform_draw;
     bool spirv_compute_store;
 
     bool pending() const
@@ -535,16 +536,18 @@ static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &s
 
 static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state &state)
 {
+    if (state.spirv_depth_uniform_draw) return OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS;
     if (state.spirv_graphics_uniform) return OSVGPU_SPIRV_UNIFORM_MAX_REFS;
+    if (state.spirv_depth_draw) return 6;
     if (state.spirv_indexed) return 5;
     return state.spirv_render_pass || state.spirv_submit ? 4 : 2;
 }
 
 /* The caller retains resident allocations and the context through retirement.
  * If submission or completion fails, do not assume the packet was discarded. */
-static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
+static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, const void *packet, UINT bytes,
-    const D3DKMT_HANDLE *allocations, UINT count, UINT write_index)
+    const D3DKMT_HANDLE *allocations, UINT count, uint64_t write_mask)
 {
     if (!state.context || !state.command_buffer || state.command_buffer_bytes < bytes ||
         !state.allocation_list || state.allocation_list_size < count)
@@ -557,7 +560,7 @@ static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
         auto &ref = state.allocation_list[i];
         ref = {};
         ref.hAllocation = allocations[i];
-        ref.WriteOperation = i == write_index;
+        ref.WriteOperation = (write_mask >> i) & 1u;
     }
 
     D3DKMT_RENDER render{};
@@ -595,6 +598,70 @@ static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
     }
     CloseHandle(event);
     return status;
+}
+
+static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, const void *packet, UINT bytes,
+    const D3DKMT_HANDLE *allocations, UINT count, UINT write_index)
+{
+    return osvgpu_submit_wddm_packet_mask(state, calls, packet, bytes, allocations,
+        count, uint64_t{1} << write_index);
+}
+
+static inline NTSTATUS osvgpu_submit_wddm_depth_clear(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, D3DKMT_HANDLE depth, uint32_t value,
+    const int32_t *bounds = nullptr)
+{
+    if (!state.spirv_depth_draw) return STATUS_NOT_SUPPORTED;
+    if (bounds) {
+        const osvgpu_wddm_spirv_depth_clear_rect packet{
+            {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(packet),
+                OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT, value},
+            {bounds[0], bounds[1], bounds[2], bounds[3]},
+        };
+        return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), &depth, 1, 0);
+    }
+    const osvgpu_wddm_spirv_depth_clear packet{OSVGPU_WDDM_COMMAND_MAGIC,
+        OSVGPU_WDDM_COMMAND_VERSION, sizeof(packet), OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR, value};
+    return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), &depth, 1, 0);
+}
+
+static inline NTSTATUS osvgpu_submit_wddm_depth_draw(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, osvgpu_wddm_spirv_depth_draw packet,
+    D3DKMT_HANDLE tiled, D3DKMT_HANDLE vs, D3DKMT_HANDLE fs, D3DKMT_HANDLE vertex,
+    D3DKMT_HANDLE depth, D3DKMT_HANDLE linear,
+    const osvgpu_spirv_uniform_binding *uniform = nullptr,
+    const D3DKMT_HANDLE *uniform_allocations = nullptr)
+{
+    if (!state.spirv_depth_draw) return STATUS_NOT_SUPPORTED;
+    packet.draw.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    packet.draw.version = OSVGPU_WDDM_COMMAND_VERSION;
+    packet.draw.size = sizeof(packet);
+    packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW;
+    D3DKMT_HANDLE handles[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS] = {tiled, vs, fs, vertex, depth};
+    const uint64_t writes = 1u | (packet.depth_write << 4);
+    if (uniform) {
+        if (!state.spirv_depth_uniform_draw) return STATUS_NOT_SUPPORTED;
+        packet.draw.size = sizeof(osvgpu_wddm_spirv_depth_uniform_draw);
+        packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW;
+        osvgpu_wddm_spirv_depth_uniform_draw draw{packet, {}};
+        constexpr UINT first_uniform_ref = 5;
+        UINT count = first_uniform_ref;
+        for (unsigned stage = 0; stage < 2; ++stage) {
+            if (!uniform[stage].range) continue;
+            draw.uniform[stage] = uniform[stage];
+            UINT ref = first_uniform_ref;
+            while (ref < count && handles[ref] != uniform_allocations[stage]) ++ref;
+            if (ref == count) handles[count++] = uniform_allocations[stage];
+            draw.uniform[stage].allocation = ref;
+        }
+        handles[count] = linear;
+        return osvgpu_submit_wddm_packet_mask(state, calls, &draw, sizeof(draw), handles,
+            count + 1, writes | (1ull << count));
+    }
+    handles[5] = linear;
+    return osvgpu_submit_wddm_packet_mask(state, calls, &packet, sizeof(packet), handles, 6,
+        writes | (1u << 5));
 }
 
 /* A miniport without OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 describes each
@@ -833,8 +900,13 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED);
     state.spirv_attachment_work = state.spirv_indexed &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK);
+    state.spirv_depth_draw = state.spirv_attachment_work &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW) &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT);
     state.spirv_graphics_uniform = state.spirv_attachment_work &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM);
+    state.spirv_depth_uniform_draw = state.spirv_depth_draw && state.spirv_graphics_uniform &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW);
     state.spirv_compute_store = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) != 0;
     if (!state.command_buffer || state.command_buffer_bytes < osvgpu_wddm_command_capacity(state) ||
         !state.allocation_list || state.allocation_list_size < osvgpu_wddm_reference_capacity(state))

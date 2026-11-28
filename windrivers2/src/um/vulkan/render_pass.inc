@@ -31,11 +31,11 @@ struct VkRenderPass_T {
     const VkSubpassDependency *dependencies;
 };
 
-// Compatibility signature for the single-color graphics path. Attachment
+// Compatibility signature for the RGBA8 graphics path with optional D16. Attachment
 // load/store operations and layouts do not participate in compatibility.
-static bool single_rgba8_subpass(VkRenderPass pass)
+static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
 {
-    if (!pass || pass->attachment_count != 1 || pass->subpass_count != 1)
+    if (!pass || pass->attachment_count != (depth ? 2u : 1u) || pass->subpass_count != 1)
         return false;
     const auto &attachment = pass->attachments[0];
     const auto &subpass = pass->subpasses[0];
@@ -43,7 +43,10 @@ static bool single_rgba8_subpass(VkRenderPass pass)
         attachment.samples == VK_SAMPLE_COUNT_1_BIT && subpass.color_count == 1 &&
         subpass.colors[0].attachment == 0 && !subpass.input_count &&
         (!subpass.resolves || subpass.resolves[0].attachment == VK_ATTACHMENT_UNUSED) &&
-        (!subpass.depth_stencil || subpass.depth_stencil->attachment == VK_ATTACHMENT_UNUSED) &&
+        (depth ? subpass.depth_stencil && subpass.depth_stencil->attachment == 1 &&
+            pass->attachments[1].format == VK_FORMAT_D16_UNORM &&
+            pass->attachments[1].samples == VK_SAMPLE_COUNT_1_BIT :
+            (!subpass.depth_stencil || subpass.depth_stencil->attachment == VK_ATTACHMENT_UNUSED)) &&
         !subpass.preserve_count;
 }
 
@@ -55,7 +58,8 @@ struct VkFramebuffer_T {
     uint32_t attachment_count;
     VkImageView *attachments;
     uint32_t width, height, layers;
-    uint64_t single_rgba8_id;
+    uint64_t graphics_id;
+    bool graphics_depth;
 };
 
 // Keeps every size computation below far from size_t overflow.
@@ -295,6 +299,23 @@ static bool framebuffer_matches_render_pass(VkDevice device,
     for (uint32_t i = 0; i < info->attachmentCount; ++i) {
         VkImageView view = find_live_image_view(device, info->pAttachments[i]);
         if (!view || view->format != render_pass->attachments[i].format) return false;
+        // The transfer profile keeps its existing host framebuffer contract.
+        if (!device->transfer || !device->transfer->backend.spirv_depth_draw) continue;
+        const auto image = view->image;
+        if (!image->live || image->destroy_requested ||
+            info->width > image->extent.width || info->height > image->extent.height ||
+            info->layers > 1)
+            return false;
+        for (uint32_t j = 0; j < render_pass->subpass_count; ++j) {
+            const auto &subpass = render_pass->subpasses[j];
+            for (uint32_t k = 0; k < subpass.color_count; ++k)
+                if (subpass.colors[k].attachment == i &&
+                    !(image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+                    return false;
+            if (subpass.depth_stencil && subpass.depth_stencil->attachment == i &&
+                !(image->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                return false;
+        }
     }
     return true;
 }
@@ -344,13 +365,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_framebuffer(VkDevice device,
         release_framebuffer(framebuffer, effective);
         return VK_ERROR_VALIDATION_FAILED;
     }
-    if (single_rgba8_subpass(find_render_pass(device, info->renderPass))) {
+    const auto pass = find_render_pass(device, info->renderPass);
+    framebuffer->graphics_depth = device->transfer && device->transfer->backend.spirv_depth_draw &&
+        rgba8_subpass(pass, true);
+    if (rgba8_subpass(pass) || framebuffer->graphics_depth) {
         if (device->next_graphics_framebuffer_id == UINT64_MAX) {
             ReleaseSRWLockExclusive(&device->sync_lock);
             release_framebuffer(framebuffer, effective);
             return VK_ERROR_TOO_MANY_OBJECTS;
         }
-        framebuffer->single_rgba8_id = ++device->next_graphics_framebuffer_id;
+        framebuffer->graphics_id = ++device->next_graphics_framebuffer_id;
     }
     framebuffer->next = device->framebuffers;
     device->framebuffers = framebuffer;

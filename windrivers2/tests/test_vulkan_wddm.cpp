@@ -8553,9 +8553,14 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     bad_view_info.image = VK_NULL_HANDLE;
     assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
         VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
-    bad_view_info = view_info;
-    bad_view_info.pNext = reinterpret_cast<const void *>(static_cast<uintptr_t>(1));
-    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+    VkBaseInStructure view_chain{static_cast<VkStructureType>(0x7ffffffe), nullptr};
+    VkImageViewCreateInfo chained_view = view_info;
+    chained_view.pNext = &view_chain;
+    assert(create_image_view(device, &chained_view, nullptr, &failed_view) ==
+        VK_ERROR_INITIALIZATION_FAILED && !failed_view);
+    // Direct fixture only. A cycle is a malformed chain with readable nodes.
+    view_chain.pNext = &view_chain;
+    assert(create_image_view(device, &chained_view, nullptr, &failed_view) ==
         VK_ERROR_INITIALIZATION_FAILED && !failed_view);
     VkAllocationCallbacks invalid_view_allocator = image_allocator;
     invalid_view_allocator.pfnFree = nullptr;

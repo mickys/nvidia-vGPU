@@ -1503,6 +1503,377 @@ static void test_image_view_lifetimes()
     end_section("vkCreateImageView vkDestroyImageView");
 }
 
+#ifdef OSVGPU_TEST_FAKE_KMT
+extern "C" NTSTATUS osvgpu_vulkan_fixture_ensure_tiled_color(VkDevice, VkImage);
+
+extern "C" bool osvgpu_vulkan_fixture_graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &);
+
+static void test_graphics_pipeline_chain(const VkBaseInStructure &layer_node, VkRenderPass pass = VK_NULL_HANDLE)
+{
+    const VkVertexInputBindingDescription binding{0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription attribute{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    const VkPipelineVertexInputStateCreateInfo vertex{
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, &layer_node, 0, 1, &binding, 1, &attribute};
+    const VkPipelineInputAssemblyStateCreateInfo assembly{
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, &layer_node, 0,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    const VkViewport viewport{0, 0, 32, 24, 0, 1};
+    const VkRect2D scissor{{0, 0}, {32, 24}};
+    const VkPipelineViewportStateCreateInfo viewports{
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, &layer_node, 0, 1, &viewport, 1, &scissor};
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.pNext = &layer_node;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    samples.pNext = &layer_node;
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState target{};
+    target.colorWriteMask = 15;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.pNext = &layer_node;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &target;
+    VkGraphicsPipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pipeline.pNext = &layer_node;
+    pipeline.stageCount = 2;
+    pipeline.pVertexInputState = &vertex;
+    pipeline.pInputAssemblyState = &assembly;
+    pipeline.pViewportState = &viewports;
+    pipeline.pRasterizationState = &raster;
+    pipeline.pMultisampleState = &samples;
+    pipeline.pColorBlendState = &blend;
+    CHECK(osvgpu_vulkan_fixture_graphics_pipeline_state(pipeline));
+    if (!pass) return;
+
+    begin_section("depth-uniform-pipeline");
+    DEVICE_FN(vkCreateShaderModule); DEVICE_FN(vkDestroyShaderModule);
+    DEVICE_FN(vkCreateDescriptorSetLayout); DEVICE_FN(vkDestroyDescriptorSetLayout);
+    DEVICE_FN(vkCreatePipelineLayout); DEVICE_FN(vkDestroyPipelineLayout);
+    DEVICE_FN(vkCreateGraphicsPipelines); DEVICE_FN(vkDestroyPipeline);
+    const auto load_shader = [&](const char *path) {
+        FILE *file = std::fopen(path, "rb");
+        REQUIRE(file);
+        uint32_t code[1024];
+        const auto words = std::fread(code, sizeof(code[0]), ARRAYSIZE(code), file);
+        REQUIRE(words >= 5 && std::feof(file) && !std::ferror(file));
+        std::fclose(file);
+        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        info.codeSize = words * sizeof(code[0]);
+        info.pCode = code;
+        VkShaderModule shader{};
+        REQUIRE(vkCreateShaderModule(device, &info, nullptr, &shader) == VK_SUCCESS);
+        return shader;
+    };
+    const VkPipelineShaderStageCreateInfo stages[] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+            VK_SHADER_STAGE_VERTEX_BIT, load_shader("vertex.spv"), "copyPosition", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+            VK_SHADER_STAGE_FRAGMENT_BIT, load_shader("uniform-combine.spv"), "shade", nullptr},
+    };
+    const VkDescriptorSetLayoutBinding uniform{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+        VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        nullptr, 0, 1, &uniform};
+    VkDescriptorSetLayout set{};
+    REQUIRE(vkCreateDescriptorSetLayout(device, &set_info, nullptr, &set) == VK_SUCCESS);
+    const VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        nullptr, 0, 1, &set, 0, nullptr};
+    VkPipelineLayout layout{};
+    REQUIRE(vkCreatePipelineLayout(device, &layout_info, nullptr, &layout) == VK_SUCCESS);
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+    pipeline.pStages = stages;
+    pipeline.pDepthStencilState = &depth;
+    pipeline.layout = layout;
+    pipeline.renderPass = pass;
+    VkPipeline handle{};
+    const auto result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &handle);
+    const bool supported = osvgpu_fake_kmt::depth_uniform_capable;
+    CHECK(result == (supported ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT));
+    CHECK((handle != VK_NULL_HANDLE) == supported);
+    if (handle) vkDestroyPipeline(device, handle, nullptr);
+    vkDestroyPipelineLayout(device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(device, set, nullptr);
+    for (const auto &stage : stages) vkDestroyShaderModule(device, stage.module, nullptr);
+    end_section("depth and fragment uniform pipeline capability");
+
+}
+
+static void test_framebuffer_clear_guards()
+{
+    if (!osvgpu_fake_kmt::graphics_capable) return;
+    begin_section("framebuffer-clear-guards");
+    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage); DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
+    DEVICE_FN(vkCreateImageView); DEVICE_FN(vkDestroyImageView);
+    DEVICE_FN(vkCreateRenderPass); DEVICE_FN(vkDestroyRenderPass);
+    DEVICE_FN(vkCreateFramebuffer); DEVICE_FN(vkDestroyFramebuffer);
+    DEVICE_FN(vkAllocateCommandBuffers); DEVICE_FN(vkBeginCommandBuffer);
+    DEVICE_FN(vkEndCommandBuffer); DEVICE_FN(vkFreeCommandBuffers);
+    DEVICE_FN(vkCmdBeginRenderPass); DEVICE_FN(vkCmdEndRenderPass);
+
+    auto color = image_create_info(32, 24);
+    color.format = VK_FORMAT_R8G8B8A8_UNORM;
+    color.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage image{};
+    REQUIRE(vkCreateImage(device, &color, nullptr, &image) == VK_SUCCESS);
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device, image, &req);
+    const auto memory = allocate(req.size);
+    REQUIRE(vkBindImageMemory(device, image, memory, 0) == VK_SUCCESS);
+    const auto target = osvgpu_fake_kmt::last_attachment;
+    REQUIRE(target.backing && target.width == 32 && target.height == 24);
+    std::memset(target.backing, 0x5a, target.bytes);
+    VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = color.format;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView view{};
+    REQUIRE(vkCreateImageView(device, &view_info, nullptr, &view) == VK_SUCCESS);
+    const VkBaseInStructure unknown{static_cast<VkStructureType>(0x7ffffffe), nullptr};
+    view_info.pNext = &unknown;
+    VkImageView extra_view{};
+    CHECK(vkCreateImageView(device, &view_info, nullptr, &extra_view) ==
+        VK_ERROR_INITIALIZATION_FAILED && !extra_view);
+    if (extra_view) vkDestroyImageView(device, extra_view, nullptr);
+    const VkAttachmentDescription attachment{0, color.format, VK_SAMPLE_COUNT_1_BIT,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    const VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &ref;
+    VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    pass_info.attachmentCount = pass_info.subpassCount = 1;
+    pass_info.pAttachments = &attachment;
+    pass_info.pSubpasses = &subpass;
+    VkRenderPass pass{};
+    REQUIRE(vkCreateRenderPass(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
+    VkFramebufferCreateInfo fb_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fb_info.renderPass = pass;
+    fb_info.attachmentCount = fb_info.layers = 1;
+    fb_info.pAttachments = &view;
+    fb_info.width = 31;
+    fb_info.height = 23;
+    VkFramebuffer framebuffer{};
+    REQUIRE(vkCreateFramebuffer(device, &fb_info, nullptr, &framebuffer) == VK_SUCCESS);
+    VkClearValue green{};
+    green.color.float32[1] = green.color.float32[3] = 1;
+    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    begin.renderPass = pass;
+    begin.framebuffer = framebuffer;
+    begin.renderArea = {{0, 0}, {31, 23}};
+    begin.clearValueCount = 1;
+    begin.pClearValues = &green;
+
+    const bool bounded = osvgpu_fake_kmt::depth_capable;
+    const auto record = [&](VkCommandBuffer commands) {
+        vkCmdBeginRenderPass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(commands);
+    };
+    if (bounded) {
+        run_commands(record);
+    } else {
+        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocation.commandPool = command_pool;
+        allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocation.commandBufferCount = 1;
+        VkCommandBuffer commands{};
+        REQUIRE(vkAllocateCommandBuffers(device, &allocation, &commands) == VK_SUCCESS);
+        const VkCommandBufferBeginInfo start{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        REQUIRE(vkBeginCommandBuffer(commands, &start) == VK_SUCCESS);
+        record(commands);
+        const VkResult ended = vkEndCommandBuffer(commands);
+        CHECK(ended == VK_ERROR_INITIALIZATION_FAILED);
+        vkFreeCommandBuffers(device, command_pool, 1, &commands);
+        if (ended == VK_SUCCESS) run_commands(record);
+    }
+    const unsigned char guard[] = {0x5a, 0x5a, 0x5a, 0x5a};
+    const unsigned char cleared[] = {0, 255, 0, 255};
+    CHECK(!std::memcmp(target.backing + 22 * target.pitch + 30 * 4,
+        bounded ? cleared : guard, 4));
+    CHECK(!std::memcmp(target.backing + 22 * target.pitch + 31 * 4, guard, 4));
+    CHECK(!std::memcmp(target.backing + 23 * target.pitch + 30 * 4, guard, 4));
+    vkDestroyFramebuffer(device, framebuffer, nullptr);
+    vkDestroyRenderPass(device, pass, nullptr);
+    vkDestroyImageView(device, view, nullptr);
+    vkDestroyImage(device, image, nullptr);
+    vkFreeMemory(device, memory, nullptr);
+    end_section("legacy refusal and bounded framebuffer clear guards");
+}
+
+static void test_depth_attachment()
+{
+    begin_section("depth-attachment");
+    INSTANCE_FN(vkGetPhysicalDeviceFormatProperties);
+    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
+    DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
+    DEVICE_FN(vkCreateImageView); DEVICE_FN(vkDestroyImageView); DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkCreateRenderPass); DEVICE_FN(vkDestroyRenderPass);
+    DEVICE_FN(vkCreateFramebuffer); DEVICE_FN(vkDestroyFramebuffer);
+    DEVICE_FN(vkCmdBeginRenderPass); DEVICE_FN(vkCmdEndRenderPass); DEVICE_FN(vkCmdClearAttachments);
+    DEVICE_FN(vkCmdPipelineBarrier);
+
+    const bool enabled = osvgpu_fake_kmt::depth_capable;
+    VkImageCreateInfo depth = image_create_info(32, 24);
+    depth.format = VK_FORMAT_D16_UNORM;
+    depth.tiling = VK_IMAGE_TILING_OPTIMAL;
+    depth.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkFormatProperties features{};
+    vkGetPhysicalDeviceFormatProperties(physical, depth.format, &features);
+    CHECK(features.optimalTilingFeatures == (enabled ? VkFormatFeatureFlags{VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT} : 0u));
+    CHECK(!features.linearTilingFeatures && !features.bufferFeatures);
+    VkImageFormatProperties properties{};
+    CHECK(query_image_format(depth.format, depth.imageType, depth.tiling, depth.usage, 0, properties) ==
+        (enabled ? VK_SUCCESS : VK_ERROR_FORMAT_NOT_SUPPORTED));
+    VkImage images[2]{};
+    if (!enabled) {
+        CHECK(vkCreateImage(device, &depth, nullptr, &images[1]) == VK_ERROR_FEATURE_NOT_PRESENT);
+        end_section("D16 capability gate");
+        return;
+    }
+    CHECK(query_image_format(depth.format, depth.imageType,
+        depth.tiling, depth.usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, properties) ==
+        VK_ERROR_FORMAT_NOT_SUPPORTED);
+    REQUIRE(query_image_format(depth.format, depth.imageType, depth.tiling, depth.usage, 0, properties) == VK_SUCCESS);
+    CHECK(properties.maxResourceSize >= (VkDeviceSize{1} << 31));
+    const VkBaseInStructure layer_node{static_cast<VkStructureType>(0x7ffffffe), nullptr};
+    test_graphics_pipeline_chain(layer_node);
+    depth.pNext = &layer_node;
+    VkImageCreateInfo color = depth;
+    color.format = VK_FORMAT_R8G8B8A8_UNORM;
+    color.tiling = VK_IMAGE_TILING_LINEAR;
+    color.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const VkImageCreateInfo descriptions[] = {color, depth};
+    const VkImageAspectFlags aspects[] = {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT};
+    VkImageView views[2]{};
+    VkDeviceMemory memory[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE(vkCreateImage(device, &descriptions[i], nullptr, &images[i]) == VK_SUCCESS);
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, images[i], &requirements);
+        if (i == 1) CHECK(requirements.size == 4096 && requirements.alignment == 4096);
+        memory[i] = allocate(requirements.size);
+        REQUIRE(vkBindImageMemory(device, images[i], memory[i], 0) == VK_SUCCESS);
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = images[i];
+        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.format = descriptions[i].format;
+        view.pNext = i == 1 ? &layer_node : nullptr;
+        view.subresourceRange = {aspects[i], 0, 1, 0, 1};
+        view.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+            VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+        REQUIRE(vkCreateImageView(device, &view, nullptr, &views[i]) == VK_SUCCESS);
+    }
+    CHECK(osvgpu_fake_kmt::depth_allocations == 1);
+    const VkExtent3D depth_extents[] = {{1, 1, 1}, {17, 9, 1}, {257, 129, 1}, properties.maxExtent};
+    for (const auto extent : depth_extents) {
+        auto edge = depth;
+        edge.extent = extent;
+        VkImage edge_image{};
+        REQUIRE(vkCreateImage(device, &edge, nullptr, &edge_image) == VK_SUCCESS);
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, edge_image, &requirements);
+        const VkDeviceSize pitch = (extent.width * 2u + 63u) & ~63u;
+        const VkDeviceSize rows = (extent.height + 7u) & ~7u;
+        CHECK(requirements.alignment == 4096 && requirements.size ==
+            ((pitch * rows + 4095u) & ~VkDeviceSize{4095}));
+        const auto edge_memory = allocate(requirements.size);
+        REQUIRE(vkBindImageMemory(device, edge_image, edge_memory, 0) == VK_SUCCESS);
+        vkDestroyImage(device, edge_image, nullptr);
+        vkFreeMemory(device, edge_memory, nullptr);
+    }
+    CHECK(osvgpu_fake_kmt::depth_allocations == 5);
+    osvgpu_fake_kmt::fail_tiled_create = osvgpu_fake_kmt::fail_tiled_destroy = true;
+    CHECK(osvgpu_vulkan_fixture_ensure_tiled_color(device, images[0]) == STATUS_NO_MEMORY);
+    CHECK(osvgpu_fake_kmt::tiled_failed_destroys == 1);
+    CHECK(osvgpu_vulkan_fixture_ensure_tiled_color(device, images[0]) == STATUS_SUCCESS);
+    CHECK(osvgpu_vulkan_fixture_ensure_tiled_color(device, images[0]) == STATUS_SUCCESS);
+    CHECK(osvgpu_fake_kmt::tiled_creates == 2);
+    const auto color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const auto depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    VkAttachmentDescription attachments[2]{};
+    attachments[0] = {0, color.format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+        VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, color_layout};
+    attachments[1] = {0, depth.format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+        VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        VK_ATTACHMENT_STORE_OP_DONT_CARE, depth_layout, depth_layout};
+    const VkAttachmentReference color_ref{0, color_layout}, depth_ref{1, depth_layout};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_ref;
+    subpass.pDepthStencilAttachment = &depth_ref;
+    VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    pass_info.attachmentCount = 2;
+    pass_info.pAttachments = attachments;
+    pass_info.subpassCount = 1;
+    pass_info.pSubpasses = &subpass;
+    VkRenderPass pass{}, compatible{};
+    REQUIRE(vkCreateRenderPass(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
+    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    REQUIRE(vkCreateRenderPass(device, &pass_info, nullptr, &compatible) == VK_SUCCESS);
+    VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    framebuffer_info.renderPass = compatible;
+    framebuffer_info.attachmentCount = 2;
+    framebuffer_info.pAttachments = views;
+    framebuffer_info.width = 32;
+    framebuffer_info.height = 23;
+    framebuffer_info.layers = 1;
+    VkFramebuffer framebuffer{};
+    REQUIRE(vkCreateFramebuffer(device, &framebuffer_info, nullptr, &framebuffer) == VK_SUCCESS);
+    vkDestroyRenderPass(device, compatible, nullptr);
+
+    run_commands([&](VkCommandBuffer command) {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = depth_layout;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = images[1];
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS,
+            0, VK_REMAINING_ARRAY_LAYERS};
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        begin.pNext = &layer_node;
+        begin.renderPass = pass;
+        begin.framebuffer = framebuffer;
+        begin.renderArea = {{1, 2}, {30, 20}};
+        VkClearValue values[2]{};
+        values[1].depthStencil.depth = 1.0f;
+        begin.clearValueCount = 2;
+        begin.pClearValues = values;
+        vkCmdBeginRenderPass(command, &begin, VK_SUBPASS_CONTENTS_INLINE);
+        VkClearAttachment clear{};
+        clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        clear.clearValue.depthStencil.depth = 1.0f;
+        const VkClearRect rects[] = {{{{2, 3}, {4, 5}}, 0, 1}, {{{7, 8}, {9, 10}}, 0, 1}};
+        vkCmdClearAttachments(command, 1, &clear, 2, rects);
+        vkCmdEndRenderPass(command);
+    });
+    CHECK(osvgpu_fake_kmt::depth_clears == 3);
+    const int32_t bounds[][4] = {{1, 2, 31, 22}, {2, 3, 6, 8}, {7, 8, 16, 18}};
+    CHECK(!std::memcmp(bounds, osvgpu_fake_kmt::depth_clear_bounds, sizeof(bounds)));
+    if (osvgpu_fake_kmt::graphics_uniform_capable) test_graphics_pipeline_chain(layer_node, pass);
+    vkDestroyFramebuffer(device, framebuffer, nullptr);
+    vkDestroyRenderPass(device, pass, nullptr);
+    for (unsigned i = 0; i < 2; ++i) {
+        vkDestroyImageView(device, views[i], nullptr);
+        vkDestroyImage(device, images[i], nullptr);
+        vkFreeMemory(device, memory[i], nullptr);
+    }
+    end_section("D16 typed binding, compatible framebuffer and clears");
+}
+#endif
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1511,6 +1882,13 @@ int main(int argc, char **argv)
         if (!std::strcmp(argv[i], "--released-shapes")) any_shape = osvgpu_fake_kmt::fixed_copy = false;
         else if (!std::strcmp(argv[i], "--graphics"))
             osvgpu_fake_kmt::graphics_capable = graphics_profile = true;
+        else if (!std::strcmp(argv[i], "--depth-resources")) {
+            osvgpu_fake_kmt::graphics_uniform_capable = true;
+            osvgpu_fake_kmt::depth_capable = osvgpu_fake_kmt::graphics_capable = graphics_profile = true;
+        } else if (!std::strcmp(argv[i], "--depth-uniform"))
+            osvgpu_fake_kmt::depth_uniform_capable = true;
+        else if (!std::strcmp(argv[i], "--depth"))
+            osvgpu_fake_kmt::depth_capable = osvgpu_fake_kmt::graphics_capable = graphics_profile = true;
         else { std::printf("unknown argument %s\n", argv[i]); return 2; }
     }
     create_instance_and_pick(nullptr, nullptr);
@@ -1539,6 +1917,8 @@ int main(int argc, char **argv)
     if (graphics_profile) test_image_view_lifetimes();
     else test_image_view_entry_points();
 #ifdef OSVGPU_TEST_FAKE_KMT
+    test_depth_attachment();
+    test_framebuffer_clear_guards();
     if (osvgpu_fake_kmt::rejected_renders) {
         ++failures;
         std::printf("FAIL fake KMT rejected %lu packets\n", osvgpu_fake_kmt::rejected_renders);

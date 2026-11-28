@@ -64,7 +64,7 @@ static inline uint32_t osvgpu_bc3_blocks(uint32_t texels)
 static inline int osvgpu_bc_layout_make_storage(uint32_t format, uint32_t width, uint32_t height,
     uint32_t count, uint32_t storage, struct osvgpu_mip_layout *out)
 {
-    struct osvgpu_mip_layout layout = {0};
+    struct osvgpu_mip_layout layout = {0, 0, 0, {{0, 0, 0, 0, 0}}, {0}};
     const int tiled = storage == OSVGPU_UMD_RESOURCE_TILED_BC3 ||
         storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB;
     const uint32_t block_bytes = osvgpu_bc_block_bytes(format);
@@ -228,7 +228,7 @@ static inline int osvgpu_bc3_upload_pitch_valid(uint32_t width, uint32_t height,
 static inline int osvgpu_one_gob_mip_layout_make(uint32_t texel_bytes, uint32_t width,
     uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
 {
-    struct osvgpu_mip_layout result = {0};
+    struct osvgpu_mip_layout result = {0, 0, 0, {{0, 0, 0, 0, 0}}, {0}};
     uint32_t max_levels = 0, extent = width > height ? width : height;
     result.texel_bytes = texel_bytes;
     if (!texel_bytes || !out || !width || !height ||
