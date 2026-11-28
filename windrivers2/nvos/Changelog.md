@@ -1,3 +1,7 @@
+## Vulkan · optimal-tiled R8 and RGBA8 nearest blits native (c03)
+
+Code commit `a8470611`. Behind the default-off internal switch OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT, optimal-tiled R8_UNORM and R8G8B8A8_UNORM images also support same-format nearest blits (second-word capability bit 23; the destination rows go through WDDM command 41). The ICD resamples on the CPU and submits GPU row writes. Independent review approved the bounded profile on signed trial 2026.11.28.17005 on round child c03: x-mirrored 2× nearest blits with 288 blitted texels per format, both complete images and all guard bytes checked. vkGetPhysicalDeviceFormatProperties and vkCmdBlitImage were already native pass and keep their status; the evidence is added. No hardware texture filtering, linear filtering, sampled images or format conversion claim. See evidence.html#vulkan-optimal-colour-blit-native-a8470611.
+
 ## Vulkan · host query reset native (c04)
 
 Code commit `2f6a5516`. The ICD implements VK_EXT_host_query_reset: the extension is listed with its properties2 dependency, the hostQueryReset feature is reported and can be enabled, and vkResetQueryPoolEXT resets exact query ranges from the host. Independent review approved native passes on signed trial driver 2026.11.28.14010 on round child c04 (1,768 checks; no-op, one-short and missing-dependency mutants fail). Three rows rise to native pass; timestamp availability and draw-produced occlusion counts keep their prior classification. See evidence.html#vulkan-host-query-reset-native-2f6a5516.
