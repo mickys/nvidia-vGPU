@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Indirect draws, VK_KHR_draw_indirect_count, VK_EXT_multi_draw and
+// Indirect draws, VK_KHR_draw_indirect_count, its predecessor
+// VK_AMD_draw_indirect_count, VK_EXT_multi_draw and
 // VK_EXT_conditional_rendering on the graphics path.
 //
 // Calls that count as results are valid usage. What this driver does with calls
@@ -17,7 +18,7 @@
 //     fragment.spv (assembled from tests/spirv/) from the current directory.
 //     "uniform" also reads uniform.spv and needs a compiler with the resources
 //     export.
-//     On a device without the capability it checks that nothing of the three
+//     On a device without the capability it checks that nothing of the four
 //     extensions is offered, prints SKIP and exits 0 (3 with
 //     --require-graphics).
 //   test_vulkan_draw_indirect_fixture.exe
@@ -40,7 +41,8 @@
 //
 // Both take --require-compute. "full" is graphics and compute, "graphics" is
 // graphics alone. Groups: gating, instance-dependency, indirect, indexed,
-// late-read, count, multi, conditional, uniform (skipped without
+// late-read, count (both spellings), count-order, count-alone (each draw count
+// extension by itself), count-invalid, multi, conditional, uniform (skipped without
 // maxUniformBufferRange), stride, zero-records, maximum, secondary, sync,
 // features, order-transfer, order-compute (needs a compute queue and
 // compute.spv). A device without the draw profile gets the refusal checks and a
@@ -438,14 +440,22 @@ static VkDevice device;
 static VkQueue queue;
 static uint32_t family;
 
-static const char *const extension_names[] = {
+enum { EXTENSION_KHR_COUNT = 1, EXTENSION_MULTI_DRAW = 2, EXTENSION_CONDITIONAL = 4,
+    EXTENSION_AMD_COUNT = 8, EXTENSIONS = 4, ALL_EXTENSIONS = 15 };
+static const char *const extension_names[EXTENSIONS] = {
     VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME, VK_EXT_MULTI_DRAW_EXTENSION_NAME,
-    VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME};
+    VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME, VK_AMD_DRAW_INDIRECT_COUNT_EXTENSION_NAME};
+// The spec versions in vk.xml.
+static const uint32_t extension_versions[EXTENSIONS] = {1, 1, 2, 2};
 // The device commands each of those extensions adds.
-static const char *const extension_commands[3][2] = {
+static const char *const extension_commands[EXTENSIONS][2] = {
     {"vkCmdDrawIndirectCountKHR", "vkCmdDrawIndexedIndirectCountKHR"},
     {"vkCmdDrawMultiEXT", "vkCmdDrawMultiIndexedEXT"},
-    {"vkCmdBeginConditionalRenderingEXT", "vkCmdEndConditionalRenderingEXT"}};
+    {"vkCmdBeginConditionalRenderingEXT", "vkCmdEndConditionalRenderingEXT"},
+    {"vkCmdDrawIndirectCountAMD", "vkCmdDrawIndexedIndirectCountAMD"}};
+// Dependencies in vk.xml: the two EXT extensions need the instance extension.
+static const uint32_t extensions_without_dependency =
+    EXTENSION_KHR_COUNT | EXTENSION_AMD_COUNT;
 
 enum { WIDTH = 64, HEIGHT = 48, PIXELS = WIDTH * HEIGHT, PIXEL_BYTES = PIXELS * 4 };
 enum { COLUMNS = 4, ROWS = 3, TILES = COLUMNS * ROWS, VERTICES = TILES * 6 };
@@ -1190,8 +1200,31 @@ static void test_late_read(Scene &scene)
     std::printf("PASS late-read\n");
 }
 
-// VK_KHR_draw_indirect_count.
-static void test_count(Scene &scene)
+// VK_KHR_draw_indirect_count and VK_AMD_draw_indirect_count. vk.xml declares
+// both pairs aliases of the core 1.2 commands.
+struct CountCommands {
+    const char *spelling;
+    PFN_vkCmdDrawIndirectCountKHR draw;
+    PFN_vkCmdDrawIndexedIndirectCountKHR indexed;
+};
+static CountCommands khr_count()
+{
+    return {"KHR", vkCmdDrawIndirectCountKHR, vkCmdDrawIndexedIndirectCountKHR};
+}
+// Resolved where used, not in DRAW_FUNCTIONS: a device needs VK_AMD_draw_indirect_count
+// only for the checks that call these.
+static CountCommands amd_count()
+{
+    const CountCommands out{"AMD",
+        reinterpret_cast<PFN_vkCmdDrawIndirectCountAMD>(
+            vkGetDeviceProcAddr(device, "vkCmdDrawIndirectCountAMD")),
+        reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountAMD>(
+            vkGetDeviceProcAddr(device, "vkCmdDrawIndexedIndirectCountAMD"))};
+    CHECK(out.draw && out.indexed);
+    return out;
+}
+
+static void test_count(Scene &scene, const CountCommands &commands)
 {
     HostBuffer &p = scene.parameters;
     for (int indexed = 0; indexed < 2; ++indexed) {
@@ -1206,14 +1239,19 @@ static void test_count(Scene &scene)
             begin_commands(scene);
             begin_pass(scene);
             bind(scene);
-            if (indexed)
-                vkCmdDrawIndexedIndirectCountKHR(scene.cmd, p.buffer, 128, p.buffer, 516,
-                    max_draws, stride);
-            else
-                vkCmdDrawIndirectCountKHR(scene.cmd, p.buffer, 128, p.buffer, 516,
-                    max_draws, stride);
+            (indexed ? commands.indexed : commands.draw)(scene.cmd, p.buffer, 128,
+                p.buffer, 516, max_draws, stride);
             vkCmdEndRenderPass(scene.cmd);
             end_commands(scene);
+        };
+        // The first "draws" records, one packet each, in record order.
+        const auto packets = [&](uint32_t draws) {
+            std::vector<SeenDraw> wanted;
+            for (uint32_t i = 0; i < draws; ++i)
+                wanted.push_back(indexed ?
+                    SeenDraw{36, 6, 1, 2, (static_cast<int32_t>(i) - 6) * 6} :
+                    SeenDraw{i * 6, 6, 1, 0, 0});
+            return wanted;
         };
         record(6);
         // One recording; the count in the buffer decides.
@@ -1222,6 +1260,7 @@ static void test_count(Scene &scene)
             put(p, 512, {5, value, 5});
             submit(scene);
             IMAGE((1u << value) - 1, indexed ? "indexed count" : "count");
+            PACKETS(packets(value));
         }
         // A larger count is clamped to maxDrawCount; maxDrawCount 0 draws
         // nothing.
@@ -1229,6 +1268,7 @@ static void test_count(Scene &scene)
         put(p, 512, {1, 100, 1});
         submit(scene);
         IMAGE(0xf, "count above maxDrawCount");
+        PACKETS(packets(4));
         record(0);
         submit(scene);
         IMAGE(0, "maxDrawCount 0");
@@ -1245,13 +1285,13 @@ static void test_count(Scene &scene)
         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     begin_pass(scene);
     bind(scene);
-    vkCmdDrawIndirectCountKHR(scene.cmd, p.buffer, 0, scene.source.buffer, 8, 4, 16);
+    commands.draw(scene.cmd, p.buffer, 0, scene.source.buffer, 8, 4, 16);
     vkCmdEndRenderPass(scene.cmd);
     end_commands(scene);
     submit(scene);
     IMAGE(tiles({4, 5}), "count written by vkCmdFillBuffer");
     PACKETS({{24, 6, 1, 0, 0}, {30, 6, 1, 0, 0}});
-    std::printf("PASS count\n");
+    std::printf("PASS count %s\n", commands.spelling);
 }
 
 // VK_EXT_multi_draw. The arrays are consumed by the call itself.
@@ -1575,14 +1615,14 @@ static void test_uniform(Scene &scene)
 // Extension, feature and dispatch reporting.
 
 struct DeviceRequest {
-    uint32_t extensions = 7; // bit i enables extension_names[i]
+    uint32_t extensions = ALL_EXTENSIONS; // bit i enables extension_names[i]
 };
 
 static VkResult try_device(const DeviceRequest &request, const VkPhysicalDeviceFeatures *features,
     const void *next, VkDevice *out)
 {
     std::vector<const char *> names{VK_KHR_MAINTENANCE1_EXTENSION_NAME};
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < EXTENSIONS; ++i)
         if (request.extensions & (1u << i)) names.push_back(extension_names[i]);
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1607,9 +1647,9 @@ static uint32_t advertised_extensions()
     OK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, list.data()));
     uint32_t mask = 0;
     for (const auto &item : list)
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < EXTENSIONS; ++i)
             if (!std::strcmp(item.extensionName, extension_names[i])) {
-                CHECK(!(mask & (1u << i)) && item.specVersion >= 1);
+                CHECK(!(mask & (1u << i)) && item.specVersion == extension_versions[i]);
                 mask |= 1u << i;
             }
     // A short array reports VK_INCOMPLETE and writes only what fits.
@@ -1744,7 +1784,7 @@ static void check_not_offered(bool graphics_queue)
     VkPhysicalDeviceProperties limits{};
     vkGetPhysicalDeviceProperties(physical, &limits);
     CHECK(limits.limits.maxDrawIndirectCount == 1);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < EXTENSIONS; ++i) {
         DeviceRequest request;
         request.extensions = 1u << i;
         VkDevice refused = VK_NULL_HANDLE;
@@ -1761,7 +1801,13 @@ static void check_not_offered(bool graphics_queue)
     const auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(
         vkGetDeviceProcAddr(created, "vkDestroyDevice"));
     for (auto &pair : extension_commands)
-        for (const char *name : pair) CHECK(!vkGetDeviceProcAddr(created, name));
+        for (const char *name : pair) {
+            CHECK(!vkGetDeviceProcAddr(created, name));
+#ifdef OSVGPU_DRAW_INDIRECT_FIXTURE
+            // The driver's own instance lookup. A loader returns trampolines.
+            CHECK(!gipa(instance, name));
+#endif
+        }
     for (const char *name : {"vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect",
             "vkCmdDrawIndirectCount", "vkCmdDrawIndexedIndirectCount"})
         CHECK(!vkGetDeviceProcAddr(created, name));
@@ -1773,7 +1819,7 @@ static void test_gating()
 {
     const uint32_t mask = advertised_extensions();
     const Reported reported = query_reported();
-    CHECK(mask == 7);
+    CHECK(mask == ALL_EXTENSIONS);
     CHECK(reported.core.multiDrawIndirect && reported.conditional && !reported.inherited &&
         reported.multi);
     CHECK(reported.max_multi == 2048 && reported.max_indirect == 65535);
@@ -1781,12 +1827,12 @@ static void test_gating()
     // Each extension alone: its commands resolve, the others' do not. The core
     // 1.0 commands need no extension; the 1.2 names stay absent on this 1.0
     // device.
-    for (int enabled = -1; enabled < 3; ++enabled) {
+    for (int enabled = -1; enabled < EXTENSIONS; ++enabled) {
         DeviceRequest request;
         request.extensions = enabled < 0 ? 0u : 1u << enabled;
         VkDevice created = VK_NULL_HANDLE;
         OK(try_device(request, nullptr, nullptr, &created));
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < EXTENSIONS; ++i)
             for (const char *name : extension_commands[i]) {
                 const bool found = vkGetDeviceProcAddr(created, name) != nullptr;
                 if (found != (i == enabled)) {
@@ -2111,6 +2157,11 @@ static void test_maximum(Scene &scene)
         vkCmdDrawIndirectCountKHR(scene.cmd, many.buffer, 0, p.buffer, 96, records, 16);
     });
     IMAGE(tiles({0, 5, 11}), "a count of 65535");
+    run_pass(scene, [&] {
+        amd_count().draw(scene.cmd, many.buffer, 0, p.buffer, 96, records, 16);
+    });
+    IMAGE(tiles({0, 5, 11}), "a count of 65535, AMD");
+    PACKETS({{0, 6, 1, 0, 0}, {30, 6, 1, 0, 0}, {66, 6, 1, 0, 0}});
     destroy_buffer(many);
     // drawCount has to be below maxMultiDrawCount, 2048.
     std::vector<VkMultiDrawInfoEXT> infos(2047);
@@ -2393,17 +2444,19 @@ static void test_sync(Scene &scene)
 // Review item 6: each use needs its feature. A second device, with the test's
 // globals pointing at it while "body" runs.
 
-static bool load_device_functions(VkDevice from);
+static bool load_device_functions(VkDevice from, uint32_t extensions = ALL_EXTENSIONS);
 
 static void with_device(const VkPhysicalDeviceFeatures *features, const void *next,
-    const std::function<void(Scene &)> &body)
+    const std::function<void(Scene &)> &body, uint32_t extensions = ALL_EXTENSIONS)
 {
     const VkDevice saved = device;
     const VkQueue saved_queue = queue;
     VkDevice created = VK_NULL_HANDLE;
-    OK(try_device(DeviceRequest(), features, next, &created));
+    DeviceRequest request;
+    request.extensions = extensions;
+    OK(try_device(request, features, next, &created));
     device = created;
-    CHECK(load_device_functions(device));
+    CHECK(load_device_functions(device, extensions));
     vkGetDeviceQueue(device, family, 0, &queue);
     {
         Scene scene;
@@ -2412,7 +2465,8 @@ static void with_device(const VkPhysicalDeviceFeatures *features, const void *ne
             VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         scene.source = create_buffer(256, VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-            VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT);
+            ((extensions & EXTENSION_CONDITIONAL) ?
+                VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0));
         body(scene);
         OK(vkDeviceWaitIdle(device));
         destroy_buffer(scene.parameters);
@@ -2537,6 +2591,260 @@ static void test_features()
 }
 
 // ---------------------------------------------------------------------------
+// Draw count spellings.
+
+// Both spellings and direct draws in one command buffer keep their order. The
+// attachment clear between them shows the order in the pixels too. The last
+// count draw goes through the pointer vkGetInstanceProcAddr returns.
+static void test_count_order(Scene &scene)
+{
+    HostBuffer &p = scene.parameters;
+    const CountCommands khr = khr_count(), amd = amd_count();
+    const auto from_instance = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountAMD>(
+        gipa(instance, "vkCmdDrawIndexedIndirectCountAMD"));
+    const auto draw_from_instance = reinterpret_cast<PFN_vkCmdDrawIndirectCountAMD>(
+        gipa(instance, "vkCmdDrawIndirectCountAMD"));
+    CHECK(from_instance && draw_from_instance);
+    VkClearAttachment green{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+    green.clearValue.color.float32[1] = green.clearValue.color.float32[3] = 1.0f;
+    const Rect first = tile_rect(0), fourth = tile_rect(3);
+    const VkClearRect rects[2] = {
+        {{{first.x, first.y}, {12, 12}}, 0, 1}, {{{fourth.x, fourth.y}, {12, 12}}, 0, 1}};
+    fill_decoys(p, 11);
+    put_draw(p, 0, 0);
+    put_draw(p, 16, 1);
+    put_draw(p, 32, 3);
+    put_indexed(p, 64, 3, 0);
+    put_draw(p, 192, 5);
+    put(p, 512, {2, 1});
+    run_pass(scene, [&] {
+        amd.draw(scene.cmd, p.buffer, 0, p.buffer, 512, 2, 16);
+        vkCmdDraw(scene.cmd, 6, 1, 2 * 6, 0);
+        khr.draw(scene.cmd, p.buffer, 32, p.buffer, 516, 1, 16);
+        vkCmdClearAttachments(scene.cmd, 1, &green, 2, rects);
+        // Rectangle 3 again, after the clear: it must show. Rectangle 0 stays
+        // cleared.
+        from_instance(scene.cmd, p.buffer, 64, p.buffer, 516, 5, 20);
+        vkCmdDraw(scene.cmd, 6, 1, 4 * 6, 0);
+        draw_from_instance(scene.cmd, p.buffer, 192, p.buffer, 516, 1, 16);
+    });
+    check_image(scene, 0x3e, {{first, {0, 255, 0, 255}}},
+        "AMD, direct, KHR, clear, AMD indexed, direct, AMD", __LINE__);
+    PACKETS({{0, 6, 1, 0, 0}, {6, 6, 1, 0, 0}, {12, 6, 1, 0, 0}, {18, 6, 1, 0, 0},
+        {18, 6, 1, 2, 0}, {24, 6, 1, 0, 0}, {30, 6, 1, 0, 0}});
+
+    // Transfers between two passes change the count in one submission: each draw
+    // reads the value that precedes it, not the one at recording or submission.
+    fill_decoys(p, 11);
+    for (int i = 0; i < 4; ++i) put_draw(p, i * 16, 4 + i);
+    put(scene.source, 8, {4});
+    begin_commands(scene);
+    vkCmdFillBuffer(scene.cmd, scene.source.buffer, 8, 4, 1);
+    barrier(scene, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+    begin_pass(scene);
+    bind(scene);
+    amd.draw(scene.cmd, p.buffer, 0, scene.source.buffer, 8, 4, 16);
+    vkCmdEndRenderPass(scene.cmd);
+    barrier(scene, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
+    vkCmdFillBuffer(scene.cmd, scene.source.buffer, 8, 4, 3);
+    barrier(scene, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+    begin_pass(scene, true);
+    bind(scene);
+    amd.draw(scene.cmd, p.buffer, 0, scene.source.buffer, 8, 4, 16);
+    vkCmdEndRenderPass(scene.cmd);
+    end_commands(scene);
+    submit(scene);
+    IMAGE(tiles({4, 5, 6}), "AMD counts of one and then three");
+    PACKETS({{24, 6, 1, 0, 0}, {24, 6, 1, 0, 0}, {30, 6, 1, 0, 0}, {36, 6, 1, 0, 0}});
+
+    // Conditional rendering discards the AMD count draws too.
+    fill_decoys(p, 11);
+    put_draw(p, 0, 1);
+    put_indexed(p, 32, 2, 0);
+    put_draw(p, 64, 3);
+    put(p, 512, {1});
+    put(scene.source, 0, {0});
+    begin_commands(scene);
+    begin_pass(scene);
+    bind(scene);
+    begin_conditional(scene, 0, false);
+    amd.draw(scene.cmd, p.buffer, 0, p.buffer, 512, 1, 16);
+    amd.indexed(scene.cmd, p.buffer, 32, p.buffer, 512, 1, 20);
+    vkCmdEndConditionalRenderingEXT(scene.cmd);
+    amd.draw(scene.cmd, p.buffer, 64, p.buffer, 512, 1, 16);
+    vkCmdEndRenderPass(scene.cmd);
+    end_commands(scene);
+    submit(scene);
+    IMAGE(tiles({3}), "AMD count draws under a false predicate");
+    PACKETS({{18, 6, 1, 0, 0}});
+    put(scene.source, 0, {1});
+    submit(scene);
+    IMAGE(tiles({1, 2, 3}), "AMD count draws under a true predicate");
+    PACKETS({{6, 6, 1, 0, 0}, {12, 6, 1, 2, 0}, {18, 6, 1, 0, 0}});
+    std::printf("PASS count-order\n");
+}
+
+// Invalid uses of either spelling. The rules are those of the core commands the
+// names alias; refusing a use that breaks one is this driver's policy.
+static void test_count_invalid(Scene &scene)
+{
+    HostBuffer &p = scene.parameters;
+    HostBuffer plain = create_buffer(PARAMETER_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    unsigned refusals = 0;
+    for (const CountCommands &commands : {khr_count(), amd_count()}) {
+        for (int indexed = 0; indexed < 2; ++indexed) {
+            const auto draw = indexed ? commands.indexed : commands.draw;
+            const uint32_t record = indexed ? 20u : 16u;
+            const uint32_t fit = (PARAMETER_BYTES - record) / record + 1;
+            const VkDeviceSize last = PARAMETER_BYTES - record;
+            // Control: the largest ranges that fit are accepted and draw.
+            std::memset(p.mapped, 0, p.size);
+            if (indexed) {
+                put_indexed(p, 0, 1, 0);
+                put_indexed(p, last, 2, 0);
+            } else {
+                put_draw(p, 0, 1);
+                put_draw(p, last, 2);
+            }
+            put(scene.source, 0, {1});
+            run_pass(scene, [&] {
+                draw(scene.cmd, p.buffer, 0, scene.source.buffer, 0, fit, record);
+                draw(scene.cmd, p.buffer, last, scene.source.buffer, 0, 1, record);
+            });
+            IMAGE(tiles({1, 2}), "largest ranges that fit");
+
+            struct Bad {
+                const char *rule;
+                VkBuffer arguments;
+                VkDeviceSize offset;
+                VkBuffer count;
+                VkDeviceSize count_offset;
+                uint32_t max_draws, stride;
+            };
+            const VkBuffer a = p.buffer, c = scene.source.buffer;
+            const VkDeviceSize c_size = scene.source.size;
+            const Bad cases[] = {
+                {"null buffer", VK_NULL_HANDLE, 0, c, 0, 1, record},
+                {"null countBuffer", a, 0, VK_NULL_HANDLE, 0, 1, record},
+                {"buffer-02709 usage", plain.buffer, 0, c, 0, 1, record},
+                {"countBuffer-02715 usage", a, 0, plain.buffer, 0, 1, record},
+                {"offset alignment", a, 2, c, 0, 1, record},
+                {"countBufferOffset-02716 alignment", a, 0, c, 2, 1, record},
+                {"countBufferOffset-04129 range", a, 0, c, c_size, 1, record},
+                {"countBufferOffset-04129 far", a, 0, c, VkDeviceSize{1} << 40, 1, record},
+                {"stride zero", a, 0, c, 0, 1, 0},
+                {"stride short", a, 0, c, 0, 1, record - 4},
+                {"stride misaligned", a, 0, c, 0, 1, record + 2},
+                {"stride with maxDrawCount 0", a, 0, c, 0, 0, record - 4},
+                {"one record too many", a, 0, c, 0, fit + 1, record},
+                {"offset past the end", a, PARAMETER_BYTES, c, 0, 1, record},
+                {"range above 32 bits", a, 0, c, 0, UINT32_MAX, UINT32_MAX - 3},
+            };
+            for (const Bad &bad : cases) {
+                refused_recording(scene, bad.rule, __LINE__, [&] {
+                    begin_pass(scene);
+                    bind(scene);
+                    draw(scene.cmd, bad.arguments, bad.offset, bad.count, bad.count_offset,
+                        bad.max_draws, bad.stride);
+                    vkCmdEndRenderPass(scene.cmd);
+                });
+                ++refusals;
+            }
+            const auto valid = [&] { draw(scene.cmd, a, 0, c, 0, 1, record); };
+            REFUSED("outside a render pass", [&] {
+                bind(scene);
+                valid();
+            });
+            const VkDeviceSize zero = 0;
+            REFUSED("no pipeline", [&] {
+                begin_pass(scene);
+                vkCmdBindVertexBuffers(scene.cmd, 0, 1, &scene.vertices.buffer, &zero);
+                vkCmdBindIndexBuffer(scene.cmd, scene.index16.buffer, INDEX_PREFIX_BYTES,
+                    VK_INDEX_TYPE_UINT16);
+                valid();
+                vkCmdEndRenderPass(scene.cmd);
+            });
+            REFUSED("no vertex buffer", [&] {
+                begin_pass(scene);
+                vkCmdBindPipeline(scene.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scene.pipeline);
+                vkCmdBindIndexBuffer(scene.cmd, scene.index16.buffer, INDEX_PREFIX_BYTES,
+                    VK_INDEX_TYPE_UINT16);
+                valid();
+                vkCmdEndRenderPass(scene.cmd);
+            });
+            refusals += 3;
+            if (indexed) {
+                REFUSED("None-07312 no index buffer", [&] {
+                    begin_pass(scene);
+                    vkCmdBindPipeline(scene.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        scene.pipeline);
+                    vkCmdBindVertexBuffers(scene.cmd, 0, 1, &scene.vertices.buffer, &zero);
+                    valid();
+                    vkCmdEndRenderPass(scene.cmd);
+                });
+                ++refusals;
+            }
+            // A buffer destroyed after recording: the submission is refused.
+            for (int which = 0; which < 2; ++which) {
+                HostBuffer doomed = create_buffer(64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+                std::memset(doomed.mapped, 0, doomed.size);
+                begin_commands(scene);
+                begin_pass(scene);
+                bind(scene);
+                draw(scene.cmd, which ? a : doomed.buffer, 0, which ? doomed.buffer : c, 0, 1,
+                    record);
+                vkCmdEndRenderPass(scene.cmd);
+                end_commands(scene);
+                destroy_buffer(doomed);
+                CHECK(submit_list(&scene.cmd, 1) != VK_SUCCESS);
+                ++refusals;
+            }
+        }
+    }
+    // commonparent: each buffer of another device.
+    const VkBuffer foreign = p.buffer;
+    with_device(nullptr, nullptr, [&](Scene &other) {
+        for (const CountCommands &commands : {khr_count(), amd_count()})
+            for (int indexed = 0; indexed < 2; ++indexed)
+                for (int which = 0; which < 2; ++which) {
+                    refused_recording(other, "commonparent", __LINE__, [&] {
+                        begin_pass(other);
+                        bind(other);
+                        (indexed ? commands.indexed : commands.draw)(other.cmd,
+                            which ? other.parameters.buffer : foreign, 0,
+                            which ? foreign : other.source.buffer, 0, 1, 20);
+                        vkCmdEndRenderPass(other.cmd);
+                    });
+                    ++refusals;
+                }
+    });
+    destroy_buffer(plain);
+    std::printf("POLICY %u invalid draw count uses are refused\n", refusals);
+    std::printf("PASS count-invalid\n");
+}
+
+// Each draw count extension by itself and without any feature: its commands
+// draw, with maxDrawCount above one, and no other extension's commands resolve.
+static void test_count_alone()
+{
+    for (const uint32_t extensions : {uint32_t{EXTENSION_AMD_COUNT},
+            uint32_t{EXTENSION_KHR_COUNT}}) {
+        with_device(nullptr, nullptr, [extensions](Scene &scene) {
+            for (int i = 0; i < EXTENSIONS; ++i)
+                for (const char *name : extension_commands[i])
+                    CHECK((vkGetDeviceProcAddr(device, name) != nullptr) ==
+                        ((extensions & (1u << i)) != 0));
+            test_count(scene,
+                extensions == EXTENSION_AMD_COUNT ? amd_count() : khr_count());
+        }, extensions);
+    }
+    std::printf("PASS count-alone\n");
+}
+
+// ---------------------------------------------------------------------------
 // Review items 2: the instance dependency of the two EXT extensions.
 
 static void test_instance_dependency()
@@ -2560,9 +2868,9 @@ static void test_instance_dependency()
     physical = with_dependency;
     std::printf("draw extensions listed: with the dependency 0x%x, without 0x%x\n", full,
         listed);
-    CHECK(full == 7 && listed == 1);
+    CHECK(full == ALL_EXTENSIONS && listed == extensions_without_dependency);
 
-    // VK_KHR_draw_indirect_count has no instance dependency: valid here.
+    // The two draw count extensions have no instance dependency: valid here.
     const auto create = vkCreateDevice;
     const auto lookup = vkGetDeviceProcAddr;
     vkCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(gipa(bare, "vkCreateDevice"));
@@ -2570,18 +2878,21 @@ static void test_instance_dependency()
         gipa(bare, "vkGetDeviceProcAddr"));
     physical = bare_physical;
     DeviceRequest request;
-    request.extensions = 1;
     VkDevice created = VK_NULL_HANDLE;
-    OK(try_device(request, nullptr, nullptr, &created));
-    CHECK(vkGetDeviceProcAddr(created, "vkCmdDrawIndirectCountKHR") &&
-        vkGetDeviceProcAddr(created, "vkCmdDrawIndexedIndirectCountKHR") &&
-        vkGetDeviceProcAddr(created, "vkCmdDrawIndirect"));
-    for (int i = 1; i < 3; ++i)
-        for (const char *name : extension_commands[i])
-            CHECK(!vkGetDeviceProcAddr(created, name));
-    reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(created, "vkDestroyDevice"))(
-        created, nullptr);
-    for (int i = 1; i < 3; ++i) {
+    for (const uint32_t enabled : {uint32_t{EXTENSION_KHR_COUNT},
+            uint32_t{EXTENSION_AMD_COUNT}, extensions_without_dependency}) {
+        request.extensions = enabled;
+        OK(try_device(request, nullptr, nullptr, &created));
+        for (int i = 0; i < EXTENSIONS; ++i)
+            for (const char *name : extension_commands[i])
+                CHECK((vkGetDeviceProcAddr(created, name) != nullptr) ==
+                    ((enabled & (1u << i)) != 0));
+        CHECK(vkGetDeviceProcAddr(created, "vkCmdDrawIndirect"));
+        reinterpret_cast<PFN_vkDestroyDevice>(
+            vkGetDeviceProcAddr(created, "vkDestroyDevice"))(created, nullptr);
+    }
+    for (int i = 0; i < EXTENSIONS; ++i) {
+        if (extensions_without_dependency & (1u << i)) continue;
         request.extensions = 1u << i;
         VkDevice refused = VK_NULL_HANDLE;
         CHECK(try_device(request, nullptr, nullptr, &refused) ==
@@ -2612,9 +2923,10 @@ static void test_instance_dependency()
             instances[dependency] = make_driver_instance(driver, dependency != 0);
         unsigned looked_up = 0;
         for (const int dependency : {1, 0, 1}) {
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < EXTENSIONS; ++i)
                 for (const char *name : extension_commands[i]) {
-                    const bool wanted = dependency || i == 0;
+                    const bool wanted = dependency ||
+                        (extensions_without_dependency & (1u << i));
                     if ((driver(instances[dependency], name) != nullptr) != wanted) {
                         std::printf("FAIL line %d: driver instance lookup of %s %s the "
                             "dependency is %sNULL\n", __LINE__, name,
@@ -2781,6 +3093,7 @@ static void test_order_compute(Scene &scene)
         uint32_t stale;        // what the host leaves in the target word
         uint32_t lit;          // the image once the dispatch's 60 is read
         bool inverted;
+        bool amd;              // the AMD spelling of the count draw
     };
     const Consumer consumers[] = {
         // The vertex or index count: 60 is rectangles 0 to 9, the stale 6 only 0.
@@ -2788,6 +3101,7 @@ static void test_order_compute(Scene &scene)
         {"indexed indirect arguments", TARGET_INDEXED, 6, 0x3ff, false},
         // The draw count, clamped to maxDrawCount 4; the stale 1 draws one.
         {"draw count", TARGET_COUNT, 1, 0x0f0, false},
+        {"AMD draw count", TARGET_COUNT, 1, 0x0f0, false, true},
         // The predicate: stale 0 discards the block, 60 runs it.
         {"predicate", TARGET_PREDICATE, 0, 0x004 | 0x100, false},
         {"inverted predicate", TARGET_PREDICATE, 0, 0x100, true},
@@ -2811,8 +3125,8 @@ static void test_order_compute(Scene &scene)
                     vkCmdDrawIndexedIndirect(scene.cmd, out.buffer,
                         target_word(TARGET_INDEXED), 1, 20);
                 if (consumer.target == TARGET_COUNT)
-                    vkCmdDrawIndirectCountKHR(scene.cmd, p.buffer, 0, out.buffer,
-                        target_word(TARGET_COUNT), 4, 16);
+                    (consumer.amd ? amd_count() : khr_count()).draw(scene.cmd, p.buffer, 0,
+                        out.buffer, target_word(TARGET_COUNT), 4, 16);
                 if (consumer.target == TARGET_PREDICATE) {
                     vkCmdBeginConditionalRenderingEXT(scene.cmd, &info);
                     vkCmdDraw(scene.cmd, 6, 1, 2 * 6, 0);
@@ -2897,12 +3211,25 @@ static void test_order_compute(Scene &scene)
 
 // ---------------------------------------------------------------------------
 
-static bool load_device_functions(VkDevice from)
+static bool command_enabled(const char *name, uint32_t extensions)
+{
+    for (int i = 0; i < EXTENSIONS; ++i)
+        for (const char *command : extension_commands[i])
+            if (!std::strcmp(name, command)) return (extensions & (1u << i)) != 0;
+    return true;
+}
+
+static bool load_device_functions(VkDevice from, uint32_t extensions)
 {
 #define LOAD_DEVICE(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(from, #name)); \
     if (!name) { std::printf("FAIL: vkGetDeviceProcAddr(%s) is null\n", #name); return false; }
     DEVICE_FUNCTIONS(LOAD_DEVICE)
-    DRAW_FUNCTIONS(LOAD_DEVICE)
+#define LOAD_DRAW(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(from, #name)); \
+    if ((name != nullptr) != command_enabled(#name, extensions)) { \
+        std::printf("FAIL: vkGetDeviceProcAddr(%s) is %s with extensions 0x%x\n", #name, \
+            name ? "not null" : "null", extensions); return false; }
+    DRAW_FUNCTIONS(LOAD_DRAW)
+#undef LOAD_DRAW
     if (compute_queue) { COMPUTE_FUNCTIONS(LOAD_DEVICE) }
 #undef LOAD_DEVICE
     return true;
@@ -3556,7 +3883,7 @@ int main(int argc, char **argv)
     if (!mask) {
         check_not_offered((queue_properties.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0);
         vkDestroyInstance(instance, nullptr);
-        std::printf("SKIP: the device offers none of the three extensions (queue flags 0x%x); "
+        std::printf("SKIP: the device offers none of the four extensions (queue flags 0x%x); "
             "verified that it refuses them\n", queue_properties.queueFlags);
         return require_graphics ? 3 : 0;
     }
@@ -3590,7 +3917,14 @@ int main(int argc, char **argv)
     if (wants("indirect")) { test_indirect(scene); ++groups; }
     if (wants("indexed")) { test_indexed(scene); ++groups; }
     if (wants("late-read")) { test_late_read(scene); ++groups; }
-    if (wants("count")) { test_count(scene); ++groups; }
+    if (wants("count")) {
+        test_count(scene, khr_count());
+        test_count(scene, amd_count());
+        ++groups;
+    }
+    if (wants("count-order")) { test_count_order(scene); ++groups; }
+    if (wants("count-invalid")) { test_count_invalid(scene); ++groups; }
+    if (wants("count-alone")) { test_count_alone(); ++groups; }
     if (wants("multi")) { test_multi(scene); ++groups; }
     if (wants("conditional")) { test_conditional(scene); ++groups; }
     if (wants("uniform")) {

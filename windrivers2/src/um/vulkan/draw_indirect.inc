@@ -345,6 +345,10 @@ static PFN_vkVoidFunction osvgpu_draw_proc(const char *name, bool core, uint32_t
         cmd_draw_indirect_count);
     DRAW_PROC(extensions & osvgpu_draw_ext_indirect_count, vkCmdDrawIndexedIndirectCountKHR,
         cmd_draw_indexed_indirect_count);
+    DRAW_PROC(extensions & osvgpu_draw_ext_indirect_count_amd, vkCmdDrawIndirectCountAMD,
+        cmd_draw_indirect_count);
+    DRAW_PROC(extensions & osvgpu_draw_ext_indirect_count_amd, vkCmdDrawIndexedIndirectCountAMD,
+        cmd_draw_indexed_indirect_count);
     DRAW_PROC(extensions & osvgpu_draw_ext_multi_draw, vkCmdDrawMultiEXT, cmd_draw_multi_ext);
     DRAW_PROC(extensions & osvgpu_draw_ext_multi_draw, vkCmdDrawMultiIndexedEXT,
         cmd_draw_multi_indexed_ext);

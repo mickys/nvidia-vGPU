@@ -11,6 +11,7 @@
 static constexpr uint32_t osvgpu_draw_ext_indirect_count = 1u;
 static constexpr uint32_t osvgpu_draw_ext_multi_draw = 2u;
 static constexpr uint32_t osvgpu_draw_ext_conditional = 4u;
+static constexpr uint32_t osvgpu_draw_ext_indirect_count_amd = 8u;
 
 static constexpr uint32_t osvgpu_max_draw_indirect_count = 65535;
 static constexpr uint32_t osvgpu_max_multi_draw_count = 2048;
@@ -43,6 +44,9 @@ static constexpr osvgpu_draw_extension osvgpu_draw_extension_table[] = {
         osvgpu_draw_ext_multi_draw},
     {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME, VK_EXT_CONDITIONAL_RENDERING_SPEC_VERSION,
         osvgpu_draw_ext_conditional},
+    // Its two commands are aliases of the KHR ones: same recorders, own gate.
+    {VK_AMD_DRAW_INDIRECT_COUNT_EXTENSION_NAME, VK_AMD_DRAW_INDIRECT_COUNT_SPEC_VERSION,
+        osvgpu_draw_ext_indirect_count_amd},
 };
 static constexpr uint32_t osvgpu_draw_extension_total =
     static_cast<uint32_t>(sizeof(osvgpu_draw_extension_table) /
