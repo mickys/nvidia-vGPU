@@ -12453,6 +12453,7 @@ struct TransferRunnerFixture {
 };
 
 extern "C" bool osvgpu_vulkan_fixture_compute_view();
+extern "C" bool osvgpu_vulkan_fixture_compute_tile_abort();
 extern "C" PFN_vkVoidFunction osvgpu_vulkan_fixture_native_compute_proc_addr(VkDevice, const char *);
 
 #include "vulkan_wsi_debug_fixture.inc"
@@ -12874,6 +12875,10 @@ int main()
         const char *gate = std::getenv("OSVGPU_EXPECT_TEST_COMPUTE_GATE");
         const bool gate_enabled = !gate || std::strcmp(gate, "1") == 0;
         const bool exposed = gate_enabled && enabled;
+        const char *grid_value = std::getenv("OSVGPU_EXPECT_COMPUTE_GRID");
+        assert(grid_value && (std::strcmp(grid_value, "0") == 0 ||
+            std::strcmp(grid_value, "1") == 0));
+        const bool grid_bit = std::strcmp(grid_value, "1") == 0;
         osvgpu_umd_adapter_info adapter_info{};
         assert(std::strlen(wire) == 2 * sizeof(adapter_info));
         auto *bytes = reinterpret_cast<uint8_t *>(&adapter_info);
@@ -12884,13 +12889,22 @@ int main()
             assert(end == octet + 2 && value <= UINT8_MAX);
             bytes[i] = static_cast<uint8_t>(value);
         }
+        const char *static_value = std::getenv("OSVGPU_EXPECT_STATIC_STORE");
+        if (static_value) {
+            assert(std::strcmp(static_value, "0") == 0 || std::strcmp(static_value, "1") == 0);
+            assert(!!(adapter_info.reserved & 0x80u) == (std::strcmp(static_value, "1") == 0));
+        }
+        const bool static_bit = (adapter_info.reserved & 0x80u) != 0;
+        const bool tile_bit = (adapter_info.reserved & 0x4000u) != 0;
+        const bool grid = enabled && grid_bit && !tile_bit;
         const char *pitch_value = std::getenv("OSVGPU_EXPECT_COPY_PITCH128");
         assert(pitch_value && (std::strcmp(pitch_value, "0") == 0 ||
             std::strcmp(pitch_value, "1") == 0));
         const bool pitch128 = std::strcmp(pitch_value, "1") == 0;
         // Assert the actual byte-20 wire assignment independently of the macros.
         static_assert(sizeof(adapter_info) == 24 && offsetof(osvgpu_umd_adapter_info, reserved) == 20);
-        assert((adapter_info.reserved & 3u) == (pitch128 ? 1u : 0u) + (enabled ? 2u : 0u));
+        assert((adapter_info.reserved & 0x23u) ==
+            (pitch128 ? 1u : 0u) + (enabled ? 2u : 0u) + (grid_bit ? 0x20u : 0u));
         assert(!!(adapter_info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY) == pitch128);
 
         // A build without the copy switch lacks physical-device discovery.
@@ -12934,7 +12948,10 @@ int main()
             D3DKMT_CREATECONTEXT context_info{};
             assert(osvgpu_open_wddm_transfer_queue(luid, negotiated, context_info,
                 fixture_wddm_calls) == STATUS_SUCCESS);
-            assert(negotiated.spirv_compute_store == enabled && negotiated.copy_pitch128 == pitch128);
+            assert(negotiated.spirv_compute_store == enabled && negotiated.copy_pitch128 == pitch128 &&
+                negotiated.spirv_compute_grid == grid &&
+                negotiated.spirv_compute_tiles == (enabled && tile_bit) &&
+                negotiated.spirv_compute_static_store == (enabled && static_bit));
             assert(osvgpu_cleanup_wddm_probe(negotiated, fixture_wddm_calls) == STATUS_SUCCESS);
             VkDevice device = VK_NULL_HANDLE;
             assert(create(physical, &info, nullptr, &device) == VK_SUCCESS);
@@ -12947,16 +12964,25 @@ int main()
             if (exposed) {
                 VkPhysicalDeviceProperties observed{};
                 properties(physical, &observed);
-                for (unsigned axis = 0; axis < 3; ++axis)
-                    assert(observed.limits.maxComputeWorkGroupCount[axis] == 65535);
                 assert(observed.limits.optimalBufferCopyOffsetAlignment == (graphics ? 4 : 1) &&
                     observed.limits.optimalBufferCopyRowPitchAlignment == (graphics ? 4 : 1));
+                assert(observed.limits.maxComputeWorkGroupInvocations == (grid ? 2u : 1u));
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    assert(observed.limits.maxComputeWorkGroupCount[axis] == (grid ? 4u : 65535u));
+                    assert(observed.limits.maxComputeWorkGroupSize[axis] ==
+                        (grid && axis == 0 ? 2u : 1u));
+                }
             }
         }
         query_override = nullptr;
-        std::printf("C6_TO_ICD_COMPUTE_CAPABILITY=PASS enabled=%d pitch128=%d\n", enabled, pitch128);
+        std::printf("C6_TO_ICD_COMPUTE_CAPABILITY=PASS enabled=%d pitch128=%d grid_bit=%d\n",
+            enabled, pitch128, grid_bit);
+        std::printf("C6_TO_ICD_STATIC_STORE=PASS enabled=%d pitch128=%d grid_bit=%d static_bit=%d\n",
+            enabled, pitch128, grid_bit, static_bit);
         if (gate_enabled) {
             assert(osvgpu_vulkan_fixture_compute_view());
+            assert(osvgpu_vulkan_fixture_compute_tile_abort());
+            std::puts("COMPUTE_TILE_ABORT=PASS");
             std::puts("COMPUTE_DESCRIPTOR_PACKET=PASS");
         }
     }

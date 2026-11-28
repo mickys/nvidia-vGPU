@@ -313,6 +313,9 @@ typedef struct osvgpu_umd_adapter_info {
 #define OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 0x00000001u
 
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE 0x00000002u
+#define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID 0x00000020u
+#define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STATIC_STORE 0x00000080u
+#define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES 0x00008000u
 
 /* Bounded WDDM command stream accepted by DxgkDdiRender. Allocation identity
  * travels in the WDDM allocation list; user mode never supplies a GPU VA. */

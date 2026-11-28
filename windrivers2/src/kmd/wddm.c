@@ -11,6 +11,10 @@
 #include "osvgpu/texture.h"
 #include "../osvgpu_rgba8_4x_resolve.h"
 
+#if OSVGPU_WDDM_COMMAND_COMPUTE_TILE == OSVGPU_WDDM_COMMAND_READBACK_D16
+#error "Compute tiles and D16 readback require distinct WDDM commands"
+#endif
+
 #define OSVGPU_WDDM_TAG '2gvO'
 #define OSVGPU_PREEMPT_RECORDS 256u
 /* Version 1 is a pointer-free, append-only snapshot. state: empty, writing,
@@ -179,6 +183,8 @@ C_ASSERT((OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE
 C_ASSERT(OSVGPU_COMPUTE_CONTROL_OFFSET + sizeof(struct osvgpu_wddm_compute_control) <=
     OSVGPU_COMPUTE_PROGRAM_OFFSET);
 C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + sizeof(osvgpu_compute_store_fixture) <= PAGE_SIZE);
+C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + sizeof(osvgpu_compute_grid_fixture) <= PAGE_SIZE);
+C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + sizeof(osvgpu_compute_tiled_grid_image) <= PAGE_SIZE);
 
 typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
 
@@ -4080,7 +4086,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
         if (OSVGPU_INTERNAL_SPIRV_COMPUTE)
-            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE;
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE |
+                OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES |
+                OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STATIC_STORE;
         if (OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
@@ -9202,24 +9210,29 @@ static NTSTATUS osvgpu_wddm_render_rect_fill(HANDLE context_handle,
 }
 
 static NTSTATUS osvgpu_wddm_render_compute_prepare(
-    HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
+    HANDLE context_handle, INOUT_PDXGKARG_RENDER args, BOOLEAN tiled)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_compute_prepare packet;
+    struct osvgpu_wddm_compute_tile tile = {0};
+    const ULONG packet_bytes = tiled ? sizeof(tile) : sizeof(tile.physical);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
         !context->device->adapter || !args || !args->pCommand ||
-        args->CommandLength != sizeof(packet) || args->MultipassOffset ||
+        args->CommandLength != packet_bytes || args->MultipassOffset ||
         !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
         !args->pAllocationList || args->AllocationListSize != 2)
         return STATUS_INVALID_PARAMETER;
     __try {
-        RtlCopyMemory(&packet, args->pCommand, sizeof(packet));
+        RtlCopyMemory(&tile, args->pCommand, packet_bytes);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) != OSVGPU_OK)
+    const struct osvgpu_wddm_compute_prepare packet = tile.physical;
+    const BOOLEAN grid = !tiled && OSVGPU_INTERNAL_SPIRV_COMPUTE && !packet.storage_offset &&
+        packet.code_bytes == sizeof(osvgpu_compute_grid_fixture);
+    if ((tiled ? osvgpu_validate_wddm_compute_tile(&tile) :
+         osvgpu_validate_wddm_compute_prepare_profile(&packet, sizeof(packet), grid)) != OSVGPU_OK)
         return STATUS_INVALID_PARAMETER;
 
     osvgpu_wddm_allocation *code = args->pAllocationList[0].hDeviceSpecificAllocation;
@@ -9252,13 +9265,26 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
         return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
     }
 
-    /* Validate the pinned upload against the allow-list. QMD receives the
-     * validated packet metadata and points only at the kernel's own image. */
-    if (!osvgpu_wddm_compute_store_shape(packet.code_bytes, packet.gprs,
-            packet.storage_offset) ||
-        !osvgpu_wddm_compute_store_code_matches(code->backing_system_address,
-            packet.code_bytes))
-        return STATUS_INVALID_PARAMETER;
+    /* Retain only structural inputs from a scalar program. The queue never
+     * points the QMD at the caller's writable upload. */
+    uint32_t store_value = 0;
+    if (tiled) {
+        if (!osvgpu_wddm_compute_tiled_code_matches(code->backing_system_address,
+                packet.code_bytes, packet.gprs))
+            return STATUS_INVALID_PARAMETER;
+    } else if (grid) {
+        if (!osvgpu_wddm_compute_grid_code_matches(code->backing_system_address,
+                packet.code_bytes, packet.gprs))
+            return STATUS_INVALID_PARAMETER;
+    } else {
+        uint8_t snapshot[sizeof(osvgpu_compute_store_fixture)];
+        if (packet.code_bytes != sizeof(snapshot) || !code->backing_system_address)
+            return STATUS_INVALID_PARAMETER;
+        RtlCopyMemory(snapshot, code->backing_system_address, sizeof(snapshot));
+        if (!osvgpu_wddm_decode_static_store(snapshot, sizeof(snapshot),
+                packet.gprs, packet.storage_offset, &store_value))
+            return STATUS_INVALID_PARAMETER;
+    }
     if (args->DmaSize < sizeof(struct osvgpu_wddm_compute_launch))
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 
@@ -9289,18 +9315,24 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
     if (!NT_SUCCESS(status))
         return status;
 
-    osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
-    if (osvgpu_wddm_build_compute_launch(&packet,
-            (struct osvgpu_wddm_compute_range){
-                adapter->compute_push_gpu_va + OSVGPU_COMPUTE_PROGRAM_OFFSET,
-                sizeof(osvgpu_compute_store_fixture)},
-            (struct osvgpu_wddm_compute_range){
-                storage->gpu_virtual_address, storage->desc.allocation_bytes},
-            (struct osvgpu_wddm_compute_range){
-                adapter->compute_push_gpu_va + OSVGPU_COMPUTE_CONTROL_OFFSET,
-                sizeof(data->compute.control)},
-            OSVGPU_COMPUTE_RELEASE_VALUE, &data->compute) != OSVGPU_OK)
+    const struct osvgpu_wddm_compute_range storage_range = {
+        storage->gpu_virtual_address, storage->desc.allocation_bytes};
+    const struct osvgpu_wddm_compute_range private_push = {push_va, PAGE_SIZE};
+    if (!osvgpu_wddm_compute_range_valid(private_push, PAGE_SIZE) ||
+        osvgpu_wddm_compute_ranges_overlap(storage_range, private_push))
         return STATUS_INVALID_PARAMETER;
+
+    osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
+    const struct osvgpu_wddm_compute_range private_code = {
+        push_va + OSVGPU_COMPUTE_PROGRAM_OFFSET, packet.code_bytes};
+    const struct osvgpu_wddm_compute_range private_control = {
+        push_va + OSVGPU_COMPUTE_CONTROL_OFFSET, sizeof(data->compute.control)};
+    if ((tiled ? osvgpu_wddm_build_compute_tile(&tile, private_code, storage_range,
+                private_control, OSVGPU_COMPUTE_RELEASE_VALUE, &data->compute) :
+            osvgpu_wddm_build_compute_launch_profile(&packet, private_code, storage_range,
+                private_control, OSVGPU_COMPUTE_RELEASE_VALUE, grid, &data->compute)) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
+    data->compute.store_value = store_value;
 
     data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
     data->size = sizeof(*data);
@@ -9415,13 +9447,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     if (header[3] == OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE)
         return osvgpu_wddm_render_resolve(context_handle, args);
 #endif
-    if (header[3] == OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE) {
+    const BOOLEAN tiled = OSVGPU_INTERNAL_SPIRV_COMPUTE &&
+        header[3] == OSVGPU_WDDM_COMMAND_COMPUTE_TILE;
+    if (tiled || header[3] == OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE) {
         if (!OSVGPU_INTERNAL_SPIRV_COMPUTE)
-            return osvgpu_wddm_render_compute_prepare(context_handle, args);
+            return osvgpu_wddm_render_compute_prepare(context_handle, args, tiled);
         const BOOLEAN has_allocations = args->AllocationListSize != 0;
         osvgpu_wddm_record_qword(has_allocations ? L"ComputeRenderEntryTrace" :
             L"ComputeRenderEmptyListEntryTrace", args->AllocationListSize);
-        NTSTATUS status = osvgpu_wddm_render_compute_prepare(context_handle, args);
+        NTSTATUS status = osvgpu_wddm_render_compute_prepare(context_handle, args, tiled);
         osvgpu_wddm_record_qword(has_allocations ? L"ComputeRenderStatusTrace" :
             L"ComputeRenderEmptyListStatusTrace", (ULONG)status);
         return status;
@@ -10085,8 +10119,15 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
         RtlCopyMemory(push, launch.push, dword_count * sizeof(ULONG));
         RtlCopyMemory(push + OSVGPU_COMPUTE_CONTROL_OFFSET,
                       &launch.control, sizeof(launch.control));
-        RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
-                      osvgpu_compute_store_fixture, sizeof(osvgpu_compute_store_fixture));
+        if (launch.tiled_image)
+            RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+                osvgpu_compute_tiled_grid_image, sizeof(osvgpu_compute_tiled_grid_image));
+        else if (launch.grid_image)
+            RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET, osvgpu_compute_grid_fixture,
+                sizeof(osvgpu_compute_grid_fixture));
+        else
+            osvgpu_wddm_emit_static_store(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+                launch.store_value, launch.storage_offset);
         RtlCopyMemory((PUCHAR)adapter->compute_gpfifo_page +
                       gp_put * sizeof(ULONGLONG), dma_entry, sizeof(dma_entry));
         InterlockedExchange64(&adapter->graphics_last_submit_gpu_va,

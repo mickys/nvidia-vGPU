@@ -76,7 +76,7 @@ static void test_wddm_launch(void)
         "CB0 contains typed view base without the shader member offset");
     check(bits(launch.control.qmd, 1024, 49) == control.va + 256 &&
           bits(launch.control.qmd, 1536, 49) == code.va &&
-          bits(launch.control.qmd, 768, 40) == control.va + 272 &&
+          bits(launch.control.qmd, 768, 40) == control.va + offsetof(struct osvgpu_wddm_compute_control, completion) &&
           launch.control.qmd[26] == payload && launch.control.completion == 0,
         "launch image addresses and initialized completion");
     check(launch.push_dwords == 6 && launch.push[3] == control.va >> 8,
@@ -113,6 +113,52 @@ static void test_wddm_launch(void)
               control, 0, &launch) == OSVGPU_ERR_RANGE &&
           memcmp(before, &launch, sizeof(before)) == 0,
         "reject payload equal to initialized completion");
+}
+
+static void test_tiled_cb0(void)
+{
+    const uint32_t logical[3] = {65535, 515, 19};
+    const uint32_t base[3] = {65530, 513, 7};
+    const uint32_t physical[3] = {5, 2, 4};
+    uint8_t cb0[OSVGPU_SPIRV_COMPUTE_TILED_CB0_BYTES];
+    uint8_t expected[sizeof(cb0)];
+    const uint8_t counts[12] = {255, 255, 0, 0, 3, 2, 0, 0, 19, 0, 0, 0};
+    const uint8_t origin[12] = {250, 255, 0, 0, 1, 2, 0, 0, 7, 0, 0, 0};
+    memset(cb0, 0xa5, sizeof(cb0));
+    memset(expected, 0xa5, sizeof(expected));
+    memcpy(expected + 128, counts, sizeof(counts));
+    memcpy(expected + 144, origin, sizeof(origin));
+    check(osvgpu_encode_compute_tile_cb0(cb0, sizeof(cb0), logical, base, physical) == OSVGPU_OK &&
+          memcmp(cb0, expected, sizeof(cb0)) == 0,
+          "tile CB0 encodes logical counts and origins without touching bindings");
+    const uint32_t oversized[3] = {6, 2, 4};
+    const uint32_t empty[3] = {0, 2, 4};
+    const uint32_t invalid_origin[3] = {UINT32_MAX, 0, 0};
+    check(osvgpu_encode_compute_tile_cb0(cb0, sizeof(cb0), logical, base, oversized) == OSVGPU_ERR_RANGE &&
+          osvgpu_encode_compute_tile_cb0(cb0, sizeof(cb0), logical, base, empty) == OSVGPU_ERR_RANGE &&
+          osvgpu_encode_compute_tile_cb0(cb0, sizeof(cb0), logical, invalid_origin, physical) == OSVGPU_ERR_RANGE &&
+          osvgpu_encode_compute_tile_cb0(cb0, sizeof(cb0) - 1, logical, base, physical) == OSVGPU_ERR_RANGE &&
+          memcmp(cb0, expected, sizeof(cb0)) == 0,
+          "invalid tile leaves CB0 unchanged");
+}
+
+static void test_tiled_packet_budget(void)
+{
+    struct osvgpu_wddm_compute_tile tile = {
+        .physical = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(tile), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_TILE,
+            .code_bytes = sizeof(osvgpu_compute_tiled_grid_image),
+            .gprs = OSVGPU_COMPUTE_TILED_GPRS, .storage_min_bytes = 4096,
+            .element_count = 1024, .format = OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
+            .group_count = {32, 8, 1},
+        },
+        .logical_count = {32, 16, 2}, .base = {0, 0, 0},
+    };
+    check(osvgpu_validate_wddm_compute_tile(&tile) == OSVGPU_OK, "maximum tile budget accepted");
+    tile.physical.group_count[2] = 2;
+    check(osvgpu_validate_wddm_compute_tile(&tile) == OSVGPU_ERR_RANGE,
+        "tile over budget refused even when each axis and descriptor are in range");
 }
 
 int main(void)
@@ -242,6 +288,15 @@ int main(void)
           "unaligned QMD dispatch address rejected");
 
     test_wddm_launch();
+    const uint32_t groups[3] = {3, 2, 2};
+    const uint32_t base[3] = {2, 1, 1};
+    const uint32_t overflow[3] = {65535, 0, 0};
+    check(osvgpu_compute_tiled_dispatch_bytes(groups, base) == 92,
+        "Compute dispatch bounds include the three-axis Vulkan origin");
+    check(osvgpu_compute_tiled_dispatch_bytes(groups, overflow) == 0,
+        "Compute dispatch rejects a base plus count beyond the axis limit");
+    test_tiled_cb0();
+    test_tiled_packet_budget();
     if (failures) return 1;
     puts("PASS Ada QMD and compute dispatch command encoding; no GPU execution or readback");
     return 0;

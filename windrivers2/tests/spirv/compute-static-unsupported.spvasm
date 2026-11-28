@@ -1,0 +1,33 @@
+; SPDX-License-Identifier: MIT
+; Two distinct stores exceed the scalar-store execution contract.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "writeResult"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %block BufferBlock
+               OpMemberDecorate %block 0 Offset 28
+               OpMemberDecorate %block 1 Offset 32
+               OpDecorate %storage DescriptorSet 0
+               OpDecorate %storage Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %block = OpTypeStruct %uint %uint
+  %block_ptr = OpTypePointer Uniform %block
+   %uint_ptr = OpTypePointer Uniform %uint
+    %storage = OpVariable %block_ptr Uniform
+       %zero = OpConstant %uint 0
+        %one = OpConstant %uint 1
+      %three = OpConstant %uint 3
+      %seven = OpConstant %uint 7
+   %thirteen = OpConstant %uint 17
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %sum = OpIAdd %uint %thirteen %seven
+      %value = OpIMul %uint %sum %three
+    %address = OpAccessChain %uint_ptr %storage %zero
+               OpStore %address %value
+    %address2 = OpAccessChain %uint_ptr %storage %one
+               OpStore %address2 %three
+               OpReturn
+               OpFunctionEnd

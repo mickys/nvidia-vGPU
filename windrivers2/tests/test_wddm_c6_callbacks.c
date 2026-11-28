@@ -217,6 +217,9 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         OSVGPU_FN_FREE, OSVGPU_FN_ALLOC_CHANNEL_DMA,
         OSVGPU_FN_CTRL_GPFIFO_SCHEDULE, OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
         OSVGPU_FN_ALLOC_OBJECT,
+        OSVGPU_FN_FREE, OSVGPU_FN_ALLOC_CHANNEL_DMA,
+        OSVGPU_FN_CTRL_GPFIFO_SCHEDULE, OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
+        OSVGPU_FN_ALLOC_OBJECT,
     };
     const ULONG userd_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
         OSVGPU_COMPUTE_USERD_H_MEMORY : OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY;
@@ -1941,10 +1944,17 @@ static void submit_and_park_compute(void *opaque)
     PUCHAR compute_userd = adapter.compute_userd_page;
     struct osvgpu_wddm_compute_control *control =
         (void *)(compute_push + OSVGPU_COMPUTE_CONTROL_OFFSET);
+    uint8_t expected_code[sizeof(osvgpu_compute_store_fixture)];
+    memcpy(expected_code, osvgpu_compute_store_fixture, sizeof(expected_code));
+    expected_code[20] = 0x21;
+    expected_code[21] = 0x43;
+    expected_code[22] = 0x65;
+    expected_code[23] = 0x87;
+    expected_code[53] = 28;
     CHECK(!memcmp(compute_push, data->compute.push, data->compute.push_dwords * 4) &&
         !memcmp(control, &data->compute.control, sizeof(*control)) &&
-        !memcmp(compute_push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
-            osvgpu_compute_store_fixture, sizeof(osvgpu_compute_store_fixture)));
+        !memcmp(compute_push + OSVGPU_COMPUTE_PROGRAM_OFFSET, expected_code, sizeof(expected_code)));
+    printf("COMPUTE_STATIC_STORE_IMMUTABLE=PASS value=0x87654321 offset=28\n");
     uint32_t entry[2];
     CHECK(osvgpu_encode_gpfifo_entry(adapter.compute_push_gpu_va,
         data->compute.push_dwords, entry) == OSVGPU_OK &&
@@ -2040,6 +2050,12 @@ static void compute_submission(void)
         uploaded_code[0] ^= 1; /* Legacy preparation does not inspect code bytes. */
         check_render_failure(&args, STATUS_NOT_SUPPORTED);
         CHECK(compute_mock_calls == 11 && adapter.compute_stage == 9);
+        packet.storage_offset = 0;
+        packet.storage_min_bytes = 4;
+        check_render_failure(&args, STATUS_NOT_SUPPORTED);
+        CHECK(compute_mock_calls == 11);
+        packet.storage_offset = OSVGPU_COMPUTE_STORE_OFFSET;
+        packet.storage_min_bytes = OSVGPU_COMPUTE_STORE_OFFSET + 4;
         osvgpu_wddm_dma_private data = {
             .magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC, .size = sizeof(data),
             .reserved = OSVGPU_WDDM_COMPUTE_KIND, .dma_bytes = sizeof(data.compute),
@@ -2109,12 +2125,30 @@ static void compute_submission(void)
     allocations[1].gpu_virtual_address = allocations[0].gpu_virtual_address;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     allocations[1].gpu_virtual_address = 0x3500000000ull;
+    uploaded_code[20] = 0x21;
+    uploaded_code[21] = 0x43;
+    uploaded_code[22] = 0x65;
+    uploaded_code[23] = 0x87;
+    uploaded_code[53] = 28;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER); /* mismatched displacement */
+    packet.storage_offset = 28;
+    packet.storage_min_bytes = 32;
+    packet.element_count = 8;
+    for (unsigned i = 0; i < sizeof(osvgpu_compute_store_fixture); ++i) {
+        if (i >= 20 && i < 24)
+            continue;
+        uploaded_code[i] ^= 1;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+        uploaded_code[i] ^= 1;
+    }
     packet.group_count[0] = 2;
     packet.group_count[1] = 3;
     packet.group_count[2] = 4;
     render = args;
     CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
+    memset(uploaded_code, 0xff, sizeof(uploaded_code));
     const osvgpu_wddm_dma_private *data = &submission->private;
+    CHECK(data->compute.store_value == 0x87654321u && data->compute.storage_offset == 28);
     CHECK(render.pDmaBufferPrivateData == (const void *)(data + 1));
     CHECK(((data->compute.control.qmd[20] >> 8) & 0x1ffu) == 24u);
     CHECK(data->compute.control.qmd[12] == 2 &&
@@ -2166,6 +2200,90 @@ static void compute_submission(void)
           !adapter.graphics_queue_count && !adapter.graphics_submit_active &&
           notifications == prior_reports + 1);
     printf("COMPUTE_SHARED_TDR=PASS\n");
+
+    memcpy(uploaded_code, osvgpu_compute_grid_fixture, sizeof(osvgpu_compute_grid_fixture));
+    packet.code_bytes = sizeof(osvgpu_compute_grid_fixture);
+    packet.gprs = OSVGPU_COMPUTE_GRID_GPRS;
+    packet.storage_offset = 0;
+    packet.storage_min_bytes = 440;
+    packet.element_count = 110;
+    packet.group_count[0] = 3;
+    packet.group_count[1] = 2;
+    packet.group_count[2] = 4;
+    render = args;
+    CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
+    const uint32_t *qmd = data->compute.control.qmd;
+    CHECK(data->compute.grid_image && qmd[12] == 3 && (qmd[13] & 0xffffu) == 2 &&
+          (qmd[14] & 0xffffu) == 4 && (qmd[18] >> 16) == 2);
+    packet.element_count--;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.element_count++;
+    packet.storage_min_bytes -= 4;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.storage_min_bytes += 4;
+    packet.group_count[2] = UINT32_MAX;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.group_count[2] = 4;
+    packet.first_element = 19;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.first_element = 1;
+    uploaded_code[sizeof(osvgpu_compute_grid_fixture) - 1] ^= 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    printf("Compute grid Render: geometry, range, GPR budget and immutable image checks passed\n");
+
+    const struct osvgpu_wddm_compute_tile tile = {
+        .physical = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(tile), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_TILE,
+            .code_bytes = sizeof(osvgpu_compute_tiled_grid_image),
+            .gprs = OSVGPU_COMPUTE_TILED_GPRS, .storage_min_bytes = 384,
+            .first_element = 1, .element_count = 96, .format = OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
+            .group_count = {4, 3, 2},
+        },
+        .logical_count = {8, 4, 3}, .base = {4, 1, 1},
+    };
+    struct osvgpu_wddm_compute_tile candidate = tile;
+    memcpy(uploaded_code, osvgpu_compute_tiled_grid_image, sizeof(osvgpu_compute_tiled_grid_image));
+    DXGKARG_RENDER tiled_args = args;
+    tiled_args.pCommand = &candidate;
+    tiled_args.CommandLength = sizeof(candidate);
+    render = tiled_args;
+    CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
+    const uint8_t tiled_count[] = {8, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0};
+    const uint8_t tiled_origin[] = {4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    CHECK(data->compute.tiled_image && !data->compute.grid_image && qmd[12] == 4 &&
+          (qmd[5] >> 29) == 7 &&
+          (qmd[13] & 0xffffu) == 3 && (qmd[14] & 0xffffu) == 2 &&
+          (qmd[18] >> 16) == 1 &&
+          !memcmp(data->compute.control.cb0 + 128, tiled_count, sizeof(tiled_count)) &&
+          !memcmp(data->compute.control.cb0 + 144, tiled_origin, sizeof(tiled_origin)));
+    candidate.base[0]++;
+    check_render_failure(&tiled_args, STATUS_INVALID_PARAMETER);
+    candidate = tile;
+    candidate.physical.storage_min_bytes -= 4;
+    check_render_failure(&tiled_args, STATUS_INVALID_PARAMETER);
+    candidate = tile;
+    uploaded_code[16] ^= 1;
+    check_render_failure(&tiled_args, STATUS_INVALID_PARAMETER);
+    uploaded_code[16] ^= 1;
+    render = tiled_args;
+    CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
+    memset(uploaded_code, 0xff, sizeof(uploaded_code));
+    submit.SubmissionFenceId = 61;
+    const UINT tile_doorbell = doorbells;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    CHECK(doorbells == tile_doorbell + 1 && adapter.graphics_queue_count == 1);
+    CHECK(!memcmp((PUCHAR)adapter.compute_push_page + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+        osvgpu_compute_tiled_grid_image, sizeof(osvgpu_compute_tiled_grid_image)));
+    const UINT tile_timeouts = timeouts;
+    now += OSVGPU_HEAD_TIMEOUT_100NS;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(timeouts == tile_timeouts + 1 && !adapter.graphics_accepting_submissions);
+    reset = (DXGKARG_RESETENGINE){0};
+    CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS &&
+          reset.LastAbortedFenceId == 61 && !adapter.graphics_queue_count &&
+          !adapter.graphics_submit_active);
+    printf("Tiled compute Render and Submit: geometry, immutable image, deadline and reset passed\n");
 
     packet.code_bytes = 15;
     CHECK(osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE);
@@ -2606,8 +2724,14 @@ void mainCRTStartup(void)
         .OutputDataSize = sizeof(info),
     };
     CHECK(c6_query_private(&query) == STATUS_SUCCESS);
-    CHECK((info.reserved & 3u) == (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ? 1u : 0u) +
-        (OSVGPU_INTERNAL_SPIRV_COMPUTE ? 2u : 0u));
+    const uint32_t compute = OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE |
+        OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STATIC_STORE | OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES;
+    const uint32_t mask = compute | OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID |
+        OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
+    const uint32_t expected =
+        (OSVGPU_INTERNAL_SPIRV_COMPUTE ? compute : 0u) |
+        (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ? OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 : 0u);
+    CHECK((info.reserved & mask) == expected);
     CHECK((info.reserved & (OSVGPU_UMD_FEATURE2_D16_UPLOAD |
             OSVGPU_UMD_FEATURE2_D16_READBACK)) ==
         (OSVGPU_INTERNAL_D16_READBACK && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?

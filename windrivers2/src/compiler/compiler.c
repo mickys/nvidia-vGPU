@@ -581,7 +581,8 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
             *lowering_error = "Could not lower the validated compute storage store";
             status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
         }
-        if (!profile || profile->storage_count || profile->reads_num_workgroups)
+        if (!profile || profile->storage_count || profile->reads_num_workgroups ||
+            profile->abi == OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI)
             cb_mask = 1u << compute->address_cb;
     }
     if (resources || (flags & OSVGPU_COMPILE_BOUND_CBUFS)) {

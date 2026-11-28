@@ -100,12 +100,22 @@ static bool lower_profile_access(nir_builder *b, nir_intrinsic_instr *instr, voi
 {
     struct compute_profile_lowering *state = data;
     const struct osvgpu_spirv_compute_profile *profile = state->profile;
-    /* This profile dispatches from base group zero. NAK preprocess can
-     * materialize the Vulkan base offsets while lowering invocation IDs. */
+    /* NAK expands GlobalInvocationId into (group + base_group) * local_size
+     * + local_id. The separate SPIR-V base_global addition must stay zero
+     * because it would add the same origin a second time. */
     if (instr->intrinsic == nir_intrinsic_load_base_global_invocation_id ||
         instr->intrinsic == nir_intrinsic_load_base_workgroup_id) {
         b->cursor = nir_before_instr(&instr->instr);
-        nir_def_replace(&instr->def, nir_imm_zero(b, instr->def.num_components, instr->def.bit_size));
+        nir_def *base;
+        if (instr->intrinsic == nir_intrinsic_load_base_workgroup_id &&
+            profile->abi == OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI) {
+            base = nir_ldc_nv(b, 3, 32, nir_imm_int(b, 0),
+                nir_imm_int(b, OSVGPU_SPIRV_COMPUTE_GROUP_BASE_OFFSET), .align_mul = 4);
+            base = nir_u2uN(b, base, instr->def.bit_size);
+        } else {
+            base = nir_imm_zero(b, instr->def.num_components, instr->def.bit_size);
+        }
+        nir_def_replace(&instr->def, base);
         return true;
     }
     if (instr->intrinsic == nir_intrinsic_load_num_workgroups) {

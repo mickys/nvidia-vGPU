@@ -204,7 +204,9 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute_profile(
     char *error, uint32_t error_bytes)
 {
     if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_SPIRV_ABI ||
-        out->size != sizeof(*out) || out->abi != OSVGPU_SPIRV_COMPUTE_PROFILE_ABI ||
+        out->size != sizeof(*out) ||
+        (out->abi != OSVGPU_SPIRV_COMPUTE_PROFILE_ABI &&
+         out->abi != OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI) ||
         out->native.program.size != sizeof(out->native.program) ||
         out->native.program.abi != OSVGPU_COMPILER_ABI || out->native.program.code ||
         !in->code || (uintptr_t)in->code % sizeof(*in->code) ||
@@ -213,7 +215,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute_profile(
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid compute profile request");
 
     struct osvgpu_spirv_compute_profile result = {
-        .size = sizeof(result), .abi = OSVGPU_SPIRV_COMPUTE_PROFILE_ABI,
+        .size = sizeof(result), .abi = out->abi,
         .native.program = {.size = sizeof(result.native.program), .abi = OSVGPU_COMPILER_ABI},
     };
     *out = result;

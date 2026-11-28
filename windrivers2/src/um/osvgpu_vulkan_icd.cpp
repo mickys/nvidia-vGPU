@@ -519,7 +519,7 @@ struct VkRecordedCommand {
     size_t push_descriptor_payload_count;
     uint32_t push_descriptor_payload_bytes;
     VkPipeline pipeline;
-    uint32_t dispatch_x, dispatch_y, dispatch_z;
+    uint32_t dispatch_x, dispatch_y, dispatch_z, dispatch_base[3];
     VkQueryPool query_pool; // vulkan/events_queries.inc
     uint64_t query_pool_id;
     uint32_t query_first, query_count;
@@ -777,7 +777,8 @@ struct VkPipeline_T {
     HMODULE compiler_module;
     osvgpu_compiler_free_fn compiler_free;
     struct osvgpu_compiled_program program;
-    bool graphics;
+    bool graphics, compute_grid, compute_tiled, compute_dispatch_base;
+    uint32_t compute_storage_offset;
     bool depth_attachment, depth_test, depth_write;
     uint32_t subpass, subpass_count; // Of the graphics pipeline's render pass.
     VkCompareOp depth_compare;
@@ -3642,7 +3643,7 @@ static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
-    bool raster = false, bool output = false, bool depth = false, bool d16_readback = false);
+    bool raster = false, bool output = false, bool depth = false, bool d16_readback = false, bool *grid = nullptr);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
@@ -3661,6 +3662,16 @@ static bool compute_enabled(VkDevice device)
 {
     return test_compute_queue && device && device->transfer &&
         device->transfer->backend.spirv_compute_store;
+}
+
+static bool compute_grid_enabled(VkDevice device)
+{
+    return compute_enabled(device) && device->transfer->backend.spirv_compute_grid;
+}
+
+static bool compute_tiles_enabled(VkDevice device)
+{
+    return compute_enabled(device) && device->transfer->backend.spirv_compute_tiles;
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
@@ -3718,7 +3729,8 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         /* A mediated share of the host adapter. The name states the current
          * capability so tools do not present it as a full graphics device. */
         out->deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
-        const VkQueueFlags shader_queues = physical_shader_queue_flags(physical);
+        bool grid = false;
+        const VkQueueFlags shader_queues = physical_shader_queue_flags(physical, false, false, false, false, false, false, false, false, &grid);
         const bool graphics = (shader_queues & VK_QUEUE_GRAPHICS_BIT) != 0;
         const bool compute = (shader_queues & VK_QUEUE_COMPUTE_BIT) != 0;
         std::strcpy(out->deviceName, compute ? "Open Source vGPU (RTX 6000 Ada, experimental compute)" : graphics ? "Open Source vGPU (NVIDIA RTX 6000 Ada, SPIR-V graphics)" :
@@ -3797,10 +3809,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.maxDescriptorSetStorageBuffers = 1;
             if (!limits.maxPerStageResources) limits.maxPerStageResources = 1;
             limits.discreteQueuePriorities = 1;
-            limits.maxComputeWorkGroupInvocations = 1;
+            limits.maxComputeWorkGroupInvocations = grid ? OSVGPU_COMPUTE_GRID_LOCAL_X : 1;
             for (unsigned axis = 0; axis < 3; ++axis) {
-                limits.maxComputeWorkGroupCount[axis] = compute ? pinned_compute_group_count_limit : 1;
-                limits.maxComputeWorkGroupSize[axis] = 1;
+                limits.maxComputeWorkGroupCount[axis] = grid ? OSVGPU_COMPUTE_MAX_GROUP_COUNT : compute ? pinned_compute_group_count_limit : 1;
+                limits.maxComputeWorkGroupSize[axis] = grid && axis == 0 ? OSVGPU_COMPUTE_GRID_LOCAL_X : 1;
             }
         }
         if (graphics || compute) return;
@@ -3854,8 +3866,9 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 #endif
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
-    bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth, bool d16_readback)
+    bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth, bool d16_readback, bool *grid)
 {
+    if (grid) *grid = false;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -3890,8 +3903,11 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
         (!(indexed || extended) || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED)))
         flags |= VK_QUEUE_GRAPHICS_BIT;
-    if (test_compute_queue && (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE))
+    if (test_compute_queue && (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE)) {
         flags |= VK_QUEUE_COMPUTE_BIT;
+        if (grid) *grid = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID) &&
+            !(info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES);
+    }
     return flags;
 }
 
@@ -4910,6 +4926,9 @@ static void release_pipeline(VkPipeline pipeline)
     free_vulkan_object(pipeline, pipeline->allocator);
 }
 
+#include "vulkan/compute_grid.inc"
+#include "vulkan/compute_specialization.inc"
+
 [[maybe_unused]] static VKAPI_ATTR VkResult VKAPI_CALL create_compute_pipelines(VkDevice device,
     VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo *infos,
     const VkAllocationCallbacks *allocator, VkPipeline *out)
@@ -4942,13 +4961,15 @@ static void release_pipeline(VkPipeline pipeline)
         // The base pipeline fields are not read: they mean nothing without
         // VK_PIPELINE_CREATE_DERIVATIVE_BIT, and with it they are a hint this
         // compiler does not use.
+        const bool dispatch_base = (info.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
         if (info.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO ||
             !skip_create_info_chain(info.pNext) ||
-            !osvgpu_pipeline_flags_supported(device->introspection, info.flags) ||
+            (dispatch_base && !compute_tiles_enabled(device)) ||
+            !osvgpu_pipeline_flags_supported(device->introspection,
+                info.flags & ~VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) ||
             info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
             !skip_create_info_chain(info.stage.pNext) || info.stage.flags ||
             info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
-            (info.stage.pSpecializationInfo && info.stage.pSpecializationInfo->mapEntryCount) ||
             !info.stage.pName || !info.layout) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
@@ -4962,6 +4983,11 @@ static void release_pipeline(VkPipeline pipeline)
         if (!module || !layout || !entry_bytes || entry_bytes > 255 ||
             module->code_size / sizeof(uint32_t) > UINT32_MAX) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (!compute_specialization_supported(module->code,
+                module->code_size / sizeof(uint32_t), info.stage.pSpecializationInfo)) {
+            if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
         /* The current compiler profile accepts exactly set 0/binding 0 as a
@@ -5014,7 +5040,25 @@ static void release_pipeline(VkPipeline pipeline)
             static_cast<uint32_t>(entry_bytes), module->code, info.stage.pName,
         };
         char error[256]{};
-        const int status = compile_compute(&request, &compiled, error, sizeof(error));
+        int status = compile_compute(&request, &compiled, error, sizeof(error));
+        bool grid = false, static_store = false, tiled = false;
+        const bool admit_static_store = compute_enabled(device) &&
+            device->transfer->backend.spirv_compute_static_store;
+        if (compute_tiles_enabled(device) && status != OSVGPU_COMPILE_NOMEM &&
+            (status || !osvgpu_wddm_compute_store_matches(&compiled))) {
+            if (compiled.program.code) compiler_free(&compiled.program);
+            compiled = {};
+            status = compile_wddm_compute_tile(compiler, request, compiled, error);
+            tiled = status == 0;
+        }
+        if (!tiled && (compute_grid_enabled(device) || admit_static_store) &&
+            status != OSVGPU_COMPILE_NOMEM && (status ||
+            !osvgpu_wddm_compute_store_matches(&compiled))) {
+            if (compiled.program.code) compiler_free(&compiled.program);
+            compiled = {};
+            status = compile_wddm_compute_profile(compiler, request, compiled, error,
+                compute_grid_enabled(device), admit_static_store, grid, static_store);
+        }
         if (status != 0 || !compiled.program.code || !compiled.program.code_bytes) {
             if (compiled.program.code) compiler_free(&compiled.program);
             std::fprintf(stderr, "osvgpu compute: compiler status=%d %s\n", status, error);
@@ -5042,6 +5086,10 @@ static void release_pipeline(VkPipeline pipeline)
         pipeline->program = compiled.program;
         pipeline->push_descriptor_layout = (layout->set_layouts[0].flags &
             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) != 0;
+        pipeline->compute_grid = grid;
+        pipeline->compute_tiled = tiled;
+        pipeline->compute_dispatch_base = dispatch_base;
+        pipeline->compute_storage_offset = compiled.storage_offset;
         const VkResult captured = capture_compute_introspection(pipeline, info.flags,
             *layout, request, compiled.program);
         if (captured != VK_SUCCESS) {
@@ -5050,7 +5098,7 @@ static void release_pipeline(VkPipeline pipeline)
             continue;
         }
         if (compute_enabled(device)) {
-            if (!osvgpu_wddm_compute_store_matches(&compiled)) {
+            if (!tiled && !grid && !static_store && !osvgpu_wddm_compute_store_matches(&compiled)) {
                 std::fprintf(stderr, "osvgpu compute: unsupported image (%u bytes, %u GPRs)\n",
                     compiled.program.code_bytes, compiled.program.gprs);
                 release_pipeline(pipeline);
@@ -5157,18 +5205,12 @@ extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
     if (partial != VK_ERROR_FEATURE_NOT_PRESENT || !first_pipeline || pipelines[1] ||
         !third_pipeline) goto fail;
     {
-        const VkSpecializationMapEntry entry{0, 0, sizeof(uint32_t)};
-        const uint32_t value = 0;
-        const VkSpecializationInfo specialization{1, &entry, sizeof(value), &value};
         const VkSpecializationInfo empty_specialization{};
         VkValidationFeaturesEXT validation{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
             nullptr, 0, nullptr, 0, nullptr};
         batch[0] = good;
         batch[0].pNext = &validation;
         batch[0].stage.pNext = &validation;
-        batch[0].stage.pSpecializationInfo = &specialization;
-        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
-                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
         // Without VK_PIPELINE_CREATE_DERIVATIVE_BIT both are ignored.
         batch[0].stage.pSpecializationInfo = &empty_specialization;
         batch[0].basePipelineHandle = first_pipeline;
@@ -5178,6 +5220,23 @@ extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
         destroy_pipeline(&device, pipelines[0], nullptr);
         pipelines[0] = VK_NULL_HANDLE;
 
+        // The actual pinned program has no SpecId decorations.
+        const VkSpecializationMapEntry unused{0, 0, sizeof(uint32_t)};
+        const uint32_t value = 1;
+        const VkSpecializationInfo nonempty{1, &unused, sizeof(value), &value};
+        batch[0].stage.pSpecializationInfo = &nonempty;
+        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
+                pipelines) != VK_SUCCESS || !pipelines[0]) goto fail;
+        destroy_pipeline(&device, pipelines[0], nullptr);
+        pipelines[0] = VK_NULL_HANDLE;
+
+        // An OpDecorate SpecId 0 makes ID 0 relevant to the compiler interface.
+        const uint32_t declared[] = {0x07230203, 0x00010000, 0, 2, 0,
+            (4u << 16) | 71u, 1, 1, 0};
+        if (compute_specialization_supported(declared, sizeof(declared) / sizeof(declared[0]),
+                &nonempty)) goto fail;
+
+        batch[0].stage.pSpecializationInfo = &nonempty;
         validation.pNext = &validation;
         VkAllocationCallbacks forbidden_allocations{};
         bool allocation_requested = false;
@@ -10445,7 +10504,8 @@ static VkRecordedCommand *record_compute_dispatch(VkCommandBuffer buffer)
     if (!enabled) { buffer->bad_command = true; return; }
 #endif
     (void)enabled;
-    constexpr uint32_t limit = pinned_compute_group_count_limit;
+    const uint32_t limit = compute_grid_enabled(buffer->owner) ?
+        OSVGPU_COMPUTE_MAX_GROUP_COUNT : pinned_compute_group_count_limit;
     if (group_x > limit || group_y > limit || group_z > limit) {
         buffer->bad_command = true;
         return;
@@ -10458,6 +10518,36 @@ static VkRecordedCommand *record_compute_dispatch(VkCommandBuffer buffer)
 }
 
 #include "vulkan/core11_device_group_commands.inc"
+static VKAPI_ATTR void VKAPI_CALL cmd_dispatch_base(VkCommandBuffer buffer,
+    uint32_t base_x, uint32_t base_y, uint32_t base_z,
+    uint32_t group_x, uint32_t group_y, uint32_t group_z)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (!base_x && !base_y && !base_z) {
+        cmd_dispatch(buffer, group_x, group_y, group_z);
+        return;
+    }
+    constexpr uint32_t limit = pinned_compute_group_count_limit;
+    if (!compute_tiles_enabled(buffer->owner) || base_x > limit || base_y > limit ||
+        base_z > limit || group_x > limit - base_x || group_y > limit - base_y ||
+        group_z > limit - base_z) {
+        buffer->bad_command = true;
+        return;
+    }
+    auto *command = record_compute_dispatch(buffer);
+    if (!command) return;
+    if (!command->pipeline->compute_tiled || !command->pipeline->compute_dispatch_base) {
+        buffer->bad_command = true;
+        return;
+    }
+    command->dispatch_x = group_x;
+    command->dispatch_y = group_y;
+    command->dispatch_z = group_z;
+    command->dispatch_base[0] = base_x;
+    command->dispatch_base[1] = base_y;
+    command->dispatch_base[2] = base_z;
+}
+
 #include "vulkan/spirv_push_layout.inc"
 
 static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
@@ -14850,6 +14940,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     if (!device) return;
     AcquireSRWLockExclusive(&device->sync_lock);
     device->memory_tearing_down = true;
+    while (compute_tiles_enabled(device) && device->queue_busy)
+        SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock, INFINITE, 0);
 #ifdef OSVGPU_WDDM_FIXTURE
     while (device->timeline_progressing)
         SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
@@ -15764,6 +15856,9 @@ static PFN_vkVoidFunction spirv_compute_proc_addr(const char *name)
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_descriptor_sets);
     if (!std::strcmp(name, "vkCmdDispatch"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch);
+    if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        !std::strcmp(name, "vkCmdDispatchBase"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch_base);
     if (!std::strcmp(name, "vkCmdDispatchIndirect"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch_indirect);
     return nullptr;

@@ -1,0 +1,41 @@
+; SPDX-License-Identifier: MIT
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "writeResult" %global
+OpExecutionMode %main LocalSize 2 1 1
+OpDecorate %global BuiltIn GlobalInvocationId
+OpDecorate %array ArrayStride 4
+OpDecorate %block BufferBlock
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %destination DescriptorSet 0
+OpDecorate %destination Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%uvec3 = OpTypeVector %uint 3
+%array = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %array
+%input = OpTypePointer Input %uvec3
+%storage = OpTypePointer Uniform %block
+%element = OpTypePointer Uniform %uint
+%zero = OpConstant %uint 0
+%eight = OpConstant %uint 8
+%thirty_two = OpConstant %uint 32
+%hundred = OpConstant %uint 100
+%global = OpVariable %input Input
+%destination = OpVariable %storage Uniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %uvec3 %global
+%x = OpCompositeExtract %uint %id 0
+%y = OpCompositeExtract %uint %id 1
+%z = OpCompositeExtract %uint %id 2
+%row = OpIMul %uint %y %eight
+%slice = OpIMul %uint %z %thirty_two
+%xy = OpIAdd %uint %x %row
+%index = OpIAdd %uint %xy %slice
+%value = OpIAdd %uint %index %hundred
+%out = OpAccessChain %element %destination %zero %index
+OpStore %out %value
+OpReturn
+OpFunctionEnd

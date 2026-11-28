@@ -127,12 +127,19 @@ struct osvgpu_spirv_compute {
     uint32_t shared_bytes, call_stack_bytes_per_warp, control_barriers;
 };
 #define OSVGPU_SPIRV_COMPUTE_PROFILE_ABI 1u
+/* CB0 at byte 128 holds the unpartitioned dispatch group counts in both
+ * ABIs. The tiled ABI additionally binds the tile origin, in workgroups,
+ * as three little-endian uint32 values at byte 144. QMD dimensions hold
+ * only the tile's group counts. */
+#define OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI 2u
 #define OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS 16u
 #define OSVGPU_SPIRV_COMPUTE_ACCESSES 64u
 #define OSVGPU_SPIRV_COMPUTE_READ 1u
 #define OSVGPU_SPIRV_COMPUTE_WRITE 2u
 #define OSVGPU_SPIRV_COMPUTE_DYNAMIC_ADDRESS 1u
 #define OSVGPU_SPIRV_COMPUTE_GROUP_COUNT_OFFSET 128u
+#define OSVGPU_SPIRV_COMPUTE_GROUP_BASE_OFFSET 144u
+#define OSVGPU_SPIRV_COMPUTE_TILED_CB0_BYTES 160u
 
 struct osvgpu_spirv_storage_access {
     uint32_t slot, access, offset, bytes, stride;

@@ -7,7 +7,7 @@
 
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/spirv_graphics.h"
-#include "osvgpu/spirv_compute.h"
+#include "osvgpu/wddm_compute_tiled_profile.h"
 #include "osvgpu/shader.h"
 
 struct osvgpu_vulkan_discovery_backend {
@@ -370,7 +370,8 @@ struct osvgpu_wddm_probe_state {
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
-    bool spirv_compute_store, d16_upload, d16_readback;
+    bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
+    bool d16_upload, d16_readback;
     bool occlusion;
     D3DKMT_HANDLE occlusion_allocation;
     const void *occlusion_report;
@@ -542,6 +543,7 @@ static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &s
     if (state.spirv_extended) return sizeof(osvgpu_wddm_spirv_render_pass);
     if (state.spirv_render_pass) return sizeof(osvgpu_wddm_spirv_legacy_pass);
     if (state.spirv_submit) return sizeof(osvgpu_wddm_spirv_draw);
+    if (state.spirv_compute_tiles) return sizeof(osvgpu_wddm_compute_tile);
     if (state.spirv_compute_store) return sizeof(osvgpu_wddm_compute_prepare);
     return sizeof(osvgpu_wddm_buffer_copy);
 }
@@ -1015,6 +1017,12 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE);
     state.spirv_output_state = state.spirv_raster_state &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE);
+    state.spirv_compute_tiles = state.spirv_compute_store &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES) != 0;
+    state.spirv_compute_grid = state.spirv_compute_store && !state.spirv_compute_tiles &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID) != 0;
+    state.spirv_compute_static_store = state.spirv_compute_store &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STATIC_STORE) != 0;
     if (!state.command_buffer || state.command_buffer_bytes < osvgpu_wddm_command_capacity(state) ||
         !state.allocation_list || state.allocation_list_size < osvgpu_wddm_reference_capacity(state))
         return STATUS_NOT_SUPPORTED;

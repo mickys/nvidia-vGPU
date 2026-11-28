@@ -16,11 +16,12 @@ typedef int (*compile_profile_fn)(const struct osvgpu_spirv_request *,
 static compile_profile_fn compile;
 static osvgpu_compiler_free_fn release;
 static uint32_t words[4096];
+static uint32_t profile_abi = OSVGPU_SPIRV_COMPUTE_PROFILE_ABI;
 
 static struct osvgpu_spirv_compute_profile run(const struct osvgpu_spirv_request *request, int expected)
 {
     struct osvgpu_spirv_compute_profile out = {
-        .size = sizeof(out), .abi = OSVGPU_SPIRV_COMPUTE_PROFILE_ABI,
+        .size = sizeof(out), .abi = profile_abi,
         .native.program = {.size = sizeof(out.native.program), .abi = OSVGPU_COMPILER_ABI},
     };
     char error[256] = "stale";
@@ -31,7 +32,7 @@ static struct osvgpu_spirv_compute_profile run(const struct osvgpu_spirv_request
         CHECK(error[0] && !out.native.program.code && !out.native.program.code_bytes);
         CHECK(!out.access_count && !out.storage_count);
     } else {
-        CHECK(!error[0] && out.native.program.code);
+        CHECK(!error[0] && out.native.program.code && out.abi == profile_abi);
     }
     return out;
 }
@@ -126,7 +127,13 @@ static void check_program(const struct osvgpu_spirv_compute_profile *out, int dy
     CHECK(stores == (UINT64_C(0x73) | (dynamic ? 0 : static_pair)));
     CHECK(indexed_loads == (dynamic ? indexed_pair : 0));
     CHECK(indexed_stores == (dynamic ? indexed_pair : 0));
-    CHECK(constants[0] == ((UINT64_C(1) << 34) | 15));
+    uint64_t root_words = (UINT64_C(1) << (OSVGPU_SPIRV_COMPUTE_GROUP_COUNT_OFFSET / 4 + 2)) | 15;
+    if (out->abi == OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI) {
+        /* GlobalInvocationId.x and WorkgroupId.y are consumed independently.
+         * LocalInvocationId.y continues to use its hardware system register. */
+        root_words |= UINT64_C(3) << (OSVGPU_SPIRV_COMPUTE_GROUP_BASE_OFFSET / 4);
+    }
+    CHECK(constants[0] == root_words);
     CHECK(constants[1] == (UINT64_C(3) << 8) && constants[2] == (UINT64_C(1) << 3));
     CHECK(sysvals == (dynamic ? 0x33 : 0x20) && exits == 1);
     printf("Decoded storage and CBUF offsets, system registers, and terminal EXIT\n");
@@ -134,7 +141,7 @@ static void check_program(const struct osvgpu_spirv_compute_profile *out, int dy
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 3);
+    CHECK(argc == 3 || argc == 4);
     HMODULE dll = LoadLibraryA("osvgpu-shader-compiler.dll");
     CHECK(dll);
     compile = (compile_profile_fn)(void *)GetProcAddress(dll, "osvgpu_compiler_compile_spirv_compute_profile");
@@ -145,13 +152,20 @@ int main(int argc, char **argv)
     size_t count = fread(words, sizeof(*words), sizeof(words) / sizeof(*words), file);
     CHECK(feof(file) && count > 5);
     fclose(file);
-    const struct osvgpu_spirv_request request = {
+    struct osvgpu_spirv_request request = {
         .size = sizeof(request), .abi = OSVGPU_SPIRV_ABI, .code = words, .dwords = count,
         .entry = "main", .entry_bytes = 4, .stage = OSVGPU_SPIRV_COMPUTE, .sm = 89,
     };
     struct osvgpu_spirv_compute_profile out = run(&request, 0);
     check_program(&out, !strcmp(argv[2], "dynamic"));
     release(&out.native.program);
+
+    if (!strcmp(argv[2], "dynamic")) {
+        profile_abi = OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI;
+        out = run(&request, 0);
+        check_program(&out, 1);
+        release(&out.native.program);
+    }
 
     reject_operand(&request, 16, 0, 3, 0); /* LocalSize x */
     reject_operand(&request, 16, 0, 3, 1024); /* too many invocations */
@@ -168,6 +182,19 @@ int main(int argc, char **argv)
     reject_operand(&request, 71, 0, 3, 999); /* unsupported BuiltIn */
     reject_operand(&request, 65, 0, 0, 65); /* zero word count */
     reject_operand(&request, 253, 0, 0, (1u << 16) | 252); /* OpKill in compute */
+    if (argc == 4) {
+        file = fopen(argv[3], "rb");
+        CHECK(file);
+        count = fread(words, sizeof(*words), sizeof(words) / sizeof(*words), file);
+        CHECK(feof(file) && count > 5);
+        fclose(file);
+        request.dwords = count;
+        request.entry = "writeResult";
+        request.entry_bytes = 11;
+        CHECK(profile_abi == OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI);
+        run(&request, 1);
+        puts("Validated shared-memory specimen refused by tiled compiler profile");
+    }
     puts("Compute resource profile passed");
     return 0;
 }

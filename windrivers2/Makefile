@@ -218,7 +218,15 @@ wddm-check:
 test-compute-dispatch-encoding: $(BUILD)/test_compute_dispatch_encoding
 	$<
 
-$(BUILD)/test_compute_dispatch_encoding: tests/test_compute_dispatch_encoding.c include/osvgpu/compute_qmd.h include/osvgpu/wire.h include/osvgpu/wddm_compute_launch.h include/osvgpu/spirv_compute.h
+$(BUILD)/test_compute_dispatch_encoding: tests/test_compute_dispatch_encoding.c include/osvgpu/compute_qmd.h include/osvgpu/wire.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_tiled_profile.h include/osvgpu/spirv_compute.h
+	mkdir -p $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -o $@ $<
+
+.PHONY: test-compute-tiles
+test-compute-tiles: $(BUILD)/test_compute_tiles
+	$<
+
+$(BUILD)/test_compute_tiles: tests/test_compute_tiles.c include/osvgpu/compute_tiles.h include/osvgpu/wire.h
 	mkdir -p $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -o $@ $<
 
@@ -912,7 +920,8 @@ $(BUILD)/test_vulkan_wsi_debug.exe: tests/test_vulkan_wsi_debug.cpp $(VULKAN_WSI
 # Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
 VULKAN_HEADERS ?= /usr/include
 # Parts included by osvgpu_vulkan_icd.cpp.
-VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h include/osvgpu/mip_layout.h
+VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h \
+	include/osvgpu/compute_tiles.h include/osvgpu/wddm_compute_tiled_profile.h include/osvgpu/mip_layout.h
 
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json

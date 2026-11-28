@@ -1,0 +1,45 @@
+; SPDX-License-Identifier: MIT
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "writeResult" %global %group %count
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %global BuiltIn GlobalInvocationId
+OpDecorate %group BuiltIn WorkgroupId
+OpDecorate %count BuiltIn NumWorkgroups
+OpDecorate %array ArrayStride 4
+OpDecorate %block BufferBlock
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %destination DescriptorSet 0
+OpDecorate %destination Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%uvec3 = OpTypeVector %uint 3
+%array = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %array
+%input = OpTypePointer Input %uvec3
+%storage = OpTypePointer Uniform %block
+%element = OpTypePointer Uniform %uint
+%zero = OpConstant %uint 0
+%global = OpVariable %input Input
+%group = OpVariable %input Input
+%count = OpVariable %input Input
+%destination = OpVariable %storage Uniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%g = OpLoad %uvec3 %global
+%w = OpLoad %uvec3 %group
+%n = OpLoad %uvec3 %count
+%x = OpCompositeExtract %uint %g 0
+%y = OpCompositeExtract %uint %w 1
+%z = OpCompositeExtract %uint %w 2
+%nx = OpCompositeExtract %uint %n 0
+%ny = OpCompositeExtract %uint %n 1
+%slice = OpIMul %uint %z %ny
+%row = OpIAdd %uint %y %slice
+%row_start = OpIMul %uint %nx %row
+%index = OpIAdd %uint %x %row_start
+%out = OpAccessChain %element %destination %zero %index
+OpStore %out %index
+OpReturn
+OpFunctionEnd
