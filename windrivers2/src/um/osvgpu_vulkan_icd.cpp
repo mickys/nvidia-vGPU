@@ -203,9 +203,7 @@ struct VkPhysicalDevice_T {
 struct VkInstance_T {
     VK_LOADER_DATA loader;
     VkAllocationCallbacks allocator;
-#ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t api_version;
-#endif
     VkDebugUtilsMessengerEXT_T *debug_utils_messengers;
     VkInstanceDebugUtilsCallback_T *instance_debug_utils_callbacks;
     bool debug_utils_enabled;
@@ -2834,9 +2832,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     InitializeSRWLock(&instance->discovery_lock);
 #endif
     instance->properties2_enabled = properties2_enabled;
-#ifdef OSVGPU_RECORDING_FIXTURE
     instance->api_version = api ? api : VK_API_VERSION_1_0;
-#endif
     instance->device_group_creation_enabled = device_group_creation_enabled;
     instance->external_memory_capabilities_enabled = external_memory_capabilities_enabled;
     instance->nv_external_memory_capabilities_enabled = nv_external_memory_capabilities_enabled;
@@ -10445,6 +10441,7 @@ static VkRecordedCommand *record_compute_dispatch(VkCommandBuffer buffer)
     command->dispatch_z = group_z;
 }
 
+#include "vulkan/core11_device_group_commands.inc"
 #include "vulkan/spirv_push_layout.inc"
 
 static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
@@ -15806,6 +15803,12 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (!std::strcmp(name, "vkGetDeviceQueue"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue);
     // Vulkan 1.1 names resolve only on a device that reports 1.1 or later.
+    if (osvgpu_device_api_version >= VK_API_VERSION_1_1) {
+        if (!std::strcmp(name, "vkGetDeviceGroupPeerMemoryFeatures"))
+            return reinterpret_cast<PFN_vkVoidFunction>(get_singleton_peer_memory_features);
+        if (!std::strcmp(name, "vkCmdSetDeviceMask"))
+            return reinterpret_cast<PFN_vkVoidFunction>(cmd_set_singleton_device_mask);
+    }
     if (!std::strcmp(name, "vkGetDeviceQueue2"))
         return osvgpu_device_api_version >= VK_API_VERSION_1_1 ?
             reinterpret_cast<PFN_vkVoidFunction>(get_device_queue2) : nullptr;
@@ -16255,6 +16258,13 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkEnumerateDeviceLayerProperties, enumerate_device_layers);
     PROC(vkCreateDevice, create_device);
     PROC(vkGetDeviceProcAddr, get_device_proc_addr);
+#ifdef _WIN32
+    if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        instance->api_version >= VK_API_VERSION_1_1) {
+        PROC(vkGetDeviceGroupPeerMemoryFeatures, get_singleton_peer_memory_features);
+        PROC(vkCmdSetDeviceMask, cmd_set_singleton_device_mask);
+    }
+#endif
 #ifdef _WIN32
     if (auto command = host_write_proc_addr(VK_NULL_HANDLE, name)) return command;
     // VK_EXT_pageable_device_local_memory depends on properties2.
