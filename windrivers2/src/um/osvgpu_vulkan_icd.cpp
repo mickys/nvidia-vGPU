@@ -419,6 +419,7 @@ struct osvgpu_graphics_push_layout {
     uint32_t count;
 };
 
+#include "vulkan/event2_state.hpp"
 struct osvgpu_deferred_read; // vulkan/draw_indirect.inc
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -474,6 +475,10 @@ struct VkRecordedCommand {
 #ifdef OSVGPU_WDDM_FIXTURE
     // The legacy barrier arrays above cannot hold 64-bit access masks.
     VkAccessFlags2 src_access2, dst_access2;
+    // vulkan/events2.inc. dependency2 is set in a vkCmdSetEvent2 record, and
+    // wait_dependencies2, one per event, in a vkCmdWaitEvents2 record.
+    osvgpu_dependency2 *dependency2;
+    osvgpu_dependency2 **wait_dependencies2;
 #endif
     bool barrier2_no_layout_transition;
     VkDependencyFlags dependency_flags;
@@ -585,6 +590,10 @@ struct osvgpu_submission_event {
     osvgpu_submission_event *next;
     VkEvent event;
     bool signaled;
+#ifdef OSVGPU_WDDM_FIXTURE
+    osvgpu_event_signal signal;
+    const osvgpu_dependency2 *dependency2;
+#endif
 };
 struct osvgpu_submission_events {
     osvgpu_submission_event *head = nullptr;
@@ -781,7 +790,26 @@ struct VkEvent_T {
     uint32_t pending_uses;
     bool destroy_requested;
     bool signaled;
+#ifdef OSVGPU_WDDM_FIXTURE
+    osvgpu_event_signal signal;
+    osvgpu_dependency2 *dependency2; // of a signaled event only
+#endif
 };
+#ifdef OSVGPU_WDDM_FIXTURE
+// Every change of a signaled state goes through here. The caller holds
+// sync_lock. A set of a signaled event has no effect, so its first signal
+// stays. Returns the dependency the event gives up, to be released unlocked.
+static osvgpu_dependency2 *change_event_signal(VkEvent_T *event, bool signaled,
+    osvgpu_event_signal signal, osvgpu_dependency2 *dependency)
+{
+    if (signaled && event->signaled) return nullptr;
+    osvgpu_dependency2 *retired = event->dependency2;
+    event->dependency2 = signaled ? retain_dependency2(dependency) : nullptr;
+    event->signal = signal;
+    event->signaled = signaled;
+    return retired;
+}
+#endif
 struct VkPipelineCache_T {
     VkDevice_T *owner;
     VkPipelineCache_T *next;
@@ -902,6 +930,10 @@ struct VkCommandBuffer_T {
     VkCommandPool pool;
     VkCommandBuffer_T *next;
     bool live, bad_command;
+#ifdef OSVGPU_WDDM_FIXTURE
+    // Set while vkCmdSetEvent2 asks for the barrier checks alone.
+    bool barrier_check_only;
+#endif
     uint8_t conditional; // osvgpu_conditional_*, vulkan/draw_indirect.inc
     VkResult recording_error;
     // Atomic because resetting or freeing a secondary invalidates the primaries
@@ -1246,6 +1278,18 @@ static void free_command_storage(VkCommandPool pool, void *storage)
 
 static void release_draw_state(VkCommandBuffer);
 
+#ifdef OSVGPU_WDDM_FIXTURE
+static void release_recorded_dependencies2(VkCommandPool pool,
+    const VkRecordedCommand &command)
+{
+    release_dependency2(command.dependency2);
+    if (!command.wait_dependencies2) return;
+    for (uint32_t i = 0; i < command.wait_event_count; ++i)
+        release_dependency2(command.wait_dependencies2[i]);
+    free_command_storage(pool, command.wait_dependencies2);
+}
+#endif
+
 static void free_recorded_commands(VkCommandBuffer buffer)
 {
     clear_command_buffer_debug_labels(buffer);
@@ -1289,6 +1333,9 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->memory_barriers);
         free_command_storage(buffer->pool, command->buffer_barriers);
         free_command_storage(buffer->pool, command->image_barriers);
+#ifdef OSVGPU_WDDM_FIXTURE
+        release_recorded_dependencies2(buffer->pool, *command);
+#endif
         free_command_storage(buffer->pool, command->wait_events);
         free_command_storage(buffer->pool, command->secondary_buffers);
         free_command_storage(buffer->pool, command->descriptor_sets);
@@ -5237,6 +5284,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
     ReleaseSRWLockExclusive(&device->sync_lock);
     debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_EVENT,
         debug_utils_handle_key(found));
+#ifdef OSVGPU_WDDM_FIXTURE
+    release_dependency2(found->dependency2);
+#endif
     free_vulkan_object(found, found->allocator);
 }
 
@@ -5263,6 +5313,7 @@ static void retry_device_event_destroys(VkDevice device)
         event->next = VK_NULL_HANDLE;
         debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_EVENT,
             debug_utils_handle_key(event));
+        release_dependency2(event->dependency2);
         free_vulkan_object(event, event->allocator);
     }
 }
@@ -5609,7 +5660,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL set_event(VkDevice device, VkEvent event)
     AcquireSRWLockExclusive(&device->sync_lock);
     VkEvent found = find_event(device, event);
     if (found) {
+#ifdef OSVGPU_WDDM_FIXTURE
+        // Retires nothing: only an unsignaled event changes, and it holds none.
+        change_event_signal(found, true, osvgpu_event_signal::host, nullptr);
+#else
         found->signaled = true;
+#endif
         WakeAllConditionVariable(&device->sync_changed);
     }
     ReleaseSRWLockExclusive(&device->sync_lock);
@@ -5621,8 +5677,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL reset_event(VkDevice device, VkEvent event
     if (!device || !event) return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkEvent found = find_event(device, event);
+#ifdef OSVGPU_WDDM_FIXTURE
+    osvgpu_dependency2 *const retired = found ? change_event_signal(found, false,
+        osvgpu_event_signal::host, nullptr) : nullptr;
+#else
     if (found) found->signaled = false;
+#endif
     ReleaseSRWLockExclusive(&device->sync_lock);
+#ifdef OSVGPU_WDDM_FIXTURE
+    release_dependency2(retired);
+#endif
     return found ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -11883,6 +11947,9 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
             command_buffer->bad_command = true;
         return;
     }
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (command_buffer->barrier_check_only) return;
+#endif
     auto *command = allocate_recorded_command(command_buffer,
         osvgpu_recorded_command_type::barrier);
     if (!command) return;
@@ -12066,6 +12133,8 @@ static void rollback_barrier2_recording(VkCommandBuffer cb, VkRecordedCommand *o
         free_command_storage(cb->pool, first->memory_barriers);
         free_command_storage(cb->pool, first->buffer_barriers);
         free_command_storage(cb->pool, first->image_barriers);
+        release_recorded_dependencies2(cb->pool, *first);
+        free_command_storage(cb->pool, first->wait_events);
         first->~VkRecordedCommand();
         free_command_storage(cb->pool, first);
         first = next;
@@ -12073,14 +12142,15 @@ static void rollback_barrier2_recording(VkCommandBuffer cb, VkRecordedCommand *o
     cb->bad_command = true;
 }
 
-static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependencyInfo *info)
+// The checks on a dependency that do not depend on the device's profile, for
+// every barrier and before anything is appended. The caller has checked that
+// the command buffer is recording.
+static bool barrier2_dependency_well_formed(VkCommandBuffer cb,
+    const VkDependencyInfo *info, VkDependencyFlags allowed_flags)
 {
-    // Ask once for the whole dependency, before anything is appended.
-    if (command_buffer_recording(cb) && !cb->bad_command &&
-        !admit_command(cb, osvgpu_command_class::synchronization)) return;
-    if (!command_buffer_recording(cb) || cb->bad_command || !info ||
+    if (!info ||
         info->sType != VK_STRUCTURE_TYPE_DEPENDENCY_INFO || info->pNext ||
-        (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) ||
+        (info->dependencyFlags & ~allowed_flags) ||
         (info->memoryBarrierCount && !info->pMemoryBarriers) ||
         (info->bufferMemoryBarrierCount && !info->pBufferMemoryBarriers) ||
         (info->imageMemoryBarrierCount && !info->pImageMemoryBarriers) ||
@@ -12089,10 +12159,7 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
         info->imageMemoryBarrierCount > SIZE_MAX / sizeof(VkImageMemoryBarrier2) ||
         info->memoryBarrierCount > UINT32_MAX - info->bufferMemoryBarrierCount ||
         info->memoryBarrierCount + info->bufferMemoryBarrierCount >
-            UINT32_MAX - info->imageMemoryBarrierCount) {
-        if (cb && cb->state == osvgpu_command_state::recording) cb->bad_command = true;
-        return;
-    }
+            UINT32_MAX - info->imageMemoryBarrierCount) return false;
     auto validate_stages = [](VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst) {
         VkPipelineStageFlags a{}, b{};
         return barrier2_stage(src, a) && barrier2_stage(dst, b);
@@ -12104,7 +12171,7 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
         if (b.sType != VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 || b.pNext ||
             !validate_stages(b.srcStageMask, b.dstStageMask) ||
             !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
-            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) goto invalid;
+            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) return false;
     }
     for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
         const auto &b = info->pBufferMemoryBarriers[i]; VkAccessFlags a{}, z{};
@@ -12119,7 +12186,7 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
             b.offset >= buffer->size || !size || size > buffer->size - b.offset ||
             !validate_stages(b.srcStageMask, b.dstStageMask) ||
             !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
-            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) goto invalid;
+            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) return false;
     }
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto &b = info->pImageMemoryBarriers[i]; VkAccessFlags a{}, z{};
@@ -12139,68 +12206,97 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
                  !valid_image_layout(image, b.newLayout, true))) ||
             !validate_stages(b.srcStageMask, b.dstStageMask) ||
             !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
-            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) goto invalid;
+            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) return false;
     }
-    {
-        VkRecordedCommand *tail = cb->commands; while (tail && tail->next) tail = tail->next;
-        VkRecordedCommand *const initial_tail = tail;
-        const uint32_t total = info->memoryBarrierCount + info->bufferMemoryBarrierCount +
-            info->imageMemoryBarrierCount;
-        for (uint32_t n = 0; n < (total ? total : 1); ++n) {
-            VkMemoryBarrier mb{}; VkBufferMemoryBarrier bb{}; VkImageMemoryBarrier ib{};
-            VkPipelineStageFlags src = VK_PIPELINE_STAGE_TRANSFER_BIT, dst = VK_PIPELINE_STAGE_TRANSFER_BIT;
-            uint32_t mc = 0, bc = 0, ic = 0;
-            if (n < info->memoryBarrierCount) {
-                const auto &s = info->pMemoryBarriers[n]; VkAccessFlags a{}, z{};
-                barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
-                barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
-                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER; mb.srcAccessMask = a; mb.dstAccessMask = z; mc = 1;
-            } else if (n < info->memoryBarrierCount + info->bufferMemoryBarrierCount) {
-                const auto &s = info->pBufferMemoryBarriers[n - info->memoryBarrierCount]; VkAccessFlags a{}, z{};
-                barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
-                barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
-                bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER; bb.srcAccessMask = a; bb.dstAccessMask = z;
-                bb.srcQueueFamilyIndex = s.srcQueueFamilyIndex; bb.dstQueueFamilyIndex = s.dstQueueFamilyIndex;
-                bb.buffer = s.buffer; bb.offset = s.offset; bb.size = s.size; bc = 1;
-            } else if (total) {
-                const auto &s = info->pImageMemoryBarriers[n - info->memoryBarrierCount - info->bufferMemoryBarrierCount]; VkAccessFlags a{}, z{};
-                barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
-                barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
-                ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; ib.srcAccessMask = a; ib.dstAccessMask = z;
-                ib.oldLayout = s.oldLayout; ib.newLayout = s.newLayout;
-                if (s.oldLayout == s.newLayout) ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                ib.srcQueueFamilyIndex = s.srcQueueFamilyIndex;
-                ib.dstQueueFamilyIndex = s.dstQueueFamilyIndex; ib.image = s.image; ib.subresourceRange = s.subresourceRange; ic = 1;
-            }
-            cmd_pipeline_barrier(cb, src ? src : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TRANSFER_BIT),
-                dst ? dst : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TRANSFER_BIT), info->dependencyFlags,
-                mc, mc ? &mb : nullptr, bc, bc ? &bb : nullptr, ic, ic ? &ib : nullptr);
-            VkRecordedCommand *created = tail ? tail->next : cb->commands;
-            if (created) {
-                created->src_stage = src; created->dst_stage = dst;
-                if (n < info->memoryBarrierCount) {
-                    created->src_stage2 = info->pMemoryBarriers[n].srcStageMask;
-                    created->dst_stage2 = info->pMemoryBarriers[n].dstStageMask;
-                    created->src_access2 = info->pMemoryBarriers[n].srcAccessMask;
-                    created->dst_access2 = info->pMemoryBarriers[n].dstAccessMask;
-                } else if (n < info->memoryBarrierCount + info->bufferMemoryBarrierCount) {
-                    const auto &scope = info->pBufferMemoryBarriers[n - info->memoryBarrierCount];
-                    created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
-                    created->src_access2 = scope.srcAccessMask; created->dst_access2 = scope.dstAccessMask;
-                } else if (total) {
-                    const auto &scope = info->pImageMemoryBarriers[n - info->memoryBarrierCount - info->bufferMemoryBarrierCount];
-                    created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
-                    created->src_access2 = scope.srcAccessMask; created->dst_access2 = scope.dstAccessMask;
-                    created->barrier2_no_layout_transition = scope.oldLayout == scope.newLayout;
-                }
-            }
-            if (cb->bad_command) { rollback_barrier2_recording(cb, initial_tail); return; }
-            tail = created;
+    return true;
+}
+
+// Hands each barrier of a well formed dependency to cmd_pipeline_barrier, which
+// knows the device's profile, in "nodes" calls. Each records one node, or with
+// check_only nothing. On false the command buffer is bad, and the caller rolls
+// back what was recorded.
+static bool lower_barrier2_dependency(VkCommandBuffer cb, const VkDependencyInfo *info,
+    uint32_t nodes, bool check_only)
+{
+    VkRecordedCommand *tail = cb->commands; while (tail && tail->next) tail = tail->next;
+    const uint32_t total = info->memoryBarrierCount + info->bufferMemoryBarrierCount +
+        info->imageMemoryBarrierCount;
+    for (uint32_t n = 0; n < nodes; ++n) {
+        VkMemoryBarrier mb{}; VkBufferMemoryBarrier bb{}; VkImageMemoryBarrier ib{};
+        VkPipelineStageFlags src = VK_PIPELINE_STAGE_TRANSFER_BIT, dst = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        uint32_t mc = 0, bc = 0, ic = 0;
+        if (n < info->memoryBarrierCount) {
+            const auto &s = info->pMemoryBarriers[n]; VkAccessFlags a{}, z{};
+            barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
+            barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER; mb.srcAccessMask = a; mb.dstAccessMask = z; mc = 1;
+        } else if (n < info->memoryBarrierCount + info->bufferMemoryBarrierCount) {
+            const auto &s = info->pBufferMemoryBarriers[n - info->memoryBarrierCount]; VkAccessFlags a{}, z{};
+            barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
+            barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
+            bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER; bb.srcAccessMask = a; bb.dstAccessMask = z;
+            bb.srcQueueFamilyIndex = s.srcQueueFamilyIndex; bb.dstQueueFamilyIndex = s.dstQueueFamilyIndex;
+            bb.buffer = s.buffer; bb.offset = s.offset; bb.size = s.size; bc = 1;
+        } else if (total) {
+            const auto &s = info->pImageMemoryBarriers[n - info->memoryBarrierCount - info->bufferMemoryBarrierCount]; VkAccessFlags a{}, z{};
+            barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
+            barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
+            ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; ib.srcAccessMask = a; ib.dstAccessMask = z;
+            ib.oldLayout = s.oldLayout; ib.newLayout = s.newLayout;
+            if (s.oldLayout == s.newLayout) ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcQueueFamilyIndex = s.srcQueueFamilyIndex;
+            ib.dstQueueFamilyIndex = s.dstQueueFamilyIndex; ib.image = s.image; ib.subresourceRange = s.subresourceRange; ic = 1;
         }
+        cb->barrier_check_only = check_only;
+        cmd_pipeline_barrier(cb, src ? src : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TRANSFER_BIT),
+            dst ? dst : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TRANSFER_BIT), info->dependencyFlags,
+            mc, mc ? &mb : nullptr, bc, bc ? &bb : nullptr, ic, ic ? &ib : nullptr);
+        cb->barrier_check_only = false;
+        if (check_only) {
+            if (cb->bad_command) return false;
+            continue;
+        }
+        VkRecordedCommand *created = tail ? tail->next : cb->commands;
+        if (created) {
+            created->src_stage = src; created->dst_stage = dst;
+            if (n < info->memoryBarrierCount) {
+                created->src_stage2 = info->pMemoryBarriers[n].srcStageMask;
+                created->dst_stage2 = info->pMemoryBarriers[n].dstStageMask;
+                created->src_access2 = info->pMemoryBarriers[n].srcAccessMask;
+                created->dst_access2 = info->pMemoryBarriers[n].dstAccessMask;
+            } else if (n < info->memoryBarrierCount + info->bufferMemoryBarrierCount) {
+                const auto &scope = info->pBufferMemoryBarriers[n - info->memoryBarrierCount];
+                created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
+                created->src_access2 = scope.srcAccessMask; created->dst_access2 = scope.dstAccessMask;
+            } else if (total) {
+                const auto &scope = info->pImageMemoryBarriers[n - info->memoryBarrierCount - info->bufferMemoryBarrierCount];
+                created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
+                created->src_access2 = scope.srcAccessMask; created->dst_access2 = scope.dstAccessMask;
+                created->barrier2_no_layout_transition = scope.oldLayout == scope.newLayout;
+            }
+        }
+        if (cb->bad_command) return false;
+        tail = created;
+    }
+    return true;
+}
+
+static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependencyInfo *info)
+{
+    // Ask once for the whole dependency, before anything is appended.
+    if (command_buffer_recording(cb) && !cb->bad_command &&
+        !admit_command(cb, osvgpu_command_class::synchronization)) return;
+    if (!command_buffer_recording(cb) || cb->bad_command ||
+        !barrier2_dependency_well_formed(cb, info, VK_DEPENDENCY_BY_REGION_BIT)) {
+        if (cb && cb->state == osvgpu_command_state::recording) cb->bad_command = true;
         return;
     }
-invalid:
-    if (cb && cb->state == osvgpu_command_state::recording) cb->bad_command = true;
+    VkRecordedCommand *tail = cb->commands; while (tail && tail->next) tail = tail->next;
+    const uint32_t total = info->memoryBarrierCount + info->bufferMemoryBarrierCount +
+        info->imageMemoryBarrierCount;
+    // A dependency with no barrier still records one node.
+    if (!lower_barrier2_dependency(cb, info, total ? total : 1, false))
+        rollback_barrier2_recording(cb, tail);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_pipeline_barrier2(
     VkCommandBuffer cb, const VkDependencyInfo *info) { cmd_pipeline_barrier2_fixture(cb, info); }
@@ -12771,6 +12867,7 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 #endif
 
 #include "vulkan/events_queries.inc"
+#include "vulkan/events2.inc"
 #include "vulkan/spirv_compute.inc"
 #include "vulkan/query_copy_marker.inc"
 
@@ -12983,9 +13080,19 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             command->type == osvgpu_recorded_command_type::reset_event) {
             AcquireSRWLockExclusive(&device->sync_lock);
             VkEvent event = find_event(device, command->event);
+#ifdef OSVGPU_WDDM_FIXTURE
+            osvgpu_dependency2 *const retired = event ? change_event_signal(event,
+                command->type == osvgpu_recorded_command_type::set_event,
+                command->dependency2 ? osvgpu_event_signal::dependency2 :
+                    osvgpu_event_signal::command, command->dependency2) : nullptr;
+#else
             if (event) event->signaled =
                 command->type == osvgpu_recorded_command_type::set_event;
+#endif
             ReleaseSRWLockExclusive(&device->sync_lock);
+#ifdef OSVGPU_WDDM_FIXTURE
+            release_dependency2(retired);
+#endif
             if (!event) status = STATUS_INVALID_HANDLE;
         } else if (command->type == osvgpu_recorded_command_type::wait_events) {
             AcquireSRWLockExclusive(&device->sync_lock);
@@ -12996,6 +13103,16 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
                         status = STATUS_INVALID_HANDLE;
                         break;
                     }
+#ifdef OSVGPU_WDDM_FIXTURE
+                    // Checked again here: a timeline submission is validated
+                    // before the work queued ahead of it has run.
+                    if (event->signaled && !event_wait_admits(event->signal,
+                            event->dependency2, command->wait_dependencies2 ?
+                                command->wait_dependencies2[i] : nullptr)) {
+                        status = STATUS_UNSUCCESSFUL;
+                        break;
+                    }
+#endif
                     if (event->signaled) break;
                     if (device->lost) {
                         status = STATUS_UNSUCCESSFUL;
@@ -13105,6 +13222,29 @@ static void release_submission_layouts(osvgpu_submission &submission, bool retir
         std::free(entry);
     }
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+// The layout transitions of a vkCmdSetEvent2 or vkCmdWaitEvents2 dependency, by
+// the rules of a barrier: the old layout is the tracked one or UNDEFINED, and
+// equal layouts are no transition. The caller holds sync_lock.
+static VkResult plan_dependency2_layouts(VkDevice device,
+    osvgpu_submission &submission, const osvgpu_dependency2 &dependency)
+{
+    if (!dependency2_resources_live(device, dependency))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < dependency.image_count; ++i) {
+        const VkImageMemoryBarrier2 &barrier = dependency.images[i];
+        if (barrier.oldLayout == barrier.newLayout) continue;
+        auto *planned = submission_layout(submission, barrier.image);
+        if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (barrier.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                planned->layout != barrier.oldLayout)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        planned->layout = barrier.newLayout;
+    }
+    return VK_SUCCESS;
+}
+#endif
 
 #ifdef OSVGPU_WDDM_FIXTURE
 static int fixture_command_allocations_before_failure = -1;
@@ -13273,6 +13413,24 @@ static VkResult pin_submission_event(osvgpu_submission &submission, VkEvent even
     return VK_SUCCESS;
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+// A vkCmdSetEvent2 dependency names resources that no barrier node holds yet.
+static VkResult pin_dependency2_resources(osvgpu_submission &submission,
+    const osvgpu_dependency2 &dependency)
+{
+    VkResult result = VK_SUCCESS;
+    for (uint32_t i = 0; result == VK_SUCCESS && i < dependency.buffer_count; ++i)
+        result = pin_submission_buffer(submission, dependency.buffers[i].buffer);
+    for (uint32_t i = 0; result == VK_SUCCESS && i < dependency.image_count; ++i) {
+        VkImage image = dependency.images[i].image;
+        result = pin_submission_image(submission, image);
+        if (result == VK_SUCCESS && image)
+            result = pin_submission_buffer(submission, image->storage);
+    }
+    return result;
+}
+#endif
+
 static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
     VkCommandBuffer buffer)
 {
@@ -13341,6 +13499,10 @@ static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
         case osvgpu_recorded_command_type::set_event:
         case osvgpu_recorded_command_type::reset_event:
             result = pin_submission_event(submission, command->event);
+#ifdef OSVGPU_WDDM_FIXTURE
+            if (result == VK_SUCCESS && command->dependency2)
+                result = pin_dependency2_resources(submission, *command->dependency2);
+#endif
             break;
         case osvgpu_recorded_command_type::wait_events:
             for (uint32_t i = 0; result == VK_SUCCESS && i < command->wait_event_count; ++i)
@@ -13809,6 +13971,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
         } else if ((command->type == osvgpu_recorded_command_type::set_event ||
             command->type == osvgpu_recorded_command_type::reset_event) &&
             graphics_enabled(device)) {
+#ifdef OSVGPU_WDDM_FIXTURE
+            if (command->dependency2 &&
+                    !dependency2_resources_live(device, *command->dependency2))
+                return VK_ERROR_INITIALIZATION_FAILED;
+#endif
             const VkResult result = validate_event_command(device, submission, *command);
             if (result != VK_SUCCESS) return result;
         } else if (command->type == osvgpu_recorded_command_type::set_event ||
@@ -14399,6 +14566,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     }
     while (event) {
         VkEvent next = event->next;
+#ifdef OSVGPU_WDDM_FIXTURE
+        release_dependency2(event->dependency2);
+#endif
         free_vulkan_object(event, event->allocator);
         event = next;
     }

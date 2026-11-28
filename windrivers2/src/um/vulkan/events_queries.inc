@@ -171,6 +171,12 @@ static VKAPI_ATTR void VKAPI_CALL cmd_wait_events(VkCommandBuffer buffer,
 }
 
 // Submit-time model of event states, in queue order. Caller holds sync_lock.
+#ifdef OSVGPU_WDDM_FIXTURE
+// Defined with the other submission layout planning.
+static VkResult plan_dependency2_layouts(VkDevice device,
+    osvgpu_submission &submission, const osvgpu_dependency2 &dependency);
+#endif
+
 static osvgpu_submission_event *plan_event(VkDevice device,
     osvgpu_submission &submission, VkEvent event)
 {
@@ -181,6 +187,10 @@ static osvgpu_submission_event *plan_event(VkDevice device,
     if (!item) return nullptr;
     item->event = event;
     item->signaled = find_event(device, event)->signaled;
+#ifdef OSVGPU_WDDM_FIXTURE
+    item->signal = event->signal;
+    item->dependency2 = event->dependency2;
+#endif
     item->next = submission.events.head;
     submission.events.head = item;
     return item;
@@ -198,12 +208,37 @@ static VkResult validate_event_command(VkDevice device,
             auto *plan = plan_event(device, submission, command.wait_events[i]);
             if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (!plan->signaled) return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef OSVGPU_WDDM_FIXTURE
+            const osvgpu_dependency2 *const waited =
+                command.wait_dependencies2 ? command.wait_dependencies2[i] : nullptr;
+            if (!event_wait_admits(plan->signal, plan->dependency2, waited))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            // A host signal made no transition: this wait does.
+            if (waited && plan->signal == osvgpu_event_signal::host) {
+                const VkResult layouts =
+                    plan_dependency2_layouts(device, submission, *waited);
+                if (layouts != VK_SUCCESS) return layouts;
+            }
+#endif
         }
         return VK_SUCCESS;
     }
     if (!find_event(device, command.event)) return VK_ERROR_INITIALIZATION_FAILED;
     auto *plan = plan_event(device, submission, command.event);
     if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
+#ifdef OSVGPU_WDDM_FIXTURE
+    // As in change_event_signal: the first signal of a signaled event stays.
+    if (command.type == osvgpu_recorded_command_type::set_event && !plan->signaled) {
+        plan->signal = command.dependency2 ? osvgpu_event_signal::dependency2 :
+            osvgpu_event_signal::command;
+        plan->dependency2 = command.dependency2;
+        if (command.dependency2) {
+            const VkResult layouts =
+                plan_dependency2_layouts(device, submission, *command.dependency2);
+            if (layouts != VK_SUCCESS) return layouts;
+        }
+    }
+#endif
     plan->signaled = command.type == osvgpu_recorded_command_type::set_event;
     return VK_SUCCESS;
 }

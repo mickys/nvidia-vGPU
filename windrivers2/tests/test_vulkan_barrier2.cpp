@@ -2,6 +2,7 @@
 //
 // The private vkCmdPipelineBarrier2 recorder: scopes per device profile,
 // queue families, image layouts, atomic recording and ordered execution.
+// The private event2 commands are tested in test_vulkan_events2.inc.
 // Neither synchronization2 nor any of its commands is exposed, and the last
 // section checks that.
 //
@@ -182,6 +183,24 @@ extern "C" bool osvgpu_vulkan_fixture_barrier2_scope_matches(VkCommandBuffer, ui
     VkStructureType);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2_khr(
     VkQueue, uint32_t, const VkSubmitInfo2KHR *, VkFence);
+#define EVENT2_PAIR(result, name, ...) \
+    extern "C" VKAPI_ATTR result VKAPI_CALL osvgpu_vulkan_fixture_cmd_##name(__VA_ARGS__); \
+    extern "C" VKAPI_ATTR result VKAPI_CALL osvgpu_vulkan_fixture_cmd_##name##_khr(__VA_ARGS__);
+EVENT2_PAIR(void, set_event2, VkCommandBuffer, VkEvent, const VkDependencyInfo *)
+EVENT2_PAIR(void, reset_event2, VkCommandBuffer, VkEvent, VkPipelineStageFlags2)
+EVENT2_PAIR(void, wait_events2, VkCommandBuffer, uint32_t, const VkEvent *,
+    const VkDependencyInfo *)
+#undef EVENT2_PAIR
+extern "C" uint32_t osvgpu_vulkan_fixture_record_count(VkCommandBuffer);
+extern "C" bool osvgpu_vulkan_fixture_event2_dependency_matches(VkCommandBuffer, uint32_t,
+    uint32_t, const VkDependencyInfo *);
+extern "C" bool osvgpu_vulkan_fixture_event2_reset_stage(VkCommandBuffer, uint32_t,
+    VkPipelineStageFlags2 *);
+extern "C" bool osvgpu_vulkan_fixture_dependency2_equal(const VkDependencyInfo *,
+    const VkDependencyInfo *);
+extern "C" bool osvgpu_vulkan_fixture_resource_live(VkDevice, VkBuffer, VkImage, VkEvent);
+extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
+extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
 
 namespace {
 
@@ -269,8 +288,12 @@ struct Device {
     DEVICE_FUNCTIONS(MEMBER)
 #undef MEMBER
 
+    const VkAllocationCallbacks *device_callbacks = nullptr;
+
     explicit Device(profile p, const VkAllocationCallbacks *pool_allocator = nullptr,
-        const char *extension_name = nullptr) : kind(p)
+        const char *extension_name = nullptr,
+        const VkAllocationCallbacks *device_allocator = nullptr,
+        bool timeline = false) : kind(p), device_callbacks(device_allocator)
     {
         const uint32_t attachment = OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
             OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK;
@@ -315,12 +338,19 @@ struct Device {
             info.pNext = &conditional;
             extension_name = conditional_name;
         }
-        if (extension_name) {
-            info.enabledExtensionCount = 1;
-            info.ppEnabledExtensionNames = &extension_name;
+        std::vector<const char *> enabled_extensions;
+        if (extension_name) enabled_extensions.push_back(extension_name);
+        VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+        timeline_features.timelineSemaphore = VK_TRUE;
+        if (timeline) {
+            info.pNext = &timeline_features;
+            enabled_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
         }
+        info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
+        info.ppEnabledExtensionNames = enabled_extensions.data();
         NEED(cast<PFN_vkCreateDevice>(gipa(instance, "vkCreateDevice"))(
-            physical, &info, nullptr, &handle) == VK_SUCCESS);
+            physical, &info, device_allocator, &handle) == VK_SUCCESS);
         const auto gdpa = cast<PFN_vkGetDeviceProcAddr>(gipa(instance, "vkGetDeviceProcAddr"));
 #define LOAD(name) name = cast<PFN_vk##name>(gdpa(handle, "vk" #name)); NEED(name);
         DEVICE_FUNCTIONS(LOAD)
@@ -335,7 +365,7 @@ struct Device {
     ~Device()
     {
         DestroyCommandPool(handle, pool, pool_callbacks);
-        DestroyDevice(handle, nullptr);
+        DestroyDevice(handle, device_callbacks);
         cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"))(instance, nullptr);
     }
 
@@ -898,6 +928,8 @@ void not_exposed(Device &device)
     CHECK(barrier2_command, !sync2.synchronization2);
 }
 
+#include "test_vulkan_events2.inc"
+
 } // namespace
 
 int main()
@@ -927,5 +959,6 @@ int main()
         Device device(profile::transfer);
         ordered_execution(device);
     }
+    event2_tests();
     finish();
 }
