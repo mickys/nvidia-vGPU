@@ -15950,6 +15950,14 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
                 VK_FALSE;
             continue;
         }
+#ifdef _WIN32
+        if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+            chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES) {
+            reinterpret_cast<VkPhysicalDevicePointClippingProperties *>(chain)
+                ->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+            continue;
+        }
+#endif
         if (osvgpu_draw_property_query(device, chain)) continue;
 #ifdef _WIN32
         output_report_property(device, chain); // vulkan/output_state.inc
