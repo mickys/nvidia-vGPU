@@ -1,3 +1,7 @@
+## Vulkan · point-clipping property on the 1.1 preview (c04)
+
+Code commit `66a67215`. The ICD reports VkPhysicalDevicePointClippingProperties.pointClippingBehavior. Independent review approved the property query only on signed preview 2026.11.28.16024 on round child c04 (trial-only 1.1 overlay): a field seeded with USER_CLIP_PLANES_ONLY came back ALL_CLIP_PLANES. No draw, point topology, clipping behaviour or public extension exposure is qualified. The row keeps its status; the preview result is added. See evidence.html#vulkan-point-clipping-preview-66a67215.
+
 ## Vulkan · timeline semaphores native (c04)
 
 Code commit `6a746c39`. Independent review approved native passes for VK_KHR_timeline_semaphore on the default Vulkan 1.0 device with signed trials 2026.11.28.16052 and 2026.11.28.16058 on round child c04: the extension and its feature and property (true, UINT64_MAX), vkGetSemaphoreCounterValueKHR (2, then GPU-signalled 8), vkSignalSemaphoreKHR releasing queued fill, image and event work, vkWaitSemaphoresKHR (zero timeout, any, all) and VkTimelineSemaphoreSubmitInfoKHR with pending and mixed binary/timeline work. Later submissions see pending event mutations in FIFO order. Six checklist rows rise to native pass. See evidence.html#vulkan-timeline-semaphore-native-6a746c39.

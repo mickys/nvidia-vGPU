@@ -5100,6 +5100,11 @@
       "api": "Vulkan",
       "name": "VkPhysicalDeviceTimelineSemaphoreProperties.maxTimelineSemaphoreValueDifference",
       "description": "Native pass on the default Vulkan 1.0 device (VK_KHR_timeline_semaphore, code commit 6a746c39) with signed trial miniports 2026.11.28.16052 and 2026.11.28.16058 on round child vgpu-round-c04 (host edi), built with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1: loaded SYS, compiler and ICD digests matched, the loader selected the installed DriverStore ICD, and c04 was restored to 357 with Code 0. Trial 16052 ran this handoff; trial 16058 reran the corrected runner on the combined F02-16b to F02-23 tree f9e9845f (later handoffs of that tree are not merged). Queried through the KHR extension, maxTimelineSemaphoreValueDifference reads back UINT64_MAX. Limits: one graphics queue; covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-timeline-semaphore-native-6a746c39."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VkPhysicalDevicePointClippingProperties.pointClippingBehavior",
+      "description": "point Clipping Behavior · device capability query. Vulkan 1.1 preview evidence (status unchanged): code commit 66a67215 reports pointClippingBehavior through the core properties query when the device reports 1.1. The default driver reports Vulkan 1.0, so the default device does not expose this name. On signed preview 2026.11.28.16024 on vgpu-round-c04 (host edi), built with a trial-only API and manifest overlay that reports 1.1 (not merged) and the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, the installed ICD was selected and runner tests/test_vulkan_core11_point_clipping_property.c exited 0: the field seeded with VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY was overwritten with VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES; property query only, no draw, point-topology, clipping-behaviour or extension-exposure claim. Preview evidence: ./evidence.html#vulkan-point-clipping-preview-66a67215."
     }
   ]
 }
