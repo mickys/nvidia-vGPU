@@ -1,3 +1,7 @@
+## Vulkan · maxUniformBufferRange native (c04)
+
+Code commit `bab1ec47`. Uniform buffers now reach the shader through a staged copy that honours the full reported range. Independent review approved a native pass for VkPhysicalDeviceLimits.maxUniformBufferRange on signed trial driver 2026.11.28.14022 on round child c04: the first and last values of a 65,536-byte range at offset 256 of a 131,072-byte buffer were read by the shader. The row rises from unassessed to native pass. See evidence.html#vulkan-uniform-buffer-range-native-bab1ec47.
+
 ## Vulkan · maxPushConstantsSize 128 native (c04)
 
 Code commit `264eb41f`. The ICD reports maxPushConstantsSize as 128 bytes, the Vulkan 1.0 minimum, which vkCmdPushConstants and each graphics stage's push state hold in the uniform packet. Independent review approved a native pass on signed trial driver 2026.11.28.14024 on round child c04: a 128-byte range read by both the vertex and fragment stages, written as 32 four-byte pushes last word first and changed again in the last word, rendered the expected pixels. The row rises from unassessed to native pass. See evidence.html#vulkan-push-constants-limit-native-264eb41f.
