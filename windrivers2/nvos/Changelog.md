@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_index_type_uint8 native (c04)
+
+Code commit `3f7fb0e8`. The ICD advertises VK_EXT_index_type_uint8 and draws with VK_INDEX_TYPE_UINT8 through the miniport (second-word capability bit 26, SPIRV_UINT8_INDEX, per the Goal 3.5 allocation). Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: an EXT-only device bound a byte index stream at offset 129 and drew with firstIndex 1, six pixel checks confirming the expected triangle. VK_EXT_index_type_uint8 and its indexTypeUint8 feature rise to native pass. See evidence.html#vulkan-ext-index-type-uint8-native-3f7fb0e8.
+
 ## Vulkan · encoder and queue-opener profiles native (c02)
 
 Code commit `6efc136f`. Independent review approved native passes for three internal profile rows on signed trial driver 2026.11.28.12006 on round child c02: the bounded Y8 byte-copy encoder (single-rectangle copies), the private Ada QMD completion encoder (single-workgroup launches only) and the guarded WDDM transfer queue opener (success path only). The change adds only the native runner tests/test_vulkan_transfer_native.cpp and its Makefile target; no driver change. The three rows rise from offline to native pass; the private SPIR-V draw-and-copy row stays offline. See evidence.html#vulkan-encoder-profiles-native-6efc136f.
