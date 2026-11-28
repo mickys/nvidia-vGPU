@@ -1,3 +1,7 @@
+## Vulkan · maxPushConstantsSize 128 native (c04)
+
+Code commit `264eb41f`. The ICD reports maxPushConstantsSize as 128 bytes, the Vulkan 1.0 minimum, which vkCmdPushConstants and each graphics stage's push state hold in the uniform packet. Independent review approved a native pass on signed trial driver 2026.11.28.14024 on round child c04: a 128-byte range read by both the vertex and fragment stages, written as 32 four-byte pushes last word first and changed again in the last word, rendered the expected pixels. The row rises from unassessed to native pass. See evidence.html#vulkan-push-constants-limit-native-264eb41f.
+
 ## Vulkan · draw and uniform-offset limits native (c04)
 
 Code commit `f7629da2`. Independent review approved native passes for three graphics limits, each exercised at its reported value, on signed trial driver 2026.11.28.14021 on round child c04: one vkCmdDrawIndirect of 65,535 records, an indexed draw reaching index 16,777,215 with a vertex offset of -16,777,210, and uniform descriptors at offsets 256, 512 and 3,840. The change adds only the runner tests/test_vulkan_limit_values_native.cpp, its shader and Makefile target. maxUniformBufferRange is held: the backing-buffer restriction prevents promotion on this tree. See evidence.html#vulkan-limit-values-native-f7629da2.
