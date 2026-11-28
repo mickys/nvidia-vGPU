@@ -1455,6 +1455,23 @@ $(BUILD)/test_vulkan_compute_sync_native.exe: tests/test_vulkan_compute_sync_nat
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
+# VK_EXT_host_query_reset: a loader program for the target (graphics and
+# transfer-only adapters) and a fixture that links the ICD with controlled WDDM
+# callbacks.
+.PHONY: vulkan-host-query-reset-test
+vulkan-host-query-reset-test: $(BUILD)/test_vulkan_host_query_reset.exe $(BUILD)/test_vulkan_host_query_reset_fixture.exe
+
+$(BUILD)/test_vulkan_host_query_reset.exe: tests/test_vulkan_host_query_reset.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_host_query_reset_fixture.exe: tests/test_vulkan_host_query_reset.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 .PHONY: vulkan-transfer-commands-test
 vulkan-transfer-commands-test: $(BUILD)/test_vulkan_transfer_commands.exe
 

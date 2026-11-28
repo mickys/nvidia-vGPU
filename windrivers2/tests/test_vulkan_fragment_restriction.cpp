@@ -2586,7 +2586,7 @@ static const char *const needs_properties2[] = {"VK_EXT_discard_rectangles",
     "VK_EXT_shader_module_identifier",
     "VK_KHR_copy_commands2", "VK_KHR_format_feature_flags2",
     "VK_EXT_host_image_copy", "VK_EXT_memory_priority",
-    "VK_EXT_pageable_device_local_memory"};
+    "VK_EXT_pageable_device_local_memory", "VK_EXT_host_query_reset"};
 static const char *const private_data_commands[] = {"vkCreatePrivateDataSlotEXT",
     "vkDestroyPrivateDataSlotEXT", "vkSetPrivateDataEXT", "vkGetPrivateDataEXT"};
 

@@ -1073,6 +1073,7 @@ struct VkDevice_T {
     bool device_memory_requirements_fixture_enabled;
     bool descriptor_update_template_enabled;
     bool push_descriptor_enabled; // VK_KHR_push_descriptor
+    bool host_query_reset_enabled; // VK_EXT_host_query_reset
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t api_version, profile_extensions;
     osvgpu_profile_features features; // vulkan/recording_profile.inc
@@ -4213,6 +4214,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     }
 #endif
 #ifdef _WIN32
+    if (physical_graphics_enabled(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+        entry.specVersion = VK_EXT_HOST_QUERY_RESET_SPEC_VERSION;
+        list(entry);
+    }
     for (uint32_t i = 0; i < physical_restriction_extension_count(physical); ++i) {
         VkExtensionProperties entry{};
         write_restriction_extension(i, entry);
@@ -13435,6 +13442,7 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 #endif
 
 #include "vulkan/events_queries.inc"
+#include "vulkan/host_query_reset.inc"
 #include "vulkan/events2.inc"
 #include "vulkan/spirv_compute.inc"
 #include "vulkan/query_copy_marker.inc"
@@ -15383,6 +15391,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool tooling_info_enabled = false;
     bool private_data_enabled = false;
     bool private_data_feature_requested = false;
+    bool host_query_reset_feature_requested = false;
     bool deferred_host_operations_enabled = false;
     VkBool32 dynamic_state_feature_requested = VK_FALSE; // vulkan/raster_state.inc
     uint32_t output_features = 0; // vulkan/output_state.inc
@@ -15448,6 +15457,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                 private_data_feature_requested = reinterpret_cast<
                     const VkPhysicalDevicePrivateDataFeatures &>(node).privateData == VK_TRUE;
             } else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES) {
+                host_query_reset_feature_requested = reinterpret_cast<
+                    const VkPhysicalDeviceHostQueryResetFeatures &>(node).hostQueryReset ==
+                    VK_TRUE;
+            } else if (node.sType ==
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT) {
                 memory_priority_feature_requested = reinterpret_cast<
                     const VkPhysicalDeviceMemoryPriorityFeaturesEXT &>(node)
@@ -15496,6 +15510,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if (chain_result != VK_SUCCESS) return chain_result;
     bool descriptor_update_template_enabled = false;
     bool push_descriptor_enabled = false;
+    bool host_query_reset_enabled = false;
     bool dynamic_state_enabled[3] = {};
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t profile_extensions = 0;
@@ -15547,6 +15562,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
             enabled = &descriptor_update_template_enabled;
+        else if (!std::strcmp(extension, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) &&
+                 physical_graphics_enabled(physical))
+            enabled = &host_query_reset_enabled;
         else if (!std::strcmp(extension, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
                  physical_push_descriptor_supported(physical))
             enabled = &push_descriptor_enabled;
@@ -15595,6 +15613,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
     if (private_data_feature_requested && !private_data_enabled)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (host_query_reset_feature_requested && !host_query_reset_enabled)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkResult introspection_result =
         resolve_introspection_device(physical, introspection);
@@ -15709,6 +15729,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         memory_requirements2_enabled && maintenance1_enabled;
     device->descriptor_update_template_enabled = descriptor_update_template_enabled;
     device->push_descriptor_enabled = push_descriptor_enabled;
+    device->host_query_reset_enabled = host_query_reset_enabled;
     device->private_data_enabled = private_data_enabled;
     device->deferred_host_operations_enabled = deferred_host_operations_enabled;
     device->memory_priority_feature = memory_priority_feature_requested;
@@ -15780,6 +15801,8 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
 #ifdef _WIN32
     if (owns_physical(device) && skip_create_info_chain(out->pNext))
         fill_restriction_features(device, out->pNext);
+    if (owns_physical(device) && skip_create_info_chain(out->pNext))
+        report_host_query_reset_features(device, out->pNext);
 #endif
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext)
@@ -16425,6 +16448,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return command;
     if (auto proc = osvgpu_transfer2_device_proc(device, name)) return proc;
     if (auto proc = osvgpu_host_image_copy_device_proc(device, name)) return proc;
+    if (auto proc = host_query_reset_device_proc(device, name)) return proc;
 #else
     (void)device; (void)name;
 #endif
@@ -16875,6 +16899,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
         return command;
     if (auto proc = osvgpu_transfer2_instance_proc(instance, name)) return proc;
     if (auto proc = osvgpu_host_image_copy_instance_proc(instance, name)) return proc;
+    if (auto proc = host_query_reset_instance_proc(instance, name)) return proc;
 #endif
 #undef PROC
     return nullptr;

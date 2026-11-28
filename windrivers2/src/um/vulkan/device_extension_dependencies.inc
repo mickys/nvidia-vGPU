@@ -22,6 +22,8 @@ struct osvgpu_device_extension_dependency {
 static const osvgpu_device_extension_dependency osvgpu_device_extension_dependencies[] = {
     {VK_EXT_PRIVATE_DATA_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
+    // Listed with graphics (vulkan/host_query_reset.inc).
+    {VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     // Listed by fixture builds only.
