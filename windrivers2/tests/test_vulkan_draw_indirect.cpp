@@ -27,7 +27,16 @@
 //     program. The fake GPU runs the ICD's buffer copy and attachment work
 //     packets: it clears, and rasterizes the triangles it fetches from the
 //     vertex and index allocations, shading them as the test's fragment shaders
-//     do. It also records each draw packet, so instance counts are checked.
+//     do. It also records each draw packet, so instance counts are checked,
+//     and the shader programs each draw packet references.
+//   With --compiler=<dll> the fixture also runs "multi-introspection": one
+//     device with the three draw extensions and the four pipeline
+//     introspection extensions, and multi draws on pipelines created with both
+//     capture flags. The program compiles the same SPIR-V with that DLL itself;
+//     what the introspection queries report and the code each submitted draw
+//     references must both equal that output. The fake GPU does not execute
+//     the programs, so images are compared only where every bound pipeline
+//     has the shaders it models.
 //
 // Both take --require-compute. "full" is graphics and compute, "graphics" is
 // graphics alone. Groups: gating, instance-dependency, indirect, indexed,
@@ -48,6 +57,7 @@
 #include <winternl.h>
 #include <ntstatus.h>
 #include "../src/um/osvgpu_vulkan_wddm.hpp"
+#include "../include/osvgpu/compiler.h"
 #else
 #include <windows.h>
 #endif
@@ -95,6 +105,13 @@ struct Allocation { unsigned char *backing; UINT bytes, width, height, pitch; };
 static std::map<D3DKMT_HANDLE, Allocation> allocations;
 static D3DKMT_HANDLE next_allocation = 100;
 static std::vector<SeenDraw> draws;
+// The programs one draw packet referenced, copied when the packet arrived: the
+// sizes in the packet and the code in its second and third allocations.
+struct SeenProgram {
+    uint32_t bytes[2], gprs[2];
+    std::vector<unsigned char> code[2];
+};
+static std::vector<SeenProgram> programs;
 // The memory a compute packet wrote: what a lock of that allocation returns,
 // apart from the application's own pages, so a missing readback shows.
 static std::map<D3DKMT_HANDLE, std::vector<unsigned char>> written;
@@ -205,6 +222,16 @@ static bool attachment_work(const osvgpu_wddm_spirv_indexed_pass &work, UINT ref
     const bool indexed = work.index.element_bytes != 0;
     const Allocation *indices = indexed ?
         &allocations.at(allocation_list[refs == 5 ? 4 : 3].hAllocation) : nullptr;
+    SeenProgram program{{work.pass.draw.vertex_bytes, work.pass.draw.fragment_bytes},
+        {work.pass.draw.vertex_gprs, work.pass.draw.fragment_gprs}, {}};
+    for (int stage = 0; stage < 2; ++stage) {
+        const Allocation &image = allocations.at(allocation_list[1 + stage].hAllocation);
+        const uint64_t end = uint64_t{OSVGPU_SHADER_HEADER_BYTES} + program.bytes[stage];
+        if (!program.bytes[stage] || end > image.bytes) return false;
+        program.code[stage].assign(image.backing + OSVGPU_SHADER_HEADER_BYTES,
+            image.backing + end);
+    }
+    programs.push_back(std::move(program));
     draws.push_back({state.first_vertex, state.vertex_count, work.pass.instances,
         work.index.element_bytes, indexed ? work.index.vertex_offset : 0});
     const float sx = as_float(state.scale[0]), sy = as_float(state.scale[1]);
@@ -638,8 +665,10 @@ static VkRenderPass create_pass(bool load)
     return pass;
 }
 
+// With "create" the caller makes the call from the filled description.
 static VkPipeline create_pipeline(const Scene &scene, VkShaderModule fragment,
-    VkPipelineLayout layout)
+    VkPipelineLayout layout,
+    const std::function<void(const VkGraphicsPipelineCreateInfo &)> &create = {})
 {
     VkPipelineShaderStageCreateInfo stages[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
@@ -693,6 +722,10 @@ static VkPipeline create_pipeline(const Scene &scene, VkShaderModule fragment,
     info.renderPass = scene.clear_pass;
     info.basePipelineIndex = -1;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    if (create) {
+        create(info);
+        return pipeline;
+    }
     OK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
     CHECK(pipeline);
     return pipeline;
@@ -847,6 +880,7 @@ static void submit(Scene &scene)
     std::memset(scene.readback.mapped, 0xa5, PIXEL_BYTES);
 #ifdef OSVGPU_DRAW_INDIRECT_FIXTURE
     fixture::draws.clear();
+    fixture::programs.clear();
 #endif
     VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
@@ -2874,6 +2908,514 @@ static bool load_device_functions(VkDevice from)
     return true;
 }
 
+#ifdef OSVGPU_DRAW_INDIRECT_FIXTURE
+// ---------------------------------------------------------------------------
+// Both extension families on one device: multi draws on pipelines created with
+// both capture flags.
+
+#define INTROSPECTION_FUNCTIONS(X) \
+    X(vkGetPipelineExecutablePropertiesKHR) X(vkGetPipelineExecutableStatisticsKHR) \
+    X(vkGetPipelineExecutableInternalRepresentationsKHR) X(vkGetPipelinePropertiesEXT) \
+    X(vkGetShaderModuleIdentifierEXT) X(vkGetShaderModuleCreateInfoIdentifierEXT)
+struct IntrospectionFunctions {
+#define MEMBER(name) PFN_##name name = nullptr;
+    INTROSPECTION_FUNCTIONS(MEMBER)
+#undef MEMBER
+};
+
+static const char *const introspection_names[4] = {
+    VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,
+    VK_EXT_PIPELINE_PROPERTIES_EXTENSION_NAME,
+    VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME,
+    VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME};
+
+// Every feature structure of both families, and multiDrawIndirect.
+struct JointFeatures {
+    VkPhysicalDeviceMultiDrawFeaturesEXT multi{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT};
+    VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executables{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    VkPhysicalDevicePipelinePropertiesFeaturesEXT properties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT};
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT identifiers{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT};
+    VkPhysicalDevicePipelineCreationCacheControlFeatures cache_control{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES};
+    VkPhysicalDeviceFeatures2 core{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    std::vector<VkBaseOutStructure *> nodes()
+    {
+        return {reinterpret_cast<VkBaseOutStructure *>(&multi),
+            reinterpret_cast<VkBaseOutStructure *>(&conditional),
+            reinterpret_cast<VkBaseOutStructure *>(&executables),
+            reinterpret_cast<VkBaseOutStructure *>(&properties),
+            reinterpret_cast<VkBaseOutStructure *>(&identifiers),
+            reinterpret_cast<VkBaseOutStructure *>(&cache_control)};
+    }
+};
+
+static void check_joint_support()
+{
+    uint32_t count = 0;
+    OK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr));
+    std::vector<VkExtensionProperties> list(count);
+    OK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, list.data()));
+    std::vector<const char *> wanted(extension_names, extension_names + 3);
+    wanted.insert(wanted.end(), introspection_names, introspection_names + 4);
+    for (const char *name : wanted) {
+        int found = 0;
+        for (const auto &item : list) found += !std::strcmp(item.extensionName, name);
+        if (found != 1) std::printf("extension %s listed %d times\n", name, found);
+        CHECK(found == 1);
+    }
+    // One query chain with the feature structures of both families.
+    JointFeatures features;
+    void *head = nullptr;
+    for (VkBaseOutStructure *node : features.nodes()) {
+        node->pNext = static_cast<VkBaseOutStructure *>(head);
+        head = node;
+    }
+    features.core.pNext = head;
+    vkGetPhysicalDeviceFeatures2KHR(physical, &features.core);
+    CHECK(features.core.features.multiDrawIndirect && features.multi.multiDraw &&
+        features.conditional.conditionalRendering &&
+        !features.conditional.inheritedConditionalRendering &&
+        features.executables.pipelineExecutableInfo &&
+        features.properties.pipelinePropertiesIdentifier &&
+        features.identifiers.shaderModuleIdentifier &&
+        features.cache_control.pipelineCreationCacheControl);
+    VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT identifier{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT};
+    VkPhysicalDeviceMultiDrawPropertiesEXT multi{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT, &identifier};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &multi};
+    vkGetPhysicalDeviceProperties2KHR(physical, &properties);
+    const uint8_t zero[VK_UUID_SIZE]{};
+    CHECK(multi.maxMultiDrawCount == 2048 &&
+        std::memcmp(identifier.shaderModuleIdentifierAlgorithmUUID, zero, VK_UUID_SIZE));
+}
+
+// "reversed" turns around the extension names and the feature chain, and passes
+// the core feature in VkPhysicalDeviceFeatures2 instead of pEnabledFeatures.
+static VkDevice create_joint_device(bool reversed)
+{
+    std::vector<const char *> names{VK_KHR_MAINTENANCE1_EXTENSION_NAME};
+    names.insert(names.end(), extension_names, extension_names + 3);
+    names.insert(names.end(), introspection_names, introspection_names + 4);
+    JointFeatures features;
+    features.multi.multiDraw = features.conditional.conditionalRendering = VK_TRUE;
+    features.executables.pipelineExecutableInfo = VK_TRUE;
+    features.properties.pipelinePropertiesIdentifier = VK_TRUE;
+    features.identifiers.shaderModuleIdentifier = VK_TRUE;
+    features.cache_control.pipelineCreationCacheControl = VK_TRUE;
+    std::vector<VkBaseOutStructure *> nodes = features.nodes();
+    VkPhysicalDeviceFeatures core{};
+    core.multiDrawIndirect = VK_TRUE;
+    if (reversed) {
+        std::reverse(names.begin(), names.end());
+        std::reverse(nodes.begin(), nodes.end());
+        features.core.features = core;
+        nodes.insert(nodes.begin() + 3, reinterpret_cast<VkBaseOutStructure *>(&features.core));
+    }
+    for (size_t i = 0; i < nodes.size(); ++i)
+        nodes[i]->pNext = i + 1 < nodes.size() ? nodes[i + 1] : nullptr;
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    queue_info.queueFamilyIndex = family;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &priority;
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    info.pNext = nodes.front();
+    info.queueCreateInfoCount = 1;
+    info.pQueueCreateInfos = &queue_info;
+    info.enabledExtensionCount = static_cast<uint32_t>(names.size());
+    info.ppEnabledExtensionNames = names.data();
+    info.pEnabledFeatures = reversed ? nullptr : &core;
+    VkDevice out = VK_NULL_HANDLE;
+    OK(vkCreateDevice(physical, &info, nullptr, &out));
+    return out;
+}
+
+// One executable as the program's own compiler run produces it.
+struct Compiled {
+    uint32_t gprs, local_bytes;
+    std::vector<unsigned char> code;
+};
+struct CompiledPair { Compiled stage[2]; };
+
+static CompiledPair compile_pair(HMODULE compiler, const std::vector<uint32_t> &vertex,
+    const std::vector<uint32_t> &fragment)
+{
+    using compile_fn = int (*)(const osvgpu_spirv_request *, const osvgpu_spirv_request *,
+        osvgpu_spirv_graphics *, char *, uint32_t);
+    const auto compile_address = GetProcAddress(compiler, "osvgpu_compiler_compile_spirv_graphics");
+    const auto free_address = GetProcAddress(compiler, "osvgpu_compiler_free");
+    compile_fn compile;
+    osvgpu_compiler_free_fn release;
+    std::memcpy(&compile, &compile_address, sizeof(compile));
+    std::memcpy(&release, &free_address, sizeof(release));
+    CHECK(compile && release);
+    const osvgpu_spirv_request vertex_request{sizeof(osvgpu_spirv_request), OSVGPU_SPIRV_ABI,
+        OSVGPU_SPIRV_VERTEX, 89, static_cast<uint32_t>(vertex.size()), 12, vertex.data(),
+        "copyPosition"};
+    const osvgpu_spirv_request fragment_request{sizeof(osvgpu_spirv_request), OSVGPU_SPIRV_ABI,
+        OSVGPU_SPIRV_FRAGMENT, 89, static_cast<uint32_t>(fragment.size()), 5, fragment.data(),
+        "shade"};
+    osvgpu_spirv_graphics pair{};
+    pair.vertex.size = pair.fragment.size = sizeof(pair.vertex);
+    pair.vertex.abi = pair.fragment.abi = OSVGPU_COMPILER_ABI;
+    char error[256]{};
+    CHECK(!compile(&vertex_request, &fragment_request, &pair, error, sizeof(error)));
+    osvgpu_compiled_program *compiled[2] = {&pair.vertex, &pair.fragment};
+    CompiledPair out{};
+    for (int i = 0; i < 2; ++i) {
+        CHECK(compiled[i]->code && compiled[i]->code_bytes && compiled[i]->gprs);
+        const auto *code = static_cast<const unsigned char *>(compiled[i]->code);
+        out.stage[i] = {compiled[i]->gprs, compiled[i]->local_bytes,
+            std::vector<unsigned char>(code, code + compiled[i]->code_bytes)};
+        release(compiled[i]);
+    }
+    return out;
+}
+
+// The one OpConstant 0.5 of the fragment shader becomes 0.25.
+static std::vector<uint32_t> quarter_fragment(std::vector<uint32_t> words)
+{
+    unsigned changed = 0;
+    for (size_t at = 5; at < words.size();) {
+        const uint32_t length = words[at] >> 16;
+        CHECK(length && at + length <= words.size());
+        if ((words[at] & 0xffff) == 43 && length == 4 && words[at + 3] == 0x3f000000u) {
+            words[at + 3] = 0x3e800000u;
+            ++changed;
+        }
+        at += length;
+    }
+    CHECK(changed == 1);
+    return words;
+}
+
+typedef std::vector<uint8_t> Uuid;
+
+static Uuid pipeline_identifier(const IntrospectionFunctions &f, VkPipeline pipeline)
+{
+    VkPipelineInfoEXT info{VK_STRUCTURE_TYPE_PIPELINE_INFO_EXT};
+    info.pipeline = pipeline;
+    VkPipelinePropertiesIdentifierEXT out{VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT};
+    std::memset(out.pipelineIdentifier, 0, VK_UUID_SIZE);
+    OK(f.vkGetPipelinePropertiesEXT(device, &info,
+        reinterpret_cast<VkBaseOutStructure *>(&out)));
+    const Uuid id(out.pipelineIdentifier, out.pipelineIdentifier + VK_UUID_SIZE);
+    CHECK(id != Uuid(VK_UUID_SIZE, 0));
+    return id;
+}
+
+static Uuid module_identifier(const IntrospectionFunctions &f, VkShaderModule module,
+    const std::vector<uint32_t> &words)
+{
+    VkShaderModuleIdentifierEXT live{VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT};
+    f.vkGetShaderModuleIdentifierEXT(device, module, &live);
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = words.size() * 4;
+    info.pCode = words.data();
+    VkShaderModuleIdentifierEXT described{VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT};
+    f.vkGetShaderModuleCreateInfoIdentifierEXT(device, &info, &described);
+    CHECK(live.identifierSize && live.identifierSize <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT &&
+        live.identifierSize == described.identifierSize &&
+        !std::memcmp(live.identifier, described.identifier, live.identifierSize));
+    return Uuid(live.identifier, live.identifier + live.identifierSize);
+}
+
+// Everything the driver reports about a pipeline created with both capture
+// flags, each value checked against "wanted". The result holds what the
+// queries returned, for the comparison with submitted draws.
+static CompiledPair inspect(const IntrospectionFunctions &f, VkPipeline pipeline,
+    const CompiledPair &wanted)
+{
+    VkPipelineInfoKHR info{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+    info.pipeline = pipeline;
+    uint32_t count = 77;
+    OK(f.vkGetPipelineExecutablePropertiesKHR(device, &info, &count, nullptr));
+    CHECK(count == 2);
+    VkPipelineExecutablePropertiesKHR properties[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR},
+        {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR}};
+    count = 1;
+    CHECK(f.vkGetPipelineExecutablePropertiesKHR(device, &info, &count, properties) ==
+        VK_INCOMPLETE && count == 1);
+    count = 2;
+    OK(f.vkGetPipelineExecutablePropertiesKHR(device, &info, &count, properties));
+    CHECK(count == 2 && properties[0].stages == VK_SHADER_STAGE_VERTEX_BIT &&
+        properties[1].stages == VK_SHADER_STAGE_FRAGMENT_BIT &&
+        !std::strcmp(properties[0].name, "Vertex shader") &&
+        !std::strcmp(properties[1].name, "Fragment shader") &&
+        properties[0].subgroupSize == 32 && properties[1].subgroupSize == 32);
+    CompiledPair seen{};
+    for (uint32_t stage = 0; stage < 2; ++stage) {
+        VkPipelineExecutableInfoKHR executable{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        executable.pipeline = pipeline;
+        executable.executableIndex = stage;
+        count = 77;
+        OK(f.vkGetPipelineExecutableStatisticsKHR(device, &executable, &count, nullptr));
+        CHECK(count == 3);
+        VkPipelineExecutableStatisticKHR statistics[3] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR},
+            {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR},
+            {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR}};
+        OK(f.vkGetPipelineExecutableStatisticsKHR(device, &executable, &count, statistics));
+        CHECK(count == 3);
+        static const char *const labels[3] = {"Register count", "Code size", "Local memory size"};
+        const uint64_t values[3] = {wanted.stage[stage].gprs, wanted.stage[stage].code.size(),
+            wanted.stage[stage].local_bytes};
+        for (int i = 0; i < 3; ++i)
+            CHECK(!std::strcmp(statistics[i].name, labels[i]) &&
+                statistics[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR &&
+                statistics[i].value.u64 == values[i]);
+        count = 77;
+        OK(f.vkGetPipelineExecutableInternalRepresentationsKHR(device, &executable, &count,
+            nullptr));
+        CHECK(count == 1);
+        VkPipelineExecutableInternalRepresentationKHR representation{
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR};
+        OK(f.vkGetPipelineExecutableInternalRepresentationsKHR(device, &executable, &count,
+            &representation));
+        CHECK(count == 1 && !representation.isText &&
+            representation.dataSize == wanted.stage[stage].code.size());
+        std::vector<unsigned char> code(representation.dataSize);
+        representation.pData = code.data();
+        OK(f.vkGetPipelineExecutableInternalRepresentationsKHR(device, &executable, &count,
+            &representation));
+        CHECK(count == 1 && representation.dataSize == code.size() &&
+            code == wanted.stage[stage].code);
+        seen.stage[stage] = {static_cast<uint32_t>(statistics[0].value.u64),
+            static_cast<uint32_t>(statistics[2].value.u64), code};
+    }
+    return seen;
+}
+
+static unsigned programs_checked;
+
+// Submitted draw i referenced exactly the executables the queries returned for
+// the pipeline wanted[i], with the sizes and register counts in its packet.
+static void check_programs(const std::vector<const CompiledPair *> &wanted, int line)
+{
+    if (fixture::programs.size() != wanted.size()) {
+        std::printf("FAIL line %d: %u programs seen, %u wanted\n", line,
+            static_cast<unsigned>(fixture::programs.size()),
+            static_cast<unsigned>(wanted.size()));
+        std::exit(1);
+    }
+    for (size_t i = 0; i < wanted.size(); ++i)
+        for (int stage = 0; stage < 2; ++stage) {
+            const fixture::SeenProgram &seen = fixture::programs[i];
+            const Compiled &want = wanted[i]->stage[stage];
+            if (seen.bytes[stage] != want.code.size() || seen.gprs[stage] != want.gprs ||
+                seen.code[stage] != want.code) {
+                std::printf("FAIL line %d: draw %u stage %d: packet has %u bytes and %u GPRs, "
+                    "inspection %u and %u; code %s\n", line, static_cast<unsigned>(i), stage,
+                    seen.bytes[stage], seen.gprs[stage],
+                    static_cast<unsigned>(want.code.size()), want.gprs,
+                    seen.code[stage] == want.code ? "equal" : "differs");
+                std::exit(1);
+            }
+            ++programs_checked;
+        }
+}
+#define PROGRAMS(...) check_programs(__VA_ARGS__, __LINE__)
+
+static void run_joint(HMODULE compiler, bool reversed)
+{
+    const size_t allocations_before = fixture::allocations.size();
+    const VkDevice saved = device;
+    const VkQueue saved_queue = queue;
+    device = create_joint_device(reversed);
+    CHECK(load_device_functions(device));
+    vkGetDeviceQueue(device, family, 0, &queue);
+    IntrospectionFunctions f;
+#define LOAD(name) f.name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
+    CHECK(f.name);
+    INTROSPECTION_FUNCTIONS(LOAD)
+#undef LOAD
+
+    Scene scene;
+    create_scene(scene); // scene.pipeline: no capture flags
+
+    const std::vector<uint32_t> vertex_words = read_words("vertex.spv");
+    const std::vector<uint32_t> fragment_words = read_words("fragment.spv");
+    const std::vector<uint32_t> quarter_words = quarter_fragment(fragment_words);
+    const CompiledPair expected_a = compile_pair(compiler, vertex_words, fragment_words);
+    const CompiledPair expected_b = compile_pair(compiler, vertex_words, quarter_words);
+    // The two pipelines must be tellable apart in a submitted draw.
+    CHECK(expected_a.stage[1].code != expected_b.stage[1].code);
+
+    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module_info.codeSize = quarter_words.size() * 4;
+    module_info.pCode = quarter_words.data();
+    VkShaderModule quarter = VK_NULL_HANDLE;
+    OK(vkCreateShaderModule(device, &module_info, nullptr, &quarter));
+    const Uuid vertex_id = module_identifier(f, scene.vertex, vertex_words);
+    const Uuid fragment_id = module_identifier(f, scene.fragment, fragment_words);
+    const Uuid quarter_id = module_identifier(f, quarter, quarter_words);
+    CHECK(vertex_id != fragment_id && vertex_id != quarter_id && fragment_id != quarter_id);
+
+    const VkPipelineCreateFlags capture = VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+        VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    const VkPipelineCreateFlags forbidden = capture |
+        VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    const auto poison = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(0x5a5a5a58));
+    // Cache control on the same device, with capturing pipelines. A forbidden
+    // compile with early return stops the batch after the first pipeline.
+    VkPipeline a = VK_NULL_HANDLE;
+    create_pipeline(scene, scene.fragment, scene.layout,
+        [&](const VkGraphicsPipelineCreateInfo &base) {
+            VkGraphicsPipelineCreateInfo infos[3] = {base, base, base};
+            infos[0].flags = infos[2].flags = capture;
+            infos[1].flags = forbidden | VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
+            VkPipeline out[3] = {poison, poison, poison};
+            const size_t live = fixture::allocations.size();
+            CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 3, infos, nullptr, out) ==
+                VK_PIPELINE_COMPILE_REQUIRED);
+            CHECK(out[0] && out[0] != poison && !out[1] && !out[2]);
+            CHECK(fixture::allocations.size() == live + 2); // one pipeline's two programs
+            a = out[0];
+        });
+    // Without early return the batch goes on.
+    VkPipeline b = VK_NULL_HANDLE;
+    create_pipeline(scene, quarter, scene.layout,
+        [&](const VkGraphicsPipelineCreateInfo &base) {
+            VkGraphicsPipelineCreateInfo infos[2] = {base, base};
+            infos[0].flags = forbidden;
+            infos[1].flags = capture;
+            VkPipeline out[2] = {poison, poison};
+            const size_t live = fixture::allocations.size();
+            CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 2, infos, nullptr, out) ==
+                VK_PIPELINE_COMPILE_REQUIRED);
+            CHECK(!out[0] && out[1] && out[1] != poison);
+            CHECK(fixture::allocations.size() == live + 2);
+            b = out[1];
+        });
+    // The pipelines and their captured code outlive the module.
+    vkDestroyShaderModule(device, quarter, nullptr);
+
+    const CompiledPair seen_a = inspect(f, a, expected_a);
+    const CompiledPair seen_b = inspect(f, b, expected_b);
+    const Uuid id_a = pipeline_identifier(f, a), id_b = pipeline_identifier(f, b);
+    CHECK(id_a != id_b);
+    // Capture flags are not part of the identifier.
+    CHECK(pipeline_identifier(f, scene.pipeline) == id_a);
+
+    const auto begin = [&](VkPipeline pipeline, VkIndexType type = VK_INDEX_TYPE_UINT16) {
+        begin_commands(scene);
+        begin_pass(scene);
+        bind(scene, type);
+        vkCmdBindPipeline(scene.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    };
+    const auto finish = [&] {
+        vkCmdEndRenderPass(scene.cmd);
+        end_commands(scene);
+        submit(scene);
+    };
+
+    // Stride 20 over VkMultiDrawInfoEXT. The array is read while recording;
+    // what its gaps and later contents hold would draw rectangle 11.
+    uint32_t array[5 * 3];
+    for (int i = 0; i < 14; ++i) array[i] = i % 2 ? 6 : 66;
+    const int sparse[] = {1, 4, 6};
+    for (int i = 0; i < 3; ++i) {
+        array[i * 5] = sparse[i] * 6;
+        array[i * 5 + 1] = 6;
+    }
+    begin(a);
+    vkCmdDrawMultiEXT(scene.cmd, 3, reinterpret_cast<const VkMultiDrawInfoEXT *>(array),
+        1, 0, 20);
+    for (int i = 0; i < 14; ++i) array[i] = i % 2 ? 6 : 66;
+    finish();
+    IMAGE(tiles({1, 4, 6}), "capture pipeline, multi draw, stride 20");
+    PACKETS({{6, 6, 1, 0, 0}, {24, 6, 1, 0, 0}, {36, 6, 1, 0, 0}});
+    PROGRAMS({&seen_a, &seen_a, &seen_a});
+
+    // Two instances, a zero vertex count, drawCount 0 and instanceCount 0.
+    const VkMultiDrawInfoEXT packed[3] = {{9 * 6, 6}, {5 * 6, 0}, {2 * 6, 12}};
+    const VkMultiDrawInfoEXT hidden[1] = {{66, 6}};
+    begin(a);
+    vkCmdDrawMultiEXT(scene.cmd, 3, packed, 2, 0, sizeof(packed[0]));
+    vkCmdDrawMultiEXT(scene.cmd, 0, hidden, 1, 0, sizeof(hidden[0]));
+    vkCmdDrawMultiEXT(scene.cmd, 1, hidden, 0, 0, sizeof(hidden[0]));
+    finish();
+    IMAGE(tiles({9, 2, 3}), "capture pipeline, packed multi draw");
+    PACKETS({{54, 6, 2, 0, 0}, {12, 12, 2, 0, 0}});
+    PROGRAMS({&seen_a, &seen_a});
+
+    for (VkIndexType type : {VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32}) {
+        const uint32_t element = type == VK_INDEX_TYPE_UINT16 ? 2u : 4u;
+        VkMultiDrawIndexedInfoEXT each[3] = {{0, 6, 2 * 6}, {12, 6, 3 * 6}, {54, 6, -8 * 6}};
+        begin(a, type);
+        vkCmdDrawMultiIndexedEXT(scene.cmd, 3, each, 1, 0, sizeof(each[0]), nullptr);
+        std::memset(each, 0, sizeof(each));
+        finish();
+        IMAGE(tiles({2, 5, 1}), "capture pipeline, indexed multi draw, element offsets");
+        PACKETS({{0, 6, 1, element, 12}, {12, 6, 1, element, 18}, {54, 6, 1, element, -48}});
+        PROGRAMS({&seen_a, &seen_a, &seen_a});
+
+        // pVertexOffset replaces the elements' offsets.
+        const VkMultiDrawIndexedInfoEXT replaced[2] = {{0, 6, 30}, {4 * 6, 6, 30}};
+        int32_t shift = 2 * 6;
+        begin(a, type);
+        vkCmdDrawMultiIndexedEXT(scene.cmd, 2, replaced, 1, 0, sizeof(replaced[0]), &shift);
+        shift = 0;
+        finish();
+        IMAGE(tiles({2, 6}), "capture pipeline, indexed multi draw, shared offset");
+        PACKETS({{0, 6, 1, element, 12}, {24, 6, 1, element, 12}});
+        PROGRAMS({&seen_a, &seen_a});
+    }
+
+    // Rebinding between multi draws: each packet carries the pipeline bound
+    // when it was recorded. No image: the fake GPU does not run b's shader.
+    const VkMultiDrawInfoEXT first_two[2] = {{0, 6}, {6, 6}};
+    const VkMultiDrawIndexedInfoEXT three[3] = {{12, 6, 0}, {18, 6, 0}, {24, 6, 0}};
+    const VkMultiDrawInfoEXT last[1] = {{30, 6}};
+    begin(a);
+    vkCmdDrawMultiEXT(scene.cmd, 2, first_two, 1, 0, sizeof(first_two[0]));
+    vkCmdBindPipeline(scene.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b);
+    vkCmdDrawMultiIndexedEXT(scene.cmd, 3, three, 1, 0, sizeof(three[0]), nullptr);
+    vkCmdBindPipeline(scene.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, a);
+    vkCmdDrawMultiEXT(scene.cmd, 1, last, 1, 0, sizeof(last[0]));
+    finish();
+    PACKETS({{0, 6, 1, 0, 0}, {6, 6, 1, 0, 0}, {12, 6, 1, 2, 0}, {18, 6, 1, 2, 0},
+        {24, 6, 1, 2, 0}, {30, 6, 1, 0, 0}});
+    PROGRAMS({&seen_a, &seen_a, &seen_b, &seen_b, &seen_b, &seen_a});
+
+    // Submissions change nothing the queries report.
+    inspect(f, a, expected_a);
+    inspect(f, b, expected_b);
+    CHECK(pipeline_identifier(f, a) == id_a && pipeline_identifier(f, b) == id_b);
+
+    OK(vkDeviceWaitIdle(device));
+    vkDestroyPipeline(device, a, nullptr);
+    vkDestroyPipeline(device, b, nullptr);
+    destroy_scene(scene);
+    vkDestroyDevice(device, nullptr);
+    CHECK(fixture::allocations.size() == allocations_before);
+    device = saved;
+    queue = saved_queue;
+    CHECK(load_device_functions(device));
+}
+
+static void test_multi_introspection(const char *compiler_path)
+{
+    const HMODULE compiler = LoadLibraryA(compiler_path);
+    CHECK(compiler);
+    check_joint_support();
+    for (const bool reversed : {false, true}) run_joint(compiler, reversed);
+    FreeLibrary(compiler);
+    std::printf("PASS multi-introspection: 2 devices, %u submitted shader programs equal to "
+        "the inspected code\n", programs_checked);
+}
+#undef PROGRAMS
+#undef INTROSPECTION_FUNCTIONS
+#endif
+
 // An instance created on the driver's own entry points, with no loader.
 static VkInstance make_driver_instance(PFN_vkGetInstanceProcAddr driver, bool properties2)
 {
@@ -2944,6 +3486,9 @@ int main(int argc, char **argv)
     bool expect_no_multi_draw = false;
     const char *only = nullptr;
     std::vector<const char *> paths;
+#ifdef OSVGPU_DRAW_INDIRECT_FIXTURE
+    const char *compiler_path = nullptr;
+#endif
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--require-graphics")) require_graphics = true;
         else if (!std::strcmp(argv[i], "--expect-no-multi-draw")) expect_no_multi_draw = true;
@@ -2951,6 +3496,7 @@ int main(int argc, char **argv)
         else if (!std::strncmp(argv[i], "--only=", 7)) only = argv[i] + 7;
 #ifdef OSVGPU_DRAW_INDIRECT_FIXTURE
         else if (!std::strncmp(argv[i], "--profile=", 10)) fixture::profile = argv[i] + 10;
+        else if (!std::strncmp(argv[i], "--compiler=", 11)) compiler_path = argv[i] + 11;
 #endif
         else paths.push_back(argv[i]);
     }
@@ -3064,6 +3610,13 @@ int main(int argc, char **argv)
         if (compute_queue) { test_order_compute(scene); ++groups; }
         else std::printf("SKIP order-compute: no compute queue\n");
     }
+#ifdef OSVGPU_DRAW_INDIRECT_FIXTURE
+    if (wants("multi-introspection") && (compiler_path || only)) {
+        CHECK(compiler_path);
+        test_multi_introspection(compiler_path);
+        ++groups;
+    }
+#endif
     CHECK(groups);
     OK(vkDeviceWaitIdle(device));
     destroy_buffer(scene.parameters);
