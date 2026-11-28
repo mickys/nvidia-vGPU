@@ -1,3 +1,7 @@
+# Vulkan D16 depth attachment qualification
+
+Code commit `0a49c2ce`. Signed internal-switch trials exercised the scoped D16 attachment modes; offline fixtures cover alias agreement and private packet paths. See evidence.html#vulkan-d16-0a49c2ce. No promotion is made for indexed depth draws, secondary execution, depth image transfer clears, bias or bounds.
+
 ## WDDM · restore stock fixture tests (offline)
 
 Code commit: `609e12abe70d7a203f5d6ce1060ed706dae763bf` · 2026-11-28T03:20:11+02:00. Approved patch SHA-256: `7fdf545d7d75a0cac605f0c6e27431539bc712b830644db0f85d74f1eaf94f8b`; independent review F06-05 approved.
