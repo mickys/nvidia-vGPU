@@ -691,12 +691,31 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     const VkRenderPassBeginInfo *info, VkSubpassContents contents)
 {
     if (!command_buffer_recording(buffer)) return;
-    if (!graphics_enabled(buffer->owner) || buffer->graphics_target || !info || !skip_create_info_chain(info->pNext) ||
+    if (!graphics_enabled(buffer->owner) || buffer->graphics_target || !info ||
         info->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO ||
         contents != VK_SUBPASS_CONTENTS_INLINE) {
         buffer->bad_command = true;
         return;
     }
+    VkRenderPassBeginInfo effective = *info;
+    const VkResult chain_result = walk_create_info_chain(info->pNext,
+        [&](const VkBaseInStructure &node) {
+            if (osvgpu_device_api_version < VK_API_VERSION_1_1 ||
+                node.sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO)
+                return VK_SUCCESS;
+            const auto &group = reinterpret_cast<const VkDeviceGroupRenderPassBeginInfo &>(node);
+            if (group.deviceMask != 1 || group.deviceRenderAreaCount > 1 ||
+                (group.deviceRenderAreaCount && !group.pDeviceRenderAreas))
+                return VK_ERROR_VALIDATION_FAILED;
+            if (group.deviceRenderAreaCount)
+                effective.renderArea = group.pDeviceRenderAreas[0];
+            return VK_SUCCESS;
+        });
+    if (chain_result != VK_SUCCESS) {
+        buffer->bad_command = true;
+        return;
+    }
+    info = &effective;
     const bool attachment_work = attachment_work_enabled(buffer->owner);
     VkAttachmentDescription attachment{}, depth_attachment{};
     VkImage depth_image = VK_NULL_HANDLE;
