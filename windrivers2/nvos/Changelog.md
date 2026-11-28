@@ -1,3 +1,7 @@
+## Vulkan · Test Vulkan indirect dispatch through private Submit2
+
+Code commit `31a7f8cd`. Patch SHA-256 `61239195a7fe2af337b907dca01102fd6f63cf97d842561e57a17f1672752dcb`. All eight adapter and gate combinations passed the integrated offline fixture. The fixture exercises indirect dispatch through private Submit2 exports, ordered writes, resource retention, and refusal of descriptor-bearing dispatch in the timeline-deferred queue. It changes tests only. Public Submit2 entry points and native execution remain unverified. See evidence.html#vulkan-indirect-dispatch-submit2-31a7f8cd.
+
 ## Vulkan · Implement private Vulkan synchronization2 barrier recording (G02)
 
 Code commit `bf4e3cfe`. Patch SHA-256 `6f7db71505c97624b1b94b8585b5056cd3fb2cac2f055d549d70bb738e7e72b1`. The private synchronization2 fixture covers adapter-aware stage and access validation, atomic barrier recording, image-layout ordering and queue submission. The combined-tree Wine replay passed. Public synchronization2 and Submit2 entry points remain gated, and native execution remains unverified. See evidence.html#vulkan-sync2-barrier-bf4e3cfe.
