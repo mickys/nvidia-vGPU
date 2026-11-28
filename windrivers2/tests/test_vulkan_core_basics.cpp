@@ -191,6 +191,22 @@ VkInstanceCreateInfo instance_info(const VkApplicationInfo *app,
 
 // Entry points of the ICD itself. The loader implements or filters most of
 // these, so the driver's own behaviour is only visible without it.
+// The loader-driver interface version exchange, on the driver DLL itself.
+void negotiation_checks(HMODULE icd)
+{
+    section("icd-negotiation");
+    const char *name = "vk_icdNegotiateLoaderICDInterfaceVersion";
+    auto negotiate = export_of<PFN_vkNegotiateLoaderICDInterfaceVersion>(icd, name);
+    NEED(name, negotiate);
+    CHECK(name, negotiate(nullptr) == VK_ERROR_INCOMPATIBLE_DRIVER);
+    uint32_t value = 5;
+    CHECK(name, negotiate(&value) == VK_ERROR_INCOMPATIBLE_DRIVER && value == 5);
+    for (uint32_t offer : {6u, 7u, 100u}) {
+        value = offer;
+        CHECK(name, negotiate(&value) == VK_SUCCESS && value == (offer > 7 ? 7 : offer));
+    }
+}
+
 void direct_global_checks()
 {
     section("icd-global");
@@ -279,8 +295,11 @@ struct Instance {
 // Vulkan requires robustBufferAccess to be VK_TRUE. This driver reports
 // VK_FALSE and has no shader path that bounds-checks buffer accesses, so this
 // is a recorded defect: neither value is asserted. Every other feature is
-// optional, and the driver supports none of them.
-void check_features(const char *command, const VkPhysicalDeviceFeatures &features)
+// optional. A transfer-only device supports none of them; a device with a
+// graphics queue may offer the two its draw commands implement,
+// multiDrawIndirect and fillModeNonSolid, which depend on the miniport.
+void check_features(const char *command, const VkPhysicalDeviceFeatures &features,
+    VkQueueFlags queue_flags)
 {
     constexpr size_t count = sizeof(features) / sizeof(VkBool32);
     static_assert(offsetof(VkPhysicalDeviceFeatures, robustBufferAccess) == 0, "first member");
@@ -289,7 +308,11 @@ void check_features(const char *command, const VkPhysicalDeviceFeatures &feature
     unsigned unwritten = 0, unsupported = 0;
     for (size_t i = 0; i < count; ++i) {
         if (values[i] != VK_TRUE && values[i] != VK_FALSE) ++unwritten;
-        if (i && values[i] != VK_FALSE) ++unsupported;
+        const size_t at = i * sizeof(VkBool32);
+        const bool graphics_feature = (queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
+            (at == offsetof(VkPhysicalDeviceFeatures, multiDrawIndirect) ||
+             at == offsetof(VkPhysicalDeviceFeatures, fillModeNonSolid));
+        if (i && values[i] != VK_FALSE && !graphics_feature) ++unsupported;
     }
     check(command, !unwritten, "every feature written", __LINE__);
     check(command, !unsupported, "optional features reported unsupported", __LINE__);
@@ -375,7 +398,6 @@ void instance_and_physical_checks(Instance &instance)
     VkPhysicalDeviceFeatures features;
     std::memset(&features, 0xa5, sizeof(features));
     GetPhysicalDeviceFeatures(instance.physical, &features);
-    check_features("vkGetPhysicalDeviceFeatures", features);
 
     const char *queues_name = "vkGetPhysicalDeviceQueueFamilyProperties";
     INST(GetPhysicalDeviceQueueFamilyProperties);
@@ -392,6 +414,7 @@ void instance_and_physical_checks(Instance &instance)
     for (const auto &family : queue_families) instance.queue_flags |= family.queueFlags;
     say("queue-family families=%u flags=0x%x count=%u\n", families,
         queue_families[0].queueFlags, queue_families[0].queueCount);
+    check_features("vkGetPhysicalDeviceFeatures", features, instance.queue_flags);
     uint32_t no_capacity = 0;
     VkQueueFamilyProperties guard{};
     GetPhysicalDeviceQueueFamilyProperties(instance.physical, &no_capacity, &guard);
@@ -432,7 +455,7 @@ void instance_and_physical_checks(Instance &instance)
     CHECK("vkGetPhysicalDeviceFeatures2KHR",
         features2.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 && !features2.pNext &&
         !std::memcmp(&features2.features, &features, sizeof(features)));
-    check_features("vkGetPhysicalDeviceFeatures2KHR", features2.features);
+    check_features("vkGetPhysicalDeviceFeatures2KHR", features2.features, instance.queue_flags);
 
     INST(GetPhysicalDeviceProperties2KHR);
     NEED("vkGetPhysicalDeviceProperties2KHR", GetPhysicalDeviceProperties2KHR);
@@ -597,6 +620,15 @@ void direct_query_checks(VkInstance instance, VkPhysicalDevice physical)
     VkPhysicalDeviceProperties base{};
     properties(physical, &base);
 
+    auto core_queues = proc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(icd_gipa, instance,
+        "vkGetPhysicalDeviceQueueFamilyProperties");
+    NEED("vkGetPhysicalDeviceQueueFamilyProperties", core_queues);
+    uint32_t core_families = 1;
+    VkQueueFamilyProperties core_family{};
+    core_queues(physical, &core_families, &core_family);
+    NEED("vkGetPhysicalDeviceQueueFamilyProperties", core_families == 1 &&
+        (core_family.queueFlags & VK_QUEUE_TRANSFER_BIT));
+
     const char *features_name = "vkGetPhysicalDeviceFeatures2KHR";
     auto features2 = proc<PFN_vkGetPhysicalDeviceFeatures2KHR>(icd_gipa, instance, features_name);
     NEED(features_name, features2);
@@ -605,7 +637,7 @@ void direct_query_checks(VkInstance instance, VkPhysicalDevice physical)
     features2(physical, &features);
     CHECK(features_name, features.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
         !features.pNext);
-    check_features(features_name, features.features);
+    check_features(features_name, features.features, core_family.queueFlags);
 
     const char *properties_name = "vkGetPhysicalDeviceProperties2KHR";
     auto properties2 = proc<PFN_vkGetPhysicalDeviceProperties2KHR>(icd_gipa, instance, properties_name);
@@ -627,7 +659,7 @@ void direct_query_checks(VkInstance instance, VkPhysicalDevice physical)
     queues2(physical, &families, &family);
     CHECK(queues_name, families == 1 &&
         family.sType == VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2 &&
-        family.queueFamilyProperties.queueFlags == VK_QUEUE_TRANSFER_BIT &&
+        family.queueFamilyProperties.queueFlags == core_family.queueFlags &&
         family.queueFamilyProperties.queueCount == 1);
 
     const char *groups_name = "vkEnumeratePhysicalDeviceGroupsKHR";
@@ -1014,10 +1046,24 @@ void host_barrier(const Commands &vk, VkCommandBuffer buffer)
         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+// Every copy of an earlier command, in this or an earlier command buffer or
+// batch, finishes and is visible before the transfers that follow. Submission
+// order alone gives no such memory dependency, so each command buffer that
+// copies starts with this barrier.
+void transfer_barrier(const Commands &vk, VkCommandBuffer buffer)
+{
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk.CmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
 void record_copy(const Commands &vk, VkCommandBuffer buffer, const Buffer &source,
     const Buffer &destination)
 {
     const VkBufferCopy whole{0, 0, buffer_bytes};
+    transfer_barrier(vk, buffer);
     vk.CmdCopyBuffer(buffer, source.handle, destination.handle, 1, &whole);
     host_barrier(vk, buffer);
 }
@@ -1212,10 +1258,12 @@ void submit_checks(const Instance &instance, const Device &device, const Command
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     const VkBufferCopy whole{0, 0, buffer_bytes};
     NEED("vkBeginCommandBuffer", vk.BeginCommandBuffer(commands[0], &begin) == VK_SUCCESS);
+    transfer_barrier(vk, commands[0]);
     vk.CmdCopyBuffer(commands[0], a.handle, b.handle, 1, &whole);
     host_barrier(vk, commands[0]);
     NEED("vkEndCommandBuffer", vk.EndCommandBuffer(commands[0]) == VK_SUCCESS);
     NEED("vkBeginCommandBuffer", vk.BeginCommandBuffer(commands[1], &begin) == VK_SUCCESS);
+    transfer_barrier(vk, commands[1]);
     vk.CmdCopyBuffer(commands[1], b.handle, c.handle, 1, &whole);
     host_barrier(vk, commands[1]);
     NEED("vkEndCommandBuffer", vk.EndCommandBuffer(commands[1]) == VK_SUCCESS);
@@ -1306,6 +1354,119 @@ void submit_checks(const Instance &instance, const Device &device, const Command
     destroy_buffer(device, vk, c);
 }
 
+// Empty command buffers, empty batches, and vkFreeCommandBuffers arrays with
+// null elements, each followed by a byte check of what the queue did.
+void empty_work_and_free_array_checks(const Instance &instance, const Device &device,
+    const Commands &vk)
+{
+    section("empty-work-free-array");
+    Buffer a = make_buffer(instance, device, vk), b = make_buffer(instance, device, vk),
+        c = make_buffer(instance, device, vk);
+    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    NEED("vkCreateFence", vk.CreateFence(device.handle, &fence_info, nullptr, &fence) == VK_SUCCESS);
+    Allocator allocator;
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPool pool = VK_NULL_HANDLE;
+    NEED("vkCreateCommandPool", vk.CreateCommandPool(device.handle, &pool_info,
+        &allocator.callbacks, &pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = pool;
+    allocate.commandBufferCount = 3;
+    VkCommandBuffer commands[3]{};
+    NEED("vkAllocateCommandBuffers",
+        vk.AllocateCommandBuffers(device.handle, &allocate, commands) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    const VkBufferCopy whole{0, 0, buffer_bytes};
+    const auto record = [&](VkCommandBuffer command, const Buffer *from, const Buffer *to) {
+        CHECK("vkBeginCommandBuffer", vk.BeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        if (from) {
+            transfer_barrier(vk, command);
+            vk.CmdCopyBuffer(command, from->handle, to->handle, 1, &whole);
+            host_barrier(vk, command);
+        }
+        CHECK("vkEndCommandBuffer", vk.EndCommandBuffer(command) == VK_SUCCESS);
+    };
+    const auto prepare = [&](uint32_t seed) {
+        fill_pattern(a.data, seed);
+        std::memset(b.data, 0, buffer_bytes);
+        std::memset(c.data, 0x5a, buffer_bytes);
+    };
+
+    // A recording with no command is valid and does nothing when submitted.
+    record(commands[0], nullptr, nullptr);
+    record(commands[1], &a, &b);
+    record(commands[2], &b, &c);
+    prepare(3000);
+    VkSubmitInfo empty[2]{{VK_STRUCTURE_TYPE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SUBMIT_INFO}};
+    empty[1].commandBufferCount = 1;
+    empty[1].pCommandBuffers = &commands[0];
+    CHECK("vkQueueSubmit", vk.QueueSubmit(device.queue, 2, empty, fence) == VK_SUCCESS &&
+        vk.WaitForFences(device.handle, 1, &fence, VK_TRUE, 10000000000ull) == VK_SUCCESS &&
+        vk.ResetFences(device.handle, 1, &fence) == VK_SUCCESS);
+    CHECK("vkQueueSubmit", untouched_bytes(c, 0x5a) && !b.data[0] &&
+        !std::memcmp(b.data, b.data + 1, buffer_bytes - 1));
+    // Two chained copies with empty batches and the empty buffer around them.
+    VkSubmitInfo around[5]{};
+    for (auto &batch : around) batch.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    for (uint32_t i : {1u, 2u, 3u}) around[i].commandBufferCount = 1;
+    around[1].pCommandBuffers = &commands[1];
+    around[2].pCommandBuffers = &commands[0];
+    around[3].pCommandBuffers = &commands[2];
+    CHECK("vkQueueSubmit", vk.QueueSubmit(device.queue, 5, around, fence) == VK_SUCCESS &&
+        vk.WaitForFences(device.handle, 1, &fence, VK_TRUE, 10000000000ull) == VK_SUCCESS &&
+        vk.ResetFences(device.handle, 1, &fence) == VK_SUCCESS);
+    CHECK("vkQueueSubmit", !std::memcmp(b.data, a.data, buffer_bytes) &&
+        !std::memcmp(c.data, a.data, buffer_bytes));
+    // After a reset, an empty recording replays nothing of the old one.
+    CHECK("vkResetCommandPool", vk.ResetCommandPool(device.handle, pool, 0) == VK_SUCCESS);
+    record(commands[2], nullptr, nullptr);
+    prepare(3001);
+    CHECK("vkQueueSubmit", submit_and_wait(device, vk, fence, 1, &commands[2]));
+    CHECK("vkQueueSubmit", untouched_bytes(c, 0x5a));
+
+    // An array of null handles frees nothing: a recording stays open.
+    CHECK("vkResetCommandPool", vk.ResetCommandPool(device.handle, pool, 0) == VK_SUCCESS);
+    prepare(3002);
+    CHECK("vkBeginCommandBuffer", vk.BeginCommandBuffer(commands[0], &begin) == VK_SUCCESS);
+    transfer_barrier(vk, commands[0]);
+    vk.CmdCopyBuffer(commands[0], a.handle, b.handle, 1, &whole);
+    const VkCommandBuffer nulls[3]{};
+    const long before = allocator.live;
+    vk.FreeCommandBuffers(device.handle, pool, 3, nulls);
+    CHECK("vkFreeCommandBuffers", allocator.live == before);
+    vk.CmdCopyBuffer(commands[0], a.handle, c.handle, 1, &whole);
+    host_barrier(vk, commands[0]);
+    CHECK("vkEndCommandBuffer", vk.EndCommandBuffer(commands[0]) == VK_SUCCESS);
+    CHECK("vkFreeCommandBuffers", submit_and_wait(device, vk, fence, 1, &commands[0]));
+    CHECK("vkFreeCommandBuffers", !std::memcmp(b.data, a.data, buffer_bytes) &&
+        !std::memcmp(c.data, a.data, buffer_bytes));
+    // The live handle at each position; a new buffer then records and runs.
+    allocate.commandBufferCount = 1;
+    for (uint32_t position = 0; position < 3; ++position) {
+        VkCommandBuffer freed[3]{};
+        freed[position] = commands[position];
+        const long held = allocator.live;
+        vk.FreeCommandBuffers(device.handle, pool, 3, freed);
+        CHECK("vkFreeCommandBuffers", allocator.live < held);
+        VkCommandBuffer fresh = VK_NULL_HANDLE;
+        NEED("vkAllocateCommandBuffers",
+            vk.AllocateCommandBuffers(device.handle, &allocate, &fresh) == VK_SUCCESS && fresh);
+        record(fresh, &a, &c);
+        prepare(3010 + position);
+        CHECK("vkFreeCommandBuffers", submit_and_wait(device, vk, fence, 1, &fresh));
+        CHECK("vkFreeCommandBuffers", !std::memcmp(c.data, a.data, buffer_bytes) &&
+            !std::memcmp(b.data, b.data + 1, buffer_bytes - 1) && !b.data[0]);
+        commands[position] = fresh;
+    }
+    vk.DestroyCommandPool(device.handle, pool, &allocator.callbacks);
+    CHECK("vkDestroyCommandPool", allocator.live == 0);
+    vk.DestroyFence(device.handle, fence, nullptr);
+    destroy_buffer(device, vk, a);
+    destroy_buffer(device, vk, b);
+    destroy_buffer(device, vk, c);
+}
+
 void run_native()
 {
     direct_global_checks();
@@ -1377,6 +1538,7 @@ void run_native()
     command_pool_checks(device, vk);
     command_reset_checks(instance, device, vk);
     submit_checks(instance, device, vk);
+    empty_work_and_free_array_checks(instance, device, vk);
     command_pool_thread_checks(device, vk);
     command_pool_lifetime_checks(device, vk);
     CHECK("vkDeviceWaitIdle", vk.DeviceWaitIdle(device.handle) == VK_SUCCESS);
@@ -1458,6 +1620,7 @@ int main(int argc, char **argv)
     if (!icd) { say("cannot load the ICD: %lu\n", GetLastError()); return 2; }
     icd_gipa = export_of<PFN_vkGetInstanceProcAddr>(icd, "vk_icdGetInstanceProcAddr");
     if (!icd_gipa) { std::puts("the ICD has no vk_icdGetInstanceProcAddr"); return 2; }
+    negotiation_checks(icd);
     if (offline) {
         direct_global_checks();
         finish();
