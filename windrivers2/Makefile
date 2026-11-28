@@ -1133,6 +1133,15 @@ $(BUILD)/test_vulkan_depth_clear_native.exe: tests/test_vulkan_depth_clear_nativ
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
+# Behaviour of the installed Khronos loader over the installed driver.
+.PHONY: vulkan-loader-runtime-native-test
+vulkan-loader-runtime-native-test: $(BUILD)/test_vulkan_loader_runtime_native.exe
+
+$(BUILD)/test_vulkan_loader_runtime_native.exe: tests/test_vulkan_loader_runtime_native.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -ladvapi32
+
 # VK_EXT_host_image_copy. Same native runner and fake KMT arrangement as above.
 .PHONY: vulkan-host-image-copy-test
 vulkan-host-image-copy-test: $(BUILD)/test_vulkan_host_image_copy.exe $(BUILD)/test_vulkan_host_image_copy_fixture.exe
