@@ -15,9 +15,10 @@
 // Without a flag this is the check for release driver 357 (transfer only):
 // every extension in the table is absent. --attachment-work (as an extra last
 // argument) is the profile of an adapter with attachment work, whose driver
-// offers VK_EXT_discard_rectangles, VK_EXT_color_write_enable and
-// VK_EXT_extended_dynamic_state3: all three must then be listed. A command in
-// the table is then available if one of the three provides it without a further
+// offers VK_EXT_discard_rectangles, VK_EXT_color_write_enable,
+// VK_EXT_extended_dynamic_state3, VK_KHR_draw_indirect_count, VK_EXT_multi_draw
+// and VK_EXT_conditional_rendering: all six must then be listed. A command in
+// the table is then available if one of these provides it without a further
 // condition (or with a condition whose extension is listed too). An available
 // command must resolve on a device with the listed extensions enabled and
 // through the ICD's instance lookup, and nowhere else. Every other command,
@@ -107,7 +108,8 @@ static unsigned checks, failures;
 // offers beyond the ones the table covers as unsupported.
 static bool attachment_work;
 static const char *const attachment_work_extensions[] = {"VK_EXT_discard_rectangles",
-    "VK_EXT_color_write_enable", "VK_EXT_extended_dynamic_state3"};
+    "VK_EXT_color_write_enable", "VK_EXT_extended_dynamic_state3",
+    "VK_KHR_draw_indirect_count", "VK_EXT_multi_draw", "VK_EXT_conditional_rendering"};
 
 static bool offered(const char *name)
 {

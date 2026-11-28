@@ -406,7 +406,7 @@ struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
 struct osvgpu_descriptor_payload;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end };
 struct osvgpu_pending_staging;
 static constexpr uint32_t osvgpu_max_push_ranges = 6;
 
@@ -416,9 +416,14 @@ struct osvgpu_graphics_push_layout {
     uint32_t count;
 };
 
+struct osvgpu_deferred_read; // vulkan/draw_indirect.inc
 struct VkRecordedCommand {
     VkRecordedCommand *next;
     osvgpu_recorded_command_type type;
+    // Indirect draw or conditional rendering begin; owned by this record.
+    osvgpu_deferred_read *deferred;
+    // Discarded while a conditional rendering predicate says so.
+    bool conditional_applies;
     VkBuffer source, destination;
     VkShaderStageFlags push_stages;
     VkImage image;
@@ -870,6 +875,7 @@ struct VkCommandBuffer_T {
     VkCommandPool pool;
     VkCommandBuffer_T *next;
     bool live, bad_command;
+    uint8_t conditional; // osvgpu_conditional_*, vulkan/draw_indirect.inc
     VkResult recording_error;
     // Atomic because resetting or freeing a secondary invalidates the primaries
     // that refer to it, possibly while another thread owns that primary.
@@ -982,6 +988,8 @@ struct VkDevice_T {
     uint32_t api_version, profile_extensions;
     osvgpu_profile_features features; // vulkan/recording_profile.inc
 #endif
+    uint32_t draw_extensions; // osvgpu_draw_ext_*, vulkan/draw_extensions.inc
+    uint32_t draw_features;   // osvgpu_draw_feature_* the application enabled
     SRWLOCK sync_lock;
     CONDITION_VARIABLE sync_changed;
     // Command registry lock. Creating and destroying command pools does not
@@ -1252,6 +1260,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->descriptor_buffer_offsets);
         free_command_storage(buffer->pool, command->push_descriptor_writes);
         free_command_storage(buffer->pool, command->push_descriptor_payloads);
+        free_command_storage(buffer->pool, command->deferred);
         command->~VkRecordedCommand();
         free_command_storage(buffer->pool, command);
         command = next;
@@ -1264,6 +1273,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     buffer->graphics_drew = false;
     buffer->query_pool = VK_NULL_HANDLE;
     buffer->query_saw_work = false;
+    buffer->conditional = 0;
 }
 
 static bool command_buffer_recording(VkCommandBuffer buffer);
@@ -3452,9 +3462,13 @@ extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_set_discovery_backend(
 
 // Loaders resolve these core commands when creating an instance. An application
 // cannot reach them with a valid handle until enumeration publishes a device.
-static VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice, VkPhysicalDeviceFeatures *out)
+static void osvgpu_draw_features(VkPhysicalDevice, VkPhysicalDeviceFeatures *);
+static bool osvgpu_draw_capable(VkPhysicalDevice);
+
+static VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures *out)
 {
     *out = {};
+    osvgpu_draw_features(physical, out);
 }
 
 // Bounds on render pass and framebuffer objects (vulkan/render_pass.inc).
@@ -3492,6 +3506,8 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
     if (physical && physical->instance &&
         owns_physical(physical)) {
         out->apiVersion = osvgpu_device_api_version;
+        // 1 is required where multiDrawIndirect is not offered.
+        out->limits.maxDrawIndirectCount = 1;
 #ifdef OSVGPU_RECORDING_FIXTURE
         // Limits the recording test's valid calls depend on. multiViewport is
         // not offered, so there is one viewport.
@@ -3581,6 +3597,8 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.subPixelPrecisionBits = 4;
             if (physical_graphics_enabled(physical, true))
                 limits.maxDrawIndexedIndexValue = OSVGPU_SPIRV_MAX_INDEX;
+            if (osvgpu_draw_capable(physical))
+                limits.maxDrawIndirectCount = 65535; // osvgpu_max_draw_indirect_count
             const auto extent = graphics_max_extent(physical_graphics_enabled(physical, false, true));
             limits.maxViewports = 1;
             limits.maxViewportDimensions[0] = extent.width;
@@ -3713,6 +3731,8 @@ static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, b
 {
     return (physical_shader_queue_flags(physical, indexed, extended, attachment_work, uniform) & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
+
+#include "vulkan/draw_extensions.inc"
 
 static bool physical_depth_enabled(VkPhysicalDevice physical)
 {
@@ -3933,6 +3953,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
         write_restriction_extension(i, entry);
         list(entry);
     }
+    if (osvgpu_draw_capable(physical))
+        for (const auto &extension : osvgpu_draw_extension_table) {
+            VkExtensionProperties entry{};
+            std::strcpy(entry.extensionName, extension.name);
+            entry.specVersion = extension.spec_version;
+            list(entry);
+        }
 #endif
     if (!out) {
         *count = total;
@@ -5461,7 +5488,10 @@ static bool graphics_enabled(VkDevice device);
 
 static bool wddm_wait_stage_mask_valid(VkDevice device, VkPipelineStageFlags stages)
 {
-    return wait_scope_valid(stages, compute_enabled(device), graphics_enabled(device));
+    // The draw stages the device has are valid beside any valid mask.
+    const VkPipelineStageFlags rest = stages & ~osvgpu_draw_sync_stages(device);
+    if (stages && !rest) return true;
+    return wait_scope_valid(rest, compute_enabled(device), graphics_enabled(device));
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -8057,7 +8087,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0) |
             (device->transfer && device->transfer->backend.spirv_graphics_uniform ?
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0) | (compute_enabled(device) ?
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0))))
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0) |
+            osvgpu_draw_buffer_usage(device))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!round_buffer_requirements(info->size, requirements_size))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -9747,6 +9778,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL reset_command_buffer(VkCommandBuffer buffe
     return VK_SUCCESS;
 }
 
+// The pNext chain of a secondary's inheritance structure. One structure is
+// known, on a device with VK_EXT_conditional_rendering:
+// VkCommandBufferInheritanceConditionalRenderingInfoEXT. Declaring
+// conditionalRenderingEnable VK_FALSE is valid; VK_TRUE needs
+// inheritedConditionalRendering, which is not offered (VUID 01977). A second
+// copy, a loop and, as before, any other structure are refused.
+static bool inheritance_chain_valid(VkDevice device, const void *next)
+{
+    bool seen = false;
+    return walk_create_info_chain(next, [&](const VkBaseInStructure &node) {
+        if (node.sType !=
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT ||
+            !(device->draw_extensions & osvgpu_draw_ext_conditional) || seen ||
+            reinterpret_cast<const VkCommandBufferInheritanceConditionalRenderingInfoEXT &>(
+                node).conditionalRenderingEnable != VK_FALSE)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        seen = true;
+        return VK_SUCCESS;
+    }) == VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffer,
     const VkCommandBufferBeginInfo *info)
 {
@@ -9765,7 +9817,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
         (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
             (!info->pInheritanceInfo ||
              info->pInheritanceInfo->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO ||
-             info->pInheritanceInfo->pNext || info->pInheritanceInfo->occlusionQueryEnable ||
+             !inheritance_chain_valid(buffer->owner, info->pInheritanceInfo->pNext) ||
+             info->pInheritanceInfo->occlusionQueryEnable ||
              info->pInheritanceInfo->queryFlags ||
              info->pInheritanceInfo->pipelineStatistics)) ||
         buffer->state == osvgpu_command_state::recording ||
@@ -10597,7 +10650,7 @@ extern "C" void WINAPI osvgpu_vulkan_test_bind_descriptor_sets2_core(
 static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     uint32_t count, const VkCommandBuffer *secondaries)
 {
-    if (!command_buffer_recording(primary) ||
+    if (!command_buffer_recording(primary) || primary->conditional ||
         primary->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !count || !secondaries) {
         if (primary && primary->state == osvgpu_command_state::recording)
             primary->bad_command = true;
@@ -11504,12 +11557,16 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     const bool compute = recording && compute_enabled(command_buffer->owner);
     const bool graphics = recording && graphics_enabled(command_buffer->owner);
     const bool depth = graphics && command_buffer->owner->transfer->backend.spirv_depth_draw;
-    const auto valid_stages = [compute, graphics, depth](VkPipelineStageFlags stages) {
+    const VkDevice owner = recording ? command_buffer->owner : VK_NULL_HANDLE;
+    const auto valid_stages = [compute, graphics, depth, owner](VkPipelineStageFlags stages) {
+        const VkPipelineStageFlags rest = stages & ~osvgpu_draw_sync_stages(owner);
+        if (stages && !rest) return true;
         return (compute || depth) ?
-            (wait_scope_valid(stages & ~VK_PIPELINE_STAGE_HOST_BIT, compute, graphics) ||
-             stages == VK_PIPELINE_STAGE_HOST_BIT) : valid_transfer_barrier_stage_mask(stages);
+            (wait_scope_valid(rest & ~VK_PIPELINE_STAGE_HOST_BIT, compute, graphics) ||
+             rest == VK_PIPELINE_STAGE_HOST_BIT) : valid_transfer_barrier_stage_mask(rest);
     };
-    const auto valid_access = [compute, graphics, depth](VkAccessFlags access, VkPipelineStageFlags stages) {
+    const auto valid_access = [compute, graphics, depth, owner](VkAccessFlags access, VkPipelineStageFlags stages) {
+        if (!osvgpu_take_draw_access(owner, access, stages)) return false;
         return (compute || depth) ? compute_barrier_access_valid(access, stages, graphics) :
             valid_transfer_barrier_access(access, stages);
     };
@@ -11949,7 +12006,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (in_render_scope(buffer->draw_state)) buffer->bad_command = true;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
-    if (buffer->graphics_target || buffer->query_pool) buffer->bad_command = true;
+    if (buffer->graphics_target || buffer->query_pool || buffer->conditional)
+        buffer->bad_command = true;
     if (!buffer->bad_command && !command_buffer_descriptor_dependencies_live(
             buffer->owner, buffer)) buffer->bad_command = true;
     ReleaseSRWLockShared(&buffer->owner->sync_lock);
@@ -12333,9 +12391,122 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 #include "vulkan/events_queries.inc"
 #include "vulkan/spirv_compute.inc"
 
+// Executes one direct draw. "record" is the recorded command that submission
+// state (uniform resources) refers to; "values" equals it, or is a copy of it
+// that holds the parameters of one indirect draw (vulkan/draw_indirect.inc).
+// The copy keeps every other field, the fragment restriction among them.
+static NTSTATUS submit_graphics_draw(VkDevice device, osvgpu_submission &submission,
+    const VkRecordedCommand *record, const VkRecordedCommand &values)
+{
+    const VkRecordedCommand *command = &values;
+    NTSTATUS status = STATUS_SUCCESS;
+    VkImage image = VK_NULL_HANDLE, depth = VK_NULL_HANDLE;
+    for (auto *pin = submission.resources; pin; pin = pin->next) {
+        if (!pin->image) continue;
+        auto candidate = static_cast<VkImage>(pin->object);
+        if (candidate->graphics_id == command->draw_image_id) image = candidate;
+        if (command->draw_depth_id && candidate->graphics_id == command->draw_depth_id)
+            depth = candidate;
+    }
+    if (!image || (command->draw_depth_id && !depth)) return STATUS_INVALID_HANDLE;
+    if (command->draw_depth_clear) {
+        return osvgpu_submit_wddm_depth_clear(device->transfer->backend, transfer_calls(),
+            depth->storage->allocation, command->draw_depth_value, command->draw_state.scissor);
+    }
+    auto *pipeline = command->pipeline;
+    osvgpu_wddm_spirv_render_pass packet{};
+    packet.draw.state = command->draw_state;
+    if (pipeline) {
+        packet.draw = pipeline->draw_packet;
+        packet.draw.state = command->draw_state;
+        packet.instances = command->draw_instances;
+        const auto extent = image->extent;
+        packet.draw.state.scissor[2] = std::min(packet.draw.state.scissor[2],
+            static_cast<int32_t>(extent.width));
+        packet.draw.state.scissor[3] = std::min(packet.draw.state.scissor[3],
+            static_cast<int32_t>(extent.height));
+        if (!packet.draw.state.scale[0] || !packet.draw.state.scale[1] ||
+            packet.draw.state.scissor[2] <= packet.draw.state.scissor[0] ||
+            packet.draw.state.scissor[3] <= packet.draw.state.scissor[1])
+            packet.draw.state.vertex_count = 0;
+    }
+    const bool attachment_work = attachment_work_enabled(device);
+    if (attachment_work && pipeline && !packet.draw.state.vertex_count) return STATUS_SUCCESS;
+    if (command->draw_fragment.no_coverage) return STATUS_SUCCESS;
+    std::memcpy(packet.rgba, command->draw_clear, sizeof(packet.rgba));
+    auto *uniform = submission.uniform_draws;
+    while (uniform && uniform->command != record) uniform = uniform->next;
+    const bool depth_test = pipeline && pipeline->depth_compare;
+    if (depth_test && packet.draw.state.vertex_count < 3) return STATUS_SUCCESS;
+    // One packet, or with a discard rectangle test one for each box of
+    // the passing part of the scissor. No box passes: nothing is sent.
+    osvgpu_fragment_box boxes[osvgpu_max_fragment_boxes];
+    const auto &fragment = command->draw_fragment;
+    auto *scissor = packet.draw.state.scissor;
+    // The packets write all four channels. Keep a copy of the whole
+    // scissor box when the color mask protects any of them.
+    osvgpu_preserved_channels preserved;
+    if (fragment.preserve_channels && packet.draw.state.vertex_count &&
+        !preserved.save(static_cast<unsigned char *>(image->memory->backing) +
+            image->storage->memory_offset, static_cast<size_t>(image->row_pitch),
+            packet.draw.state.scissor, fragment.preserve_channels))
+        return STATUS_NO_MEMORY;
+    const uint32_t box_count = fragment.discard_enabled ?
+        osvgpu_discard_boxes({scissor[0], scissor[1], scissor[2], scissor[3]},
+            fragment.discard_rectangles, fragment.discard_count,
+            fragment.discard_mode, boxes) : 1;
+    for (uint32_t box = 0; box < box_count && status == STATUS_SUCCESS; ++box) {
+        if (fragment.discard_enabled) {
+            scissor[0] = boxes[box].x0;
+            scissor[1] = boxes[box].y0;
+            scissor[2] = boxes[box].x1;
+            scissor[3] = boxes[box].y1;
+        }
+        if (depth_test) {
+            const uint32_t triangles = packet.draw.state.vertex_count / 3;
+            status = ensure_tiled_color(device, image);
+            if (status != STATUS_SUCCESS) return status;
+            osvgpu_wddm_spirv_depth_draw draw{packet.draw, 1,
+                pipeline->depth_compare, pipeline->depth_write};
+            draw.draw.state.vertex_count = 3;
+            // The private packet admits one triangle. Preserve the draw's
+            // primitive and instance order across its bounded submissions.
+            for (uint32_t instance = 0; instance < packet.instances; ++instance) {
+                for (uint32_t triangle = 0; triangle < triangles; ++triangle) {
+                    draw.draw.state.first_vertex = packet.draw.state.first_vertex + triangle * 3;
+                    status = osvgpu_submit_wddm_depth_draw(device->transfer->backend, transfer_calls(), draw,
+                        image->tiled_color->allocation, pipeline->graphics_storage[0]->allocation,
+                        pipeline->graphics_storage[1]->allocation, command->source->allocation,
+                        depth->storage->allocation, image->storage->allocation,
+                        uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr);
+                    if (status != STATUS_SUCCESS) return status;
+                }
+            }
+            continue;
+        }
+        status = osvgpu_submit_wddm_spirv_render_pass(device->transfer->backend,
+            transfer_calls(), packet, image->storage->allocation,
+            pipeline ? pipeline->graphics_storage[0]->allocation : 0,
+            pipeline ? pipeline->graphics_storage[1]->allocation : 0,
+            pipeline ? command->source->allocation : 0,
+            packet.draw.state.vertex_count && command->draw_indices ? command->draw_indices->allocation : 0,
+            command->draw_index, attachment_work,
+            uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr);
+        fprintf(stderr, "osvgpu graphics: draw NTSTATUS=0x%08lx\n",
+            static_cast<unsigned long>(status));
+    }
+    // After a failed or timed out packet the GPU may still be writing.
+    if (status == STATUS_SUCCESS) preserved.restore();
+    return status;
+}
+
+#include "vulkan/draw_indirect.inc"
+
 static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submission,
     VkCommandBuffer buffer)
 {
+    // A conditional rendering block never crosses a command buffer boundary.
+    bool discard = false;
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
         if (command->type == osvgpu_recorded_command_type::execute) {
             for (uint32_t i = 0; i < command->secondary_count; ++i) {
@@ -12346,6 +12517,13 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             std::memset(buffer->push_constant_stage_valid, 0, sizeof(buffer->push_constant_stage_valid));
             continue;
         }
+        if (command->type == osvgpu_recorded_command_type::conditional_begin ||
+            command->type == osvgpu_recorded_command_type::conditional_end) {
+            discard = command->type == osvgpu_recorded_command_type::conditional_begin &&
+                conditional_discards(*command);
+            continue;
+        }
+        if (command->type == osvgpu_recorded_command_type::dispatch && discard) continue;
         if (command->type == osvgpu_recorded_command_type::push_constants) {
             static const VkShaderStageFlags stage_bits[6] = {
                 VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
@@ -12367,105 +12545,10 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             status = execute_compute_dispatch(device, submission, *command);
         } else if (command->type == osvgpu_recorded_command_type::draw) {
             if (command->draw_layout_transition) continue;
-            VkImage image = VK_NULL_HANDLE, depth = VK_NULL_HANDLE;
-            for (auto *pin = submission.resources; pin; pin = pin->next) {
-                if (!pin->image) continue;
-                auto candidate = static_cast<VkImage>(pin->object);
-                if (candidate->graphics_id == command->draw_image_id) image = candidate;
-                if (command->draw_depth_id && candidate->graphics_id == command->draw_depth_id)
-                    depth = candidate;
-            }
-            if (!image || (command->draw_depth_id && !depth)) return STATUS_INVALID_HANDLE;
-            if (command->draw_depth_clear) {
-                status = osvgpu_submit_wddm_depth_clear(device->transfer->backend, transfer_calls(),
-                    depth->storage->allocation, command->draw_depth_value, command->draw_state.scissor);
-                if (status != STATUS_SUCCESS) return status;
-                continue;
-            }
-            auto *pipeline = command->pipeline;
-            osvgpu_wddm_spirv_render_pass packet{};
-            packet.draw.state = command->draw_state;
-            if (pipeline) {
-                packet.draw = pipeline->draw_packet;
-                packet.draw.state = command->draw_state;
-                packet.instances = command->draw_instances;
-                const auto extent = image->extent;
-                packet.draw.state.scissor[2] = std::min(packet.draw.state.scissor[2],
-                    static_cast<int32_t>(extent.width));
-                packet.draw.state.scissor[3] = std::min(packet.draw.state.scissor[3],
-                    static_cast<int32_t>(extent.height));
-                if (!packet.draw.state.scale[0] || !packet.draw.state.scale[1] ||
-                    packet.draw.state.scissor[2] <= packet.draw.state.scissor[0] ||
-                    packet.draw.state.scissor[3] <= packet.draw.state.scissor[1])
-                    packet.draw.state.vertex_count = 0;
-            }
-            const bool attachment_work = attachment_work_enabled(device);
-            if (attachment_work && pipeline && !packet.draw.state.vertex_count) continue;
-            if (command->draw_fragment.no_coverage) continue;
-            std::memcpy(packet.rgba, command->draw_clear, sizeof(packet.rgba));
-            auto *uniform = submission.uniform_draws;
-            while (uniform && uniform->command != command) uniform = uniform->next;
-            const bool depth_test = pipeline && pipeline->depth_compare;
-            if (depth_test && packet.draw.state.vertex_count < 3) continue;
-            // One packet, or with a discard rectangle test one for each box of
-            // the passing part of the scissor. No box passes: nothing is sent.
-            osvgpu_fragment_box boxes[osvgpu_max_fragment_boxes];
-            const auto &fragment = command->draw_fragment;
-            auto *scissor = packet.draw.state.scissor;
-            // The packets write all four channels. Keep a copy of the whole
-            // scissor box when the color mask protects any of them.
-            osvgpu_preserved_channels preserved;
-            if (fragment.preserve_channels && packet.draw.state.vertex_count &&
-                !preserved.save(static_cast<unsigned char *>(image->memory->backing) +
-                    image->storage->memory_offset, static_cast<size_t>(image->row_pitch),
-                    packet.draw.state.scissor, fragment.preserve_channels))
-                return STATUS_NO_MEMORY;
-            const uint32_t box_count = fragment.discard_enabled ?
-                osvgpu_discard_boxes({scissor[0], scissor[1], scissor[2], scissor[3]},
-                    fragment.discard_rectangles, fragment.discard_count,
-                    fragment.discard_mode, boxes) : 1;
-            for (uint32_t box = 0; box < box_count && status == STATUS_SUCCESS; ++box) {
-                if (fragment.discard_enabled) {
-                    scissor[0] = boxes[box].x0;
-                    scissor[1] = boxes[box].y0;
-                    scissor[2] = boxes[box].x1;
-                    scissor[3] = boxes[box].y1;
-                }
-                if (depth_test) {
-                    const uint32_t triangles = packet.draw.state.vertex_count / 3;
-                    status = ensure_tiled_color(device, image);
-                    if (status != STATUS_SUCCESS) return status;
-                    osvgpu_wddm_spirv_depth_draw draw{packet.draw, 1,
-                        pipeline->depth_compare, pipeline->depth_write};
-                    draw.draw.state.vertex_count = 3;
-                    // The private packet admits one triangle. Preserve the draw's
-                    // primitive and instance order across its bounded submissions.
-                    for (uint32_t instance = 0; instance < packet.instances; ++instance) {
-                        for (uint32_t triangle = 0; triangle < triangles; ++triangle) {
-                            draw.draw.state.first_vertex = packet.draw.state.first_vertex + triangle * 3;
-                            status = osvgpu_submit_wddm_depth_draw(device->transfer->backend, transfer_calls(), draw,
-                                image->tiled_color->allocation, pipeline->graphics_storage[0]->allocation,
-                                pipeline->graphics_storage[1]->allocation, command->source->allocation,
-                                depth->storage->allocation, image->storage->allocation,
-                                uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr);
-                            if (status != STATUS_SUCCESS) return status;
-                        }
-                    }
-                    continue;
-                }
-                status = osvgpu_submit_wddm_spirv_render_pass(device->transfer->backend,
-                    transfer_calls(), packet, image->storage->allocation,
-                    pipeline ? pipeline->graphics_storage[0]->allocation : 0,
-                    pipeline ? pipeline->graphics_storage[1]->allocation : 0,
-                    pipeline ? command->source->allocation : 0,
-                    packet.draw.state.vertex_count && command->draw_indices ? command->draw_indices->allocation : 0,
-                    command->draw_index, attachment_work,
-                    uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr);
-                fprintf(stderr, "osvgpu graphics: draw NTSTATUS=0x%08lx\n",
-                    static_cast<unsigned long>(status));
-            }
-            // After a failed or timed out packet the GPU may still be writing.
-            if (status == STATUS_SUCCESS) preserved.restore();
+            if (command->conditional_applies && discard) continue;
+            status = command->deferred ?
+                execute_indirect_draw(device, submission, command) :
+                submit_graphics_draw(device, submission, command, *command);
         } else if (command->type == osvgpu_recorded_command_type::copy) {
             for (uint32_t r = 0; r < command->region_count && status == STATUS_SUCCESS; ++r) {
                 const auto &region = command->regions[r];
@@ -13035,6 +13118,12 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             push = {};
             continue;
         }
+        if (command->deferred) {
+            const VkResult reads = pin_deferred_reads(device, submission, *command);
+            if (reads != VK_SUCCESS) return reads;
+        }
+        if (command->type == osvgpu_recorded_command_type::conditional_begin ||
+            command->type == osvgpu_recorded_command_type::conditional_end) continue;
         if (compute_enabled(device) &&
             command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
             command->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) continue;
@@ -13995,6 +14084,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     // requests cannot wrap around to a small one.
     uint64_t private_data_slots_requested = 0;
     uint32_t restriction_enabled = 0, restriction_features = 0;
+    uint32_t draw_requested = 0; // osvgpu_draw_feature_*
     /* The loader links its own VkLayerDeviceCreateInfo records into this
      * chain before it reaches the driver, and the specification requires
      * unrecognised structures to be skipped. VkDeviceGroupDeviceCreateInfo
@@ -14009,13 +14099,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                 osvgpu_profile_feature_struct(node.sType)) return VK_SUCCESS;
 #endif
             if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
-                const VkPhysicalDeviceFeatures no_features{};
-                if (info->pEnabledFeatures || std::memcmp(&reinterpret_cast<
-                        const VkPhysicalDeviceFeatures2 &>(node).features, &no_features,
-                        sizeof(no_features))) {
+                if (info->pEnabledFeatures || !osvgpu_read_core_features(physical,
+                        reinterpret_cast<const VkPhysicalDeviceFeatures2 &>(node).features,
+                        draw_requested)) {
                     osvgpu_icd_debug("create_device: unsupported features requested", 0);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+            } else if (osvgpu_is_draw_feature_struct(node.sType)) {
+                if (!osvgpu_read_draw_features(node, draw_requested))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
             } else if (node.sType ==
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES) {
                 private_data_feature_requested = reinterpret_cast<
@@ -14049,6 +14141,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t profile_extensions = 0;
 #endif
+    uint32_t draw_extensions = 0;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         const char *extension = info->ppEnabledExtensionNames[i];
         if (!extension) return VK_ERROR_INITIALIZATION_FAILED;
@@ -14064,6 +14157,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
         bool *enabled = nullptr;
+        if (const auto *draw = osvgpu_find_draw_extension(extension)) {
+            if (!osvgpu_draw_capable(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            if (draw_extensions & draw->bit) return VK_ERROR_INITIALIZATION_FAILED;
+            draw_extensions |= draw->bit;
+            continue;
+        }
         if (!std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
             enabled = &maintenance1_enabled;
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
@@ -14136,11 +14235,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         osvgpu_icd_debug("create_device: queue request rejected, family", q.queueFamilyIndex);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    const VkPhysicalDeviceFeatures none{};
-    if (info->pEnabledFeatures && std::memcmp(info->pEnabledFeatures, &none, sizeof(none))) {
+    if (info->pEnabledFeatures &&
+        !osvgpu_read_core_features(physical, *info->pEnabledFeatures, draw_requested)) {
         osvgpu_icd_debug("create_device: unsupported pEnabledFeatures", 0);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (!osvgpu_draw_feature_request_valid(draw_requested, draw_extensions))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     if (allocator && (!allocator->pfnAllocation || !allocator->pfnFree))
         return VK_ERROR_INITIALIZATION_FAILED;
     retry_pending_transfers();
@@ -14188,6 +14289,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->dynamic_state_groups = dynamic_state_groups_for(device_api,
         (profile_extensions & OSVGPU_EXT_EXTENDED_DYNAMIC_STATE) != 0, false, false);
 #endif
+    device->draw_extensions = draw_extensions;
+    device->draw_features = draw_requested;
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
         osvgpu_icd_debug("create_device: module pin failed", GetLastError());
@@ -14225,6 +14328,7 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
     if (owns_physical(device)) {
         fill_host_object_features(out->pNext);
         fill_restriction_features(device, out->pNext);
+        osvgpu_fill_draw_features(device, out->pNext);
     }
 #endif
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -14306,6 +14410,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
     if (!owns_physical(device)) return;
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
+        if (osvgpu_draw_property_query(device, chain)) continue;
         if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES) {
             auto *maintenance = reinterpret_cast<VkPhysicalDeviceMaintenance3Properties *>(chain);
             maintenance->maxPerSetDescriptors = 1024;
@@ -14534,6 +14639,9 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (debug_utils_device_enabled(device))
         if (auto command = debug_utils_device_command(name)) return command;
     if (auto command = restriction_command(name, device->fragment_restriction))
+        return command;
+    if (auto command = osvgpu_draw_proc(name, attachment_work_enabled(device),
+            device->draw_extensions))
         return command;
     if (!std::strcmp(name, "vkDestroyDevice"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_device);
@@ -15013,6 +15121,19 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
             }
     }
 #endif
+    if (auto command = osvgpu_draw_proc(name, true, ~0u)) {
+        discovery_lock_guard guard(instance->discovery_lock);
+#if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+        if (discover_instance_adapters(instance) == VK_SUCCESS)
+            for (uint32_t i = 0; i < instance->physical_count; ++i) {
+                auto *physical = instance->physical_devices[i];
+                if (physical->seen_generation == instance->adapter_generation &&
+                    osvgpu_draw_command_available(physical, name)) return command;
+            }
+#else
+        (void)command;
+#endif
+    }
     // The dynamic state fixture resolves the same sample mask name below.
     if (auto command = restriction_instance_command(name)) {
         discovery_lock_guard guard(instance->discovery_lock);

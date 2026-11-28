@@ -2298,6 +2298,7 @@ static VkResult try_device_on(VkPhysicalDevice target, uint32_t extensions, cons
     std::vector<const char *> names;
     for (int i = 0; i < 3; ++i)
         if (extensions & (1u << i)) names.push_back(extension_names[i]);
+    if (extensions & 8u) names.push_back(VK_EXT_MULTI_DRAW_EXTENSION_NAME);
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = family;
@@ -2685,7 +2686,7 @@ static void check_not_offered()
 }
 
 #ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
-static void test_depth_restrictions(Scene &scene)
+static void test_depth_restrictions(Scene &scene, bool multi)
 {
     const VkRect2D middle{{16, 0}, {32, HEIGHT}};
     const auto discard = discard_info(EXCLUSIVE, 1, &middle);
@@ -2698,29 +2699,57 @@ static void test_depth_restrictions(Scene &scene)
     const auto draws = fixture::depth_draws;
     Step visible = discard_step(0, EXCLUSIVE, {middle});
     visible.channels = options.write_mask;
+    Step second = discard_step(1, EXCLUSIVE, {middle});
+    second.channels = options.write_mask;
+    const auto draw_multi = multi ? reinterpret_cast<PFN_vkCmdDrawMultiEXT>(
+        vkGetDeviceProcAddr(device, "vkCmdDrawMultiEXT")) : nullptr;
+    if (multi) CHECK(draw_multi);
     run(scene, "D16 discard, channel preservation and sample suppression", [&] {
         begin_pass(scene);
         bind(scene, pipeline);
         const VkSampleMask on = 1, off = 0;
         vkCmdSetSampleMaskEXT(scene.cmd, VK_SAMPLE_COUNT_1_BIT, &on);
-        draw(scene, 0);
+        if (multi) {
+            const VkMultiDrawInfoEXT draws[] = {{0, LAYER_VERTICES}, {LAYER_VERTICES, LAYER_VERTICES}};
+            draw_multi(scene.cmd, 2, draws, 1, 0, sizeof(draws[0]));
+        } else {
+            draw(scene, 0);
+        }
         vkCmdSetSampleMaskEXT(scene.cmd, VK_SAMPLE_COUNT_1_BIT, &off);
-        draw(scene, 1);
+        if (multi) {
+            const VkMultiDrawInfoEXT suppressed{2 * LAYER_VERTICES, LAYER_VERTICES};
+            draw_multi(scene.cmd, 1, &suppressed, 1, 0, sizeof(suppressed));
+        } else {
+            draw(scene, 1);
+        }
         vkCmdEndRenderPass(scene.cmd);
-    }, {visible, hidden_step(1)}, __LINE__);
+    }, multi ? std::vector<Step>{visible, second, hidden_step(2)} :
+        std::vector<Step>{visible, hidden_step(1)}, __LINE__);
     CHECK(fixture::depth_clears == clears + 1);
-    CHECK(fixture::depth_draws == draws + 4);
-    PACKET_COUNT(4);
-    for (unsigned i = 0; i < 4; ++i) {
+    const unsigned packets = multi ? 8 : 4;
+    CHECK(fixture::depth_draws == draws + packets);
+    PACKET_COUNT(packets);
+    for (unsigned i = 0; i < packets; ++i) {
         const auto &draw = fixture::draws[i];
-        CHECK(draw.first == (i % 2) * 3);
-        CHECK(draw.scissor[0] == (i < 2 ? 0 : 48));
+        CHECK(draw.first == (i / 4) * LAYER_VERTICES + (i % 2) * 3);
+        CHECK(draw.scissor[0] == (i % 4 < 2 ? 0 : 48));
         CHECK(draw.scissor[1] == 0);
-        CHECK(draw.scissor[2] == (i < 2 ? 16 : WIDTH));
+        CHECK(draw.scissor[2] == (i % 4 < 2 ? 16 : WIDTH));
         CHECK(draw.scissor[3] == HEIGHT);
     }
-    packets_checked += 4;
-    std::puts("PASS D16 restrictions (4 depth packets, 1 depth clear, 3072 pixels)");
+    packets_checked += packets;
+    std::printf("PASS D16 %s (%u depth packets, 1 depth clear, 3072 pixels)\n",
+        multi ? "multi-draw restrictions" : "restrictions", packets);
+}
+
+static void test_depth_direct(Scene &scene)
+{
+    test_depth_restrictions(scene, false);
+}
+
+static void test_depth_multi(Scene &scene)
+{
+    test_depth_restrictions(scene, true);
 }
 #endif
 
@@ -2848,9 +2877,11 @@ int main(int argc, char **argv)
     CHECK(mask == 7);
     CHECK(queue_properties.queueFlags & VK_QUEUE_GRAPHICS_BIT);
     bool depth = false;
+    bool depth_multi = false;
 #ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
     depth = fixture::profile == "depth";
-    CHECK(!depth || (only && wants("depth-restrictions")));
+    depth_multi = depth && only && wants("depth-multi");
+    CHECK(!depth || (only && (wants("depth-restrictions") || depth_multi)));
 #endif
     check_attachment_formats(depth);
 
@@ -2864,9 +2895,16 @@ int main(int argc, char **argv)
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, &color};
     state3.extendedDynamicState3SampleMask = VK_TRUE;
 
+    VkPhysicalDeviceMultiDrawFeaturesEXT multi_draw{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT};
+    if (depth_multi) {
+        multi_draw.multiDraw = VK_TRUE;
+        color.pNext = &multi_draw;
+    }
+
     // core-mask runs on a device with no extension, the rest with all three.
     for (int pass = 0; pass < 2; ++pass) {
-        OK(try_device(pass ? 7u : 0u, pass ? static_cast<const void *>(&state3) : nullptr,
+        OK(try_device(pass ? (depth_multi ? 15u : 7u) : 0u, pass ? static_cast<const void *>(&state3) : nullptr,
             &device));
 #define LOAD_DEVICE(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
     if (!name) { std::printf("FAIL: vkGetDeviceProcAddr(%s) is null\n", #name); return 1; }
@@ -2882,7 +2920,8 @@ int main(int argc, char **argv)
             {"static", test_static, 1}, {"dynamic-rects", test_dynamic_rects, 1},
 #ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
             {"create-chains", test_create_chains, 1},
-            {"depth-restrictions", test_depth_restrictions, 1},
+            {"depth-restrictions", test_depth_direct, 1},
+            {"depth-multi", test_depth_multi, 1},
 #endif
             {"enable-mode", test_enable_mode, 1},
             {"zero-rectangles", test_zero_rectangles, 1},
@@ -2893,7 +2932,8 @@ int main(int argc, char **argv)
             {"state", test_state, 1}, {"rejections", test_rejections, 1}};
         for (const group &item : list)
             if (item.pass == pass && wants(item.name) &&
-                (depth || std::strcmp(item.name, "depth-restrictions"))) {
+                (depth || std::strcmp(item.name, "depth-restrictions")) &&
+                (depth_multi || std::strcmp(item.name, "depth-multi"))) {
                 item.test(scene);
                 destroy_pipelines(scene);
                 ++groups;

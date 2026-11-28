@@ -501,14 +501,15 @@ static void record_attachment_layout(VkCommandBuffer buffer, VkImageLayout old_l
     command->draw_new_layout = new_layout;
 }
 
-static void record_attachment_clear(VkCommandBuffer buffer, const VkRect2D &rect,
+static VkRecordedCommand *record_attachment_clear(VkCommandBuffer buffer, const VkRect2D &rect,
     const VkClearColorValue &color)
 {
     auto *command = record_render_pass_work(buffer);
-    if (!command) return;
+    if (!command) return nullptr;
     graphics_scissor(rect, command->draw_state);
     for (unsigned i = 0; i < 4; ++i)
         command->draw_clear[i] = graphics_float_bits(color.float32[i]);
+    return command;
 }
 
 static bool valid_depth_clear(float depth)
@@ -516,13 +517,14 @@ static bool valid_depth_clear(float depth)
     return depth >= 0.0f && depth <= 1.0f;
 }
 
-static void record_depth_clear(VkCommandBuffer buffer, const VkRect2D &rect, float depth)
+static VkRecordedCommand *record_depth_clear(VkCommandBuffer buffer, const VkRect2D &rect, float depth)
 {
     auto *command = record_render_pass_work(buffer);
-    if (!command) return;
+    if (!command) return nullptr;
     command->draw_depth_clear = true;
     graphics_scissor(rect, command->draw_state);
     command->draw_depth_value = graphics_float_bits(depth == 0.0f ? 0.0f : depth);
+    return command;
 }
 
 // The spirv_ prefix separates these from the general recorders of the same
@@ -609,10 +611,11 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
     for (uint32_t a = 0; a < attachment_count; ++a) {
         const auto &attachment = attachments[a];
         for (uint32_t i = 0; i < rect_count; ++i) {
-            if (attachment.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT)
-                record_depth_clear(buffer, rects[i].rect, attachment.clearValue.depthStencil.depth);
-            else
+            auto *command = attachment.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT ?
+                record_depth_clear(buffer, rects[i].rect, attachment.clearValue.depthStencil.depth) :
                 record_attachment_clear(buffer, rects[i].rect, attachment.clearValue.color);
+            // Only explicit attachment clears are subject to conditional rendering.
+            if (command) command->conditional_applies = true;
         }
     }
 }
@@ -620,6 +623,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
 static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buffer)
 {
     if (!command_buffer_recording(buffer)) return;
+    if (buffer->conditional == osvgpu_conditional_in_pass) buffer->bad_command = true;
     if (!buffer->graphics_target) buffer->bad_command = true;
     else if (attachment_work_enabled(buffer->owner))
         record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, buffer->graphics_final_layout);
@@ -644,12 +648,14 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_bind_vertex_buffers(VkCommandBuffer 
     buffer->graphics_vertices = vertices[0];
 }
 
-static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
+// With "deferred", the counts are placeholders that execution replaces with
+// values read from a buffer (vulkan/draw_indirect.inc).
+static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
     uint32_t instances, uint32_t first, uint32_t first_instance,
-    VkBuffer indices, int32_t vertex_offset)
+    VkBuffer indices, int32_t vertex_offset, bool deferred = false)
 {
-    if (!command_buffer_recording(buffer)) return;
-    if (!vertices || !instances) return;
+    if (!command_buffer_recording(buffer)) return nullptr;
+    if (!deferred && (!vertices || !instances)) return nullptr;
     VkPipeline pipeline = nullptr;
     for (auto *item = buffer->commands; item; item = item->next) {
         if (item->type == osvgpu_recorded_command_type::execute)
@@ -669,10 +675,11 @@ static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
         pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
         (pipeline->depth_compare && indices) ||
         (!extended && (indices || first || first_instance || vertices != 3 || instances != 1)) ||
-        (indices ? buffer->graphics_index_offset + end * buffer->graphics_index_element_bytes > indices->size
-                 : end * 16 > buffer->graphics_vertices->size)) {
+        (!deferred &&
+            (indices ? buffer->graphics_index_offset + end * buffer->graphics_index_element_bytes > indices->size
+                     : end * 16 > buffer->graphics_vertices->size))) {
         buffer->bad_command = true;
-        return;
+        return nullptr;
     }
     auto state = pipeline->draw_packet.state;
     const auto *dynamic = buffer->dynamic_state;
@@ -681,7 +688,7 @@ static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
         (pipeline->dynamic_scissor &&
             (!dynamic || !(dynamic->scissor_mask & 1) || !graphics_scissor(dynamic->scissors[0], state)))) {
         buffer->bad_command = true;
-        return;
+        return nullptr;
     }
     if (attachment_work_enabled(buffer->owner)) {
         osvgpu_spirv_draw area{};
@@ -696,12 +703,13 @@ static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
     osvgpu_draw_fragment_state fragment;
     if (!resolve_draw_fragment_state(dynamic, pipeline->fragment, fragment)) {
         buffer->bad_command = true;
-        return;
+        return nullptr;
     }
     // A draw that cannot change anything is recorded all the same: it is
     // validated at submission, and a sample count stays unknown.
     auto *command = record_render_pass_work(buffer);
-    if (!command) return;
+    if (!command) return nullptr;
+    command->conditional_applies = true;
     command->draw_state = state;
     command->draw_fragment = fragment;
     command->draw_instances = instances;
@@ -714,6 +722,7 @@ static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
     }
     command->pipeline = pipeline; // The preceding bind record holds the reference.
     buffer->graphics_drew = true;
+    return command;
 }
 
 

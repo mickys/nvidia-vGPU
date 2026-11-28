@@ -30,6 +30,10 @@ static const osvgpu_device_extension_dependency osvgpu_device_extension_dependen
     {"VK_EXT_extended_dynamic_state3", &VkInstance_T::properties2_enabled},
     {"VK_EXT_discard_rectangles", &VkInstance_T::properties2_enabled},
     {"VK_EXT_color_write_enable", &VkInstance_T::properties2_enabled},
+    // Listed with attachment work (vulkan/draw_extensions.inc).
+    // VK_KHR_draw_indirect_count has no dependency.
+    {"VK_EXT_multi_draw", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_conditional_rendering", &VkInstance_T::properties2_enabled},
 };
 
 static bool device_extension_dependencies_met(const VkInstance_T *instance, const char *name)

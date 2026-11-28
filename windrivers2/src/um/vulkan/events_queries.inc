@@ -56,10 +56,12 @@ static constexpr VkPipelineStageFlags osvgpu_graphics_queue_stages =
     VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
-static bool graphics_queue_stage_mask(VkPipelineStageFlags stages,
+// The device's draw profile can add stages (vulkan/draw_extensions.inc).
+static bool graphics_queue_stage_mask(VkDevice device, VkPipelineStageFlags stages,
     bool host_allowed)
 {
-    return stages && !(stages & ~osvgpu_graphics_queue_stages) &&
+    return stages && !(stages & ~(osvgpu_graphics_queue_stages |
+            osvgpu_draw_sync_stages(device))) &&
         (host_allowed || !(stages & VK_PIPELINE_STAGE_HOST_BIT));
 }
 
@@ -82,7 +84,7 @@ static void record_event_operation(VkCommandBuffer buffer, VkEvent event,
 {
     // Set and reset are recorded outside render passes only.
     if (!command_buffer_recording(buffer) || !graphics_enabled(buffer->owner) ||
-        buffer->graphics_target || !graphics_queue_stage_mask(stages, false) ||
+        buffer->graphics_target || !graphics_queue_stage_mask(buffer->owner, stages, false) ||
         !owned_event(buffer->owner, event)) {
         reject_recording(buffer);
         return;
@@ -119,8 +121,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_wait_events(VkCommandBuffer buffer,
     // Inside a render pass this driver accepts a wait without barriers.
     if (!command_buffer_recording(buffer) || !graphics_enabled(buffer->owner) ||
         !event_count || !events || event_count > SIZE_MAX / sizeof(VkEvent) ||
-        !graphics_queue_stage_mask(src_stage, !buffer->graphics_target) ||
-        !graphics_queue_stage_mask(dst_stage, true) ||
+        !graphics_queue_stage_mask(buffer->owner, src_stage, !buffer->graphics_target) ||
+        !graphics_queue_stage_mask(buffer->owner, dst_stage, true) ||
         (buffer->graphics_target && barriers)) {
         reject_recording(buffer);
         return;
