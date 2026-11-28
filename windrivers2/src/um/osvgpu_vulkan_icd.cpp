@@ -683,6 +683,7 @@ struct VkBuffer_T {
     VkExtent2D attachment_extent;
     VkSampleCountFlagBits attachment_samples;
     bool depth_attachment;
+    osvgpu_umd_resource_desc optimal_color_desc;
     D3DKMT_HANDLE allocation;
     VkAllocationCallbacks allocator;
     uint32_t pending_uses;
@@ -718,6 +719,7 @@ struct VkImage_T {
     VkImage_T *retry_next;
     uint64_t graphics_id;
     osvgpu_pending_staging *tiled_color;
+    osvgpu_mip_layout optimal_color_layout;
     uint64_t serial; // vulkan/transfer_identity.inc
     struct VkImageView_T *views;
     VkBuffer storage;
@@ -3638,6 +3640,7 @@ static constexpr VkExtent3D graphics_max_extent(bool extended)
 }
 static bool physical_copy_commands2_supported(VkPhysicalDevice physical); // vulkan/transfer2.inc
 static bool physical_push_descriptor_supported(VkPhysicalDevice physical); // vulkan/push_descriptors.inc
+static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits);
 static bool physical_copy_pitch128(VkPhysicalDevice physical); // vulkan/transfer2.inc
 // vulkan/host_image_copy.inc
 static bool physical_host_image_copy_supported(VkPhysicalDevice physical);
@@ -3944,11 +3947,15 @@ static bool physical_output_enabled(VkPhysicalDevice physical); // vulkan/output
 static bool physical_blit_supported(VkPhysicalDevice physical); // vulkan/image_blit.inc
 
 #include "vulkan/linear_format.inc"
+#include "vulkan/optimal_color.inc"
 
 static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     VkPhysicalDevice physical, VkFormat format, VkFormatProperties *out)
 {
     *out = {};
+    if (optimal_color_storage_format(format) && physical_optimal_color(physical))
+        out->optimalTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if (format == VK_FORMAT_D16_UNORM) {
         if (physical_depth_enabled(physical, true))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
@@ -3986,6 +3993,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out)
 {
     *out = {};
+    if (optimal_color_storage_format(format) && type == VK_IMAGE_TYPE_2D &&
+        tiling == VK_IMAGE_TILING_OPTIMAL && !flags && usage &&
+        !(usage & ~optimal_color_usage) && physical_optimal_color(physical)) {
+        out->maxExtent = {optimal_color_max_extent, optimal_color_max_extent, 1};
+        out->maxMipLevels = out->maxArrayLayers = 1;
+        out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out->maxResourceSize = OSVGPU_RESOURCE_MAX_BYTES;
+        return VK_SUCCESS;
+    }
     // A color attachment has its own allocation layout. Every other usage of
     // RGBA8 is a linear transfer image.
     if (format == VK_FORMAT_R8G8B8A8_UNORM && type == VK_IMAGE_TYPE_2D &&
@@ -8658,6 +8674,19 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
             !device->maintenance1_enabled);
     const bool rgba8_4x = private_resolve && rgba8_shape && !info->pNext &&
         info->tiling == VK_IMAGE_TILING_OPTIMAL && info->samples == VK_SAMPLE_COUNT_4_BIT;
+    osvgpu_mip_layout optimal_layout{};
+    const bool optimal_color = device && device->transfer &&
+        device->transfer->backend.optimal_color_copy && device->transfer->backend.copy_pitch128 &&
+        info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && !info->flags &&
+        info->imageType == VK_IMAGE_TYPE_2D && info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+        info->usage && !(info->usage & ~optimal_color_usage) &&
+        info->extent.width <= optimal_color_max_extent &&
+        info->extent.height <= optimal_color_max_extent && info->extent.depth == 1 &&
+        info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+        info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+        optimal_color_storage_format(info->format) &&
+        !osvgpu_color_mip_layout_make(optimal_color_storage_format(info->format),
+            info->extent.width, info->extent.height, 1, &optimal_layout);
     const bool d16 = graphics_enabled(device) && device->transfer->backend.spirv_depth_draw &&
         info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && !info->flags &&
         info->format == VK_FORMAT_D16_UNORM && info->imageType == VK_IMAGE_TYPE_2D &&
@@ -8672,7 +8701,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     // reports them without it. Transfer copies of some narrow shapes stop the
     // guest on the released miniport, and no adapter capability reports a
     // fixed encoder yet. Lift this together with such a capability.
-    if (!device || (!rgba8 && !rgba8_4x && !d16 && (!device->maintenance1_enabled ||
+    if (!device || (!rgba8 && !rgba8_4x && !d16 && !optimal_color && (!device->maintenance1_enabled ||
         !supported_linear_image_create_info(info, device->host_image_copy_feature
             ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT) : 0u))) ||
         !valid_object_allocator(allocator))
@@ -8687,6 +8716,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     if (rgba8_4x) rounded = msaa.allocation_bytes;
     else if (rgba8) rounded = color_layout.bytes;
     else if (d16) rounded = depth_layout.bytes;
+    else if (optimal_color) rounded = (optimal_layout.bytes + osvgpu_page_bytes - 1) & ~(osvgpu_page_bytes - 1);
     else if (!image_storage_requirements(*info, size, rounded))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto *image = allocate_vulkan_object<VkImage_T>(allocator,
@@ -8705,6 +8735,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     image->row_pitch = rgba8_4x ? msaa.pitch : rgba8 ? color_layout.pitch : d16 ? depth_layout.row_bytes :
         static_cast<VkDeviceSize>(info->extent.width) * linear_texel_bytes(info->format);
     image->size = rounded;
+    if (optimal_color) image->optimal_color_layout = optimal_layout;
     image->live = true;
     if (allocator) image->allocator = *allocator;
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -9068,6 +9099,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
     storage->size = image->size;
     storage->attachment_samples = image->samples;
     storage->depth_attachment = image->format == VK_FORMAT_D16_UNORM;
+    if (image->optimal_color_layout.count) {
+        auto &desc = storage->optimal_color_desc;
+        desc.width = image->extent.width;
+        desc.height = image->extent.height;
+        desc.pitch = image->optimal_color_layout.levels[0].row_bytes;
+        desc.allocation_bytes = static_cast<UINT>(image->size);
+        desc.format = optimal_color_storage_format(image->format);
+        desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    }
     if (image->graphics_id)
         storage->attachment_extent = {image->extent.width, image->extent.height};
     storage->usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -9814,7 +9854,10 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
     depth_desc.allocation_bytes = depth.bytes;
     depth_desc.format = OSVGPU_DXGI_FORMAT_D16_UNORM;
     depth_desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
-    const NTSTATUS status = buffer->attachment_samples == VK_SAMPLE_COUNT_4_BIT ?
+    const NTSTATUS status = buffer->optimal_color_desc.format ?
+        osvgpu_create_wddm_linear_allocation(device->transfer->backend.device, backing,
+            buffer->optimal_color_desc, allocation, owned, transfer_calls()) :
+        buffer->attachment_samples == VK_SAMPLE_COUNT_4_BIT ?
         osvgpu_create_wddm_linear_allocation(device->transfer->backend.device, backing,
             rgba8_4x_attachment_desc(extent), allocation, owned, transfer_calls()) :
         buffer->depth_attachment ?
@@ -11898,6 +11941,7 @@ static void record_blit_image(VkCommandBuffer command_buffer,
         source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
         !source->live || !destination->live || !linear_texel_bytes(source->format) ||
         !linear_texel_bytes(destination->format) || destination->graphics_id ||
+        source->optimal_color_layout.count || destination->optimal_color_layout.count ||
         !(source->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
         !(destination->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         !valid_copy_image_layout(source_layout) || !valid_copy_image_layout(destination_layout) ||
@@ -13159,11 +13203,36 @@ static NTSTATUS submit_copy_line(VkDevice device, VkBuffer source, VkDeviceSize 
         const NTSTATUS status = osvgpu_submit_wddm_buffer_copy(device->transfer->backend,
             transfer_calls(), source->allocation, static_cast<UINT>(source->size),
             destination->allocation, static_cast<UINT>(destination->size),
-            static_cast<UINT>(source_offset), static_cast<UINT>(destination_offset), chunk);
+            static_cast<UINT>(source_offset), static_cast<UINT>(destination_offset), chunk,
+            source->optimal_color_desc.format || destination->optimal_color_desc.format);
         if (status != STATUS_SUCCESS) return status;
         source_offset += chunk;
         destination_offset += chunk;
         bytes -= chunk;
+    }
+    return STATUS_SUCCESS;
+}
+
+// A GOB row is contiguous only within each 16-byte sector. Split at
+// either endpoint's sector boundary; linear endpoints have no such boundary.
+static NTSTATUS submit_image_row(VkDevice device,
+    VkBuffer src, VkImage src_image, uint32_t sx, uint32_t sy, VkDeviceSize src_offset,
+    VkBuffer dst, VkImage dst_image, uint32_t dx, uint32_t dy, VkDeviceSize dst_offset,
+    uint32_t width, uint32_t texel)
+{
+    while (width) {
+        uint32_t count = width;
+        if (!color_row_span(src_image, sx, sy, texel, src_offset, count) ||
+            !color_row_span(dst_image, dx, dy, texel, dst_offset, count))
+            return STATUS_INVALID_PARAMETER;
+        const NTSTATUS status = submit_copy_line(device, src, src_offset, dst, dst_offset,
+            count * texel);
+        if (status != STATUS_SUCCESS) return status;
+        width -= count;
+        sx += count;
+        dx += count;
+        src_offset += count * texel;
+        dst_offset += count * texel;
     }
     return STATUS_SUCCESS;
 }
@@ -13224,17 +13293,18 @@ static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *co
             region.bufferRowLength : region.imageExtent.width;
         const VkDeviceSize image_base = static_cast<VkDeviceSize>(region.imageOffset.y) *
             command->image->row_pitch + static_cast<uint32_t>(region.imageOffset.x) * texel;
-        const UINT row_bytes = static_cast<UINT>(region.imageExtent.width * texel);
         for (uint32_t y = 0; y < region.imageExtent.height; ++y) {
             const VkDeviceSize buffer_offset = region.bufferOffset +
                 static_cast<VkDeviceSize>(y) * buffer_row * texel;
             const VkDeviceSize image_offset = image_base +
                 static_cast<VkDeviceSize>(y) * command->image->row_pitch;
             const NTSTATUS status = to_image ?
-                submit_copy_line(device, buffer, buffer_offset, linear, image_offset,
-                    row_bytes) :
-                submit_copy_line(device, linear, image_offset, buffer, buffer_offset,
-                    row_bytes);
+                submit_image_row(device, buffer, nullptr, 0, 0, buffer_offset,
+                    linear, command->image, region.imageOffset.x, region.imageOffset.y + y,
+                    image_offset, region.imageExtent.width, texel) :
+                submit_image_row(device, linear, command->image, region.imageOffset.x,
+                    region.imageOffset.y + y, image_offset, buffer, nullptr, 0, 0,
+                    buffer_offset, region.imageExtent.width, texel);
             if (status != STATUS_SUCCESS) return status;
         }
     }
@@ -13262,12 +13332,22 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
             MemoryBarrier();
             for (uint32_t i = 0; i < command->region_count; ++i) {
                 const auto &region = command->image_copy_regions[i];
-                for (uint32_t y = 0; y < region.extent.height; ++y)
-                    std::memcpy(texels + (static_cast<VkDeviceSize>(region.dstOffset.y) + y) *
-                            destination_image->row_pitch + region.dstOffset.x * texel,
-                        from + (static_cast<VkDeviceSize>(region.srcOffset.y) + y) *
-                            source_image->row_pitch + region.srcOffset.x * texel,
-                        region.extent.width * texel);
+                for (uint32_t y = 0; y < region.extent.height; ++y) {
+                    uint32_t column = 0;
+                    while (column < region.extent.width) {
+                        const uint32_t dx = region.dstOffset.x + column;
+                        const uint32_t dy = region.dstOffset.y + y;
+                        VkDeviceSize offset = dy * destination_image->row_pitch + dx * texel;
+                        uint32_t count = region.extent.width - column;
+                        if (!color_row_span(destination_image, dx, dy, texel, offset, count))
+                            break;
+                        std::memcpy(texels + offset,
+                            from + (static_cast<VkDeviceSize>(region.srcOffset.y) + y) *
+                                source_image->row_pitch + (region.srcOffset.x + column) * texel,
+                            count * texel);
+                        column += count;
+                    }
+                }
             }
             MemoryBarrier(); // before a later packet is submitted
         });
@@ -13282,11 +13362,12 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
         const UINT row_bytes = static_cast<UINT>(region.extent.width * texel);
         if (source_image != destination_image) {
             for (uint32_t y = 0; y < region.extent.height; ++y) {
-                const NTSTATUS status = submit_copy_line(device, source,
+                const NTSTATUS status = submit_image_row(device,
+                    source, source_image, region.srcOffset.x, region.srcOffset.y + y,
                     source_base + static_cast<VkDeviceSize>(y) * source_image->row_pitch,
-                    destination, destination_base +
-                        static_cast<VkDeviceSize>(y) * destination_image->row_pitch,
-                    row_bytes);
+                    destination, destination_image, region.dstOffset.x, region.dstOffset.y + y,
+                    destination_base + static_cast<VkDeviceSize>(y) * destination_image->row_pitch,
+                    region.extent.width, texel);
                 if (status != STATUS_SUCCESS) return status;
             }
             continue;
@@ -13299,17 +13380,19 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
         staging_buffer->size = staging->bytes;
         staging_buffer->allocation = staging->allocation;
         for (uint32_t y = 0; y < region.extent.height; ++y) {
-            const NTSTATUS status = submit_copy_line(device, source,
+            const NTSTATUS status = submit_image_row(device,
+                source, source_image, region.srcOffset.x, region.srcOffset.y + y,
                 source_base + static_cast<VkDeviceSize>(y) * source_image->row_pitch,
-                staging_buffer, static_cast<VkDeviceSize>(y) * row_bytes,
-                row_bytes);
+                staging_buffer, nullptr, 0, 0, static_cast<VkDeviceSize>(y) * row_bytes,
+                region.extent.width, texel);
             if (status != STATUS_SUCCESS) return status;
         }
         for (uint32_t y = 0; y < region.extent.height; ++y) {
-            const NTSTATUS status = submit_copy_line(device, staging_buffer,
-                static_cast<VkDeviceSize>(y) * row_bytes, destination,
+            const NTSTATUS status = submit_image_row(device,
+                staging_buffer, nullptr, 0, 0, static_cast<VkDeviceSize>(y) * row_bytes,
+                destination, destination_image, region.dstOffset.x, region.dstOffset.y + y,
                 destination_base + static_cast<VkDeviceSize>(y) * destination_image->row_pitch,
-                row_bytes);
+                region.extent.width, texel);
             if (status != STATUS_SUCCESS) return status;
         }
         MemoryBarrier();
@@ -13331,9 +13414,10 @@ static NTSTATUS execute_clear_color_image(VkDevice device, VkRecordedCommand *co
     const UINT row_bytes = static_cast<UINT>(image->extent.width *
         linear_texel_bytes(image->format));
     for (uint32_t y = 0; y < image->extent.height; ++y) {
-        NTSTATUS status = submit_copy_line(device, &source,
-            static_cast<VkDeviceSize>(y) * row_bytes, storage,
-            static_cast<VkDeviceSize>(y) * image->row_pitch, row_bytes);
+        NTSTATUS status = submit_image_row(device, &source, nullptr, 0, 0,
+            static_cast<VkDeviceSize>(y) * row_bytes, storage, image, 0, y,
+            static_cast<VkDeviceSize>(y) * image->row_pitch, image->extent.width,
+            linear_texel_bytes(image->format));
         if (status != STATUS_SUCCESS) return status;
     }
     return STATUS_SUCCESS;
@@ -14399,7 +14483,10 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             for (uint32_t i = 0; i < command->region_count; ++i)
                 if (!valid_buffer_image_region(buffer_resource, image, command->image_regions[i]))
                     return VK_ERROR_INITIALIZATION_FAILED;
-            if (buffer_resource->memory == image->memory) {
+            if (buffer_resource->memory == image->memory && image->optimal_color_layout.count &&
+                storage_ranges_overlap(buffer_resource, image->storage))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            if (buffer_resource->memory == image->memory && !image->optimal_color_layout.count) {
                 const VkDeviceSize texel_bytes = linear_texel_bytes(image->format);
                 for (uint32_t i = 0; i < command->region_count; ++i) {
                     const auto &buffer_region = command->image_regions[i];
@@ -14451,7 +14538,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                 const auto &region = command->image_copy_regions[i];
                 if (!valid_image_copy_region(source, destination, region)) return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (source->memory == destination->memory) {
+            const bool optimal = source->optimal_color_layout.count || destination->optimal_color_layout.count;
+            if (optimal && source != destination && source->memory == destination->memory &&
+                storage_ranges_overlap(source->storage, destination->storage))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            if (!optimal && source->memory == destination->memory) {
                 for (uint32_t i = 0; i < command->region_count; ++i) {
                   const auto &src = command->image_copy_regions[i];
                   for (uint32_t j = 0; j < command->region_count; ++j) {

@@ -20,7 +20,7 @@
 
 namespace osvgpu_fake_kmt {
 
-struct allocation { unsigned char *backing; UINT bytes; bool depth; UINT width, height, pitch; };
+struct allocation { unsigned char *backing; UINT bytes; bool depth; UINT width, height, pitch; bool optimal; };
 static constexpr UINT max_allocations = 16384;
 static allocation allocations[max_allocations];
 static unsigned char command_buffer[4096];
@@ -113,14 +113,20 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
             desc->pitch, desc->allocation_bytes);
     const bool tiled = depth_capable && desc->flags ==
         (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
-    if ((!attachment && !depth && !tiled && desc->flags != OSVGPU_UMD_RESOURCE_BUFFER) || !desc->allocation_bytes ||
+    osvgpu_mip_layout layout{};
+    const bool optimal = (extra_adapter_bits & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) &&
+        (desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
+         desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) &&
+        !osvgpu_mip_layout_from_resource(desc->format, desc->width, desc->height,
+            desc->pitch, desc->allocation_bytes, desc->flags, &layout) && layout.count == 1;
+    if ((!attachment && !depth && !tiled && !optimal && desc->flags != OSVGPU_UMD_RESOURCE_BUFFER) || !desc->allocation_bytes ||
         (desc->allocation_bytes & 4095u) ||
         (reinterpret_cast<uintptr_t>(info.pSystemMem) & 4095u))
         return STATUS_INVALID_PARAMETER;
     for (UINT i = 1; i < max_allocations; ++i) {
         if (allocations[i].backing) continue;
         allocations[i] = {static_cast<unsigned char *>(const_cast<void *>(info.pSystemMem)),
-            desc->allocation_bytes, depth, desc->width, desc->height, desc->pitch};
+            desc->allocation_bytes, depth, desc->width, desc->height, desc->pitch, optimal};
         info.hAllocation = i;
         desc->gpu_virtual_address = 0x100000000ull + (uint64_t{i} << 24);
         allocation_priority[i] = 0x78000000u;
@@ -240,10 +246,13 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     const D3DKMT_HANDLE source = allocation_list[0].hAllocation;
     const D3DKMT_HANDLE destination = allocation_list[1].hAllocation;
     if (copy.magic != OSVGPU_WDDM_COMMAND_MAGIC || copy.size != sizeof(copy) ||
-        copy.operation != OSVGPU_WDDM_COMMAND_COPY_BUFFER ||
+        (copy.operation != OSVGPU_WDDM_COMMAND_COPY_BUFFER &&
+         copy.operation != OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR) ||
         allocation_list[0].WriteOperation || !allocation_list[1].WriteOperation ||
         !source || source >= max_allocations || !allocations[source].backing ||
         !destination || destination >= max_allocations || !allocations[destination].backing ||
+        ((copy.operation == OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR) !=
+            (allocations[source].optimal || allocations[destination].optimal)) ||
         // 65472 is the largest packet this ICD sends.
         !copy.bytes || copy.bytes > 65472 ||
         copy.source_offset > allocations[source].bytes ||

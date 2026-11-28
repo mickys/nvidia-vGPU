@@ -179,6 +179,10 @@ static inline uint32_t osvgpu_umd_layer_count(uint32_t flags)
 #define OSVGPU_WDDM_COMMAND_COPY_BUFFER 18u
 #define OSVGPU_WDDM_COMMAND_FILL_RECT 19u
 #define OSVGPU_WDDM_COMMAND_UPLOAD_D16 40u
+#define OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR 41u
+#ifndef OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR
+#define OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR 0
+#endif
 #define OSVGPU_WDDM_COMMAND_READBACK_D16 36u
 
 /* Upload slots: buffer read, D16 image write. Readback uses the same
@@ -311,6 +315,8 @@ typedef struct osvgpu_umd_adapter_info {
  * Zero on 2026.11.27.357 and earlier, whose 64-byte geometry stops Windows
  * for some offsets and lengths; see osvgpu_vulkan_wddm.hpp. */
 #define OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 0x00000001u
+
+#define OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY 0x00200000u
 
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE 0x00000002u
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID 0x00000020u

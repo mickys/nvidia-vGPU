@@ -274,6 +274,8 @@ static inline int osvgpu_rgba32_1d_layout_matches(uint32_t width, uint32_t heigh
 static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
     uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
 {
+    if (format == OSVGPU_ESCAPE_FORMAT_R8_UNORM)
+        return count == 1 ? osvgpu_one_gob_mip_layout_make(1, width, height, count, out) : -1;
     if (format == OSVGPU_DXGI_FORMAT_BGRX8_SRGB ||
         (format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM && count < 2) ||
         (osvgpu_color_is_offscreen_float(format) && count != 1))

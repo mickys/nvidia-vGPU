@@ -8,7 +8,7 @@
 // graphics or compute queue, so the transfer-only profile checks lookup, limits
 // and null destruction for those commands and creates neither object.
 //
-// Native:  test_vulkan_images.exe <vulkan-1.dll> <icd.dll> <transfer-only|graphics>
+// Native:  test_vulkan_images.exe <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal>
 //   The last argument is the profile the run must find.
 //   Runs through the Khronos loader, which loads exactly the named ICD with
 //   VK_LUNARG_direct_driver_loading (exclusive mode, works when elevated).
@@ -1913,13 +1913,19 @@ static void test_depth_attachment()
 }
 #endif
 
+#include "vulkan_optimal_image_test.inc"
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    bool optimal_only = false;
 #ifdef OSVGPU_TEST_FAKE_KMT
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--released-shapes")) any_shape = osvgpu_fake_kmt::fixed_copy = false;
-        else if (!std::strcmp(argv[i], "--graphics"))
+        else if (!std::strcmp(argv[i], "--optimal")) {
+            optimal_only = true;
+            osvgpu_fake_kmt::extra_adapter_bits |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY;
+        } else if (!std::strcmp(argv[i], "--graphics"))
             osvgpu_fake_kmt::graphics_capable = graphics_profile = true;
         else if (!std::strcmp(argv[i], "--depth-resources")) {
             osvgpu_fake_kmt::graphics_uniform_capable = true;
@@ -1933,13 +1939,25 @@ int main(int argc, char **argv)
     create_instance_and_pick(nullptr, nullptr);
 #else
     if (argc != 4 || (std::strcmp(argv[3], "transfer-only") &&
-            std::strcmp(argv[3], "graphics"))) {
-        std::puts("usage: test_vulkan_images <vulkan-1.dll> <icd.dll> <transfer-only|graphics>");
+            std::strcmp(argv[3], "graphics") && std::strcmp(argv[3], "optimal"))) {
+        std::puts("usage: test_vulkan_images <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal>");
         return 2;
     }
-    graphics_profile = !std::strcmp(argv[3], "graphics");
+    optimal_only = !std::strcmp(argv[3], "optimal");
+    graphics_profile = optimal_only || !std::strcmp(argv[3], "graphics");
     create_instance_and_pick(argv[1], argv[2]);
 #endif
+    if (optimal_only) {
+        test_optimal_color();
+        DEVICE_FN(vkDestroyCommandPool); DEVICE_FN(vkDestroyDevice);
+        vkDestroyCommandPool(device, command_pool, nullptr);
+        vkDestroyDevice(device, nullptr);
+        INSTANCE_FN(vkDestroyInstance);
+        vkDestroyInstance(instance, nullptr);
+        std::printf("RESULT %s checks=%u failures=%u profile=optimal-color\n",
+            failures ? "fail" : "pass", checks, failures);
+        return failures ? 1 : 0;
+    }
     check_allocation_callbacks();
     test_format_properties();
     test_image_format_properties();

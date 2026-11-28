@@ -6,7 +6,7 @@
 // Whether the miniport carries every copy shape the engine can be asked for. On
 // an older one, most unaligned packets are refused at submission
 // (osvgpu_copy_safe_without_pitch128).
-static bool physical_copy_pitch128(VkPhysicalDevice physical)
+static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits)
 {
     if (!owns_physical(physical)) return false;
     const auto &calls = transfer_calls();
@@ -25,7 +25,12 @@ static bool physical_copy_pitch128(VkPhysicalDevice physical)
     return status == STATUS_SUCCESS && info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
         info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION && info.size == sizeof(info) &&
         info.device_id == 0x26b1 &&
-        (info.reserved & OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128);
+        (info.reserved & bits) == bits;
+}
+
+static bool physical_copy_pitch128(VkPhysicalDevice physical)
+{
+    return physical_transfer_capabilities(physical, OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128);
 }
 
 // VK_KHR_copy_commands2 is offered only with that miniport, and, as this is a

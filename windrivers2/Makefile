@@ -152,6 +152,7 @@ OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
 # Primitive restart, polygon mode and colour blend packet; needs the raster one.
 OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
+OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR ?= 0
 OSVGPU_INTERNAL_D16_UPLOAD ?= 0
 OSVGPU_INTERNAL_D16_READBACK ?= 0
 OSVGPU_DDI_TRACE ?= 0
@@ -173,7 +174,7 @@ WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltp
 endif
 override SYS_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER \
-	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_VULKAN_OCCLUSION OSVGPU_INTERNAL_SPIRV_COMPUTE OSVGPU_INTERNAL_VULKAN_BUFFER_COPY OSVGPU_INTERNAL_D16_UPLOAD OSVGPU_INTERNAL_D16_READBACK \
+	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_VULKAN_OCCLUSION OSVGPU_INTERNAL_SPIRV_COMPUTE OSVGPU_INTERNAL_VULKAN_BUFFER_COPY OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR OSVGPU_INTERNAL_D16_UPLOAD OSVGPU_INTERNAL_D16_READBACK \
 	OSVGPU_INTERNAL_SPIRV_RASTER_STATE OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE \
 	OSVGPU_INTERNAL_RG32_ARRAY_STORAGE OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR \
 	OSVGPU_INTERNAL_BC3_SCENE_DRAW OSVGPU_INTERNAL_RG32_SCENE_DRAW \
@@ -1458,12 +1459,12 @@ $(BUILD)/test_vulkan_transfer_commands.exe: tests/test_vulkan_transfer_commands.
 .PHONY: vulkan-images-test
 vulkan-images-test: $(BUILD)/test_vulkan_images.exe $(BUILD)/test_vulkan_images_fixture.exe
 
-$(BUILD)/test_vulkan_images.exe: tests/test_vulkan_images.cpp Makefile
+$(BUILD)/test_vulkan_images.exe: tests/test_vulkan_images.cpp tests/vulkan_optimal_image_test.inc Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_images_fixture.exe: tests/test_vulkan_images.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_images_fixture.exe: tests/test_vulkan_images.cpp tests/vulkan_optimal_image_test.inc tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \

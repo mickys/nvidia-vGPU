@@ -368,6 +368,7 @@ struct osvgpu_wddm_probe_state {
     UINT allocation_list_size;
     bool destination_locked;
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
+    bool optimal_color_copy;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
@@ -768,8 +769,10 @@ static inline bool osvgpu_copy_safe_without_pitch128(UINT source_offset,
 static inline NTSTATUS osvgpu_submit_wddm_buffer_copy(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, D3DKMT_HANDLE source, UINT source_bytes,
     D3DKMT_HANDLE destination, UINT destination_bytes, UINT source_offset,
-    UINT destination_offset, UINT bytes)
+    UINT destination_offset, UINT bytes, bool optimal_color = false)
 {
+    if (optimal_color && (!state.optimal_color_copy || !state.copy_pitch128))
+        return STATUS_NOT_SUPPORTED;
     if (!source || !destination || !bytes || source_offset > source_bytes ||
         destination_offset > destination_bytes || bytes > source_bytes - source_offset ||
         bytes > destination_bytes - destination_offset)
@@ -781,7 +784,8 @@ static inline NTSTATUS osvgpu_submit_wddm_buffer_copy(osvgpu_wddm_probe_state &s
         return STATUS_NOT_SUPPORTED;
     const osvgpu_wddm_buffer_copy copy{
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
-        sizeof(osvgpu_wddm_buffer_copy), OSVGPU_WDDM_COMMAND_COPY_BUFFER,
+        sizeof(osvgpu_wddm_buffer_copy), optimal_color ? OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR :
+            OSVGPU_WDDM_COMMAND_COPY_BUFFER,
         source_offset, destination_offset, bytes
     };
     const D3DKMT_HANDLE allocations[] = {source, destination};
@@ -990,6 +994,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.allocation_list_size = context.AllocationListSize;
     state.spirv_submit = (info.features & OSVGPU_UMD_FEATURE_SPIRV_SUBMIT) != 0;
     state.spirv_render_pass = (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) != 0;
+    state.optimal_color_copy = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) != 0;
     state.copy_pitch128 = (info.reserved & OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128) != 0;
     state.spirv_extended = state.spirv_render_pass &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED);

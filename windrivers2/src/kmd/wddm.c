@@ -4082,6 +4082,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY) {
             info->features |= OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
             info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
+            if (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR)
+                info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY;
         }
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
@@ -7155,7 +7157,8 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
            (!owns_backing_pages || (!osvgpu_color_is_offscreen_float(desc->format) &&
                                    !osvgpu_bgrx8_format(desc->format)))) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
-           osvgpu_color_texel_bytes(desc->format)) ||
+           (osvgpu_color_texel_bytes(desc->format) ||
+            (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR && desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM))) ||
           ((!desc->flags || (OSVGPU_INTERNAL_TILED_RGBA32_1D &&
                             desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D)) &&
            !owns_backing_pages && desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) ||
@@ -8899,6 +8902,27 @@ static NTSTATUS osvgpu_wddm_render_d16(HANDLE context_handle, INOUT_PDXGKARG_REN
     return STATUS_SUCCESS;
 }
 
+/* The Vulkan ICD supplies physical byte spans within block-linear backing.
+ * The byte-copy engine sees the same mapped pages as a pitch-linear Y8 alias. */
+static BOOLEAN osvgpu_wddm_copy_optimal_view(const osvgpu_wddm_allocation *a,
+    osvgpu_twod_buffer *view)
+{
+    struct osvgpu_mip_layout layout;
+    if (!a || a->magic != OSVGPU_WDDM_ALLOCATION_MAGIC || a->is_primary ||
+        a->is_standard || !a->backing_mdl || !a->backing_system_address ||
+        !a->gpu_virtual_address ||
+        (a->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
+         a->desc.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) ||
+        a->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+            (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+        a->desc.allocation_bytes != MmGetMdlByteCount(a->backing_mdl) ||
+        osvgpu_mip_layout_from_resource(a->desc.format, a->desc.width,
+            a->desc.height, a->desc.pitch, a->desc.allocation_bytes, a->desc.flags, &layout))
+        return FALSE;
+    *view = (osvgpu_twod_buffer){a->gpu_virtual_address, a->desc.allocation_bytes};
+    return TRUE;
+}
+
 static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     INOUT_PDXGKARG_RENDER args, BOOLEAN buffer_copy)
 {
@@ -8935,15 +8959,22 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         return STATUS_INVALID_PARAMETER;
     }
     if (buffer_copy) {
+        const BOOLEAN optimal = OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR &&
+            buffer.operation == OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR;
+        const BOOLEAN optimal_src = optimal && osvgpu_wddm_copy_optimal_view(source, &src);
+        const BOOLEAN optimal_dst = optimal && osvgpu_wddm_copy_optimal_view(destination, &dst);
         if (buffer.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             buffer.version != OSVGPU_WDDM_COMMAND_VERSION ||
-            buffer.size != sizeof(buffer) || buffer.operation != OSVGPU_WDDM_COMMAND_COPY_BUFFER ||
-            !osvgpu_wddm_buffer_view(source, &src) ||
-            !osvgpu_wddm_buffer_view(destination, &dst) ||
-            !buffer.bytes || buffer.source_offset > source->desc.width ||
-            buffer.bytes > source->desc.width - buffer.source_offset ||
-            buffer.destination_offset > destination->desc.width ||
-            buffer.bytes > destination->desc.width - buffer.destination_offset ||
+            buffer.size != sizeof(buffer) ||
+            (optimal ? (!optimal_src && !optimal_dst) :
+                buffer.operation != OSVGPU_WDDM_COMMAND_COPY_BUFFER) ||
+            (!optimal_src && !osvgpu_wddm_buffer_view(source, &src)) ||
+            (!optimal_dst && !osvgpu_wddm_buffer_view(destination, &dst)) ||
+            !buffer.bytes ||
+            buffer.source_offset > (optimal_src ? src.allocation_bytes : source->desc.width) ||
+            buffer.bytes > (optimal_src ? src.allocation_bytes : source->desc.width) - buffer.source_offset ||
+            buffer.destination_offset > (optimal_dst ? dst.allocation_bytes : destination->desc.width) ||
+            buffer.bytes > (optimal_dst ? dst.allocation_bytes : destination->desc.width) - buffer.destination_offset ||
             source->desc.user_address > MAXULONGLONG - buffer.source_offset ||
             destination->desc.user_address > MAXULONGLONG - buffer.destination_offset) {
                 if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 2u);
@@ -9469,7 +9500,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         (OSVGPU_INTERNAL_VULKAN_OCCLUSION && header[3] == OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW))
         return osvgpu_wddm_render_spirv(context_handle, args);
 #endif
-    if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER) {
+    if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY &&
+        (header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER ||
+         (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR &&
+          header[3] == OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR))) {
         const NTSTATUS copy_status = osvgpu_wddm_render_copy(context_handle, args, TRUE);
         osvgpu_wddm_record_qword(L"RenderBufferCopyStatusTrace", (ULONG)copy_status);
         return copy_status;
