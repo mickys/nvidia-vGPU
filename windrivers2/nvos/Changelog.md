@@ -1,3 +1,7 @@
+## Vulkan · indirect dispatch and headless surfaces native (c04)
+
+Code commit `28bac61f`. Independent review approved native passes for vkCmdDispatchIndirect and vkCreateHeadlessSurfaceEXT on signed trial driver 2026.11.28.14005 on round child c04. A new native runner read back 15 indirect-dispatch cases (46 checks): zero axes, swapped argument blocks, unaligned and end-of-buffer offsets, host writes after recording and counts written by earlier transfers. Headless surfaces passed 91 runner checks and the stock suite's 109 loader and 264 direct checks with the installed ICD. No driver source changed. Limits: one invocation or none per axis, no shader-written counts; no queue family can present. Both rows rise from offline to native pass. See evidence.html#vulkan-dispatch-indirect-headless-native-28bac61f.
+
 ## Vulkan · vkTrimCommandPoolKHR native evidence (c01)
 
 Evidence recorded at main `319ca308`. Evidence only, no code change. Independent review approved a native pass for vkTrimCommandPoolKHR on signed trial driver 2026.11.28.11005 on round child c01: trimming a pool with one executable and one recording command buffer left both intact, the recording ended normally and both submitted byte-exact copies. No memory release is measured; a trim that releases nothing also passes. vkTrimCommandPoolKHR rises from unassessed to native pass. See evidence.html#vulkan-trim-command-pool-native-11005.
