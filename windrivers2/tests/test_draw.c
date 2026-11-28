@@ -2,6 +2,7 @@
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/texture.h"
+#include "../src/osvgpu_rgba8_4x_resolve.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -1013,8 +1014,166 @@ static void test_spirv_depth_draw(void)
     puts("SPIR-V depth draw: D16 clear, compare/write, ordered color copies, and rejection checks passed");
 }
 
+static void test_spirv_msaa_clear(void)
+{
+    const uint32_t rgba[4] = {0, 0, 0x3f800000u, 0x3f800000u};
+    struct osvgpu_wddm_spirv_indexed_pass packet;
+    assert(!osvgpu_init_wddm_rgba8_4x_clear(&packet, 9, 5, rgba));
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_rgba8_4x_layout_make(9, 5, &layout));
+    struct osvgpu_draw_allocation target = {
+        0x100000, (layout.bytes + 4095u) & ~4095u, OSVGPU_UMD_RESOURCE_RGBA8_4X,
+        9, 5, layout.levels[0].row_bytes, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+    };
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS], expected[OSVGPU_NV9097_CLEAR_DWORDS];
+    const size_t capacity = sizeof(push) / sizeof(push[0]);
+    size_t words, expected_words;
+    if (!OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+            1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+        return;
+    }
+    assert(osvgpu_encode_c997_rgba8_4x_clear(target.gpu_va, target.pitch,
+        target.width, target.height, (uint32_t)target.bytes, packet.pass.rgba,
+        expected, capacity, &expected_words) == OSVGPU_OK);
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+        1, 1, push, capacity, &words) == OSVGPU_OK);
+    assert(words == expected_words && !memcmp(push, expected, words * sizeof(*push)));
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+        1, 1, push, words - 1, &words) != OSVGPU_OK && !words);
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+        1, 0, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    packet.pass.draw.state.scissor[2]--;
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+        1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    packet.pass.draw.state.scissor[2]++;
+    target.bytes += 4096;
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+        1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    target.bytes -= 4096;
+    target.pitch += 64;
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+        1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    target.pitch -= 64;
+    packet.pass.draw.size = sizeof(packet.pass);
+    packet.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS;
+    assert(osvgpu_encode_c997_spirv_submission(&packet.pass, sizeof(packet.pass), &target,
+        1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    puts("SPIR-V RGBA8 4x clear: full attachment encoding and rejection checks passed");
+}
+
+
+/* The resolve stream uses incrementing and immediate subchannel-zero methods. */
+static size_t resolve_method(const uint32_t *push, size_t words, size_t start,
+    uint32_t method, uint32_t value)
+{
+    while (start < words) {
+        const size_t at = start;
+        const uint32_t header = push[start++];
+        const uint32_t base = (header & 0xfff) * 4;
+        const uint32_t field = (header >> 16) & 0x1fff;
+        assert(!(header & 0xe000));
+        if ((header >> 29) == 4) {
+            if (base == method && field == value) return at;
+        } else {
+            assert((header >> 29) == 1 && field <= words - start);
+            if (method >= base && (method - base) / 4 < field &&
+                push[start + (method - base) / 4] == value)
+                return at;
+            start += field;
+        }
+    }
+    return words;
+}
+
+static void test_spirv_msaa_resolve(void)
+{
+    const struct osvgpu_wddm_rgba8_4x_resolve packet = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(packet),
+        OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE, 9, 5, 7, 5,
+        {0, 2, 3, 1, 4, 2},
+    };
+    const struct osvgpu_draw_allocation views[] = {
+        {0x100000, 4096, OSVGPU_UMD_RESOURCE_RGBA8_4X, 9, 5, 128, 28},
+        {0x110000, 4096, 0, 7, 5, 128, 28},
+    };
+    static struct osvgpu_rgba8_4x_resolve_storage storage, untouched;
+    uint32_t push[OSVGPU_C997_RESOLVE_MAX_DWORDS + 1];
+    const size_t capacity = OSVGPU_C997_RESOLVE_MAX_DWORDS;
+    const uint64_t va = UINT64_C(0x102000000);
+    size_t words = 99;
+    memset(&storage, 0xab, sizeof(storage));
+    memcpy(&untouched, &storage, sizeof(storage));
+    memset(push, 0xfe, sizeof(push));
+
+    assert(!osvgpu_spirv_packet_size(packet.operation));
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), views, 2, 2,
+        push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    struct osvgpu_wddm_rgba8_4x_resolve out_of_bounds = packet;
+    ++out_of_bounds.region.dst_x;
+    assert(osvgpu_encode_c997_rgba8_4x_resolve(&out_of_bounds, sizeof(out_of_bounds),
+        views, 2, 2, va, &storage, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_rgba8_4x_resolve(&packet, sizeof(packet),
+        views, 2, 3, va, &storage, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_rgba8_4x_resolve(&packet, sizeof(packet),
+        views, 2, 2, views[1].gpu_va, &storage, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_rgba8_4x_resolve(&packet, sizeof(packet),
+        views, 2, 2, UINT64_C(0xfffffff000), &storage, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_rgba8_4x_resolve(&packet, sizeof(packet),
+        views, 2, 2, va + 256, &storage, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_rgba8_4x_resolve(&packet, sizeof(packet),
+        views, 2, 2, va, &storage, push, capacity - 1, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(!memcmp(&untouched, &storage, sizeof(storage)) && push[0] == 0xfefefefe);
+
+    int result = osvgpu_encode_c997_rgba8_4x_resolve(&packet, sizeof(packet),
+        views, 2, 2, va, &storage, push, capacity, &words);
+    if (!OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
+        assert(result == OSVGPU_DRAW_INVALID && !words && push[0] == 0xfefefefe);
+        assert(!memcmp(&untouched, &storage, sizeof(storage)));
+        puts("SPIR-V RGBA8 4x resolve: disabled gate rejection passed");
+        return;
+    }
+
+    assert(!result && words < capacity && push[words] == 0xfefefefe);
+    struct osvgpu_rgba8_4x_resolve_state validated;
+    assert(!osvgpu_prepare_wddm_rgba8_4x_resolve(&packet, sizeof(packet), views, 2, 2, &validated));
+    assert(storage.source_delta[0] == -3 && storage.source_delta[1] == 1);
+    assert(!memcmp(storage.pools.textures[128], validated.source_tic, sizeof(validated.source_tic)));
+    for (size_t i = 0; i < 256; i++) {
+        const uint32_t empty[8] = {0};
+        if (i != 128) assert(!memcmp(storage.pools.textures[i], empty, sizeof(empty)));
+        if (i < 32) assert(!memcmp(storage.pools.samplers[i], empty, sizeof(empty)));
+    }
+
+    const size_t draw = resolve_method(push, words, 0, 0x0274, 3);
+    const size_t pre = resolve_method(push, words, 0, 0x0110, 0);
+    const size_t tex = resolve_method(push, words, pre + 2, 0x1288, 0);
+    const size_t pool = resolve_method(push, words, tex + 2, 0x1578, 0x2003000);
+    const size_t tic = resolve_method(push, words, pool + 4, 0x1334, 0);
+    const size_t caches = resolve_method(push, words, tic + 2, 0x021c, 0x1017);
+    const size_t cb = resolve_method(push, words, caches + 2, 0x2388, 0x2002100);
+    const size_t ps = resolve_method(push, words, cb + 4, 0x2158, 0x2001000);
+    assert(pre < tex && tex < pool && pool < tic && tic < caches && caches < cb && cb < ps && ps < draw);
+    assert(resolve_method(push, words, draw + 3, 0x0110, 0) == words - 2);
+    assert(resolve_method(push, words, draw + 3, 0x0274, 3) == words);
+    assert(resolve_method(push, words, 0, 0x0260, 0x204) < draw);
+    assert(resolve_method(push, words, 0, 0x0264, 1) < draw);
+    assert(resolve_method(push, words, 0, 0x0270, 0) == draw);
+    assert(resolve_method(push, words, 0, 0x15d0, 0) < draw);
+    assert(resolve_method(push, words, 0, 0x0e04, 3 | (7u << 16)) < draw);
+    assert(resolve_method(push, words, 0, 0x0e08, 1 | (3u << 16)) < draw);
+    assert(resolve_method(push, words, 0, 0x0a00, 0x40600000) < draw); /* 7 / 2 */
+    assert(resolve_method(push, words, 0, 0x0a04, 0x40200000) < draw); /* 5 / 2 */
+    assert(resolve_method(push, words, cb + 4, 0x2490, 1) < ps);
+    assert(resolve_method(push, words, 0, 0x2058, 0x2000000) < ps);
+    assert(resolve_method(push, words, 0, 0x1c08, 0x2002000) < draw);
+    puts("SPIR-V RGBA8 4x resolve: storage, Ada methods, and rejection checks passed");
+}
+
 int main(void)
 {
+    test_spirv_msaa_clear();
+    test_spirv_msaa_resolve();
     test_spirv_depth_draw();
     test_target_blend_equation();
     test_window_srgb_blend();

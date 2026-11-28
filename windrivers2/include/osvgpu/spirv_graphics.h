@@ -1,7 +1,9 @@
 #ifndef OSVGPU_SPIRV_GRAPHICS_H
 #define OSVGPU_SPIRV_GRAPHICS_H
 #include "osvgpu/compiler.h"
+#include "osvgpu/umd_protocol.h"
 #include "osvgpu/draw.h"
+#include "osvgpu/mip_layout.h"
 
 /* Positive-height Vulkan viewport, encoded as IEEE754 bits. Use scales
  * (width/2, height/2, 1) and offsets
@@ -70,6 +72,51 @@ struct osvgpu_wddm_spirv_indexed_pass {
     struct osvgpu_wddm_spirv_render_pass pass;
     struct osvgpu_spirv_index_binding index;
 };
+
+/* Full-surface producer packet for the private RGBA8 4x diagnostic.
+ * Render checks these logical bounds against the scheduler's allocation. */
+static inline int osvgpu_init_wddm_rgba8_4x_clear(
+    struct osvgpu_wddm_spirv_indexed_pass *packet, uint32_t width,
+    uint32_t height, const uint32_t rgba[4])
+{
+    if (!packet || !rgba || !width || !height ||
+        width > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
+        height > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION)
+        return -1;
+#ifdef __cplusplus
+    *packet = {};
+#else
+    *packet = (struct osvgpu_wddm_spirv_indexed_pass){0};
+#endif
+    packet->pass.draw.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    packet->pass.draw.version = OSVGPU_WDDM_COMMAND_VERSION;
+    packet->pass.draw.size = sizeof(*packet);
+    packet->pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK;
+    packet->pass.draw.state.scissor[2] = (int32_t)width;
+    packet->pass.draw.state.scissor[3] = (int32_t)height;
+    for (unsigned i = 0; i < 4; ++i) packet->pass.rgba[i] = rgba[i];
+    return 0;
+}
+
+/* Private resolve packet preflight. Read reference 0 is the MS image and
+ * write reference 1 is the single-sample pitch-linear color attachment.
+ * The private Render path owns staging through scheduler retirement. */
+#define OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE 35u
+struct osvgpu_wddm_rgba8_4x_resolve {
+    uint32_t magic, version, size, operation;
+    uint32_t src_width, src_height, dst_width, dst_height;
+    struct osvgpu_rgba8_resolve_region region;
+};
+
+struct osvgpu_rgba8_4x_resolve_state {
+    uint32_t source_tic[8];
+    int32_t scissor[4]; /* Destination rectangle, exclusive right and bottom. */
+    int32_t source_delta[2]; /* Add to integer destination pixel coordinates. */
+};
+
+int osvgpu_prepare_wddm_rgba8_4x_resolve(const void *packet, size_t bytes,
+    const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint64_t write_mask, struct osvgpu_rgba8_4x_resolve_state *);
 
 /* One uniform binding per shader stage. References 0-4 are reserved for
  * the attachment and draw inputs. Uniform references follow those inputs. */

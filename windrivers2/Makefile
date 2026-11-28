@@ -10,7 +10,7 @@ ifneq ($(filter wddm-trial-package,$(MAKECMDGOALS)),)
 trial_path_invalid_bytes = $(shell printf '%s' '$(subst ','"'"',$(1))' | LC_ALL=C tr -d 'a-zA-Z0-9_./-' | wc -c)
 $(foreach path,BUILD OSVGPU_PACKAGE_DIR,$(if $(and $($(path)),$(filter 0,$(call trial_path_invalid_bytes,$($(path))))),,$(error $(path) must be a nonempty path using only letters, digits, underscore, dot, slash or hyphen for wddm-trial-package (no whitespace))))
 endif
-DRAW_INTERNAL_HEADERS := src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
+DRAW_INTERNAL_HEADERS := src/osvgpu_rgba8_4x_resolve.h src/osvgpu_rgba8_4x_resolve_sm89.inc src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
 
 .PHONY: native-etw-collector test test-umd test-gl-selection test-gl-client-array-types win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
@@ -237,7 +237,7 @@ $(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h
+$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c src/osvgpu_rgba8_4x_resolve.h $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -Werror=incompatible-function-pointer-types -c -o $(BUILD)/test_wddm_stop.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_stop.obj $(WIN_KERNEL32_IMPORT) \
@@ -317,7 +317,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

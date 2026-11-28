@@ -5,6 +5,7 @@
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/mip_layout.h"
 #include "osvgpu_tessellation_draw.h"
+#include "osvgpu_rgba8_4x_resolve.h"
 
 static int reject(uint32_t *reason,uint32_t stage,int status)
 { if(reason)*reason=stage; return status; }
@@ -1301,6 +1302,204 @@ static int osvgpu_encode_c997_spirv_depth_clear(
         OSVGPU_CLEAR_DEPTH_ASPECT, 0, bounds, push, capacity, written);
 }
 
+int osvgpu_prepare_wddm_rgba8_4x_resolve(const void *data, size_t bytes,
+    const struct osvgpu_draw_allocation *alloc, size_t count,
+    uint64_t write_mask, struct osvgpu_rgba8_4x_resolve_state *state)
+{
+    struct osvgpu_wddm_rgba8_4x_resolve packet;
+    if (!OSVGPU_SPIRV_RENDER_PASS_ENABLED || !data || bytes != sizeof(packet) ||
+        !alloc || count != 2 || write_mask != 2 || !state)
+        return OSVGPU_DRAW_INVALID;
+
+    memcpy(&packet, data, sizeof(packet));
+    const struct osvgpu_draw_allocation *src = &alloc[0], *dst = &alloc[1];
+    const uint32_t limit = OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
+    if (packet.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        packet.version != OSVGPU_WDDM_COMMAND_VERSION ||
+        packet.size != sizeof(packet) ||
+        packet.operation != OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE ||
+        packet.src_width != src->width || packet.src_height != src->height ||
+        packet.dst_width != dst->width || packet.dst_height != dst->height ||
+        src->width > limit || src->height > limit ||
+        dst->width > limit || dst->height > limit ||
+        !mapped(src) || !color_target(dst) || dst->flags ||
+        dst->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        dst->bytes > OSVGPU_RESOURCE_MAX_BYTES ||
+        (src->gpu_va < dst->gpu_va + dst->bytes &&
+         dst->gpu_va < src->gpu_va + src->bytes))
+        return OSVGPU_DRAW_INVALID;
+
+    struct osvgpu_rgba8_4x_resolve_state result;
+    struct osvgpu_mip_layout layout;
+    const struct osvgpu_rgba8_resolve_region *region = &packet.region;
+    if (osvgpu_rgba8_4x_texture_header(src, result.source_tic) ||
+        osvgpu_rgba8_4x_resolve_region_layout(src->width, src->height,
+            (uint32_t)src->bytes, dst->width, dst->height, dst->pitch,
+            (uint32_t)dst->bytes, region, &layout))
+        return OSVGPU_DRAW_INVALID;
+
+    result.scissor[0] = region->dst_x;
+    result.scissor[1] = region->dst_y;
+    result.scissor[2] = region->dst_x + region->width;
+    result.scissor[3] = region->dst_y + region->height;
+    result.source_delta[0] = (int32_t)region->src_x - (int32_t)region->dst_x;
+    result.source_delta[1] = (int32_t)region->src_y - (int32_t)region->dst_y;
+    *state = result;
+    return 0;
+}
+
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+#include "osvgpu_rgba8_4x_resolve_sm89.inc"
+
+_Static_assert(offsetof(struct osvgpu_rgba8_4x_resolve_storage, ps) == 4096 &&
+    offsetof(struct osvgpu_rgba8_4x_resolve_storage, vertices) == 8192 &&
+    offsetof(struct osvgpu_rgba8_4x_resolve_storage, source_delta) == 8192 + 256 &&
+    offsetof(struct osvgpu_rgba8_4x_resolve_storage, pools) == 12288 &&
+    sizeof(struct osvgpu_rgba8_4x_resolve_storage) == 24576 &&
+    sizeof(vs_sm89_image) <= 4096 && sizeof(resolve_sm89_image) <= 4096,
+    "Resolve GPU storage layout");
+
+/* Encode the exact positive half-dimension without kernel floating point. */
+static uint32_t half_dimension_bits(uint32_t dimension)
+{
+    uint32_t exponent = 126 + 23; /* Half of 2^23, before normalization. */
+    for (; !(dimension & 0x800000u); dimension <<= 1) {
+        --exponent;
+    }
+    return (exponent << 23) | (dimension & 0x7fffffu);
+}
+
+static struct osvgpu_draw_allocation resolve_buffer(uint64_t va, uint32_t width)
+{
+    return (struct osvgpu_draw_allocation){
+        .gpu_va = va, .bytes = 4096, .flags = OSVGPU_UMD_RESOURCE_BUFFER,
+        .width = width, .height = 1, .pitch = width,
+    };
+}
+#endif
+
+int osvgpu_encode_c997_rgba8_4x_resolve_push(const void *packet, size_t bytes,
+    const struct osvgpu_draw_allocation *alloc, size_t count,
+    uint64_t write_mask, uint64_t storage_va,
+    struct osvgpu_rgba8_4x_resolve_state *upload,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!written) return OSVGPU_DRAW_INVALID;
+    *written = 0;
+#if !OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    (void)packet; (void)bytes; (void)alloc; (void)count; (void)write_mask;
+    (void)storage_va; (void)upload; (void)push; (void)capacity;
+    return OSVGPU_DRAW_INVALID;
+#else
+    struct osvgpu_rgba8_4x_resolve_state state;
+    uint32_t pool_bind[OSVGPU_TEXTURE_POOL_BIND_WORDS];
+    const size_t storage_bytes = sizeof(struct osvgpu_rgba8_4x_resolve_storage);
+    const uint64_t pool_va = storage_va + offsetof(struct osvgpu_rgba8_4x_resolve_storage, pools);
+    if (!upload || !push || capacity < OSVGPU_C997_RESOLVE_MAX_DWORDS ||
+        !storage_va || (storage_va & 4095u) ||
+        storage_va > (UINT64_C(1) << 40) - storage_bytes ||
+        osvgpu_prepare_wddm_rgba8_4x_resolve(packet, bytes, alloc, count, write_mask, &state) ||
+        osvgpu_texture_pool_bind(pool_va, pool_bind, OSVGPU_TEXTURE_POOL_BIND_WORDS))
+        return OSVGPU_DRAW_INVALID;
+    for (size_t i = 0; i < count; ++i) {
+        if (storage_va < alloc[i].gpu_va + alloc[i].bytes &&
+            alloc[i].gpu_va < storage_va + storage_bytes)
+            return OSVGPU_DRAW_INVALID;
+    }
+
+    const struct osvgpu_draw_allocation views[] = {
+        alloc[1],
+        resolve_buffer(storage_va + offsetof(struct osvgpu_rgba8_4x_resolve_storage, vs),
+            sizeof(vs_sm89_image)),
+        resolve_buffer(storage_va + offsetof(struct osvgpu_rgba8_4x_resolve_storage, ps),
+            sizeof(resolve_sm89_image)),
+        resolve_buffer(storage_va + offsetof(struct osvgpu_rgba8_4x_resolve_storage, vertices), 512),
+    };
+    const uint32_t scale_x = half_dimension_bits(views[0].width);
+    const uint32_t scale_y = half_dimension_bits(views[0].height);
+    struct osvgpu_wddm_draw draw = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(draw), .operation = OSVGPU_WDDM_COMMAND_DRAW,
+        .target = 0, .vs = 1, .ps = 2,
+        .vs_bytes = sizeof(vs_sm89_image) - OSVGPU_SHADER_HEADER_BYTES,
+        .ps_bytes = sizeof(resolve_sm89_image) - OSVGPU_SHADER_HEADER_BYTES,
+        .vs_gprs = 24, .ps_gprs = 24,
+        .width = views[0].width, .height = views[0].height,
+        .pitch = views[0].pitch, .format = views[0].format,
+        .topology = 4, .count = 3, .instances = 1,
+        .flags = OSVGPU_DRAW_SCISSOR,
+        .depth_max = 0x3f800000, .blend = { .write_mask = 15 },
+        .viewport_scale = {scale_x, scale_y | 0x80000000u, 0x3f800000},
+        .viewport_offset = {scale_x, scale_y, 0},
+        .buffer_count = 1, .attribute_count = 1,
+        .buffers = {{.allocation = 3, .stride = 16}},
+        .attributes = {{.format = 2}}, /* R32G32B32A32_FLOAT at location 0 */
+        .cb_mask = {0, 1}, .cbufs = {[1][0] = {.allocation = 3, .offset = 256, .bytes = 256}},
+    };
+    memcpy(draw.scissor, state.scissor, sizeof(draw.scissor));
+
+    size_t n = 0, draw_words;
+    const uint32_t object = 0xc997, zero_value = 0;
+    const uint32_t full_mask[] = {0xffff, 0xffff, 0xffff, 0xffff};
+    const uint32_t centers[] = {0x88888888, 0x88888888, 0x88888888, 0x88888888};
+    vertex_method(push, &n, 0, &object, 1);
+    vertex_method(push, &n, 0x0110, &zero_value, 1); /* Producer WAIT_FOR_IDLE */
+    vertex_method(push, &n, 0x1288, &zero_value, 1); /* Invalidate texture data */
+    vertex_method(push, &n, 0x0fbc, full_mask, 4);
+    vertex_method(push, &n, 0x11e0, centers, 4);
+    vertex_method(push, &n, 0x153c, &zero_value, 1); /* Disable alpha-to-coverage */
+    const struct c997_vulkan vulkan = {.scale_y = scale_y, .scale_z = 0x3f800000};
+    int status = osvgpu_encode_c997_draw_internal(&draw, views, sizeof(views) / sizeof(views[0]),
+        push + n, capacity - n - 2, &draw_words, pool_bind, NULL, 0, 0,
+        NULL, 0, NULL, NULL, &vulkan);
+    if (status) return status;
+    n += draw_words;
+    vertex_method(push, &n, 0x0110, &zero_value, 1); /* Resolve WAIT_FOR_IDLE */
+
+    *upload = state;
+    *written = n;
+    return 0;
+#endif
+}
+
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+void osvgpu_write_rgba8_4x_resolve_storage(
+    struct osvgpu_rgba8_4x_resolve_storage *storage,
+    const struct osvgpu_rgba8_4x_resolve_state *upload)
+{
+    static const uint32_t fullscreen_triangle[3][4] = {
+        {0xbf800000, 0xbf800000, 0, 0x3f800000},
+        {0x40400000, 0xbf800000, 0, 0x3f800000},
+        {0xbf800000, 0x40400000, 0, 0x3f800000},
+    };
+    memset(storage, 0, sizeof(*storage));
+    memcpy(storage->vs, vs_sm89_image, sizeof(vs_sm89_image));
+    memcpy(storage->ps, resolve_sm89_image, sizeof(resolve_sm89_image));
+    memcpy(storage->vertices, fullscreen_triangle, sizeof(fullscreen_triangle));
+    memcpy(storage->source_delta, upload->source_delta, sizeof(upload->source_delta));
+    memcpy(storage->pools.textures[OSVGPU_RGBA8_4X_RESOLVE_TIC],
+        upload->source_tic, sizeof(upload->source_tic));
+}
+#endif
+
+int osvgpu_encode_c997_rgba8_4x_resolve(const void *packet, size_t bytes,
+    const struct osvgpu_draw_allocation *alloc, size_t count,
+    uint64_t write_mask, uint64_t storage_va,
+    struct osvgpu_rgba8_4x_resolve_storage *storage,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!written) return OSVGPU_DRAW_INVALID;
+    *written = 0;
+    if (!storage) return OSVGPU_DRAW_INVALID;
+    struct osvgpu_rgba8_4x_resolve_state upload;
+    int status = osvgpu_encode_c997_rgba8_4x_resolve_push(packet, bytes,
+        alloc, count, write_mask, storage_va, &upload, push, capacity, written);
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    if (!status) osvgpu_write_rgba8_4x_resolve_storage(storage, &upload);
+#endif
+    return status;
+}
+
 int osvgpu_encode_c997_spirv_submission(const void *data,
     size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
     uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written)
@@ -1422,9 +1621,20 @@ int osvgpu_encode_c997_spirv_submission(const void *data,
             indexed = &index;
         }
         if (!packet->state.vertex_count) {
-            if (count != 1 || alloc[0].flags || !color_target(&alloc[0]) ||
+            if (count != 1 || !color_target(&alloc[0]) ||
                 alloc[0].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
                 return OSVGPU_DRAW_INVALID;
+            if (alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X) {
+                const int32_t *bounds = packet->state.scissor;
+                if (packet->operation != OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK ||
+                    bounds[0] || bounds[1] || bounds[2] != (int32_t)alloc[0].width ||
+                    bounds[3] != (int32_t)alloc[0].height)
+                    return OSVGPU_DRAW_INVALID;
+                return osvgpu_encode_c997_rgba8_4x_clear(alloc[0].gpu_va, alloc[0].pitch,
+                    alloc[0].width, alloc[0].height, (uint32_t)alloc[0].bytes,
+                    color, push, capacity, written);
+            }
+            if (alloc[0].flags) return OSVGPU_DRAW_INVALID;
             if (attachment_work)
                 return osvgpu_encode_c997_rgba8_clear_rect(alloc[0].gpu_va,
                     alloc[0].pitch, alloc[0].width, alloc[0].height,

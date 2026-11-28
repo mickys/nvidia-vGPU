@@ -92,6 +92,41 @@ static void rgba8_4x_storage_and_resolve(void)
             assert(resolved[y * pitch + byte] == 0xff);
     }
 
+    /* Cross both GOB boundaries and resolve into a different-sized surface.
+     * Compare the entire readback, including untouched pixels and row padding. */
+    const struct osvgpu_rgba8_resolve_region region = {7, 3, 2, 1, 2, 2};
+    uint8_t readback[4 * 28], expected[sizeof(readback)];
+    memset(readback, 0xa5, sizeof(readback));
+    memset(expected, 0xa5, sizeof(expected));
+    const uint8_t pixels[2][8] = {
+        {10, 9, 128, 255, 11, 9, 128, 255},
+        {10, 10, 128, 255, 11, 10, 128, 255},
+    };
+    memcpy(expected + 28 + 8, pixels[0], sizeof(pixels[0]));
+    memcpy(expected + 56 + 8, pixels[1], sizeof(pixels[1]));
+
+    const struct osvgpu_rgba8_resolve_region invalid[] = {
+        {7, 3, 2, 1, 0, 2}, {7, 3, 2, 1, 2, 0},
+        {8, 3, 2, 1, 2, 2}, {7, 4, 2, 1, 2, 2},
+        {7, 3, 5, 1, 2, 2}, {7, 3, 2, 3, 2, 2},
+        {UINT32_MAX, 3, 2, 1, 2, 2}, {7, 3, 2, 1, UINT32_MAX, 2},
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        assert(osvgpu_rgba8_4x_resolve_linear_region(9, 5, backing, sizeof(backing),
+            6, 4, readback, 28, sizeof(readback), &invalid[i]));
+    assert(osvgpu_rgba8_4x_resolve_linear_region(9, 5, backing, sizeof(backing) - 1,
+        6, 4, readback, 28, sizeof(readback), &region));
+    assert(osvgpu_rgba8_4x_resolve_linear_region(9, 5, backing, sizeof(backing),
+        6, 4, readback, 28, 107, &region));
+    assert(osvgpu_rgba8_4x_resolve_linear_region(9, 5, backing, sizeof(backing),
+        6, 4, readback, 23, sizeof(readback), &region));
+    for (unsigned i = 0; i < sizeof(readback); ++i)
+        assert(readback[i] == 0xa5);
+    assert(!osvgpu_rgba8_4x_resolve_linear_region(9, 5, backing, sizeof(backing),
+        6, 4, readback, 28, 108, &region));
+    assert(!memcmp(readback, expected, sizeof(readback)));
+    puts("RGBA8 4x bounded resolve: sample reduction, backing limits and readback passed");
+
     uint32_t offset;
     assert(osvgpu_rgba8_4x_sample_offset(&layout, 9, 0, 0, &offset));
     assert(osvgpu_rgba8_4x_sample_offset(&layout, 0, 5, 0, &offset));

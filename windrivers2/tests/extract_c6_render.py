@@ -27,6 +27,7 @@ for name in (
     "osvgpu_wddm_buffer_view", "osvgpu_wddm_render_copy",
     "osvgpu_wddm_render_rect_fill",
     "osvgpu_wddm_render_compute_prepare",
+    "osvgpu_wddm_render_resolve",
     "osvgpu_wddm_render_clear",
     "osvgpu_wddm_patch_dma_buffer",
 ):
@@ -34,10 +35,14 @@ for name in (
     if not match:
         assert name in ("osvgpu_wddm_rg32_render_slice", "osvgpu_wddm_draw_render_slice")
         continue
-    if name == "osvgpu_wddm_render_spirv":
-        print("#if OSVGPU_INTERNAL_SPIRV_SUBMIT")
+    gate = {
+        "osvgpu_wddm_render_spirv": "OSVGPU_INTERNAL_SPIRV_SUBMIT",
+        "osvgpu_wddm_render_resolve": "OSVGPU_SPIRV_RENDER_PASS_ENABLED",
+    }.get(name)
+    if gate:
+        print(f"#if {gate}")
     print(source[match.start():source.index("\n}", match.end()) + 2])
-    if name == "osvgpu_wddm_render_spirv":
+    if gate:
         print("#endif")
 
 # Compile the production private-query branch without unrelated WDDM queries.

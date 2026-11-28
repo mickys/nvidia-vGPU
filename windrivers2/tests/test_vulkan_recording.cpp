@@ -104,6 +104,15 @@ static unsigned char command_buffer[4096];
 static D3DDDI_ALLOCATIONLIST allocation_list[16];
 static D3DKMT_HANDLE next_allocation = 100;
 static long live_allocations = 0;
+static osvgpu_umd_resource_desc msaa_allocation{};
+static const void *msaa_backing = nullptr;
+static bool trace_resolve = false;
+static bool fail_resolve_signal = false;
+static D3DKMT_HANDLE source_allocation, destination_allocation;
+static const void *destination_backing;
+static uint32_t resolves, completions, readbacks;
+static osvgpu_wddm_rgba8_4x_resolve last_resolve{};
+static bool fail_msaa_allocation = false;
 // Reports the WDDM graphics path's capabilities (test_graphics_path_precedence).
 static bool spirv_render_pass = false;
 static uint32_t spirv_capabilities = 0; // OSVGPU_UMD_FEATURE2_SPIRV_*
@@ -144,6 +153,76 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
 {
     args->pAllocationInfo[0].hAllocation = next_allocation++;
     ++live_allocations;
+    const auto &allocation = args->pAllocationInfo[0];
+    if (allocation.PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc)) {
+        const auto &desc = *static_cast<const osvgpu_umd_resource_desc *>(
+            allocation.pPrivateDriverData);
+        if (desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X) {
+            source_allocation = allocation.hAllocation;
+            msaa_allocation = desc;
+            msaa_backing = allocation.pSystemMem;
+            if (fail_msaa_allocation) return STATUS_NO_MEMORY;
+        } else if (trace_resolve && !desc.flags && desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) {
+            destination_allocation = allocation.hAllocation;
+            destination_backing = allocation.pSystemMem;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
+{
+    if (!trace_resolve) return STATUS_NOT_SUPPORTED;
+    const auto *refs = allocation_list;
+    CHECK(args->hContext == 33 && args->AllocationCount == 2 &&
+        args->CommandLength == sizeof(last_resolve));
+    CHECK(refs[0].hAllocation == source_allocation && !refs[0].WriteOperation &&
+        refs[1].hAllocation == destination_allocation && refs[1].WriteOperation);
+    CHECK(resolves == completions);
+    std::memcpy(&last_resolve, command_buffer, sizeof(last_resolve));
+    CHECK(last_resolve.magic == OSVGPU_WDDM_COMMAND_MAGIC &&
+        last_resolve.version == OSVGPU_WDDM_COMMAND_VERSION &&
+        last_resolve.size == sizeof(last_resolve) &&
+        last_resolve.operation == OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE);
+    CHECK(last_resolve.src_width == 31 && last_resolve.src_height == 23 &&
+        last_resolve.dst_width == 33 && last_resolve.dst_height == 24);
+    const osvgpu_rgba8_resolve_region expected[] = {
+        {3, 5, 9, 7, 18, 12}, {1, 2, 2, 3, 4, 5}, {6, 7, 7, 8, 5, 6},
+        {1, 2, 2, 3, 4, 5}, {3, 5, 9, 7, 18, 12}};
+    CHECK(resolves < sizeof(expected) / sizeof(expected[0]) &&
+        !std::memcmp(&last_resolve.region, &expected[resolves], sizeof(expected[0])));
+    ++resolves;
+    args->pNewCommandBuffer = command_buffer;
+    args->NewCommandBufferSize = sizeof(command_buffer);
+    args->pNewAllocationList = allocation_list;
+    args->NewAllocationListSize = 16;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *args)
+{
+    CHECK(trace_resolve && resolves == completions + 1 &&
+        args->BroadcastContextCount == 1 && args->BroadcastContextArray[0] == 33 &&
+        args->Flags.EnqueueCpuEvent);
+    MEMORY_BASIC_INFORMATION source{}, destination{};
+    CHECK(VirtualQuery(msaa_backing, &source, sizeof(source)) && source.State == MEM_COMMIT &&
+        VirtualQuery(destination_backing, &destination, sizeof(destination)) &&
+        destination.State == MEM_COMMIT);
+    if (fail_resolve_signal) return STATUS_UNSUCCESSFUL;
+    ++completions;
+    CHECK(SetEvent(args->CpuEventHandle));
+    return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
+{
+    CHECK(trace_resolve && resolves && resolves == completions &&
+        args->hAllocation == destination_allocation && args->Flags.ReadOnly);
+    args->pData = const_cast<void *>(destination_backing);
+    ++readbacks;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *args)
+{
+    CHECK(trace_resolve && args->NumAllocations == 1 &&
+        args->phAllocations[0] == destination_allocation);
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *)
@@ -168,7 +247,8 @@ static NTSTATUS probe(void *, LUID) { return STATUS_SUCCESS; }
 extern const osvgpu_wddm_calls fixture_wddm_calls{fixture::open_adapter,
     fixture::query_adapter, fixture::create_device, fixture::create_context,
     fixture::create_allocation, fixture::destroy_allocation, fixture::destroy_context,
-    fixture::destroy_device, fixture::close_adapter, nullptr, nullptr, nullptr, nullptr};
+    fixture::destroy_device, fixture::close_adapter, fixture::render, fixture::signal,
+    fixture::lock, fixture::unlock};
 bool fixture_wddm_candidate(LUID candidate)
 {
     return candidate.LowPart == fixture::luid.LowPart &&
@@ -5233,6 +5313,272 @@ static void test_robustness_leaked_pool()
         "allocations");
 }
 
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_msaa_image(
+    VkDevice, const VkImageCreateInfo *, VkImage *);
+
+static int test_msaa_image_storage()
+{
+    fixture::spirv_render_pass = true;
+    Api api;
+    make_instance(api, VK_API_VERSION_1_0, true);
+    api.device = make_device(api, nullptr, 0, nullptr);
+    DEVICE_PROC(api, vkCreateImage);
+    DEVICE_PROC(api, vkDestroyImage);
+    DEVICE_PROC(api, vkGetImageMemoryRequirements);
+    DEVICE_PROC(api, vkAllocateMemory);
+    DEVICE_PROC(api, vkFreeMemory);
+    DEVICE_PROC(api, vkMapMemory);
+    DEVICE_PROC(api, vkUnmapMemory);
+    DEVICE_PROC(api, vkBindImageMemory);
+    INSTANCE_PROC(api, vkGetPhysicalDeviceImageFormatProperties);
+    INSTANCE_PROC(api, vkGetPhysicalDeviceProperties);
+
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.extent = {31, 23, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_4_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+    VkPhysicalDeviceProperties physical{};
+    vkGetPhysicalDeviceProperties(api.physical, &physical);
+    CHECK(physical.limits.framebufferColorSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    VkImageFormatProperties format{};
+    CHECK(vkGetPhysicalDeviceImageFormatProperties(api.physical, info.format,
+        info.imageType, info.tiling, info.usage, 0, &format) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    CHECK(vkGetPhysicalDeviceImageFormatProperties(api.physical, info.format,
+        info.imageType, VK_IMAGE_TILING_LINEAR, info.usage, 0, &format) == VK_SUCCESS);
+    CHECK(format.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    CHECK(api.gdpa(api.device, "vkCmdResolveImage"));
+    CHECK(!api.gdpa(api.device, "vkCmdResolveImage2"));
+    CHECK(!api.gdpa(api.device, "vkCmdResolveImage2KHR"));
+
+    VkImage image{};
+    CHECK(vkCreateImage(api.device, &info, nullptr, &image) == VK_ERROR_FEATURE_NOT_PRESENT);
+    CHECK(!image);
+    auto invalid = info;
+    invalid.tiling = VK_IMAGE_TILING_LINEAR;
+    CHECK(osvgpu_vulkan_fixture_create_msaa_image(api.device, &invalid, &image) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !image);
+    invalid = info;
+    invalid.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    CHECK(osvgpu_vulkan_fixture_create_msaa_image(api.device, &invalid, &image) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !image);
+
+    CHECK(osvgpu_vulkan_fixture_create_msaa_image(api.device, &info, &image) == VK_SUCCESS);
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(api.device, image, &requirements);
+    CHECK(requirements.size == 12288 && requirements.alignment == 4096 &&
+        requirements.memoryTypeBits == 1);
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate.allocationSize = requirements.size + requirements.alignment;
+    VkDeviceMemory memory{};
+    CHECK(vkAllocateMemory(api.device, &allocate, nullptr, &memory) == VK_SUCCESS);
+    void *mapped{};
+    CHECK(vkMapMemory(api.device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    const long before = fixture::live_allocations;
+    CHECK(vkBindImageMemory(api.device, image, memory, 1) == VK_ERROR_MEMORY_MAP_FAILED);
+    CHECK(vkBindImageMemory(api.device, image, memory, 8192) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    CHECK(fixture::live_allocations == before && !fixture::msaa_backing);
+
+    fixture::fail_msaa_allocation = true;
+    CHECK(vkBindImageMemory(api.device, image, memory, 4096) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    CHECK(fixture::live_allocations == before);
+    fixture::fail_msaa_allocation = false;
+    CHECK(vkBindImageMemory(api.device, image, memory, 4096) == VK_SUCCESS);
+    CHECK(fixture::live_allocations == before + 1);
+    const auto &desc = fixture::msaa_allocation;
+    CHECK(desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+        desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+        desc.width == 31 && desc.height == 23 && desc.pitch == 256 &&
+        desc.allocation_bytes == requirements.size);
+    CHECK(fixture::msaa_backing == static_cast<unsigned char *>(mapped) + 4096 &&
+        desc.user_address == reinterpret_cast<uintptr_t>(fixture::msaa_backing));
+    CHECK(vkBindImageMemory(api.device, image, memory, 0) == VK_ERROR_MEMORY_MAP_FAILED);
+    vkUnmapMemory(api.device, memory);
+    vkDestroyImage(api.device, image, nullptr);
+    CHECK(fixture::live_allocations == before);
+    vkFreeMemory(api.device, memory, nullptr);
+    destroy_test_device(api);
+    destroy_instance(api);
+    std::puts("PASS RGBA8 4x image requirements, tiled WDDM binding, retry, teardown and public gates");
+    return 0;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_resolve_destination(
+    VkDevice, const VkImageCreateInfo *, VkImage *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_resolve_image(
+    VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
+    const VkImageResolve *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_resolve_image2(
+    VkCommandBuffer, const VkResolveImageInfo2 *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_resolve_image2_khr(
+    VkCommandBuffer, const VkResolveImageInfo2KHR *);
+
+static int test_image_resolve()
+{
+    fixture::spirv_render_pass = true;
+    fixture::spirv_capabilities = OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED;
+    fixture::trace_resolve = true;
+    const long initial_allocations = fixture::live_allocations;
+    World w;
+    make_instance(w.api, VK_API_VERSION_1_0, true);
+    const char *maintenance = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
+    make_world(w, make_device(w.api, nullptr, 1, &maintenance));
+    DEVICE_PROC(w.api, vkCmdPipelineBarrier);
+    DEVICE_PROC(w.api, vkCmdCopyImageToBuffer);
+    const auto public_resolve = reinterpret_cast<PFN_vkCmdResolveImage>(
+        w.api.gdpa(w.api.device, "vkCmdResolveImage"));
+    CHECK(public_resolve && !w.api.gdpa(w.api.device, "vkCmdResolveImage2") &&
+        !w.api.gdpa(w.api.device, "vkCmdResolveImage2KHR"));
+
+    const auto device = w.api.device;
+    auto buffer = w.primary;
+    VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    create.imageType = VK_IMAGE_TYPE_2D;
+    create.format = VK_FORMAT_R8G8B8A8_UNORM;
+    create.extent = {31, 23, 1};
+    create.mipLevels = create.arrayLayers = 1;
+    create.samples = VK_SAMPLE_COUNT_4_BIT;
+    create.tiling = VK_IMAGE_TILING_OPTIMAL;
+    create.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    Image source{}, destination{};
+    CHECK(w.vk.vkCreateImage(device, &create, nullptr, &source.handle) ==
+        VK_ERROR_FEATURE_NOT_PRESENT);
+    CHECK(osvgpu_vulkan_fixture_create_msaa_image(device, &create, &source.handle) == VK_SUCCESS);
+    create.extent = {33, 24, 1};
+    create.samples = VK_SAMPLE_COUNT_1_BIT;
+    create.tiling = VK_IMAGE_TILING_LINEAR;
+    create.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImage public_transfer{};
+    CHECK(w.vk.vkCreateImage(device, &create, nullptr, &public_transfer) == VK_SUCCESS);
+    w.vk.vkDestroyImage(device, public_transfer, nullptr);
+    CHECK(osvgpu_vulkan_fixture_create_resolve_destination(device, &create,
+        &destination.handle) == VK_SUCCESS);
+    const auto bind = [&](Image &image) {
+        VkMemoryRequirements requirements{};
+        w.vk.vkGetImageMemoryRequirements(device, image.handle, &requirements);
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate.allocationSize = requirements.size;
+        CHECK(w.vk.vkAllocateMemory(device, &allocate, nullptr, &image.memory) == VK_SUCCESS);
+        CHECK(w.vk.vkBindImageMemory(device, image.handle, image.memory, 0) == VK_SUCCESS);
+    };
+    bind(source);
+
+    const VkImageSubresourceLayers color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    const VkImageResolve region{color, {3, 5, 0}, color, {9, 7, 0}, {18, 12, 1}};
+    constexpr auto src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    constexpr auto dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    begin(w, buffer);
+    public_resolve(buffer, source.handle, src_layout, destination.handle, dst_layout, 1, &region);
+    CHECK(w.vk.vkEndCommandBuffer(buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    const auto transition = [&](VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
+        VkAccessFlags src, VkAccessFlags dst) {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = src;
+        barrier.dstAccessMask = dst;
+        barrier.oldLayout = old_layout;
+        barrier.newLayout = new_layout;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(buffer, src ? VK_PIPELINE_STAGE_TRANSFER_BIT :
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+            0, nullptr, 0, nullptr, 1, &barrier);
+    };
+    const auto legacy = [&](const VkImageResolve &r) {
+        osvgpu_vulkan_fixture_cmd_resolve_image(buffer, source.handle, src_layout,
+            destination.handle, dst_layout, 1, &r);
+    };
+    const auto reject_submit = [&] {
+        finish(w, buffer);
+        CHECK(submit(w, buffer) == VK_ERROR_INITIALIZATION_FAILED && !fixture::resolves);
+    };
+
+    begin(w, buffer);
+    legacy(region);
+    reject_submit(); // Unbound destination.
+    VkImage alias{};
+    CHECK(osvgpu_vulkan_fixture_create_resolve_destination(device, &create, &alias) == VK_SUCCESS);
+    CHECK(w.vk.vkBindImageMemory(device, alias, source.memory, 0) == VK_SUCCESS);
+    begin(w, buffer);
+    transition(source.handle, VK_IMAGE_LAYOUT_UNDEFINED, src_layout, 0, VK_ACCESS_TRANSFER_READ_BIT);
+    transition(alias, VK_IMAGE_LAYOUT_UNDEFINED, dst_layout, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    osvgpu_vulkan_fixture_cmd_resolve_image(buffer, source.handle, src_layout, alias,
+        dst_layout, 1, &region);
+    reject_submit(); // Overlapping bindings.
+    begin(w, buffer);
+    osvgpu_vulkan_fixture_cmd_resolve_image(buffer, source.handle, src_layout, alias,
+        dst_layout, 1, &region);
+    w.vk.vkDestroyImage(device, alias, nullptr);
+    reject_submit(); // Destroyed image in a recorded resolve.
+    bind(destination);
+    begin(w, buffer);
+    legacy(region);
+    reject_submit(); // Missing layout transitions.
+    for (auto invalid : {0, 1, 2}) {
+        auto bad = region;
+        if (invalid == 0) bad.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (invalid == 1) bad.dstSubresource.baseArrayLayer = 1;
+        if (invalid == 2) bad.dstOffset.x = 16;
+        begin(w, buffer);
+        legacy(bad);
+        CHECK(w.vk.vkEndCommandBuffer(buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    }
+
+    VkImageResolve2 regions[2] = {{VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2, nullptr,
+        color, {1, 2, 0}, color, {2, 3, 0}, {4, 5, 1}}, {VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+        nullptr, color, {6, 7, 0}, color, {7, 8, 0}, {5, 6, 1}}};
+    VkResolveImageInfo2 info{VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2, nullptr,
+        source.handle, src_layout, destination.handle, dst_layout, 2, regions};
+    begin(w, buffer);
+    regions[1].pNext = &regions[0];
+    osvgpu_vulkan_fixture_cmd_resolve_image2_khr(buffer, &info);
+    CHECK(w.vk.vkEndCommandBuffer(buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    regions[1].pNext = nullptr;
+
+    begin(w, buffer);
+    transition(source.handle, VK_IMAGE_LAYOUT_UNDEFINED, src_layout, 0, VK_ACCESS_TRANSFER_READ_BIT);
+    transition(destination.handle, VK_IMAGE_LAYOUT_UNDEFINED, dst_layout, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    legacy(region);
+    osvgpu_vulkan_fixture_cmd_resolve_image2(buffer, &info);
+    info.regionCount = 1;
+    osvgpu_vulkan_fixture_cmd_resolve_image2_khr(buffer, &info);
+    regions[0].dstOffset.x = -1; // Recorded region data must be independent of the caller.
+    transition(destination.handle, dst_layout, src_layout,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferImageCopy copy{0, 0, 0, color, {2, 3, 0}, {4, 5, 1}};
+    vkCmdCopyImageToBuffer(buffer, destination.handle, src_layout, w.plain.handle, 1, &copy);
+    finish(w, buffer);
+    CHECK(submit(w, buffer) == VK_SUCCESS);
+    CHECK(fixture::resolves == 4 && fixture::completions == 4 && fixture::readbacks == 1);
+
+    // A transport failure stops the stream before a dependent readback.
+    begin(w, buffer);
+    transition(destination.handle, src_layout, dst_layout,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    legacy(region);
+    transition(destination.handle, dst_layout, src_layout,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vkCmdCopyImageToBuffer(buffer, destination.handle, src_layout, w.plain.handle, 1, &copy);
+    finish(w, buffer);
+    fixture::fail_resolve_signal = true;
+    CHECK(submit(w, buffer) == VK_ERROR_DEVICE_LOST);
+    CHECK(fixture::resolves == 5 && fixture::completions == 4 && fixture::readbacks == 1);
+    CHECK(submit(w, buffer) == VK_ERROR_DEVICE_LOST);
+
+    w.vk.vkDestroyImage(device, destination.handle, nullptr);
+    w.vk.vkDestroyImage(device, source.handle, nullptr);
+    w.vk.vkFreeMemory(device, destination.memory, nullptr);
+    w.vk.vkFreeMemory(device, source.memory, nullptr);
+    destroy_world(w, initial_allocations);
+    destroy_instance(w.api);
+    std::puts("PASS private resolve aliases, validation, FIFO completion, readback and device loss");
+    return 0;
+}
+
 static int run_fixture()
 {
     std::puts("mode=offline-recording-fixture");
@@ -5291,8 +5637,10 @@ int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef OSVGPU_RECORDING_TEST_FIXTURE
-    (void)argc;
-    (void)argv;
+    if (argc == 2 && !std::strcmp(argv[1], "msaa-image-storage"))
+        return test_msaa_image_storage();
+    if (argc == 2 && !std::strcmp(argv[1], "image-resolve"))
+        return test_image_resolve();
     return run_fixture();
 #else
     if (argc != 2 && argc != 3) {

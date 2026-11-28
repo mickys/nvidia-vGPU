@@ -25,6 +25,7 @@ static BOOLEAN test_primary_exchange(volatile LONG64 *destination,
 #include "../src/kmd/osvgpu_wddm_primary.inc"
 #undef InterlockedCompareExchange128
 #include <stdio.h>
+#include "../src/osvgpu_rgba8_4x_resolve.h"
 #include "osvgpu/draw.h"
 #include "osvgpu/texture.h"
 #include "osvgpu/wire.h"

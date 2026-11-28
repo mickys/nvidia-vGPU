@@ -527,33 +527,71 @@ static inline int osvgpu_rgba8_4x_sample_offset(
     return osvgpu_mip_texel_offset(layout, 0, x * 2 + (sample & 1),
         y * 2 + (sample >> 1), out);
 }
-/* Software resolve for disjoint, CPU-owned mappings. Source is RGBA8 4x
- * in the layout above. Destination is linear RGBA8 1x. The caller must
+struct osvgpu_rgba8_resolve_region {
+    uint32_t src_x, src_y, dst_x, dst_y, width, height;
+};
+
+/* Validate the whole backing of each surface and the logical rectangle before
+ * any pixels are accessed. The 4x source uses the canonical one-GOB pitch. */
+static inline int osvgpu_rgba8_4x_resolve_region_layout(
+    uint32_t src_width, uint32_t src_height, uint32_t src_bytes,
+    uint32_t dst_width, uint32_t dst_height, uint32_t dst_pitch, uint32_t dst_bytes,
+    const struct osvgpu_rgba8_resolve_region *region, struct osvgpu_mip_layout *layout)
+{
+    if (!region || !region->width || !region->height ||
+        region->src_x >= src_width || region->src_y >= src_height ||
+        region->dst_x >= dst_width || region->dst_y >= dst_height ||
+        region->width > src_width - region->src_x ||
+        region->height > src_height - region->src_y ||
+        region->width > dst_width - region->dst_x ||
+        region->height > dst_height - region->dst_y ||
+        (uint64_t)dst_width * 4 > dst_pitch ||
+        (uint64_t)(dst_height - 1) * dst_pitch + (uint64_t)dst_width * 4 > dst_bytes ||
+        osvgpu_rgba8_4x_layout_make(src_width, src_height, layout) ||
+        src_bytes < layout->bytes)
+        return -1;
+    return 0;
+}
+
+/* Reference reduction for disjoint, CPU-owned mappings. The caller must
  * synchronize GPU access before mapping and before the next GPU use. */
-static inline int osvgpu_rgba8_4x_resolve_linear(uint32_t width, uint32_t height,
-    const uint8_t *src, uint32_t src_bytes, uint8_t *dst, uint32_t dst_pitch,
-    uint32_t dst_bytes)
+static inline int osvgpu_rgba8_4x_resolve_linear_region(
+    uint32_t src_width, uint32_t src_height, const uint8_t *src, uint32_t src_bytes,
+    uint32_t dst_width, uint32_t dst_height, uint8_t *dst, uint32_t dst_pitch,
+    uint32_t dst_bytes, const struct osvgpu_rgba8_resolve_region *region)
 {
     struct osvgpu_mip_layout layout;
-    if (!src || !dst || osvgpu_rgba8_4x_layout_make(width, height, &layout) ||
-        src_bytes < layout.bytes || dst_pitch < width * 4 ||
-        (uint64_t)(height - 1) * dst_pitch + width * 4 > dst_bytes) return -1;
+    if (!src || !dst || osvgpu_rgba8_4x_resolve_region_layout(
+        src_width, src_height, src_bytes, dst_width, dst_height, dst_pitch,
+        dst_bytes, region, &layout))
+        return -1;
 
-    for (uint32_t y = 0; y < height; ++y) {
-        uint8_t *row = dst + (size_t)y * dst_pitch;
-        for (uint32_t x = 0; x < width; ++x) {
+    for (uint32_t y = 0; y < region->height; ++y) {
+        uint8_t *row = dst + (size_t)(region->dst_y + y) * dst_pitch;
+        for (uint32_t x = 0; x < region->width; ++x) {
             unsigned sum[4] = {0};
             for (uint32_t sample = 0; sample < 4; ++sample) {
                 uint32_t offset;
-                if (osvgpu_rgba8_4x_sample_offset(&layout, x, y, sample, &offset))
+                if (osvgpu_rgba8_4x_sample_offset(&layout,
+                    region->src_x + x, region->src_y + y, sample, &offset))
                     return -1;
                 for (unsigned channel = 0; channel < 4; ++channel)
                     sum[channel] += src[offset + channel];
             }
+            uint8_t *pixel = row + (region->dst_x + x) * 4;
             for (unsigned channel = 0; channel < 4; ++channel)
-                row[x * 4 + channel] = (uint8_t)((sum[channel] + 2) / 4);
+                pixel[channel] = (uint8_t)((sum[channel] + 2) / 4);
         }
     }
     return 0;
+}
+
+static inline int osvgpu_rgba8_4x_resolve_linear(uint32_t width, uint32_t height,
+    const uint8_t *src, uint32_t src_bytes, uint8_t *dst, uint32_t dst_pitch,
+    uint32_t dst_bytes)
+{
+    const struct osvgpu_rgba8_resolve_region region = {0, 0, 0, 0, width, height};
+    return osvgpu_rgba8_4x_resolve_linear_region(width, height, src, src_bytes,
+        width, height, dst, dst_pitch, dst_bytes, &region);
 }
 #endif

@@ -332,6 +332,60 @@ static void check_depth_packets()
     CHECK(depth_round == 4 && signals == previous_signals + 4);
 }
 
+static osvgpu_wddm_spirv_indexed_pass clear_packet;
+static D3DDDI_ALLOCATIONLIST clear_refs[4];
+static UINT clear_renders;
+
+static NTSTATUS APIENTRY render_rgba8_4x_clear(D3DKMT_RENDER *args)
+{
+    ++clear_renders;
+    const auto &draw = clear_packet.pass.draw;
+    CHECK(args->hContext == 42 && args->CommandLength == sizeof(clear_packet));
+    CHECK(args->AllocationCount == 1 && clear_refs[0].hAllocation == 21 &&
+        clear_refs[0].WriteOperation);
+    CHECK(draw.magic == OSVGPU_WDDM_COMMAND_MAGIC && draw.version == OSVGPU_WDDM_COMMAND_VERSION);
+    CHECK(draw.size == sizeof(clear_packet) && draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK);
+    CHECK(!draw.state.vertex_count && !clear_packet.index.element_bytes);
+    CHECK(!draw.state.scissor[0] && !draw.state.scissor[1] &&
+        draw.state.scissor[2] == 9 && draw.state.scissor[3] == 5);
+    CHECK(!clear_packet.pass.rgba[0] && !clear_packet.pass.rgba[1] &&
+        clear_packet.pass.rgba[2] == 0x3f800000u && clear_packet.pass.rgba[3] == 0x3f800000u);
+    args->pNewCommandBuffer = &clear_packet;
+    args->pNewAllocationList = clear_refs;
+    return STATUS_SUCCESS;
+}
+
+static void check_rgba8_4x_clear()
+{
+    osvgpu_wddm_calls calls{};
+    calls.render = render_rgba8_4x_clear;
+    calls.signal = signal;
+    osvgpu_wddm_probe_state state{};
+    state.context = 42;
+    state.command_buffer = &clear_packet;
+    state.command_buffer_bytes = sizeof(clear_packet);
+    state.allocation_list = clear_refs;
+    state.allocation_list_size = ARRAYSIZE(clear_refs);
+    state.spirv_render_pass = true;
+    const uint32_t rgba[] = {0, 0, 0x3f800000u, 0x3f800000u};
+    CHECK(osvgpu_submit_wddm_rgba8_4x_clear(state, calls, 21, 9, 5, rgba) == STATUS_NOT_SUPPORTED);
+    state.spirv_attachment_work = true;
+    CHECK(osvgpu_submit_wddm_rgba8_4x_clear(state, calls, 0, 9, 5, rgba) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_submit_wddm_rgba8_4x_clear(state, calls, 21, 0, 5, rgba) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_submit_wddm_rgba8_4x_clear(state, calls, 21, 9, 1025, rgba) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_submit_wddm_rgba8_4x_clear(state, calls, 21, 9, 5, nullptr) == STATUS_INVALID_PARAMETER);
+    CHECK(!clear_renders);
+
+    const UINT previous_signals = signals;
+    CHECK(osvgpu_submit_wddm_rgba8_4x_clear(state, calls, 21, 9, 5, rgba) == STATUS_SUCCESS);
+    CHECK(clear_renders == 1 && signals == previous_signals + 1);
+    fail_signal = true;
+    CHECK(osvgpu_submit_wddm_rgba8_4x_clear(state, calls, 21, 9, 5, rgba) == STATUS_INVALID_PARAMETER);
+    CHECK(clear_renders == 2 && signals == previous_signals + 2);
+    fail_signal = false;
+    std::puts("Vulkan WDDM RGBA8 4x clear: packet, write reference and completion checks passed");
+}
+
 int main()
 {
     test_draw_allocations();
@@ -388,5 +442,6 @@ int main()
     check_mixed_replacement_views(false);
     std::puts("Vulkan WDDM minimal replacement views: compute-draw and draw-compute passed");
     check_depth_packets();
+    check_rgba8_4x_clear();
     std::puts("Vulkan WDDM draw fixture passed: draw allocation descriptors, packet, allocation roles, replacement views and completion");
 }

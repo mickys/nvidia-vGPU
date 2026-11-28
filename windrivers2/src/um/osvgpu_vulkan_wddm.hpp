@@ -614,6 +614,21 @@ static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
         count, uint64_t{1} << write_index);
 }
 
+/* Private resolve-source producer. The caller owns the context, the 4x
+ * allocation and its backing. On an indeterminate result keep the backing
+ * alive until the context is destroyed or retirement is otherwise confirmed. */
+static inline NTSTATUS osvgpu_submit_wddm_rgba8_4x_clear(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, D3DKMT_HANDLE target, UINT width, UINT height,
+    const uint32_t rgba[4])
+{
+    if (!state.spirv_render_pass || !state.spirv_attachment_work)
+        return STATUS_NOT_SUPPORTED;
+    osvgpu_wddm_spirv_indexed_pass packet;
+    if (!target || osvgpu_init_wddm_rgba8_4x_clear(&packet, width, height, rgba))
+        return STATUS_INVALID_PARAMETER;
+    return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), &target, 1, 0);
+}
+
 static inline NTSTATUS osvgpu_submit_wddm_depth_clear(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, D3DKMT_HANDLE depth, uint32_t value,
     const int32_t *bounds = nullptr)

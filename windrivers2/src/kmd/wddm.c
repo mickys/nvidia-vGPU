@@ -9,6 +9,7 @@
 #include "osvgpu/wddm_compute_launch.h"
 #include "osvgpu/wddm_compute_store_profile.h"
 #include "osvgpu/texture.h"
+#include "../osvgpu_rgba8_4x_resolve.h"
 
 #define OSVGPU_WDDM_TAG '2gvO'
 #define OSVGPU_PREEMPT_RECORDS 256u
@@ -159,6 +160,19 @@ C_ASSERT(OSVGPU_COMPUTE_CONTROL_OFFSET + sizeof(struct osvgpu_wddm_compute_contr
     OSVGPU_COMPUTE_PROGRAM_OFFSET);
 C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + sizeof(osvgpu_compute_store_fixture) <= PAGE_SIZE);
 
+typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
+
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+#define OSVGPU_WDDM_RESOLVE_KIND 5u
+
+typedef struct osvgpu_wddm_resolve_dma {
+    osvgpu_wddm_allocation *images[2];
+    ULONG image_handles[2];
+    struct osvgpu_rgba8_4x_resolve_state upload;
+    uint32_t push[OSVGPU_C997_RESOLVE_MAX_DWORDS];
+} osvgpu_wddm_resolve_dma;
+#endif
+
 typedef struct osvgpu_wddm_submit_packet {
     ULONGLONG deadline;
     ULONG fence_id;
@@ -166,10 +180,12 @@ typedef struct osvgpu_wddm_submit_packet {
     ULONG has_textures;
     ULONG diagnostic_kind;
     struct osvgpu_texture_pools textures;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    osvgpu_wddm_allocation *resolve_images[2];
+    struct osvgpu_rgba8_4x_resolve_state resolve_upload;
+#endif
     UCHAR dma[OSVGPU_GRAPHICS_SEMA_CPU_OFF];
 } osvgpu_wddm_submit_packet;
-
-typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
 
 /* Versioned REG_BINARY layout for WddmAsyncTerminalTimeoutTrace. */
 typedef struct {
@@ -333,6 +349,10 @@ typedef struct osvgpu_wddm_adapter {
     PVOID graphics_gpfifo_page;
     osvgpu_wddm_allocation *texture_backing;
     NTSTATUS texture_backing_status;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    osvgpu_wddm_allocation *resolve_backing;
+    NTSTATUS resolve_backing_status;
+#endif
     PVOID graphics_push_page;
     PVOID graphics_target_page;
     ULONGLONG graphics_gpfifo_gpu_va;
@@ -466,6 +486,10 @@ typedef struct osvgpu_wddm_allocation {
     BOOLEAN memory_registered;
     BOOLEAN virtual_reserved;
     BOOLEAN owns_backing_pages;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    BOOLEAN resolve_destroying;
+    ULONG resolve_pins;
+#endif
     BOOLEAN is_primary;
     BOOLEAN is_standard;
     ULONGLONG gpu_virtual_address;
@@ -492,6 +516,9 @@ typedef struct osvgpu_wddm_dma_private {
         /* One rectangle, or two for a request above OSVGPU_TWOD_BYTE_RECT_MAX. */
         ULONG buffer_copy_dma[OSVGPU_TWOD_BYTE_COPY_DWORDS];
         struct osvgpu_wddm_compute_launch compute;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+        osvgpu_wddm_resolve_dma resolve;
+#endif
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
         struct {
             ULONGLONG generation;
@@ -3793,6 +3820,30 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
 
 /* Detach under the same lock used to arm and rearm the timer. Wait for any
  * callback, including fence notification outside the lock, before unmapping. */
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+/* Caller holds graphics_submit_lock. A dropped OS fence is insufficient:
+ * the host must have retired the packet or acknowledged channel teardown. */
+static VOID osvgpu_wddm_release_resolve_images(osvgpu_wddm_submit_packet *packet)
+{
+    if (packet->diagnostic_kind != OSVGPU_WDDM_RESOLVE_KIND)
+        return;
+    for (UINT i = 0; i < RTL_NUMBER_OF(packet->resolve_images); ++i) {
+        if (packet->resolve_images[i]) {
+            --packet->resolve_images[i]->resolve_pins;
+            packet->resolve_images[i] = NULL;
+        }
+    }
+}
+
+static VOID osvgpu_wddm_discard_resolves(osvgpu_wddm_adapter *adapter,
+    BOOLEAN keep_active)
+{
+    for (ULONG i = keep_active ? 1u : 0u; i < adapter->graphics_queue_count; ++i)
+        osvgpu_wddm_release_resolve_images(&adapter->graphics_queue[
+            (adapter->graphics_queue_head + i) % OSVGPU_WDDM_SUBMIT_QUEUE_SIZE]);
+}
+#endif
+
 static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
 {
     KIRQL old_irql;
@@ -3839,6 +3890,12 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
      * no active packet. Keep restart blocked until ownership is resolved. */
     if (adapter->graphics_submit_active != 0 || adapter->graphics_queue_count != 0)
         adapter->graphics_restart_blocked = TRUE;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    /* Stop has no host channel teardown receipt. Keep unmatched active
+     * image pins and resident staging quarantined across Stop/Remove. */
+    osvgpu_wddm_discard_resolves(adapter,
+        adapter->graphics_submit_active && !adapter->graphics_publication.matched);
+#endif
     InterlockedExchange(&adapter->graphics_submit_active, 0);
     adapter->preempt_pending = FALSE;
     adapter->graphics_queue_head = 0;
@@ -6766,37 +6823,52 @@ static VOID osvgpu_wddm_release_allocation_backing(
 
 /* Caller holds escape_mutex at PASSIVE_LEVEL. Failed published backing is
  * retained and never replayed: a timed-out host RPC may still own its PFNs. */
+static NTSTATUS osvgpu_wddm_prepare_internal_backing(osvgpu_wddm_adapter *adapter,
+    SIZE_T bytes, osvgpu_wddm_allocation **backing, NTSTATUS *backing_status)
+{
+    if (*backing) return *backing_status;
+    if (adapter->rpc_poisoned || !adapter->message_page)
+        return STATUS_DEVICE_NOT_READY;
+    osvgpu_wddm_allocation *a = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*a), OSVGPU_WDDM_ALLOCATION_TAG);
+    if (!a) return STATUS_INSUFFICIENT_RESOURCES;
+    PHYSICAL_ADDRESS low = {0}, high, skip = {0};
+    high.QuadPart = MAXLONGLONG;
+    a->backing_mdl = MmAllocatePagesForMdl(low, high, skip, bytes);
+    a->owns_backing_pages = TRUE;
+    if (!a->backing_mdl || MmGetMdlByteCount(a->backing_mdl) < bytes)
+        goto no_backing;
+    __try {
+        a->backing_system_address = MmMapLockedPagesSpecifyCache(a->backing_mdl,
+            KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        a->backing_system_address = NULL;
+    }
+    if (!a->backing_system_address)
+        goto no_backing;
+    RtlZeroMemory(a->backing_system_address, bytes);
+    a->magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    a->page_count = (ULONG)(bytes / PAGE_SIZE);
+    a->desc.allocation_bytes = bytes;
+    *backing_status = osvgpu_wddm_allocate_gpu_backing(adapter, a);
+    if (NT_SUCCESS(*backing_status) &&
+        (a->gpu_virtual_address > (1ull << 40) - bytes))
+        *backing_status = STATUS_NOT_SUPPORTED;
+    *backing = a;
+    return *backing_status;
+
+no_backing:
+    osvgpu_wddm_release_allocation_backing(a);
+    ExFreePoolWithTag(a, OSVGPU_WDDM_ALLOCATION_TAG);
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
 NTSTATUS osvgpu_wddm_prepare_texture_backing(osvgpu_wddm_adapter *adapter)
 {
-    if(adapter->texture_backing)return adapter->texture_backing_status;
-    if(adapter->rpc_poisoned || !adapter->message_page)return STATUS_DEVICE_NOT_READY;
-    osvgpu_wddm_allocation *a=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*a),OSVGPU_WDDM_ALLOCATION_TAG);
-    if(!a)return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(a,sizeof(*a));
-    PHYSICAL_ADDRESS low={0},high,skip={0};high.QuadPart=MAXLONGLONG;
-    SIZE_T bytes=(sizeof(struct osvgpu_texture_pools)+PAGE_SIZE-1)&~((SIZE_T)PAGE_SIZE-1);
-    a->backing_mdl=MmAllocatePagesForMdl(low,high,skip,bytes);
-    a->owns_backing_pages=TRUE;
-    if(!a->backing_mdl || MmGetMdlByteCount(a->backing_mdl)<bytes){
-        osvgpu_wddm_release_allocation_backing(a);ExFreePoolWithTag(a,OSVGPU_WDDM_ALLOCATION_TAG);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    __try {a->backing_system_address=MmMapLockedPagesSpecifyCache(a->backing_mdl,
-        KernelMode,MmCached,NULL,FALSE,NormalPagePriority);}
-    __except(EXCEPTION_EXECUTE_HANDLER){a->backing_system_address=NULL;}
-    if(!a->backing_system_address){
-        osvgpu_wddm_release_allocation_backing(a);ExFreePoolWithTag(a,OSVGPU_WDDM_ALLOCATION_TAG);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    RtlZeroMemory(a->backing_system_address,bytes);
-    a->magic=OSVGPU_WDDM_ALLOCATION_MAGIC;a->page_count=(ULONG)(bytes/PAGE_SIZE);
-    a->desc.allocation_bytes=bytes;
-    adapter->texture_backing=a;
-    adapter->texture_backing_status=osvgpu_wddm_allocate_gpu_backing(adapter,a);
-    if(NT_SUCCESS(adapter->texture_backing_status) &&
-       (a->gpu_virtual_address>(1ull<<40)-bytes))
-        adapter->texture_backing_status=STATUS_NOT_SUPPORTED;
-    return adapter->texture_backing_status;
+    const SIZE_T bytes = (sizeof(struct osvgpu_texture_pools) + PAGE_SIZE - 1) &
+        ~((SIZE_T)PAGE_SIZE - 1);
+    return osvgpu_wddm_prepare_internal_backing(adapter, bytes,
+        &adapter->texture_backing, &adapter->texture_backing_status);
 }
 
 static NTSTATUS osvgpu_wddm_upload_texture_pool(osvgpu_wddm_adapter *adapter,
@@ -7262,7 +7334,14 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     }
     /* Retain uncertain remote ownership on the adapter list even when the
      * callback fails. Do not lose the only pointer to its backing MDL. */
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    KIRQL resolve_irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &resolve_irql);
+#endif
     InsertTailList(&adapter->allocations, &allocation->adapter_link);
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
+#endif
     ExReleaseFastMutex(&adapter->escape_mutex);
     osvgpu_wddm_record_allocation_rpc(status, rpc_header,
                                      rpc_indices, rpc_poisoned);
@@ -7396,6 +7475,23 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
             return STATUS_INVALID_PARAMETER;
     }
     ExAcquireFastMutex(&adapter->escape_mutex);
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    KIRQL resolve_irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &resolve_irql);
+    for (i = 0; i < args->NumAllocations; ++i) {
+        const osvgpu_wddm_allocation *allocation = args->pAllocationList[i];
+        if (allocation->resolve_pins) {
+            KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
+            ExReleaseFastMutex(&adapter->escape_mutex);
+            return STATUS_DEVICE_BUSY;
+        }
+    }
+    for (i = 0; i < args->NumAllocations; ++i) {
+        osvgpu_wddm_allocation *allocation = args->pAllocationList[i];
+        allocation->resolve_destroying = TRUE;
+    }
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
+#endif
     for (i = 0; i < args->NumAllocations; ++i) {
         osvgpu_wddm_allocation *allocation =
             (osvgpu_wddm_allocation *)args->pAllocationList[i];
@@ -7414,7 +7510,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
             ExReleaseFastMutex(&adapter->escape_mutex);
             return status;
         }
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+        KeAcquireSpinLock(&adapter->graphics_submit_lock, &resolve_irql);
+#endif
         RemoveEntryList(&allocation->adapter_link);
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
+#endif
         if (allocation->backing_mdl != NULL) {
             osvgpu_wddm_release_allocation_backing(allocation);
         }
@@ -8981,6 +9083,92 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
     return STATUS_SUCCESS;
 }
 
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+static NTSTATUS osvgpu_wddm_render_resolve(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
+{
+    const osvgpu_wddm_context *context = context_handle;
+    struct osvgpu_wddm_rgba8_4x_resolve command;
+    struct osvgpu_draw_allocation views[2];
+    osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
+    osvgpu_wddm_allocation *images[RTL_NUMBER_OF(views)];
+    uint64_t write_mask = 0;
+    size_t words;
+
+    if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
+        !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
+        !context->device->adapter || args->CommandLength != sizeof(command) ||
+        !args->pDmaBuffer || !data || args->DmaBufferPrivateDataSize < sizeof(*data) ||
+        args->MultipassOffset || !args->pAllocationList ||
+        args->AllocationListSize != RTL_NUMBER_OF(views))
+        return STATUS_INVALID_PARAMETER;
+    __try {
+        RtlCopyMemory(&command, args->pCommand, sizeof(command));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    osvgpu_wddm_adapter *adapter = context->device->adapter;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    for (UINT i = 0; i < RTL_NUMBER_OF(views); ++i) {
+        const DXGK_ALLOCATIONLIST *ref = &args->pAllocationList[i];
+        osvgpu_wddm_allocation *image = ref->hDeviceSpecificAllocation;
+        if (!image || image->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+            image->resolve_destroying || image->is_primary || image->is_standard ||
+            !image->backing_mdl || !image->memory_registered || !image->virtual_reserved ||
+            MmGetMdlByteCount(image->backing_mdl) != image->desc.allocation_bytes)
+            goto out;
+        if (ref->WriteOperation) write_mask |= UINT64_C(1) << i;
+        images[i] = image;
+        views[i] = (struct osvgpu_draw_allocation){
+            image->gpu_virtual_address, image->desc.allocation_bytes,
+            image->desc.flags, image->desc.width, image->desc.height,
+            image->desc.pitch, image->desc.format,
+        };
+    }
+    if (osvgpu_prepare_wddm_rgba8_4x_resolve(&command, sizeof(command), views,
+            RTL_NUMBER_OF(views), write_mask, &data->resolve.upload))
+        goto out;
+
+    status = osvgpu_wddm_setup_graphics_channel(adapter);
+    if (NT_SUCCESS(status))
+        status = osvgpu_wddm_prepare_internal_backing(adapter,
+            sizeof(struct osvgpu_rgba8_4x_resolve_storage), &adapter->resolve_backing,
+            &adapter->resolve_backing_status);
+    if (!NT_SUCCESS(status))
+        goto out;
+
+    if (osvgpu_encode_c997_rgba8_4x_resolve_push(&command, sizeof(command), views,
+            RTL_NUMBER_OF(views), write_mask, adapter->resolve_backing->gpu_virtual_address,
+            &data->resolve.upload, data->resolve.push,
+            RTL_NUMBER_OF(data->resolve.push), &words)) {
+        status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+    if (words * sizeof(ULONG) > args->DmaSize) {
+        status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        goto out;
+    }
+
+    for (UINT i = 0; i < RTL_NUMBER_OF(images); ++i) {
+        data->resolve.images[i] = images[i];
+        data->resolve.image_handles[i] = images[i]->memory_handle;
+    }
+    data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+    data->size = sizeof(*data);
+    data->dma_buffer = NULL;
+    data->dma_bytes = (ULONG)(words * sizeof(ULONG));
+    data->reserved = OSVGPU_WDDM_RESOLVE_KIND;
+    data->has_textures = 0;
+    RtlCopyMemory(args->pDmaBuffer, data->resolve.push, data->dma_bytes);
+    args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + data->dma_bytes;
+    args->pDmaBufferPrivateData = (PUCHAR)data + sizeof(*data);
+out:
+    ExReleaseFastMutex(&adapter->escape_mutex);
+    return status;
+}
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
@@ -8992,6 +9180,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    if (header[3] == OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE)
+        return osvgpu_wddm_render_resolve(context_handle, args);
+#endif
     if (header[3] == OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE) {
         if (!OSVGPU_INTERNAL_SPIRV_COMPUTE)
             return osvgpu_wddm_render_compute_prepare(context_handle, args);
@@ -9506,6 +9698,50 @@ static VOID osvgpu_wddm_begin_graphics_head(osvgpu_wddm_adapter *adapter)
     }
 }
 
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+static NTSTATUS osvgpu_wddm_upload_resolve(osvgpu_wddm_adapter *adapter,
+    const osvgpu_wddm_submit_packet *packet)
+{
+    const osvgpu_wddm_allocation *backing = adapter->resolve_backing;
+    if (!backing || !NT_SUCCESS(adapter->resolve_backing_status) ||
+        !backing->backing_system_address ||
+        backing->desc.allocation_bytes != sizeof(struct osvgpu_rgba8_4x_resolve_storage))
+        return STATUS_DEVICE_NOT_READY;
+    osvgpu_write_rgba8_4x_resolve_storage(backing->backing_system_address,
+        &packet->resolve_upload);
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+/* Only live allocations on this adapter can be pinned. Match both the
+ * object and its host handle to reject recycled kernel pool addresses. */
+static BOOLEAN osvgpu_wddm_pin_resolve_images(osvgpu_wddm_adapter *adapter,
+    const osvgpu_wddm_resolve_dma *resolve, osvgpu_wddm_submit_packet *packet)
+{
+    osvgpu_wddm_allocation *images[2] = {NULL, NULL};
+    for (LIST_ENTRY *entry = adapter->allocations.Flink;
+         entry != &adapter->allocations; entry = entry->Flink) {
+        osvgpu_wddm_allocation *image =
+            CONTAINING_RECORD(entry, osvgpu_wddm_allocation, adapter_link);
+        for (UINT i = 0; i < RTL_NUMBER_OF(images); ++i) {
+            if (image == resolve->images[i] && !image->resolve_destroying &&
+                image->memory_handle == resolve->image_handles[i])
+                images[i] = image;
+        }
+        if (images[0] && images[1])
+            break;
+    }
+    if (!images[0] || !images[1] || images[0] == images[1])
+        return FALSE;
+    for (UINT i = 0; i < RTL_NUMBER_OF(images); ++i) {
+        ++images[i]->resolve_pins;
+        packet->resolve_images[i] = images[i];
+    }
+    packet->resolve_upload = resolve->upload;
+    return TRUE;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_start_graphics_packet(
     osvgpu_wddm_adapter *adapter, const osvgpu_wddm_submit_packet *packet)
 {
@@ -9611,6 +9847,13 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
         if (!NT_SUCCESS(status))
             goto submit_done;
     }
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    if (packet->diagnostic_kind == OSVGPU_WDDM_RESOLVE_KIND) {
+        status = osvgpu_wddm_upload_resolve(adapter, packet);
+        if (!NT_SUCCESS(status))
+            goto submit_done;
+    }
+#endif
     RtlCopyMemory(adapter->graphics_push_page, packet->dma, packet->dma_bytes);
     RtlCopyMemory((PUCHAR)adapter->graphics_push_page +
         OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u, fence_push,
@@ -9730,12 +9973,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         dma_private->reserved == OSVGPU_WDDM_COMPUTE_KIND;
     const BOOLEAN buffer_copy = OSVGPU_INTERNAL_VULKAN_BUFFER_COPY &&
         dma_private->reserved == OSVGPU_WDDM_BUFFER_COPY_KIND;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    const BOOLEAN resolve = dma_private->reserved == OSVGPU_WDDM_RESOLVE_KIND;
+#else
+    const BOOLEAN resolve = FALSE;
+#endif
     if (dma_private->magic != OSVGPU_WDDM_DMA_PRIVATE_MAGIC ||
         dma_private->size != sizeof(*dma_private) ||
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
-        (!compute && !buffer_copy && dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND) ||
+        (!compute && !buffer_copy && !resolve && dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND) ||
 #else
-        (!compute && !buffer_copy && dma_private->reserved > 1) ||
+        (!compute && !buffer_copy && !resolve && dma_private->reserved > 1) ||
 #endif
         dma_private->has_textures > 1 ||
         (dma_private->has_textures && (dma_private->reserved || !adapter->texture_backing ||
@@ -9752,6 +10000,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     }
 
     const void *dma = dma_private->dma_buffer;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    if (resolve) {
+        if (args->DmaBufferSubmissionStartOffset != 0 ||
+            args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
+            args->DmaBufferPrivateDataSubmissionEndOffset < sizeof(*dma_private) ||
+            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize ||
+            dma_private->dma_bytes > sizeof(dma_private->resolve.push)) {
+            KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+            return osvgpu_wddm_submit_rejected(adapter, args, 3);
+        }
+        dma = dma_private->resolve.push;
+    } else
+#endif
     if (compute) {
         if (args->DmaBufferSubmissionStartOffset != 0 ||
             args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
@@ -9823,6 +10084,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     if (compute)
         packet->diagnostic_kind = OSVGPU_WDDM_COMPUTE_KIND;
     if(packet->has_textures)RtlCopyMemory(&packet->textures,&dma_private->textures,sizeof(packet->textures));
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    if (resolve) {
+        if (!osvgpu_wddm_pin_resolve_images(adapter, &dma_private->resolve, packet)) {
+            KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+            return osvgpu_wddm_submit_rejected(adapter, args, 3);
+        }
+        packet->diagnostic_kind = OSVGPU_WDDM_RESOLVE_KIND;
+    }
+#endif
     RtlCopyMemory(packet->dma, dma, packet->dma_bytes);
     ++adapter->graphics_queue_count;
     if (adapter->graphics_queue_count > adapter->graphics_queue_high_water)
@@ -9830,8 +10100,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     if (adapter->graphics_queue_count == 1) {
         osvgpu_wddm_begin_graphics_head(adapter);
         status = osvgpu_wddm_start_graphics_packet(adapter, packet);
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+            osvgpu_wddm_release_resolve_images(packet);
+#endif
             --adapter->graphics_queue_count;
+        }
     }
     if (NT_SUCCESS(status)) {
         adapter->graphics_last_submitted_fence = packet->fence_id;
@@ -9963,7 +10237,7 @@ static VOID osvgpu_wddm_reconcile_graphics_completion(osvgpu_wddm_adapter *adapt
     if (!adapter->graphics_submit_active || !adapter->graphics_publication.matched)
         return;
 
-    const osvgpu_wddm_submit_packet *head =
+    osvgpu_wddm_submit_packet *head =
         &adapter->graphics_queue[adapter->graphics_queue_head];
     if (reported != adapter->graphics_pending_fence_id) {
         if (!retire_unreported || osvgpu_wddm_head_time() < head->deadline)
@@ -9974,6 +10248,9 @@ static VOID osvgpu_wddm_reconcile_graphics_completion(osvgpu_wddm_adapter *adapt
             adapter->graphics_report_deadline = head->deadline;
         adapter->graphics_report_fence = adapter->graphics_pending_fence_id;
     }
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    osvgpu_wddm_release_resolve_images(head);
+#endif
     InterlockedIncrement(&adapter->graphics_completion_success_count);
     adapter->graphics_queue_head = (adapter->graphics_queue_head + 1u) %
         OSVGPU_WDDM_SUBMIT_QUEUE_SIZE;
@@ -10928,6 +11205,9 @@ static NTSTATUS osvgpu_wddm_reset_scheduled_queue(osvgpu_wddm_adapter *adapter,
         adapter->graphics_completed_fence_id);
     InterlockedExchange64(&adapter->graphics_pending_fence_id, 0);
     InterlockedExchange(&adapter->graphics_submit_active, 0);
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    osvgpu_wddm_discard_resolves(adapter, FALSE);
+#endif
     adapter->graphics_queue_head = 0;
     adapter->graphics_queue_count = 0;
     adapter->graphics_report_deadline = 0;

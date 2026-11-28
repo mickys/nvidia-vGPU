@@ -35,6 +35,12 @@ start = source.index("typedef struct osvgpu_wddm_source_address_event {")
 end = source.index("static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(", start)
 print(source[start:end])
 
+print("#if OSVGPU_SPIRV_RENDER_PASS_ENABLED")
+for name in ("release_resolve_images", "discard_resolves"):
+    start = source.index(f"static VOID osvgpu_wddm_{name}(")
+    print(source[start:source.index("\n}", start) + 2])
+print("#endif")
+
 for signature in (
     "static BOOLEAN osvgpu_wddm_report_vsync(",
     "static VOID osvgpu_wddm_arm_vsync(",

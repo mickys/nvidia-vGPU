@@ -9,9 +9,11 @@
 #include "osvgpu/escape.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/texture.h"
+#include "../src/osvgpu_rgba8_4x_resolve.h"
 
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 int __cdecl printf(const char *, ...);
+int __cdecl puts(const char *);
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); ExitProcess(1); } } while (0)
 #include "c6-types.inc"
 
@@ -134,6 +136,16 @@ static NTSTATUS osvgpu_wddm_prepare_texture_backing(osvgpu_wddm_adapter *adapter
     CHECK(adapter->texture_backing);
     return adapter->texture_backing_status;
 }
+
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+static NTSTATUS osvgpu_wddm_prepare_internal_backing(osvgpu_wddm_adapter *adapter,
+    SIZE_T bytes, osvgpu_wddm_allocation **backing, NTSTATUS *status)
+{
+    CHECK(backing == &adapter->resolve_backing && *backing &&
+        bytes == sizeof(struct osvgpu_rgba8_4x_resolve_storage));
+    return *status;
+}
+#endif
 
 enum { STAGE_OK, STAGE_NO_MDL, STAGE_SHORT_MDL, STAGE_NO_SYSTEM_VA };
 static NTSTATUS osvgpu_wddm_setup_graphics_channel(osvgpu_wddm_adapter *a)
@@ -442,9 +454,28 @@ static DXGK_ALLOCATIONLIST refs[9];
 static struct osvgpu_draw_allocation views[9];
 static struct osvgpu_wddm_indexed_draw command;
 static D3DDDI_PATCHLOCATIONLIST sites[12], sentinel[12];
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+static struct osvgpu_rgba8_4x_resolve_storage resolve_storage, expected_resolve[2];
+static osvgpu_wddm_allocation resolve_images[2], resolve_backing;
+static struct test_submission resolve_packets[2];
+static UINT resolve_doorbells, resolve_expected[3] = {0, 1, 0};
+#endif
 static UINT published;
 static void doorbell(void)
 {
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    if (adapter.graphics_queue[adapter.graphics_queue_head].diagnostic_kind ==
+        OSVGPU_WDDM_RESOLVE_KIND) {
+        CHECK(resolve_doorbells < RTL_NUMBER_OF(resolve_expected));
+        const UINT index = resolve_expected[resolve_doorbells++];
+        const struct test_submission *packet = &resolve_packets[index];
+        CHECK(!memcmp(&resolve_storage, &expected_resolve[index], sizeof(resolve_storage)));
+        CHECK(!memcmp(push, packet->expected, packet->bytes));
+        CHECK(resolve_images[0].resolve_pins && resolve_images[1].resolve_pins);
+        ++doorbells;
+        return;
+    }
+#endif
     if (scheduler_matrix ||
         (OSVGPU_INTERNAL_SPIRV_COMPUTE && adapter.graphics_queue[adapter.graphics_queue_head].
          diagnostic_kind == OSVGPU_WDDM_COMPUTE_KIND)) { ++doorbells; return; }
@@ -2166,6 +2197,140 @@ static void compute_submission(void)
     printf("Compute KMD scheduler: Render, copied launch image, compute GPFIFO publication, release plus GPGET, and ordered retirement passed; setup RPC failure and packet validation checked\n");
 }
 
+static void resolve_scheduler(void)
+{
+    struct osvgpu_wddm_rgba8_4x_resolve command = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(command),
+        OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE, 9, 5, 7, 5, {1, 2, 3, 1, 4, 2},
+    };
+    DXGKARG_RENDER render = {.pCommand = &command, .CommandLength = sizeof(command)};
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    static MDL mdl[2] = {{.ByteCount = 4096}, {.ByteCount = 4096}};
+    DXGK_ALLOCATIONLIST refs[2] = {
+        {.hDeviceSpecificAllocation = &resolve_images[0]},
+        {.hDeviceSpecificAllocation = &resolve_images[1], .WriteOperation = 1},
+    };
+    const struct osvgpu_draw_allocation views[2] = {
+        {0x100000, 4096, OSVGPU_UMD_RESOURCE_RGBA8_4X, 9, 5, 128, 28},
+        {0x200000, 4096, 0, 7, 5, 128, 28},
+    };
+    resolve_backing = (osvgpu_wddm_allocation){
+        .backing_system_address = &resolve_storage, .gpu_virtual_address = 0x2000000,
+        .desc.allocation_bytes = sizeof(resolve_storage),
+    };
+    adapter.resolve_backing = &resolve_backing;
+    adapter.resolve_backing_status = STATUS_SUCCESS;
+    InitializeListHead(&adapter.allocations);
+    for (UINT i = 0; i < 2; ++i) {
+        resolve_images[i] = (osvgpu_wddm_allocation){
+            .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &mdl[i],
+            .memory_registered = TRUE, .virtual_reserved = TRUE, .memory_handle = 20 + i,
+            .gpu_virtual_address = views[i].gpu_va,
+            .desc = {.allocation_bytes = 4096, .flags = views[i].flags, .format = 28,
+                .width = views[i].width, .height = views[i].height, .pitch = views[i].pitch},
+        };
+        InsertTailList(&adapter.allocations, &resolve_images[i].adapter_link);
+    }
+    render.pAllocationList = refs;
+    render.AllocationListSize = 2;
+    memset(&resolve_storage, 0xa5, sizeof(resolve_storage));
+    DXGKARG_SUBMITCOMMAND submit[2];
+    for (UINT i = 0; i < 2; ++i) {
+        struct test_submission *packet = &resolve_packets[i];
+        render.pDmaBuffer = packet->dma;
+        render.DmaSize = sizeof(packet->dma);
+        render.pDmaBufferPrivateData = &packet->private;
+        render.DmaBufferPrivateDataSize = sizeof(packet->private);
+        if (i == 0) {
+            refs[0].WriteOperation = 1;
+            CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_INVALID_PARAMETER);
+            refs[0].WriteOperation = 0;
+            --mdl[1].ByteCount;
+            CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_INVALID_PARAMETER);
+            ++mdl[1].ByteCount;
+            render.DmaSize = 4;
+            CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+            render.DmaSize = sizeof(packet->dma);
+        }
+        command.region.src_x = i + 1;
+        size_t words;
+        CHECK(!osvgpu_encode_c997_rgba8_4x_resolve(&command, sizeof(command), views,
+            2, 2, resolve_backing.gpu_virtual_address, &expected_resolve[i],
+            packet->expected, RTL_NUMBER_OF(packet->expected), &words));
+        packet->bytes = (ULONG)(words * sizeof(ULONG));
+        CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
+        CHECK(render.pDmaBuffer == (PUCHAR)packet->dma + packet->bytes);
+        CHECK(render.pDmaBufferPrivateData == &packet->private + 1);
+        CHECK(!memcmp(packet->dma, packet->expected, packet->bytes));
+        memset(packet->dma, 0, packet->bytes);
+        submit[i] = (DXGKARG_SUBMITCOMMAND){
+            .hContext = &context, .DmaBufferSize = packet->bytes,
+            .DmaBufferSubmissionEndOffset = packet->bytes,
+            .pDmaBufferPrivateData = &packet->private, .DmaBufferPrivateDataSize = sizeof(packet->private),
+            .DmaBufferPrivateDataSubmissionEndOffset = sizeof(packet->private), .SubmissionFenceId = 63 + i,
+        };
+    }
+    CHECK(resolve_storage.vs[0] == 0xa5 && !resolve_images[0].resolve_pins);
+    --submit[0].DmaBufferPrivateDataSubmissionEndOffset;
+    CHECK(!NT_SUCCESS(osvgpu_wddm_submit_command(&adapter, &submit[0])));
+    ++submit[0].DmaBufferPrivateDataSubmissionEndOffset;
+    ++resolve_images[0].memory_handle;
+    CHECK(!NT_SUCCESS(osvgpu_wddm_submit_command(&adapter, &submit[0])));
+    --resolve_images[0].memory_handle;
+    resolve_images[1].resolve_destroying = TRUE;
+    CHECK(!NT_SUCCESS(osvgpu_wddm_submit_command(&adapter, &submit[0])));
+    resolve_images[1].resolve_destroying = FALSE;
+    CHECK(!resolve_images[0].resolve_pins && !resolve_images[1].resolve_pins);
+
+    resolve_backing.backing_system_address = NULL;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit[0]) == STATUS_DEVICE_NOT_READY);
+    CHECK(!resolve_images[0].resolve_pins && !resolve_images[1].resolve_pins &&
+        !adapter.graphics_queue_count && !resolve_doorbells);
+    resolve_backing.backing_system_address = &resolve_storage;
+
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit[0]) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit[1]) == STATUS_SUCCESS);
+    CHECK(resolve_doorbells == 1 && resolve_images[0].resolve_pins == 2 &&
+        resolve_images[1].resolve_pins == 2);
+    memset(submit[1].pDmaBufferPrivateData, 0, submit[1].DmaBufferPrivateDataSize);
+    *sema = OSVGPU_HOST_SEMA_C;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(resolve_doorbells == 1 && resolve_images[0].resolve_pins == 2 &&
+        !memcmp(&resolve_storage, &expected_resolve[0], sizeof(resolve_storage)));
+    complete();
+    CHECK(resolve_doorbells == 2 && resolve_images[0].resolve_pins == 1 &&
+        resolve_images[1].resolve_pins == 1 && notified_fence == 63);
+
+    now = adapter.graphics_queue[adapter.graphics_queue_head].deadline;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(adapter.graphics_completion_state == OSVGPU_COMPLETION_TERMINAL);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit[0]) == STATUS_DEVICE_NOT_READY);
+    scheduler_matrix = TRUE;
+    fail_host_free = TRUE;
+    CHECK(osvgpu_wddm_reset_from_timeout(&adapter) == STATUS_UNSUCCESSFUL);
+    CHECK(resolve_images[0].resolve_pins == 1 && resolve_images[1].resolve_pins == 1 &&
+        !memcmp(&resolve_storage, &expected_resolve[1], sizeof(resolve_storage)));
+    fail_host_free = FALSE;
+    CHECK(osvgpu_wddm_reset_from_timeout(&adapter) == STATUS_SUCCESS);
+    CHECK(!resolve_images[0].resolve_pins && !resolve_images[1].resolve_pins &&
+        !adapter.graphics_queue_count);
+    CHECK(osvgpu_wddm_restart_from_timeout(&adapter) == STATUS_SUCCESS);
+    submit[0].SubmissionFenceId = 65;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit[0]) == STATUS_SUCCESS);
+    submit[0].SubmissionFenceId = 66;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit[0]) == STATUS_SUCCESS);
+    osvgpu_wddm_stop_graphics_completion(&adapter);
+    CHECK(adapter.graphics_restart_blocked && !adapter.graphics_queue_count &&
+        resolve_images[0].resolve_pins == 1 && resolve_images[1].resolve_pins == 1 &&
+        !memcmp(&resolve_storage, &expected_resolve[0], sizeof(resolve_storage)));
+    puts("WDDM resolve admission, ordered staging, retirement, failed reset and Stop quarantine PASS");
+#else
+    CHECK(!NT_SUCCESS(osvgpu_wddm_render_clear(&context, &render)));
+    puts("WDDM resolve admission gate PASS");
+#endif
+}
+
 void mainCRTStartup(void)
 {
     adapter.dxgk.DxgkCbSynchronizeExecution=synchronize;
@@ -2186,6 +2351,12 @@ void mainCRTStartup(void)
     adapter.texture_backing=&texture;
     adapter.bar0=(void *)1;
     InitializeListHead(&adapter.clear_reference_allocations);
+    if (getenv("OSVGPU_C6_RESOLVE")) {
+        static ULONG message[PAGE_SIZE / sizeof(ULONG)];
+        adapter.message_page = message;
+        resolve_scheduler();
+        ExitProcess(0);
+    }
     ordinary();
     geometry_draw();
     spirv_draw();
