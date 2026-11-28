@@ -1,3 +1,11 @@
+## WDDM · restore stock fixture tests (offline)
+
+Code commit: `609e12abe70d7a203f5d6ce1060ed706dae763bf` · 2026-11-28T03:20:11+02:00. Approved patch SHA-256: `7fdf545d7d75a0cac605f0c6e27431539bc712b830644db0f85d74f1eaf94f8b`; independent review F06-05 approved.
+
+Test harness changes restore the Stop/Remove, Present pitch and graphics completion timeout snapshot fixtures. On the merged tree, both Windows fixtures built and exited zero under Wine, the timeout snapshot test passed, and host `make test` passed. These exercise extracted callbacks offline; no guest or native driver was used. The independent review also ran mutation controls and a stock replay; the handoff documents existing Wine runner limitations. No Vulkan catalog statuses change.
+
+Qualification: `../tmp/qualification-queue/goal3/F06-05-stock-wddm-tests/`.
+
 ## Vulkan · draw-state, render-scope and binding command recording on the recording fixture (offline); vkGetDescriptorSetLayoutSupportKHR native
 
 Code commit: `794227bc16d8405362c654e85e125547a5cee6b5` · 2026-11-28T01:31:16+02:00. Approved patch SHA-256: `c011bb0a7044140bd09693b5569c71ea4db144e340d26aad13060ffc7d8c8be5`. Independent review `G03-03e review` approved the exact patch.
