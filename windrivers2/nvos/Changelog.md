@@ -1,3 +1,7 @@
+## Vulkan · Test Vulkan multi-draw with captured pipeline introspection
+
+Code commit `6088424e`. Patch SHA-256 `d9bf00dc56880b5a2b36757019484eed1452c8934e6a54eb15d285a04738b9cf`. The offline fixture enabled pipeline introspection and multi-draw on the same device, submitted capture-flag pipelines, and matched 84 shader stages per profile across 14 submissions. The full and graphics-only profiles passed. The missing-compiler control refused the joint case as expected. This patch changes test coverage only. Native GPU execution remains unverified. See evidence.html#vulkan-joint-introspection-6088424e.
+
 ## Vulkan · raster and output state with D16 depth bias (offline)
 
 Code commit `cf5484b4`. Approved patch SHA-256 `0fa03ee2601f21ce44dd97b47cfa8a6ac0319eeaaebbb157c81e5e3314638fb2`. Mocked WDDM replay covers per-draw D16 state and bias, raster and output regressions, and pipeline identifiers for static discard and D16 bias. Native GPU depth behavior remains unverified. See evidence.html#vulkan-d16-raster-output-cf5484b4.
