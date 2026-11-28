@@ -1,3 +1,7 @@
+## Vulkan · VK_KHR_index_type_uint8 native (c04)
+
+Code commit `5e5527e6`. The ICD also advertises VK_KHR_index_type_uint8, aliasing the byte index type of VK_EXT_index_type_uint8. Independent review approved a native pass on signed trial driver 2026.11.28.16059 on round child c04: an independently created KHR-only device reported and enabled indexTypeUint8, drew with the aliased byte index type at an odd offset and passed the pixel comparisons. VK_KHR_index_type_uint8 rises to native pass; the feature row gains the KHR-only result. See evidence.html#vulkan-khr-index-type-uint8-native-5e5527e6.
+
 ## Vulkan · VK_EXT_index_type_uint8 native (c04)
 
 Code commit `3f7fb0e8`. The ICD advertises VK_EXT_index_type_uint8 and draws with VK_INDEX_TYPE_UINT8 through the miniport (second-word capability bit 26, SPIRV_UINT8_INDEX, per the Goal 3.5 allocation). Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: an EXT-only device bound a byte index stream at offset 129 and drew with firstIndex 1, six pixel checks confirming the expected triangle. VK_EXT_index_type_uint8 and its indexTypeUint8 feature rise to native pass. See evidence.html#vulkan-ext-index-type-uint8-native-3f7fb0e8.
