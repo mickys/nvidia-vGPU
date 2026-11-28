@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_primitive_topology_list_restart native (c04)
+
+Code commit `fddf42a4`. The ICD advertises VK_EXT_primitive_topology_list_restart with primitiveTopologyListRestart true (second-word capability bit 27, SPIRV_LIST_RESTART, per the Goal 3.5 allocation) and primitiveTopologyPatchListRestart false. Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: a six-index list draw with restart enabled matched the whole restart-control image and differed from the no-restart control. The extension and primitiveTopologyListRestart rise to native pass; the patch-list feature is recorded as a native query of an unsupported capability. See evidence.html#vulkan-list-restart-native-fddf42a4.
+
 ## Vulkan · VK_KHR_index_type_uint8 native (c04)
 
 Code commit `5e5527e6`. The ICD also advertises VK_KHR_index_type_uint8, aliasing the byte index type of VK_EXT_index_type_uint8. Independent review approved a native pass on signed trial driver 2026.11.28.16059 on round child c04: an independently created KHR-only device reported and enabled indexTypeUint8, drew with the aliased byte index type at an odd offset and passed the pixel comparisons. VK_KHR_index_type_uint8 rises to native pass; the feature row gains the KHR-only result. See evidence.html#vulkan-khr-index-type-uint8-native-5e5527e6.
