@@ -1,3 +1,7 @@
+## Vulkan · Integrate Vulkan D16 clear and private transfer stack (G03)
+
+Code commit `31dc7d09`. Patch SHA-256 `dcd32e801f6b6270a85a8757d1d26f619096cf105ef82b2b8eb300090ba9845d`. Mocked WDDM coverage includes D16 depth-only clear, one-region buffer uploads and readbacks, layout and range validation, allocation lifetime, and COPY0 completion and recovery. All five ICD profiles passed. Fresh default and gated miniports and callback fixtures passed, including the resolve scheduler in the same build. The private upload packet has a distinct opcode from resolve. Native Z16 placement and cache visibility, stencil, and wider image transfer coverage remain open. See evidence.html#vulkan-d16-clear-transfer-31dc7d09.
+
 ## Vulkan · Integrate private RGBA8 4x Vulkan resolve stack (G02)
 
 Code commit `ee14b4c3`. Patch SHA-256 `48dcc44c849f1115633e53d341b8715923df638a0c6fb4d74f7a9144258cd35b`. The private RGBA8 4× resolve stack covers tiled image storage, four-sample SM89 fetches, WDDM binding and retirement, and fixture-only Vulkan resolve recording and readback. The integrated ICD replay and gated and default miniport builds passed. Mocked callbacks checked staging, completion, failed reset and stop quarantine. Public multisample resolve remains gated. Native Ada cache visibility and resolved pixels remain unverified. See evidence.html#vulkan-private-msaa-resolve-ee14b4c3.
