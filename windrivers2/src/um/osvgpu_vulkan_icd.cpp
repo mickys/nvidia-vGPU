@@ -703,6 +703,8 @@ struct VkDeviceMemory_T {
     void *backing;
     VkDeviceSize size;
     VkDeviceSize committed_size;
+    uint64_t dedicated_buffer_generation;
+    uint64_t dedicated_image_serial;
     VkDeviceSize mapped_offset, mapped_size;
     uint32_t buffer_refs;
     uint32_t image_refs;
@@ -8903,6 +8905,7 @@ static VKAPI_ATTR void VKAPI_CALL get_device_image_memory_requirements(
 
 static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice, VkBuffer,
     VkDeviceMemory, VkDeviceSize);
+static VkResult bind_buffer_storage(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize, uint64_t);
 static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
 
 template <bool Core = false>
@@ -9015,8 +9018,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
     AcquireSRWLockExclusive(&device->sync_lock);
     const bool range_invalid = offset > memory->size ||
         image->size > memory->size - offset;
+    const bool wrong_dedicated_image = memory->dedicated_buffer_generation ||
+        (memory->dedicated_image_serial &&
+            (memory->dedicated_image_serial != image->serial || offset));
     if (device->memory_tearing_down || memory->owner != device || memory->freed ||
-        range_invalid) {
+        wrong_dedicated_image || range_invalid) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return range_invalid ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_MEMORY_MAP_FAILED;
     }
@@ -9049,7 +9055,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
     storage->next = device->owned_buffers;
     device->owned_buffers = storage;
     ReleaseSRWLockExclusive(&device->sync_lock);
-    const VkResult result = bind_buffer_memory(device, storage, memory, offset);
+    const VkResult result = bind_buffer_storage(device, storage, memory, offset, image->serial);
     if (result != VK_SUCCESS) {
         if (!storage->destroy_requested) {
             unlink_buffer(device, storage);
@@ -9605,16 +9611,35 @@ osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(
 /* Skip structures the driver does not recognise, as the specification asks.
  * Requests for capabilities this device lacks (allocation flags, external
  * handle export or import) are still refused. */
-static bool memory_allocate_chain_supported(VkDevice device, const void *next,
-    float &priority)
+static bool memory_allocate_chain_supported(VkDevice device, const VkMemoryAllocateInfo &info,
+    float &priority, uint64_t &buffer_generation, uint64_t &image_serial)
 {
-    return walk_create_info_chain(next, [&](const VkBaseInStructure &node) {
+    return walk_create_info_chain(info.pNext, [&](const VkBaseInStructure &node) {
         if (node.sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO &&
             reinterpret_cast<const VkMemoryAllocateFlagsInfo &>(node).flags)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         if (node.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
             reinterpret_cast<const VkExportMemoryAllocateInfo &>(node).handleTypes)
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+            node.sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            const auto &allocation = reinterpret_cast<const VkMemoryDedicatedAllocateInfo &>(node);
+            if (allocation.image && allocation.buffer)
+                return VK_ERROR_VALIDATION_FAILED;
+            if (auto buffer = allocation.buffer) {
+                VkDeviceSize requirements = 0;
+                if (buffer->owner != device || !buffer->live || buffer->destroy_requested ||
+                    !round_buffer_requirements(buffer->size, requirements) || requirements > info.allocationSize)
+                    return VK_ERROR_VALIDATION_FAILED;
+                buffer_generation = buffer->generation;
+            }
+            if (auto image = allocation.image) {
+                if (image->owner != device || !image->live || image->destroy_requested ||
+                    image->size > info.allocationSize)
+                    return VK_ERROR_VALIDATION_FAILED;
+                image_serial = image->serial;
+            }
+        }
         return read_memory_priority(device, node, priority) ?
             VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
     }) == VK_SUCCESS;
@@ -9651,10 +9676,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     float priority = osvgpu_default_memory_priority;
+    uint64_t buffer_generation = 0, image_serial = 0;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO ||
         info->memoryTypeIndex != 0 || !info->allocationSize ||
         !valid_object_allocator(allocator) ||
-        !memory_allocate_chain_supported(device, info->pNext, priority))
+        !memory_allocate_chain_supported(device, *info, priority, buffer_generation, image_serial))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkDeviceSize committed = (info->allocationSize + osvgpu_page_bytes - 1) &
         ~(osvgpu_page_bytes - 1);
@@ -9695,6 +9721,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     memory->size = info->allocationSize;
     memory->committed_size = committed;
     memory->priority = priority;
+    memory->dedicated_buffer_generation = buffer_generation;
+    memory->dedicated_image_serial = image_serial;
     if (allocator) memory->allocator = *allocator;
 
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -9717,8 +9745,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     return VK_SUCCESS;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
-    VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
+    VkDeviceMemory memory, VkDeviceSize offset, uint64_t image_serial)
 {
     if (!device || !buffer || !memory || buffer->owner != device ||
         !buffer->live || buffer->destroy_requested || buffer->memory ||
@@ -9729,7 +9757,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
         offset > memory->size || requirements_size > memory->size - offset)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     AcquireSRWLockExclusive(&device->sync_lock);
-    if (device->memory_tearing_down || memory->owner != device || memory->freed) {
+    const bool wrong_dedicated_buffer = memory->dedicated_buffer_generation &&
+        (image_serial || memory->dedicated_buffer_generation != buffer->generation || offset);
+    const bool wrong_dedicated_image = memory->dedicated_image_serial &&
+        (memory->dedicated_image_serial != image_serial || offset);
+    if (device->memory_tearing_down || memory->owner != device || memory->freed ||
+        wrong_dedicated_buffer || wrong_dedicated_image) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
@@ -9822,6 +9855,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
     ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
 }
+
+static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
+    VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+{
+    return bind_buffer_storage(device, buffer, memory, offset, 0);
+}
+
 
 #ifdef OSVGPU_WDDM_FIXTURE
 /* Validate the address returned by this allocation's WDDM descriptor. */
