@@ -1224,7 +1224,7 @@
     {
       "api": "Vulkan",
       "name": "VK_EXT_debug_utils",
-      "description": "Internal gated debug-utils messenger implementation and WDDM callback fixture landed in code commit 3e46bdc from approved patch cf8b54912b26665d73da6d5a7985aaca1a3cd17e59d2cee13d406295b61e0bed. Separate supplemental private-Wine direct-ICD check on production DLL SHA-256 b3d6330082372e884f986e1191fe8a91804889ade95c9a19beacac61cffcc48d passed focused Werror gate assertions: VK_EXT_debug_utils is absent from instance-extension enumeration, enabling it is rejected with VK_ERROR_EXTENSION_NOT_PRESENT, and GIPA returns null for create/destroy/submit messenger commands. This supplements the original review, whose direct replay did not have gate-specific assertions; it is not a public-loader or native test. Public status remains Unassessed; no public advertisement or qualification is established. Evidence: ./evidence.html#vulkan-debug-utils-3e46bdc."
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Label and callback data delivered on the installed stack. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
     },
     {
       "api": "Vulkan",
@@ -5105,6 +5105,141 @@
       "api": "Vulkan",
       "name": "VkPhysicalDevicePointClippingProperties.pointClippingBehavior",
       "description": "point Clipping Behavior · device capability query. Vulkan 1.1 preview evidence (status unchanged): code commit 66a67215 reports pointClippingBehavior through the core properties query when the device reports 1.1. The default driver reports Vulkan 1.0, so the default device does not expose this name. On signed preview 2026.11.28.16024 on vgpu-round-c04 (host edi), built with a trial-only API and manifest overlay that reports 1.1 (not merged) and the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, the installed ICD was selected and runner tests/test_vulkan_core11_point_clipping_property.c exited 0: the field seeded with VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY was overwritten with VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES; property query only, no draw, point-topology, clipping-behaviour or extension-exposure claim. Preview evidence: ./evidence.html#vulkan-point-clipping-preview-66a67215."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_get_physical_device_properties2",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Seven KHR query paths agree with the core paths. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_device_group_creation",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: The singleton contains the enumerated device. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_debug_report",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Callback creation, message delivery and destruction. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_NV_external_memory_capabilities",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Bounded image-format capability queries. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_maintenance1",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Viewport flip, trim and transfer format bits only. The runner does not qualify 3D-image array views. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_bind_memory2",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Buffer and image binding followed by checked use. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_get_memory_requirements2",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Compared requirements and sparse-count result. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_map_memory2",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Mapped byte checks. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_format_feature_flags2",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Wide-format properties carrying the host-transfer bit. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_host_image_copy",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Five host-image operations with byte comparisons. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_draw_indirect_count",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: KHR count-driven draw pixels. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_AMD_draw_indirect_count",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: AMD count-driven draw pixels. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_multi_draw",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Checked multi-draw scenes. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_conditional_rendering",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Predicate-dependent drawn and skipped pixels. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_discard_rectangles",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Static, dynamic, edge and zero-rectangle scenes. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_color_write_enable",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Channel write behavior in pixels. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_extended_dynamic_state3",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Only the offered SampleMask, PolygonMode, ColorBlendEnable, ColorBlendEquation and ColorWriteMask features. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_private_data",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Independent stored and retrieved values. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_deferred_host_operations",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Object lifecycle, idle result, join and concurrency queries. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_memory_priority",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Allocation priority hints. Windows allocation priority observations corroborate them. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_pageable_device_local_memory",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Setter for the tested allocations. Windows reported changed priorities. Residency and eviction remain unqualified. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_AMD_buffer_marker",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Ordered marker writes and byte checks. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_pipeline_creation_cache_control",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Defined creation outcomes and flags. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_pipeline_properties",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Checked pipeline identifiers. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_shader_module_identifier",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Checked module identifiers. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_KHR_pipeline_executable_properties",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: Returned executable properties, statistics and internal representations. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_tooling_info",
+      "description": "Native pass, bounded, on signed trial miniport 2026.11.28.11011 (code commit b447164f adjusts two runner expectations; no driver change) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 218f1d2e matching the media; all 13 runner groups ran through the installed ICD (loader discovery or exclusive direct loading of the verified DriverStore module). Reviewed scope: The tool-count query only. A nonzero initialized output is overwritten with zero and the call returns success, test_vulkan_core_basics.cpp:506. Covers the behaviours the runners exercise, not conformance. Evidence: ./evidence.html#vulkan-advertised-extensions-native-b447164f."
     }
   ]
 }

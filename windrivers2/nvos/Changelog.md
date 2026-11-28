@@ -1,3 +1,7 @@
+## Vulkan · 28 advertised extensions native (c01)
+
+Code commit `b447164f`. Independent review approved native passes, each with a bounded scope, for 28 extensions the driver already advertises, on signed trial driver 2026.11.28.11011 on round child c01. Thirteen runner groups (core basics, host objects, events and queries, memory, images, host image copy, fragment restrictions, output state, raster, indirect draws, introspection, query markers, transfer) ran through the installed ICD. The change itself only updates two runner expectations for the graphics-capable trial driver. The 28 rows rise from unassessed to native pass with the review's scope in each. See evidence.html#vulkan-advertised-extensions-native-b447164f.
+
 ## Vulkan · point-clipping property on the 1.1 preview (c04)
 
 Code commit `66a67215`. The ICD reports VkPhysicalDevicePointClippingProperties.pointClippingBehavior. Independent review approved the property query only on signed preview 2026.11.28.16024 on round child c04 (trial-only 1.1 overlay): a field seeded with USER_CLIP_PLANES_ONLY came back ALL_CLIP_PLANES. No draw, point topology, clipping behaviour or public extension exposure is qualified. The row keeps its status; the preview result is added. See evidence.html#vulkan-point-clipping-preview-66a67215.
