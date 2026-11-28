@@ -46,5 +46,6 @@ Both commits went directly to `main` at the owner's request, without the lane,
 review and merge route. Still open: a dispatch that times out on the host
 leaves the adapter unusable until reboot. Not covered: fixture-only resolve
 and native D16 upload and readback. The NVOS changelog and evidence page
-record this result (`2b496880`, published and verified). Per-function checklist
-rows have not been promoted from offline to native.
+record this result, and 14 checklist rows rose from offline to native pass
+(`ad289370`, published and verified): the eight indirect, count and multi-draw
+commands and the six pipeline-introspection queries.
