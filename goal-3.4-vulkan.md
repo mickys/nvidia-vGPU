@@ -45,5 +45,6 @@ The first trial at `4ea2e7f1` failed. Reaching the pass took:
 Both commits went directly to `main` at the owner's request, without the lane,
 review and merge route. Still open: a dispatch that times out on the host
 leaves the adapter unusable until reboot. Not covered: fixture-only resolve
-and native D16 upload and readback. The NVOS checklist has not yet been
-updated with this native result.
+and native D16 upload and readback. The NVOS changelog and evidence page
+record this result (`2b496880`, published and verified). Per-function checklist
+rows have not been promoted from offline to native.
