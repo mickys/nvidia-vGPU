@@ -165,9 +165,7 @@ static void bind_index_buffer_common(VkCommandBuffer buffer, VkBuffer handle,
 {
     if (!command_buffer_recording(buffer)) return;
     if (!admit_command(buffer, osvgpu_command_class::state)) return;
-    // UINT8 needs indexTypeUint8, which is not offered.
-    const VkDeviceSize width = type == VK_INDEX_TYPE_UINT16 ? 2
-        : type == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+    const VkDeviceSize width = index_element_bytes(buffer->owner, type);
     if (!width) {
         reject_draw_command(buffer);
         return;

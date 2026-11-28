@@ -303,6 +303,11 @@ typedef struct osvgpu_umd_adapter_info {
 /* Primitive restart, polygon mode and colour blend:
  * OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE 0x00000400u
+/* The existing SPIR-V indexed packet accepts element_bytes == 1. */
+#define OSVGPU_UMD_FEATURE2_SPIRV_UINT8_INDEX 0x04000000u
+#ifndef OSVGPU_INTERNAL_SPIRV_UINT8_INDEX
+#define OSVGPU_INTERNAL_SPIRV_UINT8_INDEX 0
+#endif
 
 /* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS 0x00040000u

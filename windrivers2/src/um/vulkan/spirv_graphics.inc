@@ -1053,8 +1053,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_bind_index_buffer(VkCommandBuffer bu
     VkBuffer indices, VkDeviceSize offset, VkIndexType type)
 {
     if (!command_buffer_recording(buffer)) return;
-    const uint32_t element = type == VK_INDEX_TYPE_UINT16 ? 2 :
-        type == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+    const uint32_t element = index_element_bytes(buffer->owner, type);
     if (!indices || indices->owner != buffer->owner ||
         !(indices->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ||
         !element || offset >= indices->size || offset % element) {

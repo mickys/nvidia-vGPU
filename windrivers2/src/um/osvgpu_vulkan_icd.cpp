@@ -1061,6 +1061,7 @@ struct VkDevice_T {
     uint32_t dynamic_state_groups; // vulkan/dynamic_state.inc
     uint32_t fragment_restriction; // OSVGPU_RESTRICT_* enabled on this device
     uint32_t output_features; // vulkan/output_state.inc
+    bool index_type_uint8_enabled;
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
     bool map_memory2_enabled;
@@ -3651,7 +3652,8 @@ static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
-    bool raster = false, bool output = false, bool depth = false, bool d16_readback = false, bool *grid = nullptr);
+    bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
+    bool *grid = nullptr, uint32_t required_features2 = 0);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
@@ -3874,7 +3876,8 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 #endif
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
-    bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth, bool d16_readback, bool *grid)
+    bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
+    bool d16_readback, bool *grid, uint32_t required_features2)
 {
     if (grid) *grid = false;
     if (!owns_physical(physical)) return 0;
@@ -3897,7 +3900,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         info.device_id != 0x26b1)
         return 0;
     VkQueueFlags flags = 0;
-    if ((info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) &&
+    if ((info.reserved & required_features2) == required_features2 &&
+        (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) &&
         (!attachment_work || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK &&
             info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED &&
             info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED)) &&
@@ -3925,6 +3929,7 @@ static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, b
 }
 
 #include "vulkan/draw_extensions.inc"
+#include "vulkan/index_type_uint8.inc"
 
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback)
 {
@@ -4172,6 +4177,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         if (device_extension_dependencies_met(physical->instance, entry.extensionName))
             append(entry);
     };
+    if (physical_index_type_uint8(physical)) {
+        for (const auto &extension : index_type_uint8_extensions) {
+            VkExtensionProperties entry{};
+            std::strcpy(entry.extensionName, extension.name);
+            entry.specVersion = extension.spec_version;
+            list(entry);
+        }
+    }
     for (uint32_t i = 0; i < listed_count; ++i) {
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, names[i]);
@@ -15445,6 +15458,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool deferred_host_operations_enabled = false;
     VkBool32 dynamic_state_feature_requested = VK_FALSE; // vulkan/raster_state.inc
     uint32_t output_features = 0; // vulkan/output_state.inc
+    VkBool32 index_type_uint8_requested = VK_FALSE;
+    uint32_t index_type_uint8_enabled = 0;
     bool dynamic_state2_requested = false, dynamic_state3_requested = false;
     bool memory_priority_enabled = false;
     bool pageable_memory_enabled = false;
@@ -15490,7 +15505,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                 return VK_ERROR_FEATURE_NOT_PRESENT;
 #endif
 #endif
-            if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR) {
+                index_type_uint8_requested = reinterpret_cast<
+                    const VkPhysicalDeviceIndexTypeUint8FeaturesKHR &>(node).indexTypeUint8;
+                if (index_type_uint8_requested > VK_TRUE)
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+            } else if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
                 if (info->pEnabledFeatures || !read_graphics_core_features(physical,
                         reinterpret_cast<const VkPhysicalDeviceFeatures2 &>(node).features,
                         draw_requested, output_features)) {
@@ -15576,6 +15596,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             osvgpu_icd_debug("create_device: instance dependency not enabled, extension", i);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+        if (const uint32_t bit = index_type_uint8_extension_bit(extension)) {
+            if (!physical_index_type_uint8(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            if (index_type_uint8_enabled & bit) return VK_ERROR_INITIALIZATION_FAILED;
+            index_type_uint8_enabled |= bit;
+            continue;
+        }
         if (const auto *draw = osvgpu_find_draw_extension(extension)) {
             if (!osvgpu_draw_capable(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
             if (draw_extensions & draw->bit) return VK_ERROR_INITIALIZATION_FAILED;
@@ -15654,6 +15680,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     if (timeline_feature_enabled && !timeline_extension_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (index_type_uint8_requested && !index_type_uint8_enabled)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     if (private_data_feature_requested && !private_data_enabled)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (host_query_reset_feature_requested && !host_query_reset_enabled)
@@ -15754,6 +15782,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         dynamic_state_enabled[0], dynamic_state_enabled[1], false);
 #endif
     device->output_features = output_features;
+    device->index_type_uint8_enabled = index_type_uint8_requested == VK_TRUE;
     device->fragment_restriction = restriction_enabled;
     if (restriction_enabled & OSVGPU_RESTRICT_DYNAMIC_STATE3)
         device->dynamic_state_groups |= osvgpu_dynamic_group_eds3_base;
@@ -15838,8 +15867,15 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
     if (owns_physical(device)) {
         fill_host_object_features(out->pNext);
         fill_memory_priority_features(out->pNext);
-        if (skip_create_info_chain(out->pNext))
+        if (skip_create_info_chain(out->pNext)) {
             osvgpu_fill_draw_features(device, out->pNext);
+            for (auto *node = static_cast<VkBaseOutStructure *>(out->pNext); node;
+                 node = node->pNext) {
+                if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR)
+                    reinterpret_cast<VkPhysicalDeviceIndexTypeUint8FeaturesKHR *>(node)->
+                        indexTypeUint8 = physical_index_type_uint8(device) ? VK_TRUE : VK_FALSE;
+            }
+        }
     }
 #endif
     get_introspection_features(device, out->pNext);

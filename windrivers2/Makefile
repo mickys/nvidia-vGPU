@@ -151,6 +151,7 @@ OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
 OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
 # Primitive restart, polygon mode and colour blend packet; needs the raster one.
 OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE ?= 0
+OSVGPU_INTERNAL_SPIRV_UINT8_INDEX ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT ?= 0
@@ -187,6 +188,7 @@ override SYS_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_ALPHA_COVERAGE_1X \
 	OSVGPU_INTERNAL_TILED_RGBA32_1D \
 	OSVGPU_INTERNAL_BGRA_SRGB_ARRAY OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_UINT8_INDEX
 override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_SPIRV_SUBMIT \
 	OSVGPU_ENABLE_D3D10_CLEAR OSVGPU_INTERNAL_RGBA8_4X \
@@ -1326,6 +1328,11 @@ $(BUILD)/test_vulkan_raster_encoder_on $(BUILD)/test_vulkan_raster_encoder_off: 
 vulkan-output-state-test: $(BUILD)/test_vulkan_output_state.exe $(BUILD)/test_vulkan_output_state_fixture.exe
 
 $(BUILD)/test_vulkan_output_state.exe: tests/test_vulkan_output_state.cpp tests/test_vulkan_raster_state.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_index_type_uint8.exe: tests/test_vulkan_index_type_uint8.cpp tests/test_vulkan_raster_state.cpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"

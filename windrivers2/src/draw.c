@@ -746,12 +746,13 @@ int osvgpu_encode_c997_blend_equation(unsigned target,
 /* A nonzero index_width narrows the index view below the allocation view. */
 static int validate_index(const struct osvgpu_wddm_draw *draw,
     const struct osvgpu_draw_index *index, const struct osvgpu_draw_allocation *alloc,
-    size_t count, uint32_t index_width, uint32_t *reason)
+    size_t count, uint32_t index_width, int allow_uint8, uint32_t *reason)
 {
     if(!alloc || !draw->count || index->allocation>=count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)
         return reject(reason,1,OSVGPU_DRAW_INVALID);
     const struct osvgpu_draw_allocation *ib=&alloc[index->allocation];
-    const uint32_t element=index->format==57?2u:index->format==42?4u:0u;
+    const uint32_t element = index->format == 57 ? 2u : index->format == 42 ? 4u :
+        allow_uint8 && index->format == 62 ? 1u : 0u;
     if(!element || !buffer(ib) || index->offset%element ||
        (uint64_t)index->offset+((uint64_t)draw->first+draw->count)*element>
            (index_width?index_width:ib->width))
@@ -931,7 +932,8 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     vertex_method(push,&n,0x1434,v,2); /* base vertex and instance */
     v[0]=vulkan ? vulkan->primitive_restart :
         indexed && (d->topology==3 || d->topology==5);
-    v[1]=indexed?(indexed->format==57?0xffffu:0xffffffffu):0;
+    v[1]=indexed ? (indexed->format == 62 ? 0xffu :
+        indexed->format == 57 ? 0xffffu : 0xffffffffu) : 0;
     vertex_method(push,&n,0x1644,v,2); /* reset restart on nonindexed/list draws */
     uint32_t raster[3]={
         (d->flags&(OSVGPU_DRAW_CULL_FRONT|OSVGPU_DRAW_CULL_BACK))?1u:0u,
@@ -1016,7 +1018,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         vertex_method(push,&n,0x17c8,v,2);
         v[0]=(uint32_t)(bytes>>32);v[1]=(uint32_t)bytes;
         vertex_method(push,&n,0x0238,v,2);
-        v[0]=indexed->format==57?1u:2u;
+        v[0] = indexed->format == 62 ? 0u : indexed->format == 57 ? 1u : 2u;
         vertex_method(push,&n,0x17d8,v,1);
         v[0]=index_first;v[1]=index_count;
         vertex_method(push,&n,0x0268,v,2);
@@ -1190,7 +1192,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
     }
     const uint32_t first = draw.first, count = draw.count;
     if (index) {
-        if (validate_index(&draw, index, alloc, allocation_count, shared_index_bytes, NULL))
+        if (validate_index(&draw, index, alloc, allocation_count, shared_index_bytes, OSVGPU_INTERNAL_SPIRV_UINT8_INDEX, NULL))
             return OSVGPU_DRAW_INVALID;
         /* The hardware vertex stream size bounds each indexed fetch. */
         draw.first = 0;
@@ -1608,7 +1610,8 @@ int osvgpu_encode_c997_spirv_submission(const void *data,
                 !binding->index_bytes || binding->index_bytes > alloc[index_slot].width ||
                 /* Only a raster packet has separate bounds for one allocation. */
                 (index_slot == 3 && !raster && binding->vertex_bytes != binding->index_bytes) ||
-                (binding->element_bytes != 2 && binding->element_bytes != 4))
+                (binding->element_bytes != 2 && binding->element_bytes != 4 &&
+                    !(OSVGPU_INTERNAL_SPIRV_UINT8_INDEX && binding->element_bytes == 1)))
                 return OSVGPU_DRAW_INVALID;
             if (count > sizeof(bounded) / sizeof(bounded[0])) return OSVGPU_DRAW_INVALID;
             memcpy(bounded, alloc, count * sizeof(*alloc));
@@ -1617,7 +1620,8 @@ int osvgpu_encode_c997_spirv_submission(const void *data,
             if (index_slot == 3 && raster) shared_index_bytes = binding->index_bytes;
             alloc = bounded;
             index = (struct osvgpu_draw_index){index_slot, binding->offset,
-                binding->element_bytes == 2 ? 57u : 42u, binding->vertex_offset};
+                binding->element_bytes == 1 ? 62u : binding->element_bytes == 2 ? 57u : 42u,
+                binding->vertex_offset};
             indexed = &index;
         }
         if (!packet->state.vertex_count) {
@@ -1820,7 +1824,7 @@ static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
     *base=packet->draw;
     base->size=sizeof(*base);base->operation=OSVGPU_WDDM_COMMAND_DRAW;
     if(index){
-        int status=validate_index(&packet->draw,index,alloc,allocation_count,0,reason);
+        int status=validate_index(&packet->draw,index,alloc,allocation_count,0,0,reason);
         if(status)return status;
         /* The hardware bounds vertex fetches using the validated stream sizes. */
         base->first=0;base->count=1;
@@ -2029,7 +2033,7 @@ int osvgpu_indexed_draw_validate(const struct osvgpu_wddm_indexed_draw *packet,
        packet->draw.operation!=OSVGPU_WDDM_COMMAND_INDEXED_DRAW)
         return reject(reason,1,OSVGPU_DRAW_INVALID);
     const struct osvgpu_draw_index index=legacy_index(packet);
-    int status=validate_index(&packet->draw,&index,a,count,0,reason);
+    int status=validate_index(&packet->draw,&index,a,count,0,0,reason);
     if(status)return status;
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
