@@ -1995,7 +1995,7 @@ static void compute_submission(void)
         uint8_t uploaded_code[512] = {0};
         memcpy(uploaded_code, osvgpu_compute_store_fixture, sizeof(osvgpu_compute_store_fixture));
         allocations[0].backing_system_address = uploaded_code;
-        packet.group_count[2] = 2;
+        packet.group_count[2] = OSVGPU_COMPUTE_GROUP_COUNT_LIMIT + 1u;
         check_render_failure(&args, STATUS_INVALID_PARAMETER);
         CHECK(!compute_mock_calls && !adapter.compute_stage);
         packet.group_count[2] = 1;
@@ -2059,7 +2059,7 @@ static void compute_submission(void)
           compute_mock_calls == 11);
     CHECK(osvgpu_wddm_setup_compute_channel(&adapter) == STATUS_SUCCESS &&
           compute_mock_calls == 11);
-    packet.group_count[2] = 2;
+    packet.group_count[2] = OSVGPU_COMPUTE_GROUP_COUNT_LIMIT + 1u;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     packet.group_count[2] = 1;
     packet.storage_min_bytes = 8;
@@ -2071,11 +2071,17 @@ static void compute_submission(void)
     allocations[1].gpu_virtual_address = allocations[0].gpu_virtual_address;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     allocations[1].gpu_virtual_address = 0x3500000000ull;
+    packet.group_count[0] = 2;
+    packet.group_count[1] = 3;
+    packet.group_count[2] = 4;
     render = args;
     CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
     const osvgpu_wddm_dma_private *data = &submission->private;
     CHECK(render.pDmaBufferPrivateData == (const void *)(data + 1));
     CHECK(((data->compute.control.qmd[20] >> 8) & 0x1ffu) == 24u);
+    CHECK(data->compute.control.qmd[12] == 2 &&
+          (data->compute.control.qmd[13] & 0xffffu) == 3 &&
+          (data->compute.control.qmd[14] & 0xffffu) == 4);
     const ULONG bytes = data->dma_bytes;
     CHECK(render.pDmaBuffer == (PUCHAR)submission->dma + bytes);
     memset(submission->dma, 0x6b, sizeof(submission->dma));

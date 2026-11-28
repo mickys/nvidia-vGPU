@@ -83,7 +83,8 @@ static inline int osvgpu_wddm_build_compute_launch(
         .completion_payload = completion_payload,
     };
 
-    status = osvgpu_encode_ada_compute_qmd(&qmd, launch.control.qmd);
+    status = osvgpu_encode_ada_compute_grid_qmd(&qmd, packet->group_count[0],
+        (uint16_t)packet->group_count[1], (uint16_t)packet->group_count[2], launch.control.qmd);
     if (status != OSVGPU_OK) return status;
     status = osvgpu_encode_ada_compute_dispatch(control.va, launch.push,
         sizeof(launch.push) / sizeof(launch.push[0]), &launch.push_dwords);

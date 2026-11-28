@@ -422,7 +422,8 @@ struct osvgpu_deferred_read; // vulkan/draw_indirect.inc
 struct VkRecordedCommand {
     VkRecordedCommand *next;
     osvgpu_recorded_command_type type;
-    // Indirect draw or conditional rendering begin; owned by this record.
+    // Indirect draw, indirect dispatch or conditional rendering begin; owned by
+    // this record.
     osvgpu_deferred_read *deferred;
     // Discarded while a conditional rendering predicate says so.
     bool conditional_applies;
@@ -3531,7 +3532,8 @@ static bool physical_depth_enabled(VkPhysicalDevice physical);
 #endif
 #endif
 static constexpr bool test_compute_queue = OSVGPU_VULKAN_TEST_COMPUTE != 0;
-static constexpr uint32_t pinned_compute_group_count_limit = 65535;
+static constexpr uint32_t pinned_compute_group_count_limit =
+    OSVGPU_COMPUTE_GROUP_COUNT_LIMIT;
 
 static bool compute_enabled(VkDevice device)
 {
@@ -8226,7 +8228,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0) |
             (device->transfer && device->transfer->backend.spirv_graphics_uniform ?
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0) | (compute_enabled(device) ?
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0) |
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0) |
             osvgpu_draw_buffer_usage(device))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!round_buffer_requirements(info->size, requirements_size))
@@ -10125,6 +10128,31 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
     ReleaseSRWLockExclusive(&device->sync_lock);
 }
 
+// Records a dispatch with the compute pipeline and descriptors bound here, for
+// direct and indirect dispatch. Null if the command is not admitted.
+static VkRecordedCommand *record_compute_dispatch(VkCommandBuffer buffer)
+{
+    VkPipeline bound = VK_NULL_HANDLE;
+    const VkRecordedCommand *descriptors = nullptr;
+    for (VkRecordedCommand *item = buffer->commands; item; item = item->next) {
+        if (item->bind_point != VK_PIPELINE_BIND_POINT_COMPUTE) continue;
+        if (item->type == osvgpu_recorded_command_type::bind_pipeline)
+            bound = item->pipeline;
+        if (item->type == osvgpu_recorded_command_type::bind_descriptor_sets)
+            descriptors = item;
+    }
+    if (!bound) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+    auto *command = allocate_recorded_command(buffer,
+        osvgpu_recorded_command_type::dispatch);
+    if (!command) return nullptr;
+    command->pipeline = bound;
+    command->compute_descriptors = descriptors;
+    return command;
+}
+
 [[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_dispatch(VkCommandBuffer buffer,
     uint32_t group_x, uint32_t group_y, uint32_t group_z)
 {
@@ -10139,24 +10167,8 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
         buffer->bad_command = true;
         return;
     }
-    VkPipeline bound = VK_NULL_HANDLE;
-    const VkRecordedCommand *descriptors = nullptr;
-    for (VkRecordedCommand *item = buffer->commands; item; item = item->next) {
-        if (item->bind_point != VK_PIPELINE_BIND_POINT_COMPUTE) continue;
-        if (item->type == osvgpu_recorded_command_type::bind_pipeline)
-            bound = item->pipeline;
-        if (item->type == osvgpu_recorded_command_type::bind_descriptor_sets)
-            descriptors = item;
-    }
-    if (!bound) {
-        buffer->bad_command = true;
-        return;
-    }
-    auto *command = allocate_recorded_command(buffer,
-        osvgpu_recorded_command_type::dispatch);
+    auto *command = record_compute_dispatch(buffer);
     if (!command) return;
-    command->pipeline = bound;
-    command->compute_descriptors = descriptors;
     command->dispatch_x = group_x;
     command->dispatch_y = group_y;
     command->dispatch_z = group_z;
@@ -12651,6 +12663,7 @@ static NTSTATUS submit_graphics_draw(VkDevice device, osvgpu_submission &submiss
 }
 
 #include "vulkan/draw_indirect.inc"
+#include "vulkan/dispatch_indirect.inc"
 
 static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submission,
     VkCommandBuffer buffer)
@@ -12692,7 +12705,9 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
         }
         NTSTATUS status = STATUS_SUCCESS;
         if (command->type == osvgpu_recorded_command_type::dispatch) {
-            status = execute_compute_dispatch(device, submission, *command);
+            status = command->deferred ?
+                execute_indirect_dispatch(device, submission, *command) :
+                execute_compute_dispatch(device, submission, *command);
         } else if (command->type == osvgpu_recorded_command_type::draw) {
             if (command->draw_layout_transition) continue;
             if (command->conditional_applies && discard) continue;
@@ -14829,6 +14844,8 @@ static PFN_vkVoidFunction spirv_compute_proc_addr(const char *name)
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_descriptor_sets);
     if (!std::strcmp(name, "vkCmdDispatch"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch);
+    if (!std::strcmp(name, "vkCmdDispatchIndirect"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch_indirect);
     return nullptr;
 }
 #endif

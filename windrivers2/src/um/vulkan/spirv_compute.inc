@@ -2,16 +2,24 @@
 
 static VkResult pin_submission_buffer(osvgpu_submission &, VkBuffer);
 
+// The limits and zero-grid rule of direct and indirect dispatch.
+static bool compute_grid_within_limits(uint32_t x, uint32_t y, uint32_t z)
+{
+    constexpr uint32_t limit = pinned_compute_group_count_limit;
+    return x <= limit && y <= limit && z <= limit;
+}
+
+static bool compute_grid_empty(uint32_t x, uint32_t y, uint32_t z)
+{
+    return !x || !y || !z;
+}
+
 // sync_lock protects descriptor payloads and the buffer registry. The submission
 // keeps the resolved allocation pinned. The bind record retains the pipeline.
-static VkResult plan_compute_dispatch(VkDevice device, osvgpu_submission &submission,
+// Indirect store validation waits until execution knows the grid is nonempty.
+static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand &command)
 {
-    if (command.dispatch_x > pinned_compute_group_count_limit ||
-        command.dispatch_y > pinned_compute_group_count_limit ||
-        command.dispatch_z > pinned_compute_group_count_limit)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    if (!command.dispatch_x || !command.dispatch_y || !command.dispatch_z) return VK_SUCCESS;
     const auto *bind = command.compute_descriptors;
     if (!bind || bind->first_set || bind->descriptor_set_count != 1 ||
         bind->dynamic_offset_count || !descriptor_dependencies_live(device, *bind) ||
@@ -40,24 +48,22 @@ static VkResult plan_compute_dispatch(VkDevice device, osvgpu_submission &submis
     const VkDeviceSize available = storage->size - view.offset;
     const VkDeviceSize range = view.range == VK_WHOLE_SIZE ? available : view.range;
     constexpr uint32_t store_end = OSVGPU_COMPUTE_STORE_OFFSET + 4;
-    if (view.offset % 4 || range < store_end || range > available ||
+    if (view.offset % 4 || !range || range > available ||
         range > osvgpu_wddm_max_buffer_bytes)
         return VK_ERROR_INITIALIZATION_FAILED;
 
     // WDDM backing starts at the Vulkan memory binding offset, so the packet
     // addresses only the descriptor offset. Whole elements cover the store.
-    // The immutable shader writes the same word with the same value for every
-    // invocation. It reads no invocation inputs. One launch gives the same
-    // readback for any nonempty grid and puts one bounded job on the scheduler.
     const osvgpu_wddm_compute_prepare packet{
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
         sizeof(osvgpu_wddm_compute_prepare), OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE,
         command.pipeline->program.code_bytes, command.pipeline->program.gprs,
         OSVGPU_COMPUTE_STORE_OFFSET, store_end, static_cast<uint32_t>(view.offset / 4),
         static_cast<uint32_t>(range / 4), OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
-        {1, 1, 1}
+        {command.dispatch_x, command.dispatch_y, command.dispatch_z}
     };
-    if (osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) != OSVGPU_OK)
+    if (!command.deferred &&
+        osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) != OSVGPU_OK)
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkResult pin = pin_submission_buffer(submission, storage);
     if (pin != VK_SUCCESS) return pin;
@@ -67,6 +73,21 @@ static VkResult plan_compute_dispatch(VkDevice device, osvgpu_submission &submis
     *plan = {submission.dispatches, &command, storage, packet};
     submission.dispatches = plan;
     return VK_SUCCESS;
+}
+
+static VkResult plan_compute_dispatch(VkDevice device, osvgpu_submission &submission,
+    const VkRecordedCommand &command)
+{
+    // An indirect grid is known only at execution, so its resources are always
+    // resolved and pinned here.
+    if (!command.deferred) {
+        if (!compute_grid_within_limits(command.dispatch_x, command.dispatch_y,
+                command.dispatch_z))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (compute_grid_empty(command.dispatch_x, command.dispatch_y, command.dispatch_z))
+            return VK_SUCCESS;
+    }
+    return plan_compute_resources(device, submission, command);
 }
 
 /* Both mappings are based at the logical buffer origin. Only the pinned
@@ -87,13 +108,19 @@ static bool copy_compute_store(VkBuffer storage, const osvgpu_wddm_compute_prepa
     return true;
 }
 
-static NTSTATUS execute_compute_dispatch(VkDevice device, const osvgpu_submission &submission,
-    const VkRecordedCommand &command)
+// Submits the planned job of a nonempty grid and returns its store to the host.
+static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission &submission,
+    const VkRecordedCommand &command, uint32_t x, uint32_t y, uint32_t z)
 {
-    if (!command.dispatch_x || !command.dispatch_y || !command.dispatch_z) return STATUS_SUCCESS;
     auto *plan = submission.dispatches;
     while (plan && plan->command != &command) plan = plan->next;
     if (!plan) return STATUS_INVALID_PARAMETER;
+    auto packet = plan->packet;
+    packet.group_count[0] = x;
+    packet.group_count[1] = y;
+    packet.group_count[2] = z;
+    if (osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
 
     auto &backend = device->transfer->backend;
     auto storage = plan->storage;
@@ -101,8 +128,8 @@ static NTSTATUS execute_compute_dispatch(VkDevice device, const osvgpu_submissio
     const D3DKMT_HANDLE allocations[] = {
         command.pipeline->graphics_storage[0]->allocation, storage->allocation
     };
-    NTSTATUS status = osvgpu_submit_wddm_packet(backend, calls, &plan->packet,
-        sizeof(plan->packet), allocations, 2, 1);
+    NTSTATUS status = osvgpu_submit_wddm_packet(backend, calls, &packet,
+        sizeof(packet), allocations, 2, 1);
     std::fprintf(stderr, "osvgpu compute: dispatch NTSTATUS=0x%08lx\n",
         static_cast<unsigned long>(status));
     if (status != STATUS_SUCCESS) return status;
@@ -122,12 +149,21 @@ static NTSTATUS execute_compute_dispatch(VkDevice device, const osvgpu_submissio
         storage->allocation = lock.hAllocation;
         ReleaseSRWLockExclusive(&device->sync_lock);
     }
-    const bool copied = copy_compute_store(storage, plan->packet, lock.pData);
+    const bool copied = copy_compute_store(storage, packet, lock.pData);
     const D3DKMT_UNLOCK unlock{backend.device, 1, &locked};
     status = calls.unlock(&unlock);
     std::fprintf(stderr, "osvgpu compute: readback unlock NTSTATUS=0x%08lx\n",
         static_cast<unsigned long>(status));
     return !copied && status == STATUS_SUCCESS ? STATUS_INVALID_PARAMETER : status;
+}
+
+static NTSTATUS execute_compute_dispatch(VkDevice device, const osvgpu_submission &submission,
+    const VkRecordedCommand &command)
+{
+    if (compute_grid_empty(command.dispatch_x, command.dispatch_y, command.dispatch_z))
+        return STATUS_SUCCESS;
+    return launch_compute_dispatch(device, submission, command,
+        command.dispatch_x, command.dispatch_y, command.dispatch_z);
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE

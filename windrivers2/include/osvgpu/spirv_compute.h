@@ -26,6 +26,7 @@ struct osvgpu_wddm_compute_prepare {
 };
 
 #define OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT 42u
+#define OSVGPU_COMPUTE_GROUP_COUNT_LIMIT 65535u
 
 /* Validate the pointer-free UMD-to-KMD envelope before looking up WDDM
  * allocation references. This is validation only; KMD still needs an Ada
@@ -40,14 +41,16 @@ static inline int osvgpu_validate_wddm_compute_prepare(
         packet->version != OSVGPU_WDDM_COMMAND_VERSION ||
         packet->operation != OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE)
         return OSVGPU_ERR_FORMAT;
+    for (unsigned i = 0; i < 3; ++i)
+        if (!packet->group_count[i] ||
+            packet->group_count[i] > OSVGPU_COMPUTE_GROUP_COUNT_LIMIT)
+            return OSVGPU_ERR_RANGE;
     if (!packet->code_bytes || packet->code_bytes % 16 ||
         !packet->gprs || packet->gprs > 255 ||
         packet->storage_offset > 252 || packet->storage_offset % 4 ||
         packet->storage_min_bytes != packet->storage_offset + 4 ||
         !packet->element_count ||
         packet->format != OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT ||
-        packet->group_count[0] != 1 || packet->group_count[1] != 1 ||
-        packet->group_count[2] != 1 ||
         (uint64_t)packet->first_element + packet->element_count >
             UINT32_MAX / 4u ||
         packet->storage_min_bytes > (uint64_t)packet->element_count * 4u)

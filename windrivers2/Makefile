@@ -1264,6 +1264,20 @@ $(BUILD)/test_vulkan_draw_indirect_fixture.exe: tests/test_vulkan_draw_indirect.
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DRAW_INDIRECT_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# vkCmdDispatchIndirect on the ICD with a fake WDDM backend, with the compute
+# build gate on and off. Run each with the tests/spirv/compute.spvasm binary.
+.PHONY: vulkan-dispatch-indirect-test
+vulkan-dispatch-indirect-test: $(BUILD)/test_vulkan_dispatch_indirect_fixture.exe $(BUILD)/test_vulkan_dispatch_indirect_gate0_fixture.exe
+
+$(BUILD)/test_vulkan_dispatch_indirect_fixture.exe: private dispatch_compute_gate := 1
+$(BUILD)/test_vulkan_dispatch_indirect_gate0_fixture.exe: private dispatch_compute_gate := 0
+
+$(BUILD)/test_vulkan_dispatch_indirect_fixture.exe $(BUILD)/test_vulkan_dispatch_indirect_gate0_fixture.exe: tests/test_vulkan_dispatch_indirect.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_VULKAN_TEST_COMPUTE=$(dispatch_compute_gate) -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 .PHONY: vulkan-transfer-commands-test
 vulkan-transfer-commands-test: $(BUILD)/test_vulkan_transfer_commands.exe
 

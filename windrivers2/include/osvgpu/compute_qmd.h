@@ -6,7 +6,7 @@
 #include <string.h>
 #include "osvgpu/wire.h"
 
-/* Ada QMDV03_00, restricted to a single 1x1x1 workgroup and CB0.
+/* Ada QMDV03_00, restricted to 1x1x1 workgroups and CB0.
  * Addresses are GPU virtual addresses in the same channel address space. */
 struct osvgpu_compute_qmd_input {
     uint64_t qmd_gpu_va, program_gpu_va, cb0_gpu_va;
@@ -33,12 +33,13 @@ static inline void osvgpu_qmd_set_bits(uint32_t *words, unsigned start,
             words[(start + i) / 32] |= UINT32_C(1) << ((start + i) % 32);
 }
 
-static inline int osvgpu_encode_ada_compute_qmd(
-    const struct osvgpu_compute_qmd_input *input, uint32_t output[64])
+static inline int osvgpu_encode_ada_compute_grid_qmd(
+    const struct osvgpu_compute_qmd_input *input, uint32_t x, uint16_t y, uint16_t z,
+    uint32_t output[64])
 {
     const uint64_t limit = OSVGPU_GPFIFO_GPU_VA_LIMIT;
     if (!input || !output) return OSVGPU_ERR_ARGUMENT;
-    if (!input->qmd_gpu_va || (input->qmd_gpu_va & 255u) ||
+    if (!x || !y || !z || !input->qmd_gpu_va || (input->qmd_gpu_va & 255u) ||
         input->qmd_gpu_va >= limit || 256 > limit - input->qmd_gpu_va ||
         !input->program_gpu_va || (input->program_gpu_va & 15u) ||
         input->program_gpu_va >= limit || !input->program_bytes ||
@@ -86,9 +87,9 @@ static inline int osvgpu_encode_ada_compute_qmd(
     osvgpu_qmd_set_bits(words, 580, 4, 3); /* QMDV03_00 */
     osvgpu_qmd_set_bits(words, 378, 1, 1); /* no API-visible call limit */
     osvgpu_qmd_set_bits(words, 134, 1, 1); /* global caching */
-    osvgpu_qmd_set_bits(words, 384, 32, 1); /* CTA raster width */
-    osvgpu_qmd_set_bits(words, 416, 16, 1); /* CTA raster height */
-    osvgpu_qmd_set_bits(words, 448, 16, 1); /* CTA raster depth */
+    osvgpu_qmd_set_bits(words, 384, 32, x); /* CTA raster width */
+    osvgpu_qmd_set_bits(words, 416, 16, y); /* CTA raster height */
+    osvgpu_qmd_set_bits(words, 448, 16, z); /* CTA raster depth */
     osvgpu_qmd_set_bits(words, 592, 16, 1); /* one thread X */
     osvgpu_qmd_set_bits(words, 608, 16, 1); /* one thread Y */
     osvgpu_qmd_set_bits(words, 624, 16, 1); /* one thread Z */
@@ -104,6 +105,12 @@ static inline int osvgpu_encode_ada_compute_qmd(
     osvgpu_qmd_set_bits(words, 1568, 17, input->program_gpu_va >> 32);
     memcpy(output, words, sizeof(words));
     return OSVGPU_OK;
+}
+
+static inline int osvgpu_encode_ada_compute_qmd(
+    const struct osvgpu_compute_qmd_input *input, uint32_t output[64])
+{
+    return osvgpu_encode_ada_compute_grid_qmd(input, 1, 1, 1, output);
 }
 
 /* Emit SET_OBJECT on the compute subchannel, QMD submission, and the Ada

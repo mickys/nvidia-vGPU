@@ -53,7 +53,7 @@ static void test_wddm_launch(void)
         .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE,
         .code_bytes = 512, .gprs = 24, .first_element = 3, .element_count = 4,
         .storage_offset = 4, .storage_min_bytes = 8,
-        .format = OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT, .group_count = {1, 1, 1},
+        .format = OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT, .group_count = {2, 3, 65535},
     };
     const struct osvgpu_wddm_compute_range code = {0x100000000ull, 4096};
     const struct osvgpu_wddm_compute_range storage = {0x100001000ull, 4096};
@@ -65,6 +65,11 @@ static void test_wddm_launch(void)
         control, payload, &launch);
     check(result == OSVGPU_OK, "WDDM launch image");
     if (result != OSVGPU_OK) return;
+
+    check(bits(launch.control.qmd, 384, 32) == 2 &&
+          bits(launch.control.qmd, 416, 16) == 3 &&
+          bits(launch.control.qmd, 448, 16) == 65535,
+        "WDDM launch covers the requested grid on all three axes");
 
     const uint8_t expected_cb0[16] = {0x0c, 0x10, 0, 0, 1};
     check(memcmp(launch.control.cb0, expected_cb0, sizeof(expected_cb0)) == 0,
@@ -79,6 +84,17 @@ static void test_wddm_launch(void)
 
     unsigned char before[sizeof(launch)];
     memcpy(before, &launch, sizeof(before));
+    const uint32_t invalid_counts[] = {0, OSVGPU_COMPUTE_GROUP_COUNT_LIMIT + 1u};
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        struct osvgpu_wddm_compute_prepare bad = packet;
+        for (unsigned i = 0; i < sizeof(invalid_counts) / sizeof(invalid_counts[0]); ++i) {
+            bad.group_count[axis] = invalid_counts[i];
+            check(osvgpu_wddm_build_compute_launch(&bad, code, storage,
+                      control, payload, &launch) == OSVGPU_ERR_RANGE &&
+                  memcmp(before, &launch, sizeof(before)) == 0,
+                "reject zero or over-limit axis without modifying launch");
+        }
+    }
     const struct osvgpu_wddm_compute_range bad_control[] = {
         code, storage, {control.va, 272}, {control.va + 16, control.bytes},
         {UINT64_C(1) << 40, control.bytes},
