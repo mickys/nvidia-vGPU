@@ -155,7 +155,9 @@ int main(int argc, char **argv)
     CHECK(queue);
     const uint32_t scenes[][3] = {
         {1, 1, 1}, {65534, 1, 1}, {65535, 1, 1}, {1, 65535, 1}, {1, 1, 65535},
-        {65535, 65535, 65535}, {65535, 0, 65535},
+        /* Every axis at its limit at once is about 2.8e14 invocations and
+         * cannot finish; each limit is covered alone above. */
+        {64, 64, 64}, {65535, 0, 65535},
     };
     for (size_t i = 0; i < sizeof(scenes) / sizeof(scenes[0]); ++i) {
         const uint32_t *groups = scenes[i];

@@ -281,9 +281,11 @@ int main(int argc, char **argv)
     const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormatProperties format_info;
     vkGetPhysicalDeviceFormatProperties(physical, format, &format_info);
-    /* A miniport with the output state profile also reports blending. */
+    /* A miniport with the output state profile also reports blending. The
+     * transfer path adds transfer destination and, where supported, blits. */
     CHECK((format_info.linearTilingFeatures & ~(VkFormatFeatureFlags)
-            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) ==
+            (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) ==
         (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT));
     CHECK(!format_info.optimalTilingFeatures && !format_info.bufferFeatures);
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format_info);
