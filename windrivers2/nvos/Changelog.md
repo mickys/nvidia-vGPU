@@ -1,3 +1,7 @@
+## Vulkan · headless surface creation (offline)
+
+Code commit `64ea9c98` · 2026-11-28T04:31:45+02:00. Approved patch SHA-256: `457b745fe007ad82aa627a5ecde119cf81d2e5c4512ac5e7d7384c46a420f714`. `vkCreateHeadlessSurfaceEXT` is Offline pass: direct ICD fixture passed 152 checks and three robustness checks; controlled loader fixture passed 110 checks. Native implementation qualification remains open. See evidence.html#vulkan-headless-64ea9c98.
+
 # Vulkan D16 depth attachment qualification
 
 Code commit `0a49c2ce`. Signed internal-switch trials exercised the scoped D16 attachment modes; offline fixtures cover alias agreement and private packet paths. See evidence.html#vulkan-d16-0a49c2ce. No promotion is made for indexed depth draws, secondary execution, depth image transfer clears, bias or bounds.
