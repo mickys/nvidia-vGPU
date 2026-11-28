@@ -1433,6 +1433,16 @@ $(BUILD)/test_vulkan_descriptor_native_fixture.exe: tests/test_vulkan_descriptor
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DESCRIPTOR_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# Loader runner for the guarded transfer queue opener, the miniport's linear Y8
+# copy and the QMD completion release. Native only.
+.PHONY: vulkan-transfer-native-test
+vulkan-transfer-native-test: $(BUILD)/test_vulkan_transfer_native.exe
+
+$(BUILD)/test_vulkan_transfer_native.exe: tests/test_vulkan_transfer_native.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 # vkCmdDispatchIndirect on the ICD with a fake WDDM backend, with the compute
 # build gate on and off. Run each with the tests/spirv/compute.spvasm binary.
 .PHONY: vulkan-dispatch-indirect-test
