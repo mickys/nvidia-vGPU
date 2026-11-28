@@ -1,3 +1,7 @@
+## Vulkan · Implement Vulkan transfer and query support (G02)
+
+Code commit `699db055`. Patch SHA-256 `1bfdceed63bf693eef3549415c7e4e7f7ca0b8684bd6d11e3bcbdfcd3f6af0d1`. Mocked WDDM qualification covers Copy Commands 2 KHR paths, host image copies and layout transitions, linear blits and clears, scoped query copies, buffer markers, memory-priority forwarding and direct ICD external image-format queries. Forty focused cases passed on the integrated tree, with one expected transfer-only refusal. Native loader and GPU execution remain unverified. The resolved-image path and unavailable core spellings are outside this offline result. See evidence.html#vulkan-transfer-query-699db055.
+
 ## Vulkan · Test Vulkan indirect dispatch through private Submit2
 
 Code commit `31a7f8cd`. Patch SHA-256 `61239195a7fe2af337b907dca01102fd6f63cf97d842561e57a17f1672752dcb`. All eight adapter and gate combinations passed the integrated offline fixture. The fixture exercises indirect dispatch through private Submit2 exports, ordered writes, resource retention, and refusal of descriptor-bearing dispatch in the timeline-deferred queue. It changes tests only. Public Submit2 entry points and native execution remain unverified. See evidence.html#vulkan-indirect-dispatch-submit2-31a7f8cd.
