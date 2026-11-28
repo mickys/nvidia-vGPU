@@ -1,3 +1,7 @@
+## Vulkan · Implement private Vulkan synchronization2 barrier recording (G02)
+
+Code commit `bf4e3cfe`. Patch SHA-256 `6f7db71505c97624b1b94b8585b5056cd3fb2cac2f055d549d70bb738e7e72b1`. The private synchronization2 fixture covers adapter-aware stage and access validation, atomic barrier recording, image-layout ordering and queue submission. The combined-tree Wine replay passed. Public synchronization2 and Submit2 entry points remain gated, and native execution remains unverified. See evidence.html#vulkan-sync2-barrier-bf4e3cfe.
+
 ## Vulkan · Implement Vulkan indirect dispatch with full group counts (G03)
 
 Code commit `0b4b646e`. Patch SHA-256 `287b01c7283479d912e2eacc43378345c391b2ce2f9667ba6f558c98d774b362`. The compute-gated ICD resolves indirect group counts at execution, preserves X/Y/Z through the C6 packet, and accepts empty grids without validating a store that cannot execute. All eight mocked adapter and gate cases passed, along with the C6 callback fixture. Native GPU workgroup execution and visibility remain unverified. See evidence.html#vulkan-indirect-dispatch-0b4b646e.
