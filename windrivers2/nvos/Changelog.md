@@ -1,3 +1,7 @@
+## Vulkan · private single input attachment (c01, evidence only)
+
+Code commit `211de218`. Evidence only; no checklist row changes. Behind the internal switch OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS, a two-subpass RGBA8 render pass reads the first subpass's output in the second through one fragment input attachment at index zero. Independent review approved the private execution on signed trials 2026.11.28.15521 and 15517 on round child c01: both attachments matched all 4,096 texels after an ordered input read and synchronized transfer readback. The internal profile reports one input descriptor per stage and per layout, below the Vulkan minimum of four, so the public input-attachment row is not promoted. See evidence.html#vulkan-input-attachment-private-211de218.
+
 ## Vulkan · VK_EXT_depth_clip_control native (c04)
 
 Code commit `edbd0426`. The ICD advertises VK_EXT_depth_clip_control with the depthClipControl feature (second-word capability bit 29, SPIRV_DEPTH_CLIP_CONTROL, per the Goal 3.5 allocation) and honours the negative-one-to-one viewport depth convention. Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: a right-hand triangle at Z=-0.5 disappeared under the zero-to-one convention and appeared under negative-one-to-one, and at Z=-1.5 it was clipped under negative-one-to-one. The extension and its feature rise to native pass. See evidence.html#vulkan-depth-clip-control-native-edbd0426.
