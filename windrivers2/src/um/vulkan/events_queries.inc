@@ -41,6 +41,7 @@ struct VkQueryPool_T {
     // pool that was destroyed and recycled is not mistaken for the recorded one.
     uint64_t id;
     osvgpu_query_slot *slots;
+    osvgpu_pending_staging *report;
 };
 
 // Every stage a graphics and transfer queue supports on a device with no
@@ -260,6 +261,16 @@ static bool owns_query_pool(VkDevice device, uint64_t key)
 
 static void free_query_pool_object(VkQueryPool pool)
 {
+    if (auto *report = pool->report) {
+        auto *owner = pool->owner->transfer;
+        if (report->allocation && osvgpu_destroy_wddm_buffer(owner->backend.device,
+                report->allocation, transfer_calls()) != STATUS_SUCCESS) {
+            defer_staging_destroy(owner, report);
+        } else {
+            if (report->backing) VirtualFree(report->backing, 0, MEM_RELEASE);
+            std::free(report);
+        }
+    }
     const VkAllocationCallbacks allocator = pool->allocator;
     if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, pool->slots);
     else std::free(pool->slots);
@@ -318,6 +329,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_query_pool(VkDevice device,
     pool->type = info->queryType;
     pool->count = info->queryCount;
     pool->slots = static_cast<osvgpu_query_slot *>(slots);
+    if (pool->type == VK_QUERY_TYPE_OCCLUSION && device->transfer->backend.occlusion) {
+        auto *report = static_cast<osvgpu_pending_staging *>(std::calloc(1, sizeof(*pool->report)));
+        pool->report = report;
+        if (!report) {
+            free_query_pool_object(pool);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        report->backing = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        bool owned = false;
+        const NTSTATUS status = report->backing ? osvgpu_create_wddm_buffer(
+            device->transfer->backend.device, report->backing, 4096,
+            report->allocation, owned, transfer_calls()) : STATUS_NO_MEMORY;
+        if (!owned) report->allocation = 0;
+        if (status != STATUS_SUCCESS || !report->allocation) {
+            free_query_pool_object(pool);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
     AcquireSRWLockExclusive(&device->sync_lock);
     pool->id = ++device->next_query_pool_id;
     pool->next = device->query_pools;
@@ -522,12 +551,11 @@ static VKAPI_ATTR void VKAPI_CALL cmd_end_query(VkCommandBuffer buffer,
 {
     uint64_t id = 0;
     VkQueryType type{};
-    // The query must end in the scope (render pass or not) it began in. With
-    // rendering inside, the count is unknown without a GPU counter: fail.
+    // The query must end in the scope (render pass or not) it began in.
     if (!command_buffer_recording(buffer) || !pool || buffer->query_pool != pool ||
         buffer->query_index != query ||
         buffer->query_render_target != buffer->graphics_target ||
-        buffer->query_saw_work ||
+        (buffer->query_saw_work && !buffer->owner->transfer->backend.occlusion) ||
         !owned_query_range(buffer->owner, pool, query, 1, id, type)) {
         reject_recording(buffer);
         return;
@@ -554,7 +582,7 @@ static VkQueryPool recorded_query_pool(VkDevice device,
         pool : VK_NULL_HANDLE;
 }
 
-static NTSTATUS execute_query_command(VkDevice device,
+static NTSTATUS execute_query_command(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand &command)
 {
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -565,8 +593,16 @@ static NTSTATUS execute_query_command(VkDevice device,
                 osvgpu_query_state::reset :
             command.type == osvgpu_recorded_command_type::begin_query ?
                 osvgpu_query_state::active : osvgpu_query_state::available;
+        const uint64_t value = state == osvgpu_query_state::available ?
+            submission.occlusion_samples : 0;
+        if (state == osvgpu_query_state::active) {
+            submission.active_query = pool;
+            submission.occlusion_samples = 0;
+        } else if (state == osvgpu_query_state::available) {
+            submission.active_query = VK_NULL_HANDLE;
+        }
         for (uint32_t i = 0; i < command.query_count; ++i)
-            pool->slots[command.query_first + i] = {0, state};
+            pool->slots[command.query_first + i] = {value, state};
         WakeAllConditionVariable(&device->sync_changed);
     }
     ReleaseSRWLockExclusive(&device->sync_lock);

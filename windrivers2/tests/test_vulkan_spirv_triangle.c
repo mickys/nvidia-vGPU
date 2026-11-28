@@ -150,6 +150,7 @@ int main(int argc, char **argv)
         (argc == 2 && !strcmp(argv[1], "indexed32"));
     const int indexed = indexed16 || indexed32;
     const char *mode = argc == 2 ? argv[1] : "dynamic";
+    const int occlusion = !strcmp(mode, "occlusion");
     const int depth_far = !strcmp(mode, "depth-far");
     const int depth_near_first = !strcmp(mode, "depth-near-first");
     const int depth_far_first = !strcmp(mode, "depth-far-first");
@@ -175,15 +176,19 @@ int main(int argc, char **argv)
     const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
     const int mixed_scissor = !strcmp(mode, "mixed-scissor") || !strcmp(mode, "stale-viewport");
     const int stale = !strncmp(mode, "stale-", 6);
-    const int dynamic = mixed_compute || argc == 1 || !strcmp(mode, "odd") || indexed ||
+    const int dynamic = occlusion || mixed_compute || argc == 1 || !strcmp(mode, "odd") || indexed ||
         depth || tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform || push_constants;
     const int odd = argc == 2 && !strcmp(argv[1], "odd");
     CHECK(dynamic || tiny_static || !strcmp(mode, "static"));
-    width = depth ? 32 : odd ? 257 : MAX_DIMENSION;
-    height = depth ? 24 : odd ? 129 : MAX_DIMENSION;
+    width = (depth || occlusion) ? 32 : odd ? 257 : MAX_DIMENSION;
+    height = (depth || occlusion) ? 24 : odd ? 129 : MAX_DIMENSION;
     x_origin = width - 32;
     y_origin = height - 24;
     const unsigned pixel_bytes = width * height * 4;
+    // Keep the query copy beyond the image readback's byte range.
+    const VkDeviceSize query_offset = (pixel_bytes + 7u) & ~(VkDeviceSize)7u;
+    const VkDeviceSize query_stride = 2 * sizeof(uint64_t);
+    const uint64_t query_sentinel = UINT64_C(0xfeedfacecafebeef);
     printf("Target extent %ux%u\n", width, height);
     float vertices[][4] = {
         {0,0,0,1}, {-1,-1,0.5,1}, {1,-1,0.5,1}, {1,1,0.5,1},
@@ -194,6 +199,11 @@ int main(int argc, char **argv)
             memcpy(vertices[i+3], vertices[i], sizeof(vertices[i]));
             vertices[i+3][2] = 0.75f;
         }
+    }
+    if (occlusion) {
+        vertices[2][0] = 3;
+        vertices[3][0] = -1;
+        vertices[3][1] = 3;
     }
     VkViewport viewport = {x_origin+2,y_origin+3,24,16,0,1};
     if (tiny_static) viewport.width = FLT_TRUE_MIN;
@@ -321,7 +331,7 @@ int main(int argc, char **argv)
     vkGetImageMemoryRequirements(device, image, &image_req);
     VkBuffer buffer;
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = pixel_bytes,
+        .size = occlusion ? query_offset + 4 * query_stride : pixel_bytes,
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &buffer));
     vkGetBufferMemoryRequirements(device, buffer, &req);
     const VkDeviceSize buffer_offset = (image_req.size + req.alignment - 1) &
@@ -376,6 +386,13 @@ int main(int argc, char **argv)
     }
     void *mapped;
     VK(vkMapMemory(device, shared_memory, buffer_offset, VK_WHOLE_SIZE, 0, &mapped));
+    uint64_t *copied_queries = NULL;
+    if (occlusion) {
+        copied_queries = (uint64_t *)((unsigned char *)mapped + query_offset);
+        for (unsigned i = 0; i < 8; ++i) copied_queries[i] = query_sentinel;
+        printf("Image readback [0,%u), query readback [%llu,%llu)\n", pixel_bytes,
+            (unsigned long long)query_offset, (unsigned long long)(query_offset + 4 * query_stride));
+    }
     const uint32_t indices32[] = {1, 1, 4, 2, 3, 7, 5, 6};
     VkBuffer vertex;
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -662,6 +679,13 @@ int main(int argc, char **argv)
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 0, NULL, 0, NULL, 1, &transition);
     }
+    VkQueryPool occlusion_pool = VK_NULL_HANDLE;
+    if (occlusion) {
+        VK(vkCreateQueryPool(device, &(VkQueryPoolCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 4}, NULL, &occlusion_pool));
+        vkCmdResetQueryPool(cmd, occlusion_pool, 0, 4);
+    }
     vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = pass, .framebuffer = framebuffer,
         .renderArea = depth ? (VkRect2D){{1,1},{width-2,height-3}} : (VkRect2D){{0,0},{width,height}},
@@ -749,6 +773,19 @@ int main(int argc, char **argv)
             vkCmdDraw(cmd, 3, 1, near_first ? 1 : 4, 0);
             if (!depth_far && !depth_clear_zero) vkCmdDraw(cmd, 3, 1, near_first ? 4 : 1, 0);
         }
+    } else if (occlusion) {
+        // The second triangle is wholly left of this scissor.
+        vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{19, 6}, {4, 4}});
+        vkCmdBeginQuery(cmd, occlusion_pool, 0, 0);
+        vkCmdDraw(cmd, 3, 1, 4, 0);
+        vkCmdEndQuery(cmd, occlusion_pool, 0);
+        for (uint32_t query = 1; query < 3; ++query) {
+            const uint32_t side = query == 1 ? 4 : 8;
+            vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{4, 5}, {side, side}});
+            vkCmdBeginQuery(cmd, occlusion_pool, query, 0);
+            vkCmdDraw(cmd, 3, 1, 1, 0);
+            vkCmdEndQuery(cmd, occlusion_pool, query);
+        }
     } else {
         printf("draw dynamic=%d vertexCount=%d instanceCount=%d firstVertex=1\n",
             dynamic, dynamic && !mixed_compute ? 6 : 3, dynamic && !mixed_compute ? 2 : 1);
@@ -783,6 +820,13 @@ int main(int argc, char **argv)
     vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
         &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .imageExtent = {width, height, 1}});
+    if (occlusion) {
+        const VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+        vkCmdCopyQueryPoolResults(cmd, occlusion_pool, 0, 3, buffer, query_offset,
+            query_stride, flags | VK_QUERY_RESULT_WAIT_BIT);
+        vkCmdCopyQueryPoolResults(cmd, occlusion_pool, 3, 1, buffer, query_offset + 3 * query_stride,
+            query_stride, flags);
+    }
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         0, 1, &(VkMemoryBarrier){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT},
@@ -806,8 +850,30 @@ int main(int argc, char **argv)
             goto release_fence;
         }
         VK(vkQueueSubmit(queue, 1, &submit, fence));
+        uint64_t results[4][2] = {{0}};
+        if (occlusion) {
+            VK(vkGetQueryPoolResults(device, occlusion_pool, 0, 3, sizeof(results), results,
+                sizeof(results[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                    VK_QUERY_RESULT_WAIT_BIT));
+        }
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
-        if (depth) {
+        if (occlusion) {
+            CHECK(vkGetQueryPoolResults(device, occlusion_pool, 3, 1, sizeof(results[3]),
+                results[3], sizeof(results[3]), VK_QUERY_RESULT_64_BIT |
+                    VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_NOT_READY);
+            const uint64_t expected[] = {0, 16, 64};
+            const uint64_t *copied = copied_queries;
+            for (unsigned i = 0; i < 4; ++i) {
+                printf("OCCLUSION %u host=%llu/%llu copied=%llu/%llu\n", i,
+                    (unsigned long long)results[i][0], (unsigned long long)results[i][1],
+                    (unsigned long long)copied[i * 2], (unsigned long long)copied[i * 2 + 1]);
+                CHECK(results[i][1] == (i < 3) && copied[i * 2 + 1] == (i < 3));
+                if (i < 3) CHECK(results[i][0] == expected[i] && copied[i * 2] == expected[i]);
+            }
+            CHECK(copied[6] == query_sentinel);
+            vkDestroyQueryPool(device, occlusion_pool, NULL);
+            puts("PASS exact occlusion counts and availability");
+        } else if (depth) {
             const unsigned char blue = depth_far || depth_read_only ? 96 : 32;
             const unsigned char magenta[] = {255,0,255,255};
             // The green push draw is near. The later blue draw is occluded.

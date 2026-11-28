@@ -371,6 +371,10 @@ struct osvgpu_wddm_probe_state {
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, d16_upload, d16_readback;
+    bool occlusion;
+    D3DKMT_HANDLE occlusion_allocation;
+    const void *occlusion_report;
+    uint64_t occlusion_samples;
     bool spirv_raster_state, spirv_output_state;
 
     bool pending() const
@@ -526,6 +530,8 @@ static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
  * context. A small submit can be followed by any other negotiated operation. */
 static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &state)
 {
+    if (state.occlusion)
+        return sizeof(osvgpu_wddm_spirv_output_draw) + OSVGPU_OCCLUSION_HEADER_BYTES;
     if (state.spirv_output_state) return sizeof(osvgpu_wddm_spirv_output_draw);
     if (state.spirv_raster_state) return sizeof(osvgpu_wddm_spirv_raster_draw);
     if (state.spirv_graphics_uniform) return sizeof(osvgpu_wddm_spirv_uniform_draw);
@@ -542,6 +548,7 @@ static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &s
 
 static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state &state)
 {
+    if (state.occlusion) return OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS + 1;
     if (state.spirv_depth_uniform_draw) return OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS;
     if (state.spirv_graphics_uniform) return OSVGPU_SPIRV_UNIFORM_MAX_REFS;
     if (state.spirv_depth_draw) return 6;
@@ -555,13 +562,32 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
     const osvgpu_wddm_calls &calls, const void *packet, UINT bytes,
     const D3DKMT_HANDLE *allocations, UINT count, uint64_t write_mask)
 {
-    if (!state.context || !state.command_buffer || state.command_buffer_bytes < bytes ||
-        !state.allocation_list || state.allocation_list_size < count)
+    uint32_t header[4]{};
+    if (state.occlusion_allocation && bytes >= sizeof(header))
+        std::memcpy(header, packet, sizeof(header));
+    const bool report = header[0] == OSVGPU_WDDM_COMMAND_MAGIC &&
+        header[3] != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR &&
+        header[3] != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT;
+    const UINT packet_bytes = bytes + (report ? sizeof(header) : 0);
+    const UINT refs = count + report;
+    if (!state.context || !state.command_buffer || state.command_buffer_bytes < packet_bytes ||
+        !state.allocation_list || state.allocation_list_size < refs)
         return STATUS_NOT_SUPPORTED;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event)
         return STATUS_UNSUCCESSFUL;
-    std::memcpy(state.command_buffer, packet, bytes);
+    auto *destination = static_cast<unsigned char *>(state.command_buffer);
+    if (report) {
+        header[2] = packet_bytes;
+        header[3] = OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW;
+        std::memcpy(destination, header, sizeof(header));
+        destination += sizeof(header);
+        auto &ref = state.allocation_list[count];
+        ref = {};
+        ref.hAllocation = state.occlusion_allocation;
+        ref.WriteOperation = 1;
+    }
+    std::memcpy(destination, packet, bytes);
     for (UINT i = 0; i < count; ++i) {
         auto &ref = state.allocation_list[i];
         ref = {};
@@ -571,12 +597,12 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
 
     D3DKMT_RENDER render{};
     render.hContext = state.context;
-    render.CommandLength = bytes;
-    render.AllocationCount = count;
+    render.CommandLength = packet_bytes;
+    render.AllocationCount = refs;
     const UINT command_capacity = osvgpu_wddm_command_capacity(state);
     const UINT reference_capacity = osvgpu_wddm_reference_capacity(state);
-    render.NewCommandBufferSize = bytes > command_capacity ? bytes : command_capacity;
-    render.NewAllocationListSize = count > reference_capacity ? count : reference_capacity;
+    render.NewCommandBufferSize = packet_bytes > command_capacity ? packet_bytes : command_capacity;
+    render.NewAllocationListSize = refs > reference_capacity ? refs : reference_capacity;
     const UINT requested_bytes = render.NewCommandBufferSize;
     const UINT requested_count = render.NewAllocationListSize;
     NTSTATUS status = calls.render(&render);
@@ -603,6 +629,12 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
             status = wait == WAIT_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
     }
     CloseHandle(event);
+    if (status == STATUS_SUCCESS && report) {
+        uint64_t samples = 0;
+        MemoryBarrier();
+        std::memcpy(&samples, state.occlusion_report, sizeof(samples));
+        state.occlusion_samples += samples;
+    }
     return status;
 }
 
@@ -972,6 +1004,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW);
     state.spirv_depth_bias = state.spirv_depth_draw &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS);
+    state.occlusion = state.spirv_render_pass &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION);
     state.d16_upload = state.spirv_depth_draw &&
         (info.reserved & OSVGPU_UMD_FEATURE2_D16_UPLOAD);
     state.d16_readback = state.spirv_depth_draw &&

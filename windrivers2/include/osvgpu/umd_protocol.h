@@ -301,6 +301,10 @@ typedef struct osvgpu_umd_adapter_info {
 
 /* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS 0x00040000u
+#define OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION 0x00080000u
+#ifndef OSVGPU_INTERNAL_VULKAN_OCCLUSION
+#define OSVGPU_INTERNAL_VULKAN_OCCLUSION 0
+#endif
 
 /* In reserved. COPY_BUFFER surfaces use 128-byte aligned bases and pitches.
  * Zero on 2026.11.27.357 and earlier, whose 64-byte geometry stops Windows

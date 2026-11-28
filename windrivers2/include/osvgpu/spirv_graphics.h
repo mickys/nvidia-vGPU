@@ -238,6 +238,13 @@ struct osvgpu_spirv_output_state {
     struct osvgpu_draw_blend blend;
     uint32_t reserved;
 };
+/* Four-word command header followed by the original draw packet. The
+ * last allocation is a separate writable 16-byte C997 report destination. */
+#define OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW 42u
+#define OSVGPU_OCCLUSION_HEADER_BYTES (4u * sizeof(uint32_t))
+#define OSVGPU_OCCLUSION_REPORT_BYTES 16u
+#define OSVGPU_OCCLUSION_METHOD_WORDS 15u
+
 struct osvgpu_wddm_spirv_output_draw {
     struct osvgpu_wddm_spirv_raster_draw draw;
     struct osvgpu_spirv_output_state output;

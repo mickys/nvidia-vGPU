@@ -639,6 +639,8 @@ struct osvgpu_submission {
     osvgpu_submission_resource *resources;
     osvgpu_submission_uniform_draw *uniform_draws;
     osvgpu_submission_dispatch *dispatches;
+    VkQueryPool active_query;
+    uint64_t occlusion_samples;
     VkFence fence;
     osvgpu_submission_events events;
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -13082,7 +13084,7 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 // state (uniform resources) refers to; "values" equals it, or is a copy of it
 // that holds the parameters of one indirect draw (vulkan/draw_indirect.inc).
 // The copy keeps every other field, the fragment restriction among them.
-static NTSTATUS submit_graphics_draw(VkDevice device, osvgpu_submission &submission,
+static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand *record, const VkRecordedCommand &values)
 {
     const VkRecordedCommand *command = &values;
@@ -13188,6 +13190,24 @@ static NTSTATUS submit_graphics_draw(VkDevice device, osvgpu_submission &submiss
     }
     // After a failed or timed out packet the GPU may still be writing.
     if (status == STATUS_SUCCESS) preserved.restore();
+    return status;
+}
+
+static NTSTATUS submit_graphics_draw(VkDevice device, osvgpu_submission &submission,
+    const VkRecordedCommand *record, const VkRecordedCommand &values)
+{
+    const auto pool = submission.active_query;
+    if (!pool || !pool->report || !values.pipeline)
+        return submit_graphics_draw_packets(device, submission, record, values);
+
+    auto &backend = device->transfer->backend;
+    backend.occlusion_allocation = pool->report->allocation;
+    backend.occlusion_report = pool->report->backing;
+    backend.occlusion_samples = 0;
+    const NTSTATUS status = submit_graphics_draw_packets(device, submission, record, values);
+    submission.occlusion_samples += backend.occlusion_samples;
+    backend.occlusion_allocation = 0;
+    backend.occlusion_report = nullptr;
     return status;
 }
 
@@ -13368,7 +13388,7 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
         } else if (host_write_command(*command)) {
             status = execute_host_write_command(device, *command);
         } else if (query_command(*command)) {
-            status = execute_query_command(device, *command);
+            status = execute_query_command(device, submission, *command);
         } else {
             MemoryBarrier();
         }

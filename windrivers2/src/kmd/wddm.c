@@ -4085,6 +4085,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                 OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW |
                 OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS;
         }
+        if (OSVGPU_INTERNAL_VULKAN_OCCLUSION && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
+            info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;
         if (OSVGPU_SPIRV_RASTER_STATE_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE;
         if (OSVGPU_SPIRV_OUTPUT_STATE_ENABLED)
@@ -8996,11 +8998,16 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
 static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_spirv_output_draw packet; /* The longest SPIR-V packet. */
+    struct osvgpu_wddm_spirv_output_draw packet; /* The longest inner SPIR-V packet. */
+    uint32_t header[4];
+    UINT bytes = args->CommandLength;
+    UINT refs = args->AllocationListSize;
+    ULONGLONG report_va = 0;
     struct osvgpu_draw_allocation views[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
     uint64_t write_mask = 0;
     size_t words = 0;
-    const size_t capacity = OSVGPU_C997_BACKED_DRAW_MAX_DWORDS;
+    const size_t capacity = OSVGPU_C997_BACKED_DRAW_MAX_DWORDS +
+        (OSVGPU_INTERNAL_VULKAN_OCCLUSION ? OSVGPU_OCCLUSION_METHOD_WORDS : 0);
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS * sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS >=
         OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS);
@@ -9011,22 +9018,51 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
         !context->device->adapter || args->CommandLength < offsetof(struct osvgpu_wddm_spirv_draw, vertex_bytes) ||
-        args->CommandLength > sizeof(packet) ||
-        !args->pAllocationList || !args->AllocationListSize ||
-        args->AllocationListSize > RTL_NUMBER_OF(views) ||
+        bytes > sizeof(packet) + OSVGPU_OCCLUSION_HEADER_BYTES ||
+        !args->pAllocationList || !refs || refs > RTL_NUMBER_OF(views) + 1 ||
         !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
         args->MultipassOffset)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(&packet, sizeof(packet));
     __try {
-        RtlCopyMemory(&packet, args->pCommand, args->CommandLength);
+        const UCHAR *data = args->pCommand;
+        RtlCopyMemory(header, data, sizeof(header));
+        if (header[3] == OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW) {
+            if (!OSVGPU_INTERNAL_VULKAN_OCCLUSION ||
+                header[0] != OSVGPU_WDDM_COMMAND_MAGIC ||
+                header[1] != OSVGPU_WDDM_COMMAND_VERSION || header[2] != bytes ||
+                bytes < sizeof(header) * 2 || refs < 2)
+                return STATUS_INVALID_PARAMETER;
+            bytes -= sizeof(header);
+            data += sizeof(header);
+            const DXGK_ALLOCATIONLIST *ref = &args->pAllocationList[--refs];
+            const osvgpu_wddm_allocation *report = ref->hDeviceSpecificAllocation;
+            if (!ref->WriteOperation || !report ||
+                report->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+                report->is_primary || report->is_standard || !report->backing_mdl ||
+                report->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+                report->desc.width < OSVGPU_OCCLUSION_REPORT_BYTES ||
+                !report->gpu_virtual_address ||
+                report->gpu_virtual_address % OSVGPU_OCCLUSION_REPORT_BYTES ||
+                report->gpu_virtual_address >
+                    OSVGPU_GPFIFO_GPU_VA_LIMIT - OSVGPU_OCCLUSION_REPORT_BYTES ||
+                MmGetMdlByteCount(report->backing_mdl) != report->desc.allocation_bytes)
+                return STATUS_INVALID_PARAMETER;
+            for (UINT i = 0; i < refs; ++i)
+                if (args->pAllocationList[i].hDeviceSpecificAllocation == report)
+                    return STATUS_INVALID_PARAMETER;
+            report_va = report->gpu_virtual_address;
+        }
+        if (bytes > sizeof(packet) || refs > RTL_NUMBER_OF(views))
+            return STATUS_INVALID_PARAMETER;
+        RtlCopyMemory(&packet, data, bytes);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
     /* DxgKrnl supplies and retains these allocations for the submission.
      * No user-provided handles, addresses, or executable bytes enter DMA. */
-    for (UINT i = 0; i < args->AllocationListSize; ++i) {
+    for (UINT i = 0; i < refs; ++i) {
         const DXGK_ALLOCATIONLIST *ref = &args->pAllocationList[i];
         const osvgpu_wddm_allocation *allocation = ref->hDeviceSpecificAllocation;
         if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
@@ -9043,11 +9079,34 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     uint32_t *push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         capacity * sizeof(*push), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
-    int result = osvgpu_encode_c997_spirv_submission(&packet.draw.draw.work.pass.draw, args->CommandLength, views,
-        args->AllocationListSize, write_mask, push, capacity, &words);
+    const size_t prefix_words = report_va ? 6 : 0;
+    const size_t extra_words = report_va ? OSVGPU_OCCLUSION_METHOD_WORDS : 0;
+    int result = osvgpu_encode_c997_spirv_submission(&packet.draw.draw.work.pass.draw,
+        bytes, views, refs, write_mask, push + prefix_words, capacity - extra_words, &words);
+    if (result == OSVGPU_OK && report_va) {
+        /* One pushbuffer owns the counter from reset through report. The
+         * shared graphics channel can switch submitters between packets. */
+        const uint32_t begin[] = {
+            0x20010000u, 0xc997u, /* SET_OBJECT */
+            0x2001054cu, 1,       /* CLEAR_REPORT_VALUE: ZPASS_PIXEL_CNT */
+            0x20010545u, 1,       /* SET_ZPASS_PIXEL_COUNT: enable */
+        };
+        const uint32_t end[] = {
+            0x20010044u, 0,       /* WAIT_FOR_IDLE */
+            0x200406c0u, (uint32_t)(report_va >> 32), (uint32_t)report_va, 0,
+            (0x15u << 23) | (0xfu << 12) | 2u, /* ZPASS_PIXEL_CNT64, ALL, REPORT_ONLY */
+            0x20010545u, 0,       /* SET_ZPASS_PIXEL_COUNT: disable */
+        };
+        C_ASSERT(RTL_NUMBER_OF(begin) + RTL_NUMBER_OF(end) == OSVGPU_OCCLUSION_METHOD_WORDS);
+        RtlCopyMemory(push, begin, sizeof(begin));
+        words += prefix_words;
+        RtlCopyMemory(push + words, end, sizeof(end));
+        words += RTL_NUMBER_OF(end);
+    }
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     if (result == OSVGPU_OK) {
-        if (words * sizeof(*push) > args->DmaSize) {
+        if (words * sizeof(*push) > args->DmaSize ||
+            words * sizeof(*push) > OSVGPU_GRAPHICS_SEMA_CPU_OFF) {
             status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         } else {
             osvgpu_wddm_adapter *adapter = context->device->adapter;
@@ -9364,7 +9423,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
         return osvgpu_wddm_render_textured_draw(context_handle,args,header[3]);
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
-    if (osvgpu_spirv_packet_size(header[3]))
+    if (osvgpu_spirv_packet_size(header[3]) ||
+        (OSVGPU_INTERNAL_VULKAN_OCCLUSION && header[3] == OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW))
         return osvgpu_wddm_render_spirv(context_handle, args);
 #endif
     if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER) {

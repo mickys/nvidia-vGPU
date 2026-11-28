@@ -54,6 +54,8 @@ static const char *current_case = "setup";
 // ---------------------------------------------------------------- fake KMT --
 namespace fake {
 static bool raster_bit = true;
+static bool occlusion_bit;
+static unsigned reports;
 static bool output_bit = false; // tests/test_vulkan_output_state.cpp sets it.
 struct allocation { bool live; osvgpu_umd_resource_desc desc; void *backing; };
 static allocation allocations[4096];
@@ -89,6 +91,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
         OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
         OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM |
+        (occlusion_bit ? OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION : 0u) |
         (raster_bit ? OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE : 0u) |
         (output_bit ? OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE : 0u);
     return STATUS_SUCCESS;
@@ -131,9 +134,29 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     s.bytes = args->CommandLength;
     s.count = args->AllocationCount;
     osvgpu_wddm_spirv_output_draw wire{};
+    const unsigned char *inner = command_buffer;
+    void *report = nullptr;
+    uint32_t header[4]{};
+    if (s.bytes >= sizeof(header)) std::memcpy(header, inner, sizeof(header));
+    if (header[3] == OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW) {
+        if (!occlusion_bit || header[0] != OSVGPU_WDDM_COMMAND_MAGIC ||
+            header[1] != OSVGPU_WDDM_COMMAND_VERSION || header[2] != s.bytes ||
+            s.count < 2 || s.count > 16)
+            return STATUS_INVALID_PARAMETER;
+        const auto &ref = refs[--s.count];
+        if (!ref.WriteOperation || ref.hAllocation >= 4096)
+            return STATUS_INVALID_PARAMETER;
+        const auto &a = allocations[ref.hAllocation];
+        if (!a.live || a.desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+            a.desc.width < OSVGPU_OCCLUSION_REPORT_BYTES || !a.backing)
+            return STATUS_INVALID_PARAMETER;
+        report = a.backing;
+        s.bytes -= sizeof(header);
+        inner += sizeof(header);
+    }
     if (s.bytes > sizeof(wire) || s.count > OSVGPU_SPIRV_UNIFORM_MAX_REFS)
         return STATUS_INVALID_PARAMETER;
-    std::memcpy(&wire, command_buffer, s.bytes);
+    std::memcpy(&wire, inner, s.bytes);
     s.packet = wire.draw;
     s.output = wire.output;
     const auto &draw = wire.draw.draw.work.pass.draw;
@@ -155,6 +178,11 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     if (draw.state.vertex_count) draws.push_back(s);
     if (s.count) targets.push_back({refs[0].hAllocation, draw.state.vertex_count});
     if (s.status != OSVGPU_OK) return STATUS_INVALID_PARAMETER;
+    if (report) {
+        // Use distinct high and low halves to exercise 64-bit accumulation.
+        const uint64_t value = 0x100000015ull + reports++;
+        std::memcpy(report, &value, sizeof(value));
+    }
     // The next buffer has exactly the sizes the ICD asked for, so a request too
     // small for a later packet makes that submission fail.
     if (args->NewCommandBufferSize > sizeof(command_buffer) || args->NewAllocationListSize > 16)
@@ -715,11 +743,12 @@ static VkPipeline need_pipeline(const pipeline_state &state)
     return pipeline;
 }
 
-static void begin_commands()
+static void begin_commands(PFN_vkCmdResetQueryPool reset = nullptr, VkQueryPool pool = {})
 {
     NEED(p_vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     NEED(p_vkBeginCommandBuffer(command, &info) == VK_SUCCESS);
+    if (reset) reset(command, pool, 0, 2);
     VkClearValue clear{};
     clear.color.float32[0] = clear.color.float32[2] = clear.color.float32[3] = 1;
     VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -2173,6 +2202,65 @@ static void absent_suite()
     p_vkDestroyDevice(device, nullptr);
 }
 
+#if defined(OSVGPU_WDDM_FIXTURE) && !defined(OSVGPU_OUTPUT_STATE_TEST)
+static void occlusion_fixture()
+{
+    current_case = "occlusion";
+    NEED(make_device(false, -1) == VK_SUCCESS);
+    load_device_functions();
+    create_resources();
+    const VkPipeline pipeline = need_pipeline(pipeline_state{});
+    PFN_vkCreateQueryPool create;
+    PFN_vkDestroyQueryPool destroy;
+    PFN_vkCmdResetQueryPool reset;
+    PFN_vkCmdBeginQuery begin;
+    PFN_vkCmdEndQuery end;
+    PFN_vkGetQueryPoolResults get;
+    PFN_vkCmdCopyQueryPoolResults copy;
+    load_one(create, "vkCreateQueryPool");
+    load_one(destroy, "vkDestroyQueryPool");
+    load_one(reset, "vkCmdResetQueryPool");
+    load_one(begin, "vkCmdBeginQuery");
+    load_one(end, "vkCmdEndQuery");
+    load_one(get, "vkGetQueryPoolResults");
+    load_one(copy, "vkCmdCopyQueryPoolResults");
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryType = VK_QUERY_TYPE_OCCLUSION;
+    info.queryCount = 2;
+    VkQueryPool pool;
+    NEED(create(device, &info, nullptr, &pool) == VK_SUCCESS);
+    begin_commands(reset, pool);
+    bind(pipeline);
+    vertices_at(at_pair);
+    begin(command, pool, 0, 0);
+    draw(3);
+    draw(3);
+    end(command, pool, 0);
+    p_vkCmdEndRenderPass(command);
+    constexpr VkQueryResultFlags flags =
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+    copy(command, pool, 0, 2, readback, 0, 16, flags);
+    NEED(p_vkEndCommandBuffer(command) == VK_SUCCESS);
+    uint64_t results[4] = {};
+    CHECK(get(device, pool, 0, 2, sizeof(results), results, 16, flags) == VK_NOT_READY);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command;
+    NEED(p_vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    NEED(p_vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+    CHECK(fake::reports == 2);
+    CHECK(get(device, pool, 0, 1, sizeof(results), results, 16,
+        flags | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS);
+    CHECK(results[0] == 0x20000002bull && results[1] == 1);
+    CHECK(get(device, pool, 1, 1, sizeof(results) / 2, results + 2, 16, flags) == VK_NOT_READY);
+    CHECK(results[3] == 0 && !std::memcmp(results, pixels, sizeof(results)));
+    destroy(device, pool, nullptr);
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    destroy_resources();
+    p_vkDestroyDevice(device, nullptr);
+}
+#endif
+
 #ifndef OSVGPU_OUTPUT_STATE_TEST
 int main(int argc, char **argv)
 {
@@ -2180,7 +2268,9 @@ int main(int argc, char **argv)
 #ifdef OSVGPU_WDDM_FIXTURE
     const bool absent = argc == 2 && !std::strcmp(argv[1], "no-raster-bit");
     push_cases = argc == 2 && !std::strcmp(argv[1], "push-constants");
-    if (argc > (absent || push_cases ? 2 : 1)) return 2;
+    const bool occlusion = argc == 2 && !std::strcmp(argv[1], "occlusion");
+    if (argc > (absent || push_cases || occlusion ? 2 : 1)) return 2;
+    fake::occlusion_bit = occlusion;
     fake::raster_bit = !absent;
     create_instance(nullptr, nullptr);
 #else
@@ -2199,6 +2289,14 @@ int main(int argc, char **argv)
         VK_API_VERSION_MAJOR(properties.apiVersion),
         VK_API_VERSION_MINOR(properties.apiVersion), properties.driverVersion);
     NEED(properties.vendorID == 0x10de && properties.deviceID == 0x26b1);
+#endif
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (occlusion) {
+        occlusion_fixture();
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("summary checks=%d failures=%d mode=occlusion\n", checks, failures);
+        return failures ? 1 : 0;
+    }
 #endif
     if (absent) absent_suite();
     else capable_suite();
