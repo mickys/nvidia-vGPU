@@ -1,3 +1,7 @@
+## Vulkan · Implement private Vulkan synchronization2 event recording (G02)
+
+Code commit `115daf01`. Patch SHA-256 `7e4b323764e9b09435e246d5e4fe5ea257eb71e31728fceb5a31782aa751696f`. The private synchronization2 event fixture validates set, reset and wait through the internal adapter, including dependency identity, stage scopes, ordered execution and rollback. The combined tree passed the focused replay after reconciliation with the Vulkan ICD. Public synchronization2 and native execution remain unverified. See evidence.html#vulkan-sync2-events-115daf01.
+
 ## Vulkan · Implement Vulkan AMD indirect-count aliases (G04)
 
 Code commit `f8828b4e`. Patch SHA-256 `6a819c48aece3117870c8aeeeb7b255fa21bc92459b6a90bbf480c5839e3fb33`. The AMD indexed and non-indexed indirect-count commands use the existing count recorders with their own extension gate. All 35 integrated offline fixtures passed, including extension gating, indexed and non-indexed counts, ordering, and invalid cases. Native GPU execution remains unverified. See evidence.html#vulkan-amd-indirect-count-f8828b4e.
