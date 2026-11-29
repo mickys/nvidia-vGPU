@@ -1815,6 +1815,11 @@ static void check_not_offered(bool graphics_queue)
     destroy(created, nullptr);
 }
 
+// Defined with the later groups.
+static void with_device(const VkPhysicalDeviceFeatures *features, const void *next,
+    const std::function<void(Scene &)> &body, uint32_t extensions);
+static void run_pass(Scene &scene, const std::function<void()> &draws);
+
 static void test_gating()
 {
     const uint32_t mask = advertised_extensions();
@@ -1883,7 +1888,21 @@ static void test_gating()
     CHECK(try_device(all, nullptr, &multi, &refused) == VK_ERROR_FEATURE_NOT_PRESENT);
     VkPhysicalDeviceFeatures other = core;
     other.drawIndirectFirstInstance = VK_TRUE;
-    CHECK(try_device(all, &other, nullptr, &refused) == VK_ERROR_FEATURE_NOT_PRESENT);
+    if (reported.core.drawIndirectFirstInstance) {
+        // Offered where the packet path honours firstInstance: a device enabling
+        // it is created, and an indirect record with a nonzero firstInstance
+        // draws its rectangle like one with firstInstance 0.
+        with_device(&other, nullptr, [](Scene &scene) {
+            HostBuffer &p = scene.parameters;
+            fill_decoys(p, 11);
+            put(p, 0, {6, 1, 4 * 6, 7});
+            run_pass(scene, [&] { vkCmdDrawIndirect(scene.cmd, p.buffer, 0, 1, 16); });
+            IMAGE(tiles({4}), "indirect draw with firstInstance 7");
+        }, ALL_EXTENSIONS);
+        std::printf("gating: drawIndirectFirstInstance reported; firstInstance 7 drawn\n");
+    } else {
+        CHECK(try_device(all, &other, nullptr, &refused) == VK_ERROR_FEATURE_NOT_PRESENT);
+    }
     CHECK(!refused);
     std::printf("PASS gating\n");
 }
