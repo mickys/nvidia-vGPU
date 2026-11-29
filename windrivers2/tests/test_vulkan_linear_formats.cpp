@@ -1491,9 +1491,9 @@ static void test_robustness()
 }
 
 // Keep the staging buffer small while writing and reading all 64 MiB.
-static void test_large_image()
+static void test_large_image(bool full_cube)
 {
-    begin_section("4096x4096 RGBA8 backing");
+    begin_section(full_cube ? "4096x4096 six-face RGBA8 cube" : "4096x4096 RGBA8 backing");
     constexpr uint32_t edge = 4096;
     constexpr uint32_t stripe_rows = 64;
     constexpr uint32_t row_bytes = edge * 4;
@@ -1527,19 +1527,41 @@ static void test_large_image()
     };
 
     INSTANCE_FN(vkGetPhysicalDeviceImageFormatProperties);
+    INSTANCE_FN(vkGetPhysicalDeviceProperties);
+    const uint32_t face_count = full_cube ? 6 : 1;
+    const VkImageCreateFlags flags = full_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    if (full_cube) {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(physical, &properties);
+        CHECK(properties.limits.maxImageDimensionCube == edge);
+    }
     VkImageFormatProperties limits{};
     REQUIRE(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM,
-        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, transfer_usage, 0, &limits) == VK_SUCCESS);
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, transfer_usage, flags, &limits) == VK_SUCCESS);
     CHECK(limits.maxExtent.width >= edge && limits.maxExtent.height >= edge);
-    CHECK(limits.maxResourceSize >= uint64_t{row_bytes} * edge);
-    const auto info = image_info(formats[format_rgba], edge, edge, transfer_usage);
+    CHECK(limits.maxResourceSize >= uint64_t{row_bytes} * edge * face_count);
+    CHECK(limits.maxArrayLayers >= face_count);
+    auto info = image_info(formats[format_rgba], edge, edge, transfer_usage);
+    info.flags = flags;
+    info.arrayLayers = face_count;
     VkImage image = VK_NULL_HANDLE;
     REQUIRE(vkCreateImage(device, &info, nullptr, &image) == VK_SUCCESS);
     VkMemoryRequirements image_req{};
     vkGetImageMemoryRequirements(device, image, &image_req);
-    CHECK(image_req.size >= uint64_t{row_bytes} * edge);
+    CHECK(image_req.size >= uint64_t{row_bytes} * edge * face_count);
     VkDeviceMemory image_memory = allocate(image_req);
     REQUIRE(vkBindImageMemory(device, image, image_memory, 0) == VK_SUCCESS);
+    VkImage target = image;
+    VkDeviceMemory target_memory = VK_NULL_HANDLE;
+    if (full_cube) {
+        info.flags = 0;
+        info.arrayLayers = 1;
+        REQUIRE(vkCreateImage(device, &info, nullptr, &target) == VK_SUCCESS);
+        VkMemoryRequirements target_req{};
+        vkGetImageMemoryRequirements(device, target, &target_req);
+        target_memory = allocate(target_req);
+        REQUIRE(vkBindImageMemory(device, target, target_memory, 0) == VK_SUCCESS);
+    }
 
     VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     buffer_info.size = stripe_bytes;
@@ -1568,9 +1590,15 @@ static void test_large_image()
     barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, face_count};
     vkCmdPipelineBarrier(commands.buffer, VK_PIPELINE_STAGE_HOST_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    if (full_cube) {
+        barrier.image = target;
+        barrier.subresourceRange.layerCount = 1;
+        vkCmdPipelineBarrier(commands.buffer, VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    }
     auto submit = [&] {
         REQUIRE(commands.finish() == VK_SUCCESS);
         REQUIRE(commands.submit() == VK_SUCCESS);
@@ -1579,7 +1607,8 @@ static void test_large_image()
     for (uint32_t y = 0; y < edge; y += stripe_rows) {
         for (uint32_t i = 0; i < stripe_bytes; ++i)
             bytes[i] = pattern(y + i / row_bytes, i % row_bytes);
-        const auto region = region_of(0, 0, 0, y, edge, stripe_rows);
+        auto region = region_of(0, 0, 0, y, edge, stripe_rows);
+        region.imageSubresource.baseArrayLayer = face_count - 1;
         commands.begin();
         vkCmdCopyBufferToImage(commands.buffer, buffer, image, VK_IMAGE_LAYOUT_GENERAL,
             1, &region);
@@ -1592,12 +1621,12 @@ static void test_large_image()
             std::memset(bytes, 0xff, stripe_bytes);
             const auto region = region_of(0, 0, 0, y, edge, stripe_rows);
             commands.begin();
-            vkCmdCopyImageToBuffer(commands.buffer, image, VK_IMAGE_LAYOUT_GENERAL,
+            vkCmdCopyImageToBuffer(commands.buffer, target, VK_IMAGE_LAYOUT_GENERAL,
                 buffer, 1, &region);
             submit();
             for (uint32_t i = 0; i < stripe_bytes; ++i) {
                 const uint32_t row = y + i / row_bytes;
-                const uint32_t expected_row = after_copy && row >= destination_y &&
+                const uint32_t expected_row = !full_cube && after_copy && row >= destination_y &&
                     row - destination_y < copy_rows ? source_y + row - destination_y : row;
                 if (bytes[i] != pattern(expected_row, i % row_bytes) && mismatches++ == 0)
                     std::printf("First mismatch at row %u byte %u after_copy=%d\n",
@@ -1606,11 +1635,16 @@ static void test_large_image()
         }
         CHECK(mismatches == 0);
     };
-    readback(false);
-    const VkImageCopy copy{whole_layers, {0, source_y, 0},
+    if (!full_cube) readback(false);
+    VkImageCopy copy{whole_layers, {0, source_y, 0},
         whole_layers, {0, destination_y, 0}, {edge, copy_rows, 1}};
+    if (full_cube) {
+        copy.srcSubresource.baseArrayLayer = face_count - 1;
+        copy.srcOffset = copy.dstOffset = {};
+        copy.extent = {edge, edge, 1};
+    }
     commands.begin();
-    vkCmdCopyImage(commands.buffer, image, VK_IMAGE_LAYOUT_GENERAL, image,
+    vkCmdCopyImage(commands.buffer, image, VK_IMAGE_LAYOUT_GENERAL, target,
         VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
     submit();
     readback(true);
@@ -1618,9 +1652,14 @@ static void test_large_image()
     vkUnmapMemory(device, buffer_memory);
     vkDestroyBuffer(device, buffer, nullptr);
     vkFreeMemory(device, buffer_memory, nullptr);
+    if (full_cube) {
+        vkDestroyImage(device, target, nullptr);
+        vkFreeMemory(device, target_memory, nullptr);
+    }
     vkDestroyImage(device, image, nullptr);
     vkFreeMemory(device, image_memory, nullptr);
-    end_section("full upload and readback, then checked copy straddling 16 MiB and 32 MiB");
+    end_section(full_cube ? "last face uploaded, copied in full, and verified byte for byte" :
+        "full upload and readback, then checked copy straddling 16 MiB and 32 MiB");
 }
 
 static void test_volume_and_cube()
@@ -1751,12 +1790,13 @@ int main(int argc, char **argv)
     direct_icd = argc > 4 && !std::strcmp(argv[4], "--icd-direct");
     installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
 #endif
-    bool large_image_only = false, volume_cube_only = false;
+    bool large_image_only = false, volume_cube_only = false, full_cube_only = false;
     const char *wanted = argv[profile_argument];
     for (int i = profile_argument + 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--blend")) blend_state = true;
         if (!std::strcmp(argv[i], "--large-image-only")) large_image_only = true;
         if (!std::strcmp(argv[i], "--volume-cube-only")) volume_cube_only = true;
+        if (!std::strcmp(argv[i], "--full-cube-only")) full_cube_only = true;
     }
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;
     else if (!std::strcmp(wanted, "fixed")) profile = profile_kind::fixed;
@@ -1777,9 +1817,9 @@ int main(int argc, char **argv)
     std::printf("profile=%s\n", wanted);
     create_instance_and_pick(loader_path, icd_path);
     open_device();
-    if (large_image_only || volume_cube_only) {
+    if (large_image_only || volume_cube_only || full_cube_only) {
         if (volume_cube_only) test_volume_and_cube();
-        else test_large_image();
+        else test_large_image(full_cube_only);
         close_device();
         INSTANCE_FN(vkDestroyInstance);
         vkDestroyInstance(instance, nullptr);

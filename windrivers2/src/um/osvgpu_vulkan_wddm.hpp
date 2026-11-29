@@ -249,7 +249,7 @@ static inline NTSTATUS osvgpu_create_wddm_linear_allocation(D3DKMT_HANDLE device
         (desc.allocation_bytes & 4095u) ||
         (reinterpret_cast<ULONG_PTR>(backing) & 4095u) ||
         desc.allocation_bytes > (desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ?
-            OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes) ||
+            OSVGPU_FULL_CUBE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes) ||
         static_cast<uint64_t>(desc.pitch) * desc.height > desc.allocation_bytes)
         return STATUS_INVALID_PARAMETER;
     desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
@@ -376,7 +376,7 @@ struct osvgpu_wddm_probe_state {
     UINT allocation_list_size;
     bool destination_locked;
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
-    bool large_image_backing, spirv_spatial_textures;
+    bool large_image_backing, spirv_spatial_textures, full_cube_backing;
     bool optimal_color_copy, optimal_color_blit, optimal_color_formats;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
@@ -1281,6 +1281,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.spirv_submit = (info.features & OSVGPU_UMD_FEATURE_SPIRV_SUBMIT) != 0;
     state.spirv_render_pass = (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) != 0;
     state.spirv_spatial_textures = (info.features3 & OSVGPU_UMD_FEATURE3_SPIRV_SPATIAL_TEXTURES) != 0;
+    state.full_cube_backing = (info.features3 & OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING) != 0;
     state.large_image_backing = (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING) != 0;
     state.optimal_color_copy = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) != 0;
     state.optimal_color_formats = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS) != 0;

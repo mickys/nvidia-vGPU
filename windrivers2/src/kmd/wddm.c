@@ -145,7 +145,7 @@ typedef struct osvgpu_wddm_publication {
     BOOLEAN sampled, matched;
 } osvgpu_wddm_publication;
 
-#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ? 65536u : 16384u)
+#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_FULL_CUBE_BACKING ? 131072u : OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ? 65536u : 16384u)
 
 /* Fixed one-store qualification program from tests/spirv/compute.spvasm.
  * Keep the executable in kernel-owned backing throughout GPU execution. */
@@ -4338,6 +4338,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->size = bytes;
         if (OSVGPU_INTERNAL_LARGE_IMAGE_BACKING && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY)
             info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING;
+        if (OSVGPU_INTERNAL_FULL_CUBE_BACKING &&
+            (info->features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING))
+            info->features3 |= OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -7736,7 +7739,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY);
     const ULONG max_pages = rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES :
         desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?
-        OSVGPU_LARGE_IMAGE_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES;
+        OSVGPU_TRANSPORT_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES;
     if (page_count > max_pages)
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
 
@@ -9293,7 +9296,7 @@ static BOOLEAN osvgpu_wddm_buffer_view(const osvgpu_wddm_allocation *allocation,
         !allocation->desc.allocation_bytes ||
         (allocation->desc.allocation_bytes & (PAGE_SIZE - 1u)) ||
         allocation->desc.allocation_bytes > (OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?
-            OSVGPU_LARGE_IMAGE_MAX_BYTES : OSVGPU_RESOURCE_MAX_BYTES) ||
+            OSVGPU_TRANSPORT_MAX_BYTES : OSVGPU_RESOURCE_MAX_BYTES) ||
         (allocation->desc.user_address & (PAGE_SIZE - 1u)) || !view)
         return FALSE;
     *view = (osvgpu_twod_buffer){

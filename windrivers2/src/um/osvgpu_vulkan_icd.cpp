@@ -3935,6 +3935,8 @@ static VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice physical, VkPhys
 static constexpr uint32_t osvgpu_max_color_attachments = 8;
 static constexpr uint32_t transfer_image_3d_limit = 256;
 static constexpr uint32_t transfer_image_cube_limit = 1672;
+static constexpr uint32_t full_cube_dimension = 4096;
+static_assert(uint64_t{full_cube_dimension} * full_cube_dimension * 6 * 4 == OSVGPU_FULL_CUBE_MAX_BYTES);
 static constexpr uint32_t transfer_image_cube_faces = 6;
 static_assert(uint64_t{transfer_image_3d_limit} * transfer_image_3d_limit *
     transfer_image_3d_limit * 4 <= OSVGPU_LARGE_IMAGE_MAX_BYTES);
@@ -3983,7 +3985,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr,
     bool *large_image = nullptr, bool *d16_msaa4 = nullptr, uint32_t *features3 = nullptr,
     bool *tiles = nullptr, bool multiview = false,
-    bool *spatial_sample = nullptr);
+    bool *spatial_sample = nullptr,
+    bool *full_cube = nullptr);
 static bool physical_rgba8_msaa4(VkPhysicalDevice physical);
 static osvgpu_umd_resource_desc rgba8_4x_attachment_desc(VkExtent2D extent);
 static bool physical_d24s8_supported(VkPhysicalDevice physical);
@@ -4098,12 +4101,13 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
         bool grid = false, subgroup = false;
         bool large_image = false;
+        bool full_cube = false;
         const VkQueueFlags shader_queues = physical_shader_queue_flags(
-            physical, false, false, false, false, false, false, false, false, &grid, 0, false, false, &subgroup,
-            &large_image);
+            physical, false, false, false, false, false, false, false, false, &grid, 0, false, false,
+            &subgroup, &large_image, nullptr, nullptr, nullptr, false, nullptr, &full_cube);
         if (large_image) {
             out->limits.maxImageDimension3D = transfer_image_3d_limit;
-            out->limits.maxImageDimensionCube = transfer_image_cube_limit;
+            out->limits.maxImageDimensionCube = full_cube ? full_cube_dimension : transfer_image_cube_limit;
             out->limits.maxImageArrayLayers = transfer_image_cube_faces;
         }
         const bool graphics = (shader_queues & VK_QUEUE_GRAPHICS_BIT) != 0;
@@ -4314,7 +4318,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
     bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup,
     bool *large_image, bool *d16_msaa4, uint32_t *features3, bool *tiles,
-    bool multiview, bool *spatial_sample)
+    bool multiview, bool *spatial_sample,
+    bool *full_cube)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
@@ -4322,6 +4327,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
     if (d16_msaa4) *d16_msaa4 = false;
     if (features3) *features3 = 0;
     if (spatial_sample) *spatial_sample = false;
+    if (full_cube) *full_cube = false;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -4343,6 +4349,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         return 0;
     if (large_image)
         *large_image = (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING) != 0;
+    if (full_cube) *full_cube = (info.features3 & OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING) != 0;
     if (spatial_sample)
         *spatial_sample = (info.features3 & OSVGPU_UMD_FEATURE3_SPIRV_SPATIAL_TEXTURES) != 0;
     VkQueueFlags flags = 0;
@@ -4762,18 +4769,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
             !linear_texel_bytes(format))
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         bool large_image = false;
+        bool full_cube = false;
         physical_shader_queue_flags(
-        physical, false, false, false, false, false, false, false, false, nullptr, 0, false, false, nullptr,
-        &large_image);
+            physical, false, false, false, false, false, false, false, false, nullptr, 0, false, false,
+            nullptr, &large_image, nullptr, nullptr, nullptr, false, nullptr, &full_cube);
         const bool sampled = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
         if (!large_image || (sampled && !physical_spatial_sampled_supported(physical)))
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        const uint32_t edge = cube ? transfer_image_cube_limit : transfer_image_3d_limit;
+        const uint32_t edge = cube ? (full_cube ? full_cube_dimension : transfer_image_cube_limit) :
+            transfer_image_3d_limit;
         out->maxExtent = {edge, edge, cube ? 1u : edge};
         out->maxMipLevels = 1;
         out->maxArrayLayers = cube ? transfer_image_cube_faces : 1u;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-        out->maxResourceSize = OSVGPU_LARGE_IMAGE_MAX_BYTES;
+        out->maxResourceSize = cube && full_cube ? OSVGPU_FULL_CUBE_MAX_BYTES : OSVGPU_LARGE_IMAGE_MAX_BYTES;
         return VK_SUCCESS;
     }
     // Sampled linear images: 2D, without host transfer, whose MEMCPY form
@@ -7499,12 +7508,14 @@ static bool image_storage_requirements(VkDevice device, const VkImageCreateInfo 
     const bool large = (!(info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
         info.imageType == VK_IMAGE_TYPE_3D || info.arrayLayers > 1) &&
         device->transfer && device->transfer->backend.large_image_backing;
-    return round_buffer_requirements(size, rounded,
+    const bool full_cube = large && info.flags == VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT &&
+        device->transfer->backend.full_cube_backing;
+    return round_buffer_requirements(size, rounded, full_cube ? OSVGPU_FULL_CUBE_MAX_BYTES :
         large ? OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes);
 }
 
 static bool supported_linear_image_create_info(const VkImageCreateInfo *info,
-    VkImageUsageFlags enabled_usage = 0)
+    VkImageUsageFlags enabled_usage = 0, uint32_t cube_limit = transfer_image_cube_limit)
 {
     if (!info || info->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO || info->pNext)
         return false;
@@ -7517,7 +7528,7 @@ static bool supported_linear_image_create_info(const VkImageCreateInfo *info,
         if ((info->usage & ~(transfer | enabled_usage)) ||
             (cube && (info->arrayLayers != transfer_image_cube_faces ||
                 info->extent.width != info->extent.height ||
-                info->extent.width > transfer_image_cube_limit || info->extent.depth != 1)) ||
+                info->extent.width > cube_limit || info->extent.depth != 1)) ||
             (volume && (info->arrayLayers != 1 || info->extent.width > transfer_image_3d_limit ||
                 info->extent.height > transfer_image_3d_limit ||
                 info->extent.depth > transfer_image_3d_limit)))
@@ -9992,7 +10003,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         ((!device->maintenance1_enabled && !sampled_only) ||
         !supported_linear_image_create_info(info, (device->host_image_copy_feature
             ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT) : 0u) |
-            (sampled ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) : 0u)))) ||
+            (sampled ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) : 0u),
+            device->transfer && device->transfer->backend.full_cube_backing ?
+                full_cube_dimension : transfer_image_cube_limit))) ||
         !valid_object_allocator(allocator))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     // A device with the sampled path makes no sampled image it cannot sample.
@@ -11211,6 +11224,7 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
     const bool large_image = image_serial && device->transfer &&
         device->transfer->backend.large_image_backing;
     if (!round_buffer_requirements(buffer->size, requirements_size,
+            large_image && device->transfer->backend.full_cube_backing ? OSVGPU_FULL_CUBE_MAX_BYTES :
             large_image ? OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes) ||
         offset > memory->size || requirements_size > memory->size - offset)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
