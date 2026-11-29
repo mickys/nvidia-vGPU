@@ -1,3 +1,7 @@
+## Vulkan · subgroup BASIC compute preview (c02)
+
+Code commit `a874bf94`. Behind the new default-off switch OSVGPU_INTERNAL_SUBGROUP_BASIC (its own += line), the compiler, KMD and ICD admit two subgroup BASIC compute programs (exchange, and election with atomics) with subgroup size 32 on the compute stage. Independent review approved native preview passes on signed preview driver 2026.11.28.16811 on round child c02, which used an API 1.1 overlay; the stock ICD stays at API 1.0, so the rows keep their status and record the preview. General BASIC admission stays blocked. See evidence.html#vulkan-subgroup-basic-preview-a874bf94.
+
 ## Vulkan · shader draw parameters on the draw commands native (c03)
 
 Code commit `ee196e0f`. Vertex shaders can read BaseVertex, BaseInstance and DrawIndex (VK_KHR_shader_draw_parameters on Vulkan 1.0) on direct, indexed, indirect and multi-draw commands on the graphics packet path; the compiler, KMD packet and ICD carry the values per draw. Independent review approved native passes on signed trial driver 2026.11.28.13049 on round child c03, all 768 pixels checked per scene. The six draw rows keep their native pass and gain this scope, original packet path only; no Vulkan 1.1 core shaderDrawParameters qualification is claimed. See evidence.html#vulkan-draw-parameters-native-ee196e0f.
