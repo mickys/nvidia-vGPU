@@ -1,3 +1,7 @@
+## Vulkan · draw-indirect gating accepts drawIndirectFirstInstance
+
+Code commit `a0816cf1`. The draw-indirect runner's gating group expected device creation with drawIndirectFirstInstance to be refused, which stopped being true when firstInstance support merged (41ce3fd8), so native runs failed there (trials 17522 and 17523). When the feature is reported it is now enabled and an indirect draw with firstInstance 7 is checked; otherwise the refusal is still checked. Test change only; no row changes. See evidence.html#vulkan-draw-indirect-gating-fix-a0816cf1.
+
 ## Vulkan · per-process compute contexts (driver internals, peer rerun outstanding)
 
 Code commit `c33d2022`. Behind the default-off switch OSVGPU_INTERNAL_PROCESS_COMPUTE, the miniport binds each OS-validated device to its kernel process and gives each bound process its own compute address space and channel. The handoff was rejected only for a missing live-allocation gate in the peer runner; the merger added that gate (the review's minimal change). The signed peer scenes have not been rerun with the gated runner, so the publication and teardown rows stay held. No Vulkan checklist row is involved. See evidence.html#merge-f05-01c-c33d2022.
