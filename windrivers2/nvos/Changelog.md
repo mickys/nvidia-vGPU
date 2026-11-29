@@ -1,3 +1,7 @@
+## Vulkan · shader draw parameters on the draw commands native (c03)
+
+Code commit `ee196e0f`. Vertex shaders can read BaseVertex, BaseInstance and DrawIndex (VK_KHR_shader_draw_parameters on Vulkan 1.0) on direct, indexed, indirect and multi-draw commands on the graphics packet path; the compiler, KMD packet and ICD carry the values per draw. Independent review approved native passes on signed trial driver 2026.11.28.13049 on round child c03, all 768 pixels checked per scene. The six draw rows keep their native pass and gain this scope, original packet path only; no Vulkan 1.1 core shaderDrawParameters qualification is claimed. See evidence.html#vulkan-draw-parameters-native-ee196e0f.
+
 ## Vulkan · instanced D16 depth draws native (c03)
 
 Code commit `c6c031d6`. Instanced draws with firstInstance and instance-rate fetch now also work into a D16 depth attachment, with depth write enabled or read-only, on direct, indexed and indirect draws. The draw runner's D16 format-feature check now accepts TRANSFER_SRC, which the driver reports whenever D16 readback is offered; main's stricter check would have rejected the 0xc200 those profiles report. Independent review approved native passes on signed trial driver 2026.11.28.13049 on round child c03. The four draw rows keep their native pass and gain this scope, original packet path only. See evidence.html#vulkan-depth-first-instance-native-c6c031d6.
