@@ -33,6 +33,11 @@
 #include <vulkan/vk_icd.h>
 #ifdef OSVGPU_RECORDING_TEST_FIXTURE
 #include "../src/um/vulkan/draw_state.hpp"
+static_assert(input_attachment_draw_supported(true, false, 0, 0));
+static_assert(input_attachment_draw_supported(false, true, 1, 17));
+static_assert(!input_attachment_draw_supported(true, true, 0, 0));
+static_assert(!input_attachment_draw_supported(true, false, 1, 0));
+static_assert(!input_attachment_draw_supported(true, false, 0, 17));
 #include "../src/um/vulkan/dynamic_state.hpp"
 #endif
 

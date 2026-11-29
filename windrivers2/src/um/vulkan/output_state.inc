@@ -40,6 +40,10 @@ static bool read_graphics_core_features(VkPhysicalDevice physical,
     const VkPhysicalDeviceFeatures &requested, uint32_t &draw_features, uint32_t &output_features)
 {
     VkPhysicalDeviceFeatures rest = requested;
+#ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
+    if (rest.drawIndirectFirstInstance == VK_TRUE && physical_instancing_enabled(physical))
+        rest.drawIndirectFirstInstance = VK_FALSE;
+#endif
     if (rest.fillModeNonSolid == VK_TRUE && physical_output_enabled(physical)) {
         output_features |= osvgpu_output_fill_mode_non_solid;
         rest.fillModeNonSolid = VK_FALSE;

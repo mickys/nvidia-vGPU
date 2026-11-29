@@ -202,16 +202,27 @@ static NTSTATUS execute_indirect_draw(VkDevice device, osvgpu_submission &submis
         draw.draw_state.vertex_count = count;
         draw.draw_state.first_vertex = first;
         draw.draw_instances = instances;
+        draw.draw_first_instance = read_buffer_word(deferred.arguments, at + (indexed ? 16 : 12));
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        if (!input_attachment_draw_supported(record->pipeline->input_attachment, false, 0,
+                draw.draw_first_instance))
+            return STATUS_INVALID_PARAMETER;
+#endif
+        const uint64_t instance_end = uint64_t(draw.draw_first_instance) + instances;
+        if (instance_end > uint64_t(UINT32_MAX) + 1 ||
+            (record->pipeline->per_instance &&
+                !graphics_vertex_range_fits(instance_end, record->draw_vertex_stride,
+                    record->draw_vertex_bytes)))
+            return STATUS_INVALID_PARAMETER;
         if (indexed)
             draw.draw_index.vertex_offset =
                 static_cast<int32_t>(read_buffer_word(deferred.arguments, at + 12));
-        // firstInstance is not read: the feature drawIndirectFirstInstance is
-        // not offered, so valid parameters hold zero there.
         const uint64_t end = uint64_t(first) + count;
         // Nothing reaches the GPU for a range outside the bound buffer.
         if (indexed ? record->draw_index.offset + end * record->draw_index.element_bytes >
                           record->draw_indices->size
-                    : !graphics_vertex_range_fits(end, record->draw_vertex_stride,
+                    : !record->pipeline->per_instance &&
+                          !graphics_vertex_range_fits(end, record->draw_vertex_stride,
                           record->draw_vertex_bytes))
             return STATUS_INVALID_PARAMETER;
         const NTSTATUS status = submit_graphics_draw(device, submission, record, draw);

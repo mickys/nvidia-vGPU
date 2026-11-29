@@ -59,7 +59,8 @@ static VkResult resolve_graphics_uniforms(VkDevice device, osvgpu_submission &su
         // every other buffer, gets a copy of exactly the range, padded with
         // zeros to the unit.
         if (buffer->size <= OSVGPU_SPIRV_UNIFORM_MAX_BYTES && !(buffer->size % 16) &&
-            !(range % 16) && buffer != draw.source && buffer != draw.draw_indices) {
+            !(range % 16) && ((pipeline->per_instance || pipeline->draw_ids) ||
+                (buffer != draw.source && buffer != draw.draw_indices))) {
             resolved.bindings[stage] = {0, pipeline->uniform_slots[stage],
                 static_cast<uint32_t>(descriptor.offset), static_cast<uint32_t>(range)};
             resolved.allocations[stage] = buffer->allocation;

@@ -304,6 +304,7 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 /* Feature word 2: copy pitch uses bit 0, compute store reserves bit 1. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_INDEXED 4u
 #define OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED 8u
+#define OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING 0x00400000u
 #define OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK 16u
 #define OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM 64u
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW 256u

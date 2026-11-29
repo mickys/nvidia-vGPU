@@ -377,7 +377,7 @@ struct osvgpu_wddm_probe_state {
     D3DKMT_HANDLE occlusion_allocation;
     const void *occlusion_report;
     uint64_t occlusion_samples;
-    bool spirv_raster_state, spirv_output_state;
+    bool spirv_raster_state, spirv_output_state, spirv_instancing;
 
     bool pending() const
     {
@@ -532,9 +532,12 @@ static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
  * context. A small submit can be followed by any other negotiated operation. */
 static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &state)
 {
-    if (state.occlusion)
-        return sizeof(osvgpu_wddm_spirv_output_draw) + OSVGPU_OCCLUSION_HEADER_BYTES;
-    if (state.spirv_output_state) return sizeof(osvgpu_wddm_spirv_output_draw);
+    constexpr UINT instance_bytes = sizeof(osvgpu_wddm_spirv_instance_draw);
+    constexpr UINT output_bytes = sizeof(osvgpu_wddm_spirv_output_draw);
+    constexpr UINT max_draw_bytes = instance_bytes > output_bytes ? instance_bytes : output_bytes;
+    if (state.occlusion) return max_draw_bytes + OSVGPU_OCCLUSION_HEADER_BYTES;
+    if (state.spirv_instancing) return max_draw_bytes;
+    if (state.spirv_output_state) return output_bytes;
     if (state.spirv_raster_state) return sizeof(osvgpu_wddm_spirv_raster_draw);
     if (state.spirv_graphics_uniform) return sizeof(osvgpu_wddm_spirv_uniform_draw);
     static_assert(sizeof(osvgpu_wddm_spirv_depth_bias_draw) >=
@@ -553,6 +556,7 @@ static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state 
 {
     if (state.occlusion) return OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS + 1;
     if (state.spirv_depth_uniform_draw) return OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS;
+    if (state.spirv_instancing) return OSVGPU_SPIRV_INSTANCE_MAX_REFS;
     if (state.spirv_graphics_uniform) return OSVGPU_SPIRV_UNIFORM_MAX_REFS;
     if (state.spirv_depth_draw) return 6;
     if (state.spirv_indexed) return 5;
@@ -840,7 +844,8 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     const osvgpu_spirv_uniform_binding *uniform = nullptr,
     const D3DKMT_HANDLE *uniform_allocations = nullptr,
     const osvgpu_spirv_raster_state *raster = nullptr,
-    const osvgpu_spirv_output_state *output = nullptr)
+    const osvgpu_spirv_output_state *output = nullptr,
+    osvgpu_wddm_spirv_instance_draw instance = {}, D3DKMT_HANDLE draw_ids = 0)
 {
     if (output && (!state.spirv_output_state || !raster)) return STATUS_NOT_SUPPORTED;
     if (!state.spirv_render_pass || (index_buffer && !state.spirv_indexed)) return STATUS_NOT_SUPPORTED;
@@ -856,6 +861,30 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     const D3DKMT_HANDLE allocations[] = {color, vertex_program, fragment_program, vertex_buffer};
     // A single scheduler reference can serve both read roles.
     const UINT indexed_refs = vertex_buffer == index_buffer ? 4 : 5;
+    if (instance.vertex_bytes) {
+        if (raster || output) return STATUS_NOT_SUPPORTED;
+        if (!state.spirv_instancing || !attachment_work || !packet.draw.state.vertex_count ||
+            (uniform && !state.spirv_graphics_uniform) || (!!draw_ids != !!instance.draw_ids))
+            return STATUS_NOT_SUPPORTED;
+        packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_INSTANCE_DRAW;
+        packet.draw.size = sizeof(instance);
+        instance.resources.work = {packet, index_buffer ? index : osvgpu_spirv_index_binding{}};
+        instance.resources.draw_refs = index_buffer ? indexed_refs : 4;
+        D3DKMT_HANDLE handles[OSVGPU_SPIRV_INSTANCE_MAX_REFS] = {
+            color, vertex_program, fragment_program, vertex_buffer, index_buffer,
+        };
+        UINT count = instance.resources.draw_refs;
+        for (unsigned stage = 0; uniform && stage < 2; ++stage) {
+            if (!uniform[stage].range) continue;
+            instance.resources.uniform[stage] = uniform[stage];
+            UINT ref = 3;
+            while (ref < count && handles[ref] != uniform_allocations[stage]) ++ref;
+            if (ref == count) handles[count++] = uniform_allocations[stage];
+            instance.resources.uniform[stage].allocation = ref;
+        }
+        if (draw_ids) handles[count++] = draw_ids;
+        return osvgpu_submit_wddm_packet(state, calls, &instance, sizeof(instance), handles, count, 0);
+    }
     if (uniform || raster) {
         if (!state.spirv_graphics_uniform || !attachment_work || !packet.draw.state.vertex_count)
             return STATUS_NOT_SUPPORTED;
@@ -1037,6 +1066,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_D16_UPLOAD);
     state.d16_readback = state.spirv_depth_draw &&
         (info.reserved & OSVGPU_UMD_FEATURE2_D16_READBACK);
+    state.spirv_instancing = state.spirv_submit && state.spirv_attachment_work &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING);
     state.spirv_compute_store = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) != 0;
     state.spirv_raster_state = state.spirv_graphics_uniform &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE);

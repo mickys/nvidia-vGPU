@@ -45,6 +45,7 @@ struct osvgpu_wddm_spirv_draw {
 #define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW 34u
 #define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR 30u
 #define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT 33u
+#define OSVGPU_WDDM_COMMAND_SPIRV_INSTANCE_DRAW 44u
 #define OSVGPU_SPIRV_LEGACY_WIDTH 32u
 #define OSVGPU_SPIRV_LEGACY_HEIGHT 24u
 #define OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION 1024u
@@ -136,6 +137,14 @@ struct osvgpu_wddm_spirv_uniform_draw {
     uint32_t draw_refs;
     struct osvgpu_spirv_uniform_binding uniform[2];
 };
+
+/* Application uniforms follow the draw references. The final reference is
+ * the draw-parameter buffer when draw_ids is set. */
+struct osvgpu_wddm_spirv_instance_draw {
+    struct osvgpu_wddm_spirv_uniform_draw resources;
+    uint32_t first_instance, vertex_bytes, per_instance, draw_ids;
+};
+#define OSVGPU_SPIRV_INSTANCE_MAX_REFS (OSVGPU_SPIRV_UNIFORM_MAX_REFS + 1u)
 
 /* Ordinals are tiled RGBA8, VS, FS, optional vertices, D16, linear RGBA8.
  * The depth compare uses the C997 enum (1 through 8). */
@@ -281,6 +290,8 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
         return sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_depth_bias_draw);
+    case OSVGPU_WDDM_COMMAND_SPIRV_INSTANCE_DRAW:
+        return sizeof(struct osvgpu_wddm_spirv_instance_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_uniform_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW:

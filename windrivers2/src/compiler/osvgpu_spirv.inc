@@ -873,8 +873,10 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         case SpvOpIAdd:
         case SpvOpISub:
         case SpvOpIMul:
-            REQUIRE(compute && n == 5 && in_block && !returned && w[1] < bound &&
-                spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]));
+            REQUIRE(n == 5 && in_block && !returned && w[1] < bound &&
+                spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]) &&
+                (compute || (resources && !fragment &&
+                    op == SpvOpISub && ids[w[1]].components == 1)));
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpFAdd:
         case SpvOpFSub:

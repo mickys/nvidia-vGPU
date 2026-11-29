@@ -62,6 +62,23 @@ static VkResult upload_graphics_push(VkDevice device, osvgpu_submission &submiss
 {
     for (auto *draw = submission.uniform_draws; draw; draw = draw->next) {
         const auto &uniforms = draw->command->pipeline->uniforms;
+        const bool ids = draw->command->pipeline->draw_ids != 0;
+        if (ids) {
+            auto *params = allocate_submission_staging(submission, nullptr);
+            if (!params) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            params->bytes = 4096;
+            params->backing = VirtualAlloc(nullptr, params->bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!params->backing) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            bool owned = false;
+            const NTSTATUS status = osvgpu_create_wddm_buffer(device->transfer->backend.device,
+                params->backing, params->bytes, params->allocation, owned, transfer_calls(),
+                nullptr, OSVGPU_SPIRV_UNIFORM_ALIGNMENT);
+            if (!owned) params->allocation = 0;
+            if (status != STATUS_SUCCESS || !params->allocation) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            MemoryBarrier();
+            draw->draw_ids = params->allocation;
+            draw->draw_id_backing = params->backing;
+        }
         if (!uniforms[0].push_constant && !uniforms[1].push_constant) continue;
         auto *staging = allocate_submission_staging(submission, nullptr);
         if (!staging) return VK_ERROR_OUT_OF_HOST_MEMORY;

@@ -12,6 +12,13 @@
 // on a capable device and does not use this state.
 #pragma once
 
+// The input-attachment packet carries neither instance fetch state nor draw IDs.
+static constexpr bool input_attachment_draw_supported(bool input_attachment,
+    bool per_instance, uint32_t draw_ids, uint32_t first_instance)
+{
+    return !input_attachment || !(per_instance || draw_ids || first_instance);
+}
+
 static constexpr uint32_t OSVGPU_MAX_VERTEX_BINDINGS = 16;
 static constexpr uint32_t OSVGPU_MAX_VERTEX_STRIDE = 2048;
 static constexpr uint32_t OSVGPU_MAX_SCOPE_COLORS = 8;

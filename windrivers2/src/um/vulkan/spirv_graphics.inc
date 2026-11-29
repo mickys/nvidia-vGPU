@@ -90,7 +90,8 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     bool extended, const osvgpu_pipeline_gates &gates,
     const osvgpu_viewport_rules &viewport_rules, osvgpu_wddm_spirv_draw &packet,
     bool &dynamic_viewport, bool &dynamic_scissor, osvgpu_pipeline_raster &fixed,
-    bool restrict_draws, uint32_t restriction_enabled, osvgpu_pipeline_fragment_state &fragment)
+    bool restrict_draws, uint32_t restriction_enabled, osvgpu_pipeline_fragment_state &fragment,
+    bool instancing = false)
 {
     const auto *v = info.pVertexInputState;
     const auto *i = info.pInputAssemblyState;
@@ -152,7 +153,8 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     // its alignment matters only to a draw.
     if (binding.binding || (!fixed.is_dynamic(osvgpu_raster_binding_stride) &&
             (raster ? binding.stride > 16 : binding.stride != 16)) ||
-        binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX ||
+        (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX &&
+            (!instancing || binding.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE)) ||
         attr.binding || attr.location || attr.offset || attr.format != VK_FORMAT_R32G32B32A32_SFLOAT)
         return false;
     packet.state.stride = 16;
@@ -347,7 +349,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
             pipeline_gates(device), graphics_viewport_rules(device, raster_enabled(device)),
             packet, dynamic_viewport, dynamic_scissor, fixed,
-            attachment_work_enabled(device), device->fragment_restriction, fragment))
+            attachment_work_enabled(device), device->fragment_restriction, fragment,
+            device->transfer->backend.spirv_instancing))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     // A pipeline whose rasterizer discard is static never reaches the GPU.
     if (fixed.output.discard)
@@ -397,6 +400,10 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             depth && dynamic_depth_compare, fixed, fragment, identifier);
     ReleaseSRWLockShared(&device->sync_lock);
     if (lookup != VK_SUCCESS) return lookup;
+    if (!input_attachment_draw_supported(input != nullptr,
+            info.pVertexInputState->pVertexBindingDescriptions[0].inputRate ==
+                VK_VERTEX_INPUT_RATE_INSTANCE, 0, 0))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     if (can_test_depth && !device->transfer->backend.spirv_depth_uniform_draw &&
         (uniform_layout_count || push_layout.count))
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -408,6 +415,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->allocator = effective;
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
+    pipeline->per_instance = info.pVertexInputState->pVertexBindingDescriptions[0].inputRate ==
+        VK_VERTEX_INPUT_RATE_INSTANCE;
     pipeline->depth_attachment = depth;
     pipeline->subpass = info.subpass;
     pipeline->subpass_count = subpass_count;
@@ -444,7 +453,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             using resource_compile_fn = int (*)(const osvgpu_spirv_request *,
                 const osvgpu_spirv_request *, osvgpu_spirv_graphics_resources *, char *, uint32_t);
             const bool resource_pipeline = uniform_layout_count || push_layout.count;
-            auto resource_address = resource_pipeline ? GetProcAddress(pipeline->compiler_module,
+            const bool instancing = device->transfer->backend.spirv_instancing;
+            auto resource_address = (resource_pipeline || instancing) ? GetProcAddress(pipeline->compiler_module,
                 "osvgpu_compiler_compile_spirv_graphics_resources") : nullptr;
             resource_compile_fn compile_resources;
             std::memcpy(&compile_resources, &resource_address, sizeof(compile_resources));
@@ -479,18 +489,26 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                     (compile_resources ? compile_resources(&requests[0], &requests[1], &compiled,
                         error, sizeof(error)) : OSVGPU_COMPILE_UNSUPPORTED) :
                     compile(&requests[0], &requests[1], &pair, error, sizeof(error));
+                if (!resource_pipeline && compile_status == OSVGPU_COMPILE_UNSUPPORTED &&
+                    instancing && compile_resources)
+                    compile_status = compile_resources(&requests[0], &requests[1], &compiled,
+                        error, sizeof(error));
             }
+            pipeline->draw_ids = compiled.vertex.draw_ids;
             const osvgpu_spirv_resources *stages[] = {&compiled.vertex, &compiled.fragment};
             for (uint32_t stage = 0; compile_status == 0 && stage < 2; ++stage) {
                 const auto &resources = *stages[stage];
                 const auto flag = stage ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-                if (resources.draw_ids || (stage == 0 && resource_pipeline &&
+                if (!input_attachment_draw_supported(input != nullptr, false, resources.draw_ids, 0) ||
+                    (resources.draw_ids && (!instancing || stage != 0)) ||
+                    (stage == 0 && (resource_pipeline || resources.draw_ids) &&
                         (resources.inputs[0].components != 4 ||
                          resources.inputs[0].format != OSVGPU_SPIRV_INPUT_FLOAT)))
                     compile_status = OSVGPU_COMPILE_UNSUPPORTED;
                 const uint32_t mask = stage ? pair.fragment.cb_mask : pair.vertex.cb_mask;
                 for (uint32_t slot = 0; slot < OSVGPU_SPIRV_GRAPHICS_CBUFS; ++slot) {
                     if (!(mask & (1u << slot))) continue;
+                    if (!stage && resources.draw_ids && slot == OSVGPU_SPIRV_DRAW_CBUF) continue;
                     const auto &uniform = resources.slot[slot];
                     bool found = false;
                     for (uint32_t i = 0; i < uniform_layout_count; ++i)
@@ -982,8 +1000,6 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     // The command buffer is externally synchronized for this private stream.
     const bool extended = buffer->owner->transfer->backend.spirv_extended;
     const uint64_t end = uint64_t(first) + vertices;
-    // This pipeline profile accepts only per-vertex input and uses the
-    // resource-free compiler export, which does not expose InstanceIndex.
     osvgpu_raster_draw raster{};
     if (!buffer->graphics_target ||
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
@@ -994,16 +1010,28 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         buffer->bad_command = true;
         return nullptr;
     }
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (!input_attachment_draw_supported(pipeline->input_attachment, false, 0, first_instance)) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+#endif
     // The rules of consuming the bound vertex range. Attribute addresses are
     // multiples of the four-byte component, and without the raster profile only
     // offset zero can be encoded. A fetch is 16 bytes at stride times index.
     const VkDeviceSize offset = buffer->graphics_binding.offset;
     const VkDeviceSize bound = buffer->graphics_binding.end - offset;
-    if (offset % 4 || raster.stride % 4 || (offset && !raster_enabled(buffer->owner)) ||
+    const uint64_t instance_end = uint64_t(first_instance) + instances;
+    const bool instance_packet = pipeline->per_instance || pipeline->draw_ids;
+    if ((instance_packet && (offset || raster.stride != 16)) ||
+        instance_end > uint64_t(UINT32_MAX) + 1 ||
+        (!deferred && pipeline->per_instance &&
+            !graphics_vertex_range_fits(instance_end, raster.stride, bound)) ||
+        offset % 4 || raster.stride % 4 || (offset && !raster_enabled(buffer->owner)) ||
         bound < 16 ||
         (!deferred &&
             (indices ? buffer->graphics_index_offset + end * buffer->graphics_index_element_bytes > indices->size
-                     : !graphics_vertex_range_fits(end, raster.stride, bound)))) {
+                     : !pipeline->per_instance && !graphics_vertex_range_fits(end, raster.stride, bound)))) {
         buffer->bad_command = true;
         return nullptr;
     }
@@ -1042,6 +1070,11 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         raster.uses_packet |= !raster.empty && indices == buffer->graphics_vertices &&
             buffer->graphics_binding.end != indices->size;
     }
+    if (instance_packet && !raster.empty &&
+        (raster.uses_packet || raster.uses_output || (raster.restart && indices))) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
     uint32_t depth_compare = 0;
     bool depth_write = false;
     if (pipeline->depth_attachment && !raster.discard &&
@@ -1069,7 +1102,7 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
             fragment.preserve_channels |= 15u & ~raster.output.blend.write_mask;
             raster.uses_output = raster.output.polygon_mode || raster.output.blend.enable;
         }
-        if (indices || raster.uses_packet || raster.uses_output) {
+        if (indices || raster.uses_packet || raster.uses_output || instance_packet) {
             buffer->bad_command = true;
             return nullptr;
         }
@@ -1098,6 +1131,7 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     command->draw_vertex_bytes = bound;
     command->draw_vertex_stride = raster.stride;
     command->draw_instances = instances;
+    command->draw_first_instance = first_instance;
     command->draw_raster = raster.packet;
     command->draw_uses_raster = raster.uses_packet;
     command->draw_output = raster.output;

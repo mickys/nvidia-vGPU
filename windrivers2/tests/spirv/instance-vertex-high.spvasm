@@ -1,0 +1,58 @@
+; Position and color depend independently on InstanceIndex and binding 0.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "copyPosition" %in %vi %ii %pos %varying
+OpDecorate %in Location 0
+OpDecorate %vi BuiltIn VertexIndex
+OpDecorate %ii BuiltIn InstanceIndex
+OpDecorate %pos BuiltIn Position
+OpDecorate %varying Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%pin = OpTypePointer Input %vec
+%pi = OpTypePointer Input %int
+%pout = OpTypePointer Output %vec
+%in = OpVariable %pin Input
+%vi = OpVariable %pi Input
+%ii = OpVariable %pi Input
+%pos = OpVariable %pout Output
+%varying = OpVariable %pout Output
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%base = OpConstant %int 134217728
+%two = OpConstant %float 2
+%quarter = OpConstant %float 0.25
+%rise = OpConstant %float 0.35
+%fall = OpConstant %float 0.70
+%separation = OpConstant %float 0.65
+%origin = OpConstant %float 1.30
+%main = OpFunction %void None %fn
+%label = OpLabel
+%vertex = OpLoad %int %vi
+%instance = OpLoad %int %ii
+%attr = OpLoad %vec %in
+%dx = OpCompositeExtract %float %attr 0
+%green = OpCompositeExtract %float %attr 1
+%blue = OpCompositeExtract %float %attr 2
+%v = OpConvertSToF %float %vertex
+%normalized = OpISub %int %instance %base
+%i = OpConvertSToF %float %normalized
+%u = OpFSub %float %v %two
+%vertex_x = OpFMul %float %u %quarter
+%square = OpFMul %float %u %u
+%down = OpFMul %float %square %fall
+%y = OpFSub %float %rise %down
+%step = OpFMul %float %i %separation
+%center = OpFSub %float %step %origin
+%shifted = OpFAdd %float %center %dx
+%x = OpFAdd %float %shifted %vertex_x
+%position = OpCompositeConstruct %vec %x %y %zero %one
+%red = OpFMul %float %i %quarter
+%color = OpCompositeConstruct %vec %red %green %blue %one
+OpStore %pos %position
+OpStore %varying %color
+OpReturn
+OpFunctionEnd

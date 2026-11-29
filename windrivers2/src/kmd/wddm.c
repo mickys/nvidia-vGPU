@@ -4108,7 +4108,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                 OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
                 OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW |
                 OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW |
-                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS;
+                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS | OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING;
             /* The D16 readback packet, in the builds that accept it. The
              * upload bit stays reserved. */
             if (OSVGPU_INTERNAL_D16_READBACK)
@@ -9068,7 +9068,10 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
 static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_spirv_output_draw packet; /* The longest inner SPIR-V packet. */
+    union {
+        struct osvgpu_wddm_spirv_output_draw output;
+        struct osvgpu_wddm_spirv_instance_draw instance;
+    } packet;
     uint32_t header[4];
     UINT bytes = args->CommandLength;
     UINT refs = args->AllocationListSize;
@@ -9151,7 +9154,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
     const size_t prefix_words = report_va ? 6 : 0;
     const size_t extra_words = report_va ? OSVGPU_OCCLUSION_METHOD_WORDS : 0;
-    int result = osvgpu_encode_c997_spirv_submission(&packet.draw.draw.work.pass.draw,
+    int result = osvgpu_encode_c997_spirv_submission(&packet,
         bytes, views, refs, write_mask, push + prefix_words, capacity - extra_words, &words);
     if (result == OSVGPU_OK && report_va) {
         /* One pushbuffer owns the counter from reset through report. The
@@ -9180,9 +9183,9 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
             status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         } else {
             osvgpu_wddm_adapter *adapter = context->device->adapter;
-            if (packet.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
-                packet.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW ||
-                packet.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW) {
+            if (packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
+                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW ||
+                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW) {
                 status = osvgpu_wddm_setup_twod(adapter);
             } else {
                 ExAcquireFastMutex(&adapter->escape_mutex);

@@ -460,7 +460,7 @@ struct VkRecordedCommand {
     bool draw_layout_transition;
     VkImageLayout draw_old_layout, draw_new_layout;
     osvgpu_spirv_draw draw_state;
-    uint32_t draw_instances;
+    uint32_t draw_instances, draw_first_instance;
     uint32_t draw_depth_compare; // Zero selects the color-only packet.
     bool draw_depth_write;
     osvgpu_spirv_depth_bias draw_depth_bias; // All zero: no offset.
@@ -657,6 +657,8 @@ struct osvgpu_submission_uniform_draw {
         uint32_t bytes;
         void *target;
     } copies[2];
+    D3DKMT_HANDLE draw_ids;
+    void *draw_id_backing;
 };
 struct osvgpu_submission {
     osvgpu_submit_inputs inputs;
@@ -799,8 +801,8 @@ struct VkPipeline_T {
     HMODULE compiler_module;
     osvgpu_compiler_free_fn compiler_free;
     struct osvgpu_compiled_program program;
-    bool graphics, compute_grid, compute_tiled, compute_dispatch_base;
-    uint32_t compute_storage_offset;
+    bool graphics, per_instance, compute_grid, compute_tiled, compute_dispatch_base;
+    uint32_t draw_ids, compute_storage_offset;
     bool depth_attachment, depth_test, depth_write;
     uint32_t subpass, subpass_count; // Of the graphics pipeline's render pass.
     VkCompareOp depth_compare;
@@ -3650,6 +3652,9 @@ static void osvgpu_draw_features(VkPhysicalDevice, VkPhysicalDeviceFeatures *);
 static bool osvgpu_draw_capable(VkPhysicalDevice);
 
 static void output_get_core_features(VkPhysicalDevice, VkPhysicalDeviceFeatures &);
+#ifdef _WIN32
+static bool physical_instancing_enabled(VkPhysicalDevice physical);
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures *out)
 {
@@ -3657,6 +3662,7 @@ static VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice physical, VkPhys
     osvgpu_draw_features(physical, out);
 #ifdef _WIN32
     output_get_core_features(physical, *out);
+    out->drawIndirectFirstInstance = physical_instancing_enabled(physical);
 #endif
 }
 
@@ -3691,7 +3697,7 @@ static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
-    bool *grid = nullptr, uint32_t required_features2 = 0);
+    bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
@@ -3933,7 +3939,7 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
-    bool d16_readback, bool *grid, uint32_t required_features2)
+    bool d16_readback, bool *grid, uint32_t required_features2, bool instancing)
 {
     if (grid) *grid = false;
     if (!owns_physical(physical)) return 0;
@@ -3966,6 +3972,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
             (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT))) &&
         (!d16_readback || (info.reserved & OSVGPU_UMD_FEATURE2_D16_READBACK)) &&
         (!uniform || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM)) &&
+        (!instancing || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING)) &&
         (!raster || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE)) &&
         (!output || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE)) &&
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
@@ -3977,6 +3984,12 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
             !(info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES);
     }
     return flags;
+}
+
+static bool physical_instancing_enabled(VkPhysicalDevice physical)
+{
+    return (physical_shader_queue_flags(physical, true, true, true, false, false, false,
+        false, false, nullptr, 0, true) & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
 static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, bool extended, bool attachment_work, bool uniform, bool raster, bool output)
@@ -13702,6 +13715,24 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
     auto *uniform = submission.uniform_draws;
     while (uniform && uniform->command != record) uniform = uniform->next;
     if (uniform) copy_uniform_ranges(*uniform);
+    osvgpu_wddm_spirv_instance_draw instance{};
+    if (pipeline && (pipeline->per_instance || pipeline->draw_ids)) {
+        instance.first_instance = command->draw_first_instance;
+        instance.vertex_bytes = static_cast<uint32_t>(command->draw_vertex_bytes);
+        instance.per_instance = pipeline->per_instance;
+        instance.draw_ids = pipeline->draw_ids != 0;
+        if (instance.draw_ids) {
+            if (!uniform || !uniform->draw_ids || !uniform->draw_id_backing)
+                return STATUS_INVALID_PARAMETER;
+            const uint32_t ids[] = {
+                command->draw_indices ? static_cast<uint32_t>(command->draw_index.vertex_offset)
+                    : command->draw_state.first_vertex,
+                command->draw_first_instance,
+            };
+            std::memcpy(uniform->draw_id_backing, ids, sizeof(ids));
+            MemoryBarrier();
+        }
+    }
     const bool depth_test = command->draw_depth_compare != 0;
     if (depth_test && packet.draw.state.vertex_count < 3) return STATUS_SUCCESS;
     // One packet, or with a discard rectangle test one for each box of
@@ -13774,7 +13805,8 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
             uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr,
             command->draw_uses_raster || command->draw_uses_output ?
                 &command->draw_raster : nullptr,
-            command->draw_uses_output ? &command->draw_output : nullptr);
+            command->draw_uses_output ? &command->draw_output : nullptr,
+            instance, uniform ? uniform->draw_ids : 0);
         fprintf(stderr, "osvgpu graphics: draw NTSTATUS=0x%08lx\n",
             static_cast<unsigned long>(status));
     }

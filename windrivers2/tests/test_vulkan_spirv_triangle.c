@@ -56,6 +56,14 @@ static VkDeviceMemory allocate(VkDevice device, VkPhysicalDevice physical,
     return VK_NULL_HANDLE;
 }
 
+static int pixel_matches(const unsigned char actual[4], const unsigned char expected[4],
+    int tolerance)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        if (abs(actual[i] - expected[i]) > tolerance) return 0;
+    return 1;
+}
+
 static void pixel(const unsigned char *image, unsigned x, unsigned y,
     const unsigned char expected[4], int tolerance)
 {
@@ -149,13 +157,23 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(argc <= 2);
     const uint32_t first_instance = argc == 2 && !strcmp(argv[1], "indexed16-first-instance");
-    const int indexed16 = first_instance || (argc == 2 && !strcmp(argv[1], "indexed16"));
+    const char *mode = argc == 2 ? argv[1] : "dynamic";
+    const int ids_high = !strcmp(mode, "instances-high");
+    const int ids_reference = !strcmp(mode, "instances-high-reference");
+    const int ids_only = ids_high || ids_reference;
+    const int instance_zero = !strcmp(mode, "instances-zero-base") || ids_reference;
+    const int instance_indexed = !strcmp(mode, "instances-indexed") ||
+        !strcmp(mode, "instances-indexed-indirect");
+    const int instance_indirect = !strcmp(mode, "instances-indirect") ||
+        !strcmp(mode, "instances-indexed-indirect");
+    const int instancing = !strncmp(mode, "instances-", 10);
+    const uint32_t base_instance = ids_high ? (1u << 27) : instance_zero ? 0 : 1;
+    const int indexed16 = instance_indexed || first_instance || (argc == 2 && !strcmp(argv[1], "indexed16"));
     const int shared_index = argc == 2 && !strcmp(argv[1], "shared-index");
     const int short_vertex = argc == 2 && !strcmp(argv[1], "short-vertex");
     const int indexed32 = shared_index || short_vertex ||
         (argc == 2 && !strcmp(argv[1], "indexed32"));
     const int indexed = indexed16 || indexed32;
-    const char *mode = argc == 2 ? argv[1] : "dynamic";
     const int occlusion = !strcmp(mode, "occlusion");
     const int depth_far = !strcmp(mode, "depth-far");
     const int depth_near_first = !strcmp(mode, "depth-near-first");
@@ -186,12 +204,12 @@ int main(int argc, char **argv)
     const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
     const int mixed_scissor = !strcmp(mode, "mixed-scissor") || !strcmp(mode, "stale-viewport");
     const int stale = !strncmp(mode, "stale-", 6);
-    const int dynamic = occlusion || mixed_compute || argc == 1 || !strcmp(mode, "odd") || indexed ||
+    const int dynamic = instancing || occlusion || mixed_compute || argc == 1 || !strcmp(mode, "odd") || indexed ||
         depth || tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform || push_constants;
     const int odd = argc == 2 && !strcmp(argv[1], "odd");
     CHECK(dynamic || tiny_static || !strcmp(mode, "static"));
-    width = (depth || occlusion) ? 32 : odd ? 257 : MAX_DIMENSION;
-    height = (depth || occlusion) ? 24 : odd ? 129 : MAX_DIMENSION;
+    width = (depth || occlusion || instancing) ? 32 : odd ? 257 : MAX_DIMENSION;
+    height = (depth || occlusion || instancing) ? 24 : odd ? 129 : MAX_DIMENSION;
     x_origin = width - 32;
     y_origin = height - 24;
     const unsigned pixel_bytes = width * height * 4;
@@ -274,11 +292,17 @@ int main(int argc, char **argv)
         limits->lineWidthGranularity == 0);
     CHECK(limits->subPixelPrecisionBits == 4 && limits->viewportSubPixelBits == 4);
     /* Colour image and readback share one allocation, and the vertices have one.
-     * D16, a separate index buffer and the uniform buffer add one each. */
+     * D16, a separate index buffer, an indirect argument buffer and the uniform
+     * buffer add one each. */
     scene_allocations = 2u + (depth ? 1u : 0u) + (indexed && !shared_index ? 1u : 0u) +
-        (uniform ? 1u : 0u);
+        (instance_indirect ? 1u : 0u) + (uniform ? 1u : 0u);
     printf("scene allocations=%u maxMemoryAllocationCount=%u\n", scene_allocations,
         limits->maxMemoryAllocationCount);
+    if (instance_indirect) {
+        printf("Indirect draws required=%u supported=%u\n",
+            (uint32_t)1, limits->maxDrawIndirectCount);
+        CHECK(limits->maxDrawIndirectCount >= 1);
+    }
     CHECK(limits->maxMemoryAllocationCount >= scene_allocations && limits->minMemoryMapAlignment == 64 &&
         limits->bufferImageGranularity == 1 && limits->nonCoherentAtomSize == 1 &&
         limits->discreteQueuePriorities == 1);
@@ -320,9 +344,16 @@ int main(int argc, char **argv)
     CHECK(!mixed_compute || (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT));
     free(queues);
     const float priority = 1;
+    const VkPhysicalDeviceFeatures enabled = {.drawIndirectFirstInstance = instance_indirect};
+    if (instance_indirect) {
+        VkPhysicalDeviceFeatures supported;
+        vkGetPhysicalDeviceFeatures(physical, &supported);
+        CHECK(supported.drawIndirectFirstInstance);
+    }
     VkDevice device;
     VK(vkCreateDevice(physical, &(VkDeviceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pEnabledFeatures = instance_indirect ? &enabled : NULL,
         .enabledExtensionCount = template_uniform,
         .ppEnabledExtensionNames = template_uniform ?
             (const char *const[]){VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME} : NULL,
@@ -457,7 +488,13 @@ int main(int argc, char **argv)
         (((uintptr_t)mapped - buffer_offset) % limits->minMemoryMapAlignment) == 0);
     const VkDeviceSize vertex_bytes = req.size;
     memset(vertex_data, 0xa5, (size_t)vertex_bytes);
-    memcpy(vertex_data, vertices, short_vertex ? 15 : sizeof(vertices));
+    const float instance_data[][4] = {{0.60f, 0.75f, 0.50f, 1},
+        {-0.08f, 0.50f, 0.25f, 1}, {0.16f, 0.25f, 0.75f, 1}};
+    if (ids_only) {
+        for (unsigned i = 1; i <= 3; ++i)
+            memcpy((float *)vertex_data + 4 * i, instance_data[0], sizeof(instance_data[0]));
+    } else if (instancing) memcpy(vertex_data, instance_data, sizeof(instance_data));
+    else memcpy(vertex_data, vertices, short_vertex ? 15 : sizeof(vertices));
     if (shared_index)
         memcpy((unsigned char *)vertex_data + sizeof(vertices), indices32, sizeof(indices32));
     vkUnmapMemory(device, vertex_memory);
@@ -465,6 +502,7 @@ int main(int argc, char **argv)
     VkBuffer index = VK_NULL_HANDLE;
     VkDeviceMemory index_memory = VK_NULL_HANDLE;
     const uint16_t indices16[] = {0, 0, 2, 0, 1, 5, 3, 4};
+    const uint16_t instance_indices[] = {0, 0, 2, 3, 4, 0, 0, 0};
     if (shared_index) index = vertex;
     else if (indexed) {
         const size_t bytes = indexed16 ? sizeof(indices16) : sizeof(indices32);
@@ -476,10 +514,28 @@ int main(int argc, char **argv)
         VK(vkBindBufferMemory(device, index, index_memory, 0));
         void *data;
         VK(vkMapMemory(device, index_memory, 0, VK_WHOLE_SIZE, 0, &data));
-        memcpy(data, indexed16 ? (const void *)indices16 : (const void *)indices32, bytes);
+        memcpy(data, instance_indexed ? (const void *)instance_indices :
+            indexed16 ? (const void *)indices16 : (const void *)indices32, bytes);
         vkUnmapMemory(device, index_memory);
     }
 
+    VkBuffer indirect = VK_NULL_HANDLE;
+    VkDeviceMemory indirect_memory = VK_NULL_HANDLE;
+    if (instance_indirect) {
+        const VkDrawIndirectCommand ordinary = {3, 2, 1, base_instance};
+        const VkDrawIndexedIndirectCommand indexed_args = {3, 2, 1, -1, base_instance};
+        const size_t bytes = indexed ? sizeof(indexed_args) : sizeof(ordinary);
+        VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = bytes, .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT}, NULL, &indirect));
+        vkGetBufferMemoryRequirements(device, indirect, &req);
+        indirect_memory = allocate(device, physical, req,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK(vkBindBufferMemory(device, indirect, indirect_memory, 0));
+        void *args;
+        VK(vkMapMemory(device, indirect_memory, 0, VK_WHOLE_SIZE, 0, &args));
+        memcpy(args, indexed ? (const void *)&indexed_args : (const void *)&ordinary, bytes);
+        vkUnmapMemory(device, indirect_memory);
+    }
     VkRenderPass pass, framebuffer_pass;
     const VkSubpassDependency pass_dependencies[] = {
         {.srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
@@ -597,11 +653,12 @@ int main(int argc, char **argv)
                 .pBufferInfo = &descriptor}, 0, NULL);
         }
     }
-    VkShaderModule vs = shader(device, (dual_push || mixed_push) ? "push-constant-vertex.spv" :
+    VkShaderModule vs = shader(device, ids_high ? "instance-vertex-high.spv" :
+        instancing ? "instance-vertex.spv" : (dual_push || mixed_push) ? "push-constant-vertex.spv" :
         vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
     VkShaderModule fs = shader(device, depth_uniform || mixed_push ? "uniform-combine.spv" :
         dual_push ? "push-constant-combine.spv" :
-        vertex_uniform ? "varying-color.spv" :
+        (vertex_uniform || instancing) ? "varying-color.spv" :
         uniform ? "uniform.spv" : push_constants ? "push-constant.spv" : "fragment.spv");
     const VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -627,7 +684,8 @@ int main(int argc, char **argv)
         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
             .vertexBindingDescriptionCount = 1, .vertexAttributeDescriptionCount = 1,
-            .pVertexBindingDescriptions = &(VkVertexInputBindingDescription){0, 16, VK_VERTEX_INPUT_RATE_VERTEX},
+            .pVertexBindingDescriptions = &(VkVertexInputBindingDescription){0, 16,
+                instancing && !ids_only ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX},
             .pVertexAttributeDescriptions = &(VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}},
         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -757,7 +815,7 @@ int main(int argc, char **argv)
     if (!stale && mixed_scissor) vkCmdSetViewport(cmd, 0, 1, &viewport);
     if (indexed) {
         const unsigned element = indexed16 ? 2 : 4;
-        const int32_t base = indexed16 ? 1 : -1;
+        const int32_t base = indexed16 && !instance_indexed ? 1 : -1;
         CHECK(vkGetInstanceProcAddr(instance, "vkCmdBindIndexBuffer") &&
             vkGetInstanceProcAddr(instance, "vkCmdDrawIndexed"));
         PFN_vkCmdBindIndexBuffer bind_index = (PFN_vkCmdBindIndexBuffer)
@@ -765,13 +823,26 @@ int main(int argc, char **argv)
         PFN_vkCmdDrawIndexed draw_indexed = (PFN_vkCmdDrawIndexed)
             vkGetDeviceProcAddr(device, "vkCmdDrawIndexed");
         CHECK(bind_index && draw_indexed);
-        printf("draw indexBits=%u indexCount=6 bindOffset=%u firstIndex=1 vertexOffset=%d firstInstance=%u\n",
-            element * 8, element, base, first_instance);
         const VkDeviceSize index_offset = element + (shared_index ? sizeof(vertices) : 0);
-        printf("actualIndexOffset=%llu shared=%d\n", (unsigned long long)index_offset, shared_index);
+        printf("draw indexBits=%u indexCount=%u instanceCount=%u bindOffset=%llu firstIndex=1 "
+            "vertexOffset=%d firstInstance=%u indirect=%d shared=%d\n", element * 8,
+            instance_indexed ? 3u : 6u, instance_indexed ? 2u : 1u,
+            (unsigned long long)index_offset, base, instance_indexed ? base_instance : first_instance,
+            instance_indirect, shared_index);
         bind_index(cmd, index, index_offset, indexed16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-        draw_indexed(cmd, 6, 1, 1, base, first_instance);
-        draw_indexed(cmd, 6, 0, 1, base, 0);
+        if (instance_indexed) {
+            if (instance_indirect)
+                vkCmdDrawIndexedIndirect(cmd, indirect, 0, 1, sizeof(VkDrawIndexedIndirectCommand));
+            else draw_indexed(cmd, 3, 2, 1, base, base_instance);
+        } else {
+            draw_indexed(cmd, 6, 1, 1, base, first_instance);
+            draw_indexed(cmd, 6, 0, 1, base, 0);
+        }
+    } else if (instancing) {
+        printf("draw vertexCount=3 instanceCount=2 firstVertex=1 firstInstance=%u indirect=%d\n",
+            base_instance, instance_indirect);
+        if (instance_indirect) vkCmdDrawIndirect(cmd, indirect, 0, 1, sizeof(VkDrawIndirectCommand));
+        else vkCmdDraw(cmd, 3, 2, 1, base_instance);
     } else if (push_constants) {
         CHECK(vkGetInstanceProcAddr(instance, "vkCmdPushConstants"));
         PFN_vkCmdPushConstants push = (PFN_vkCmdPushConstants)
@@ -920,6 +991,35 @@ int main(int argc, char **argv)
             CHECK(copied[6] == query_sentinel);
             vkDestroyQueryPool(device, occlusion_pool, NULL);
             puts("PASS exact occlusion counts and availability");
+        } else if (instancing) {
+            const unsigned char background[4] = {255,0,255,255};
+            const unsigned char colors[][4] = {
+                {0,191,128,255}, {64,128,64,255}, {128,64,191,255}, {64,191,128,255},
+            };
+            const unsigned lo = (ids_only || instance_zero) ? 0 : 1;
+            const unsigned hi = ids_only ? 3 : lo + 1;
+            char capture[64];
+            CHECK(snprintf(capture, sizeof(capture), "%s.rgba", mode) > 0);
+            FILE *out = fopen(capture, "wb");
+            CHECK(out && fwrite(mapped, 1, pixel_bytes, out) == pixel_bytes && fclose(out) == 0);
+            unsigned low_count = 0, high_count = 0, background_count = 0, unexpected = 0;
+            for (unsigned i = 0; i < width * height; ++i) {
+                const unsigned char *actual = (const unsigned char *)mapped + 4 * i;
+                // The interpolated RGB values can lie one UNORM bit apart.
+                if (pixel_matches(actual, colors[lo], 1)) ++low_count;
+                else if (pixel_matches(actual, colors[hi], 1)) ++high_count;
+                else if (pixel_matches(actual, background, 0)) ++background_count;
+                else {
+                    if (unexpected < 12)
+                        printf("Unexpected pixel (%u,%u): %u %u %u %u\n",
+                            i % width, i / width, actual[0], actual[1], actual[2], actual[3]);
+                    ++unexpected;
+                }
+            }
+            printf("Scene %s firstInstance=%u low=%u high=%u background=%u unexpected=%u\n",
+                mode, base_instance, low_count, high_count, background_count, unexpected);
+            CHECK(low_count && high_count && background_count && !unexpected);
+            printf("PASS %s firstInstance=%u pixel palette\n", mode, base_instance);
         } else if (depth) {
             const unsigned char blue = depth_far || depth_read_only ? 96 : 32;
             const unsigned char magenta[] = {255,0,255,255};
@@ -986,6 +1086,10 @@ release_fence:
         vkDestroyFence(device, fence, NULL);
     }
     vkDestroyCommandPool(device, pool, NULL);
+    if (indirect) {
+        vkDestroyBuffer(device, indirect, NULL);
+        vkFreeMemory(device, indirect_memory, NULL);
+    }
     vkDestroyPipeline(device, second, NULL);
     vkDestroyPipeline(device, mixed, NULL);
     if (mixed_compute) {
