@@ -1623,6 +1623,116 @@ static void test_large_image()
     end_section("full upload and readback, then checked copy straddling 16 MiB and 32 MiB");
 }
 
+static void test_volume_and_cube()
+{
+    DEVICE_FN(vkAllocateMemory); DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
+    DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
+    DEVICE_FN(vkGetImageSubresourceLayout); DEVICE_FN(vkCmdPipelineBarrier);
+    DEVICE_FN(vkCmdCopyBufferToImage); DEVICE_FN(vkCmdCopyImageToBuffer);
+    DEVICE_FN(vkCmdCopyImage);
+    INSTANCE_FN(vkGetPhysicalDeviceProperties);
+    INSTANCE_FN(vkGetPhysicalDeviceImageFormatProperties);
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    CHECK(properties.limits.maxImageDimension3D == 256);
+    CHECK(properties.limits.maxImageDimensionCube == 1672);
+    CHECK(properties.limits.maxImageArrayLayers >= 6);
+    for (const bool cube : {false, true}) {
+        begin_section(cube ? "six cube faces" : "3D volume");
+        const uint32_t edge = cube ? properties.limits.maxImageDimensionCube :
+            properties.limits.maxImageDimension3D;
+        REQUIRE(edge && edge <= 4096);
+        const uint32_t layers = cube ? 6 : 1;
+        const auto type = cube ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_3D;
+        auto info = image_info(formats[format_rgba], edge, edge, transfer_usage, type);
+        info.extent.depth = cube ? 1 : edge;
+        info.arrayLayers = layers;
+        info.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+        VkImageFormatProperties image_limits{};
+        REQUIRE(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, type,
+            info.tiling, info.usage, info.flags, &image_limits) == VK_SUCCESS);
+        CHECK(image_limits.maxExtent.width == edge && image_limits.maxExtent.height == edge);
+        CHECK(image_limits.maxExtent.depth == info.extent.depth);
+        CHECK(image_limits.maxArrayLayers == layers);
+
+        VkImage images[2]{};
+        VkDeviceMemory memories[2]{};
+        for (unsigned i = 0; i < 2; ++i) {
+            REQUIRE(vkCreateImage(device, &info, nullptr, &images[i]) == VK_SUCCESS);
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(device, images[i], &req);
+            constexpr size_t max_backing = 64u << 20;
+            CHECK(req.size >= VkDeviceSize{edge} * edge * 4 * layers * info.extent.depth);
+            CHECK(req.size <= max_backing);
+            REQUIRE(req.memoryTypeBits & 1u);
+            VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, 0};
+            REQUIRE(vkAllocateMemory(device, &alloc, nullptr, &memories[i]) == VK_SUCCESS);
+            REQUIRE(vkBindImageMemory(device, images[i], memories[i], 0) == VK_SUCCESS);
+        }
+        const VkSubresourceLayout expected{cube ? VkDeviceSize{5} * edge * edge * 4 : 0,
+            VkDeviceSize{edge} * edge * 4 * info.extent.depth, VkDeviceSize{edge} * 4,
+            VkDeviceSize{edge} * edge * 4 * info.extent.depth, VkDeviceSize{edge} * edge * 4};
+        VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, layers - 1};
+        VkSubresourceLayout actual{};
+        vkGetImageSubresourceLayout(device, images[0], &subresource, &actual);
+        CHECK(actual.offset == expected.offset && actual.size == expected.size &&
+            actual.rowPitch == expected.rowPitch && actual.arrayPitch == expected.arrayPitch &&
+            actual.depthPitch == expected.depthPitch);
+
+        Arena arena;
+        arena.create();
+        const auto upload = arena.buffer(4096);
+        const auto download = arena.buffer(4096);
+        Commands commands;
+        commands.create();
+        commands.begin();
+        for (const auto image : images) {
+            VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+            barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image;
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+            vkCmdPipelineBarrier(commands.buffer, VK_PIPELINE_STAGE_HOST_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        }
+        const VkImageSubresourceLayers span{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
+        const VkExtent3D extent{3, 2, cube ? 1u : 3u};
+        const VkOffset3D source{int32_t(edge - 3), int32_t(edge - 2), cube ? 0 : int32_t(edge - 3)};
+        const VkOffset3D destination{1, 3, cube ? 0 : 7};
+        const VkBufferImageCopy write{16, 7, 5, span, source, extent};
+        const VkBufferImageCopy read{32, 8, 6, span, destination, extent};
+        for (uint32_t plane = 0; plane < (cube ? layers : extent.depth); ++plane)
+            for (uint32_t y = 0; y < extent.height; ++y) {
+                const size_t from = upload.offset + write.bufferOffset +
+                    (plane * write.bufferImageHeight + y) * write.bufferRowLength * 4;
+                const size_t to = download.offset + read.bufferOffset +
+                    (plane * read.bufferImageHeight + y) * read.bufferRowLength * 4;
+                for (uint32_t byte = 0; byte < extent.width * 4; ++byte)
+                    arena.host_write(from + byte, static_cast<uint8_t>(plane * 29 + y * 13 + byte));
+                arena.copy(from, to, extent.width * 4);
+            }
+        vkCmdCopyBufferToImage(commands.buffer, upload.handle, images[0], VK_IMAGE_LAYOUT_GENERAL, 1, &write);
+        commands.next();
+        const VkImageCopy region{span, source, span, destination, extent};
+        vkCmdCopyImage(commands.buffer, images[0], VK_IMAGE_LAYOUT_GENERAL,
+            images[1], VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        commands.next();
+        vkCmdCopyImageToBuffer(commands.buffer, images[1], VK_IMAGE_LAYOUT_GENERAL, download.handle, 1, &read);
+        CHECK(commands.run(arena, "guarded per-plane transfer"));
+        commands.destroy();
+        arena.destroy();
+        for (unsigned i = 0; i < 2; ++i) {
+            vkDestroyImage(device, images[i], nullptr);
+            vkFreeMemory(device, memories[i], nullptr);
+        }
+        end_section("maximum extent bound and guarded transfer readback passed");
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1641,11 +1751,12 @@ int main(int argc, char **argv)
     direct_icd = argc > 4 && !std::strcmp(argv[4], "--icd-direct");
     installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
 #endif
-    bool large_image_only = false;
+    bool large_image_only = false, volume_cube_only = false;
     const char *wanted = argv[profile_argument];
     for (int i = profile_argument + 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--blend")) blend_state = true;
         if (!std::strcmp(argv[i], "--large-image-only")) large_image_only = true;
+        if (!std::strcmp(argv[i], "--volume-cube-only")) volume_cube_only = true;
     }
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;
     else if (!std::strcmp(wanted, "fixed")) profile = profile_kind::fixed;
@@ -1666,8 +1777,9 @@ int main(int argc, char **argv)
     std::printf("profile=%s\n", wanted);
     create_instance_and_pick(loader_path, icd_path);
     open_device();
-    if (large_image_only) {
-        test_large_image();
+    if (large_image_only || volume_cube_only) {
+        if (volume_cube_only) test_volume_and_cube();
+        else test_large_image();
         close_device();
         INSTANCE_FN(vkDestroyInstance);
         vkDestroyInstance(instance, nullptr);
