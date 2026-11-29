@@ -2549,7 +2549,9 @@ static NTSTATUS osvgpu_wddm_map_compute_alias(osvgpu_wddm_adapter *adapter,
             OSVGPU_RPC_HEADER_BYTES + 0x40),
     };
     sequence = osvgpu_wddm_next_rpc_sequence(adapter);
-    if (osvgpu_encode_map_dma_range(adapter->message_page, PAGE_SIZE, &map,
+    if (!osvgpu_ada_compute_windows_exclude(map.dma_offset, bytes)) {
+        status = STATUS_CONFLICTING_ADDRESSES;
+    } else if (osvgpu_encode_map_dma_range(adapter->message_page, PAGE_SIZE, &map,
             sequence) == OSVGPU_OK) {
         KeMemoryBarrier();
         status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_MAP_MEMORY_DMA,

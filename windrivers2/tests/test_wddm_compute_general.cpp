@@ -8,24 +8,32 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include "osvgpu_vulkan_wddm.hpp"
 #include "osvgpu/wddm_compute_general_protocol.h"
 
 using compile_profile_fn = int (*)(const osvgpu_spirv_request *,
     osvgpu_spirv_compute_profile *, char *, uint32_t);
 
-static bool status_ok(const char *operation, NTSTATUS status)
+static bool rejected(const char *phase, unsigned long detail = 0)
 {
-    if (status == STATUS_SUCCESS) return true;
-    std::fprintf(stderr, "%s failed NTSTATUS=0x%08lx\n", operation, static_cast<unsigned long>(status));
+    std::fprintf(stderr, "GENERAL_EARLY_EXIT phase=%s detail=0x%08lx\n", phase, detail);
     return false;
 }
 
-static bool find_adapter(LUID &luid)
+static bool status_ok(const char *operation, NTSTATUS status)
+{
+    if (status == STATUS_SUCCESS) return true;
+    return rejected(operation, static_cast<unsigned long>(status));
+}
+
+[[maybe_unused]] static bool find_adapter(LUID &luid)
 {
     IDXGIFactory1 *factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))))
-        return false;
+    const HRESULT factory_status = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+        reinterpret_cast<void **>(&factory));
+    if (FAILED(factory_status))
+        return rejected("dxgi-create-factory", static_cast<unsigned long>(factory_status));
     bool found = false;
     for (UINT i = 0; !found; ++i) {
         IDXGIAdapter1 *adapter = nullptr;
@@ -38,7 +46,7 @@ static bool find_adapter(LUID &luid)
         adapter->Release();
     }
     factory->Release();
-    return found;
+    return found || rejected("dxgi-find-vgpu");
 }
 
 struct scene {
@@ -58,12 +66,12 @@ static bool compile_scene(const scene &spec, compile_profile_fn compile,
     osvgpu_spirv_compute_profile &compiled, uint32_t abi)
 {
     FILE *shader = std::fopen(spec.shader, "rb");
-    if (!shader) return false;
+    if (!shader) return rejected("open-shader", errno);
     uint32_t words[4096];
     const size_t count = std::fread(words, sizeof(words[0]), std::size(words), shader);
     const bool read = !std::ferror(shader) && std::feof(shader) && count >= 5;
     std::fclose(shader);
-    if (!read) return false;
+    if (!read) return rejected("read-shader", static_cast<unsigned long>(count));
 
     osvgpu_spirv_request request{};
     request.size = sizeof(request);
@@ -83,13 +91,13 @@ static bool compile_scene(const scene &spec, compile_profile_fn compile,
     if (abi == OSVGPU_SPIRV_COMPUTE_PROFILE_ABI) {
         if ((status != OSVGPU_COMPILE_UNSUPPORTED && status != OSVGPU_COMPILE_INVALID) ||
             compiled.native.program.code)
-            return false;
+            return rejected("legacy-compiler-control", static_cast<unsigned long>(status));
         std::puts("GENERAL_LEGACY_COMPILER_CONTROL=PASS");
         return true;
     }
     if (status) {
         std::fprintf(stderr, "%s compiler result %d (%s)\n", spec.name, status, error);
-        return false;
+        return rejected("compile-private-shader", static_cast<unsigned long>(status));
     }
     const auto &native = compiled.native;
     if (std::memcmp(native.local_size, spec.local.data(), sizeof(native.local_size)) ||
@@ -99,7 +107,7 @@ static bool compile_scene(const scene &spec, compile_profile_fn compile,
         compiled.storage_count != 1 || compiled.access_count != 1 ||
         compiled.accesses[0].slot || compiled.accesses[0].offset ||
         compiled.accesses[0].access != OSVGPU_SPIRV_COMPUTE_WRITE || compiled.accesses[0].stride != 4)
-        return false;
+        return rejected("validate-compiler-result");
     std::printf("GENERAL_COMPILED %s local=%u,%u,%u shared=%u barriers=%u gprs=%u bytes=%zu\n",
         spec.name, native.local_size[0], native.local_size[1], native.local_size[2],
         native.shared_bytes, native.control_barriers, native.program.gprs,
@@ -108,6 +116,7 @@ static bool compile_scene(const scene &spec, compile_profile_fn compile,
 }
 
 static constexpr uint32_t sentinel = 0xa5b9c7d3u;
+
 
 static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &native, bool bind)
 {
@@ -128,7 +137,7 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
         for (UINT i = 0; i < 2; ++i) {
             auto &buffer = state.buffers[i];
             buffer.backing = VirtualAlloc(nullptr, sizes[i], MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (!buffer.backing) return false;
+            if (!buffer.backing) return rejected("allocate-host-backing", GetLastError());
             if (!i) {
                 std::memcpy(buffer.backing, native.program.code, native.program.code_bytes);
             } else {
@@ -149,6 +158,7 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
         packet.code_bytes = static_cast<uint32_t>(native.program.code_bytes);
         packet.gprs = native.program.gprs;
         packet.shared_bytes = native.shared_bytes;
+        packet.local_bytes = native.program.local_bytes;
         packet.barriers = native.control_barriers;
         std::memcpy(packet.grid, spec.grid.data(), sizeof(packet.grid));
         std::memcpy(packet.local, native.local_size, sizeof(packet.local));
@@ -159,7 +169,8 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
         if (bind ? !status_ok("submit command 47", status) : status != STATUS_NOT_SUPPORTED) {
             std::fprintf(stderr, "unexpected command 47 result 0x%08lx (bound=%d)\n",
                 static_cast<unsigned long>(status), bind);
-            return false;
+            return rejected(bind ? "submit-bound-command" : "refuse-unbound-command",
+                static_cast<unsigned long>(status));
         }
 
         auto &output = state.buffers[1];
@@ -171,7 +182,7 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
         if (!status_ok("lock output after retirement", calls.lock(&lock))) return false;
         state.destination_locked = true;
         if (lock.hAllocation) output.allocation = lock.hAllocation;
-        if (!lock.pData) return false;
+        if (!lock.pData) return rejected("validate-lock-address");
         const auto *words = static_cast<const uint32_t *>(lock.pData);
         for (UINT i = 0; i < output_bytes / 4; ++i) {
             const uint32_t expected = !bind || i >= spec.words ? sentinel :
@@ -179,7 +190,7 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
             if (words[i] != expected) {
                 std::fprintf(stderr, "%s offset %u got 0x%08x expected 0x%08x\n",
                     spec.name, i * 4, words[i], expected);
-                return false;
+                return rejected("verify-full-readback", i * 4);
             }
         }
         if (bind)
@@ -194,16 +205,23 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
 
 int main(int argc, char **argv)
 {
-    if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "--compile-only"))) return 1;
+    if (argc < 2 || argc > 3 || (argc == 3 && std::strcmp(argv[2], "--compile-only")))
+        return rejected("arguments", argc), 1;
     const bool compile_only = argc == 3;
-    HMODULE module = LoadLibraryA(argv[1]);
-    if (!module) return 1;
+    char path[MAX_PATH];
+    const DWORD length = GetFullPathNameA(argv[1], MAX_PATH, path, nullptr);
+    if (!length) return rejected("compiler-full-path", GetLastError()), 1;
+    if (length >= MAX_PATH) return rejected("compiler-path-too-long", length), 1;
+    HMODULE module = LoadLibraryExA(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!module) return rejected("load-compiler-dll", GetLastError()), 1;
+    std::puts("GENERAL_RUNNER_STAGE=COMPILER_LOADED");
     const auto compile = reinterpret_cast<compile_profile_fn>(
         GetProcAddress(module, "osvgpu_compiler_compile_spirv_compute_profile"));
     const auto release = reinterpret_cast<osvgpu_compiler_free_fn>(
         GetProcAddress(module, "osvgpu_compiler_free"));
     LUID luid{};
-    if (!compile || !release || (!compile_only && !find_adapter(luid))) return 1;
+    if (!compile || !release) return rejected("resolve-compiler-exports", ERROR_PROC_NOT_FOUND), 1;
+    if (!compile_only && !find_adapter(luid)) return 1;
 
     osvgpu_spirv_compute_profile legacy{};
     if (!compile_scene(scenes[0], compile, legacy, OSVGPU_SPIRV_COMPUTE_PROFILE_ABI)) return 1;

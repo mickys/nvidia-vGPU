@@ -272,6 +272,35 @@ static void test_general_launch_binding(void)
         launch.control.cb0[0] == 0x40 && launch.control.cb0[1] == 0x50,
         "general launch uses the checked storage base and workgroup metadata");
 
+    uint32_t pinned[6];
+    size_t pinned_dwords = 0;
+    check(osvgpu_encode_ada_compute_dispatch(control.va, pinned, 6, &pinned_dwords) == OSVGPU_OK &&
+        pinned_dwords == 6 && launch.push_dwords == 12 &&
+        !memcmp(launch.push, pinned, 2 * sizeof(uint32_t)) &&
+        !memcmp(launch.push + 8, pinned + 2, 4 * sizeof(uint32_t)) &&
+        launch.push[2] == 0x200220a8u && launch.push[3] == 0 &&
+        launch.push[4] == 0xfe000000u && launch.push[5] == 0x200221ecu &&
+        launch.push[6] == 0 && launch.push[7] == 0xff000000u,
+        "general dispatch inserts the documented window methods before the pinned PCAS sequence");
+    check(bits(launch.control.qmd, 736, 24) == 0 && bits(launch.control.qmd, 1600, 24) == 0,
+        "scratch-free command encodes zero local low and high QMD sizes");
+    packet.shared_bytes = 129;
+    check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) == OSVGPU_OK &&
+        bits(launch.control.qmd, 544, 18) == 256, "shared bytes round up to Ada QMD alignment");
+    packet.local_bytes = 16;
+    check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) ==
+        OSVGPU_ERR_RANGE, "command 47 refuses local scratch without a backing allocation");
+    packet.local_bytes = 0;
+    check(osvgpu_ada_compute_windows_exclude(0xfdfff000u, 4096) &&
+        !osvgpu_ada_compute_windows_exclude(0xfdfff000u, 4097) &&
+        !osvgpu_ada_compute_windows_exclude(0xfe000000u, 4096) &&
+        !osvgpu_ada_compute_windows_exclude(0xff000000u, 4096) &&
+        osvgpu_ada_compute_windows_exclude(UINT64_C(0x100000000), 4096),
+        "isolated mapping admission excludes both complete 16 MiB windows");
+    const struct osvgpu_wddm_compute_range overlap = {0xfe000000u, 576};
+    check(osvgpu_build_wddm_compute_general(&packet, &overlap, 1, program, control, 1, &launch) ==
+        OSVGPU_ERR_RANGE, "general launch rejects a storage alias in the window");
+
     storage.bytes = 575;
     check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) ==
         OSVGPU_ERR_RANGE, "general launch rejects a view extending one byte past its allocation");

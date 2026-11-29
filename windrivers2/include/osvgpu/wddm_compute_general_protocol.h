@@ -22,6 +22,7 @@ struct osvgpu_wddm_compute_general {
     uint32_t code_bytes, gprs, shared_bytes, barriers;
     uint32_t grid[3], local[3], bindings;
     struct osvgpu_wddm_compute_binding buffer[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
+    uint32_t local_bytes;
 };
 
 #endif

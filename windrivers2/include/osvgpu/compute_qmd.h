@@ -15,7 +15,7 @@ struct osvgpu_compute_qmd_input {
     /* Zero address disables release; otherwise write one 32-bit payload. */
     uint64_t completion_gpu_va;
     uint32_t completion_payload;
-    uint32_t shared_bytes, barriers;
+    uint32_t shared_bytes, barriers, local_bytes;
 };
 
 static inline int osvgpu_ada_smem_carveout(uint16_t size_kb)
@@ -59,7 +59,8 @@ static inline int osvgpu_encode_ada_compute_qmd_workgroup(
         input->cb0_bytes > limit - input->cb0_gpu_va ||
         !input->gprs || input->gprs > 255 ||
         input->shared_bytes > (uint32_t)input->smem_min_kb * 1024u ||
-        (input->shared_bytes & 127u) || input->barriers > 16 ||
+        (input->shared_bytes & 255u) || input->barriers > 16 ||
+        input->local_bytes > 0xffffffu || (input->local_bytes & 15u) ||
         input->smem_min_kb > input->smem_target_kb ||
         input->smem_target_kb > input->smem_max_kb ||
         !osvgpu_ada_smem_carveout(input->smem_min_kb) ||
@@ -108,6 +109,7 @@ static inline int osvgpu_encode_ada_compute_qmd_workgroup(
     osvgpu_qmd_set_bits(words, 624, 16, local[2]);
     osvgpu_qmd_set_bits(words, 648, 9, input->gprs);
     osvgpu_qmd_set_bits(words, 544, 18, input->shared_bytes);
+    osvgpu_qmd_set_bits(words, 736, 24, input->local_bytes); /* local low size in bytes */
     osvgpu_qmd_set_bits(words, 763, 5, input->barriers);
     osvgpu_qmd_set_bits(words, 562, 6, input->smem_min_kb / 4u + 1u);
     osvgpu_qmd_set_bits(words, 569, 6, input->smem_max_kb / 4u + 1u);
@@ -167,6 +169,44 @@ static inline int osvgpu_encode_ada_compute_dispatch(uint64_t qmd_gpu_va,
     words[5] = 3u; /* SEND_SIGNALING_PCAS2_B: invalidate, copy, schedule */
     memcpy(push, words, sizeof(words));
     *written_dwords = PUSH_DWORDS;
+    return OSVGPU_OK;
+}
+
+/* SM89 generic shared and local address windows, each 16 MiB. Keep the
+ * entire interval out of the process VAS mappings. */
+#define OSVGPU_ADA_SHARED_WINDOW_BASE UINT64_C(0xfe000000)
+#define OSVGPU_ADA_LOCAL_WINDOW_BASE UINT64_C(0xff000000)
+#define OSVGPU_ADA_WINDOW_BYTES UINT64_C(0x01000000)
+#define OSVGPU_ADA_WINDOW_DISPATCH_DWORDS 12u
+
+static inline int osvgpu_ada_compute_windows_exclude(uint64_t va, uint64_t bytes)
+{
+    return va >= OSVGPU_ADA_LOCAL_WINDOW_BASE + OSVGPU_ADA_WINDOW_BYTES ||
+        (va < OSVGPU_ADA_SHARED_WINDOW_BASE && bytes <= OSVGPU_ADA_SHARED_WINDOW_BASE - va);
+}
+
+static inline int osvgpu_encode_ada_compute_window_dispatch(uint64_t qmd_gpu_va,
+    uint32_t *push, size_t capacity, size_t *written_dwords)
+{
+    if (!push || !written_dwords) return OSVGPU_ERR_ARGUMENT;
+    if (capacity < OSVGPU_ADA_WINDOW_DISPATCH_DWORDS) return OSVGPU_ERR_RANGE;
+
+    uint32_t words[OSVGPU_ADA_WINDOW_DISPATCH_DWORDS];
+    size_t dispatch_dwords;
+    const int status = osvgpu_encode_ada_compute_dispatch(qmd_gpu_va, words,
+        OSVGPU_ADA_WINDOW_DISPATCH_DWORDS, &dispatch_dwords);
+    if (status != OSVGPU_OK) return status;
+
+    /* Program the two A/B method pairs after SET_OBJECT and before PCAS. */
+    memmove(words + 8, words + 2, (dispatch_dwords - 2) * sizeof(*words));
+    words[2] = 0x20022000u | (0x02a0u >> 2); /* SET_SHADER_SHARED_MEMORY_WINDOW_A/B */
+    words[3] = (uint32_t)(OSVGPU_ADA_SHARED_WINDOW_BASE >> 32);
+    words[4] = (uint32_t)OSVGPU_ADA_SHARED_WINDOW_BASE;
+    words[5] = 0x20022000u | (0x07b0u >> 2); /* SET_SHADER_LOCAL_MEMORY_WINDOW_A/B */
+    words[6] = (uint32_t)(OSVGPU_ADA_LOCAL_WINDOW_BASE >> 32);
+    words[7] = (uint32_t)OSVGPU_ADA_LOCAL_WINDOW_BASE;
+    memcpy(push, words, sizeof(words));
+    *written_dwords = OSVGPU_ADA_WINDOW_DISPATCH_DWORDS;
     return OSVGPU_OK;
 }
 
