@@ -548,6 +548,9 @@ struct VkRecordedCommand {
     bool resolve_subpass, resolve_staged;
     bool draw_depth_layout, draw_depth_clear;
     VkImageLayout draw_depth_reference_layout;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    VkImageLayout draw_color_reference_layout;
+#endif
     uint32_t draw_depth_value, draw_stencil_value, draw_depth_aspects;
     VkBuffer draw_indices;
     osvgpu_spirv_index_binding draw_index;
@@ -951,6 +954,10 @@ struct VkPipeline_T {
     uint32_t compute_local[3], compute_shared_bytes, compute_barriers, compute_access;
     uint32_t compute_image_count;
     struct { uint32_t binding, access; } compute_images[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    bool dynamic_rendering;
+    VkSampleCountFlagBits rendering_samples;
+#endif
     bool depth_attachment, depth_test, depth_write;
     bool msaa4; // made for the 4x colour profile
     uint32_t subpass, subpass_count; // Of the graphics pipeline's render pass.
@@ -1177,6 +1184,10 @@ struct VkCommandBuffer_T {
     bool graphics_drew;
     VkRect2D graphics_render_area;
     VkImageLayout graphics_final_layout;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    VkImageLayout graphics_color_reference_layout;
+    VkSampleCountFlagBits graphics_rendering_samples;
+#endif
     osvgpu_graphics_pass graphics_pass; // vulkan/subpasses.hpp
     VkSubpassContents graphics_contents; // Of the current subpass of a primary.
     osvgpu_graphics_inheritance graphics_inherit; // vulkan/subpasses.hpp
@@ -1269,6 +1280,9 @@ struct VkDevice_T {
     bool validation_cache_enabled;
     bool maintenance1_enabled;
     bool dedicated_allocation_enabled;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    bool dynamic_rendering_extension, dynamic_rendering_feature;
+#endif
 #ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
     bool depth_stencil_resolve_enabled;
 #endif
@@ -1408,7 +1422,14 @@ static bool device_has_core12_structures(const VkDevice_T *device)
     return device && device->api_version >= VK_API_VERSION_1_2;
 }
 #else
-static bool device_has_dynamic_rendering(const VkDevice_T *) { return false; }
+static bool device_has_dynamic_rendering([[maybe_unused]] const VkDevice_T *device)
+{
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    return device && device->dynamic_rendering_feature;
+#else
+    return false;
+#endif
+}
 static bool device_has_maintenance6(const VkDevice_T *) { return false; }
 static bool device_allows_vertex_buffers2(const VkDevice_T *) { return false; }
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -1420,7 +1441,14 @@ static bool device_allows_push_descriptors(const VkDevice_T *device)
 }
 #endif
 static bool device_has_load_op_none(const VkDevice_T *) { return false; }
-static bool device_has_store_op_none(const VkDevice_T *) { return false; }
+static bool device_has_store_op_none([[maybe_unused]] const VkDevice_T *device)
+{
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    return device && device->dynamic_rendering_extension;
+#else
+    return false;
+#endif
+}
 static bool device_has_core12_structures(const VkDevice_T *) { return false; }
 #endif
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
@@ -4930,6 +4958,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     }
 #endif
 
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (physical_depth_stencil_resolve_supported(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_DYNAMIC_RENDERING_SPEC_VERSION;
+        list(entry);
+    }
+#endif
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
     if (raster_extension_available(physical)) {
         VkExtensionProperties entry{};
@@ -5355,6 +5391,10 @@ static void release_submission_commands(osvgpu_submission &submission, bool reti
 static void release_submission_staging(VkDevice device, osvgpu_submission &submission);
 static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission,
     VkCommandBuffer buffer, const VkRecordedCommand *pass);
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+static bool validate_dynamic_batch_buffer(VkCommandBuffer buffer, bool &suspended,
+    osvgpu_render_scope &pending);
+#endif
 static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
     VkCommandBuffer buffer);
 static void retry_device_image_destroys(VkDevice device);
@@ -7238,6 +7278,10 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
                 if (batch.pSignalSemaphores[k] == sem) projected = true;
             if (projected) result = VK_ERROR_INITIALIZATION_FAILED;
         }
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        bool suspended = false;
+        osvgpu_render_scope pending{};
+#endif
         for (uint32_t j = 0; result == VK_SUCCESS && j < batch.commandBufferCount; ++j) {
             VkCommandBuffer buffer = batch.pCommandBuffers[j];
             if (!buffer || !buffer->live || buffer->owner != device || !buffer->pool ||
@@ -7252,10 +7296,19 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
                 result = VK_ERROR_INITIALIZATION_FAILED;
                 break;
             }
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+            if (!validate_dynamic_batch_buffer(buffer, suspended, pending)) {
+                result = VK_ERROR_INITIALIZATION_FAILED;
+                break;
+            }
+#endif
             result = validate_recorded_stream(device, *entry, buffer, nullptr);
             if (result == VK_SUCCESS)
                 result = pin_recorded_stream_resources(*entry, buffer);
         }
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        if (suspended) result = VK_ERROR_INITIALIZATION_FAILED;
+#endif
         for (uint32_t j = 0; result == VK_SUCCESS && j < batch.signalSemaphoreCount; ++j) {
             VkSemaphore sem = batch.pSignalSemaphores[j];
             if (!sem->timeline) continue;
@@ -11644,6 +11697,11 @@ static bool inheritance_chain_valid(VkDevice device, const void *next)
 {
     bool seen = false;
     return walk_create_info_chain(next, [&](const VkBaseInStructure &node) {
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        if (node.sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO &&
+            device_has_dynamic_rendering(device))
+            return VK_SUCCESS;
+#endif
         if (node.sType !=
                 VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT ||
             !(device->draw_extensions & osvgpu_draw_ext_conditional) || seen ||
@@ -11806,6 +11864,18 @@ static bool follow_secondary_suspension(VkCommandBuffer secondary, bool &suspend
     }
     return true;
 }
+
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+// VkRenderingInfo suspend/resume pairs must be contained in one submit batch.
+static bool validate_dynamic_batch_buffer(VkCommandBuffer buffer, bool &suspended,
+    osvgpu_render_scope &pending)
+{
+    const auto *state = buffer->draw_state;
+    if (state && state->live_render_work && state->first_instance_resumes && !suspended)
+        return false;
+    return follow_secondary_suspension(buffer, suspended, pending);
+}
+#endif
 
 static bool command_buffer_recording(VkCommandBuffer buffer)
 {
@@ -16134,8 +16204,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
     const VkResult reservation = reserve_command_occurrence(submission, buffer);
     if (reservation != VK_SUCCESS) return reservation;
     // There is no graphics backend: never complete a render scope without it.
-    if (buffer->draw_state && buffer->draw_state->render_work)
-        return VK_ERROR_INITIALIZATION_FAILED;
+    if (buffer->draw_state && buffer->draw_state->render_work
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        && !buffer->draw_state->live_render_work
+#endif
+    ) return VK_ERROR_INITIALIZATION_FAILED;
     const VkRecordedCommand *uniform_bind = nullptr;
     osvgpu_graphics_push_state push{};
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
@@ -16313,8 +16386,13 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                         return VK_ERROR_INITIALIZATION_FAILED;
                     planned->layout = command->draw_new_layout;
                 } else if (attachment_work_enabled(device)) {
-                    if (planned->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                        return VK_ERROR_INITIALIZATION_FAILED;
+                    const auto required =
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+                        target.draw_color_reference_layout != VK_IMAGE_LAYOUT_UNDEFINED ?
+                            target.draw_color_reference_layout :
+#endif
+                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    if (planned->layout != required) return VK_ERROR_INITIALIZATION_FAILED;
                 } else {
                     planned->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 }
@@ -16817,6 +16895,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             semaphore->planned_signaled = true;
         }
         if (!valid) break;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        bool suspended = false;
+        osvgpu_render_scope pending{};
+#endif
         for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
             auto *buffer = batch.pCommandBuffers[j];
             if (!buffer || !buffer->live || buffer->owner != device || !buffer->pool ||
@@ -16829,13 +16911,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                 valid = false;
                 break;
             }
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+            if (!validate_dynamic_batch_buffer(buffer, suspended, pending)) {
+                valid = false;
+                break;
+            }
+#endif
             validation_result = validate_recorded_stream(device, submission, buffer, nullptr);
             if (validation_result != VK_SUCCESS) {
                 valid = false;
                 break;
             }
-
         }
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        if (suspended) valid = false;
+#endif
         if (!valid) break;
     }
     if (!valid) {
@@ -17173,6 +17263,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     }
     bool maintenance1_enabled = false;
     bool memory_budget_enabled = false, dedicated_allocation_enabled = false;
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    bool dynamic_rendering_extension = false;
+    VkBool32 dynamic_rendering_feature = VK_FALSE;
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
     bool depth_stencil_resolve_enabled = false;
 #endif
@@ -17293,6 +17387,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                     osvgpu_icd_debug("create_device: unsupported features requested", 0);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+            } else if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) {
+                dynamic_rendering_feature = reinterpret_cast<
+                    const VkPhysicalDeviceDynamicRenderingFeatures &>(node).dynamicRendering;
+                if (dynamic_rendering_feature != VK_FALSE && dynamic_rendering_feature != VK_TRUE)
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
             } else if (osvgpu_is_draw_feature_struct(node.sType)) {
                 if (!osvgpu_read_draw_features(node, draw_requested))
                     return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -17458,6 +17559,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &depth_stencil_resolve_enabled;
         }
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+        else if (!std::strcmp(extension, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) {
+            if (!physical_depth_stencil_resolve_supported(physical))
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            enabled = &dynamic_rendering_extension;
+        }
+#endif
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
             enabled = &maintenance3_enabled;
         else if (!std::strcmp(extension, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME))
@@ -17604,6 +17712,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         osvgpu_device_api_version < VK_API_VERSION_1_2)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (dynamic_rendering_extension && (!depth_stencil_resolve_enabled ||
+            !physical->instance->properties2_enabled))
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (dynamic_rendering_feature && !dynamic_rendering_extension)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
     // On a 1.0 device its two dependencies have to be enabled with it.
     if (host_image_copy_enabled && (!physical->instance->properties2_enabled ||
             !physical_host_image_copy_supported(physical) || !copy_commands2_enabled ||
@@ -17704,6 +17819,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
     device->dedicated_allocation_enabled = dedicated_allocation_enabled;
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    device->dynamic_rendering_extension = dynamic_rendering_extension;
+    device->dynamic_rendering_feature = dynamic_rendering_feature;
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
     device->depth_stencil_resolve_enabled = depth_stencil_resolve_enabled;
 #endif
@@ -17828,6 +17947,13 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
                 features.multiviewGeometryShader = VK_FALSE;
                 features.multiviewTessellationShader = VK_FALSE;
             }
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (owns_physical(device) && skip_create_info_chain(out->pNext))
+        for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain; chain = chain->pNext)
+            if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES)
+                reinterpret_cast<VkPhysicalDeviceDynamicRenderingFeatures *>(chain)->dynamicRendering =
+                    physical_depth_stencil_resolve_supported(device);
 #endif
 #ifndef OSVGPU_RECORDING_FIXTURE
     if (owns_physical(device) && osvgpu_device_api_version >= VK_API_VERSION_1_1 &&

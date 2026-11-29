@@ -66,9 +66,14 @@ static bool admit_command(VkCommandBuffer buffer, osvgpu_command_class command_c
     bool admitted = true;
     if (in_render_scope(state)) {
         // Inline contents take state and synchronization commands.
-        admitted = scope_takes_inline_commands(state) &&
-            (command_class == osvgpu_command_class::state ||
-                command_class == osvgpu_command_class::synchronization);
+        const bool inline_contents = scope_takes_inline_commands(state);
+        admitted = inline_contents && (command_class == osvgpu_command_class::state ||
+            command_class == osvgpu_command_class::synchronization);
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        if (state->live_render_work && state->scope.kind == osvgpu_scope_kind::dynamic &&
+            !inline_contents && command_class == osvgpu_command_class::execute)
+            admitted = true;
+#endif
     } else if (state->suspended) {
         // No action or synchronization command and no other render pass
         // instance may split a suspended instance. vkCmdExecuteCommands is
@@ -918,19 +923,44 @@ static bool valid_rendering_color_layout(VkImageLayout layout)
 
 // The caller holds device->sync_lock. extent_x/y are offset plus extent of the
 // render area.
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+static bool dynamic_rendering_view_mask(VkDevice device, uint32_t mask)
+{
+    if (!mask) return true;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    return device->multiview_enabled && mask < (1u << osvgpu_color_attachment_layers);
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+static bool rendering_view_covers(VkImageView view, VkImageUsageFlagBits usage,
+    uint64_t extent_x, uint64_t extent_y, uint32_t layers)
+{
+    return view && (view->usage & usage) && view->image->extent.width >= extent_x &&
+        view->image->extent.height >= extent_y && view->range.layerCount >= layers;
+}
+#endif
+
 static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInfo &source,
     uint64_t extent_x, uint64_t extent_y, uint32_t layers,
     osvgpu_scope_attachment &target)
 {
-    if (source.sType != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO || source.pNext)
+    if (source.sType != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO || !skip_create_info_chain(source.pNext))
         return false;
     if (!source.imageView) return true; // other members are ignored
     VkImageView view = find_live_image_view(device, source.imageView);
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (!rendering_view_covers(view, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, extent_x, extent_y, layers) ||
+        !valid_rendering_color_layout(source.imageLayout) ||
+#else
     // Resolve needs a multisampled source and only 1-sample images exist.
     // Views have one layer.
     if (!view || !(view->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         view->image->extent.width < extent_x || view->image->extent.height < extent_y ||
         layers != 1 || !valid_rendering_color_layout(source.imageLayout) ||
+#endif
         source.resolveMode != VK_RESOLVE_MODE_NONE ||
         !legal_load_op(device, source.loadOp) ||
         !legal_store_op(device, source.storeOp))
@@ -944,6 +974,64 @@ static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInf
     return true;
 }
 
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+static bool valid_depth_clear(float depth);
+
+// Caller holds the device lock, as for color attachment views.
+static bool load_rendering_depth(VkDevice device, const VkRenderingAttachmentInfo *source,
+    uint64_t extent_x, uint64_t extent_y, uint32_t layers, osvgpu_scope_attachment &target,
+    bool stencil = false)
+{
+    if (!source) return true;
+    if (source->sType != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO ||
+        !skip_create_info_chain(source->pNext)) return false;
+    if (!source->imageView) return true;
+    const auto view = find_live_image_view(device, source->imageView);
+    if (!rendering_view_covers(view, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            extent_x, extent_y, layers) ||
+        (view->format != VK_FORMAT_D16_UNORM && view->format != VK_FORMAT_D24_UNORM_S8_UINT) ||
+        !(view->range.aspectMask & (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT)) ||
+        (source->imageLayout != VK_IMAGE_LAYOUT_GENERAL && !d16_render_layout(device, source->imageLayout)) ||
+        !legal_load_op(device, source->loadOp) || !legal_store_op(device, source->storeOp) ||
+        (source->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && d16_depth_read_only(source->imageLayout)))
+        return false;
+
+    if (source->resolveMode != VK_RESOLVE_MODE_NONE) {
+        const auto resolve = find_live_image_view(device, source->resolveImageView);
+        if (!device->transfer || !device->transfer->backend.d16_msaa4 ||
+            source->resolveMode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT ||
+            !rendering_view_covers(resolve, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                extent_x, extent_y, layers) ||
+            resolve->format != view->format || view->image->samples != VK_SAMPLE_COUNT_4_BIT ||
+            resolve->image->samples != VK_SAMPLE_COUNT_1_BIT ||
+            !d16_render_layout(device, source->resolveImageLayout) ||
+            d16_depth_read_only(source->resolveImageLayout))
+            return false;
+        target.resolve_view = source->resolveImageView;
+        target.resolve_layout = source->resolveImageLayout;
+        target.resolve_mode = source->resolveMode;
+    }
+    target.view = source->imageView;
+    target.format = view->format;
+    target.layout = source->imageLayout;
+    target.load_op = source->loadOp;
+    target.store_op = source->storeOp;
+    if (source->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+        if (stencil) target.clear.depthStencil.stencil = source->clearValue.depthStencil.stencil;
+        else {
+            if (!valid_depth_clear(source->clearValue.depthStencil.depth)) return false;
+            target.clear.depthStencil.depth = source->clearValue.depthStencil.depth;
+        }
+    }
+    return true;
+}
+#endif
+
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+static bool spirv_begin_dynamic_scope(VkCommandBuffer, const osvgpu_render_scope &);
+static void spirv_end_dynamic_scope(VkCommandBuffer, const osvgpu_render_scope &);
+#endif
+
 [[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_begin_rendering(VkCommandBuffer buffer,
     const VkRenderingInfo *info)
 {
@@ -954,14 +1042,18 @@ static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInf
     // viewMask needs multiview. A secondary cannot ask for secondary contents.
     if (!device_has_dynamic_rendering(buffer->owner) ||
         in_render_scope(buffer->draw_state) ||
-        !info || info->sType != VK_STRUCTURE_TYPE_RENDERING_INFO || info->pNext ||
+        !info || info->sType != VK_STRUCTURE_TYPE_RENDERING_INFO || !skip_create_info_chain(info->pNext) ||
         (info->flags & ~known_flags) ||
         (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
             (info->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
         (buffer->draw_state && buffer->draw_state->suspended &&
             !(info->flags & VK_RENDERING_RESUMING_BIT)) ||
-        info->viewMask || !info->layerCount ||
-        info->layerCount > osvgpu_max_framebuffer_layers ||
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        !dynamic_rendering_view_mask(buffer->owner, info->viewMask) ||
+        (!info->viewMask && (!info->layerCount || info->layerCount > osvgpu_max_framebuffer_layers)) ||
+#else
+        info->viewMask || !info->layerCount || info->layerCount > osvgpu_max_framebuffer_layers ||
+#endif
         info->colorAttachmentCount > OSVGPU_MAX_SCOPE_COLORS ||
         (info->colorAttachmentCount && !info->pColorAttachments) ||
         !info->renderArea.extent.width || !info->renderArea.extent.height ||
@@ -973,6 +1065,7 @@ static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInf
         reject_draw_command(buffer);
         return;
     }
+#ifndef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
     // No image has a depth or stencil format, so only a null view is valid.
     for (const VkRenderingAttachmentInfo *other :
             {info->pDepthAttachment, info->pStencilAttachment})
@@ -981,10 +1074,20 @@ static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInf
             reject_draw_command(buffer);
             return;
         }
+#endif
     osvgpu_render_scope scope{};
     scope.kind = osvgpu_scope_kind::dynamic;
     scope.area = info->renderArea;
     scope.layers = info->layerCount;
+    uint32_t required_layers = scope.layers;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    scope.view_mask = info->viewMask;
+    if (scope.view_mask) {
+        scope.layers = 1;
+        required_layers = 0;
+        for (uint32_t mask = scope.view_mask; mask; mask >>= 1) ++required_layers;
+    }
+#endif
     scope.flags = info->flags;
     scope.color_count = info->colorAttachmentCount;
     const uint64_t extent_x = static_cast<uint64_t>(info->renderArea.offset.x) +
@@ -993,9 +1096,27 @@ static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInf
         info->renderArea.extent.height;
     bool valid = true;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    valid = load_rendering_depth(buffer->owner, info->pDepthAttachment,
+        extent_x, extent_y, required_layers, scope.depth) &&
+        load_rendering_depth(buffer->owner, info->pStencilAttachment,
+            extent_x, extent_y, required_layers, scope.stencil, true);
+    if (valid && scope.depth.view && scope.stencil.view)
+        valid = scope.depth.view == scope.stencil.view &&
+            scope.depth.layout == scope.stencil.layout &&
+            scope.depth.resolve_mode == scope.stencil.resolve_mode &&
+            scope.depth.resolve_view == scope.stencil.resolve_view &&
+            scope.depth.resolve_layout == scope.stencil.resolve_layout;
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (valid && (scope.depth.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+            scope.stencil.format == VK_FORMAT_D24_UNORM_S8_UINT) &&
+            (scope.depth.resolve_mode || scope.stencil.resolve_mode))
+        valid = scope.depth.view && scope.stencil.view;
+#endif
     for (uint32_t i = 0; valid && i < info->colorAttachmentCount; ++i)
         valid = load_rendering_color(buffer->owner, info->pColorAttachments[i],
-            extent_x, extent_y, info->layerCount, scope.colors[i]);
+            extent_x, extent_y, required_layers, scope.colors[i]);
     ReleaseSRWLockShared(&buffer->owner->sync_lock);
     // A resumption in the same command buffer as its suspension.
     if (valid && buffer->draw_state && buffer->draw_state->suspended)
@@ -1011,6 +1132,15 @@ static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInf
             records_state_only(buffer->commands);
         state->first_instance = scope;
     }
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (graphics_enabled(buffer->owner)) {
+        if (!spirv_begin_dynamic_scope(buffer, scope)) {
+            reject_draw_command(buffer);
+            return;
+        }
+        state->live_render_work = true;
+    }
+#endif
     state->scope = scope;
     state->suspended = false;
     state->render_work = true;
@@ -1024,9 +1154,14 @@ static bool load_rendering_color(VkDevice device, const VkRenderingAttachmentInf
         reject_draw_command(buffer);
         return;
     }
-    state->suspended = (state->scope.flags & VK_RENDERING_SUSPENDING_BIT) != 0;
-    if (state->suspended) state->suspended_scope = state->scope;
+    const auto scope = state->scope;
     state->scope = {};
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (state->live_render_work)
+        spirv_end_dynamic_scope(buffer, scope);
+#endif
+    state->suspended = (scope.flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+    if (state->suspended) state->suspended_scope = scope;
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE

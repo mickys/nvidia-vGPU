@@ -70,6 +70,10 @@ struct osvgpu_scope_attachment {
     VkImageView resolve_view;
     VkFormat format;
     VkImageLayout layout;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    VkImageLayout resolve_layout;
+    VkResolveModeFlagBits resolve_mode;
+#endif
     VkAttachmentLoadOp load_op;
     VkAttachmentStoreOp store_op;
     VkClearValue clear; // meaningful when load_op is CLEAR
@@ -86,6 +90,10 @@ struct osvgpu_render_scope {
     VkRenderingFlags flags; // dynamic rendering only
     uint32_t color_count;
     osvgpu_scope_attachment colors[OSVGPU_MAX_SCOPE_COLORS];
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    uint32_t view_mask;
+    osvgpu_scope_attachment depth, stencil;
+#endif
 };
 
 struct osvgpu_draw_state {
@@ -99,7 +107,10 @@ struct osvgpu_draw_state {
     uint32_t clear_value_count;
     bool suspended;   // a SUSPENDING instance ended and has not been resumed
     osvgpu_render_scope suspended_scope; // that instance, while suspended
-    bool render_work; // a render scope was begun; nothing can execute it yet
+    bool render_work; // a render scope was begun
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    bool live_render_work;
+#endif
     // Of the first instance this buffer began, for vkCmdExecuteCommands: whether
     // it resumes one and only binds and push data were recorded before it.
     bool first_instance_resumes;
@@ -118,14 +129,25 @@ static inline bool same_rendering_contents(const osvgpu_render_scope &suspended,
         suspended.layers != resumed.layers ||
         suspended.color_count != resumed.color_count)
         return false;
-    for (uint32_t i = 0; i < suspended.color_count; ++i) {
-        const osvgpu_scope_attachment &a = suspended.colors[i], &b = resumed.colors[i];
+    const auto matches = [](const osvgpu_scope_attachment &a, const osvgpu_scope_attachment &b) {
         if (a.view != b.view) return false;
-        if (!a.view) continue;
-        if (a.layout != b.layout || a.load_op != b.load_op || a.store_op != b.store_op ||
-            (a.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-                std::memcmp(&a.clear, &b.clear, sizeof(a.clear))))
+        if (!a.view) return true;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        if (a.resolve_mode != b.resolve_mode ||
+            (a.resolve_mode != VK_RESOLVE_MODE_NONE &&
+                (a.resolve_view != b.resolve_view || a.resolve_layout != b.resolve_layout)))
             return false;
-    }
+#endif
+        return a.layout == b.layout && a.load_op == b.load_op && a.store_op == b.store_op &&
+            (a.load_op != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                !std::memcmp(&a.clear, &b.clear, sizeof(a.clear)));
+    };
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (suspended.view_mask != resumed.view_mask || !matches(suspended.depth, resumed.depth) ||
+        !matches(suspended.stencil, resumed.stencil))
+        return false;
+#endif
+    for (uint32_t i = 0; i < suspended.color_count; ++i)
+        if (!matches(suspended.colors[i], resumed.colors[i])) return false;
     return true;
 }

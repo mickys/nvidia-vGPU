@@ -6044,12 +6044,66 @@ static void test_d16_resolve_graphics_recording()
 }
 #endif
 
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+static void test_dynamic_graphics_recording()
+{
+    fixture::spirv_render_pass = true;
+    fixture::spirv_capabilities = OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
+        OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK;
+    World w;
+    make_instance(w.api, VK_API_VERSION_1_4, true);
+    const VkPhysicalDeviceDynamicRenderingFeatures feature{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, nullptr, VK_TRUE};
+    const auto device = make_device(w.api, &feature, 0, nullptr);
+    const long initial = fixture::live_allocations;
+    make_world_pool(w, device);
+    auto target = make_image(w, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_FORMAT_R8G8B8A8_UNORM);
+    DEVICE_PROC(w.api, vkCmdBeginRendering);
+    DEVICE_PROC(w.api, vkCmdEndRendering);
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = target.view;
+    color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.clearValue.color.float32[0] = 1;
+    VkRenderingInfo scope{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    scope.renderArea.extent = {image_extent, image_extent};
+    scope.layerCount = scope.colorAttachmentCount = 1;
+    scope.pColorAttachments = &color;
+    scope.flags = VK_RENDERING_SUSPENDING_BIT;
+    begin(w, w.primary);
+    vkCmdBeginRendering(w.primary, &scope);
+    CHECK(!osvgpu_vulkan_fixture_recording_rejected(w.primary));
+    CHECK(state_of(w.primary).live_render_work);
+    CHECK(osvgpu_vulkan_fixture_recorded_command_count(w.primary) == 2);
+    vkCmdEndRendering(w.primary);
+    CHECK(state_of(w.primary).suspended);
+    scope.flags = VK_RENDERING_RESUMING_BIT;
+    vkCmdBeginRendering(w.primary, &scope);
+    CHECK(!osvgpu_vulkan_fixture_recording_rejected(w.primary));
+    CHECK(osvgpu_vulkan_fixture_recorded_command_count(w.primary) == 3);
+    vkCmdEndRendering(w.primary);
+    finish(w, w.primary);
+    destroy_image(w, target);
+    w.vk.vkDestroyCommandPool(device, w.pool, &w.pool_tracker.callbacks);
+    CHECK(w.pool_tracker.live == 0 && fixture::live_allocations == initial);
+    destroy_test_device(w.api);
+    destroy_instance(w.api);
+    fixture::spirv_render_pass = false;
+    fixture::spirv_capabilities = 0;
+    std::puts("PASS (fixture) live dynamic GENERAL clear records once across suspension");
+}
+#endif
+
 static int run_fixture()
 {
     test_msaa_color_capabilities();
     std::puts("mode=offline-recording-fixture");
 #if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2)
     test_d16_resolve_graphics_recording();
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    test_dynamic_graphics_recording();
 #endif
     Api api;
     test_dispatch(api);

@@ -423,6 +423,9 @@ static VkResult make_device(bool extension, int feature
 #ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
     , bool depth_resolve = false
 #endif
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    , bool dynamic_rendering = false
+#endif
 #endif
 )
 {
@@ -433,7 +436,7 @@ static VkResult make_device(bool extension, int feature
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     extended.extendedDynamicState = feature > 0 ? VK_TRUE : VK_FALSE;
-    const char *names[5];
+    const char *names[7];
     uint32_t name_count = 0;
     if (extension) names[name_count++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
     if (with_maintenance1) names[name_count++] = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
@@ -509,6 +512,30 @@ static VkResult make_device(bool extension, int feature
             return !std::strcmp(item.extensionName, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
         }));
         names[name_count++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
+    }
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+    if (dynamic_rendering) {
+        uint32_t count = 0;
+        NEED(p_vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr) == VK_SUCCESS);
+        std::vector<VkExtensionProperties> entries(count);
+        NEED(p_vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, entries.data()) == VK_SUCCESS);
+        const auto has = [&](const char *name) {
+            return std::any_of(entries.begin(), entries.end(), [&](const auto &item) {
+                return !std::strcmp(item.extensionName, name);
+            });
+        };
+        NEED(has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME));
+        NEED(has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME));
+        VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &dynamic};
+        p_vkGetPhysicalDeviceFeatures2KHR(physical, &queried);
+        NEED(dynamic.dynamicRendering == VK_TRUE);
+        names[name_count++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
+        names[name_count++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+        dynamic.pNext = const_cast<void *>(info.pNext);
+        info.pNext = &dynamic;
     }
 #endif
 #endif
@@ -1277,7 +1304,8 @@ struct pipeline_state {
     uint32_t color_attachments = 1;
 };
 
-static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
+static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline,
+    const VkPipelineRenderingCreateInfo *rendering = nullptr)
 {
     VkPipelineShaderStageCreateInfo stages[2]{};
     for (auto &stage : stages)
@@ -1344,7 +1372,8 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     info.pColorBlendState = &blend;
     info.pDynamicState = state.dynamic.empty() ? nullptr : &dynamic;
     info.layout = layout;
-    info.renderPass = pass;
+    info.pNext = rendering;
+    info.renderPass = rendering ? VK_NULL_HANDLE : pass;
     info.subpass = state.subpass;
     info.basePipelineIndex = -1;
     pipeline = VK_NULL_HANDLE;
@@ -3439,14 +3468,18 @@ static void d24s8_native(bool multisample = false)
 
 #ifndef OSVGPU_OUTPUT_STATE_TEST
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && !defined(OSVGPU_WDDM_FIXTURE)
-static int test_public_depth_resolve(const char *loader, bool stencil)
+static int test_public_depth_resolve(const char *loader, bool stencil, [[maybe_unused]] bool dynamic = false)
 {
     current_case = stencil ? "render-pass-2-d24s8-sample-zero" : "render-pass-2-d16-sample-zero";
     const VkFormat depth_format = stencil ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D16_UNORM;
     const VkImageAspectFlags depth_aspects = VK_IMAGE_ASPECT_DEPTH_BIT |
         (stencil ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT) : 0u);
     create_instance(loader, nullptr);
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    NEED(make_device(false, -1, true, true, true, !dynamic, dynamic) == VK_SUCCESS);
+#else
     NEED(make_device(false, -1, true, true, true, true) == VK_SUCCESS);
+#endif
     load_device_functions();
     const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
         gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
@@ -3539,11 +3572,13 @@ static int test_public_depth_resolve(const char *loader, bool stencil)
     load_one(begin2, "vkCmdBeginRenderPass2KHR");
     load_one(end2, "vkCmdEndRenderPass2KHR");
     const auto original_pass = pass;
-    NEED(create2(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
-    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-        nullptr, 0, pass, 3, views, extent, extent, 1};
     VkFramebuffer resolved_framebuffer{};
-    NEED(p_vkCreateFramebuffer(device, &framebuffer_info, nullptr, &resolved_framebuffer) == VK_SUCCESS);
+    if (!dynamic) {
+        NEED(create2(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
+        const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            nullptr, 0, pass, 3, views, extent, extent, 1};
+        NEED(p_vkCreateFramebuffer(device, &framebuffer_info, nullptr, &resolved_framebuffer) == VK_SUCCESS);
+    }
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE;
     depth.depthCompareOp = VK_COMPARE_OP_LESS;
@@ -3554,7 +3589,14 @@ static int test_public_depth_resolve(const char *loader, bool stencil)
     state.depth_stencil = &depth;
     state.samples = VK_SAMPLE_COUNT_4_BIT;
     VkPipeline pipeline{};
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    const VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkPipelineRenderingCreateInfo signature{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        nullptr, 0, 1, &rgba, depth_format, stencil ? depth_format : VK_FORMAT_UNDEFINED};
+    NEED(make_pipeline(state, pipeline, dynamic ? &signature : nullptr) == VK_SUCCESS);
+#else
     NEED(make_pipeline(state, pipeline) == VK_SUCCESS);
+#endif
     const VkCommandBufferBeginInfo commands{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     NEED(p_vkBeginCommandBuffer(command, &commands) == VK_SUCCESS);
     VkClearValue clears[2]{};
@@ -3563,11 +3605,51 @@ static int test_public_depth_resolve(const char *loader, bool stencil)
         pass, resolved_framebuffer, full_scissor, 2, clears};
     const VkSubpassBeginInfo start{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE};
     const VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
-    begin2(command, &begin, &start);
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    PFN_vkCmdBeginRenderingKHR begin_rendering{};
+    PFN_vkCmdEndRenderingKHR end_rendering{};
+    VkImageMemoryBarrier barriers[3]{};
+    if (dynamic) {
+        load_one(begin_rendering, "vkCmdBeginRenderingKHR");
+        load_one(end_rendering, "vkCmdEndRenderingKHR");
+        for (unsigned i = 0; i < 3; ++i) {
+            barriers[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+                i ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, refs[i].layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                targets[i], {refs[i].aspectMask, 0, 1, 0, 1}};
+        }
+        p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0, nullptr, 3, barriers);
+        const VkRenderingAttachmentInfo color_scope{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            nullptr, views[0], refs[0].layout, VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE, clears[0]};
+        const VkRenderingAttachmentInfo depth_scope{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            nullptr, views[1], refs[1].layout, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, views[2], refs[2].layout,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE, clears[1]};
+        const VkRenderingInfo scope{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0,
+            full_scissor, 1, 0, 1, &color_scope, &depth_scope, stencil ? &depth_scope : nullptr};
+        begin_rendering(command, &scope);
+    } else
+#endif
+        begin2(command, &begin, &start);
     bind(pipeline);
     vertices_at(at_pair);
     draw(3);
-    end2(command, &end);
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (dynamic) {
+        end_rendering(command);
+        auto barrier = barriers[2];
+        barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.oldLayout = refs[2].layout;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &barrier);
+    } else
+#endif
+        end2(command, &end);
     VkBufferImageCopy copies[2]{};
     auto &copy = copies[0];
     copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
@@ -3619,9 +3701,11 @@ static int test_public_depth_resolve(const char *loader, bool stencil)
         std::printf("D16 Vulkan SAMPLE_ZERO drawn=%u clear=%u\n", covered, untouched);
     }
     p_vkDestroyPipeline(device, pipeline, nullptr);
-    p_vkDestroyFramebuffer(device, resolved_framebuffer, nullptr);
-    p_vkDestroyRenderPass(device, pass, nullptr);
-    pass = original_pass;
+    if (!dynamic) {
+        p_vkDestroyFramebuffer(device, resolved_framebuffer, nullptr);
+        p_vkDestroyRenderPass(device, pass, nullptr);
+        pass = original_pass;
+    }
     for (unsigned i = 0; i < 3; ++i) {
         p_vkDestroyImageView(device, views[i], nullptr);
         p_vkDestroyImage(device, targets[i], nullptr);
@@ -3634,6 +3718,114 @@ static int test_public_depth_resolve(const char *loader, bool stencil)
 }
 #endif
 
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && !defined(OSVGPU_WDDM_FIXTURE)
+static int test_live_dynamic_rendering(const char *loader)
+{
+    current_case = "dynamic-suspend-secondary-resume";
+    create_instance(loader, nullptr);
+    NEED(make_device(false, -1, true, true, true, false, true) == VK_SUCCESS);
+    load_device_functions();
+    PFN_vkCmdBeginRenderingKHR begin_rendering;
+    PFN_vkCmdEndRenderingKHR end_rendering;
+    load_one(begin_rendering, "vkCmdBeginRenderingKHR");
+    load_one(end_rendering, "vkCmdEndRenderingKHR");
+    create_resources();
+    const VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo signature{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    signature.colorAttachmentCount = 1;
+    signature.pColorAttachmentFormats = &rgba;
+    VkPipeline pipeline{};
+    const pipeline_state state{};
+    NEED(make_pipeline(state, pipeline, &signature) == VK_SUCCESS);
+    const VkCommandBufferAllocateInfo primary_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBuffer resumed{};
+    NEED(p_vkAllocateCommandBuffers(device, &primary_info, &resumed) == VK_SUCCESS);
+    const auto first = command;
+
+    VkCommandBufferInheritanceRenderingInfo inherited{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
+    inherited.flags = VK_RENDERING_RESUMING_BIT;
+    inherited.colorAttachmentCount = 1;
+    inherited.pColorAttachmentFormats = &rgba;
+    inherited.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkCommandBufferInheritanceInfo inheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, &inherited};
+    VkCommandBufferBeginInfo secondary_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        nullptr, VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, &inheritance};
+    NEED(p_vkBeginCommandBuffer(secondary, &secondary_info) == VK_SUCCESS);
+    command = secondary;
+    bind(pipeline);
+    vertices_at(at_pair);
+    draw(3, 3);
+    NEED(p_vkEndCommandBuffer(secondary) == VK_SUCCESS);
+
+    command = first;
+    VkCommandBufferBeginInfo command_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    NEED(p_vkBeginCommandBuffer(first, &command_info) == VK_SUCCESS);
+    VkImageMemoryBarrier attachment_barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    attachment_barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    attachment_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment_barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment_barrier.srcQueueFamilyIndex = attachment_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    attachment_barrier.image = image;
+    attachment_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(first, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &attachment_barrier);
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = view;
+    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.clearValue.color.float32[0] = color.clearValue.color.float32[2] =
+        color.clearValue.color.float32[3] = 1;
+    VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    info.renderArea = full_scissor;
+    info.layerCount = info.colorAttachmentCount = 1;
+    info.pColorAttachments = &color;
+    info.flags = VK_RENDERING_SUSPENDING_BIT;
+    begin_rendering(first, &info);
+    bind(pipeline);
+    vertices_at(at_pair);
+    draw(3);
+    end_rendering(first);
+    NEED(p_vkEndCommandBuffer(first) == VK_SUCCESS);
+
+    NEED(p_vkBeginCommandBuffer(resumed, &command_info) == VK_SUCCESS);
+    info.flags = VK_RENDERING_RESUMING_BIT | VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+    begin_rendering(resumed, &info);
+    p_vkCmdExecuteCommands(resumed, 1, &secondary);
+    end_rendering(resumed);
+    attachment_barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    attachment_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    attachment_barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    p_vkCmdPipelineBarrier(resumed, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &attachment_barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {extent, extent, 1};
+    p_vkCmdCopyImageToBuffer(resumed, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+    const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    p_vkCmdPipelineBarrier(resumed, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &host, 0, nullptr, 0, nullptr);
+    NEED(p_vkEndCommandBuffer(resumed) == VK_SUCCESS);
+    const VkCommandBuffer commands[] = {first, resumed};
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 2;
+    submit.pCommandBuffers = commands;
+    NEED(p_vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    NEED(p_vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    check_pixels(samples, std::size(samples), {"a", "b", "L"}, state.viewport, false);
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    destroy_resources();
+    p_vkDestroyDevice(device, nullptr);
+    p_vkDestroyInstance(instance, nullptr);
+    std::printf("dynamic rendering checks=%d failures=%d\n", checks, failures);
+    return failures ? 1 : 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && !defined(OSVGPU_WDDM_FIXTURE)
@@ -3641,6 +3833,12 @@ int main(int argc, char **argv)
         return test_public_depth_resolve(argv[2], false);
     if (argc == 3 && !std::strcmp(argv[1], "stencil-resolve"))
         return test_public_depth_resolve(argv[2], true);
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && !defined(OSVGPU_WDDM_FIXTURE)
+    if (argc == 3 && !std::strcmp(argv[1], "dynamic-stencil-resolve"))
+        return test_public_depth_resolve(argv[2], true, true);
+    if (argc == 3 && !std::strcmp(argv[1], "dynamic-rendering"))
+        return test_live_dynamic_rendering(argv[2]);
 #endif
     setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW

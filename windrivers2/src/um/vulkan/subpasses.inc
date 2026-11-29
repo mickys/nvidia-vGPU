@@ -102,6 +102,13 @@ static bool graphics_color_subpass(VkDevice device, VkRenderPass pass, uint32_t 
 // Whether a pipeline was created for the current subpass of a compatible pass.
 static bool graphics_pipeline_in_subpass(VkCommandBuffer buffer, VkPipeline pipeline)
 {
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    const bool dynamic = buffer->graphics_inherit.active ? buffer->graphics_inherit.dynamic_rendering :
+        buffer->graphics_framebuffer == osvgpu_inherited_target;
+    if (pipeline->dynamic_rendering != dynamic ||
+        (dynamic && pipeline->rendering_samples != buffer->graphics_rendering_samples))
+        return false;
+#endif
     const auto &state = buffer->graphics_pass;
     return pipeline->subpass_count == (state.subpass_count ? state.subpass_count : 1u) &&
         pipeline->subpass == state.subpass;
@@ -290,8 +297,51 @@ static bool end_color_subpasses(VkCommandBuffer buffer)
 static bool graphics_inheritance(VkDevice device,
     const VkCommandBufferInheritanceInfo &info, osvgpu_graphics_inheritance &out)
 {
-    if (!graphics_enabled(device) || !attachment_work_enabled(device) || !info.renderPass)
-        return false;
+    if (!graphics_enabled(device) || !attachment_work_enabled(device)) return false;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (!info.renderPass && device_has_dynamic_rendering(device)) {
+        const VkCommandBufferInheritanceRenderingInfo *rendering = nullptr;
+        const VkResult walked = walk_create_info_chain(info.pNext, [&](const VkBaseInStructure &node) {
+            if (node.sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO)
+                return VK_SUCCESS;
+            if (rendering) return VK_ERROR_VALIDATION_FAILED;
+            rendering = reinterpret_cast<const VkCommandBufferInheritanceRenderingInfo *>(&node);
+            return VK_SUCCESS;
+        });
+        if (walked != VK_SUCCESS || !rendering ||
+            !dynamic_rendering_view_mask(device, rendering->viewMask) ||
+            (rendering->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+                && !(rendering->rasterizationSamples == VK_SAMPLE_COUNT_4_BIT &&
+                    !rendering->viewMask && (rendering->depthAttachmentFormat != VK_FORMAT_UNDEFINED ||
+                        rendering->stencilAttachmentFormat != VK_FORMAT_UNDEFINED) &&
+                    device->transfer->backend.rgba8_msaa4)
+#endif
+            ) ||
+            rendering->colorAttachmentCount != 1 || !rendering->pColorAttachmentFormats ||
+            rendering->pColorAttachmentFormats[0] != VK_FORMAT_R8G8B8A8_UNORM ||
+            !dynamic_depth_signature(device, rendering->depthAttachmentFormat,
+                rendering->stencilAttachmentFormat))
+            return false;
+        out.active = out.dynamic_rendering = true;
+        out.rendering_flags = rendering->flags;
+        out.rendering_samples = rendering->rasterizationSamples;
+        out.subpass_count = 1;
+        out.view_mask = rendering->viewMask;
+        out.depth_format = rendering->depthAttachmentFormat != VK_FORMAT_UNDEFINED ?
+            rendering->depthAttachmentFormat : rendering->stencilAttachmentFormat;
+        out.depth = out.depth_format != VK_FORMAT_UNDEFINED;
+        // As with render passes, only 1x colour-only or D16 work continues an
+        // instance in a secondary: not the D24S8 or 4x profiles.
+        if (out.rendering_samples != VK_SAMPLE_COUNT_1_BIT ||
+            (out.depth && out.depth_format != VK_FORMAT_D16_UNORM)) {
+            out = {};
+            return false;
+        }
+        return true;
+    }
+#endif
+    if (!info.renderPass) return false;
     osvgpu_graphics_inheritance next{};
     next.active = true;
     next.subpass = info.subpass;
@@ -349,10 +399,14 @@ static void start_inherited_recording(VkCommandBuffer buffer,
     const osvgpu_graphics_inheritance &inherit)
 {
     buffer->graphics_inherit = inherit;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    buffer->graphics_rendering_samples = inherit.rendering_samples;
+#endif
     buffer->graphics_target = osvgpu_inherited_target;
     buffer->graphics_framebuffer = osvgpu_inherited_target;
     buffer->graphics_depth = inherit.depth ? osvgpu_inherited_target : 0;
     buffer->graphics_depth_format = inherit.depth_format;
+    buffer->graphics_msaa4 = inherit.msaa4;
     buffer->graphics_pass.subpass_count =
         inherit.color_count[inherit.subpass] ? inherit.subpass_count : 0;
     buffer->graphics_pass.subpass = inherit.subpass;
@@ -419,11 +473,21 @@ static bool admit_pass_execution(VkCommandBuffer primary, uint32_t count,
     graphics_scissor(primary->graphics_render_area, area);
     for (uint32_t i = 0; i < count; ++i) {
         const auto &inherit = secondaries[i]->graphics_inherit;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+        if (inherit.dynamic_rendering != (primary->graphics_framebuffer == osvgpu_inherited_target))
+            return false;
+        if (inherit.dynamic_rendering && (!primary->draw_state ||
+            inherit.rendering_samples != primary->graphics_rendering_samples ||
+            inherit.rendering_flags != (primary->draw_state->scope.flags &
+                ~VkRenderingFlags(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))))
+            return false;
+#endif
         if (!inherit.active || inherit.subpass != pass.subpass ||
             inherit.subpass_count != subpass_count ||
             inherit.view_mask != primary->graphics_view_mask ||
             inherit.depth != (primary->graphics_depth != 0) ||
-            (inherit.depth && inherit.depth_format != primary->graphics_depth_format))
+            (inherit.depth && inherit.depth_format != primary->graphics_depth_format) ||
+            inherit.msaa4 != primary->graphics_msaa4)
             return false;
         for (uint32_t s = 0; s < pass.subpass_count; ++s) {
             if (inherit.color_count[s] != pass.color_count[s]) return false;
@@ -473,6 +537,9 @@ static void record_pass_execution(VkCommandBuffer primary, VkRecordedCommand &ex
     execute.draw_framebuffer_id = primary->graphics_framebuffer;
     execute.draw_depth_id = primary->graphics_depth;
     execute.draw_depth_reference_layout = primary->graphics_depth_reference_layout;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    execute.draw_color_reference_layout = primary->graphics_color_reference_layout;
+#endif
     execute.draw_view_mask = primary->graphics_view_mask;
     execute.draw_base_layer = primary->graphics_base_layer;
     execute.draw_depth_base_layer = primary->graphics_depth_base_layer;
@@ -501,6 +568,9 @@ static VkRecordedCommand inherited_draw(const VkRecordedCommand &draw,
     placed.draw_framebuffer_id = execute.draw_framebuffer_id;
     placed.draw_depth_id = execute.draw_depth_id;
     placed.draw_depth_reference_layout = execute.draw_depth_reference_layout;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    placed.draw_color_reference_layout = execute.draw_color_reference_layout;
+#endif
     placed.draw_view_mask = execute.draw_view_mask;
     placed.draw_base_layer = execute.draw_base_layer;
     placed.draw_depth_base_layer = execute.draw_depth_base_layer;

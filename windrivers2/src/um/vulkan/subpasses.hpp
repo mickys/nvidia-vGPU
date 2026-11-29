@@ -39,8 +39,14 @@ struct osvgpu_graphics_pass {
 // VkCommandBufferInheritanceInfo of vkBeginCommandBuffer.
 struct osvgpu_graphics_inheritance {
     bool active; // Recorded with VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT.
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    bool dynamic_rendering;
+    VkRenderingFlags rendering_flags;
+    VkSampleCountFlagBits rendering_samples;
+#endif
     bool depth;
     VkFormat depth_format; // VK_FORMAT_UNDEFINED without depth.
+    bool msaa4; // the 4x colour profile
     uint32_t subpass_count, subpass;
     uint32_t view_mask;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS

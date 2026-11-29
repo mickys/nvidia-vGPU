@@ -7,6 +7,9 @@
 // need the push-descriptor recorders and the recording-fixture device.
 
 #if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && !defined(OSVGPU_RECORDING_FIXTURE)
+static constexpr uint32_t OSVGPU_EXT_DYNAMIC_RENDERING = 1u << 4;
+#endif
 static constexpr uint32_t OSVGPU_EXT_CREATE_RENDERPASS2 = 1u << 2;
 #endif
 
@@ -69,6 +72,12 @@ static const osvgpu_recording_command osvgpu_recording_commands[] = {
         OSVGPU_EXT_CREATE_RENDERPASS2),
     OSVGPU_EXTENSION(vkCmdEndRenderPass2KHR, cmd_end_render_pass2,
         OSVGPU_EXT_CREATE_RENDERPASS2),
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && !defined(OSVGPU_RECORDING_FIXTURE)
+    OSVGPU_EXTENSION(vkCmdBeginRenderingKHR, cmd_begin_rendering,
+        OSVGPU_EXT_DYNAMIC_RENDERING),
+    OSVGPU_EXTENSION(vkCmdEndRenderingKHR, cmd_end_rendering,
+        OSVGPU_EXT_DYNAMIC_RENDERING),
 #endif
 #ifdef OSVGPU_RECORDING_FIXTURE
     OSVGPU_CORE(vkCreateDescriptorUpdateTemplate, create_descriptor_update_template,
@@ -150,6 +159,10 @@ static bool recording_device_proc(VkDevice device, const char *name,
 #elif defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
     if (command->extensions == OSVGPU_EXT_CREATE_RENDERPASS2)
         available = device->renderpass2_enabled;
+#ifdef OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING
+    if (command->extensions == OSVGPU_EXT_DYNAMIC_RENDERING)
+        available = device->dynamic_rendering_extension;
+#endif
 #else
     (void)device;
 #endif
@@ -167,13 +180,24 @@ static bool recording_instance_proc(VkInstance instance, const char *name,
     // The fixture device offers every extension in the table.
     available = !command->core_version || instance->api_version >= command->core_version;
 #elif defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && (defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY))
-    if (command->extensions == OSVGPU_EXT_CREATE_RENDERPASS2) {
+    if (command->extensions == OSVGPU_EXT_CREATE_RENDERPASS2
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE)
+        || command->extensions == OSVGPU_EXT_DYNAMIC_RENDERING
+#endif
+    ) {
         discovery_lock_guard guard(instance->discovery_lock);
         if (discover_instance_adapters(instance) == VK_SUCCESS)
             for (uint32_t i = 0; i < instance->physical_count; ++i) {
                 auto physical = instance->physical_devices[i];
                 if (physical->seen_generation == instance->adapter_generation &&
-                    physical_renderpass2_supported(physical))
+                    (command->extensions == OSVGPU_EXT_CREATE_RENDERPASS2 ?
+                        physical_renderpass2_supported(physical) :
+#if defined(OSVGPU_INTERNAL_VULKAN_DYNAMIC_RENDERING) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE)
+                        physical_depth_stencil_resolve_supported(physical)
+#else
+                        false
+#endif
+                    ))
                     available = true;
             }
     }
