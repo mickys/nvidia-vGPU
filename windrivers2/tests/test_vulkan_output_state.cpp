@@ -2368,10 +2368,172 @@ static void point_clipping_suite()
 }
 #endif
 
+static double encode_srgb(double x)
+{
+    return x < 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1.0 / 2.4) - 0.055;
+}
+
+static double decode_srgb(double x)
+{
+    return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+}
+
+static void optimal_rgba8_suite(bool enabled)
+{
+    current_case = "optimal-format-table";
+    const auto format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
+    const auto image_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    const auto image_properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2KHR>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties2KHR"));
+    NEED(format_properties && image_properties && image_properties2);
+#ifdef OSVGPU_WDDM_FIXTURE
+    for (int number = 1; !enabled && number <= 184; ++number) {
+        VkFormatProperties features{};
+        format_properties(physical, static_cast<VkFormat>(number), &features);
+        std::printf("FORMAT,%d,%08x,%08x,%08x\n", number, features.linearTilingFeatures,
+            features.optimalTilingFeatures, features.bufferFeatures);
+    }
+#endif
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    struct target_case { VkFormat format; bool srgb, bgra; uint32_t hardware; };
+    const target_case targets[] = {
+        {VK_FORMAT_R8G8B8A8_UNORM, false, false, 0xd5},
+        {VK_FORMAT_R8G8B8A8_SRGB, true, false, 0xd6},
+        {VK_FORMAT_B8G8R8A8_UNORM, false, true, 0xcf},
+        {VK_FORMAT_B8G8R8A8_SRGB, true, true, 0xd0},
+        {VK_FORMAT_A8B8G8R8_UNORM_PACK32, false, false, 0xd5},
+        {VK_FORMAT_A8B8G8R8_SRGB_PACK32, true, false, 0xd6},
+    };
+    if (enabled) {
+        device_request request{};
+        request.eds1 = request.eds2 = request.eds3 = request.fill = false;
+        NEED(make_output_device(request) == VK_SUCCESS);
+        load_device_functions();
+    }
+    for (const auto &target : targets) {
+        VkFormatProperties features{};
+        format_properties(physical, target.format, &features);
+        constexpr VkFormatFeatureFlags attachment = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        CHECK((features.optimalTilingFeatures & attachment) == (enabled ? attachment : 0u));
+        VkImageFormatProperties limits{};
+        VkPhysicalDeviceImageFormatInfo2 info2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+        info2.format = target.format;
+        info2.type = VK_IMAGE_TYPE_2D;
+        info2.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info2.usage = usage;
+        VkImageFormatProperties2 limits2{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        const VkResult expected = enabled ? VK_SUCCESS : VK_ERROR_FORMAT_NOT_SUPPORTED;
+        NEED(image_properties(physical, target.format, info2.type, info2.tiling,
+            usage, 0, &limits) == expected);
+        NEED(image_properties2(physical, &info2, &limits2) == expected);
+        if (!enabled) continue;
+        NEED(limits.maxExtent.width >= extent && limits.maxExtent.height >= extent &&
+            limits.maxExtent.depth >= 1 && limits.maxMipLevels >= 1 && limits.maxArrayLayers >= 1 &&
+            (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+        NEED(limits.maxExtent.width == limits2.imageFormatProperties.maxExtent.width &&
+            limits.maxExtent.height == limits2.imageFormatProperties.maxExtent.height &&
+            limits.maxExtent.depth == limits2.imageFormatProperties.maxExtent.depth &&
+            limits.maxMipLevels == limits2.imageFormatProperties.maxMipLevels &&
+            limits.maxArrayLayers == limits2.imageFormatProperties.maxArrayLayers &&
+            limits.sampleCounts == limits2.imageFormatProperties.sampleCounts &&
+            limits.maxResourceSize == limits2.imageFormatProperties.maxResourceSize);
+        create_resources(target.format, info2.tiling, limits.maxResourceSize);
+        void *mapped = nullptr;
+        NEED(p_vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+        constexpr float triangle[][4] = {{-1, -1, 0.5f, 1}, {3, -1, 0.5f, 1}, {-1, 3, 0.5f, 1}};
+        std::memcpy(mapped, triangle, sizeof(triangle));
+        p_vkUnmapMemory(device, vertex_memory);
+        constant_shader = load_shader("constant-color.spv");
+        for (int mode = 0; mode < 3; ++mode) {
+            const std::string name = "optimal-rgba8-" + std::to_string(target.format) +
+                (mode == 0 ? "-clear" : mode == 1 ? "-opaque" : "-blend");
+            description desc{};
+            if (mode == 2) {
+                desc.blend = blending(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                    VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+            }
+            const VkPipeline pipeline = mode ? output_pipeline(desc) : VK_NULL_HANDLE;
+            begin_output_commands();
+            if (pipeline) {
+                bind(pipeline);
+                vertices_at(0);
+                draw(3);
+            }
+            NEED(end_commands() == VK_SUCCESS);
+#ifdef OSVGPU_WDDM_FIXTURE
+            fake::draws.clear();
+            fake::targets.clear();
+#endif
+            NEED(p_vkResetFences(device, 1, &fence) == VK_SUCCESS);
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &command;
+            NEED(p_vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+            NEED(p_vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull) == VK_SUCCESS);
+#ifdef OSVGPU_WDDM_FIXTURE
+            NEED(fake::targets.size() == (mode ? 2u : 1u));
+            if (pipeline) {
+                NEED(fake::draws.size() == 1);
+                const auto &packet = fake::draws[0];
+                CHECK(fake::method_values(packet.push, 0x0810) == std::vector<uint32_t>{target.hardware});
+                CHECK(fake::method_values(packet.push, 0x1360) == std::vector<uint32_t>{uint32_t(mode == 2)});
+            }
+#else
+            int reference[4]{};
+            for (unsigned c = 0; c < 4; ++c) {
+                const bool srgb = target.srgb && c != 3;
+                const double source = source_bytes[c] / 255.0;
+                const double clear = clear_bytes[c] / 255.0;
+                const double stored = std::round((srgb ? encode_srgb(clear) : clear) * 255.0) / 255.0;
+                const double destination = srgb ? decode_srgb(stored) : stored;
+                const double alpha = source_bytes[3] / 255.0;
+                const double linear = mode == 0 ? clear :
+                    mode == 1 || c == 3 ? source : source * alpha + destination * (1.0 - alpha);
+                const unsigned channel = target.bgra && (c == 0 || c == 2) ? 2 - c : c;
+                reference[channel] = int(std::round((srgb ? encode_srgb(linear) : linear) * 255.0));
+            }
+            bool all_match = true;
+            for (unsigned i = 0; i < extent * extent * 4; ++i) {
+                if (std::abs(int(pixels[i]) - reference[i % 4]) <= 2) continue;
+                std::printf("pixel byte %u actual %u expected %d\n", i, pixels[i], reference[i % 4]);
+                all_match = false;
+                break;
+            }
+            CHECK(all_match);
+#endif
+            std::printf("OPTIMAL_TARGET %s tolerance=2\n", name.c_str());
+        }
+        for (const auto pipeline : pipelines) p_vkDestroyPipeline(device, pipeline, nullptr);
+        pipelines.clear();
+        p_vkDestroyShaderModule(device, constant_shader, nullptr);
+        destroy_resources();
+    }
+    if (enabled) p_vkDestroyDevice(device, nullptr);
+}
 
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool optimal = argc >= 2 && !std::strcmp(argv[1], "optimal-rgba8");
+    const bool optimal_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-rgba8");
+    if (optimal || optimal_absent) {
+#ifdef OSVGPU_WDDM_FIXTURE
+        fake::raster_bit = fake::output_bit = fake::optimal_target_profile = true;
+        fake::optimal_target_bit = optimal;
+        create_instance(nullptr, nullptr);
+#else
+        if (argc != 4) return 2;
+        create_instance(argv[2], argv[3]);
+#endif
+        optimal_rgba8_suite(optimal);
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("RESULT %s checks=%d failures=%d\n", failures ? "fail" : "pass", checks, failures);
+        return failures ? 1 : 0;
+    }
 #ifdef OSVGPU_WDDM_FIXTURE
     const bool no_raster = argc == 2 && !std::strcmp(argv[1], "no-raster-bit");
     const bool absent = no_raster || (argc == 2 && !std::strcmp(argv[1], "no-output-bit"));

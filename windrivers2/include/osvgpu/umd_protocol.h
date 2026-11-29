@@ -290,6 +290,8 @@ _Static_assert(sizeof(osvgpu_umd_resource_desc) == 56,
                "UMD resource allocation ABI");
 #endif
 
+#define OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET 0x00000200u
+
 typedef struct osvgpu_umd_adapter_info {
     uint32_t magic;
     uint32_t version;

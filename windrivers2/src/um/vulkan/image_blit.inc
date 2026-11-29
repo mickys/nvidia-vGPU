@@ -238,7 +238,7 @@ static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command,
             // are complete before the GPU is asked to read them.
             MemoryBarrier();
             bool resample_ok = false;
-            if (source_image->graphics_id) {
+            if (linear_graphics_attachment(source_image)) {
                 VkImageBlit slice = region;
                 slice.srcSubresource.baseArrayLayer = 0;
                 const NTSTATUS status = read_color_attachment(device, source_image,

@@ -95,8 +95,11 @@ static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
         return false;
     const auto &attachment = pass->attachments[0];
     const auto &subpass = pass->subpasses[0];
-    return color_attachment_format(attachment.format) &&
-        attachment.samples == VK_SAMPLE_COUNT_1_BIT && subpass.color_count == 1 &&
+    const auto *transfer = pass->owner->transfer;
+    const bool format = color_attachment_format(attachment.format) ||
+        (!depth && transfer && transfer->backend.optimal_rgba8_target &&
+            optimal_rgba8_target_format(attachment.format));
+    return format && attachment.samples == VK_SAMPLE_COUNT_1_BIT && subpass.color_count == 1 &&
         subpass.colors[0].attachment == 0 && !subpass.input_count &&
         (!subpass.resolves || subpass.resolves[0].attachment == VK_ATTACHMENT_UNUSED) &&
         (depth ? subpass.depth_stencil && subpass.depth_stencil->attachment == 1 &&

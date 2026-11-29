@@ -90,6 +90,8 @@ static std::vector<std::pair<D3DKMT_HANDLE, uint32_t>> targets;
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 { const_cast<D3DKMT_OPENADAPTERFROMLUID *>(args)->hAdapter = 0x11; return STATUS_SUCCESS; }
+static bool optimal_target_profile;
+static bool optimal_target_bit;
 static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 {
     if (args->PrivateDriverDataSize != sizeof(osvgpu_umd_adapter_info))
@@ -114,6 +116,11 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
             OSVGPU_UMD_FEATURE2_D16_READBACK | OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING |
             OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING : 0u);
     info->features3 = d24s8_bit ? OSVGPU_UMD_FEATURE3_D24S8 : 0u;
+    if (optimal_target_profile)
+        info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
+            OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS;
+    if (optimal_target_bit)
+        info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -356,6 +363,11 @@ static void create_instance(const char *loader, const char *icd, bool properties
     if (icd) {
         HMODULE module_icd = LoadLibraryA(icd);
         NEED(module_icd);
+#ifdef OSVGPU_OUTPUT_STATE_TEST
+        char path[MAX_PATH]{};
+        NEED(GetModuleFileNameA(module_icd, path, MAX_PATH));
+        std::printf("icd=%s\n", path);
+#endif
         driver.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddrLUNARG>(
             reinterpret_cast<void *>(GetProcAddress(module_icd, "vk_icdGetInstanceProcAddr")));
         NEED(driver.pfnGetInstanceProcAddr);
@@ -1181,19 +1193,21 @@ static void check_layered_storage(bool view_local, [[maybe_unused]] bool mainten
 }
 #endif
 
-static void create_resources()
+static void create_resources(VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
+    VkImageTiling tiling = VK_IMAGE_TILING_LINEAR, VkDeviceSize max_bytes = VK_WHOLE_SIZE)
 {
     VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image_info.imageType = VK_IMAGE_TYPE_2D;
-    image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image_info.format = format;
     image_info.extent = {extent, extent, 1};
     image_info.mipLevels = image_info.arrayLayers = 1;
     image_info.samples = VK_SAMPLE_COUNT_1_BIT;
-    image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    image_info.tiling = tiling;
     image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     NEED(p_vkCreateImage(device, &image_info, nullptr, &image) == VK_SUCCESS);
     VkMemoryRequirements requirements;
     p_vkGetImageMemoryRequirements(device, image, &requirements);
+    NEED(requirements.size <= max_bytes);
     image_memory = allocate(requirements);
     NEED(p_vkBindImageMemory(device, image, image_memory, 0) == VK_SUCCESS);
     VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};

@@ -4435,6 +4435,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_INTERNAL_SPIRV_MIP_CHAINS &&
             (info->reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED))
             info->features3 |= OSVGPU_UMD_FEATURE3_SPIRV_MIP_CHAINS;
+        if (OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED)
+            info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
@@ -7686,6 +7688,8 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                                    !osvgpu_bgrx8_format(desc->format)))) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
            (osvgpu_color_texel_bytes(desc->format) ||
+            (OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED && osvgpu_rgba8_is_srgb(desc->format) &&
+             osvgpu_umd_mip_count(desc->flags) == 1) ||
             (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR && (desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
                 (OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS && osvgpu_optimal_color_texel_bytes(desc->format)))))) ||
           ((!desc->flags || (OSVGPU_INTERNAL_TILED_RGBA32_1D &&
@@ -9484,7 +9488,9 @@ static BOOLEAN osvgpu_wddm_copy_optimal_view(const osvgpu_wddm_allocation *a,
     if (!a || a->magic != OSVGPU_WDDM_ALLOCATION_MAGIC || a->is_primary ||
         a->is_standard || !a->backing_mdl || !a->backing_system_address ||
         !a->gpu_virtual_address ||
-        !osvgpu_optimal_color_texel_bytes(a->desc.format) ||
+        (!osvgpu_optimal_color_texel_bytes(a->desc.format) &&
+         !(OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED &&
+           OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(a->desc.format)))) ||
         (!OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS &&
          a->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
          a->desc.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) ||

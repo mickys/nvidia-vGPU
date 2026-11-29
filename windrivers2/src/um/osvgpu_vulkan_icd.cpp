@@ -4613,6 +4613,9 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
         if (optimal_image_usage(physical, format) & VK_IMAGE_USAGE_SAMPLED_BIT)
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if (physical_optimal_rgba8_target(physical, format))
+            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         if (physical_graphics_enabled(physical) && physical_transfer_capabilities(physical,
                 OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
@@ -4678,20 +4681,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out)
 {
     *out = {};
+    // main's 1x/4x RGBA8 colour attachment keeps its usages; it is reported below.
+    const bool msaa_peer = format == VK_FORMAT_R8G8B8A8_UNORM && type == VK_IMAGE_TYPE_2D && !flags &&
+        tiling == VK_IMAGE_TILING_OPTIMAL && !(usage & ~osvgpu_msaa_color_usage) && physical_rgba8_msaa4(physical);
+    const bool target = !msaa_peer && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        physical_optimal_rgba8_target(physical, format);
+    const auto allowed_optimal = target ?
+        optimal_color_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
+        optimal_image_usage(physical, format);
     if (optimal_color_storage_format(format) && type == VK_IMAGE_TYPE_2D &&
         tiling == VK_IMAGE_TILING_OPTIMAL && !flags && usage &&
-        !(usage & ~(optimal_image_usage(physical, format) | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        // Storage images are not also render targets here.
+        !(usage & ~(allowed_optimal | (target ? VkImageUsageFlags{0} : VkImageUsageFlags{VK_IMAGE_USAGE_STORAGE_BIT}))) &&
         (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
             (storage_image_format(format) && physical_storage_images(physical)) ||
             (storage_atomic_format(format) && physical_storage_image_atomics(physical))) &&
         physical_optimal_color(physical, format)) {
-        out->maxExtent = {optimal_color_max_extent(format), optimal_color_max_extent(format), 1};
+        out->maxExtent = target ? graphics_max_extent(true) :
+            VkExtent3D{optimal_color_max_extent(format), optimal_color_max_extent(format), 1};
         bool optimal_mips = false;
         if (format == VK_FORMAT_R8G8B8A8_UNORM)
-            physical_shader_queue_flags(
-        physical, false, false, false, false, false, false, false, false, nullptr, 0, false, false, nullptr,
-        nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr, &optimal_mips);
-        out->maxMipLevels = !(usage & VK_IMAGE_USAGE_STORAGE_BIT) && optimal_mips ? optimal_2d_mip_levels : 1u;
+            physical_shader_queue_flags(physical, false, false, false, false, false, false, false, false,
+                nullptr, 0, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                &optimal_mips);
+        out->maxMipLevels = !target && !(usage & VK_IMAGE_USAGE_STORAGE_BIT) && optimal_mips ? optimal_2d_mip_levels : 1u;
         out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out->maxResourceSize = OSVGPU_RESOURCE_MAX_BYTES;
@@ -10002,6 +10015,16 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
 #endif
     const bool rgba8_4x = (private_resolve || msaa_color_shape) && rgba8_shape && !info->pNext &&
         info->tiling == VK_IMAGE_TILING_OPTIMAL && info->samples == VK_SAMPLE_COUNT_4_BIT;
+    // As in the format query, that 1x/4x attachment is not also an optimal target.
+    const bool msaa_peer = msaa_color_shape && info->format == VK_FORMAT_R8G8B8A8_UNORM && !info->flags;
+    const bool optimal_target = !msaa_peer && info && info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+        (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && graphics_enabled(device) &&
+        device->transfer->backend.optimal_rgba8_target && optimal_rgba8_target_format(info->format);
+    const auto allowed_optimal = optimal_target ?
+        optimal_color_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
+        device && info ? optimal_image_usage(device, info->format) : 0;
+    const auto optimal_extent = info ? (optimal_target ? graphics_extent.width :
+        optimal_color_max_extent(info->format)) : 0;
     osvgpu_mip_layout optimal_layout{};
     const bool tiled_mips = device && device->transfer && info &&
         device->transfer->backend.optimal_mip_chains &&
@@ -10018,16 +10041,17 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     const bool optimal_color = device && device->transfer &&
         device->transfer->backend.optimal_color_copy && device->transfer->backend.copy_pitch128 &&
         info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO &&
-        (optimal_2d || optimal_cube || optimal_volume) &&
+        (optimal_target ? optimal_2d && info->mipLevels == 1 :
+         optimal_2d || optimal_cube || optimal_volume) &&
         info->tiling == VK_IMAGE_TILING_OPTIMAL &&
         info->usage &&
-        !(info->usage & ~(optimal_image_usage(device, info->format) | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        !(info->usage & ~(allowed_optimal | (optimal_target ? VkImageUsageFlags{0} : VkImageUsageFlags{VK_IMAGE_USAGE_STORAGE_BIT}))) &&
         // Storage images stay single-level 2D.
         (!(info->usage & VK_IMAGE_USAGE_STORAGE_BIT) || (optimal_2d && info->mipLevels == 1 &&
             ((device->transfer->backend.spirv_compute_storage_image && storage_image_format(info->format)) ||
              (device->transfer->backend.spirv_compute_image_atomics && storage_atomic_format(info->format))))) &&
-        info->extent.width <= (optimal_volume ? 128u : optimal_cube ? 512u : optimal_color_max_extent(info->format)) &&
-        info->extent.height <= (optimal_volume ? 128u : optimal_cube ? 512u : optimal_color_max_extent(info->format)) &&
+        info->extent.width <= (optimal_volume ? 128u : optimal_cube ? 512u : optimal_extent) &&
+        info->extent.height <= (optimal_volume ? 128u : optimal_cube ? 512u : optimal_extent) &&
         (info->mipLevels == 1 || (tiled_mips && info->mipLevels <=
             (optimal_cube ? optimal_cube_mip_levels :
              optimal_volume ? optimal_volume_mip_levels : optimal_2d_mip_levels))) &&
@@ -10152,12 +10176,13 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     image->live = true;
     if (allocator) image->allocator = *allocator;
     AcquireSRWLockExclusive(&device->sync_lock);
-    if ((rgba8 || rgba8_4x || depth_attachment) && device->next_graphics_image_id == UINT64_MAX) {
+    const bool attachment = rgba8 || rgba8_4x || depth_attachment || (optimal_color && optimal_target);
+    if (attachment && device->next_graphics_image_id == UINT64_MAX) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         free_vulkan_object(image, image->allocator);
         return VK_ERROR_TOO_MANY_OBJECTS;
     }
-    if (rgba8 || rgba8_4x || depth_attachment) image->graphics_id = ++device->next_graphics_image_id;
+    if (attachment) image->graphics_id = ++device->next_graphics_image_id;
     image->serial = ++device->descriptor_generation;
     image->next = device->images;
     device->images = image;
@@ -10539,7 +10564,8 @@ static VkResult bind_image_layer(VkDevice device, VkImage image,
         desc.height = image->extent.height;
         desc.pitch = image->optimal_color_layout.levels[0].row_bytes;
         desc.allocation_bytes = static_cast<UINT>(image->size);
-        desc.format = optimal_color_storage_format(image->format);
+        desc.format = image->graphics_id ? optimal_rgba8_target_format(image->format) :
+            optimal_color_storage_format(image->format);
         desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
             (image->optimal_color_layout.count << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
         if (image->type == VK_IMAGE_TYPE_3D) {
@@ -13167,6 +13193,11 @@ static bool valid_copy_image_layout(VkImageLayout layout)
         layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 }
 
+static bool linear_graphics_attachment(VkImage image)
+{
+    return image->graphics_id && !image->optimal_color_layout.count;
+}
+
 [[maybe_unused]] static bool valid_r8_subresource(const VkImageSubresourceLayers &subresource)
 {
     return subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
@@ -13476,7 +13507,7 @@ static bool valid_image_copy_region(VkImage source, VkImage destination,
         // The driver has no copy of multisampled storage.
         source->samples == VK_SAMPLE_COUNT_1_BIT &&
         destination->samples == VK_SAMPLE_COUNT_1_BIT &&
-        !destination->graphics_id &&
+        !linear_graphics_attachment(destination) &&
         region.srcSubresource.layerCount == region.dstSubresource.layerCount &&
         valid_image_transfer_region(source, region.srcSubresource, region.srcOffset, region.extent) &&
         valid_image_transfer_region(destination, region.dstSubresource, region.dstOffset, region.extent) &&
@@ -13621,7 +13652,7 @@ static void record_blit_image(VkCommandBuffer command_buffer,
                     !command_buffer->owner->transfer->backend.optimal_color_sampled))) ||
         source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
         !source->live || !destination->live || !transfer_texel_bytes(source) ||
-        !transfer_texel_bytes(destination) || destination->graphics_id ||
+        !transfer_texel_bytes(destination) || linear_graphics_attachment(destination) ||
         source->samples != VK_SAMPLE_COUNT_1_BIT ||
         destination->samples != VK_SAMPLE_COUNT_1_BIT ||
         optimal_numeric_class(source->format) != optimal_numeric_class(destination->format) ||
@@ -13898,7 +13929,7 @@ static void record_clear_color_image(VkCommandBuffer command_buffer,
     if (!command_buffer_recording(command_buffer) || !image || !color || !range_count ||
         !ranges || image->owner != command_buffer->owner || !image->live ||
         !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
-        !transfer_texel_bytes(image) || image->graphics_id || image->array_layers > 1 ||
+        !transfer_texel_bytes(image) || linear_graphics_attachment(image) || image->array_layers > 1 ||
         (image->type != VK_IMAGE_TYPE_1D && image->type != VK_IMAGE_TYPE_2D) ||
         !valid_copy_image_layout(layout) ||
         range_count > SIZE_MAX / sizeof(VkImageSubresourceRange)) {
@@ -15026,7 +15057,7 @@ static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *co
     VkBuffer buffer = to_image ? command->source : command->destination;
     if (!linear || !linear->allocation || !buffer || !buffer->allocation)
         return STATUS_INVALID_HANDLE;
-    if (command->image->graphics_id) {
+    if (linear_graphics_attachment(command->image)) {
         if (to_image || !buffer->memory || !buffer->memory->backing)
             return STATUS_INVALID_PARAMETER;
         auto *destination = static_cast<uint8_t *>(buffer->memory->backing) + buffer->memory_offset;
@@ -15086,7 +15117,7 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
     if (!source || !destination || !source->allocation || !destination->allocation)
         return STATUS_INVALID_HANDLE;
     const VkDeviceSize texel = transfer_texel_bytes(source_image);
-    if (source_image->graphics_id) {
+    if (linear_graphics_attachment(source_image)) {
         // A color attachment is only readable through a CPU lock, so these
         // rows are written by the CPU, into the destination's host memory.
         if (!destination_image->memory || !destination_image->memory->backing)
@@ -15560,6 +15591,8 @@ static NTSTATUS submit_graphics_view(VkDevice device, osvgpu_submission &submiss
             continue;
         }
 #endif
+        const bool output = command->draw_uses_output ||
+            (pipeline && image->optimal_color_layout.count);
         status = osvgpu_submit_wddm_spirv_render_pass(device->transfer->backend,
             transfer_calls(), packet, color->allocation,
             pipeline ? pipeline->graphics_storage[program_offset]->allocation : 0,
@@ -15568,9 +15601,8 @@ static NTSTATUS submit_graphics_view(VkDevice device, osvgpu_submission &submiss
             packet.draw.state.vertex_count && command->draw_indices ? command->draw_indices->allocation : 0,
             command->draw_index, attachment_work,
             uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr,
-            command->draw_uses_raster || command->draw_uses_output ?
-                &command->draw_raster : nullptr,
-            command->draw_uses_output ? &command->draw_output : nullptr,
+            command->draw_uses_raster || output ? &command->draw_raster : nullptr,
+            output ? &command->draw_output : nullptr,
             instance, uniform ? uniform->draw_ids : 0,
             uniform && uniform->textures.texture_count ? &uniform->textures : nullptr);
         fprintf(stderr, "osvgpu graphics: draw NTSTATUS=0x%08lx\n",
@@ -16944,7 +16976,7 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             auto *plan = image && image->owner == device && image->live ? submission_layout(submission, image) : nullptr;
             if (image && image->owner == device && image->live && !plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (!image || image->owner != device || !image->live ||
-                !transfer_texel_bytes(image) || image->graphics_id ||
+                !transfer_texel_bytes(image) || linear_graphics_attachment(image) ||
                 (image->type != VK_IMAGE_TYPE_1D && image->type != VK_IMAGE_TYPE_2D) ||
                 !image->storage || !image->storage->live || image->storage->destroy_requested ||
                 !image->storage->allocation || !image->memory || image->memory->freed || !plan ||

@@ -1059,10 +1059,12 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
                  framebuffer->height != info.renderArea.extent.height))) return VK_NULL_HANDLE;
         const auto view = find_live_image_view(device, framebuffer->attachments[0]);
         if (!view || (view->type != VK_IMAGE_VIEW_TYPE_2D &&
-            (!mask || view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY))) return VK_NULL_HANDLE;
+            (!mask || view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY)) || view->format != attachment.format)
+            return VK_NULL_HANDLE;
         if (mask && mask >= (1u << view->range.layerCount)) return VK_NULL_HANDLE;
         auto image = view->image;
-        if (view->format != attachment.format || !image->live || image->destroy_requested || !image->graphics_id ||
+        if (depth && image->optimal_color_layout.count) return VK_NULL_HANDLE;
+        if (!image->live || image->destroy_requested || !image->graphics_id ||
             !(view->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
             framebuffer->width > image->extent.width ||
             framebuffer->height > image->extent.height ||

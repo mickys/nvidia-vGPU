@@ -76,6 +76,7 @@ def main():
 #include <wchar.h>
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/shader.h"
+#include "osvgpu/spirv_graphics.h"
 #include "osvgpu/wire.h"
 
 typedef uint32_t ULONG, UINT, BOOLEAN;

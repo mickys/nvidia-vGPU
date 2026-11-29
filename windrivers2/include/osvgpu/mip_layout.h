@@ -311,6 +311,8 @@ static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
         (format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM && count < 2) ||
         (osvgpu_color_is_offscreen_float(format) && count != 1))
         return -1;
+    if (osvgpu_rgba8_is_srgb(format) && count == 1)
+        format = osvgpu_rgba8_storage_format(format);
     return osvgpu_one_gob_mip_layout_make(osvgpu_color_texel_bytes(format), width, height,
         count, out);
 }

@@ -186,6 +186,7 @@ OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS ?= 0
 OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?= 0
 OSVGPU_INTERNAL_FULL_CUBE_BACKING ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED ?= 0
+OSVGPU_INTERNAL_VULKAN_OPTIMAL_RGBA8_TARGET ?= 0
 OSVGPU_INTERNAL_D16_UPLOAD ?= 0
 OSVGPU_INTERNAL_D16_READBACK ?= 0
 OSVGPU_INTERNAL_D16_MSAA4 ?= 0
@@ -240,6 +241,7 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_FULL_CUBE_BACKING
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED
 OSVGPU_INTERNAL_SPIRV_MIP_CHAINS ?= 0
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_MIP_CHAINS
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_OPTIMAL_RGBA8_TARGET
 override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_SPIRV_SUBMIT \
 	OSVGPU_ENABLE_D3D10_CLEAR OSVGPU_INTERNAL_RGBA8_4X \
@@ -1485,7 +1487,9 @@ $(BUILD)/test_vulkan_depth_clip_control.exe: tests/test_vulkan_depth_clip_contro
 
 $(BUILD)/output_draw.o $(BUILD)/output_wire.o: $(BUILD)/output_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
 	@mkdir -p "$(@D)"
-	$(WINCC) -std=c11 -O2 -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 -c -o "$@" "$<"
+	$(WINCC) -std=c11 -O2 -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 \
+      -DOSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR=1 -DOSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS=1 \
+      -DOSVGPU_INTERNAL_VULKAN_OPTIMAL_RGBA8_TARGET=1 -c -o "$@" "$<"
 
 $(BUILD)/test_vulkan_output_state_fixture.exe: tests/test_vulkan_output_state.cpp tests/test_vulkan_raster_state.cpp $(BUILD)/output_draw.o $(BUILD)/output_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"

@@ -65,6 +65,27 @@ static uint32_t optimal_color_storage_format(VkFormat format)
     }
 }
 
+// The typed allocation format selects the C997 target and byte order.
+static uint32_t optimal_rgba8_target_format(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_R8G8B8A8_UNORM: return OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_R8G8B8A8_SRGB: return OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
+    case VK_FORMAT_B8G8R8A8_UNORM: return OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_SRGB: return OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
+    default: return 0;
+    }
+}
+
+static bool physical_optimal_rgba8_target(VkPhysicalDevice physical, VkFormat format)
+{
+    return optimal_rgba8_target_format(format) &&
+        physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE,
+            OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET);
+}
+
 static bool baseline_optimal_color(VkFormat format)
 {
     return format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;

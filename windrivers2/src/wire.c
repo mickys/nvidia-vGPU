@@ -2038,9 +2038,10 @@ int osvgpu_encode_c997_linear_color_clear(
         osvgpu_color_target_format(format), 4, 0, 0, height, rgba, push, capacity, written);
 }
 
-int osvgpu_encode_c997_tiled_color_clear(
+int osvgpu_encode_c997_tiled_color_clear_rect(
     uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
-    uint32_t bytes, uint32_t format, const uint32_t rgba[4], uint32_t *push,
+    uint32_t bytes, uint32_t format, const int32_t rect[4],
+    const uint32_t rgba[4], uint32_t *push,
     size_t capacity, size_t *written)
 {
     struct osvgpu_mip_layout layout;
@@ -2051,9 +2052,18 @@ int osvgpu_encode_c997_tiled_color_clear(
         bytes > OSVGPU_RESOURCE_MAX_BYTES || gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - gpu_va)
         return OSVGPU_ERR_RANGE;
-    return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
+    return encode_color_clear_rect(gpu_va, pitch, width, height,
         osvgpu_color_target_format(format), layout.texel_bytes,
-        layout.bytes, 0, height, rgba, push, capacity, written);
+        layout.bytes, 0, height, rect, rgba, push, capacity, written);
+}
+
+int osvgpu_encode_c997_tiled_color_clear(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t bytes, uint32_t format, const uint32_t rgba[4], uint32_t *push,
+    size_t capacity, size_t *written)
+{
+    return osvgpu_encode_c997_tiled_color_clear_rect(gpu_va, pitch, width, height,
+        bytes, format, NULL, rgba, push, capacity, written);
 }
 
 int osvgpu_encode_c997_rgba8_4x_clear_rect(
