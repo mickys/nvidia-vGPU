@@ -1,3 +1,7 @@
+## Vulkan · instanced D16 depth draws native (c03)
+
+Code commit `c6c031d6`. Instanced draws with firstInstance and instance-rate fetch now also work into a D16 depth attachment, with depth write enabled or read-only, on direct, indexed and indirect draws. The draw runner's D16 format-feature check now accepts TRANSFER_SRC, which the driver reports whenever D16 readback is offered; main's stricter check would have rejected the 0xc200 those profiles report. Independent review approved native passes on signed trial driver 2026.11.28.13049 on round child c03. The four draw rows keep their native pass and gain this scope, original packet path only. See evidence.html#vulkan-depth-first-instance-native-c6c031d6.
+
 ## Vulkan · firstInstance and instance-rate fetch on the draw commands native (c03)
 
 Code commit `41ce3fd8`. The draw commands honour firstInstance and instance-rate vertex fetch on the graphics and depth packet path: direct, indexed and indirect draws place InstanceIndex from firstInstance (up to 134217728) and fetch per-instance attributes from it, including the indirect firstInstance field. The internal input-attachment path refuses these combinations explicitly. Independent review approved native passes on signed trial driver 2026.11.28.13049 on round child c03. The four draw rows keep their native pass and gain this scope. See evidence.html#vulkan-first-instance-native-41ce3fd8.
