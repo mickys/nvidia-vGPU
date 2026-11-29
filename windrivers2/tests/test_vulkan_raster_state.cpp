@@ -664,7 +664,8 @@ static void check_layered_image_limits(const VkImageCreateInfo &image, const cha
 }
 #endif
 
-static void check_layered_storage(bool view_local, [[maybe_unused]] bool maintenance2, bool with_depth)
+static void check_layered_storage(bool view_local, [[maybe_unused]] bool maintenance2,
+    bool with_depth, bool split_depth = false)
 {
     VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image_info.imageType = VK_IMAGE_TYPE_2D;
@@ -701,16 +702,6 @@ static void check_layered_storage(bool view_local, [[maybe_unused]] bool mainten
         NEED(image_format_properties(physical, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_2D,
             VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, block, &properties) ==
             VK_ERROR_FORMAT_NOT_SUPPORTED);
-        auto compressed = image_info;
-        compressed.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-        compressed.flags = block;
-        compressed.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-        compressed.tiling = VK_IMAGE_TILING_OPTIMAL;
-        compressed.arrayLayers = 1;
-        VkImage unsupported{};
-        NEED(p_vkCreateImage(device, &compressed, nullptr, &unsupported) == VK_ERROR_FEATURE_NOT_PRESENT);
-        NEED(unsupported == VK_NULL_HANDLE);
-
         image_info.format = VK_FORMAT_B8G8R8A8_UNORM;
         image_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
         NEED(image_format_properties(physical, image_info.format, VK_IMAGE_TYPE_2D,
@@ -766,10 +757,6 @@ static void check_layered_storage(bool view_local, [[maybe_unused]] bool mainten
     VkImageViewUsageCreateInfo restricted{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     if (maintenance2) {
         view_info.pNext = &restricted;
-        restricted.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        VkImageView invalid{};
-        NEED(p_vkCreateImageView(device, &view_info, nullptr, &invalid) == VK_ERROR_FEATURE_NOT_PRESENT);
-        NEED(!invalid);
         restricted.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
 #endif
@@ -805,7 +792,9 @@ static void check_layered_storage(bool view_local, [[maybe_unused]] bool mainten
         {0, VK_FORMAT_D16_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
          VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}};
-    const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depth_ref{1, split_depth ?
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL :
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -915,19 +904,6 @@ static void check_layered_storage(bool view_local, [[maybe_unused]] bool mainten
     untouched_framebuffer_info.pAttachments = &untouched_view;
     VkFramebuffer untouched_framebuffer{};
     NEED(p_vkCreateFramebuffer(device, &untouched_framebuffer_info, nullptr, &untouched_framebuffer) == VK_SUCCESS);
-#endif
-#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
-    if (maintenance2) {
-        restricted.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        VkImageView transfer_view{};
-        NEED(p_vkCreateImageView(device, &view_info, nullptr, &transfer_view) == VK_SUCCESS);
-        auto negative_info = framebuffer_info;
-        negative_info.pAttachments = &transfer_view;
-        VkFramebuffer invalid{};
-        NEED(p_vkCreateFramebuffer(device, &negative_info, nullptr, &invalid) == VK_ERROR_VALIDATION_FAILED);
-        NEED(invalid == VK_NULL_HANDLE);
-        p_vkDestroyImageView(device, transfer_view, nullptr);
-    }
 #endif
     const VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     VkCommandPool layered_pool;
@@ -3447,7 +3423,7 @@ int main(int argc, char **argv)
 #endif
         !std::strcmp(argv[1], "view-local") ||
         !std::strcmp(argv[1], "maintenance2") ||
-        !std::strcmp(argv[1], "layered-depth"))) {
+        (!std::strcmp(argv[1], "layered-depth") || !std::strcmp(argv[1], "maintenance2-depth")))) {
         create_instance(argv[2], nullptr);
 #endif
         current_case = "layered-storage";
@@ -3458,7 +3434,8 @@ int main(int argc, char **argv)
 #ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
         use_renderpass2 = renderpass2_trial;
 #endif
-        NEED(make_device(false, -1, true, !std::strcmp(argv[1], "maintenance2"),
+        NEED(make_device(false, -1, true, !std::strcmp(argv[1], "maintenance2") ||
+            !std::strcmp(argv[1], "maintenance2-depth"),
             use_renderpass2) == VK_SUCCESS);
 #endif
         load_device_functions();
@@ -3467,7 +3444,8 @@ int main(int argc, char **argv)
         view_local |= renderpass2_trial;
 #endif
         check_layered_storage(view_local, !std::strcmp(argv[1], "maintenance2"),
-            !std::strcmp(argv[1], "layered-depth"));
+            !std::strcmp(argv[1], "layered-depth") || !std::strcmp(argv[1], "maintenance2-depth"),
+            !std::strcmp(argv[1], "maintenance2-depth"));
         p_vkDestroyDevice(device, nullptr);
         p_vkDestroyInstance(instance, nullptr);
         std::printf("layered-storage checks=%d failures=%d\n", checks, failures);

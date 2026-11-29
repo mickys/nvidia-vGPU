@@ -134,7 +134,7 @@ static VkSubpassDependency readback_dependency(uint32_t subpass)
 
 static multi_pass make_multi_pass(const std::vector<uint32_t> &colors, uint32_t count,
     const std::vector<attachment_use> &uses, VkPipelineLayout input_layout = VK_NULL_HANDLE,
-    uint32_t input_count = 1)
+    uint32_t input_count = 1, bool maintenance2 = false)
 {
     multi_pass out;
     out.colors = colors;
@@ -228,6 +228,16 @@ static multi_pass make_multi_pass(const std::vector<uint32_t> &colors, uint32_t 
             }
     }
     VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    std::vector<VkInputAttachmentAspectReference> aspects;
+    VkRenderPassInputAttachmentAspectCreateInfo aspect_info{
+        VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO};
+    if (maintenance2) {
+        for (uint32_t slot = 0; slot < input_count; ++slot)
+            aspects.push_back({subpass_count - 1, slot, VK_IMAGE_ASPECT_COLOR_BIT});
+        aspect_info.aspectReferenceCount = input_count;
+        aspect_info.pAspectReferences = aspects.data();
+        info.pNext = &aspect_info;
+    }
     info.attachmentCount = count;
     info.pAttachments = descriptions.data();
     info.subpassCount = subpass_count;
@@ -709,7 +719,7 @@ static void execute(const std::vector<VkCommandBuffer> &list)
 { p_vkCmdExecuteCommands(command, static_cast<uint32_t>(list.size()), list.data()); }
 
 #if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && !defined(OSVGPU_WDDM_FIXTURE)
-static void input_attachment_case(bool secondary, uint32_t input_count)
+static void input_attachment_case(bool secondary, uint32_t input_count, bool maintenance2)
 {
     current_case = "input-attachment";
     VkDescriptorSetLayoutBinding bindings[4]{};
@@ -734,9 +744,22 @@ static void input_attachment_case(bool secondary, uint32_t input_count)
     VkDescriptorSet set{};
     NEED(p_vkAllocateDescriptorSets(device, &allocate, &set) == VK_SUCCESS);
     VkDescriptorImageInfo sources[4]{};
+    VkImageView restricted_views[4]{};
     VkWriteDescriptorSet writes[4]{};
     for (uint32_t i = 0; i < input_count; ++i) {
-        sources[i] = {VK_NULL_HANDLE, targets_[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkImageView view = targets_[i].view;
+        if (maintenance2) {
+            const VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                nullptr, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT};
+            VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage};
+            info.image = targets_[i].image;
+            info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            info.format = VK_FORMAT_R8G8B8A8_UNORM;
+            info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, targets_[i].layer, 1};
+            NEED(p_vkCreateImageView(device, &info, nullptr, &restricted_views[i]) == VK_SUCCESS);
+            view = restricted_views[i];
+        }
+        sources[i] = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
             bindings[i].binding, 0, 1, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, &sources[i], nullptr, nullptr};
     }
@@ -773,7 +796,7 @@ static void input_attachment_case(bool secondary, uint32_t input_count)
     }
     pictures.push_back(expected);
     auto passes = make_multi_pass(colors, input_count + 1,
-        std::vector<attachment_use>(input_count + 1), input_layout, input_count);
+        std::vector<attachment_use>(input_count + 1), input_layout, input_count, maintenance2);
     run_subpass_case({input_count == 4 ? "four-input-attachments" : "input-attachment-previous-color", &passes,
         [&](const multi_pass &item) {
             for (uint32_t i = 0; i < input_count; ++i) {
@@ -796,6 +819,8 @@ static void input_attachment_case(bool secondary, uint32_t input_count)
     destroy_multi_pass(passes);
     p_vkDestroyPipeline(device, plain, nullptr);
     p_vkDestroyDescriptorPool(device, pool, nullptr);
+    for (auto view : restricted_views)
+        if (view) p_vkDestroyImageView(device, view, nullptr);
     p_vkDestroyPipelineLayout(device, input_layout, nullptr);
     p_vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
 }
@@ -1566,10 +1591,15 @@ int main(int argc, char **argv)
         return 2;
     }
     bool input_case = false;
+#if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+    const bool maintenance2 = argc == 3 && !std::strcmp(argv[2], "--maintenance2-input");
+#else
+    [[maybe_unused]] constexpr bool maintenance2 = false;
+#endif
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     const bool layered_input = argc == 3 && !std::strcmp(argv[2], "--layered-input-attachment");
     const bool four_inputs = argc == 3 && !std::strcmp(argv[2], "--four-input-attachments");
-    input_case = four_inputs || layered_input || (argc == 3 && !std::strcmp(argv[2], "--input-attachment"));
+    input_case = maintenance2 || four_inputs || layered_input || (argc == 3 && !std::strcmp(argv[2], "--input-attachment"));
 #endif
     create_instance(argv[1], argc == 3 && !input_case ? argv[2] : nullptr);
     VkPhysicalDeviceProperties properties;
@@ -1589,7 +1619,22 @@ int main(int argc, char **argv)
     if (layered_input) NEED(properties.limits.maxImageArrayLayers >= 6);
 #endif
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+    if (maintenance2) {
+        auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
+            gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
+        NEED(properties2);
+        VkPhysicalDevicePointClippingProperties clipping{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES};
+        clipping.pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY;
+        VkPhysicalDeviceProperties2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &clipping};
+        properties2(physical, &queried);
+        NEED(clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES);
+    }
+    NEED(make_device(false, -1, false, maintenance2) == VK_SUCCESS);
+#else
     NEED(make_device(false, -1) == VK_SUCCESS);
+#endif
     load_device_functions();
 #define LOAD(name) load_one(p_##name, #name);
     SUBPASS_FUNCTIONS(LOAD)
@@ -1602,7 +1647,7 @@ int main(int argc, char **argv)
         create_targets(input_count, layered_input);
         if (layered_input) std::printf("input base layer=%u output base layer=%u\n",
             targets_[0].layer, targets_[1].layer);
-        input_attachment_case(layered_input, input_count);
+        input_attachment_case(layered_input, input_count, maintenance2);
         if (four_inputs) four_color_case();
         destroy_targets();
         destroy_resources();

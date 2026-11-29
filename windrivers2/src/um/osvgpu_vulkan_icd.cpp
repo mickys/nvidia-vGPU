@@ -544,6 +544,7 @@ struct VkRecordedCommand {
     // a scratch attachment first).
     bool resolve_subpass, resolve_staged;
     bool draw_depth_layout, draw_depth_clear;
+    VkImageLayout draw_depth_reference_layout;
     uint32_t draw_depth_value, draw_stencil_value, draw_depth_aspects;
     VkBuffer draw_indices;
     osvgpu_spirv_index_binding draw_index;
@@ -1151,7 +1152,7 @@ struct VkCommandBuffer_T {
     // The WDDM graphics path (vulkan/spirv_graphics.inc).
     uint64_t graphics_target, graphics_framebuffer, graphics_depth;
     uint32_t graphics_view_mask, graphics_base_layer, graphics_depth_base_layer;
-    VkImageLayout graphics_depth_final_layout;
+    VkImageLayout graphics_depth_final_layout, graphics_depth_reference_layout;
     // The 4x colour profile of the active render pass, and its resolve
     // attachment, if any.
     bool graphics_msaa4;
@@ -1259,6 +1260,9 @@ struct VkDevice_T {
     bool validation_cache_enabled;
     bool maintenance1_enabled;
     bool dedicated_allocation_enabled;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    bool maintenance2_enabled;
+#endif
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
     bool multiview_enabled;
 #endif
@@ -4449,12 +4453,49 @@ static constexpr VkImageUsageFlags d16_usage =
     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+static bool physical_maintenance2_supported(VkPhysicalDevice physical)
+{
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    return physical_graphics_enabled(physical, false, true, true, true);
+#else
+    (void)physical;
+    return false;
+#endif
+}
+
+static bool maintenance2_device_enabled(VkDevice device)
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    return device != nullptr;
+#else
+    return device && (device->maintenance2_enabled || osvgpu_device_api_version >= VK_API_VERSION_1_1);
+#endif
+}
+
 static bool rgba8_extended_attachment(VkFormat format, VkImageCreateFlags flags)
 {
     return format == VK_FORMAT_B8G8R8A8_UNORM &&
         flags == (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
 }
 #endif
+
+static bool d16_depth_read_only(VkImageLayout layout)
+{
+    return layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+        layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+}
+
+static bool d16_render_layout([[maybe_unused]] VkDevice device, VkImageLayout layout)
+{
+    if (layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) return true;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    return maintenance2_device_enabled(device) &&
+        (d16_depth_read_only(layout) ||
+         layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL);
+#else
+    return false;
+#endif
+}
 
 static bool physical_output_enabled(VkPhysicalDevice physical); // vulkan/output_state.inc
 static bool physical_blit_supported(VkPhysicalDevice physical); // vulkan/image_blit.inc
@@ -4573,7 +4614,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     // RGBA8 is a linear transfer image.
     bool rgba8_attachment = format == VK_FORMAT_R8G8B8A8_UNORM && !flags;
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
-    rgba8_attachment |= rgba8_extended_attachment(format, flags);
+    rgba8_attachment |= physical_maintenance2_supported(physical) && rgba8_extended_attachment(format, flags);
 #endif
     const bool rgba_color = rgba8_attachment &&
         tiling == VK_IMAGE_TILING_LINEAR && !(usage & ~rgba8_usage) &&
@@ -4831,6 +4872,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, VK_KHR_MULTIVIEW_EXTENSION_NAME);
         entry.specVersion = VK_KHR_MULTIVIEW_SPEC_VERSION;
+        list(entry);
+    }
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (physical_maintenance2_supported(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_MAINTENANCE_2_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_MAINTENANCE_2_SPEC_VERSION;
         list(entry);
     }
 #endif
@@ -9664,7 +9713,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
             VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     bool rgba8_attachment = info && info->format == VK_FORMAT_R8G8B8A8_UNORM && !info->flags;
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
-    rgba8_attachment |= info && !private_resolve &&
+    rgba8_attachment |= info && !private_resolve && maintenance2_device_enabled(device) &&
         (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
         rgba8_extended_attachment(info->format, info->flags);
 #endif
@@ -9876,7 +9925,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     const VkImageViewUsageCreateInfo *usage_info = nullptr;
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
     if (walk_create_info_chain(info->pNext, [&](const VkBaseInStructure &node) {
-            if (node.sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
+            if (node.sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO && maintenance2_device_enabled(device)) {
                 if (usage_info) return VK_ERROR_VALIDATION_FAILED;
                 usage_info = reinterpret_cast<const VkImageViewUsageCreateInfo *>(&node);
             }
@@ -13612,7 +13661,7 @@ static bool valid_image_layout(VkImage image, VkImageLayout layout, bool new_lay
         return true;
 #endif
     if (image->format == VK_FORMAT_D16_UNORM || image->format == VK_FORMAT_D24_UNORM_S8_UINT) {
-        if (layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+        if (d16_render_layout(image->owner, layout) ||
             layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
             return (image->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
         if (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
@@ -16137,13 +16186,15 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     auto *planned_depth = submission_layout(submission, depth,
                         target.draw_depth_base_layer + view);
                     if (!planned_depth) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                    const auto required = command->draw_depth_layout ? command->draw_old_layout :
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    const auto required = command->draw_depth_layout ? command->draw_old_layout : target.draw_depth_reference_layout;
                     if (required != VK_IMAGE_LAYOUT_UNDEFINED && planned_depth->layout != required)
                         return VK_ERROR_INITIALIZATION_FAILED;
                     if (command->draw_depth_layout) planned_depth->layout = command->draw_new_layout;
                 }
                 if (command->draw_depth_layout) continue;
+                if (d16_depth_read_only(target.draw_depth_reference_layout) &&
+                    (command->draw_depth_write || command->draw_depth_clear))
+                    return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (uint32_t view = 0; view < osvgpu_color_attachment_layers; ++view) {
                 if (!(mask & (1u << view))) continue;
@@ -17015,6 +17066,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     }
     bool maintenance1_enabled = false;
     bool memory_budget_enabled = false, dedicated_allocation_enabled = false;
+#if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
+    bool maintenance2_enabled = false;
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
     bool multiview_extension = false;
     bool multiview_requested = false;
@@ -17273,6 +17327,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
             enabled = &maintenance1_enabled;
+#if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
+        else if (!std::strcmp(extension, VK_KHR_MAINTENANCE_2_EXTENSION_NAME)) {
+            if (!physical_maintenance2_supported(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            enabled = &maintenance2_enabled;
+        }
+#endif
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
             enabled = &maintenance3_enabled;
         else if (!std::strcmp(extension, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME))
@@ -17509,6 +17569,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
     device->dedicated_allocation_enabled = dedicated_allocation_enabled;
+#if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
+    device->maintenance2_enabled = maintenance2_enabled;
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
     device->multiview_enabled = multiview_requested;
 #endif
@@ -17778,8 +17841,11 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
         }
 #endif
 #ifdef _WIN32
-        if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
-            chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES) {
+        if ((osvgpu_device_api_version >= VK_API_VERSION_1_1
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+                || physical_maintenance2_supported(device)
+#endif
+            ) && chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES) {
             reinterpret_cast<VkPhysicalDevicePointClippingProperties *>(chain)
                 ->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
             continue;

@@ -256,7 +256,8 @@ static VkResult create_render_pass_object(VkDevice device,
     const VkRenderPassInputAttachmentAspectCreateInfo *legacy_aspects = nullptr;
     if (walk_create_info_chain(info->pNext, [&](const VkBaseInStructure &node) {
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
-            if (node.sType == VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO) {
+            if (node.sType == VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO &&
+                maintenance2_device_enabled(device)) {
                 if (legacy_aspects || input_aspects) return VK_ERROR_VALIDATION_FAILED;
                 legacy_aspects = reinterpret_cast<const VkRenderPassInputAttachmentAspectCreateInfo *>(&node);
             }

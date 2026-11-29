@@ -918,7 +918,8 @@ static VkImage msaa4_pass_target(VkDevice device, const VkRenderPassBeginInfo &i
 static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &info,
     uint64_t &framebuffer_id, VkAttachmentDescription &attachment, bool attachment_work,
     VkImage &depth_image, VkAttachmentDescription &depth_attachment,
-    uint32_t &view_mask, uint32_t &base_layer, uint32_t &depth_base_layer)
+    uint32_t &view_mask, uint32_t &base_layer, uint32_t &depth_base_layer,
+    VkImageLayout &depth_reference_layout)
 {
     auto pass = find_render_pass(device, info.renderPass);
     const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
@@ -928,7 +929,7 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
     const uint32_t mask = pass->subpasses[0].view_mask;
     if (mask && !attachment_work) return VK_NULL_HANDLE;
     if (depth) {
-        const auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depth_reference_layout = pass->subpasses[0].depth_stencil->layout;
         depth_attachment = pass->attachments[1];
         if ((depth_attachment.format == VK_FORMAT_D24_UNORM_S8_UINT &&
                 !device->transfer->backend.d24s8) || depth_attachment.flags ||
@@ -940,16 +941,18 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
             (depth_attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
              depth_attachment.initialLayout != VK_IMAGE_LAYOUT_GENERAL &&
              depth_attachment.initialLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
-             depth_attachment.initialLayout != layout) ||
+             !d16_render_layout(device, depth_attachment.initialLayout)) ||
             (depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
              depth_attachment.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) ||
-            (depth_attachment.finalLayout != layout &&
+            (!d16_render_layout(device, depth_attachment.finalLayout) &&
              depth_attachment.finalLayout != VK_IMAGE_LAYOUT_GENERAL &&
              depth_attachment.finalLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
              !((depth_attachment.format == VK_FORMAT_D24_UNORM_S8_UINT ||
                 (mask && device->transfer->backend.d16_readback)) &&
                 depth_attachment.finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) ||
-            pass->subpasses[0].depth_stencil->layout != layout)
+            !d16_render_layout(device, depth_reference_layout) ||
+            (depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                d16_depth_read_only(depth_reference_layout)))
             return VK_NULL_HANDLE;
     }
     attachment = pass->attachments[0];
@@ -1037,6 +1040,7 @@ static VkRecordedCommand *record_render_pass_work(VkCommandBuffer buffer)
         command->draw_image_id = buffer->graphics_target;
         command->draw_framebuffer_id = buffer->graphics_framebuffer;
         command->draw_depth_id = buffer->graphics_depth;
+        command->draw_depth_reference_layout = buffer->graphics_depth_reference_layout;
         command->draw_view_mask = buffer->graphics_view_mask;
         command->draw_base_layer = buffer->graphics_base_layer;
         command->draw_depth_base_layer = buffer->graphics_depth_base_layer;
@@ -1148,7 +1152,8 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
             attachment, msaa_resolve_image, msaa_resolve_attachment) :
         render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer,
             attachment, attachment_work, depth_image, depth_attachment,
-            buffer->graphics_view_mask, buffer->graphics_base_layer, buffer->graphics_depth_base_layer);
+            buffer->graphics_view_mask, buffer->graphics_base_layer, buffer->graphics_depth_base_layer,
+            buffer->graphics_depth_reference_layout);
     buffer->graphics_msaa4 = msaa4 && image;
     buffer->graphics_msaa_source = msaa_resolve_image ? image : VK_NULL_HANDLE;
     buffer->graphics_msaa_destination = image ? msaa_resolve_image : VK_NULL_HANDLE;
@@ -1182,7 +1187,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
         if (depth_image) {
             buffer->graphics_depth_final_layout = depth_attachment.finalLayout;
             record_attachment_layout(buffer, depth_attachment.initialLayout,
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
+                buffer->graphics_depth_reference_layout, true);
             if (clear_depth || clear_stencil) {
                 const auto &value = info->pClearValues[1].depthStencil;
                 record_depth_clear(buffer, info->renderArea, clear_depth ? value.depth : 0.f,
@@ -1310,7 +1315,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buff
         record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, buffer->graphics_final_layout);
     else if (!buffer->graphics_drew) record_render_pass_work(buffer);
     if (buffer->graphics_depth)
-        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        record_attachment_layout(buffer, buffer->graphics_depth_reference_layout,
             buffer->graphics_depth_final_layout, true);
     buffer->graphics_target = 0;
     buffer->graphics_view_mask = buffer->graphics_base_layer = buffer->graphics_depth_base_layer = 0;

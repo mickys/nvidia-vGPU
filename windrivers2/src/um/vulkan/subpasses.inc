@@ -472,6 +472,7 @@ static void record_pass_execution(VkCommandBuffer primary, VkRecordedCommand &ex
     execute.draw_image_id = primary->graphics_target;
     execute.draw_framebuffer_id = primary->graphics_framebuffer;
     execute.draw_depth_id = primary->graphics_depth;
+    execute.draw_depth_reference_layout = primary->graphics_depth_reference_layout;
     execute.draw_view_mask = primary->graphics_view_mask;
     execute.draw_base_layer = primary->graphics_base_layer;
     execute.draw_depth_base_layer = primary->graphics_depth_base_layer;
@@ -499,6 +500,7 @@ static VkRecordedCommand inherited_draw(const VkRecordedCommand &draw,
     placed.draw_image_id = execute.draw_image_id;
     placed.draw_framebuffer_id = execute.draw_framebuffer_id;
     placed.draw_depth_id = execute.draw_depth_id;
+    placed.draw_depth_reference_layout = execute.draw_depth_reference_layout;
     placed.draw_view_mask = execute.draw_view_mask;
     placed.draw_base_layer = execute.draw_base_layer;
     placed.draw_depth_base_layer = execute.draw_depth_base_layer;
