@@ -142,6 +142,46 @@ static void test_tiled_cb0(void)
           "invalid tile leaves CB0 unchanged");
 }
 
+static void test_subgroup_tile(void)
+{
+    struct osvgpu_wddm_compute_tile tile = {
+        .physical = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(tile), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_TILE,
+            .code_bytes = sizeof(osvgpu_compute_subgroup_basic_image), .gprs = 24,
+            .storage_min_bytes = OSVGPU_COMPUTE_SUBGROUP_BASIC_BYTES,
+            .first_element = 16, .element_count = OSVGPU_COMPUTE_SUBGROUP_BASIC_BYTES / 4,
+            .format = OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT, .group_count = {1, 1, 1},
+        },
+        .logical_count = {1, 1, 1},
+    };
+    const struct osvgpu_wddm_compute_range code = {0x100000000ull, 4096};
+    const struct osvgpu_wddm_compute_range storage = {0x100001000ull, 4096};
+    const struct osvgpu_wddm_compute_range control = {0x100002000ull, 4096};
+    struct osvgpu_wddm_compute_launch launch;
+    check(osvgpu_wddm_build_compute_tile(&tile, code, storage, control, 1, &launch)
+              == OSVGPU_OK && launch.tiled_image == 3 &&
+          bits(launch.control.qmd, 592, 16) == 64 &&
+          bits(launch.control.qmd, 608, 16) == 1 &&
+          bits(launch.control.qmd, 624, 16) == 1 &&
+          launch.control.cb0[0] == 64,
+          "subgroup tile encodes 64 local threads and its descriptor base");
+    --tile.physical.element_count;
+    check(osvgpu_validate_wddm_compute_tile(&tile) == OSVGPU_ERR_RANGE,
+          "subgroup tile rejects short atomic counter range");
+    ++tile.physical.element_count;
+    tile.logical_count[0] = 2;
+    check(osvgpu_validate_wddm_compute_tile(&tile) == OSVGPU_ERR_RANGE,
+          "subgroup tile rejects a second workgroup's overlapping stores");
+    uint8_t code_copy[sizeof(osvgpu_compute_subgroup_basic_image)];
+    memcpy(code_copy, osvgpu_compute_subgroup_basic_image, sizeof(code_copy));
+    check(osvgpu_wddm_compute_subgroup_code_matches(code_copy, sizeof(code_copy), 24),
+          "subgroup profile admits its exact native image");
+    code_copy[0] ^= 1;
+    check(!osvgpu_wddm_compute_subgroup_code_matches(code_copy, sizeof(code_copy), 24),
+          "subgroup profile rejects a modified native image");
+}
+
 static void test_tiled_packet_budget(void)
 {
     struct osvgpu_wddm_compute_tile tile = {
@@ -297,6 +337,7 @@ int main(void)
         "Compute dispatch rejects a base plus count beyond the axis limit");
     test_tiled_cb0();
     test_tiled_packet_budget();
+    test_subgroup_tile();
     if (failures) return 1;
     puts("PASS Ada QMD and compute dispatch command encoding; no GPU execution or readback");
     return 0;

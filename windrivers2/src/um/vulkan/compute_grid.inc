@@ -47,7 +47,7 @@ static int compile_wddm_compute_profile(HMODULE compiler, const osvgpu_spirv_req
 }
 
 static int compile_wddm_compute_tile(HMODULE compiler, const osvgpu_spirv_request &request,
-    osvgpu_spirv_compute &compiled, char (&error)[256])
+    osvgpu_spirv_compute &compiled, char (&error)[256], bool allow_subgroup)
 {
     FARPROC proc = GetProcAddress(compiler, "osvgpu_compiler_compile_spirv_compute_profile");
     decltype(&osvgpu_compiler_compile_spirv_compute_profile) compile = nullptr;
@@ -55,13 +55,25 @@ static int compile_wddm_compute_tile(HMODULE compiler, const osvgpu_spirv_reques
     if (!compile) return OSVGPU_COMPILE_UNSUPPORTED;
     osvgpu_spirv_compute_profile profile{};
     profile.size = sizeof(profile);
-    profile.abi = OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI;
+    constexpr uint32_t spirv_capability_group_non_uniform = 61u;
+    const bool subgroup = allow_subgroup && request.dwords > 8 &&
+        request.code[8] == spirv_capability_group_non_uniform;
+    profile.abi = subgroup ? OSVGPU_SPIRV_COMPUTE_PROFILE_ABI :
+        OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI;
     profile.native.program.size = sizeof(profile.native.program);
     profile.native.program.abi = OSVGPU_COMPILER_ABI;
     const int status = compile(&request, &profile, error, sizeof(error));
     compiled = profile.native;
     if (status) return status;
     const auto &program = compiled.program;
+    if (subgroup && profile.abi == OSVGPU_SPIRV_COMPUTE_PROFILE_ABI &&
+        profile.storage_count == 1 && !profile.storage[0].set && !profile.storage[0].binding &&
+        compiled.local_size[0] == osvgpu_compute_subgroup_local_x(program.code_bytes) &&
+        compiled.local_size[1] == 1 && compiled.local_size[2] == 1 &&
+        !compiled.shared_bytes && !compiled.control_barriers &&
+        osvgpu_wddm_compute_subgroup_code_matches(static_cast<const uint8_t *>(program.code),
+            program.code_bytes, program.gprs))
+        return 0;
     if (profile.abi != OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI ||
         profile.storage_count != 1 || profile.storage[0].set || profile.storage[0].binding ||
         compiled.local_size[0] != 1 || compiled.local_size[1] != 1 ||

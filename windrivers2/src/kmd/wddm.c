@@ -4102,6 +4102,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE |
                 OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES |
                 OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STATIC_STORE;
+        if (OSVGPU_INTERNAL_SPIRV_COMPUTE && OSVGPU_INTERNAL_SUBGROUP_BASIC)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP;
         if (OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
@@ -9331,7 +9333,10 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
     uint32_t store_value = 0;
     if (tiled) {
         if (!osvgpu_wddm_compute_tiled_code_matches(code->backing_system_address,
-                packet.code_bytes, packet.gprs))
+                packet.code_bytes, packet.gprs) &&
+            (!OSVGPU_INTERNAL_SUBGROUP_BASIC ||
+             !osvgpu_wddm_compute_subgroup_code_matches(code->backing_system_address,
+                packet.code_bytes, packet.gprs)))
             return STATUS_INVALID_PARAMETER;
     } else if (grid) {
         if (!osvgpu_wddm_compute_grid_code_matches(code->backing_system_address,
@@ -10183,7 +10188,13 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
         RtlCopyMemory(push, launch.push, dword_count * sizeof(ULONG));
         RtlCopyMemory(push + OSVGPU_COMPUTE_CONTROL_OFFSET,
                       &launch.control, sizeof(launch.control));
-        if (launch.tiled_image)
+        if (launch.tiled_image == 3)
+            RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+                osvgpu_compute_subgroup_basic_image, sizeof(osvgpu_compute_subgroup_basic_image));
+        else if (launch.tiled_image == 2)
+            RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+                osvgpu_compute_subgroup_image, sizeof(osvgpu_compute_subgroup_image));
+        else if (launch.tiled_image)
             RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
                 osvgpu_compute_tiled_grid_image, sizeof(osvgpu_compute_tiled_grid_image));
         else if (launch.grid_image)

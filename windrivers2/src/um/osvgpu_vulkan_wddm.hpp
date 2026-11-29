@@ -372,6 +372,7 @@ struct osvgpu_wddm_probe_state {
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
+    bool spirv_compute_subgroup;
     bool d16_upload, d16_readback;
     bool occlusion;
     D3DKMT_HANDLE occlusion_allocation;
@@ -1123,6 +1124,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE);
     state.spirv_compute_tiles = state.spirv_compute_store &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES) != 0;
+    state.spirv_compute_subgroup = OSVGPU_INTERNAL_SUBGROUP_BASIC && state.spirv_compute_tiles &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP);
     state.spirv_compute_grid = state.spirv_compute_store && !state.spirv_compute_tiles &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID) != 0;
     state.spirv_compute_static_store = state.spirv_compute_store &&

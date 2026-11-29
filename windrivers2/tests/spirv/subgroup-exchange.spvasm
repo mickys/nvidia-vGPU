@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: MIT
+OpCapability Shader
+OpCapability GroupNonUniform
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %lane %size
+OpExecutionMode %main LocalSize 32 1 1
+OpDecorate %lane BuiltIn SubgroupLocalInvocationId
+OpDecorate %size BuiltIn SubgroupSize
+OpDecorate %arr ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %dest DescriptorSet 0
+OpDecorate %dest Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%arr = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %arr
+%pin = OpTypePointer Input %uint
+%psb = OpTypePointer StorageBuffer %block
+%pelem = OpTypePointer StorageBuffer %uint
+%zero = OpConstant %uint 0
+%scope = OpConstant %uint 3
+%warp = OpConstant %uint 32
+%semantics = OpConstant %uint 72
+%lane = OpVariable %pin Input
+%size = OpVariable %pin Input
+%dest = OpVariable %psb StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%local = OpLoad %uint %lane
+%width = OpLoad %uint %size
+%leader = OpGroupNonUniformElect %bool %scope
+%self = OpSelect %uint %leader %width %zero
+%out = OpAccessChain %pelem %dest %zero %local
+OpStore %out %self
+OpMemoryBarrier %scope %semantics
+OpControlBarrier %scope %scope %semantics
+%leader_address = OpAccessChain %pelem %dest %zero %zero
+%broadcast = OpLoad %uint %leader_address
+%receiver = OpIAdd %uint %local %warp
+%result = OpAccessChain %pelem %dest %zero %receiver
+OpStore %result %broadcast
+OpReturn
+OpFunctionEnd

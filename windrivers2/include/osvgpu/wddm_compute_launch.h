@@ -86,9 +86,12 @@ static inline int osvgpu_wddm_build_compute_launch_image(
     };
 
     launch.grid_image = grid != 0;
-    launch.tiled_image = tile != NULL;
+    const uint32_t subgroup_local_x = tile ? osvgpu_compute_subgroup_local_x(packet->code_bytes) : 0;
+    launch.tiled_image = tile ? (subgroup_local_x == OSVGPU_COMPUTE_SUBGROUP_BASIC_LOCAL_X ?
+        3 : subgroup_local_x ? 2 : 1) : 0;
     launch.storage_offset = packet->storage_offset;
     status = osvgpu_encode_ada_compute_qmd_grid(&qmd, packet->group_count,
+        subgroup_local_x ? subgroup_local_x :
         launch.grid_image ? OSVGPU_COMPUTE_GRID_LOCAL_X : 1, launch.control.qmd);
     if (status != OSVGPU_OK) return status;
     status = osvgpu_encode_ada_compute_dispatch(control.va, launch.push,

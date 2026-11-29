@@ -1,0 +1,62 @@
+; SPDX-License-Identifier: MIT
+               OpCapability Shader
+               OpCapability GroupNonUniform
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "subgroupBasic" %local %lane %size
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %local BuiltIn LocalInvocationId
+               OpDecorate %lane BuiltIn SubgroupLocalInvocationId
+               OpDecorate %size BuiltIn SubgroupSize
+               OpDecorate %records ArrayStride 4
+               OpMemberDecorate %block 0 Offset 0
+               OpDecorate %block Block
+               OpDecorate %storage DescriptorSet 0
+               OpDecorate %storage Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+       %uint = OpTypeInt 32 0
+      %uvec3 = OpTypeVector %uint 3
+    %records = OpTypeRuntimeArray %uint
+      %block = OpTypeStruct %records
+  %block_ptr = OpTypePointer StorageBuffer %block
+   %data_ptr = OpTypePointer StorageBuffer %uint
+   %uint_ptr = OpTypePointer Input %uint
+  %uvec3_ptr = OpTypePointer Input %uvec3
+      %local = OpVariable %uvec3_ptr Input
+       %lane = OpVariable %uint_ptr Input
+       %size = OpVariable %uint_ptr Input
+    %storage = OpVariable %block_ptr StorageBuffer
+       %zero = OpConstant %uint 0
+        %one = OpConstant %uint 1
+      %scope = OpConstant %uint 3
+        %two = OpConstant %uint 2
+       %four = OpConstant %uint 4
+       %five = OpConstant %uint 5
+      %limit = OpConstant %uint 256
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %tid = OpLoad %uvec3 %local
+      %index = OpCompositeExtract %uint %tid 0
+         %id = OpLoad %uint %lane
+      %count = OpLoad %uint %size
+       %vote = OpGroupNonUniformElect %bool %scope
+    %elected = OpSelect %uint %vote %one %zero
+        %base = OpIMul %uint %index %four
+          %a0 = OpAccessChain %data_ptr %storage %zero %base
+               OpStore %a0 %id
+          %i1 = OpIAdd %uint %base %one
+          %a1 = OpAccessChain %data_ptr %storage %zero %i1
+               OpStore %a1 %count
+          %i2 = OpIAdd %uint %base %two
+          %a2 = OpAccessChain %data_ptr %storage %zero %i2
+               OpStore %a2 %elected
+          %i3 = OpIAdd %uint %base %scope
+          %a3 = OpAccessChain %data_ptr %storage %zero %i3
+               OpStore %a3 %index
+        %warp = OpShiftRightLogical %uint %index %five
+      %counter = OpIAdd %uint %limit %warp
+    %counter_p = OpAccessChain %data_ptr %storage %zero %counter
+          %old = OpAtomicIAdd %uint %counter_p %scope %zero %one
+               OpReturn
+               OpFunctionEnd

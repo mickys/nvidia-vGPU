@@ -3698,7 +3698,7 @@ static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
-    bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false);
+    bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
@@ -3793,8 +3793,9 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         /* A mediated share of the host adapter. The name states the current
          * capability so tools do not present it as a full graphics device. */
         out->deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
-        bool grid = false;
-        const VkQueueFlags shader_queues = physical_shader_queue_flags(physical, false, false, false, false, false, false, false, false, &grid);
+        bool grid = false, subgroup = false;
+        const VkQueueFlags shader_queues = physical_shader_queue_flags(
+            physical, false, false, false, false, false, false, false, false, &grid, 0, false, false, &subgroup);
         const bool graphics = (shader_queues & VK_QUEUE_GRAPHICS_BIT) != 0;
         const bool compute = (shader_queues & VK_QUEUE_COMPUTE_BIT) != 0;
         std::strcpy(out->deviceName, compute ? "Open Source vGPU (RTX 6000 Ada, experimental compute)" : graphics ? "Open Source vGPU (NVIDIA RTX 6000 Ada, SPIR-V graphics)" :
@@ -3882,10 +3883,12 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.maxDescriptorSetStorageBuffers = 1;
             if (!limits.maxPerStageResources) limits.maxPerStageResources = 1;
             limits.discreteQueuePriorities = 1;
-            limits.maxComputeWorkGroupInvocations = grid ? OSVGPU_COMPUTE_GRID_LOCAL_X : 1;
+            const uint32_t max_local_x = subgroup ? OSVGPU_COMPUTE_SUBGROUP_BASIC_LOCAL_X :
+                grid ? OSVGPU_COMPUTE_GRID_LOCAL_X : 1;
+            limits.maxComputeWorkGroupInvocations = max_local_x;
             for (unsigned axis = 0; axis < 3; ++axis) {
                 limits.maxComputeWorkGroupCount[axis] = grid ? OSVGPU_COMPUTE_MAX_GROUP_COUNT : compute ? pinned_compute_group_count_limit : 1;
-                limits.maxComputeWorkGroupSize[axis] = grid && axis == 0 ? OSVGPU_COMPUTE_GRID_LOCAL_X : 1;
+                limits.maxComputeWorkGroupSize[axis] = axis == 0 ? max_local_x : 1;
             }
         }
         if (graphics || compute) return;
@@ -3940,9 +3943,10 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
-    bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters)
+    bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup)
 {
     if (grid) *grid = false;
+    if (subgroup) *subgroup = false;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -3985,6 +3989,10 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         flags |= VK_QUEUE_COMPUTE_BIT;
         if (grid) *grid = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID) &&
             !(info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES);
+        if (subgroup)
+            *subgroup = OSVGPU_INTERNAL_SUBGROUP_BASIC && osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+                (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES) &&
+                (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP);
     }
     return flags;
 }
@@ -5210,7 +5218,9 @@ static void release_pipeline(VkPipeline pipeline)
             (status || !osvgpu_wddm_compute_store_matches(&compiled))) {
             if (compiled.program.code) compiler_free(&compiled.program);
             compiled = {};
-            status = compile_wddm_compute_tile(compiler, request, compiled, error);
+            const bool subgroup = osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+                device->transfer->backend.spirv_compute_subgroup;
+            status = compile_wddm_compute_tile(compiler, request, compiled, error, subgroup);
             tiled = status == 0;
         }
         if (!tiled && (compute_grid_enabled(device) || admit_static_store) &&
@@ -16385,6 +16395,18 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
             chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES) {
             reinterpret_cast<VkPhysicalDevicePointClippingProperties *>(chain)
                 ->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+            continue;
+        }
+        if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+            chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES) {
+            bool supported = false;
+            physical_shader_queue_flags(device, false, false, false, false, false, false,
+                false, false, nullptr, 0, false, false, &supported);
+            auto &subgroup = reinterpret_cast<VkPhysicalDeviceSubgroupProperties &>(*chain);
+            subgroup.subgroupSize = supported ? OSVGPU_COMPUTE_SUBGROUP_LOCAL_X : 0;
+            subgroup.supportedStages = supported ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
+            subgroup.supportedOperations = supported ? VK_SUBGROUP_FEATURE_BASIC_BIT : 0;
+            subgroup.quadOperationsInAllStages = VK_FALSE;
             continue;
         }
 #endif

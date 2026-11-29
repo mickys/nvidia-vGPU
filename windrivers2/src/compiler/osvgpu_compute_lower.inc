@@ -126,7 +126,8 @@ static bool lower_profile_access(nir_builder *b, nir_intrinsic_instr *instr, voi
         return true;
     }
     if (instr->intrinsic != nir_intrinsic_load_deref &&
-        instr->intrinsic != nir_intrinsic_store_deref)
+        instr->intrinsic != nir_intrinsic_store_deref &&
+        instr->intrinsic != nir_intrinsic_deref_atomic)
         return false;
 
     nir_deref_instr *deref = nir_src_as_deref(instr->src[0]);

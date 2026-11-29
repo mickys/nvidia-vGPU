@@ -52,12 +52,15 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
     const VkDeviceSize range = view.range == VK_WHOLE_SIZE ? available : view.range;
     const bool grid = command.pipeline->compute_grid;
     const bool tiled = command.pipeline->compute_tiled;
+    const uint32_t subgroup = tiled ?
+        osvgpu_compute_subgroup_bytes(command.pipeline->program.code_bytes) : 0;
     if (tiled && !compute_tiles_enabled(device)) return VK_ERROR_INITIALIZATION_FAILED;
     const uint32_t logical[] = {command.dispatch_x, command.dispatch_y, command.dispatch_z};
     if (grid && !compute_grid_enabled(device))
         return VK_ERROR_INITIALIZATION_FAILED;
     const uint32_t storage_offset = grid ? 0 : command.pipeline->compute_storage_offset;
     const uint32_t store_end = command.deferred ? 0 :
+        subgroup ? subgroup :
         tiled ? osvgpu_compute_tiled_dispatch_bytes(logical, command.dispatch_base) :
             osvgpu_wddm_compute_required_bytes(storage_offset, logical, grid);
     if ((!command.deferred && !store_end) ||
@@ -117,7 +120,10 @@ static bool copy_compute_store(VkBuffer storage, const osvgpu_wddm_compute_prepa
     auto *application = static_cast<uint8_t *>(storage->memory->backing) +
         static_cast<size_t>(storage->memory_offset + base);
     auto *wddm = static_cast<const uint8_t *>(read_mapping) + static_cast<size_t>(base);
-    if (packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE) {
+    if (packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE &&
+        osvgpu_compute_subgroup_bytes(packet.code_bytes)) {
+        std::memmove(application, wddm, packet.storage_min_bytes);
+    } else if (packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE) {
         const uint32_t zero[] = {0, 0, 0};
         const auto *origin = dispatch_base ? dispatch_base : zero;
         const size_t row_bytes = static_cast<size_t>(packet.group_count[0]) * 4;
@@ -164,7 +170,12 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
     packet.group_count[2] = z;
     const bool grid = command.pipeline->compute_grid;
     const bool tiled = packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE;
-    packet.storage_min_bytes = tiled ? osvgpu_compute_tiled_dispatch_bytes(
+    const uint32_t subgroup = tiled ? osvgpu_compute_subgroup_bytes(packet.code_bytes) : 0;
+    if (subgroup && (x != 1 || y != 1 || z != 1 || command.dispatch_base[0] ||
+        command.dispatch_base[1] || command.dispatch_base[2]))
+        return STATUS_INVALID_PARAMETER;
+    packet.storage_min_bytes = subgroup ? subgroup :
+        tiled ? osvgpu_compute_tiled_dispatch_bytes(
         packet.group_count, command.dispatch_base) :
         osvgpu_wddm_compute_required_bytes(packet.storage_offset, packet.group_count, grid);
     if (!packet.storage_min_bytes || packet.storage_min_bytes > uint64_t{packet.element_count} * 4 ||

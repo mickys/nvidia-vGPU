@@ -159,6 +159,7 @@ OSVGPU_INTERNAL_VULKAN_OCCLUSION ?= 0
 OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS ?= 0
 # Matched KMD/ICD trial only. The pinned compute profile is not a Vulkan core queue.
 OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
+OSVGPU_INTERNAL_SUBGROUP_BASIC ?= 0
 # Cull, front face and triangle topology packet; needs both switches above/below.
 OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
 # Primitive restart, polygon mode and colour blend packet; needs the raster one.
@@ -220,6 +221,7 @@ override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV OSVGPU_DDI_TRACE \
 	OSVGPU_EXPERIMENTAL_D3D10_1
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
 
 override feature_defines = $(foreach flag,$(1),-D$(flag)=$(strip $($(flag))))
 override feature_values = $(foreach flag,$(1),$(call release_shell_quote,$(flag)=$(strip $($(flag)))))
@@ -957,6 +959,7 @@ $(BUILD)/test_vulkan_wsi_debug.exe: tests/test_vulkan_wsi_debug.cpp $(VULKAN_WSI
 
 # Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
 VULKAN_HEADERS ?= /usr/include
+VULKAN_ICD_SUBGROUP_FLAGS += -DOSVGPU_INTERNAL_SUBGROUP_BASIC=$(OSVGPU_INTERNAL_SUBGROUP_BASIC)
 # Parts included by osvgpu_vulkan_icd.cpp.
 VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h \
 	include/osvgpu/compute_tiles.h include/osvgpu/wddm_compute_tiled_profile.h include/osvgpu/mip_layout.h
@@ -976,6 +979,7 @@ $(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulka
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ -DOSVGPU_VULKAN_TEST_COMPUTE=$(OSVGPU_INTERNAL_SPIRV_COMPUTE) \
 	  $(VULKAN_ICD_TRIAL_FLAGS) \
+	  $(VULKAN_ICD_SUBGROUP_FLAGS) \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json

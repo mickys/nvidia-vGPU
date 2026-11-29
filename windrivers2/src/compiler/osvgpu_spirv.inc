@@ -22,7 +22,7 @@ enum spv_kind {
     SPV_FUNCTION, SPV_LABEL, SPV_INT, SPV_VEC2, SPV_VEC3, SPV_MATRIX,
     SPV_STRUCT, SPV_RESOURCE_PTR, SPV_RESOURCE, SPV_ADDRESS, SPV_INT_VECTOR,
     SPV_IMAGE, SPV_SAMPLER, SPV_SAMPLED_IMAGE, SPV_TEXTURE_PTR,
-    SPV_TEXTURE, SPV_OPAQUE_VALUE, SPV_RUNTIME_ARRAY,
+    SPV_TEXTURE, SPV_OPAQUE_VALUE, SPV_RUNTIME_ARRAY, SPV_BOOL,
 };
 
 struct spv_id {
@@ -254,6 +254,10 @@ static unsigned spv_compute_builtin(unsigned builtin)
     case SpvBuiltInLocalInvocationId: return 2;
     case SpvBuiltInWorkgroupId: return 3;
     case SpvBuiltInNumWorkgroups: return 4;
+    case SpvBuiltInSubgroupSize: return 5;
+    case SpvBuiltInNumSubgroups: return 6;
+    case SpvBuiltInSubgroupId: return 7;
+    case SpvBuiltInSubgroupLocalInvocationId: return 8;
     default: return 0;
     }
 }
@@ -306,6 +310,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         preamble += 2;
     }
 #endif
+    const bool subgroup = compute && code[1] == 0x00010300 &&
+        code[7] == ((2u << 16) | SpvOpCapability) && code[8] == SpvCapabilityGroupNonUniform;
+    if (subgroup) preamble += 2;
     bool draw_parameters = false;
     if (resources && !fragment && !compute && in->dwords - preamble >= 2 &&
         code[preamble] == ((2u << 16) | SpvOpCapability) &&
@@ -481,6 +488,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         switch (op) {
         case SpvOpTypeVoid:
             REQUIRE(n == 2); kind = SPV_VOID; result = w[1]; break;
+        case SpvOpTypeBool:
+            REQUIRE(subgroup && n == 2 && !function_section);
+            kind = SPV_BOOL; result = w[1]; break;
         case SpvOpTypeFloat:
             REQUIRE(n == 3);
             if (w[2] != 32) return OSVGPU_COMPILE_UNSUPPORTED;
@@ -682,7 +692,12 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             type = ids[w[1]].type;
             unsigned decoration = ids[result].decoration;
             if (compute) {
-                REQUIRE(kind == SPV_INPUT && IS(type, SPV_INT_VECTOR));
+                REQUIRE(kind == SPV_INPUT);
+                if (decoration > 4) {
+                    REQUIRE(subgroup && IS(type, SPV_INT) && !ids[type].literal);
+                } else {
+                    REQUIRE(IS(type, SPV_INT_VECTOR));
+                }
                 ids[result].slot = decoration - 1;
             } else if (decoration >= SPV_VERTEX_INDEX && decoration <= SPV_DRAW_INDEX) {
                 if (fragment || kind != SPV_INPUT || !IS(type, SPV_INT))
@@ -890,6 +905,52 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             REQUIRE(IS(ids[w[3]].type, SPV_MATRIX) && ids[ids[w[3]].type].type == w[1]);
             REQUIRE(spv_float_value(&ids[ids[w[4]].type]) &&
                 ids[ids[w[4]].type].components == ids[ids[w[3]].type].components);
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        case SpvOpGroupNonUniformElect:
+            REQUIRE(subgroup && n == 4 && in_block && !returned && IS(w[1], SPV_BOOL) &&
+                IS(w[3], SPV_VALUE) && !ids[w[3]].owner &&
+                IS(ids[w[3]].type, SPV_INT) && ids[w[3]].literal == SpvScopeSubgroup);
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        case SpvOpSelect:
+            REQUIRE(subgroup && n == 6 && in_block && !returned && IS(w[1], SPV_INT) &&
+                IS(w[3], SPV_VALUE) && IS(ids[w[3]].type, SPV_BOOL) &&
+                ids[w[3]].owner == owner && VALUE(w[4], w[1]) && VALUE(w[5], w[1]));
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        case SpvOpControlBarrier:
+        case SpvOpMemoryBarrier: {
+            const bool execution = op == SpvOpControlBarrier;
+            REQUIRE(subgroup && in_block && !returned && n == (execution ? 4u : 3u));
+            for (unsigned i = 1; i < n; ++i)
+                REQUIRE(IS(w[i], SPV_VALUE) && !ids[w[i]].owner && IS(ids[w[i]].type, SPV_INT));
+            for (unsigned i = 1; i + 1 < n; ++i)
+                REQUIRE(ids[w[i]].literal == SpvScopeSubgroup);
+            const uint32_t semantics = ids[w[n-1]].literal;
+            const uint32_t acquire_release = SpvMemorySemanticsAcquireReleaseMask;
+            const uint32_t memory = SpvMemorySemanticsUniformMemoryMask |
+                SpvMemorySemanticsWorkgroupMemoryMask;
+            REQUIRE((execution && semantics == 0) ||
+                ((semantics & acquire_release) && (semantics & memory) &&
+                    !(semantics & ~(acquire_release | memory))));
+            continue;
+        }
+        case SpvOpAtomicIAdd: {
+            REQUIRE(subgroup && n == 7 && in_block && !returned && IS(w[1], SPV_INT) &&
+                IS(w[3], SPV_ADDRESS) && VALUE(w[6], w[1]));
+            const struct spv_id *addr = &ids[w[3]];
+            const struct spv_id *root = &ids[addr->root];
+            REQUIRE(addr->type == w[1] && addr->owner == owner && root->storage_buffer &&
+                !(addr->offset % 4) && !(addr->stride % 4));
+            REQUIRE(spv_index(ids, bound, w[4], SpvScopeSubgroup + 1) &&
+                ids[w[4]].literal == SpvScopeSubgroup &&
+                spv_index(ids, bound, w[5], 1));
+            if (!spv_record_storage(compute, root, addr, 4,
+                    OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE))
+                return OSVGPU_COMPILE_UNSUPPORTED;
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        }
+        case SpvOpShiftRightLogical:
+            REQUIRE(subgroup && n == 5 && in_block && !returned && IS(w[1], SPV_INT) &&
+                VALUE(w[3], w[1]) && spv_index(ids, bound, w[4], 32));
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpIAdd:
         case SpvOpISub:

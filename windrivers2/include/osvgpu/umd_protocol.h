@@ -375,6 +375,10 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID 0x00000020u
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STATIC_STORE 0x00000080u
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES 0x00008000u
+#define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP 0x00010000u
+#ifndef OSVGPU_INTERNAL_SUBGROUP_BASIC
+#define OSVGPU_INTERNAL_SUBGROUP_BASIC 0
+#endif
 
 /* Bounded WDDM command stream accepted by DxgkDdiRender. Allocation identity
  * travels in the WDDM allocation list; user mode never supplies a GPU VA. */
