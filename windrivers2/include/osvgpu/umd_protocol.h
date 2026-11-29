@@ -125,9 +125,9 @@
  * validation; the count is checked against dimensions and backing size. */
 #define OSVGPU_UMD_RESOURCE_TILED_MIPS 2u
 #define OSVGPU_UMD_RESOURCE_DEPTH 4u
-/* Private packed S8Z24 backing, four samples at quality zero, one mip/layer.
- * This allocation contract supports private clears. */
-#define OSVGPU_UMD_RESOURCE_D24S8_4X 0x1000u
+/* Typed 2x2 depth backing, four samples at quality zero, one mip/layer. */
+#define OSVGPU_UMD_RESOURCE_DEPTH_4X 0x1000u
+#define OSVGPU_UMD_RESOURCE_D24S8_4X OSVGPU_UMD_RESOURCE_DEPTH_4X
 /* Typed RGBA8, one level and layer, 4 samples at quality index zero. */
 #define OSVGPU_UMD_RESOURCE_RGBA8_4X 8u
 #ifndef OSVGPU_INTERNAL_RGBA8_4X
@@ -380,6 +380,11 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 #endif
 #ifndef OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT
 #define OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT 0
+#endif
+
+#define OSVGPU_UMD_FEATURE3_D16_MSAA4 0x00000002u
+#ifndef OSVGPU_INTERNAL_D16_MSAA4
+#define OSVGPU_INTERNAL_D16_MSAA4 0
 #endif
 
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE 0x00000002u

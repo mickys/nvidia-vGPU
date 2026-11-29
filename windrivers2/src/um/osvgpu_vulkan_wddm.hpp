@@ -378,7 +378,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
     bool spirv_compute_subgroup;
     bool isolated_general_compute;
-    bool d16_upload, d16_readback;
+    bool d16_upload, d16_readback, d16_msaa4;
     bool occlusion;
     bool timestamp; // OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP
     // Held while one packet is built, submitted and waited for. A device
@@ -746,9 +746,10 @@ static inline NTSTATUS osvgpu_submit_wddm_timestamp(osvgpu_wddm_probe_state &sta
 
 static inline NTSTATUS osvgpu_submit_wddm_d16_transfer(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, osvgpu_wddm_d16_upload packet,
-    D3DKMT_HANDLE source, D3DKMT_HANDLE destination, bool readback)
+    D3DKMT_HANDLE source, D3DKMT_HANDLE destination, bool readback, bool resolve = false)
 {
-    if (!(readback ? state.d16_readback : state.d16_upload)) return STATUS_NOT_SUPPORTED;
+    if (!(resolve ? state.d16_msaa4 : readback ? state.d16_readback : state.d16_upload))
+        return STATUS_NOT_SUPPORTED;
     if (!source || !destination || source == destination) return STATUS_INVALID_HANDLE;
     packet.magic = OSVGPU_WDDM_COMMAND_MAGIC;
     packet.version = OSVGPU_WDDM_COMMAND_VERSION;
@@ -757,6 +758,8 @@ static inline NTSTATUS osvgpu_submit_wddm_d16_transfer(osvgpu_wddm_probe_state &
     const D3DKMT_HANDLE handles[] = {source, destination};
     return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), handles, 2, 1);
 }
+
+#include "vulkan/d16_resolve_wddm.hpp"
 
 static inline NTSTATUS osvgpu_submit_wddm_depth_clear(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, D3DKMT_HANDLE depth, uint32_t value,
@@ -794,6 +797,11 @@ static inline NTSTATUS osvgpu_submit_wddm_depth_draw(osvgpu_wddm_probe_state &st
     packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW;
     D3DKMT_HANDLE handles[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS] = {tiled, vs, fs, vertex, depth};
     const uint64_t writes = 1u | (packet.depth_write << 4);
+    if (!linear) {
+        if (!state.d16_msaa4 || uniform || biased) return STATUS_NOT_SUPPORTED;
+        return osvgpu_submit_wddm_packet_mask(state, calls, &packet, sizeof(packet),
+            handles, 5, writes);
+    }
     if (uniform || biased) {
         if (uniform && !state.spirv_depth_uniform_draw) return STATUS_NOT_SUPPORTED;
         packet.draw.size = sizeof(osvgpu_wddm_spirv_depth_uniform_draw);
@@ -1235,6 +1243,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING);
     state.spirv_depth_instancing = state.spirv_instancing && state.spirv_depth_draw &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING);
+    state.d16_msaa4 = state.d16_readback &&
+        (info.features3 & OSVGPU_UMD_FEATURE3_D16_MSAA4);
     state.spirv_compute_store = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) != 0;
     state.spirv_raster_state = state.spirv_graphics_uniform &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE);

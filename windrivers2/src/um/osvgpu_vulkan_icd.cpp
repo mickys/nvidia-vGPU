@@ -3745,8 +3745,9 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
     bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr,
-    bool *large_image = nullptr);
-static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
+    bool *large_image = nullptr, bool *d16_msaa4 = nullptr);
+static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false,
+    bool *msaa4 = nullptr);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
 #ifndef OSVGPU_VULKAN_TEST_COMPUTE
@@ -3913,8 +3914,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.maxFramebufferHeight = extent.height;
             limits.maxFramebufferLayers = 1;
             limits.framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-            if (physical_depth_enabled(physical))
-                limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+            bool msaa4 = false;
+            if (physical_depth_enabled(physical, false, &msaa4))
+                limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT |
+                    (msaa4 ? VK_SAMPLE_COUNT_4_BIT : 0);
             limits.maxColorAttachments = 1;
             limits.discreteQueuePriorities = 1;
             limits.lineWidthRange[0] = limits.lineWidthRange[1] = 1.0f;
@@ -4010,11 +4013,12 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
     bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup,
-    bool *large_image)
+    bool *large_image, bool *d16_msaa4)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
     if (large_image) *large_image = false;
+    if (d16_msaa4) *d16_msaa4 = false;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -4055,6 +4059,10 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
         (!(indexed || extended) || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED)))
         flags |= VK_QUEUE_GRAPHICS_BIT;
+    if (d16_msaa4)
+        *d16_msaa4 = (flags & VK_QUEUE_GRAPHICS_BIT) &&
+            (info.reserved & OSVGPU_UMD_FEATURE2_D16_READBACK) &&
+            (info.features3 & OSVGPU_UMD_FEATURE3_D16_MSAA4);
     if (test_compute_queue && (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE)) {
         flags |= VK_QUEUE_COMPUTE_BIT;
         if (grid) *grid = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID) &&
@@ -4106,16 +4114,18 @@ static bool physical_list_restart(VkPhysicalDevice physical)
         false, false, nullptr, OSVGPU_UMD_FEATURE2_SPIRV_LIST_RESTART) & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
-static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback)
+static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback, bool *msaa4)
 {
-    return (physical_shader_queue_flags(physical, true, true, true, false, false, false, true, readback) &
-        VK_QUEUE_GRAPHICS_BIT) != 0;
+    return (physical_shader_queue_flags(physical, true, true, true, false, false, false, true,
+        readback, nullptr, 0, false, false, nullptr, nullptr, msaa4) & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
-static osvgpu_mip_level d16_attachment_layout(VkExtent3D extent)
+static osvgpu_mip_level d16_attachment_layout(VkExtent3D extent,
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
 {
     osvgpu_mip_level level{};
-    if (!osvgpu_depth_layout_make(OSVGPU_DXGI_FORMAT_D16_UNORM, extent.width, extent.height, &level))
+    if (!osvgpu_depth_sample_layout_make(OSVGPU_DXGI_FORMAT_D16_UNORM,
+            extent.width, extent.height, samples == VK_SAMPLE_COUNT_4_BIT ? 2u : 1u, &level))
         level.bytes = (level.bytes + 4095u) & ~4095u;
     return level;
 }
@@ -4208,13 +4218,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
             out->maxExtent.width, out->maxExtent.height).bytes;
         return VK_SUCCESS;
     }
+    bool depth_msaa4 = false;
     if (format == VK_FORMAT_D16_UNORM && type == VK_IMAGE_TYPE_2D &&
         tiling == VK_IMAGE_TILING_OPTIMAL && !flags &&
         usage && !(usage & ~(d16_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
-        physical_depth_enabled(physical, (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0)) {
+        physical_depth_enabled(physical, (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
+            &depth_msaa4)) {
         out->maxExtent = graphics_max_extent(true);
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        if (usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT && depth_msaa4)
+            out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
         // The resource-size bound is independent of the tighter extent limits.
         out->maxResourceSize = VkDeviceSize{1} << 31;
         return VK_SUCCESS;
@@ -9112,7 +9126,10 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0))) &&
         info->extent.width && info->extent.width <= graphics_extent.width &&
         info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
-        info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+        info->mipLevels == 1 && info->arrayLayers == 1 &&
+        (info->samples == VK_SAMPLE_COUNT_1_BIT ||
+            (info->samples == VK_SAMPLE_COUNT_4_BIT && device->transfer->backend.d16_msaa4 &&
+                info->usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
         info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED;
     // Transfer images keep requiring maintenance1 although the format query
     // reports them without it. Transfer copies of some narrow shapes stop the
@@ -9141,7 +9158,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     const auto color_layout = rgba8 ? osvgpu_wddm_rgba8_attachment_layout(
         info->extent.width, info->extent.height) :
         osvgpu_wddm_rgba8_layout{};
-    const auto depth_layout = d16 ? d16_attachment_layout(info->extent) : osvgpu_mip_level{};
+    const auto depth_layout = d16 ? d16_attachment_layout(info->extent, info->samples) :
+        osvgpu_mip_level{};
+    if (d16 && !depth_layout.bytes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const auto msaa = rgba8_4x ? rgba8_4x_attachment_desc(
         {info->extent.width, info->extent.height}) : osvgpu_umd_resource_desc{};
     if (rgba8_4x && !msaa.allocation_bytes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -10287,23 +10306,25 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
     bool owned = false;
     const VkExtent2D extent = buffer->attachment_extent;
     const auto depth = buffer->depth_attachment ?
-        d16_attachment_layout({extent.width, extent.height, 1}) : osvgpu_mip_level{};
+        d16_attachment_layout({extent.width, extent.height, 1}, buffer->attachment_samples) :
+        osvgpu_mip_level{};
     osvgpu_umd_resource_desc depth_desc{};
     depth_desc.width = extent.width;
     depth_desc.height = extent.height;
     depth_desc.pitch = depth.row_bytes;
     depth_desc.allocation_bytes = depth.bytes;
     depth_desc.format = OSVGPU_DXGI_FORMAT_D16_UNORM;
-    depth_desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
+    depth_desc.flags = buffer->attachment_samples == VK_SAMPLE_COUNT_4_BIT ?
+        OSVGPU_UMD_RESOURCE_DEPTH_4X : OSVGPU_UMD_RESOURCE_DEPTH;
     const NTSTATUS status = buffer->optimal_color_desc.format ?
         osvgpu_create_wddm_linear_allocation(device->transfer->backend.device, backing,
             buffer->optimal_color_desc, allocation, owned, transfer_calls()) :
-        buffer->attachment_samples == VK_SAMPLE_COUNT_4_BIT ?
-        osvgpu_create_wddm_linear_allocation(device->transfer->backend.device, backing,
-            rgba8_4x_attachment_desc(extent), allocation, owned, transfer_calls()) :
         buffer->depth_attachment ?
         osvgpu_create_wddm_linear_allocation(device->transfer->backend.device, backing,
             depth_desc, allocation, owned, transfer_calls()) :
+        buffer->attachment_samples == VK_SAMPLE_COUNT_4_BIT ?
+        osvgpu_create_wddm_linear_allocation(device->transfer->backend.device, backing,
+            rgba8_4x_attachment_desc(extent), allocation, owned, transfer_calls()) :
         extent.width ?
         osvgpu_create_wddm_rgba8_attachment(device->transfer->backend.device, backing,
             static_cast<UINT>(requirements_size), buffer->attachment_extent.width,

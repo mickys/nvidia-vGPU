@@ -333,20 +333,35 @@ static inline int osvgpu_depth_layout_make(uint32_t format, uint32_t width,
     return osvgpu_depth_sample_layout_make(format, width, height, 1, level);
 }
 
+static inline int osvgpu_depth_4x_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, struct osvgpu_mip_level *level)
+{
+    if (format != OSVGPU_DXGI_FORMAT_D16_UNORM &&
+        format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT) return -1;
+    /* C997 AA mode 2X2 doubles both dimensions in sample space. */
+    return osvgpu_depth_sample_layout_make(format, width, height, 2, level);
+}
+
+static inline int osvgpu_depth_4x_backing_matches(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes)
+{
+    struct osvgpu_mip_level level;
+    return !osvgpu_depth_4x_layout_make(format, width, height, &level) &&
+        pitch == level.row_bytes && bytes == ((level.bytes + 4095u) & ~4095u);
+}
+
 static inline int osvgpu_d24s8_4x_layout_make(uint32_t width, uint32_t height,
     struct osvgpu_mip_level *level)
 {
-    /* C997 AA mode 2X2 doubles both dimensions in sample space. */
-    return osvgpu_depth_sample_layout_make(OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT,
-        width, height, 2, level);
+    return osvgpu_depth_4x_layout_make(OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT,
+        width, height, level);
 }
 
 static inline int osvgpu_d24s8_4x_backing_matches(uint32_t width, uint32_t height,
     uint32_t pitch, uint32_t bytes)
 {
-    struct osvgpu_mip_level level;
-    return !osvgpu_d24s8_4x_layout_make(width, height, &level) &&
-        pitch == level.row_bytes && bytes == ((level.bytes + 4095u) & ~4095u);
+    return osvgpu_depth_4x_backing_matches(OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT,
+        width, height, pitch, bytes);
 }
 
 static inline int osvgpu_depth_layout_matches(uint32_t format, uint32_t width,

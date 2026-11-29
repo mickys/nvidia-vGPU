@@ -159,8 +159,11 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
             (!depth_packet || zs->format!=OSVGPU_DXGI_FORMAT_D16_UNORM || !(d->flags&OSVGPU_DRAW_SCISSOR) ||
              (uint32_t)d->scissor[2]>zs->width || (uint32_t)d->scissor[3]>zs->height)) ||
            zs->bytes>OSVGPU_RESOURCE_MAX_BYTES ||
-           (msaa ? (zs->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
-                    !osvgpu_d24s8_4x_backing_matches(zs->width,zs->height,zs->pitch,(uint32_t)zs->bytes)) :
+           (msaa ? ((zs->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
+                     (!OSVGPU_INTERNAL_D16_MSAA4 || !depth_packet ||
+                      zs->format != OSVGPU_DXGI_FORMAT_D16_UNORM)) ||
+                    !osvgpu_depth_4x_backing_matches(zs->format, zs->width, zs->height,
+                        zs->pitch, (uint32_t)zs->bytes)) :
                    !osvgpu_depth_layout_matches(zs->format,zs->width,zs->height,zs->pitch,(uint32_t)zs->bytes)))
             return reject(reason,13,OSVGPU_DRAW_INVALID);
         /* Reject pitch-linear color with depth after the G04 class error. */
@@ -374,9 +377,10 @@ static int encode_depth_state(uint64_t gpu_va, uint32_t width,
         !gpu_va || (gpu_va & 511u) || gpu_va >= (UINT64_C(1) << 40) ||
         bytes > (UINT64_C(1) << 40) - gpu_va ||
         compare > 8 || write_enable > 1 || (!compare && write_enable) ||
-        (msaa ? osvgpu_d24s8_4x_layout_make(width, height, &level) :
+        (msaa ? osvgpu_depth_4x_layout_make(format, width, height, &level) :
                 osvgpu_depth_layout_make(format, width, height, &level)) ||
-        (msaa && (format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+        (msaa && ((format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
+                   !OSVGPU_INTERNAL_D16_MSAA4) ||
                   bytes != ((level.bytes + 4095u) & ~4095u))) ||
         level.row_bytes != pitch || level.bytes > bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES)
@@ -1290,7 +1294,12 @@ static int osvgpu_encode_c997_spirv_depth_draw(
     const size_t depth = draw->vertex_inputs ? 4u : 3u;
     const int indexed = instance && instance->index.element_bytes;
     const size_t draw_refs = depth + 1u + indexed;
-    if (instance) {
+    const int msaa = OSVGPU_INTERNAL_D16_MSAA4 && count &&
+        alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    if (msaa) {
+        if (instance || uniform || bias || count != draw_refs)
+            return OSVGPU_DRAW_INVALID;
+    } else if (instance) {
         if (count < draw_refs + 1u || count > OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS)
             return OSVGPU_DRAW_INVALID;
     } else if (uniform ? (count < draw_refs + 2u || count > OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS) :
@@ -1298,28 +1307,32 @@ static int osvgpu_encode_c997_spirv_depth_draw(
         return OSVGPU_DRAW_INVALID;
     }
     const size_t linear = count - 1u;
+    const uint64_t color_writes = msaa ? UINT64_C(1) :
+        UINT64_C(1) | (UINT64_C(1) << linear);
     const uint32_t tiled_flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     if ((!instance && (packet->instances != 1 || draw->state.vertex_count != 3)) ||
         (instance && (!packet->instances || draw->state.vertex_count < 3)) ||
         draw->vertex_inputs != 1 ||
         !packet->compare || packet->compare > 8 || packet->depth_write > 1 ||
-        write_mask != (UINT64_C(1) | (UINT64_C(1) << linear) |
-            ((uint64_t)packet->depth_write << depth)) ||
-        alloc[0].flags != tiled_flags || alloc[linear].flags ||
-        alloc[linear].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        write_mask != (color_writes | ((uint64_t)packet->depth_write << depth)) ||
+        (msaa ? (alloc[depth].flags != OSVGPU_UMD_RESOURCE_DEPTH_4X ||
+                    alloc[depth].width != alloc[0].width ||
+                    alloc[depth].height != alloc[0].height) :
+            (alloc[0].flags != tiled_flags || alloc[linear].flags ||
+                alloc[linear].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+                !color_target(&alloc[linear]) || alloc[linear].bytes > OSVGPU_RESOURCE_MAX_BYTES)) ||
         alloc[0].width > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
         alloc[0].height > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
         alloc[depth].format != OSVGPU_DXGI_FORMAT_D16_UNORM ||
         alloc[1].width != 128ull + draw->vertex_bytes ||
-        alloc[2].width != 128ull + draw->fragment_bytes ||
-        !color_target(&alloc[linear]) || alloc[linear].bytes > OSVGPU_RESOURCE_MAX_BYTES)
+        alloc[2].width != 128ull + draw->fragment_bytes)
         return OSVGPU_DRAW_INVALID;
-    for (size_t i = 0; i < linear; ++i) {
+    for (size_t i = 0; i < (msaa ? count : linear); ++i) {
         if (i && i != depth && alloc[i].flags != OSVGPU_UMD_RESOURCE_BUFFER)
             return OSVGPU_DRAW_INVALID;
         if (!mapped(&alloc[i]) ||
-            (alloc[i].gpu_va < alloc[linear].gpu_va + alloc[linear].bytes &&
+            (!msaa && alloc[i].gpu_va < alloc[linear].gpu_va + alloc[linear].bytes &&
              alloc[linear].gpu_va < alloc[i].gpu_va + alloc[i].bytes))
             return OSVGPU_DRAW_INVALID;
     }
@@ -1369,6 +1382,10 @@ static int osvgpu_encode_c997_spirv_depth_draw(
     const uint32_t depth_control = (uint32_t)(depth + 1u) |
         (packet->compare << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
         (packet->depth_write ? OSVGPU_DRAW_DEPTH_WRITE : 0);
+    if (msaa)
+        return osvgpu_encode_c997_spirv_draw_internal(&pipeline, &draw->state,
+            alloc, count, packet->instances, NULL, NULL, draw_refs, NULL, NULL, 0,
+            depth_control, NULL, NULL, NULL, push, capacity, written);
     uint32_t draw_push[OSVGPU_C997_DRAW_MAX_DWORDS];
     size_t draw_words;
     int status = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &draw->state,
@@ -1391,13 +1408,19 @@ static int osvgpu_encode_c997_spirv_depth_clear(
     const struct osvgpu_draw_allocation *depth, size_t count, uint64_t write_mask,
     uint32_t *push, size_t capacity, size_t *written)
 {
-    if (count != 1 || write_mask != 1 || !mapped(depth) ||
-        depth->flags != OSVGPU_UMD_RESOURCE_DEPTH || depth->format != OSVGPU_DXGI_FORMAT_D16_UNORM ||
+    if (count != 1) return OSVGPU_DRAW_INVALID;
+    const int msaa = OSVGPU_INTERNAL_D16_MSAA4 &&
+        depth->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X;
+    if (write_mask != 1 || !mapped(depth) ||
+        (!msaa && depth->flags != OSVGPU_UMD_RESOURCE_DEPTH) ||
+        depth->format != OSVGPU_DXGI_FORMAT_D16_UNORM ||
         depth->width > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
         depth->height > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
         depth->bytes > OSVGPU_RESOURCE_MAX_BYTES ||
-        !osvgpu_depth_layout_matches(depth->format, depth->width, depth->height, depth->pitch,
-            (uint32_t)depth->bytes))
+        !(msaa ? osvgpu_depth_4x_backing_matches(depth->format, depth->width, depth->height,
+            depth->pitch, (uint32_t)depth->bytes) :
+            osvgpu_depth_layout_matches(depth->format, depth->width, depth->height,
+                depth->pitch, (uint32_t)depth->bytes)))
         return OSVGPU_DRAW_INVALID;
     if (bounds && (bounds[0] < 0 || bounds[1] < 0 || bounds[2] <= bounds[0] ||
             bounds[3] <= bounds[1] || (uint32_t)bounds[2] > depth->width ||
@@ -1405,7 +1428,7 @@ static int osvgpu_encode_c997_spirv_depth_clear(
         return OSVGPU_DRAW_INVALID;
     return encode_depth_clear(depth->gpu_va, depth->width, depth->height,
         depth->pitch, (uint32_t)depth->bytes, depth->format, packet->value, 0,
-        OSVGPU_CLEAR_DEPTH_ASPECT, 0, bounds, push, capacity, written);
+        OSVGPU_CLEAR_DEPTH_ASPECT, msaa, bounds, push, capacity, written);
 }
 
 int osvgpu_prepare_wddm_rgba8_4x_resolve(const void *data, size_t bytes,

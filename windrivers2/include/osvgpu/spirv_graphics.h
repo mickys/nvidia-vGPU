@@ -147,8 +147,10 @@ struct osvgpu_wddm_spirv_instance_draw {
 };
 #define OSVGPU_SPIRV_INSTANCE_MAX_REFS (OSVGPU_SPIRV_UNIFORM_MAX_REFS + 1u)
 
-/* Ordinals are tiled RGBA8, VS, FS, optional vertices, D16, linear RGBA8.
- * The depth compare uses the C997 enum (1 through 8). */
+/* Ordinals are tiled RGBA8, VS, FS, vertices, D16, linear RGBA8.
+ * With the D16_MSAA4 gate, the typed 4x color and depth allocations use
+ * the same packet and omit the linear color backing. The depth compare
+ * uses the C997 enum (1 through 8). */
 struct osvgpu_wddm_spirv_depth_draw {
     struct osvgpu_wddm_spirv_draw draw;
     uint32_t instances, compare, depth_write;

@@ -4368,6 +4368,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
              * upload bit stays reserved. */
             if (OSVGPU_INTERNAL_D16_READBACK)
                 info->reserved |= OSVGPU_UMD_FEATURE2_D16_READBACK;
+            if (OSVGPU_INTERNAL_D16_MSAA4 && OSVGPU_INTERNAL_D16_READBACK &&
+                OSVGPU_INTERNAL_D16_UPLOAD && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY)
+                info->features3 |= OSVGPU_UMD_FEATURE3_D16_MSAA4;
         }
         if (OSVGPU_INTERNAL_VULKAN_OCCLUSION && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;
@@ -7034,8 +7037,9 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
         }
         va_alignment = osvgpu_bc3_alignment(&layout);
         memory.format = OSVGPU_PTE_KIND_GENERIC_MEMORY;
-    } else if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X) {
-        memory.format = OSVGPU_PTE_KIND_S8Z24;
+    } else if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH_4X) {
+        memory.format = allocation->desc.format == OSVGPU_DXGI_FORMAT_D16_UNORM ?
+            OSVGPU_PTE_KIND_Z16 : OSVGPU_PTE_KIND_S8Z24;
     } else if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH) {
         if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D16_UNORM)
             memory.format = OSVGPU_PTE_KIND_Z16;
@@ -7630,10 +7634,11 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
            !owns_backing_pages && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
            osvgpu_rgba8_4x_backing_matches(desc->width, desc->height, desc->pitch,
                                           desc->allocation_bytes)) ||
-          (desc->flags == OSVGPU_UMD_RESOURCE_D24S8_4X &&
-           !owns_backing_pages && desc->format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
-           osvgpu_d24s8_4x_backing_matches(desc->width, desc->height, desc->pitch,
-                                         desc->allocation_bytes)) ||
+          (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X && !owns_backing_pages &&
+           (desc->format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            (OSVGPU_INTERNAL_D16_MSAA4 && desc->format == OSVGPU_DXGI_FORMAT_D16_UNORM)) &&
+           osvgpu_depth_4x_backing_matches(desc->format, desc->width, desc->height,
+                                         desc->pitch, desc->allocation_bytes)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH &&
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
@@ -7645,7 +7650,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         desc->pitch < (ULONGLONG)desc->width *
             (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER ? 1u :
              (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ||
-              desc->flags == OSVGPU_UMD_RESOURCE_D24S8_4X) ?
+              desc->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X) ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     if (desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D) {
@@ -9341,16 +9346,23 @@ static NTSTATUS osvgpu_wddm_render_d16(HANDLE context_handle, INOUT_PDXGKARG_REN
     const osvgpu_wddm_allocation *buffer = readback ? batch.destination : batch.source;
     const ULONG operation = readback ? OSVGPU_WDDM_COMMAND_READBACK_D16 :
         OSVGPU_WDDM_COMMAND_UPLOAD_D16;
+    const BOOLEAN msaa = readback && OSVGPU_INTERNAL_D16_MSAA4 &&
+        osvgpu_wddm_d16_mapped(image) && image->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH_4X;
     if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         command.version != OSVGPU_WDDM_COMMAND_VERSION ||
         command.size != sizeof(command) || command.operation != operation ||
         !osvgpu_wddm_d16_mapped(buffer) || !osvgpu_wddm_buffer_view(buffer, &buffer_view) ||
-        !osvgpu_wddm_d16_mapped(image) || image->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
+        !osvgpu_wddm_d16_mapped(image) ||
+        (!msaa && image->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH) ||
         image->desc.format != OSVGPU_DXGI_FORMAT_D16_UNORM)
         return STATUS_INVALID_PARAMETER;
     struct osvgpu_mip_level layout;
-    if (osvgpu_depth_layout_make(image->desc.format, image->desc.width,
-            image->desc.height, &layout) || image->desc.pitch != layout.row_bytes)
+    /* CE addresses D16 in sample coordinates, including the doubled
+     * extents of the typed 2x2 allocation. The packet carries no GPU VA. */
+    const ULONG sample_width = image->desc.width * (msaa ? 2u : 1u);
+    const ULONG sample_height = image->desc.height * (msaa ? 2u : 1u);
+    if (osvgpu_depth_layout_make(image->desc.format, sample_width,
+            sample_height, &layout) || image->desc.pitch != layout.row_bytes)
         return STATUS_INVALID_PARAMETER;
     image_view = (osvgpu_twod_buffer){image->gpu_virtual_address, image->desc.allocation_bytes};
     const osvgpu_ce_d16_upload_region region = {
@@ -9361,7 +9373,7 @@ static NTSTATUS osvgpu_wddm_render_d16(HANDLE context_handle, INOUT_PDXGKARG_REN
     const uint64_t completion_va = OSVGPU_CE_PUSH_GPU_OFFSET + OSVGPU_WDDM_D16_SEMA_OFF;
     const int encoded = readback ?
         osvgpu_encode_ce_d16_readback_batch(&image_view, &buffer_view, buffer->desc.width,
-            image->desc.width, image->desc.height, &region, push_va, completion_va,
+            sample_width, sample_height, &region, push_va, completion_va,
             OSVGPU_WDDM_D16_RELEASE, batch.push, batch.entry) :
         osvgpu_encode_ce_d16_batch(&buffer_view, buffer->desc.width, &image_view,
             image->desc.width, image->desc.height, &region, push_va, completion_va,

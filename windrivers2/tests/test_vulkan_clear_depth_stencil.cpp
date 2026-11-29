@@ -79,6 +79,7 @@ struct Event {
 static std::vector<Event> events;
 static unsigned long rejected;
 static bool fail_depth_clear;
+static bool msaa4;
 static char fail_transfer_signal;
 static std::function<void()> on_readback_signal;
 
@@ -112,6 +113,8 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
             info->reserved |= OSVGPU_UMD_FEATURE2_D16_UPLOAD;
         if (supports_readback())
             info->reserved |= OSVGPU_UMD_FEATURE2_D16_READBACK;
+        if (msaa4)
+            info->features3 |= OSVGPU_UMD_FEATURE3_D16_MSAA4;
     }
     return STATUS_SUCCESS;
 }
@@ -360,7 +363,7 @@ bool fixture_wddm_candidate(LUID candidate)
 bool fixture_wddm_pin_module() { return true; }
 
 #define INSTANCE_FUNCTIONS(X) \
-    X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) \
+    X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
     X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceImageFormatProperties) \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr)
 
@@ -587,6 +590,11 @@ static void check_event(const fixture::Event &event, const Depth &d, float depth
 // ---------------------------------------------------------------------------
 static void test_gating(bool depth)
 {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    const VkSampleCountFlags samples = depth ? VK_SAMPLE_COUNT_1_BIT |
+        (fixture::msaa4 ? VK_SAMPLE_COUNT_4_BIT : 0) : 0;
+    CHECK(properties.limits.framebufferDepthSampleCounts == samples);
     VkFormatProperties format{};
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &format);
     CHECK(format.optimalTilingFeatures == (depth ? VkFormatFeatureFlags{
@@ -614,11 +622,22 @@ static void test_gating(bool depth)
         CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_D16_UNORM,
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, u.usage, 0, &image) ==
             (expected ? VK_SUCCESS : VK_ERROR_FORMAT_NOT_SUPPORTED));
-        if (expected) CHECK(image.maxMipLevels == 1 && image.maxArrayLayers == 1);
-        const auto info = depth_info(16, 16, u.usage);
+        if (expected) {
+            const VkSampleCountFlags advertised = VK_SAMPLE_COUNT_1_BIT |
+                (fixture::msaa4 && u.usage == ATTACHMENT ? VK_SAMPLE_COUNT_4_BIT : 0);
+            CHECK(image.maxMipLevels == 1 && image.maxArrayLayers == 1);
+            CHECK(image.sampleCounts == advertised);
+        }
+        auto info = depth_info(16, 16, u.usage);
         VkImage handle = VK_NULL_HANDLE;
         CHECK(vkCreateImage(device, &info, nullptr, &handle) ==
             (expected ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT));
+        if (handle) vkDestroyImage(device, handle, nullptr);
+        info.samples = VK_SAMPLE_COUNT_4_BIT;
+        handle = VK_NULL_HANDLE;
+        const bool can_create4 = expected && fixture::msaa4 && u.usage == ATTACHMENT;
+        CHECK(vkCreateImage(device, &info, nullptr, &handle) ==
+            (can_create4 ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT));
         if (handle) vkDestroyImage(device, handle, nullptr);
     }
     // The pitch128 fixture offers KHR Copy Commands 2 to properties2 instances.
@@ -1422,8 +1441,12 @@ int main(int argc, char **argv)
             arg == "--profile=transfer" || arg == "--profile=upload" ||
             arg == "--profile=readback")
             fixture::profile = arg.substr(10);
-        else { std::printf("unknown argument %s\n", argv[i]); return 2; }
+        else if (arg == "--d16-msaa4") {
+            fixture::profile = "readback";
+            fixture::msaa4 = true;
+        } else { std::printf("unknown argument %s\n", argv[i]); return 2; }
     }
+    if (fixture::msaa4 && !fixture::supports_readback()) return 2;
     const bool depth = fixture::supports_depth();
 
     const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(

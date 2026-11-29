@@ -884,6 +884,36 @@ static void test_spirv_depth_draw(void)
     uint32_t push[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS];
     const size_t capacity = sizeof(push) / sizeof(push[0]);
     size_t words;
+    struct osvgpu_draw_allocation msaa_refs[5];
+    memcpy(msaa_refs, refs, sizeof(msaa_refs));
+    msaa_refs[0].flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    msaa_refs[0].pitch = 256;
+    msaa_refs[0].bytes = 12288;
+    msaa_refs[4].flags = OSVGPU_UMD_RESOURCE_DEPTH_4X;
+    msaa_refs[4].pitch = 128;
+    msaa_refs[4].bytes = 8192;
+    const int msaa_status = osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet),
+        msaa_refs, 5, 0x11, push, capacity, &words);
+    if (OSVGPU_INTERNAL_D16_MSAA4 && OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
+        assert(msaa_status == OSVGPU_OK && words);
+        int sample_positions = 0, depth_extent = 0;
+        for (size_t j = 0; j + 2 < words; ++j) {
+            if (push[j] == 0x20040478u && push[j + 1] == 0xeaa26e26u)
+                sample_positions = 1;
+            if (push[j] == 0x2003048au && push[j + 1] == 64 && push[j + 2] == 48)
+                depth_extent = 1;
+        }
+        assert(sample_positions && depth_extent);
+        msaa_refs[4].bytes -= 4096;
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet),
+            msaa_refs, 5, 0x11, push, capacity, &words) == OSVGPU_DRAW_INVALID);
+        msaa_refs[4].bytes += 4096;
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet),
+            msaa_refs, 5, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID);
+        puts("D16 4x draw: sample space, sample positions and backing/write checks passed");
+    } else {
+        assert(msaa_status == OSVGPU_DRAW_INVALID && !words);
+    }
     struct osvgpu_wddm_draw legacy = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(legacy), .operation = OSVGPU_WDDM_COMMAND_DRAW,

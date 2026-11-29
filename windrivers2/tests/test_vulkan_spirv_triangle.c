@@ -520,7 +520,9 @@ int main(int argc, char **argv)
     if (depth) {
         const VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             (depth_instancing ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
-        CHECK(limits->framebufferDepthSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        /* 1x is required; a 4x D16 path may add VK_SAMPLE_COUNT_4_BIT, nothing else. */
+        CHECK((limits->framebufferDepthSampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
+            !(limits->framebufferDepthSampleCounts & ~(VkSampleCountFlags)(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)));
         vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &format_info);
         /* The D16 clear path adds TRANSFER_DST and the readback path TRANSFER_SRC.
          * Depth instancing copies the image out, so it needs both. No other
@@ -538,7 +540,8 @@ int main(int argc, char **argv)
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, depth_usage, 0, &image_info));
         CHECK(image_info.maxExtent.width == MAX_DIMENSION && image_info.maxExtent.height == MAX_DIMENSION &&
             image_info.maxMipLevels == 1 && image_info.maxArrayLayers == 1 &&
-            image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
+            (image_info.sampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
+            !(image_info.sampleCounts & ~(VkSampleCountFlags)(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)) &&
             image_info.maxResourceSize >= (UINT64_C(1) << 31));
         CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D,
             VK_IMAGE_TILING_LINEAR, depth_usage, 0, &image_info) == VK_ERROR_FORMAT_NOT_SUPPORTED);
