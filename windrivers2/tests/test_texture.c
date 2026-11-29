@@ -271,7 +271,14 @@ int main(void)
  sampler.min_linear=1;sampler.mag_linear=1;
  assert(!osvgpu_sampler_header(&sampler,h));
  assert((h[1]&7)==2 && ((h[1]>>4)&3)==2);
- uint32_t before[8];memcpy(before,h,sizeof(h));sampler.address_u=4;
+ /* Border addressing is selector 3 with the border colour words 4-7 zeroed
+  * (transparent black): the packet carries no colour. */
+ memset(h,0xa5,sizeof(h));sampler.address_u=4;sampler.address_v=4;
+ assert(!osvgpu_sampler_header(&sampler,h));
+ assert((h[0]&7)==3 && ((h[0]>>3)&7)==3 && ((h[0]>>6)&7)==2);
+ assert(!h[4] && !h[5] && !h[6] && !h[7]);
+ sampler.address_v=2;
+ uint32_t before[8];memcpy(before,h,sizeof(h));sampler.address_u=5;
  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
  sampler.address_u=1;sampler.min_linear=2;
  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));

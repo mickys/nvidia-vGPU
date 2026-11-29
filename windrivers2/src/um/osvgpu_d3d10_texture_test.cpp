@@ -239,6 +239,11 @@ int wmain(int argc,wchar_t **argv)
         {"point-wrap",D3D10_FILTER_MIN_MAG_MIP_POINT,D3D10_TEXTURE_ADDRESS_WRAP,1,false},
         {"point-mirror",D3D10_FILTER_MIN_MAG_MIP_POINT,D3D10_TEXTURE_ADDRESS_MIRROR,1,false},
         {"point-clamp-edge",D3D10_FILTER_MIN_MAG_MIP_POINT,D3D10_TEXTURE_ADDRESS_CLAMP,1,false},
+        /* Half a texture of shift: one quadrant reads texels, the rest the
+         * border. The second case is Direct2D's filter (#15). The zeroed
+         * sampler description is a transparent black border. */
+        {"point-border",D3D10_FILTER_MIN_MAG_MIP_POINT,D3D10_TEXTURE_ADDRESS_BORDER,0.5f,false},
+        {"d2d-border",D3D10_FILTER_MIN_MAG_LINEAR_MIP_POINT,D3D10_TEXTURE_ADDRESS_BORDER,0.5f,false},
         {"rebound-source",D3D10_FILTER_MIN_MAG_MIP_POINT,D3D10_TEXTURE_ADDRESS_CLAMP,0,true},
         {"rebound-original",D3D10_FILTER_MIN_MAG_MIP_POINT,D3D10_TEXTURE_ADDRESS_CLAMP,0,false}};
     ID3D10Texture2D *alternate=nullptr;ID3D10ShaderResourceView *alternate_view=nullptr;
@@ -278,7 +283,10 @@ int wmain(int argc,wchar_t **argv)
             unsigned sx=x,sy=y;
             if(test.shift && test.address==D3D10_TEXTURE_ADDRESS_MIRROR){sx=31-x;sy=31-y;}
             if(test.shift && test.address==D3D10_TEXTURE_ADDRESS_CLAMP){sx=31;sy=31;}
-            uint32_t expected=(test.alternate?alternate_pixels:pixels)[sy*32+sx];
+            const bool border=test.address==D3D10_TEXTURE_ADDRESS_BORDER;
+            if(border){sx=x+16;sy=y+16;}
+            uint32_t expected=border && (sx>31 || sy>31) ? 0u :
+                (test.alternate?alternate_pixels:pixels)[sy*32+sx];
             if(wide){
                 sx=(x+1)*source_width/32;sy=(y+1)*source_height/32;
                 if(sx>=source_width)sx=source_width-1;if(sy>=source_height)sy=source_height-1;

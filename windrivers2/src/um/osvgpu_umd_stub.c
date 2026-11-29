@@ -230,6 +230,8 @@ typedef struct osvgpu_umd_device {
     UINT render_target_count;
     osvgpu_umd_dsv *depth_view, *depth_views;
     BOOL depth_4x_bind_rejected;
+    /* Draws dropped because the driver cannot express them. */
+    UINT refused_draws;
     osvgpu_umd_shader *shaders[3];
     osvgpu_umd_shader *shader_list;
     BOOL qualify_rgba8_4x;
@@ -4257,6 +4259,13 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
        (mode >= OSVGPU_SAMPLER_ANISO_BASE && !osvgpu_aniso_unrestricted_lod(d)) ||
        !(d->MipLODBias>=-16.0f && d->MipLODBias<=15.99609375f) ||
        !(d->MinLOD<=d->MaxLOD))return FALSE;
+    /* The draw packet carries no border colour: only transparent black, which
+     * Direct2D uses, can be sampled. */
+    if((d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
+        d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
+        d->AddressW == D3D10_DDI_TEXTURE_ADDRESS_BORDER) &&
+       !(d->BorderColor[0] == 0 && d->BorderColor[1] == 0 &&
+         d->BorderColor[2] == 0 && d->BorderColor[3] == 0))return FALSE;
     FLOAT min_lod=d->MinLOD<0.0f?0.0f:d->MinLOD>15.99609375f?15.99609375f:d->MinLOD;
     FLOAT max_lod=d->MaxLOD<0.0f?0.0f:d->MaxLOD>15.99609375f?15.99609375f:d->MaxLOD;
     /* Preserve binary32 neighbors of the first half-step through rounding. */

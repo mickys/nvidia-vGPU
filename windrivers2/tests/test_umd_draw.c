@@ -30,6 +30,13 @@ static INT expected_base_vertex;
 static osvgpu_umd_device *test_device;
 static BYTE indirect_bytes[64];
 static unsigned indirect_locks, indirect_unlocks;
+static UINT draw_error_calls;
+static HRESULT draw_error_status;
+static VOID APIENTRY count_draw_error(D3D10DDI_HRTCORELAYER core, HRESULT status)
+{ (void)core; ++draw_error_calls; draw_error_status = status; }
+static HRESULT APIENTRY fail_draw_render(HANDLE handle, D3DDDICB_RENDER *render)
+{ (void)handle; (void)render; return E_FAIL; }
+
 static HRESULT APIENTRY lock_indirect(HANDLE handle, D3DDDICB_LOCK *lock)
 {
     (void)handle;
@@ -4753,6 +4760,35 @@ int main(int argc, char **argv)
     uint32_t nan_bits=0x7fc00000;memcpy(&sampler_desc.MinLOD,&nan_bits,4);
     assert(!osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
     sampler_desc.MinLOD=-2.0f;
+    /* The sampler DWM's Direct2D layer draws with (#15): linear min/mag, point
+     * mip, a transparent black border on U and V, clamp on W. */
+    D3D10_DDI_SAMPLER_DESC d2d_border={0};
+    d2d_border.Filter=D3D10_DDI_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    d2d_border.AddressU=D3D10_DDI_TEXTURE_ADDRESS_BORDER;
+    d2d_border.AddressV=D3D10_DDI_TEXTURE_ADDRESS_BORDER;
+    d2d_border.AddressW=D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
+    d2d_border.ComparisonFunc=D3D10_DDI_COMPARISON_NEVER;
+    d2d_border.MaxLOD=3.402823466e38f;
+    assert(osvgpu_sampler_packet(&d2d_border,&sampler_packet));
+    assert(sampler_packet.address_u==4 && sampler_packet.address_v==4 &&
+        sampler_packet.address_w==3 && sampler_packet.min_linear==1 &&
+        sampler_packet.mag_linear==1 && sampler_packet.mip_filter==1);
+    /* The draw packet has no border colour, so only transparent black fits. */
+    for(UINT component=0;component<4;++component){
+        D3D10_DDI_SAMPLER_DESC coloured=d2d_border;
+        coloured.BorderColor[component]=1.0f;
+        assert(!osvgpu_sampler_packet(&coloured,&sampler_packet));
+        coloured.AddressU=coloured.AddressV=D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
+        assert(osvgpu_sampler_packet(&coloured,&sampler_packet)); /* colour unused */
+    }
+    D3D10_DDI_SAMPLER_DESC mirror_once=d2d_border;
+    mirror_once.AddressU=D3D10_DDI_TEXTURE_ADDRESS_MIRRORONCE;
+    assert(!osvgpu_sampler_packet(&mirror_once,&sampler_packet));
+    {
+        osvgpu_umd_sampler created;
+        osvgpu_create_sampler(h,&d2d_border,(D3D10DDI_HSAMPLER){&created},(D3D10DDI_HRTSAMPLER){0});
+        assert(created.packet_supported && created.packet.address_u==4);
+    }
     D3D10DDI_HSAMPLER sampler_handle={&sampler};
     D3D10DDI_HRTSAMPLER runtime_sampler={0};
     assert(osvgpu_calc_private_sampler_size(h,&sampler_desc)==sizeof(sampler));
@@ -4974,6 +5010,53 @@ int main(int argc, char **argv)
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
     sampled_gpu.allocation=110;bound_sampler.packet_supported=FALSE;
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
+    /* A transparent-black border sampler reaches the draw packet unchanged. */
+    bound_sampler.packet_supported=TRUE;
+    bound_sampler.packet.address_u=bound_sampler.packet.address_v=4;
+    submitted=1;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==2);
+    bound_sampler.packet.address_u=bound_sampler.packet.address_v=3;
+    bound_sampler.packet_supported=FALSE;
+    /* A draw this driver cannot express is dropped and the device is kept:
+     * the runtime accepts only D3DDDIERR_DEVICEREMOVED from a draw, and
+     * reporting it made DWM rebuild its device and hit the same draw again. */
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS draw_core = {.pfnSetErrorCb = count_draw_error};
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS *previous_core = device.core_callbacks;
+    device.core_callbacks = &draw_core;
+    const UINT refused_before = device.refused_draws;
+    bound_sampler.packet_supported = TRUE;
+    device.samplers[1][5] = NULL; /* legal in D3D: the default sampler state */
+    device.last_error = S_OK;
+    osvgpu_draw(h, 3, 2);
+    assert(!draw_error_calls && submitted == 2 && device.last_error == DXGI_ERROR_UNSUPPORTED);
+    device.samplers[1][5] = &bound_sampler;
+    device.shader_resources[1][3] = NULL;
+    osvgpu_draw_instanced(h, 3, 1, 2, 0);
+    osvgpu_draw_indexed(h, 3, 2, 0);
+    assert(!draw_error_calls && submitted == 2 && device.refused_draws == refused_before + 3);
+    /* The same device still draws once the state is one the driver supports. */
+    device.shader_resources[1][3] = &bound_view;
+    osvgpu_draw(h, 3, 2);
+    assert(!draw_error_calls && submitted == 3 && device.last_error == S_OK);
+    /* A failed submission is not a refusal and still removes the device. */
+    HRESULT (APIENTRY *working_render)(HANDLE, D3DDDICB_RENDER *) = callbacks.pfnRenderCb;
+    callbacks.pfnRenderCb = fail_draw_render;
+    osvgpu_draw(h, 3, 2);
+    assert(draw_error_calls == 1 && draw_error_status == D3DDDIERR_DEVICEREMOVED);
+    assert(device.render_pending && device.refused_draws == refused_before + 3);
+    /* Neither is a retained submission that can no longer be sent: the next
+     * draw gets DXGI_ERROR_UNSUPPORTED from it, with work still pending. */
+    const UINT retained_bytes = device.pending_command_bytes;
+    device.pending_command_bytes = 0;
+    osvgpu_draw(h, 3, 2);
+    assert(draw_error_calls == 2 && draw_error_status == D3DDDIERR_DEVICEREMOVED);
+    assert(device.last_error == D3DDDIERR_DEVICEREMOVED && retained_bytes &&
+        device.refused_draws == refused_before + 3);
+    callbacks.pfnRenderCb = working_render;
+    device.render_pending = FALSE; device.pending_allocations = 0;
+    device.core_callbacks = previous_core; device.last_error = S_OK;
+    submitted = 2;
+    bound_sampler.packet_supported = FALSE;
     device.shader_resources[1][3]=NULL;device.samplers[1][5]=NULL;
     ps.program.srv_mask[0]=0;ps.program.sampler_mask=0;expect_texture=FALSE;
     submitted=1;

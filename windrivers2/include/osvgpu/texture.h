@@ -364,9 +364,12 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
         memcpy(output, words, sizeof(words));
         return 0;
     }
+    /* Address modes follow D3D: wrap, mirror, clamp, border. Selector 3 reads
+     * the border colour in words 4-7, which stay zero (transparent black)
+     * because the packet carries no colour. */
     if(!s || !output || s->min_linear>1 || s->mag_linear>1 ||
-       s->address_u<1 || s->address_u>3 || s->address_v<1 || s->address_v>3 ||
-       s->address_w<1 || s->address_w>3 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
+       s->address_u<1 || s->address_u>4 || s->address_v<1 || s->address_v>4 ||
+       s->address_w<1 || s->address_w>4 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
        (s->mip_filter>=OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
         (!s->min_linear || !s->mag_linear)) ||
        s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||

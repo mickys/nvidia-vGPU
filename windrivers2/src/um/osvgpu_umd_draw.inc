@@ -17,6 +17,13 @@ static BOOL osvgpu_rg32_horizontal_blur_sampler(const D3D10_DDI_SAMPLER_DESC *d)
         !d->BorderColor[0] && !d->BorderColor[1] && !d->BorderColor[2] && !d->BorderColor[3];
 }
 
+#if OSVGPU_DDI_TRACE
+/* Record the validation branch without changing the returned HRESULT. */
+#define OSVGPU_DRAW_REJECTION() \
+    (osvgpu_trace_status("Draw validation source line", __LINE__), DXGI_ERROR_UNSUPPORTED)
+#else
+#define OSVGPU_DRAW_REJECTION() DXGI_ERROR_UNSUPPORTED
+#endif
 static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
     struct osvgpu_draw_textures *textures,osvgpu_umd_resource **resources,
     UINT *references,osvgpu_umd_resource *target,UINT target_mip,BOOL *active)
@@ -28,7 +35,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         const struct osvgpu_compiled_program *p=&shader->program;
         memcpy(textures->srv_mask[stage],p->srv_mask,sizeof(p->srv_mask));
         textures->sampler_mask[stage]=p->sampler_mask;
-        if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
+        if(p->sampler_mask&~0xffffu)return OSVGPU_DRAW_REJECTION();
         BOOL array_sample = FALSE, bc1_aniso = FALSE, rg32_blur = FALSE, bgra_array = FALSE, scene_array = FALSE;
         UINT views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         UINT resource_min_lod = 0;
@@ -40,7 +47,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             osvgpu_umd_resource *r=v?v->resource:NULL;
             /* Current TIC encoders have no Texture1D sampling contract. */
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device || r->texture_1d)
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
             const BOOL bc1_normal = v->format == DXGI_FORMAT_BC1_UNORM;
@@ -50,14 +57,14 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     !normal_sampler || normal_sampler->device != device ||
                     !normal_sampler->packet_supported ||
                     !osvgpu_bc1_normal_sampler(&normal_sampler->packet))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
             }
             if (bc1 && (stage != 1 || (!bc1_normal && (slot != 0 || !(p->sampler_mask & 1u))) ||
                 (tiled_bc1 ? !osvgpu_single_pixel_texture_binding(textures) :
                     osvgpu_umd_mip_count(r->desc.flags) != 1) ||
                 !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,
                     v->mip_count, v->first_layer, v->layer_count)))
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
             bc1_aniso |= tiled_bc1 || (bc1 && !bc1_normal && OSVGPU_BC1_PITCH_ANISO_BUILD &&
                 (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO) &&
                 osvgpu_single_pixel_texture_binding(textures));
@@ -66,7 +73,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
                         v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
             const BOOL array = (shader->array_mask[slot/32] & (1u << (slot%32))) != 0;
             const BOOL vertical = array && stage == 1 &&
                 slot == OSVGPU_RG32_HORIZONTAL_BLUR_SLOT &&
@@ -80,7 +87,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 osvgpu_scene_shadow_resource(target->desc.format, target->desc.width,
                     target->desc.height, target->desc.flags);
             if (!vertical && array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
             if (vertical) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
                     OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW, 0, 0x10001u,
@@ -116,11 +123,11 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     osvgpu_array_layout_from_resource(&r->desc, &layout) ||
                     v->first_mip >= layout.count || !v->mip_count ||
                     v->mip_count > layout.count - v->first_mip)
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 const UINT layers = osvgpu_umd_layer_count(r->desc.flags);
                 if (v->first_layer >= layers || !v->layer_count ||
                     v->layer_count > layers - v->first_layer)
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
 
                 struct osvgpu_array_span span;
                 const UINT first = v->first_layer * layout.count + v->first_mip;
@@ -128,7 +135,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     v->first_mip + v->mip_count - 1;
                 if (osvgpu_array_span_make(&layout, layers, r->desc.allocation_bytes, first, &span) ||
                     osvgpu_array_span_make(&layout, layers, r->desc.allocation_bytes, last, &span))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 textures->views[stage][slot] = osvgpu_array_view(
                     v->first_layer, v->layer_count, v->first_mip, v->mip_count);
                 if (rg32 && !scene) {
@@ -146,15 +153,15 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 if(r != target || levels <= 1 || !v->mip_count ||
                    v->first_mip >= levels || v->mip_count > levels - v->first_mip ||
                    (target_mip >= v->first_mip && target_mip - v->first_mip < v->mip_count))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
             }
             BOOL buffer=(p->buffer_mask[slot/32]&(1u<<(slot%32)))!=0;
-            if(buffer!=(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER))return DXGI_ERROR_UNSUPPORTED;
+            if(buffer!=(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER))return OSVGPU_DRAW_REJECTION();
             if(buffer){
                 UINT element_bytes=osvgpu_buffer_format_bytes(v->format);
                 UINT64 end=((UINT64)v->first_element+v->element_count)*element_bytes;
                 if(!element_bytes || !v->element_count ||
-                   end>r->desc.width || end>r->desc.allocation_bytes)return DXGI_ERROR_UNSUPPORTED;
+                   end>r->desc.width || end>r->desc.allocation_bytes)return OSVGPU_DRAW_REJECTION();
                 textures->views[stage][slot]=(struct osvgpu_buffer_view){
                     v->format,v->first_element,v->element_count};
             } else if (bc1 || bc3) {
@@ -174,14 +181,14 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 if (stage != 1 || !shader->dwords || shader->code[0] != 0x50u ||
                     !(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ||
                     !v->mip_count || r->resource_min_lod > (FLOAT)(v->first_mip + v->mip_count - 1))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 clamp_active = TRUE;
                 const double relative = (double)r->resource_min_lod - v->first_mip;
                 resource_min_lod = (UINT)(relative * 256.0 + 0.5);
                 /* Require a unique SRV/sampler pairing even if rounding
                  * moves the resource clamp to zero. */
                 if (!p->sampler_mask || (p->sampler_mask & (p->sampler_mask - 1)))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
             }
             ++views;
             if (osvgpu_aniso_rgba8_view(r->desc.format, textures->views[stage][slot].format)) {
@@ -191,11 +198,11 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     ++mip_rgba8_views;
             }
             UINT index=osvgpu_draw_reference(resources,references,r);
-            if(index==OSVGPU_DRAW_UNBOUND)return DXGI_ERROR_UNSUPPORTED;
+            if(index==OSVGPU_DRAW_UNBOUND)return OSVGPU_DRAW_REJECTION();
             textures->allocations[stage][slot]=index;
         }
         if (clamp_active && views != 1)
-            return DXGI_ERROR_UNSUPPORTED;
+            return OSVGPU_DRAW_REJECTION();
         BOOL scene_sampler = FALSE;
         for(UINT slot=0;slot<16;slot++){
             if(!(p->sampler_mask&(1u<<slot)))continue;
@@ -204,7 +211,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if (rg32_blur) {
                 if (!sampler || sampler->device != device ||
                     !osvgpu_rg32_horizontal_blur_sampler(&sampler->desc))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 textures->samplers[stage][slot] = (struct osvgpu_texture_sampler){
                     .address_u = 3, .address_v = 3, .address_w = 4,
                     .mip_filter = OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR,
@@ -212,11 +219,11 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 continue;
             }
             if (!sampler || sampler->device != device || !sampler->packet_supported)
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
             struct osvgpu_texture_sampler packet = sampler->packet;
             if (clamp_active) {
                 if (packet.mip_filter != 1 && packet.mip_filter != 2)
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 /* The resource clamp is applied after the sampler interval. */
                 if (packet.min_lod < resource_min_lod)
                     packet.min_lod = resource_min_lod;
@@ -227,10 +234,10 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 if (stage != 1 || slot != 5 || !scene_array || !shader->scene_pairs ||
                     !(p->srv_mask[0] & (1u << 5)) ||
                     !(shader->array_mask[0] & (1u << 5)))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 const osvgpu_umd_resource_desc *shadow = &device->shader_resources[1][5]->resource->desc;
                 if (!osvgpu_scene_shadow_resource(shadow->format, shadow->width,
-                    shadow->height, shadow->flags)) return DXGI_ERROR_UNSUPPORTED;
+                    shadow->height, shadow->flags)) return OSVGPU_DRAW_REJECTION();
                 textures->samplers[stage][slot] = packet;
                 scene_sampler = TRUE;
                 continue;
@@ -239,37 +246,37 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
                 if (!osvgpu_aniso_unrestricted_lod(&sampler->desc) ||
                     !osvgpu_aniso_16_wrap_sampler(&packet))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 textures->samplers[stage][slot] = packet;
                 continue;
             }
             if (array_sample && (!osvgpu_array_sampler_supported(&packet) ||
                 sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
                 sampler->desc.MaxLOD < 15.99609375f))
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
             if (bc1_aniso && packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
                 packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
                 if (!osvgpu_aniso_unrestricted_lod(&sampler->desc) || !osvgpu_aniso_16_wrap_sampler(&packet))
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
             } else if (packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
                 if (stage != 1 || views != 1)
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
                 if (mip_rgba8_views == 1 && device->adapter &&
                     (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO) &&
                     osvgpu_aniso_unrestricted_lod(&sampler->desc))
                     packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
                 else if (pitch_rgba8_views != 1)
-                    return DXGI_ERROR_UNSUPPORTED;
+                    return OSVGPU_DRAW_REJECTION();
             } else if (packet.mip_filter >= OSVGPU_SAMPLER_ANISO_BASE &&
                        (stage != 1 || views != 1 || pitch_rgba8_views + mip_rgba8_views != 1))
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
             textures->samplers[stage][slot] = packet;
         }
         if (rg32_blur && !osvgpu_rg32_horizontal_blur_bindings(textures))
-            return DXGI_ERROR_UNSUPPORTED;
+            return OSVGPU_DRAW_REJECTION();
         if (scene_array != scene_sampler ||
             (scene_sampler && !osvgpu_scene_sampler_bindings(textures)))
-            return DXGI_ERROR_UNSUPPORTED;
+            return OSVGPU_DRAW_REJECTION();
     }
     return S_OK;
 }
@@ -327,13 +334,6 @@ static BOOL osvgpu_draw_profile(osvgpu_umd_device *device)
     struct osvgpu_draw_blend blend;
     return osvgpu_blend_packet(device,0,&blend);
 }
-#if OSVGPU_DDI_TRACE
-/* Record the validation branch without changing the returned HRESULT. */
-#define OSVGPU_DRAW_REJECTION() \
-    (osvgpu_trace_status("Draw validation source line", __LINE__), DXGI_ERROR_UNSUPPORTED)
-#else
-#define OSVGPU_DRAW_REJECTION() DXGI_ERROR_UNSUPPORTED
-#endif
 /* Convert a viewport edge to an exclusive pixel-center boundary. Clamp
  * before converting so offscreen and fractional viewports stay bounded. */
 static LONG osvgpu_viewport_pixel_edge(double edge, UINT extent)
@@ -677,25 +677,25 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     if (textured.textures.views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) {
         if (!OSVGPU_INTERNAL_BC3_SRGB_DRAW || !device->adapter ||
             !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW))
-            return DXGI_ERROR_UNSUPPORTED;
+            return OSVGPU_DRAW_REJECTION();
         if (textured.textures.samplers[1][5].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW) {
             const osvgpu_umd_resource_desc *material =
                 &resources[textured.textures.allocations[1][0]]->desc;
             if (!(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SCENE_DRAW) ||
                 !osvgpu_scene_bc3_resource(material->format, material->width, material->height,
                     material->flags))
-                return DXGI_ERROR_UNSUPPORTED;
+                return OSVGPU_DRAW_REJECTION();
         } else if (!indexed || mrt || gs || msaa || device->depth_view || mip_backing || target_slice ||
                    instances != 1 || first_instance ||
                    !osvgpu_bc3_srgb_material_bindings(&textured.textures)) {
-            return DXGI_ERROR_UNSUPPORTED;
+            return OSVGPU_DRAW_REJECTION();
         }
     }
     if (textured.textures.samplers[1][5].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW &&
         (!indexed || mrt || gs || msaa || depth_only || target_slice ||
          command.topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
          instances != 1 || first_instance))
-        return DXGI_ERROR_UNSUPPORTED;
+        return OSVGPU_DRAW_REJECTION();
     const UINT blur_view = textured.textures.views[1][OSVGPU_RG32_HORIZONTAL_BLUR_SLOT].format;
     const BOOL vertical_blur = blur_view == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW;
     if ((vertical_blur || blur_view == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW) &&
@@ -917,6 +917,24 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
 #ifdef OSVGPU_TEST_PRIVATE_TESSELLATION
 #include "osvgpu_umd_tessellation.inc"
 #endif
+/* A draw has no way to report "unsupported": the runtime accepts only
+ * D3DDDIERR_DEVICEREMOVED from it and treats any other code as a fatal driver
+ * error. Reporting removal for state this driver cannot express made DWM
+ * rebuild its device and reach the same draw again. Such a refusal reaches no
+ * render target, so drop the draw and keep the device. A retained submission
+ * that cannot be sent also returns DXGI_ERROR_UNSUPPORTED; that one, like every
+ * other failure, still removes the device. */
+static void osvgpu_draw_result(osvgpu_umd_device *device, HRESULT status)
+{
+    if (SUCCEEDED(status)) return;
+    if (status != DXGI_ERROR_UNSUPPORTED || device->render_pending) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    device->last_error = status;
+    if (!device->refused_draws++)
+        OutputDebugStringA("osvgpu: dropped a draw with state this driver cannot express\n");
+}
 static HRESULT osvgpu_build_draw(osvgpu_umd_device *device,UINT count,UINT first)
 {return osvgpu_build_draw_internal(device,count,first,FALSE,0,1,0);}
 static void APIENTRY osvgpu_draw_indexed(D3D10DDI_HDEVICE handle,UINT count,UINT first,INT base_vertex)
@@ -927,7 +945,7 @@ static void APIENTRY osvgpu_draw_indexed(D3D10DDI_HDEVICE handle,UINT count,UINT
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("DrawIndexed submit",status);
 #endif
-    if(FAILED(status))osvgpu_shader_error(device);
+    osvgpu_draw_result(device,status);
 }
 static void APIENTRY osvgpu_draw(D3D10DDI_HDEVICE handle,UINT count,UINT first)
 {
@@ -940,7 +958,7 @@ static void APIENTRY osvgpu_draw(D3D10DDI_HDEVICE handle,UINT count,UINT first)
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("Draw submit",status);
 #endif
-    if(FAILED(status))osvgpu_shader_error(device);
+    osvgpu_draw_result(device,status);
 }
 
 /* Hardware iterates instances using the stream divisors in the draw packet.
@@ -961,7 +979,7 @@ static void osvgpu_draw_instances(D3D10DDI_HDEVICE handle,UINT count,
         osvgpu_trace_status("Instanced first instance",first_instance);
     }
 #endif
-    if(FAILED(status))osvgpu_shader_error(device);
+    osvgpu_draw_result(device,status);
 }
 static void APIENTRY osvgpu_draw_indexed_instanced(D3D10DDI_HDEVICE handle,
     UINT count,UINT instances,UINT first,INT base_vertex,UINT first_instance)
