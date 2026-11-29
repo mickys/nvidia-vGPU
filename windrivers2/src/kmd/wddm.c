@@ -8138,7 +8138,11 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
      * DxgkDdiCreateAllocation is not told whether a resource will be shared
      * (DXGK_CREATEALLOCATIONFLAGS has only Resource), so that is all there is
      * to check: every shared surface is a resource. A private resource that
-     * names no address gets the same fresh, zeroed, VidMm-backed pages. */
+     * names no address gets the same fresh, zeroed, VidMm-backed pages, and
+     * that is accepted on purpose: any process gets exactly this backing by
+     * creating the resource as shared, so refusing it would protect nothing.
+     * What has to hold either way is that the GPU never reaches a page the
+     * driver has let go of (tests/test_wddm_allocation_formats.py). */
     const BOOLEAN section_backed = !owns_backing_pages && args->Flags.Resource &&
         desc->user_address == 0 && desc->flags == 0 &&
         OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) &&

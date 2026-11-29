@@ -158,6 +158,268 @@ int main(void)
 """
 
 
+PAGING_FIXTURE = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint32_t ULONG, UINT, BOOLEAN;
+typedef uint64_t ULONGLONG;
+typedef uintptr_t ULONG_PTR;
+typedef unsigned char KIRQL, *PUCHAR;
+typedef size_t SIZE_T;
+typedef void *PVOID, *HANDLE;
+typedef int32_t NTSTATUS;
+typedef uintptr_t PFN_NUMBER;
+#define APIENTRY
+#define VOID void
+#define TRUE 1
+#define FALSE 0
+#define PAGE_SIZE 4096u
+#define PAGE_SHIFT 12
+#define NT_SUCCESS(status) ((status) >= 0)
+#define STATUS_SUCCESS 0
+#define STATUS_INVALID_PARAMETER (-1)
+#define STATUS_INSUFFICIENT_RESOURCES (-2)
+#define STATUS_NOT_SUPPORTED (-4)
+#define HOST_REFUSED (-5)
+#define EXCEPTION_EXECUTE_HANDLER 1
+#define GetExceptionCode() (-3)
+#define __try if (1)
+#define __except(filter) else
+enum { KernelMode, IoModifyAccess, NormalPagePriority = 8, MdlMappingNoExecute = 16 };
+enum { DXGK_OPERATION_MAP_APERTURE_SEGMENT = 1, DXGK_OPERATION_UNMAP_APERTURE_SEGMENT };
+#define OSVGPU_APERTURE_SEGMENT_ID 1u
+#define OSVGPU_APERTURE_PAGE_COUNT 64u
+#define OSVGPU_WDDM_ALLOCATION_MAGIC 0x414c4c4fu
+#define PAGES 4u
+#define FRAMES 4096u
+
+typedef struct { ULONG ByteCount, ByteOffset; PFN_NUMBER pfns[PAGES]; } MDL, *PMDL;
+
+/* held: how many live owners (a page lock or the driver's own allocation) keep
+ * a frame. gpu: the frames the host GPU can reach through the allocation. */
+static int held[FRAMES], gpu[FRAMES];
+static unsigned rpcs;
+static BOOLEAN refuse_free, refuse_register;
+
+static void gpu_reaches_only_held_pages(void)
+{
+    for (unsigned i = 0; i < FRAMES; ++i) assert(!gpu[i] || held[i] > 0);
+}
+static PMDL describe(PFN_NUMBER first)
+{
+    PMDL mdl = calloc(1, sizeof(*mdl));
+    assert(mdl);
+    mdl->ByteCount = PAGES * PAGE_SIZE;
+    for (unsigned i = 0; i < PAGES; ++i) mdl->pfns[i] = first + i;
+    return mdl;
+}
+static void drop(PMDL mdl)
+{
+    for (unsigned i = 0; i < PAGES; ++i) {
+        assert(held[mdl->pfns[i]] > 0);
+        --held[mdl->pfns[i]];
+    }
+    gpu_reaches_only_held_pages();
+}
+#define MmGetMdlPfnArray(mdl) ((mdl)->pfns)
+#define MmGetSystemAddressForMdlSafe(mdl, flags) ((PVOID)((mdl)->pfns[0] * PAGE_SIZE))
+static PMDL IoAllocateMdl(PVOID address, ULONG bytes, int secondary, int quota, PVOID irp)
+{
+    (void)secondary; (void)quota; (void)irp;
+    assert(bytes == PAGES * PAGE_SIZE);
+    return describe((PFN_NUMBER)address / PAGE_SIZE);
+}
+static void MmProbeAndLockPages(PMDL mdl, int mode, int access)
+{
+    (void)mode; (void)access;
+    for (unsigned i = 0; i < PAGES; ++i) ++held[mdl->pfns[i]];
+}
+#define MmUnlockPages(mdl) drop(mdl)
+#define MmFreePagesFromMdl(mdl) drop(mdl)
+#define MmUnmapLockedPages(address, mdl) ((void)(mdl))
+#define ExFreePool(mdl) free(mdl)
+#define IoFreeMdl(mdl) free(mdl)
+
+typedef struct {
+    int escape_mutex, aperture_lock;
+    PFN_NUMBER aperture_pfns[OSVGPU_APERTURE_PAGE_COUNT];
+    int aperture_map_calls, aperture_unmap_calls;
+} osvgpu_wddm_adapter;
+typedef struct {
+    ULONG magic;
+    BOOLEAN is_standard, section_backed, owns_backing_pages, memory_registered;
+    PMDL backing_mdl;
+    PVOID backing_system_address;
+    ULONGLONG gpu_virtual_address;
+    SIZE_T page_count;
+    struct { ULONG allocation_bytes; ULONGLONG user_address, gpu_virtual_address; } desc;
+} osvgpu_wddm_allocation;
+typedef struct {
+    int Operation;
+    struct { UINT SegmentId; SIZE_T OffsetInPages, NumberOfPages; PMDL pMdl;
+             ULONG MdlOffset; HANDLE hAllocation; } MapApertureSegment;
+    struct { UINT SegmentId; SIZE_T OffsetInPages, NumberOfPages;
+             struct { long long QuadPart; } DummyPage; HANDLE hAllocation; } UnmapApertureSegment;
+} DXGKARG_BUILDPAGINGBUFFER, *IN_PDXGKARG_BUILDPAGINGBUFFER;
+
+#define ExAcquireFastMutex(lock) ((void)(lock))
+#define ExReleaseFastMutex(lock) ((void)(lock))
+#define KeAcquireSpinLock(lock, old) ((void)(lock), *(old) = 0)
+#define KeReleaseSpinLock(lock, old) ((void)(lock), (void)(old))
+#define InterlockedIncrement(value) (++*(value))
+#define osvgpu_wddm_record_qword(name, value) ((void)(value))
+#define osvgpu_wddm_mode_result(operation, status) (status)
+static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *a) { (void)a; }
+
+/* The host: registration lets the GPU reach the backing pages; a free that it
+ * refuses leaves them reachable. */
+static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_allocation *a)
+{
+    (void)adapter;
+    ++rpcs;
+    if (refuse_free) return HOST_REFUSED;
+    memset(gpu, 0, sizeof(gpu));
+    a->memory_registered = FALSE;
+    a->gpu_virtual_address = 0;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS osvgpu_wddm_allocate_gpu_backing(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_allocation *a)
+{
+    (void)adapter;
+    ++rpcs;
+    for (unsigned i = 0; i < PAGES; ++i) gpu[a->backing_mdl->pfns[i]] = 1;
+    a->memory_registered = TRUE;
+    a->gpu_virtual_address = 0x200000;
+    /* A failed reply leaves it unknown whether the host took the pages. */
+    return refuse_register ? HOST_REFUSED : STATUS_SUCCESS;
+}
+
+@RELEASE@
+@PAGING@
+
+enum { PLACEHOLDER = 100, VIDMM = 500, DUMMY = 9 };
+
+/* As CreateAllocation leaves it: the driver's own pages, published. */
+static osvgpu_wddm_allocation created(BOOLEAN standard, BOOLEAN section)
+{
+    osvgpu_wddm_allocation a = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .is_standard = standard, .section_backed = section, .owns_backing_pages = TRUE,
+        .page_count = PAGES, .desc = {.allocation_bytes = PAGES * PAGE_SIZE}};
+    memset(held, 0, sizeof(held));
+    memset(gpu, 0, sizeof(gpu));
+    refuse_free = refuse_register = FALSE;
+    rpcs = 0;
+    a.backing_mdl = describe(PLACEHOLDER);
+    a.backing_system_address = (PVOID)1;
+    for (unsigned i = 0; i < PAGES; ++i) held[PLACEHOLDER + i] = gpu[PLACEHOLDER + i] = 1;
+    a.memory_registered = TRUE;
+    return a;
+}
+static NTSTATUS page(osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *a, PMDL vidmm)
+{
+    DXGKARG_BUILDPAGINGBUFFER args = {0};
+    if (vidmm) {
+        args.Operation = DXGK_OPERATION_MAP_APERTURE_SEGMENT;
+        args.MapApertureSegment.SegmentId = OSVGPU_APERTURE_SEGMENT_ID;
+        args.MapApertureSegment.NumberOfPages = PAGES;
+        args.MapApertureSegment.pMdl = vidmm;
+        args.MapApertureSegment.hAllocation = a;
+    } else {
+        args.Operation = DXGK_OPERATION_UNMAP_APERTURE_SEGMENT;
+        args.UnmapApertureSegment.SegmentId = OSVGPU_APERTURE_SEGMENT_ID;
+        args.UnmapApertureSegment.NumberOfPages = PAGES;
+        args.UnmapApertureSegment.DummyPage.QuadPart = (long long)DUMMY << PAGE_SHIFT;
+        args.UnmapApertureSegment.hAllocation = a;
+    }
+    const NTSTATUS status = osvgpu_wddm_build_paging_buffer(adapter, &args);
+    gpu_reaches_only_held_pages();
+    return status;
+}
+static int count(const int *frames, unsigned first)
+{
+    int total = 0;
+    for (unsigned i = 0; i < PAGES; ++i) total += frames[first + i];
+    return total;
+}
+
+int main(void)
+{
+    static osvgpu_wddm_adapter adapter;
+    PMDL vidmm = describe(VIDMM);
+
+    for (int standard = 0; standard <= 1; ++standard) {
+        /* Map: the GPU moves to VidMm's pages under the driver's own lock,
+         * and the placeholder is released only after the host let go of it. */
+        osvgpu_wddm_allocation a = created(standard, !standard);
+        assert(page(&adapter, &a, vidmm) == STATUS_SUCCESS);
+        assert(!a.owns_backing_pages && a.backing_mdl->pfns[0] == VIDMM);
+        assert(count(gpu, VIDMM) == PAGES && count(held, VIDMM) == PAGES);
+        assert(!count(gpu, PLACEHOLDER) && !count(held, PLACEHOLDER));
+        assert(adapter.aperture_pfns[0] == VIDMM);
+        const unsigned before = rpcs;
+        assert(page(&adapter, &a, vidmm) == STATUS_SUCCESS && rpcs == before);
+
+        /* Unmap: nothing stays reachable or locked. */
+        assert(page(&adapter, &a, NULL) == STATUS_SUCCESS);
+        assert(!count(gpu, VIDMM) && !count(held, VIDMM) && !a.backing_mdl);
+        assert(!a.gpu_virtual_address && adapter.aperture_pfns[0] == DUMMY);
+
+        /* The host refuses to free: whatever it can still reach stays held. */
+        a = created(standard, !standard);
+        refuse_free = TRUE;
+        assert(page(&adapter, &a, vidmm) == HOST_REFUSED);
+        assert(a.owns_backing_pages && a.backing_mdl->pfns[0] == PLACEHOLDER);
+        assert(count(held, PLACEHOLDER) == PAGES && !count(held, VIDMM));
+
+        a = created(standard, !standard);
+        assert(page(&adapter, &a, vidmm) == STATUS_SUCCESS);
+        refuse_free = TRUE;
+        assert(page(&adapter, &a, NULL) == HOST_REFUSED);
+        assert(count(gpu, VIDMM) == PAGES && count(held, VIDMM) == PAGES && a.backing_mdl);
+
+        /* An unknown registration result keeps the new lock. */
+        a = created(standard, !standard);
+        refuse_register = TRUE;
+        assert(page(&adapter, &a, vidmm) == HOST_REFUSED);
+        assert(count(held, VIDMM) == PAGES && a.backing_mdl->pfns[0] == VIDMM);
+    }
+
+    /* Control: any other allocation keeps its backing; only the aperture
+     * table changes. */
+    osvgpu_wddm_allocation ordinary = created(FALSE, FALSE);
+    assert(page(&adapter, &ordinary, vidmm) == STATUS_SUCCESS);
+    assert(!rpcs && ordinary.backing_mdl->pfns[0] == PLACEHOLDER && !count(held, VIDMM));
+    assert(page(&adapter, &ordinary, NULL) == STATUS_SUCCESS && !rpcs && ordinary.backing_mdl);
+    return 0;
+}
+"""
+
+
+def check_paging(kmd):
+    """Run the miniport's own paging, binding and release code: the GPU must
+    never reach a page that the driver no longer holds."""
+    release = re.search(r"^static VOID osvgpu_wddm_release_allocation_backing\(\n"
+                        r"    osvgpu_wddm_allocation \*allocation\)\n\{.*?^\}", kmd,
+                        re.MULTILINE | re.DOTALL)[0]
+    paging = kmd[kmd.index("/* Section-backed primaries must use VidMm's pages"):
+                 kmd.index("typedef struct osvgpu_wddm_fence_report_context")]
+    source = PAGING_FIXTURE.replace("@RELEASE@", release).replace("@PAGING@", paging)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "paging.c"
+        path.write_text(source)
+        binary = Path(directory) / "paging"
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(path),
+                        "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
+    print("WDDM section-backed paging: the GPU reaches only pages the driver holds: passed")
+
+
 def check_backing(kmd):
     """Run the miniport's own backing code for a section-backed description."""
     create = kmd[kmd.index("static NTSTATUS osvgpu_wddm_create_allocation_impl("):]
@@ -167,9 +429,6 @@ def check_backing(kmd):
         r"^    allocation_info->FlagsWddm2\.(?:ExistingSysMem|Cached) = [^\n]+;$",
         create, re.MULTILINE))
     assert flags.count(";") == 2, flags
-    # Both paging operations must treat section-backed like standard surfaces,
-    # which is what binds VidMm's pages to the allocation.
-    assert kmd.count("(allocation->is_standard || allocation->section_backed)") == 2
     source = BACKING_FIXTURE.replace("@BACKING@", backing).replace("@FLAGS@", flags)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "backing.c"
@@ -189,6 +448,7 @@ def main():
     inputs = triangle_source(args.triangle)
     kmd = (ROOT / "src/kmd/wddm.c").read_text()
     check_backing(kmd)
+    check_paging(kmd)
     create = kmd[kmd.index("static NTSTATUS osvgpu_wddm_create_allocation_impl("):]
     validation = create[create.index("    if (allocation_info->pPrivateDriverData != NULL"):
                         create.index("    if (owns_backing_pages) {")]
