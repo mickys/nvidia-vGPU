@@ -307,6 +307,32 @@ int osvgpu_encode_c997_backed_draw(const osvgpu_twod_surface *linear,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_c997_timestamp(uint64_t report_va, uint32_t marker,
+    uint32_t *push, size_t capacity, size_t *words)
+{
+    if (!push || !words || !marker || !report_va ||
+        report_va % OSVGPU_TIMESTAMP_REPORT_BYTES ||
+        report_va > OSVGPU_GPFIFO_GPU_VA_LIMIT - OSVGPU_TIMESTAMP_REPORT_BYTES)
+        return OSVGPU_ERR_ARGUMENT;
+    if (capacity < OSVGPU_TIMESTAMP_METHOD_WORDS)
+        return OSVGPU_ERR_RANGE;
+    const uint32_t methods[] = {
+        0x20010000u, 0xc997u, /* SET_OBJECT */
+        0x20010044u, 0,       /* WAIT_FOR_IDLE */
+        /* SET_REPORT_SEMAPHORE_A..D: address, payload, then RELEASE at
+         * pipeline location ALL with the four-word structure, which carries
+         * the 64-bit GPU timer after the payload. */
+        0x200406c0u, (uint32_t)(report_va >> 32), (uint32_t)report_va, marker,
+        0xfu << 12,
+    };
+    _Static_assert(sizeof(methods) / sizeof(methods[0]) == OSVGPU_TIMESTAMP_METHOD_WORDS,
+        "timestamp method count");
+    for (size_t i = 0; i < OSVGPU_TIMESTAMP_METHOD_WORDS; ++i)
+        push[i] = methods[i];
+    *words = OSVGPU_TIMESTAMP_METHOD_WORDS;
+    return OSVGPU_OK;
+}
+
 int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *state,
     uint32_t *push, size_t capacity, size_t *written)
 {

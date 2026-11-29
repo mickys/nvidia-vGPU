@@ -41,12 +41,18 @@ static allocation last_attachment;
 static bool fixed_copy = true;
 // Extra second-word capability bits, for the compute queue profile.
 static UINT extra_adapter_bits;
+static UINT extra_adapter_bits3; // the third capability word
 // The size the miniport reports and writes: the full record, or the 24-byte base
 // form of a miniport built before features3. Other values model a record of an
 // unknown size.
 static UINT miniport_record_bytes = sizeof(osvgpu_umd_adapter_info);
 // Count and ignore every packet that is not a byte copy (render passes).
 static bool accept_other_packets;
+// OSVGPU_WDDM_COMMAND_TIMESTAMP, with a controlled GPU clock that advances by
+// timestamp_step before each report. A "lost" report leaves the buffer alone.
+static uint64_t timestamp_clock = 0x100000000ull, timestamp_step = 1000;
+static unsigned long timestamps;
+static bool lose_timestamp_report;
 static unsigned long other_packets;
 // Let a lock return an allocation's backing, for reads of color attachments. No
 // packet writes pixels here, so a test supplies an attachment's contents itself.
@@ -83,6 +89,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     if (fixed_copy) info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
 #endif
     info->reserved |= extra_adapter_bits;
+    info->features3 = extra_adapter_bits3;
     // The bytes the miniport did not write come back to the caller stale.
     std::memset(args->pPrivateDriverData, 0xa5, sizeof(record));
     std::memcpy(args->pPrivateDriverData, &record, miniport_record_bytes < sizeof(record) ?
@@ -179,6 +186,33 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
 {
     osvgpu_wddm_buffer_copy copy{};
     ++renders;
+    if (args->CommandLength == sizeof(osvgpu_wddm_timestamp)) {
+        osvgpu_wddm_timestamp packet{};
+        std::memcpy(&packet, command_buffer, sizeof(packet));
+        if (packet.operation == OSVGPU_WDDM_COMMAND_TIMESTAMP) {
+            const auto slot = allocation_list[0].hAllocation;
+            if (packet.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+                packet.version != OSVGPU_WDDM_COMMAND_VERSION ||
+                packet.size != sizeof(packet) || !packet.marker || packet.reserved ||
+                args->AllocationCount != 1 || !allocation_list[0].WriteOperation ||
+                !slot || slot >= max_allocations || !allocations[slot].backing ||
+                allocations[slot].bytes < OSVGPU_TIMESTAMP_REPORT_BYTES) {
+                ++rejected_renders;
+                return STATUS_INVALID_PARAMETER;
+            }
+            timestamp_clock += timestamp_step;
+            if (!lose_timestamp_report) {
+                const osvgpu_timestamp_report report{packet.marker, 0, timestamp_clock};
+                std::memcpy(allocations[slot].backing, &report, sizeof(report));
+            }
+            ++timestamps;
+            args->pNewCommandBuffer = command_buffer;
+            args->NewCommandBufferSize = sizeof(command_buffer);
+            args->pNewAllocationList = allocation_list;
+            args->NewAllocationListSize = ARRAYSIZE(allocation_list);
+            return STATUS_SUCCESS;
+        }
+    }
     if (depth_capable && args->CommandLength == sizeof(osvgpu_wddm_spirv_depth_clear_rect)) {
         osvgpu_wddm_spirv_depth_clear_rect packet{};
         std::memcpy(&packet, command_buffer, sizeof(packet));

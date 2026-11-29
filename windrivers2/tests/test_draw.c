@@ -1170,8 +1170,27 @@ static void test_spirv_msaa_resolve(void)
     puts("SPIR-V RGBA8 4x resolve: storage, Ada methods, and rejection checks passed");
 }
 
+static void test_c997_timestamp(void)
+{
+    uint32_t push[OSVGPU_TIMESTAMP_METHOD_WORDS];
+    size_t words = 0;
+    assert(!osvgpu_encode_c997_timestamp(0x123456780ull, 7u, push,
+        OSVGPU_TIMESTAMP_METHOD_WORDS, &words));
+    const uint32_t expected[OSVGPU_TIMESTAMP_METHOD_WORDS] = {0x20010000u, 0xc997u,
+        0x20010044u, 0, 0x200406c0u, 0x1u, 0x23456780u, 7u, 0xf000u};
+    assert(words == OSVGPU_TIMESTAMP_METHOD_WORDS && !memcmp(push, expected, sizeof(push)));
+    assert(osvgpu_encode_c997_timestamp(0x123456788ull, 7u, push,
+        OSVGPU_TIMESTAMP_METHOD_WORDS, &words));
+    assert(osvgpu_encode_c997_timestamp(0, 7u, push, OSVGPU_TIMESTAMP_METHOD_WORDS, &words));
+    assert(osvgpu_encode_c997_timestamp(0x123456780ull, 0, push,
+        OSVGPU_TIMESTAMP_METHOD_WORDS, &words));
+    assert(osvgpu_encode_c997_timestamp(0x123456780ull, 7u, push,
+        OSVGPU_TIMESTAMP_METHOD_WORDS - 1u, &words));
+}
+
 int main(void)
 {
+    test_c997_timestamp();
     test_spirv_msaa_clear();
     test_spirv_msaa_resolve();
     test_spirv_depth_draw();

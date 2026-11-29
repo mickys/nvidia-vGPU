@@ -269,6 +269,22 @@ struct osvgpu_spirv_output_state {
 #define OSVGPU_OCCLUSION_REPORT_BYTES 16u
 #define OSVGPU_OCCLUSION_METHOD_WORDS 15u
 
+/* One GPU time report. The only allocation is a writable report of 16 bytes at
+ * a 16-byte boundary. When the 3D pipeline is idle, the C997 report semaphore
+ * writes the marker and the GPU timer there (struct osvgpu_timestamp_report). */
+#define OSVGPU_WDDM_COMMAND_TIMESTAMP 46u
+#define OSVGPU_TIMESTAMP_REPORT_BYTES 16u
+#define OSVGPU_TIMESTAMP_METHOD_WORDS 9u
+struct osvgpu_wddm_timestamp {
+    uint32_t magic, version, size, operation;
+    uint32_t marker;   /* nonzero; returned in the report */
+    uint32_t reserved; /* zero */
+};
+struct osvgpu_timestamp_report {
+    uint32_t marker, zero;
+    uint64_t nanoseconds; /* the GPU's 64-bit nanosecond timer */
+};
+
 struct osvgpu_wddm_spirv_output_draw {
     struct osvgpu_wddm_spirv_raster_draw draw;
     struct osvgpu_spirv_output_state output;

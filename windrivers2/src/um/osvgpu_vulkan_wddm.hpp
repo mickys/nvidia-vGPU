@@ -375,6 +375,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_compute_subgroup;
     bool d16_upload, d16_readback;
     bool occlusion;
+    bool timestamp; // OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP
     D3DKMT_HANDLE occlusion_allocation;
     const void *occlusion_report;
     uint64_t occlusion_samples;
@@ -584,6 +585,7 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
     if (state.occlusion_allocation && bytes >= sizeof(header))
         std::memcpy(header, packet, sizeof(header));
     const bool report = header[0] == OSVGPU_WDDM_COMMAND_MAGIC &&
+        header[3] != OSVGPU_WDDM_COMMAND_TIMESTAMP &&
         header[3] != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR &&
         header[3] != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT;
     const UINT packet_bytes = bytes + (report ? sizeof(header) : 0);
@@ -690,6 +692,32 @@ static inline NTSTATUS osvgpu_submit_wddm_rgba8_4x_clear(osvgpu_wddm_probe_state
     if (!target || osvgpu_init_wddm_rgba8_4x_clear(&packet, width, height, rgba))
         return STATUS_INVALID_PARAMETER;
     return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), &target, 1, 0);
+}
+
+// Writes the GPU time to `report`, a mapped buffer of at least
+// OSVGPU_TIMESTAMP_REPORT_BYTES, and returns it after the packet completed.
+// `marker` (nonzero, different from the report's previous content) shows that
+// this packet wrote the report that is read.
+static inline NTSTATUS osvgpu_submit_wddm_timestamp(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, D3DKMT_HANDLE report, void *report_bytes,
+    uint32_t marker, uint64_t *nanoseconds)
+{
+    if (!state.timestamp) return STATUS_NOT_SUPPORTED;
+    if (!report || !report_bytes || !marker || !nanoseconds)
+        return STATUS_INVALID_PARAMETER;
+    const osvgpu_wddm_timestamp packet{OSVGPU_WDDM_COMMAND_MAGIC,
+        OSVGPU_WDDM_COMMAND_VERSION, sizeof(osvgpu_wddm_timestamp),
+        OSVGPU_WDDM_COMMAND_TIMESTAMP, marker, 0};
+    auto *memory = static_cast<volatile osvgpu_timestamp_report *>(report_bytes);
+    memory->marker = ~marker;
+    MemoryBarrier();
+    const NTSTATUS status = osvgpu_submit_wddm_packet(state, calls, &packet,
+        sizeof(packet), &report, 1, 0);
+    if (status != STATUS_SUCCESS) return status;
+    MemoryBarrier();
+    if (memory->marker != marker) return STATUS_UNSUCCESSFUL;
+    *nanoseconds = memory->nanoseconds;
+    return STATUS_SUCCESS;
 }
 
 static inline NTSTATUS osvgpu_submit_wddm_d16_transfer(osvgpu_wddm_probe_state &state,
@@ -1109,6 +1137,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS);
     state.occlusion = state.spirv_render_pass &&
         (info.reserved & OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION);
+    state.timestamp = state.spirv_render_pass &&
+        (info.features3 & OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP);
     state.d16_upload = state.spirv_depth_draw &&
         (info.reserved & OSVGPU_UMD_FEATURE2_D16_UPLOAD);
     state.d16_readback = state.spirv_depth_draw &&

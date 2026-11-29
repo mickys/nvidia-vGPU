@@ -157,6 +157,7 @@ OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
 OSVGPU_INTERNAL_VULKAN_OCCLUSION ?= 0
 OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS ?= 0
+OSVGPU_INTERNAL_VULKAN_TIMESTAMP ?= 0
 # Matched KMD/ICD trial only. The pinned compute profile is not a Vulkan core queue.
 OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
 OSVGPU_INTERNAL_SUBGROUP_BASIC ?= 0
@@ -208,6 +209,7 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_UINT8_INDEX
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_LIST_RESTART
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_TIMESTAMP
 override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_SPIRV_SUBMIT \
 	OSVGPU_ENABLE_D3D10_CLEAR OSVGPU_INTERNAL_RGBA8_4X \
@@ -1190,6 +1192,21 @@ $(BUILD)/test_vulkan_loader_runtime_native.exe: tests/test_vulkan_loader_runtime
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -ladvapi32
+
+# vkCmdWriteTimestamp and timestamp queries: native runner and fake KMT replay.
+.PHONY: vulkan-timestamp-test
+vulkan-timestamp-test: $(BUILD)/test_vulkan_timestamp.exe $(BUILD)/test_vulkan_timestamp_fixture.exe
+
+$(BUILD)/test_vulkan_timestamp.exe: tests/test_vulkan_timestamp.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_timestamp_fixture.exe: tests/test_vulkan_timestamp.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
 
 # VK_EXT_host_image_copy. Same native runner and fake KMT arrangement as above.
 .PHONY: vulkan-host-image-copy-test

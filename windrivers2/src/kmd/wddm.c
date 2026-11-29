@@ -4120,6 +4120,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         }
         if (OSVGPU_INTERNAL_VULKAN_OCCLUSION && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;
+        if (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
+            info->features3 |= OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
         if (OSVGPU_SPIRV_RASTER_STATE_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE;
         if (OSVGPU_SPIRV_OUTPUT_STATE_ENABLED)
@@ -9215,6 +9217,63 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
     return status;
 }
+
+/* A GPU time report into the one allocation of the list, on the graphics
+ * channel. The channel's fence follows it like any other graphics packet. */
+static NTSTATUS osvgpu_wddm_render_timestamp(HANDLE context_handle,
+    INOUT_PDXGKARG_RENDER args)
+{
+    osvgpu_wddm_context *context = context_handle;
+    struct osvgpu_wddm_timestamp packet;
+    uint32_t push[OSVGPU_TIMESTAMP_METHOD_WORDS];
+    size_t words = 0;
+    if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
+        !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
+        !context->device->adapter || args->CommandLength != sizeof(packet) ||
+        !args->pAllocationList || args->AllocationListSize != 1 ||
+        !args->pAllocationList[0].WriteOperation ||
+        !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
+        args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
+        args->MultipassOffset)
+        return STATUS_INVALID_PARAMETER;
+    __try {
+        RtlCopyMemory(&packet, args->pCommand, sizeof(packet));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const osvgpu_wddm_allocation *report =
+        args->pAllocationList[0].hDeviceSpecificAllocation;
+    if (packet.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        packet.version != OSVGPU_WDDM_COMMAND_VERSION ||
+        packet.size != sizeof(packet) ||
+        packet.operation != OSVGPU_WDDM_COMMAND_TIMESTAMP || packet.reserved ||
+        !report || report->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        report->is_primary || report->is_standard || !report->backing_mdl ||
+        report->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        report->desc.width < OSVGPU_TIMESTAMP_REPORT_BYTES ||
+        MmGetMdlByteCount(report->backing_mdl) != report->desc.allocation_bytes ||
+        osvgpu_encode_c997_timestamp(report->gpu_virtual_address, packet.marker,
+            push, RTL_NUMBER_OF(push), &words) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
+    if (words * sizeof(*push) > args->DmaSize)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    osvgpu_wddm_adapter *adapter = context->device->adapter;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    const NTSTATUS status = osvgpu_wddm_setup_graphics_channel(adapter);
+    ExReleaseFastMutex(&adapter->escape_mutex);
+    if (!NT_SUCCESS(status))
+        return status;
+    RtlCopyMemory(args->pDmaBuffer, push, words * sizeof(*push));
+    osvgpu_wddm_dma_private *dma = args->pDmaBufferPrivateData;
+    RtlZeroMemory(dma, sizeof(*dma));
+    dma->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+    dma->size = sizeof(*dma);
+    dma->dma_buffer = args->pDmaBuffer;
+    dma->dma_bytes = (ULONG)(words * sizeof(*push));
+    args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma->dma_bytes;
+    args->pDmaBufferPrivateData = (PUCHAR)dma + sizeof(*dma);
+    return STATUS_SUCCESS;
+}
 #endif
 
 static NTSTATUS osvgpu_wddm_render_rect_fill(HANDLE context_handle,
@@ -9531,6 +9590,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
         return osvgpu_wddm_render_textured_draw(context_handle,args,header[3]);
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    if (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && header[3] == OSVGPU_WDDM_COMMAND_TIMESTAMP)
+        return osvgpu_wddm_render_timestamp(context_handle, args);
     if (osvgpu_spirv_packet_size(header[3]) ||
         (OSVGPU_INTERNAL_VULKAN_OCCLUSION && header[3] == OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW))
         return osvgpu_wddm_render_spirv(context_handle, args);

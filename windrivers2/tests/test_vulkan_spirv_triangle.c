@@ -379,8 +379,10 @@ int main(int argc, char **argv)
     uint32_t family = 0;
     while (family < count && !(queues[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) family++;
     CHECK(count == 1 && family == 0);
+    /* OSVGPU_TEST_TIMESTAMPS: the miniport was built with Vulkan timestamps. */
     CHECK(queues[family].queueFlags == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT | (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) &&
-        queues[family].queueCount == 1 && queues[family].timestampValidBits == 0);
+        queues[family].queueCount == 1 &&
+        queues[family].timestampValidBits == (getenv("OSVGPU_TEST_TIMESTAMPS") ? 64u : 0u));
     printf("Queue family=%u flags=0x%x\n", family, queues[family].queueFlags);
     CHECK(!mixed_compute || (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT));
     free(queues);

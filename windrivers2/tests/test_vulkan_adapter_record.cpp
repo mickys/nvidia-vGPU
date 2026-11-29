@@ -9,6 +9,10 @@
 // of the production probe, osvgpu_open_wddm_transfer_queue, so enumeration
 // passes through its record check. The queue families come from the shader
 // queue probe, and the copy_commands2 listing from the transfer2 probe.
+//
+// The stand-in miniport also reports the third-word timestamp bit. With the
+// 24-byte form that word is not written, and the stale bytes in its place have
+// the bit set: no timestamps may be offered then.
 #define VK_NO_PROTOTYPES
 #include "vulkan_image_fake_kmt.hpp"
 #include <vulkan/vulkan.h>
@@ -75,6 +79,7 @@ void run(UINT bytes, bool usable)
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkQueueFlags flags = 0;
     bool copy_commands2 = false;
+    uint32_t timestamp_bits = 0;
     VkResult device_result = VK_ERROR_UNKNOWN;
     if (usable && count == 1) {
         CHECK(enumerate(instance, &count, &physical) == VK_SUCCESS && count == 1);
@@ -84,6 +89,15 @@ void run(UINT bytes, bool usable)
             "vkGetPhysicalDeviceQueueFamilyProperties")(physical, &families, &family);
         flags = family.queueFlags;
         CHECK((flags & VK_QUEUE_TRANSFER_BIT) && (flags & VK_QUEUE_GRAPHICS_BIT));
+        timestamp_bits = family.timestampValidBits;
+        const bool third_word = bytes == sizeof(osvgpu_umd_adapter_info);
+        CHECK(timestamp_bits == (third_word ? 64u : 0u));
+        VkPhysicalDeviceProperties properties{};
+        command<PFN_vkGetPhysicalDeviceProperties>(instance,
+            "vkGetPhysicalDeviceProperties")(physical, &properties);
+        CHECK(properties.limits.timestampPeriod == (third_word ? 1.0f : 0.0f));
+        CHECK(properties.limits.timestampComputeAndGraphics ==
+            (third_word ? VK_TRUE : VK_FALSE));
 
         auto extensions = command<PFN_vkEnumerateDeviceExtensionProperties>(instance,
             "vkEnumerateDeviceExtensionProperties");
@@ -114,8 +128,9 @@ void run(UINT bytes, bool usable)
     }
     command<PFN_vkDestroyInstance>(instance, "vkDestroyInstance")(instance, nullptr);
     std::printf("%s miniport record=%u: enumerated=%u queue-flags=0x%x copy_commands2=%d "
-        "create-device=%d\n", failures == failures_before ? "PASS" : "FAIL", bytes,
-        enumerated, flags, copy_commands2, usable ? device_result : 0);
+        "timestampValidBits=%u create-device=%d\n",
+        failures == failures_before ? "PASS" : "FAIL", bytes, enumerated, flags,
+        copy_commands2, timestamp_bits, usable ? device_result : 0);
 }
 
 } // namespace
@@ -128,6 +143,7 @@ int main()
     osvgpu_fake_kmt::accept_other_packets = true;
     osvgpu_fake_kmt::extra_adapter_bits = OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
         OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED;
+    osvgpu_fake_kmt::extra_adapter_bits3 = OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
     run(sizeof(osvgpu_umd_adapter_info), true);
     run(OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES, true);
     for (const UINT unknown : {20u, 26u, 32u}) run(unknown, false);

@@ -1558,6 +1558,68 @@ static void spirv_draw(void)
     CHECK(allocations == frees);
 }
 
+/* OSVGPU_WDDM_COMMAND_TIMESTAMP through DxgkDdiRender. */
+static void timestamp_packet(void)
+{
+    osvgpu_wddm_allocation *report = &backing[1];
+    memset(report, 0, sizeof(*report));
+    report->magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    report->backing_mdl = &mdls[1];
+    report->gpu_virtual_address = 0x130021000ULL;
+    report->desc.allocation_bytes = mdls[1].ByteCount = 4096;
+    report->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    report->desc.width = report->desc.pitch = 4096;
+    report->desc.height = 1;
+    refs[0].hDeviceSpecificAllocation = report;
+    refs[0].WriteOperation = 1;
+    struct osvgpu_wddm_timestamp command = {OSVGPU_WDDM_COMMAND_MAGIC,
+        OSVGPU_WDDM_COMMAND_VERSION, sizeof(command), OSVGPU_WDDM_COMMAND_TIMESTAMP,
+        0x5151u, 0};
+    struct test_submission *p = &packets[1];
+    DXGKARG_RENDER args = {
+        .pCommand = &command, .CommandLength = sizeof(command),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = refs, .AllocationListSize = 1,
+    };
+    if (!(OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_INTERNAL_SPIRV_SUBMIT)) {
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+        printf("TIMESTAMP_DISABLED=PASS\n");
+        return;
+    }
+    refs[0].WriteOperation = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    refs[0].WriteOperation = 1;
+    args.AllocationListSize = 2;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    args.AllocationListSize = 1;
+    command.reserved = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    command.reserved = 0;
+    command.marker = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    command.marker = 0x5151u;
+    report->desc.width = 8;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->desc.width = 4096;
+    report->gpu_virtual_address += 8; /* not on a 16-byte boundary */
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->gpu_virtual_address -= 8;
+    report->is_primary = TRUE;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->is_primary = FALSE;
+    memset(&p->private, 0, sizeof(p->private));
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    const uint32_t expected[] = {0x20010000u, 0xc997u, 0x20010044u, 0,
+        0x200406c0u, 0x1u, 0x30021000u, 0x5151u, 0xf000u};
+    CHECK(p->private.magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC && !p->private.reserved &&
+        p->private.dma_bytes == sizeof(expected) &&
+        !memcmp(p->dma, expected, sizeof(expected)) &&
+        args.pDmaBuffer == (PUCHAR)p->dma + sizeof(expected) &&
+        args.pDmaBufferPrivateData == &p->private + 1);
+    printf("TIMESTAMP_RENDER=PASS\n");
+}
+
 static void rectangle_fill(void)
 {
     struct test_submission *p = &packets[published];
@@ -2713,6 +2775,7 @@ void mainCRTStartup(void)
     ordinary();
     geometry_draw();
     spirv_draw();
+    timestamp_packet();
     rectangle_fill();
     vulkan_buffer_copy();
     vulkan_buffer_copy_legacy();
@@ -2737,7 +2800,9 @@ void mainCRTStartup(void)
         (OSVGPU_INTERNAL_D16_READBACK && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
             OSVGPU_UMD_FEATURE2_D16_READBACK : 0u));
     CHECK(sizeof(info) == 28u && info.size == sizeof(info));
-    CHECK(info.features3 == 0u);
+    CHECK(info.features3 ==
+        (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
+            OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP : 0u));
     /* Both forms of the record, through the same query. The buffer is larger
      * than either, so bytes past the form returned must stay untouched. */
     static const struct { UINT asked, written; } forms[] = {

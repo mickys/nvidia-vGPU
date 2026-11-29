@@ -421,7 +421,7 @@ struct VkDebugUtilsLabelRecord_T;
 struct osvgpu_descriptor_payload;
 struct VkDescriptorSet_T;
 static constexpr uint32_t osvgpu_max_push_descriptors = 32;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, upload_d16, readback_d16, image_to_buffer, image_copy, image_blit, image_resolve, clear_image, clear_depth_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end, copy_query_results, buffer_marker };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, upload_d16, readback_d16, image_to_buffer, image_copy, image_blit, image_resolve, clear_image, clear_depth_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end, copy_query_results, buffer_marker, write_timestamp };
 struct osvgpu_pending_staging;
 static constexpr uint32_t osvgpu_max_push_ranges = 6;
 
@@ -3695,6 +3695,7 @@ static bool physical_copy_commands2_supported(VkPhysicalDevice physical); // vul
 static bool physical_push_descriptor_supported(VkPhysicalDevice physical); // vulkan/push_descriptors.inc
 static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits);
 static bool physical_copy_pitch128(VkPhysicalDevice physical); // vulkan/transfer2.inc
+static bool physical_timestamps_enabled(VkPhysicalDevice physical); // vulkan/timestamp_query.inc
 // vulkan/host_image_copy.inc
 static bool physical_host_image_copy_supported(VkPhysicalDevice physical);
 static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
@@ -3894,6 +3895,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
                 limits.maxComputeWorkGroupCount[axis] = grid ? OSVGPU_COMPUTE_MAX_GROUP_COUNT : compute ? pinned_compute_group_count_limit : 1;
                 limits.maxComputeWorkGroupSize[axis] = axis == 0 ? max_local_x : 1;
             }
+        }
+        if (physical_timestamps_enabled(physical)) {
+            out->limits.timestampPeriod = 1.0f; // the GPU timer counts nanoseconds
+            out->limits.timestampComputeAndGraphics = VK_TRUE;
         }
         if (graphics || compute) return;
         // Object-model limits for the transfer-only implementation.
@@ -4187,6 +4192,7 @@ static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties(
 #endif
         out[0].queueCount = 1;
         out[0].minImageTransferGranularity = {1, 1, 1};
+        out[0].timestampValidBits = physical_timestamps_enabled(physical) ? 64 : 0;
         *count = 1;
         return;
     }

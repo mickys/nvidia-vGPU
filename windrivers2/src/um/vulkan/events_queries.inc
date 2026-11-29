@@ -14,12 +14,11 @@
 // starts: if a wait could not be satisfied in queue order it fails, instead of
 // blocking vkQueueSubmit for ever.
 //
-// Queries. This driver has no GPU sample counter and no GPU timestamp. Query
-// pools, reset, availability and waiting are real. An occlusion query is
+// Queries. Query pools, reset, availability and waiting are real. Timestamps
+// are vulkan/timestamp_query.inc. An occlusion query without GPU counting is
 // accepted only while no render pass work (a draw, or the clear of a pass with
 // no draw) is recorded inside it, where zero is a correct count. Otherwise the
 // command buffer fails; no count is ever guessed.
-// vkCmdWriteTimestamp is not implemented (timestampValidBits is zero).
 //
 // Locking: query_pools, VkQueryPool_T::slots and the event list are guarded by
 // VkDevice_T::sync_lock; state changes wake sync_changed.
@@ -341,7 +340,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_query_pool(VkDevice device,
     pool->type = info->queryType;
     pool->count = info->queryCount;
     pool->slots = static_cast<osvgpu_query_slot *>(slots);
-    if (pool->type == VK_QUERY_TYPE_OCCLUSION && device->transfer->backend.occlusion) {
+    // A pool the GPU writes into has a report page.
+    if ((pool->type == VK_QUERY_TYPE_OCCLUSION && device->transfer->backend.occlusion) ||
+        (pool->type == VK_QUERY_TYPE_TIMESTAMP && device->transfer->backend.timestamp)) {
         auto *report = static_cast<osvgpu_pending_staging *>(std::calloc(1, sizeof(*pool->report)));
         pool->report = report;
         if (!report) {
@@ -581,7 +582,8 @@ static bool query_command(const VkRecordedCommand &command)
 {
     return command.type == osvgpu_recorded_command_type::reset_query_pool ||
         command.type == osvgpu_recorded_command_type::begin_query ||
-        command.type == osvgpu_recorded_command_type::end_query;
+        command.type == osvgpu_recorded_command_type::end_query ||
+        command.type == osvgpu_recorded_command_type::write_timestamp;
 }
 
 // Caller holds sync_lock.
@@ -594,9 +596,13 @@ static VkQueryPool recorded_query_pool(VkDevice device,
         pool : VK_NULL_HANDLE;
 }
 
+#include "timestamp_query.inc"
+
 static NTSTATUS execute_query_command(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand &command)
 {
+    if (command.type == osvgpu_recorded_command_type::write_timestamp)
+        return execute_write_timestamp(device, command);
     AcquireSRWLockExclusive(&device->sync_lock);
     VkQueryPool pool = recorded_query_pool(device, command);
     if (pool) {
@@ -642,6 +648,7 @@ static PFN_vkVoidFunction event_query_proc_addr(const char *name)
     EVENT_QUERY_PROC(vkCmdResetQueryPool, cmd_reset_query_pool);
     EVENT_QUERY_PROC(vkCmdBeginQuery, cmd_begin_query);
     EVENT_QUERY_PROC(vkCmdEndQuery, cmd_end_query);
+    EVENT_QUERY_PROC(vkCmdWriteTimestamp, cmd_write_timestamp);
     EVENT_QUERY_PROC(vkGetRenderAreaGranularity, get_render_area_granularity);
 #undef EVENT_QUERY_PROC
     return nullptr;

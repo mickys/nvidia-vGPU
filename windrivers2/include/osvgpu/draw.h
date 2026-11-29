@@ -24,6 +24,10 @@ struct osvgpu_stencil_state {
 };
 /* NULL disables stencil testing. Operation and compare values use D3D enums. */
 #define OSVGPU_C997_STENCIL_STATE_DWORDS 16u
+/* The methods of OSVGPU_WDDM_COMMAND_TIMESTAMP: wait for idle, then a four-word
+ * report semaphore release of `marker` with the GPU time to report_va. */
+int osvgpu_encode_c997_timestamp(uint64_t report_va, uint32_t marker,
+    uint32_t *push, size_t capacity, size_t *words);
 int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *,
     uint32_t *push, size_t capacity, size_t *written);
 /* Single-sample depth targets with one GOB per block. */

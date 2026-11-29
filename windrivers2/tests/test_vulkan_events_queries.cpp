@@ -1761,7 +1761,10 @@ void run()
         // Events and queries need a graphics or compute queue.
         NEED("setup", families == 1 &&
             family[0].queueFlags == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT));
-        CHECK("setup", family[0].timestampValidBits == 0 && !features.occlusionQueryPrecise &&
+        // OSVGPU_TEST_TIMESTAMPS: the miniport was built with Vulkan timestamps.
+        const uint32_t timestamp_bits = std::getenv("OSVGPU_TEST_TIMESTAMPS") ? 64 : 0;
+        CHECK("setup", family[0].timestampValidBits == timestamp_bits &&
+            !features.occlusionQueryPrecise &&
             !features.pipelineStatisticsQuery && !features.inheritedQueries);
     }
     Device device;
