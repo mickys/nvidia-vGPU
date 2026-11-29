@@ -788,6 +788,11 @@ $(BUILD)/osvgpu-d3d11-d2d-test.exe: src/um/osvgpu_d3d11_device_test.cpp src/um/o
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -DOSVGPU_DEVICE_TEST_D2D=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d11 -ldxgi -ld2d1
 
+$(BUILD)/osvgpu-d2d-scene-test.exe: src/um/osvgpu_d2d_scene_test.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -static -O2 -o $@ $< -ld3d11 -ldxgi -ld2d1 -ldwrite
+
 $(BUILD)/osvgpu-d3d11-flags-test.exe: src/um/osvgpu_d3d11_device_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \

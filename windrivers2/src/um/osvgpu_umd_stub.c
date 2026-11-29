@@ -130,6 +130,34 @@ static void osvgpu_trace_status(const char *label, HRESULT status)
     line[n++] = '\n';
     osvgpu_trace_ddi(line, n);
 }
+
+/* "label word word ...", hex, for descriptors worth recording. */
+static void osvgpu_trace_words(const char *label, const UINT *words, UINT count)
+{
+    static const char digits[] = "0123456789abcdef";
+    char line[220];
+    DWORD n = 0;
+    while (label[n] != '\0' && n < 32) {
+        line[n] = label[n];
+        ++n;
+    }
+    for (UINT w = 0; w < count && n + 11 < sizeof(line); ++w) {
+        line[n++] = ' ';
+        for (UINT i = 0; i < 8; ++i)
+            line[n++] = digits[(words[w] >> ((7u - i) * 4u)) & 0xfu];
+    }
+    const char pid_label[] = " PID=0x";
+    const DWORD pid = GetCurrentProcessId();
+    if (n + 16 < sizeof(line)) {
+        memcpy(line + n, pid_label, sizeof(pid_label) - 1);
+        n += sizeof(pid_label) - 1;
+        for (UINT i = 0; i < 8; ++i)
+            line[n++] = digits[(pid >> ((7u - i) * 4u)) & 0xfu];
+    }
+    line[n++] = '\r';
+    line[n++] = '\n';
+    osvgpu_trace_ddi(line, n);
+}
 #endif
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
@@ -2528,6 +2556,18 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
 #endif
         return (SIZE_T)-1;
     }
+    /* A8 is a single-level texture to sample or to stage: no render target. */
+    if (args->Format == DXGI_FORMAT_A8_UNORM &&
+        (args->MipLevels != 1 || args->ArraySize != 1 || args->MiscFlags || args->pPrimaryDesc ||
+         (args->Usage != D3D10_DDI_USAGE_STAGING &&
+          args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE) ||
+         (args->Usage != D3D10_DDI_USAGE_STAGING && args->MapFlags))) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected A8 use\r\n",
+                         sizeof("ResourceCalc rejected A8 use\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
     if (args->pMipInfoList == NULL || !args->MipLevels ||
         !args->ArraySize ||
         (args->ArraySize != 1 && args->Usage != D3D10_DDI_USAGE_STAGING &&
@@ -4168,6 +4208,8 @@ static void APIENTRY osvgpu_check_format_support(
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+    if (format == DXGI_FORMAT_A8_UNORM)
+        *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
     if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
         osvgpu_bc1_srgb_sample_capable(device))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
@@ -4308,6 +4350,15 @@ static void APIENTRY osvgpu_create_sampler(D3D10DDI_HDEVICE h,
     if(!d)return;
     if(!s || !desc){osvgpu_shader_error(d);return;}
     memset(s,0,sizeof(*s));s->device=d;s->desc=*desc;
+#if OSVGPU_DDI_TRACE
+    {
+        /* filter, address U V W, comparison, max anisotropy, border bits */
+        UINT words[10] = {desc->Filter,desc->AddressU,desc->AddressV,desc->AddressW,
+            desc->ComparisonFunc,desc->MaxAnisotropy};
+        memcpy(&words[6],desc->BorderColor,sizeof(desc->BorderColor));
+        osvgpu_trace_words("SamplerState",words,ARRAYSIZE(words));
+    }
+#endif
     if (!osvgpu_sampler_packet(desc, &s->packet))
         return;
     const UINT features = d->adapter ? d->adapter->adapter_info.features : 0;

@@ -1,4 +1,41 @@
 /* SPDX-License-Identifier: MIT */
+/* A8, which Direct2D uses for masks: one level, to sample or to stage. */
+static void test_umd_a8(void)
+{
+    osvgpu_umd_device d={0};d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE dh={&d};
+    const D3D10DDI_MIPINFO mip[2]={{16,16,1,16,16,1},{8,8,1,8,8,1}};
+    D3D10DDIARG_CREATERESOURCE desc={
+        .pMipInfoList=mip,.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage=D3D10_DDI_USAGE_DEFAULT,.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,
+        .Format=DXGI_FORMAT_A8_UNORM,.SampleDesc.Count=1,.MipLevels=1,.ArraySize=1,
+    };
+    const SIZE_T admitted=sizeof(osvgpu_umd_resource);
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
+    BYTE texels[16*16];memset(texels,0x5a,sizeof(texels));
+    D3D10_DDIARG_SUBRESOURCE_UP initial={.pSysMem=texels,.SysMemPitch=16};
+    desc.pInitialDataUP=&initial;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
+    initial.SysMemPitch=15;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    desc.pInitialDataUP=NULL;
+    desc.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    desc.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+    desc.MipLevels=2;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    desc.MipLevels=1;
+    desc.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    desc.MiscFlags=0;
+    desc.Usage=D3D10_DDI_USAGE_STAGING;desc.BindFlags=0;
+    desc.MapFlags=D3D10_DDI_CPU_ACCESS_READ;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
+    UINT support=0;
+    osvgpu_check_format_support(dh,DXGI_FORMAT_A8_UNORM,&support);
+    assert(support==D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
+}
+
 static void test_umd_blend(void)
 {
     osvgpu_umd_device d={0};d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
@@ -18,8 +55,17 @@ static void test_umd_blend(void)
     assert(b.alpha_op==3 && b.alpha_src==14 && b.alpha_dst==15);
     assert(b.constant[0]==0 && b.constant[1]==0x3f000000 && b.constant[2]==0x3f800000 && b.constant[3]==0);
     struct osvgpu_draw_blend saved=b;
+    /* The pixel shader's second colour, with at most one render target. */
     state.desc.RenderTarget[0].SrcBlend=D3D10_DDI_BLEND_SRC1_COLOR;
+    state.desc.RenderTarget[0].DestBlend=D3D10_DDI_BLEND_INV_SRC1_ALPHA;
+    d.render_target_count=1;
+    assert(osvgpu_blend_packet(&d,0,&b) && b.color_src==16 && b.color_dst==19);
+    d.render_target_count=2;b=saved;
     assert(!osvgpu_blend_packet(&d,0,&b) && !memcmp(&saved,&b,sizeof(b)));
+    assert(!osvgpu_blend_packet(&d,1,&b) && !memcmp(&saved,&b,sizeof(b)));
+    d.render_target_count=0;
+    assert(osvgpu_blend_packet(&d,0,&b));
+    state.desc.RenderTarget[0].DestBlend=D3D10_DDI_BLEND_INV_SRC_ALPHA;
     state.desc.RenderTarget[0].SrcBlend=D3D10_DDI_BLEND_ONE;
     state.desc.AlphaToCoverageEnable=TRUE;assert(!osvgpu_blend_packet(&d,0,&b));state.desc.AlphaToCoverageEnable=FALSE;
     uint32_t nan=0x7fc00000;memcpy(&d.blend_factor[0],&nan,4);

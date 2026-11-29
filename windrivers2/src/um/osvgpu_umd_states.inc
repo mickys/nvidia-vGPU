@@ -9,6 +9,36 @@ OSVGPU_STATE_OBJECT(depth,D3D10_DDI_DEPTH_STENCIL_DESC)
 OSVGPU_STATE_OBJECT(raster,D3D10_DDI_RASTERIZER_DESC)
 #undef OSVGPU_STATE_OBJECT
 
+#if OSVGPU_DDI_TRACE
+/* alpha to coverage, independent, then target 0: enable, source, destination,
+ * operation, alpha source, alpha destination, alpha operation, write mask */
+static void osvgpu_trace_state_blend(const D3D10_1_DDI_BLEND_DESC *d)
+{
+    const D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *t=&d->RenderTarget[0];
+    const UINT words[]={d->AlphaToCoverageEnable,d->IndependentBlendEnable,t->BlendEnable,
+        t->SrcBlend,t->DestBlend,t->BlendOp,t->SrcBlendAlpha,t->DestBlendAlpha,
+        t->BlendOpAlpha,t->RenderTargetWriteMask};
+    osvgpu_trace_words("BlendState",words,ARRAYSIZE(words));
+}
+/* depth enable, write mask, function, stencil enable */
+static void osvgpu_trace_state_depth(const D3D10_DDI_DEPTH_STENCIL_DESC *d)
+{
+    const UINT words[]={d->DepthEnable,d->DepthWriteMask,d->DepthFunc,d->StencilEnable};
+    osvgpu_trace_words("DepthState",words,ARRAYSIZE(words));
+}
+/* fill, cull, front counterclockwise, depth clip, scissor, multisample,
+ * antialiased line */
+static void osvgpu_trace_state_raster(const D3D10_DDI_RASTERIZER_DESC *d)
+{
+    const UINT words[]={d->FillMode,d->CullMode,d->FrontCounterClockwise,d->DepthClipEnable,
+        d->ScissorEnable,d->MultisampleEnable,d->AntialiasedLineEnable};
+    osvgpu_trace_words("RasterState",words,ARRAYSIZE(words));
+}
+#define OSVGPU_TRACE_STATE(kind,desc) osvgpu_trace_state_##kind(desc)
+#else
+#define OSVGPU_TRACE_STATE(kind,desc) ((void)0)
+#endif
+
 #define OSVGPU_STATE_LIFETIME(kind,suffix,desc_type,handle_type,rt_type,tag,field) \
 static SIZE_T APIENTRY osvgpu_calc_private_##suffix##_state_size( \
     D3D10DDI_HDEVICE h,CONST desc_type *desc) \
@@ -20,6 +50,7 @@ static void APIENTRY osvgpu_create_##suffix##_state(D3D10DDI_HDEVICE h, \
     osvgpu_umd_##kind *state=handle.pDrvPrivate;(void)runtime; \
     if(!device || !desc || !state){osvgpu_shader_error(device);return;} \
     memset(state,0,sizeof(*state));state->magic=tag;state->device=device;state->desc=*desc; \
+    OSVGPU_TRACE_STATE(kind,desc); \
 } \
 static void APIENTRY osvgpu_destroy_##suffix##_state(D3D10DDI_HDEVICE h,handle_type handle) \
 { \

@@ -43,6 +43,22 @@ static void buffer_views(void)
  assert(!memcmp(saved,h,sizeof(h)));
 
 }
+/* Card #8: A8 is sampled as (0, 0, 0, A) from one byte per texel. */
+static void a8_texture(void)
+{
+ const struct osvgpu_draw_allocation a={.gpu_va=0x100000,.bytes=4096,.width=16,.height=16,
+  .pitch=256,.format=OSVGPU_ESCAPE_FORMAT_A8_UNORM};
+ uint32_t h[8];
+ assert(osvgpu_color_texel_bytes(65)==1 && !osvgpu_color_target_format(65));
+ assert(!osvgpu_texture_header(&a,h));
+ assert((h[0]&127)==0x1d && ((h[0]>>7)&7)==2 && ((h[0]>>16)&7)==2);
+ /* X, Y, Z read zero; W reads the stored component. */
+ assert(((h[0]>>19)&7)==0 && ((h[0]>>22)&7)==0 && ((h[0]>>25)&7)==0 && ((h[0]>>28)&7)==2);
+ assert(h[1]==0x100000 && h[3]==256>>5 && (h[4]&0xffff)==15 && (h[5]&0xffff)==15);
+ struct osvgpu_draw_allocation bad=a;bad.pitch=16+8;rejected(bad);
+ bad=a;bad.bytes=256*15;rejected(bad);
+ bad=a;bad.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS;rejected(bad);
+}
 static void buffer_view_transport(void)
 {
  struct osvgpu_draw_allocation a[2]={
@@ -236,7 +252,7 @@ int main(void)
  mip_views();
  srgb_views();
  rgb10a2_views();
- buffer_views();buffer_view_transport();
+ a8_texture();buffer_views();buffer_view_transport();
  struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,
  .width=64,.height=32,.pitch=256,.format=28},bad;
  uint32_t h[8];assert(!osvgpu_texture_header(&a,h));

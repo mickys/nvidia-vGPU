@@ -2563,7 +2563,9 @@ static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
             if(reference || !zero(blend,sizeof(*blend)))return OSVGPU_DRAW_INVALID;
             continue;
         }
-        if(index>=allocation_count || !osvgpu_blend_valid(blend))return OSVGPU_DRAW_INVALID;
+        if(index>=allocation_count || !osvgpu_blend_valid(blend) ||
+           (packet->target_count>1 && osvgpu_blend_second_source(blend)))
+            return OSVGPU_DRAW_INVALID;
         targets[i]=alloc[index];
         if(targets[i].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X || !color_target(&targets[i]) || (base->depth_control && !targets[i].flags))
             return OSVGPU_DRAW_INVALID;

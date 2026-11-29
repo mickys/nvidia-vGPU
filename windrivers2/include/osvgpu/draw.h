@@ -74,7 +74,16 @@ struct osvgpu_draw_blend {
     uint32_t alpha_op, alpha_src, alpha_dst, constant[4];
 };
 static inline int osvgpu_blend_factor_valid(uint32_t factor)
-{return (factor>=1 && factor<=11) || factor==14 || factor==15 || factor==20 || factor==21;}
+{return (factor>=1 && factor<=11) || (factor>=14 && factor<=21);}
+/* Factors 16..19 read the pixel shader's second colour (SV_Target1), which the
+ * class takes from its output 1: only one render target may be written. */
+static inline int osvgpu_blend_second_source(const struct osvgpu_draw_blend *b)
+{
+#define OSVGPU_SECOND(f) ((f)>=16 && (f)<=19)
+    return b->enable && (OSVGPU_SECOND(b->color_src) || OSVGPU_SECOND(b->color_dst) ||
+        OSVGPU_SECOND(b->alpha_src) || OSVGPU_SECOND(b->alpha_dst));
+#undef OSVGPU_SECOND
+}
 static inline int osvgpu_blend_valid(const struct osvgpu_draw_blend *b)
 {
     if(!b || b->enable>1 || b->write_mask>15)return 0;

@@ -315,6 +315,7 @@ static BOOL osvgpu_blend_packet(const osvgpu_umd_device *device, UINT target,
         }
     }
     if(!osvgpu_blend_valid(&b))return FALSE;
+    if(osvgpu_blend_second_source(&b) && device->render_target_count>1)return FALSE;
     *out=b;return TRUE;
 }
 static BOOL osvgpu_draw_profile(osvgpu_umd_device *device)

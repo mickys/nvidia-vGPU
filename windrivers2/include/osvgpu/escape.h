@@ -13,6 +13,8 @@
 #define OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM 87u
 #define OSVGPU_ESCAPE_FORMAT_R8_UNORM 61u
 #define OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM 28u
+/* One byte per texel, sampled only: Direct2D masks and DirectWrite glyphs. */
+#define OSVGPU_ESCAPE_FORMAT_A8_UNORM 65u
 /* Private storage-only format IDs. The VkFormat stays in the ICD. */
 #define OSVGPU_STORAGE_FORMAT_TEXEL_2  0x10002u
 #define OSVGPU_STORAGE_FORMAT_TEXEL_8  0x10008u
@@ -84,6 +86,7 @@ static inline int osvgpu_color_is_offscreen_float(uint32_t format)
 static inline uint32_t osvgpu_color_texel_bytes(uint32_t format)
 {
     if (osvgpu_color_is_offscreen_float(format)) return 8u;
+    if (format == OSVGPU_ESCAPE_FORMAT_A8_UNORM) return 1u;
     return (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
         format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
         osvgpu_bgrx8_format(format)) ? 4u : 0u;

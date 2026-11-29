@@ -4599,6 +4599,7 @@ int main(int argc, char **argv)
     test_srgb_window_views();
     test_mip_copies();
     test_umd_blend();
+    test_umd_a8();
     test_umd_hazards();
     test_texture_updates();
     test_rotate_present_resources();

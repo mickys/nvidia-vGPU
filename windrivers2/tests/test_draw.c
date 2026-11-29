@@ -587,6 +587,22 @@ static void test_mrt_draw(void)
         if(method==0x0260)assert(routed==1 && equations==1 && srgb_formats==3);
         pos+=count;
     }
+    /* A second colour source leaves room for one target only, on any slot. */
+    {
+        const struct osvgpu_wddm_mrt_draw saved=packet;
+        packet.additional_blend[0].color_dst=17;
+        assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+            push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+        packet=saved;
+        packet.draw.blend=saved.additional_blend[0];
+        packet.draw.blend.write_mask=15;
+        assert(!osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+            push,OSVGPU_C997_DRAW_MAX_DWORDS,&words));
+        packet.draw.blend.alpha_src=19;
+        assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+            push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+        packet=saved;
+    }
     alloc[4].format=OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
     assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
@@ -2045,7 +2061,17 @@ int main(void)
     struct osvgpu_draw_blend blend=indexed.draw.blend;
     for(unsigned factor=0;factor<24;factor++) {
         blend.color_src=factor;
-        assert(osvgpu_blend_valid(&blend)==((factor>=1 && factor<=11)||factor==14||factor==15||factor==20||factor==21));
+        assert(osvgpu_blend_valid(&blend)==((factor>=1 && factor<=11)||(factor>=14 && factor<=21)));
+    }
+    /* The second-source factors reach the class as their Direct3D values. */
+    {
+        const struct osvgpu_draw_blend second={.enable=1,.write_mask=15,.color_op=1,
+            .color_src=16,.color_dst=17,.alpha_op=1,.alpha_src=18,.alpha_dst=19};
+        uint32_t equation[OSVGPU_C997_BLEND_EQUATION_DWORDS];
+        size_t written=0;
+        assert(!osvgpu_encode_c997_blend_equation(0,&second,equation,
+            OSVGPU_C997_BLEND_EQUATION_DWORDS,&written) && written==8);
+        assert(equation[3]==0x10 && equation[4]==0x11 && equation[6]==0x12 && equation[7]==0x13);
     }
     blend=indexed.draw.blend;
     for(unsigned op=0;op<7;op++){blend.alpha_op=op;assert(osvgpu_blend_valid(&blend)==(op>=1 && op<=5));}
