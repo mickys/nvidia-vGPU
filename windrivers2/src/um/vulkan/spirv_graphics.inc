@@ -836,12 +836,21 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
     const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     const bool load = attachment_work && attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
     const auto color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const auto present_layout = [&](VkImageLayout layout) {
+#ifdef OSVGPU_GDI_PRESENT
+        return attachment_work && attachment.format == VK_FORMAT_B8G8R8A8_UNORM &&
+            layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+#else
+        (void)layout;
+        return false;
+#endif
+    };
     if ((!clear && !load) || attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
-        (attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+        (attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED && !present_layout(attachment.initialLayout) &&
             (!attachment_work || (attachment.initialLayout != color_layout &&
                 attachment.initialLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))) ||
         (load && attachment.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) ||
-        (attachment.finalLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+        (attachment.finalLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !present_layout(attachment.finalLayout) &&
             (!attachment_work || attachment.finalLayout != color_layout)) ||
         pass->subpasses[0].colors[0].layout != color_layout)
         return VK_NULL_HANDLE;
@@ -857,7 +866,7 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
         const auto view = find_live_image_view(device, framebuffer->attachments[0]);
         if (!view || view->type != VK_IMAGE_VIEW_TYPE_2D) return VK_NULL_HANDLE;
         auto image = view->image;
-        if (!image->live || image->destroy_requested || !image->graphics_id ||
+        if (image->format != attachment.format || !image->live || image->destroy_requested || !image->graphics_id ||
             !(image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
             framebuffer->width > image->extent.width ||
             framebuffer->height > image->extent.height ||

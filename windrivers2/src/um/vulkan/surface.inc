@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: MIT
-// VK_KHR_surface, VK_KHR_win32_surface and VK_EXT_headless_surface: surface
-// lifetime and the support queries. Presentation is unsupported on every queue
-// family: VK_KHR_swapchain is not advertised and the ICD has no presentable
-// images or present path.
-//
-// The capability, format and present-mode queries are valid only for a surface
-// the physical device supports (VUID-vkGetPhysicalDeviceSurface*-06211/06525),
-// so no valid call exists yet. VK_KHR_surface still requires the commands to
-// resolve; they report nothing until there is a present path to describe.
+// Win32 and headless surface lifetime and capability queries.
 #ifdef _WIN32
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_win32_surface(VkInstance instance,
@@ -29,6 +21,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_win32_surface(VkInstance instance,
     surface->icd.hinstance = info->hinstance;
     surface->icd.hwnd = info->hwnd;
     if (effective) surface->allocator = *effective;
+#ifdef OSVGPU_GDI_PRESENT
+    if (!skip_create_info_chain(info->pNext)) {
+        free_vulkan_object(surface, surface->allocator);
+        return VK_ERROR_UNKNOWN;
+    }
+    surface->identity = gdi_identity();
+    wchar_t property[96]{};
+    _snwprintf(property, sizeof(property) / sizeof(property[0]),
+        L"org.osvgpu.vulkan.surface.%lu.%llu", GetCurrentProcessId(),
+        static_cast<unsigned long long>(surface->identity));
+    if (surface->identity) surface->window_property = GlobalAddAtomW(property);
+    if (!surface->window_property || !SetPropW(info->hwnd,
+            MAKEINTRESOURCEW(surface->window_property), reinterpret_cast<HANDLE>(surface->identity))) {
+        if (surface->window_property) GlobalDeleteAtom(surface->window_property);
+        free_vulkan_object(surface, surface->allocator);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+#endif
     std::lock_guard<osvgpu_recursive_mutex> guard(instance->wsi.mutex);
     surface->next = instance->wsi.surfaces;
     instance->wsi.surfaces = surface;
@@ -76,11 +86,111 @@ static VKAPI_ATTR void VKAPI_CALL destroy_surface(VkInstance instance, VkSurface
         while (*link && *link != surface) link = &(*link)->next;
         if (!*link) return;
         *link = surface->next;
+#ifdef OSVGPU_GDI_PRESENT
+        if (gdi_surface_live(surface))
+            RemovePropW(surface->icd.hwnd, MAKEINTRESOURCEW(surface->window_property));
+        GlobalDeleteAtom(surface->window_property);
+#endif
     }
     const VkAllocationCallbacks allocator = surface->allocator;
     free_vulkan_object(surface, allocator);
 }
 
+#ifdef OSVGPU_GDI_PRESENT
+static VKAPI_ATTR VkBool32 VKAPI_CALL get_win32_presentation_support(VkPhysicalDevice physical, uint32_t family)
+{
+    return family == 0 && gdi_present_capable(physical);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_surface_support(VkPhysicalDevice physical,
+    uint32_t family, VkSurfaceKHR surface, VkBool32 *supported)
+{
+    auto instance = physical->instance;
+    std::lock_guard<osvgpu_recursive_mutex> guard(instance->wsi.mutex);
+    *supported = VK_FALSE;
+    VkExtent2D extent{};
+    const auto result = gdi_window_extent(find_gdi_surface(instance, surface), extent);
+    if (result != VK_SUCCESS) return result;
+    const auto limit = graphics_max_extent(true);
+    *supported = get_win32_presentation_support(physical, family) &&
+        extent.width <= limit.width && extent.height <= limit.height;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_surface_capabilities(VkPhysicalDevice physical,
+    VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR *out)
+{
+    auto instance = physical->instance;
+    std::lock_guard<osvgpu_recursive_mutex> guard(instance->wsi.mutex);
+    VkExtent2D extent{};
+    const auto result = gdi_window_extent(find_gdi_surface(instance, surface), extent);
+    if (result != VK_SUCCESS) return result;
+    *out = {};
+    out->minImageCount = gdi_min_images;
+    out->maxImageCount = gdi_max_images;
+    out->currentExtent = out->minImageExtent = out->maxImageExtent = extent;
+    out->maxImageArrayLayers = 1;
+    out->supportedTransforms = out->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    out->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    out->supportedUsageFlags = gdi_swapchain_usage;
+    return VK_SUCCESS;
+}
+
+template <typename T>
+static VkResult gdi_surface_value(VkPhysicalDevice physical, VkSurfaceKHR surface,
+    uint32_t *count, T *out, T value)
+{
+    auto instance = physical->instance;
+    std::lock_guard<osvgpu_recursive_mutex> guard(instance->wsi.mutex);
+    if (!gdi_surface_live(find_gdi_surface(instance, surface))) return VK_ERROR_SURFACE_LOST_KHR;
+    if (!out) {
+        *count = 1;
+        return VK_SUCCESS;
+    }
+    if (!*count) return VK_INCOMPLETE;
+    *count = 1;
+    *out = value;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_surface_formats(VkPhysicalDevice physical,
+    VkSurfaceKHR surface, uint32_t *count, VkSurfaceFormatKHR *out)
+{
+    return gdi_surface_value(physical, surface, count, out,
+        VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR});
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_surface_present_modes(VkPhysicalDevice physical,
+    VkSurfaceKHR surface, uint32_t *count, VkPresentModeKHR *out)
+{
+    return gdi_surface_value(physical, surface, count, out, VK_PRESENT_MODE_FIFO_KHR);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_surface_capabilities2(VkPhysicalDevice physical,
+    const VkPhysicalDeviceSurfaceInfo2KHR *in, VkSurfaceCapabilities2KHR *out)
+{
+    return get_surface_capabilities(physical, in->surface, &out->surfaceCapabilities);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_surface_formats2(VkPhysicalDevice physical,
+    const VkPhysicalDeviceSurfaceInfo2KHR *in, uint32_t *count, VkSurfaceFormat2KHR *out)
+{
+    VkSurfaceFormatKHR format{};
+    const auto result = get_surface_formats(physical, in->surface, count, out ? &format : nullptr);
+    if (result == VK_SUCCESS && out && *count) out[0].surfaceFormat = format;
+    return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_present_rectangles(VkPhysicalDevice physical,
+    VkSurfaceKHR surface, uint32_t *count, VkRect2D *out)
+{
+    VkSurfaceCapabilitiesKHR caps{};
+    const auto result = get_surface_capabilities(physical, surface, &caps);
+    if (result != VK_SUCCESS) return result;
+    return gdi_surface_value(physical, surface, count, out, VkRect2D{{0, 0}, caps.currentExtent});
+}
+
+#else
 static VKAPI_ATTR VkResult VKAPI_CALL get_surface_support(VkPhysicalDevice physical,
     uint32_t family, VkSurfaceKHR surface, VkBool32 *supported)
 {
@@ -123,6 +233,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_surface_present_modes(VkPhysicalDevice
 
 #endif
 
+#endif
+
 #ifdef _WIN32
 #define WSI_PROC(vk_name, function) \
     if (std::strcmp(name, #vk_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(function)
@@ -137,6 +249,16 @@ static PFN_vkVoidFunction wsi_physical_device_proc(VkInstance instance, const ch
         WSI_PROC(vkGetPhysicalDeviceSurfaceFormatsKHR, get_surface_formats);
         WSI_PROC(vkGetPhysicalDeviceSurfacePresentModesKHR, get_surface_present_modes);
     }
+#ifdef OSVGPU_GDI_PRESENT
+    if (instance->wsi.surface_capabilities2_enabled) {
+        WSI_PROC(vkGetPhysicalDeviceSurfaceCapabilities2KHR, get_surface_capabilities2);
+        WSI_PROC(vkGetPhysicalDeviceSurfaceFormats2KHR, get_surface_formats2);
+    }
+    if (instance->wsi.surface_enabled && osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+            instance->api_version >= VK_API_VERSION_1_1) {
+        WSI_PROC(vkGetPhysicalDevicePresentRectanglesKHR, get_present_rectangles);
+    }
+#endif
     if (instance->wsi.win32_surface_enabled)
         WSI_PROC(vkGetPhysicalDeviceWin32PresentationSupportKHR, get_win32_presentation_support);
 #else

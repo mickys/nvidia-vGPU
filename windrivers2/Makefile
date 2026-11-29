@@ -973,6 +973,10 @@ $(BUILD)/test_vulkan_wsi_debug.exe: tests/test_vulkan_wsi_debug.cpp $(VULKAN_WSI
 # Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
 VULKAN_HEADERS ?= /usr/include
 VULKAN_ICD_SUBGROUP_FLAGS += -DOSVGPU_INTERNAL_SUBGROUP_BASIC=$(OSVGPU_INTERNAL_SUBGROUP_BASIC)
+ifeq ($(OSVGPU_INTERNAL_VULKAN_GDI_PRESENT),1)
+VULKAN_ICD_PRESENT_FLAGS += -DOSVGPU_INTERNAL_VULKAN_GDI_PRESENT
+VULKAN_ICD_PRESENT_LIBS += -ldwmapi
+endif
 # Parts included by osvgpu_vulkan_icd.cpp.
 VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h \
 	include/osvgpu/compute_tiles.h include/osvgpu/wddm_compute_tiled_profile.h include/osvgpu/mip_layout.h
@@ -987,13 +991,19 @@ $(BUILD)/vulkan-idle-faults.config: FORCE
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 
-$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config $(BUILD)/vulkan-idle-faults.config src/um/vulkan/idle_faults_trial.inc
+$(BUILD)/vulkan-gdi-present.config: FORCE
+	@mkdir -p "$(BUILD)"
+	@printf '%s\n' '$(OSVGPU_INTERNAL_VULKAN_GDI_PRESENT)' > "$@.new"
+	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
+
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config $(BUILD)/vulkan-idle-faults.config src/um/vulkan/idle_faults_trial.inc $(BUILD)/vulkan-gdi-present.config
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ -DOSVGPU_VULKAN_TEST_COMPUTE=$(OSVGPU_INTERNAL_SPIRV_COMPUTE) \
 	  $(VULKAN_ICD_TRIAL_FLAGS) \
 	  $(VULKAN_ICD_SUBGROUP_FLAGS) \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid
+	  $(VULKAN_ICD_PRESENT_FLAGS) \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid $(VULKAN_ICD_PRESENT_LIBS)
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
 	mkdir -p "$(BUILD)"

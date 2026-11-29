@@ -2,6 +2,9 @@
 #define VK_NO_PROTOTYPES
 #ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
+#ifdef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
+#define OSVGPU_GDI_PRESENT 1
+#endif
 #define WIN32_NO_STATUS
 #include <dxgi1_2.h>
 #undef WIN32_NO_STATUS
@@ -814,6 +817,11 @@ struct VkImage_T {
     osvgpu_pending_staging *tiled_color;
     osvgpu_mip_layout optimal_color_layout;
     uint64_t serial; // vulkan/transfer_identity.inc
+#ifdef OSVGPU_GDI_PRESENT
+    enum class swapchain_state { available, acquired, presenting };
+    bool swapchain_owned;
+    swapchain_state present_state;
+#endif
     struct VkImageView_T *views;
     VkBuffer storage;
     VkDeviceMemory memory;
@@ -1139,6 +1147,10 @@ struct VkDevice_T {
     VkDeviceMemory_T *memories;
     VkImage_T *images;
     uint64_t next_graphics_image_id, next_graphics_framebuffer_id;
+#ifdef OSVGPU_GDI_PRESENT
+    struct osvgpu_gdi_swapchain *swapchains;
+    bool swapchain_enabled;
+#endif
     uint32_t memory_allocation_count;
     VkDeviceSize allocated_memory_bytes;
     uint32_t memory_operations_in_flight;
@@ -2067,6 +2079,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
 #ifdef _WIN32
         {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_SPEC_VERSION},
         {VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_SPEC_VERSION},
+#ifdef OSVGPU_GDI_PRESENT
+        {VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_SPEC_VERSION},
+#endif
         {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_SPEC_VERSION},
         {VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_SPEC_VERSION},
 #endif
@@ -2896,6 +2911,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     bool surface_enabled = false;
     bool win32_surface_enabled = false;
     bool headless_surface_enabled = false;
+#ifdef OSVGPU_GDI_PRESENT
+    bool surface_capabilities2_enabled = false;
+#endif
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i])
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -2921,6 +2939,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
             debug_utils_enabled = true;
         else if (!std::strcmp(name, VK_KHR_SURFACE_EXTENSION_NAME))
             surface_enabled = true;
+#ifdef OSVGPU_GDI_PRESENT
+        else if (!std::strcmp(name, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME))
+            surface_capabilities2_enabled = true;
+#endif
         else if (!std::strcmp(name, VK_KHR_WIN32_SURFACE_EXTENSION_NAME))
             win32_surface_enabled = true;
         else if (!std::strcmp(name, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME))
@@ -2935,6 +2957,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     if (external_memory_capabilities_enabled || external_fence_capabilities_enabled ||
         external_semaphore_capabilities_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+#ifdef OSVGPU_GDI_PRESENT
+    if (surface_capabilities2_enabled && !surface_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
     if (info->flags)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -2972,6 +2998,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     instance->wsi.surface_enabled = surface_enabled;
     instance->wsi.win32_surface_enabled = win32_surface_enabled;
     instance->wsi.headless_surface_enabled = headless_surface_enabled;
+#ifdef OSVGPU_GDI_PRESENT
+    instance->wsi.surface_capabilities2_enabled = surface_capabilities2_enabled;
+#endif
 #ifdef _WIN32
     InitializeSRWLock(&instance->discovery_lock);
 #endif
@@ -4228,6 +4257,32 @@ static osvgpu_mip_level d16_attachment_layout(VkExtent3D extent,
 // Usage of the 4x colour attachments and their 1x optimal peers.
 static constexpr VkImageUsageFlags osvgpu_msaa_color_usage =
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+#ifdef OSVGPU_GDI_PRESENT
+static constexpr VkImageUsageFlags gdi_swapchain_usage =
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+static constexpr uint32_t gdi_min_images = 2;
+static constexpr uint32_t gdi_max_images = 8;
+static bool gdi_present_capable(VkPhysicalDevice physical)
+{
+    return physical_graphics_enabled(physical, false, true, true);
+}
+static bool gdi_swapchain_offer(VkPhysicalDevice physical)
+{
+    return physical->instance->wsi.surface_enabled && gdi_present_capable(physical);
+}
+#include "vulkan/surface_identity.inc"
+#endif
+
+static bool color_attachment_format(VkFormat format)
+{
+    return format == VK_FORMAT_R8G8B8A8_UNORM
+#ifdef OSVGPU_GDI_PRESENT
+        || format == VK_FORMAT_B8G8R8A8_UNORM
+#endif
+        ;
+}
+
 static constexpr VkImageUsageFlags rgba8_usage =
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
@@ -4270,6 +4325,11 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
     if (format == VK_FORMAT_R8G8B8A8_UNORM && physical_output_enabled(physical))
         out->linearTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+#ifdef OSVGPU_GDI_PRESENT
+    if (format == VK_FORMAT_B8G8R8A8_UNORM && gdi_present_capable(physical))
+        out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+#endif
     if (format == VK_FORMAT_R32G32B32A32_SFLOAT && physical_graphics_enabled(physical))
         out->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     uint32_t texel_buffer_element = 0;
@@ -4325,11 +4385,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
         out->maxResourceSize = largest.allocation_bytes;
         return VK_SUCCESS;
     }
-    // A color attachment has its own allocation layout. Every other usage of
-    // RGBA8 is a linear transfer image.
-    if (format == VK_FORMAT_R8G8B8A8_UNORM && type == VK_IMAGE_TYPE_2D &&
-        tiling == VK_IMAGE_TILING_LINEAR && !flags && !(usage & ~rgba8_usage) &&
-        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && physical_graphics_enabled(physical)) {
+#ifdef OSVGPU_GDI_PRESENT
+    const bool gdi_color = format == VK_FORMAT_B8G8R8A8_UNORM &&
+        tiling == VK_IMAGE_TILING_OPTIMAL && usage && !(usage & ~gdi_swapchain_usage) &&
+        gdi_present_capable(physical);
+#else
+    const bool gdi_color = false;
+#endif
+    // A color attachment has its own allocation layout.
+    const bool rgba_color = format == VK_FORMAT_R8G8B8A8_UNORM &&
+        tiling == VK_IMAGE_TILING_LINEAR && !(usage & ~rgba8_usage) &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && physical_graphics_enabled(physical);
+    if (type == VK_IMAGE_TYPE_2D && !flags && (gdi_color || rgba_color)) {
         out->maxExtent = graphics_max_extent(physical_graphics_enabled(physical, false, true));
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
@@ -4656,6 +4723,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         write_restriction_extension(i, entry);
         list(entry);
     }
+#ifdef OSVGPU_GDI_PRESENT
+    if (gdi_swapchain_offer(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_SWAPCHAIN_SPEC_VERSION;
+        list(entry);
+    }
+#endif
     if (osvgpu_draw_capable(physical))
         for (const auto &extension : osvgpu_draw_extension_table) {
             if (extension.bit == osvgpu_draw_ext_shader_parameters &&
@@ -9247,7 +9322,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         info->tiling == VK_IMAGE_TILING_OPTIMAL && !info->pNext &&
         (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
         !(info->usage & ~osvgpu_msaa_color_usage);
-    const bool rgba8 = rgba8_shape &&
+    const bool rgba8_color = rgba8_shape &&
         (info->tiling == VK_IMAGE_TILING_LINEAR || msaa_color_shape) &&
         info->samples == VK_SAMPLE_COUNT_1_BIT &&
         // Without a color attachment use the image is a linear transfer image,
@@ -9255,6 +9330,20 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         // is made as an attachment, as before.
         (private_resolve || (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
             !device->maintenance1_enabled);
+#ifdef OSVGPU_GDI_PRESENT
+    const bool gdi_color = info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO &&
+        graphics_enabled(device) && device->transfer->backend.spirv_attachment_work &&
+        device->transfer->backend.spirv_extended && !info->flags &&
+        info->format == VK_FORMAT_B8G8R8A8_UNORM && info->imageType == VK_IMAGE_TYPE_2D &&
+        info->tiling == VK_IMAGE_TILING_OPTIMAL && info->usage && !(info->usage & ~gdi_swapchain_usage) &&
+        info->extent.width && info->extent.width <= graphics_extent.width &&
+        info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
+        info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+        info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED;
+    const bool rgba8 = rgba8_color || gdi_color;
+#else
+    const bool rgba8 = rgba8_color;
+#endif
     const bool rgba8_4x = (private_resolve || msaa_color_shape) && rgba8_shape && !info->pNext &&
         info->tiling == VK_IMAGE_TILING_OPTIMAL && info->samples == VK_SAMPLE_COUNT_4_BIT;
     osvgpu_mip_layout optimal_layout{};
@@ -10757,6 +10846,12 @@ static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
     }
+#ifdef OSVGPU_GDI_PRESENT
+    if (image->swapchain_owned) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+#endif
     if (image->pending_uses) {
         image->destroy_requested = true;
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -13031,6 +13126,11 @@ static VkImageLayout canonical_layout(VkImage image, VkImageLayout layout)
 
 static bool valid_image_layout(VkImage image, VkImageLayout layout, bool new_layout)
 {
+#ifdef OSVGPU_GDI_PRESENT
+    if (image->swapchain_owned && (layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+            layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+        return true;
+#endif
     if (image->format == VK_FORMAT_D16_UNORM) {
         if (layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
             layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
@@ -13068,19 +13168,24 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     // Depth draws and sampled draws both wait on shader stages.
     const bool depth = graphics && (command_buffer->owner->transfer->backend.spirv_depth_draw ||
         sampled_enabled(command_buffer->owner));
+    const bool graphics_barrier = depth
+#ifdef OSVGPU_GDI_PRESENT
+        || (graphics && command_buffer->owner->swapchain_enabled)
+#endif
+        ;
     const VkDevice owner = recording ? command_buffer->owner : VK_NULL_HANDLE;
-    const auto valid_stages = [compute, graphics, depth, owner](VkPipelineStageFlags stages) {
+    const auto valid_stages = [compute, graphics, graphics_barrier, owner](VkPipelineStageFlags stages) {
         // VK_PIPELINE_STAGE_NONE.
         if (!stages && owner && owner->synchronization2_feature) return true;
         const VkPipelineStageFlags rest = stages & ~osvgpu_draw_sync_stages(owner);
         if (stages && !rest) return true;
-        return (compute || depth) ?
+        return (compute || graphics_barrier) ?
             (wait_scope_valid(rest & ~VK_PIPELINE_STAGE_HOST_BIT, compute, graphics) ||
              rest == VK_PIPELINE_STAGE_HOST_BIT) : valid_transfer_barrier_stage_mask(rest);
     };
-    const auto valid_access = [compute, graphics, depth, owner](VkAccessFlags access, VkPipelineStageFlags stages) {
+    const auto valid_access = [compute, graphics, graphics_barrier, owner](VkAccessFlags access, VkPipelineStageFlags stages) {
         if (!osvgpu_take_draw_access(owner, access, stages)) return false;
-        return (compute || depth) ? compute_barrier_access_valid(access, stages, graphics) :
+        return (compute || graphics_barrier) ? compute_barrier_access_valid(access, stages, graphics) :
             valid_transfer_barrier_access(access, stages);
     };
     bool valid = recording && valid_stages(src_stage) && valid_stages(dst_stage) &&
@@ -13934,6 +14039,24 @@ static NTSTATUS read_color_attachment(VkDevice device, VkImage image, Read read)
     return !source && status == STATUS_SUCCESS ? STATUS_INVALID_PARAMETER : status;
 }
 
+static void copy_color_attachment_row(VkImage image, uint8_t *destination,
+    const uint8_t *source, uint32_t width)
+{
+#ifdef OSVGPU_GDI_PRESENT
+    if (image->format == VK_FORMAT_B8G8R8A8_UNORM) {
+        // GDI attachments share the hardware RGBA target. The public copy
+        // exposes the Vulkan image's BGRA byte order.
+        for (uint32_t x = 0; x < width; ++x)
+            linear_convert_texel(VK_FORMAT_R8G8B8A8_UNORM,
+                source + x * 4, image->format, destination + x * 4);
+        return;
+    }
+#else
+    (void)image;
+#endif
+    std::memcpy(destination, source, size_t{width} * 4);
+}
+
 static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *command)
 {
     const bool to_image = command->type == osvgpu_recorded_command_type::buffer_to_image;
@@ -13951,9 +14074,9 @@ static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *co
                 const VkDeviceSize row = region.bufferRowLength ?
                     region.bufferRowLength : region.imageExtent.width;
                 for (uint32_t y = 0; y < region.imageExtent.height; ++y)
-                    std::memcpy(destination + region.bufferOffset + y * row * 4,
+                    copy_color_attachment_row(command->image, destination + region.bufferOffset + y * row * 4,
                         source + (region.imageOffset.y + y) * command->image->row_pitch +
-                            region.imageOffset.x * 4, region.imageExtent.width * 4);
+                            region.imageOffset.x * 4, region.imageExtent.width);
             }
         });
     }
@@ -14012,10 +14135,9 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
                         uint32_t count = region.extent.width - column;
                         if (!color_row_span(destination_image, dx, dy, texel, offset, count))
                             break;
-                        std::memcpy(texels + offset,
+                        copy_color_attachment_row(source_image, texels + offset,
                             from + (static_cast<VkDeviceSize>(region.srcOffset.y) + y) *
-                                source_image->row_pitch + (region.srcOffset.x + column) * texel,
-                            count * texel);
+                                source_image->row_pitch + (region.srcOffset.x + column) * texel, count);
                         column += count;
                     }
                 }
@@ -14829,6 +14951,10 @@ static VkResult pin_submission_buffer(osvgpu_submission &submission, VkBuffer bu
 
 static VkResult pin_submission_image(osvgpu_submission &submission, VkImage image)
 {
+#ifdef OSVGPU_GDI_PRESENT
+    if (image && image->swapchain_owned && image->present_state != VkImage_T::swapchain_state::acquired)
+        return VK_ERROR_INITIALIZATION_FAILED;
+#endif
     if (!image) return VK_SUCCESS;
     if (image->destroying) return VK_ERROR_INITIALIZATION_FAILED;
     if (image->pending_uses == UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -15962,6 +16088,12 @@ extern "C" ICD_EXPORT NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice dev
 }
 #endif
 
+#ifdef OSVGPU_GDI_PRESENT
+static VKAPI_ATTR VkResult VKAPI_CALL get_surface_support(VkPhysicalDevice physical,
+    uint32_t family, VkSurfaceKHR surface, VkBool32 *supported);
+#include "vulkan/gdi_swapchain.inc"
+#endif
+
 static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
@@ -15994,6 +16126,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         --view->buffer->view_refs;
     ReleaseSRWLockExclusive(&device->sync_lock);
     clear_queue_debug_labels(&device->queue);
+#ifdef OSVGPU_GDI_PRESENT
+    release_gdi_swapchains(device);
+#endif
     while (buffer_views) {
         VkBufferView view = buffer_views;
         buffer_views = view->next;
@@ -16368,6 +16503,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     uint32_t profile_extensions = 0;
 #endif
     uint32_t draw_extensions = 0;
+#ifdef OSVGPU_GDI_PRESENT
+    bool swapchain_enabled = false;
+#endif
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         const char *extension = info->ppEnabledExtensionNames[i];
         if (!extension) return VK_ERROR_INITIALIZATION_FAILED;
@@ -16496,6 +16634,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         else if (!std::strcmp(extension, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
                  physical_calibrated_timestamps_supported(physical))
             enabled = &calibrated_khr_enabled;
+#ifdef OSVGPU_GDI_PRESENT
+        else if (!std::strcmp(extension, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+            if (!gdi_swapchain_offer(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            enabled = &swapchain_enabled;
+        }
+#endif
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
         else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
                  physical_raster_enabled(physical))
@@ -16702,6 +16846,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->draw_extensions = draw_extensions;
     device->draw_features = draw_requested;
     device->introspection = introspection;
+#ifdef OSVGPU_GDI_PRESENT
+    device->swapchain_enabled = swapchain_enabled;
+#endif
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
         osvgpu_icd_debug("create_device: module pin failed", GetLastError());
@@ -17221,6 +17368,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         device->physical && device->physical->instance &&
         device->physical->instance->api_version >= VK_API_VERSION_1_1)
         if (auto command = core11_device_proc(name)) return command;
+#ifdef OSVGPU_GDI_PRESENT
+    if (device->swapchain_enabled)
+        if (auto proc = gdi_swapchain_proc(device->physical->instance, name)) return proc;
+#endif
     if (!std::strcmp(name, "vkGetDeviceProcAddr"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_proc_addr);
     if (auto command = host_write_proc_addr(device, name)) return command;
@@ -17718,6 +17869,10 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
         return command;
 
     PROC(vkDestroyInstance, destroy_instance);
+#ifdef OSVGPU_GDI_PRESENT
+    if (instance->wsi.surface_enabled)
+        if (auto command = gdi_swapchain_proc(instance, name)) return command;
+#endif
     if (auto command = wsi_instance_proc(instance, name))
         return command;
     if (auto command = debug_utils_instance_proc(instance, name))

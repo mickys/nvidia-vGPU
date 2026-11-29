@@ -36,6 +36,12 @@ static unsigned tiled_creates, tiled_failed_destroys;
 static bool fail_tiled_create, fail_tiled_destroy;
 static unsigned long attachment_allocations;
 static allocation last_attachment;
+#ifdef OSVGPU_TEST_GDI_PRESENT
+static NTSTATUS APIENTRY present_render(D3DKMT_RENDER *);
+static NTSTATUS APIENTRY present_lock(D3DKMT_LOCK *);
+static NTSTATUS APIENTRY present_unlock(const D3DKMT_UNLOCK *);
+#endif
+
 // Model a miniport that runs every byte-copy shape. Cleared with the released
 // shape selection. Only an ICD that gates shapes on the capability reads it.
 static bool fixed_copy = true;
@@ -85,6 +91,11 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
             OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT;
     if (graphics_uniform_capable) info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM;
     if (depth_uniform_capable) info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW;
+#ifdef OSVGPU_TEST_GDI_PRESENT
+    if (graphics_capable)
+        info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
+            OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK;
+#endif
 #ifdef OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128
     if (fixed_copy) info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
 #endif
@@ -348,7 +359,7 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
 
 static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *args)
 { return SetEvent(args->CpuEventHandle) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE; }
-static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
+[[maybe_unused]] static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
 {
     if (!readable_locks) return STATUS_NOT_SUPPORTED;
     const D3DKMT_HANDLE handle = args->hAllocation;
@@ -358,7 +369,7 @@ static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
     ++locks;
     return STATUS_SUCCESS;
 }
-static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *)
+[[maybe_unused]] static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *)
 {
     if (!readable_locks) return STATUS_NOT_SUPPORTED;
     ++unlocks;
@@ -382,8 +393,14 @@ extern const osvgpu_wddm_calls fixture_wddm_calls{
     osvgpu_fake_kmt::create_device, osvgpu_fake_kmt::create_context,
     osvgpu_fake_kmt::create_allocation, osvgpu_fake_kmt::destroy_allocation,
     osvgpu_fake_kmt::destroy_context, osvgpu_fake_kmt::destroy_device,
-    osvgpu_fake_kmt::close_adapter, osvgpu_fake_kmt::render, osvgpu_fake_kmt::signal,
+    osvgpu_fake_kmt::close_adapter,
+#ifdef OSVGPU_TEST_GDI_PRESENT
+    osvgpu_fake_kmt::present_render, osvgpu_fake_kmt::signal,
+    osvgpu_fake_kmt::present_lock, osvgpu_fake_kmt::present_unlock
+#else
+    osvgpu_fake_kmt::render, osvgpu_fake_kmt::signal,
     osvgpu_fake_kmt::lock, osvgpu_fake_kmt::unlock
+#endif
 };
 bool fixture_wddm_candidate(LUID) { return true; }
 bool fixture_wddm_pin_module() { return true; }

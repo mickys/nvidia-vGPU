@@ -39,7 +39,7 @@ static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
         return false;
     const auto &attachment = pass->attachments[0];
     const auto &subpass = pass->subpasses[0];
-    return attachment.format == VK_FORMAT_R8G8B8A8_UNORM &&
+    return color_attachment_format(attachment.format) &&
         attachment.samples == VK_SAMPLE_COUNT_1_BIT && subpass.color_count == 1 &&
         subpass.colors[0].attachment == 0 && !subpass.input_count &&
         (!subpass.resolves || subpass.resolves[0].attachment == VK_ATTACHMENT_UNUSED) &&

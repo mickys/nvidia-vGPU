@@ -39,7 +39,9 @@
 {"VK_KHR_present_wait2", false, false, {{"VK_KHR_surface", true}, {"VK_KHR_get_surface_capabilities2", true}, {"VK_KHR_swapchain", false}, {"VK_KHR_present_id2", false}}},
 {"VK_KHR_ray_tracing_pipeline", false, true, {{"VK_KHR_deferred_host_operations", false}, {"VK_KHR_acceleration_structure", false}}},
 {"VK_KHR_shared_presentable_image", false, false, {{"VK_KHR_surface", true}, {"VK_KHR_swapchain", false}, {"VK_KHR_get_surface_capabilities2", true}, {"VK_KHR_get_physical_device_properties2", true}}},
+#ifndef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
 {"VK_KHR_swapchain", false, false, {{"VK_KHR_surface", true}}},
+#endif
 {"VK_KHR_swapchain_maintenance1", false, false, {{"VK_KHR_surface", true}, {"VK_KHR_swapchain", false}, {"VK_KHR_get_surface_capabilities2", true}, {"VK_KHR_surface_maintenance1", true}, {"VK_KHR_get_physical_device_properties2", true}}},
 {"VK_KHR_video_decode_queue", false, true, {{"VK_KHR_video_queue", false}, {"VK_KHR_get_physical_device_properties2", true}, {"VK_KHR_synchronization2", false}}},
 {"VK_KHR_video_encode_queue", false, true, {{"VK_KHR_video_queue", false}, {"VK_KHR_get_physical_device_properties2", true}, {"VK_KHR_synchronization2", false}}},
@@ -177,11 +179,21 @@
 {"vkGetRayTracingShaderGroupStackSizeKHR", "VK_KHR_ray_tracing_pipeline", nullptr, false},
 {"vkCmdSetRayTracingPipelineStackSizeKHR", "VK_KHR_ray_tracing_pipeline", nullptr, false},
 {"vkGetSwapchainStatusKHR", "VK_KHR_shared_presentable_image", nullptr, false},
+#ifndef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
 {"vkCreateSwapchainKHR", "VK_KHR_swapchain", nullptr, false},
+#endif
+#ifndef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
 {"vkDestroySwapchainKHR", "VK_KHR_swapchain", nullptr, false},
+#endif
+#ifndef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
 {"vkGetSwapchainImagesKHR", "VK_KHR_swapchain", nullptr, false},
+#endif
+#ifndef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
 {"vkAcquireNextImageKHR", "VK_KHR_swapchain", nullptr, false},
+#endif
+#ifndef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
 {"vkQueuePresentKHR", "VK_KHR_swapchain", nullptr, false},
+#endif
 {"vkGetDeviceGroupPresentCapabilitiesKHR", "VK_KHR_swapchain", "VK_KHR_device_group", false},
 {"vkGetDeviceGroupSurfacePresentModesKHR", "VK_KHR_swapchain", "VK_KHR_device_group", false},
 {"vkGetPhysicalDevicePresentRectanglesKHR", "VK_KHR_swapchain", "VK_KHR_device_group", false},
