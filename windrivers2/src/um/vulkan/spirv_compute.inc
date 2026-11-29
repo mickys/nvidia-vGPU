@@ -155,7 +155,7 @@ static VkResult plan_general_compute(VkDevice device, osvgpu_submission &submiss
             return VK_ERROR_INITIALIZATION_FAILED;
         const auto available = buffer->size - descriptor.offset;
         const auto range = descriptor.range == VK_WHOLE_SIZE ? available : descriptor.range;
-        if (!range || range > available || range > osvgpu_wddm_max_buffer_bytes)
+        if (!range || range > available || range > buffer_capacity(device, buffer->usage))
             return VK_ERROR_INITIALIZATION_FAILED;
         uint32_t access_mask = 0, end = 0;
         for (uint32_t j = 0; j < profile.access_count; ++j) {
@@ -243,7 +243,7 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
 
     if ((!command.deferred && !general && !store_end) ||
         view.offset % 4 || (general && range % 4) || !range || range < store_end || range > available ||
-        range > osvgpu_wddm_max_buffer_bytes)
+        range > (general ? buffer_capacity(device, storage->usage) : osvgpu_wddm_max_buffer_bytes))
         return VK_ERROR_INITIALIZATION_FAILED;
 
     // WDDM backing starts at the Vulkan memory binding offset, so the packet

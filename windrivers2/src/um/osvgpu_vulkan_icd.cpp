@@ -2151,6 +2151,9 @@ static constexpr uint32_t min_interface = 5;
 #endif
 static constexpr uint32_t max_interface = 7;
 static constexpr VkDeviceSize osvgpu_memory_heap_bytes = 1ull << 30;
+static constexpr uint32_t osvgpu_large_storage_buffer_bytes = 128u << 20;
+static constexpr uint32_t osvgpu_large_storage_features =
+    OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE | OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING;
 static constexpr VkDeviceSize osvgpu_page_bytes = 4096;
 static constexpr uint32_t osvgpu_max_memory_allocations = 4096;
 static constexpr uint32_t osvgpu_max_sampler_allocations = 4000;
@@ -4278,7 +4281,9 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.minStorageBufferOffsetAlignment = 4;
             limits.optimalBufferCopyOffsetAlignment = graphics ? 4 : 1;
             limits.optimalBufferCopyRowPitchAlignment = graphics ? 4 : 1;
-            limits.maxStorageBufferRange = osvgpu_wddm_max_buffer_bytes;
+            limits.maxStorageBufferRange = physical_transfer_capabilities(physical, 0,
+                osvgpu_large_storage_features) ? osvgpu_large_storage_buffer_bytes :
+                    osvgpu_wddm_max_buffer_bytes;
             limits.maxBoundDescriptorSets = 1;
             // Two to four storage buffers in one compute set go through command 47
             // (OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE with isolated general compute, features3 bit 3).
@@ -7620,6 +7625,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL device_wait_idle(VkDevice device)
     return queue_wait_idle(&device->queue);
 }
 
+static VkDeviceSize buffer_capacity(VkDevice device, VkBufferUsageFlags usage)
+{
+    if ((usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) && device->transfer &&
+        device->transfer->backend.isolated_general_compute &&
+        device->transfer->backend.full_cube_backing)
+        return osvgpu_large_storage_buffer_bytes;
+    return osvgpu_wddm_max_buffer_bytes;
+}
+
 static bool round_buffer_requirements(VkDeviceSize size, VkDeviceSize &rounded,
     VkDeviceSize byte_limit = osvgpu_wddm_max_buffer_bytes)
 {
@@ -9891,7 +9905,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
             (sampled_enabled(device) ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0) |
             osvgpu_draw_buffer_usage(device))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (!round_buffer_requirements(info->size, requirements_size))
+    if (!round_buffer_requirements(info->size, requirements_size, buffer_capacity(device, info->usage)))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto *buffer = allocate_vulkan_object<VkBuffer_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -10010,7 +10024,7 @@ static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements(VkDevice device
     *out = {};
     VkDeviceSize rounded = 0;
     if (!device || !buffer || buffer->owner != device || !buffer->live ||
-        !round_buffer_requirements(buffer->size, rounded))
+        !round_buffer_requirements(buffer->size, rounded, buffer_capacity(device, buffer->usage)))
         return;
     out->size = rounded;
     out->alignment = osvgpu_page_bytes;
@@ -10489,7 +10503,7 @@ static VKAPI_ATTR void VKAPI_CALL get_device_buffer_memory_requirements(
         !info->pCreateInfo->usage || (info->pCreateInfo->usage &
         ~supported_buffer_usage)) return;
     VkDeviceSize rounded = 0;
-    if (!round_buffer_requirements(info->pCreateInfo->size, rounded)) return;
+    if (!round_buffer_requirements(info->pCreateInfo->size, rounded, buffer_capacity(device, info->pCreateInfo->usage))) return;
     out->memoryRequirements = {rounded, osvgpu_page_bytes, 1u};
     clear_dedicated_requirements(out);
 }
@@ -11324,7 +11338,8 @@ static bool memory_allocate_chain_supported(VkDevice device, const VkMemoryAlloc
             if (auto buffer = allocation.buffer) {
                 VkDeviceSize requirements = 0;
                 if (buffer->owner != device || !buffer->live || buffer->destroy_requested ||
-                    !round_buffer_requirements(buffer->size, requirements) || requirements > info.allocationSize)
+                    !round_buffer_requirements(buffer->size, requirements, buffer_capacity(device, buffer->usage)) ||
+                    requirements > info.allocationSize)
                     return VK_ERROR_VALIDATION_FAILED;
                 buffer_generation = buffer->generation;
             }
@@ -11455,7 +11470,7 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
         device->transfer->backend.large_image_backing;
     if (!round_buffer_requirements(buffer->size, requirements_size,
             large_image && device->transfer->backend.full_cube_backing ? OSVGPU_FULL_CUBE_MAX_BYTES :
-            large_image ? OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes) ||
+            large_image ? OSVGPU_LARGE_IMAGE_MAX_BYTES : buffer_capacity(device, buffer->usage)) ||
         offset > memory->size || requirements_size > memory->size - offset)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -15039,7 +15054,8 @@ static NTSTATUS execute_staged_command(VkDevice device, VkRecordedCommand *comma
         !staging || !staging->allocation || !staging->backing)
         return STATUS_INVALID_HANDLE;
     VkDeviceSize destination_bytes = 0;
-    if (!round_buffer_requirements(command->destination->size, destination_bytes) ||
+    if (!round_buffer_requirements(command->destination->size, destination_bytes,
+            buffer_capacity(device, command->destination->usage)) ||
         destination_bytes > UINT_MAX)
         return STATUS_INVALID_PARAMETER;
     VkDeviceSize completed = 0;
