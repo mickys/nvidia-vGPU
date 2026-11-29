@@ -49,6 +49,21 @@ static void *allocate_pool(SIZE_T bytes)
 #define KeReleaseSpinLock(lock,old) do { CHECK(lock && locks==1 && !(old)); --locks; } while (0)
 #define ExSetTimer(timer,due,period,params) (++rearms, TRUE)
 #define ExDeleteTimer(timer,cancel,wait,params) (++deletions, TRUE)
+/* The completion DPC is run by hand; stalls advance the mock clock. */
+static UINT kicks, stalls, finish_after_stalls;
+static PKDPC kicked;
+static BOOLEAN queue_kick(PKDPC dpc, PVOID first, PVOID second)
+{
+    CHECK(locks == 1 && !first && !second);
+    kicked = dpc;
+    ++kicks;
+    return TRUE;
+}
+#undef KeInsertQueueDpc
+#define KeInsertQueueDpc queue_kick
+static void stall(ULONG microseconds);
+#undef KeStallExecutionProcessor
+#define KeStallExecutionProcessor(us) stall(us)
 #undef WRITE_REGISTER_ULONG
 static void doorbell(ULONG token);
 #define WRITE_REGISTER_ULONG(reg,value) do { CHECK(locks && value); doorbell(value); } while (0)
@@ -539,6 +554,15 @@ static void complete(void)
     *sema=scheduler_release();
     *gpget=*gpput;
     osvgpu_wddm_graphics_completion_timer(timer,&adapter);
+}
+static void stall(ULONG microseconds)
+{
+    CHECK(locks == 1 && microseconds == 1);
+    now += 10;
+    if (++stalls == finish_after_stalls) {
+        *sema = scheduler_release();
+        *gpget = *gpput;
+    }
 }
 static DXGKARG_SUBMITCOMMAND scheduler_submit_head(UINT kind)
 {
@@ -2882,6 +2906,87 @@ static void test_compute_process_binding(void)
 }
 #endif
 
+static void run_kick(void)
+{
+    osvgpu_wddm_completion_kick_dpc(kicked, &adapter, NULL, NULL);
+    CHECK(!locks);
+}
+
+/* A published packet is retired by the DPC when it completes in time, and is
+ * left to the timer in every other case. */
+static void completion_kick(void)
+{
+    kicks = stalls = finish_after_stalls = notified_fence = 0;
+    DXGKARG_SUBMITCOMMAND submit = scheduler_submit_head(0);
+    CHECK(kicks == 1 && kicked == &adapter.graphics_kick_dpc);
+
+    /* A second packet waits; retiring the first publishes and kicks it. */
+    submit.SubmissionFenceId = 64;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    CHECK(kicks == 1 && adapter.graphics_queue_count == 2);
+    finish_after_stalls = 3;
+    run_kick();
+    CHECK(stalls == 3 && notified_fence == 63 && adapter.graphics_queue_count == 1 &&
+          kicks == 2 && adapter.graphics_submit_active && *gpget != *gpput);
+
+    /* Not complete in time: bounded wait, no report, the timer finishes it. */
+    stalls = finish_after_stalls = 0;
+    const ULONGLONG began = now;
+    run_kick();
+    CHECK(stalls && now - began <= OSVGPU_KICK_SPIN_100NS + 10 && notified_fence == 63 &&
+          adapter.graphics_queue_count == 1 && adapter.graphics_submit_active &&
+          !adapter.graphics_publication.matched);
+    complete();
+    CHECK(notified_fence == 64 && !adapter.graphics_queue_count);
+    stalls = 0;
+    run_kick(); /* nothing active */
+    CHECK(!stalls && notified_fence == 64);
+
+    /* States owned by the timer, a running callback, a fence query and a
+     * stopped adapter: the DPC neither waits nor retires. */
+    static const osvgpu_wddm_completion_state owned[] = {
+        OSVGPU_COMPLETION_QUERY_REPORTED, OSVGPU_COMPLETION_WAITING_FOR_REPORT,
+        OSVGPU_COMPLETION_RETIRE_ARMED, OSVGPU_COMPLETION_HARDWARE_TIMEOUT,
+        OSVGPU_COMPLETION_PREEMPT_ARMED, OSVGPU_COMPLETION_TERMINAL,
+        OSVGPU_COMPLETION_RESETTING};
+    for (UINT i = 0; i < RTL_NUMBER_OF(owned) + 3u; ++i) {
+        notified_fence = 0;
+        scheduler_submit_head(0);
+        *sema = scheduler_release();
+        *gpget = *gpput;
+        stalls = 0;
+        if (i < RTL_NUMBER_OF(owned))
+            adapter.graphics_completion_state = owned[i];
+        else if (i == RTL_NUMBER_OF(owned))
+            adapter.graphics_timer_running = TRUE;
+        else if (i == RTL_NUMBER_OF(owned) + 1u)
+            adapter.graphics_fence_queries = 1;
+        else
+            adapter.graphics_completion_timer = NULL;
+        run_kick();
+        CHECK(!stalls && !notified_fence && adapter.graphics_queue_count == 1 &&
+              adapter.graphics_submit_active && !adapter.graphics_publication.matched);
+        if (i < RTL_NUMBER_OF(owned))
+            CHECK(adapter.graphics_completion_state == owned[i]);
+    }
+
+    /* Back-to-back publications stop queueing the DPC after the burst limit;
+     * a pause starts a new burst. */
+    memset(&adapter, 0, sizeof(adapter));
+    now = 1000000;
+    kicks = 0;
+    KeAcquireSpinLock(&adapter.graphics_submit_lock, &(KIRQL){0});
+    for (UINT i = 0; i < 100; ++i, now += 1000)
+        osvgpu_wddm_kick_graphics_completion(&adapter);
+    CHECK(kicks == OSVGPU_KICK_BURST_100NS / 1000);
+    now += OSVGPU_KICK_IDLE_100NS;
+    osvgpu_wddm_kick_graphics_completion(&adapter);
+    CHECK(kicks == OSVGPU_KICK_BURST_100NS / 1000 + 1);
+    locks = 0;
+    scheduler_matrix = FALSE;
+    printf("completion DPC: retirement without a timer tick, bounded wait, owned states and burst limit passed\n");
+}
+
 void mainCRTStartup(void)
 {
     if (getenv("OSVGPU_C6_D16") || getenv("OSVGPU_C6_D16_READBACK")) {
@@ -3012,5 +3117,6 @@ void mainCRTStartup(void)
 #if OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE
     test_compute_process_binding();
 #endif
+    completion_kick();
     ExitProcess(0);
 }

@@ -117,6 +117,14 @@ static volatile LONG osvgpu_wddm_dsi_reset_call_count;
 static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data);
 
 #define OSVGPU_WDDM_SUBMIT_QUEUE_SIZE 128u
+/* In the guest the completion timer fires about 2 ms after a 1 ms request,
+ * while a small packet completes within tens of microseconds. After each
+ * publication a DPC waits briefly for it; the timer remains the fallback. A
+ * run of such DPCs is cut off after a few milliseconds, so the processor
+ * leaves DISPATCH_LEVEL until the next timer tick. */
+#define OSVGPU_KICK_SPIN_100NS 600ull
+#define OSVGPU_KICK_IDLE_100NS 5000ull
+#define OSVGPU_KICK_BURST_100NS 40000ull
 #define OSVGPU_HEAD_TIMEOUT_100NS 50000000ull
 #define OSVGPU_HEAD_ESCALATION_ATTEMPTS 3u
 typedef enum osvgpu_wddm_completion_state {
@@ -415,6 +423,8 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG graphics_dpc_queue_status;
     volatile LONG graphics_dpc_notify_count;
     PEX_TIMER graphics_completion_timer;
+    KDPC graphics_kick_dpc;
+    ULONGLONG graphics_kick_last, graphics_kick_burst_start; /* submit lock */
     PIO_WORKITEM graphics_snapshot_work_item;
     PIO_WORKITEM graphics_timeout_work_item;
     volatile LONG graphics_timeout_work_pending;
@@ -509,6 +519,7 @@ static VOID osvgpu_wddm_preempt_event(osvgpu_wddm_adapter *adapter,
 }
 
 static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context);
+static KDEFERRED_ROUTINE osvgpu_wddm_completion_kick_dpc;
 static NTSTATUS osvgpu_wddm_notify_completed_fence(
     osvgpu_wddm_adapter *adapter, UINT *completed_fence);
 static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter);
@@ -3922,6 +3933,8 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     RtlZeroMemory(adapter, sizeof(*adapter));
     InitializeListHead(&adapter->allocations);
     InitializeListHead(&adapter->compute_processes);
+    KeInitializeDpc(&adapter->graphics_kick_dpc, osvgpu_wddm_completion_kick_dpc,
+                    adapter);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     InitializeListHead(&adapter->clear_reference_allocations);
 #endif
@@ -9141,7 +9154,6 @@ static NTSTATUS osvgpu_wddm_emit_draw(osvgpu_wddm_adapter *adapter,
     NTSTATUS status = osvgpu_wddm_setup_twod(adapter);
     if (!NT_SUCCESS(status)) return status;
     *words = output_words;
-    osvgpu_wddm_record_qword(L"WddmBatchedBackingDmaBytesTrace", output_words * sizeof(ULONG));
     return STATUS_SUCCESS;
 }
 
@@ -9263,10 +9275,12 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         views[i].format = allocation->desc.format;
     }
     result = osvgpu_draw_validate(&command, views, draw_allocations, &reason);
-    osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)result);
-    osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", reason);
-    if (result) return result == OSVGPU_DRAW_UNSUPPORTED ?
-        STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+    if (result) {
+        osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)result);
+        osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", reason);
+        return result == OSVGPU_DRAW_UNSUPPORTED ?
+            STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+    }
     if (!osvgpu_wddm_draw_write_access(&command, args->pAllocationList) ||
         (mrt && !osvgpu_wddm_mrt_write_access(&packet.indexed.mrt, args->pAllocationList, draw_allocations))) {
         osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)OSVGPU_DRAW_INVALID);
@@ -9312,7 +9326,6 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     dma_private->reserved = 0;
     dma_private->has_textures = 0;
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma_private->dma_bytes;
-    osvgpu_wddm_record_qword(L"WddmDrawDmaBytesTrace", dma_private->dma_bytes);
     /* Completion belongs to SubmitCommand's hardware fence, not Render. */
     return STATUS_SUCCESS;
 }
@@ -9539,10 +9552,12 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     result = mrt ? osvgpu_textured_mrt_draw_validate(mrt_packet,packet_bytes,views,draw_allocations,&reason) :
         indexed ? osvgpu_indexed_draw_validate(index_packet,packet_bytes,views,draw_allocations,&reason) :
         osvgpu_textured_draw_validate(packet,packet_bytes,views,draw_allocations,&reason);
-    osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)result);
-    osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", reason);
-    if (result) return result == OSVGPU_DRAW_UNSUPPORTED ?
-        STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+    if (result) {
+        osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)result);
+        osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", reason);
+        return result == OSVGPU_DRAW_UNSUPPORTED ?
+            STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+    }
     if (!osvgpu_wddm_draw_write_access(draw, args->pAllocationList) ||
         (mrt && !osvgpu_wddm_mrt_write_access(&mrt_packet->draw.mrt, args->pAllocationList, draw_allocations))) {
         osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)OSVGPU_DRAW_INVALID);
@@ -9572,19 +9587,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     if(NT_SUCCESS(status))status=osvgpu_wddm_prepare_texture_backing(adapter);
     ExReleaseFastMutex(&adapter->escape_mutex);
     /* Fast mutex raises IRQL to APC_LEVEL; record only after releasing it. */
-    osvgpu_wddm_record_qword(L"TextureBackingStatusTrace",status);
-    if(adapter->texture_backing){
-        osvgpu_wddm_record_qword(L"TextureBackingGpuVaTrace",adapter->texture_backing->gpu_virtual_address);
-        osvgpu_wddm_record_qword(L"TextureBackingBytesTrace",adapter->texture_backing->desc.allocation_bytes);
-    }
-    for(ULONG stage=0;stage<2;stage++)for(ULONG slot=0;slot<128;slot++){
-        if(!(textures->srv_mask[stage][slot/32]&(1u<<(slot%32))))continue;
-        const struct osvgpu_draw_allocation *texture=&views[textures->allocations[stage][slot]];
-        osvgpu_wddm_record_qword(L"TextureSourceGpuVaTrace",texture->gpu_va);
-        osvgpu_wddm_record_qword(L"TextureSourceBytesTrace",texture->bytes);
-        osvgpu_wddm_record_qword(L"TextureSourcePitchTrace",texture->pitch);
-    }
     if(!NT_SUCCESS(status)){
+        osvgpu_wddm_record_qword(L"TextureBackingStatusTrace",status);
         ExFreePoolWithTag(push,OSVGPU_WDDM_CONTEXT_TAG);return status;
     }
     dma_private=args->pDmaBufferPrivateData;
@@ -9627,9 +9631,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         osvgpu_wddm_record_qword(L"Bc1DrawSourceVaTrace", views[textures->allocations[1][0]].gpu_va);
         osvgpu_wddm_record_qword(L"Bc1DrawPidTrace", (ULONG_PTR)PsGetCurrentProcessId());
     }
-    osvgpu_wddm_record_qword(L"TextureDrawPreparedBytesTrace",dma_private->dma_bytes);
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma_private->dma_bytes;
-    osvgpu_wddm_record_qword(L"WddmDrawDmaBytesTrace", dma_private->dma_bytes);
     /* Completion belongs to SubmitCommand's hardware fence, not Render. */
     return STATUS_SUCCESS;
 }
@@ -11291,13 +11293,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
             (ULONG)(gpu_va >> 32);
         ((volatile ULONG *)args->pDmaBuffer)[offset / sizeof(ULONG) + 1u] =
             (ULONG)gpu_va;
-        osvgpu_wddm_record_qword(L"PatchAllocationGpuVaTrace", gpu_va);
-        osvgpu_wddm_record_qword(L"PatchDmaOffsetTrace", offset);
     }
-    osvgpu_wddm_record_qword(L"PatchSubmissionCountTrace",
-                             args->PatchLocationListSubmissionLength);
-    osvgpu_wddm_record_qword(L"PatchDmaBufferSegmentTrace",
-                             args->DmaBufferSegmentId);
     return STATUS_SUCCESS;
 }
 
@@ -11371,6 +11367,17 @@ static BOOLEAN osvgpu_wddm_pin_resolve_images(osvgpu_wddm_adapter *adapter,
     return TRUE;
 }
 #endif
+
+/* Caller holds graphics_submit_lock and has just posted the queue head. */
+static VOID osvgpu_wddm_kick_graphics_completion(osvgpu_wddm_adapter *adapter)
+{
+    const ULONGLONG now = osvgpu_wddm_head_time();
+    if (now - adapter->graphics_kick_last >= OSVGPU_KICK_IDLE_100NS)
+        adapter->graphics_kick_burst_start = now;
+    adapter->graphics_kick_last = now;
+    if (now - adapter->graphics_kick_burst_start < OSVGPU_KICK_BURST_100NS)
+        (void)KeInsertQueueDpc(&adapter->graphics_kick_dpc, NULL, NULL);
+}
 
 static NTSTATUS osvgpu_wddm_start_graphics_packet(
     osvgpu_wddm_adapter *adapter, const osvgpu_wddm_submit_packet *packet)
@@ -11598,13 +11605,12 @@ publish:
      * until both the host semaphore and GPGET are visible. */
     if (!reuse_idle_arm && !adapter->graphics_timer_running)
         (void)ExSetTimer(adapter->graphics_completion_timer, -10000, 0, NULL);
+    osvgpu_wddm_kick_graphics_completion(adapter);
     /* SubmitCommand can run above PASSIVE_LEVEL. Start the independent
      * observer now so it captures the first completion polls, even if the
      * GPU never consumes the submitted packet. */
     osvgpu_wddm_queue_graphics_snapshot(adapter);
     InterlockedExchange(&adapter->graphics_last_submit_status, status);
-
-    osvgpu_wddm_record_qword(L"WddmSubmitDwordCountTrace", dword_count);
     return status;
 
 submit_done:
@@ -11644,7 +11650,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         return osvgpu_wddm_submit_rejected(adapter, args, 1);
     }
     InterlockedIncrement(&adapter->graphics_submit_count);
-    osvgpu_wddm_record_qword(L"WddmSubmitEntryTrace", 1u);
     context = (osvgpu_wddm_context *)args->hContext;
     if (context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         context->device == NULL ||
@@ -11853,8 +11858,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
                               osvgpu_wddm_packet_breadcrumb(packet));
     }
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
-    osvgpu_wddm_record_qword(L"WddmSubmitRejectStageTrace",
-                             NT_SUCCESS(status) ? 0 : 5);
+    if (!NT_SUCCESS(status))
+        osvgpu_wddm_record_qword(L"WddmSubmitRejectStageTrace", 5u);
     return status;
 }
 
@@ -12134,6 +12139,42 @@ unlock:
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     if (finish_preempt)
         (void)osvgpu_wddm_finish_preemption(adapter);
+}
+
+/* Waits for the packet just published and, once its markers are visible, runs
+ * the timer callback's retirement path without waiting for a tick. It acts only
+ * on an ordinary active head: preemption, reset, stop and fault handling stay
+ * with the timer. Stop and Remove flush queued DPCs before freeing anything. */
+static VOID osvgpu_wddm_completion_kick_dpc(PKDPC dpc, PVOID context,
+    PVOID first, PVOID second)
+{
+    osvgpu_wddm_adapter *adapter = context;
+    PEX_TIMER timer = NULL;
+    KIRQL old_irql;
+
+    UNREFERENCED_PARAMETER(dpc);
+    UNREFERENCED_PARAMETER(first);
+    UNREFERENCED_PARAMETER(second);
+    if (adapter == NULL)
+        return;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    if (adapter->graphics_completion_timer != NULL &&
+        adapter->graphics_submit_active && !adapter->graphics_timer_running &&
+        !adapter->graphics_fence_queries &&
+        (adapter->graphics_completion_state == OSVGPU_COMPLETION_POLLING ||
+         adapter->graphics_completion_state == OSVGPU_COMPLETION_MARKERS_MATCHED)) {
+        const ULONGLONG limit = osvgpu_wddm_head_time() + OSVGPU_KICK_SPIN_100NS;
+        osvgpu_wddm_completion_markers markers;
+        while (!osvgpu_wddm_sample_graphics_completion(adapter, &markers) &&
+               !adapter->graphics_publication.matched &&
+               osvgpu_wddm_head_time() < limit)
+            KeStallExecutionProcessor(1);
+        if (adapter->graphics_publication.matched)
+            timer = adapter->graphics_completion_timer;
+    }
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+    if (timer != NULL)
+        osvgpu_wddm_graphics_completion_timer(timer, adapter);
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_submit_virtual_unavailable(

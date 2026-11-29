@@ -2,6 +2,7 @@
 // Direct2D-style streaming through small buffers: thousands of map/draw pairs
 // per frame. Reports the cost of each Map and UpdateSubresource, checks every
 // pixel, and times one call on a buffer that queued GPU work is still reading.
+// It also times a single draw followed by a wait.
 //
 // Usage: test_d3d11_dynamic_buffers [--frames N] [--draws N] [--require-no-wait]
 //        [--warp]
@@ -353,6 +354,23 @@ int main(int argc, char **argv)
         update_times.report(phases[phase], "UpdateSubresource");
         wrong_total += wrong;
         check(device->GetDeviceRemovedReason(), "DeviceRemovedReason");
+    }
+
+    // One small draw and a wait for it with nothing else queued: what a caller
+    // that reads back or synchronizes pays. The last phase left the state bound.
+    {
+        std::vector<double> round_trip(200);
+        wait_idle(query);
+        for (double &us : round_trip) {
+            const double begun = now_us();
+            context->Draw(6, 0);
+            wait_idle(query);
+            us = now_us() - begun;
+        }
+        std::sort(round_trip.begin(), round_trip.end());
+        std::printf("latency one_draw_and_wait samples=%zu p50_us=%.1f p90_us=%.1f max_us=%.1f\n",
+            round_trip.size(), round_trip[round_trip.size() / 2],
+            round_trip[round_trip.size() * 9 / 10], round_trip.back());
     }
 
     // One call on a buffer that queued work is still reading. A driver that
