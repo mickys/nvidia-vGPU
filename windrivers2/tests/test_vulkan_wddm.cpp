@@ -13071,15 +13071,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 22);
-    VkExtensionProperties extensions[22]{};
+        VK_SUCCESS && extension_count == 23);
+    VkExtensionProperties extensions[23]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 22;
+    extension_count = 23;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 22 &&
+        VK_SUCCESS && extension_count == 23 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -13122,8 +13122,11 @@ int main()
         std::strcmp(extensions[19].extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[20].extensionName,
             VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME) == 0 &&
-        std::strcmp(extensions[21].extensionName, VK_EXT_VALIDATION_CACHE_EXTENSION_NAME) == 0 &&
-        extensions[21].specVersion == VK_EXT_VALIDATION_CACHE_SPEC_VERSION);
+        std::strcmp(extensions[21].extensionName,
+            VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0 &&
+        extensions[21].specVersion == VK_KHR_IMAGE_FORMAT_LIST_SPEC_VERSION &&
+        std::strcmp(extensions[22].extensionName, VK_EXT_VALIDATION_CACHE_EXTENSION_NAME) == 0 &&
+        extensions[22].specVersion == VK_EXT_VALIDATION_CACHE_SPEC_VERSION);
     test_global_priority_requests(physical, create_device_api,
         reinterpret_cast<PFN_vkDestroyDevice>(gipa(instance, "vkDestroyDevice")));
     for (const auto &extension : extensions) {

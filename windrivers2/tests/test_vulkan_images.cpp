@@ -616,15 +616,38 @@ static void test_maintenance1_requirement()
 }
 
 // ---- resources ----------------------------------------------------------
+// Every allocation of this program goes through allocate() and release_memory(),
+// which hold the live count within maxMemoryAllocationCount.
+static uint32_t live_allocations, peak_allocations;
+
 static VkDeviceMemory allocate(VkDeviceSize size)
 {
     DEVICE_FN(vkAllocateMemory);
+    REQUIRE(live_allocations < limits.maxMemoryAllocationCount);
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     info.allocationSize = size;
     info.memoryTypeIndex = host_type;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     REQUIRE(vkAllocateMemory(device, &info, nullptr, &memory) == VK_SUCCESS);
+    if (++live_allocations > peak_allocations) peak_allocations = live_allocations;
     return memory;
+}
+
+static void release_memory(VkDeviceMemory memory)
+{
+    DEVICE_FN(vkFreeMemory);
+    if (memory) {
+        REQUIRE(live_allocations);
+        --live_allocations;
+    }
+    vkFreeMemory(device, memory, nullptr);
+}
+
+// The type allocate() uses must be one the resource admits, checked before each
+// bind.
+static void require_bindable(const VkMemoryRequirements &requirements)
+{
+    REQUIRE(requirements.memoryTypeBits & (1u << host_type));
 }
 
 static VkImageCreateInfo image_create_info(uint32_t width, uint32_t height,
@@ -674,7 +697,7 @@ struct Mapped {
             }
         return true;
     }
-    void destroy() { DEVICE_FN(vkFreeMemory); vkFreeMemory(device, memory, nullptr); }
+    void destroy() { release_memory(memory); }
 };
 
 struct Buffer : Mapped {
@@ -691,6 +714,7 @@ struct Buffer : Mapped {
         VkMemoryRequirements requirements{};
         vkGetBufferMemoryRequirements(device, handle, &requirements);
         create(requirements.size);
+        require_bindable(requirements);
         REQUIRE(vkBindBufferMemory(device, handle, memory, 0) == VK_SUCCESS);
     }
     void destroy_buffer()
@@ -704,18 +728,21 @@ struct Image : Mapped {
     VkSubresourceLayout layout{};
     VkImageLayout current = VK_IMAGE_LAYOUT_PREINITIALIZED;
     // Bound one alignment unit into its allocation, with guard bytes after it.
-    bool create_image(uint32_t w, uint32_t h, VkImageType type = VK_IMAGE_TYPE_2D)
+    bool create_image(uint32_t w, uint32_t h, VkImageType type = VK_IMAGE_TYPE_2D,
+        const void *chain = nullptr)
     {
         DEVICE_FN(vkCreateImage); DEVICE_FN(vkGetImageMemoryRequirements);
         DEVICE_FN(vkBindImageMemory); DEVICE_FN(vkGetImageSubresourceLayout);
         width = w; height = h;
-        const VkImageCreateInfo info = image_create_info(w, h, type);
+        VkImageCreateInfo info = image_create_info(w, h, type);
+        info.pNext = chain;
         if (vkCreateImage(device, &info, nullptr, &handle) != VK_SUCCESS) return false;
         VkMemoryRequirements requirements{};
         vkGetImageMemoryRequirements(device, handle, &requirements);
         bind_offset = requirements.alignment;
         create(requirements.size + 2 * requirements.alignment);
         // Fatal: nothing may be recorded against an unbound image.
+        require_bindable(requirements);
         REQUIRE(vkBindImageMemory(device, handle, memory, bind_offset) == VK_SUCCESS);
         const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
         vkGetImageSubresourceLayout(device, handle, &subresource, &layout);
@@ -1066,6 +1093,11 @@ static void test_bind_and_layout()
             binds[i] = {VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, handles[i],
                 shared.memory, offsets[i]};
         // Fatal: nothing may be recorded against an unbound image.
+        for (const VkImage handle : handles) {
+            VkMemoryRequirements own{};
+            vkGetImageMemoryRequirements(device, handle, &own);
+            require_bindable(own);
+        }
         REQUIRE(vkBindImageMemory2KHR(device, 2, binds) == VK_SUCCESS);
         for (int i = 0; i < 2; ++i) {
             pair[i].handle = handles[i];
@@ -1476,7 +1508,7 @@ static void test_image_view_lifetimes()
     begin_section("image-view-lifetimes");
     DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
     DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
-    DEVICE_FN(vkCreateImageView); DEVICE_FN(vkDestroyImageView); DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkCreateImageView); DEVICE_FN(vkDestroyImageView);
     REQUIRE(vkCreateImageView && vkDestroyImageView);
     VkImageCreateInfo info = image_create_info(32, 24);
     info.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1492,6 +1524,7 @@ static void test_image_view_lifetimes()
         VkMemoryRequirements requirements{};
         vkGetImageMemoryRequirements(device, image, &requirements);
         VkDeviceMemory memory = allocate(requirements.size);
+        require_bindable(requirements);
         REQUIRE(vkBindImageMemory(device, image, memory, 0) == VK_SUCCESS);
         VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         view_info.image = image;
@@ -1523,7 +1556,7 @@ static void test_image_view_lifetimes()
             CHECK(second_counter.live == 0);
             vkDestroyImage(device, image, nullptr);
         }
-        vkFreeMemory(device, memory, nullptr);
+        release_memory(memory);
     }
     end_section("vkCreateImageView vkDestroyImageView");
 }
@@ -1629,7 +1662,7 @@ static void test_framebuffer_clear_guards()
 {
     if (!osvgpu_fake_kmt::graphics_capable) return;
     begin_section("framebuffer-clear-guards");
-    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage); DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
     DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
     DEVICE_FN(vkCreateImageView); DEVICE_FN(vkDestroyImageView);
     DEVICE_FN(vkCreateRenderPass); DEVICE_FN(vkDestroyRenderPass);
@@ -1647,6 +1680,7 @@ static void test_framebuffer_clear_guards()
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(device, image, &req);
     const auto memory = allocate(req.size);
+    require_bindable(req);
     REQUIRE(vkBindImageMemory(device, image, memory, 0) == VK_SUCCESS);
     const auto target = osvgpu_fake_kmt::last_attachment;
     REQUIRE(target.backing && target.width == 32 && target.height == 24);
@@ -1733,7 +1767,7 @@ static void test_framebuffer_clear_guards()
     vkDestroyRenderPass(device, pass, nullptr);
     vkDestroyImageView(device, view, nullptr);
     vkDestroyImage(device, image, nullptr);
-    vkFreeMemory(device, memory, nullptr);
+    release_memory(memory);
     end_section("legacy refusal and bounded framebuffer clear guards");
 }
 
@@ -1743,7 +1777,7 @@ static void test_depth_attachment()
     INSTANCE_FN(vkGetPhysicalDeviceFormatProperties);
     DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
     DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
-    DEVICE_FN(vkCreateImageView); DEVICE_FN(vkDestroyImageView); DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkCreateImageView); DEVICE_FN(vkDestroyImageView);
     DEVICE_FN(vkCreateRenderPass); DEVICE_FN(vkDestroyRenderPass);
     DEVICE_FN(vkCreateFramebuffer); DEVICE_FN(vkDestroyFramebuffer);
     DEVICE_FN(vkCmdBeginRenderPass); DEVICE_FN(vkCmdEndRenderPass); DEVICE_FN(vkCmdClearAttachments);
@@ -1799,6 +1833,7 @@ static void test_depth_attachment()
         vkGetImageMemoryRequirements(device, images[i], &requirements);
         if (i == 1) CHECK(requirements.size == 4096 && requirements.alignment == 4096);
         memory[i] = allocate(requirements.size);
+        require_bindable(requirements);
         REQUIRE(vkBindImageMemory(device, images[i], memory[i], 0) == VK_SUCCESS);
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         view.image = images[i];
@@ -1824,9 +1859,10 @@ static void test_depth_attachment()
         CHECK(requirements.alignment == 4096 && requirements.size ==
             ((pitch * rows + 4095u) & ~VkDeviceSize{4095}));
         const auto edge_memory = allocate(requirements.size);
+        require_bindable(requirements);
         REQUIRE(vkBindImageMemory(device, edge_image, edge_memory, 0) == VK_SUCCESS);
         vkDestroyImage(device, edge_image, nullptr);
-        vkFreeMemory(device, edge_memory, nullptr);
+        release_memory(edge_memory);
     }
     CHECK(osvgpu_fake_kmt::depth_allocations == 5);
     osvgpu_fake_kmt::fail_tiled_create = osvgpu_fake_kmt::fail_tiled_destroy = true;
@@ -1907,13 +1943,149 @@ static void test_depth_attachment()
     for (unsigned i = 0; i < 2; ++i) {
         vkDestroyImageView(device, views[i], nullptr);
         vkDestroyImage(device, images[i], nullptr);
-        vkFreeMemory(device, memory[i], nullptr);
+        release_memory(memory[i]);
     }
     end_section("D16 typed binding, compatible framebuffer and clears");
 }
 #endif
 
 #include "vulkan_optimal_image_test.inc"
+
+// ---- VK_KHR_image_format_list -------------------------------------------
+// Images here are never format-mutable, so the list may be empty or name the
+// image's own format. It must change nothing: not the format query, not the
+// memory requirements or layout, and not the bytes copied through the image.
+static void test_image_format_list()
+{
+    begin_section("image-format-list");
+    INSTANCE_FN(vkEnumerateDeviceExtensionProperties);
+    INSTANCE_FN(vkGetPhysicalDeviceImageFormatProperties2KHR);
+    uint32_t count = 0;
+    REQUIRE(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr) ==
+        VK_SUCCESS);
+    std::vector<VkExtensionProperties> available(count);
+    REQUIRE(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, available.data()) ==
+        VK_SUCCESS);
+    unsigned listed = 0;
+    for (const auto &entry : available)
+        if (!std::strcmp(entry.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) &&
+            entry.specVersion == VK_KHR_IMAGE_FORMAT_LIST_SPEC_VERSION) ++listed;
+    REQUIRE(listed == 1);
+
+    const VkFormat r8 = VK_FORMAT_R8_UNORM, rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    VkImageFormatListCreateInfoKHR none{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR};
+    VkImageFormatListCreateInfoKHR own{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR};
+    own.viewFormatCount = 1;
+    own.pViewFormats = &r8;
+    struct shape { uint32_t width, height; VkImageType type; };
+    const shape shapes[] = {{256, 32, VK_IMAGE_TYPE_2D}, {640, 1, VK_IMAGE_TYPE_1D}};
+    // The image tuples the group creates, and the same query with a list.
+    for (const auto &value : shapes) {
+        const VkImageCreateInfo wanted = image_create_info(value.width, value.height,
+            value.type);
+        VkImageFormatProperties plain{};
+        REQUIRE(query_image_format(wanted.format, wanted.imageType, wanted.tiling,
+            wanted.usage, wanted.flags, plain) == VK_SUCCESS);
+        REQUIRE(plain.maxExtent.width >= value.width &&
+            plain.maxExtent.height >= value.height);
+        for (const auto *chain : {&none, &own}) {
+            VkPhysicalDeviceImageFormatInfo2 info{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+            info.pNext = chain;
+            info.format = wanted.format; info.type = wanted.imageType;
+            info.tiling = wanted.tiling; info.usage = wanted.usage;
+            info.flags = wanted.flags;
+            VkImageFormatProperties2 with{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+            CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &info, &with) ==
+                VK_SUCCESS);
+            const auto &other = with.imageFormatProperties;
+            CHECK(other.maxExtent.width == plain.maxExtent.width &&
+                other.maxExtent.height == plain.maxExtent.height &&
+                other.maxExtent.depth == plain.maxExtent.depth &&
+                other.maxMipLevels == plain.maxMipLevels &&
+                other.maxArrayLayers == plain.maxArrayLayers &&
+                other.sampleCounts == plain.sampleCounts &&
+                other.maxResourceSize == plain.maxResourceSize);
+        }
+    }
+
+    // The group's own device, with the extension, in place of the shared one.
+    const VkDevice shared = device;
+    const VkQueue shared_queue = queue;
+    const VkCommandPool shared_pool = command_pool;
+    device = make_device({VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_MAINTENANCE1_EXTENSION_NAME,
+        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME});
+    REQUIRE(device);
+    {
+        DEVICE_FN(vkGetDeviceQueue); DEVICE_FN(vkCreateCommandPool);
+        DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
+        DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkGetImageSubresourceLayout);
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        REQUIRE(queue &&
+            vkCreateCommandPool(device, &pool, nullptr, &command_pool) == VK_SUCCESS);
+        unsigned round_trips = 0;
+        for (const auto &value : shapes) {
+            const VkImageCreateInfo base = image_create_info(value.width, value.height,
+                value.type);
+            VkImage reference = VK_NULL_HANDLE;
+            REQUIRE(vkCreateImage(device, &base, nullptr, &reference) == VK_SUCCESS);
+            VkMemoryRequirements want{};
+            vkGetImageMemoryRequirements(device, reference, &want);
+            const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+            VkSubresourceLayout want_layout{};
+            vkGetImageSubresourceLayout(device, reference, &subresource, &want_layout);
+            vkDestroyImage(device, reference, nullptr);
+            for (const auto *chain : {&none, &own}) {
+                Image image;
+                REQUIRE(image.create_image(value.width, value.height, value.type, chain));
+                VkMemoryRequirements got{};
+                vkGetImageMemoryRequirements(device, image.handle, &got);
+                CHECK(got.size == want.size && got.alignment == want.alignment &&
+                    got.memoryTypeBits == want.memoryTypeBits);
+                CHECK(image.layout.offset == want_layout.offset &&
+                    image.layout.size == want_layout.size &&
+                    image.layout.rowPitch == want_layout.rowPitch);
+                check_full_image_round_trip(image);
+                image.destroy_image();
+                ++round_trips;
+            }
+        }
+        if (graphics_profile) {
+            VkImageCreateInfo info = image_create_info(32, 24);
+            info.format = rgba;
+            info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImageFormatProperties limits_of{};
+            REQUIRE(query_image_format(info.format, info.imageType, info.tiling, info.usage,
+                info.flags, limits_of) == VK_SUCCESS);
+            REQUIRE(limits_of.maxExtent.width >= 32 && limits_of.maxExtent.height >= 24);
+            VkImage plain = VK_NULL_HANDLE, listed_image = VK_NULL_HANDLE;
+            REQUIRE(vkCreateImage(device, &info, nullptr, &plain) == VK_SUCCESS);
+            VkImageFormatListCreateInfoKHR color = own;
+            color.pViewFormats = &rgba;
+            info.pNext = &color;
+            REQUIRE(vkCreateImage(device, &info, nullptr, &listed_image) == VK_SUCCESS);
+            VkMemoryRequirements want{}, got{};
+            vkGetImageMemoryRequirements(device, plain, &want);
+            vkGetImageMemoryRequirements(device, listed_image, &got);
+            CHECK(got.size == want.size && got.alignment == want.alignment &&
+                got.memoryTypeBits == want.memoryTypeBits);
+            vkDestroyImage(device, listed_image, nullptr);
+            vkDestroyImage(device, plain, nullptr);
+        }
+        std::printf("image-format-list round trips=%u color-attachment=%s\n", round_trips,
+            graphics_profile ? "checked" : "no-graphics");
+        DEVICE_FN(vkDestroyCommandPool); DEVICE_FN(vkDestroyDevice);
+        vkDestroyCommandPool(device, command_pool, nullptr);
+        vkDestroyDevice(device, nullptr);
+    }
+    device = shared;
+    queue = shared_queue;
+    command_pool = shared_pool;
+    end_section("vkCreateImage vkGetPhysicalDeviceImageFormatProperties2KHR");
+}
 
 int main(int argc, char **argv)
 {
@@ -1966,6 +2138,9 @@ int main(int argc, char **argv)
         vkDestroyDevice(device, nullptr);
         INSTANCE_FN(vkDestroyInstance);
         vkDestroyInstance(instance, nullptr);
+        CHECK(!live_allocations);
+        std::printf("allocations peak=%u limit=%u live-at-end=%u\n", peak_allocations,
+            limits.maxMemoryAllocationCount, live_allocations);
         std::printf("RESULT %s checks=%u failures=%u profile=optimal-color\n",
             failures ? "fail" : "pass", checks, failures);
         return failures ? 1 : 0;
@@ -1983,6 +2158,7 @@ int main(int argc, char **argv)
     test_buffer_image_regions(true);
     test_buffer_image_regions(false);
     test_copy_image();
+    test_image_format_list();
     if (graphics_profile) test_image_view_lifetimes();
     else test_image_view_entry_points();
 #ifdef OSVGPU_TEST_FAKE_KMT
@@ -2002,6 +2178,9 @@ int main(int argc, char **argv)
     vkDestroyDevice(device, nullptr);
     INSTANCE_FN(vkDestroyInstance);
     vkDestroyInstance(instance, nullptr);
+    CHECK(!live_allocations);
+    std::printf("allocations peak=%u limit=%u live-at-end=%u\n", peak_allocations,
+        limits.maxMemoryAllocationCount, live_allocations);
     std::printf("RESULT %s checks=%u failures=%u profile=%s\n", failures ? "fail" : "pass",
         checks, failures, graphics_profile ? "graphics" : "transfer-only");
     return failures ? 1 : 0;

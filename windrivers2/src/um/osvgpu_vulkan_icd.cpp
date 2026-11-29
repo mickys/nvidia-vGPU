@@ -4348,6 +4348,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         entry.specVersion = extension.spec_version;
         list(entry);
     }
+    // vkCreateImage and the image format query skip VkImageFormatListCreateInfo:
+    // images are not format-mutable, so a view has the image's format anyway.
+    {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_IMAGE_FORMAT_LIST_SPEC_VERSION;
+        list(entry);
+    }
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
     if (raster_extension_available(physical)) {
         VkExtensionProperties entry{};
@@ -15762,6 +15770,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool pci_bus_info_enabled = false;
     uint32_t global_priority_enabled = 0; // vulkan/global_priority.inc
     bool global_priority_query_requested = false;
+    bool image_format_list_enabled = false; // No command or object depends on it.
     bool private_data_enabled = false;
     bool private_data_feature_requested = false;
     bool host_query_reset_feature_requested = false;
@@ -16001,6 +16010,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &tooling_info_enabled;
         else if (!std::strcmp(extension, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) && physical->has_pci_address)
             enabled = &pci_bus_info_enabled;
+        else if (!std::strcmp(extension, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME))
+            enabled = &image_format_list_enabled;
         else if (!std::strcmp(extension, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
             enabled = &timeline_extension_enabled;
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
