@@ -1,3 +1,7 @@
+## Vulkan · draw-indirect gating follow-up: no reload without a saved device
+
+Code commit `8282c429`. Follow-up to the draw-indirect gating fix (a0816cf1): with_device, now called by the gating group before the main device exists, no longer tries to reload device functions for a null saved device. Signed trial 17524 (compute fixer) showed the failure natively. Test change only; no row changes. See evidence.html#vulkan-draw-indirect-gating-followup-8282c429.
+
 ## Vulkan · compute allocation ownership (offline)
 
 Code commit `45328f09`. The miniport tags every allocation type (buffers, linear and optimal images) with its owning process for the per-process compute contexts. Offline pass; no native row. See evidence.html#merge-f05-01b-45328f09.
