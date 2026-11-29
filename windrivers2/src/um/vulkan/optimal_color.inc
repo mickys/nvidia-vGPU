@@ -79,11 +79,40 @@ static uint32_t optimal_rgba8_target_format(VkFormat format)
     }
 }
 
-static bool physical_optimal_rgba8_target(VkPhysicalDevice physical, VkFormat format)
+static uint32_t optimal_color_target_format(VkFormat format)
 {
-    return optimal_rgba8_target_format(format) &&
-        physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE,
-            OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET);
+    switch (format) {
+    case VK_FORMAT_R16_SFLOAT: return 54;
+    case VK_FORMAT_R16_UINT: return 57;
+    case VK_FORMAT_R16_SINT: return 59;
+    case VK_FORMAT_R16G16_SFLOAT: return 34;
+    case VK_FORMAT_R16G16_UINT: return 36;
+    case VK_FORMAT_R16G16_SINT: return 38;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
+    case VK_FORMAT_R16G16B16A16_UINT: return 12;
+    case VK_FORMAT_R16G16B16A16_SINT: return 14;
+    default: return optimal_rgba8_target_format(format);
+    }
+}
+
+static uint32_t optimal_color_target_capability(VkFormat format)
+{
+    const uint32_t storage = optimal_color_target_format(format);
+    if (!storage) return 0;
+    return osvgpu_color_target_16bit(storage).method ? OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET :
+        OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
+}
+
+static bool physical_optimal_color_target(VkPhysicalDevice physical, VkFormat format)
+{
+    const uint32_t capability = optimal_color_target_capability(format);
+    return capability &&
+        physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE, capability);
+}
+
+static bool device_optimal_color_target(const osvgpu_wddm_probe_state &backend, VkFormat format)
+{
+    return (backend.optimal_color_target_bits & optimal_color_target_capability(format)) != 0;
 }
 
 static bool baseline_optimal_color(VkFormat format)

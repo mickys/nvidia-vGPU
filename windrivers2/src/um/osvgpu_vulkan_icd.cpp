@@ -4666,9 +4666,11 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
         if (optimal_image_usage(physical, format) & VK_IMAGE_USAGE_SAMPLED_BIT)
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        if (physical_optimal_rgba8_target(physical, format))
-            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        if (physical_optimal_color_target(physical, format)) {
+            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+            if (!osvgpu_color_target_16bit(optimal_color_target_format(format)).integer)
+                out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        }
         if (physical_graphics_enabled(physical) && physical_transfer_capabilities(physical,
                 OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
@@ -4738,7 +4740,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     const bool msaa_peer = format == VK_FORMAT_R8G8B8A8_UNORM && type == VK_IMAGE_TYPE_2D && !flags &&
         tiling == VK_IMAGE_TILING_OPTIMAL && !(usage & ~osvgpu_msaa_color_usage) && physical_rgba8_msaa4(physical);
     const bool target = !msaa_peer && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-        physical_optimal_rgba8_target(physical, format);
+        physical_optimal_color_target(physical, format);
     const auto allowed_optimal = target ?
         optimal_color_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
         optimal_image_usage(physical, format);
@@ -10091,7 +10093,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     const bool msaa_peer = msaa_color_shape && info->format == VK_FORMAT_R8G8B8A8_UNORM && !info->flags;
     const bool optimal_target = !msaa_peer && info && info->tiling == VK_IMAGE_TILING_OPTIMAL &&
         (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && graphics_enabled(device) &&
-        device->transfer->backend.optimal_rgba8_target && optimal_rgba8_target_format(info->format);
+        device_optimal_color_target(device->transfer->backend, info->format);
     const auto allowed_optimal = optimal_target ?
         optimal_color_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
         device && info ? optimal_image_usage(device, info->format) : 0;
@@ -10642,7 +10644,7 @@ static VkResult bind_image_layer(VkDevice device, VkImage image,
         desc.height = image->extent.height;
         desc.pitch = image->optimal_color_layout.levels[0].row_bytes;
         desc.allocation_bytes = static_cast<UINT>(image->size);
-        desc.format = image->graphics_id ? optimal_rgba8_target_format(image->format) :
+        desc.format = image->graphics_id ? optimal_color_target_format(image->format) :
             optimal_color_storage_format(image->format);
         desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
             (image->optimal_color_layout.count << OSVGPU_UMD_RESOURCE_MIP_SHIFT);

@@ -596,7 +596,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             ids[w[1]].components = 1;
             kind = SPV_FLOAT; result = w[1]; break;
         case SpvOpTypeInt:
-            if (!resources) return OSVGPU_COMPILE_UNSUPPORTED;
+            if (!resources && !fragment) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(n == 4 && w[3] <= 1 && !function_section);
             if (w[2] != 32) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(IS(w[1], SPV_UNDEFINED));
@@ -605,7 +605,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             kind = SPV_INT; result = w[1]; break;
         case SpvOpTypeVector:
             REQUIRE(n == 4);
-            if ((!IS(w[2], SPV_FLOAT) && !(resources && IS(w[2], SPV_INT))) ||
+            if ((!IS(w[2], SPV_FLOAT) && !((resources || fragment) && IS(w[2], SPV_INT))) ||
                 w[3] < 2 || w[3] > 4 || (!resources && w[3] != 4))
                 return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(IS(w[1], SPV_UNDEFINED) && !function_section);
@@ -750,7 +750,10 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
             view_input = multiview && w[2] == SpvStorageClassInput && IS(w[3], SPV_INT);
 #endif
+            const bool integer_color = fragment && w[2] == SpvStorageClassOutput &&
+                (IS(w[3], SPV_INT) || IS(w[3], SPV_INT_VECTOR));
             if (!device_index_type && !IS(w[3], SPV_VEC4) && !generic_varying && !point_size_ptr && !view_input &&
+                !integer_color &&
                 (!resources || fragment || w[2] != SpvStorageClassInput ||
                  !(IS(w[3], SPV_VEC2) || IS(w[3], SPV_VEC3) || spv_integer_value(&ids[w[3]]))))
                 return OSVGPU_COMPILE_UNSUPPORTED;
@@ -758,11 +761,11 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             result = w[1]; type = w[3]; break;
         case SpvOpConstant:
             REQUIRE(n == 4 && !function_section && IS(w[2], SPV_UNDEFINED));
-            REQUIRE(IS(w[1], SPV_FLOAT) || (resources && IS(w[1], SPV_INT)));
+            REQUIRE(IS(w[1], SPV_FLOAT) || ((resources || fragment) && IS(w[1], SPV_INT)));
             ids[w[2]].literal = w[3];
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpConstantComposite:
-            if (compute) {
+            if (compute || (fragment && IS(w[1], SPV_INT_VECTOR))) {
                 REQUIRE(!function_section && n >= 5 && w[1] < bound && ids[w[1]].type &&
                     (spv_float_value(&ids[w[1]]) || IS(w[1], SPV_INT_VECTOR)) &&
                     ids[w[1]].components == n - 3);

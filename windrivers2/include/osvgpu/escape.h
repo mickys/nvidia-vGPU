@@ -89,6 +89,29 @@ static inline uint32_t osvgpu_color_texel_bytes(uint32_t format)
         osvgpu_bgrx8_format(format)) ? 4u : 0u;
 }
 
+/* C997 render selectors for the typed 16-bit component allocations.
+ * The storage identifiers are the matching DXGI format numbers. */
+typedef struct osvgpu_16bit_color_target {
+    uint32_t method, texel_bytes;
+    int integer;
+} osvgpu_16bit_color_target;
+
+static inline osvgpu_16bit_color_target osvgpu_color_target_16bit(uint32_t format)
+{
+    switch (format) {
+    case 54: return (osvgpu_16bit_color_target){0xf2u, 2, 0}; /* R16_FLOAT */
+    case 57: return (osvgpu_16bit_color_target){0xf1u, 2, 1}; /* R16_UINT */
+    case 59: return (osvgpu_16bit_color_target){0xf0u, 2, 1}; /* R16_SINT */
+    case 34: return (osvgpu_16bit_color_target){0xdeu, 4, 0}; /* RG16_FLOAT */
+    case 36: return (osvgpu_16bit_color_target){0xddu, 4, 1}; /* RG16_UINT */
+    case 38: return (osvgpu_16bit_color_target){0xdcu, 4, 1}; /* RG16_SINT */
+    case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: return (osvgpu_16bit_color_target){0xcau, 8, 0};
+    case 12: return (osvgpu_16bit_color_target){0xc9u, 8, 1}; /* RGBA16_UINT */
+    case 14: return (osvgpu_16bit_color_target){0xc8u, 8, 1}; /* RGBA16_SINT */
+    default: return (osvgpu_16bit_color_target){0, 0, 0};
+    }
+}
+
 static inline uint32_t osvgpu_color_target_format(uint32_t format)
 {
     /* NVIDIA clc597.h SET_COLOR_TARGET_FORMAT_V. */

@@ -399,7 +399,8 @@ struct osvgpu_wddm_probe_state {
     bool optimal_mip_chains;
     bool large_image_backing, spirv_spatial_textures, full_cube_backing;
     bool large_render_target;
-    bool optimal_color_copy, optimal_color_blit, optimal_color_formats, optimal_color_sampled, optimal_rgba8_target;
+    bool optimal_color_copy, optimal_color_blit, optimal_color_formats, optimal_color_sampled;
+    uint32_t optimal_color_target_bits;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
@@ -1310,7 +1311,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET) != 0;
     state.optimal_color_copy = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) != 0;
     state.optimal_color_sampled = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED) != 0;
-    state.optimal_rgba8_target = (info.features3 & OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET) != 0;
+    state.optimal_color_target_bits = info.features3 &
+        (OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET | OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET);
     state.optimal_color_formats = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS) != 0;
     state.optimal_color_blit = state.optimal_color_copy &&
         (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT);

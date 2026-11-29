@@ -293,6 +293,7 @@ _Static_assert(sizeof(osvgpu_umd_resource_desc) == 56,
 #endif
 
 #define OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET 0x00000200u
+#define OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET 0x00002000u
 
 typedef struct osvgpu_umd_adapter_info {
     uint32_t magic;

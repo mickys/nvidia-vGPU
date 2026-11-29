@@ -1,0 +1,21 @@
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %color Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%component = OpTypeInt 32 0
+%vec = OpTypeVector %component 4
+%pout = OpTypePointer Output %vec
+%color = OpVariable %pout Output
+%r = OpConstant %component 40000
+%g = OpConstant %component 43000
+%b = OpConstant %component 50000
+%a = OpConstant %component 60000
+%value = OpConstantComposite %vec %r %g %b %a
+%shade = OpFunction %void None %fn
+%label = OpLabel
+OpStore %color %value
+OpReturn
+OpFunctionEnd

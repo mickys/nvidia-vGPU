@@ -92,6 +92,7 @@ static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 { const_cast<D3DKMT_OPENADAPTERFROMLUID *>(args)->hAdapter = 0x11; return STATUS_SUCCESS; }
 static bool optimal_target_profile;
 static bool optimal_target_bit;
+static bool optimal_target_16bit;
 static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 {
     if (args->PrivateDriverDataSize != sizeof(osvgpu_umd_adapter_info))
@@ -121,6 +122,8 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
             OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS;
     if (optimal_target_bit)
         info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
+    if (optimal_target_16bit)
+        info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -1193,8 +1196,9 @@ static void check_layered_storage(bool view_local, [[maybe_unused]] bool mainten
 }
 #endif
 
+
 static void create_resources(VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
-    VkImageTiling tiling = VK_IMAGE_TILING_LINEAR, VkDeviceSize max_bytes = VK_WHOLE_SIZE)
+    VkImageTiling tiling = VK_IMAGE_TILING_LINEAR, VkDeviceSize max_bytes = VK_WHOLE_SIZE, uint32_t texel_bytes = 4)
 {
     VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image_info.imageType = VK_IMAGE_TYPE_2D;
@@ -1216,7 +1220,7 @@ static void create_resources(VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
     view_info.format = image_info.format;
     view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     NEED(p_vkCreateImageView(device, &view_info, nullptr, &view) == VK_SUCCESS);
-    readback = make_buffer(extent * extent * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    readback = make_buffer(extent * extent * texel_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         readback_memory);
     void *mapped;
     NEED(p_vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);

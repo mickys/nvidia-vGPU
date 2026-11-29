@@ -41,11 +41,25 @@ static int spirv_optimal_rgba8_target(const struct osvgpu_draw_allocation *a)
         OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(a->format));
 }
 
+static osvgpu_16bit_color_target spirv_16bit_target(const struct osvgpu_draw_allocation *a)
+{
+    if (OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED &&
+        a->flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)))
+        return osvgpu_color_target_16bit(a->format);
+    return (osvgpu_16bit_color_target){0, 0, 0};
+}
+
+static int spirv_optimal_color_target(const struct osvgpu_draw_allocation *a)
+{
+    return spirv_optimal_rgba8_target(a) || spirv_16bit_target(a).method;
+}
+
 static int color_target(const struct osvgpu_draw_allocation *a)
 {
     const uint32_t tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
-    const uint32_t texel_bytes = osvgpu_color_texel_bytes(
+    const uint32_t typed_bytes = spirv_16bit_target(a).texel_bytes;
+    const uint32_t texel_bytes = typed_bytes ? typed_bytes : osvgpu_color_texel_bytes(
         spirv_optimal_rgba8_target(a) ? osvgpu_rgba8_storage_format(a->format) : a->format);
     if (!mapped(a) || !a->width || !a->height || a->width > 65535 ||
         a->height > 65535 || !texel_bytes)
@@ -127,7 +141,10 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
         d->pitch!=rt->pitch || (depth_only ? d->format!=rt->format :
         (osvgpu_rgba8_storage_format(d->format) !=
              (spirv_optimal_rgba8_target(rt) ? osvgpu_rgba8_storage_format(rt->format) : rt->format) ||
-         !osvgpu_color_target_format(d->format))))
+         !(osvgpu_color_target_format(d->format) ||
+           (d->format == rt->format && spirv_16bit_target(rt).method)))))
+        return reject(reason,3,OSVGPU_DRAW_INVALID);
+    if (!depth_only && d->blend.enable && spirv_16bit_target(rt).integer)
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     if(depth_only && ((d->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK)!=d->target+1 ||
                      !zero(&d->blend,sizeof(d->blend))))
@@ -729,14 +746,16 @@ static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
     const uint32_t method = 0x0800 + slot*64;
     const int tiled = target->flags != 0;
     const uint32_t address[] = { (uint32_t)(target->gpu_va >> 32),(uint32_t)target->gpu_va };
-    const uint32_t texel_bytes = osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(target->format));
+    const osvgpu_16bit_color_target typed = spirv_16bit_target(target);
+    const uint32_t texel_bytes = typed.texel_bytes ? typed.texel_bytes :
+        osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(target->format));
     const uint32_t storage_height =
         target->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ? 2 * target->height : target->height;
     const uint32_t extent[] = {
         tiled ? target->pitch / texel_bytes : target->pitch, storage_height
     };
     /* C997 A8BL8GL8RL8 / A8RL8GL8BL8 select linear blending and sRGB stores. */
-    const uint32_t layout[] = { osvgpu_color_target_format(target->format),
+    const uint32_t layout[] = { typed.method ? typed.method : osvgpu_color_target_format(target->format),
         tiled ? 0 : 0x1000 };
     const uint32_t surface[] = { 1,tiled ? target->pitch*((storage_height+7u)&~7u)/4 : 0,0 };
     vertex_method(push,words,method,address,2);
@@ -1202,10 +1221,10 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
                 (depth_control != 0))
         return OSVGPU_DRAW_INVALID;
     /* Without depth, the one flagged target is the 4x colour attachment, or an
-     * optimal RGBA8 render target drawn with the output packet. */
+     * optimal colour render target drawn with the output packet. */
     const int msaa4_color = OSVGPU_INTERNAL_RGBA8_MSAA4 &&
         alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
-    if ((!output || depth_control || !spirv_optimal_rgba8_target(&alloc[0])) &&
+    if ((!output || depth_control || !spirv_optimal_color_target(&alloc[0])) &&
         ((!depth_control && alloc[0].flags && !msaa4_color) ||
             alloc[0].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM))
         return OSVGPU_DRAW_UNSUPPORTED;
@@ -1942,7 +1961,7 @@ static int spirv_submission(const void *data,
         }
         if (!packet->state.vertex_count) {
             if (count == 1 && packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK &&
-                spirv_optimal_rgba8_target(&alloc[0]) && color_target(&alloc[0]))
+                spirv_optimal_color_target(&alloc[0]) && color_target(&alloc[0]))
                 return osvgpu_encode_c997_tiled_color_clear_rect(alloc[0].gpu_va, alloc[0].pitch,
                     alloc[0].width, alloc[0].height, (uint32_t)alloc[0].bytes, alloc[0].format,
                     packet->state.scissor, color, push, capacity, written);
