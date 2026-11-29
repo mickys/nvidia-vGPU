@@ -1,3 +1,7 @@
+## Vulkan · general compute launch, command 47, with Ada memory windows (signed 17524)
+
+Code commit `103af9dd`. Two merges published together, as the coordinator asked (F05-02 alone faulted once): F05-02 (code commit 22325f0f) adds a private general compute profile to the compiler and a general compute launch through WDDM command 47; F05-02b (code commit @SHORT@) places its memory windows so they do not overlap. The compute fixer's signed trial 2026.11.28.17524 on c04 (F05-02, 02b and 02c together) passed the private command-47 runner and the loader regressions with 0 host Xid lines. These are driver-internal verdicts with no Vulkan checklist row. See evidence.html#merge-f05-02b-103af9dd.
+
 ## Vulkan · draw-indirect gating follow-up: no reload without a saved device
 
 Code commit `8282c429`. Follow-up to the draw-indirect gating fix (a0816cf1): with_device, now called by the gating group before the main device exists, no longer tries to reload device functions for a null saved device. Signed trial 17524 (compute fixer) showed the failure natively. Test change only; no row changes. See evidence.html#vulkan-draw-indirect-gating-followup-8282c429.
