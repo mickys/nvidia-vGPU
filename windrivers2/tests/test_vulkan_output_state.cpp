@@ -158,7 +158,8 @@ struct description {
     bool depth_bias = false, logic_op = false;
 };
 
-static VkResult make_output_pipeline(const description &state, VkPipeline &pipeline)
+static VkResult make_output_pipeline(const description &state, VkPipeline &pipeline,
+    VkPipelineCache cache = VK_NULL_HANDLE)
 {
     VkPipelineShaderStageCreateInfo stages[2]{};
     for (auto &stage : stages)
@@ -232,7 +233,7 @@ static VkResult make_output_pipeline(const description &state, VkPipeline &pipel
     info.renderPass = pass;
     info.basePipelineIndex = -1;
     pipeline = VK_NULL_HANDLE;
-    return p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    return p_vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &pipeline);
 }
 
 // Pipelines live until the end of the suite.
@@ -2109,6 +2110,153 @@ static void indirect_compat_suite()
 }
 #endif
 
+#ifndef OSVGPU_WDDM_FIXTURE
+static void core_dynamic_suite()
+{
+    VkPhysicalDeviceProperties properties;
+    p_vkGetPhysicalDeviceProperties(physical, &properties);
+    NEED(properties.apiVersion == VK_API_VERSION_1_0);
+    const auto &limits = properties.limits;
+    NEED(limits.maxMemoryAllocationCount >= 5 && limits.maxFramebufferWidth >= extent &&
+        limits.maxFramebufferHeight >= extent && limits.maxFramebufferLayers >= 1 &&
+        limits.maxColorAttachments >= 1 && limits.maxViewports >= 1 &&
+        limits.maxImageDimension2D >= extent && limits.maxImageArrayLayers >= 1 &&
+        limits.maxViewportDimensions[0] >= extent && limits.maxViewportDimensions[1] >= extent &&
+        limits.viewportBoundsRange[0] <= 0 && limits.viewportBoundsRange[1] >= extent &&
+        (limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT));
+    NEED(limits.maxVertexInputBindings >= 1 && limits.maxVertexInputAttributes >= 1 &&
+        limits.maxVertexInputBindingStride >= 16 && limits.maxVertexOutputComponents >= 4 &&
+        limits.maxFragmentOutputAttachments >= 1 && limits.maxFragmentCombinedOutputResources >= 1 &&
+        limits.lineWidthRange[0] <= 1 && limits.lineWidthRange[1] >= 1);
+    uint32_t count = 1;
+    VkQueueFamilyProperties family{};
+    p_vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, &family);
+    NEED(count == 1 && family.queueCount >= 1 && (family.queueFlags & VK_QUEUE_GRAPHICS_BIT));
+
+    VkPhysicalDeviceFeatures features{};
+    p_vkGetPhysicalDeviceFeatures(physical, &features);
+    NEED(features.fillModeNonSolid);
+    std::printf("CORE_FEATURES wideLines=%u depthBounds=%u fillModeNonSolid=%u\n",
+        features.wideLines, features.depthBounds, features.fillModeNonSolid);
+    for (VkFormat stencil : {VK_FORMAT_S8_UINT, VK_FORMAT_D16_UNORM_S8_UINT,
+            VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+        VkFormatProperties format{};
+        p_vkGetPhysicalDeviceFormatProperties(physical, stencil, &format);
+        std::printf("STENCIL_FORMAT %u linear=0x%x optimal=0x%x\n", stencil,
+            format.linearTilingFeatures, format.optimalTilingFeatures);
+    }
+    VkFormatProperties format{};
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    const auto required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    NEED((format.linearTilingFeatures & required) == required);
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format);
+    NEED(format.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+    const auto image_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    NEED(image_properties);
+    VkImageFormatProperties image_limits{};
+    NEED(image_properties(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &image_limits) == VK_SUCCESS);
+    NEED(image_limits.maxExtent.width >= extent && image_limits.maxExtent.height >= extent &&
+        image_limits.maxMipLevels >= 1 && image_limits.maxArrayLayers >= 1 &&
+        (image_limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
+        image_limits.maxResourceSize >= extent * extent * 4);
+
+    device_request request;
+    request.eds1 = request.eds2 = request.eds3 = false;
+    NEED(make_output_device(request) == VK_SUCCESS);
+    load_device_functions();
+    create_resources();
+    constant_shader = load_shader("constant-color.spv");
+
+    description line;
+    line.polygon = VK_POLYGON_MODE_LINE;
+    std::vector<unsigned char> static_line(extent * extent * 4);
+    output_case("core-static-line-reference", pair_draw(output_pipeline(line)), [&] {
+        shapes(lines, lines)();
+        std::memcpy(static_line.data(), pixels, static_line.size());
+    }, {});
+    line.dynamic = {VK_DYNAMIC_STATE_LINE_WIDTH};
+    output_case("core-dynamic-line-width", pair_draw(output_pipeline(line), [] {
+        p_vkCmdSetLineWidth(command, 1.0f);
+    }), [&] {
+        CHECK(std::memcmp(static_line.data(), pixels, static_line.size()) == 0);
+    }, {});
+
+    description blend;
+    blend.blend = blending(VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ZERO,
+        VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+    const colour first = blended(blend.blend, blend_constants);
+    const float other[] = {0.2f, 1.0f, 0.0f, 0.2f};
+    const colour second = blended(blend.blend, other);
+    std::vector<unsigned char> static_blend(extent * extent * 4);
+    std::memcpy(blend.constants, blend_constants, sizeof(blend.constants));
+    const VkPipeline left = output_pipeline(blend);
+    std::memcpy(blend.constants, other, sizeof(blend.constants));
+    const VkPipeline right = output_pipeline(blend);
+    output_case("core-static-blend-reference", [=] {
+        bind(left);
+        vertices_at(at_pair);
+        draw(3);
+        bind(right);
+        draw(3, 3);
+    }, [&] {
+        pair_colours(first, second)();
+        std::memcpy(static_blend.data(), pixels, static_blend.size());
+    }, {});
+    blend.dynamic = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    const VkPipeline dynamic = output_pipeline(blend);
+    output_case("core-dynamic-blend-constants", [=] {
+        bind(dynamic);
+        vertices_at(at_pair);
+        p_vkCmdSetBlendConstants(command, blend_constants);
+        draw(3);
+        p_vkCmdSetBlendConstants(command, other);
+        draw(3, 3);
+    }, [&] {
+        CHECK(std::memcmp(static_blend.data(), pixels, static_blend.size()) == 0);
+    }, {});
+
+    PFN_vkCreatePipelineCache create_cache;
+    PFN_vkDestroyPipelineCache destroy_cache;
+    PFN_vkGetPipelineCacheData cache_data;
+    PFN_vkMergePipelineCaches merge_caches;
+    load_one(create_cache, "vkCreatePipelineCache");
+    load_one(destroy_cache, "vkDestroyPipelineCache");
+    load_one(cache_data, "vkGetPipelineCacheData");
+    load_one(merge_caches, "vkMergePipelineCaches");
+    const VkPipelineCacheCreateInfo cache_info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache source, destination;
+    NEED(create_cache(device, &cache_info, nullptr, &source) == VK_SUCCESS);
+    NEED(create_cache(device, &cache_info, nullptr, &destination) == VK_SUCCESS);
+    VkPipeline cached;
+    NEED(make_output_pipeline(line, cached, source) == VK_SUCCESS);
+    p_vkDestroyPipeline(device, cached, nullptr);
+    size_t size = 0;
+    NEED(cache_data(device, source, &size, nullptr) == VK_SUCCESS);
+    std::printf("PIPELINE_CACHE sourceBytes=%zu headerBytes=%zu\n",
+        size, sizeof(VkPipelineCacheHeaderVersionOne));
+    NEED(merge_caches(device, destination, 1, &source) == VK_SUCCESS);
+    destroy_cache(device, source, nullptr);
+    NEED(make_output_pipeline(line, cached, destination) == VK_SUCCESS);
+    output_case("core-merged-cache-draw", pair_draw(cached, [] {
+        p_vkCmdSetLineWidth(command, 1.0f);
+    }), [&] {
+        CHECK(std::memcmp(static_line.data(), pixels, static_line.size()) == 0);
+    }, {});
+    p_vkDestroyPipeline(device, cached, nullptr);
+    destroy_cache(device, destination, nullptr);
+
+    for (VkPipeline pipeline : pipelines) p_vkDestroyPipeline(device, pipeline, nullptr);
+    pipelines.clear();
+    p_vkDestroyShaderModule(device, constant_shader, nullptr);
+    destroy_resources();
+    p_vkDestroyDevice(device, nullptr);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2121,8 +2269,8 @@ int main(int argc, char **argv)
     create_instance(nullptr, nullptr);
 #else
     if (argc < 3 || argc > 4 || (std::strcmp(argv[1], "output") &&
-            std::strcmp(argv[1], "absent"))) {
-        std::printf("usage: %s output|absent <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
+            std::strcmp(argv[1], "absent") && std::strcmp(argv[1], "core"))) {
+        std::printf("usage: %s output|absent|core <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
         return 2;
     }
     const bool absent = !std::strcmp(argv[1], "absent");
@@ -2139,6 +2287,14 @@ int main(int argc, char **argv)
     LOAD(vkGetPhysicalDeviceFeatures)
     LOAD(vkGetPhysicalDeviceProperties2KHR)
 #undef LOAD
+#ifndef OSVGPU_WDDM_FIXTURE
+    if (!std::strcmp(argv[1], "core")) {
+        core_dynamic_suite();
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("CORE_DYNAMIC failures=%d cases=%d\n", failures, cases_run);
+        return failures ? 1 : 0;
+    }
+#endif
     if (absent) absent_output_suite();
     else {
         capable_output_suite();
