@@ -1,3 +1,7 @@
+## Vulkan · vkCmdCopyQueryPoolResults re-qualified with resource gates (c03)
+
+Code commit `0d4e22ff`. Test-only re-qualification of vkCmdCopyQueryPoolResults. The query-copy runner now picks host-visible coherent memory types allowed by each resource, gates live allocations on maxMemoryAllocationCount, checks type, alignment and capacity at every bind, and queries the exact image tuple; all invalid-usage sections are confined to the offline fixture. Signed trial 2026.11.28.13047 on round child c03 passed 11,817 copy and 1,068 get checks. The row stays native pass with the narrower reviewed scope: available occlusion results copied into a guarded destination with complete-page comparison. See evidence.html#vulkan-query-copy-resource-gates-native-0d4e22ff.
+
 ## Vulkan · push and introspection evidence re-qualified (c04)
 
 Code commit `4079ae97`. Test-only re-qualification of twelve rows that were already native pass. The push and introspection runners now gate every object they create on the reported limits and assert three live allocations for the mixed and depth scenes; signed trial 2026.11.28.14028 on round child c04 passed with 11 introspection groups and 121,523 checks, and the two-allocation and short-viewport mutants stop at the new gates. The refusal claims for push-incomplete and secondary-stale-push, which relied on invalid usage, are removed from vkCmdPushConstants and vkCmdExecuteCommands. All twelve rows stay native pass with the reviewed scope recorded. See evidence.html#vulkan-push-requalification-native-4079ae97.
