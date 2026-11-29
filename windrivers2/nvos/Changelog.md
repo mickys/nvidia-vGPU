@@ -1,3 +1,7 @@
+## Vulkan · global priority EXT/KHR and priority query native (c01)
+
+Code commit `55bc922a`. The ICD implements VK_EXT_global_priority, VK_KHR_global_priority and VK_EXT_global_priority_query (src/um/vulkan/global_priority.inc): LOW and MEDIUM queue priorities are granted, HIGH and REALTIME refused with VK_ERROR_NOT_PERMITTED_KHR, and the queue family reports exactly those two. Independent review approved native passes on signed trial driver 2026.11.28.11038 on round child c01. The three extensions rise from unassessed to native pass; no host-scheduling effect is claimed. See evidence.html#vulkan-global-priority-native-55bc922a.
+
 ## Vulkan · Vulkan 1.0 extension absence sweep (294 rows, c03)
 
 Code commit `ea0fb772`. A catalog sweep runner (tests/test_vulkan_unsupported.cpp with a table generated from nvos/catalog.json and the frozen registry) checks every unassessed Vulkan extension row on the default device. Independent review approved native passes with the scope "Vulkan 1.0 extension absence only" for the absent extensions on signed trial 2026.11.28.17030 (c03). 294 rows rise from unassessed: the approved 297 less three that later merges implemented. See evidence.html#vulkan-extension-absence-sweep-ea0fb772.
