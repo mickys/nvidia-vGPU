@@ -232,6 +232,14 @@ typedef struct osvgpu_umd_device {
     BOOL depth_4x_bind_rejected;
     /* Draws dropped because the driver cannot express them. */
     UINT refused_draws;
+    /* Submissions made, and how many of them are known to have retired. */
+    UINT64 submitted_serial, retired_serial;
+    /* Backing pages of destroyed allocations, waiting for that work. */
+    struct osvgpu_umd_deferred *deferred_head, *deferred_tail;
+    UINT deferred_count;
+    SIZE_T deferred_bytes;
+    DWORD deferred_drain_ms; /* Zero: the default. */
+    BOOL retirement_lost; /* A retirement event could not be queued. */
     osvgpu_umd_shader *shaders[3];
     osvgpu_umd_shader *shader_list;
     BOOL qualify_rgba8_4x;
@@ -471,6 +479,7 @@ static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE);
 static HRESULT osvgpu_create_context(osvgpu_umd_device *);
 static void osvgpu_destroy_context(osvgpu_umd_device *);
 static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *);
+static void osvgpu_drain_retired(osvgpu_umd_device *);
 
 static osvgpu_umd_adapter *osvgpu_adapter_from_handle(
     D3D10DDI_HADAPTER handle)
@@ -689,7 +698,10 @@ static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
 {
     D3DDDICB_RENDER render;
     HRESULT status;
-    if (device == NULL || !device->render_pending)
+    if (device == NULL)
+        return S_OK;
+    osvgpu_drain_retired(device);
+    if (!device->render_pending)
         return S_OK;
     if (!device->context_created || device->context == NULL ||
         device->command_buffer == NULL ||
@@ -706,6 +718,7 @@ static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
     render.NumAllocations = device->pending_allocations;
     render.NumPatchLocations = 0;
     render.hContext = device->context;
+    ++device->submitted_serial; /* Counted even if refused. */
     status = device->callbacks->pfnRenderCb(
         device->runtime_device.handle, &render);
 #if OSVGPU_DDI_TRACE
@@ -998,6 +1011,7 @@ static HRESULT osvgpu_dxgi_present_impl(DXGI_DDI_ARG_PRESENT *args, BOOL *runtim
     present.hContext = device->context;
     present.pDXGIContext = args->pDXGIContext;
     *runtime_called = TRUE;
+    ++device->submitted_serial;
     status = device->present_callback(device->runtime_device.handle, &present);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("DXGI PresentCb", status);
@@ -1461,6 +1475,7 @@ static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
         (device->adapter->adapter_info.features & required) == required;
 }
 
+#include "osvgpu_umd_retire.inc"
 #include "osvgpu_umd_shader.inc"
 #include "osvgpu_umd_rename.inc"
 #include "osvgpu_umd_pipeline.inc"
@@ -3438,33 +3453,22 @@ static void APIENTRY osvgpu_destroy_resource(
             HeapFree(GetProcessHeap(), 0, backing);
         }
     }
-    if (resource->resident || resource->residency_reference) {
-        D3DDDICB_EVICT evict;
-        memset(&evict, 0, sizeof(evict));
-        evict.NumAllocations = 1;
-        evict.AllocationList = &resource->allocation;
-        device->last_error = device->callbacks->pfnEvictCb(
-            device->runtime_device.handle, &evict);
-#if OSVGPU_DDI_TRACE
-        osvgpu_trace_status("EvictCb", device->last_error);
-#endif
-        resource->resident = FALSE;
-    }
+    /* No EvictCb first. Submitted work may still reference the allocation, and
+     * DxgKrnl then marks the device hung ("trying to evict an allocation with
+     * a pending DMA reference"). Destroying it ends its residency, and the
+     * destruction waits for queued work by default (AssumeNotInUse clear). */
+    resource->resident = FALSE;
     if (resource->allocated) {
-        D3DDDICB_DEALLOCATE deallocate;
-        HRESULT status;
-        memset(&deallocate, 0, sizeof(deallocate));
-        deallocate.hResource = resource->runtime_resource.handle;
-        status = device->callbacks->pfnDeallocateCb(
-            device->runtime_device.handle, &deallocate);
-        if (FAILED(status)) {
+        /* This takes the pages: they are freed once no submitted work can
+         * reach them, which may be after this call. */
+        const HRESULT status = osvgpu_destroy_allocation(device,
+            resource->runtime_resource.handle, NULL, resource->pixels,
+            resource->desc.allocation_bytes);
+        if (FAILED(status))
             device->last_error = status;
-            /* Do not unpin backing memory while the kernel may still own it. */
-            resource->pixels = NULL;
-        }
-    }
-    if (resource->pixels != NULL)
+    } else if (resource->pixels != NULL) {
         VirtualFree(resource->pixels, 0, MEM_RELEASE);
+    }
     memset(resource, 0, sizeof(*resource));
 }
 
@@ -4370,6 +4374,7 @@ static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE device_handle)
         osvgpu_release_spirv_programs(device);
 #endif
         osvgpu_destroy_shader_compiler(device);
+        osvgpu_drain_at_device_destroy(device);
         osvgpu_destroy_paging_queue(device);
         osvgpu_destroy_context(device);
         memset(device, 0, sizeof(*device));

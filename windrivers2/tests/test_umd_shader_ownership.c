@@ -155,12 +155,18 @@ static HRESULT APIENTRY wait_image(HANDLE device, const D3DDDICB_WAITFORSYNCHRON
 
 static HRESULT APIENTRY evict_image(HANDLE device, D3DDDICB_EVICT *args)
 {
-    assert(device && args->NumAllocations == 1);
-    UINT slot = *args->AllocationList - FIRST_UPLOAD_HANDLE;
-    assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == *args->AllocationList);
-    assert(uploads[slot].residency_reference);
-    uploads[slot].residency_reference = FALSE;
-    ++evicts;
+    (void)device;
+    (void)args;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
+}
+
+/* This GPU has finished everything by the time an event is queued. */
+static HRESULT APIENTRY signal_image(HANDLE device,
+    const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *signal)
+{
+    assert(device && signal->Flags.EnqueueCpuEvent && signal->CpuEventHandle);
+    assert(SetEvent(signal->CpuEventHandle));
     return S_OK;
 }
 
@@ -169,7 +175,7 @@ static HRESULT APIENTRY deallocate_image(HANDLE device, const D3DDDICB_DEALLOCAT
     assert(device && !args->hResource && args->NumAllocations == 1);
     UINT slot = *args->HandleList - FIRST_UPLOAD_HANDLE;
     assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == *args->HandleList);
-    assert(!uploads[slot].residency_reference);
+    if (uploads[slot].residency_reference) ++evicts; /* ended by destruction */
     const struct archive *image = &images[uploads[slot].image_index];
     assert(!memcmp(uploads[slot].backing, image->sph, sizeof(image->sph)));
     assert(!memcmp(uploads[slot].backing + sizeof(image->sph), image->code, image->code_bytes));
@@ -561,6 +567,7 @@ int main(int argc, char **argv)
         .pfnCreateContextCb = create_context, .pfnDestroyContextCb = destroy_context,
         .pfnCreatePagingQueueCb = create_queue, .pfnDestroyPagingQueueCb = destroy_queue,
         .pfnEscapeCb = escape, .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnRenderCb = render,
+        .pfnSignalSynchronizationObject2Cb = signal_image,
     };
     const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = record_error};
     const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};

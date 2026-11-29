@@ -148,12 +148,15 @@ static HRESULT APIENTRY resident_zero(HANDLE handle,D3DDDI_MAKERESIDENT *args)
 }
 static HRESULT APIENTRY evict_zero(HANDLE handle,D3DDDICB_EVICT *args)
 {
-    (void)handle;assert(args->NumAllocations==1 && args->AllocationList[0]==105);
-    zero_evicted++;return S_OK;
+    (void)handle;
+    (void)args;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
 }
 static HRESULT APIENTRY free_zero(HANDLE handle,CONST D3DDDICB_DEALLOCATE *args)
 {
     (void)handle;assert(!args->hResource && args->NumAllocations==1 && args->HandleList[0]==105);
+    zero_evicted++; /* residency ended by destruction */
     zero_freed++;return S_OK;
 }
 static unsigned failed_zero_attempts;
@@ -1894,6 +1897,8 @@ static void test_present_pitch(void)
         assert(device.last_error == fixture.present_result);
     }
     assert(fixture.presents == 2);
+    /* Each present is a submission a later destroy has to wait for. */
+    assert(device.submitted_serial == 2 && !device.retired_serial);
     assert(VirtualFree(source.pixels, 0, MEM_RELEASE));
     puts("Present pitch fixture passed: upload, opened strides, row copies and HRESULT");
 }
@@ -3052,6 +3057,7 @@ static void discard_draw(osvgpu_umd_resource *resource)
 {
     assert(osvgpu_make_resource_resident(resource) == S_OK);
     ++discard_submitted;
+    ++resource->device->submitted_serial;
 }
 
 static DWORD WINAPI discard_complete_later(void *sequence)
@@ -3106,11 +3112,13 @@ static HRESULT APIENTRY free_discard(HANDLE device, const D3DDDICB_DEALLOCATE *d
 {
     if (deallocate->hResource) {
         discard_backings[0].live = FALSE;
+        discard_backings[0].resident = FALSE;
         return free_resource11(device, deallocate);
     }
     assert(device == (HANDLE)2 && deallocate->NumAllocations == 1);
     struct discard_backing *backing = discard_slot(*deallocate->HandleList);
-    assert(*deallocate->HandleList >= 700 && backing->live && !backing->resident);
+    assert(*deallocate->HandleList >= 700 && backing->live);
+    backing->resident = FALSE;
     backing->live = FALSE;
     ++discard_internal_frees;
     return S_OK;
@@ -3127,11 +3135,10 @@ static HRESULT APIENTRY resident_discard(HANDLE device, D3DDDI_MAKERESIDENT *arg
 
 static HRESULT APIENTRY evict_discard(HANDLE device, D3DDDICB_EVICT *args)
 {
-    assert(device == (HANDLE)2 && args->NumAllocations == 1);
-    struct discard_backing *backing = discard_slot(*args->AllocationList);
-    assert(backing->live && backing->resident);
-    backing->resident = FALSE;
-    return S_OK;
+    (void)device;
+    (void)args;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
 }
 
 static HRESULT APIENTRY render_discard(HANDLE device, D3DDDICB_RENDER *render)
@@ -3179,6 +3186,7 @@ static void APIENTRY error_discard(D3D10DDI_HRTCORELAYER core, HRESULT status)
 
 static void discard_reset(void)
 {
+    discard_gpu_run(discard_submitted); /* Leaves no event unset. */
     memset(discard_backings, 0, sizeof(discard_backings));
     discard_renders = discard_locks = discard_unlocks = discard_signals = 0;
     discard_internal_allocs = discard_internal_frees = 0;
@@ -3196,6 +3204,8 @@ static void discard_expect_released(void)
         assert(!discard_backings[i].live);
 }
 
+#include "test_umd_retire.inc"
+
 static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     PFND3D10DDI_CREATEDEVICE create_device, D3D10DDIARG_CREATEDEVICE create, BOOL use_10_1)
 {
@@ -3204,6 +3214,7 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     callbacks.pfnDeallocateCb = free_discard;
     callbacks.pfnMakeResidentCb = resident_discard;
     callbacks.pfnEvictCb = evict_discard;
+    callbacks.pfnDeallocate2Cb = free2_discard;
     callbacks.pfnRenderCb = render_discard;
     callbacks.pfnSignalSynchronizationObject2Cb = signal_discard;
     callbacks.pfnLockCb = lock_discard;
@@ -3494,10 +3505,13 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     assert(discard_locks == 1);
     destroy(handle, buffer);
     discard_expect_released();
+    test_retirement(handle, &callbacks, &resource_table, &desc, buffer, destroy, map, unmap);
     if (use_10_1)
         create.p10_1DeviceFuncs->pfnDestroyDevice(handle);
     else
         create.pDeviceFuncs->pfnDestroyDevice(handle);
+    test_retirement_at_device_destroy(adapter, create_device, &create, &callbacks,
+        use_10_1, &resource_table, &desc, buffer);
 }
 
 static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
@@ -5024,6 +5038,7 @@ int main(int argc, char **argv)
     const D3D10DDI_CORELAYER_DEVICECALLBACKS *previous_core = device.core_callbacks;
     device.core_callbacks = &draw_core;
     const UINT refused_before = device.refused_draws;
+    const UINT64 submissions_before = device.submitted_serial;
     bound_sampler.packet_supported = TRUE;
     device.samplers[1][5] = NULL; /* legal in D3D: the default sampler state */
     device.last_error = S_OK;
@@ -5034,6 +5049,8 @@ int main(int argc, char **argv)
     osvgpu_draw_instanced(h, 3, 1, 2, 0);
     osvgpu_draw_indexed(h, 3, 2, 0);
     assert(!draw_error_calls && submitted == 2 && device.refused_draws == refused_before + 3);
+    /* A dropped draw submits nothing, so it leaves no work a destroy waits for. */
+    assert(device.submitted_serial == submissions_before);
     /* The same device still draws once the state is one the driver supports. */
     device.shader_resources[1][3] = &bound_view;
     osvgpu_draw(h, 3, 2);

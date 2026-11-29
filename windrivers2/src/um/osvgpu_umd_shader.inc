@@ -205,26 +205,12 @@ static HRESULT osvgpu_release_internal_buffer(osvgpu_umd_resource *resource)
     osvgpu_umd_device *device = resource->device;
     HRESULT cleanup = S_OK;
     osvgpu_cancel_render_for_allocation(device, resource->allocation);
-    if (resource->resident || resource->residency_reference) {
-        D3DDDICB_EVICT evict;
-        memset(&evict, 0, sizeof(evict));
-        evict.NumAllocations = 1; evict.AllocationList = &resource->allocation;
-        cleanup = device->callbacks->pfnEvictCb(device->runtime_device.handle, &evict);
-    }
-    if (resource->allocated) {
-        D3DDDICB_DEALLOCATE deallocate;
-        memset(&deallocate, 0, sizeof(deallocate));
-        deallocate.NumAllocations = 1; deallocate.HandleList = &resource->allocation;
-        HRESULT status = device->callbacks->pfnDeallocateCb(
-            device->runtime_device.handle, &deallocate);
-        if (FAILED(status)) {
-            if (cleanup != D3DDDIERR_DEVICEREMOVED) cleanup = status;
-            /* The device still owns the allocation. Keep its backing VAD
-             * alive until device/process cleanup rather than freeing it. */
-            resource->pixels = NULL;
-        }
-    }
-    if (resource->pixels) VirtualFree(resource->pixels, 0, MEM_RELEASE);
+    /* No EvictCb: see osvgpu_destroy_resource. */
+    if (resource->allocated)
+        cleanup = osvgpu_destroy_allocation(device, NULL, &resource->allocation,
+            resource->pixels, resource->desc.allocation_bytes);
+    else if (resource->pixels)
+        VirtualFree(resource->pixels, 0, MEM_RELEASE);
     memset(resource, 0, sizeof(*resource));
     if (FAILED(cleanup)) device->last_error = cleanup;
     return cleanup;

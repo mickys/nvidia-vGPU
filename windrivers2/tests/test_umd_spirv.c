@@ -110,7 +110,8 @@ static HRESULT APIENTRY deallocate(HANDLE runtime, const D3DDDICB_DEALLOCATE *ar
     assert(runtime == active->runtime);
     const UINT index = args->hResource ? (UINT)(ULONG_PTR)args->hResource : *args->HandleList;
     assert(index >= TARGET && index <= FS);
-    assert(active->allocations[index].live && !active->allocations[index].resident);
+    assert(active->allocations[index].live);
+    active->allocations[index].resident = FALSE; /* ended by destruction */
     assert((index <= STAGING && args->hResource) ||
            (index > STAGING && !args->hResource && args->NumAllocations == 1));
     active->allocations[index].live = FALSE;
@@ -137,11 +138,10 @@ static HRESULT APIENTRY wait_paging(HANDLE runtime, const D3DDDICB_WAITFORSYNCHR
 
 static HRESULT APIENTRY evict(HANDLE runtime, D3DDDICB_EVICT *args)
 {
-    assert(runtime == active->runtime && args->NumAllocations == 1);
-    const UINT index = *args->AllocationList;
-    assert(index >= TARGET && index <= FS && active->allocations[index].live && active->allocations[index].resident);
-    active->allocations[index].resident = FALSE;
-    return S_OK;
+    (void)runtime;
+    (void)args;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
 }
 
 static HRESULT APIENTRY render(HANDLE runtime, D3DDDICB_RENDER *args)

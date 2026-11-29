@@ -56,13 +56,10 @@ static HRESULT APIENTRY resident(HANDLE runtime, D3DDDI_MAKERESIDENT *args)
 
 static HRESULT APIENTRY evict(HANDLE runtime, D3DDDICB_EVICT *args)
 {
-    struct replay *f = runtime;
-    assert(args->NumAllocations == 1);
-    struct allocation *a = &f->allocations[args->AllocationList[0] - 100];
-    assert(a->allocated && a->resident && a->image);
-    a->resident = FALSE;
-    ++f->evicts;
-    return S_OK;
+    (void)runtime;
+    (void)args;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
 }
 
 static HRESULT APIENTRY deallocate(HANDLE runtime, const D3DDDICB_DEALLOCATE *args)
@@ -71,7 +68,8 @@ static HRESULT APIENTRY deallocate(HANDLE runtime, const D3DDDICB_DEALLOCATE *ar
     assert(!args->hResource && args->NumAllocations == 1);
     struct allocation *a = &f->allocations[args->HandleList[0] - 100];
     MEMORY_BASIC_INFORMATION region;
-    assert(a->allocated && !a->resident && a->image);
+    assert(a->allocated && a->image);
+    if (a->resident) { a->resident = FALSE; ++f->evicts; } /* ended by destruction */
     assert(VirtualQuery(a->image, &region, sizeof(region)) && region.State == MEM_COMMIT);
     a->allocated = FALSE;
     ++f->frees;

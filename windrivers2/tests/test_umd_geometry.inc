@@ -74,10 +74,10 @@ static HRESULT APIENTRY geometry_wait(HANDLE handle,
 
 static HRESULT APIENTRY geometry_evict(HANDLE handle, D3DDDICB_EVICT *evict)
 {
-    struct geometry_fixture *f = handle;
-    assert(evict->NumAllocations == 1 && evict->AllocationList[0] == GEOMETRY_PROGRAM + 2 - f->evicted);
-    ++f->evicted;
-    return S_OK;
+    (void)handle;
+    (void)evict;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
 }
 
 static HRESULT APIENTRY geometry_free(HANDLE handle, const D3DDDICB_DEALLOCATE *free_cb)
@@ -85,7 +85,7 @@ static HRESULT APIENTRY geometry_free(HANDLE handle, const D3DDDICB_DEALLOCATE *
     struct geometry_fixture *f = handle;
     assert(!free_cb->hResource && free_cb->NumAllocations == 1 &&
         free_cb->HandleList[0] == GEOMETRY_PROGRAM + 2 - f->deallocated);
-    assert(f->evicted == f->deallocated + 1);
+    ++f->evicted; /* residency ended by destruction */
     const UINT index = 2 - f->deallocated;
     assert(f->images[index] && !f->destroy_requested[index]);
     f->destroy_requested[index] = TRUE;

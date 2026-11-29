@@ -134,37 +134,10 @@ static HRESULT APIENTRY resident_msaa(HANDLE handle, D3DDDI_MAKERESIDENT *args)
 
 static HRESULT APIENTRY evict_msaa(HANDLE handle, D3DDDICB_EVICT *args)
 {
-    assert(handle == (HANDLE)2 && args->NumAllocations == 1);
-    const D3DKMT_HANDLE allocation = *args->AllocationList;
-    if (allocation == 523) {
-        assert(srgb_present_resident);
-        srgb_present_resident = FALSE;
-        return S_OK;
-    }
-    if (allocation == SRGB_TARGET_ALLOCATION) {
-        assert(srgb_target_live && srgb_target_resident);
-        srgb_target_resident = FALSE;
-        return S_OK;
-    }
-    if (allocation >= 510) {
-        assert(allocation == live_depth_allocation && depth_waits == 2 &&
-            depth_residency_refs == depth_evictions + 1);
-        ++depth_evictions;
-        return S_OK;
-    }
-    if (msaa_compiled && (allocation == 503 || allocation == 504)) {
-        const unsigned bit = 1u << (allocation - 502);
-        assert(msaa_resident & bit);
-        msaa_resident &= ~bit;
-        ++msaa_program_evictions;
-    } else if (msaa_compiled && allocation == 505) {
-        assert(msaa_resident == 8);
-        msaa_resident = 0;
-    } else {
-        assert(allocation == 501 && (msaa_resident & 7) == 1);
-        msaa_resident &= ~1u;
-    }
-    return S_OK;
+    (void)handle;
+    (void)args;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
 }
 
 static HRESULT APIENTRY unexpected_msaa_escape(HANDLE handle, const D3DDDICB_ESCAPE *args)
@@ -316,16 +289,20 @@ static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE
         return S_OK;
     }
     if (runtime == 15) {
-        assert(srgb_target_live && !srgb_target_resident);
+        assert(srgb_target_live);
+        srgb_target_resident = FALSE;
         srgb_target_live = FALSE;
         return S_OK;
     }
     if (runtime >= 11 && runtime <= 14) {
         assert(runtime == 11 + srgb_deallocations && srgb_deallocations < srgb_allocations && !srgb_locked);
+        if (runtime == 14) srgb_present_resident = FALSE; /* allocation 523 */
         ++srgb_deallocations;
         return S_OK;
     }
     if (args->hResource == (HANDLE)8) {
+        if (depth_residency_refs == depth_evictions + 1)
+            ++depth_evictions; /* residency ended by destruction */
         assert(live_depth_allocation && depth_residency_refs == depth_evictions);
         assert(!args->NumAllocations && !args->HandleList);
         live_depth_allocation = 0;
@@ -340,11 +317,21 @@ static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE
     if (!args->hResource) {
         assert(msaa_compiled && args->NumAllocations == 1 && args->HandleList);
         assert(*args->HandleList == 503 + msaa_program_frees);
+        if (msaa_resident & (1u << (1 + msaa_program_frees))) {
+            msaa_resident &= ~(1u << (1 + msaa_program_frees));
+            ++msaa_program_evictions;
+        }
         ++msaa_program_frees;
         return S_OK;
     }
     assert(msaa_deallocations < msaa_allocations);
     assert(args->hResource == msaa_resources[msaa_deallocations] && !msaa_locked);
+    {
+        const unsigned allocation = msaa_deallocations < 2 ?
+            501 + msaa_deallocations : 503 + msaa_deallocations;
+        if (allocation == 501) msaa_resident &= ~1u;
+        if (allocation == 505) msaa_resident &= ~8u;
+    }
     ++msaa_deallocations;
     return S_OK;
 }

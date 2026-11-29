@@ -115,8 +115,8 @@ static HRESULT APIENTRY deallocate_staging_mip(HANDLE handle, const D3DDDICB_DEA
             if (staging_mip_allocations[i].resource == args->hResource)
                 allocation = &staging_mip_allocations[i];
     }
-    assert(allocation && allocation->data && !allocation->locked &&
-        !allocation->resident && !allocation->outstanding);
+    assert(allocation && allocation->data && !allocation->locked && !allocation->outstanding);
+    allocation->resident = FALSE; /* ended by destruction */
     if (allocation->mandatory_primary)
         assert(VirtualFree(allocation->data, 0, MEM_RELEASE));
     allocation->data = NULL;
@@ -135,11 +135,10 @@ static HRESULT APIENTRY resident_staging_mip(HANDLE handle, D3DDDI_MAKERESIDENT 
 
 static HRESULT APIENTRY evict_staging_mip(HANDLE handle, D3DDDICB_EVICT *args)
 {
-    assert(handle == (HANDLE)2 && args->NumAllocations == 1);
-    struct staging_mip_allocation *allocation = staging_mip_allocation(*args->AllocationList);
-    assert(allocation->resident && !allocation->outstanding);
-    allocation->resident = FALSE;
-    return S_OK;
+    (void)handle;
+    (void)args;
+    assert(!"the UMD must not evict: submitted work may still use the allocation");
+    return E_FAIL;
 }
 
 static HRESULT APIENTRY render_staging_mip(HANDLE handle, D3DDDICB_RENDER *args)
