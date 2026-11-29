@@ -1408,10 +1408,11 @@ static HRESULT APIENTRY allocate_shared_lifetime(HANDLE handle, D3DDDICB_ALLOCAT
     assert(args->hResource == binding);
     D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
     osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
-    assert(info->pSystemMem && desc->allocation_bytes == sizeof(shared->backing));
-    assert(desc->user_address == (UINT_PTR)info->pSystemMem);
-    /* Model the pinned mapping independently of the creator's process VA. */
-    memcpy(shared->backing, info->pSystemMem, sizeof(shared->backing));
+    /* Another process must be able to open the surface, so it names no page
+     * of the creator: the miniport and VidMm supply the backing. */
+    assert(!info->pSystemMem && !desc->user_address &&
+           desc->allocation_bytes == sizeof(shared->backing));
+    memset(shared->backing, 0xcd, sizeof(shared->backing));
     shared->live = 1;
     ++shared->pins;
     info->hAllocation = 41;
@@ -1439,7 +1440,8 @@ static HRESULT APIENTRY lock_shared_lifetime(HANDLE handle, D3DDDICB_LOCK *lock)
     struct shared_binding *binding = handle;
     assert(binding->shared->live & (1u << binding->slot));
     assert(lock->Flags.LockEntire);
-    if (lock->Flags.ReadOnly) {
+    if (lock->Flags.ReadOnly || lock->hAllocation == 41 + binding->slot) {
+        /* Reads of the surface, and the creator's initial-data upload. */
         assert(lock->hAllocation == 41 + binding->slot);
         lock->pData = binding->shared->backing;
     } else {
@@ -1572,14 +1574,17 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
     };
     assert(funcs[0].pfnCalcPrivateResourceSize(handles[0], &create) == sizeof(resources[0]));
     funcs[0].pfnCreateResource(handles[0], &create, objects[0], runtime[0]);
-    assert(resources[0].pixels && resources[0].allocated && shared.pins == 1);
+    assert(!resources[0].pixels && !resources[0].desc.user_address &&
+        resources[0].allocated && shared.pins == 1);
+    assert(bindings[0].locks == 1 && bindings[0].unlocks == 1);
+    assert(!memcmp(shared.backing, pixels, 8) &&
+        !memcmp(shared.backing + resources[0].desc.pitch, pixels + 2, 8));
     const DXGI_FORMAT storage = DXGI_FORMAT_B8G8R8A8_UNORM;
     assert(resources[0].desc.format == storage && resources[0].format == format);
     const UINT version = format != storage ?
         OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION : OSVGPU_UMD_RESOURCE_VERSION;
     assert(resources[0].desc.version == version);
     assert(resources[0].desc.shared_format == (format != storage ? format : 0));
-    void *creator_va = resources[0].pixels;
     assert(!memcmp(&shared.exported, &resources[0].desc, sizeof(shared.exported)));
     osvgpu_umd_resource_desc desc = shared.exported;
     D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 42, .pPrivateDriverData = &desc,
@@ -1696,9 +1701,6 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
     assert(!resources[first].magic && !views[first].resource && !devices[first].render_targets[0]);
     assert(views[survivor].resource == &resources[survivor] && devices[survivor].render_targets[0] == &views[survivor]);
     assert(shared.live == (1u << survivor) && shared.pins == 1 && !shared.unpins);
-    MEMORY_BASIC_INFORMATION memory;
-    assert(VirtualQuery(creator_va, &memory, sizeof(memory)));
-    assert(memory.State == (producer_first ? MEM_FREE : MEM_COMMIT));
     osvgpu_umd_resource destination = resources[survivor];
     destination.allocation = 60;
     destination.usage = D3D10_DDI_USAGE_STAGING;
@@ -1706,14 +1708,15 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
     funcs[survivor].pfnResourceCopyRegion(handles[survivor], (D3D10DDI_HRESOURCE){&destination},
         0, 0, 0, 0, objects[survivor], 0, NULL);
     assert(devices[survivor].last_error == S_OK);
-    assert(bindings[survivor].locks == 2 && bindings[survivor].unlocks == 2);
+    /* The creator also locked once to upload the initial data. */
+    const unsigned survivor_locks = survivor == 0 ? 3u : 2u;
+    assert(bindings[survivor].locks == survivor_locks && bindings[survivor].unlocks == survivor_locks);
     assert(!memcmp(bindings[survivor].readback, pixels, 8));
     assert(!memcmp(bindings[survivor].readback + destination.desc.pitch, pixels + 2, 8));
     funcs[survivor].pfnDestroyResource(handles[survivor], objects[survivor]);
     assert(!views[survivor].resource && !devices[survivor].render_targets[0]);
     assert(!shared.live && shared.pins == 1 && shared.unpins == 1);
     assert(bindings[0].deallocations == 1 && bindings[1].deallocations == 1);
-    assert(VirtualQuery(creator_va, &memory, sizeof(memory)) && memory.State == MEM_FREE);
     for (UINT i = 0; i < 2; ++i) funcs[i].pfnDestroyDevice(handles[i]);
     assert(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
     printf("UMD shared lifetime %s first: failed imports, device cleanup and surviving pixel copy pass\n",
@@ -1861,13 +1864,19 @@ static HRESULT APIENTRY shared_layout_allocate(HANDLE handle, D3DDDICB_ALLOCATE 
 {
     struct shared_layout_fixture *fixture = handle;
     D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
-    assert(args->NumAllocations == 1 && info->pSystemMem);
+    assert(args->NumAllocations == 1);
     assert(info->PrivateDriverDataSize == sizeof(fixture->private_data));
     if (!fixture->source) {
+        /* The shared surface comes first. The fixture stands in for the
+         * VidMm pages the miniport binds to it. */
+        assert(!info->pSystemMem);
         fixture->private_data = *(osvgpu_umd_resource_desc *)info->pPrivateDriverData;
-        fixture->source = (BYTE *)info->pSystemMem;
+        fixture->source = VirtualAlloc(NULL, fixture->private_data.allocation_bytes,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert(fixture->source);
         info->hAllocation = 888;
     } else {
+        assert(info->pSystemMem);
         fixture->destination = (BYTE *)info->pSystemMem;
         info->hAllocation = 42;
     }
@@ -1993,8 +2002,8 @@ static void test_shared_view_layout(void)
         D3D10DDI_HDEVICE ph = {&producer}, ch = {&consumer};
         osvgpu_create_resource(ph, &create, (D3D10DDI_HRESOURCE){&original},
             (D3D10DDI_HRTRESOURCE){0});
-        assert(original.allocated && fixture.source == original.pixels);
-        assert(fixture.private_data.user_address == (UINT64)(ULONG_PTR)fixture.source);
+        assert(original.allocated && !original.pixels && !original.desc.user_address);
+        assert(!fixture.private_data.user_address);
         assert(original.desc.pitch == 768 && original.desc.allocation_bytes == 147456);
         memset(fixture.source, 0xa5, 147456);
         for (UINT y = 0; y < 192; ++y)
@@ -2055,7 +2064,7 @@ static void test_shared_view_layout(void)
             printf("G01 shared view width=%u producer=768 open=%u magic=%#lx alias_matches=%d own_layout=pass\n",
                 width, standard.pitch, (unsigned long)standard.magic, alias_matches);
         }
-        assert(VirtualFree(original.pixels, 0, MEM_RELEASE));
+        assert(VirtualFree(fixture.source, 0, MEM_RELEASE));
         assert(VirtualFree(producer_staging.pixels, 0, MEM_RELEASE));
         assert(VirtualFree(staging.pixels, 0, MEM_RELEASE));
     }

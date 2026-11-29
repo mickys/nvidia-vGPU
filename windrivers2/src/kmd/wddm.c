@@ -625,6 +625,8 @@ typedef struct osvgpu_wddm_allocation {
     BOOLEAN memory_registered;
     BOOLEAN virtual_reserved;
     BOOLEAN owns_backing_pages;
+    /* A shared UMD surface: VidMm's section pages back it, bound at aperture map. */
+    BOOLEAN section_backed;
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
     BOOLEAN resolve_destroying;
     ULONG resolve_pins;
@@ -7827,7 +7829,14 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                 desc->flags, &mip_layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     }
-    if (!owns_backing_pages &&
+    /* A shared surface carries no process address. Other processes open it, so
+     * its pages cannot be the creator's: VidMm's section pages back it, as for
+     * standard surfaces. Only the single-level linear RGBA8 layout is shared. */
+    const BOOLEAN section_backed = !owns_backing_pages &&
+        desc->user_address == 0 && desc->flags == 0 &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) &&
+        desc->gpu_virtual_address == 0;
+    if (!owns_backing_pages && !section_backed &&
         (desc->user_address == 0 || desc->gpu_virtual_address != 0 ||
          desc->user_address > MAXULONGLONG - desc->allocation_bytes ||
          (desc->user_address & (PAGE_SIZE - 1u)) != 0))
@@ -7851,6 +7860,8 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     if (page_count > max_pages)
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
 
+    if (section_backed)
+        owns_backing_pages = TRUE; /* placeholder pages until the aperture map */
     if (owns_backing_pages) {
         PHYSICAL_ADDRESS low = {0};
         PHYSICAL_ADDRESS high;
@@ -7957,6 +7968,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     allocation->backing_mdl = backing_mdl;
     allocation->backing_system_address = backing_system_address;
     allocation->owns_backing_pages = owns_backing_pages;
+    allocation->section_backed = section_backed;
     allocation->is_standard = primary_desc != NULL;
     allocation->is_primary = primary_desc != NULL &&
         primary_desc->magic == OSVGPU_WDDM_PRIMARY_MAGIC;
@@ -11975,7 +11987,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
             osvgpu_wddm_record_qword(L"ApertureMapMdlOffsetTrace",
                 args->MapApertureSegment.MdlOffset);
             if (allocation != NULL && allocation->magic == OSVGPU_WDDM_ALLOCATION_MAGIC &&
-                allocation->is_standard) {
+                (allocation->is_standard || allocation->section_backed)) {
                 NTSTATUS status = osvgpu_wddm_bind_primary_pages(adapter, allocation,
                     mdl, args->MapApertureSegment.MdlOffset, count);
                 if (!NT_SUCCESS(status))
@@ -12007,7 +12019,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
         {
             osvgpu_wddm_allocation *allocation = args->UnmapApertureSegment.hAllocation;
             if (allocation != NULL && allocation->magic == OSVGPU_WDDM_ALLOCATION_MAGIC &&
-                allocation->is_standard) {
+                (allocation->is_standard || allocation->section_backed)) {
                 NTSTATUS status;
                 if (count != allocation->page_count)
                     return osvgpu_wddm_mode_result(4, STATUS_INVALID_PARAMETER);

@@ -2691,6 +2691,30 @@ static int osvgpu_upload_tiled_bc(const struct osvgpu_mip_layout *layout, UINT b
     return 0;
 }
 
+/* Initial data of a single-level surface that has no client pages. */
+static HRESULT osvgpu_upload_through_lock(const osvgpu_umd_resource *resource,
+    const D3D10_DDIARG_SUBRESOURCE_UP *initial)
+{
+    osvgpu_umd_device *device = resource->device;
+    D3DDDICB_LOCK lock = {0};
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.WriteOnly = TRUE;
+    const HRESULT status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    if (FAILED(status)) return status;
+    if (lock.pData != NULL) {
+        for (UINT y = 0; y < resource->desc.height; ++y)
+            memcpy((BYTE *)lock.pData + (SIZE_T)y * resource->desc.pitch,
+                (const BYTE *)initial->pSysMem + (SIZE_T)y * initial->SysMemPitch,
+                (SIZE_T)resource->desc.width * sizeof(ULONG));
+    }
+    D3DDDICB_UNLOCK unlock = {0};
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &lock.hAllocation;
+    const HRESULT released = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    return lock.pData == NULL ? E_FAIL : released;
+}
+
 /* Size queries run the same layout preparation without allocating backing. */
 static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
     const D3D10DDIARG_CREATERESOURCE *args, osvgpu_umd_resource *output,
@@ -2702,6 +2726,7 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
     D3DDDI_ALLOCATIONINFO2 allocation_info;
     osvgpu_umd_standard_desc primary_desc;
     BOOL mandatory_primary;
+    BOOL section_backed = FALSE;
     SIZE_T row_bytes;
     SIZE_T pitch;
     SIZE_T allocation_bytes;
@@ -2896,6 +2921,19 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
         allocation_info.VidPnSourceId = args->pPrimaryDesc->VidPnSourceId;
         goto allocate_backing;
     }
+    /* DWM and other applications open shared surfaces from their own process,
+     * which cannot reach this process's pages (such an open fails). Pass no
+     * pSystemMem and a zero user_address: the miniport then backs the surface
+     * with VidMm's section pages, and CPU access goes through LockCb. */
+    section_backed = (args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
+        args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && !resource->desc.flags &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(resource->desc.format);
+    if (section_backed) {
+        resource->desc.user_address = 0;
+        allocation_info.pPrivateDriverData = &resource->desc;
+        allocation_info.PrivateDriverDataSize = sizeof(resource->desc);
+        goto allocate_backing;
+    }
     resource->pixels = VirtualAlloc(NULL, allocation_bytes,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (resource->pixels == NULL) {
@@ -2991,6 +3029,20 @@ allocate_backing:
     resource->kernel_resource = allocate.hKMResource;
     resource->allocation = allocation_info.hAllocation;
     resource->allocated = TRUE;
+    if (section_backed && args->pInitialDataUP != NULL &&
+        args->pInitialDataUP[0].pSysMem != NULL) {
+        status = osvgpu_upload_through_lock(resource, &args->pInitialDataUP[0]);
+        if (FAILED(status)) {
+            D3DDDICB_DEALLOCATE deallocate = {0};
+            deallocate.hResource = runtime_resource.handle;
+            const HRESULT released = device->callbacks->pfnDeallocateCb(
+                device->runtime_device.handle, &deallocate);
+            if (FAILED(released)) status = released;
+            resource->allocated = FALSE;
+            resource->allocation = 0;
+            goto failed;
+        }
+    }
     return S_OK;
 failed:
     if (resource->pixels != NULL)

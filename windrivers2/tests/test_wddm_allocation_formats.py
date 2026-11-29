@@ -158,6 +158,24 @@ static void test_allocation_formats(void)
         .format = rgba, .allocation_bytes = PAGE_SIZE, .user_address = PAGE_SIZE
     };
     assert(classify(&resource, sizeof(resource)) == user_pages);
+    /* A shared surface names no creator page, so that other processes can open
+     * it: the miniport supplies the backing. Only linear RGBA8 qualifies. */
+    {
+        osvgpu_umd_resource_desc section = resource;
+        section.user_address = 0;
+        assert(classify(&section, sizeof(section)) == driver_pages);
+        section.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        assert(classify(&section, sizeof(section)) == driver_pages);
+        section.gpu_virtual_address = PAGE_SIZE;
+        assert(classify(&section, sizeof(section)) == rejected);
+        section.gpu_virtual_address = 0;
+        section.flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
+        assert(classify(&section, sizeof(section)) == rejected);
+        section.flags = 0;
+        section.format = OSVGPU_DXGI_FORMAT_RGBA32_FLOAT;
+        section.pitch = 128;
+        assert(classify(&section, sizeof(section)) == rejected);
+    }
     resource.shared_format = OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
     assert(classify(&resource, sizeof(resource)) == rejected);
     resource.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION;
