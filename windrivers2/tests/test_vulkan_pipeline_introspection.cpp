@@ -48,6 +48,7 @@
 #include <vulkan/vk_icd.h>
 #include "../include/osvgpu/compiler.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -226,6 +227,7 @@ static VkDirectDriverLoadingListLUNARG *driver_list;
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) \
     X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) \
     X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceFeatures2KHR) \
+    X(vkGetPhysicalDeviceFormatProperties) \
     X(vkGetPhysicalDeviceProperties2KHR) X(vkCreateDevice) X(vkGetDeviceProcAddr)
 #define DECLARE(name) static PFN_##name name;
 INSTANCE_FUNCTIONS(DECLARE)
@@ -2273,6 +2275,78 @@ static const Group groups[] = {
 #endif
 };
 
+// Every other limit and format feature that the pipelines, render pass and
+// layouts of a run rely on, taken from the values the helpers use.
+static bool pipeline_limits_met(const VkPhysicalDeviceLimits &limits)
+{
+    const PipelineDescription used;
+    float widest = 0; // The widest static viewport of the variants.
+    for (const Variant *variant : {&variant_a, &variant_b, &variant_c, &variant_d})
+        widest = std::max(widest, variant->viewport_width);
+    VkFormatProperties colour{}, position{};
+    vkGetPhysicalDeviceFormatProperties(instance.physical, VK_FORMAT_R8G8B8A8_UNORM, &colour);
+    vkGetPhysicalDeviceFormatProperties(instance.physical, used.attribute.format, &position);
+    std::printf("pipeline limits: colour samples=0x%x attachments=%u fragment outputs=%u "
+        "combined=%u features linear=0x%x optimal=0x%x\n", limits.framebufferColorSampleCounts,
+        limits.maxColorAttachments, limits.maxFragmentOutputAttachments,
+        limits.maxFragmentCombinedOutputResources, colour.linearTilingFeatures,
+        colour.optimalTilingFeatures);
+    std::printf("pipeline limits: viewport %gx%g at (%g,%g): maxViewports=%u "
+        "maxViewportDimensions=%ux%u viewportBoundsRange=[%g,%g]\n", widest, used.view.height,
+        used.view.x, used.view.y, limits.maxViewports, limits.maxViewportDimensions[0],
+        limits.maxViewportDimensions[1], limits.viewportBoundsRange[0],
+        limits.viewportBoundsRange[1]);
+    std::printf("pipeline limits: vertex bindings=%u attributes=%u attribute offset=%u "
+        "stride=%u buffer features=0x%x; vertex outputs=%u fragment inputs=%u\n",
+        limits.maxVertexInputBindings, limits.maxVertexInputAttributes,
+        limits.maxVertexInputAttributeOffset, limits.maxVertexInputBindingStride,
+        position.bufferFeatures, limits.maxVertexOutputComponents,
+        limits.maxFragmentInputComponents);
+    bool met = true;
+    const auto need = [&](bool enough, const char *what) {
+        if (!enough) std::printf("RESULT FAIL %s below what the pipelines use\n", what);
+        met = met && enough;
+    };
+    need(((colour.linearTilingFeatures | colour.optimalTilingFeatures) &
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0, "R8G8B8A8_UNORM colour attachment support");
+    need((limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0,
+        "framebufferColorSampleCounts");
+    need(limits.maxColorAttachments >= 1 && limits.maxFragmentOutputAttachments >= 1 &&
+        limits.maxFragmentCombinedOutputResources >= 1, "colour attachment limits");
+    need(limits.maxViewports >= 1 && widest <= limits.maxViewportDimensions[0] &&
+        used.view.height <= limits.maxViewportDimensions[1], "viewport size");
+    need(limits.viewportBoundsRange[0] <= std::min(used.view.x, used.view.y) &&
+        std::max(used.view.x + widest, used.view.y + used.view.height) <=
+            limits.viewportBoundsRange[1], "viewportBoundsRange");
+    need((position.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0,
+        "vertex format");
+    need(used.binding.binding < limits.maxVertexInputBindings &&
+        used.attribute.location < limits.maxVertexInputAttributes &&
+        used.attribute.offset <= limits.maxVertexInputAttributeOffset &&
+        used.binding.stride <= limits.maxVertexInputBindingStride, "vertex input");
+    // The vertex stage writes Position and one vec4; the fragment stage reads it.
+    need(limits.maxVertexOutputComponents >= 8 && limits.maxFragmentInputComponents >= 4,
+        "shader interface");
+    if (resource_layouts) {
+        // The layout identifiers give one stage one uniform buffer, beside the
+        // colour attachment when that stage is the fragment stage.
+        need(limits.maxBoundDescriptorSets >= 1 &&
+            limits.maxPerStageDescriptorUniformBuffers >= 1 &&
+            limits.maxDescriptorSetUniformBuffers >= 1 && limits.maxPerStageResources >= 2,
+            "uniform buffer layouts");
+    }
+    if (compute_family) {
+        // compute.spv has local size 1x1x1 and one storage buffer.
+        need(limits.maxComputeWorkGroupInvocations >= 1 &&
+            limits.maxComputeWorkGroupSize[0] >= 1 && limits.maxComputeWorkGroupSize[1] >= 1 &&
+            limits.maxComputeWorkGroupSize[2] >= 1 && limits.maxBoundDescriptorSets >= 1 &&
+            limits.maxPerStageDescriptorStorageBuffers >= 1 &&
+            limits.maxDescriptorSetStorageBuffers >= 1 && limits.maxPerStageResources >= 1,
+            "compute pipeline limits");
+    }
+    return met;
+}
+
 template <typename Function>
 static Function export_of(HMODULE module, const char *name)
 {
@@ -2376,6 +2450,15 @@ int main(int argc, char **argv)
         std::puts("RESULT FAIL required capability missing");
         return 3;
     }
+    // The layout identifiers use push ranges that end at byte 32.
+    if (resource_layouts) {
+        std::printf("maxPushConstantsSize=%u\n", properties.limits.maxPushConstantsSize);
+        if (properties.limits.maxPushConstantsSize < 32) {
+            std::puts("RESULT FAIL maxPushConstantsSize below the push ranges used");
+            return 3;
+        }
+    }
+    if (!pipeline_limits_met(properties.limits)) return 3;
     if (compute_family) compute_words = read_words("compute.spv");
     vertex_words = read_words("vertex.spv");
     fragment_words = read_words("fragment.spv");

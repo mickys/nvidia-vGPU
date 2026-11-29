@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#include <windows.h>
 
 #define CHECK(test) do { if (!(test)) { \
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #test); exit(1); \
@@ -31,6 +32,10 @@ static VkShaderModule shader(VkDevice device, const char *path)
     return module;
 }
 
+/* Every allocation of a scene stays live until the end, so the count of calls is
+ * the count of live allocations. The scene gates exactly this many. */
+static uint32_t scene_allocations, made_allocations;
+
 static VkDeviceMemory allocate(VkDevice device, VkPhysicalDevice physical,
     VkMemoryRequirements req, VkMemoryPropertyFlags flags)
 {
@@ -40,6 +45,7 @@ static VkDeviceMemory allocate(VkDevice device, VkPhysicalDevice physical,
         if (!(req.memoryTypeBits & (1u << i)) ||
             (memory.memoryTypes[i].propertyFlags & flags) != flags) continue;
         VkDeviceMemory handle;
+        CHECK(++made_allocations <= scene_allocations);
         VK(vkAllocateMemory(device, &(VkMemoryAllocateInfo){
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize = req.size, .memoryTypeIndex = i,
@@ -168,6 +174,10 @@ int main(int argc, char **argv)
     const int dual_push = !strcmp(mode, "dual-push");
     const int mixed_push = !strcmp(mode, "mixed-push");
     const int secondary_push = secondary_stale_push || mixed_push || !strcmp(mode, "secondary-repush");
+    /* push-incomplete and secondary-stale-push draw without a complete push on
+     * purpose and expect the driver to refuse the submission. That is invalid
+     * usage (VUID-vkCmdDraw-None-08601): robustness checks, never native
+     * evidence for a row. */
     const int push_incomplete = secondary_stale_push || !strcmp(mode, "push-incomplete");
     const int push_constants = depth_push || dual_push || secondary_push || push_incomplete || !strcmp(mode, "push-constants");
     const int uniform = depth_uniform || mixed_push || vertex_uniform || template_uniform || !strcmp(mode, "uniform");
@@ -209,8 +219,29 @@ int main(int argc, char **argv)
     if (tiny_static) viewport.width = FLT_TRUE_MIN;
     if (tiny_dynamic) viewport.height = FLT_TRUE_MIN;
     const VkRect2D scissor = {{x_origin+3,y_origin+4},{22,14}};
+    /* For controls with a deliberately broken driver: OSVGPU_TEST_ICD names a
+     * DLL the loader then uses alone (VK_LUNARG_direct_driver_loading). A
+     * process that runs elevated ignores VK_DRIVER_FILES. */
+    const char *test_icd = getenv("OSVGPU_TEST_ICD");
+    VkDirectDriverLoadingInfoLUNARG test_driver = {
+        .sType = VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_INFO_LUNARG};
+    const VkDirectDriverLoadingListLUNARG test_drivers = {
+        .sType = VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG,
+        .mode = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG,
+        .driverCount = 1, .pDrivers = &test_driver};
+    const char *const test_extension = VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME;
+    if (test_icd) {
+        const HMODULE module = LoadLibraryA(test_icd);
+        CHECK(module);
+        const FARPROC entry = GetProcAddress(module, "vk_icdGetInstanceProcAddr");
+        CHECK(entry);
+        memcpy(&test_driver.pfnGetInstanceProcAddr, &entry, sizeof(entry));
+        printf("test ICD %s\n", test_icd);
+    }
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pNext = test_icd ? &test_drivers : NULL,
+        .enabledExtensionCount = test_icd ? 1 : 0, .ppEnabledExtensionNames = &test_extension,
         .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .apiVersion = VK_API_VERSION_1_0}}, NULL, &instance));
     VkPhysicalDevice physical;
@@ -242,18 +273,30 @@ int main(int argc, char **argv)
     CHECK(limits->lineWidthRange[0] == 1 && limits->lineWidthRange[1] == 1 &&
         limits->lineWidthGranularity == 0);
     CHECK(limits->subPixelPrecisionBits == 4 && limits->viewportSubPixelBits == 4);
-    CHECK(limits->maxMemoryAllocationCount >= 2 && limits->minMemoryMapAlignment == 64 &&
+    /* Colour image and readback share one allocation, and the vertices have one.
+     * D16, a separate index buffer and the uniform buffer add one each. */
+    scene_allocations = 2u + (depth ? 1u : 0u) + (indexed && !shared_index ? 1u : 0u) +
+        (uniform ? 1u : 0u);
+    printf("scene allocations=%u maxMemoryAllocationCount=%u\n", scene_allocations,
+        limits->maxMemoryAllocationCount);
+    CHECK(limits->maxMemoryAllocationCount >= scene_allocations && limits->minMemoryMapAlignment == 64 &&
         limits->bufferImageGranularity == 1 && limits->nonCoherentAtomSize == 1 &&
         limits->discreteQueuePriorities == 1);
     CHECK(limits->optimalBufferCopyOffsetAlignment == 4 &&
         limits->optimalBufferCopyRowPitchAlignment == 4);
     CHECK(limits->maxBoundDescriptorSets <= 1 && (!mixed_compute || limits->maxBoundDescriptorSets == 1));
     CHECK(limits->maxPushConstantsSize == (limits->maxUniformBufferRange ? 128u : 0u));
+    /* The push ranges below end at byte 32. */
+    if (push_constants) {
+        printf("maxPushConstantsSize=%u\n", limits->maxPushConstantsSize);
+        CHECK(limits->maxPushConstantsSize >= 32);
+    }
     if (!mixed_compute)
         CHECK(limits->maxBoundDescriptorSets == (limits->maxUniformBufferRange ? 1u : 0u));
     if (uniform) CHECK(limits->maxUniformBufferRange == 65536 &&
         limits->minUniformBufferOffsetAlignment == 256 &&
-        limits->maxPerStageDescriptorUniformBuffers == 1);
+        limits->maxPerStageDescriptorUniformBuffers == 1 &&
+        limits->maxDescriptorSetUniformBuffers >= 1);
     if (mixed_compute) {
         const uint32_t local_x = limits->maxComputeWorkGroupInvocations;
         CHECK((local_x == 1 || local_x == 2) &&
@@ -359,7 +402,10 @@ int main(int argc, char **argv)
         const VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         CHECK(limits->framebufferDepthSampleCounts == VK_SAMPLE_COUNT_1_BIT);
         vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &format_info);
-        CHECK(format_info.optimalTilingFeatures == VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT &&
+        /* The driver may also report the D16 clear path, TRANSFER_DST. */
+        CHECK((format_info.optimalTilingFeatures & ~(VkFormatFeatureFlags)
+                VK_FORMAT_FEATURE_TRANSFER_DST_BIT) ==
+                VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT &&
             !format_info.linearTilingFeatures && !format_info.bufferFeatures);
         VK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_D16_UNORM,
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, depth_usage, 0, &image_info));
@@ -977,6 +1023,7 @@ release_fence:
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, shared_memory, NULL);
+    CHECK(made_allocations == scene_allocations);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     return 0;
