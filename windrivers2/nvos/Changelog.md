@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_debug_marker native (c04)
+
+Code commit `18cfe187`. The ICD implements VK_EXT_debug_marker, offered when the instance enables VK_EXT_debug_report: object names and tags copied from the device allocator and released when the object is destroyed, and begin, end and insert markers recorded from the command-pool allocator. Independent review approved native passes on combined signed trial driver 2026.11.28.14029 on round child c04. The five commands change from native pass for unsupported dispatch to native pass, and the extension rises from unassessed. See evidence.html#vulkan-debug-marker-native-18cfe187.
+
 ## Vulkan · VK_EXT_validation_cache native (c04)
 
 Code commit `7c4a036b`. The ICD implements VK_EXT_validation_cache on every adapter: create, destroy, merge and get-data over a versioned header and sorted module digests, and shader modules and pipeline stages that name a cache record the accepted module. Independent review approved native passes on combined signed trial driver 2026.11.28.14029 on round child c04. The four commands rise from native pass for unsupported dispatch to native pass, and the extension from unassessed. See evidence.html#vulkan-validation-cache-native-7c4a036b.
