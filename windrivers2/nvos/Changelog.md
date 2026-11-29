@@ -1,3 +1,7 @@
+## Vulkan · tessellation state ignored on vertex/fragment pipelines (no row change)
+
+Code commit `62757f2d`. Graphics pipeline creation now ignores pTessellationState when no tessellation stage is present, as the CTS helper supplies one. No stock fixture or native runner passes a non-null pTessellationState, so the runs show no regression only. No checklist row changes. See evidence.html#merge-f02-34-62757f2d.
+
 ## Vulkan · large linear image backing (signed 14031, no row change)
 
 Code commit `e178bf8c`. Behind the default-off switch OSVGPU_INTERNAL_LARGE_IMAGE_BACKING, the miniport admits up to 64 MiB of buffer-style backing for linear transfer images (third-word bit 2, allocated to F02-26) and the ICD lets linear 2D transfer images use it; without the capability the 16 MiB image limit stays. Tester T2's signed trial 2026.11.28.14031 on c02 uploaded, read back and copied a 4096x4096 RGBA8 image through the installed ICD. No checklist row changes. See evidence.html#merge-f02-26-e178bf8c.
