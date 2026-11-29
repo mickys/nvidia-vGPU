@@ -2913,9 +2913,11 @@ void mainCRTStartup(void)
         (OSVGPU_INTERNAL_D16_READBACK && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
             OSVGPU_UMD_FEATURE2_D16_READBACK : 0u));
     CHECK(sizeof(info) == 28u && info.size == sizeof(info));
-    CHECK(info.features3 ==
-        (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
-            OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP : 0u));
+    const uint32_t timestamp = OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
+        OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP : 0u;
+    const uint32_t isolated = OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+        OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE : 0;
+    CHECK(info.features3 == (timestamp | (isolated)));
     /* Both forms of the record, through the same query. The buffer is larger
      * than either, so bytes past the form returned must stay untouched. */
     static const struct { UINT asked, written; } forms[] = {

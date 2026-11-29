@@ -375,6 +375,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
     bool spirv_compute_subgroup;
+    bool isolated_general_compute;
     bool d16_upload, d16_readback;
     bool occlusion;
     bool timestamp; // OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP
@@ -1120,7 +1121,9 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         request.pPrivateDriverData = &bind;
         request.PrivateDriverDataSize = sizeof(bind);
         // A previous miniport or unbound device retains its pinned compute path.
-        [[maybe_unused]] const NTSTATUS binding = calls.escape(&request);
+        const NTSTATUS binding = calls.escape(&request);
+        state.isolated_general_compute = binding == STATUS_SUCCESS &&
+            (info.features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE) != 0;
     }
 
     context = {};

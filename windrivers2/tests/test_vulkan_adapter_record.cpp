@@ -138,6 +138,50 @@ void run(UINT bytes, bool usable)
         copy_commands2, timestamp_bits, calibrated, usable ? device_result : 0);
 }
 
+bool isolated_bit, binding_accepted;
+
+NTSTATUS APIENTRY query_isolated(const D3DKMT_QUERYADAPTERINFO *args)
+{
+    const NTSTATUS status = osvgpu_fake_kmt::query_adapter(args);
+    if (status != STATUS_SUCCESS) return status;
+    auto *reply = static_cast<osvgpu_umd_adapter_info *>(args->pPrivateDriverData);
+    reply->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE;
+    if (reply->size == sizeof(*reply) && isolated_bit)
+        reply->features3 |= OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY bind_isolated(const D3DKMT_ESCAPE *args)
+{
+    CHECK(args && args->hDevice && args->PrivateDriverDataSize == sizeof(osvgpu_escape_packet));
+    const auto *packet = static_cast<const osvgpu_escape_packet *>(args->pPrivateDriverData);
+    CHECK(packet->operation == OSVGPU_ESCAPE_BIND_COMPUTE_PROCESS);
+    return binding_accepted ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
+void check_isolated()
+{
+    auto calls = fixture_wddm_calls;
+    calls.query_adapter = query_isolated;
+    calls.escape = bind_isolated;
+    const LUID luid{1, 0};
+    for (const UINT bytes : {UINT{sizeof(osvgpu_umd_adapter_info)}, UINT{OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES}}) {
+        osvgpu_fake_kmt::miniport_record_bytes = bytes;
+        record_bytes = bytes;
+        for (const bool bit : {false, true}) {
+            isolated_bit = bit;
+            for (const bool accepted : {false, true}) {
+                binding_accepted = accepted;
+                osvgpu_wddm_probe_state state{};
+                D3DKMT_CREATECONTEXT context{};
+                CHECK(osvgpu_open_wddm_transfer_queue(luid, state, context, calls) == STATUS_SUCCESS);
+                CHECK(state.isolated_general_compute == (bit && accepted && bytes == sizeof(osvgpu_umd_adapter_info)));
+                CHECK(osvgpu_cleanup_wddm_probe(state, calls) == STATUS_SUCCESS);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -153,6 +197,7 @@ int main()
     run(OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES, true);
     for (const UINT unknown : {20u, 26u, 32u}) run(unknown, false);
     run(sizeof(osvgpu_umd_adapter_info), true);
+    check_isolated();
     std::printf("RESULT %s: checks=%u failures=%u\n", failures ? "fail" : "pass",
         checks, failures);
     return failures ? 1 : 0;
