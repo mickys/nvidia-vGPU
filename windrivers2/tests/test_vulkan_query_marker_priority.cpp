@@ -104,6 +104,8 @@ bool check(const char *command, bool ok, const char *what, int line)
 void section(const char *name) { say("section=%s\n", name); }
 
 constexpr const char *copy_name = "vkCmdCopyQueryPoolResults";
+// Host reads, which is where results of unavailable queries are checked.
+constexpr const char *get_name = "vkGetQueryPoolResults";
 constexpr const char *marker_name = "vkCmdWriteBufferMarkerAMD";
 constexpr const char *priority_name = "vkSetDeviceMemoryPriorityEXT";
 constexpr const char *nv_name = "vkGetPhysicalDeviceExternalImageFormatPropertiesNV";
@@ -271,8 +273,19 @@ VkResult try_create_device(const Instance &instance, const Names &extensions,
     X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
     X(CmdBeginRenderPass) X(CmdEndRenderPass)
 
+// Executed resource gates, over the whole run.
+unsigned gated_binds, gated_images;
+size_t peak_allocations;
+
 struct Device {
     VkDevice handle = VK_NULL_HANDLE;
+    // What the allocation, bind and image gates below read.
+    uint32_t max_allocations = 0;
+    struct Allocation { VkDeviceSize size; uint32_t type; };
+    std::map<VkDeviceMemory, Allocation> allocations; // live
+    VkPhysicalDeviceMemoryProperties memory{};
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    PFN_vkGetPhysicalDeviceImageFormatProperties image_format = nullptr;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -370,6 +383,17 @@ Device open_device(const Instance &instance, const Names &extensions,
     NEED("setup", created == VK_SUCCESS && device.handle);
     IGET(instance, GetDeviceProcAddr);
     device.proc = GetDeviceProcAddr;
+    IGET(instance, GetPhysicalDeviceProperties);
+    IGET(instance, GetPhysicalDeviceMemoryProperties);
+    IGET(instance, GetPhysicalDeviceImageFormatProperties);
+    NEED("setup", GetPhysicalDeviceProperties && GetPhysicalDeviceMemoryProperties &&
+        GetPhysicalDeviceImageFormatProperties);
+    VkPhysicalDeviceProperties properties{};
+    GetPhysicalDeviceProperties(instance.physical, &properties);
+    device.max_allocations = properties.limits.maxMemoryAllocationCount;
+    GetPhysicalDeviceMemoryProperties(instance.physical, &device.memory);
+    device.physical = instance.physical;
+    device.image_format = GetPhysicalDeviceImageFormatProperties;
 #define LOAD(name) device.name = cast<PFN_vk##name>(GetDeviceProcAddr(device.handle, "vk" #name)); \
     NEED("vk" #name, device.name);
     DEVICE_FUNCTIONS(LOAD)
@@ -399,14 +423,103 @@ void close_device(Device &device)
     device.handle = VK_NULL_HANDLE;
 }
 
-VkDeviceMemory allocate_memory(Device &device, VkDeviceSize size,
+// The first memory type that "bits" (memoryTypeBits of what will be bound)
+// allows and that is host-visible and host-coherent: the runner maps its memory
+// and writes and reads it without flushes or invalidations.
+uint32_t memory_type(const Device &device, uint32_t bits)
+{
+    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = 0;
+    while (type < device.memory.memoryTypeCount && (!(bits & (1u << type)) ||
+        (device.memory.memoryTypes[type].propertyFlags & wanted) != wanted))
+        ++type;
+    NEED("setup", type < device.memory.memoryTypeCount);
+    NEED("setup", (bits & (1u << type)) &&
+        (device.memory.memoryTypes[type].propertyFlags & wanted) == wanted);
+    return type;
+}
+
+VkDeviceMemory allocate_memory(Device &device, VkDeviceSize size, uint32_t type_bits,
     const void *chain = nullptr)
 {
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, chain};
     info.allocationSize = size;
+    info.memoryTypeIndex = memory_type(device, type_bits);
     VkDeviceMemory out = VK_NULL_HANDLE;
+    NEED("setup", device.allocations.size() < device.max_allocations);
     NEED("setup", device.AllocateMemory(device.handle, &info, nullptr, &out) ==
         VK_SUCCESS && out);
+    device.allocations[out] = {size, info.memoryTypeIndex};
+    peak_allocations = std::max(peak_allocations, device.allocations.size());
+    return out;
+}
+
+void free_memory(Device &device, VkDeviceMemory memory)
+{
+    device.FreeMemory(device.handle, memory, nullptr);
+    device.allocations.erase(memory);
+}
+
+// What a bind relies on: the requirements allow the allocation's memory type,
+// the offset is aligned and the required size fits in the allocation.
+void need_bindable(Device &device, const VkMemoryRequirements &requirements,
+    VkDeviceMemory memory, VkDeviceSize offset)
+{
+    const auto found = device.allocations.find(memory);
+    NEED("setup", found != device.allocations.end());
+    NEED("setup", (requirements.memoryTypeBits & (1u << found->second.type)) &&
+        requirements.alignment && offset % requirements.alignment == 0 &&
+        offset <= found->second.size &&
+        requirements.size <= found->second.size - offset);
+    ++gated_binds;
+}
+
+uint32_t buffer_type_bits(Device &device, VkBuffer buffer)
+{
+    VkMemoryRequirements requirements{};
+    device.GetBufferMemoryRequirements(device.handle, buffer, &requirements);
+    return requirements.memoryTypeBits;
+}
+
+void bind_buffer(Device &device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+{
+    VkMemoryRequirements requirements{};
+    device.GetBufferMemoryRequirements(device.handle, buffer, &requirements);
+    need_bindable(device, requirements, memory, offset);
+    NEED("setup", device.BindBufferMemory(device.handle, buffer, memory, offset) ==
+        VK_SUCCESS);
+}
+
+void bind_image(Device &device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset)
+{
+    VkMemoryRequirements requirements{};
+    device.GetImageMemoryRequirements(device.handle, image, &requirements);
+    need_bindable(device, requirements, memory, offset);
+    NEED("setup", device.BindImageMemory(device.handle, image, memory, offset) ==
+        VK_SUCCESS);
+}
+
+// The format properties of the exact tuple, before the image is created, and the
+// resource size after.
+VkImage make_image(Device &device, const VkImageCreateInfo &info)
+{
+    VkImageFormatProperties properties{};
+    NEED("setup", device.image_format(device.physical, info.format, info.imageType,
+        info.tiling, info.usage, info.flags, &properties) == VK_SUCCESS);
+    NEED("setup", info.extent.width <= properties.maxExtent.width &&
+        info.extent.height <= properties.maxExtent.height &&
+        info.extent.depth <= properties.maxExtent.depth &&
+        info.mipLevels <= properties.maxMipLevels &&
+        info.arrayLayers <= properties.maxArrayLayers &&
+        (properties.sampleCounts & info.samples));
+    VkImage out = VK_NULL_HANDLE;
+    NEED("setup", device.CreateImage(device.handle, &info, nullptr, &out) == VK_SUCCESS &&
+        out);
+    VkMemoryRequirements requirements{};
+    device.GetImageMemoryRequirements(device.handle, out, &requirements);
+    NEED("setup", requirements.size <= properties.maxResourceSize);
+    ++gated_images;
     return out;
 }
 
@@ -443,14 +556,13 @@ HostBuffer host_buffer(Device &device, VkDeviceSize size, VkBufferUsageFlags usa
     VkMemoryRequirements requirements{};
     device.GetBufferMemoryRequirements(device.handle, out.handle, &requirements);
     out.memory_size = offset + requirements.size + 4096;
-    out.memory = allocate_memory(device, out.memory_size);
+    out.memory = allocate_memory(device, out.memory_size, requirements.memoryTypeBits);
     void *mapped = nullptr;
     NEED("setup", device.MapMemory(device.handle, out.memory, 0, VK_WHOLE_SIZE, 0,
         &mapped) == VK_SUCCESS);
     out.whole = static_cast<unsigned char *>(mapped);
     std::memset(out.whole, guard_byte, out.memory_size);
-    NEED("setup", device.BindBufferMemory(device.handle, out.handle, out.memory,
-        offset) == VK_SUCCESS);
+    bind_buffer(device, out.handle, out.memory, offset);
     out.data = out.whole + offset;
     return out;
 }
@@ -467,7 +579,7 @@ void destroy_buffer(Device &device, HostBuffer &buffer)
 {
     device.UnmapMemory(device.handle, buffer.memory);
     device.DestroyBuffer(device.handle, buffer.handle, nullptr);
-    device.FreeMemory(device.handle, buffer.memory, nullptr);
+    free_memory(device, buffer.memory);
 }
 
 using Bytes = std::vector<unsigned char>;
@@ -965,11 +1077,11 @@ Pass make_pass(Device &device)
     image.mipLevels = image.arrayLayers = 1;
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    NEED("setup", device.CreateImage(device.handle, &image, nullptr, &out.image) == VK_SUCCESS);
+    out.image = make_image(device, image);
     VkMemoryRequirements requirements{};
     device.GetImageMemoryRequirements(device.handle, out.image, &requirements);
-    out.memory = allocate_memory(device, requirements.size);
-    NEED("setup", device.BindImageMemory(device.handle, out.image, out.memory, 0) == VK_SUCCESS);
+    out.memory = allocate_memory(device, requirements.size, requirements.memoryTypeBits);
+    bind_image(device, out.image, out.memory, 0);
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view.image = out.image;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1031,7 +1143,7 @@ void destroy_pass(Device &device, Pass &pass)
     device.DestroyRenderPass(device.handle, pass.pass, nullptr);
     device.DestroyImageView(device.handle, pass.view, nullptr);
     device.DestroyImage(device.handle, pass.image, nullptr);
-    device.FreeMemory(device.handle, pass.memory, nullptr);
+    free_memory(device, pass.memory);
 }
 
 void marker_render_pass_checks(Device &device)
@@ -1124,10 +1236,71 @@ void end_queries(Device &device, VkCommandBuffer cb, VkQueryPool pool,
     }
 }
 
+// The strides tried for one range and flag combination. A single result has no
+// distance to the next one, so without an availability word any multiple of the
+// element is valid.
+std::vector<VkDeviceSize> query_strides(uint32_t count, VkQueryResultFlags flags)
+{
+    const size_t element = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+    const size_t query_bytes = element *
+        ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1);
+    if (count == 1 && !(flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT))
+        return {0, element, query_bytes + element, 256};
+    return {query_bytes, query_bytes + element, query_bytes + 3 * element, 256};
+}
+
+// Every range, flag combination, stride and offset through vkGetQueryPoolResults,
+// for ranges that name a query no command has made available. That is valid on
+// the host. A GPU copy may name only available queries
+// (VUID-vkCmdCopyQueryPoolResults-None-08752), so these never reach it.
+void query_host_matrix(Device &device, VkQueryPool pool,
+    const std::vector<bool> &available, VkQueryResultFlags usable, const char *label)
+{
+    const uint32_t size = static_cast<uint32_t>(available.size());
+    const Bytes poison(page, 0xa5);
+    unsigned cases = 0, wrong = 0;
+    for (VkQueryResultFlags flags = 0; flags < 16; ++flags) {
+        if (flags & ~usable) continue;
+        // A wait for a query that nothing ends would never finish.
+        if (flags & VK_QUERY_RESULT_WAIT_BIT) continue;
+        const size_t element = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+        const size_t query_bytes = element *
+            ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1);
+        for (uint32_t first = 0; first < size; ++first)
+        for (uint32_t count = 1; count <= size - first; ++count) {
+            bool all = true;
+            for (uint32_t i = 0; i < count; ++i) all = all && available[first + i];
+            if (all) continue;
+            for (VkDeviceSize stride : query_strides(count, flags)) {
+                const size_t needed = static_cast<size_t>(stride) * (count - 1) + query_bytes;
+                for (size_t at : {size_t(0), element, size_t(page) - needed}) {
+                    Bytes expected = poison, host = poison;
+                    expect_results(expected, at, available, first, count, stride, flags);
+                    const VkResult result = device.GetQueryPoolResults(device.handle, pool,
+                        first, count, page - at, host.data() + at,
+                        count == 1 ? 256 : stride, flags);
+                    const bool ok = result == VK_NOT_READY && host == expected;
+                    ++cases;
+                    if (!ok && wrong++ < 8)
+                        say("%s first=%u count=%u stride=%llu offset=%u flags=0x%x result=%d\n",
+                            label, first, count, static_cast<unsigned long long>(stride),
+                            static_cast<unsigned>(at), static_cast<unsigned>(flags), result);
+                    CHECK(get_name, ok);
+                }
+            }
+        }
+    }
+    say("%s cases=%u mismatches=%u\n", label, cases, wrong);
+}
+
+// Every range, flag combination, stride and offset of vkCmdCopyQueryPoolResults
+// on a pool whose queries have all been made available by earlier, completed
+// submissions.
 void query_copy_matrix(Device &device, QueryBuffers &buffers, VkQueryPool pool,
     const std::vector<bool> &available, VkQueryResultFlags usable, const char *label)
 {
     const uint32_t size = static_cast<uint32_t>(available.size());
+    for (uint32_t i = 0; i < size; ++i) NEED("setup", available[i]);
     const Bytes poison(page, 0xa5);
     unsigned cases = 0, wrong = 0;
     for (VkQueryResultFlags flags = 0; flags < 16; ++flags) {
@@ -1137,18 +1310,7 @@ void query_copy_matrix(Device &device, QueryBuffers &buffers, VkQueryPool pool,
             ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1);
         for (uint32_t first = 0; first < size; ++first)
         for (uint32_t count = 1; count <= size - first; ++count) {
-            // A wait for a query that nothing ends would never finish.
-            bool all = true;
-            for (uint32_t i = 0; i < count; ++i) all = all && available[first + i];
-            if ((flags & VK_QUERY_RESULT_WAIT_BIT) && !all) continue;
-            // A single result has no distance to the next one, so without an
-            // availability word any multiple of the element is valid.
-            std::vector<VkDeviceSize> strides;
-            if (count == 1 && !(flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT))
-                strides = {0, element, query_bytes + element, 256};
-            else strides = {query_bytes, query_bytes + element,
-                query_bytes + 3 * element, 256};
-            for (VkDeviceSize stride : strides) {
+            for (VkDeviceSize stride : query_strides(count, flags)) {
                 const size_t needed = static_cast<size_t>(stride) * (count - 1) + query_bytes;
                 // At the start, one element in, and flush with the end.
                 for (size_t at : {size_t(0), element, size_t(page) - needed}) {
@@ -1170,8 +1332,7 @@ void query_copy_matrix(Device &device, QueryBuffers &buffers, VkQueryPool pool,
                     const VkResult result = device.GetQueryPoolResults(device.handle, pool,
                         first, count, page - at, host.data() + at,
                         count == 1 ? 256 : stride, flags);
-                    const bool same = result == (all ? VK_SUCCESS : VK_NOT_READY) &&
-                        host == expected;
+                    const bool same = result == VK_SUCCESS && host == expected;
                     ++cases;
                     if ((!ok || !same) && wrong++ < 8)
                         say("%s first=%u count=%u stride=%llu offset=%u flags=0x%x copy=%d host=%d\n",
@@ -1216,23 +1377,31 @@ void query_copy_checks(Device &device)
         device.CmdResetQueryPool(cb, pool, 0, 5);
         end_queries(device, cb, pool, {0, 1, 2, 4});
     }, "vkCmdEndQuery");
-    query_copy_matrix(device, buffers, pool, {true, true, true, false, true}, 15,
+    // Query 3 is unavailable: its ranges are read from the host.
+    query_host_matrix(device, pool, {true, true, true, false, true}, 15,
+        "occlusion-unavailable-host-matrix");
+    // With it ended too, every range can be copied.
+    device.run([&](VkCommandBuffer cb) { end_queries(device, cb, pool, {3}); },
+        "vkCmdEndQuery");
+    query_copy_matrix(device, buffers, pool, {true, true, true, true, true}, 15,
         "occlusion-copy-matrix");
-    // Timestamp queries never become available; PARTIAL is invalid for them.
+    // Timestamp queries never become available on this driver, so they cannot
+    // be copied by the GPU at all; PARTIAL is invalid for them.
     VkQueryPool timestamps = make_pool(device, VK_QUERY_TYPE_TIMESTAMP, 3);
     device.run([&](VkCommandBuffer cb) {
         device.CmdResetQueryPool(cb, timestamps, 0, 3);
     }, "vkCmdResetQueryPool");
-    query_copy_matrix(device, buffers, timestamps, {false, false, false},
+    query_host_matrix(device, timestamps, {false, false, false},
         15 & ~(VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WAIT_BIT),
-        "timestamp-copy-matrix");
+        "timestamp-unavailable-host-matrix");
 
     section("query-copy-order");
     const VkQueryResultFlags wide = VK_QUERY_RESULT_64_BIT |
         VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
-    // One command buffer: the copy sees the reset and the queries ended before
-    // it without a barrier, comes after an earlier GPU write of the same bytes
-    // and before a later GPU read of them.
+    // One command buffer: the copies see the reset and the queries ended before
+    // them without a barrier, come after an earlier GPU write of the same bytes
+    // and before a later GPU read of them. They name only queries 0 and 2,
+    // ended earlier in this command buffer, and wait for them.
     fill(buffers.target, 0xee);
     fill(buffers.readback, 0x11);
     VkCommandBuffer ordered = device.record([&](VkCommandBuffer cb) {
@@ -1240,8 +1409,10 @@ void query_copy_checks(Device &device)
         device.barrier(cb);
         device.CmdResetQueryPool(cb, pool, 0, 5);
         end_queries(device, cb, pool, {0, 2});
-        device.CmdCopyQueryPoolResults(cb, pool, 0, 4, buffers.target.handle, 64, 32, wide);
-        // These are ended later: the copy above must not see them.
+        for (uint32_t query : {0u, 2u})
+            device.CmdCopyQueryPoolResults(cb, pool, query, 1, buffers.target.handle,
+                64 + 32 * query, 32, wide | VK_QUERY_RESULT_WAIT_BIT);
+        // These are ended later; the copies after this submission read them.
         end_queries(device, cb, pool, {1, 3});
         device.barrier(cb);
         device.copy(cb, buffers.target.handle, buffers.readback.handle, page);
@@ -1249,7 +1420,8 @@ void query_copy_checks(Device &device)
     }, copy_name);
     CHECK(copy_name, equals(buffers.target, Bytes(page, 0xee))); // recording writes nothing
     Bytes expected = original;
-    expect_results(expected, 64, {true, false, true, false}, 0, 4, 32, wide);
+    for (uint32_t query : {0u, 2u})
+        expect_results(expected, 64 + 32 * query, {true}, 0, 1, 32, wide);
     for (int round = 0; round < 2; ++round) {
         fill(buffers.target, 0xee);
         fill(buffers.readback, 0x11);
@@ -1268,13 +1440,22 @@ void query_copy_checks(Device &device)
     }, copy_name);
     CHECK(copy_name, equals(buffers.target, original) && equals(buffers.readback, original));
 
-    // Across submissions and batches: unavailable before the query ends in
-    // submission order, available after.
-    device.run([&](VkCommandBuffer cb) { device.CmdResetQueryPool(cb, pool, 0, 5); },
-        "vkCmdResetQueryPool");
+    // Across submissions and batches: a query ended by an earlier submission is
+    // copied in the batch before the one that ends query 3, and query 3 in the
+    // batch after it. Before that, the host sees query 3 as unavailable.
+    device.run([&](VkCommandBuffer cb) {
+        device.CmdResetQueryPool(cb, pool, 0, 5);
+        end_queries(device, cb, pool, {0});
+    }, "vkCmdEndQuery");
+    {
+        Bytes host(page, 0xa5), seen(page, 0xa5);
+        expect_results(seen, 0, {true, false, false, false}, 0, 4, 16, wide);
+        CHECK(get_name, device.GetQueryPoolResults(device.handle, pool, 0, 4, page,
+            host.data(), 16, wide) == VK_NOT_READY && host == seen);
+    }
     put(buffers.target, original);
     VkCommandBuffer before = device.record([&](VkCommandBuffer cb) {
-        device.CmdCopyQueryPoolResults(cb, pool, 3, 1, buffers.target.handle, 0, 16, wide);
+        device.CmdCopyQueryPoolResults(cb, pool, 0, 1, buffers.target.handle, 0, 16, wide);
     }, copy_name);
     VkCommandBuffer ends = device.record([&](VkCommandBuffer cb) {
         end_queries(device, cb, pool, {3});
@@ -1296,7 +1477,7 @@ void query_copy_checks(Device &device)
             VK_SUCCESS);
         device.wait(copy_name);
         Bytes seen = original;
-        expect_results(seen, 0, {false}, 0, 1, 16, wide);
+        expect_results(seen, 0, {true}, 0, 1, 16, wide);
         expect_results(seen, 16, {true}, 0, 1, 16, wide);
         CHECK(copy_name, equals(buffers.target, seen));
     }
@@ -1333,6 +1514,21 @@ void query_copy_checks(Device &device)
             end_queries(device, cb, large, {i});
             ready[i] = true;
         }
+    }, "vkCmdEndQuery");
+    {
+        Bytes host(page, 0xa5), seen(page, 0xa5);
+        expect_results(seen, 0, ready, 0, many, 8, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        CHECK(get_name, device.GetQueryPoolResults(device.handle, large, 0, many, page,
+            host.data(), 8, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_NOT_READY &&
+            host == seen);
+    }
+    device.run([&](VkCommandBuffer cb) {
+        for (uint32_t i = 0; i < many; ++i)
+            if (!ready[i]) end_queries(device, cb, large, {i});
+    }, "vkCmdEndQuery");
+    ready.assign(many, true);
+    put(buffers.target, original);
+    device.run([&](VkCommandBuffer cb) {
         device.CmdCopyQueryPoolResults(cb, large, 0, many, buffers.target.handle, 0, 8,
             VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
         device.barrier(cb);
@@ -1432,14 +1628,8 @@ struct Shared {
 };
 constexpr VkDeviceSize part = 65536;
 
-void bind_shared(Device &device, Shared &shared)
+VkImageCreateInfo shared_image_info()
 {
-    shared.first = make_buffer(device, page, both);
-    shared.second = make_buffer(device, page, both);
-    NEED("setup", device.BindBufferMemory(device.handle, shared.first, shared.memory, 0) ==
-        VK_SUCCESS);
-    NEED("setup", device.BindBufferMemory(device.handle, shared.second, shared.memory,
-        part) == VK_SUCCESS);
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image.imageType = VK_IMAGE_TYPE_2D;
     image.format = VK_FORMAT_R8_UNORM;
@@ -1448,10 +1638,32 @@ void bind_shared(Device &device, Shared &shared)
     image.mipLevels = image.arrayLayers = 1;
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    NEED("setup", device.CreateImage(device.handle, &image, nullptr, &shared.image) ==
-        VK_SUCCESS);
-    NEED("setup", device.BindImageMemory(device.handle, shared.image, shared.memory,
-        2 * part) == VK_SUCCESS);
+    return image;
+}
+
+// The memory types that everything bind_shared binds allows.
+uint32_t shared_type_bits(Device &device)
+{
+    const VkBuffer buffer = make_buffer(device, page, both);
+    uint32_t bits = buffer_type_bits(device, buffer);
+    device.DestroyBuffer(device.handle, buffer, nullptr);
+    const VkImage image = make_image(device, shared_image_info());
+    VkMemoryRequirements requirements{};
+    device.GetImageMemoryRequirements(device.handle, image, &requirements);
+    bits &= requirements.memoryTypeBits;
+    device.DestroyImage(device.handle, image, nullptr);
+    return bits;
+}
+
+void bind_shared(Device &device, Shared &shared)
+{
+    shared.first = make_buffer(device, page, both);
+    shared.second = make_buffer(device, page, both);
+    bind_buffer(device, shared.first, shared.memory, 0);
+    bind_buffer(device, shared.second, shared.memory, part);
+    const VkImageCreateInfo image = shared_image_info();
+    shared.image = make_image(device, image);
+    bind_image(device, shared.image, shared.memory, 2 * part);
 }
 
 void destroy_shared(Device &device, Shared &shared)
@@ -1459,7 +1671,7 @@ void destroy_shared(Device &device, Shared &shared)
     device.DestroyImage(device.handle, shared.image, nullptr);
     device.DestroyBuffer(device.handle, shared.second, nullptr);
     device.DestroyBuffer(device.handle, shared.first, nullptr);
-    device.FreeMemory(device.handle, shared.memory, nullptr);
+    free_memory(device, shared.memory);
 }
 
 // The R8 image needs VK_KHR_maintenance1 on this driver.
@@ -1495,7 +1707,7 @@ void memory_priority_checks(const Instance &instance)
             VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT, &tail, level.value};
         LayerPrivate head{layer_private_stype, &info, 3};
         Shared shared;
-        shared.memory = allocate_memory(device, 3 * part,
+        shared.memory = allocate_memory(device, 3 * part, shared_type_bits(device),
             level.given ? static_cast<const void *>(&head) : nullptr);
         CHECK(priority_name, os_priorities(device, shared.memory).empty());
         bind_shared(device, shared);
@@ -1513,7 +1725,7 @@ void memory_priority_checks(const Instance &instance)
         VkMemoryPriorityAllocateInfoEXT info{
             VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT, nullptr, 0.1f};
         Shared shared;
-        shared.memory = allocate_memory(device, 3 * part, &info);
+        shared.memory = allocate_memory(device, 3 * part, shared_type_bits(device), &info);
         bind_shared(device, shared);
         const auto between = [](const std::vector<uint32_t> &v) {
             return v.size() == 3 && v[0] > wddm_minimum && v[0] < wddm_low &&
@@ -1528,8 +1740,8 @@ void memory_priority_checks(const Instance &instance)
     // vkSetDeviceMemoryPriorityEXT changes every allocation of one memory and
     // no other one.
     Shared shared, other;
-    shared.memory = allocate_memory(device, 3 * part);
-    other.memory = allocate_memory(device, 3 * part);
+    shared.memory = allocate_memory(device, 3 * part, shared_type_bits(device));
+    other.memory = allocate_memory(device, 3 * part, shared_type_bits(device));
     bind_shared(device, shared);
     bind_shared(device, other);
     for (const Level &level : levels) {
@@ -1545,8 +1757,7 @@ void memory_priority_checks(const Instance &instance)
     device.DestroyImage(device.handle, shared.image, nullptr);
     CHECK(priority_name, reaches(device, shared.memory, 2, wddm_high));
     VkBuffer late = make_buffer(device, page, both);
-    NEED("setup", device.BindBufferMemory(device.handle, late, shared.memory, 2 * part) ==
-        VK_SUCCESS);
+    bind_buffer(device, late, shared.memory, 2 * part);
     CHECK(priority_name, reaches(device, shared.memory, 3, wddm_high));
     shared.image = VK_NULL_HANDLE;
     device.DestroyBuffer(device.handle, late, nullptr);
@@ -1556,10 +1767,10 @@ void memory_priority_checks(const Instance &instance)
     // Set before anything is bound; and the memory still carries data.
     HostBuffer source = host_buffer(device, page, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     HostBuffer target = host_buffer(device, page, both);
-    VkDeviceMemory early = allocate_memory(device, page);
-    device.SetDeviceMemoryPriorityEXT(device.handle, early, 0.0f);
     VkBuffer bound = make_buffer(device, page, both);
-    NEED("setup", device.BindBufferMemory(device.handle, bound, early, 0) == VK_SUCCESS);
+    VkDeviceMemory early = allocate_memory(device, page, buffer_type_bits(device, bound));
+    device.SetDeviceMemoryPriorityEXT(device.handle, early, 0.0f);
+    bind_buffer(device, bound, early, 0);
     CHECK(priority_name, reaches(device, early, 1, wddm_minimum));
     const Bytes data = pattern(page, 71);
     put(source, data);
@@ -1576,7 +1787,7 @@ void memory_priority_checks(const Instance &instance)
     CHECK(priority_name, reaches(device, source.memory, 1, wddm_maximum));
     CHECK(priority_name, reaches(device, target.memory, 1, wddm_minimum));
     device.DestroyBuffer(device.handle, bound, nullptr);
-    device.FreeMemory(device.handle, early, nullptr);
+    free_memory(device, early);
     destroy_buffer(device, source);
     destroy_buffer(device, target);
     close_device(device);
@@ -1601,7 +1812,8 @@ void memory_priority_checks(const Instance &instance)
         const unsigned long calls = osvgpu_fake_kmt::priority_sets;
 #endif
         Shared unchanged;
-        unchanged.memory = allocate_memory(without, 3 * part, item.allocation);
+        unchanged.memory = allocate_memory(without, 3 * part, shared_type_bits(without),
+            item.allocation);
         bind_shared(without, unchanged);
         CHECK(priority_name, stays(without, unchanged.memory, 3, wddm_normal));
         report("feature-off", os_priorities(without, unchanged.memory));
@@ -1682,9 +1894,9 @@ void invalid_marker_checks(Device &device, Device &without_extension)
     Recycler recycler;
     VkBuffer old_buffer = make_buffer(device, page, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         &recycler.callbacks);
-    VkDeviceMemory old_memory = allocate_memory(device, page);
-    NEED("setup", device.BindBufferMemory(device.handle, old_buffer, old_memory, 0) ==
-        VK_SUCCESS);
+    VkDeviceMemory old_memory = allocate_memory(device, page,
+        buffer_type_bits(device, old_buffer));
+    bind_buffer(device, old_buffer, old_memory, 0);
     VkCommandBuffer stale = device.record([&](VkCommandBuffer cb) {
         device.CmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, old_buffer, 0, 9);
     }, marker_name);
@@ -1693,9 +1905,9 @@ void invalid_marker_checks(Device &device, Device &without_extension)
     VkBuffer new_buffer = make_buffer(device, page, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         &recycler.callbacks);
     CHECK(marker_name, new_buffer == old_buffer);
-    VkDeviceMemory new_memory = allocate_memory(device, page);
-    NEED("setup", device.BindBufferMemory(device.handle, new_buffer, new_memory, 0) ==
-        VK_SUCCESS);
+    VkDeviceMemory new_memory = allocate_memory(device, page,
+        buffer_type_bits(device, new_buffer));
+    bind_buffer(device, new_buffer, new_memory, 0);
     void *mapped = nullptr;
     NEED("setup", device.MapMemory(device.handle, new_memory, 0, page, 0, &mapped) ==
         VK_SUCCESS);
@@ -1704,8 +1916,8 @@ void invalid_marker_checks(Device &device, Device &without_extension)
     CHECK(marker_name, !std::memcmp(mapped, Bytes(page, 0x77).data(), page));
     device.UnmapMemory(device.handle, new_memory);
     device.DestroyBuffer(device.handle, new_buffer, &recycler.callbacks);
-    device.FreeMemory(device.handle, new_memory, nullptr);
-    device.FreeMemory(device.handle, old_memory, nullptr);
+    free_memory(device, new_memory);
+    free_memory(device, old_memory);
 
     CHECK(marker_name, equals(target, Bytes(page, 0xee)) && equals(odd, Bytes(10, 0xee)) &&
         equals(source, Bytes(page, 0xee)));
@@ -1744,6 +1956,7 @@ void invalid_priority_checks(const Instance &instance)
     Device device = open_device(instance, pageable_extensions, &priority);
     VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     info.allocationSize = page;
+    info.memoryTypeIndex = memory_type(device, ~0u);
     VkDeviceMemory memory = VK_NULL_HANDLE;
     for (float bad : {-0.5f, 1.5f, __builtin_nanf("")}) {
         VkMemoryPriorityAllocateInfoEXT wrong{
@@ -1965,5 +2178,7 @@ int main(int argc, char **argv)
     else if (!std::strcmp(kind, "both")) profile = Profile::both;
     else if (std::strcmp(kind, "transfer-only")) { say("unknown profile %s\n", kind); return 2; }
     run();
+    say("resource-gates binds=%u images=%u peak-live-allocations=%u\n", gated_binds,
+        gated_images, static_cast<unsigned>(peak_allocations));
     finish();
 }
