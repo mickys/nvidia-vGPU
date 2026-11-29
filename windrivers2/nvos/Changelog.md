@@ -1,3 +1,7 @@
+## Vulkan · uniform texel buffer views on the signed trial driver
+
+Code commit `a4ccb425`. On top of sampled images, the ICD, compiler and miniport read uniform texel buffers in the fragment stage: 38 formats report UNIFORM_TEXEL_BUFFER, vkCreateBufferView creates the views and maxTexelBufferElements is 65536. Independent review approved native passes on signed trial 12016; tester T3's signed trial 12029 on the rebased tree passed again with the F03 draw chain. vkCreateBufferView and vkDestroyBufferView rise from blocked and maxTexelBufferElements from unassessed to native pass, on the signed trial driver only. See evidence.html#vulkan-texel-buffer-views-native-a4ccb425.
+
 ## Vulkan · 4x RGBA8 colour MSAA resolve on the signed trial driver (c01)
 
 Code commit `efc7dc7f`. Behind the default-off switch OSVGPU_INTERNAL_RGBA8_MSAA4, the miniport renders 4x RGBA8 colour attachments (third-word bit 5) and resolves them, and the ICD reports framebufferColorSampleCounts 0x5 and implements vkCmdResolveImage and vkCmdResolveImage2KHR for a 4x optimal source and a 1x linear destination. The review held the rows for three limit gates and a signed rerun; the graphics fixer added the gates and its signed trial 14041 passed the installed and direct modes. The two resolve rows rise from blocked and framebufferColorSampleCounts from unassessed to native pass, on the trial driver only. See evidence.html#vulkan-rgba8-msaa4-resolve-native-efc7dc7f.
