@@ -154,6 +154,9 @@ static inline int osvgpu_draw_writes_depth(const struct osvgpu_wddm_draw *draw)
         ((draw->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) && draw->stencil.write_mask);
 }
 /* Kernel-supplied allocation metadata. This is never serialized by the UMD. */
+/* Internal sampled draw metadata. Never accepted in a resource descriptor. */
+#define OSVGPU_DRAW_VOLUME_DEPTH_SHIFT 22u
+#define OSVGPU_DRAW_VOLUME_DEPTH_MASK (0x3ffu << OSVGPU_DRAW_VOLUME_DEPTH_SHIFT)
 struct osvgpu_draw_allocation {
     uint64_t gpu_va, bytes;
     uint32_t flags, width, height, pitch, format;

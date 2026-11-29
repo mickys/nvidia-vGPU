@@ -2064,10 +2064,21 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
         if (a->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
             !OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED)
             return OSVGPU_DRAW_INVALID;
-        if (t->pitch || t->reserved || a->flags == OSVGPU_UMD_RESOURCE_BUFFER || t->width != a->width ||
-            t->height != a->height || t->format != a->format ||
-            osvgpu_texture_header(a, tic))
+        if (t->pitch || a->flags == OSVGPU_UMD_RESOURCE_BUFFER || t->width != a->width ||
+            t->height != a->height || t->format != a->format)
             return OSVGPU_DRAW_INVALID;
+        if (a->flags & (OSVGPU_DRAW_VOLUME_DEPTH_MASK | OSVGPU_UMD_RESOURCE_TILED_ARRAY)) {
+            if (!OSVGPU_INTERNAL_SPIRV_MIP_CHAINS || !OSVGPU_INTERNAL_SPIRV_SPATIAL_TEXTURES ||
+                (t->reserved >> 16) ||
+                osvgpu_spatial_mip_texture_header(a, t->reserved & 255u, t->reserved >> 8, tic))
+                return OSVGPU_DRAW_INVALID;
+        } else if (t->reserved) {
+            if (!OSVGPU_INTERNAL_SPIRV_MIP_CHAINS || (t->reserved >> 16) ||
+                osvgpu_mip_texture_header(a, t->reserved & 255u, t->reserved >> 8, tic))
+                return OSVGPU_DRAW_INVALID;
+        } else if (osvgpu_texture_header(a, tic)) {
+            return OSVGPU_DRAW_INVALID;
+        }
         return OSVGPU_OK;
     }
     const uint32_t texel = t->format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? 1u :
@@ -2122,10 +2133,13 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
 static int sampled_sampler_header(const struct osvgpu_spirv_sampler_binding *b,
     uint32_t tsc[8])
 {
+    const uint32_t mip_filter = b->max_lod >> 12;
+    if (mip_filter > 2 || (mip_filter && !OSVGPU_INTERNAL_SPIRV_MIP_CHAINS))
+        return OSVGPU_DRAW_INVALID;
     const uint32_t address[3] = {b->address_u, b->address_v, b->address_w};
     struct osvgpu_texture_sampler sampler = {
-        .min_linear = b->min_linear, .mag_linear = b->mag_linear, .mip_filter = 0,
-        .min_lod = b->min_lod, .max_lod = b->max_lod, .lod_bias = b->lod_bias,
+        .min_linear = b->min_linear, .mag_linear = b->mag_linear, .mip_filter = mip_filter,
+        .min_lod = b->min_lod, .max_lod = b->max_lod & 4095u, .lod_bias = b->lod_bias,
     };
     uint32_t border = 0, clamped[3];
     for (unsigned i = 0; i < 3; ++i) {

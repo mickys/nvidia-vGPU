@@ -3,6 +3,10 @@ static constexpr VkImageUsageFlags optimal_color_usage =
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 #include "optimal_texel.inc"
 
+static constexpr uint32_t optimal_2d_mip_levels = 12;
+static constexpr uint32_t optimal_cube_mip_levels = 10;
+static constexpr uint32_t optimal_volume_mip_levels = 8;
+
 static bool physical_storage_images(VkPhysicalDevice physical)
 {
     return test_compute_queue && physical_transfer_capabilities(physical,
@@ -107,13 +111,21 @@ static uint32_t transfer_texel_bytes(VkImage image)
 }
 
 static bool color_row_span(VkImage image, uint32_t x, uint32_t y, uint32_t texel,
-    VkDeviceSize &offset, uint32_t &width)
+    VkDeviceSize &offset, uint32_t &width, uint32_t mip = 0, uint32_t plane = 0)
 {
     if (!image || !image->optimal_color_layout.count) return true;
     uint32_t tiled_offset = 0;
-    if (osvgpu_mip_texel_offset(&image->optimal_color_layout, 0, x, y, &tiled_offset))
+    if (osvgpu_mip_texel_offset(&image->optimal_color_layout, mip, x, y, &tiled_offset))
         return false;
-    offset = tiled_offset;
+    const auto &layout = image->optimal_color_layout;
+    if (image->type == VK_IMAGE_TYPE_3D) {
+        const uint32_t depth = std::max(1u, image->extent.depth >> mip);
+        if (plane >= depth) return false;
+        offset = tiled_offset + VkDeviceSize{plane} * (layout.levels[mip].bytes / depth);
+    } else {
+        if (plane >= image->array_layers) return false;
+        offset = tiled_offset + VkDeviceSize{plane} * layout.bytes;
+    }
     const uint32_t sector_width = 16 / texel;
     const uint32_t span = sector_width - x % sector_width;
     if (span < width) width = span;

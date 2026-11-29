@@ -4432,6 +4432,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_SPIRV_SAMPLED_ENABLED && OSVGPU_INTERNAL_SPIRV_SPATIAL_TEXTURES &&
             (info->features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING))
             info->features3 |= OSVGPU_UMD_FEATURE3_SPIRV_SPATIAL_TEXTURES;
+        if (OSVGPU_INTERNAL_SPIRV_MIP_CHAINS &&
+            (info->reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED))
+            info->features3 |= OSVGPU_UMD_FEATURE3_SPIRV_MIP_CHAINS;
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
@@ -7713,13 +7716,18 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) && !OSVGPU_BC1_MIP_SAMPLE_BUILD) ||
             osvgpu_bc_layout_from_resource(desc, &layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+    } else if (desc->version == OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION) {
+        struct osvgpu_mip_layout layout;
+        if (owns_backing_pages || osvgpu_volume_layout_from_resource(desc, &layout))
+            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_mip_layout layout;
         if (owns_backing_pages ||
             (desc->format == OSVGPU_DXGI_FORMAT_RG32_FLOAT && !OSVGPU_INTERNAL_RG32_ARRAY_STORAGE) ||
             (desc->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT && !OSVGPU_INTERNAL_FP16_CUBE_STORAGE) ||
             (desc->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM && !OSVGPU_INTERNAL_BGRA_SRGB_ARRAY) ||
-            osvgpu_array_layout_from_resource(desc, &layout))
+            (osvgpu_array_layout_from_resource(desc, &layout) &&
+             osvgpu_rgba8_cube_mip_layout_from_resource(desc, &layout)))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
         struct osvgpu_mip_layout mip_layout;
@@ -9464,12 +9472,23 @@ static BOOLEAN osvgpu_wddm_copy_optimal_view(const osvgpu_wddm_allocation *a,
         (!OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS &&
          a->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
          a->desc.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) ||
-        a->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
-            (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
-        a->desc.allocation_bytes != MmGetMdlByteCount(a->backing_mdl) ||
-        osvgpu_mip_layout_from_resource(a->desc.format, a->desc.width,
-            a->desc.height, a->desc.pitch, a->desc.allocation_bytes, a->desc.flags, &layout))
+        (!OSVGPU_INTERNAL_SPIRV_MIP_CHAINS &&
+         a->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT))) ||
+        a->desc.allocation_bytes != MmGetMdlByteCount(a->backing_mdl))
         return FALSE;
+    if (a->desc.version == OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION) {
+        if (osvgpu_volume_layout_from_resource(&a->desc, &layout))
+            return FALSE;
+    } else if (OSVGPU_INTERNAL_SPIRV_MIP_CHAINS &&
+        a->desc.version == OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION &&
+        a->desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) {
+        if (osvgpu_rgba8_cube_mip_layout_from_resource(&a->desc, &layout))
+            return FALSE;
+    } else if (osvgpu_mip_layout_from_resource(a->desc.format, a->desc.width,
+            a->desc.height, a->desc.pitch, a->desc.allocation_bytes, a->desc.flags, &layout)) {
+        return FALSE;
+    }
     *view = (osvgpu_twod_buffer){a->gpu_virtual_address, a->desc.allocation_bytes};
     return TRUE;
 }
@@ -9698,7 +9717,10 @@ static NTSTATUS osvgpu_wddm_render_spirv_with(HANDLE context_handle,
         if (ref->WriteOperation) write_mask |= UINT64_C(1) << i;
         scratch->views[i] = (struct osvgpu_draw_allocation){
             allocation->gpu_virtual_address, allocation->desc.allocation_bytes,
-            allocation->desc.flags, allocation->desc.width, allocation->desc.height,
+            allocation->desc.flags |
+                (allocation->desc.version == OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION ?
+                    allocation->desc.shared_format << OSVGPU_DRAW_VOLUME_DEPTH_SHIFT : 0),
+            allocation->desc.width, allocation->desc.height,
             allocation->desc.pitch, allocation->desc.format,
         };
     }

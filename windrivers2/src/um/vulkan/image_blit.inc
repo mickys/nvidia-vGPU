@@ -111,32 +111,41 @@ static blit_linear_axis blit_axis(int32_t at, int32_t src0, int32_t src1,
 }
 
 static bool resample_linear_blit_region(VkImage source, const unsigned char *texels,
-    const VkImageBlit &region, VkFormat format, unsigned char *out)
+    const VkImageBlit &region, VkFormat format, unsigned char *out, const blit_linear_axis &z)
 {
     const auto target = blit_destination(region);
+    const uint32_t mip = region.srcSubresource.mipLevel;
+    const auto &level = source->optimal_color_layout.levels[mip];
+    const uint32_t width = source->optimal_color_layout.count ? level.width : source->extent.width;
+    const uint32_t height = source->optimal_color_layout.count ? level.height : source->extent.height;
     const uint32_t source_texel = transfer_texel_bytes(source);
     const uint32_t texel = optimal_texel_bytes(format);
     for (uint32_t row = 0; row < target.height; ++row) {
         const auto y = blit_axis(target.y + static_cast<int32_t>(row),
             region.srcOffsets[0].y, region.srcOffsets[1].y, region.dstOffsets[0].y,
-            region.dstOffsets[1].y, source->extent.height);
+            region.dstOffsets[1].y, height);
         for (uint32_t col = 0; col < target.width; ++col, out += texel) {
             const auto x = blit_axis(target.x + static_cast<int32_t>(col),
                 region.srcOffsets[0].x, region.srcOffsets[1].x, region.dstOffsets[0].x,
-                region.dstOffsets[1].x, source->extent.width);
+                region.dstOffsets[1].x, width);
             double filtered[4]{};
-            for (unsigned j = 0; j < 2; ++j) {
-                for (unsigned i = 0; i < 2; ++i) {
-                    const auto sx = x.texels[i], sy = y.texels[j];
-                    VkDeviceSize offset = sy * source->row_pitch + sx * source_texel;
-                    uint32_t count = 1;
-                    if (!color_row_span(source, sx, sy, source_texel, offset, count))
-                        return false;
-                    double rgba[4] = {0, 0, 0, 1};
-                    decode_color_texel(source->format, texels + offset, rgba);
-                    const double weight = (i ? x.fraction : 1 - x.fraction) *
-                        (j ? y.fraction : 1 - y.fraction);
-                    for (unsigned c = 0; c < 4; ++c) filtered[c] += rgba[c] * weight;
+            for (unsigned k = 0; k < 2; ++k) {
+                const double z_weight = k ? z.fraction : 1 - z.fraction;
+                if (!z_weight) continue;
+                for (unsigned j = 0; j < 2; ++j) {
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const auto sx = x.texels[i], sy = y.texels[j];
+                        VkDeviceSize offset = VkDeviceSize{z.texels[k]} * source->plane_pitch +
+                            sy * source->row_pitch + sx * source_texel;
+                        uint32_t count = 1;
+                        if (!color_row_span(source, sx, sy, source_texel, offset, count, mip, z.texels[k]))
+                            return false;
+                        double rgba[4] = {0, 0, 0, 1};
+                        decode_color_texel(source->format, texels + offset, rgba);
+                        const double weight = z_weight * (i ? x.fraction : 1 - x.fraction) *
+                            (j ? y.fraction : 1 - y.fraction);
+                        for (unsigned c = 0; c < 4; ++c) filtered[c] += rgba[c] * weight;
+                    }
                 }
             }
             encode_color_texel(format, filtered, out);
@@ -146,10 +155,27 @@ static bool resample_linear_blit_region(VkImage source, const unsigned char *tex
 }
 
 static bool resample_blit_region(VkImage source, const unsigned char *texels,
-    const VkImageBlit &region, VkFormat format, VkFilter filter, unsigned char *out)
+    const VkImageBlit &region, VkFormat format, VkFilter filter, unsigned char *out,
+    uint32_t plane)
 {
+    blit_linear_axis z{{region.srcSubresource.baseArrayLayer + plane, 0}, 0};
+    if (source->type == VK_IMAGE_TYPE_3D) {
+        const int32_t dz = std::min(region.dstOffsets[0].z, region.dstOffsets[1].z) + plane;
+        const uint32_t depth = std::max(1u, source->extent.depth >> region.srcSubresource.mipLevel);
+        if (filter == VK_FILTER_LINEAR)
+            z = blit_axis(dz, region.srcOffsets[0].z, region.srcOffsets[1].z,
+                region.dstOffsets[0].z, region.dstOffsets[1].z, depth);
+        else
+            z.texels[0] = static_cast<uint32_t>(blit_clamp(blit_source_coordinate(dz,
+                region.srcOffsets[0].z, region.srcOffsets[1].z,
+                region.dstOffsets[0].z, region.dstOffsets[1].z), depth));
+    }
     if (filter == VK_FILTER_LINEAR)
-        return resample_linear_blit_region(source, texels, region, format, out);
+        return resample_linear_blit_region(source, texels, region, format, out, z);
+    const uint32_t mip = region.srcSubresource.mipLevel;
+    const auto &level = source->optimal_color_layout.levels[mip];
+    const uint32_t width = source->optimal_color_layout.count ? level.width : source->extent.width;
+    const uint32_t height = source->optimal_color_layout.count ? level.height : source->extent.height;
     const uint32_t source_texel = transfer_texel_bytes(source);
     const uint32_t texel = optimal_texel_bytes(format);
     const blit_rectangle target = blit_destination(region);
@@ -157,15 +183,16 @@ static bool resample_blit_region(VkImage source, const unsigned char *texels,
         const int64_t y = blit_source_coordinate(target.y + static_cast<int32_t>(row),
             region.srcOffsets[0].y, region.srcOffsets[1].y,
             region.dstOffsets[0].y, region.dstOffsets[1].y);
-        const uint32_t sy = static_cast<uint32_t>(blit_clamp(y, source->extent.height));
+        const uint32_t sy = static_cast<uint32_t>(blit_clamp(y, height));
         for (uint32_t column = 0; column < target.width; ++column) {
             const auto x = blit_source_coordinate(target.x + static_cast<int32_t>(column),
                 region.srcOffsets[0].x, region.srcOffsets[1].x,
                 region.dstOffsets[0].x, region.dstOffsets[1].x);
-            const uint32_t sx = static_cast<uint32_t>(blit_clamp(x, source->extent.width));
-            VkDeviceSize offset = sy * source->row_pitch + sx * source_texel;
+            const uint32_t sx = static_cast<uint32_t>(blit_clamp(x, width));
+            VkDeviceSize offset = VkDeviceSize{z.texels[0]} * source->plane_pitch +
+                sy * source->row_pitch + sx * source_texel;
             uint32_t count = 1;
-            if (!color_row_span(source, sx, sy, source_texel, offset, count))
+            if (!color_row_span(source, sx, sy, source_texel, offset, count, mip, z.texels[0]))
                 return false;
             convert_optimal_texel(source->format, texels + offset, format, out + column * texel);
         }
@@ -199,35 +226,45 @@ static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command,
         const blit_rectangle target = blit_destination(region);
         const VkDeviceSize bytes = static_cast<VkDeviceSize>(target.width) * target.height *
             texel;
-        if (bytes > command->size - used) return STATUS_INVALID_PARAMETER;
-        // One region at a time: resample, then write, so that the staging bytes
-        // are complete before the GPU is asked to read them.
-        MemoryBarrier();
-        bool resample_ok = false;
-        if (source_image->graphics_id) {
-            const NTSTATUS status = read_color_attachment(device, source_image,
-                [&](const uint8_t *texels) {
-                    resample_ok = resample_blit_region(source_image, texels, region, format,
-                        command->image_blit_filter, resampled + used);
-                });
-            if (status != STATUS_SUCCESS) return status;
-        } else {
-            resample_ok = resample_blit_region(source_image, static_cast<const unsigned char *>(
-                    source_image->memory->backing) + source->memory_offset, region, format,
-                command->image_blit_filter, resampled + used);
+        const uint32_t planes = destination_image->type == VK_IMAGE_TYPE_3D ?
+            static_cast<uint32_t>(std::abs(region.dstOffsets[1].z - region.dstOffsets[0].z)) :
+            region.dstSubresource.layerCount;
+        if (!bytes) continue;
+        for (uint32_t plane = 0; plane < planes; ++plane) {
+            const uint32_t dst_plane = region.dstSubresource.baseArrayLayer + plane +
+                std::min(region.dstOffsets[0].z, region.dstOffsets[1].z);
+            if (bytes > command->size - used) return STATUS_INVALID_PARAMETER;
+            // One region at a time: resample, then write, so that the staging bytes
+            // are complete before the GPU is asked to read them.
+            MemoryBarrier();
+            bool resample_ok = false;
+            if (source_image->graphics_id) {
+                const NTSTATUS status = read_color_attachment(device, source_image,
+                    [&](const uint8_t *texels) {
+                        resample_ok = resample_blit_region(source_image, texels, region, format,
+                            command->image_blit_filter, resampled + used, plane);
+                    });
+                if (status != STATUS_SUCCESS) return status;
+            } else {
+                resample_ok = resample_blit_region(source_image, static_cast<const unsigned char *>(
+                        source_image->memory->backing) + source->memory_offset, region, format,
+                    command->image_blit_filter, resampled + used, plane);
+            }
+            if (!resample_ok) return STATUS_INVALID_PARAMETER;
+            MemoryBarrier();
+            const UINT row_bytes = static_cast<UINT>(target.width * texel);
+            for (uint32_t row = 0; row < target.height; ++row) {
+                const uint32_t y = target.y + row;
+                const NTSTATUS status = submit_image_row(device,
+                    &rows, nullptr, 0, 0, used + static_cast<VkDeviceSize>(row) * row_bytes,
+                    destination, destination_image, target.x, y,
+                    VkDeviceSize{dst_plane} * destination_image->plane_pitch +
+                        y * destination_image->row_pitch + target.x * texel,
+                    target.width, texel, 0, region.dstSubresource.mipLevel, 0, dst_plane);
+                if (status != STATUS_SUCCESS) return status;
+            }
+            used += bytes;
         }
-        if (!resample_ok) return STATUS_INVALID_PARAMETER;
-        MemoryBarrier();
-        const UINT row_bytes = static_cast<UINT>(target.width * texel);
-        for (uint32_t row = 0; row < target.height; ++row) {
-            const uint32_t y = target.y + row;
-            const NTSTATUS status = submit_image_row(device,
-                &rows, nullptr, 0, 0, used + static_cast<VkDeviceSize>(row) * row_bytes,
-                destination, destination_image, target.x, y,
-                y * destination_image->row_pitch + target.x * texel, target.width, texel);
-            if (status != STATUS_SUCCESS) return status;
-        }
-        used += bytes;
     }
     return STATUS_SUCCESS;
 }

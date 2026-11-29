@@ -65,6 +65,7 @@
 #include <vulkan/vk_icd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -747,7 +748,7 @@ static void shader_semantics(int) {}
     X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkQueueSubmit) \
-    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) \
     X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCmdCopyBuffer) \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindVertexBuffers) X(vkCmdDraw) \
@@ -3156,6 +3157,389 @@ static void test_spatial(Scene &scene)
     }
 }
 
+static void test_optimal_mips(Scene &scene)
+{
+    constexpr uint32_t edge = 8, levels = 4;
+    Texture image{RGBA8, edge, edge};
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = vk_format(RGBA8);
+    info.extent = {edge, edge, 1};
+    info.mipLevels = levels;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageFormatProperties limits{};
+    OK(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, info.imageType,
+        info.tiling, info.usage, info.flags, &limits));
+    CHECK(limits.maxMipLevels >= levels);
+    OK(vkCreateImage(device, &info, nullptr, &image.image));
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device, image.image, &requirements);
+    image.memory = allocate_memory(requirements);
+    OK(vkBindImageMemory(device, image.image, image.memory, 0));
+    void *mapped = nullptr;
+    OK(vkMapMemory(device, image.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+    image.mapped = static_cast<uint8_t *>(mapped);
+    HostBuffer upload = create_buffer(levels * edge * edge * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    Texture colors[levels]{};
+    VkBufferImageCopy writes[levels]{};
+    for (uint32_t mip = 0; mip < levels; ++mip) {
+        // The last level must come from the blit of the preceding level.
+        const uint32_t pattern = mip == levels - 1 ? mip - 1 : mip;
+        const uint8_t rgba[4] = {uint8_t(20 + pattern * 33), uint8_t(40 + pattern * 17),
+            uint8_t(70 + pattern * 23), 255};
+        colors[mip].format = RGBA8;
+        colors[mip].width = colors[mip].height = 1;
+        colors[mip].texels.assign(rgba, rgba + 4);
+        const uint32_t width = edge >> mip;
+        auto &write = writes[mip];
+        write.bufferOffset = mip * edge * edge * 4;
+        write.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1};
+        write.imageExtent = {width, width, 1};
+        for (uint32_t texel = 0; texel < width * width; ++texel) {
+            auto *pixel = upload.mapped + write.bufferOffset + texel * 4;
+            std::memcpy(pixel, rgba, 4);
+            if (mip == levels - 2)
+                pixel[0] = uint8_t(rgba[0] + 4 * int(texel) - 6);
+        }
+        // Nearest sampling at the centre picks the bottom-right source texel.
+        // The generated level instead contains the mean of all four texels.
+        if (mip == levels - 2)
+            colors[mip].texels[0] += 6;
+    }
+    std::memset(upload.mapped + writes[levels - 1].bufferOffset, 0x65, 4);
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = image.image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = info.format;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+    OK(vkCreateImageView(device, &view, nullptr, &image.view));
+    image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image.image;
+    barrier.subresourceRange = view.subresourceRange;
+    begin_commands(scene);
+    vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdCopyBufferToImage(scene.cmd, upload.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL,
+        levels, writes);
+    VkMemoryBarrier transfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 1, &transfer, 0, nullptr, 0, nullptr);
+    const VkImageBlit region{{VK_IMAGE_ASPECT_COLOR_BIT, levels - 2, 0, 1},
+        {{0, 0, 0}, {2, 2, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, levels - 1, 0, 1},
+        {{0, 0, 0}, {1, 1, 1}}};
+    vkCmdBlitImage(scene.cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, image.image,
+        VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.newLayout = image.layout;
+    vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    OK(vkEndCommandBuffer(scene.cmd));
+    one_shot(scene);
+    Program program = create_program(scene, "sampled-combined.spv", 0, {combined_binding});
+    Sets sets = allocate_sets(program.set_layout, levels);
+    VkSampler samplers[levels]{};
+    const Uv fixed{0.5f, 0.5f, 0.5f, 0.5f};
+    expect_clear();
+    same_uv(scene, fixed);
+    for (uint32_t mip = 0; mip < levels; ++mip) {
+        const float lod = static_cast<float>(mip);
+        const SamplerModel model{false, false, WRAP_EDGE, WRAP_EDGE,
+            BORDER_TRANSPARENT_BLACK, lod, lod, 0};
+        samplers[mip] = create_sampler(model);
+        write_image(sets.sets[mip], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            image_info(image, samplers[mip]));
+        expect(mip, colors[mip], model, fixed);
+    }
+    shader_semantics(1);
+    draw_sets(scene, program, sets.sets, levels);
+    IMAGE(0, "four mip levels via sampler LOD");
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    for (auto sampler : samplers) vkDestroySampler(device, sampler, nullptr);
+    destroy_program(program);
+    destroy_buffer(upload);
+    destroy_texture(image);
+}
+
+static void test_optimal_spatial_mips(Scene &scene)
+{
+    constexpr uint32_t edge = 8, levels = 4;
+    const Uv cube_uv[6] = {{1,0,1,0}, {-1,0,-1,0}, {0,1,0,1},
+        {0,-1,0,-1}, {4,4,4,4}, {-4,4,-4,4}};
+    for (bool cube : {false, true}) {
+        Texture image{RGBA8, edge, edge};
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+        info.imageType = cube ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_3D;
+        info.format = vk_format(RGBA8);
+        info.extent = {edge, edge, cube ? 1u : edge};
+        info.mipLevels = levels;
+        info.arrayLayers = cube ? 6u : 1u;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkImageFormatProperties limits{};
+        OK(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, info.imageType,
+            info.tiling, info.usage, info.flags, &limits));
+        CHECK(limits.maxMipLevels >= levels);
+        OK(vkCreateImage(device, &info, nullptr, &image.image));
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, image.image, &requirements);
+        image.memory = allocate_memory(requirements);
+        OK(vkBindImageMemory(device, image.image, image.memory, 0));
+
+        VkBufferImageCopy copy[levels]{};
+        uint32_t size = 0;
+        for (uint32_t mip = 0; mip < levels; ++mip) {
+            const uint32_t width = edge >> mip;
+            copy[mip].bufferOffset = size;
+            copy[mip].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, info.arrayLayers};
+            copy[mip].imageExtent = {width, width, cube ? 1u : width};
+            size += width * width * (cube ? 6u : width) * 4;
+        }
+        HostBuffer upload = create_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        HostBuffer download = create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto color = [](uint32_t mip, uint32_t plane) {
+            return std::array<uint8_t, 4>{uint8_t(25 + 40 * mip + 7 * plane), 61, 97, 255};
+        };
+        for (uint32_t mip = 0; mip < levels; ++mip) {
+            const uint32_t width = edge >> mip;
+            for (uint32_t plane = 0; plane < (cube ? 6u : width); ++plane) {
+                const auto rgba = color(mip, plane);
+                for (uint32_t texel = 0; texel < width * width; ++texel)
+                    std::memcpy(upload.mapped + copy[mip].bufferOffset +
+                        (plane * width * width + texel) * 4, rgba.data(), 4);
+            }
+        }
+        // Give the volume's final blit source slices an even red difference.
+        if (!cube) {
+            auto *red = upload.mapped + copy[levels - 2].bufferOffset + 4 * 4;
+            for (uint32_t i = 0; i < 4; ++i) ++red[i * 4];
+        }
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = image.image;
+        view.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_3D;
+        view.format = info.format;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, info.arrayLayers};
+        OK(vkCreateImageView(device, &view, nullptr, &image.view));
+        image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image.image;
+        barrier.subresourceRange = view.subresourceRange;
+        begin_commands(scene);
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &barrier);
+        vkCmdCopyBufferToImage(scene.cmd, upload.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL,
+            levels, copy);
+        VkMemoryBarrier transfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &transfer, 0, nullptr, 0, nullptr);
+        const VkImageBlit blit{copy[levels - 2].imageSubresource,
+            {{0, 0, 0}, {2, 2, cube ? 1 : 2}}, copy[levels - 1].imageSubresource,
+            {{0, 0, 0}, {1, 1, 1}}};
+        vkCmdBlitImage(scene.cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, image.image,
+            VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &transfer, 0, nullptr, 0, nullptr);
+        vkCmdCopyImageToBuffer(scene.cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, download.buffer,
+            levels, copy);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &host, 0, nullptr, 0, nullptr);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.newLayout = image.layout;
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        OK(vkEndCommandBuffer(scene.cmd));
+        one_shot(scene);
+        const size_t final = copy[levels - 1].bufferOffset;
+        CHECK(!std::memcmp(download.mapped, upload.mapped, final));
+        for (uint32_t plane = 0; plane < (cube ? 6u : 1u); ++plane) {
+            auto rgba = color(levels - 2, plane);
+            if (!cube) rgba[0] += 4;
+            CHECK(!std::memcmp(download.mapped + final + 4 * plane, rgba.data(), 4));
+        }
+
+        Program program = create_program(scene, cube ? "sampled-cube.spv" : "sampled-volume.spv",
+            0, {combined_binding});
+        const uint32_t planes = cube ? 6u : 1u;
+        Sets sets = allocate_sets(program.set_layout, planes + 1);
+        const SamplerModel low{false, false, WRAP_EDGE, WRAP_EDGE,
+            BORDER_TRANSPARENT_BLACK, 0, 0, 0};
+        const SamplerModel high{false, false, WRAP_EDGE, WRAP_EDGE,
+            BORDER_TRANSPARENT_BLACK, levels - 1, levels - 1, 0};
+        const VkSampler base_sampler = create_sampler(low);
+        const VkSampler last_sampler = create_sampler(high);
+        Texture expected[7]{};
+        Uv uv[TILES]{};
+        expect_clear();
+        for (uint32_t i = 0; i <= planes; ++i) {
+            const bool base = i == planes;
+            auto rgba = base ? color(0, 0) : color(levels - 2, i);
+            if (!cube && !base) rgba[0] += 4;
+            uv[i] = cube ? cube_uv[base ? 0 : i] : Uv{0.0625f, 0.5f, 0.0625f, 0.5f};
+            expected[i].format = RGBA8;
+            expected[i].width = expected[i].height = 1;
+            expected[i].texels.assign(rgba.begin(), rgba.end());
+            expect(i, expected[i], base ? low : high, uv[i]);
+            write_image(sets.sets[i], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                image_info(image, base ? base_sampler : last_sampler));
+        }
+        shader_semantics(1);
+        write_vertices(scene, uv);
+        draw_sets(scene, program, sets.sets, planes + 1);
+        IMAGE(0, cube ? "optimal cube mip chain" : "optimal volume mip chain");
+        vkDestroySampler(device, last_sampler, nullptr);
+        vkDestroySampler(device, base_sampler, nullptr);
+        vkDestroyDescriptorPool(device, sets.pool, nullptr);
+        destroy_program(program);
+        destroy_buffer(download);
+        destroy_buffer(upload);
+        destroy_texture(image);
+    }
+}
+
+static void test_optimal_full_mip_chains(Scene &scene)
+{
+    enum Shape { Flat, Volume, Cube };
+    for (Shape shape : {Flat, Volume, Cube}) {
+        const uint32_t width = shape == Flat ? 2048 : shape == Volume ? 128 : 512;
+        const uint32_t levels = shape == Flat ? 12 : shape == Volume ? 8 : 10;
+        const uint32_t layers = shape == Cube ? 6 : 1;
+        Texture image{RGBA8, width, shape == Cube ? width : 1};
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.flags = shape == Cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+        info.imageType = shape == Volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+        info.format = vk_format(RGBA8);
+        info.extent = {image.width, image.height, 1};
+        info.mipLevels = levels;
+        info.arrayLayers = layers;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImageFormatProperties limits{};
+        OK(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, info.imageType,
+            info.tiling, info.usage, info.flags, &limits));
+        CHECK(limits.maxExtent.width >= info.extent.width &&
+            limits.maxExtent.height >= info.extent.height && limits.maxArrayLayers >= layers &&
+            (limits.sampleCounts & info.samples) && limits.maxMipLevels == levels);
+        OK(vkCreateImage(device, &info, nullptr, &image.image));
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, image.image, &requirements);
+        CHECK(requirements.size <= limits.maxResourceSize);
+        image.memory = allocate_memory(requirements);
+        OK(vkBindImageMemory(device, image.image, image.memory, 0));
+
+        HostBuffer upload = create_buffer(levels * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        std::vector<VkBufferImageCopy> copies(levels);
+        std::vector<Texture> expected(levels);
+        for (uint32_t mip = 0; mip < levels; ++mip) {
+            copies[mip].bufferOffset = mip * 16;
+            copies[mip].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1};
+            uint32_t pixels = 1;
+            if (shape == Cube && width >> mip > 1) {
+                // All four texels touching the centre give the same color.
+                const auto start = static_cast<int32_t>((width >> mip) / 2 - 1);
+                copies[mip].imageOffset = {start, start, 0};
+                pixels = 2;
+            }
+            copies[mip].imageExtent = {pixels, pixels, 1};
+            const uint8_t rgba[] = {uint8_t(20 + 17 * mip), uint8_t(220 - 11 * mip), 75, 255};
+            for (uint32_t texel = 0; texel < pixels * pixels; ++texel)
+                std::memcpy(upload.mapped + mip * 16 + texel * 4, rgba, 4);
+            expected[mip].format = RGBA8;
+            expected[mip].width = expected[mip].height = 1;
+            expected[mip].texels.assign(rgba, rgba + 4);
+        }
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = image.image;
+        view.viewType = shape == Cube ? VK_IMAGE_VIEW_TYPE_CUBE :
+            shape == Volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+        view.format = info.format;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
+        OK(vkCreateImageView(device, &view, nullptr, &image.view));
+        image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image.image;
+        barrier.subresourceRange = view.subresourceRange;
+        begin_commands(scene);
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &barrier);
+        vkCmdCopyBufferToImage(scene.cmd, upload.buffer, image.image, barrier.newLayout,
+            levels, copies.data());
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.oldLayout = barrier.newLayout;
+        barrier.newLayout = image.layout;
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        OK(vkEndCommandBuffer(scene.cmd));
+        one_shot(scene);
+
+        VkImageView narrowed{};
+        view.subresourceRange.baseMipLevel = levels - 2;
+        view.subresourceRange.levelCount = 1;
+        OK(vkCreateImageView(device, &view, nullptr, &narrowed));
+        const char *shader = shape == Cube ? "sampled-cube.spv" :
+            shape == Volume ? "sampled-volume.spv" : "sampled-combined.spv";
+        Program program = create_program(scene, shader, 0, {combined_binding});
+        const Uv uv = shape == Cube ? Uv{1,0,1,0} : Uv{0,0,0,0};
+        for (uint32_t first = 0; first <= levels; first += TILES) {
+            const uint32_t count = std::min<uint32_t>(TILES, levels + 1 - first);
+            Sets sets = allocate_sets(program.set_layout, count);
+            std::vector<VkSampler> samplers(count);
+            expect_clear();
+            same_uv(scene, uv);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t mip = first + i;
+                const bool narrow = mip == levels;
+                const float lod = narrow ? 0.0f : static_cast<float>(mip);
+                const SamplerModel model{false, false, WRAP_EDGE, WRAP_EDGE,
+                    BORDER_TRANSPARENT_BLACK, lod, lod, 0};
+                samplers[i] = create_sampler(model);
+                auto descriptor = image_info(image, samplers[i]);
+                if (narrow) descriptor.imageView = narrowed;
+                write_image(sets.sets[i], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor);
+                expect(i, expected[narrow ? levels - 2 : mip], model, uv);
+            }
+            shader_semantics(1);
+            draw_sets(scene, program, sets.sets, count);
+            IMAGE(0, "full optimal chain LOD and narrowed view");
+            vkDestroyDescriptorPool(device, sets.pool, nullptr);
+            for (auto sampler : samplers) vkDestroySampler(device, sampler, nullptr);
+        }
+        vkDestroyImageView(device, narrowed, nullptr);
+        destroy_program(program);
+        destroy_buffer(upload);
+        destroy_texture(image);
+    }
+}
+
 static VkInstance make_instance()
 {
     const char *extensions[2] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
@@ -3332,7 +3716,9 @@ int main(int argc, char **argv)
         {"spatial", test_spatial}, {"limits", test_limits}, {"gating", test_gating}, {"nearest", test_nearest}, {"linear", test_linear},
         {"address", test_address}, {"filters", test_filters}, {"separate", test_separate},
         {"immutable", test_immutable}, {"update", test_update}, {"upload", test_upload},
-        {"optimal-upload", test_optimal_upload},
+        {"optimal-upload", test_optimal_upload}, {"optimal-mips", test_optimal_mips},
+        {"optimal-spatial-mips", test_optimal_spatial_mips},
+        {"optimal-full-mips", test_optimal_full_mip_chains},
         {"tint", test_tint}, {"push", test_push}, {"push-immutable", test_push_immutable},
         {"texel-formats", test_texel_formats}, {"texel-families", test_texel_families},
         {"texel-views", test_texel_views},
@@ -3342,7 +3728,9 @@ int main(int argc, char **argv)
     unsigned groups = 0;
     for (const auto &group : table) {
         if (only ? std::strcmp(only, group.name) :
-                (group.run == test_spatial || !std::strcmp(group.name, "optimal-upload"))) continue;
+                (group.run == test_optimal_mips || group.run == test_optimal_spatial_mips ||
+                    group.run == test_optimal_full_mip_chains || group.run == test_spatial ||
+                    !std::strcmp(group.name, "optimal-upload"))) continue;
         group.run(scene);
         ++groups;
     }

@@ -6,6 +6,10 @@
 
 #define OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING 0x00000004u
 #define OSVGPU_UMD_FEATURE3_SPIRV_SPATIAL_TEXTURES 0x00000010u
+#define OSVGPU_UMD_FEATURE3_SPIRV_MIP_CHAINS 0x00000400u
+#ifndef OSVGPU_INTERNAL_SPIRV_MIP_CHAINS
+#define OSVGPU_INTERNAL_SPIRV_MIP_CHAINS 0
+#endif
 #define OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING 0x00000080u
 #ifndef OSVGPU_INTERNAL_SPIRV_SPATIAL_TEXTURES
 #define OSVGPU_INTERNAL_SPIRV_SPATIAL_TEXTURES 0
@@ -120,6 +124,7 @@
 #define OSVGPU_UMD_RESOURCE_VERSION 1u
 #define OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION 2u
 #define OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION 3u
+#define OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION 4u
 /* D3D10 texture dimension bound; the independent allocation byte cap applies. */
 #define OSVGPU_UMD_MAX_TEXTURE_DIMENSION 8192u
 #define OSVGPU_UMD_ROW_ALIGNMENT 256u
@@ -251,8 +256,8 @@ typedef struct osvgpu_umd_resource_desc {
     uint32_t format;
     uint32_t flags;
     uint32_t allocation_bytes;
-    /* Reserved and zero except in version 2, which carries the sRGB or
-     * typeless format of shared RGBA8 storage. */
+    /* V2 carries the sRGB or typeless format of shared RGBA8 storage.
+     * V4 carries tiled volume depth. Other versions require zero. */
     uint32_t shared_format;
     uint64_t user_address;
     uint64_t gpu_virtual_address;
@@ -265,6 +270,9 @@ static inline int osvgpu_umd_resource_version_valid(const osvgpu_umd_resource_de
             (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY);
     if (desc->flags & (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_LAYER_MASK))
         return 0;
+    if (desc->version == OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION)
+        return OSVGPU_INTERNAL_SPIRV_MIP_CHAINS && desc->shared_format &&
+            (desc->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK) == OSVGPU_UMD_RESOURCE_TILED_MIPS;
     if (desc->version == OSVGPU_UMD_RESOURCE_VERSION)
         return desc->shared_format == 0;
     return desc->version == OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION &&

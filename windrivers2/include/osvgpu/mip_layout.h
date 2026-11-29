@@ -222,18 +222,21 @@ static inline int osvgpu_bc3_upload_pitch_valid(uint32_t width, uint32_t height,
 }
 
 /* Ada uncompressed color, one 64x8-byte GOB per block. Each mip
- * occupies whole GOBs; no array layers, compression or multisampling.
+ * occupies whole GOBs; no compression or multisampling.
  * See NVIDIA clc997tex.h and Mesa NIL image.rs/tiling.rs. Choosing a
  * one-GOB block keeps the same tile geometry at every mip level. */
-static inline int osvgpu_one_gob_mip_layout_make(uint32_t texel_bytes, uint32_t width,
-    uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
+static inline int osvgpu_one_gob_volume_layout_make(uint32_t texel_bytes, uint32_t width,
+    uint32_t height, uint32_t depth, uint32_t count, struct osvgpu_mip_layout *out)
 {
     struct osvgpu_mip_layout result = {0, 0, 0, {{0, 0, 0, 0, 0}}, {0}};
     uint32_t max_levels = 0, extent = width > height ? width : height;
     result.texel_bytes = texel_bytes;
-    if (!texel_bytes || !out || !width || !height ||
+    if (!texel_bytes || !out || !width || !height || !depth ||
         width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
-        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) return -1;
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        depth > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) return -1;
+    if (depth > extent)
+        extent = depth;
     while (extent) { ++max_levels; extent >>= 1; }
     if (!count || count > max_levels || count > OSVGPU_MAX_MIP_LEVELS) return -1;
     result.count = count;
@@ -241,16 +244,43 @@ static inline int osvgpu_one_gob_mip_layout_make(uint32_t texel_bytes, uint32_t 
         struct osvgpu_mip_level *level = &result.levels[i];
         uint64_t pitch = ((uint64_t)width * result.texel_bytes + 63) & ~UINT64_C(63);
         uint64_t rows = ((uint64_t)height + 7) & ~UINT64_C(7);
-        uint64_t bytes = pitch * rows;
-        if (bytes > OSVGPU_RESOURCE_MAX_BYTES - result.bytes) return -1;
+        const uint32_t remaining = OSVGPU_RESOURCE_MAX_BYTES - result.bytes;
+        if (pitch > remaining / (rows * depth)) return -1;
+        uint64_t bytes = pitch * rows * depth;
         level->width = width; level->height = height;
         level->row_bytes = (uint32_t)pitch;
         level->offset = result.bytes; level->bytes = (uint32_t)bytes;
         result.bytes += (uint32_t)bytes;
         width = width > 1 ? width >> 1 : 1;
         height = height > 1 ? height >> 1 : 1;
+        depth = depth > 1 ? depth >> 1 : 1;
     }
     *out = result;
+    return 0;
+}
+
+static inline int osvgpu_one_gob_mip_layout_make(uint32_t texel_bytes, uint32_t width,
+    uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
+{
+    return osvgpu_one_gob_volume_layout_make(texel_bytes, width, height, 1, count, out);
+}
+
+static inline int osvgpu_volume_layout_from_resource(const osvgpu_umd_resource_desc *desc,
+    struct osvgpu_mip_layout *out)
+{
+    struct osvgpu_mip_layout layout;
+    if (!out || desc->magic != OSVGPU_UMD_RESOURCE_MAGIC || desc->size != sizeof(*desc) ||
+        desc->version != OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION ||
+        !osvgpu_umd_resource_version_valid(desc) || desc->shared_format > 256 ||
+        desc->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        osvgpu_one_gob_volume_layout_make(4, desc->width, desc->height, desc->shared_format,
+            osvgpu_umd_mip_count(desc->flags), &layout))
+        return -1;
+    const uint64_t bytes = ((uint64_t)layout.bytes + OSVGPU_PAGE_BYTES - 1u) &
+        ~((uint64_t)OSVGPU_PAGE_BYTES - 1u);
+    if (desc->pitch != layout.levels[0].row_bytes || desc->allocation_bytes != bytes)
+        return -1;
+    *out = layout;
     return 0;
 }
 
@@ -425,6 +455,44 @@ static inline int osvgpu_array_layout_make(uint32_t width, uint32_t height,
 {
     return osvgpu_color_array_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
         width, height, mips, layers, out, bytes);
+}
+
+/* Optimal Vulkan RGBA8 cubes use the v3 per-layer layout. Their validated
+ * mip chains need more subresources than the D3D array limit. */
+static inline int osvgpu_rgba8_cube_mip_layout_make(uint32_t width, uint32_t height,
+    uint32_t mips, struct osvgpu_mip_layout *out, uint32_t *bytes)
+{
+    struct osvgpu_mip_layout layout;
+    if (width != height || width > 512 ||
+        osvgpu_one_gob_mip_layout_make(4, width, height, mips, &layout))
+        return -1;
+    const uint64_t rounded = ((uint64_t)layout.bytes * 6u + OSVGPU_PAGE_BYTES - 1u) &
+        ~((uint64_t)OSVGPU_PAGE_BYTES - 1u);
+    if (rounded > OSVGPU_RESOURCE_MAX_BYTES)
+        return -1;
+    *out = layout;
+    *bytes = (uint32_t)rounded;
+    return 0;
+}
+
+static inline int osvgpu_rgba8_cube_mip_layout_from_resource(const osvgpu_umd_resource_desc *desc,
+    struct osvgpu_mip_layout *out)
+{
+    const uint32_t mips = osvgpu_umd_mip_count(desc->flags);
+    uint32_t bytes;
+    struct osvgpu_mip_layout layout;
+    if (!OSVGPU_INTERNAL_SPIRV_MIP_CHAINS ||
+        desc->magic != OSVGPU_UMD_RESOURCE_MAGIC || desc->size != sizeof(*desc) ||
+        desc->version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
+        !osvgpu_umd_resource_version_valid(desc) ||
+        desc->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        desc->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+            (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (mips << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+        osvgpu_rgba8_cube_mip_layout_make(desc->width, desc->height, mips, &layout, &bytes) ||
+        desc->pitch != layout.levels[0].row_bytes || desc->allocation_bytes != bytes)
+        return -1;
+    *out = layout;
+    return 0;
 }
 
 struct osvgpu_array_span {

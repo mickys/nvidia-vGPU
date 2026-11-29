@@ -159,6 +159,7 @@ static VkBufferView find_live_buffer_view(VkDevice device, VkBufferView view)
 
 static VkResult pin_submission_buffer(osvgpu_submission &, VkBuffer);
 static VkResult pin_submission_image(osvgpu_submission &, VkImage);
+static VkImageLayout &submission_mip_layout(osvgpu_submission_layout &, uint32_t);
 
 // Where a texture's layout comes from. Linear images are read as pitch-linear
 // texels of their buffer allocation. A source with its own image description
@@ -181,7 +182,8 @@ static bool resolve_sampled_image(VkImage image, VkImageViewType type, osvgpu_sp
     out.width = image->extent.width;
     out.height = image->extent.height;
     if (image->optimal_color_layout.count) {
-        if (!(optimal_image_usage(image->owner, image->format) & VK_IMAGE_USAGE_SAMPLED_BIT))
+        if ((image->array_layers > 1 && !cube) ||
+            !(optimal_image_usage(image->owner, image->format) & VK_IMAGE_USAGE_SAMPLED_BIT))
             return false;
         out.source = OSVGPU_SPIRV_TEXTURE_ALLOCATION;
         out.pitch = 0;
@@ -268,6 +270,12 @@ static VkResult resolve_graphics_textures(VkDevice device, osvgpu_submission &su
             return VK_ERROR_INITIALIZATION_FAILED;
         auto &binding = out.textures[i];
         if (!resolve_sampled_image(image, view->type, binding)) return VK_ERROR_INITIALIZATION_FAILED;
+        const uint32_t first = view->range.baseMipLevel;
+        const uint32_t count = view->range.levelCount == VK_REMAINING_MIP_LEVELS ?
+            image->mip_levels - first : view->range.levelCount;
+        if (image->optimal_color_layout.count &&
+            (image->mip_levels > 1 || image->type == VK_IMAGE_TYPE_3D || image->array_layers > 1))
+            binding.reserved = first | (count << 8);
         binding.slot = pipeline.textures[i].slot;
         // Never the color target or memory it shares.
         if (image == target || (target && image->memory == target->memory &&
@@ -277,11 +285,13 @@ static VkResult resolve_graphics_textures(VkDevice device, osvgpu_submission &su
                     image->storage->memory_offset + image->size))
             return VK_ERROR_INITIALIZATION_FAILED;
         const VkImageLayout layout = payload->image.imageLayout;
-        const auto *planned = submission_layout(submission, image);
+        auto *planned = submission_layout(submission, image);
         if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
         if ((layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-                layout != VK_IMAGE_LAYOUT_GENERAL) || planned->layout != layout)
+                layout != VK_IMAGE_LAYOUT_GENERAL))
             return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t mip = first; mip < first + count; ++mip)
+            if (submission_mip_layout(*planned, mip) != layout) return VK_ERROR_INITIALIZATION_FAILED;
         VkResult result = pin_submission_image(submission, image);
         if (result == VK_SUCCESS) result = pin_submission_buffer(submission, image->storage);
         if (result != VK_SUCCESS) return result;
@@ -302,6 +312,9 @@ static VkResult resolve_graphics_textures(VkDevice device, osvgpu_submission &su
         if (!sampler || !sampler_is_live(device, sampler) ||
             !sampled_sampler_state(sampler->create_info, out.samplers[i]))
             return VK_ERROR_INITIALIZATION_FAILED;
+        if (device->transfer->backend.optimal_mip_chains)
+            out.samplers[i].max_lod |=
+                (sampler->create_info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? 2u : 1u) << 12;
         out.samplers[i].slot = pipeline.samplers[i].slot;
     }
     out.texture_count = pipeline.texture_count;

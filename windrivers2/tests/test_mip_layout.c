@@ -195,6 +195,41 @@ static void tiled_array_descriptor(void)
     puts("Tiled array descriptor versions, spans, bounds and byte cap passed");
 }
 
+static void volume_descriptor_versions(void)
+{
+    struct osvgpu_mip_layout layout;
+    const osvgpu_umd_resource_desc volume = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC,
+        .version = OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION,
+        .size = sizeof(osvgpu_umd_resource_desc),
+        .width = 8, .height = 8, .pitch = 64,
+        .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (4u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+        .allocation_bytes = 8192,
+        .shared_format = 8,
+    };
+#if OSVGPU_INTERNAL_SPIRV_MIP_CHAINS
+    assert(!osvgpu_volume_layout_from_resource(&volume, &layout));
+    assert(layout.bytes == 7680 && layout.levels[3].offset == 7168);
+#else
+    assert(!osvgpu_umd_resource_version_valid(&volume));
+    assert(osvgpu_volume_layout_from_resource(&volume, &layout));
+#endif
+    for (unsigned i = 0; i < 6; ++i) {
+        osvgpu_umd_resource_desc invalid = volume;
+        switch (i) {
+        case 0: invalid.shared_format = 0; break;
+        case 1: invalid.shared_format = UINT32_MAX; break;
+        case 2: invalid.allocation_bytes -= OSVGPU_PAGE_BYTES; break;
+        case 3: invalid.flags |= 2u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT; break;
+        case 4: invalid.flags += 1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT; break;
+        case 5: invalid.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION; break;
+        }
+        assert(osvgpu_volume_layout_from_resource(&invalid, &layout));
+    }
+    puts("Tiled volume descriptor version and bounds passed");
+}
+
 static void bc3_linear_layout(void)
 {
     struct osvgpu_mip_layout layout;
@@ -283,6 +318,7 @@ static void bc3_tiled_layout(void)
 int main(void)
 {
     rgba8_4x_storage_and_resolve();
+    volume_descriptor_versions();
     bc3_linear_layout();
     bc3_tiled_layout();
     struct osvgpu_mip_layout layout, saved;

@@ -110,6 +110,50 @@ static inline int osvgpu_mip_texture_header(const struct osvgpu_draw_allocation 
     words[7]=first|((first+count-1)<<4);
     memcpy(output,words,sizeof(words)); return 0;
 }
+/* Versioned tiled spatial views keep the level-zero dimensions and address. */
+static inline int osvgpu_spatial_mip_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t first, uint32_t count, uint32_t output[8])
+{
+    struct osvgpu_mip_layout layout;
+    const uint64_t limit = UINT64_C(1) << 48;
+    if (!a || !output || !a->gpu_va || (a->gpu_va & 511u) || a->gpu_va >= limit ||
+        a->bytes > limit - a->gpu_va || a->bytes > UINT32_MAX ||
+        a->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+        return -1;
+    const uint32_t depth = (a->flags & OSVGPU_DRAW_VOLUME_DEPTH_MASK) >>
+        OSVGPU_DRAW_VOLUME_DEPTH_SHIFT;
+    const osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC,
+        .version = depth ? OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION :
+            OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION,
+        .size = sizeof(osvgpu_umd_resource_desc),
+        .width = a->width, .height = a->height, .pitch = a->pitch,
+        .format = a->format, .flags = a->flags & ~OSVGPU_DRAW_VOLUME_DEPTH_MASK, .allocation_bytes = (uint32_t)a->bytes,
+        .shared_format = depth,
+        /* A view names no memory of its own; the ICD's C++ build wants every member. */
+        .user_address = 0, .gpu_virtual_address = 0,
+    };
+    if (depth ?
+        osvgpu_volume_layout_from_resource(&desc, &layout) :
+        osvgpu_rgba8_cube_mip_layout_from_resource(&desc, &layout))
+        return -1;
+    if (!count || first >= layout.count || count > layout.count - first)
+        return -1;
+    const uint32_t words[8] = {
+        osvgpu_color_texture_word(a->format),
+        (uint32_t)a->gpu_va,
+        (uint32_t)(a->gpu_va >> 32) | (3u << 21),
+        (7u << 16) | ((layout.count - 1u) << 28),
+        (a->width - 1u) | ((depth ? 2u : 3u) << 23) | (7u << 29),
+        (a->height - 1u) | ((depth ? depth - 1u : 0u) << 16) |
+            (1u << 31),
+        (2u << 23) | (1u << 25),
+        first | ((first + count - 1u) << 4),
+    };
+    memcpy(output, words, sizeof(words));
+    return 0;
+}
+
 /* Build a pitch-linear color header from kernel-owned metadata.
  * This helper does not allocate, bind pools or submit GPU work. */
 static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
