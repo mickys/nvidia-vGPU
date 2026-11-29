@@ -20,7 +20,7 @@ for name in (
 print(re.search(r"^typedef struct osvgpu_wddm_d16_batch \{.*?^\} osvgpu_wddm_d16_batch;",
                 source, re.M | re.S)[0])
 print(re.search(r"^enum osvgpu_wddm_allocation_operation \{.*?^\};", source, re.M | re.S)[0])
-for name in ("compute_channel", "process", "device", "context", "resource", "allocation", "dma_private",
+for name in ("compute_channel", "process", "device", "context", "resource", "allocation", "compute_general_dma", "dma_private",
              "present_operand", "present_event", "allocation_event", "present_rejection",
              "source_address_event", "source_identity_event"):
     print(re.search(

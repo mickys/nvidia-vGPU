@@ -4,7 +4,7 @@
 #include <dispmprt.h>
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
-#include "osvgpu/wddm_compute_launch.h"
+#include "osvgpu/wddm_compute_general.h"
 #include "osvgpu/wddm_compute_store_profile.h"
 #include "osvgpu/escape.h"
 #include "osvgpu/wire.h"
@@ -2799,6 +2799,59 @@ static void test_compute_process_binding(void)
     CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_INVALID_DEVICE_STATE);
     CHECK(!osvgpu_wddm_bound_compute_process(&late) && binding_references == 2);
     puts("COMPUTE_PROCESS_BINDING=PASS");
+
+    owner_a->compute.stage = 9;
+    owner_a->compute.object_stage = 3;
+    owner_a->compute.vas_handle = OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 1;
+    owner_a->compute.push_gpu_va = 0x3300000000ull;
+    adapter.memory_stage = 3;
+    adapter.message_page = compute_mock_message;
+    static UCHAR source[PAGE_SIZE] = {0x3c};
+    static MDL backing = {.ByteCount = PAGE_SIZE};
+    osvgpu_wddm_allocation code = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .compute_owner = owner_a,
+        .memory_registered = TRUE, .backing_mdl = &backing, .backing_system_address = source,
+        .desc = {.width = PAGE_SIZE, .allocation_bytes = PAGE_SIZE, .flags = OSVGPU_UMD_RESOURCE_BUFFER},
+    };
+    osvgpu_wddm_allocation storage = code;
+    storage.compute_alias_va = 0x4500000000ull;
+    storage.desc.width = 576;
+    DXGK_ALLOCATIONLIST references[] = {
+        {.hDeviceSpecificAllocation = &code},
+        {.hDeviceSpecificAllocation = &storage, .WriteOperation = 1},
+    };
+    osvgpu_wddm_context context = {.magic = OSVGPU_WDDM_CONTEXT_MAGIC, .device = &late};
+    struct osvgpu_wddm_compute_general launch = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(launch), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL,
+        .code_bytes = 288, .gprs = 24, .shared_bytes = 16384, .barriers = 1,
+        .grid = {1, 1, 1}, .local = {128, 1, 1}, .bindings = 1,
+        .buffer = {{64, 512, OSVGPU_SPIRV_COMPUTE_WRITE}},
+    };
+    osvgpu_wddm_dma_private *data = allocate_pool(sizeof(*data));
+    DXGKARG_RENDER args = {
+        .pCommand = &launch, .CommandLength = sizeof(launch),
+        .pDmaBuffer = allocate_pool(PAGE_SIZE), .DmaSize = PAGE_SIZE,
+        .pDmaBufferPrivateData = data, .DmaBufferPrivateDataSize = sizeof(*data),
+        .pAllocationList = references, .AllocationListSize = RTL_NUMBER_OF(references),
+    };
+    CHECK(osvgpu_wddm_render_compute_general(&context, &args) == STATUS_NOT_SUPPORTED);
+    context.device = &a;
+    storage.compute_owner = owner_b;
+    CHECK(osvgpu_wddm_render_compute_general(&context, &args) == STATUS_INVALID_PARAMETER);
+    storage.compute_owner = owner_a;
+    launch.buffer[0].bytes += 4;
+    CHECK(osvgpu_wddm_render_compute_general(&context, &args) == STATUS_INVALID_PARAMETER);
+    launch.buffer[0].bytes -= 4;
+    references[1].WriteOperation = 0;
+    CHECK(osvgpu_wddm_render_compute_general(&context, &args) == STATUS_INVALID_PARAMETER);
+    references[1].WriteOperation = 1;
+    CHECK(osvgpu_wddm_render_compute_general(&context, &args) == STATUS_SUCCESS);
+    source[0] = 0;
+    CHECK(data->reserved == OSVGPU_WDDM_COMPUTE_GENERAL_KIND &&
+        data->general_compute.code_bytes == 288 && data->general_compute.code[0] == 0x3c &&
+        compute_mock_u64(data->general_compute.launch.control.cb0) == storage.compute_alias_va + 64);
+    puts("COMPUTE_GENERAL_ADMISSION=PASS");
 }
 #endif
 

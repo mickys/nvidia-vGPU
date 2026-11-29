@@ -15,6 +15,7 @@ struct osvgpu_compute_qmd_input {
     /* Zero address disables release; otherwise write one 32-bit payload. */
     uint64_t completion_gpu_va;
     uint32_t completion_payload;
+    uint32_t shared_bytes, barriers;
 };
 
 static inline int osvgpu_ada_smem_carveout(uint16_t size_kb)
@@ -33,15 +34,18 @@ static inline void osvgpu_qmd_set_bits(uint32_t *words, unsigned start,
             words[(start + i) / 32] |= UINT32_C(1) << ((start + i) % 32);
 }
 
-static inline int osvgpu_encode_ada_compute_qmd_grid(
+static inline int osvgpu_encode_ada_compute_qmd_workgroup(
     const struct osvgpu_compute_qmd_input *input, const uint32_t groups[3],
-    uint32_t local_x, uint32_t output[64])
+    const uint32_t local[3], uint32_t output[64])
 {
     const uint64_t limit = OSVGPU_GPFIFO_GPU_VA_LIMIT;
-    if (!input || !output || !groups) return OSVGPU_ERR_ARGUMENT;
+    if (!input || !output || !groups || !local) return OSVGPU_ERR_ARGUMENT;
     if (!groups[0] || !groups[1] || !groups[2] ||
         groups[1] > UINT16_MAX || groups[2] > UINT16_MAX ||
-        !local_x || local_x > 1024)
+        !local[0] || local[0] > 1024 ||
+        !local[1] || local[1] > 1024 ||
+        !local[2] || local[2] > 64 ||
+        local[0] * local[1] * local[2] > 1024)
         return OSVGPU_ERR_RANGE;
     if (!input->qmd_gpu_va || (input->qmd_gpu_va & 255u) ||
         input->qmd_gpu_va >= limit || 256 > limit - input->qmd_gpu_va ||
@@ -54,6 +58,8 @@ static inline int osvgpu_encode_ada_compute_qmd_grid(
         (input->cb0_bytes & 15u) || input->cb0_bytes > 8191u * 16u ||
         input->cb0_bytes > limit - input->cb0_gpu_va ||
         !input->gprs || input->gprs > 255 ||
+        input->shared_bytes > (uint32_t)input->smem_min_kb * 1024u ||
+        (input->shared_bytes & 127u) || input->barriers > 16 ||
         input->smem_min_kb > input->smem_target_kb ||
         input->smem_target_kb > input->smem_max_kb ||
         !osvgpu_ada_smem_carveout(input->smem_min_kb) ||
@@ -97,10 +103,12 @@ static inline int osvgpu_encode_ada_compute_qmd_grid(
     osvgpu_qmd_set_bits(words, 384, 32, groups[0]); /* CTA raster width */
     osvgpu_qmd_set_bits(words, 416, 16, groups[1]); /* CTA raster height */
     osvgpu_qmd_set_bits(words, 448, 16, groups[2]); /* CTA raster depth */
-    osvgpu_qmd_set_bits(words, 592, 16, local_x); /* one thread X */
-    osvgpu_qmd_set_bits(words, 608, 16, 1); /* one thread Y */
-    osvgpu_qmd_set_bits(words, 624, 16, 1); /* one thread Z */
+    osvgpu_qmd_set_bits(words, 592, 16, local[0]);
+    osvgpu_qmd_set_bits(words, 608, 16, local[1]);
+    osvgpu_qmd_set_bits(words, 624, 16, local[2]);
     osvgpu_qmd_set_bits(words, 648, 9, input->gprs);
+    osvgpu_qmd_set_bits(words, 544, 18, input->shared_bytes);
+    osvgpu_qmd_set_bits(words, 763, 5, input->barriers);
     osvgpu_qmd_set_bits(words, 562, 6, input->smem_min_kb / 4u + 1u);
     osvgpu_qmd_set_bits(words, 569, 6, input->smem_max_kb / 4u + 1u);
     osvgpu_qmd_set_bits(words, 657, 6, input->smem_target_kb / 4u + 1u);
@@ -112,6 +120,14 @@ static inline int osvgpu_encode_ada_compute_qmd_grid(
     osvgpu_qmd_set_bits(words, 1568, 17, input->program_gpu_va >> 32);
     memcpy(output, words, sizeof(words));
     return OSVGPU_OK;
+}
+
+static inline int osvgpu_encode_ada_compute_qmd_grid(
+    const struct osvgpu_compute_qmd_input *input, const uint32_t groups[3],
+    uint32_t local_x, uint32_t output[64])
+{
+    const uint32_t local[] = {local_x, 1, 1};
+    return osvgpu_encode_ada_compute_qmd_workgroup(input, groups, local, output);
 }
 
 static inline int osvgpu_encode_ada_compute_qmd(

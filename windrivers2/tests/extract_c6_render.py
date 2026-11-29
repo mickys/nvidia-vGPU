@@ -35,6 +35,7 @@ for name in (
     "osvgpu_wddm_d16_mapped", "osvgpu_wddm_d16_check_alias", "osvgpu_wddm_render_d16",
     "osvgpu_wddm_render_rect_fill",
     "osvgpu_wddm_render_compute_prepare",
+    "osvgpu_wddm_render_compute_general",
     "osvgpu_wddm_render_resolve",
     "osvgpu_wddm_render_clear",
     "osvgpu_wddm_patch_dma_buffer",

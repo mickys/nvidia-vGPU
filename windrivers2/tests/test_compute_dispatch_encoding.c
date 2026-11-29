@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <string.h>
-#include "osvgpu/wddm_compute_launch.h"
+#include "osvgpu/wddm_compute_general.h"
 
 static unsigned failures;
 
@@ -225,9 +225,76 @@ static void test_compute_allocation_ranges(void)
           "overflowing allocation size is rejected");
 }
 
+static void test_general_workgroup(void)
+{
+    struct osvgpu_compute_qmd_input input = {
+        .qmd_gpu_va = 0x1000, .program_gpu_va = 0x2000, .cb0_gpu_va = 0x3000,
+        .program_bytes = 512, .cb0_bytes = 16, .gprs = 24,
+        .smem_min_kb = 16, .smem_target_kb = 16, .smem_max_kb = 100,
+        .shared_bytes = 16 * 1024, .barriers = 1,
+    };
+    const uint32_t groups[3] = {1, 65535, 1};
+    const uint32_t local[3] = {8, 4, 4};
+    uint32_t qmd[64];
+    check(osvgpu_encode_ada_compute_qmd_workgroup(&input, groups, local, qmd) == OSVGPU_OK &&
+          bits(qmd, 592, 16) == 8 && bits(qmd, 608, 16) == 4 &&
+          bits(qmd, 624, 16) == 4 && bits(qmd, 544, 18) == 16 * 1024 &&
+          bits(qmd, 763, 5) == 1, "QMD for a 128-thread workgroup with shared memory and a barrier");
+
+    const uint32_t too_many_threads[3] = {16, 16, 8};
+    check(osvgpu_encode_ada_compute_qmd_workgroup(&input, groups, too_many_threads, qmd) ==
+          OSVGPU_ERR_RANGE, "workgroup invocation count exceeds hardware maximum");
+    input.shared_bytes += 128;
+    check(osvgpu_encode_ada_compute_qmd_workgroup(&input, groups, local, qmd) == OSVGPU_ERR_RANGE,
+          "shared memory requirement exceeds minimum carveout");
+    input.shared_bytes = 16 * 1024;
+    input.barriers = 17;
+    check(osvgpu_encode_ada_compute_qmd_workgroup(&input, groups, local, qmd) == OSVGPU_ERR_RANGE,
+          "barrier count exceeds hardware maximum");
+}
+
+static void test_general_launch_binding(void)
+{
+    struct osvgpu_wddm_compute_general packet = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL,
+        .code_bytes = 512, .gprs = 24, .shared_bytes = 16384, .barriers = 1,
+        .grid = {1, 1, 1}, .local = {128, 1, 1}, .bindings = 1,
+        .buffer = {{.offset = 64, .bytes = 512, .access = OSVGPU_SPIRV_COMPUTE_WRITE}},
+    };
+    struct osvgpu_wddm_compute_range storage = {0x5000, 576};
+    const struct osvgpu_wddm_compute_range program = {0x2000, 512}, control = {0x3000, 512};
+    struct osvgpu_wddm_compute_launch launch;
+    check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) == OSVGPU_OK &&
+        bits(launch.control.qmd, 592, 16) == 128 &&
+        bits(launch.control.qmd, 544, 18) == 16384 &&
+        bits(launch.control.qmd, 763, 5) == 1 &&
+        launch.control.cb0[0] == 0x40 && launch.control.cb0[1] == 0x50,
+        "general launch uses the checked storage base and workgroup metadata");
+
+    storage.bytes = 575;
+    check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) ==
+        OSVGPU_ERR_RANGE, "general launch rejects a view extending one byte past its allocation");
+    check(osvgpu_build_wddm_compute_general(&packet, NULL, 0, program, control, 1, &launch) ==
+        OSVGPU_ERR_ARGUMENT, "general launch requires every binding's allocation");
+
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        packet.grid[axis] = 65535;
+        packet.local[0] = 1;
+        check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_OK,
+            "general launch accepts each axis limit separately");
+        packet.grid[axis] = 65536;
+        check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE,
+            "general launch rejects a grid past an axis limit");
+        packet.grid[axis] = 1;
+    }
+}
+
 int main(void)
 {
     test_compute_allocation_ranges();
+    test_general_workgroup();
+    test_general_launch_binding();
     struct osvgpu_compute_qmd_input input = {
         .qmd_gpu_va = UINT64_C(0x100100000),
         .program_gpu_va = UINT64_C(0x100102000),

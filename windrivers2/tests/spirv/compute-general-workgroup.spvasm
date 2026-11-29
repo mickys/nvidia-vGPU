@@ -1,0 +1,51 @@
+; Each local invocation writes one of the last 128 words of 16 KiB of
+; shared storage. After the barrier, it reads its partner's word and
+; copies it to a distinct host-readback slot.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %local
+OpExecutionMode %main LocalSize 128 1 1
+OpDecorate %local BuiltIn LocalInvocationId
+OpDecorate %out_array ArrayStride 4
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %block BufferBlock
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%uvec3 = OpTypeVector %u32 3
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%scope = OpConstant %u32 2
+%semantics = OpConstant %u32 264
+%last_region = OpConstant %u32 3968
+%shared_count = OpConstant %u32 4096
+%out_count = OpConstant %u32 128
+%input_vec = OpTypePointer Input %uvec3
+%shared_u32 = OpTypePointer Workgroup %u32
+%shared_array = OpTypeArray %u32 %shared_count
+%shared_ptr = OpTypePointer Workgroup %shared_array
+%out_array = OpTypeRuntimeArray %u32
+%block = OpTypeStruct %out_array
+%block_ptr = OpTypePointer Uniform %block
+%out_u32 = OpTypePointer Uniform %u32
+%local = OpVariable %input_vec Input
+%shared = OpVariable %shared_ptr Workgroup
+%out = OpVariable %block_ptr Uniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%local_id = OpLoad %uvec3 %local
+%i = OpCompositeExtract %u32 %local_id 0
+%write_index = OpIAdd %u32 %i %last_region
+%src = OpAccessChain %shared_u32 %shared %write_index
+OpStore %src %write_index
+OpControlBarrier %scope %scope %semantics
+%partner = OpBitwiseXor %u32 %i %one
+%read_index = OpIAdd %u32 %partner %last_region
+%read_ptr = OpAccessChain %shared_u32 %shared %read_index
+%read_data = OpLoad %u32 %read_ptr
+%dst = OpAccessChain %out_u32 %out %zero %i
+OpStore %dst %read_data
+OpReturn
+OpFunctionEnd

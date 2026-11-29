@@ -1,0 +1,35 @@
+; The runner selects X, Y or Z. Workgroup count reaches 65535 on one axis
+; and is one on the other two. Each group writes a distinct output word.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %group_id
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %group_id BuiltIn WorkgroupId
+OpDecorate %out_array ArrayStride 4
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %block BufferBlock
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%uvec3 = OpTypeVector %u32 3
+%zero = OpConstant %u32 0
+%seed = OpConstant %u32 123
+%max_groups = OpConstant %u32 65535
+%out_array = OpTypeRuntimeArray %u32
+%block = OpTypeStruct %out_array
+%group_ptr = OpTypePointer Input %uvec3
+%block_ptr = OpTypePointer Uniform %block
+%out_u32 = OpTypePointer Uniform %u32
+%group_id = OpVariable %group_ptr Input
+%out = OpVariable %block_ptr Uniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%group = OpLoad %uvec3 %group_id
+%i = OpCompositeExtract %u32 %group @AXIS@
+%result = OpIAdd %u32 %i %seed
+%dst = OpAccessChain %out_u32 %out %zero %i
+OpStore %dst %result
+OpReturn
+OpFunctionEnd

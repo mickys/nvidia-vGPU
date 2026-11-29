@@ -15,7 +15,7 @@ print("typedef struct osvgpu_wddm_context osvgpu_wddm_context;")
 print("typedef struct osvgpu_wddm_resource osvgpu_wddm_resource;")
 for name in ("ALLOCATION_MAGIC", "CONTEXT_TAG", "PROCESS_TAG", "PROCESS_MAGIC", "DEVICE_MAGIC", "CONTEXT_MAGIC", "DMA_PRIVATE_MAGIC", "BUFFER_COPY_KIND"):
     print(re.search(rf"^#define OSVGPU_WDDM_{name} .+$", s, re.M)[0])
-for name in ("process", "allocation", "dma_private", "device", "context", "fault_report",
+for name in ("process", "allocation", "compute_general_dma", "dma_private", "device", "context", "fault_report",
              "completion_markers", "fence_report_context"):
     print(re.search(rf"^typedef struct osvgpu_wddm_{name} \{{.*?^\}} osvgpu_wddm_{name};", s, re.M | re.S)[0])
 

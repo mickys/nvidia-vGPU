@@ -524,6 +524,14 @@ static bool osvgpu_lower_subpass_data(nir_builder *b, nir_intrinsic_instr *load,
 }
 #endif
 
+static void compute_shared_type_info(const struct glsl_type *type,
+    unsigned *size, unsigned *alignment)
+{
+    const unsigned component_bytes = glsl_get_bit_size(type) / 8;
+    *size = component_bytes * glsl_get_vector_elements(type);
+    *alignment = component_bytes;
+}
+
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
     struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask,
@@ -532,6 +540,7 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     struct osvgpu_spirv_sampled_resources *sampled,
     const struct osvgpu_spirv_compute_profile *profile)
 {
+    const bool general_compute = profile && profile->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI;
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
     const bool hull = stage == OSVGPU_TESS_HULL;
     const bool domain = stage == OSVGPU_TESS_DOMAIN;
@@ -610,6 +619,10 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
     nak_preprocess_nir(nir, nak);
+    if (general_compute) {
+        nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared, compute_shared_type_info);
+        nir_lower_explicit_io(nir, nir_var_mem_shared, nir_address_format_32bit_offset);
+    }
     uint32_t cb_mask=0;
     if (compute) {
         const bool lowered = physical_store ?
@@ -698,8 +711,11 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         if (info->stage != MESA_SHADER_COMPUTE || info->sm != 89 ||
             info->cs.local_size[0] != (profile ? compute->local_size[0] : 1) ||
             info->cs.local_size[1] != (profile ? compute->local_size[1] : 1) ||
-            info->cs.local_size[2] != (profile ? compute->local_size[2] : 1) || info->cs.smem_size ||
-            info->crs_size || info->slm_size || info->num_control_barriers) {
+            info->cs.local_size[2] != (profile ? compute->local_size[2] : 1) ||
+            info->crs_size || info->slm_size ||
+            (!general_compute && (info->cs.smem_size || info->num_control_barriers)) ||
+            (general_compute && (info->cs.smem_size > 48u * 1024u || info->num_control_barriers > 16 ||
+                                 binary->code_size > 2048u || cb_mask & ~1u))) {
             *lowering_error = "Native compute metadata is outside the supported dispatch profile";
             status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
         }

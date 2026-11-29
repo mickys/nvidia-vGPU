@@ -136,6 +136,8 @@ struct osvgpu_spirv_compute {
  * as three little-endian uint32 values at byte 144. QMD dimensions hold
  * only the tile's group counts. */
 #define OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI 2u
+/* Private physical-mode WDDM launch profile. */
+#define OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI 3u
 #define OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS 16u
 #define OSVGPU_SPIRV_COMPUTE_ACCESSES 64u
 #define OSVGPU_SPIRV_COMPUTE_READ 1u
