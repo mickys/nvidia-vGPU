@@ -113,6 +113,7 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
 #define OSVGPU_ESCAPE_NVENC_READ 8u    /* in: buffer, offset, count bytes; out: data */
 #define OSVGPU_ESCAPE_NVENC_SUBMIT 9u  /* in: count dwords, data; out: value = GPGET after submit */
 #define OSVGPU_ESCAPE_NVENC_RESET 10u  /* release every buffer */
+#define OSVGPU_ESCAPE_BIND_COMPUTE_PROCESS 11u
 #define OSVGPU_ESCAPE_NVENC_BUFFERS 32u
 #define OSVGPU_ESCAPE_NVENC_MAX_BUFFER_BYTES (16u * 1024u * 1024u)
 #define OSVGPU_ESCAPE_NVENC_MAX_IO_BYTES (4u * 1024u * 1024u)

@@ -1304,7 +1304,7 @@ static const osvgpu_wddm_calls &transfer_calls()
         D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCreateDevice,
         D3DKMTCreateContext, osvgpu_kmt_create_allocation, osvgpu_kmt_destroy_allocation,
         D3DKMTDestroyContext, osvgpu_kmt_destroy_device, D3DKMTCloseAdapter,
-        D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock
+        D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock, D3DKMTEscape
     };
     return calls;
 #endif
@@ -3584,7 +3584,7 @@ extern "C" ICD_EXPORT NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance instan
         D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCreateDevice,
         D3DKMTCreateContext, osvgpu_kmt_create_allocation, osvgpu_kmt_destroy_allocation,
         D3DKMTDestroyContext, osvgpu_kmt_destroy_device, D3DKMTCloseAdapter,
-        D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock
+        D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock, D3DKMTEscape
     };
 #endif
     AcquireSRWLockExclusive(&wddm_probe_lock);

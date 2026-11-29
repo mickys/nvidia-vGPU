@@ -5,6 +5,7 @@
 #include <cwchar>
 #include <cstring>
 
+#include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/wddm_compute_tiled_profile.h"
@@ -34,6 +35,7 @@ struct osvgpu_wddm_calls {
     decltype(&D3DKMTSignalSynchronizationObjectFromGpu2) signal;
     decltype(&D3DKMTLock) lock;
     decltype(&D3DKMTUnlock) unlock;
+    decltype(&D3DKMTEscape) escape = nullptr;
 };
 
 /* WDDM 2.x residency. DxgKrnl rejects D3DKMTRender with STATUS_UNSUCCESSFUL,
@@ -1107,6 +1109,19 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.device = device.hDevice;
     if (!state.device)
         return STATUS_INVALID_HANDLE;
+
+    if (calls.escape && (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE)) {
+        osvgpu_escape_packet bind{OSVGPU_ESCAPE_MAGIC, OSVGPU_ESCAPE_VERSION,
+            OSVGPU_ESCAPE_BIND_COMPUTE_PROCESS, 0, {}};
+        D3DKMT_ESCAPE request{};
+        request.hAdapter = state.adapter;
+        request.hDevice = state.device;
+        request.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+        request.pPrivateDriverData = &bind;
+        request.PrivateDriverDataSize = sizeof(bind);
+        // A previous miniport or unbound device retains its pinned compute path.
+        [[maybe_unused]] const NTSTATUS binding = calls.escape(&request);
+    }
 
     context = {};
     context.hDevice = state.device;

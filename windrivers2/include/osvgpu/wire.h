@@ -3488,7 +3488,12 @@ int osvgpu_encode_alloc_ce_push15_virt(uint8_t *dst, size_t dst_bytes,
                                        uint32_t sequence);
 int osvgpu_encode_alloc_virtmem(uint8_t *dst, size_t dst_bytes,
                                 const osvgpu_alloc_virtmem *mem, uint32_t sequence);
+#define OSVGPU_COMPUTE_PROCESS_HANDLE_BASE 0xc1e00000u
+
 int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
+                                      const osvgpu_alloc_virtmem *mem,
+                                      uint32_t sequence);
+int osvgpu_encode_alloc_virtmem_range_isolated(uint8_t *dst, size_t dst_bytes,
                                       const osvgpu_alloc_virtmem *mem,
                                       uint32_t sequence);
 
@@ -3533,6 +3538,8 @@ int osvgpu_encode_alloc_channel(uint8_t *dst, size_t dst_bytes,
                                 uint32_t sequence);
 int osvgpu_encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
     const osvgpu_alloc_channel *channel, uint32_t sequence);
+int osvgpu_encode_alloc_compute_channel_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_channel *channel, uint32_t sequence);
 int osvgpu_encode_alloc_ce_channel(uint8_t *dst, size_t dst_bytes,
                                    const osvgpu_alloc_channel *channel,
                                    uint32_t sequence);
@@ -3548,6 +3555,8 @@ int osvgpu_encode_schedule(uint8_t *dst, size_t dst_bytes,
                            const osvgpu_schedule *sched, uint32_t sequence);
 int osvgpu_encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
     const osvgpu_schedule *sched, uint32_t sequence);
+int osvgpu_encode_compute_schedule_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_schedule *sched, uint32_t sequence);
 
 /* Same function 97 message as osvgpu_encode_schedule. The object must
  * be the COPY0 channel. The graphics channel is rejected. */
@@ -3562,6 +3571,8 @@ typedef struct osvgpu_work_token {
 int osvgpu_encode_work_token(uint8_t *dst, size_t dst_bytes,
                              const osvgpu_work_token *token, uint32_t sequence);
 int osvgpu_encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_work_token *token, uint32_t sequence);
+int osvgpu_encode_compute_work_token_isolated(uint8_t *dst, size_t dst_bytes,
     const osvgpu_work_token *token, uint32_t sequence);
 
 /* Same function 186 message. The object must be the COPY0 channel.
@@ -3673,6 +3684,9 @@ int osvgpu_encode_alloc_gr(uint8_t *dst, size_t dst_bytes,
                            const osvgpu_alloc_gr *gr, uint32_t sequence);
 
 int osvgpu_encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_client, uint32_t h_parent, uint32_t h_object,
+    uint32_t sequence);
+int osvgpu_encode_alloc_compute_class_isolated(uint8_t *dst, size_t dst_bytes,
     uint32_t h_client, uint32_t h_parent, uint32_t h_object,
     uint32_t sequence);
 
@@ -4148,6 +4162,8 @@ typedef struct osvgpu_alloc_tsg {
 
 int osvgpu_encode_alloc_tsg(uint8_t *dst, size_t dst_bytes,
                             const osvgpu_alloc_tsg *tsg, uint32_t sequence);
+int osvgpu_encode_alloc_tsg_isolated(uint8_t *dst, size_t dst_bytes,
+                            const osvgpu_alloc_tsg *tsg, uint32_t sequence);
 
 /* NVENC0 channel group, channel, controls, encoder object and probe. */
 typedef struct osvgpu_alloc_nvenc {
@@ -4191,6 +4207,9 @@ typedef struct osvgpu_alloc_ctxshare {
 } osvgpu_alloc_ctxshare;
 
 int osvgpu_encode_alloc_ctxshare(uint8_t *dst, size_t dst_bytes,
+                                 const osvgpu_alloc_ctxshare *share,
+                                 uint32_t sequence);
+int osvgpu_encode_alloc_ctxshare_isolated(uint8_t *dst, size_t dst_bytes,
                                  const osvgpu_alloc_ctxshare *share,
                                  uint32_t sequence);
 

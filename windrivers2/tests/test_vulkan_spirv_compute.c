@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define INIT(type) {.sType = VK_STRUCTURE_TYPE_##type}
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Failed: %s\n", #expr); return 1; } } while (0)
@@ -12,6 +15,20 @@ int main(int argc, char **argv)
 {
     const int timeline_mode = argc == 2 && !strcmp(argv[1], "--timeline");
     const int expect_disabled = argc == 2 && !strcmp(argv[1], "--disabled");
+    unsigned worker = 0;
+#ifdef _WIN32
+    HANDLE ready[2] = {NULL, NULL}, submitted[2] = {NULL, NULL}, destroyed = NULL;
+    if (argc == 2 && (!strcmp(argv[1], "--peer-a") || !strcmp(argv[1], "--peer-b"))) {
+        worker = argv[1][7] == 'a' ? 1u : 2u;
+        ready[0] = CreateEventW(NULL, TRUE, FALSE, L"Local\\osvgpu-F05-ready-a");
+        ready[1] = CreateEventW(NULL, TRUE, FALSE, L"Local\\osvgpu-F05-ready-b");
+        submitted[0] = CreateEventW(NULL, TRUE, FALSE, L"Local\\osvgpu-F05-submit-a");
+        submitted[1] = CreateEventW(NULL, TRUE, FALSE, L"Local\\osvgpu-F05-submit-b");
+        destroyed = CreateEventW(NULL, TRUE, FALSE, L"Local\\osvgpu-F05-destroyed");
+        CHECK(ready[0] && ready[1] && submitted[0] && submitted[1] && destroyed);
+        printf("PEER=%u PID=%lu\n", worker, (unsigned long)GetCurrentProcessId());
+    }
+#endif
     VkInstanceCreateInfo instance_info = INIT(INSTANCE_CREATE_INFO);
     const char *properties2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
     if (timeline_mode) {
@@ -131,10 +148,18 @@ int main(int argc, char **argv)
         ++memory_info.memoryTypeIndex;
     CHECK(memory_info.memoryTypeIndex < memory_properties.memoryTypeCount);
     const VkDeviceSize bind_offset = requirements.alignment;
-    const VkDeviceSize view_offset = 64;
+    const VkDeviceSize view_offset = 64 + 16 * worker;
     memory_info.allocationSize = bind_offset + requirements.size;
     VkDeviceMemory memory;
+    /* Live VkDeviceMemory objects of this device: each allocation must stay
+     * below the reported maxMemoryAllocationCount (the peer scenes run one
+     * device per process, each holding this one allocation). */
+    uint32_t live_allocations = 0;
+    CHECK(live_allocations < properties.limits.maxMemoryAllocationCount);
     VK(vkAllocateMemory(device, &memory_info, NULL, &memory));
+    ++live_allocations;
+    printf("ALLOCATIONS live=%u max=%u\n", live_allocations,
+        properties.limits.maxMemoryAllocationCount);
     VK(vkBindBufferMemory(device, buffer, memory, bind_offset));
     VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
     VkDescriptorPoolCreateInfo pool_info = INIT(DESCRIPTOR_POOL_CREATE_INFO);
@@ -173,12 +198,19 @@ int main(int argc, char **argv)
          * cannot finish; each limit is covered alone above. */
         {64, 64, 64}, {65535, 0, 65535},
     };
-    const size_t scene_count = timeline_mode ? 1 : sizeof(scenes) / sizeof(scenes[0]);
+    const size_t scene_count = timeline_mode ? 1 : worker ? worker : sizeof(scenes) / sizeof(scenes[0]);
+    const uint8_t guard = (uint8_t)(0xa5 + worker);
     for (size_t i = 0; i < scene_count; ++i) {
-        const uint32_t *groups = scenes[i];
+        const uint32_t *groups = scenes[worker ? 0 : i];
+#ifdef _WIN32
+        if (worker == 2 && i == 1) {
+            CHECK(WaitForSingleObject(destroyed, 30000) == WAIT_OBJECT_0);
+            puts("PEER_TEARDOWN_OBSERVED=1");
+        }
+#endif
         void *mapping;
         VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
-        memset(mapping, 0xa5, (size_t)memory_info.allocationSize);
+        memset(mapping, guard, (size_t)memory_info.allocationSize);
         vkUnmapMemory(device, memory);
         VkCommandBuffer command;
         VK(vkAllocateCommandBuffers(device, &command_allocate, &command));
@@ -249,8 +281,21 @@ int main(int argc, char **argv)
             release.value = 5;
             VK(signal_host(device, &release));
         } else {
-            const VkSubmitInfo batches[] = {signal, submit};
-            VK(vkQueueSubmit(queue, 2, batches, fence));
+        const VkSubmitInfo batches[] = {signal, submit};
+#ifdef _WIN32
+        if (worker && !i) {
+            CHECK(SetEvent(ready[worker - 1]));
+            CHECK(WaitForSingleObject(ready[2 - worker], 30000) == WAIT_OBJECT_0);
+        }
+#endif
+        VK(vkQueueSubmit(queue, 2, batches, fence));
+#ifdef _WIN32
+        if (worker && !i) {
+            CHECK(SetEvent(submitted[worker - 1]));
+            CHECK(WaitForSingleObject(submitted[2 - worker], 30000) == WAIT_OBJECT_0);
+            puts("PEER_SUBMITTED=1");
+        }
+#endif
         }
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
         VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
@@ -259,7 +304,7 @@ int main(int argc, char **argv)
         const int writes = groups[0] && groups[1] && groups[2];
         for (VkDeviceSize i = 0; i < memory_info.allocationSize; ++i) {
             const uint8_t expected = writes && i >= store && i - store < 4
-                ? (i == store ? 60 : 0) : 0xa5;
+                ? (i == store ? 60 : 0) : guard;
             if (data[i] != expected) {
                 fprintf(stderr, "Readback mismatch at %llu: got %u expected %u\n",
                     (unsigned long long)i, data[i], expected);
@@ -279,11 +324,24 @@ int main(int argc, char **argv)
     vkDestroyDescriptorPool(device, pool, NULL);
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
+    --live_allocations;
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyDescriptorSetLayout(device, set_layout, NULL);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     if (timeline_mode) puts("PASS timeline deferred descriptor-backed compute");
+#ifdef _WIN32
+    if (worker) {
+        if (worker == 1)
+            CHECK(SetEvent(destroyed));
+        CloseHandle(destroyed);
+        for (unsigned i = 0; i < 2; ++i) {
+            CloseHandle(submitted[i]);
+            CloseHandle(ready[i]);
+        }
+        printf("PEER_PASS=%u\n", worker);
+    }
+#endif
     return 0;
 }

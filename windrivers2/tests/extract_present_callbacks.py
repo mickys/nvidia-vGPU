@@ -17,13 +17,15 @@ for name in (
 ):
     print(re.search(rf"^#define {name} .+$", source, re.M)[0])
 print(re.search(r"^enum osvgpu_wddm_allocation_operation \{.*?^\};", source, re.M | re.S)[0])
-for name in ("device", "context", "resource", "allocation", "dma_private",
+for name in ("compute_channel", "process", "device", "context", "resource", "allocation", "dma_private",
              "present_operand", "present_event", "allocation_event", "present_rejection",
              "source_address_event", "source_identity_event"):
     print(re.search(
         rf"^typedef struct osvgpu_wddm_{name} \{{.*?^\}} osvgpu_wddm_{name};",
         source, re.M | re.S,
     )[0])
+start = source.index("#define OSVGPU_COMPUTE_BINDING_SEALED ")
+print(source[start:source.index("typedef struct osvgpu_wddm_context {", start)])
 print(re.search(r"^typedef .* osvgpu_wddm_primary_desc;$", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_present_event_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_allocation_event_guid\s*=\s*[^;]+;", source, re.M)[0])
@@ -42,7 +44,7 @@ for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
     "begin_allocation_trace", "emit_allocation_trace",
     "create_allocation_impl", "create_allocation",
-    "destroy_allocation", "open_allocation",
+    "detach_compute_owner", "destroy_allocation", "open_allocation",
     "close_allocation", "twod_surface", "copy_surface", "control_etw_logging", "present_rect_valid",
     "present_describe", "present_kind", "present_mmio_flip", "present",
     "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "cache_source_identity", "open_source_identity", "set_vidpn_source_address", "system_display_write", "report_vsync",

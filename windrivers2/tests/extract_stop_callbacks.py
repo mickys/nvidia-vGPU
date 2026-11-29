@@ -25,6 +25,7 @@ print(source[start:end + len("} osvgpu_wddm_adapter;")].replace(
     '#include "osvgpu_wddm_primary.inc"', ""))
 print("static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *, PCWSTR);")
 
+print("typedef struct osvgpu_wddm_process osvgpu_wddm_process;")
 start = source.index("typedef struct osvgpu_wddm_resource {")
 print(source[start:source.index("typedef struct osvgpu_wddm_allocation {", start)])
 start = source.index("typedef struct osvgpu_wddm_allocation {")

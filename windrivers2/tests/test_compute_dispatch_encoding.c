@@ -201,8 +201,33 @@ static void test_tiled_packet_budget(void)
         "tile over budget refused even when each axis and descriptor are in range");
 }
 
+static void test_compute_allocation_ranges(void)
+{
+    const struct osvgpu_wddm_compute_range allocation = {0x1000, 0x1000};
+    check(osvgpu_wddm_compute_range_contains(allocation,
+          (struct osvgpu_wddm_compute_range){0x1ff0, 16}, 16),
+          "aligned code view can end at the allocation boundary");
+    check(!osvgpu_wddm_compute_range_contains(allocation,
+          (struct osvgpu_wddm_compute_range){0x1ff0, 32}, 16),
+          "code view cannot extend past the allocation");
+    check(!osvgpu_wddm_compute_range_contains(allocation,
+          (struct osvgpu_wddm_compute_range){0xff0, 32}, 16),
+          "view cannot start before the allocation");
+    check(!osvgpu_wddm_compute_range_contains(allocation,
+          (struct osvgpu_wddm_compute_range){0x1014, 16}, 16),
+          "code view must start at an aligned address");
+    check(!osvgpu_wddm_compute_range_contains(allocation,
+          (struct osvgpu_wddm_compute_range){0x1010, UINT64_MAX}, 16),
+          "overflowing view size is rejected");
+    check(!osvgpu_wddm_compute_range_contains(
+          (struct osvgpu_wddm_compute_range){0x1000, UINT64_MAX},
+          (struct osvgpu_wddm_compute_range){0x1010, 16}, 16),
+          "overflowing allocation size is rejected");
+}
+
 int main(void)
 {
+    test_compute_allocation_ranges();
     struct osvgpu_compute_qmd_input input = {
         .qmd_gpu_va = UINT64_C(0x100100000),
         .program_gpu_va = UINT64_C(0x100102000),

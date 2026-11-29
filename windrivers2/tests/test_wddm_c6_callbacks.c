@@ -240,7 +240,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
             return fail_host_free ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
         }
         CHECK(scheduler_compute && a->graphics_restore_compute);
-        switch (a->compute_stage) {
+        switch (a->shared_compute.stage) {
         case 5: CHECK(function == OSVGPU_FN_ALLOC_CHANNEL_DMA); break;
         case 6: CHECK(function == OSVGPU_FN_CTRL_GPFIFO_SCHEDULE); break;
         case 7: {
@@ -429,6 +429,19 @@ static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR name, ULONGLONG value)
     (void)name;
     (void)value;
 }
+#if OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE
+static PEPROCESS binding_caller;
+static KPROCESSOR_MODE binding_mode = UserMode;
+static UINT binding_references;
+#undef ExGetPreviousMode
+#define ExGetPreviousMode() binding_mode
+#undef PsGetCurrentProcess
+#define PsGetCurrentProcess() binding_caller
+#define PsInitialSystemProcess ((PEPROCESS)(ULONG_PTR)1)
+#define PsGetProcessId(process) ((HANDLE)(process))
+#undef ObReferenceObject
+#define ObReferenceObject(process) do { CHECK((process) == binding_caller); ++binding_references; } while (0)
+#endif
 #include "c6-render.inc"
 #include "c6-queue.inc"
 
@@ -501,7 +514,7 @@ static ULONG compute_fifo[OSVGPU_CHANNEL_ENTRIES * 2];
 
 static PVOID *scheduler_fifo_slot(void)
 {
-    return scheduler_compute ? &adapter.compute_gpfifo_page : &adapter.graphics_gpfifo_page;
+    return scheduler_compute ? &adapter.shared_compute.gpfifo_page : &adapter.graphics_gpfifo_page;
 }
 
 static ULONG scheduler_release(void)
@@ -552,13 +565,15 @@ static DXGKARG_SUBMITCOMMAND scheduler_submit_head(UINT kind)
     adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
     if (scheduler_compute) {
         adapter.memory_stage = 3;
-        adapter.compute_stage = 9;
-        adapter.compute_work_token = 1;
-        adapter.compute_push_page = compute_push;
-        adapter.compute_userd_page = compute_userd;
-        adapter.compute_gpfifo_page = compute_fifo;
-        adapter.compute_gpfifo_gpu_va = 0x3300000000ULL;
-        adapter.compute_push_gpu_va = 0x3300001000ULL;
+        adapter.shared_compute.tsg_handle = OSVGPU_TSG_H_OBJECT;
+        adapter.shared_compute.channel_handle = OSVGPU_COMPUTE_CHANNEL_H_OBJECT;
+        adapter.shared_compute.stage = 9;
+        adapter.shared_compute.work_token = 1;
+        adapter.shared_compute.push_page = compute_push;
+        adapter.shared_compute.userd_page = compute_userd;
+        adapter.shared_compute.gpfifo_page = compute_fifo;
+        adapter.shared_compute.gpfifo_gpu_va = 0x3300000000ULL;
+        adapter.shared_compute.push_gpu_va = 0x3300001000ULL;
         sema = (ULONG *)((PUCHAR)compute_push + OSVGPU_COMPUTE_CONTROL_OFFSET +
             FIELD_OFFSET(struct osvgpu_wddm_compute_control, completion));
         gpget = (ULONG *)((PUCHAR)compute_userd + OSVGPU_USERD_GPGET_OFF);
@@ -2002,8 +2017,8 @@ static void submit_and_park_compute(void *opaque)
     const ULONG prior_fence = notified_fence;
     CHECK(osvgpu_wddm_submit_command(&adapter, submit) == STATUS_SUCCESS);
     CHECK(doorbells == prior_doorbells + 1 && notified_fence == prior_fence);
-    PUCHAR compute_push = adapter.compute_push_page;
-    PUCHAR compute_userd = adapter.compute_userd_page;
+    PUCHAR compute_push = adapter.shared_compute.push_page;
+    PUCHAR compute_userd = adapter.shared_compute.userd_page;
     struct osvgpu_wddm_compute_control *control =
         (void *)(compute_push + OSVGPU_COMPUTE_CONTROL_OFFSET);
     uint8_t expected_code[sizeof(osvgpu_compute_store_fixture)];
@@ -2018,9 +2033,9 @@ static void submit_and_park_compute(void *opaque)
         !memcmp(compute_push + OSVGPU_COMPUTE_PROGRAM_OFFSET, expected_code, sizeof(expected_code)));
     printf("COMPUTE_STATIC_STORE_IMMUTABLE=PASS value=0x87654321 offset=28\n");
     uint32_t entry[2];
-    CHECK(osvgpu_encode_gpfifo_entry(adapter.compute_push_gpu_va,
+    CHECK(osvgpu_encode_gpfifo_entry(adapter.shared_compute.push_gpu_va,
         data->compute.push_dwords, entry) == OSVGPU_OK &&
-        !memcmp(adapter.compute_gpfifo_page, entry, sizeof(entry)));
+        !memcmp(adapter.shared_compute.gpfifo_page, entry, sizeof(entry)));
     CHECK(*(ULONG *)(compute_userd + OSVGPU_USERD_GPPUT_OFF) == (ULONG)adapter.graphics_submit_expected_gpget);
     *(ULONG *)(compute_userd + OSVGPU_USERD_GPGET_OFF) =
         (ULONG)adapter.graphics_submit_expected_gpget;
@@ -2057,7 +2072,7 @@ static void compute_submission(void)
     resource_handle_exhaustion();
     adapter.message_page = compute_mock_message;
     adapter.memory_stage = 3;
-    adapter.compute_stage = 0;
+    adapter.shared_compute.stage = 0;
     adapter.rpc_sequence = 0;
     compute_mock_page_count = compute_mock_calls = compute_mock_fail_at = 0;
     compute_mock_enabled = TRUE;
@@ -2107,11 +2122,11 @@ static void compute_submission(void)
         allocations[0].backing_system_address = uploaded_code;
         packet.group_count[2] = OSVGPU_COMPUTE_GROUP_COUNT_LIMIT + 1u;
         check_render_failure(&args, STATUS_INVALID_PARAMETER);
-        CHECK(!compute_mock_calls && !adapter.compute_stage);
+        CHECK(!compute_mock_calls && !adapter.shared_compute.stage);
         packet.group_count[2] = 1;
         uploaded_code[0] ^= 1; /* Legacy preparation does not inspect code bytes. */
         check_render_failure(&args, STATUS_NOT_SUPPORTED);
-        CHECK(compute_mock_calls == 11 && adapter.compute_stage == 9);
+        CHECK(compute_mock_calls == 11 && adapter.shared_compute.stage == 9);
         packet.storage_offset = 0;
         packet.storage_min_bytes = 4;
         check_render_failure(&args, STATUS_NOT_SUPPORTED);
@@ -2146,7 +2161,7 @@ static void compute_submission(void)
         CHECK(osvgpu_wddm_submit_command(&adapter, &disabled) == STATUS_INVALID_PARAMETER);
         CHECK(adapter.graphics_queue_count == 1 &&
             adapter.graphics_last_accepted_packet == prior_accepted &&
-            doorbells == prior_doorbells && compute_mock_calls == 11 && adapter.compute_stage == 9);
+            doorbells == prior_doorbells && compute_mock_calls == 11 && adapter.shared_compute.stage == 9);
         adapter.graphics_queue_count = 0;
         printf("Compute DMA decoder: disabled kind rejected behind a busy head\n");
         compute_mock_enabled = FALSE;
@@ -2166,12 +2181,12 @@ static void compute_submission(void)
     uploaded_code[0] ^= 1;
     DXGKARG_RENDER render = args;
     CHECK(osvgpu_wddm_render_clear(&context, &render) == STATUS_SUCCESS);
-    CHECK(adapter.compute_stage == 9 && adapter.compute_work_token == 0x5a &&
-          adapter.compute_gpfifo_gpu_va == 0x2200000000ull &&
-          adapter.compute_push_gpu_va == 0x2200001000ull &&
-          adapter.compute_userd_page && adapter.compute_gpfifo_page &&
-          adapter.compute_push_page && adapter.compute_userd_page != adapter.compute_gpfifo_page &&
-          adapter.compute_gpfifo_page != adapter.compute_push_page &&
+    CHECK(adapter.shared_compute.stage == 9 && adapter.shared_compute.work_token == 0x5a &&
+          adapter.shared_compute.gpfifo_gpu_va == 0x2200000000ull &&
+          adapter.shared_compute.push_gpu_va == 0x2200001000ull &&
+          adapter.shared_compute.userd_page && adapter.shared_compute.gpfifo_page &&
+          adapter.shared_compute.push_page && adapter.shared_compute.userd_page != adapter.shared_compute.gpfifo_page &&
+          adapter.shared_compute.gpfifo_page != adapter.shared_compute.push_page &&
           compute_mock_calls == 11);
     CHECK(osvgpu_wddm_setup_compute_channel(&adapter) == STATUS_SUCCESS &&
           compute_mock_calls == 11);
@@ -2228,9 +2243,9 @@ static void compute_submission(void)
     const UINT prior_reports = notifications;
     submit_and_park_compute(&submit);
     CHECK(doorbells == prior_doorbells + 1 && adapter.graphics_queue_count == 1);
-    PUCHAR compute_userd = adapter.compute_userd_page;
+    PUCHAR compute_userd = adapter.shared_compute.userd_page;
     struct osvgpu_wddm_compute_control *control =
-        (void *)((PUCHAR)adapter.compute_push_page + OSVGPU_COMPUTE_CONTROL_OFFSET);
+        (void *)((PUCHAR)adapter.shared_compute.push_page + OSVGPU_COMPUTE_CONTROL_OFFSET);
     DXGKARG_QUERYCURRENTFENCE query = {0};
     *(ULONG *)(compute_userd + OSVGPU_USERD_GPGET_OFF) =
         (ULONG)adapter.graphics_submit_expected_gpget;
@@ -2257,7 +2272,7 @@ static void compute_submission(void)
           !engine.EngineStatus.Responsive);
     DXGKARG_RESETENGINE reset = {0};
     CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS &&
-          reset.LastAbortedFenceId == 60 && adapter.compute_stage == 9 &&
+          reset.LastAbortedFenceId == 60 && adapter.shared_compute.stage == 9 &&
           compute_mock_calls == 16 && adapter.graphics_accepting_submissions &&
           !adapter.graphics_queue_count && !adapter.graphics_submit_active &&
           notifications == prior_reports + 1);
@@ -2335,7 +2350,7 @@ static void compute_submission(void)
     const UINT tile_doorbell = doorbells;
     CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
     CHECK(doorbells == tile_doorbell + 1 && adapter.graphics_queue_count == 1);
-    CHECK(!memcmp((PUCHAR)adapter.compute_push_page + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+    CHECK(!memcmp((PUCHAR)adapter.shared_compute.push_page + OSVGPU_COMPUTE_PROGRAM_OFFSET,
         osvgpu_compute_tiled_grid_image, sizeof(osvgpu_compute_tiled_grid_image)));
     const UINT tile_timeouts = timeouts;
     now += OSVGPU_HEAD_TIMEOUT_100NS;
@@ -2355,7 +2370,7 @@ static void compute_submission(void)
     compute_mock_page_count = compute_mock_calls = 0;
     compute_mock_fail_at = 11;
     CHECK(osvgpu_wddm_setup_compute_channel(&failed) == STATUS_UNSUCCESSFUL &&
-          failed.compute_stage == 8 && failed.rpc_poisoned &&
+          failed.shared_compute.stage == 8 && failed.rpc_poisoned &&
           compute_mock_calls == 11);
     CHECK(osvgpu_wddm_setup_compute_channel(&failed) == STATUS_DEVICE_NOT_READY &&
           compute_mock_calls == 11);
@@ -2742,6 +2757,51 @@ static void d16_submission(BOOLEAN readback)
         readback ? "READBACK" : "WDDM");
 }
 
+#if OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE
+static void test_compute_process_binding(void)
+{
+    memset(&adapter, 0, sizeof(adapter));
+    InitializeListHead(&adapter.compute_processes);
+    allocations = 0;
+    osvgpu_wddm_device a = {.adapter = &adapter, .magic = OSVGPU_WDDM_DEVICE_MAGIC};
+    osvgpu_wddm_device b = a, sibling = a, late = a;
+    osvgpu_escape_packet packet = {OSVGPU_ESCAPE_MAGIC, OSVGPU_ESCAPE_VERSION,
+        OSVGPU_ESCAPE_BIND_COMPUTE_PROCESS, 0, {0}};
+    DXGKARG_ESCAPE escape = {.hDevice = &a, .PrivateDriverDataSize = sizeof(packet)};
+    binding_caller = (PEPROCESS)(ULONG_PTR)2;
+
+    packet.payload[0] = 123;
+    CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_INVALID_PARAMETER);
+    packet.payload[0] = 0;
+    binding_mode = KernelMode;
+    CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_INVALID_PARAMETER);
+    binding_mode = UserMode;
+    CHECK(!binding_references && !osvgpu_wddm_bound_compute_process(&a));
+    CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_SUCCESS);
+    osvgpu_wddm_process *owner_a = osvgpu_wddm_bound_compute_process(&a);
+    CHECK(owner_a && owner_a->caller_process == binding_caller && owner_a->references == 1);
+    escape.hDevice = &sibling;
+    CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_bound_compute_process(&sibling) == owner_a && owner_a->references == 2);
+
+    binding_caller = (PEPROCESS)(ULONG_PTR)3;
+    escape.hDevice = &b;
+    CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_SUCCESS);
+    osvgpu_wddm_process *owner_b = osvgpu_wddm_bound_compute_process(&b);
+    CHECK(owner_b && owner_b != owner_a && owner_b->caller_process == binding_caller);
+    CHECK(binding_references == 2);
+    escape.hDevice = &a;
+    CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_INVALID_DEVICE_STATE);
+    CHECK(osvgpu_wddm_bound_compute_process(&a) == owner_a);
+
+    osvgpu_wddm_seal_compute_binding(&late);
+    escape.hDevice = &late;
+    CHECK(osvgpu_wddm_bind_compute_process(&adapter, &escape, &packet) == STATUS_INVALID_DEVICE_STATE);
+    CHECK(!osvgpu_wddm_bound_compute_process(&late) && binding_references == 2);
+    puts("COMPUTE_PROCESS_BINDING=PASS");
+}
+#endif
+
 void mainCRTStartup(void)
 {
     if (getenv("OSVGPU_C6_D16") || getenv("OSVGPU_C6_D16_READBACK")) {
@@ -2852,5 +2912,8 @@ void mainCRTStartup(void)
     for (size_t i = 0; i < sizeof(info); ++i)
         printf("%02x", bytes[i]);
     printf("\n");
+#if OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE
+    test_compute_process_binding();
+#endif
     ExitProcess(0);
 }

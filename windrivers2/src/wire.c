@@ -1197,14 +1197,20 @@ int osvgpu_encode_alloc_virtmem(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
+static int compute_process_handle(uint32_t handle)
+{
+    return (handle & 0xffff0000u) == OSVGPU_COMPUTE_PROCESS_HANDLE_BASE &&
+        (handle & 0xffffu) != 0;
+}
+
+static int encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
                                       const osvgpu_alloc_virtmem *mem,
-                                      uint32_t sequence)
+                                      uint32_t sequence, int isolated)
 {
     uint8_t *payload;
 
     if (dst == NULL || mem == NULL || mem->h_client == 0 ||
-        mem->h_device == 0 || mem->h_vaspace != OSVGPU_VAS_H_OBJECT ||
+        mem->h_device == 0 || (isolated ? (!compute_process_handle(mem->h_vaspace) || !compute_process_handle(mem->h_memory)) : (mem->h_vaspace != OSVGPU_VAS_H_OBJECT)) ||
         mem->h_memory == 0)
         return OSVGPU_ERR_ARGUMENT;
     if (mem->h_client == mem->h_device || mem->h_memory == mem->h_client ||
@@ -1231,6 +1237,20 @@ int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x18, mem->attr);
     put_u64(payload + 0x30, mem->size);
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
+                                      const osvgpu_alloc_virtmem *mem,
+                                      uint32_t sequence)
+{
+    return encode_alloc_virtmem_range(dst, dst_bytes, mem, sequence, 0);
+}
+
+int osvgpu_encode_alloc_virtmem_range_isolated(uint8_t *dst, size_t dst_bytes,
+                                      const osvgpu_alloc_virtmem *mem,
+                                      uint32_t sequence)
+{
+    return encode_alloc_virtmem_range(dst, dst_bytes, mem, sequence, 1);
 }
 
 int osvgpu_encode_map_dma(uint8_t *dst, size_t dst_bytes,
@@ -1440,19 +1460,29 @@ int osvgpu_encode_alloc_channel(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
-    const osvgpu_alloc_channel *channel, uint32_t sequence)
+static int encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_channel *channel, uint32_t sequence, int isolated)
 {
     uint8_t *payload;
     if (!dst || !channel) return OSVGPU_ERR_ARGUMENT;
     if (channel->h_client != 0xc1d00001u ||
-        channel->h_parent != OSVGPU_TSG_H_OBJECT ||
-        channel->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
+        (isolated ? (!compute_process_handle(channel->h_parent) ||
+        !compute_process_handle(channel->h_object) ||
+        channel->h_parent == channel->h_object) : (channel->h_parent != OSVGPU_TSG_H_OBJECT ||
+        channel->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)) ||
         channel->h_class != OSVGPU_AMPERE_CHANNEL_GPFIFO_A ||
         channel->h_object_error != OSVGPU_NOTIFIER_H_CTX ||
-        channel->h_context_share != OSVGPU_CTXSHARE_H_OBJECT ||
+        (isolated ?
+         (!compute_process_handle(channel->h_context_share) ||
+          !compute_process_handle(channel->h_userd) ||
+          channel->h_context_share == channel->h_parent ||
+          channel->h_context_share == channel->h_object ||
+          channel->h_userd == channel->h_parent ||
+          channel->h_userd == channel->h_object ||
+          channel->h_userd == channel->h_context_share) :
+         (channel->h_context_share != OSVGPU_CTXSHARE_H_OBJECT ||
         (channel->h_userd != OSVGPU_COMPUTE_USERD_H_MEMORY &&
-         channel->h_userd != OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY) ||
+         channel->h_userd != OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY))) ||
         channel->engine_type != OSVGPU_ENGINE_TYPE_GRAPHICS)
         return OSVGPU_ERR_FORMAT;
     if (!channel->gp_fifo_offset ||
@@ -1477,6 +1507,18 @@ int osvgpu_encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x38, channel->h_userd);
     put_u32(payload + 0x48, channel->engine_type);
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_channel *channel, uint32_t sequence)
+{
+    return encode_alloc_compute_channel(dst, dst_bytes, channel, sequence, 0);
+}
+
+int osvgpu_encode_alloc_compute_channel_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_channel *channel, uint32_t sequence)
+{
+    return encode_alloc_compute_channel(dst, dst_bytes, channel, sequence, 1);
 }
 
 int osvgpu_encode_alloc_ce_channel(uint8_t *dst, size_t dst_bytes,
@@ -1548,13 +1590,13 @@ int osvgpu_encode_schedule(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
-    const osvgpu_schedule *sched, uint32_t sequence)
+static int encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_schedule *sched, uint32_t sequence, int isolated)
 {
     uint8_t *payload;
     if (!dst || !sched) return OSVGPU_ERR_ARGUMENT;
     if (sched->h_client != 0xc1d00001u ||
-        sched->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
+        (isolated ? (!compute_process_handle(sched->h_object)) : (sched->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)) ||
         sched->cmd != OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE || sched->b_enable > 1u)
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_SCHEDULE_MESSAGE) return OSVGPU_ERR_RANGE;
@@ -1567,6 +1609,18 @@ int osvgpu_encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x08, sched->cmd);
     payload[0x0c] = (uint8_t)sched->b_enable;
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_schedule *sched, uint32_t sequence)
+{
+    return encode_compute_schedule(dst, dst_bytes, sched, sequence, 0);
+}
+
+int osvgpu_encode_compute_schedule_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_schedule *sched, uint32_t sequence)
+{
+    return encode_compute_schedule(dst, dst_bytes, sched, sequence, 1);
 }
 
 int osvgpu_encode_ce_schedule(uint8_t *dst, size_t dst_bytes,
@@ -1618,13 +1672,13 @@ int osvgpu_encode_work_token(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
-    const osvgpu_work_token *token, uint32_t sequence)
+static int encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_work_token *token, uint32_t sequence, int isolated)
 {
     uint8_t *payload;
     if (!dst || !token) return OSVGPU_ERR_ARGUMENT;
     if (token->h_client != 0xc1d00001u ||
-        token->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)
+        (isolated ? (!compute_process_handle(token->h_object)) : (token->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)))
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_TOKEN_MESSAGE) return OSVGPU_ERR_RANGE;
     memset(dst, 0, OSVGPU_TOKEN_MESSAGE);
@@ -1634,6 +1688,18 @@ int osvgpu_encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x00, token->h_client);
     put_u32(payload + 0x04, token->h_object);
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_work_token *token, uint32_t sequence)
+{
+    return encode_compute_work_token(dst, dst_bytes, token, sequence, 0);
+}
+
+int osvgpu_encode_compute_work_token_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_work_token *token, uint32_t sequence)
+{
+    return encode_compute_work_token(dst, dst_bytes, token, sequence, 1);
 }
 
 int osvgpu_encode_ce_work_token(uint8_t *dst, size_t dst_bytes,
@@ -2285,15 +2351,16 @@ int osvgpu_encode_alloc_gr(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
+static int encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
     uint32_t h_client, uint32_t h_parent, uint32_t h_object,
-    uint32_t sequence)
+    uint32_t sequence, int isolated)
 {
     uint8_t *payload;
     if (!dst) return OSVGPU_ERR_ARGUMENT;
     if (h_client != 0xc1d00001u ||
-        h_parent != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
-        h_object != OSVGPU_COMPUTE_CLASS_H_OBJECT)
+        (isolated ? (!compute_process_handle(h_parent) ||
+        !compute_process_handle(h_object) || h_parent == h_object) : (h_parent != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
+        h_object != OSVGPU_COMPUTE_CLASS_H_OBJECT)))
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE) return OSVGPU_ERR_RANGE;
     memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);
@@ -2307,6 +2374,20 @@ int osvgpu_encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
     /* This class has no guest-supplied allocation parameter block. */
     put_u32(payload + 0x10, 0);
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_client, uint32_t h_parent, uint32_t h_object,
+    uint32_t sequence)
+{
+    return encode_alloc_compute_class(dst, dst_bytes, h_client, h_parent, h_object, sequence, 0);
+}
+
+int osvgpu_encode_alloc_compute_class_isolated(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_client, uint32_t h_parent, uint32_t h_object,
+    uint32_t sequence)
+{
+    return encode_alloc_compute_class(dst, dst_bytes, h_client, h_parent, h_object, sequence, 1);
 }
 
 int osvgpu_encode_alloc_ce(uint8_t *dst, size_t dst_bytes,
@@ -6669,8 +6750,8 @@ int osvgpu_encode_host_copy(uint32_t push[OSVGPU_COPY_DWORDS], uint32_t gp[2])
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_alloc_tsg(uint8_t *dst, size_t dst_bytes,
-                           const osvgpu_alloc_tsg *tsg, uint32_t sequence)
+static int encode_alloc_tsg(uint8_t *dst, size_t dst_bytes,
+                           const osvgpu_alloc_tsg *tsg, uint32_t sequence, int isolated)
 {
     uint8_t *payload;
 
@@ -6686,8 +6767,9 @@ int osvgpu_encode_alloc_tsg(uint8_t *dst, size_t dst_bytes,
     if (tsg->h_object >= 0xff0000u && tsg->h_object <= 0xffffffu)
         return OSVGPU_ERR_ARGUMENT;
     if (tsg->h_class != OSVGPU_KEPLER_CHANNEL_GROUP_A ||
-        tsg->h_object != OSVGPU_TSG_H_OBJECT ||
-        tsg->h_vaspace != OSVGPU_VAS_H_OBJECT)
+        (isolated ? (!compute_process_handle(tsg->h_object) ||
+        !compute_process_handle(tsg->h_vaspace)) : (tsg->h_object != OSVGPU_TSG_H_OBJECT ||
+        tsg->h_vaspace != OSVGPU_VAS_H_OBJECT)))
         return OSVGPU_ERR_FORMAT;
     /* Nonzero hObjectError would be copied into the RM error slot.
      * This post leaves that slot 0, matching the Linux capture. */
@@ -6708,6 +6790,18 @@ int osvgpu_encode_alloc_tsg(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x1c, tsg->h_vaspace);
     put_u32(payload + 0x20, OSVGPU_ENGINE_TYPE_GRAPHICS);
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_tsg(uint8_t *dst, size_t dst_bytes,
+                           const osvgpu_alloc_tsg *tsg, uint32_t sequence)
+{
+    return encode_alloc_tsg(dst, dst_bytes, tsg, sequence, 0);
+}
+
+int osvgpu_encode_alloc_tsg_isolated(uint8_t *dst, size_t dst_bytes,
+                           const osvgpu_alloc_tsg *tsg, uint32_t sequence)
+{
+    return encode_alloc_tsg(dst, dst_bytes, tsg, sequence, 1);
 }
 
 int osvgpu_encode_alloc_ce_tsg(uint8_t *dst, size_t dst_bytes,
@@ -6750,9 +6844,9 @@ int osvgpu_encode_alloc_ce_tsg(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_alloc_ctxshare(uint8_t *dst, size_t dst_bytes,
+static int encode_alloc_ctxshare(uint8_t *dst, size_t dst_bytes,
                                  const osvgpu_alloc_ctxshare *share,
-                                 uint32_t sequence)
+                                 uint32_t sequence, int isolated)
 {
     uint8_t *payload;
 
@@ -6768,9 +6862,11 @@ int osvgpu_encode_alloc_ctxshare(uint8_t *dst, size_t dst_bytes,
     if (share->h_object >= 0xff0000u && share->h_object <= 0xffffffu)
         return OSVGPU_ERR_ARGUMENT;
     if (share->h_class != OSVGPU_FERMI_CONTEXT_SHARE_A ||
-        share->h_object != OSVGPU_CTXSHARE_H_OBJECT ||
+        (isolated ? (!compute_process_handle(share->h_object) ||
+        !compute_process_handle(share->h_parent) ||
+        !compute_process_handle(share->h_vaspace)) : (share->h_object != OSVGPU_CTXSHARE_H_OBJECT ||
         share->h_parent != OSVGPU_TSG_H_OBJECT ||
-        share->h_vaspace != OSVGPU_VAS_H_OBJECT)
+        share->h_vaspace != OSVGPU_VAS_H_OBJECT)))
         return OSVGPU_ERR_FORMAT;
     /* Nonzero flags or subctxId would be copied into the RM block.
      * This post leaves both 0. */
@@ -6791,6 +6887,20 @@ int osvgpu_encode_alloc_ctxshare(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x1c, share->flags);
     put_u32(payload + 0x20, share->subctx_id);
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_ctxshare(uint8_t *dst, size_t dst_bytes,
+                                 const osvgpu_alloc_ctxshare *share,
+                                 uint32_t sequence)
+{
+    return encode_alloc_ctxshare(dst, dst_bytes, share, sequence, 0);
+}
+
+int osvgpu_encode_alloc_ctxshare_isolated(uint8_t *dst, size_t dst_bytes,
+                                 const osvgpu_alloc_ctxshare *share,
+                                 uint32_t sequence)
+{
+    return encode_alloc_ctxshare(dst, dst_bytes, share, sequence, 1);
 }
 
 int osvgpu_build_ring_setup(osvgpu_store *dst, size_t cap, size_t *count,

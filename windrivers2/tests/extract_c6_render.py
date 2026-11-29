@@ -11,7 +11,13 @@ source = Path(sys.argv[1]).read_text()
 for name in (
     "osvgpu_wddm_alloc_system_page",
     "osvgpu_wddm_map_dynamic_system_page",
+    "osvgpu_wddm_compute_handle",
+    "osvgpu_wddm_free_rm_object",
+    "osvgpu_wddm_map_compute_alias",
+    "osvgpu_wddm_setup_compute_state",
     "osvgpu_wddm_setup_compute_channel",
+    "osvgpu_wddm_setup_process_compute",
+    "osvgpu_wddm_get_compute_alias",
 ):
     match = re.search(r"^static [^\n]*\b" + name + r"\([^;]+?\n\{", source, re.M)
     if not match:
@@ -47,6 +53,11 @@ for name in (
     print(source[match.start():source.index("\n}", match.end()) + 2])
     if gate:
         print("#endif")
+
+print("#if OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE")
+match = re.search(r"^static NTSTATUS osvgpu_wddm_bind_compute_process\([^;]+?\n\{", source, re.M)
+print(source[match.start():source.index("\n}", match.end()) + 2])
+print("#endif")
 
 # Compile the production private-query branch without unrelated WDDM queries.
 query_start = source.index("    if (query->Type == DXGKQAITYPE_UMDRIVERPRIVATE)")

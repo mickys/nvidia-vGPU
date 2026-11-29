@@ -13,7 +13,7 @@ struct osvgpu_wddm_compute_range {
 static inline int osvgpu_wddm_compute_range_valid(
     struct osvgpu_wddm_compute_range range, uint64_t alignment)
 {
-    return range.va && range.bytes && range.va % alignment == 0 &&
+    return alignment && range.va && range.bytes && range.va % alignment == 0 &&
         range.va < OSVGPU_GPFIFO_GPU_VA_LIMIT &&
         range.bytes <= OSVGPU_GPFIFO_GPU_VA_LIMIT - range.va;
 }
@@ -24,16 +24,35 @@ static inline int osvgpu_wddm_compute_ranges_overlap(
     return a.va < b.va + b.bytes && b.va < a.va + a.bytes;
 }
 
+/* Compare offsets after checking the VA envelope of both ranges. */
+static inline int osvgpu_wddm_compute_range_contains(
+    struct osvgpu_wddm_compute_range allocation,
+    struct osvgpu_wddm_compute_range view, uint64_t alignment)
+{
+    if (!osvgpu_wddm_compute_range_valid(allocation, 1) ||
+        !osvgpu_wddm_compute_range_valid(view, alignment) ||
+        view.va < allocation.va)
+        return 0;
+    const uint64_t offset = view.va - allocation.va;
+    return offset < allocation.bytes && view.bytes <= allocation.bytes - offset;
+}
+
 /* Only call with a validated packet and scheduler-resolved allocation ranges. */
 static inline int osvgpu_wddm_compute_validate_backing(
     const struct osvgpu_wddm_compute_prepare *packet,
     struct osvgpu_wddm_compute_range code,
     struct osvgpu_wddm_compute_range storage)
 {
-    return osvgpu_wddm_compute_range_valid(code, 16) &&
-        osvgpu_wddm_compute_range_valid(storage, 4) &&
-        packet->code_bytes <= code.bytes &&
-        ((uint64_t)packet->first_element + packet->element_count) * 4u <= storage.bytes &&
+    if (!osvgpu_wddm_compute_range_valid(storage, 4) ||
+        !osvgpu_wddm_compute_range_contains(code,
+            (struct osvgpu_wddm_compute_range){code.va, packet->code_bytes}, 16))
+        return 0;
+    const uint64_t storage_offset = (uint64_t)packet->first_element * 4u;
+    if (storage_offset >= storage.bytes)
+        return 0;
+    const struct osvgpu_wddm_compute_range storage_view = {
+        storage.va + storage_offset, (uint64_t)packet->element_count * 4u};
+    return osvgpu_wddm_compute_range_contains(storage, storage_view, 4) &&
         !osvgpu_wddm_compute_ranges_overlap(code, storage);
 }
 
