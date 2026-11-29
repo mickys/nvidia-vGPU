@@ -467,13 +467,16 @@ int main(int argc, char **argv)
     CHECK((format_info.linearTilingFeatures & blits) == 0 ||
         (format_info.linearTilingFeatures & blits) == blits);
     /* Optimal RGBA8 is absent, or it is the 4x colour path's attachment and
-     * transfer source, nothing more. */
+     * transfer source, nothing more. The sampled path also reads uniform
+     * texel buffers, of both formats. */
     const VkFormatFeatureFlags optimal_color = format_info.optimalTilingFeatures;
+    const VkFormatFeatureFlags texel = (format_info.linearTilingFeatures & sampled) ?
+        VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT : 0;
     CHECK((!optimal_color || optimal_color ==
             (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) &&
-        !format_info.bufferFeatures);
+        format_info.bufferFeatures == texel);
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format_info);
-    CHECK(format_info.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT &&
+    CHECK(format_info.bufferFeatures == (VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT | texel) &&
         !format_info.linearTilingFeatures && !format_info.optimalTilingFeatures);
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageFormatProperties image_info;

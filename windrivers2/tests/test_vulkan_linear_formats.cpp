@@ -706,7 +706,10 @@ static void test_queries()
             properties.linearTilingFeatures, expected, properties.optimalTilingFeatures,
             properties.bufferFeatures);
         CHECK(actual == expected);
-        CHECK(!properties.optimalTilingFeatures && !properties.bufferFeatures);
+        // The sampled path also reads uniform texel buffers.
+        CHECK(!properties.optimalTilingFeatures && properties.bufferFeatures ==
+            (sampling ? VkFormatFeatureFlags{VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT}
+                : VkFormatFeatureFlags{0}));
         if (copy_fix()) {
             // 64-bit flags: the same bits, plus host transfer.
             VkFormatProperties3KHR wide{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3_KHR};

@@ -441,13 +441,55 @@ static constexpr uint32_t osvgpu_max_set_sampled_descriptors = 96;
 static_assert(OSVGPU_SPIRV_SAMPLED_TEXTURES >= 16 && OSVGPU_SPIRV_SAMPLED_SAMPLERS >= 16,
     "the sampled limits are the required minimums");
 // The fragment texture and sampler slots of a pipeline's shader, each with the
-// set 0 binding that supplies it (vulkan/spirv_sampled.inc).
+// set 0 binding that supplies it (vulkan/spirv_sampled.inc). A texture is a
+// uniform texel buffer when `buffer` is set.
 struct osvgpu_pipeline_sampled {
     uint32_t texture_count, sampler_count;
     struct {
         uint32_t slot, binding;
+        bool buffer;
     } textures[OSVGPU_SPIRV_SAMPLED_TEXTURES], samplers[OSVGPU_SPIRV_SAMPLED_SAMPLERS];
 };
+// The formats of uniform texel buffers on the sampled path: the 38 that Vulkan
+// 1.0 requires, with the DXGI value the draw packet carries and the texel size.
+static uint32_t sampled_texel_buffer_format(VkFormat format, uint32_t &element)
+{
+    // The packet carries DXGI numbers; A8B8G8R8_PACK32 has R8G8B8A8's bytes.
+    static constexpr struct { VkFormat format; uint8_t packet, bytes; } formats[] = {
+        {VK_FORMAT_R8_UNORM, 61, 1}, {VK_FORMAT_R8_SNORM, 63, 1},
+        {VK_FORMAT_R8_UINT, 62, 1}, {VK_FORMAT_R8_SINT, 64, 1},
+        {VK_FORMAT_R8G8_UNORM, 49, 2}, {VK_FORMAT_R8G8_SNORM, 51, 2},
+        {VK_FORMAT_R8G8_UINT, 50, 2}, {VK_FORMAT_R8G8_SINT, 52, 2},
+        {VK_FORMAT_R8G8B8A8_UNORM, 28, 4}, {VK_FORMAT_R8G8B8A8_SNORM, 31, 4},
+        {VK_FORMAT_R8G8B8A8_UINT, 30, 4}, {VK_FORMAT_R8G8B8A8_SINT, 32, 4},
+        {VK_FORMAT_B8G8R8A8_UNORM, 87, 4},
+        {VK_FORMAT_A8B8G8R8_UNORM_PACK32, 28, 4},
+        {VK_FORMAT_A8B8G8R8_SNORM_PACK32, 31, 4},
+        {VK_FORMAT_A8B8G8R8_UINT_PACK32, 30, 4},
+        {VK_FORMAT_A8B8G8R8_SINT_PACK32, 32, 4},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, 24, 4},
+        {VK_FORMAT_A2B10G10R10_UINT_PACK32, 25, 4},
+        {VK_FORMAT_B10G11R11_UFLOAT_PACK32, 26, 4},
+        {VK_FORMAT_R16_UINT, 57, 2}, {VK_FORMAT_R16_SINT, 59, 2},
+        {VK_FORMAT_R16_SFLOAT, 54, 2},
+        {VK_FORMAT_R16G16_UINT, 36, 4}, {VK_FORMAT_R16G16_SINT, 38, 4},
+        {VK_FORMAT_R16G16_SFLOAT, 34, 4},
+        {VK_FORMAT_R16G16B16A16_UINT, 12, 8}, {VK_FORMAT_R16G16B16A16_SINT, 14, 8},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, 10, 8},
+        {VK_FORMAT_R32_UINT, 42, 4}, {VK_FORMAT_R32_SINT, 43, 4},
+        {VK_FORMAT_R32_SFLOAT, 41, 4},
+        {VK_FORMAT_R32G32_UINT, 17, 8}, {VK_FORMAT_R32G32_SINT, 18, 8},
+        {VK_FORMAT_R32G32_SFLOAT, 16, 8},
+        {VK_FORMAT_R32G32B32A32_UINT, 3, 16}, {VK_FORMAT_R32G32B32A32_SINT, 4, 16},
+        {VK_FORMAT_R32G32B32A32_SFLOAT, 2, 16}};
+    for (const auto &entry : formats)
+        if (entry.format == format) {
+            element = entry.bytes;
+            return entry.packet;
+        }
+    element = 0;
+    return 0;
+}
 enum class osvgpu_recorded_command_type { copy, buffer_to_image, upload_d16, readback_d16, image_to_buffer, image_copy, image_blit, image_resolve, clear_image, clear_depth_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end, copy_query_results, buffer_marker, write_timestamp };
 struct osvgpu_pending_staging;
 static constexpr uint32_t osvgpu_max_push_ranges = 6;
@@ -745,6 +787,7 @@ struct VkBufferView_T {
     VkBuffer buffer;
     VkFormat format;
     VkDeviceSize offset, range;
+    uint64_t serial; // distinguishes a view from a later one at its address
     VkAllocationCallbacks allocator;
     bool live;
 };
@@ -3748,6 +3791,7 @@ static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t b
 static bool physical_sampled_supported(VkPhysicalDevice physical);
 static bool sampled_enabled(VkDevice device);
 static VkImageView find_live_image_view(VkDevice device, VkImageView view); // vulkan/render_pass.inc
+static VkBufferView find_live_buffer_view(VkDevice device, VkBufferView view);
 static bool sampled_descriptor_type(VkDescriptorType type);
 static bool physical_copy_pitch128(VkPhysicalDevice physical); // vulkan/transfer2.inc
 // vulkan/host_image_copy.inc
@@ -3969,6 +4013,11 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         if (physical_timestamps_enabled(physical)) {
             out->limits.timestampPeriod = 1.0f; // the GPU timer counts nanoseconds
             out->limits.timestampComputeAndGraphics = VK_TRUE;
+        }
+        // Uniform texel buffers are read on the sampled path.
+        if (graphics && out->limits.maxPerStageDescriptorSampledImages) {
+            out->limits.maxTexelBufferElements = OSVGPU_SPIRV_TEXEL_BUFFER_MAX_ELEMENTS;
+            out->limits.minTexelBufferOffsetAlignment = OSVGPU_SPIRV_TEXEL_BUFFER_ALIGNMENT;
         }
         // With sampled images, every per-stage descriptor limit together with
         // the fragment stage's color attachment.
@@ -4209,6 +4258,10 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
         out->linearTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
     if (format == VK_FORMAT_R32G32B32A32_SFLOAT && physical_graphics_enabled(physical))
         out->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    uint32_t texel_buffer_element = 0;
+    if (sampled_texel_buffer_format(format, texel_buffer_element) &&
+            physical_sampled_supported(physical))
+        out->bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
     if (linear_texel_bytes(format) &&
             (format == VK_FORMAT_R8_UNORM || owns_physical(physical))) {
         // RGBA8 adds these to its color attachment bits.
@@ -7287,6 +7340,12 @@ static VKAPI_ATTR void VKAPI_CALL update_descriptor_sets(VkDevice device,
                 if (const VkImageView view = find_live_image_view(device, info.imageView))
                     generation = view->serial;
             }
+            if (write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+                VkBufferView written;
+                std::memcpy(&written, bytes, sizeof(written));
+                if (const VkBufferView view = find_live_buffer_view(device, written))
+                    generation = view->serial;
+            }
             const VkSampler immutable = descriptor_immutable_sampler(set->bindings,
                 set->binding_count, write.dstBinding, write.dstArrayElement, n,
                 write.descriptorType);
@@ -8988,6 +9047,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0) | (compute_enabled(device) ?
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0) |
+            (sampled_enabled(device) ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0) |
             osvgpu_draw_buffer_usage(device))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!round_buffer_requirements(info->size, requirements_size))
@@ -9010,9 +9070,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     return VK_SUCCESS;
 }
 
-// No format reports a texel-buffer feature in the production profile and
-// vkCreateBuffer refuses texel-buffer usage there, so creation only succeeds in
-// the fixture. The entry points are core 1.0 and always resolve.
+// A device with the sampled path reads uniform texel buffers: the formats of
+// sampled_texel_buffer_format(), 16-byte offsets and up to 65536 texels.
+// Without it no format reports a texel-buffer feature in the production profile
+// and vkCreateBuffer refuses texel-buffer usage there, so creation only
+// succeeds in the fixture (R8). The entry points are core 1.0 and always
+// resolve.
 static VKAPI_ATTR VkResult VKAPI_CALL create_buffer_view(VkDevice device,
     const VkBufferViewCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkBufferView *out)
@@ -9025,12 +9088,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer_view(VkDevice device,
         !info->buffer || info->buffer->owner != device || !info->buffer->live ||
         !info->buffer->memory || info->buffer->memory->freed ||
         !(info->buffer->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
-        info->format != VK_FORMAT_R8_UNORM || (info->offset & 3u) ||
         info->offset >= info->buffer->size)
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    const bool sampled = sampled_enabled(device);
+    uint32_t element = 1;
+    if (sampled ? !sampled_texel_buffer_format(info->format, element) ||
+                (info->offset % OSVGPU_SPIRV_TEXEL_BUFFER_ALIGNMENT) :
+            info->format != VK_FORMAT_R8_UNORM || (info->offset & 3u))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkDeviceSize available = info->buffer->size - info->offset;
-    const VkDeviceSize range = info->range == VK_WHOLE_SIZE ? available : info->range;
-    if (!range || range > available || range > osvgpu_wddm_max_buffer_bytes)
+    // VK_WHOLE_SIZE covers the whole texels that remain.
+    const VkDeviceSize range = info->range == VK_WHOLE_SIZE ?
+        available / element * element : info->range;
+    if (!range || range > available || range % element ||
+        range > osvgpu_wddm_max_buffer_bytes ||
+        (sampled && range / element > OSVGPU_SPIRV_TEXEL_BUFFER_MAX_ELEMENTS))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     auto *view = allocate_vulkan_object<VkBufferView_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -9050,6 +9122,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer_view(VkDevice device,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     ++info->buffer->view_refs;
+    view->serial = ++device->descriptor_generation;
     view->next = device->buffer_views;
     device->buffer_views = view;
     ReleaseSRWLockExclusive(&device->sync_lock);

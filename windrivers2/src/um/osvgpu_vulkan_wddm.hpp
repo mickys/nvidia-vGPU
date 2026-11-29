@@ -967,7 +967,6 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     if (textures && (!state.spirv_sampled || !attachment_work ||
             !packet.draw.state.vertex_count || !textures->texture_count ||
             textures->texture_count > OSVGPU_SPIRV_SAMPLED_TEXTURES ||
-            !textures->sampler_count ||
             textures->sampler_count > OSVGPU_SPIRV_SAMPLED_SAMPLERS))
         return STATUS_NOT_SUPPORTED;
     if (output && (!state.spirv_output_state || !raster)) return STATUS_NOT_SUPPORTED;

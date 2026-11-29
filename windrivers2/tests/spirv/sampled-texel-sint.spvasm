@@ -1,0 +1,70 @@
+; One uniform texel buffer of signed integer texels (set 0, binding 0) fetched per pixel
+; at base + x + 12 * y, where (x, y) are the truncated coordinates. Each channel
+; is shown as (value + bias) * scale. base (a float holding a whole number),
+; bias and scale are the uniform block at binding 4.
+; The integer texel is converted to float first.
+OpCapability Shader
+OpCapability SampledBuffer
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %varying %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %varying Location 0
+OpDecorate %color Location 0
+OpDecorate %texels DescriptorSet 0
+OpDecorate %texels Binding 0
+OpDecorate %params DescriptorSet 0
+OpDecorate %params Binding 4
+OpDecorate %Params Block
+OpMemberDecorate %Params 0 Offset 0
+OpMemberDecorate %Params 1 Offset 16
+OpMemberDecorate %Params 2 Offset 32
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%ivec4 = OpTypeVector %int 4
+%image = OpTypeImage %int Buffer 0 0 0 1 Unknown
+%Params = OpTypeStruct %float %vec4 %vec4
+%pimage = OpTypePointer UniformConstant %image
+%pparams = OpTypePointer Uniform %Params
+%pfloat = OpTypePointer Uniform %float
+%pvec4 = OpTypePointer Uniform %vec4
+%pin = OpTypePointer Input %vec2
+%pout = OpTypePointer Output %vec4
+%zero = OpConstant %int 0
+%one = OpConstant %int 1
+%two = OpConstant %int 2
+%twelve = OpConstant %float 12
+%texels = OpVariable %pimage UniformConstant
+%params = OpVariable %pparams Uniform
+%varying = OpVariable %pin Input
+%color = OpVariable %pout Output
+%main = OpFunction %void None %fn
+%start = OpLabel
+%uv = OpLoad %vec2 %varying
+%u = OpCompositeExtract %float %uv 0
+%v = OpCompositeExtract %float %uv 1
+%x = OpConvertFToS %int %u
+%y = OpConvertFToS %int %v
+%pbase = OpAccessChain %pfloat %params %zero
+%base = OpLoad %float %pbase
+%wholex = OpConvertSToF %float %x
+%wholey = OpConvertSToF %float %y
+%row = OpFMul %float %wholey %twelve
+%within = OpFAdd %float %row %wholex
+%sum = OpFAdd %float %within %base
+%index = OpConvertFToS %int %sum
+%buffer = OpLoad %image %texels
+%raw = OpImageFetch %ivec4 %buffer %index
+%texel = OpConvertSToF %vec4 %raw
+%pbias = OpAccessChain %pvec4 %params %one
+%bias = OpLoad %vec4 %pbias
+%pscale = OpAccessChain %pvec4 %params %two
+%scale = OpLoad %vec4 %pscale
+%moved = OpFAdd %vec4 %texel %bias
+%shown = OpFMul %vec4 %moved %scale
+OpStore %color %shown
+OpReturn
+OpFunctionEnd

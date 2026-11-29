@@ -16,8 +16,9 @@
 //       [--require-graphics] [--only=<group>] [--control-wrong-expectation]
 //     goes through a Khronos loader (direct driver loading with an ICD path).
 //     Reads sampled-uv-vertex.spv, sampled-combined.spv, sampled-separate.spv,
-//     sampled-tint.spv and sampled-sixteen.spv (assembled from tests/spirv/)
-//     from the current directory.
+//     sampled-tint.spv, sampled-sixteen.spv, sampled-texel.spv,
+//     sampled-texel-mixed.spv and sampled-texel-{float,uint,sint}.spv
+//     (assembled from tests/spirv/) from the current directory.
 //   test_vulkan_sampled_native_fixture.exe [--only=<group>]
 //     (-DOSVGPU_SAMPLED_FIXTURE) links the ICD with a fake WDDM backend and the
 //     real shader compiler. The fake GPU samples the textures the draw packet
@@ -34,8 +35,16 @@
 // that one draw can use all sixteen of each per stage. The fixture build also
 // checks that the ICD refuses one more than a limit.
 //
+// The texel groups read uniform texel buffers through buffer views: each pixel
+// fetches its own texel, and every pixel is compared with the texel decoded
+// here from the buffer's bytes. texel-families covers all 38 formats Vulkan 1.0
+// requires; results must be exact except where the shown value does not fall on
+// an 8-bit step (signed normalized, small and large floats, 10-bit normalized),
+// which may differ by one.
+//
 // Groups: limits, gating, nearest, linear, address, filters, separate, immutable,
-// update, upload, tint, push, push-immutable.
+// update, upload, tint, push, push-immutable, texel-formats, texel-families,
+// texel-views, texel-update, texel-transfer, texel-mixed, texel-lifetime.
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -176,6 +185,130 @@ static uint8_t unorm8(float value)
     return static_cast<uint8_t>(std::fmin(std::fmax(value, 0.0f), 1.0f) * 255.0f + 0.5f);
 }
 
+// The uniform texel buffer formats Vulkan 1.0 requires. Channels are packed
+// from the lowest bit in the order listed; BGRA8 stores blue first.
+enum TexelKind { UNORM, SNORM, UINTEGER, SINTEGER, SFLOAT, UFLOAT };
+struct TexelFormat {
+    VkFormat format;
+    const char *name;
+    TexelKind kind;
+    uint8_t channels, bits[4];
+};
+#define F(name, kind, n, r, g, b, a) {VK_FORMAT_##name, #name, kind, n, {r, g, b, a}}
+static const TexelFormat texel_formats[] = {
+    F(R8_UNORM, UNORM, 1, 8, 0, 0, 0), F(R8_SNORM, SNORM, 1, 8, 0, 0, 0),
+    F(R8_UINT, UINTEGER, 1, 8, 0, 0, 0), F(R8_SINT, SINTEGER, 1, 8, 0, 0, 0),
+    F(R8G8_UNORM, UNORM, 2, 8, 8, 0, 0), F(R8G8_SNORM, SNORM, 2, 8, 8, 0, 0),
+    F(R8G8_UINT, UINTEGER, 2, 8, 8, 0, 0), F(R8G8_SINT, SINTEGER, 2, 8, 8, 0, 0),
+    F(R8G8B8A8_UNORM, UNORM, 4, 8, 8, 8, 8), F(R8G8B8A8_SNORM, SNORM, 4, 8, 8, 8, 8),
+    F(R8G8B8A8_UINT, UINTEGER, 4, 8, 8, 8, 8), F(R8G8B8A8_SINT, SINTEGER, 4, 8, 8, 8, 8),
+    F(B8G8R8A8_UNORM, UNORM, 4, 8, 8, 8, 8),
+    F(A8B8G8R8_UNORM_PACK32, UNORM, 4, 8, 8, 8, 8),
+    F(A8B8G8R8_SNORM_PACK32, SNORM, 4, 8, 8, 8, 8),
+    F(A8B8G8R8_UINT_PACK32, UINTEGER, 4, 8, 8, 8, 8),
+    F(A8B8G8R8_SINT_PACK32, SINTEGER, 4, 8, 8, 8, 8),
+    F(A2B10G10R10_UNORM_PACK32, UNORM, 4, 10, 10, 10, 2),
+    F(A2B10G10R10_UINT_PACK32, UINTEGER, 4, 10, 10, 10, 2),
+    F(R16_UINT, UINTEGER, 1, 16, 0, 0, 0), F(R16_SINT, SINTEGER, 1, 16, 0, 0, 0),
+    F(R16_SFLOAT, SFLOAT, 1, 16, 0, 0, 0),
+    F(R16G16_UINT, UINTEGER, 2, 16, 16, 0, 0), F(R16G16_SINT, SINTEGER, 2, 16, 16, 0, 0),
+    F(R16G16_SFLOAT, SFLOAT, 2, 16, 16, 0, 0),
+    F(R16G16B16A16_UINT, UINTEGER, 4, 16, 16, 16, 16),
+    F(R16G16B16A16_SINT, SINTEGER, 4, 16, 16, 16, 16),
+    F(R16G16B16A16_SFLOAT, SFLOAT, 4, 16, 16, 16, 16),
+    F(R32_UINT, UINTEGER, 1, 32, 0, 0, 0), F(R32_SINT, SINTEGER, 1, 32, 0, 0, 0),
+    F(R32_SFLOAT, SFLOAT, 1, 32, 0, 0, 0),
+    F(R32G32_UINT, UINTEGER, 2, 32, 32, 0, 0), F(R32G32_SINT, SINTEGER, 2, 32, 32, 0, 0),
+    F(R32G32_SFLOAT, SFLOAT, 2, 32, 32, 0, 0),
+    F(R32G32B32A32_UINT, UINTEGER, 4, 32, 32, 32, 32),
+    F(R32G32B32A32_SINT, SINTEGER, 4, 32, 32, 32, 32),
+    F(R32G32B32A32_SFLOAT, SFLOAT, 4, 32, 32, 32, 32),
+    F(B10G11R11_UFLOAT_PACK32, UFLOAT, 3, 11, 11, 10, 0)};
+#undef F
+static_assert(sizeof(texel_formats) / sizeof(texel_formats[0]) == 38, "required formats");
+
+static const TexelFormat &texel_format_of(VkFormat format)
+{
+    for (const TexelFormat &entry : texel_formats)
+        if (entry.format == format) return entry;
+    std::printf("FAIL no texel format %d\n", static_cast<int>(format));
+    std::exit(1);
+}
+
+static uint32_t element_bytes(VkFormat format)
+{
+    const TexelFormat &f = texel_format_of(format);
+    return (f.bits[0] + f.bits[1] + f.bits[2] + f.bits[3]) / 8u;
+}
+
+// The bit position of channel c (red 0) within an element.
+static uint32_t channel_offset(const TexelFormat &f, int c)
+{
+    if (f.format == VK_FORMAT_B8G8R8A8_UNORM && c != 1 && c != 3) c = 2 - c;
+    uint32_t at = 0;
+    for (int i = 0; i < c; ++i) at += f.bits[i];
+    return at;
+}
+
+static uint32_t read_bits(const uint8_t *p, uint32_t at, uint32_t bits)
+{
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < bits; ++i)
+        out |= static_cast<uint32_t>(p[(at + i) / 8] >> ((at + i) % 8) & 1u) << i;
+    return out;
+}
+
+static void write_bits(uint8_t *p, uint32_t at, uint32_t bits, uint32_t value)
+{
+    for (uint32_t i = 0; i < bits; ++i) {
+        const uint8_t mask = static_cast<uint8_t>(1u << ((at + i) % 8));
+        p[(at + i) / 8] = static_cast<uint8_t>(value >> i & 1u ?
+            p[(at + i) / 8] | mask : p[(at + i) / 8] & ~mask);
+    }
+}
+
+// Small floats with a five-bit exponent: sign optional, `mantissa` bits.
+static float small_float(uint32_t raw, uint32_t mantissa, bool has_sign)
+{
+    const bool negative = has_sign && raw >> (mantissa + 5) & 1u;
+    const uint32_t exponent = raw >> mantissa & 31u, fraction = raw & ((1u << mantissa) - 1);
+    const float scaled = static_cast<float>(fraction) / static_cast<float>(1u << mantissa);
+    const float value = exponent ? std::ldexp(1.0f + scaled, static_cast<int>(exponent) - 15)
+        : std::ldexp(scaled, -14);
+    return negative ? -value : value;
+}
+
+// One texel of a uniform texel buffer as the shader reads it: integers already
+// converted to float, absent channels (0, 0, 0, 1).
+static void buffer_texel(VkFormat format, const uint8_t *p, float (&out)[4])
+{
+    const TexelFormat &f = texel_format_of(format);
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    for (int c = 0; c < f.channels; ++c) {
+        const uint32_t bits = f.bits[c], raw = read_bits(p, channel_offset(f, c), bits);
+        const int64_t wide = bits < 32 && raw >> (bits - 1) & 1u ?
+            int64_t{raw} - (int64_t{1} << bits) :
+            bits == 32 ? int64_t{static_cast<int32_t>(raw)} : int64_t{raw};
+        switch (f.kind) {
+        case UNORM:
+            out[c] = static_cast<float>(raw) / static_cast<float>((1u << bits) - 1);
+            break;
+        case SNORM:
+            out[c] = std::fmax(static_cast<float>(wide) /
+                static_cast<float>((1u << (bits - 1)) - 1), -1.0f);
+            break;
+        case UINTEGER: out[c] = static_cast<float>(raw); break;
+        case SINTEGER: out[c] = static_cast<float>(wide); break;
+        case SFLOAT:
+            if (bits == 32) std::memcpy(&out[c], &raw, 4);
+            else out[c] = small_float(raw, 10, true);
+            break;
+        case UFLOAT: out[c] = small_float(raw, bits - 5, false); break;
+        }
+    }
+}
+
 #ifdef OSVGPU_SAMPLED_FIXTURE
 extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
 extern "C" void WINAPI osvgpu_vulkan_set_discovery_backend(VkInstance,
@@ -191,7 +324,10 @@ static std::map<D3DKMT_HANDLE, Allocation> allocations;
 static D3DKMT_HANDLE next_allocation = 100;
 // How the bound fragment shader combines its textures: 1 one sample, 2 red and
 // blue of one image with green and alpha of another through one sampler, 3 one
-// sample times a uniform color, 4 the sum of sixteen.
+// sample times a uniform color, 4 the sum of sixteen, 5 a texel buffer fetch at
+// base + x + 12 y, 6 red and green of the fetch at x + 12 y with blue and alpha
+// of a sample; 7, 8, 9 a fetch of float, unsigned or signed texels shown as
+// (value + bias) * scale.
 static int shader_mode = 1;
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
@@ -259,7 +395,16 @@ static float as_float(uint32_t bits)
     return value;
 }
 
+struct TexelBuffer {
+    const uint8_t *bytes;
+    VkFormat format;
+    uint32_t elements;
+};
+
 struct Textured {
+    TexelBuffer texels;
+    int32_t texel_base;
+    float bias[4], scale[4];
     TexelSource texture[16];
     SamplerModel sampler;
     float tint[4];
@@ -325,14 +470,35 @@ static bool attachment_work(const osvgpu_wddm_spirv_indexed_pass &work, UINT ref
                     st[1] += weight[i] * position[i][3];
                 }
                 float color[4]{};
-                const int images = shader_mode == 2 ? 2 : shader_mode == 4 ? 16 : 1;
+                float fetched[4]{};
+                if (shader_mode >= 5) {
+                    const int64_t index = (shader_mode != 6 ? textured->texel_base : 0) +
+                        static_cast<int64_t>(st[0]) + 12 * static_cast<int64_t>(st[1]);
+                    // An index outside the view is invalid without robustness.
+                    if (index < 0 || index >= textured->texels.elements) return false;
+                    buffer_texel(textured->texels.format, textured->texels.bytes +
+                        index * element_bytes(textured->texels.format), fetched);
+                }
+                const int images = shader_mode == 2 ? 2 : shader_mode == 4 ? 16 :
+                    shader_mode == 6 || shader_mode < 5 ? 1 : 0;
+                if (shader_mode == 5)
+                    for (int c = 0; c < 4; ++c) color[c] = fetched[c];
+                if (shader_mode >= 7)
+                    for (int c = 0; c < 4; ++c)
+                        color[c] = (fetched[c] + textured->bias[c]) * textured->scale[c];
                 for (int image = 0; image < images; ++image) {
                     const TexelSource &source = textured->texture[image];
+                    // The mixed shader samples at the coordinates scaled to 0..1.
+                    const float scale[2] = {shader_mode == 6 ? 1.0f / 12 : 1.0f,
+                        shader_mode == 6 ? 1.0f / 20 : 1.0f};
                     const float rho = std::max(
                         std::fabs(gradient(2, true)) * source.width,
                         std::fabs(gradient(3, false)) * source.height);
                     float value[4];
-                    sample(source, textured->sampler, st[0], st[1], rho, value);
+                    sample(source, textured->sampler, st[0] * scale[0], st[1] * scale[1],
+                        shader_mode == 6 ? 0.25f : rho, value);
+                    if (shader_mode == 6)
+                        for (int c = 0; c < 2; ++c) value[c] = fetched[c];
                     for (int c = 0; c < 4; ++c)
                         if (shader_mode == 4) color[c] += value[c];
                         else if (images == 1 || c % 2 == image) color[c] = value[c];
@@ -346,29 +512,98 @@ static bool attachment_work(const osvgpu_wddm_spirv_indexed_pass &work, UINT ref
     return true;
 }
 
+// The fake GPU's own reading of the packet's DXGI numbers.
+static VkFormat packet_texel_format(uint32_t format)
+{
+    static const struct { uint32_t packet; VkFormat format; } known[] = {
+        {2, VK_FORMAT_R32G32B32A32_SFLOAT}, {3, VK_FORMAT_R32G32B32A32_UINT},
+        {4, VK_FORMAT_R32G32B32A32_SINT}, {10, VK_FORMAT_R16G16B16A16_SFLOAT},
+        {12, VK_FORMAT_R16G16B16A16_UINT}, {14, VK_FORMAT_R16G16B16A16_SINT},
+        {16, VK_FORMAT_R32G32_SFLOAT}, {17, VK_FORMAT_R32G32_UINT},
+        {18, VK_FORMAT_R32G32_SINT}, {24, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
+        {25, VK_FORMAT_A2B10G10R10_UINT_PACK32}, {26, VK_FORMAT_B10G11R11_UFLOAT_PACK32},
+        {28, VK_FORMAT_R8G8B8A8_UNORM}, {30, VK_FORMAT_R8G8B8A8_UINT},
+        {31, VK_FORMAT_R8G8B8A8_SNORM}, {32, VK_FORMAT_R8G8B8A8_SINT},
+        {34, VK_FORMAT_R16G16_SFLOAT}, {36, VK_FORMAT_R16G16_UINT},
+        {38, VK_FORMAT_R16G16_SINT}, {41, VK_FORMAT_R32_SFLOAT},
+        {42, VK_FORMAT_R32_UINT}, {43, VK_FORMAT_R32_SINT},
+        {49, VK_FORMAT_R8G8_UNORM}, {50, VK_FORMAT_R8G8_UINT},
+        {51, VK_FORMAT_R8G8_SNORM}, {52, VK_FORMAT_R8G8_SINT},
+        {54, VK_FORMAT_R16_SFLOAT}, {57, VK_FORMAT_R16_UINT},
+        {59, VK_FORMAT_R16_SINT}, {61, VK_FORMAT_R8_UNORM}, {62, VK_FORMAT_R8_UINT},
+        {63, VK_FORMAT_R8_SNORM}, {64, VK_FORMAT_R8_SINT},
+        {87, VK_FORMAT_B8G8R8A8_UNORM}};
+    for (const auto &entry : known)
+        if (entry.packet == format) return entry.format;
+    return VK_FORMAT_UNDEFINED;
+}
+
 static bool sampled_draw(const osvgpu_wddm_spirv_sampled_draw &packet, UINT refs)
 {
     const auto &uniform = packet.draw.draw.draw;
     Textured textured{};
     // The sum shader reads sixteen 1x1 textures, for which every sampler gives
     // the texel; the others read one or two images through one sampler.
+    // Texel buffer shaders: one buffer without a sampler (5, 7, 8, 9), or a
+    // buffer and a sampled image through one sampler (6).
+    const bool fetch_only = shader_mode == 5 || shader_mode >= 7;
     const uint32_t textures = packet.sampled.texture_count;
     if (shader_mode == 4 ? textures != 16 || packet.sampled.sampler_count != 16 :
+            fetch_only ? textures != 1 || packet.sampled.sampler_count :
+            shader_mode == 6 ? textures != 2 || packet.sampled.sampler_count != 1 :
             textures < 1 || textures > 2 || packet.sampled.sampler_count != 1)
         return false;
+    uint32_t images = 0;
     for (uint32_t i = 0; i < packet.sampled.texture_count; ++i) {
         const auto &binding = packet.sampled.textures[i];
+        if (binding.source == OSVGPU_SPIRV_TEXTURE_BUFFER) {
+            if (shader_mode < 5 || binding.allocation >= refs ||
+                textured.texels.bytes || binding.height ||
+                binding.pitch % OSVGPU_SPIRV_TEXEL_BUFFER_ALIGNMENT)
+                return false;
+            const Allocation &memory =
+                allocations.at(allocation_list[binding.allocation].hAllocation);
+            const VkFormat format = packet_texel_format(binding.format);
+            // As the miniport does: inside the buffer, not just its pages.
+            if (format == VK_FORMAT_UNDEFINED || uint64_t{binding.pitch} +
+                    uint64_t{binding.width} * element_bytes(format) > memory.width)
+                return false;
+            // The shader's sampled type has to be the format's.
+            const TexelKind kind = texel_format_of(format).kind;
+            if (shader_mode >= 7 && (shader_mode == 8) != (kind == UINTEGER)) return false;
+            if (shader_mode >= 7 && (shader_mode == 9) != (kind == SINTEGER)) return false;
+            textured.texels = {memory.backing + binding.pitch, format, binding.width};
+            continue;
+        }
         if (binding.allocation >= refs || binding.source != OSVGPU_SPIRV_TEXTURE_LINEAR ||
             binding.pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT)
             return false;
         const Allocation &memory =
             allocations.at(allocation_list[binding.allocation].hAllocation);
         if (uint64_t{binding.pitch} * binding.height > memory.bytes) return false;
-        textured.texture[i] = {memory.backing, binding.pitch, binding.width, binding.height,
+        textured.texture[images++] = {memory.backing, binding.pitch, binding.width, binding.height,
             binding.format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? R8 :
             binding.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? BGRA8 : RGBA8};
     }
-    if (textures == 1) textured.texture[1] = textured.texture[0];
+    if (shader_mode >= 5) {
+        if (!textured.texels.bytes || images != (shader_mode == 6 ? 1u : 0u)) return false;
+    }
+    if (fetch_only) {
+        const auto &binding = uniform.uniform[1];
+        if (binding.range < (shader_mode == 5 ? 4u : 48u) || binding.allocation >= refs)
+            return false;
+        const Allocation &memory =
+            allocations.at(allocation_list[binding.allocation].hAllocation);
+        float base;
+        std::memcpy(&base, memory.backing + binding.offset, 4);
+        textured.texel_base = static_cast<int32_t>(base);
+        if (shader_mode >= 7) {
+            std::memcpy(textured.bias, memory.backing + binding.offset + 16, 16);
+            std::memcpy(textured.scale, memory.backing + binding.offset + 32, 16);
+        }
+        return attachment_work(uniform.work, uniform.draw_refs, &textured);
+    }
+    if (images == 1) textured.texture[1] = textured.texture[0];
     const auto &state = packet.sampled.samplers[0];
     const auto wrap = [](uint32_t address) {
         return address == OSVGPU_SPIRV_ADDRESS_WRAP ? WRAP_REPEAT :
@@ -484,6 +719,7 @@ static void shader_semantics(int) {}
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkQueueSubmit) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) \
+    X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCmdCopyBuffer) \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindVertexBuffers) X(vkCmdDraw) \
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
@@ -869,6 +1105,13 @@ struct Tile {
     int mode = 1;
     const Texture *first = nullptr, *second = nullptr;
     const Texture *all[16]{};
+    // A texel fetch reads element base + x + 12 y of this view.
+    VkFormat texel_format = VK_FORMAT_UNDEFINED;
+    const uint8_t *texel_bytes_at = nullptr;
+    int32_t texel_base = 0;
+    // Mode 7 shows (value + bias) * scale.
+    float bias[4]{}, scale[4]{};
+    int tolerance = -1; // the image's, unless the tile says otherwise
     SamplerModel sampler{};
     float tint[4]{1, 1, 1, 1};
 };
@@ -928,6 +1171,28 @@ static void check_image(Scene &scene, int tolerance, const char *label, int line
                 const float s = tile.uv.s0 + (tile.uv.s1 - tile.uv.s0) * (i + 0.5f) / TILE_WIDTH;
                 const float t = tile.uv.t0 + (tile.uv.t1 - tile.uv.t0) * (j + 0.5f) / TILE_HEIGHT;
                 float color[4]{};
+                if (tile.mode >= 5) {
+                    const int64_t index = (tile.mode != 6 ? tile.texel_base : 0) +
+                        static_cast<int64_t>(s) + 12 * static_cast<int64_t>(t);
+                    buffer_texel(tile.texel_format, tile.texel_bytes_at +
+                        index * element_bytes(tile.texel_format), color);
+                    if (tile.mode == 6) {
+                        // Blue and alpha from the image at the scaled coordinates.
+                        float value[4];
+                        sample(tile.first->source(), tile.sampler, s / 12, t / 20, 0.25f,
+                            value);
+                        color[2] = value[2];
+                        color[3] = value[3];
+                    }
+                    if (tile.mode == 7)
+                        for (int c = 0; c < 4; ++c)
+                            color[c] = (color[c] + tile.bias[c]) * tile.scale[c];
+                    const int at = (y0 + j) * WIDTH + x0 + i;
+                    for (int c = 0; c < 4; ++c) expected[at * 4 + c] = unorm8(color[c]);
+                    allowed[at] = static_cast<uint8_t>(
+                        tile.tolerance >= 0 ? tile.tolerance : tolerance);
+                    continue;
+                }
                 const Texture *images[2] = {tile.first, tile.second};
                 for (int n = 0; n < (tile.mode == 2 ? 2 : tile.mode == 4 ? 16 : 1); ++n) {
                     const TexelSource source = (tile.mode == 4 ? tile.all[n] :
@@ -1096,14 +1361,15 @@ static Sets allocate_sets(VkDescriptorSetLayout layout, uint32_t count,
     uint32_t combined_per_set = 2)
 {
     Sets out;
-    const VkDescriptorPoolSize sizes[4] = {
+    const VkDescriptorPoolSize sizes[5] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2 * count},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, combined_per_set * count},
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * count},
         {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * count},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * count}};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets = count;
-    pool.poolSizeCount = 4;
+    pool.poolSizeCount = 5;
     pool.pPoolSizes = sizes;
     OK(vkCreateDescriptorPool(device, &pool, nullptr, &out.pool));
     std::vector<VkDescriptorSetLayout> layouts(count, layout);
@@ -2059,6 +2325,636 @@ static void test_push_immutable(Scene &scene)
 }
 
 // ---------------------------------------------------------------------------
+// Uniform texel buffers.
+
+// What a texel group relies on, as the driver reports it.
+static void check_texel_support(VkFormat format, VkDeviceSize offset, uint64_t elements)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    const VkPhysicalDeviceLimits &l = properties.limits;
+    CHECK(l.maxTexelBufferElements >= 65536 && elements <= l.maxTexelBufferElements);
+    CHECK(l.minTexelBufferOffsetAlignment && offset % l.minTexelBufferOffsetAlignment == 0);
+    VkFormatProperties features{};
+    vkGetPhysicalDeviceFormatProperties(physical, format, &features);
+    CHECK(features.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT);
+}
+
+// Element i, channel c of a texel buffer holds a value that also depends on
+// `scale`, so that contents and neighbours differ. Floats hold value / 255.
+static void fill_texels(uint8_t *bytes, VkFormat format, uint64_t elements, int scale)
+{
+    const uint32_t channels = format == VK_FORMAT_R8_UNORM ||
+        format == VK_FORMAT_R32_SFLOAT ? 1 : 4;
+    const bool floats = format == VK_FORMAT_R32_SFLOAT ||
+        format == VK_FORMAT_R32G32B32A32_SFLOAT;
+    for (uint64_t i = 0; i < elements; ++i)
+        for (uint32_t c = 0; c < channels; ++c) {
+            const uint8_t value = static_cast<uint8_t>((i * 7 + c * 53 + scale * 11) % 251);
+            if (floats) {
+                const float real = value / 255.0f;
+                std::memcpy(bytes + (i * channels + c) * 4, &real, 4);
+            } else {
+                bytes[i * channels + c] = value;
+            }
+        }
+}
+
+static VkBufferView create_buffer_view(const HostBuffer &buffer, VkFormat format,
+    VkDeviceSize offset, VkDeviceSize range,
+    const VkAllocationCallbacks *allocator = nullptr)
+{
+    VkBufferViewCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    info.buffer = buffer.buffer;
+    info.format = format;
+    info.offset = offset;
+    info.range = range;
+    VkBufferView out = VK_NULL_HANDLE;
+    OK(vkCreateBufferView(device, &info, allocator, &out));
+    CHECK(out);
+    return out;
+}
+
+static void write_texel_view(VkDescriptorSet set, VkBufferView view)
+{
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    write.pTexelBufferView = &view;
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+}
+
+static const std::vector<VkDescriptorSetLayoutBinding> texel_bindings{
+    {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+
+// A uniform buffer of one float per 256-byte slot: each tile's first element.
+static HostBuffer create_bases(const std::vector<int32_t> &bases)
+{
+    HostBuffer out = create_buffer(256 * bases.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    for (size_t i = 0; i < bases.size(); ++i) {
+        const float base = static_cast<float>(bases[i]);
+        std::memcpy(out.mapped + 256 * i, &base, 4);
+    }
+    return out;
+}
+
+// Over a 12x20 tile these coordinates truncate to x = 0..11 and y = 0..19.
+static const Uv texel_uv{0.0f, 0.0f, 12.0f, 20.0f};
+enum { TILE_TEXELS = TILE_WIDTH * TILE_HEIGHT };
+
+static void expect_texels(int index, VkFormat format, const uint8_t *view_bytes, int32_t base)
+{
+    Tile &tile = tiles[index];
+    tile = Tile{};
+    tile.lit = true;
+    tile.uv = texel_uv;
+    tile.mode = 5;
+    tile.texel_format = format;
+    tile.texel_bytes_at = view_bytes;
+    tile.texel_base = base;
+}
+
+// Every format, 240 consecutive texels per tile.
+static void test_texel_formats(Scene &scene)
+{
+    const VkFormat formats[5] = {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+    HostBuffer buffers[5];
+    VkBufferView views[5];
+    Program program = create_program(scene, "sampled-texel.spv", 0, texel_bindings);
+    Sets sets = allocate_sets(program.set_layout, 5);
+    HostBuffer bases = create_bases({0});
+    expect_clear();
+    same_uv(scene, texel_uv);
+    for (int i = 0; i < 5; ++i) {
+        check_texel_support(formats[i], 0, TILE_TEXELS);
+        const VkDeviceSize size = VkDeviceSize{TILE_TEXELS} * element_bytes(formats[i]);
+        buffers[i] = create_buffer(size, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+        fill_texels(buffers[i].mapped, formats[i], TILE_TEXELS, i + 1);
+        views[i] = create_buffer_view(buffers[i], formats[i], 0, VK_WHOLE_SIZE);
+        write_texel_view(sets.sets[i], views[i]);
+        write_uniform(sets.sets[i], 4, {bases.buffer, 0, 4});
+        expect_texels(i, formats[i], buffers[i].mapped, 0);
+    }
+    shader_semantics(5);
+    draw_sets(scene, program, sets.sets, 5);
+    IMAGE(0, "240 texels each of R8, RGBA8, BGRA8, R32F and RGBA32F");
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    for (int i = 0; i < 5; ++i) {
+        vkDestroyBufferView(device, views[i], nullptr);
+        destroy_buffer(buffers[i]);
+    }
+    destroy_buffer(bases);
+    std::printf("PASS texel-formats\n");
+}
+
+// Values that need each format's sign, width and channel order: integers reach
+// the top of 16 and 32 bits, signed ones their most negative values.
+static void fill_family_texels(uint8_t *bytes, const TexelFormat &f, uint32_t elements,
+    uint32_t seed)
+{
+    const uint32_t size = element_bytes(f.format);
+    std::memset(bytes, 0, size_t{size} * elements);
+    for (uint32_t i = 0; i < elements; ++i)
+        for (int c = 0; c < f.channels; ++c) {
+            const uint32_t bits = f.bits[c], k = (i * 7 + c * 53 + seed * 11) % 256;
+            uint32_t raw = 0;
+            switch (f.kind) {
+            case UNORM:
+                raw = bits == 8 ? k % 251 : bits == 10 ? (i * 29 + c * 211 + seed) % 1024
+                    : i % 4;
+                break;
+            case SNORM: raw = k; break; // every byte, -128 to 127
+            case UINTEGER:
+                raw = bits == 8 ? k : bits == 16 ? 0xff00u + k :
+                    bits == 32 ? 0x80000000u + 256 * k : bits == 10 ? 768 + k : i % 4;
+                break;
+            case SINTEGER: // the most negative values of the width
+                raw = bits == 8 ? (k + 128) % 256 : bits == 16 ? 0x8000u + k :
+                    0x80000000u + 256 * k;
+                break;
+            case SFLOAT: { // (k - 128) / 128
+                const float value = (static_cast<int>(k) - 128) / 128.0f;
+                std::memcpy(&raw, &value, 4);
+                if (bits == 16) {
+                    const uint32_t magnitude = raw & 0x7fffffffu;
+                    raw = (raw >> 16 & 0x8000u) | (magnitude ?
+                        ((magnitude >> 23) - 112) << 10 | (magnitude >> 13 & 0x3ffu) : 0u);
+                }
+                break;
+            }
+            case UFLOAT: { // k / 64 or k / 32, up to one
+                const uint32_t mantissa = bits - 5;
+                const float value = static_cast<float>(k % ((1u << mantissa) + 1)) /
+                    static_cast<float>(1u << mantissa);
+                uint32_t word;
+                std::memcpy(&word, &value, 4);
+                raw = word ? ((word >> 23) - 112) << mantissa |
+                    (word >> (23 - mantissa) & ((1u << mantissa) - 1)) : 0u;
+                break;
+            }
+            }
+            write_bits(bytes + size_t{i} * size, channel_offset(f, c), bits, raw);
+        }
+}
+
+// How a family's shader shows those values in an 8-bit target. A channel the
+// format lacks reads (0, 0, 0, 1) and is shown a quarter as bright, so that an
+// integer one differs from the bits of a float one.
+static void family_transform(const TexelFormat &f, float (&bias)[4], float (&scale)[4],
+    int &tolerance)
+{
+    tolerance = f.kind == UINTEGER || f.kind == SINTEGER ||
+        (f.kind == UNORM && f.bits[0] == 8) ? 0 : 1;
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t bits = f.bits[c];
+        bias[c] = 0.0f;
+        scale[c] = 0.25f;
+        if (c >= f.channels) continue;
+        scale[c] = 1.0f;
+        if (f.kind == SNORM || f.kind == SFLOAT) {
+            bias[c] = 1.0f;
+            scale[c] = 0.5f;
+        } else if (f.kind == UINTEGER) {
+            bias[c] = bits == 16 ? -65280.0f : bits == 32 ? -2147483648.0f :
+                bits == 10 ? -768.0f : 0.0f;
+            scale[c] = bits == 32 ? 1.0f / 65280 : bits == 2 ? 0.2f : 1.0f / 255;
+        } else if (f.kind == SINTEGER) {
+            bias[c] = bits == 8 ? 128.0f : bits == 16 ? 32768.0f : 2147483648.0f;
+            scale[c] = bits == 32 ? 1.0f / 65280 : 1.0f / 255;
+        }
+    }
+}
+
+// Every required uniform texel buffer format, 240 texels each, through the
+// shader of its numeric class.
+static void test_texel_families(Scene &scene)
+{
+    unsigned covered = 0;
+    for (int family = 0; family < 3; ++family) {
+        const char *const shader[3] = {"sampled-texel-float.spv", "sampled-texel-uint.spv",
+            "sampled-texel-sint.spv"};
+        std::vector<const TexelFormat *> formats;
+        for (const TexelFormat &f : texel_formats)
+            if ((f.kind == UINTEGER ? 1 : f.kind == SINTEGER ? 2 : 0) == family)
+                formats.push_back(&f);
+        Program program = create_program(scene, shader[family], 0, texel_bindings);
+        shader_semantics(7 + family);
+        for (size_t first = 0; first < formats.size(); first += TILES) {
+            const int count = static_cast<int>(std::min<size_t>(TILES, formats.size() - first));
+            HostBuffer buffers[TILES], parameters = create_buffer(256 * TILES,
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            VkBufferView views[TILES];
+            Sets sets = allocate_sets(program.set_layout, count);
+            std::string label;
+            expect_clear();
+            same_uv(scene, texel_uv);
+            for (int i = 0; i < count; ++i) {
+                const TexelFormat &f = *formats[first + i];
+                check_texel_support(f.format, 0, TILE_TEXELS);
+                const VkDeviceSize size = VkDeviceSize{TILE_TEXELS} * element_bytes(f.format);
+                buffers[i] = create_buffer(size, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+                fill_family_texels(buffers[i].mapped, f, TILE_TEXELS, covered + 60);
+                views[i] = create_buffer_view(buffers[i], f.format, 0, VK_WHOLE_SIZE);
+                Tile &tile = tiles[i];
+                expect_texels(i, f.format, buffers[i].mapped, 0);
+                tile.mode = 7;
+                family_transform(f, tile.bias, tile.scale, tile.tolerance);
+                // The block: the first element, then bias and scale at 16 and 32.
+                std::memset(parameters.mapped + 256 * i, 0, 48);
+                std::memcpy(parameters.mapped + 256 * i + 16, tile.bias, 16);
+                std::memcpy(parameters.mapped + 256 * i + 32, tile.scale, 16);
+                write_texel_view(sets.sets[i], views[i]);
+                write_uniform(sets.sets[i], 4, {parameters.buffer, 256u * i, 48});
+                label += (i ? " " : "") + std::string(f.name);
+                ++covered;
+            }
+            draw_sets(scene, program, sets.sets, count);
+            IMAGE(0, label.c_str());
+            vkDestroyDescriptorPool(device, sets.pool, nullptr);
+            for (int i = 0; i < count; ++i) {
+                vkDestroyBufferView(device, views[i], nullptr);
+                destroy_buffer(buffers[i]);
+            }
+            destroy_buffer(parameters);
+        }
+        destroy_program(program);
+    }
+    CHECK(covered == 38);
+    std::printf("PASS texel-families (%u formats)\n", covered);
+}
+
+// View offsets, explicit and whole ranges, and the last element a view of
+// maxTexelBufferElements can address.
+static void test_texel_views(Scene &scene)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    const uint32_t most = 65536;
+    check_texel_support(VK_FORMAT_R8_UNORM, 16, most);
+    check_texel_support(VK_FORMAT_R8G8B8A8_UNORM, 64, TILE_TEXELS);
+    check_texel_support(VK_FORMAT_R32G32B32A32_SFLOAT, 32, TILE_TEXELS);
+    HostBuffer bytes = create_buffer(16 + most, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    fill_texels(bytes.mapped, VK_FORMAT_R8_UNORM, 16 + most, 7);
+    HostBuffer color = create_buffer(4096, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    fill_texels(color.mapped, VK_FORMAT_R8G8B8A8_UNORM, 1024, 8);
+    // Eight bytes past the last whole 16-byte texel.
+    HostBuffer wide = create_buffer(32 + 16 * TILE_TEXELS + 8,
+        VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    fill_texels(wide.mapped + 32, VK_FORMAT_R32G32B32A32_SFLOAT, TILE_TEXELS, 9);
+    const VkBufferView views[4] = {
+        // 65536 texels from byte 16 to the end.
+        create_buffer_view(bytes, VK_FORMAT_R8_UNORM, 16, VK_WHOLE_SIZE),
+        // The same buffer from its start, an explicit range.
+        create_buffer_view(bytes, VK_FORMAT_R8_UNORM, 0, 4096),
+        create_buffer_view(color, VK_FORMAT_R8G8B8A8_UNORM, 64, 4 * TILE_TEXELS),
+        // VK_WHOLE_SIZE leaves the partial texel out.
+        create_buffer_view(wide, VK_FORMAT_R32G32B32A32_SFLOAT, 32, VK_WHOLE_SIZE)};
+    HostBuffer bases = create_bases({0, int32_t(most - TILE_TEXELS), 100, 3856});
+    Program program = create_program(scene, "sampled-texel.spv", 0, texel_bindings);
+    Sets sets = allocate_sets(program.set_layout, 6);
+    const struct { int view; uint32_t slot; int32_t base; VkFormat format;
+        const uint8_t *at; } cases[6] = {
+        {0, 0, 0, VK_FORMAT_R8_UNORM, bytes.mapped + 16},
+        // Elements 65296..65535: the last texel the limit allows.
+        {0, 1, int32_t(most - TILE_TEXELS), VK_FORMAT_R8_UNORM, bytes.mapped + 16},
+        {1, 2, 100, VK_FORMAT_R8_UNORM, bytes.mapped},
+        // The last texels of the 4096-byte range.
+        {1, 3, 3856, VK_FORMAT_R8_UNORM, bytes.mapped},
+        {2, 0, 0, VK_FORMAT_R8G8B8A8_UNORM, color.mapped + 64},
+        {3, 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, wide.mapped + 32}};
+    expect_clear();
+    same_uv(scene, texel_uv);
+    for (int i = 0; i < 6; ++i) {
+        write_texel_view(sets.sets[i], views[cases[i].view]);
+        write_uniform(sets.sets[i], 4, {bases.buffer, 256u * cases[i].slot, 4});
+        expect_texels(i, cases[i].format, cases[i].at, cases[i].base);
+    }
+    shader_semantics(5);
+    draw_sets(scene, program, sets.sets, 6);
+    IMAGE(0, "view offsets and ranges, up to element 65535");
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    for (VkBufferView view : views) vkDestroyBufferView(device, view, nullptr);
+    destroy_buffer(bytes);
+    destroy_buffer(color);
+    destroy_buffer(wide);
+    destroy_buffer(bases);
+    std::printf("PASS texel-views\n");
+}
+
+// Host rewrites, an update template, a descriptor copy and push descriptors.
+static void test_texel_update(Scene &scene)
+{
+    check_texel_support(VK_FORMAT_R8G8B8A8_UNORM, 0, TILE_TEXELS);
+    check_texel_support(VK_FORMAT_R32_SFLOAT, 0, TILE_TEXELS);
+    HostBuffer a = create_buffer(4 * TILE_TEXELS, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    HostBuffer b = create_buffer(4 * TILE_TEXELS, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    fill_texels(a.mapped, VK_FORMAT_R8G8B8A8_UNORM, TILE_TEXELS, 20);
+    fill_texels(b.mapped, VK_FORMAT_R32_SFLOAT, TILE_TEXELS, 21);
+    const VkBufferView first = create_buffer_view(a, VK_FORMAT_R8G8B8A8_UNORM, 0,
+        VK_WHOLE_SIZE);
+    const VkBufferView second = create_buffer_view(b, VK_FORMAT_R32_SFLOAT, 0, VK_WHOLE_SIZE);
+    HostBuffer bases = create_bases({0});
+    Program program = create_program(scene, "sampled-texel.spv", 0, texel_bindings);
+    Sets sets = allocate_sets(program.set_layout, 2);
+    write_texel_view(sets.sets[0], first);
+    write_uniform(sets.sets[0], 4, {bases.buffer, 0, 4});
+    shader_semantics(5);
+    same_uv(scene, texel_uv);
+    expect_clear();
+    expect_texels(0, VK_FORMAT_R8G8B8A8_UNORM, a.mapped, 0);
+    draw_sets(scene, program, sets.sets, 1);
+    IMAGE(0, "texel buffer written by vkUpdateDescriptorSets");
+    // The host rewrites the buffer: the next submission reads the new texels.
+    fill_texels(a.mapped, VK_FORMAT_R8G8B8A8_UNORM, TILE_TEXELS, 22);
+    draw_sets(scene, program, sets.sets, 1);
+    IMAGE(0, "texels rewritten by the host between submissions");
+    const VkDescriptorUpdateTemplateEntry entry{0, 0, 1,
+        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 8, 0};
+    VkDescriptorUpdateTemplateCreateInfo info{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+    info.descriptorUpdateEntryCount = 1;
+    info.pDescriptorUpdateEntries = &entry;
+    info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+    info.descriptorSetLayout = program.set_layout;
+    VkDescriptorUpdateTemplate update = VK_NULL_HANDLE;
+    OK(vkCreateDescriptorUpdateTemplateKHR(device, &info, nullptr, &update));
+    struct { uint64_t head; VkBufferView view; } data{0, second};
+    vkUpdateDescriptorSetWithTemplateKHR(device, sets.sets[0], update, &data);
+    expect_texels(0, VK_FORMAT_R32_SFLOAT, b.mapped, 0);
+    draw_sets(scene, program, sets.sets, 1);
+    IMAGE(0, "texel buffer replaced through an update template");
+    VkCopyDescriptorSet copies[2] = {{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET},
+        {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET}};
+    for (int i = 0; i < 2; ++i) {
+        copies[i].srcSet = sets.sets[0];
+        copies[i].dstSet = sets.sets[1];
+        copies[i].srcBinding = copies[i].dstBinding = i ? 4 : 0;
+        copies[i].descriptorCount = 1;
+    }
+    vkUpdateDescriptorSets(device, 0, nullptr, 2, copies);
+    expect_clear();
+    expect_texels(0, VK_FORMAT_R32_SFLOAT, b.mapped, 0);
+    expect_texels(1, VK_FORMAT_R32_SFLOAT, b.mapped, 0);
+    draw_sets(scene, program, sets.sets, 2);
+    IMAGE(0, "texel buffer descriptor copied between sets");
+    vkDestroyDescriptorUpdateTemplateKHR(device, update, nullptr);
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    // Push descriptors: each push of one binding keeps the other.
+    Program push = create_program(scene, "sampled-texel.spv",
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT, texel_bindings);
+    const VkDescriptorUpdateTemplateEntry pushed_entry{0, 0, 1,
+        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 8, 0};
+    VkDescriptorUpdateTemplateCreateInfo push_info{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+    push_info.descriptorUpdateEntryCount = 1;
+    push_info.pDescriptorUpdateEntries = &pushed_entry;
+    push_info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR;
+    push_info.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    push_info.pipelineLayout = push.layout;
+    VkDescriptorUpdateTemplate push_update = VK_NULL_HANDLE;
+    OK(vkCreateDescriptorUpdateTemplateKHR(device, &push_info, nullptr, &push_update));
+    const auto push_view = [&](VkBufferView view) {
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        write.pTexelBufferView = &view;
+        vkCmdPushDescriptorSetKHR(scene.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, push.layout,
+            0, 1, &write);
+        view = VK_NULL_HANDLE; // the command has taken what it needs
+    };
+    expect_clear();
+    begin_commands(scene);
+    begin_pass(scene);
+    bind_program(scene, push);
+    push_view(first);
+    {
+        const VkDescriptorBufferInfo base{bases.buffer, 0, 4};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstBinding = 4;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo = &base;
+        vkCmdPushDescriptorSetKHR(scene.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, push.layout,
+            0, 1, &write);
+    }
+    draw_tile(scene, 0);
+    expect_texels(0, VK_FORMAT_R8G8B8A8_UNORM, a.mapped, 0);
+    push_view(second); // keeps the base
+    draw_tile(scene, 1);
+    expect_texels(1, VK_FORMAT_R32_SFLOAT, b.mapped, 0);
+    data.view = first;
+    vkCmdPushDescriptorSetWithTemplateKHR(scene.cmd, push_update, push.layout, 0, &data);
+    data.view = VK_NULL_HANDLE;
+    draw_tile(scene, 2);
+    expect_texels(2, VK_FORMAT_R8G8B8A8_UNORM, a.mapped, 0);
+    end_pass_and_commands(scene);
+    submit(scene);
+    IMAGE(0, "texel buffers pushed per draw, with and without a template");
+    vkDestroyDescriptorUpdateTemplateKHR(device, push_update, nullptr);
+    destroy_program(push);
+    vkDestroyBufferView(device, first, nullptr);
+    vkDestroyBufferView(device, second, nullptr);
+    destroy_buffer(a);
+    destroy_buffer(b);
+    destroy_buffer(bases);
+    std::printf("PASS texel-update\n");
+}
+
+static void buffer_barrier(Scene &scene, const HostBuffer &buffer, VkPipelineStageFlags from,
+    VkAccessFlags written, VkPipelineStageFlags to, VkAccessFlags read)
+{
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    barrier.srcAccessMask = written;
+    barrier.dstAccessMask = read;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = buffer.buffer;
+    barrier.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(scene.cmd, from, to, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+}
+
+// Texels copied into the viewed buffer in the command buffer that fetches them,
+// then replaced by a second copy.
+static void test_texel_transfer(Scene &scene)
+{
+    check_texel_support(VK_FORMAT_R8G8B8A8_UNORM, 0, TILE_TEXELS);
+    HostBuffer texels = create_buffer(4 * TILE_TEXELS,
+        VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    HostBuffer staging = create_buffer(4 * TILE_TEXELS, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    const VkBufferView view = create_buffer_view(texels, VK_FORMAT_R8G8B8A8_UNORM, 0,
+        VK_WHOLE_SIZE);
+    HostBuffer bases = create_bases({0});
+    Program program = create_program(scene, "sampled-texel.spv", 0, texel_bindings);
+    Sets sets = allocate_sets(program.set_layout, 1);
+    write_texel_view(sets.sets[0], view);
+    write_uniform(sets.sets[0], 4, {bases.buffer, 0, 4});
+    shader_semantics(5);
+    same_uv(scene, texel_uv);
+    std::vector<uint8_t> expected(4 * TILE_TEXELS);
+    for (int round = 0; round < 2; ++round) {
+        fill_texels(expected.data(), VK_FORMAT_R8G8B8A8_UNORM, TILE_TEXELS, 30 + round);
+        std::memcpy(staging.mapped, expected.data(), expected.size());
+        begin_commands(scene);
+        // The previous round's fetches finish before the copy writes again.
+        buffer_barrier(scene, texels, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkBufferCopy region{0, 0, expected.size()};
+        vkCmdCopyBuffer(scene.cmd, staging.buffer, texels.buffer, 1, &region);
+        buffer_barrier(scene, texels, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+        expect_clear();
+        expect_texels(0, VK_FORMAT_R8G8B8A8_UNORM, expected.data(), 0);
+        begin_pass(scene);
+        bind_program(scene, program);
+        bind_set(scene, program, sets.sets[0]);
+        draw_tile(scene, 0);
+        end_pass_and_commands(scene);
+        submit(scene);
+        IMAGE(0, round ? "a second copy replaces the fetched texels"
+            : "copied texels fetched in the same command buffer");
+    }
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    vkDestroyBufferView(device, view, nullptr);
+    destroy_buffer(texels);
+    destroy_buffer(staging);
+    destroy_buffer(bases);
+    std::printf("PASS texel-transfer\n");
+}
+
+// A texel buffer without a sampler beside a sampled image.
+static void test_texel_mixed(Scene &scene)
+{
+    check_texel_support(VK_FORMAT_R8G8B8A8_UNORM, 0, TILE_TEXELS);
+    HostBuffer texels = create_buffer(4 * TILE_TEXELS,
+        VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    fill_texels(texels.mapped, VK_FORMAT_R8G8B8A8_UNORM, TILE_TEXELS, 40);
+    const VkBufferView view = create_buffer_view(texels, VK_FORMAT_R8G8B8A8_UNORM, 0,
+        VK_WHOLE_SIZE);
+    Texture picture = create_texture(scene, RGBA8, 4, 5, 41,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const VkSampler sampler = create_sampler(nearest_edge);
+    Program program = create_program(scene, "sampled-texel-mixed.spv", 0, {
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+            nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+            nullptr}});
+    Sets sets = allocate_sets(program.set_layout, 1);
+    write_texel_view(sets.sets[0], view);
+    write_image(sets.sets[0], 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        image_info(picture, sampler));
+    expect_clear();
+    same_uv(scene, texel_uv);
+    expect_texels(0, VK_FORMAT_R8G8B8A8_UNORM, texels.mapped, 0);
+    tiles[0].mode = 6;
+    tiles[0].first = &picture;
+    tiles[0].sampler = nearest_edge;
+    shader_semantics(6);
+    draw_sets(scene, program, sets.sets, 1);
+    IMAGE(1, "a fetched texel beside a sampled image");
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    vkDestroySampler(device, sampler, nullptr);
+    destroy_texture(picture);
+    vkDestroyBufferView(device, view, nullptr);
+    destroy_buffer(texels);
+    std::printf("PASS texel-mixed\n");
+}
+
+// Host allocations made for buffer views, as the application's callbacks see
+// them.
+struct ViewAllocator {
+    std::map<void *, void *> live; // aligned pointer to allocation
+    unsigned allocated = 0, freed = 0;
+    VkAllocationCallbacks callbacks{};
+};
+
+static void *VKAPI_CALL view_allocate(void *user, size_t size, size_t alignment,
+    VkSystemAllocationScope)
+{
+    auto *allocator = static_cast<ViewAllocator *>(user);
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    void *raw = std::malloc(size + alignment);
+    if (!raw) return nullptr;
+    void *out = reinterpret_cast<void *>(
+        (reinterpret_cast<uintptr_t>(raw) + alignment - 1) / alignment * alignment);
+    allocator->live[out] = raw;
+    ++allocator->allocated;
+    return out;
+}
+static void VKAPI_CALL view_free(void *user, void *memory)
+{
+    auto *allocator = static_cast<ViewAllocator *>(user);
+    if (!memory) return;
+    const auto found = allocator->live.find(memory);
+    CHECK(found != allocator->live.end());
+    std::free(found->second);
+    allocator->live.erase(found);
+    ++allocator->freed;
+}
+static void *VKAPI_CALL view_reallocate(void *, void *, size_t, size_t,
+    VkSystemAllocationScope)
+{
+    CHECK(!"a buffer view is never reallocated");
+    return nullptr;
+}
+
+// vkDestroyBufferView frees what vkCreateBufferView allocated, accepts a null
+// handle, and a view created after a destroyed one is read, not the old one.
+static void test_texel_lifetime(Scene &scene)
+{
+    check_texel_support(VK_FORMAT_R8_UNORM, 0, TILE_TEXELS);
+    HostBuffer a = create_buffer(TILE_TEXELS, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    HostBuffer b = create_buffer(TILE_TEXELS, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
+    fill_texels(a.mapped, VK_FORMAT_R8_UNORM, TILE_TEXELS, 50);
+    fill_texels(b.mapped, VK_FORMAT_R8_UNORM, TILE_TEXELS, 51);
+    ViewAllocator host;
+    host.callbacks = {&host, view_allocate, view_reallocate, view_free, nullptr, nullptr};
+    std::vector<VkBufferView> views;
+    for (int i = 0; i < 64; ++i)
+        views.push_back(create_buffer_view(i % 2 ? a : b, VK_FORMAT_R8_UNORM, 0,
+            VK_WHOLE_SIZE, &host.callbacks));
+    CHECK(host.allocated >= 64 && host.live.size() == host.allocated - host.freed);
+    for (VkBufferView view : views) vkDestroyBufferView(device, view, &host.callbacks);
+    CHECK(host.live.empty() && host.allocated == host.freed);
+    std::printf("  64 views: %u allocations, %u frees\n", host.allocated, host.freed);
+    vkDestroyBufferView(device, VK_NULL_HANDLE, nullptr);
+    HostBuffer bases = create_bases({0});
+    Program program = create_program(scene, "sampled-texel.spv", 0, texel_bindings);
+    Sets sets = allocate_sets(program.set_layout, 1);
+    write_uniform(sets.sets[0], 4, {bases.buffer, 0, 4});
+    shader_semantics(5);
+    same_uv(scene, texel_uv);
+    const HostBuffer *order[3] = {&a, &b, &a};
+    for (int i = 0; i < 3; ++i) {
+        const VkBufferView view = create_buffer_view(*order[i], VK_FORMAT_R8_UNORM, 0,
+            VK_WHOLE_SIZE, &host.callbacks);
+        write_texel_view(sets.sets[0], view);
+        expect_clear();
+        expect_texels(0, VK_FORMAT_R8_UNORM, order[i]->mapped, 0);
+        draw_sets(scene, program, sets.sets, 1);
+        IMAGE(0, i == 0 ? "a view created with allocation callbacks"
+            : "a new view after the previous one was destroyed");
+        vkDestroyBufferView(device, view, &host.callbacks);
+        CHECK(host.live.empty());
+    }
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    destroy_buffer(a);
+    destroy_buffer(b);
+    destroy_buffer(bases);
+    std::printf("PASS texel-lifetime\n");
+}
+
+// ---------------------------------------------------------------------------
 // Instance and device.
 
 static VkInstance make_instance()
@@ -2190,6 +3086,10 @@ int main(int argc, char **argv)
         {"address", test_address}, {"filters", test_filters}, {"separate", test_separate},
         {"immutable", test_immutable}, {"update", test_update}, {"upload", test_upload},
         {"tint", test_tint}, {"push", test_push}, {"push-immutable", test_push_immutable},
+        {"texel-formats", test_texel_formats}, {"texel-families", test_texel_families},
+        {"texel-views", test_texel_views},
+        {"texel-update", test_texel_update}, {"texel-transfer", test_texel_transfer},
+        {"texel-mixed", test_texel_mixed}, {"texel-lifetime", test_texel_lifetime},
     };
     unsigned groups = 0;
     for (const auto &group : table) {

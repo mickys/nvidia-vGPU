@@ -400,6 +400,152 @@ static void test_inner_draw(void)
     CHECK(method(e.push, e.words, 0x1a00, values) == 1 && values[0] == (1u | 1u << 8));
 }
 
+/* One uniform texel buffer and no sampler. */
+static struct request texel_request(uint32_t format, uint32_t elements, uint32_t offset,
+    uint32_t bytes)
+{
+    struct request r = base_request();
+    r.alloc[TEXTURE] = buffer_at(r.alloc[TEXTURE].gpu_va, bytes);
+    r.packet.sampled.textures[0] = (struct osvgpu_spirv_texture_binding){
+        .allocation = TEXTURE, .slot = 0, .source = OSVGPU_SPIRV_TEXTURE_BUFFER,
+        .format = format, .width = elements, .height = 0, .pitch = offset};
+    r.packet.sampled.sampler_count = 0;
+    memset(r.packet.sampled.samplers, 0, sizeof(r.packet.sampled.samplers));
+    return r;
+}
+
+static void test_texel_buffers(void)
+{
+    /* Word 0: component sizes, the four data types (SNORM 1, UNORM 2, SINT 3,
+     * UINT 4, FLOAT 7), then the sources of x y z w (R 2, G 3, B 4, A 5,
+     * ZERO 0, ONE_INT 6, ONE_FLOAT 7). Computed from Mesa's nil_formats.csv,
+     * by DXGI number. */
+    static const struct { uint32_t format, element, word0; } formats[] = {
+        {61, 1, UINT32_C(0x7012491d)}, /* R8_UNORM */
+        {63, 1, UINT32_C(0x7011249d)}, /* R8_SNORM */
+        {62, 1, UINT32_C(0x6014921d)}, /* R8_UINT */
+        {64, 1, UINT32_C(0x60136d9d)}, /* R8_SINT */
+        {49, 2, UINT32_C(0x70d24918)}, /* R8G8_UNORM */
+        {51, 2, UINT32_C(0x70d12498)}, /* R8G8_SNORM */
+        {50, 2, UINT32_C(0x60d49218)}, /* R8G8_UINT */
+        {52, 2, UINT32_C(0x60d36d98)}, /* R8G8_SINT */
+        {28, 4, UINT32_C(0x58d24908)}, /* R8G8B8A8_UNORM */
+        {31, 4, UINT32_C(0x58d12488)}, /* R8G8B8A8_SNORM */
+        {30, 4, UINT32_C(0x58d49208)}, /* R8G8B8A8_UINT */
+        {32, 4, UINT32_C(0x58d36d88)}, /* R8G8B8A8_SINT */
+        {87, 4, UINT32_C(0x54e24908)}, /* B8G8R8A8_UNORM */
+        {24, 4, UINT32_C(0x58d24909)}, /* R10G10B10A2_UNORM */
+        {25, 4, UINT32_C(0x58d49209)}, /* R10G10B10A2_UINT */
+        {26, 4, UINT32_C(0x78d7ffa1)}, /* R11G11B10_FLOAT */
+        {57, 2, UINT32_C(0x6014921b)}, /* R16_UINT */
+        {59, 2, UINT32_C(0x60136d9b)}, /* R16_SINT */
+        {54, 2, UINT32_C(0x7017ff9b)}, /* R16_FLOAT */
+        {36, 4, UINT32_C(0x60d4920c)}, /* R16G16_UINT */
+        {38, 4, UINT32_C(0x60d36d8c)}, /* R16G16_SINT */
+        {34, 4, UINT32_C(0x70d7ff8c)}, /* R16G16_FLOAT */
+        {12, 8, UINT32_C(0x58d49203)}, /* R16G16B16A16_UINT */
+        {14, 8, UINT32_C(0x58d36d83)}, /* R16G16B16A16_SINT */
+        {10, 8, UINT32_C(0x58d7ff83)}, /* R16G16B16A16_FLOAT */
+        {42, 4, UINT32_C(0x6014920f)}, /* R32_UINT */
+        {43, 4, UINT32_C(0x60136d8f)}, /* R32_SINT */
+        {41, 4, UINT32_C(0x7017ff8f)}, /* R32_FLOAT */
+        {17, 8, UINT32_C(0x60d49204)}, /* R32G32_UINT */
+        {18, 8, UINT32_C(0x60d36d84)}, /* R32G32_SINT */
+        {16, 8, UINT32_C(0x70d7ff84)}, /* R32G32_FLOAT */
+        {3, 16, UINT32_C(0x58d49201)}, /* R32G32B32A32_UINT */
+        {4, 16, UINT32_C(0x58d36d81)}, /* R32G32B32A32_SINT */
+        {2, 16, UINT32_C(0x58d7ff81)}}; /* R32G32B32A32_FLOAT */
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        const uint32_t element = formats[i].element;
+        static const uint32_t counts[] = {1, 240, 65535, 65536};
+        for (unsigned n = 0; n < 4; ++n) {
+            const uint32_t count = counts[n], bytes = 48 + count * element;
+            struct request r = texel_request(formats[i].format, count, 48, bytes);
+            const struct encoded e = encode(&r);
+            CHECK(e.status == OSVGPU_OK && e.words);
+            CHECK(only_slots(&e.pools, 1, 0));
+            const uint32_t *tic = e.pools.textures[128];
+            const uint64_t va = r.alloc[TEXTURE].gpu_va + 48;
+            CHECK(tic[0] == formats[i].word0);
+            CHECK(tic[1] == (uint32_t)va);
+            CHECK(tic[2] == (uint32_t)(va >> 32)); /* one-dimensional buffer */
+            CHECK(tic[3] == (count - 1) >> 16);
+            CHECK(tic[4] == (((count - 1) & 0xffffu) | 6u << 23));
+            CHECK(!tic[5] && !tic[6] && !tic[7]);
+            /* The view ends where the buffer ends, and not one byte later. */
+            struct request tight = texel_request(formats[i].format, count, 48, bytes - 1);
+            REJECTED(tight);
+        }
+    }
+    const uint32_t rgba = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    struct request r = texel_request(rgba, 240, 0, 960);
+    ACCEPTED(r);
+    /* The element limit, with memory that would hold more. */
+    r = texel_request(rgba, 65537, 0, 65537 * 4); REJECTED(r);
+    r = texel_request(rgba, 0, 0, 960); REJECTED(r);
+    r = texel_request(rgba, UINT32_MAX, 0, 960); REJECTED(r);
+    r = texel_request(rgba, 0x40000001u, 0, 960); REJECTED(r);
+    /* Offsets are 16-byte aligned and inside the buffer. */
+    static const uint32_t unaligned[] = {1, 4, 8, 15, 17};
+    for (unsigned i = 0; i < 5; ++i) {
+        r = texel_request(rgba, 4, unaligned[i], 960); REJECTED(r);
+    }
+    r = texel_request(rgba, 4, 944, 960); ACCEPTED(r);
+    r = texel_request(rgba, 4, 960, 960); REJECTED(r);
+    r = texel_request(rgba, 4, 976, 960); REJECTED(r);
+    r = texel_request(rgba, 4, 0xfffffff0u, 960); REJECTED(r);
+    /* Fields a buffer view leaves zero, and formats it cannot have. */
+    r = texel_request(rgba, 240, 0, 960); r.packet.sampled.textures[0].height = 1;
+    REJECTED(r);
+    r = texel_request(rgba, 240, 0, 960); r.packet.sampled.textures[0].reserved = 1;
+    REJECTED(r);
+    /* Only the listed formats: not typeless, sRGB, depth, 16-bit normalized,
+     * three-component or BGRX ones. */
+    static const uint32_t unlisted[] = {0, 1, 5, 6, 9, 11, 13, 20, 23, 27, 29, 33, 35, 37,
+        39, 40, 44, 45, 48, 53, 55, 56, 58, 60, 65, 71, 88, 91, 255, 256 + 28};
+    for (unsigned i = 0; i < sizeof(unlisted) / sizeof(unlisted[0]); ++i) {
+        r = texel_request(unlisted[i], 4, 0, 960); REJECTED(r);
+    }
+    r = texel_request(rgba, 240, 0, 960); r.alloc[TEXTURE].flags = 0; REJECTED(r);
+    r = texel_request(rgba, 240, 0, 960); r.alloc[TEXTURE].bytes = 512; REJECTED(r);
+    r = texel_request(rgba, 240, 0, 960); r.alloc[TEXTURE].gpu_va += 8; REJECTED(r);
+    r = texel_request(rgba, 240, 0, 960); r.alloc[TEXTURE].gpu_va = 0; REJECTED(r);
+    for (unsigned other = 0; other < TEXTURE; ++other) {
+        r = texel_request(rgba, 240, 0, 960); r.alloc[TEXTURE].gpu_va = r.alloc[other].gpu_va;
+        REJECTED(r);
+    }
+    /* Only a draw whose textures are all buffers may go without a sampler. */
+    r = base_request();
+    r.count = 6;
+    r.packet.sampled.texture_count = 2;
+    r.packet.sampled.textures[1] = (struct osvgpu_spirv_texture_binding){
+        .allocation = TEXTURE + 1, .slot = 1, .source = OSVGPU_SPIRV_TEXTURE_BUFFER,
+        .format = rgba, .width = 4, .pitch = 0};
+    ACCEPTED(r);
+    {
+        const struct encoded e = encode(&r);
+        CHECK(only_slots(&e.pools, 3, 1));
+        CHECK(e.pools.textures[129][4] == (3u | 6u << 23));
+    }
+    r.packet.sampled.sampler_count = 0;
+    memset(r.packet.sampled.samplers, 0, sizeof(r.packet.sampled.samplers));
+    REJECTED(r);
+    /* The same, with the image first. */
+    {
+        const struct osvgpu_spirv_texture_binding image = r.packet.sampled.textures[0];
+        r.packet.sampled.textures[0] = r.packet.sampled.textures[1];
+        r.packet.sampled.textures[1] = image;
+        r.packet.sampled.textures[0].allocation = TEXTURE;
+        r.packet.sampled.textures[1].allocation = TEXTURE + 1;
+        r.alloc[TEXTURE + 1] = buffer_at(r.alloc[TEXTURE + 1].gpu_va, 4096);
+        REJECTED(r);
+    }
+    /* A buffer-only draw still has its unused sampler entries zero. */
+    r = texel_request(rgba, 240, 0, 960);
+    r.packet.sampled.samplers[0].address_u = OSVGPU_SPIRV_ADDRESS_CLAMP_EDGE;
+    REJECTED(r);
+}
+
 static void test_validation(void)
 {
     struct request r = base_request();
@@ -483,7 +629,10 @@ static void test_validation(void)
     r = base_request(); r.alloc[TEXTURE].flags = 0; REJECTED(r);
     r = base_request(); r.packet.sampled.textures[0].reserved = 1; REJECTED(r);
     r = base_request(); r.packet.sampled.textures[0].source = 0; REJECTED(r);
-    r = base_request(); r.packet.sampled.textures[0].source = 3; REJECTED(r);
+    r = base_request(); r.packet.sampled.textures[0].source = 4; REJECTED(r);
+    /* A linear texture's fields do not describe a buffer view. */
+    r = base_request(); r.packet.sampled.textures[0].source = OSVGPU_SPIRV_TEXTURE_BUFFER;
+    REJECTED(r);
     r = base_request(); r.packet.sampled.textures[0].format = 0; REJECTED(r);
     r = base_request(); r.packet.sampled.textures[0].format = 10; REJECTED(r);
     /* A texture shares no memory with the target or another earlier reference. */
@@ -537,6 +686,7 @@ int main(void)
     test_pools_and_push();
     test_all_slots();
     test_inner_draw();
+    test_texel_buffers();
     test_validation();
 #else
     CHECK(osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW) == 0);

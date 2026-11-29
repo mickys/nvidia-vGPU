@@ -1867,10 +1867,90 @@ int osvgpu_encode_c997_spirv_submission(const void *data,
         written);
 }
 
+/* clc997tex.h data types. */
+enum { TEXEL_SNORM = 1, TEXEL_UNORM = 2, TEXEL_SINT = 3, TEXEL_UINT = 4, TEXEL_SFLOAT = 7 };
+/* The uniform texel buffer formats, by their DXGI numbers: clc997tex.h
+ * component sizes, the data type of every component, bytes per texel and the
+ * component count. Absent components read (0, 0, 0, 1) with one of the
+ * format's kind. As in Mesa's nil_formats.csv. */
+static const struct sampled_texel_format {
+    uint8_t format, sizes, type, bytes, channels;
+} sampled_texel_formats[] = {
+    /* R8 */
+    {61, 0x1d, TEXEL_UNORM, 1, 1}, {63, 0x1d, TEXEL_SNORM, 1, 1},
+    {62, 0x1d, TEXEL_UINT, 1, 1}, {64, 0x1d, TEXEL_SINT, 1, 1},
+    /* G8R8 */
+    {49, 0x18, TEXEL_UNORM, 2, 2}, {51, 0x18, TEXEL_SNORM, 2, 2},
+    {50, 0x18, TEXEL_UINT, 2, 2}, {52, 0x18, TEXEL_SINT, 2, 2},
+    /* A8B8G8R8; 87 is B8G8R8A8 */
+    {28, 0x08, TEXEL_UNORM, 4, 4}, {31, 0x08, TEXEL_SNORM, 4, 4},
+    {30, 0x08, TEXEL_UINT, 4, 4}, {32, 0x08, TEXEL_SINT, 4, 4}, {87, 0x08, TEXEL_UNORM, 4, 4},
+    /* A2B10G10R10 and BF10GF11RF11 */
+    {24, 0x09, TEXEL_UNORM, 4, 4}, {25, 0x09, TEXEL_UINT, 4, 4}, {26, 0x21, TEXEL_SFLOAT, 4, 3},
+    /* R16, R16_G16, R16_G16_B16_A16 */
+    {57, 0x1b, TEXEL_UINT, 2, 1}, {59, 0x1b, TEXEL_SINT, 2, 1}, {54, 0x1b, TEXEL_SFLOAT, 2, 1},
+    {36, 0x0c, TEXEL_UINT, 4, 2}, {38, 0x0c, TEXEL_SINT, 4, 2}, {34, 0x0c, TEXEL_SFLOAT, 4, 2},
+    {12, 0x03, TEXEL_UINT, 8, 4}, {14, 0x03, TEXEL_SINT, 8, 4}, {10, 0x03, TEXEL_SFLOAT, 8, 4},
+    /* R32, R32_G32, R32_G32_B32_A32 */
+    {42, 0x0f, TEXEL_UINT, 4, 1}, {43, 0x0f, TEXEL_SINT, 4, 1}, {41, 0x0f, TEXEL_SFLOAT, 4, 1},
+    {17, 0x04, TEXEL_UINT, 8, 2}, {18, 0x04, TEXEL_SINT, 8, 2}, {16, 0x04, TEXEL_SFLOAT, 8, 2},
+    {3, 0x01, TEXEL_UINT, 16, 4}, {4, 0x01, TEXEL_SINT, 16, 4}, {2, 0x01, TEXEL_SFLOAT, 16, 4},
+};
+
+/* The first header word and the texel size of a uniform texel buffer format. */
+static int sampled_texel_word(uint32_t format, uint32_t *element, uint32_t *word0)
+{
+    for (unsigned i = 0; i < sizeof(sampled_texel_formats) /
+             sizeof(sampled_texel_formats[0]); ++i) {
+        const struct sampled_texel_format *f = &sampled_texel_formats[i];
+        if (f->format != format)
+            continue;
+        const uint32_t type = f->type;
+        /* Component sources: ZERO 0, R 2, G 3, B 4, A 5, ONE_INT 6,
+         * ONE_FLOAT 7. */
+        const int bgra = format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        const uint32_t one = type == TEXEL_SINT || type == TEXEL_UINT ? 6u : 7u;
+        const uint32_t x = bgra ? 4u : 2u, y = f->channels > 1 ? 3u : 0u;
+        const uint32_t z = bgra ? 2u : f->channels > 2 ? 4u : 0u;
+        const uint32_t w = f->channels > 3 ? 5u : one;
+        *element = f->bytes;
+        *word0 = f->sizes | (type << 7) | (type << 10) | (type << 13) |
+            (type << 16) | (x << 19) | (y << 22) | (z << 25) | (w << 28);
+        return 1;
+    }
+    return 0;
+}
+
+/* The ONE_D_BUFFER header of a uniform texel buffer binding. */
+static int sampled_buffer_header(const struct osvgpu_spirv_texture_binding *t,
+    const struct osvgpu_draw_allocation *a, uint32_t tic[8])
+{
+    uint32_t element = 0, word0 = 0;
+    if (!sampled_texel_word(t->format, &element, &word0))
+        return OSVGPU_DRAW_INVALID;
+    if (t->height || t->reserved || !t->width ||
+        t->width > OSVGPU_SPIRV_TEXEL_BUFFER_MAX_ELEMENTS ||
+        t->pitch % OSVGPU_SPIRV_TEXEL_BUFFER_ALIGNMENT || !mapped(a) ||
+        a->flags != OSVGPU_UMD_RESOURCE_BUFFER || a->width > a->bytes ||
+        a->gpu_va % OSVGPU_SPIRV_TEXEL_BUFFER_ALIGNMENT || t->pitch > a->width ||
+        (uint64_t)t->width * element > a->width - t->pitch)
+        return OSVGPU_DRAW_INVALID;
+    const uint64_t address = a->gpu_va + t->pitch;
+    memset(tic, 0, 8 * sizeof(*tic));
+    tic[0] = word0;
+    tic[1] = (uint32_t)address;
+    tic[2] = (uint32_t)(address >> 32); /* header version ONE_D_BUFFER */
+    tic[3] = (t->width - 1u) >> 16;
+    tic[4] = ((t->width - 1u) & 0xffffu) | (6u << 23); /* texture type ONE_D_BUFFER */
+    return OSVGPU_OK;
+}
+
 /* The texture header of one binding over its allocation. */
 static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
     const struct osvgpu_draw_allocation *a, uint32_t tic[8])
 {
+    if (t->source == OSVGPU_SPIRV_TEXTURE_BUFFER)
+        return sampled_buffer_header(t, a, tic);
     if (!t->width || !t->height || t->width > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION ||
         t->height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION || t->reserved || !mapped(a))
         return OSVGPU_DRAW_INVALID;
@@ -1986,7 +2066,7 @@ int osvgpu_encode_c997_spirv_sampled_submission(const void *data,
         (!(sampled->state & OSVGPU_SPIRV_SAMPLED_OUTPUT) &&
             !zero(&inner.output, sizeof(inner.output))) ||
         !sampled->texture_count || sampled->texture_count > OSVGPU_SPIRV_SAMPLED_TEXTURES ||
-        !sampled->sampler_count || sampled->sampler_count > OSVGPU_SPIRV_SAMPLED_SAMPLERS ||
+        sampled->sampler_count > OSVGPU_SPIRV_SAMPLED_SAMPLERS ||
         !zero(&sampled->textures[sampled->texture_count],
             (OSVGPU_SPIRV_SAMPLED_TEXTURES - sampled->texture_count) *
                 sizeof(sampled->textures[0])) ||
@@ -2014,6 +2094,10 @@ int osvgpu_encode_c997_spirv_sampled_submission(const void *data,
         used |= 1u << (t->allocation - first);
     }
     if (used != (1u << (count - first)) - 1u) return OSVGPU_DRAW_INVALID;
+    /* Only texel buffers are read without a sampler. */
+    for (uint32_t i = 0; !sampled->sampler_count && i < sampled->texture_count; ++i)
+        if (sampled->textures[i].source != OSVGPU_SPIRV_TEXTURE_BUFFER)
+            return OSVGPU_DRAW_INVALID;
     for (uint32_t i = 0; i < sampled->sampler_count; ++i) {
         const struct osvgpu_spirv_sampler_binding *b = &sampled->samplers[i];
         if (b->slot >= OSVGPU_SAMPLER_SLOTS || sampled_sampler_header(b, words_out))

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Fragment textures and samplers on the SPIR-V graphics path: sampled linear
-// images read through set 0, as bound or pushed descriptors. Included by
+// images and uniform texel buffers read through set 0, as bound or pushed
+// descriptors. Included by
 // osvgpu_vulkan_icd.cpp ahead of the graphics pipeline code.
 //
 // The supported shape: 2D, one mip level, one layer, one sample, linear tiling,
@@ -28,7 +29,8 @@ static bool sampled_descriptor_type(VkDescriptorType type)
 {
     return type == VK_DESCRIPTOR_TYPE_SAMPLER ||
         type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-        type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+        type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
 }
 
 // The binding of a pipeline's set 0 with this number, or null.
@@ -53,16 +55,20 @@ static bool map_sampled_slots(const osvgpu_spirv_graphics_sampled &compiled,
     for (uint32_t word = 0; word < 4; ++word)
         if (vertex.srv_mask[word]) return false;
     if (vertex.sampler_mask) return false;
+    uint32_t images = 0;
     for (uint32_t slot = 0; slot < OSVGPU_SPIRV_IMAGE_SLOTS; ++slot) {
         if (!(fragment.srv_mask[slot / 32] & (1u << (slot % 32)))) continue;
+        const bool buffer = fragment.buffer_mask[slot / 32] & (1u << (slot % 32));
         const auto &used = compiled.fragment.images[slot];
         const auto *binding = pipeline_set_binding(bindings, count, used.binding);
         if (used.set || !binding || !(binding->stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT) ||
-            (binding->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-             binding->descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
+            (buffer ? binding->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER :
+                binding->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                binding->descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
             out.texture_count == OSVGPU_SPIRV_SAMPLED_TEXTURES)
             return false;
-        out.textures[out.texture_count++] = {slot, used.binding};
+        images += !buffer;
+        out.textures[out.texture_count++] = {slot, used.binding, buffer};
     }
     for (uint32_t slot = 0; slot < OSVGPU_SPIRV_SAMPLER_SLOTS; ++slot) {
         if (!(fragment.sampler_mask & (1u << slot))) continue;
@@ -73,9 +79,10 @@ static bool map_sampled_slots(const osvgpu_spirv_graphics_sampled &compiled,
              binding->descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
             out.sampler_count == OSVGPU_SPIRV_SAMPLED_SAMPLERS)
             return false;
-        out.samplers[out.sampler_count++] = {slot, used.binding};
+        out.samplers[out.sampler_count++] = {slot, used.binding, false};
     }
-    return !out.texture_count == !out.sampler_count;
+    // Images are read through samplers; texel buffers are fetched without one.
+    return !images == !out.sampler_count;
 }
 
 // The texture header sampler state of a Vulkan sampler, or false for state the
@@ -133,6 +140,14 @@ static uint32_t sampled_dxgi_format(VkFormat format)
         format == VK_FORMAT_B8G8R8A8_UNORM ? OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM : 0u;
 }
 
+// The view of this device at that address, or null. The caller holds sync_lock.
+static VkBufferView find_live_buffer_view(VkDevice device, VkBufferView view)
+{
+    for (VkBufferView item = device->buffer_views; item; item = item->next)
+        if (item == view) return item->live ? item : nullptr;
+    return nullptr;
+}
+
 static VkResult pin_submission_buffer(osvgpu_submission &, VkBuffer);
 static VkResult pin_submission_image(osvgpu_submission &, VkImage);
 static osvgpu_submission_layout *submission_layout(osvgpu_submission &, VkImage);
@@ -160,6 +175,39 @@ static bool resolve_sampled_image(VkImage image, osvgpu_spirv_texture_binding &o
     return true;
 }
 
+// The binding of one uniform texel buffer descriptor. The caller holds
+// sync_lock. Pins the buffer.
+static VkResult resolve_texel_buffer(VkDevice device, osvgpu_submission &submission,
+    VkImage target, const osvgpu_descriptor_payload &payload,
+    osvgpu_spirv_texture_binding &out, D3DKMT_HANDLE &allocation)
+{
+    const VkBufferView view = find_live_buffer_view(device, payload.texel_buffer_view);
+    if (!view || view->serial != payload.buffer_generation)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkBuffer buffer = view->buffer;
+    uint32_t element = 0;
+    const uint32_t format = sampled_texel_buffer_format(view->format, element);
+    if (!format || !buffer || buffer->owner != device || !buffer->live ||
+        !buffer->memory || buffer->memory->freed || !buffer->allocation ||
+        view->offset > UINT32_MAX || view->offset + view->range > buffer->size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    // Never the color target's memory.
+    if (target && buffer->memory == target->memory &&
+        buffer->memory_offset + view->offset <
+            target->storage->memory_offset + target->size &&
+        target->storage->memory_offset <
+            buffer->memory_offset + view->offset + view->range)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    out = {};
+    out.source = OSVGPU_SPIRV_TEXTURE_BUFFER;
+    out.format = format;
+    out.width = static_cast<uint32_t>(view->range / element);
+    out.pitch = static_cast<uint32_t>(view->offset);
+    const VkResult result = pin_submission_buffer(submission, buffer);
+    if (result == VK_SUCCESS) allocation = buffer->allocation;
+    return result;
+}
+
 // Reads the textures and samplers a draw's pipeline uses from `set` (set 0 as
 // bound or pushed, already checked against the pipeline's layout). The caller
 // holds sync_lock. Pins the images.
@@ -177,6 +225,13 @@ static VkResult resolve_graphics_textures(VkDevice device, osvgpu_submission &su
     for (uint32_t i = 0; i < pipeline.texture_count; ++i) {
         const auto *payload = payload_of(pipeline.textures[i].binding);
         if (!payload || !payload->buffer_generation) return VK_ERROR_INITIALIZATION_FAILED;
+        if (pipeline.textures[i].buffer) {
+            const VkResult result = resolve_texel_buffer(device, submission, target,
+                *payload, out.textures[i], out.allocations[i]);
+            if (result != VK_SUCCESS) return result;
+            out.textures[i].slot = pipeline.textures[i].slot;
+            continue;
+        }
         const VkImageView view = find_live_image_view(device, payload->image.imageView);
         if (!view || view->serial != payload->buffer_generation ||
             view->type != VK_IMAGE_VIEW_TYPE_2D)

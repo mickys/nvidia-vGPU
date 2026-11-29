@@ -111,7 +111,9 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         !osvgpu_sample_xyz_supported(b, tex, false))) ||
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
         (nir_alu_type_get_base_type(tex->dest_type)!=nir_type_float &&
-         nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint))) ||
+         nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint &&
+         !(usage->sampled &&
+           nir_alu_type_get_base_type(tex->dest_type)==nir_type_int)))) ||
        (tex->is_array && (buffer || !usage->allow_array_sample ||
         !osvgpu_sample_xyz_supported(b, tex, true))) || tex->is_shadow){
         usage->invalid=true;return false;
@@ -129,7 +131,21 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     nir_variable *tv=nir_deref_instr_get_variable(td);
     nir_variable *sv=sd?nir_deref_instr_get_variable(sd):NULL;
     unsigned t, s;
-    if (usage->sampled) {
+    if (usage->sampled && buffer) {
+        /* A uniform texel buffer: a fetch, with an image slot and no sampler. */
+        if (sv || b->shader->info.stage != MESA_SHADER_FRAGMENT ||
+            tex->op != nir_texop_txf) {
+            usage->invalid = true;
+            return false;
+        }
+        t = osvgpu_texture_slot(tv, usage->sampled->images, &usage->image_count,
+            OSVGPU_SPIRV_IMAGE_SLOTS);
+        s = 0;
+        if (t >= OSVGPU_SPIRV_IMAGE_SLOTS) {
+            usage->invalid = true;
+            return false;
+        }
+    } else if (usage->sampled) {
         if ((!sv && !input_attachment) || buffer || cube || tex->is_array ||
             b->shader->info.stage != MESA_SHADER_FRAGMENT ||
             (!input_attachment && tex->op != nir_texop_tex && tex->op != nir_texop_txl)) {
@@ -212,7 +228,8 @@ static bool osvgpu_lower_textures(nir_shader *nir, struct osvgpu_texture_usage *
 {
     memset(usage,0,sizeof(*usage));
     usage->sampled = sampled;
-    usage->allow_buffers=(flags&OSVGPU_COMPILE_BUFFER_LOADS)!=0;
+    /* The sampled SPIR-V profile reads uniform texel buffers. */
+    usage->allow_buffers=(flags&OSVGPU_COMPILE_BUFFER_LOADS)!=0 || sampled;
     usage->allow_array_sample=(flags&OSVGPU_COMPILE_ARRAY_SAMPLE)!=0;
     usage->allow_cube_sample = (flags & OSVGPU_COMPILE_CUBE_SAMPLE) != 0;
     usage->require_scene_pairs = (flags & OSVGPU_COMPILE_SCENE_PAIRS) != 0;

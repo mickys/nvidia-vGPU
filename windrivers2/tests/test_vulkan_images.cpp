@@ -324,9 +324,12 @@ static void test_format_properties()
     CHECK(rgba8.linearTilingFeatures == rgba8_expected ||
         (graphics_profile && rgba8.linearTilingFeatures ==
             (rgba8_expected | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)));
-    CHECK(!rgba8.optimalTilingFeatures && !rgba8.bufferFeatures);
-    CHECK(float4.bufferFeatures == (graphics_profile ?
-        VkFormatFeatureFlags(VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) : 0));
+    // The sampled path also reads uniform texel buffers.
+    const VkFormatFeatureFlags texel = sampling ?
+        VkFormatFeatureFlags(VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) : 0;
+    CHECK(!rgba8.optimalTilingFeatures && rgba8.bufferFeatures == texel);
+    CHECK(float4.bufferFeatures == ((graphics_profile ?
+        VkFormatFeatureFlags(VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) : 0) | texel));
     CHECK(!float4.linearTilingFeatures && !float4.optimalTilingFeatures);
     // A format without any mandatory feature, and without support here.
     VkFormatProperties wide;

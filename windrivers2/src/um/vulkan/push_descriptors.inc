@@ -150,6 +150,12 @@ static VkDescriptorSet_T *fill_push_set(VkDevice device, void *storage,
                     payload.buffer_generation = view->serial;
                 continue;
             }
+            if (write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+                if (const VkBufferView view =
+                        find_live_buffer_view(device, payload.texel_buffer_view))
+                    payload.buffer_generation = view->serial;
+                continue;
+            }
             if (write.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
                 write.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                 continue;

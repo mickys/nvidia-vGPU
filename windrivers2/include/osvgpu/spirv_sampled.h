@@ -32,6 +32,12 @@
  * block-linear mip layouts). The binding repeats its format, width and height
  * and has pitch 0. */
 #define OSVGPU_SPIRV_TEXTURE_ALLOCATION 2u
+/* A uniform texel buffer over a buffer allocation: width is the texel count,
+ * pitch the byte offset of the first texel, height 0, format a DXGI number
+ * from the miniport's table in src/draw.c. No sampler reads it. */
+#define OSVGPU_SPIRV_TEXTURE_BUFFER 3u
+#define OSVGPU_SPIRV_TEXEL_BUFFER_MAX_ELEMENTS 65536u /* maxTexelBufferElements */
+#define OSVGPU_SPIRV_TEXEL_BUFFER_ALIGNMENT 16u /* minTexelBufferOffsetAlignment */
 
 /* A pitch texture header needs a 32-byte aligned address and row pitch. */
 #define OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT 32u
