@@ -2057,11 +2057,11 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
     if (t->source == OSVGPU_SPIRV_TEXTURE_BUFFER)
         return sampled_buffer_header(t, a, tic);
     if (!t->width || !t->height || t->width > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION ||
-        t->height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION || t->reserved || !mapped(a))
+        t->height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION || !mapped(a))
         return OSVGPU_DRAW_INVALID;
     if (t->source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
         /* An image description of the allocation itself, never a buffer. */
-        if (t->pitch || a->flags == OSVGPU_UMD_RESOURCE_BUFFER || t->width != a->width ||
+        if (t->pitch || t->reserved || a->flags == OSVGPU_UMD_RESOURCE_BUFFER || t->width != a->width ||
             t->height != a->height || t->format != a->format ||
             osvgpu_texture_header(a, tic))
             return OSVGPU_DRAW_INVALID;
@@ -2070,16 +2070,27 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
     const uint32_t texel = t->format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? 1u :
         t->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
         t->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? 4u : 0u;
-    if (t->source != OSVGPU_SPIRV_TEXTURE_LINEAR || !texel ||
+    const int volume = t->source == OSVGPU_SPIRV_TEXTURE_LINEAR_3D;
+    const int cube = t->source == OSVGPU_SPIRV_TEXTURE_LINEAR_CUBE;
+    if ((volume || cube) && !OSVGPU_INTERNAL_SPIRV_SPATIAL_TEXTURES)
+        return OSVGPU_DRAW_INVALID;
+    if ((volume && (!t->reserved || t->reserved > 256)) ||
+        (cube && (t->width != t->height || t->reserved)) ||
+        (!volume && !cube && (t->reserved || t->source != OSVGPU_SPIRV_TEXTURE_LINEAR)))
+        return OSVGPU_DRAW_INVALID;
+    const uint32_t planes = volume ? t->reserved : cube ? 6u : 1u;
+    const uint64_t rows_bytes = (uint64_t)t->pitch * t->height;
+    const uint64_t plane_bytes = volume || cube ? osvgpu_spirv_texture_plane_bytes(rows_bytes) : rows_bytes;
+    if (!texel ||
         a->flags != OSVGPU_UMD_RESOURCE_BUFFER ||
         t->pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
         t->pitch < t->width * texel ||
         t->pitch > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION * 4u + OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
         a->gpu_va % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
-        (uint64_t)t->pitch * t->height > a->width || a->width > a->bytes)
+        plane_bytes * planes > a->width || a->width > a->bytes)
         return OSVGPU_DRAW_INVALID;
     struct osvgpu_draw_allocation view = {
-        .gpu_va = a->gpu_va, .bytes = (uint64_t)t->pitch * t->height,
+        .gpu_va = a->gpu_va, .bytes = plane_bytes * planes,
         .width = t->width, .height = t->height, .pitch = t->pitch,
         .format = t->format == OSVGPU_SPIRV_FORMAT_R8_UNORM ?
             OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM : t->format,
@@ -2097,9 +2108,14 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
         tic[0] = 0x1du | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
             (2u << 19) | (0u << 22) | (0u << 25) | (7u << 28);
         tic[4] = (tic[4] & ~0xffffu) | (t->width - 1u);
-        return OSVGPU_OK;
+    } else if (osvgpu_texture_header(&view, tic)) {
+        return OSVGPU_DRAW_INVALID;
     }
-    return osvgpu_texture_header(&view, tic) ? OSVGPU_DRAW_INVALID : OSVGPU_OK;
+    if (volume || cube) {
+        tic[4] = (tic[4] & ~(0xfu << 23)) | ((volume ? 2u : 3u) << 23);
+        if (volume) tic[5] |= (planes - 1u) << 16;
+    }
+    return OSVGPU_OK;
 }
 
 static int sampled_sampler_header(const struct osvgpu_spirv_sampler_binding *b,

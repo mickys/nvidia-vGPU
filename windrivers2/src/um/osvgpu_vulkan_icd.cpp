@@ -873,7 +873,7 @@ struct VkImage_T {
     VkSampleCountFlagBits samples;
     VkImageUsageFlags usage;
     VkImageLayout layout;
-    VkDeviceSize row_pitch, size;
+    VkDeviceSize row_pitch, plane_pitch, size;
     VkDeviceSize layer_stride;
     uint32_t array_layers;
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
@@ -3966,6 +3966,7 @@ static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t b
 static bool physical_storage_images(VkPhysicalDevice physical);
 // vulkan/spirv_sampled.inc
 static bool physical_sampled_supported(VkPhysicalDevice physical);
+static bool physical_spatial_sampled_supported(VkPhysicalDevice physical);
 static bool sampled_enabled(VkDevice device);
 static VkImageView find_live_image_view(VkDevice device, VkImageView view); // vulkan/render_pass.inc
 static VkBufferView find_live_buffer_view(VkDevice device, VkBufferView view);
@@ -3981,7 +3982,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
     bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr,
     bool *large_image = nullptr, bool *d16_msaa4 = nullptr, uint32_t *features3 = nullptr,
-    bool *tiles = nullptr, bool multiview = false);
+    bool *tiles = nullptr, bool multiview = false,
+    bool *spatial_sample = nullptr);
 static bool physical_rgba8_msaa4(VkPhysicalDevice physical);
 static osvgpu_umd_resource_desc rgba8_4x_attachment_desc(VkExtent2D extent);
 static bool physical_d24s8_supported(VkPhysicalDevice physical);
@@ -4312,13 +4314,14 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
     bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup,
     bool *large_image, bool *d16_msaa4, uint32_t *features3, bool *tiles,
-    bool multiview)
+    bool multiview, bool *spatial_sample)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
     if (large_image) *large_image = false;
     if (d16_msaa4) *d16_msaa4 = false;
     if (features3) *features3 = 0;
+    if (spatial_sample) *spatial_sample = false;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -4340,6 +4343,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         return 0;
     if (large_image)
         *large_image = (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING) != 0;
+    if (spatial_sample)
+        *spatial_sample = (info.features3 & OSVGPU_UMD_FEATURE3_SPIRV_SPATIAL_TEXTURES) != 0;
     VkQueueFlags flags = 0;
     if ((info.reserved & required_features2) == required_features2 &&
         (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) &&
@@ -4752,14 +4757,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     if (cube || volume) {
         constexpr VkImageUsageFlags transfer =
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (tiling != VK_IMAGE_TILING_LINEAR || !usage || (usage & ~transfer) ||
+        if (tiling != VK_IMAGE_TILING_LINEAR || !usage ||
+            (usage & ~(transfer | VK_IMAGE_USAGE_SAMPLED_BIT)) ||
             !linear_texel_bytes(format))
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         bool large_image = false;
         physical_shader_queue_flags(
         physical, false, false, false, false, false, false, false, false, nullptr, 0, false, false, nullptr,
         &large_image);
-        if (!large_image) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        const bool sampled = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+        if (!large_image || (sampled && !physical_spatial_sampled_supported(physical)))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
         const uint32_t edge = cube ? transfer_image_cube_limit : transfer_image_3d_limit;
         out->maxExtent = {edge, edge, cube ? 1u : edge};
         out->maxMipLevels = 1;
@@ -7480,9 +7488,16 @@ static bool image_storage_requirements(VkDevice device, const VkImageCreateInfo 
     const uint64_t planes = uint64_t{info.extent.depth} * info.arrayLayers;
     const VkDeviceSize row = (static_cast<VkDeviceSize>(info.extent.width) * texel +
         pitch_alignment - 1) / pitch_alignment * pitch_alignment;
-    if (row > UINT64_MAX / info.extent.height / planes) return false;
-    size = row * info.extent.height * planes;
-    const bool large = !(info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+    if (row > UINT64_MAX / info.extent.height) return false;
+    VkDeviceSize plane_bytes = row * info.extent.height;
+    if (pitch_alignment > 1 && (info.imageType == VK_IMAGE_TYPE_3D || info.arrayLayers > 1)) {
+        if (plane_bytes > UINT64_MAX - OSVGPU_SPIRV_TEXTURE_PLANE_ALIGNMENT) return false;
+        plane_bytes = osvgpu_spirv_texture_plane_bytes(plane_bytes);
+    }
+    if (plane_bytes > UINT64_MAX / planes) return false;
+    size = plane_bytes * planes;
+    const bool large = (!(info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+        info.imageType == VK_IMAGE_TYPE_3D || info.arrayLayers > 1) &&
         device->transfer && device->transfer->backend.large_image_backing;
     return round_buffer_requirements(size, rounded,
         large ? OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes);
@@ -7499,7 +7514,7 @@ static bool supported_linear_image_create_info(const VkImageCreateInfo *info,
     if (cube || volume) {
         constexpr VkImageUsageFlags transfer =
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if ((info->usage & ~transfer) ||
+        if ((info->usage & ~(transfer | enabled_usage)) ||
             (cube && (info->arrayLayers != transfer_image_cube_faces ||
                 info->extent.width != info->extent.height ||
                 info->extent.width > transfer_image_cube_limit || info->extent.depth != 1)) ||
@@ -9966,7 +9981,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     // A sampled-only image records no copy.
     const bool sampled = !rgba8 && !rgba8_4x && !depth_attachment && info && sampled_enabled(device) &&
         (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-        info->imageType == VK_IMAGE_TYPE_2D &&
+        (info->imageType == VK_IMAGE_TYPE_2D || info->imageType == VK_IMAGE_TYPE_3D) &&
+        ((info->imageType == VK_IMAGE_TYPE_2D && !info->flags && info->arrayLayers == 1) ||
+            device->transfer->backend.spirv_spatial_textures) &&
         !(info->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
         info->extent.width <= OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION &&
         info->extent.height <= OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION;
@@ -10028,6 +10045,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         (static_cast<VkDeviceSize>(info->extent.width) *
          (optimal_color ? optimal_layout.texel_bytes : linear_texel_bytes(info->format)) +
             row_alignment - 1) / row_alignment * row_alignment;
+    image->plane_pitch = image->row_pitch * image->extent.height;
+    if (sampled && (image->type == VK_IMAGE_TYPE_3D || image->array_layers > 1))
+        image->plane_pitch = osvgpu_spirv_texture_plane_bytes(image->plane_pitch);
     image->size = rounded;
     if (optimal_color) image->optimal_color_layout = optimal_layout;
     image->array_layers = info->arrayLayers;
@@ -10132,7 +10152,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
         (c.b != VK_COMPONENT_SWIZZLE_IDENTITY && c.b != VK_COMPONENT_SWIZZLE_B) ||
         (c.a != VK_COMPONENT_SWIZZLE_IDENTITY && c.a != VK_COMPONENT_SWIZZLE_A))
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    const bool compatible_type =
+    const bool spatial = sampled_enabled(device) && device->transfer->backend.spirv_spatial_textures &&
+        (image->usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+    const bool cube = spatial && image->array_layers == 6 && info->viewType == VK_IMAGE_VIEW_TYPE_CUBE;
+    const bool volume = spatial && image->type == VK_IMAGE_TYPE_3D && info->viewType == VK_IMAGE_VIEW_TYPE_3D;
+    const bool compatible_type = cube || volume ||
         (image->type == VK_IMAGE_TYPE_1D &&
             (info->viewType == VK_IMAGE_VIEW_TYPE_1D ||
                 info->viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) ||
@@ -10153,7 +10177,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     if (!compatible_type || !compatible_format ||
         !range.aspectMask || (range.aspectMask & ~aspects) || range.baseMipLevel != 0 ||
         (range.levelCount != 1 && range.levelCount != VK_REMAINING_MIP_LEVELS) ||
-        !layer_count || layer_count > available || (!array_view && layer_count != 1))
+        !layer_count || layer_count > available ||
+        // A cube view is the image's six faces from layer 0.
+        (cube ? range.baseArrayLayer != 0 || layer_count != 6 : (!array_view && layer_count != 1)))
         return VK_ERROR_FEATURE_NOT_PRESENT;
 
     auto *view = allocate_vulkan_object<VkImageView_T>(allocator,
@@ -10952,7 +10978,7 @@ static VKAPI_ATTR void VKAPI_CALL get_image_subresource_layout(VkDevice device,
         subresource->mipLevel || subresource->arrayLayer >= image->array_layers)
         return;
     out->rowPitch = image->row_pitch;
-    out->depthPitch = out->rowPitch * image->extent.height;
+    out->depthPitch = image->plane_pitch;
     out->size = out->depthPitch * image->extent.depth;
     out->arrayPitch = image->graphics_id && image->array_layers > 1 ? image->layer_stride : out->size;
     out->offset = out->arrayPitch * subresource->arrayLayer;
@@ -13040,7 +13066,7 @@ static bool valid_image_rectangle(VkImage image, int32_t x, int32_t y, int32_t z
 
 static VkDeviceSize image_plane_pitch(VkImage image)
 {
-    return image->row_pitch * image->extent.height;
+    return image->plane_pitch;
 }
 
 static uint32_t transfer_plane_count(const VkImageSubresourceLayers &layers, const VkExtent3D &extent)

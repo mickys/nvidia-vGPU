@@ -2957,6 +2957,104 @@ static void test_texel_lifetime(Scene &scene)
 // ---------------------------------------------------------------------------
 // Instance and device.
 
+static void test_spatial(Scene &scene)
+{
+    constexpr uint32_t edge = 8;
+    constexpr uint32_t volume_slices = 4;
+    constexpr uint32_t cube_faces = 6;
+    const SamplerModel model{false, false, WRAP_EDGE, WRAP_EDGE,
+        BORDER_TRANSPARENT_BLACK, 0, 0, 0};
+    for (bool cube : {false, true}) {
+        const uint32_t planes = cube ? cube_faces : volume_slices;
+        Texture image{RGBA8, edge, edge};
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+        info.imageType = cube ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_3D;
+        info.format = vk_format(RGBA8);
+        info.extent = {edge, edge, cube ? 1u : volume_slices};
+        info.mipLevels = 1;
+        info.arrayLayers = cube ? cube_faces : 1u;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_LINEAR;
+        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        VkImageFormatProperties limits{};
+        OK(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, info.imageType,
+            info.tiling, info.usage, info.flags, &limits));
+        CHECK(limits.maxExtent.width >= edge && limits.maxExtent.height >= edge &&
+            limits.maxExtent.depth >= info.extent.depth && limits.maxArrayLayers >= info.arrayLayers);
+        OK(vkCreateImage(device, &info, nullptr, &image.image));
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, image.image, &requirements);
+        image.memory = allocate_memory(requirements);
+        OK(vkBindImageMemory(device, image.image, image.memory, 0));
+        void *data = nullptr;
+        OK(vkMapMemory(device, image.memory, 0, VK_WHOLE_SIZE, 0, &data));
+        image.mapped = static_cast<uint8_t *>(data);
+        std::memset(data, 0x65, static_cast<size_t>(requirements.size));
+        Texture colors[cube_faces]{};
+        for (uint32_t plane = 0; plane < planes; ++plane) {
+            const uint8_t rgba[4] = {uint8_t(20 + plane * 33), uint8_t(40 + plane * 17),
+                uint8_t(70 + plane * 23), 255};
+            colors[plane].format = RGBA8;
+            colors[plane].width = colors[plane].height = 1;
+            colors[plane].texels.assign(rgba, rgba + 4);
+            VkSubresourceLayout layout{};
+            const VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, cube ? plane : 0u};
+            vkGetImageSubresourceLayout(device, image.image, &sub, &layout);
+            const auto offset = layout.offset + (cube ? 0 : plane * layout.depthPitch);
+            CHECK(layout.rowPitch >= edge * 4 && offset + edge * layout.rowPitch <= requirements.size);
+            for (uint32_t y = 0; y < edge; ++y)
+                for (uint32_t x = 0; x < edge; ++x)
+                    std::memcpy(image.mapped + offset + y * layout.rowPitch + x * 4, rgba, 4);
+        }
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = image.image;
+        view.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_3D;
+        view.format = info.format;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, info.arrayLayers};
+        OK(vkCreateImageView(device, &view, nullptr, &image.view));
+        image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        barrier.newLayout = image.layout;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image.image;
+        barrier.subresourceRange = view.subresourceRange;
+        begin_commands(scene);
+        vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        OK(vkEndCommandBuffer(scene.cmd));
+        one_shot(scene);
+
+        Program program = create_program(scene, cube ? "sampled-cube.spv" : "sampled-volume.spv",
+            0, {combined_binding});
+        const VkSampler sampler = create_sampler(model);
+        Sets sets = allocate_sets(program.set_layout, planes);
+        const Uv cube_uv[cube_faces] = {
+            {1,0,1,0}, {-1,0,-1,0}, {0,1,0,1}, {0,-1,0,-1}, {4,4,4,4}, {-4,4,-4,4}};
+        Uv uv[TILES]{};
+        expect_clear();
+        for (uint32_t plane = 0; plane < planes; ++plane) {
+            const float z = (plane + 0.5f) / volume_slices;
+            uv[plane] = cube ? cube_uv[plane] : Uv{z, 0.5f, z, 0.5f};
+            expect(plane, colors[plane], model, uv[plane]);
+            write_image(sets.sets[plane], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                image_info(image, sampler));
+        }
+        shader_semantics(1);
+        write_vertices(scene, uv);
+        draw_sets(scene, program, sets.sets, planes);
+        IMAGE(0, cube ? "six cube directions" : "four volume slices");
+        vkDestroyDescriptorPool(device, sets.pool, nullptr);
+        vkDestroySampler(device, sampler, nullptr);
+        destroy_program(program);
+        destroy_texture(image);
+    }
+}
+
 static VkInstance make_instance()
 {
     const char *extensions[2] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
@@ -3082,7 +3180,7 @@ int main(int argc, char **argv)
     Scene scene;
     create_scene(scene);
     const struct { const char *name; void (*run)(Scene &); } table[] = {
-        {"limits", test_limits}, {"gating", test_gating}, {"nearest", test_nearest}, {"linear", test_linear},
+        {"spatial", test_spatial}, {"limits", test_limits}, {"gating", test_gating}, {"nearest", test_nearest}, {"linear", test_linear},
         {"address", test_address}, {"filters", test_filters}, {"separate", test_separate},
         {"immutable", test_immutable}, {"update", test_update}, {"upload", test_upload},
         {"tint", test_tint}, {"push", test_push}, {"push-immutable", test_push_immutable},
@@ -3094,6 +3192,7 @@ int main(int argc, char **argv)
     unsigned groups = 0;
     for (const auto &group : table) {
         if (only && std::strcmp(only, group.name)) continue;
+        if (!only && group.run == test_spatial) continue;
         group.run(scene);
         ++groups;
     }

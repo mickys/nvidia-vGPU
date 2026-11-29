@@ -38,9 +38,17 @@
 #define OSVGPU_SPIRV_TEXTURE_BUFFER 3u
 #define OSVGPU_SPIRV_TEXEL_BUFFER_MAX_ELEMENTS 65536u /* maxTexelBufferElements */
 #define OSVGPU_SPIRV_TEXEL_BUFFER_ALIGNMENT 16u /* minTexelBufferOffsetAlignment */
+#define OSVGPU_SPIRV_TEXTURE_LINEAR_3D 4u
+#define OSVGPU_SPIRV_TEXTURE_LINEAR_CUBE 5u
 
 /* A pitch texture header needs a 32-byte aligned address and row pitch. */
 #define OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT 32u
+#define OSVGPU_SPIRV_TEXTURE_PLANE_ALIGNMENT 512u
+static inline uint64_t osvgpu_spirv_texture_plane_bytes(uint64_t bytes)
+{
+    return (bytes + OSVGPU_SPIRV_TEXTURE_PLANE_ALIGNMENT - 1u) &
+        ~(uint64_t)(OSVGPU_SPIRV_TEXTURE_PLANE_ALIGNMENT - 1u);
+}
 #define OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION 4096u
 #define OSVGPU_SPIRV_FORMAT_R8_UNORM 61u /* DXGI_FORMAT_R8_UNORM */
 

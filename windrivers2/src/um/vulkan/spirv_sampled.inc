@@ -20,6 +20,15 @@ static bool physical_sampled_supported(VkPhysicalDevice physical)
         false, false, nullptr, OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED) & VK_QUEUE_GRAPHICS_BIT;
 }
 
+static bool physical_spatial_sampled_supported(VkPhysicalDevice physical)
+{
+    bool spatial = false;
+    const auto queues = physical_shader_queue_flags(physical, false, false, true, true,
+        true, true, false, false, nullptr, OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED, false, false,
+        nullptr, nullptr, nullptr, nullptr, nullptr, false, &spatial);
+    return spatial && (queues & VK_QUEUE_GRAPHICS_BIT);
+}
+
 static bool sampled_enabled(VkDevice device)
 {
     return graphics_enabled(device) && device->transfer->backend.spirv_sampled;
@@ -154,19 +163,25 @@ static VkResult pin_submission_image(osvgpu_submission &, VkImage);
 // Where a texture's layout comes from. Linear images are read as pitch-linear
 // texels of their buffer allocation. A source with its own image description
 // (OSVGPU_SPIRV_TEXTURE_ALLOCATION, for optimal tiling) belongs here too.
-static bool resolve_sampled_image(VkImage image, osvgpu_spirv_texture_binding &out)
+static bool resolve_sampled_image(VkImage image, VkImageViewType type, osvgpu_spirv_texture_binding &out)
 {
+    const bool cube = type == VK_IMAGE_VIEW_TYPE_CUBE;
+    const bool volume = type == VK_IMAGE_VIEW_TYPE_3D;
+    if ((cube || volume) && !image->owner->transfer->backend.spirv_spatial_textures) return false;
+    const uint32_t planes = volume ? image->extent.depth : cube ? image->array_layers : 1u;
     const uint32_t format = sampled_dxgi_format(image->format);
     if (!format || image->tiling != VK_IMAGE_TILING_LINEAR || image->graphics_id ||
         image->samples != VK_SAMPLE_COUNT_1_BIT ||
-        !(image->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || image->extent.depth != 1 ||
+        !(image->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
         !image->extent.width || !image->extent.height ||
         image->extent.width > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION ||
         image->extent.height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION ||
         image->row_pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
-        image->row_pitch * image->extent.height > image->size)
+        image->plane_pitch * planes > image->size)
         return false;
-    out.source = OSVGPU_SPIRV_TEXTURE_LINEAR;
+    out.source = volume ? OSVGPU_SPIRV_TEXTURE_LINEAR_3D :
+        cube ? OSVGPU_SPIRV_TEXTURE_LINEAR_CUBE : OSVGPU_SPIRV_TEXTURE_LINEAR;
+    out.reserved = volume ? planes : 0;
     out.format = format;
     out.width = image->extent.width;
     out.height = image->extent.height;
@@ -233,7 +248,8 @@ static VkResult resolve_graphics_textures(VkDevice device, osvgpu_submission &su
         }
         const VkImageView view = find_live_image_view(device, payload->image.imageView);
         if (!view || view->serial != payload->buffer_generation ||
-            view->type != VK_IMAGE_VIEW_TYPE_2D)
+            (view->type != VK_IMAGE_VIEW_TYPE_2D && view->type != VK_IMAGE_VIEW_TYPE_3D &&
+                view->type != VK_IMAGE_VIEW_TYPE_CUBE))
             return VK_ERROR_INITIALIZATION_FAILED;
         VkImage image = view->image;
         if (!image || image->owner != device || !image->live || image->destroy_requested ||
@@ -241,7 +257,7 @@ static VkResult resolve_graphics_textures(VkDevice device, osvgpu_submission &su
             !image->storage->allocation || view->format != image->format)
             return VK_ERROR_INITIALIZATION_FAILED;
         auto &binding = out.textures[i];
-        if (!resolve_sampled_image(image, binding)) return VK_ERROR_INITIALIZATION_FAILED;
+        if (!resolve_sampled_image(image, view->type, binding)) return VK_ERROR_INITIALIZATION_FAILED;
         binding.slot = pipeline.textures[i].slot;
         // Never the color target or memory it shares.
         if (image == target || (target && image->memory == target->memory &&

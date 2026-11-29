@@ -686,10 +686,12 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             /* A texel buffer may also hold signed or unsigned integers. */
             REQUIRE(IS(w[2], SPV_FLOAT) ||
                 (sampled_buffer && w[3] == SpvDimBuffer && IS(w[2], SPV_INT)));
-            if ((w[3] != SpvDim2D && !(sampled_buffer && w[3] == SpvDimBuffer)) ||
+            if ((w[3] != SpvDim2D && w[3] != SpvDim3D && w[3] != SpvDimCube &&
+                 !(sampled_buffer && w[3] == SpvDimBuffer)) ||
                 w[4] != 0 || w[5] || w[6] ||
                 w[7] != 1 || w[8] != SpvImageFormatUnknown)
                 return OSVGPU_COMPILE_UNSUPPORTED;
+            ids[w[1]].declaration = w;
             kind = w[3] == SpvDimBuffer ? SPV_BUFFER_IMAGE : SPV_IMAGE;
             result = w[1]; type = w[2]; break;
         }
@@ -1109,18 +1111,21 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             kind = SPV_VALUE; result = w[2]; type = texel; break;
         }
         case SpvOpImageSampleImplicitLod:
-        case SpvOpImageSampleExplicitLod:
+        case SpvOpImageSampleExplicitLod: {
             if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(in_block && !returned &&
                 n == (op == SpvOpImageSampleImplicitLod ? 5 : 7));
             REQUIRE(IS(w[1], SPV_VEC4) && IS(w[3], SPV_OPAQUE_VALUE) &&
                 ids[w[3]].owner == owner && IS(ids[w[3]].type, SPV_SAMPLED_IMAGE));
-            REQUIRE(IS(w[4], SPV_VALUE) && IS(ids[w[4]].type, SPV_VEC2) &&
+            const unsigned image = ids[ids[w[3]].type].type;
+            const unsigned coord = ids[image].declaration[3] == SpvDim2D ? SPV_VEC2 : SPV_VEC3;
+            REQUIRE(IS(w[4], SPV_VALUE) && IS(ids[w[4]].type, coord) &&
                 VALUE(w[4], ids[w[4]].type));
             if (n == 7 && w[5] != SpvImageOperandsLodMask)
                 return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(n == 5 || VALUE(w[6], types[SPV_FLOAT]));
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        }
         case SpvOpImageFetch: {
             /* One texel of a uniform texel buffer, no image operands: four
              * components of the image's sampled type. */

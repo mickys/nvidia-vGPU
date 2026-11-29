@@ -106,8 +106,9 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
 #endif
     bool buffer=tex->sampler_dim==GLSL_SAMPLER_DIM_BUF;
     const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
-    if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube) ||
-       (cube && (!usage->allow_cube_sample || tex->is_array ||
+    const bool volume = usage->sampled && tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
+    if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube && !volume) ||
+       (cube && !usage->sampled && (!usage->allow_cube_sample || tex->is_array ||
         !osvgpu_sample_xyz_supported(b, tex, false))) ||
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
         (nir_alu_type_get_base_type(tex->dest_type)!=nir_type_float &&
@@ -146,7 +147,7 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
             return false;
         }
     } else if (usage->sampled) {
-        if ((!sv && !input_attachment) || buffer || cube || tex->is_array ||
+        if ((!sv && !input_attachment) || buffer || tex->is_array ||
             b->shader->info.stage != MESA_SHADER_FRAGMENT ||
             (!input_attachment && tex->op != nir_texop_tex && tex->op != nir_texop_txl)) {
             usage->invalid = true;
