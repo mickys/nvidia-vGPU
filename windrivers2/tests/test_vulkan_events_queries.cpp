@@ -4,7 +4,13 @@
 // profiling names this driver must not resolve, on the graphics-capable device.
 //
 //   test_vulkan_events_queries.exe native <vulkan-1.dll> <icd.dll>
-//   test_vulkan_events_queries_fixture.exe
+//       [--installed [--events-only]]
+//   test_vulkan_events_queries_fixture.exe [--events-only]
+//
+// With --installed the loader selects the installed driver, with no direct
+// driver loading; <icd.dll> must then be that driver's file. --events-only runs
+// the host event commands and their queue effects alone: no buffers or memory,
+// and no invalid input. It is the run that qualifies the five host commands.
 //
 // "native" needs an adapter whose miniport was built with the internal SPIR-V
 // submit and buffer copy switches. It gives the loader the ICD with
@@ -313,6 +319,9 @@ PFN_vkGetInstanceProcAddr app_gipa; // the loader, or the ICD in the fixture
 PFN_vkGetInstanceProcAddr icd_gipa;
 PFN_vkVoidFunction (VKAPI_CALL *icd_physical_proc)(VkInstance, const char *);
 bool through_loader = false;
+// With --installed the loader selects the driver: no direct driver loading.
+bool installed_driver = false;
+bool events_only = false;
 
 template <class T> T cast(PFN_vkVoidFunction raw)
 {
@@ -366,14 +375,14 @@ VkResult try_create_instance(bool direct, const Names &requested, VkInstance *ou
     Names extensions = requested;
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
-    const bool load = through_loader && !direct;
-    if (load) {
+    const bool by_loader = through_loader && !direct;
+    if (by_loader && !installed_driver) {
         extensions.push_back(VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
         info.pNext = &list;
     }
     info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     info.ppEnabledExtensionNames = extensions.data();
-    const auto gipa = load ? app_gipa : icd_gipa;
+    const auto gipa = by_loader ? app_gipa : icd_gipa;
     return cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"))(
         &info, nullptr, out);
 }
@@ -883,7 +892,7 @@ struct LayerPrivate {
 };
 constexpr VkStructureType layer_private_stype = static_cast<VkStructureType>(0x7ffff001);
 
-void create_chain_checks(Device &device)
+[[maybe_unused]] void create_chain_checks(Device &device)
 {
     section("create-chains");
     Allocator allocator;
@@ -1736,8 +1745,72 @@ void absent_name_checks(bool direct)
     close_instance(instance);
 }
 
+// The device both runs use: its commands, one queue, a command pool and a fence.
+void open_device(const Instance &instance, Device &device)
+{
+    NEED("setup", try_create_device(instance, {}, nullptr, &device.handle) == VK_SUCCESS);
+    device.physical = instance.physical;
+    IGET(instance, GetDeviceProcAddr);
+    // In the events-only run a command's count holds only what its sections
+    // check, so the lookups count as setup.
+#define LOAD(name) device.name = cast<PFN_vk##name>(GetDeviceProcAddr(device.handle, "vk" #name)); \
+    NEED(events_only ? "setup" : "vk" #name, device.name);
+    EVENT_FUNCTIONS(LOAD)
+    QUERY_FUNCTIONS(LOAD)
+    OTHER_FUNCTIONS(LOAD)
+#undef LOAD
+    device.GetDeviceQueue(device.handle, 0, 0, &device.queue);
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    NEED("setup", device.CreateCommandPool(device.handle, &pool_info, nullptr,
+        &device.pool) == VK_SUCCESS);
+    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    NEED("setup", device.CreateFence(device.handle, &fence_info, nullptr,
+        &device.fence) == VK_SUCCESS);
+}
+
+void close_device(Instance &instance, Device &device)
+{
+    CHECK("vkQueueWaitIdle", device.QueueWaitIdle(device.queue) == VK_SUCCESS);
+    device.DestroyFence(device.handle, device.fence, nullptr);
+    device.DestroyCommandPool(device.handle, device.pool, nullptr);
+    device.DestroyDevice(device.handle, nullptr);
+    close_instance(instance);
+}
+
+// Only events: no buffers, memory or invalid input.
+void run_events_only()
+{
+    Instance instance = open_instance(false, {});
+    {
+        section("premise");
+        IGET(instance, GetPhysicalDeviceProperties);
+        IGET(instance, GetPhysicalDeviceQueueFamilyProperties);
+        VkPhysicalDeviceProperties properties{};
+        GetPhysicalDeviceProperties(instance.physical, &properties);
+        uint32_t families = 4;
+        VkQueueFamilyProperties family[4] = {};
+        GetPhysicalDeviceQueueFamilyProperties(instance.physical, &families, family);
+        say("device=\"%s\" api=%u.%u queue-families=%u family0-flags=0x%x\n",
+            properties.deviceName, VK_API_VERSION_MAJOR(properties.apiVersion),
+            VK_API_VERSION_MINOR(properties.apiVersion), families, family[0].queueFlags);
+        // Events need a graphics or compute queue (VUID-vkCreateEvent-device-09672);
+        // the queue section also waits on graphics stages.
+        NEED("setup", families >= 1 && (family[0].queueFlags & VK_QUEUE_GRAPHICS_BIT));
+    }
+    Device device;
+    open_device(instance, device);
+    event_host_checks(device);
+    event_command_checks(device);
+    close_device(instance, device);
+}
+
 void run()
 {
+    if (events_only) {
+        run_events_only();
+        return;
+    }
     Instance instance = open_instance(false,
         {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME});
     {
@@ -1768,41 +1841,24 @@ void run()
             !features.pipelineStatisticsQuery && !features.inheritedQueries);
     }
     Device device;
-    NEED("setup", try_create_device(instance, {}, nullptr, &device.handle) == VK_SUCCESS);
-    device.physical = instance.physical;
-    IGET(instance, GetDeviceProcAddr);
-#define LOAD(name) device.name = cast<PFN_vk##name>(GetDeviceProcAddr(device.handle, "vk" #name)); \
-    NEED("vk" #name, device.name);
-    EVENT_FUNCTIONS(LOAD)
-    QUERY_FUNCTIONS(LOAD)
-    OTHER_FUNCTIONS(LOAD)
-#undef LOAD
-    device.GetDeviceQueue(device.handle, 0, 0, &device.queue);
-    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    NEED("setup", device.CreateCommandPool(device.handle, &pool_info, nullptr,
-        &device.pool) == VK_SUCCESS);
-    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    NEED("setup", device.CreateFence(device.handle, &fence_info, nullptr,
-        &device.fence) == VK_SUCCESS);
+    open_device(instance, device);
 
     event_host_checks(device);
     event_command_checks(device);
     event_wait_checks(device);
     query_object_checks(device);
     query_result_checks(device);
+#ifdef OSVGPU_WDDM_FIXTURE
+    // Invented and unadvertised pNext structures: the fixture only.
     create_chain_checks(device);
+#endif
     query_result_matrix_checks(device);
     graphics_checks(device);
 #ifdef OSVGPU_WDDM_FIXTURE
     invalid_usage_checks(device);
 #endif
     // A pool and an event left behind are released with the device.
-    CHECK("vkQueueWaitIdle", device.QueueWaitIdle(device.queue) == VK_SUCCESS);
-    device.DestroyFence(device.handle, device.fence, nullptr);
-    device.DestroyCommandPool(device.handle, device.pool, nullptr);
-    device.DestroyDevice(device.handle, nullptr);
-    close_instance(instance);
+    close_device(instance, device);
 
     absent_name_checks(true);
     if (through_loader) absent_name_checks(false);
@@ -1823,17 +1879,23 @@ int main(int argc, char **argv)
     shader_directory.assign(own, own_length);
     shader_directory.resize(shader_directory.find_last_of('\\') + 1);
 #ifdef OSVGPU_WDDM_FIXTURE
-    (void)argc; (void)argv;
-    say("mode=offline-fixture\n");
+    events_only = argc == 2 && !std::strcmp(argv[1], "--events-only");
+    say("mode=offline-fixture%s\n", events_only ? " events-only" : "");
     icd_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk_icdGetInstanceProcAddr);
     icd_physical_proc = vk_icdGetPhysicalDeviceProcAddr;
     app_gipa = icd_gipa;
 #else
-    if (argc != 4 || std::strcmp(argv[1], "native")) {
-        std::fprintf(stderr, "usage: %s native <vulkan-1.dll> <icd.dll>\n", argv[0]);
+    installed_driver = argc >= 5 && !std::strcmp(argv[4], "--installed");
+    events_only = installed_driver && argc == 6 && !std::strcmp(argv[5], "--events-only");
+    if (argc < 4 || std::strcmp(argv[1], "native") ||
+        argc != 4 + (installed_driver ? 1 : 0) + (events_only ? 1 : 0)) {
+        std::fprintf(stderr, "usage: %s native <vulkan-1.dll> <icd.dll> "
+            "[--installed [--events-only]]\n", argv[0]);
         return 2;
     }
-    say("mode=native\n");
+    say("mode=native driver-selection=%s%s\n",
+        installed_driver ? "loader" : "direct-driver-loading",
+        events_only ? " events-only" : "");
     through_loader = true;
     HMODULE icd = LoadLibraryA(argv[3]);
     HMODULE loader = LoadLibraryA(argv[2]);
