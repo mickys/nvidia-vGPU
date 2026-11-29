@@ -7886,8 +7886,12 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     }
     /* A shared surface carries no process address. Other processes open it, so
      * its pages cannot be the creator's: VidMm's section pages back it, as for
-     * standard surfaces. Only the single-level linear RGBA8 layout is shared. */
-    const BOOLEAN section_backed = !owns_backing_pages &&
+     * standard surfaces. Only the single-level linear RGBA8 layout is shared.
+     * DxgkDdiCreateAllocation is not told whether a resource will be shared
+     * (DXGK_CREATEALLOCATIONFLAGS has only Resource), so that is all there is
+     * to check: every shared surface is a resource. A private resource that
+     * names no address gets the same fresh, zeroed, VidMm-backed pages. */
+    const BOOLEAN section_backed = !owns_backing_pages && args->Flags.Resource &&
         desc->user_address == 0 && desc->flags == 0 &&
         OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) &&
         desc->gpu_virtual_address == 0;

@@ -60,6 +60,10 @@ after copying the programs to the guest was legacy **800x600**, with a median of
 (256x256, 800x600, 256x256) had medians of 4.9 to 7.1 ms. All 20 opens of the first run are affected. The cause
 was not established.
 
+A later session (trial 5306, card #32; 800x600) had it in its first **two** cost runs, legacy (102.9 ms) and keyed
+(100.4 ms), while the third, NT, took 7.0 ms. So it occurs early in a session and is not limited to the very first
+run. The cause is still unknown.
+
 Creation takes about 100 ms (more in the first process). A section-backed surface maps GPU backing twice, once
 for the placeholder and again for VidMm's pages, as standard surfaces do. This was not compared with the creation
 of an unshared texture. The host RPC latency behind it is card #13.
@@ -79,9 +83,33 @@ The 14 `osvgpu-d3d10-present-test.exe` modes listed in `g03-present-copy-path-20
 
 Flip-chain buffers are shared with DWM, so this was also why they showed grey. See card #4.
 
+## What the miniport checks (card #32)
+
+The miniport cannot tell whether an allocation will be shared. `DxgkDdiCreateAllocation` receives
+`DXGK_CREATEALLOCATIONFLAGS`, which defines `Resource` and 31 reserved bits, and the sharing-related fields of
+`DXGK_ALLOCATIONINFO` are outputs (WDK 10.0.26100 `d3dkmddi.h`). It therefore takes a zero `user_address` as
+section backed only when `Flags.Resource` is set, which every shared surface has. Outside a resource the same
+description is refused as an ordinary allocation without an address.
+
+A private resource that carries a zero `user_address` is still accepted (follow-up card #36); D3D runtime resources
+set `Resource` whether shared or not. The UMD sends that description only for shared surfaces. Another caller gets
+no existing memory through it. `check_backing` in `test_wddm_allocation_formats.py` runs the miniport's own backing
+code with stand-ins for the page routines: fresh pages arrive holding old data and are cleared, no caller page is
+probed or locked, and the allocation is reported neither `ExistingSysMem` nor `Cached`. An ordinary resource, the
+control, locks the caller's pages and leaves their contents. The check fails if the clearing line is removed. That
+the paging callbacks bind VidMm's pages to such an allocation, as they do for standard surfaces, is checked only as
+source text.
+
+Signed trial 5306 (main `8f71bb55` + this check; main has since gained changes to the miniport and UMD, cards #7
+and #13, and the combination has not run natively), slot c03: `osvgpu-d3d11-shared-test.exe` `hardware`,
+`hardware event`, the three format-share modes, `cross-process`, `producer-exit` and `producer-exit-rundown`
+pass; `test_d3d11_shared_cost` passes for legacy, keyed and NT at 800x600; the four modes of the card #4 flip probe
+pass 60/60. Code 0, one `dwm.exe`, no `Dwminit` exit.
+
 ## Offline checks
 
 `make test` and `test_umd_draw.exe` (Wine) pass. The shared-lifetime and shared-view-layout fixtures now require
 that a shared texture names no creator page, and check that initial data arrives through the lock.
 `test_wddm_allocation_formats.py` gains cases for the section-backed description: linear RGBA8 and BGRA8 with a
-zero address are accepted; with a GPU address, other layout flags or another format they are refused.
+zero address are accepted; with a GPU address, other layout flags or another format they are refused, and so is the
+same description outside a resource (this case fails without the card #32 check).

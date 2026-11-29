@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -52,12 +53,142 @@ def triangle_source(directory):
                       "static const struct program_input triangle[] = {", *stages, "};"])
 
 
+BACKING_FIXTURE = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint32_t ULONG, UINT, BOOLEAN;
+typedef uint64_t ULONGLONG;
+typedef uintptr_t ULONG_PTR;
+typedef void *PVOID;
+typedef struct { long long QuadPart; } PHYSICAL_ADDRESS;
+typedef struct { unsigned char *pages; size_t bytes; } MDL, *PMDL;
+#define TRUE 1
+#define FALSE 0
+#define MAXLONGLONG INT64_MAX
+#define PAGE_SIZE 4096u
+#define STATUS_INSUFFICIENT_RESOURCES (-2)
+#define EXCEPTION_EXECUTE_HANDLER 1
+#define GetExceptionCode() (-3)
+#define __try if (1)
+#define __except(filter) else
+enum { MmCached, KernelMode, UserMode, IoModifyAccess, NormalPagePriority = 8,
+       MdlMappingNoExecute = 16 };
+
+static unsigned page_allocations, user_probes;
+
+static PMDL new_mdl(void *pages, size_t bytes)
+{
+    PMDL mdl = calloc(1, sizeof(*mdl));
+    assert(mdl);
+    mdl->pages = pages;
+    mdl->bytes = bytes;
+    return mdl;
+}
+static PMDL MmAllocatePagesForMdl(PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high,
+                                  PHYSICAL_ADDRESS skip, size_t bytes)
+{
+    (void)low; (void)high; (void)skip;
+    void *pages = malloc(bytes);
+    assert(pages);
+    memset(pages, 0xa5, bytes); /* Pages arrive holding someone's old data. */
+    ++page_allocations;
+    return new_mdl(pages, bytes);
+}
+#define MmGetMdlByteCount(mdl) ((mdl)->bytes)
+#define MmMapLockedPagesSpecifyCache(mdl, mode, cache, base, check, priority) ((void *)(mdl)->pages)
+#define MmFreePagesFromMdl(mdl) free((mdl)->pages)
+#define ExFreePool(pointer) free(pointer)
+#define IoAllocateMdl(va, bytes, secondary, quota, irp) new_mdl((va), (bytes))
+#define MmProbeAndLockPages(mdl, mode, access) (++user_probes)
+#define MmGetSystemAddressForMdlSafe(mdl, flags) ((void *)(mdl)->pages)
+#define MmUnlockPages(mdl) ((void)(mdl))
+#define IoFreeMdl(mdl) free(mdl)
+#define RtlZeroMemory(pointer, bytes) memset((pointer), 0, (bytes))
+#define osvgpu_wddm_mode_result(operation, status) (status)
+
+struct outcome {
+    unsigned char *system_address;
+    PMDL mdl;
+    int owns, existing_sysmem, cached;
+};
+
+static int back(int owns_backing_pages, int section_backed, void *user, struct outcome *out)
+{
+    struct { uint32_t allocation_bytes; uint64_t user_address; } normalized_desc =
+        {PAGE_SIZE, (uintptr_t)user}, *desc = &normalized_desc;
+    struct { struct { unsigned ExistingSysMem : 1, Cached : 1; } FlagsWddm2; } info = {{0, 0}},
+        *allocation_info = &info;
+    PMDL backing_mdl = NULL;
+    PVOID backing_system_address = NULL;
+@BACKING@
+@FLAGS@
+    *out = (struct outcome){backing_system_address, backing_mdl, owns_backing_pages,
+        info.FlagsWddm2.ExistingSysMem, info.FlagsWddm2.Cached};
+    return 0;
+}
+
+int main(void)
+{
+    static unsigned char user[PAGE_SIZE];
+    struct outcome result;
+
+    /* A private resource that carries the section-backed description is, to
+     * the miniport, the same input as a shared one. It must reach none of the
+     * caller's memory: fresh pages, cleared, and left for VidMm to back. */
+    memset(user, 0x5a, sizeof(user));
+    assert(!back(FALSE, TRUE, NULL, &result));
+    assert(page_allocations == 1 && user_probes == 0);
+    assert(result.owns && !result.existing_sysmem && !result.cached);
+    for (size_t i = 0; i < PAGE_SIZE; ++i) assert(result.system_address[i] == 0);
+    MmFreePagesFromMdl(result.mdl);
+    ExFreePool(result.mdl);
+
+    /* Control: an ordinary resource locks the caller's pages as they are. */
+    page_allocations = user_probes = 0;
+    assert(!back(FALSE, FALSE, user, &result));
+    assert(page_allocations == 0 && user_probes == 1);
+    assert(!result.owns && result.existing_sysmem && result.cached);
+    assert(result.system_address == user && user[0] == 0x5a && user[PAGE_SIZE - 1] == 0x5a);
+    IoFreeMdl(result.mdl);
+    return 0;
+}
+"""
+
+
+def check_backing(kmd):
+    """Run the miniport's own backing code for a section-backed description."""
+    create = kmd[kmd.index("static NTSTATUS osvgpu_wddm_create_allocation_impl("):]
+    backing = create[create.index("    if (section_backed)\n        owns_backing_pages = TRUE;"):
+                     create.index("    if (args->Flags.Resource) {")]
+    flags = "\n".join(re.findall(
+        r"^    allocation_info->FlagsWddm2\.(?:ExistingSysMem|Cached) = [^\n]+;$",
+        create, re.MULTILINE))
+    assert flags.count(";") == 2, flags
+    # Both paging operations must treat section-backed like standard surfaces,
+    # which is what binds VidMm's pages to the allocation.
+    assert kmd.count("(allocation->is_standard || allocation->section_backed)") == 2
+    source = BACKING_FIXTURE.replace("@BACKING@", backing).replace("@FLAGS@", flags)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "backing.c"
+        path.write_text(source)
+        binary = Path(directory) / "backing"
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(path),
+                        "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
+    print("WDDM section-backed allocation: fresh zeroed pages, no caller memory: passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--triangle", type=Path, help="directory with verified VS/GS/PS SPH and code")
     args = parser.parse_args()
     inputs = triangle_source(args.triangle)
     kmd = (ROOT / "src/kmd/wddm.c").read_text()
+    check_backing(kmd)
     create = kmd[kmd.index("static NTSTATUS osvgpu_wddm_create_allocation_impl("):]
     validation = create[create.index("    if (allocation_info->pPrivateDriverData != NULL"):
                         create.index("    if (owns_backing_pages) {")]
@@ -123,12 +254,18 @@ static int backing_kind(const struct backing_test_allocation *allocation,
 """ + upload + r"""
 enum backing { rejected = STATUS_INVALID_PARAMETER, user_pages, driver_pages };
 
+/* DXGKARG_CREATEALLOCATION.Flags.Resource of the modeled call. */
+static int creating_resource = 1;
+
 static enum backing classify(void *data, size_t bytes)
 {
     struct {
         void *pPrivateDriverData;
         size_t PrivateDriverDataSize;
     } info = {data, bytes}, *allocation_info = &info;
+    const struct { struct { UINT Resource; } Flags; } create = {{(UINT)creating_resource}},
+        *args = &create;
+    (void)args;
     osvgpu_umd_resource_desc normalized_desc = {0}, *desc = &normalized_desc;
     osvgpu_wddm_primary_desc *primary_desc = NULL;
     int owns_backing_pages = FALSE;
@@ -164,6 +301,12 @@ static void test_allocation_formats(void)
         osvgpu_umd_resource_desc section = resource;
         section.user_address = 0;
         assert(classify(&section, sizeof(section)) == driver_pages);
+        /* Every shared surface is a resource. Outside one, the same
+         * description is an ordinary allocation without an address: refused. */
+        creating_resource = 0;
+        assert(classify(&section, sizeof(section)) == rejected);
+        assert(classify(&resource, sizeof(resource)) == user_pages);
+        creating_resource = 1;
         section.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
         assert(classify(&section, sizeof(section)) == driver_pages);
         section.gpu_virtual_address = PAGE_SIZE;
