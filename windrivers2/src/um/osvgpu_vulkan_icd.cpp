@@ -4155,6 +4155,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
         out->limits.maxSamplerAllocationCount = osvgpu_max_sampler_allocations;
         out->limits.maxSamplerLodBias = 2.0f; /* osvgpu_max_sampler_lod_bias */
+        out->limits.maxSamplerAnisotropy = 1.0f;
 #ifdef OSVGPU_WDDM_FIXTURE
         out->limits.maxTexelBufferElements = osvgpu_wddm_max_buffer_bytes;
         out->limits.minTexelBufferOffsetAlignment = 4;
@@ -4320,6 +4321,8 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
                 out->limits.maxPerStageDescriptorStorageBuffers +
                 out->limits.maxPerStageDescriptorSampledImages +
                 out->limits.maxColorAttachments;
+        if (compute && (physical_storage_images(physical) || physical_storage_image_atomics(physical)))
+            out->limits.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         if (graphics || compute) return;
         // Object-model limits for the transfer-only implementation.
         out->limits.maxBoundDescriptorSets = 4;
