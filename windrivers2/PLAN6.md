@@ -38,6 +38,7 @@ b0002 ──overlay──► c01 c02 c03 c04      (round r0003)
 | `vgpu-rounds child release cNN --evidence <files>` | Copy evidence (≤ 50 MiB) to `/mnt/vgpu/evidence/rNNNN/cNN/`, then delete the child including `W:`. |
 | `vgpu-rounds round close` | Release every child. |
 | `vgpu-rounds base build --package <iso> --pins <pins.json> --publish` | Build, gate and publish the next base from a merged release package. |
+| `vgpu-rounds base build --support <virtio-win.iso> --publish` | Build the next base with the virtio balloon driver and its statistics service (`blnsvr`). The gate also requires the balloon at Code 0 and the service running. |
 | `vgpu-rounds gc [--apply]` | Clean up after an interrupted operation. Never removes files the ledger does not name. |
 
 ## Rules

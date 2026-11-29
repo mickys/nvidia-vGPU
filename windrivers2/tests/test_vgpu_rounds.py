@@ -83,6 +83,8 @@ class FakeHost:
                 out = "FLUSHED\n"
             elif "WORKDISK" in s:
                 out = "WORKDISK W: 20G\n"
+            elif "BALLOON " in s:
+                out = "BALLOON 100.101.104.30200\n"
             elif "INSTALLED" in s:
                 out = "INSTALLED oem7.inf 2026.11.27.358\n"
             elif "TIDY" in s:
@@ -559,6 +561,40 @@ class RoundsTest(unittest.TestCase):
         serial = text.split("<controller type='virtio-serial'")[1].split("</controller>")[0]
         self.assertIn("bus='0x04'", serial)
         self.assertIn(["virsh", "domuuid", "vgpu-round-c01"], self.host.log)
+        balloon = text.split("<memballoon")[1].split("</memballoon>")[0]
+        self.assertIn("model='virtio'", balloon)
+        self.assertIn("<stats period='5'/>", balloon)
+        self.assertIn("bus='0x05'", balloon, "the balloon has its own root port; older addresses stay put")
+        self.assertEqual(text.count("model='pcie-root-port'"), 5)
+        self.assertIn("<currentMemory unit='MiB'>8192</currentMemory>", text)
+
+    def test_support_build_installs_balloon_and_gates_it(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        support = Path(self.tmp.name) / "virtio-win.iso"
+        support.write_bytes(b"iso")
+        self.host.gate.update(Version="2026.11.27.357", BalloonCode=0, BalloonService="Running")
+        bid = self.t.base_build(publish=True, support_iso=support)
+        log = self.host.log
+        install = log.index(["guest-exec", vr.BALLOON_PS])
+        self.assertEqual([e[:2] for e in log[install + 1:] if e[:2] in (["virsh", "shutdown"], ["virsh", "start"])][:2],
+                         [["virsh", "shutdown"], ["virsh", "start"]], "the driver install is persisted by a clean shutdown")
+        self.assertGreater(log.index(["guest-exec", vr.GATE_PS]), install)
+        self.assertFalse((self.root / "slots/c00/media").exists())
+        self.assertEqual(self.t.current_base()["id"], f"base/{bid}")
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_support_build_fails_gate_without_balloon_service(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        support = Path(self.tmp.name) / "virtio-win.iso"
+        support.write_bytes(b"iso")
+        self.host.gate.update(Version="2026.11.27.357", BalloonCode=0, BalloonService="Stopped")
+        with self.assertRaisesRegex(RuntimeError, "balloon service Stopped"):
+            self.t.base_build(support_iso=support)
+        iso, pins = self._pins()
+        with self.assertRaises(vr.Refused):
+            self.t.base_build(iso, pins, support_iso=support)
 
     def test_killed_build_is_reported_and_collected(self):
         seed_base(self.t, self.root)

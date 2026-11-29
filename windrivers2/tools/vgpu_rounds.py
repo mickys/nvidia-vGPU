@@ -263,10 +263,11 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None,
     ports = "".join(f"""
     <controller type='pci' index='{i}' model='pcie-root-port'>
       <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x{i - 1}'{" multifunction='on'" if i == 1 else ""}/>
-    </controller>""" for i in range(1, 5))
+    </controller>""" for i in range(1, 6))
     return f"""<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <name>{name}</name>{ident}
   <memory unit='MiB'>{cfg['memory_mib']}</memory>
+  <currentMemory unit='MiB'>{cfg['memory_mib']}</currentMemory>
   <vcpu placement='static'>{cfg['vcpus']}</vcpu>
   <os>
     <type arch='x86_64' machine='pc-q35-11.1'>hvm</type>
@@ -330,7 +331,10 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None,
       <source><address uuid='{mdev}'/></source>
       <address type='pci' domain='0x0000' bus='0x03' slot='0x00' function='0x0'/>
     </hostdev>
-    <memballoon model='none'/>
+    <memballoon model='virtio'>
+      <stats period='5'/>
+      <address type='pci' domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+    </memballoon>
   </devices>
   <qemu:commandline>
     <qemu:arg value='-set'/>
@@ -359,7 +363,32 @@ $r.Service=(Get-CimInstance Win32_SystemDriver -Filter "Name='osvgpu-wddm'").Sta
 $r.Explorer=@(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | ForEach-Object UserName)
 $r.TestSigning=[bool](bcdedit /enum '{current}' | Select-String 'testsigning\s+Yes')
 $r.Bugchecks=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-WER-SystemErrorReporting';Id=1001} -ErrorAction SilentlyContinue).Count
+$b=@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object InstanceId -match '^PCI\\VEN_1AF4&DEV_10(02|45)')
+if($b.Count -eq 1){ $r.BalloonCode=(Get-PnpDeviceProperty -InstanceId $b[0].InstanceId -KeyName DEVPKEY_Device_ProblemCode).Data }
+$r.BalloonService=[string](Get-Service BalloonService -ErrorAction SilentlyContinue).Status
 $r | ConvertTo-Json -Compress
+"""
+
+# The vGPU pins all guest memory, so the balloon never reclaims any. It is
+# installed for its statistics, which only the BalloonService reports.
+BALLOON_PS = r"""$ErrorActionPreference='Stop'
+$dev=@(Get-PnpDevice -PresentOnly | Where-Object InstanceId -match '^PCI\\VEN_1AF4&DEV_10(02|45)')
+if($dev.Count -ne 1){throw "need exactly one virtio balloon device ($($dev.Count))"}
+$src=@(Get-Volume | Where-Object DriveLetter | ForEach-Object { foreach($sub in 'Balloon\w11\amd64','Balloon\w10\amd64',''){
+    $p=Join-Path "$($_.DriveLetter):\" $sub; if(Test-Path (Join-Path $p 'balloon.inf')){ $p; break } } })
+if($src.Count -ne 1){throw "balloon media not found ($($src.Count))"}
+foreach($n in 'balloon.cat','balloon.sys','blnsvr.exe'){ $s=Get-AuthenticodeSignature (Join-Path $src[0] $n); if($s.Status -ne 'Valid'){throw "signature $n $($s.Status)"} }
+& pnputil.exe /add-driver (Join-Path $src[0] 'balloon.inf') /install | Out-Null
+if($LASTEXITCODE -notin 0,3010){throw "pnputil $LASTEXITCODE"}
+$dir=Join-Path $env:ProgramFiles 'VirtioBalloon'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+if(Get-Service BalloonService -ErrorAction SilentlyContinue){ & (Join-Path $dir 'blnsvr.exe') -u | Out-Null }
+Copy-Item -LiteralPath (Join-Path $src[0] 'blnsvr.exe') -Destination $dir -Force
+& (Join-Path $dir 'blnsvr.exe') -i | Out-Null
+if($LASTEXITCODE -ne 0){throw "blnsvr $LASTEXITCODE"}
+if(-not (Get-Service BalloonService -ErrorAction SilentlyContinue)){throw 'BalloonService not registered'}
+Set-Service BalloonService -StartupType Automatic
+"BALLOON $((Get-CimInstance Win32_PnPSignedDriver | Where-Object DeviceID -eq $dev[0].InstanceId).DriverVersion)"
 """
 
 INSTALL_PS = r"""$ErrorActionPreference='Stop'
@@ -627,7 +656,7 @@ class Rounds:
         return users
 
     # ---- base build (builder slot c00 on the borrowed mdev)
-    def base_build(self, package_iso=None, pins_json=None, publish=False, tidy=True):
+    def base_build(self, package_iso=None, pins_json=None, publish=False, tidy=True, support_iso=None):
         self.require_initialised()
         pins = iso = None
         if package_iso:
@@ -635,13 +664,18 @@ class Rounds:
             iso = Path(package_iso)
             if self.host.run(["sha256sum", str(iso)]).stdout.split()[0] != pins["iso_sha256"]:
                 raise Refused("package ISO does not match pins.json")
+        support = Path(support_iso) if support_iso else None
+        if support and iso:
+            raise Refused("build the package and the support drivers in separate bases (one CD drive)")
+        if support and not support.is_file():
+            raise Refused(f"{support}: support ISO not found")
         with self.ledger.lock():
-            bid = self._base_build_locked(iso, pins, tidy)
+            bid = self._base_build_locked(iso, pins, tidy, support)
         if publish:
             self.base_publish(bid)
         return bid
 
-    def _base_build_locked(self, iso, pins, tidy):
+    def _base_build_locked(self, iso, pins, tidy, support=None):
         cfg = self.cfg
         if self.open_round():
             raise Refused("a round is open; the builder borrows a slot mdev")
@@ -665,7 +699,7 @@ class Rounds:
         # The builder is a persistent domain with a fixed directory, like a slot.
         work = self.slot_dir("c00")
         build_paths = [str(work / n) for n in ("disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2", "domain.xml.tmp")]
-        if iso:
+        if iso or support:
             build_paths.append(str(work / "media"))
         if any(Path(p).exists() for p in build_paths + [str(work / "media")]):
             raise Refused(f"leftover builder state in {work}; run gc --apply")
@@ -684,6 +718,10 @@ class Rounds:
             (work / "media").mkdir()
             media = work / "media" / "package.iso"
             shutil.copy2(iso, media)
+        elif support:
+            (work / "media").mkdir()
+            media = work / "media" / "support.iso"
+            shutil.copy2(support, media)
         # Define once, then only update the definition: the domain is never undefined.
         uuid = None
         if dom in domains:
@@ -714,6 +752,13 @@ class Rounds:
                 self._clean_install_shutdown(dom)
                 self._cold_start(dom, work)
                 gate = self._gate(dom, version, m.group(1))
+            if support:
+                out = self._guest_ps(dom, BALLOON_PS)
+                if not re.search(r"^BALLOON \S+", out, re.M):
+                    raise RuntimeError(f"balloon install did not report success: {out[-400:]}")
+                self.say(out.strip().splitlines()[-1].lower())
+                self._clean_install_shutdown(dom)
+                self._cold_start(dom, work)
             out = self._guest_ps(dom, WORK_PS)
             if "WORKDISK W:" not in out:
                 raise RuntimeError(f"work disk not ready: {out[-300:]}")
@@ -722,7 +767,7 @@ class Rounds:
             if not iso:
                 self._flush_and_kill(dom)
                 self._cold_start(dom, work)
-                gate = self._gate(dom)
+                gate = self._gate(dom, balloon=bool(support))
             version = gate["Version"]
             self._flush_and_kill(dom)
         except Exception as build_error:
@@ -896,7 +941,7 @@ class Rounds:
             self.host.sleep(1)
         raise RuntimeError(f"{dom}: script did not finish in {limit}s")
 
-    def _gate(self, dom, version=None, oem=None):
+    def _gate(self, dom, version=None, oem=None, balloon=False):
         self.host.sleep(15)
         out = self._guest_ps(dom, GATE_PS)
         g = json.loads(out.strip().splitlines()[-1])
@@ -913,6 +958,10 @@ class Rounds:
             problems.append("no desktop session")
         if not g.get("TestSigning"):
             problems.append("testsigning off")
+        if balloon and g.get("BalloonCode") != 0:
+            problems.append(f"balloon code {g.get('BalloonCode')}")
+        if balloon and g.get("BalloonService") != "Running":
+            problems.append(f"balloon service {g.get('BalloonService')}")
         if g.get("Bugchecks"):
             problems.append(f"{g['Bugchecks']} bugcheck events")
         if problems:
@@ -1223,6 +1272,7 @@ def main(argv=None):
     x = bs.add_parser("import"); x.add_argument("dir"); x.add_argument("--src", required=True); x.add_argument("--note", default="")
     x = bs.add_parser("publish"); x.add_argument("id")
     x = bs.add_parser("build"); x.add_argument("--package"); x.add_argument("--pins")
+    x.add_argument("--support", help="virtio-win ISO: install the balloon driver and its statistics service")
     x.add_argument("--skip-tidy", action="store_true")
     x.add_argument("--publish", action="store_true")
     r = sub.add_parser("round"); rs = r.add_subparsers(dest="sub", required=True)
@@ -1248,7 +1298,7 @@ def main(argv=None):
         elif a.cmd == "slot": t.slot_undefine(a.slot)
         elif a.cmd == "base" and a.sub == "import": t.base_import(a.dir, a.src, a.note)
         elif a.cmd == "base" and a.sub == "publish": t.base_publish(a.id)
-        elif a.cmd == "base": t.base_build(a.package, a.pins, a.publish, tidy=not a.skip_tidy)
+        elif a.cmd == "base": t.base_build(a.package, a.pins, a.publish, tidy=not a.skip_tidy, support_iso=a.support)
         elif a.cmd == "round" and a.sub == "open": t.round_open()
         elif a.cmd == "round": t.round_close()
         elif a.cmd == "child" and a.sub == "start": t.child_start(a.slot)
