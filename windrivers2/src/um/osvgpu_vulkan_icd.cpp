@@ -4202,6 +4202,13 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
                 limits.maxDescriptorSetSamplers = osvgpu_max_set_sampled_descriptors;
                 limits.maxDescriptorSetSampledImages = osvgpu_max_set_sampled_descriptors;
                 limits.sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+                if (physical_transfer_capabilities(physical,
+                        OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 |
+                        OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
+                        OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS |
+                        OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED,
+                        OSVGPU_UMD_FEATURE3_INTEGER_SAMPLED))
+                    limits.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
             }
             limits.maxVertexInputAttributes = 1;
             limits.maxVertexInputBindings = 1;

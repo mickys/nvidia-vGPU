@@ -2468,6 +2468,8 @@ static void test_optimal_upload(Scene &scene)
         CHECK(limits.maxExtent.width >= width && limits.maxExtent.height >= height &&
             limits.maxExtent.depth >= 1 && limits.maxMipLevels >= 1 &&
             limits.maxArrayLayers >= 1 && (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+        if (integer_profile)
+            CHECK(limits.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
         Texture texture = create_texture(scene, format, width, height, 0,
             VK_IMAGE_LAYOUT_UNDEFINED, false, usage, VK_IMAGE_TILING_OPTIMAL);
         texture.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -3924,6 +3926,12 @@ int main(int argc, char **argv)
     OK(vkEnumeratePhysicalDevices(instance, &count, &physical));
     CHECK(count == 1);
     if (format_table) {
+        if (integer_off_profile) {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(physical, &properties);
+            CHECK(!properties.limits.sampledImageIntegerSampleCounts);
+            std::puts("INTEGER_SAMPLE_COUNTS=0");
+        }
         for (int i = 1; i <= 184; ++i) {
             VkFormatProperties masks{};
             vkGetPhysicalDeviceFormatProperties(physical, static_cast<VkFormat>(i), &masks);
@@ -3936,6 +3944,13 @@ int main(int argc, char **argv)
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(physical, &properties);
     CHECK(properties.vendorID == 0x10de && properties.deviceID == 0x26b1);
+    if (integer_profile) {
+        VkPhysicalDeviceProperties2KHR query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR};
+        vkGetPhysicalDeviceProperties2KHR(physical, &query);
+        CHECK(properties.limits.sampledImageIntegerSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        CHECK(query.properties.limits.sampledImageIntegerSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        std::puts("INTEGER_SAMPLE_COUNTS=1");
+    }
     uint32_t families = 1;
     VkQueueFamilyProperties family{};
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &families, &family);
