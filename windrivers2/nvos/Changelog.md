@@ -1,3 +1,7 @@
+## Vulkan · VK_KHR_synchronization2 native (c04)
+
+Code commit `dfb639e1`. The ICD implements VK_KHR_synchronization2 on graphics-capable devices: the synchronization2 feature, vkCmdPipelineBarrier2KHR, the event2 commands, vkQueueSubmit2KHR with binary and timeline semaphores, and vkCmdWriteBufferMarker2AMD. Independent review approved native passes on combined signed trial driver 2026.11.28.14029 on round child c04 (8 groups, 142 checks). Most barrier mistakes cannot change a result on this serialized queue; the natively visible effects are layout transitions, event states, data flow and pending behaviour. vkCmdWriteTimestamp2KHR resolves but is not claimed. See evidence.html#vulkan-synchronization2-native-dfb639e1.
+
 ## Vulkan · VK_EXT_debug_marker native (c04)
 
 Code commit `18cfe187`. The ICD implements VK_EXT_debug_marker, offered when the instance enables VK_EXT_debug_report: object names and tags copied from the device allocator and released when the object is destroyed, and begin, end and insert markers recorded from the command-pool allocator. Independent review approved native passes on combined signed trial driver 2026.11.28.14029 on round child c04. The five commands change from native pass for unsupported dispatch to native pass, and the extension rises from unassessed. See evidence.html#vulkan-debug-marker-native-18cfe187.
