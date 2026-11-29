@@ -50,6 +50,8 @@ static const osvgpu_device_extension_dependency osvgpu_device_extension_dependen
     // Listed with attachment work (vulkan/draw_extensions.inc).
     // VK_KHR_draw_indirect_count and VK_AMD_draw_indirect_count have no
     // dependency.
+    {VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
+    {VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME, &VkInstance_T::properties2_enabled},

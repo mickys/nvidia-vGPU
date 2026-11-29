@@ -990,24 +990,38 @@ struct Buffer {
 // completion; larger and offset copies belong to the copy-command tests.
 constexpr VkDeviceSize buffer_bytes = 4096;
 
+// The host-visible, coherent type of "memory" that "requirements" admits, or
+// UINT32_MAX.
+uint32_t host_buffer_type(const VkPhysicalDeviceMemoryProperties &memory,
+    const VkMemoryRequirements &requirements)
+{
+    const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+        if ((requirements.memoryTypeBits & (1u << i)) &&
+            (memory.memoryTypes[i].propertyFlags & flags) == flags) return i;
+    return UINT32_MAX;
+}
+
+VkBufferCreateInfo buffer_info()
+{
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = buffer_bytes;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    return info;
+}
+
 Buffer make_buffer(const Instance &instance, const Device &device, const Commands &vk)
 {
     INST(GetPhysicalDeviceMemoryProperties);
     VkPhysicalDeviceMemoryProperties memory{};
     GetPhysicalDeviceMemoryProperties(instance.physical, &memory);
     Buffer out;
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = buffer_bytes;
-    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const VkBufferCreateInfo info = buffer_info();
     NEED("vkQueueSubmit", vk.CreateBuffer(device.handle, &info, nullptr, &out.handle) == VK_SUCCESS);
     VkMemoryRequirements requirements{};
     vk.GetBufferMemoryRequirements(device.handle, out.handle, &requirements);
-    uint32_t type = UINT32_MAX;
-    const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    for (uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
-        if ((requirements.memoryTypeBits & (1u << i)) &&
-            (memory.memoryTypes[i].propertyFlags & flags) == flags) type = i;
+    const uint32_t type = host_buffer_type(memory, requirements);
     NEED("vkQueueSubmit", type != UINT32_MAX);
     VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     allocate.allocationSize = requirements.size;
@@ -1467,6 +1481,162 @@ void empty_work_and_free_array_checks(const Instance &instance, const Device &de
     destroy_buffer(device, vk, c);
 }
 
+bool global_priority_gate_reported = false;
+
+// VK_EXT_global_priority, VK_KHR_global_priority and
+// VK_EXT_global_priority_query: the driver grants low and medium, refuses high
+// and realtime with VK_ERROR_NOT_PERMITTED_KHR, and reports the two it grants.
+void global_priority_copy(const Instance &instance, VkDevice handle, PFN_vkGetDeviceProcAddr gdpa)
+{
+    Device device{handle, VK_NULL_HANDLE, gdpa};
+    Commands vk;
+    // Some listed commands need extensions this device does not enable.
+#define LOAD(name) vk.name = device.load<PFN_vk##name>("vk" #name);
+    DEVICE_COMMANDS(LOAD)
+#undef LOAD
+    NEED("vkGetDeviceProcAddr", vk.GetDeviceQueue && vk.DestroyDevice && vk.QueueSubmit &&
+        vk.CmdCopyBuffer && vk.CmdPipelineBarrier && vk.CreateBuffer && vk.AllocateMemory);
+    vk.GetDeviceQueue(handle, 0, 0, &device.queue);
+    NEED("vkGetDeviceQueue", device.queue);
+    // The two buffers' allocations are live together: within the allocation
+    // count, and both within the heap of the type they use.
+    {
+        INST(GetPhysicalDeviceProperties);
+        INST(GetPhysicalDeviceMemoryProperties);
+        VkPhysicalDeviceProperties properties{};
+        GetPhysicalDeviceProperties(instance.physical, &properties);
+        VkPhysicalDeviceMemoryProperties memory{};
+        GetPhysicalDeviceMemoryProperties(instance.physical, &memory);
+        const VkBufferCreateInfo info = buffer_info();
+        VkBuffer probe = VK_NULL_HANDLE;
+        NEED("vkCreateBuffer", vk.CreateBuffer(handle, &info, nullptr, &probe) == VK_SUCCESS);
+        VkMemoryRequirements requirements{};
+        vk.GetBufferMemoryRequirements(handle, probe, &requirements);
+        vk.DestroyBuffer(handle, probe, nullptr);
+        const uint32_t type = host_buffer_type(memory, requirements);
+        NEED("vkAllocateMemory", type != UINT32_MAX);
+        NEED("vkAllocateMemory", properties.limits.maxMemoryAllocationCount >= 2);
+        const VkDeviceSize heap = memory.memoryHeaps[memory.memoryTypes[type].heapIndex].size;
+        NEED("vkAllocateMemory", 2 * requirements.size <= heap);
+        if (!global_priority_gate_reported) {
+            say("global-priority limits: allocations 2 of %u, bytes %llu of heap %llu\n",
+                properties.limits.maxMemoryAllocationCount,
+                static_cast<unsigned long long>(2 * requirements.size),
+                static_cast<unsigned long long>(heap));
+            global_priority_gate_reported = true;
+        }
+    }
+    Buffer a = make_buffer(instance, device, vk), b = make_buffer(instance, device, vk);
+    fill_pattern(a.data, 7);
+    std::memset(b.data, 0, buffer_bytes);
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPool pool = VK_NULL_HANDLE;
+    NEED("vkCreateCommandPool", vk.CreateCommandPool(handle, &pool_info, nullptr, &pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = pool;
+    allocate.commandBufferCount = 1;
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    NEED("vkAllocateCommandBuffers", vk.AllocateCommandBuffers(handle, &allocate, &command) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    NEED("vkBeginCommandBuffer", vk.BeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    const VkBufferCopy whole{0, 0, buffer_bytes};
+    vk.CmdCopyBuffer(command, a.handle, b.handle, 1, &whole);
+    host_barrier(vk, command);
+    NEED("vkEndCommandBuffer", vk.EndCommandBuffer(command) == VK_SUCCESS);
+    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    NEED("vkCreateFence", vk.CreateFence(handle, &fence_info, nullptr, &fence) == VK_SUCCESS);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command;
+    NEED("vkQueueSubmit", vk.QueueSubmit(device.queue, 1, &submit, fence) == VK_SUCCESS);
+    NEED("vkWaitForFences", vk.WaitForFences(handle, 1, &fence, VK_TRUE, 10000000000ull) == VK_SUCCESS);
+    CHECK("vkQueueSubmit", !std::memcmp(a.data, b.data, buffer_bytes));
+    vk.DestroyFence(handle, fence, nullptr);
+    vk.DestroyCommandPool(handle, pool, nullptr);
+    destroy_buffer(device, vk, a);
+    destroy_buffer(device, vk, b);
+    vk.DestroyDevice(handle, nullptr);
+}
+
+void global_priority_checks(const Instance &instance)
+{
+    section("global-priority");
+    const char *command = "VK_KHR_global_priority";
+    INST(EnumerateDeviceExtensionProperties);
+    uint32_t count = 0;
+    NEED(command, EnumerateDeviceExtensionProperties(instance.physical, nullptr, &count, nullptr) == VK_SUCCESS);
+    std::vector<VkExtensionProperties> list(count);
+    NEED(command, EnumerateDeviceExtensionProperties(instance.physical, nullptr, &count, list.data()) == VK_SUCCESS);
+    const struct { const char *name; uint32_t version; } offered[] = {
+        {VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME, VK_EXT_GLOBAL_PRIORITY_SPEC_VERSION},
+        {VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME, VK_KHR_GLOBAL_PRIORITY_SPEC_VERSION},
+        {VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME, VK_EXT_GLOBAL_PRIORITY_QUERY_SPEC_VERSION}};
+    for (const auto &item : offered) {
+        unsigned found = 0;
+        for (const auto &entry : list)
+            found += !std::strcmp(entry.extensionName, item.name) && entry.specVersion == item.version;
+        CHECK(command, found == 1);
+    }
+    INST(GetPhysicalDeviceFeatures2KHR);
+    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR query_feature{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &query_feature};
+    GetPhysicalDeviceFeatures2KHR(instance.physical, &features);
+    CHECK(command, query_feature.globalPriorityQuery == VK_TRUE);
+    INST(GetPhysicalDeviceQueueFamilyProperties2KHR);
+    VkQueueFamilyGlobalPriorityPropertiesKHR priorities{
+        VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR};
+    VkQueueFamilyProperties2 family{VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, &priorities};
+    uint32_t families = 1;
+    GetPhysicalDeviceQueueFamilyProperties2KHR(instance.physical, &families, &family);
+    CHECK(command, families == 1 && priorities.priorityCount == 2 &&
+        priorities.priorities[0] == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR &&
+        priorities.priorities[1] == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR);
+
+    auto gdpa = proc<PFN_vkGetDeviceProcAddr>(loader_gipa, instance.handle, "vkGetDeviceProcAddr");
+    NEED("vkGetDeviceProcAddr", gdpa);
+    // The three ways to ask: each extension alone, and the EXT pair with the
+    // query. A requested priority must be a reported one once the query feature
+    // is enabled, so high and realtime are asked without it.
+    const struct { Names extensions; bool feature; } ways[] = {
+        {{VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME}, false},
+        {{VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME}, false},
+        {{VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME}, true},
+        {{VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME, VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME}, true}};
+    unsigned granted = 0, refused = 0;
+    for (const auto &way : ways)
+        for (const VkQueueGlobalPriorityKHR wanted : {VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+                 VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR, VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
+                 VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR}) {
+            const bool permitted = wanted <= VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+            if (way.feature && !permitted) continue;
+            VkDeviceQueueGlobalPriorityCreateInfoKHR request{
+                VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+            request.globalPriority = wanted;
+            const float priority = 1.0f;
+            VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, &request};
+            queue.queueCount = 1;
+            queue.pQueuePriorities = &priority;
+            auto info = device_info(&queue, way.extensions, nullptr);
+            VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR enable{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR, nullptr, VK_TRUE};
+            if (way.feature) info.pNext = &enable;
+            VkDevice handle = VK_NULL_HANDLE;
+            const VkResult result = create_device_command(instance.physical, &info, nullptr, &handle);
+            if (permitted) {
+                NEED(command, result == VK_SUCCESS && handle);
+                global_priority_copy(instance, handle, gdpa);
+                ++granted;
+            } else {
+                CHECK(command, result == VK_ERROR_NOT_PERMITTED_KHR && !handle);
+                ++refused;
+            }
+        }
+    say("global-priority granted=%u refused=%u\n", granted, refused);
+    CHECK(command, granted == 8 && refused == 4);
+}
+
 void run_native()
 {
     direct_global_checks();
@@ -1541,6 +1711,7 @@ void run_native()
     empty_work_and_free_array_checks(instance, device, vk);
     command_pool_thread_checks(device, vk);
     command_pool_lifetime_checks(device, vk);
+    global_priority_checks(instance);
     CHECK("vkDeviceWaitIdle", vk.DeviceWaitIdle(device.handle) == VK_SUCCESS);
     vk.DestroyDevice(device.handle, &device_allocator.callbacks);
     CHECK("vkDestroyDevice", device_allocator.live == 0);

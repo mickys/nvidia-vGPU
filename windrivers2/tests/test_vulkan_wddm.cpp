@@ -421,6 +421,76 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2_khr(
     VkQueue, uint32_t, const VkSubmitInfo2KHR *, VkFence);
 
+// Invalid and refused global priority requests, fixture only.
+static void test_global_priority_requests(VkPhysicalDevice physical,
+    PFN_vkCreateDevice create, PFN_vkDestroyDevice destroy)
+{
+    const float priority = 1.0f;
+    const auto attempt = [&](std::vector<const char *> names, const void *queue_chain,
+        const void *device_chain) {
+        VkDeviceQueueCreateInfo queue{};
+        queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queue.pNext = queue_chain;
+        queue.queueCount = 1;
+        queue.pQueuePriorities = &priority;
+        VkDeviceCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        info.pNext = device_chain;
+        info.queueCreateInfoCount = 1;
+        info.pQueueCreateInfos = &queue;
+        info.enabledExtensionCount = static_cast<uint32_t>(names.size());
+        info.ppEnabledExtensionNames = names.data();
+        VkDevice device = VK_NULL_HANDLE;
+        const VkResult result = create(physical, &info, nullptr, &device);
+        assert((result == VK_SUCCESS) == (device != VK_NULL_HANDLE));
+        if (device) destroy(device, nullptr);
+        return result;
+    };
+    VkDeviceQueueGlobalPriorityCreateInfoKHR request{};
+    request.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
+    request.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+    const std::vector<const char *> ext{VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME};
+    const std::vector<const char *> khr{VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME};
+    assert(attempt(ext, &request, nullptr) == VK_SUCCESS);
+    assert(attempt(khr, &request, nullptr) == VK_SUCCESS);
+    request.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+    assert(attempt(ext, &request, nullptr) == VK_ERROR_NOT_PERMITTED_KHR);
+    // Without either extension the structure does not apply and is skipped.
+    assert(attempt({}, &request, nullptr) == VK_SUCCESS);
+    request.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR;
+    assert(attempt(khr, &request, nullptr) == VK_ERROR_NOT_PERMITTED_KHR);
+    request.globalPriority = static_cast<VkQueueGlobalPriorityKHR>(300);
+    assert(attempt(ext, &request, nullptr) != VK_SUCCESS);
+    // Unknown structures are skipped, before and after the priority, which is
+    // still read past them.
+    VkBaseInStructure unknown{static_cast<VkStructureType>(0x7ffe0001), nullptr};
+    assert(attempt({}, &unknown, nullptr) == VK_SUCCESS);
+    assert(attempt(ext, &unknown, nullptr) == VK_SUCCESS);
+    request.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+    request.pNext = &unknown;
+    assert(attempt(ext, &request, nullptr) == VK_SUCCESS);
+    request.pNext = nullptr;
+    request.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+    unknown.pNext = reinterpret_cast<const VkBaseInStructure *>(&request);
+    assert(attempt(ext, &unknown, nullptr) == VK_ERROR_NOT_PERMITTED_KHR);
+    // A looping chain is refused.
+    request.pNext = &unknown;
+    assert(attempt(ext, &unknown, nullptr) == VK_ERROR_FEATURE_NOT_PRESENT);
+    request.pNext = nullptr;
+    unknown.pNext = nullptr;
+    // The query extension needs the EXT priority extension, and the feature an
+    // extension that defines it.
+    assert(attempt({VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME}, nullptr, nullptr) !=
+        VK_SUCCESS);
+    const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR feature{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR, nullptr, VK_TRUE};
+    assert(attempt({}, nullptr, &feature) != VK_SUCCESS);
+    assert(attempt(ext, nullptr, &feature) != VK_SUCCESS);
+    assert(attempt(khr, nullptr, &feature) == VK_SUCCESS);
+    assert(attempt({VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME,
+        VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME}, nullptr, &feature) == VK_SUCCESS);
+}
+
 static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     VkInstance instance, VkPhysicalDevice physical, VkDeviceQueueCreateInfo *queue_info,
     PFN_vkCreateDevice create_device, PFN_vkDestroyDevice destroy_device)
@@ -13001,15 +13071,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 19);
-    VkExtensionProperties extensions[19]{};
+        VK_SUCCESS && extension_count == 22);
+    VkExtensionProperties extensions[22]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 19;
+    extension_count = 22;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 19 &&
+        VK_SUCCESS && extension_count == 22 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -13048,8 +13118,14 @@ int main()
         extensions[16].specVersion == VK_KHR_FORMAT_FEATURE_FLAGS_2_SPEC_VERSION &&
         std::strcmp(extensions[17].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) == 0 &&
         extensions[17].specVersion == VK_EXT_HOST_IMAGE_COPY_SPEC_VERSION &&
-        std::strcmp(extensions[18].extensionName, VK_EXT_VALIDATION_CACHE_EXTENSION_NAME) == 0 &&
-        extensions[18].specVersion == VK_EXT_VALIDATION_CACHE_SPEC_VERSION);
+        std::strcmp(extensions[18].extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) == 0 &&
+        std::strcmp(extensions[19].extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0 &&
+        std::strcmp(extensions[20].extensionName,
+            VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME) == 0 &&
+        std::strcmp(extensions[21].extensionName, VK_EXT_VALIDATION_CACHE_EXTENSION_NAME) == 0 &&
+        extensions[21].specVersion == VK_EXT_VALIDATION_CACHE_SPEC_VERSION);
+    test_global_priority_requests(physical, create_device_api,
+        reinterpret_cast<PFN_vkDestroyDevice>(gipa(instance, "vkDestroyDevice")));
     for (const auto &extension : extensions) {
         assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));

@@ -4037,6 +4037,7 @@ static bool physical_shader_draw_parameters(VkPhysicalDevice physical)
 
 #include "vulkan/draw_extensions.inc"
 #include "vulkan/index_type_uint8.inc"
+#include "vulkan/global_priority.inc"
 
 static bool physical_depth_clip_control(VkPhysicalDevice physical)
 {
@@ -4339,6 +4340,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, names[i]);
         entry.specVersion = versions[i];
+        list(entry);
+    }
+    for (const auto &extension : global_priority_extensions) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, extension.name);
+        entry.specVersion = extension.spec_version;
         list(entry);
     }
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
@@ -15753,6 +15760,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool host_image_copy_enabled = false;
     bool tooling_info_enabled = false;
     bool pci_bus_info_enabled = false;
+    uint32_t global_priority_enabled = 0; // vulkan/global_priority.inc
+    bool global_priority_query_requested = false;
     bool private_data_enabled = false;
     bool private_data_feature_requested = false;
     bool host_query_reset_feature_requested = false;
@@ -15864,6 +15873,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                 pageable_memory_feature_requested = reinterpret_cast<
                     const VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT &>(node)
                     .pageableDeviceLocalMemory == VK_TRUE;
+            } else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR) {
+                const VkBool32 query = reinterpret_cast<
+                    const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR &>(node)
+                    .globalPriorityQuery;
+                if (query > VK_TRUE) return VK_ERROR_FEATURE_NOT_PRESENT;
+                global_priority_query_requested |= query == VK_TRUE;
             } else if (node.sType == VK_STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO) {
                 private_data_slots_requested += reinterpret_cast<
                     const VkDevicePrivateDataCreateInfo &>(node).privateDataSlotRequestCount;
@@ -15941,6 +15957,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             if (!physical_list_restart(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
             if (list_restart_extension_enabled) return VK_ERROR_INITIALIZATION_FAILED;
             list_restart_extension_enabled = true;
+            continue;
+        }
+        if (const uint32_t bit = global_priority_extension_bit(extension)) {
+            if (global_priority_enabled & bit) return VK_ERROR_INITIALIZATION_FAILED;
+            global_priority_enabled |= bit;
             continue;
         }
         if (const uint32_t bit = index_type_uint8_extension_bit(extension)) {
@@ -16132,12 +16153,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if (!restriction_request_valid(restriction_enabled))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkDeviceQueueCreateInfo &q = info->pQueueCreateInfos[0];
-    if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.pNext || q.flags ||
+    if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.flags ||
         q.queueFamilyIndex || q.queueCount != 1 || !q.pQueuePriorities ||
         !(q.pQueuePriorities[0] >= 0.0f && q.pQueuePriorities[0] <= 1.0f)) {
         osvgpu_icd_debug("create_device: queue request rejected, family", q.queueFamilyIndex);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (!global_priority_enable_valid(global_priority_enabled, global_priority_query_requested))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkResult priority = global_priority_queue_result(q.pNext, global_priority_enabled);
+    if (priority != VK_SUCCESS) return priority;
     if (info->pEnabledFeatures &&
         !read_graphics_core_features(physical, *info->pEnabledFeatures, draw_requested, output_features)) {
         osvgpu_icd_debug("create_device: unsupported pEnabledFeatures", 0);
@@ -16298,6 +16323,10 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
                     auto &feature = *reinterpret_cast<VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT *>(node);
                     feature.primitiveTopologyListRestart = physical_list_restart(device) ? VK_TRUE : VK_FALSE;
                     feature.primitiveTopologyPatchListRestart = VK_FALSE;
+                } else if (node->sType ==
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR) {
+                    reinterpret_cast<VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR *>(node)->
+                        globalPriorityQuery = VK_TRUE;
                 } else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR)
                     reinterpret_cast<VkPhysicalDeviceIndexTypeUint8FeaturesKHR *>(node)->
                         indexTypeUint8 = physical_index_type_uint8(device) ? VK_TRUE : VK_FALSE;
@@ -16630,6 +16659,7 @@ static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties2(
     for (uint32_t i = 0; i < written; ++i) {
         uint32_t one = 1;
         get_queue_family_properties(device, &one, &out[i].queueFamilyProperties);
+        if (skip_create_info_chain(out[i].pNext)) fill_queue_global_priorities(out[i].pNext);
     }
     *count = written;
 }
