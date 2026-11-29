@@ -3060,6 +3060,7 @@
 #define OSVGPU_FN_ALLOC_OBJECT 9u
 #define OSVGPU_FN_FREE 10u
 #define OSVGPU_FN_MAP_MEMORY_DMA 14u
+#define OSVGPU_FN_UNMAP_MEMORY_DMA 15u
 #define OSVGPU_FN_ALLOC_SUBDEVICE 19u
 #define OSVGPU_FN_ALLOC_SHARE_DEVICE 32u
 #define OSVGPU_FN_SET_SURFACE_PROPERTIES 45u
@@ -3067,6 +3068,23 @@
 #define OSVGPU_FN_GET_STATIC_INFO 51u
 #define OSVGPU_FN_ALLOC_VIRTMEM 52u
 #define OSVGPU_FN_SET_PAGE_DIRECTORY 54u
+
+/* Function 15, NVOS47_PARAMETERS_v03_00. The 535.309.01 plugin handler at
+ * file 0xe8c80 accepts only payload 0x28 and issues the host unmap ioctl with
+ * these fields. There is no length: it removes the whole mapping that starts
+ * at dma_offset. */
+#define OSVGPU_UNMAP_DMA_PAYLOAD 0x28u
+#define OSVGPU_UNMAP_DMA_MESSAGE (OSVGPU_RPC_HEADER_BYTES + OSVGPU_UNMAP_DMA_PAYLOAD)
+struct osvgpu_unmap_dma {
+    uint32_t h_client, h_device, h_dma, h_memory, flags;
+    uint64_t dma_offset;
+};
+int osvgpu_encode_unmap_dma(uint8_t *dst, size_t dst_bytes,
+    const struct osvgpu_unmap_dma *unmap, uint32_t sequence);
+
+/* NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE: function 52 reserves at the
+ * address in payload+0x40, which the plugin copies into the host allocation. */
+#define OSVGPU_VIRT_FIXED_ADDRESS 0x00000010u
 #define OSVGPU_FN_SET_GUEST_SYSTEM_INFO_EXT 64u
 #define OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO 80u
 #define OSVGPU_FN_CTRL_GPFIFO_SCHEDULE 97u
@@ -3509,6 +3527,8 @@ int osvgpu_encode_alloc_ce_push15_virt(uint8_t *dst, size_t dst_bytes,
                                        uint32_t sequence);
 int osvgpu_encode_alloc_virtmem(uint8_t *dst, size_t dst_bytes,
                                 const osvgpu_alloc_virtmem *mem, uint32_t sequence);
+int osvgpu_encode_alloc_virtmem_fixed(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_virtmem *mem, uint64_t address, uint32_t sequence);
 #define OSVGPU_COMPUTE_PROCESS_HANDLE_BASE 0xc1e00000u
 
 int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,

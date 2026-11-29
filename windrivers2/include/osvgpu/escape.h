@@ -206,6 +206,38 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
 #define OSVGPU_ESCAPE_NVENC_SUBMIT 9u  /* in: count dwords, data; out: value = GPGET after submit */
 #define OSVGPU_ESCAPE_NVENC_RESET 10u  /* release every buffer */
 #define OSVGPU_ESCAPE_BIND_COMPUTE_PROCESS 11u
+/* Test-only (miniport switch OSVGPU_INTERNAL_VA_REMAP_PROBE, off by default).
+ * On the live copy channel: reserve GPU VA at gpu_va, map page A inside it,
+ * read it with a GPU copy, unmap, map page B at the same address and read it,
+ * then A again, then release everything. */
+#define OSVGPU_ESCAPE_VA_REMAP_PROBE 12u
+#define OSVGPU_VA_PROBE_MEMORY    0x001u /* both pages registered */
+#define OSVGPU_VA_PROBE_RESERVED  0x002u /* reservation placed at gpu_va */
+#define OSVGPU_VA_PROBE_MAP_A     0x004u
+#define OSVGPU_VA_PROBE_READ_A    0x008u
+#define OSVGPU_VA_PROBE_UNMAP_A   0x010u
+#define OSVGPU_VA_PROBE_MAP_B     0x020u /* same address */
+#define OSVGPU_VA_PROBE_READ_B    0x040u
+#define OSVGPU_VA_PROBE_UNMAP_B   0x080u
+#define OSVGPU_VA_PROBE_READ_A2   0x100u /* A mapped there again and read */
+#define OSVGPU_VA_PROBE_RELEASED  0x200u /* unmapped and every object freed */
+#define OSVGPU_VA_PROBE_ALL       0x3ffu
+#define OSVGPU_VA_PROBE_MAP_OFFSET 0x3000u /* map address inside the reservation */
+
+typedef struct osvgpu_escape_va_remap {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t operation;
+    uint32_t status;        /* out: NTSTATUS of the first failing step */
+    uint64_t gpu_va;        /* in: 64 KiB aligned address to reserve */
+    uint64_t reserved_va;   /* out: where the host placed the reservation */
+    uint64_t mapped_va;     /* out: address the host reported for the last map */
+    uint32_t stages;        /* out: OSVGPU_VA_PROBE_* bits completed */
+    uint32_t host_result;   /* out: result word of a refused host RPC */
+    uint32_t read_word[3];  /* out: dword 1 read through the address: A, B, A */
+    uint32_t refused_function; /* out: RPC function of that refusal */
+} osvgpu_escape_va_remap;
+
 #define OSVGPU_ESCAPE_NVENC_BUFFERS 32u
 #define OSVGPU_ESCAPE_NVENC_MAX_BUFFER_BYTES (16u * 1024u * 1024u)
 #define OSVGPU_ESCAPE_NVENC_MAX_IO_BYTES (4u * 1024u * 1024u)
@@ -258,10 +290,12 @@ typedef struct osvgpu_escape_page_packet {
 #if defined(__cplusplus)
 static_assert(sizeof(osvgpu_escape_packet) == 32, "escape packet ABI");
 static_assert(sizeof(osvgpu_escape_nvenc) == 40, "nvenc escape ABI");
+static_assert(sizeof(osvgpu_escape_va_remap) == 64, "VA probe escape ABI");
 static_assert(sizeof(osvgpu_escape_page_packet) == 4112, "page escape packet ABI");
 #else
 _Static_assert(sizeof(osvgpu_escape_packet) == 32, "escape packet ABI");
 _Static_assert(sizeof(osvgpu_escape_nvenc) == 40, "nvenc escape ABI");
+_Static_assert(sizeof(osvgpu_escape_va_remap) == 64, "VA probe escape ABI");
 _Static_assert(sizeof(osvgpu_escape_graphics_clear) == 56,
                "graphics clear escape ABI");
 _Static_assert(sizeof(osvgpu_escape_page_packet) == 4112, "page escape packet ABI");

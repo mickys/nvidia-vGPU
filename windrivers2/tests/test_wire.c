@@ -8887,8 +8887,72 @@ static void test_surface_rpcs(void)
     expect_u32("cleanup end", msg[sizeof(expected_cleanup)], 0xa5);
 }
 
+static uint32_t va_read32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* Card #25: a reservation at a caller-chosen address, and function 15. */
+static void test_va_remap_encoders(void)
+{
+    uint8_t msg[0x100], before[0x100];
+    const osvgpu_alloc_virtmem mem = {
+        .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
+        .h_vaspace = OSVGPU_VAS_H_OBJECT, .h_memory = 0xc1df0003u,
+        .flags = OSVGPU_VIRT_FLAGS | OSVGPU_VIRT_FIXED_ADDRESS,
+        .attr = OSVGPU_VIRT_ATTR, .size = 0x10000,
+    };
+    const uint64_t va = 0x700000000ull;
+    const uint8_t *p = msg + OSVGPU_RPC_HEADER_BYTES;
+    expect_int("fixed reservation",
+        osvgpu_encode_alloc_virtmem_fixed(msg, sizeof msg, &mem, va, 7), OSVGPU_OK);
+    expect_int("fixed reservation function", msg[12], OSVGPU_FN_ALLOC_VIRTMEM);
+    expect_int("fixed reservation fields",
+        va_read32(p) == mem.h_client && va_read32(p + 4) == mem.h_device &&
+        va_read32(p + 8) == mem.h_vaspace && va_read32(p + 0xc) == mem.h_memory &&
+        va_read32(p + 0x14) == 0x88010u && va_read32(p + 0x18) == OSVGPU_VIRT_ATTR &&
+        va_read32(p + 0x30) == 0x10000u && !va_read32(p + 0x34) &&
+        va_read32(p + 0x40) == 0 && va_read32(p + 0x44) == 7, 1);
+    osvgpu_alloc_virtmem bad_mem = mem;
+    bad_mem.flags = OSVGPU_VIRT_FLAGS;
+    memcpy(before, msg, sizeof msg);
+    expect_int("fixed reservation needs the flag",
+        osvgpu_encode_alloc_virtmem_fixed(msg, sizeof msg, &bad_mem, va, 7), OSVGPU_ERR_RANGE);
+    expect_int("fixed reservation needs an address",
+        osvgpu_encode_alloc_virtmem_fixed(msg, sizeof msg, &mem, 0, 7), OSVGPU_ERR_RANGE);
+    expect_int("fixed reservation needs page alignment",
+        osvgpu_encode_alloc_virtmem_fixed(msg, sizeof msg, &mem, va + 4, 7), OSVGPU_ERR_RANGE);
+    expect_int("fixed reservation inside 49 bits",
+        osvgpu_encode_alloc_virtmem_fixed(msg, sizeof msg, &mem, (1ull << 49) - 4096, 7), OSVGPU_ERR_RANGE);
+    bad_mem = mem; bad_mem.h_vaspace = mem.h_memory;
+    expect_int("fixed reservation VA space",
+        osvgpu_encode_alloc_virtmem_fixed(msg, sizeof msg, &bad_mem, va, 7), OSVGPU_ERR_ARGUMENT);
+    expect_int("refusals leave the message", !memcmp(before, msg, sizeof msg), 1);
+
+    const struct osvgpu_unmap_dma unmap = {
+        .h_client = 0xc1d00001u, .h_device = 0xc1d10001u, .h_dma = 0xc1df0003u,
+        .h_memory = 0xc1df0001u, .dma_offset = 0x700003000ull,
+    };
+    expect_int("unmap", osvgpu_encode_unmap_dma(msg, sizeof msg, &unmap, 9), OSVGPU_OK);
+    expect_int("unmap function", msg[12], 15);
+    expect_int("unmap length", va_read32(msg + 8), OSVGPU_RPC_HEADER_BYTES + 0x28);
+    expect_int("unmap fields",
+        va_read32(p) == unmap.h_client && va_read32(p + 4) == unmap.h_device &&
+        va_read32(p + 8) == unmap.h_dma && va_read32(p + 0xc) == unmap.h_memory &&
+        !va_read32(p + 0x10) && !va_read32(p + 0x14) && va_read32(p + 0x18) == 0x3000u &&
+        va_read32(p + 0x1c) == 7 && !va_read32(p + 0x20) && !va_read32(p + 0x24), 1);
+    struct osvgpu_unmap_dma bad = unmap;
+    bad.dma_offset = 0x700003004ull;
+    expect_int("unmap alignment", osvgpu_encode_unmap_dma(msg, sizeof msg, &bad, 9), OSVGPU_ERR_RANGE);
+    bad = unmap; bad.h_memory = 0;
+    expect_int("unmap handle", osvgpu_encode_unmap_dma(msg, sizeof msg, &bad, 9), OSVGPU_ERR_ARGUMENT);
+    expect_int("unmap short buffer",
+        osvgpu_encode_unmap_dma(msg, OSVGPU_UNMAP_DMA_MESSAGE - 1, &unmap, 9), OSVGPU_ERR_RANGE);
+}
+
 int main(void)
 {
+    test_va_remap_encoders();
     test_admit();
     test_surface_rpcs();
     test_ring_vector();

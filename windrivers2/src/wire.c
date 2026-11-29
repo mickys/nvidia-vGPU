@@ -1239,6 +1239,51 @@ static int encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_alloc_virtmem_fixed(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_virtmem *mem, uint64_t address, uint32_t sequence)
+{
+    if (mem == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (mem->flags != (OSVGPU_VIRT_FLAGS | OSVGPU_VIRT_FIXED_ADDRESS) ||
+        !address || (address & (OSVGPU_PAGE_BYTES - 1u)) ||
+        address >= (1ull << 49) || mem->size > (1ull << 49) - address)
+        return OSVGPU_ERR_RANGE;
+    /* Every other field is validated like a host-placed reservation. */
+    osvgpu_alloc_virtmem placed = *mem;
+    placed.flags = OSVGPU_VIRT_FLAGS;
+    const int status = encode_alloc_virtmem_range(dst, dst_bytes, &placed, sequence, 0);
+    if (status != OSVGPU_OK)
+        return status;
+    uint8_t *payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x14, mem->flags);
+    put_u64(payload + 0x40, address);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_unmap_dma(uint8_t *dst, size_t dst_bytes,
+    const struct osvgpu_unmap_dma *unmap, uint32_t sequence)
+{
+    if (dst == NULL || unmap == NULL || !unmap->h_client || !unmap->h_device ||
+        !unmap->h_dma || !unmap->h_memory || unmap->h_dma == unmap->h_memory ||
+        unmap->h_client == unmap->h_device)
+        return OSVGPU_ERR_ARGUMENT;
+    if (unmap->flags || !unmap->dma_offset ||
+        (unmap->dma_offset & (OSVGPU_PAGE_BYTES - 1u)) ||
+        dst_bytes < OSVGPU_UNMAP_DMA_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_UNMAP_DMA_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_UNMAP_MEMORY_DMA,
+                        OSVGPU_UNMAP_DMA_MESSAGE, sequence);
+    uint8_t *payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, unmap->h_client);
+    put_u32(payload + 0x04, unmap->h_device);
+    put_u32(payload + 0x08, unmap->h_dma);
+    put_u32(payload + 0x0c, unmap->h_memory);
+    put_u32(payload + 0x10, unmap->flags);
+    put_u64(payload + 0x18, unmap->dma_offset);
+    return OSVGPU_OK;
+}
+
 int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
                                       const osvgpu_alloc_virtmem *mem,
                                       uint32_t sequence)

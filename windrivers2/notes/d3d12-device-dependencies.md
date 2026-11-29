@@ -42,6 +42,10 @@ exercise it through the registered callbacks with a fixture that checks
 mapping lifetime and invalidation. A caps-only answer would describe
 operations the miniport cannot perform.
 
+**Update 2026-11-29 (#25):** the host does offer that interface: reserve, map,
+unmap and remap at a chosen address work on a live channel. The model and its
+limits are in `d3d12-gpuva-host-interface-20261129.md`.
+
 ## DX12 UMD discovery and runtime entry
 
 The AMD64 API probe opens the selected OSVGPU DXGI adapter LUID with

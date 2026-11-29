@@ -1,0 +1,152 @@
+# Host interface for VidMm-owned GPU virtual addressing (2026-11-29, card #25)
+
+## Answer
+
+**The host gives a usable interface.** On a live channel a guest can reserve GPU
+address space at an address it chooses, map its own pages there, unmap them, and
+map different pages at the same address. A GPU copy then reads the new pages.
+
+**Model chosen: a miniport-managed mapping layer** over the host's reserve, map
+and unmap calls. VidMm keeps its page tables, and no hardware reads them. The
+miniport turns each leaf `UPDATE_PAGE_TABLE` into host map and unmap calls in a
+host VA space that belongs to that process.
+
+This answers the prerequisite in `d3d12-device-dependencies.md`. It does not show
+that VidMm's contract can be met in full: see *Open for card #26*.
+
+## Native evidence
+
+Test-only escape, miniport switch `OSVGPU_INTERNAL_VA_REMAP_PROBE` (off by
+default), run with `osvgpu-copy-escape.exe --va-remap <address>`. Signed trial
+2026.11.29.5110, child `c01` on base `b0003`, host plugin 535.309.01, after a
+cold boot. It uses the miniport's copy-engine channel and VA space, outside
+Windows' GPUVA path.
+
+Steps: register two guest pages (function 4); reserve 64 KiB at the chosen
+address (52 with `FIXED_ADDRESS_ALLOCATE`); map page A at address + 0x3000 (14);
+copy a page from there with the GPU and compare all 4096 bytes; unmap (15); map
+page B at the **same** address; copy and compare; unmap; map A there again; copy
+and compare; unmap and free everything. The usual copy source page is filled
+with other bytes first, so a copy passes only if the GPU read the chosen address.
+
+| Run | Address | Result | Second dword read: A, B, A |
+|---|---|---|---|
+| 1 | `0x700000000` | all steps (`stages=0x3ff`) | `a11a0001`, `b22b0001`, `a11a0001` |
+| 2 | `0x2000000000` | all steps | same |
+| 3 | `0x700000000` again, after release | all steps | same |
+
+The host reported the requested address for every reservation and map. The
+ordinary copy test passed before and after (once, then 4 times). No bugcheck, no
+NVRM Xid.
+
+A first run (trial 5109) was refused at page registration with `0x19`
+(`NV_ERR_INSERT_DUPLICATE_NAME`): the test had picked `0xc1df0001`, which is the
+miniport's NVENC object. The test now takes handles from the driver's resource
+handle allocator.
+
+## What the host lets a guest do
+
+From static analysis of the deployed `libnvidia-vgpu.so.535.309.01` (SHA-256
+`e5e09b3c…764a`; 14 bytes differ from NVIDIA's, none in this code), NVIDIA's open
+535.309.01 sources (`9756a4df`), and the earlier live records in
+`w11-04-inventory-20261112.md`. `tools/decode_vgpu_plugin_dispatch.py` prints
+the dispatcher's table; it agrees with the six handler addresses seen earlier on
+the running plugin (functions 4, 5, 14, 51, 52, 54).
+
+| Function | Handler | What it does with the request | Native |
+|---|---|---|---|
+| 9, class `FERMI_VASPACE_A` | | one VA space per object; the compute isolation path already creates one per process | in use by the driver |
+| 52 `ALLOC_VIRTMEM` | `0xe6f90` | copies flags, size, alignment, range and **offset** into the host allocation. It adds flag `0x4000`, and rewrites other flag and range bits only for some VA-space or plugin settings that were not met here | fixed address: shown above |
+| 14 `MAP_MEMORY_DMA` | `0xe8140` | passes offset, length, flags and `dmaOffset` to the host ioctl `0x57`; clears `KERNEL_MAPPING`, may add `CACHE_SNOOP` | fixed 4 KiB map: above. Multi-page range maps: driver .267 |
+| 15 `UNMAP_MEMORY_DMA` | `0xe8c80` | payload `0x28` (`NVOS47`), host ioctl `0x58`. **No length**: removes the whole mapping that starts at `dmaOffset` | shown above (first use by this driver) |
+| 10 `FREE` | `0xa2f60` | frees the reservation or the memory object | in use |
+| 200 `INVALIDATE_TLB` | `0xc0df0` | returns an error unless plugin dword `+0x1474` is non-zero. It read 0 on the running plugin on 2026-11-12; not read again | not tried |
+| 54 `SET_PAGE_DIRECTORY` | `0xbdd80` | translates only the root address, through a 2 MiB table; the all-channels path requires video memory (2026-11-12 analysis) | not tried |
+| 53, 56, 61, 79 (`UPDATE_PDE_2`, `TRANSLATE_GUEST_GPU_PTES`, `UPDATE_GPU_PDES`, `UNSET_PAGE_DIRECTORY`) | have handlers | **not analysed** | not tried |
+
+### Page sizes
+
+Only **4 KiB** pages were mapped. The map flags' page-size field (bits 11:8:
+4 KiB, big, huge) and the reservation's attribute reach the host RM unchanged, so
+64 KiB or 2 MiB may be possible with physically contiguous, aligned backing. That
+is not tested.
+
+### Synchronisation with running work
+
+- Each call is synchronous: the reply comes after the host ioctl returns.
+- In NVIDIA's open sources, unmap invalidates the TLB unless the caller asks to
+  defer it (`dmaFreeMapping_GM107`, `gvaspaceInvalidateTlb`), and does **not**
+  wait for engines to go idle. The host runs NVIDIA's proprietary build of this
+  release, so this is a reference, not proof.
+- The runs above show no stale translation after unmap and remap **with the
+  channel idle**. Unmapping under running work was not tested.
+- So ordering is the guest's job: change a mapping only after the work that uses
+  it has retired. VidMm's paging fences give that order for evictions; the
+  miniport must apply its host calls in that order. `DXGK_GPUMMUCAPS` also has
+  `PageTableUpdateRequireAddressSpaceIdle`. Do not rely on `INVALIDATE_TLB`, and
+  do not set the defer-invalidation flag.
+
+## Why this model
+
+**Real page tables** would need the channel to walk the tables VidMm builds. The
+only call examined for that, 54, translates the root address and nothing in the
+tables below it; entries would need host addresses that the guest does not have.
+Functions 56 and 61 may exist for exactly that translation; they were not
+analysed, so this note does not show that real page tables are impossible. It
+shows that the mapping layer rests on calls that work today.
+
+**The mapping layer** fits the WDK interface (10.0.26100.0 `d3dkmddi.h`):
+
+- `DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE` carries `hProcess`,
+  `PageTableLevel`, `FirstPteVirtualAddress`, the entries and `UpdateMode`, so
+  the miniport knows which addresses a leaf update changes without walking
+  VidMm's tree.
+- `DxgkDdiSetRootPageTable` gives a context's root table; the miniport only has
+  to pick the host VA space and channel that belong to that process. A channel's
+  VA space is fixed when its channel group is created, so that is one channel
+  group per process, as `OSVGPU_INTERNAL_PROCESS_COMPUTE` already does.
+- The miniport already sends host calls from `DxgkDdiBuildPagingBuffer` (the
+  aperture unmap of section-backed and standard surfaces).
+
+Constraints it brings:
+
+- **Bookkeeping.** With no length on unmap, the miniport must record every
+  mapping. Changing part of one means unmapping all of it and mapping the rest
+  again, so the rest is briefly unmapped and its users must be idle. Mapping in
+  64 KiB units bounds this.
+- **Physical addresses.** A `DXGK_PTE` (`d3dukmdt.h`) gives a valid bit, a
+  segment number, a 4 KiB or 64 KiB page-table page size and a page address. A
+  host map names a registered memory object and an offset, not a physical
+  address, so entries must be resolved to objects: aperture entries through the
+  miniport's aperture page table, other system pages by registering them
+  (function 4).
+- **Cost.** One host call per mapped or unmapped run. In #13's session 99.7 % of
+  replies arrived within 250 µs. By arithmetic, not measurement, 4 KiB maps would
+  be 256 calls (about 64 ms at 250 µs) per MiB, and 64 KiB runs 16 calls (4 ms).
+- **Address range.** Reservations were tried at 28 GiB and 128 GiB, 64 KiB each.
+  The upper limit, the largest reservation, and ranges the host keeps for itself
+  are unknown. VidMm's range must also avoid the compute memory windows and the
+  driver's own host-placed allocations, which start at `0x100000000`.
+
+## WDDM 2.9 without GPU virtual addressing
+
+**Not established.** The Microsoft pages read for this note
+([GPU virtual memory in WDDM 2.0](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-virtual-memory-in-wddm-2-0),
+[GpuMmu model](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpummu-model))
+say GPU virtual addressing starts with WDDM 2.0 and do not mention Direct3D 12.
+It cannot be observed with today's driver: its `OpenAdapter12` reports no
+supported version on purpose (`d3d9-d3d12-device-creation-20261129.md`), so the
+runtime has nothing to get further with. The expectation that it cannot host a
+device stays an expectation until there is a D3D12 device DDI to try.
+
+## Open for card #26
+
+1. When the host calls must run for each `UpdateMode`. The
+   [UPDATEPAGETABLE page](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_buildpagingbuffer_updatepagetable)
+   requires immediate update only for the paging process's initial tables; the
+   pages read give no timing or TLB ordering rule otherwise.
+2. The address range and reservation sizes VidMm asks for, against the host's
+   limits. Test the largest reservation first.
+3. Unmap and remap while other work runs on the same VA space.
+4. 64 KiB pages: whether VidMm can be kept to them, and whether the host maps
+   them.

@@ -209,6 +209,64 @@ static int osvgpu_init_graphics_channel(HMODULE gdi32)
     return 4;
 }
 
+/* --va-remap <hex address>: needs a miniport built with the test-only switch
+ * OSVGPU_INTERNAL_VA_REMAP_PROBE. */
+static int osvgpu_va_remap(HMODULE gdi32, uint64_t address)
+{
+    osvgpu_enum_adapters2_fn enum_adapters;
+    osvgpu_open_adapter_luid_fn open_adapter;
+    osvgpu_escape_fn escape;
+    osvgpu_close_adapter_fn close_adapter;
+    osvgpu_adapter_info adapters[32] = {0};
+    osvgpu_enum_adapters2 enum_args = {_countof(adapters), adapters};
+    ULONG i;
+    LONG status;
+
+    if (!osvgpu_load_proc(gdi32, "D3DKMTEnumAdapters2", &enum_adapters,
+                          sizeof(enum_adapters)) ||
+        !osvgpu_load_proc(gdi32, "D3DKMTOpenAdapterFromLuid", &open_adapter,
+                          sizeof(open_adapter)) ||
+        !osvgpu_load_proc(gdi32, "D3DKMTEscape", &escape, sizeof(escape)) ||
+        !osvgpu_load_proc(gdi32, "D3DKMTCloseAdapter", &close_adapter,
+                          sizeof(close_adapter)))
+        return 2;
+    status = enum_adapters(&enum_args);
+    if (status < 0 || enum_args.number_of_adapters > _countof(adapters))
+        return 3;
+    for (i = 0; i < enum_args.number_of_adapters; ++i) {
+        osvgpu_open_adapter_from_luid open_args = {adapters[i].adapter_luid, 0};
+        osvgpu_kmt_escape args = {0};
+        osvgpu_kmt_close_adapter close_args;
+        osvgpu_escape_va_remap probe = {0};
+        if (open_adapter(&open_args) < 0)
+            continue;
+        probe.magic = OSVGPU_ESCAPE_MAGIC;
+        probe.version = OSVGPU_ESCAPE_VERSION;
+        probe.operation = OSVGPU_ESCAPE_VA_REMAP_PROBE;
+        probe.status = 0x103u; /* STATUS_PENDING */
+        probe.gpu_va = address;
+        args.adapter = open_args.adapter;
+        args.flags = OSVGPU_KMT_ESCAPE_HARDWARE_ACCESS;
+        args.private_data = &probe;
+        args.private_data_size = sizeof(probe);
+        status = escape(&args);
+        close_args.adapter = open_args.adapter;
+        (void)close_adapter(&close_args);
+        if (status < 0)
+            continue;
+        const int passed = !probe.status && probe.stages == OSVGPU_VA_PROBE_ALL;
+        wprintf(L"VA remap probe %ls: va=0x%llx status=0x%08x stages=0x%03x host_result=0x%08x refused_function=%u\n"
+                L"  reserved_va=0x%llx mapped_va=0x%llx read A=0x%08x B=0x%08x A=0x%08x\n",
+                passed ? L"PASS" : L"FAIL", (unsigned long long)probe.gpu_va,
+                probe.status, probe.stages, probe.host_result, probe.refused_function,
+                (unsigned long long)probe.reserved_va, (unsigned long long)probe.mapped_va,
+                probe.read_word[0], probe.read_word[1], probe.read_word[2]);
+        return passed ? 0 : 5;
+    }
+    fwprintf(stderr, L"No adapter accepted the VA remap escape (test switch not built?).\n");
+    return 4;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     ULONG payload[4] = {
@@ -219,6 +277,14 @@ int wmain(int argc, wchar_t **argv)
     ULONG repeat_count = 1;
     BOOL graphics_init = FALSE;
 
+    if (argc == 3 && wcscmp(argv[1], L"--va-remap") == 0) {
+        gdi32 = LoadLibraryW(L"gdi32.dll");
+        if (gdi32 == NULL)
+            return 2;
+        index = (DWORD)osvgpu_va_remap(gdi32, _wcstoui64(argv[2], NULL, 0));
+        FreeLibrary(gdi32);
+        return (int)index;
+    }
     if (argc == 2 && wcscmp(argv[1], L"--graphics-init") == 0) {
         graphics_init = TRUE;
     } else if (argc == 3 && wcscmp(argv[1], L"--repeat") == 0) {
@@ -231,7 +297,7 @@ int wmain(int argc, wchar_t **argv)
         for (index = 0; index < 4; ++index)
             payload[index] = wcstoul(argv[index + 1], NULL, 0);
     } else if (argc != 1) {
-        fwprintf(stderr, L"usage: osvgpu-copy-escape.exe [word0 word1 word2 word3] | --repeat count | --graphics-init\n");
+        fwprintf(stderr, L"usage: osvgpu-copy-escape.exe [word0 word1 word2 word3] | --repeat count | --graphics-init | --va-remap address\n");
         return 1;
     }
 

@@ -3656,6 +3656,7 @@ static NTSTATUS osvgpu_wddm_probe_nvenc_channel(osvgpu_wddm_adapter *adapter)
 }
 
 static NTSTATUS osvgpu_wddm_run_copy_locked(osvgpu_wddm_adapter *adapter,
+                                     ULONGLONG source_va,
                                      const VOID *expected, VOID *actual_output,
                                      ULONG bytes)
 {
@@ -3688,8 +3689,13 @@ static NTSTATUS osvgpu_wddm_run_copy_locked(osvgpu_wddm_adapter *adapter,
         return STATUS_DEVICE_BUSY;
 
     RtlZeroMemory(adapter->destination_page, PAGE_SIZE);
-    RtlCopyMemory(adapter->system_memory_page, expected, bytes);
-    if (osvgpu_encode_ce_dma_copy(dma, gp, adapter->system_gpu_va,
+    /* A copy from another address must not be able to pass by reading the
+     * system page: give that page bytes the caller does not expect. */
+    if (source_va == adapter->system_gpu_va)
+        RtlCopyMemory(adapter->system_memory_page, expected, bytes);
+    else
+        RtlFillMemory(adapter->system_memory_page, PAGE_SIZE, 0xee);
+    if (osvgpu_encode_ce_dma_copy(dma, gp, source_va,
                                   adapter->destination_gpu_va,
                                   bytes,
                                   OSVGPU_CE_DMA_SEMA_C) != OSVGPU_OK)
@@ -3747,7 +3753,8 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
 {
     if (InterlockedCompareExchange(&adapter->ce_busy, 1, 0) != 0)
         return STATUS_DEVICE_BUSY;
-    const NTSTATUS status = osvgpu_wddm_run_copy_locked(adapter, expected, output, bytes);
+    const NTSTATUS status = osvgpu_wddm_run_copy_locked(adapter,
+        adapter->system_gpu_va, expected, output, bytes);
     InterlockedExchange(&adapter->ce_busy, 0);
     return status;
 }
@@ -6959,6 +6966,230 @@ done:
     return status;
 }
 
+#if OSVGPU_INTERNAL_VA_REMAP_PROBE
+#define OSVGPU_VA_PROBE_BYTES    0x10000u
+
+static ULONG osvgpu_wddm_reserve_resource_handle(
+    osvgpu_wddm_resource_handles *handles);
+static VOID osvgpu_wddm_release_resource_handle(
+    osvgpu_wddm_resource_handles *handles, ULONG suffix);
+
+/* One RPC of the probe; keeps the host's function and result when refused. */
+static NTSTATUS osvgpu_wddm_va_probe_rpc(osvgpu_wddm_adapter *adapter,
+    int encoded, ULONG function, ULONG length, ULONG sequence,
+    osvgpu_escape_va_remap *report)
+{
+    if (encoded != OSVGPU_OK)
+        return STATUS_DATA_ERROR;
+    KeMemoryBarrier();
+    const NTSTATUS status = osvgpu_wddm_rpc_exchange(adapter, function, length,
+                                                     sequence);
+    if (status == STATUS_UNSUCCESSFUL && !report->host_result) {
+        report->host_result = *(volatile ULONG *)((PUCHAR)adapter->message_page + 16);
+        report->refused_function = function;
+    }
+    return status;
+}
+
+static NTSTATUS osvgpu_wddm_va_probe_map(osvgpu_wddm_adapter *adapter,
+    ULONG virtual_handle, ULONG memory, ULONGLONG address,
+    osvgpu_escape_va_remap *report)
+{
+    const osvgpu_map_dma map = {
+        .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
+        .h_dma = virtual_handle, .h_memory = memory,
+        .length = PAGE_SIZE, .flags = OSVGPU_MAP_DMA_FLAGS,
+        .dma_offset = address,
+    };
+    const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+    const NTSTATUS status = osvgpu_wddm_va_probe_rpc(adapter,
+        osvgpu_encode_map_dma_page(adapter->message_page, PAGE_SIZE, &map, sequence),
+        OSVGPU_FN_MAP_MEMORY_DMA, OSVGPU_MAP_DMA_MESSAGE, sequence, report);
+    if (!NT_SUCCESS(status))
+        return status;
+    report->mapped_va = *(volatile ULONGLONG *)((PUCHAR)adapter->message_page +
+        OSVGPU_RPC_HEADER_BYTES + 0x28);
+    return report->mapped_va == address ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+static NTSTATUS osvgpu_wddm_va_probe_unmap(osvgpu_wddm_adapter *adapter,
+    ULONG virtual_handle, ULONG memory, ULONGLONG address,
+    osvgpu_escape_va_remap *report)
+{
+    const struct osvgpu_unmap_dma unmap = {
+        .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
+        .h_dma = virtual_handle, .h_memory = memory,
+        .dma_offset = address,
+    };
+    const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+    return osvgpu_wddm_va_probe_rpc(adapter,
+        osvgpu_encode_unmap_dma(adapter->message_page, PAGE_SIZE, &unmap, sequence),
+        OSVGPU_FN_UNMAP_MEMORY_DMA, OSVGPU_UNMAP_DMA_MESSAGE, sequence, report);
+}
+
+/* Copy one page from `address` and require it to equal `expected`. */
+static NTSTATUS osvgpu_wddm_va_probe_read(osvgpu_wddm_adapter *adapter,
+    ULONGLONG address, const VOID *expected, PVOID output, uint32_t *word)
+{
+    if (InterlockedCompareExchange(&adapter->ce_busy, 1, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+    RtlZeroMemory(output, PAGE_SIZE);
+    const NTSTATUS status = osvgpu_wddm_run_copy_locked(adapter, address,
+        expected, output, PAGE_SIZE);
+    *word = ((volatile ULONG *)adapter->destination_page)[1];
+    InterlockedExchange(&adapter->ce_busy, 0);
+    return status;
+}
+
+/* Runs under escape_mutex. Every address the GPU reads is mapped at the time. */
+static NTSTATUS osvgpu_wddm_va_probe_locked(osvgpu_wddm_adapter *adapter,
+    osvgpu_escape_va_remap *report)
+{
+    ULONG ids[2] = {0, 0}, handles[2] = {0, 0}, virtual_handle = 0;
+    PVOID pages[2] = {NULL, NULL}, output = NULL;
+    ULONG registered = 0, mapped = 0, i, w;
+    BOOLEAN reserved = FALSE, keep_pages = FALSE;
+    const ULONGLONG at = report->gpu_va + OSVGPU_VA_PROBE_MAP_OFFSET;
+    NTSTATUS status = STATUS_SUCCESS, cleanup;
+    ULONG sequence;
+
+    output = osvgpu_wddm_alloc_page();
+    for (i = 0; i < 2; ++i)
+        pages[i] = osvgpu_wddm_alloc_page();
+    if (!output || !pages[0] || !pages[1]) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
+    /* Handles come from the resource allocator, like every allocation's. */
+    for (i = 0; i < 2; ++i) {
+        ids[i] = osvgpu_wddm_reserve_resource_handle(&adapter->resource_handles);
+        if (!ids[i]) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+        handles[i] = 0xc1d30000u | ids[i];
+    }
+    virtual_handle = 0xc1d90000u | ids[0];
+    for (w = 0; w < PAGE_SIZE / sizeof(ULONG); ++w) {
+        ((ULONG *)pages[0])[w] = 0xa11a0000u | w;
+        ((ULONG *)pages[1])[w] = 0xb22b0000u | w;
+    }
+    for (i = 0; i < 2; ++i) {
+        const osvgpu_alloc_memory memory = {
+            .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
+            .h_memory = handles[i], .h_class = OSVGPU_NV01_MEMORY_SYSTEM,
+            .length = OSVGPU_PAGE_BYTES, .page_count = 1,
+            .page_pfn = (uint64_t)MmGetPhysicalAddress(pages[i]).QuadPart >> PAGE_SHIFT,
+        };
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_va_probe_rpc(adapter,
+            osvgpu_encode_alloc_memory(adapter->message_page, PAGE_SIZE, &memory, sequence),
+            OSVGPU_FN_ALLOC_MEMORY, OSVGPU_ALLOC_MEMORY_MESSAGE, sequence, report);
+        if (!NT_SUCCESS(status))
+            goto done;
+        ++registered;
+    }
+    report->stages |= OSVGPU_VA_PROBE_MEMORY;
+
+    {
+        const osvgpu_alloc_virtmem memory = {
+            .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
+            .h_vaspace = OSVGPU_VAS_H_OBJECT, .h_memory = virtual_handle,
+            .flags = OSVGPU_VIRT_FLAGS | OSVGPU_VIRT_FIXED_ADDRESS,
+            .attr = OSVGPU_VIRT_ATTR, .size = OSVGPU_VA_PROBE_BYTES,
+        };
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_va_probe_rpc(adapter,
+            osvgpu_encode_alloc_virtmem_fixed(adapter->message_page, PAGE_SIZE,
+                &memory, report->gpu_va, sequence),
+            OSVGPU_FN_ALLOC_VIRTMEM, OSVGPU_VIRTMEM_MESSAGE, sequence, report);
+        if (!NT_SUCCESS(status))
+            goto done;
+        reserved = TRUE;
+        report->reserved_va = *(volatile ULONGLONG *)((PUCHAR)adapter->message_page +
+            OSVGPU_RPC_HEADER_BYTES + 0x40);
+        if (report->reserved_va != report->gpu_va) {
+            status = STATUS_CONFLICTING_ADDRESSES;
+            goto done;
+        }
+        report->stages |= OSVGPU_VA_PROBE_RESERVED;
+    }
+
+#define OSVGPU_VA_PROBE_STEP(call, bit) do { \
+        status = (call); \
+        if (!NT_SUCCESS(status)) goto done; \
+        report->stages |= (bit); \
+    } while (0)
+    OSVGPU_VA_PROBE_STEP(osvgpu_wddm_va_probe_map(adapter, virtual_handle, handles[0], at, report),
+        OSVGPU_VA_PROBE_MAP_A);
+    mapped = handles[0];
+    OSVGPU_VA_PROBE_STEP(osvgpu_wddm_va_probe_read(adapter, at, pages[0], output,
+        &report->read_word[0]), OSVGPU_VA_PROBE_READ_A);
+    OSVGPU_VA_PROBE_STEP(osvgpu_wddm_va_probe_unmap(adapter, virtual_handle, handles[0], at, report),
+        OSVGPU_VA_PROBE_UNMAP_A);
+    mapped = 0;
+    OSVGPU_VA_PROBE_STEP(osvgpu_wddm_va_probe_map(adapter, virtual_handle, handles[1], at, report),
+        OSVGPU_VA_PROBE_MAP_B);
+    mapped = handles[1];
+    OSVGPU_VA_PROBE_STEP(osvgpu_wddm_va_probe_read(adapter, at, pages[1], output,
+        &report->read_word[1]), OSVGPU_VA_PROBE_READ_B);
+    OSVGPU_VA_PROBE_STEP(osvgpu_wddm_va_probe_unmap(adapter, virtual_handle, handles[1], at, report),
+        OSVGPU_VA_PROBE_UNMAP_B);
+    mapped = 0;
+    status = osvgpu_wddm_va_probe_map(adapter, virtual_handle, handles[0], at, report);
+    if (!NT_SUCCESS(status))
+        goto done;
+    mapped = handles[0];
+    OSVGPU_VA_PROBE_STEP(osvgpu_wddm_va_probe_read(adapter, at, pages[0], output,
+        &report->read_word[2]), OSVGPU_VA_PROBE_READ_A2);
+#undef OSVGPU_VA_PROBE_STEP
+
+done:
+    /* Release in reverse order. An unacknowledged release keeps the pages:
+     * the host may still hold them. */
+    cleanup = STATUS_SUCCESS;
+    if (mapped)
+        cleanup = osvgpu_wddm_va_probe_unmap(adapter, virtual_handle, mapped, at, report);
+    if (NT_SUCCESS(cleanup) && reserved)
+        cleanup = osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u, virtual_handle);
+    for (i = 0; NT_SUCCESS(cleanup) && i < registered; ++i)
+        cleanup = osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u, handles[i]);
+    if (!NT_SUCCESS(cleanup))
+        keep_pages = TRUE;
+    else if (NT_SUCCESS(status))
+        report->stages |= OSVGPU_VA_PROBE_RELEASED;
+    /* Like the pages, a handle goes back only once the host holds nothing. */
+    if (!keep_pages)
+        for (i = 0; i < 2; ++i) {
+            if (pages[i]) MmFreeContiguousMemory(pages[i]);
+            if (ids[i]) osvgpu_wddm_release_resource_handle(&adapter->resource_handles, ids[i]);
+        }
+    if (output) MmFreeContiguousMemory(output);
+    return NT_SUCCESS(status) ? cleanup : status;
+}
+
+static NTSTATUS osvgpu_wddm_va_remap_probe(osvgpu_wddm_adapter *adapter,
+    IN_CONST_PDXGKARG_ESCAPE escape)
+{
+    osvgpu_escape_va_remap *report = (osvgpu_escape_va_remap *)escape->pPrivateDriverData;
+
+    if (escape->PrivateDriverDataSize != sizeof(*report) ||
+        (report->gpu_va & (OSVGPU_VA_PROBE_BYTES - 1u)) ||
+        report->gpu_va < 0x200000000ull || report->gpu_va >= (1ull << 48))
+        return STATUS_INVALID_PARAMETER;
+    if (adapter->rpc_poisoned || !adapter->message_page || adapter->ce_stage != 10)
+        return STATUS_DEVICE_NOT_READY;
+    report->reserved_va = report->mapped_va = 0;
+    report->stages = report->host_result = report->refused_function = 0;
+    report->read_word[0] = report->read_word[1] = report->read_word[2] = 0;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    const NTSTATUS status = osvgpu_wddm_va_probe_locked(adapter, report);
+    ExReleaseFastMutex(&adapter->escape_mutex);
+    report->status = (ULONG)status;
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_escape(
     IN_CONST_HANDLE adapter_handle, IN_CONST_PDXGKARG_ESCAPE escape)
 {
@@ -6984,6 +7215,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
         packet16->version != OSVGPU_ESCAPE_VERSION)
         return STATUS_INVALID_PARAMETER;
     operation = packet16->operation;
+#if OSVGPU_INTERNAL_VA_REMAP_PROBE
+    if (operation == OSVGPU_ESCAPE_VA_REMAP_PROBE)
+        return osvgpu_wddm_va_remap_probe(adapter, escape);
+#endif
     if (operation == OSVGPU_ESCAPE_BIND_COMPUTE_PROCESS)
         return osvgpu_wddm_bind_compute_process(adapter, escape, packet16);
     if (operation >= OSVGPU_ESCAPE_NVENC_INFO && operation <= OSVGPU_ESCAPE_NVENC_RESET)
