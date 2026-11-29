@@ -4057,10 +4057,12 @@ static void APIENTRY osvgpu_check_multisample(
     }
     *quality_levels = sample_count == 1 ? 1 : 0;
     device->last_error = S_OK;
-    if (sample_count == 4 && format == DXGI_FORMAT_D24_UNORM_S8_UINT)
-        *quality_levels = 1;
+    /* 4x is a qualification-only profile. The runtime checks the answers while
+     * it creates a device: 4x for D24S8 alone, without a 4x colour format,
+     * fails every D3D hardware device with DXGI_ERROR_DRIVER_INTERNAL_ERROR. */
     if (sample_count == 4 && device->qualify_rgba8_4x &&
-        (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+        (format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+         format == DXGI_FORMAT_R8G8B8A8_UNORM ||
          format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         *quality_levels = 1;
 }

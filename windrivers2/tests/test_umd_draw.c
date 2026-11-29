@@ -4234,14 +4234,21 @@ int main(int argc, char **argv)
     assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
     query_table.pfnCheckFormatSupport(h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &support);
     assert(!(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET));
-    query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_D24_UNORM_S8_UINT,4,&quality);
-    assert(quality==1);
+    /* An ordinary device reports no 4x format at all, depth included. */
+    for(UINT format=1;format<=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;format++){
+        quality=UINT_MAX;
+        query_table.pfnCheckMultisampleQualityLevels(h,(DXGI_FORMAT)format,4,&quality);
+        assert(quality==0);
+    }
+    device.last_error=S_OK;
     query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_D32_FLOAT,4,&quality);
     assert(quality==0);
     query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,4,&quality);
     assert(quality==0);
     device.qualify_rgba8_4x=TRUE;
     query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,4,&quality);
+    assert(quality==1);
+    query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_D24_UNORM_S8_UINT,4,&quality);
     assert(quality==1);
     query_table.pfnCheckFormatSupport(h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &support);
     assert(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET);
