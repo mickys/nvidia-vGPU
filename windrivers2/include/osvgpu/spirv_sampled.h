@@ -79,6 +79,15 @@ static inline osvgpu_spirv_sample_format osvgpu_spirv_integer_sample_format(uint
     }
 }
 
+static inline osvgpu_spirv_sample_format osvgpu_spirv_packed_float_sample_format(uint32_t selector)
+{
+    switch (selector - OSVGPU_SPIRV_TYPED_SAMPLE_BASE) {
+    case 122: return (osvgpu_spirv_sample_format){0x78d7ffa1u, 4, 0}; /* VK_FORMAT_B10G11R11_UFLOAT_PACK32 */
+    case 123: return (osvgpu_spirv_sample_format){0x78d7ffa0u, 4, 0}; /* VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 */
+    default: return (osvgpu_spirv_sample_format){0, 0, 0};
+    }
+}
+
 /* The per-stage sampled image and sampler limits the ICD reports (Vulkan 1.0's
  * required minimums); a draw can use all of them. */
 #define OSVGPU_SPIRV_SAMPLED_TEXTURES 16u

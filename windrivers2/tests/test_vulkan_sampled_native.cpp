@@ -72,6 +72,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -126,6 +127,8 @@ enum Format {
     R32G32_SINT = VK_FORMAT_R32G32_SINT,
     R32G32B32A32_UINT = VK_FORMAT_R32G32B32A32_UINT,
     R32G32B32A32_SINT = VK_FORMAT_R32G32B32A32_SINT,
+    RGB11F = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+    RGB9E5 = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
     R16F = VK_FORMAT_R16_SFLOAT,
     R16G16F = VK_FORMAT_R16G16_SFLOAT,
     R16G16B16A16F = VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -163,6 +166,8 @@ static TexelModel texel_model(Format format)
     case R32G32_SINT: return {{32,32,0,0}, {0,32,0,0}, 8, false, false, 0, true, true};
     case R32G32B32A32_UINT: return {{32,32,32,32}, {0,32,64,96}, 16, false, false, 0, true, false};
     case R32G32B32A32_SINT: return {{32,32,32,32}, {0,32,64,96}, 16, false, false, 0, true, true};
+    case RGB11F: return {{11,11,10,0}, {0,11,22,0}, 4, false, false};
+    case RGB9E5: return {{9,9,9,0}, {0,9,18,0}, 4, false, false};
     case R16F: return {{}, {}, 2, false, false, 1};
     case R16G16F: return {{}, {}, 4, false, false, 2};
     case R16G16B16A16F: return {{}, {}, 8, false, false, 4};
@@ -274,6 +279,20 @@ static void texel(const TexelSource &source, const SamplerModel &sampler, long x
         const unsigned mask = (1u << model.bits[ch]) - 1;
         const unsigned value = (word >> model.shift[ch]) & mask;
         float decoded = static_cast<float>(value) / mask;
+        if (source.format == RGB9E5) {
+            decoded = std::ldexp(static_cast<float>(value), static_cast<int>(word >> 27) - 24);
+        } else if (source.format == RGB11F) {
+            const unsigned fraction_bits = model.bits[ch] - 5;
+            const unsigned leading = 1u << fraction_bits;
+            const unsigned fraction = value & (leading - 1);
+            const int exponent = value >> fraction_bits;
+            if (exponent == 31)
+                decoded = fraction ? std::numeric_limits<float>::quiet_NaN() :
+                    std::numeric_limits<float>::infinity();
+            else
+                decoded = std::ldexp(static_cast<float>(fraction + (exponent ? leading : 0)),
+                    (exponent ? exponent - 15 : -14) - static_cast<int>(fraction_bits));
+        }
         if (replicate_rgb565 && source.format == RGB565) {
             const unsigned bits = model.bits[ch];
             decoded = static_cast<float>((value << (8 - bits)) | (value >> (2 * bits - 8))) /
@@ -451,6 +470,7 @@ static bool expanded_profile;
 static bool float_profile;
 static bool float_off_profile;
 static bool integer_profile, integer_off_profile;
+static bool packed_float_profile, packed_float_off_profile;
 
 #ifdef OSVGPU_SAMPLED_FIXTURE
 extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
@@ -502,10 +522,12 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         info->features3 |= OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED;
         info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT;
     }
-    if (float_profile || integer_profile || integer_off_profile)
+    if (float_profile || integer_profile || integer_off_profile || packed_float_profile || packed_float_off_profile)
         info->features3 |= OSVGPU_UMD_FEATURE3_FLOAT_SAMPLED;
-    if (integer_profile)
+    if (integer_profile || packed_float_profile || packed_float_off_profile)
         info->features3 |= OSVGPU_UMD_FEATURE3_INTEGER_SAMPLED;
+    if (packed_float_profile)
+        info->features3 |= OSVGPU_UMD_FEATURE3_PACKED_FLOAT_SAMPLED;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -1168,11 +1190,21 @@ static std::vector<uint8_t> texel_rows(Format format, uint32_t width, uint32_t h
                 continue;
             }
             uint32_t word = 0;
+            if (format == RGB9E5)
+                word = (12u + (x + 3 * y + scale) % 4) << 27;
             for (unsigned ch = 0; ch < 4; ++ch) {
                 if (!model.bits[ch]) continue;
                 const unsigned mask = (1u << model.bits[ch]) - 1;
-                const uint32_t value = model.snorm ? uint32_t(int(rgba[ch]) - 85) & mask :
+                uint32_t value = model.snorm ? uint32_t(int(rgba[ch]) - 85) & mask :
                     (rgba[ch] * mask + 127u) / 255u;
+                if (format == RGB9E5)
+                    value = (283u * rgba[ch] + 13u * ch) & mask;
+                else if (format == RGB11F) {
+                    const unsigned fraction_bits = model.bits[ch] - 5;
+                    const unsigned exponent = 11u + (x + 3 * y + ch + scale) % 4;
+                    value = (exponent << fraction_bits) |
+                        (rgba[ch] & ((1u << fraction_bits) - 1));
+                }
                 word |= value << model.shift[ch];
             }
             std::memcpy(p, &word, model.bytes);
@@ -2401,7 +2433,8 @@ static void test_optimal_upload(Scene &scene)
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
         (expanded_profile ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     shader_semantics(1);
-    const std::vector<Format> formats = integer_profile ?
+    const std::vector<Format> formats = packed_float_profile ? std::vector<Format>{RGB11F, RGB9E5} :
+        integer_profile ?
         std::vector<Format>{R8_UINT, R8_SINT, R8G8_UINT, R8G8_SINT,
             R8G8B8A8_UINT, R8G8B8A8_SINT, A8B8G8R8_UINT_PACK32, A8B8G8R8_SINT_PACK32,
             A2B10G10R10_UINT_PACK32, R16_UINT, R16_SINT, R16G16_UINT,
@@ -3872,10 +3905,14 @@ int main(int argc, char **argv)
     integer_profile = only && !std::strcmp(only, "integer-upload");
     integer_off_profile = only && (!std::strcmp(only, "integer-bit-clear-formats") ||
         !std::strcmp(only, "float-bit-set-formats"));
-    expanded_profile = integer_profile || integer_off_profile || float_profile || float_off_profile ||
+    packed_float_profile = only && !std::strcmp(only, "packed-float-upload");
+    packed_float_off_profile = only && (!std::strcmp(only, "packed-float-bit-clear-formats") ||
+        !std::strcmp(only, "integer-bit-set-formats"));
+    expanded_profile = packed_float_profile || packed_float_off_profile ||
+        integer_profile || integer_off_profile || float_profile || float_off_profile ||
         (only && !std::strcmp(only, "expanded-bit-set-formats")) ||
         (only && !std::strcmp(only, "expanded-upload"));
-    const bool format_table = integer_off_profile || float_off_profile ||
+    const bool format_table = packed_float_off_profile || integer_off_profile || float_off_profile ||
         (only && (!std::strcmp(only, "bit-clear-formats") ||
             !std::strcmp(only, "expanded-bit-set-formats")));
     optimal_profile = expanded_profile || format_table || (only && !std::strcmp(only, "optimal-upload"));

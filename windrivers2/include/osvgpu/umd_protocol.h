@@ -300,6 +300,7 @@ _Static_assert(sizeof(osvgpu_umd_resource_desc) == 56,
 #define OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED 0x00040000u
 #define OSVGPU_UMD_FEATURE3_FLOAT_SAMPLED 0x00080000u
 #define OSVGPU_UMD_FEATURE3_INTEGER_SAMPLED 0x00200000u
+#define OSVGPU_UMD_FEATURE3_PACKED_FLOAT_SAMPLED 0x00400000u
 
 typedef struct osvgpu_umd_adapter_info {
     uint32_t magic;

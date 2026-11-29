@@ -2149,7 +2149,7 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
         return OSVGPU_DRAW_INVALID;
     if (t->source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
 #if OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED || OSVGPU_INTERNAL_VULKAN_FLOAT_SAMPLED || \
-    OSVGPU_INTERNAL_VULKAN_INTEGER_SAMPLED
+    OSVGPU_INTERNAL_VULKAN_INTEGER_SAMPLED || OSVGPU_INTERNAL_VULKAN_PACKED_FLOAT_SAMPLED
         osvgpu_spirv_sample_format typed = {0};
 #if OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED
         typed = osvgpu_spirv_expanded_sample_format(t->format);
@@ -2161,6 +2161,10 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
 #if OSVGPU_INTERNAL_VULKAN_INTEGER_SAMPLED
         if (!typed.texel_bytes)
             typed = osvgpu_spirv_integer_sample_format(t->format);
+#endif
+#if OSVGPU_INTERNAL_VULKAN_PACKED_FLOAT_SAMPLED
+        if (!typed.texel_bytes)
+            typed = osvgpu_spirv_packed_float_sample_format(t->format);
 #endif
         if (typed.texel_bytes) {
             struct osvgpu_mip_layout layout;
