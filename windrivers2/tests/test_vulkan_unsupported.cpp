@@ -437,6 +437,11 @@ static void run_path(const Path &path)
             instance_enabled.push_back(extension.name);
     }
 
+    // The advertised device extensions are enabled together below;
+    // VK_EXT_debug_marker depends on this instance extension.
+    if (listed(instance_list, VK_EXT_DEBUG_REPORT_EXTENSION_NAME))
+        instance_enabled.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
+
     // Unadvertised instance extensions, providers included, are refused. A plain
     // instance with the advertised ones is the control, created below.
     std::vector<Refusal> refusals(extension_total, Refusal::none);

@@ -1217,6 +1217,9 @@ int main(int argc, char **argv)
     std::vector<const char *> instance_extensions;
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instance_extensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+    // The test also enables every advertised device extension; VK_EXT_debug_marker
+    // depends on this instance extension.
+    instance_extensions.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
     PFN_vkGetInstanceProcAddr driver_gipa = nullptr; // the ICD's own lookup
 #ifdef OSVGPU_WDDM_FIXTURE
     (void)argv;

@@ -40,6 +40,9 @@ static bool private_data_slot_listed(VkDevice device, VkPrivateDataSlot slot)
 static void private_data_forget(VkDevice device, VkObjectType type, uint64_t handle)
 {
     if (!device || !handle) return;
+    // Every path that retires a handle calls this one, so the handle's debug
+    // marker name and tags go here too.
+    debug_marker_forget_object(device, type, handle);
     AcquireSRWLockExclusive(&device->private_data_lock);
     for (auto *slot = device->private_data_slots; slot; slot = slot->next) {
         if (auto *entry = private_data_find(slot, type, handle)) {
