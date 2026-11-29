@@ -1,3 +1,7 @@
+## Vulkan · Build: one Makefile fragment per native test target
+
+Code commit `23f7fa84`. Build infrastructure only; no checklist row changes. The Makefile now optionally includes the sorted fragments windrivers2/mk/tests/*.mk, so each native test target can live in its own fragment instead of being inserted at shared positions in the Makefile; mk/tests/README.md keeps shared switches in the parent Makefile and tells target-discovery scripts to scan the fragments. With no fragments present, make's rule and variable database and a forced dry run of all 300 targets are identical to before. See evidence.html#build-mk-tests-include-23f7fa84.
+
 ## Vulkan · maxUniformBufferRange native (c04)
 
 Code commit `bab1ec47`. Uniform buffers now reach the shader through a staged copy that honours the full reported range. Independent review approved a native pass for VkPhysicalDeviceLimits.maxUniformBufferRange on signed trial driver 2026.11.28.14022 on round child c04: the first and last values of a 65,536-byte range at offset 256 of a 131,072-byte buffer were read by the shader. The row rises from unassessed to native pass. See evidence.html#vulkan-uniform-buffer-range-native-bab1ec47.
