@@ -59,6 +59,7 @@ namespace fake {
 static bool raster_bit = true;
 static bool uniform_bit = true;
 static bool occlusion_bit;
+static bool d24s8_bit; // Depth draws plus the D24S8 stencil packet (features3 bit 6).
 static unsigned reports;
 static bool output_bit = false; // tests/test_vulkan_output_state.cpp sets it.
 struct allocation { bool live; osvgpu_umd_resource_desc desc; void *backing; };
@@ -101,7 +102,12 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         (uniform_bit ? OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM : 0u) |
         (occlusion_bit ? OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION : 0u) |
         (raster_bit ? OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE : 0u) |
-        (output_bit ? OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE : 0u);
+        (output_bit ? OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE : 0u) |
+        // With instancing offered, only the D24S8 rule refuses an instance-rate pipeline.
+        (d24s8_bit ? OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT |
+            OSVGPU_UMD_FEATURE2_D16_READBACK | OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING |
+            OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING : 0u);
+    info->features3 = d24s8_bit ? OSVGPU_UMD_FEATURE3_D24S8 : 0u;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -681,6 +687,8 @@ struct pipeline_state {
     VkBool32 primitive_restart = VK_FALSE;
     const void *raster_next = nullptr;
     const void *viewport_next = nullptr;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkVertexInputRate rate = VK_VERTEX_INPUT_RATE_VERTEX;
 };
 
 static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
@@ -694,7 +702,7 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment_shader;
     stages[1].pName = "shade";
-    const VkVertexInputBindingDescription binding{0, state.stride, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputBindingDescription binding{0, state.stride, state.rate};
     const VkVertexInputAttributeDescription attribute{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
     VkPipelineVertexInputStateCreateInfo input{
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -728,7 +736,7 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     raster.frontFace = state.face;
     VkPipelineMultisampleStateCreateInfo samples{
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    samples.rasterizationSamples = state.samples;
     VkPipelineColorBlendAttachmentState blend_attachment{};
     blend_attachment.colorWriteMask = 15;
     VkPipelineColorBlendStateCreateInfo blend{
@@ -2405,6 +2413,421 @@ static void occlusion_fixture()
 }
 #endif
 
+#ifdef OSVGPU_WDDM_FIXTURE
+// Command 48 carries one non-instanced triangle. A D24S8 pass refuses an
+// instance-rate pipeline at creation, and an instance count above one or a
+// non-zero first instance at recording; the same pipeline and plain draws pass.
+static void d24s8_refusal_fixture()
+{
+    current_case = "d24s8-instanced-refusal";
+    constexpr auto format = VK_FORMAT_D24_UNORM_S8_UINT;
+    VkFormatProperties properties{};
+    p_vkGetPhysicalDeviceFormatProperties(physical, format, &properties);
+    NEED(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    NEED(make_device(false, -1) == VK_SUCCESS);
+    load_device_functions();
+    create_resources();
+    p_vkDestroyFramebuffer(device, framebuffer, nullptr);
+    p_vkDestroyRenderPass(device, pass, nullptr);
+    VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = format;
+    image_info.extent = {extent, extent, 1};
+    image_info.mipLevels = image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    VkImage depth;
+    NEED(p_vkCreateImage(device, &image_info, nullptr, &depth) == VK_SUCCESS);
+    VkMemoryRequirements requirements{};
+    p_vkGetImageMemoryRequirements(device, depth, &requirements);
+    auto depth_memory = allocate(requirements);
+    NEED(p_vkBindImageMemory(device, depth, depth_memory, 0) == VK_SUCCESS);
+    VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = depth;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = format;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    VkImageView depth_view;
+    NEED(p_vkCreateImageView(device, &view_info, nullptr, &depth_view) == VK_SUCCESS);
+    const VkAttachmentDescription attachments[] = {
+        {0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+            VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
+        {0, format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+            VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+    };
+    const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color;
+    subpass.pDepthStencilAttachment = &depth_ref;
+    const VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0,
+        2, attachments, 1, &subpass, 0, nullptr};
+    NEED(p_vkCreateRenderPass(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
+    const VkImageView views[] = {view, depth_view};
+    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        nullptr, 0, pass, 2, views, extent, extent, 1};
+    NEED(p_vkCreateFramebuffer(device, &framebuffer_info, nullptr, &framebuffer) == VK_SUCCESS);
+
+    VkPipelineDepthStencilStateCreateInfo stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    stencil.depthTestEnable = stencil.depthWriteEnable = stencil.stencilTestEnable = VK_TRUE;
+    stencil.depthCompareOp = VK_COMPARE_OP_LESS;
+    stencil.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+        VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 1};
+    stencil.back = stencil.front;
+    pipeline_state state{};
+    state.depth_stencil = &stencil;
+    VkPipeline instanced = VK_NULL_HANDLE;
+    state.rate = VK_VERTEX_INPUT_RATE_INSTANCE;
+    CHECK(make_pipeline(state, instanced) == VK_ERROR_FEATURE_NOT_PRESENT);
+    state.rate = VK_VERTEX_INPUT_RATE_VERTEX;
+    const auto pipeline = need_pipeline(state);
+    auto record = [&](uint32_t instances, uint32_t first_instance) {
+        NEED(p_vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        NEED(p_vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        VkClearValue clears[2]{};
+        clears[1].depthStencil = {1.0f, 0};
+        const VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+            pass, framebuffer, full_scissor, 2, clears};
+        p_vkCmdBeginRenderPass(command, &render, VK_SUBPASS_CONTENTS_INLINE);
+        bind(pipeline);
+        vertices_at(0);
+        p_vkCmdDraw(command, 3, instances, 0, first_instance);
+        p_vkCmdEndRenderPass(command);
+        return p_vkEndCommandBuffer(command);
+    };
+    CHECK(record(1, 0) == VK_SUCCESS);   // control: one non-instanced triangle
+    CHECK(record(2, 0) != VK_SUCCESS);   // instance count above one
+    CHECK(record(1, 1) != VK_SUCCESS);   // non-zero first instance
+    CHECK(record(1, 0) == VK_SUCCESS);   // the buffer records again after a refusal
+    std::printf("case d24s8-instanced-refusal done\n");
+    ++cases_run;
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    destroy_resources();
+    p_vkDestroyImageView(device, depth_view, nullptr);
+    p_vkDestroyImage(device, depth, nullptr);
+    p_vkFreeMemory(device, depth_memory, nullptr);
+    p_vkDestroyDevice(device, nullptr);
+}
+#endif
+
+#ifndef OSVGPU_WDDM_FIXTURE
+static void d24s8_native(bool multisample = false)
+{
+    current_case = multisample ? "d24s8-msaa-paired" : "d24s8-dynamic-stencil";
+    const auto sample_count = multisample ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+    constexpr auto format = VK_FORMAT_D24_UNORM_S8_UINT;
+    constexpr VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        (multisample ? 0u : VkImageUsageFlags(VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
+    VkFormatProperties format_properties{};
+    p_vkGetPhysicalDeviceFormatProperties(physical, format, &format_properties);
+    NEED((format_properties.optimalTilingFeatures & (VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) ==
+        (VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT));
+    PFN_vkGetPhysicalDeviceImageFormatProperties formats = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    NEED(formats);
+    VkImageFormatProperties supported{};
+    NEED(formats(physical, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0,
+        &supported) == VK_SUCCESS);
+    NEED(supported.maxExtent.width >= extent && supported.maxExtent.height >= extent &&
+        supported.maxArrayLayers >= 1 && supported.maxMipLevels >= 1 &&
+        (supported.sampleCounts & sample_count));
+    VkPhysicalDeviceProperties properties{};
+    p_vkGetPhysicalDeviceProperties(physical, &properties);
+    NEED(properties.limits.maxColorAttachments >= 1 &&
+        (properties.limits.framebufferStencilSampleCounts & sample_count) &&
+        (properties.limits.framebufferDepthSampleCounts & sample_count) &&
+        (properties.limits.framebufferColorSampleCounts & sample_count));
+    std::printf("D24S8 optimalFeatures=%#x samples=%#x stencilFramebufferSamples=%#x\n",
+        format_properties.optimalTilingFeatures, supported.sampleCounts,
+        properties.limits.framebufferStencilSampleCounts);
+    // Every limit and tuple this case relies on, before any resource exists.
+    const VkPhysicalDeviceLimits &limits = properties.limits;
+    NEED(limits.maxViewports >= 1 && extent <= limits.maxViewportDimensions[0] &&
+        extent <= limits.maxViewportDimensions[1] && limits.viewportBoundsRange[0] <= 0 &&
+        float(extent) <= limits.viewportBoundsRange[1]);
+    // One binding, one R32G32B32A32_SFLOAT attribute at offset 0, stride 16.
+    NEED(limits.maxVertexInputBindings >= 1 && limits.maxVertexInputAttributes >= 1 &&
+        limits.maxVertexInputBindingStride >= 16);
+    VkFormatProperties position{};
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &position);
+    NEED(position.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+    NEED(extent <= limits.maxFramebufferWidth && extent <= limits.maxFramebufferHeight &&
+        limits.maxFramebufferLayers >= 1);
+    // Harness (colour image, readback, vertex, index, shared buffers), the
+    // depth image, and the aspect buffer or the 4x colour and resolve images.
+    NEED(limits.maxMemoryAllocationCount >= 9);
+    // The harness colour image: linear RGBA8 attachment and transfer source.
+    VkFormatProperties rgba8{};
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &rgba8);
+    const VkFormatFeatureFlags attachment_source =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    NEED((rgba8.linearTilingFeatures & attachment_source) == attachment_source);
+    VkImageFormatProperties harness{};
+    NEED(formats(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &harness) == VK_SUCCESS);
+    NEED((harness.sampleCounts & VK_SAMPLE_COUNT_1_BIT) && harness.maxExtent.width >= extent &&
+        harness.maxExtent.height >= extent && harness.maxMipLevels >= 1 && harness.maxArrayLayers >= 1);
+    if (multisample) {
+        // 4x optimal colour target (resolve source) and linear resolve destination.
+        NEED((rgba8.optimalTilingFeatures & attachment_source) == attachment_source);
+        const VkFormatFeatureFlags transfer = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        NEED((rgba8.linearTilingFeatures & transfer) == transfer);
+        // make_device enables VK_KHR_maintenance1 for this case, so it must be advertised.
+        const auto extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+        NEED(extensions);
+        uint32_t count = 0;
+        NEED(extensions(physical, nullptr, &count, nullptr) == VK_SUCCESS);
+        std::vector<VkExtensionProperties> listed(count);
+        NEED(extensions(physical, nullptr, &count, listed.data()) == VK_SUCCESS);
+        bool maintenance1 = false;
+        for (const auto &extension : listed)
+            maintenance1 |= !std::strcmp(extension.extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME);
+        NEED(maintenance1);
+    }
+
+    with_maintenance1 = multisample;
+    NEED(make_device(false, -1) == VK_SUCCESS);
+    load_device_functions();
+    create_resources();
+    p_vkDestroyFramebuffer(device, framebuffer, nullptr);
+    p_vkDestroyRenderPass(device, pass, nullptr);
+    PFN_vkCmdSetStencilCompareMask compare_mask;
+    PFN_vkCmdSetStencilWriteMask write_mask;
+    PFN_vkCmdSetStencilReference reference;
+    load_one(compare_mask, "vkCmdSetStencilCompareMask");
+    load_one(write_mask, "vkCmdSetStencilWriteMask");
+    load_one(reference, "vkCmdSetStencilReference");
+
+    VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = format;
+    image_info.extent = {extent, extent, 1};
+    image_info.mipLevels = image_info.arrayLayers = 1;
+    image_info.samples = sample_count;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = usage;
+    VkImage depth;
+    NEED(p_vkCreateImage(device, &image_info, nullptr, &depth) == VK_SUCCESS);
+    VkMemoryRequirements requirements{};
+    p_vkGetImageMemoryRequirements(device, depth, &requirements);
+    auto depth_memory = allocate(requirements);
+    NEED(requirements.size <= supported.maxResourceSize);
+    NEED(p_vkBindImageMemory(device, depth, depth_memory, 0) == VK_SUCCESS);
+    VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = depth;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = format;
+    view_info.subresourceRange = {aspects, 0, 1, 0, 1};
+    VkImageView depth_view;
+    NEED(p_vkCreateImageView(device, &view_info, nullptr, &depth_view) == VK_SUCCESS);
+
+    VkImage color_target = image, resolve_target = VK_NULL_HANDLE;
+    VkImageView color_view = view;
+    VkDeviceMemory color_memory = VK_NULL_HANDLE, resolve_memory = VK_NULL_HANDLE;
+    PFN_vkCmdResolveImage resolve_image = nullptr;
+    if (multisample) {
+        auto make_color = [&](VkSampleCountFlagBits samples, VkImageTiling tiling,
+                VkImageUsageFlags usage, VkDeviceMemory &allocation) {
+            image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+            image_info.samples = samples;
+            image_info.tiling = tiling;
+            image_info.usage = usage;
+            VkImageFormatProperties tuple{};
+            NEED(formats(physical, image_info.format, VK_IMAGE_TYPE_2D, tiling, usage, 0,
+                &tuple) == VK_SUCCESS);
+            NEED((tuple.sampleCounts & samples) && tuple.maxArrayLayers >= 1 &&
+                tuple.maxMipLevels >= 1 && tuple.maxExtent.width >= extent &&
+                tuple.maxExtent.height >= extent);
+            VkImage output;
+            NEED(p_vkCreateImage(device, &image_info, nullptr, &output) == VK_SUCCESS);
+            VkMemoryRequirements memory_requirements{};
+            p_vkGetImageMemoryRequirements(device, output, &memory_requirements);
+            NEED(memory_requirements.size <= tuple.maxResourceSize);
+            allocation = allocate(memory_requirements);
+            NEED(p_vkBindImageMemory(device, output, allocation, 0) == VK_SUCCESS);
+            return output;
+        };
+        color_target = make_color(sample_count, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color_memory);
+        resolve_target = make_color(VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, resolve_memory);
+        view_info.image = color_target;
+        view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        NEED(p_vkCreateImageView(device, &view_info, nullptr, &color_view) == VK_SUCCESS);
+        load_one(resolve_image, "vkCmdResolveImage");
+    }
+
+    const VkAttachmentDescription attachments[] = {
+        {0, VK_FORMAT_R8G8B8A8_UNORM, sample_count, VK_ATTACHMENT_LOAD_OP_CLEAR,
+            VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
+        {0, format, sample_count, VK_ATTACHMENT_LOAD_OP_CLEAR,
+            VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_IMAGE_LAYOUT_UNDEFINED, multisample ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL :
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
+    };
+    const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color;
+    subpass.pDepthStencilAttachment = &depth_ref;
+    const VkSubpassDependency dependency{0, VK_SUBPASS_EXTERNAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, 0};
+    const VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0,
+        2, attachments, 1, &subpass, 1, &dependency};
+    NEED(p_vkCreateRenderPass(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
+    const VkImageView views[] = {color_view, depth_view};
+    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        nullptr, 0, pass, 2, views, extent, extent, 1};
+    NEED(p_vkCreateFramebuffer(device, &framebuffer_info, nullptr, &framebuffer) == VK_SUCCESS);
+
+    VkPipelineDepthStencilStateCreateInfo stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    stencil.depthTestEnable = stencil.depthWriteEnable = stencil.stencilTestEnable = VK_TRUE;
+    stencil.depthCompareOp = VK_COMPARE_OP_LESS;
+    stencil.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+        VK_COMPARE_OP_EQUAL, 0xff, 0xff, 0};
+    stencil.back = stencil.front;
+    pipeline_state state{};
+    state.depth_stencil = &stencil;
+    state.samples = sample_count;
+    state.dynamic = {VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+    const auto pipeline = need_pipeline(state);
+    VkDeviceMemory aspect_memory;
+    constexpr auto stencil_offset = extent * extent * 4;
+    const auto aspect_buffer = multisample ? VK_NULL_HANDLE : make_buffer(stencil_offset + extent * extent,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT, aspect_memory);
+
+    auto run = [&](float depth_clear, bool passes_depth, bool front_passes) {
+        NEED(p_vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        NEED(p_vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        VkClearValue clears[2]{};
+        clears[0].color.float32[0] = clears[0].color.float32[2] = clears[0].color.float32[3] = 1;
+        clears[1].depthStencil = {depth_clear, 0xa5};
+        const VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+            pass, framebuffer, full_scissor, 2, clears};
+        p_vkCmdBeginRenderPass(command, &render, VK_SUBPASS_CONTENTS_INLINE);
+        bind(pipeline);
+        vertices_at(0);
+        compare_mask(command, VK_STENCIL_FACE_FRONT_BIT, front_passes ? 0xf0 : 0xff);
+        compare_mask(command, VK_STENCIL_FACE_BACK_BIT, front_passes ? 0xff : 0x0f);
+        write_mask(command, VK_STENCIL_FACE_FRONT_BIT, 0x0f);
+        write_mask(command, VK_STENCIL_FACE_BACK_BIT, 0xf0);
+        reference(command, VK_STENCIL_FACE_FRONT_BIT, 0xab);
+        reference(command, VK_STENCIL_FACE_BACK_BIT, front_passes ? 0xab : 0xb5);
+        draw(6);
+        p_vkCmdEndRenderPass(command);
+        VkBufferImageCopy copy[2]{};
+        copy[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        copy[0].imageExtent = {extent, extent, 1};
+        copy[1] = copy[0];
+        copy[1].bufferOffset = stencil_offset;
+        copy[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (multisample) {
+            VkImageMemoryBarrier transition{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED, resolve_target, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, nullptr, 0, nullptr, 1, &transition);
+            const VkImageSubresourceLayers color_layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            const VkImageResolve region{color_layers, {}, color_layers, {}, {extent, extent, 1}};
+            resolve_image(command, color_target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                resolve_target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            transition.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            transition.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, nullptr, 0, nullptr, 1, &transition);
+        } else p_vkCmdCopyImageToBuffer(command, depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect_buffer, 2, copy);
+        copy[0].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        p_vkCmdCopyImageToBuffer(command, multisample ? resolve_target : image,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, copy);
+        const VkMemoryBarrier read_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &read_barrier, 0, nullptr, 0, nullptr);
+        NEED(p_vkEndCommandBuffer(command) == VK_SUCCESS);
+        NEED(p_vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr,
+            1, &command, 0, nullptr};
+        NEED(p_vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+        NEED(p_vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ULL) == VK_SUCCESS);
+        const uint32_t left = 16 * extent + 9, right = 16 * extent + 41, outside = 0;
+        const bool left_passes = passes_depth && front_passes;
+        const bool right_passes = passes_depth && !front_passes;
+        if (!multisample) {
+            void *mapped;
+            NEED(p_vkMapMemory(device, aspect_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+            const auto *depth_pixels = static_cast<const uint32_t *>(mapped);
+            const auto *stencil_pixels = static_cast<const uint8_t *>(mapped) + stencil_offset;
+            const uint32_t clear_z = static_cast<uint32_t>(depth_clear * 16777215.f + 0.5f);
+            auto check_depth = [&](uint32_t pixel, uint32_t want) {
+                CHECK(std::abs(static_cast<int>(depth_pixels[pixel]) - static_cast<int>(want)) <= 1);
+            };
+            std::printf("D24S8 clear=%g stencil=%02x/%02x/%02x depth=%06x/%06x/%06x\n",
+                depth_clear, stencil_pixels[left], stencil_pixels[right], stencil_pixels[outside],
+                depth_pixels[left], depth_pixels[right], depth_pixels[outside]);
+            CHECK(stencil_pixels[left] == (left_passes ? 0xab : 0xa5));
+            CHECK(stencil_pixels[right] == (right_passes ? 0xb5 : 0xa5));
+            CHECK(stencil_pixels[outside] == 0xa5);
+            check_depth(left, left_passes ? 0x800000 : clear_z);
+            check_depth(right, right_passes ? 0x800000 : clear_z);
+            check_depth(outside, clear_z);
+            p_vkUnmapMemory(device, aspect_memory);
+        } else {
+            std::printf("D24S8 4x color blue=%u/%u/%u expected=%u/%u/255\n",
+                pixels[left * 4 + 2], pixels[right * 4 + 2], pixels[outside * 4 + 2],
+                left_passes ? 64u : 255u, right_passes ? 64u : 255u);
+        }
+        CHECK(pixels[left * 4 + 2] == (left_passes ? 64 : 255));
+        CHECK(pixels[right * 4 + 2] == (right_passes ? 64 : 255));
+        CHECK(pixels[outside * 4 + 2] == 255);
+    };
+    run(0.75f, true, true);
+    run(0.75f, true, false);
+    run(0.25f, false, true);
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    if (!multisample) {
+        p_vkDestroyBuffer(device, aspect_buffer, nullptr);
+        p_vkFreeMemory(device, aspect_memory, nullptr);
+    }
+    destroy_resources();
+    if (multisample) {
+        p_vkDestroyImageView(device, color_view, nullptr);
+        p_vkDestroyImage(device, color_target, nullptr);
+        p_vkFreeMemory(device, color_memory, nullptr);
+        p_vkDestroyImage(device, resolve_target, nullptr);
+        p_vkFreeMemory(device, resolve_memory, nullptr);
+    }
+    p_vkDestroyImageView(device, depth_view, nullptr);
+    p_vkDestroyImage(device, depth, nullptr);
+    p_vkFreeMemory(device, depth_memory, nullptr);
+    p_vkDestroyDevice(device, nullptr);
+}
+#endif
+
 #ifndef OSVGPU_OUTPUT_STATE_TEST
 int main(int argc, char **argv)
 {
@@ -2413,8 +2836,10 @@ int main(int argc, char **argv)
     const bool absent = argc == 2 && !std::strcmp(argv[1], "no-raster-bit");
     push_cases = argc == 2 && !std::strcmp(argv[1], "push-constants");
     const bool occlusion = argc == 2 && !std::strcmp(argv[1], "occlusion");
-    if (argc > (absent || push_cases || occlusion ? 2 : 1)) return 2;
+    const bool d24s8_refusal = argc == 2 && !std::strcmp(argv[1], "d24s8-refusal");
+    if (argc > (absent || push_cases || occlusion || d24s8_refusal ? 2 : 1)) return 2;
     fake::occlusion_bit = occlusion;
+    fake::d24s8_bit = d24s8_refusal;
     fake::raster_bit = !absent;
     create_instance(nullptr, nullptr);
     // maxPushConstantsSize is 128 exactly where a push constant draw can run:
@@ -2428,8 +2853,10 @@ int main(int argc, char **argv)
             reported.limits.maxPushConstantsSize);
     }
 #else
+    const bool d24s8_msaa = argc > 1 && !std::strcmp(argv[1], "d24s8-msaa");
+    const bool d24s8 = d24s8_msaa || (argc > 1 && !std::strcmp(argv[1], "d24s8"));
     push_cases = argc > 1 && !std::strcmp(argv[1], "raster-push");
-    if (argc < 3 || argc > 4 || (!push_cases && std::strcmp(argv[1], "raster") &&
+    if (argc < 3 || argc > 4 || (!d24s8 && !push_cases && std::strcmp(argv[1], "raster") &&
             std::strcmp(argv[1], "absent"))) {
         std::printf("usage: %s raster|raster-push|absent <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
         return 2;
@@ -2443,8 +2870,21 @@ int main(int argc, char **argv)
         VK_API_VERSION_MAJOR(properties.apiVersion),
         VK_API_VERSION_MINOR(properties.apiVersion), properties.driverVersion);
     NEED(properties.vendorID == 0x10de && properties.deviceID == 0x26b1);
+    if (d24s8) {
+        d24s8_native(d24s8_msaa);
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("summary checks=%d failures=%d mode=d24s8\n", checks, failures);
+        return failures ? 1 : 0;
+    }
 #endif
 #ifdef OSVGPU_WDDM_FIXTURE
+    if (d24s8_refusal) {
+        d24s8_refusal_fixture();
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("summary checks=%d failures=%d cases=%d mode=d24s8-refusal\n", checks, failures,
+            cases_run);
+        return failures ? 1 : 0;
+    }
     if (occlusion) {
         occlusion_fixture();
         p_vkDestroyInstance(instance, nullptr);

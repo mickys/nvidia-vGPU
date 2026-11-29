@@ -239,6 +239,18 @@ static void test_depth_state(void)
     assert(!osvgpu_encode_c997_depth_clear_4x(0x123400000, 9, 5, 128, 4096,
         0x3f800000, 0, 0, msaa_clear, depth_only_words, &words));
     assert(words == depth_only_words && !msaa_clear[words]);
+    const int32_t inset[4] = {1, 2, 7, 4};
+    assert(!osvgpu_encode_c997_depth_clear_4x_rect(0x123400000, 9, 5, 128, 4096,
+        0, 0x87, OSVGPU_CLEAR_STENCIL_ASPECT, inset, msaa_clear,
+        depth_only_words, &words));
+    assert(words == depth_only_words);
+    size_t rect_word = 0;
+    while (rect_word + 2 < words && msaa_clear[rect_word] != 0x2002035bu)
+        ++rect_word;
+    assert(rect_word + 2 < words);
+    assert(msaa_clear[rect_word + 1] == 0x00070001);
+    assert(msaa_clear[rect_word + 2] == 0x00040002);
+
     const uint32_t float_stencil=OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
     assert(!osvgpu_encode_c997_depth_clear(0x123400000,17,9,192,3072,
         float_stencil,0x3f000000,0x87,both,clear,
@@ -855,6 +867,59 @@ static void test_spirv_depth_bias_draw(const struct osvgpu_wddm_spirv_depth_draw
     puts("SPIR-V depth bias draw: offset methods, unbiased reset, uniforms and rejection checks passed");
 }
 
+static void test_spirv_depth_stencil_draw(const struct osvgpu_wddm_spirv_depth_draw *plain,
+    const struct osvgpu_draw_allocation refs[6])
+{
+    struct osvgpu_draw_allocation allocations[6];
+    memcpy(allocations, refs, sizeof(allocations));
+    struct osvgpu_mip_level layout;
+    const uint32_t format = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    assert(!osvgpu_depth_layout_make(format, refs[4].width, refs[4].height, &layout));
+    allocations[4].format = format;
+    allocations[4].pitch = layout.row_bytes;
+    allocations[4].bytes = (layout.bytes + 4095u) & ~4095u;
+    struct osvgpu_wddm_spirv_depth_stencil_draw packet = {
+        .depth = *plain, .stencil_enable = 1, .front_ccw = 1,
+        .front = {1, 2, 3, 4, 0xef, 0x13, 0x54},
+        .back = {5, 6, 7, 8, 0x37, 0x9e, 0x20},
+    };
+    packet.depth.draw.size = sizeof(packet);
+    packet.depth.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_STENCIL_DRAW;
+    uint32_t push[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS];
+    size_t words;
+    const int status = osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet),
+        allocations, 6, 0x31, push, sizeof(push) / sizeof(push[0]), &words);
+    if (!OSVGPU_INTERNAL_D24S8 || !OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
+        assert(status == OSVGPU_DRAW_INVALID && !words);
+        return;
+    }
+    assert(status == OSVGPU_OK && words);
+    const uint32_t expected[] = {
+        0x80540000u | (0x1394u >> 2), 0x80ef0000u | (0x1398u >> 2),
+        0x80130000u | (0x139cu >> 2), 0x80200000u | (0x0f54u >> 2),
+        0x809e0000u | (0x0f58u >> 2), 0x80370000u | (0x0f5cu >> 2),
+    };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        int found = 0;
+        for (size_t j = 0; j < words; ++j) found |= push[j] == expected[i];
+        assert(found);
+    }
+    uint32_t *fields[] = {&packet.stencil_enable, &packet.front_ccw,
+        &packet.front.fail, &packet.front.depth_fail, &packet.front.pass, &packet.front.compare,
+        &packet.front.compare_mask, &packet.front.write_mask, &packet.front.reference,
+        &packet.back.fail, &packet.back.depth_fail, &packet.back.pass, &packet.back.compare,
+        &packet.back.compare_mask, &packet.back.write_mask, &packet.back.reference};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        const uint32_t value = *fields[i];
+        *fields[i] = 256;
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), allocations, 6,
+            0x31, push, sizeof(push) / sizeof(push[0]), &words) == OSVGPU_DRAW_INVALID);
+        assert(!words);
+        *fields[i] = value;
+    }
+    puts("D24S8 draw: front/back masks and references, winding, and invalid fields checked");
+}
+
 static void test_spirv_depth_draw(void)
 {
     struct osvgpu_wddm_spirv_depth_draw packet = {
@@ -884,6 +949,7 @@ static void test_spirv_depth_draw(void)
     uint32_t push[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS];
     const size_t capacity = sizeof(push) / sizeof(push[0]);
     size_t words;
+    test_spirv_depth_stencil_draw(&packet, refs);
     struct osvgpu_draw_allocation msaa_refs[5];
     memcpy(msaa_refs, refs, sizeof(msaa_refs));
     msaa_refs[0].flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;

@@ -14,13 +14,18 @@ static void record_d16_transfer(VkCommandBuffer buffer, VkBuffer linear, VkImage
     const auto &offset = region.imageOffset;
     const auto &extent = region.imageExtent;
     const uint64_t row_length = region.bufferRowLength ? region.bufferRowLength : extent.width;
-    const uint64_t row_pitch = row_length * 2;
+    const bool packed = image->format == VK_FORMAT_D24_UNORM_S8_UINT;
+    const bool stencil = subresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT;
+    const uint32_t element = packed ? (stencil ? 1 : 4) : 2;
+    const uint64_t row_pitch = row_length * element;
     const VkImageLayout transfer_layout = readback ?
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     if (!d16_transfer_enabled(buffer->owner, readback) || buffer->graphics_target || count != 1 ||
+        (packed && (!readback || !buffer->owner->transfer->backend.d24s8)) ||
         image->destroy_requested || image->destroying || !linear->generation ||
         (layout != VK_IMAGE_LAYOUT_GENERAL && layout != transfer_layout) ||
-        subresource.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT || subresource.mipLevel ||
+        (subresource.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT && !(packed && stencil)) ||
+        subresource.mipLevel ||
         subresource.baseArrayLayer || subresource.layerCount != 1 ||
         offset.x < 0 || offset.y < 0 || offset.z || extent.depth != 1 ||
         !extent.width || !extent.height ||
@@ -30,7 +35,7 @@ static void record_d16_transfer(VkCommandBuffer buffer, VkBuffer linear, VkImage
         (region.bufferImageHeight && region.bufferImageHeight < extent.height) ||
         (region.bufferOffset & 3u) || region.bufferOffset > UINT32_MAX ||
         region.bufferOffset > linear->size ||
-        (extent.height - 1) * row_pitch + uint64_t{extent.width} * 2 >
+        (extent.height - 1) * row_pitch + uint64_t{extent.width} * element >
             linear->size - region.bufferOffset) {
         buffer->bad_command = true;
         return;
@@ -40,6 +45,10 @@ static void record_d16_transfer(VkCommandBuffer buffer, VkBuffer linear, VkImage
     if (!command) return;
     if (readback) command->destination = linear;
     else command->source = linear;
+    if (packed) {
+        command->size = VkDeviceSize{4} * extent.width * extent.height;
+        command->d24s8_read_aspect = subresource.aspectMask;
+    }
     command->d16_buffer_generation = linear->generation;
     command->d16_image_id = image->graphics_id;
     command->image_layout = layout;
@@ -58,7 +67,8 @@ static VkResult validate_d16_transfer(VkDevice device, osvgpu_submission &submis
     VkBuffer linear = find_bound_buffer(device, readback ? command.destination : command.source,
         readback ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     VkImage image = find_d16_transfer_image(device, command.d16_image_id,
-        readback ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        readback ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        command.d24s8_read_aspect ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D16_UNORM);
     if (!linear || linear->generation != command.d16_buffer_generation ||
         !linear->allocation || linear->destroying || !image || !image->storage ||
         !image->storage->live || image->storage->destroy_requested ||
@@ -84,7 +94,7 @@ static VkResult validate_d16_transfer(VkDevice device, osvgpu_submission &submis
 }
 
 static NTSTATUS execute_d16_transfer(VkDevice device, const osvgpu_submission &submission,
-    const VkRecordedCommand &command)
+    const VkRecordedCommand &command, osvgpu_submission_staging *staging)
 {
     for (auto *pin = submission.resources; pin; pin = pin->next) {
         if (!pin->image) continue;
@@ -93,6 +103,35 @@ static NTSTATUS execute_d16_transfer(VkDevice device, const osvgpu_submission &s
         const bool readback = command.type == osvgpu_recorded_command_type::readback_d16;
         const auto source = readback ? image->storage->allocation : command.source->allocation;
         const auto destination = readback ? command.destination->allocation : image->storage->allocation;
+        if (command.d24s8_read_aspect) {
+            if (!staging || !staging->allocation || !staging->backing ||
+                command.size > staging->bytes || !command.destination->memory ||
+                !command.destination->memory->backing) return STATUS_INVALID_HANDLE;
+            auto region = command.d16_transfer;
+            region.buffer_offset_bytes = 0;
+            region.buffer_row_pitch_bytes = region.width * 4;
+            const NTSTATUS status = osvgpu_submit_wddm_d16_transfer(device->transfer->backend,
+                transfer_calls(), region, source, staging->allocation, true, false, true);
+            if (status != STATUS_SUCCESS) return status;
+            MemoryBarrier();
+            const auto *pixels = static_cast<const uint32_t *>(staging->backing);
+            auto *output = static_cast<uint8_t *>(command.destination->memory->backing) +
+                command.destination->memory_offset + command.d16_transfer.buffer_offset_bytes;
+            const bool stencil = command.d24s8_read_aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+            for (uint32_t y = 0; y < region.height; ++y) {
+                auto *row = output + static_cast<size_t>(y) * command.d16_transfer.buffer_row_pitch_bytes;
+                for (uint32_t x = 0; x < region.width; ++x) {
+                    const auto pixel = pixels[static_cast<size_t>(y) * region.width + x];
+                    if (stencil) row[x] = static_cast<uint8_t>(pixel >> 24);
+                    else {
+                        const uint32_t depth = pixel & 0x00ffffffu;
+                        std::memcpy(row + x * 4u, &depth, sizeof(depth));
+                    }
+                }
+            }
+            MemoryBarrier();
+            return STATUS_SUCCESS;
+        }
         return osvgpu_submit_wddm_d16_transfer(device->transfer->backend, transfer_calls(),
             command.d16_transfer, source, destination, readback);
     }

@@ -398,15 +398,16 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         device->transfer->backend.spirv_depth_draw;
     // Four rasterization samples exactly where the subpass has four.
     const bool color_msaa4 = !info.subpass && rgba8_msaa4_subpass(pass);
+    const bool four_samples = color_msaa4 || rgba8_d24s8_msaa4_subpass(pass);
     if (!fixed.output.discard && info.pMultisampleState &&
-        (info.pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_4_BIT) != color_msaa4) {
+        (info.pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_4_BIT) != four_samples) {
         ReleaseSRWLockShared(&device->sync_lock);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     // The 4x colour profile draws every sample, and a colour write mask must be
     // carried out by the draw itself: masked channels are otherwise preserved
     // by a copy through host memory, which cannot read 4x storage.
-    if (color_msaa4 && !fixed.output.discard &&
+    if (four_samples && !fixed.output.discard &&
         (fragment.dynamic_sample_mask || (fragment.sample_mask & 0xfu) != 0xfu ||
             fragment.dynamic_color_write || !fragment.color_write ||
             fragment.color_write_mask != (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
@@ -414,6 +415,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         ReleaseSRWLockShared(&device->sync_lock);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    const VkFormat depth_format = depth ? pass->attachments[1].format : VK_FORMAT_UNDEFINED;
+    const bool packed = depth_format == VK_FORMAT_D24_UNORM_S8_UINT;
     const uint32_t subpass_count = pass ? pass->subpass_count : 0;
     const auto *ds = info.pDepthStencilState;
     const bool dynamic_depth_test = fixed.is_dynamic(OSVGPU_DYN_DEPTH_TEST_ENABLE);
@@ -423,7 +426,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     const bool valid_depth_state = depth ? ds &&
         ds->sType == VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO &&
         skip_create_info_chain(ds->pNext) && !ds->flags &&
-        !ds->depthBoundsTestEnable && !ds->stencilTestEnable &&
+        !ds->depthBoundsTestEnable && (!ds->stencilTestEnable || packed) &&
+        (!packed || device->transfer->backend.d24s8) &&
         (!can_test_depth || dynamic_depth_compare || (ds->depthCompareOp >= VK_COMPARE_OP_NEVER &&
             ds->depthCompareOp <= VK_COMPARE_OP_ALWAYS)) : true;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
@@ -461,6 +465,12 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     if ((sampled_layout && instance_rate) ||
         !input_attachment_draw_supported(input != nullptr, instance_rate, 0, 0))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!d24s8_draw_supported(packed,
+            info.pVertexInputState->pVertexBindingDescriptions[0].inputRate ==
+                VK_VERTEX_INPUT_RATE_INSTANCE, 0, 0, 1))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (packed && (uniform_layout_count || push_layout.count))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     if (can_test_depth && !device->transfer->backend.spirv_depth_uniform_draw &&
         (uniform_layout_count || push_layout.count))
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -479,6 +489,14 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->subpass = info.subpass;
     pipeline->subpass_count = subpass_count;
     if (depth) {
+        pipeline->depth_format = depth_format;
+        if (packed && !fixed.is_dynamic(OSVGPU_DYN_FRONT_FACE))
+            fixed.front_face = info.pRasterizationState->frontFace;
+        pipeline->stencil_test = packed && ds->stencilTestEnable;
+        if (pipeline->stencil_test) {
+            pipeline->stencil[0] = ds->front;
+            pipeline->stencil[1] = ds->back;
+        }
         pipeline->depth_test = !dynamic_depth_test && ds->depthTestEnable;
         if (can_test_depth && !dynamic_depth_compare) pipeline->depth_compare = ds->depthCompareOp;
         pipeline->depth_write = can_test_depth && !dynamic_depth_write && ds->depthWriteEnable;
@@ -585,6 +603,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                 if (((resources.draw_ids & OSVGPU_SPIRV_DRAW_PARAMETERS) &&
                         !(device->draw_features & osvgpu_draw_feature_shader_parameters)) ||
                     !input_attachment_draw_supported(input != nullptr, false, resources.draw_ids, 0) ||
+                    !d24s8_draw_supported(packed, false, resources.draw_ids, 0, 1) ||
                     (resources.draw_ids && (sampled_layout || !instancing || stage != 0)) ||
                     (stage == 0 && (resource_pipeline || resources.draw_ids) &&
                         (resources.inputs[0].components != 4 ||
@@ -811,10 +830,13 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
     auto pass = find_render_pass(device, info.renderPass);
     const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
     if (!depth && !rgba8_subpass(pass)) return VK_NULL_HANDLE;
+    const bool multisample = rgba8_d24s8_msaa4_subpass(pass);
+    if (multisample && !device->transfer->backend.rgba8_msaa4) return VK_NULL_HANDLE;
     if (depth) {
         const auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depth_attachment = pass->attachments[1];
-        if (depth_attachment.flags ||
+        if ((depth_attachment.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+                !device->transfer->backend.d24s8) || depth_attachment.flags ||
             (depth_attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
              depth_attachment.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) ||
             (depth_attachment.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
@@ -828,7 +850,9 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
              depth_attachment.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) ||
             (depth_attachment.finalLayout != layout &&
              depth_attachment.finalLayout != VK_IMAGE_LAYOUT_GENERAL &&
-             depth_attachment.finalLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+             depth_attachment.finalLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+             !(depth_attachment.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+                depth_attachment.finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) ||
             pass->subpasses[0].depth_stencil->layout != layout)
             return VK_NULL_HANDLE;
     }
@@ -845,7 +869,9 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
         return false;
 #endif
     };
-    if ((!clear && !load) || attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+    if ((!clear && !load && !(multisample && attachment.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE)) ||
+        (attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+            !(multisample && attachment.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE)) ||
         (attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED && !present_layout(attachment.initialLayout) &&
             (!attachment_work || (attachment.initialLayout != color_layout &&
                 attachment.initialLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))) ||
@@ -874,7 +900,7 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
                 framebuffer->height != image->extent.height))) return VK_NULL_HANDLE;
         if (depth) {
             const auto view = find_live_image_view(device, framebuffer->attachments[1]);
-            if (!view || view->format != VK_FORMAT_D16_UNORM) return VK_NULL_HANDLE;
+            if (!view || view->format != depth_attachment.format) return VK_NULL_HANDLE;
             auto candidate = view->image;
             if (!candidate->live || candidate->destroy_requested || !candidate->graphics_id ||
                 framebuffer->width > candidate->extent.width ||
@@ -938,13 +964,16 @@ static bool valid_depth_clear(float depth)
     return depth >= 0.0f && depth <= 1.0f;
 }
 
-static VkRecordedCommand *record_depth_clear(VkCommandBuffer buffer, const VkRect2D &rect, float depth)
+static VkRecordedCommand *record_depth_clear(VkCommandBuffer buffer, const VkRect2D &rect, float depth,
+    uint32_t stencil = 0, uint32_t aspects = OSVGPU_CLEAR_DEPTH_ASPECT)
 {
     auto *command = record_render_pass_work(buffer);
     if (!command) return nullptr;
     command->draw_depth_clear = true;
     graphics_scissor(rect, command->draw_state);
     command->draw_depth_value = graphics_float_bits(depth == 0.0f ? 0.0f : depth);
+    command->draw_stencil_value = stencil & 255u;
+    command->draw_depth_aspects = aspects;
     return command;
 }
 
@@ -1020,11 +1049,14 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     }
     const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     const bool clear_depth = depth_image && depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    const bool clear_stencil = depth_image && depth_image->format == VK_FORMAT_D24_UNORM_S8_UINT &&
+        depth_attachment.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     if (image && (!clear || (info->clearValueCount && info->pClearValues)) &&
-        (!clear_depth || (info->clearValueCount >= 2 && info->pClearValues &&
-            valid_depth_clear(info->pClearValues[1].depthStencil.depth)))) {
+        (!(clear_depth || clear_stencil) || (info->clearValueCount >= 2 && info->pClearValues &&
+            (!clear_depth || valid_depth_clear(info->pClearValues[1].depthStencil.depth))))) {
         buffer->graphics_target = image->graphics_id;
         buffer->graphics_depth = depth_image ? depth_image->graphics_id : 0;
+        buffer->graphics_depth_format = depth_image ? depth_image->format : VK_FORMAT_UNDEFINED;
     }
     ReleaseSRWLockShared(&buffer->owner->sync_lock);
     if (!buffer->graphics_target) {
@@ -1040,7 +1072,13 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
             buffer->graphics_depth_final_layout = depth_attachment.finalLayout;
             record_attachment_layout(buffer, depth_attachment.initialLayout,
                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true);
-            if (clear_depth) record_depth_clear(buffer, info->renderArea, info->pClearValues[1].depthStencil.depth);
+            if (clear_depth || clear_stencil) {
+                const auto &value = info->pClearValues[1].depthStencil;
+                record_depth_clear(buffer, info->renderArea, clear_depth ? value.depth : 0.f,
+                    clear_stencil ? value.stencil : 0u,
+                    (clear_depth ? OSVGPU_CLEAR_DEPTH_ASPECT : 0u) |
+                    (clear_stencil ? OSVGPU_CLEAR_STENCIL_ASPECT : 0u));
+            }
         }
         if (clear) record_attachment_clear(buffer, info->renderArea, info->pClearValues[0].color);
     } else {
@@ -1061,8 +1099,13 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
     }
     for (uint32_t i = 0; i < attachment_count; ++i) {
         const auto &attachment = attachments[i];
-        const bool depth = attachment.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT;
-        if (depth ? (!buffer->graphics_depth || !valid_depth_clear(attachment.clearValue.depthStencil.depth)) :
+        const VkImageAspectFlags depth_stencil = VK_IMAGE_ASPECT_DEPTH_BIT |
+            (buffer->graphics_depth_format == VK_FORMAT_D24_UNORM_S8_UINT ?
+                VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        const bool depth = attachment.aspectMask && !(attachment.aspectMask & ~depth_stencil);
+        if (depth ? (!buffer->graphics_depth ||
+            ((attachment.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+                !valid_depth_clear(attachment.clearValue.depthStencil.depth))) :
             (attachment.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || attachment.colorAttachment)) {
             buffer->bad_command = true;
             return;
@@ -1083,8 +1126,14 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
     for (uint32_t a = 0; a < attachment_count; ++a) {
         const auto &attachment = attachments[a];
         for (uint32_t i = 0; i < rect_count; ++i) {
-            auto *command = attachment.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT ?
-                record_depth_clear(buffer, rects[i].rect, attachment.clearValue.depthStencil.depth) :
+            const bool depth = attachment.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT;
+            const bool stencil = attachment.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT;
+            auto *command = depth || stencil ?
+                record_depth_clear(buffer, rects[i].rect,
+                    depth ? attachment.clearValue.depthStencil.depth : 0.f,
+                    stencil ? attachment.clearValue.depthStencil.stencil : 0u,
+                    (depth ? OSVGPU_CLEAR_DEPTH_ASPECT : 0u) |
+                    (stencil ? OSVGPU_CLEAR_STENCIL_ASPECT : 0u)) :
                 record_attachment_clear(buffer, rects[i].rect, attachment.clearValue.color);
             // Only explicit attachment clears are subject to conditional rendering.
             if (command) command->conditional_applies = true;
@@ -1187,6 +1236,41 @@ static bool resolve_draw_depth(VkPipeline pipeline, const osvgpu_dynamic_state *
     return true;
 }
 
+static bool resolve_draw_stencil(VkPipeline pipeline, const osvgpu_dynamic_state *state,
+    osvgpu_spirv_stencil_face (&faces)[2])
+{
+    const auto &fixed = pipeline->raster;
+    for (uint32_t face = 0; face < 2; ++face) {
+        const VkStencilFaceFlags bit = 1u << face;
+        auto value = pipeline->stencil[face];
+        if (!pipeline->stencil_test) {
+            faces[face] = {1, 1, 1, 8, 0, 0, 0};
+            continue;
+        }
+        if (fixed.is_dynamic(osvgpu_raster_stencil_compare_mask)) {
+            if (!state || !(state->stencil_compare_mask_faces & bit)) return false;
+            value.compareMask = state->stencil[face].compare_mask;
+        }
+        if (fixed.is_dynamic(osvgpu_raster_stencil_write_mask)) {
+            if (!state || !(state->stencil_write_mask_faces & bit)) return false;
+            value.writeMask = state->stencil[face].write_mask;
+        }
+        if (fixed.is_dynamic(osvgpu_raster_stencil_reference)) {
+            if (!state || !(state->stencil_reference_faces & bit)) return false;
+            value.reference = state->stencil[face].reference;
+        }
+        if (value.failOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+            value.depthFailOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+            value.passOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+            value.compareOp > VK_COMPARE_OP_ALWAYS) return false;
+        faces[face] = {static_cast<uint32_t>(value.failOp) + 1,
+            static_cast<uint32_t>(value.depthFailOp) + 1, static_cast<uint32_t>(value.passOp) + 1,
+            static_cast<uint32_t>(value.compareOp) + 1, value.compareMask & 255u,
+            value.writeMask & 255u, value.reference & 255u};
+    }
+    return true;
+}
+
 // The bias of a D16 draw whose depth test is enabled. All zero means the draw
 // has no offset: bias is disabled, or both factors are zero. False means a
 // dynamic value the draw consumes is unset, or has a value this device cannot
@@ -1243,6 +1327,7 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
         !pipeline || pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
         pipeline->msaa4 != buffer->graphics_msaa4 ||
+        (pipeline->depth_attachment && pipeline->depth_format != buffer->graphics_depth_format) ||
         !graphics_pipeline_in_subpass(buffer, pipeline) ||
         !raster_resolve_draw(buffer, pipeline->raster, raster) ||
         (!extended && (indices || first || first_instance || vertices != 3 || instances != 1))) {
@@ -1255,6 +1340,11 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         return nullptr;
     }
 #endif
+    if (!d24s8_draw_supported(pipeline->depth_format == VK_FORMAT_D24_UNORM_S8_UINT,
+            pipeline->per_instance, pipeline->draw_ids, first_instance, instances)) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
     // The rules of consuming the bound vertex range. Attribute addresses are
     // multiples of the four-byte component, and without the raster profile only
     // offset zero can be encoded. A fetch is 16 bytes at stride times index.
@@ -1321,11 +1411,17 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         buffer->bad_command = true;
         return nullptr;
     }
+    const bool packed = pipeline->depth_format == VK_FORMAT_D24_UNORM_S8_UINT;
+    osvgpu_spirv_stencil_face stencil[2]{};
+    if (packed && !raster.discard && !resolve_draw_stencil(pipeline, dynamic, stencil)) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
     // Only the depth test reads the biased fragment depth.
     osvgpu_spirv_depth_bias depth_bias{};
     if (depth_compare && (!resolve_draw_depth_bias(pipeline, dynamic, depth_bias) ||
             (osvgpu_spirv_depth_bias_present(&depth_bias) &&
-                !buffer->owner->transfer->backend.spirv_depth_bias))) {
+                (packed || !buffer->owner->transfer->backend.spirv_depth_bias)))) {
         buffer->bad_command = true;
         return nullptr;
     }
@@ -1339,7 +1435,7 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         buffer->bad_command = true;
         return nullptr;
     }
-    if (depth_compare && !raster.empty) {
+    if ((depth_compare || pipeline->stencil_test) && !raster.empty) {
         // The fixed D16 packet can preserve a static color mask via the
         // fragment restriction path.
         if (!pipeline->raster.is_dynamic(osvgpu_raster_color_write_mask)) {
@@ -1374,6 +1470,11 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     if (deferred && raster.empty) fragment.no_coverage = true;
     command->draw_depth_compare = depth_compare;
     command->draw_depth_write = depth_write;
+    command->draw_stencil_test = pipeline->stencil_test;
+    const auto face = pipeline->raster.is_dynamic(OSVGPU_DYN_FRONT_FACE) && dynamic ?
+        dynamic->front_face : pipeline->raster.front_face;
+    command->draw_stencil_front_ccw = face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    std::copy_n(stencil, 2, command->draw_stencil);
     command->draw_depth_bias = depth_bias;
     command->draw_fragment = fragment;
     command->draw_vertex_bytes = bound;

@@ -19,6 +19,15 @@ static constexpr bool input_attachment_draw_supported(bool input_attachment,
     return !input_attachment || !(per_instance || draw_ids || first_instance);
 }
 
+// The D24S8 stencil packet (command 48) is one non-instanced triangle: it
+// carries no instance fetch state, draw IDs, first instance or instance count
+// above one.
+static constexpr bool d24s8_draw_supported(bool d24s8, bool per_instance,
+    uint32_t draw_ids, uint32_t first_instance, uint32_t instances)
+{
+    return !d24s8 || !(per_instance || draw_ids || first_instance || instances > 1);
+}
+
 static constexpr uint32_t OSVGPU_MAX_VERTEX_BINDINGS = 16;
 static constexpr uint32_t OSVGPU_MAX_VERTEX_STRIDE = 2048;
 static constexpr uint32_t OSVGPU_MAX_SCOPE_COLORS = 8;

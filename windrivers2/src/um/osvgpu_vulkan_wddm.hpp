@@ -384,7 +384,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_compute_subgroup;
     bool isolated_general_compute, general_dispatch_base, process_bound;
     bool spirv_compute_storage_image, spirv_compute_image_atomics;
-    bool d16_upload, d16_readback, d16_msaa4;
+    bool d16_upload, d16_readback, d16_msaa4, d24s8;
     bool rgba8_msaa4;
     bool occlusion;
     bool timestamp; // OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP
@@ -775,9 +775,11 @@ static inline NTSTATUS osvgpu_submit_wddm_timestamp(osvgpu_wddm_probe_state &sta
 
 static inline NTSTATUS osvgpu_submit_wddm_d16_transfer(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, osvgpu_wddm_d16_upload packet,
-    D3DKMT_HANDLE source, D3DKMT_HANDLE destination, bool readback, bool resolve = false)
+    D3DKMT_HANDLE source, D3DKMT_HANDLE destination, bool readback, bool resolve = false,
+    bool packed = false)
 {
-    if (!(resolve ? state.d16_msaa4 : readback ? state.d16_readback : state.d16_upload))
+    if (!(packed ? state.d24s8 : resolve ? state.d16_msaa4 :
+            readback ? state.d16_readback : state.d16_upload))
         return STATUS_NOT_SUPPORTED;
     if (!source || !destination || source == destination) return STATUS_INVALID_HANDLE;
     packet.magic = OSVGPU_WDDM_COMMAND_MAGIC;
@@ -805,6 +807,19 @@ static inline NTSTATUS osvgpu_submit_wddm_depth_clear(osvgpu_wddm_probe_state &s
     }
     const osvgpu_wddm_spirv_depth_clear packet{OSVGPU_WDDM_COMMAND_MAGIC,
         OSVGPU_WDDM_COMMAND_VERSION, sizeof(packet), OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR, value};
+    return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), &depth, 1, 0);
+}
+
+static inline NTSTATUS osvgpu_submit_wddm_depth_stencil_clear(
+    osvgpu_wddm_probe_state &state, const osvgpu_wddm_calls &calls,
+    D3DKMT_HANDLE depth, uint32_t value, uint32_t stencil, uint32_t aspects,
+    const int32_t bounds[4])
+{
+    if (!state.d24s8) return STATUS_NOT_SUPPORTED;
+    const osvgpu_wddm_spirv_depth_stencil_clear_rect packet{
+        {{OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(packet),
+            OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT, value},
+            {bounds[0], bounds[1], bounds[2], bounds[3]}}, stencil, aspects};
     return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), &depth, 1, 0);
 }
 
@@ -899,6 +914,26 @@ static inline NTSTATUS osvgpu_submit_wddm_depth_instance_draw(osvgpu_wddm_probe_
         (1ull << count);
     return osvgpu_submit_wddm_packet_mask(state, calls, &packet, sizeof(packet),
         handles, count + 1, writes);
+}
+
+static inline NTSTATUS osvgpu_submit_wddm_depth_stencil_draw(
+    osvgpu_wddm_probe_state &state, const osvgpu_wddm_calls &calls,
+    osvgpu_wddm_spirv_depth_stencil_draw packet, D3DKMT_HANDLE color,
+    D3DKMT_HANDLE vs, D3DKMT_HANDLE fs, D3DKMT_HANDLE vertex,
+    D3DKMT_HANDLE depth, D3DKMT_HANDLE linear)
+{
+    if (!state.d24s8) return STATUS_NOT_SUPPORTED;
+    packet.depth.draw.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    packet.depth.draw.version = OSVGPU_WDDM_COMMAND_VERSION;
+    packet.depth.draw.size = sizeof(packet);
+    packet.depth.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_STENCIL_DRAW;
+    const D3DKMT_HANDLE handles[] = {color, vs, fs, vertex, depth, linear};
+    const bool depth_write = packet.depth.depth_write || (packet.stencil_enable &&
+        (packet.front.write_mask || packet.back.write_mask));
+    const uint64_t writes = 1u | (static_cast<uint64_t>(depth_write) << 4) |
+        (linear ? 1u << 5 : 0);
+    return osvgpu_submit_wddm_packet_mask(state, calls, &packet, sizeof(packet),
+        handles, linear ? 6 : 5, writes);
 }
 
 /* A miniport without OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 describes each
@@ -1278,6 +1313,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING);
     state.spirv_depth_instancing = state.spirv_instancing && state.spirv_depth_draw &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING);
+    state.d24s8 = state.spirv_depth_draw &&
+        (info.features3 & OSVGPU_UMD_FEATURE3_D24S8);
     state.d16_msaa4 = state.d16_readback &&
         (info.features3 & OSVGPU_UMD_FEATURE3_D16_MSAA4);
     state.rgba8_msaa4 = state.d16_msaa4 && state.spirv_attachment_work &&

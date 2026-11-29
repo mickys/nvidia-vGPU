@@ -209,6 +209,10 @@ static NTSTATUS execute_indirect_draw(VkDevice device, osvgpu_submission &submis
                 draw.draw_first_instance))
             return STATUS_INVALID_PARAMETER;
 #endif
+        if (!d24s8_draw_supported(record->pipeline->depth_format == VK_FORMAT_D24_UNORM_S8_UINT,
+                record->pipeline->per_instance, record->pipeline->draw_ids,
+                draw.draw_first_instance, instances))
+            return STATUS_INVALID_PARAMETER;
         const uint64_t instance_end = uint64_t(draw.draw_first_instance) + instances;
         if (instance_end > uint64_t(UINT32_MAX) + 1 ||
             (record->pipeline->per_instance &&

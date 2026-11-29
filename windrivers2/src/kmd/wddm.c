@@ -4394,6 +4394,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
              * upload bit stays reserved. */
             if (OSVGPU_INTERNAL_D16_READBACK)
                 info->reserved |= OSVGPU_UMD_FEATURE2_D16_READBACK;
+            if (OSVGPU_D24S8_ENABLED)
+                info->features3 |= OSVGPU_UMD_FEATURE3_D24S8;
             if (OSVGPU_INTERNAL_D16_MSAA4 && OSVGPU_INTERNAL_D16_READBACK &&
                 OSVGPU_INTERNAL_D16_UPLOAD && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY)
                 info->features3 |= OSVGPU_UMD_FEATURE3_D16_MSAA4;
@@ -9376,15 +9378,17 @@ static NTSTATUS osvgpu_wddm_render_d16(HANDLE context_handle, INOUT_PDXGKARG_REN
     const osvgpu_wddm_allocation *buffer = readback ? batch.destination : batch.source;
     const ULONG operation = readback ? OSVGPU_WDDM_COMMAND_READBACK_D16 :
         OSVGPU_WDDM_COMMAND_UPLOAD_D16;
-    const BOOLEAN msaa = readback && OSVGPU_INTERNAL_D16_MSAA4 &&
-        osvgpu_wddm_d16_mapped(image) && image->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH_4X;
+    if (!osvgpu_wddm_d16_mapped(image)) return STATUS_INVALID_PARAMETER;
+    const BOOLEAN packed = OSVGPU_D24S8_ENABLED &&
+        image->desc.format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    const BOOLEAN msaa = readback && (packed || OSVGPU_INTERNAL_D16_MSAA4) &&
+        image->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH_4X;
     if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         command.version != OSVGPU_WDDM_COMMAND_VERSION ||
         command.size != sizeof(command) || command.operation != operation ||
         !osvgpu_wddm_d16_mapped(buffer) || !osvgpu_wddm_buffer_view(buffer, &buffer_view) ||
-        !osvgpu_wddm_d16_mapped(image) ||
         (!msaa && image->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH) ||
-        image->desc.format != OSVGPU_DXGI_FORMAT_D16_UNORM)
+        (!packed && image->desc.format != OSVGPU_DXGI_FORMAT_D16_UNORM))
         return STATUS_INVALID_PARAMETER;
     struct osvgpu_mip_level layout;
     /* CE addresses D16 in sample coordinates, including the doubled
@@ -9401,8 +9405,11 @@ static NTSTATUS osvgpu_wddm_render_d16(HANDLE context_handle, INOUT_PDXGKARG_REN
     };
     const uint64_t push_va = OSVGPU_CE_PUSH_GPU_OFFSET + OSVGPU_WDDM_D16_PUSH_OFF;
     const uint64_t completion_va = OSVGPU_CE_PUSH_GPU_OFFSET + OSVGPU_WDDM_D16_SEMA_OFF;
-    const int encoded = readback ?
-        osvgpu_encode_ce_d16_readback_batch(&image_view, &buffer_view, buffer->desc.width,
+    const int encoded = packed ?
+        osvgpu_encode_ce_d24s8_batch(&buffer_view, buffer->desc.width, &image_view,
+            sample_width, sample_height, &region, push_va, completion_va,
+            OSVGPU_WDDM_D16_RELEASE, batch.push, batch.entry, readback) :
+        readback ? osvgpu_encode_ce_d16_readback_batch(&image_view, &buffer_view, buffer->desc.width,
             sample_width, sample_height, &region, push_va, completion_va,
             OSVGPU_WDDM_D16_RELEASE, batch.push, batch.entry) :
         osvgpu_encode_ce_d16_batch(&buffer_view, buffer->desc.width, &image_view,
@@ -9584,6 +9591,7 @@ struct osvgpu_wddm_spirv_render_scratch {
         struct osvgpu_wddm_spirv_instance_draw instance;
         struct osvgpu_wddm_spirv_depth_instance_draw depth_instance;
         struct osvgpu_wddm_spirv_sampled_draw sampled;
+        struct osvgpu_wddm_spirv_depth_stencil_draw depth_stencil;
     } command;
     struct osvgpu_draw_allocation views[OSVGPU_SPIRV_SAMPLED_MAX_REFS];
 };
@@ -9613,6 +9621,7 @@ static NTSTATUS osvgpu_wddm_render_spirv_with(HANDLE context_handle,
         OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS);
     C_ASSERT(sizeof(scratch->command) >= sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw));
     C_ASSERT(sizeof(scratch->command) >= sizeof(struct osvgpu_wddm_spirv_depth_bias_draw));
+    C_ASSERT(sizeof(scratch->command) >= sizeof(struct osvgpu_wddm_spirv_depth_stencil_draw));
     C_ASSERT((OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS) *
         sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
@@ -9654,6 +9663,13 @@ static NTSTATUS osvgpu_wddm_render_spirv_with(HANDLE context_handle,
                     return STATUS_INVALID_PARAMETER;
             report_va = report->gpu_virtual_address;
         }
+        if (bytes < sizeof(header)) return STATUS_INVALID_PARAMETER;
+        RtlCopyMemory(header, data, sizeof(header));
+        if (!OSVGPU_D24S8_ENABLED &&
+            (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_STENCIL_DRAW ||
+             (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT &&
+              bytes == sizeof(struct osvgpu_wddm_spirv_depth_stencil_clear_rect))))
+            return STATUS_INVALID_PARAMETER;
         if (bytes > sizeof(scratch->command) || refs > RTL_NUMBER_OF(scratch->views))
             return STATUS_INVALID_PARAMETER;
         RtlCopyMemory(&scratch->command, data, bytes);
@@ -9736,7 +9752,8 @@ static NTSTATUS osvgpu_wddm_render_spirv_with(HANDLE context_handle,
             if (operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
                 operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW ||
                 operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW ||
-                operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW) {
+                operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW ||
+                operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_STENCIL_DRAW) {
                 status = osvgpu_wddm_setup_twod(adapter);
             } else {
                 ExAcquireFastMutex(&adapter->escape_mutex);

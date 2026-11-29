@@ -41,6 +41,10 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format,
     uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
     uint32_t *push, size_t capacity, size_t *written);
+int osvgpu_encode_c997_depth_clear_4x_rect(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects, const int32_t bounds[4],
+    uint32_t *push, size_t capacity, size_t *written);
 int osvgpu_encode_c997_depth_clear_4x(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes,
     uint32_t depth_bits, uint32_t stencil, uint32_t aspects,

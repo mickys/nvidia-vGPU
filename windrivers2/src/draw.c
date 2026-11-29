@@ -135,7 +135,8 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
          (d->flags & OSVGPU_DRAW_WIREFRAME) || (d->topology != 4 && d->topology != 5)))
         return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
     if (msaa &&
-        ((d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ||
+        (((d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) &&
+          (!OSVGPU_INTERNAL_D24S8 || !depth_packet)) ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) ||
          (d->topology != 4 && d->topology != 5)))
         return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
@@ -336,7 +337,8 @@ int osvgpu_encode_c997_timestamp(uint64_t report_va, uint32_t marker,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *state,
+static int encode_stencil_state(const struct osvgpu_stencil_state *state,
+    const struct osvgpu_spirv_stencil_face *back_values,
     uint32_t *push, size_t capacity, size_t *written)
 {
     if (written) *written = 0;
@@ -355,8 +357,10 @@ int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *state,
         {0x1598, back.fail}, {0x159c, back.depth_fail},
         {0x15a0, back.pass}, {0x15a4, back.compare},
         {0x1394, state->reference}, {0x1398, state->read_mask},
-        {0x139c, state->write_mask}, {0x0f54, state->reference},
-        {0x0f58, state->write_mask}, {0x0f5c, state->read_mask},
+        {0x139c, state->write_mask},
+        {0x0f54, back_values ? back_values->reference : state->reference},
+        {0x0f58, back_values ? back_values->write_mask : state->write_mask},
+        {0x0f5c, back_values ? back_values->compare_mask : state->read_mask},
     };
     if (!stencil_state_valid(state)) return OSVGPU_DRAW_INVALID;
     _Static_assert(sizeof(settings) / sizeof(settings[0]) ==
@@ -365,6 +369,22 @@ int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *state,
         push[i] = 0x80000000u | (settings[i][1] << 16) | (settings[i][0] >> 2);
     *written = OSVGPU_C997_STENCIL_STATE_DWORDS;
     return 0;
+}
+
+int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *state,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_stencil_state(state, NULL, push, capacity, written);
+}
+
+static int spirv_stencil_face_valid(const struct osvgpu_spirv_stencil_face *face)
+{
+    return face->fail >= 1 && face->fail <= 8 &&
+        face->depth_fail >= 1 && face->depth_fail <= 8 &&
+        face->pass >= 1 && face->pass <= 8 &&
+        face->compare >= 1 && face->compare <= 8 &&
+        face->compare_mask <= UINT8_MAX && face->write_mask <= UINT8_MAX &&
+        face->reference <= UINT8_MAX;
 }
 
 static int encode_depth_state(uint64_t gpu_va, uint32_t width,
@@ -434,6 +454,10 @@ static int encode_depth_clear(uint64_t gpu_va, uint32_t width,
     const size_t max_words = msaa ? OSVGPU_C997_DEPTH_CLEAR_4X_DWORDS :
         OSVGPU_C997_DEPTH_CLEAR_DWORDS;
     if (written) *written = 0;
+    if (bounds && (bounds[0] < 0 || bounds[1] < 0 || bounds[2] <= bounds[0] ||
+            bounds[3] <= bounds[1] || (uint32_t)bounds[2] > width ||
+            (uint32_t)bounds[3] > height))
+        return OSVGPU_DRAW_INVALID;
     if (!aspects) aspects = OSVGPU_CLEAR_DEPTH_ASPECT;
     uint32_t clear_mask = OSVGPU_CLEAR_DEPTH_ASPECT;
     if (osvgpu_depth_has_stencil(format))
@@ -491,14 +515,23 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
         depth_bits, stencil, aspects, 0, NULL, push, capacity, written);
 }
 
+int osvgpu_encode_c997_depth_clear_4x_rect(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects, const int32_t bounds[4],
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_depth_clear(gpu_va, width, height, pitch, bytes,
+        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, depth_bits, stencil, aspects, 1, bounds,
+        push, capacity, written);
+}
+
 int osvgpu_encode_c997_depth_clear_4x(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes,
     uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
     uint32_t *push, size_t capacity, size_t *written)
 {
-    return encode_depth_clear(gpu_va, width, height, pitch, bytes,
-        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, depth_bits, stencil, aspects, 1, NULL,
-        push, capacity, written);
+    return osvgpu_encode_c997_depth_clear_4x_rect(gpu_va, width, height, pitch, bytes,
+        depth_bits, stencil, aspects, NULL, push, capacity, written);
 }
 
 static int encode_vertex_state(const struct osvgpu_wddm_draw *d,
@@ -565,6 +598,7 @@ struct c997_vulkan {
     /* Nonzero: the index view's bound, where one allocation also holds the
      * vertices and its view width is the vertex bound. */
     uint32_t index_bytes;
+    const struct osvgpu_wddm_spirv_depth_stencil_draw *depth_stencil;
 };
 
 static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
@@ -901,8 +935,11 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
             if(method==0x1380){
                 const struct osvgpu_stencil_state *stencil =
                     (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ? &d->stencil : NULL;
-                status=osvgpu_encode_c997_stencil_state(stencil,push+n,capacity-n,&part);
-                if(status)return status;
+                const struct osvgpu_spirv_stencil_face *back =
+                    stencil && vulkan && vulkan->depth_stencil ?
+                    &vulkan->depth_stencil->back : NULL;
+                status = encode_stencil_state(stencil, back, push+n, capacity-n, &part);
+                if (status) return status;
                 n+=part;
                 continue;
             }
@@ -1095,6 +1132,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
     const struct osvgpu_spirv_raster_state *raster,
     const struct osvgpu_spirv_output_state *output, uint32_t shared_index_bytes,
     uint32_t depth_control, const struct osvgpu_spirv_depth_bias *bias,
+    const struct osvgpu_wddm_spirv_depth_stencil_draw *depth_stencil,
     const struct osvgpu_wddm_spirv_instance_draw *instance,
     const uint32_t *pool_bind, uint32_t *push, size_t capacity, size_t *written)
 {
@@ -1231,7 +1269,23 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
             return OSVGPU_DRAW_INVALID;
     }
     struct c997_vulkan vulkan = {.scale_y = state->scale[1], .scale_z = state->scale[2],
-        .negative_one_to_one = negative_one_to_one, .index_bytes = shared_index_bytes};
+        .negative_one_to_one = negative_one_to_one, .index_bytes = shared_index_bytes,
+        .depth_stencil = depth_stencil};
+    if (depth_stencil && depth_stencil->front_ccw)
+        draw.flags |= OSVGPU_DRAW_FRONT_CCW;
+    if (depth_stencil && depth_stencil->stencil_enable) {
+        const struct osvgpu_spirv_stencil_face *front = &depth_stencil->front;
+        const struct osvgpu_spirv_stencil_face *back = &depth_stencil->back;
+        draw.stencil.front = (struct osvgpu_stencil_face){
+            .fail = front->fail, .depth_fail = front->depth_fail,
+            .pass = front->pass, .compare = front->compare};
+        draw.stencil.back = (struct osvgpu_stencil_face){
+            .fail = back->fail, .depth_fail = back->depth_fail,
+            .pass = back->pass, .compare = back->compare};
+        draw.stencil.reference = front->reference;
+        draw.stencil.read_mask = front->compare_mask;
+        draw.stencil.write_mask = front->write_mask;
+    }
     if (shared_index_bytes && (!raster || !index))
         return OSVGPU_DRAW_INVALID;
     if (raster) {
@@ -1290,7 +1344,7 @@ int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
     }
     return osvgpu_encode_c997_spirv_draw_internal(pipeline, state, alloc,
         allocation_count, 1, NULL, NULL, allocation_count, NULL, NULL, 0, 0, NULL,
-        NULL, NULL, push, capacity, written);
+        NULL, NULL, NULL, push, capacity, written);
 }
 
 static int osvgpu_encode_c997_spirv_depth_draw(
@@ -1298,6 +1352,7 @@ static int osvgpu_encode_c997_spirv_depth_draw(
     const struct osvgpu_spirv_uniform_binding *uniform,
     const struct osvgpu_spirv_depth_bias *bias,
     const struct osvgpu_wddm_spirv_depth_instance_draw *instance,
+    const struct osvgpu_wddm_spirv_depth_stencil_draw *depth_stencil,
     const struct osvgpu_draw_allocation *alloc, size_t count, uint64_t write_mask,
     uint32_t *push, size_t capacity, size_t *written)
 {
@@ -1307,6 +1362,9 @@ static int osvgpu_encode_c997_spirv_depth_draw(
     const size_t draw_refs = depth + 1u + indexed;
     const int msaa = OSVGPU_INTERNAL_D16_MSAA4 && count &&
         alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    /* D24S8 stencil draws are qualified only as single non-instanced
+     * triangles: an instanced packet never carries a depth/stencil block. */
+    if (instance && depth_stencil) return OSVGPU_DRAW_INVALID;
     if (msaa) {
         if (instance || uniform || bias || count != draw_refs)
             return OSVGPU_DRAW_INVALID;
@@ -1317,6 +1375,13 @@ static int osvgpu_encode_c997_spirv_depth_draw(
         count != draw_refs + 1u) {
         return OSVGPU_DRAW_INVALID;
     }
+    if (depth_stencil && (depth_stencil->stencil_enable > 1 ||
+            depth_stencil->front_ccw > 1 ||
+            !spirv_stencil_face_valid(&depth_stencil->front) ||
+            !spirv_stencil_face_valid(&depth_stencil->back)))
+        return OSVGPU_DRAW_INVALID;
+    const int stencil_write = depth_stencil && depth_stencil->stencil_enable &&
+        (depth_stencil->front.write_mask || depth_stencil->back.write_mask);
     const size_t linear = count - 1u;
     const uint64_t color_writes = msaa ? UINT64_C(1) :
         UINT64_C(1) | (UINT64_C(1) << linear);
@@ -1325,8 +1390,9 @@ static int osvgpu_encode_c997_spirv_depth_draw(
     if ((!instance && (packet->instances != 1 || draw->state.vertex_count != 3)) ||
         (instance && (!packet->instances || draw->state.vertex_count < 3)) ||
         draw->vertex_inputs != 1 ||
-        !packet->compare || packet->compare > 8 || packet->depth_write > 1 ||
-        write_mask != (color_writes | ((uint64_t)packet->depth_write << depth)) ||
+        (!packet->compare && (!depth_stencil || !depth_stencil->stencil_enable)) ||
+        packet->compare > 8 || packet->depth_write > 1 ||
+        write_mask != (color_writes | ((uint64_t)(packet->depth_write || stencil_write) << depth)) ||
         (msaa ? (alloc[depth].flags != OSVGPU_UMD_RESOURCE_DEPTH_4X ||
                     alloc[depth].width != alloc[0].width ||
                     alloc[depth].height != alloc[0].height) :
@@ -1335,7 +1401,8 @@ static int osvgpu_encode_c997_spirv_depth_draw(
                 !color_target(&alloc[linear]) || alloc[linear].bytes > OSVGPU_RESOURCE_MAX_BYTES)) ||
         alloc[0].width > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
         alloc[0].height > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
-        alloc[depth].format != OSVGPU_DXGI_FORMAT_D16_UNORM ||
+        alloc[depth].format != (depth_stencil ? OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT :
+            OSVGPU_DXGI_FORMAT_D16_UNORM) ||
         alloc[1].width != 128ull + draw->vertex_bytes ||
         alloc[2].width != 128ull + draw->fragment_bytes)
         return OSVGPU_DRAW_INVALID;
@@ -1392,16 +1459,17 @@ static int osvgpu_encode_c997_spirv_depth_draw(
     }
     const uint32_t depth_control = (uint32_t)(depth + 1u) |
         (packet->compare << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
-        (packet->depth_write ? OSVGPU_DRAW_DEPTH_WRITE : 0);
+        (packet->depth_write ? OSVGPU_DRAW_DEPTH_WRITE : 0) |
+        (depth_stencil && depth_stencil->stencil_enable ? OSVGPU_DRAW_STENCIL_ENABLE : 0);
     if (msaa)
         return osvgpu_encode_c997_spirv_draw_internal(&pipeline, &draw->state,
             alloc, count, packet->instances, NULL, NULL, draw_refs, NULL, NULL, 0,
-            depth_control, NULL, NULL, NULL, push, capacity, written);
+            depth_control, NULL, depth_stencil, NULL, NULL, push, capacity, written);
     uint32_t draw_push[OSVGPU_C997_DRAW_MAX_DWORDS];
     size_t draw_words;
     int status = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &draw->state,
         alloc, linear, packet->instances, indexed ? &index : NULL, uniform, draw_refs,
-        NULL, NULL, 0, depth_control, bias, instance ? &step : NULL, NULL,
+        NULL, NULL, 0, depth_control, bias, depth_stencil, instance ? &step : NULL, NULL,
         draw_push, sizeof(draw_push) / sizeof(draw_push[0]), &draw_words);
     if (status != OSVGPU_OK) return status;
 
@@ -1440,6 +1508,25 @@ static int osvgpu_encode_c997_spirv_depth_clear(
     return encode_depth_clear(depth->gpu_va, depth->width, depth->height,
         depth->pitch, (uint32_t)depth->bytes, depth->format, packet->value, 0,
         OSVGPU_CLEAR_DEPTH_ASPECT, msaa, bounds, push, capacity, written);
+}
+
+static int encode_spirv_depth_stencil_clear(
+    const struct osvgpu_wddm_spirv_depth_stencil_clear_rect *packet,
+    const struct osvgpu_draw_allocation *depth, size_t count, uint64_t write_mask,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    if (count != 1 || write_mask != 1 || !mapped(depth) || !packet->aspects ||
+        depth->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+        depth->width > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
+        depth->height > OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION ||
+        depth->bytes > OSVGPU_RESOURCE_MAX_BYTES)
+        return OSVGPU_DRAW_INVALID;
+    const int msaa = depth->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X;
+    if (!msaa && depth->flags != OSVGPU_UMD_RESOURCE_DEPTH)
+        return OSVGPU_DRAW_INVALID;
+    return encode_depth_clear(depth->gpu_va, depth->width, depth->height,
+        depth->pitch, (uint32_t)depth->bytes, depth->format, packet->rect.clear.value,
+        packet->stencil, packet->aspects, msaa, packet->rect.bounds, push, capacity, written);
 }
 
 int osvgpu_prepare_wddm_rgba8_4x_resolve(const void *data, size_t bytes,
@@ -1652,10 +1739,16 @@ static int spirv_submission(const void *data,
     if (!data || bytes < header_size || !alloc || !push || !count)
         return OSVGPU_DRAW_INVALID;
     memcpy(&header, data, header_size);
+    const int stencil_clear = OSVGPU_INTERNAL_D24S8 &&
+        header.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT &&
+        bytes == sizeof(struct osvgpu_wddm_spirv_depth_stencil_clear_rect);
     if (header.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         header.version != OSVGPU_WDDM_COMMAND_VERSION || header.size != bytes ||
-        osvgpu_spirv_packet_size(header.operation) != bytes)
+        (!stencil_clear && osvgpu_spirv_packet_size(header.operation) != bytes))
         return OSVGPU_DRAW_INVALID;
+    if (stencil_clear)
+        return encode_spirv_depth_stencil_clear(data, alloc, count, write_mask,
+            push, capacity, written);
     if (header.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR)
         return osvgpu_encode_c997_spirv_depth_clear(data, NULL, alloc, count,
             write_mask, push, capacity, written);
@@ -1665,12 +1758,17 @@ static int spirv_submission(const void *data,
             write_mask, push, capacity, written);
     }
     const struct osvgpu_wddm_spirv_draw *packet = data;
+    if (packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_STENCIL_DRAW) {
+        const struct osvgpu_wddm_spirv_depth_stencil_draw *draw = data;
+        return osvgpu_encode_c997_spirv_depth_draw(&draw->depth, NULL, NULL, NULL, draw, alloc,
+            count, write_mask, push, capacity, written);
+    }
     if (packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW)
-        return osvgpu_encode_c997_spirv_depth_draw((const void *)packet, NULL, NULL, NULL, alloc, count,
+        return osvgpu_encode_c997_spirv_depth_draw((const void *)packet, NULL, NULL, NULL, NULL, alloc, count,
             write_mask, push, capacity, written);
     if (packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW) {
         const struct osvgpu_wddm_spirv_depth_uniform_draw *draw = data;
-        return osvgpu_encode_c997_spirv_depth_draw(&draw->depth, draw->uniform, NULL, NULL, alloc,
+        return osvgpu_encode_c997_spirv_depth_draw(&draw->depth, draw->uniform, NULL, NULL, NULL, alloc,
             count, write_mask, push, capacity, written);
     }
     if (packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW) {
@@ -1681,7 +1779,7 @@ static int spirv_submission(const void *data,
         if (!uniform && !zero(draw->draw.uniform, sizeof(draw->draw.uniform)))
             return OSVGPU_DRAW_INVALID;
         return osvgpu_encode_c997_spirv_depth_draw(&draw->draw.depth,
-            uniform ? draw->draw.uniform : NULL, &draw->bias, NULL, alloc, count,
+            uniform ? draw->draw.uniform : NULL, &draw->bias, NULL, NULL, alloc, count,
             write_mask, push, capacity, written);
     }
     if (packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW) {
@@ -1689,7 +1787,7 @@ static int spirv_submission(const void *data,
         const int biased = osvgpu_spirv_depth_bias_present(&draw->draw.bias);
         if (!biased && !zero(&draw->draw.bias, sizeof(draw->draw.bias))) return OSVGPU_DRAW_INVALID;
         return osvgpu_encode_c997_spirv_depth_draw(&draw->draw.draw.depth,
-            draw->draw.draw.uniform, biased ? &draw->draw.bias : NULL, draw, alloc, count,
+            draw->draw.draw.uniform, biased ? &draw->draw.bias : NULL, draw, NULL, alloc, count,
             write_mask, push, capacity, written);
     }
     if (write_mask != 1) return OSVGPU_DRAW_INVALID;
@@ -1840,7 +1938,7 @@ static int spirv_submission(const void *data,
     if (attachment_work)
         return osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
             alloc, count, instances, indexed, uniform ? uniform->uniform : NULL, draw_refs, raster, output, shared_index_bytes, 0,
-            NULL, instance, pool_bind, push, capacity, written);
+            NULL, NULL, instance, pool_bind, push, capacity, written);
     size_t draw_words, clear_words;
     uint32_t clear[OSVGPU_NV9097_CLEAR_DWORDS];
     int result = osvgpu_encode_c997_linear_color_clear(alloc[0].gpu_va,
@@ -1849,7 +1947,7 @@ static int spirv_submission(const void *data,
     if (result != OSVGPU_OK) return OSVGPU_DRAW_INVALID;
     if (clear_words > capacity) return OSVGPU_DRAW_NO_SPACE;
     result = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
-        alloc, count, instances, indexed, NULL, count, NULL, NULL, 0, 0, NULL, NULL, NULL,
+        alloc, count, instances, indexed, NULL, count, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL,
         push + clear_words, capacity - clear_words, &draw_words);
     if (result != OSVGPU_OK) return result;
     memcpy(push, clear, clear_words * sizeof(*push));

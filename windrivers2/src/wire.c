@@ -6145,18 +6145,19 @@ int osvgpu_encode_ce_dma_copy(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp[2
     return OSVGPU_OK;
 }
 
-static int encode_ce_d16_transfer(const osvgpu_twod_buffer *buffer,
+static int encode_ce_depth_transfer(const osvgpu_twod_buffer *buffer,
     uint32_t buffer_offset, uint32_t buffer_pitch, uint64_t image_va,
     uint32_t image_bytes, uint32_t image_width, uint32_t image_height,
     uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-    uint32_t *push, size_t capacity, size_t *written, int readback)
+    uint32_t *push, size_t capacity, size_t *written, uint32_t format, int readback)
 {
     const uint64_t va_limit = UINT64_C(1) << 49;
     struct osvgpu_mip_level level;
+    const uint32_t texel_bytes = osvgpu_depth_sample_bytes(format);
     if (written) *written = 0;
     if (!buffer || !push || !written) return OSVGPU_ERR_ARGUMENT;
     if (capacity < OSVGPU_CE_D16_UPLOAD_DWORDS ||
-        osvgpu_depth_layout_make(OSVGPU_DXGI_FORMAT_D16_UNORM,
+        osvgpu_depth_layout_make(format,
             image_width, image_height, &level) ||
         image_bytes < level.bytes || image_bytes > OSVGPU_RESOURCE_MAX_BYTES ||
         !image_va || (image_va & 511u) || image_va >= va_limit ||
@@ -6165,11 +6166,11 @@ static int encode_ce_d16_transfer(const osvgpu_twod_buffer *buffer,
         y > image_height || height > image_height - y ||
         !buffer->gpu_va || (buffer->gpu_va & 3u) || buffer->gpu_va >= va_limit ||
         buffer->allocation_bytes > va_limit - buffer->gpu_va ||
-        (buffer_offset & 3u) || (buffer_pitch & 1u) || buffer_pitch < 2u * width)
+        (buffer_offset & 3u) || (buffer_pitch & (texel_bytes - 1u)) || buffer_pitch < texel_bytes * width)
         return OSVGPU_ERR_RANGE;
 
     const uint64_t buffer_end = (uint64_t)buffer_offset +
-        (uint64_t)(height - 1u) * buffer_pitch + 2u * width;
+        (uint64_t)(height - 1u) * buffer_pitch + texel_bytes * width;
     const uint64_t buffer_va = buffer->gpu_va + buffer_offset;
     if (buffer_end > buffer->allocation_bytes ||
         (buffer_va < image_va + image_bytes &&
@@ -6179,14 +6180,14 @@ static int encode_ce_d16_transfer(const osvgpu_twod_buffer *buffer,
     const uint64_t src_va = readback ? image_va : buffer_va;
     const uint64_t dst_va = readback ? buffer_va : image_va;
     const uint32_t pitch_layout = readback ? (1u << 8) : (1u << 7);
-    /* C7B5 copy methods. Identity remap with one two-byte component
-     * puts the tiled width, origin and line length in 16-bit elements. */
+    /* C7B5 copy methods. Identity remap uses one component per packed depth sample.
+     * Width, origin and line length count complete samples. */
     const uint32_t methods[OSVGPU_CE_D16_UPLOAD_DWORDS] = {
         OSVGPU_CE_DMA_SET_HDR, OSVGPU_CE_DMA_SET_DATA,
         readback ? 0x200581cau : 0x200581c3u, /* Tiled block size through layer */
-        1u << 12, level.row_bytes / 2u, image_height, 1u, 0u,
+        1u << 12, level.row_bytes / texel_bytes, image_height, 1u, 0u,
         readback ? 0x200281d1u : 0x200281d3u, x, y, /* Tiled origin X/Y */
-        0x200181c2u, 1u << 16, /* SET_REMAP_COMPONENTS */
+        0x200181c2u, (texel_bytes - 1u) << 16, /* SET_REMAP_COMPONENTS */
         OSVGPU_CE_DMA_OFF_HDR,
         (uint32_t)(src_va >> 32), (uint32_t)src_va,
         (uint32_t)(dst_va >> 32), (uint32_t)dst_va,
@@ -6205,9 +6206,9 @@ int osvgpu_encode_ce_d16_upload(const osvgpu_twod_buffer *source,
     uint32_t x, uint32_t y, uint32_t width, uint32_t height,
     uint32_t *push, size_t capacity, size_t *written)
 {
-    return encode_ce_d16_transfer(source, source_offset, source_pitch, destination_va,
+    return encode_ce_depth_transfer(source, source_offset, source_pitch, destination_va,
         destination_bytes, destination_width, destination_height, x, y, width, height,
-        push, capacity, written, 0);
+        push, capacity, written, OSVGPU_DXGI_FORMAT_D16_UNORM, 0);
 }
 
 static int ce_ranges_overlap(uint64_t first, uint64_t first_bytes,
@@ -6217,11 +6218,11 @@ static int ce_ranges_overlap(uint64_t first, uint64_t first_bytes,
         first - second < second_bytes;
 }
 
-static int encode_ce_d16_batch(const osvgpu_twod_buffer *buffer,
+static int encode_ce_depth_batch(const osvgpu_twod_buffer *buffer,
     uint32_t buffer_bytes, const osvgpu_twod_buffer *image,
     uint32_t image_width, uint32_t image_height, const osvgpu_ce_d16_upload_region *region,
     uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
-    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2], int readback)
+    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2], uint32_t format, int readback)
 {
     uint32_t batch[OSVGPU_CE_D16_BATCH_DWORDS], batch_entry[2], unused_entry[2];
     size_t copy_words;
@@ -6248,11 +6249,11 @@ static int encode_ce_d16_batch(const osvgpu_twod_buffer *buffer,
     /* Bound the last row by the logical length. Isolate scratch from the
      * entire backing allocation. */
     const osvgpu_twod_buffer logical_buffer = {buffer->gpu_va, buffer_bytes};
-    int status = encode_ce_d16_transfer(&logical_buffer,
+    int status = encode_ce_depth_transfer(&logical_buffer,
         region->buffer_offset_bytes, region->buffer_row_pitch_bytes, image->gpu_va,
         image->allocation_bytes, image_width, image_height,
         region->image_x, region->image_y, region->width, region->height,
-        batch, OSVGPU_CE_D16_UPLOAD_DWORDS, &copy_words, readback);
+        batch, OSVGPU_CE_D16_UPLOAD_DWORDS, &copy_words, format, readback);
     if (status != OSVGPU_OK)
         return status;
     status = osvgpu_encode_gpfifo_entry(push_va, OSVGPU_CE_D16_BATCH_DWORDS, batch_entry);
@@ -6277,8 +6278,8 @@ int osvgpu_encode_ce_d16_batch(const osvgpu_twod_buffer *source,
     uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
     uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2])
 {
-    return encode_ce_d16_batch(source, buffer_bytes, destination, image_width, image_height,
-        region, push_va, completion_va, completion_value, push, entry, 0);
+    return encode_ce_depth_batch(source, buffer_bytes, destination, image_width, image_height,
+        region, push_va, completion_va, completion_value, push, entry, OSVGPU_DXGI_FORMAT_D16_UNORM, 0);
 }
 
 int osvgpu_encode_ce_d16_readback_batch(const osvgpu_twod_buffer *image,
@@ -6287,8 +6288,19 @@ int osvgpu_encode_ce_d16_readback_batch(const osvgpu_twod_buffer *image,
     uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
     uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2])
 {
-    return encode_ce_d16_batch(buffer, buffer_bytes, image, image_width, image_height,
-        region, push_va, completion_va, completion_value, push, entry, 1);
+    return encode_ce_depth_batch(buffer, buffer_bytes, image, image_width, image_height,
+        region, push_va, completion_va, completion_value, push, entry, OSVGPU_DXGI_FORMAT_D16_UNORM, 1);
+}
+
+int osvgpu_encode_ce_d24s8_batch(const osvgpu_twod_buffer *buffer,
+    uint32_t buffer_bytes, const osvgpu_twod_buffer *image,
+    uint32_t sample_width, uint32_t sample_height, const osvgpu_ce_d16_upload_region *region,
+    uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
+    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2], int readback)
+{
+    return encode_ce_depth_batch(buffer, buffer_bytes, image, sample_width, sample_height, region,
+        push_va, completion_va, completion_value, push, entry,
+        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, readback);
 }
 
 int osvgpu_encode_ce_dma2(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp[2])

@@ -4096,6 +4096,13 @@ int osvgpu_encode_ce_d16_readback_batch(const osvgpu_twod_buffer *image,
     uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
     uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2]);
 
+/* Transfer complete packed D24S8 samples in sample-space coordinates. */
+int osvgpu_encode_ce_d24s8_batch(const osvgpu_twod_buffer *buffer,
+    uint32_t buffer_bytes, const osvgpu_twod_buffer *image,
+    uint32_t sample_width, uint32_t sample_height, const osvgpu_ce_d16_upload_region *region,
+    uint64_t push_va, uint64_t completion_va, uint32_t completion_value,
+    uint32_t push[OSVGPU_CE_D16_BATCH_DWORDS], uint32_t entry[2], int readback);
+
 /* Same method shape as osvgpu_encode_ce_dma. The GPFIFO entry
  * addresses byte 0x88. Slots 0 and 1 are left alone. */
 int osvgpu_encode_ce_dma2(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp[2]);

@@ -386,6 +386,10 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 #endif
 
 #define OSVGPU_UMD_FEATURE3_D16_MSAA4 0x00000002u
+#define OSVGPU_UMD_FEATURE3_D24S8 0x00000040u
+#ifndef OSVGPU_INTERNAL_D24S8
+#define OSVGPU_INTERNAL_D24S8 0
+#endif
 #ifndef OSVGPU_INTERNAL_D16_MSAA4
 #define OSVGPU_INTERNAL_D16_MSAA4 0
 #endif

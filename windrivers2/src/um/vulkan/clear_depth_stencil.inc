@@ -20,12 +20,12 @@ static bool depth_clear_image_enabled(VkDevice device)
 
 // Caller holds sync_lock. A recorded clear keeps the image ID, so a destroyed
 // image is rejected without reading its old handle.
-static VkImage find_d16_transfer_image(VkDevice device, uint64_t id, VkImageUsageFlags usage)
+static VkImage find_d16_transfer_image(VkDevice device, uint64_t id, VkImageUsageFlags usage, VkFormat format = VK_FORMAT_D16_UNORM)
 {
     for (VkImage image = device->images; image; image = image->next)
         if (image->graphics_id == id)
             return image->live && !image->destroy_requested && !image->destroying &&
-                image->format == VK_FORMAT_D16_UNORM &&
+                image->format == format &&
                 (image->usage & usage) ? image : VK_NULL_HANDLE;
     return VK_NULL_HANDLE;
 }

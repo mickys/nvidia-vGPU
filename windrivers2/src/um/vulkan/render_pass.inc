@@ -31,10 +31,27 @@ struct VkRenderPass_T {
     const VkSubpassDependency *dependencies;
 };
 
+static bool rgba8_d24s8_msaa4_subpass(VkRenderPass pass)
+{
+    if (!pass || pass->attachment_count != 2 || pass->subpass_count != 1)
+        return false;
+    const auto &subpass = pass->subpasses[0];
+    return subpass.color_count == 1 &&
+        subpass.colors[0].attachment == 0 && !subpass.input_count &&
+        !subpass.preserve_count && (!subpass.resolves ||
+            subpass.resolves[0].attachment == VK_ATTACHMENT_UNUSED) &&
+        subpass.depth_stencil && subpass.depth_stencil->attachment == 1 &&
+        pass->attachments[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
+        pass->attachments[0].samples == VK_SAMPLE_COUNT_4_BIT &&
+        pass->attachments[1].format == VK_FORMAT_D24_UNORM_S8_UINT &&
+        pass->attachments[1].samples == VK_SAMPLE_COUNT_4_BIT;
+}
+
 // Compatibility signature for the RGBA8 graphics path with optional D16. Attachment
 // load/store operations and layouts do not participate in compatibility.
 static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
 {
+    if (depth && rgba8_d24s8_msaa4_subpass(pass)) return true;
     if (!pass || pass->attachment_count != (depth ? 2u : 1u) || pass->subpass_count != 1)
         return false;
     const auto &attachment = pass->attachments[0];
@@ -44,7 +61,8 @@ static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
         subpass.colors[0].attachment == 0 && !subpass.input_count &&
         (!subpass.resolves || subpass.resolves[0].attachment == VK_ATTACHMENT_UNUSED) &&
         (depth ? subpass.depth_stencil && subpass.depth_stencil->attachment == 1 &&
-            pass->attachments[1].format == VK_FORMAT_D16_UNORM &&
+            (pass->attachments[1].format == VK_FORMAT_D16_UNORM ||
+                pass->attachments[1].format == VK_FORMAT_D24_UNORM_S8_UINT) &&
             pass->attachments[1].samples == VK_SAMPLE_COUNT_1_BIT :
             (!subpass.depth_stencil || subpass.depth_stencil->attachment == VK_ATTACHMENT_UNUSED)) &&
         !subpass.preserve_count;

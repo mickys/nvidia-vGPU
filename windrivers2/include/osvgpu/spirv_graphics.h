@@ -194,6 +194,19 @@ struct osvgpu_wddm_spirv_depth_instance_draw {
     uint32_t first_instance, vertex_bytes, per_instance, draw_ids;
 };
 
+/* Uses the allocation order of SPIRV_DEPTH_DRAW. Stencil ops and compare
+ * functions use the hardware-independent protocol enum range 1..8. */
+#define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_STENCIL_DRAW 48u
+struct osvgpu_spirv_stencil_face {
+    uint32_t fail, depth_fail, pass, compare;
+    uint32_t compare_mask, write_mask, reference;
+};
+struct osvgpu_wddm_spirv_depth_stencil_draw {
+    struct osvgpu_wddm_spirv_depth_draw depth;
+    uint32_t stencil_enable, front_ccw;
+    struct osvgpu_spirv_stencil_face front, back;
+};
+
 /* A full-surface D16 clear with the depth allocation as its sole reference. */
 struct osvgpu_wddm_spirv_depth_clear {
     uint32_t magic, version, size, operation;
@@ -203,6 +216,12 @@ struct osvgpu_wddm_spirv_depth_clear {
 struct osvgpu_wddm_spirv_depth_clear_rect {
     struct osvgpu_wddm_spirv_depth_clear clear;
     int32_t bounds[4]; /* left, top, right, bottom, exclusive end */
+};
+
+/* The larger rectangle packet is accepted only for typed D24S8 targets. */
+struct osvgpu_wddm_spirv_depth_stencil_clear_rect {
+    struct osvgpu_wddm_spirv_depth_clear_rect rect;
+    uint32_t stencil, aspects;
 };
 
 /* The uniform packet plus the raster state it cannot express. Uniform
@@ -303,6 +322,12 @@ struct osvgpu_wddm_spirv_output_draw {
 #endif
 
 #include "osvgpu/spirv_sampled.h"
+#if OSVGPU_INTERNAL_D24S8 && OSVGPU_SPIRV_RENDER_PASS_ENABLED && \
+    OSVGPU_INTERNAL_D16_READBACK && OSVGPU_INTERNAL_D16_UPLOAD && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY
+#define OSVGPU_D24S8_ENABLED 1
+#else
+#define OSVGPU_D24S8_ENABLED 0
+#endif
 
 /* Called by both the Render dispatcher and encoder. Each operation has
  * exactly one wire size. The pass operations share the advertised build gate. */
@@ -318,6 +343,9 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
         return sizeof(struct osvgpu_wddm_spirv_depth_clear);
     case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT:
         return sizeof(struct osvgpu_wddm_spirv_depth_clear_rect);
+    case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_STENCIL_DRAW:
+        return OSVGPU_INTERNAL_D24S8 ?
+            sizeof(struct osvgpu_wddm_spirv_depth_stencil_draw) : 0;
     case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_depth_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW:

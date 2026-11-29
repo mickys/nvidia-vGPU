@@ -229,7 +229,7 @@ static uint32_t bits(float value)
     return result;
 }
 
-static void backend(HMODULE compiler)
+static void backend(HMODULE compiler, bool stencil)
 {
     const auto compile = function<decltype(&osvgpu_compiler_compile_spirv_graphics)>(
         GetProcAddress(compiler, "osvgpu_compiler_compile_spirv_graphics"));
@@ -238,17 +238,21 @@ static void backend(HMODULE compiler)
     D3DKMT_CREATECONTEXT context{};
     OK(osvgpu_open_wddm_transfer_queue(adapter_luid(), state, context, calls));
     CHECK(state.d16_msaa4);
+    CHECK(!stencil || state.d24s8);
+    const uint32_t depth_format = stencil ? OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT :
+        OSVGPU_DXGI_FORMAT_D16_UNORM;
+    const UINT sample_bytes = stencil ? 4 : 2;
     Allocation depth, target, color, vs, fs, vertex, staging;
     for (auto *allocation : {&depth, &target}) {
         const bool msaa = allocation == &depth;
         osvgpu_mip_level level{};
-        OK(osvgpu_depth_sample_layout_make(OSVGPU_DXGI_FORMAT_D16_UNORM, side, side,
+        OK(osvgpu_depth_sample_layout_make(depth_format, side, side,
             msaa ? 2u : 1u, &level));
         osvgpu_umd_resource_desc desc{};
         desc.width = desc.height = side;
         desc.pitch = level.row_bytes;
         desc.allocation_bytes = aligned(level.bytes);
-        desc.format = OSVGPU_DXGI_FORMAT_D16_UNORM;
+        desc.format = depth_format;
         desc.flags = msaa ? OSVGPU_UMD_RESOURCE_DEPTH_4X : OSVGPU_UMD_RESOURCE_DEPTH;
         allocation->reserve(desc.allocation_bytes);
         OK(osvgpu_create_wddm_linear_allocation(state.device, allocation->bytes, desc,
@@ -297,7 +301,7 @@ static void backend(HMODULE compiler)
     vertex.reserve(page);
     OK(osvgpu_create_wddm_buffer(state.device, vertex.bytes, page, vertex.handle,
         vertex.owned, calls, nullptr, sizeof(vertices)));
-    constexpr UINT scratch_bytes = 8 * side * side;
+    const UINT scratch_bytes = 4 * sample_bytes * side * side;
     staging.reserve(scratch_bytes);
     OK(osvgpu_create_wddm_buffer(state.device, staging.bytes, scratch_bytes, staging.handle,
         staging.owned, calls));
@@ -326,19 +330,30 @@ static void backend(HMODULE compiler)
     for (unsigned test = 0; test < 2; ++test) {
         std::memcpy(vertex.bytes, vertices[test], sizeof(vertices[test]));
         MemoryBarrier();
-        OK(osvgpu_submit_wddm_depth_clear(state, calls, depth.handle, bits(1.0f)));
-        OK(osvgpu_submit_wddm_depth_draw(state, calls, draw, color.handle, vs.handle,
-            fs.handle, vertex.handle, depth.handle, 0));
+        if (stencil) {
+            const int32_t bounds[] = {0, 0, side, side};
+            OK(osvgpu_submit_wddm_depth_stencil_clear(state, calls, depth.handle,
+                bits(1.0f), 0x3c, OSVGPU_CLEAR_DEPTH_ASPECT | OSVGPU_CLEAR_STENCIL_ASPECT, bounds));
+            const osvgpu_spirv_stencil_face face{1, 1, 3, 8, 255, 255, 0x95};
+            const osvgpu_wddm_spirv_depth_stencil_draw stencil_draw{draw, 1, 1, face, face};
+            OK(osvgpu_submit_wddm_depth_stencil_draw(state, calls, stencil_draw, color.handle,
+                vs.handle, fs.handle, vertex.handle, depth.handle, 0));
+        } else {
+            OK(osvgpu_submit_wddm_depth_clear(state, calls, depth.handle, bits(1.0f)));
+            OK(osvgpu_submit_wddm_depth_draw(state, calls, draw, color.handle, vs.handle,
+                fs.handle, vertex.handle, depth.handle, 0));
+        }
         OK(osvgpu_submit_wddm_d16_sample_zero(state, calls, depth.handle, target.handle,
-            staging.handle, staging.bytes, scratch_bytes, 0, 0, side, side));
+            staging.handle, staging.bytes, scratch_bytes, 0, 0, side, side, stencil));
 
         // Round-trip the single-sample destination, not the resolve scratch.
         std::memset(staging.bytes, 0x5a, scratch_bytes);
         MemoryBarrier();
-        const osvgpu_wddm_d16_upload readback{0, 0, 0, 0, 0, side * 2u, 0, 0, side, side};
-        OK(osvgpu_submit_wddm_d16_transfer(state, calls, readback, target.handle, staging.handle, true));
+        const osvgpu_wddm_d16_upload readback{0, 0, 0, 0, 0, side * sample_bytes, 0, 0, side, side};
+        OK(osvgpu_submit_wddm_d16_transfer(state, calls, readback, target.handle, staging.handle,
+            true, false, stencil));
         MemoryBarrier();
-        const auto *values = static_cast<const uint16_t *>(staging.bytes);
+        const auto *values = static_cast<const uint8_t *>(staging.bytes);
         for (unsigned y = 0; y < side; ++y) {
             for (unsigned x = 0; x < side; ++x) {
                 bool covered[4]{};
@@ -348,17 +363,20 @@ static void backend(HMODULE compiler)
                     covered[i] = test ? sx < sy : sx + sy < 16 * side;
                     distinguishes[i] += covered[0] != covered[i];
                 }
-                const uint16_t expected = covered[0] ? 0 : UINT16_MAX;
-                if (values[y * side + x] != expected && mismatches++ < 8)
-                    std::printf("pattern %u pixel %u,%u expected=%u got=%u\n",
-                        test, x, y, expected, values[y * side + x]);
+                const uint32_t expected = stencil ? (covered[0] ? 0x95000000u : 0x3cffffffu)
+                    : (covered[0] ? 0u : UINT16_MAX);
+                uint32_t actual = 0;
+                std::memcpy(&actual, values + (y * side + x) * sample_bytes, sample_bytes);
+                if (actual != expected && mismatches++ < 8)
+                    std::printf("pattern %u pixel %u,%u expected=%#x got=%#x\n",
+                        test, x, y, expected, actual);
             }
         }
-        for (UINT i = side * side; i < scratch_bytes / sizeof(uint16_t); ++i)
-            CHECK(values[i] == 0x5a5a);
+        for (UINT i = side * side * sample_bytes; i < scratch_bytes; ++i)
+            CHECK(values[i] == 0x5a);
     }
-    std::printf("D16_SAMPLE_ZERO texels=%u different_from_samples_1_2_3=%u,%u,%u mismatches=%u\n",
-        2 * side * side, distinguishes[1], distinguishes[2], distinguishes[3], mismatches);
+    std::printf("%s_SAMPLE_ZERO texels=%u different_from_samples_1_2_3=%u,%u,%u mismatches=%u\n",
+        stencil ? "D24S8" : "D16", 2 * side * side, distinguishes[1], distinguishes[2], distinguishes[3], mismatches);
     CHECK(distinguishes[1] && distinguishes[2] && distinguishes[3] && !mismatches);
 
     for (auto *allocation : {&staging, &vertex, &fs, &vs, &color, &target, &depth})
@@ -369,7 +387,8 @@ static void backend(HMODULE compiler)
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    CHECK(argc == 4);
+    const bool stencil = argc == 5 && !std::strcmp(argv[4], "d24s8");
+    CHECK(argc == 4 || stencil);
     const auto loader = LoadLibraryA(argv[1]);
     const auto icd = LoadLibraryA(argv[2]);
     const auto compiler = LoadLibraryExA(argv[3], nullptr,
@@ -377,7 +396,7 @@ int main(int argc, char **argv)
     CHECK(loader && icd && compiler);
     std::printf("ICD: %s (direct driver loading)\n", argv[2]);
     assert_vulkan_limits(loader, icd);
-    backend(compiler);
+    backend(compiler, stencil);
     std::puts("RESULT PASS");
     return 0;
 }
