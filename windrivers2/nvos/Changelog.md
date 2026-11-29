@@ -1,3 +1,7 @@
+## Vulkan · core dynamic line width and blend constants native (c02)
+
+Code commit `e5e9661a`. The output-state runner gains a core Vulkan 1.0 dynamic-state mode with no dynamic-state extensions. Independent review approved native passes on signed trial driver 2026.11.28.16812 on round child c02: vkCmdSetLineWidth (width 1.0 only; wideLines is false) and vkCmdSetBlendConstants. vkCmdSetDepthBounds and the three stencil setters stay blocked with device-reported reasons (depthBounds false; no stencil-bearing format has tiling features). vkMergePipelineCaches is held: an empty-cache merge is only a smoke call. See evidence.html#vulkan-core-dynamic-state-native-e5e9661a.
+
 ## Vulkan · host event commands native (c02)
 
 Code commit `32105a96`. The events runner gains an events-only installed mode that runs only the host and command event sections through the loader's installed driver, with counts that hold only those sections. Independent review approved native passes for the five host event commands on signed trial driver 2026.11.28.12025 on round child c02 (two runs, 10 commands, 0 failures). The five rows rise from blocked (no graphics or compute queue on the released driver) to native pass on the trial driver. See evidence.html#vulkan-host-events-native-32105a96.
