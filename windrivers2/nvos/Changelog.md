@@ -1,3 +1,7 @@
+## Vulkan · 4x D16 depth reporting and creation on the signed trial driver
+
+Code commit `c40345f2`. Behind the default-off switch OSVGPU_INTERNAL_D16_MSAA4, the miniport accepts 4x D16 depth images (third-word bit 1) with a SAMPLE_ZERO resolve on readback, and the ICD reports framebufferDepthSampleCounts 0x5 and the 4x D16 optimal tuple. Independent review approved native passes on signed trial 17013 for the reporting and creation rows; the graphics fixer's signed trial 14041 on the main-based tree passed the D16 MSAA runner and all 19 draw-chain scenes. framebufferDepthSampleCounts rises from unassessed to native pass on the trial driver; three already-native rows record the 4x D16 scope. See evidence.html#vulkan-d16-msaa4-native-c40345f2.
+
 ## Vulkan · sampled images (SPIR-V sampling) re-qualified on signed 12027 and 12029
 
 Code commit `7546bafb`. Behind the default-off switch OSVGPU_INTERNAL_SPIRV_SAMPLED, the ICD, compiler and miniport sample linear images in SPIR-V fragment shaders: separate, combined and immutable samplers, texture headers with row-pitch alignment, and the sampled draw packet. Independent review approved the 16 sampled-image rows of G02-03e as native, re-qualified on signed trial 12027 with the completed image-tuple gates; tester T3's signed trial 12029 on the rebased tree passed again together with the F03 draw chain. All 16 rows were already native pass and keep their status, label and link. See evidence.html#vulkan-sampled-images-native-7546bafb.
