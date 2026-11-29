@@ -8,10 +8,12 @@
 // released driver has.
 //
 // Why the order is right with this driver's submission model:
-//   1. One queue per device. vkQueueSubmit refuses to run while another
-//      submission runs (queue_busy), executes every batch and command buffer on
-//      the calling thread in submission order, and returns only after the last
-//      command (execute_command_stream).
+//   1. One queue per device, and at most one submission in flight: the next one
+//      waits for it. A submission with one of these commands executes every
+//      batch and command buffer on the calling thread in submission order, and
+//      vkQueueSubmit returns only after the last command
+//      (execute_command_stream; the queue worker of vulkan/queue_worker.inc
+//      takes compute and synchronization commands only).
 //   2. Every command that gives the GPU work (copy, draw, dispatch) queues one
 //      packet and then waits for the CPU event that the GPU signals after it
 //      (osvgpu_submit_wddm_packet). So when the thread reaches one of these two

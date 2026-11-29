@@ -20,9 +20,23 @@
 //                      transfer writes.
 //   headless           vkCreateHeadlessSurfaceEXT: the driver holds the surface
 //                      it created, seen through the surface support query.
+//   wait-events        vkCmdWaitEvents after host and device signals: transfer
+//                      and compute-to-transfer dependencies and the layout
+//                      transitions of its image barriers, read back; a compute
+//                      stage wait behind long work, whose event the host sees
+//                      unset while the queue has not reached it.
+//   wait-idle          vkQueueWaitIdle and vkDeviceWaitIdle while a submission
+//                      is pending: when the wait is called its fence is not
+//                      signaled and the event its last command sets is unset;
+//                      both are set when the wait returns, and its stores can
+//                      be read. The host reads no memory the pending work writes.
+//
+// The only host signal of an event a submitted command buffer waits on happens
+// before the submission: VUID-vkSetEvent-event-09543 forbids a later one.
 #define VK_NO_PROTOTYPES
 #include <windows.h>
 #include <vulkan/vulkan.h>
+#include "vulkan_limit_gates.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -33,11 +47,20 @@
 
 static unsigned checks, failures, group_failures;
 
+// Ends the process at once. The queue worker may still be inside the driver, so
+// the C runtime's exit path is not safe, and it can lose the exit status.
+[[noreturn]] static void abandon()
+{
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 1);
+    std::abort();
+}
+
 #define NEED(expression) do { \
     if (!(expression)) { \
         std::printf("FAIL line %d: %s\n", __LINE__, #expression); \
         std::printf("RESULT FAIL\n"); \
-        std::exit(1); \
+        abandon(); \
     } \
 } while (0)
 #define OK(call) NEED((call) == VK_SUCCESS)
@@ -67,7 +90,12 @@ static unsigned checks, failures, group_failures;
     X(vkEndCommandBuffer) X(vkCreateFence) X(vkDestroyFence) X(vkResetFences) \
     X(vkWaitForFences) X(vkGetFenceStatus) X(vkQueueSubmit) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
-    X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdExecuteCommands)
+    X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdExecuteCommands) \
+    X(vkQueueWaitIdle) X(vkDeviceWaitIdle) X(vkCreateSemaphore) X(vkDestroySemaphore) \
+    X(vkCreateEvent) X(vkDestroyEvent) \
+    X(vkGetEventStatus) X(vkSetEvent) X(vkResetEvent) X(vkCmdSetEvent) X(vkCmdResetEvent) \
+    X(vkCmdWaitEvents) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) \
+    X(vkBindImageMemory) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer)
 
 static PFN_vkGetInstanceProcAddr get_instance_proc;
 static PFN_vkGetInstanceProcAddr direct_icd; // --icd
@@ -91,8 +119,9 @@ struct Buffer {
     uint8_t *data = nullptr; // the buffer's first byte
 };
 
-// Descriptor sets: the marker the observed dispatch writes.
-enum { MARKER, SETS };
+// Descriptor sets: the marker the observed dispatch writes, and the buffer of
+// the dispatches whose store a transfer or an idle wait depends on.
+enum { MARKER, TAIL, SETS };
 
 struct Env {
     VkInstance instance = VK_NULL_HANDLE;
@@ -107,7 +136,7 @@ struct Env {
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     VkDescriptorSet sets[SETS] = {};
     VkFence fence = VK_NULL_HANDLE;
-    Buffer args, marker, source;
+    Buffer args, marker, source, tail, second, third;
 };
 
 template <class T> static void load(T &out, PFN_vkVoidFunction in)
@@ -189,6 +218,9 @@ static void open_instance(Env &env, const std::vector<const char *> &extensions)
     for (env.family = 0; env.family < count; ++env.family)
         if ((families[env.family].queueFlags & needed) == needed) break;
     NEED(env.family < count);
+    // Every device command from here on goes through the limit gates.
+    limit_gates::begin(env.instance, env.physical, get_instance_proc, vkGetDeviceProcAddr);
+    vkGetDeviceProcAddr = limit_gates::get_device_proc_addr;
 }
 
 static void create_device(Env &env)
@@ -255,6 +287,12 @@ static void create_compute_env(Env &env)
         VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     env.marker = create_buffer(env, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     env.source = create_buffer(env, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    env.tail = create_buffer(env, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    env.second = create_buffer(env, VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    env.third = create_buffer(env, VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS};
     VkDescriptorPoolCreateInfo descriptors{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     descriptors.maxSets = SETS;
@@ -270,6 +308,7 @@ static void create_compute_env(Env &env)
     OK(vkAllocateDescriptorSets(device, &allocate, env.sets));
     const VkDescriptorBufferInfo views[SETS] = {
         {env.marker.buffer, 0, 256},
+        {env.tail.buffer, 0, 256},
     };
     for (int i = 0; i < SETS; ++i) {
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -292,6 +331,9 @@ static void destroy_compute_env(Env &env)
     destroy_buffer(env, env.args);
     destroy_buffer(env, env.marker);
     destroy_buffer(env, env.source);
+    destroy_buffer(env, env.tail);
+    destroy_buffer(env, env.second);
+    destroy_buffer(env, env.third);
     vkDestroyPipeline(device, env.pipeline, nullptr);
     vkDestroyPipelineLayout(device, env.layout, nullptr);
     vkDestroyDescriptorSetLayout(device, env.set_layout, nullptr);
@@ -300,6 +342,8 @@ static void destroy_compute_env(Env &env)
 
 static void put(Buffer &buffer, VkDeviceSize offset, uint32_t x, uint32_t y, uint32_t z)
 {
+    // Group counts for vkCmdDispatchIndirect, read from here or copied from here.
+    limit_gates::indirect_counts(x, y, z);
     const uint32_t words[3] = {x, y, z};
     std::memcpy(buffer.data + offset, words, sizeof(words));
 }
@@ -460,6 +504,489 @@ static void run_dispatch_indirect(Env &env)
     EXPECT(word(env.args, ARGS) == 1 && word(env.args, ARGS + 8) == 1);
 }
 
+// ---- wait-events -------------------------------------------------------------
+static VkEvent create_event(Env &env)
+{
+    VkEventCreateInfo info{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    VkEvent event = VK_NULL_HANDLE;
+    OK(vkCreateEvent(env.device, &info, nullptr, &event));
+    EXPECT(vkGetEventStatus(env.device, event) == VK_EVENT_RESET);
+    return event;
+}
+
+static void pattern(Buffer &buffer, uint8_t seed)
+{
+    for (VkDeviceSize i = 0; i < BYTES; ++i)
+        buffer.data[i] = static_cast<uint8_t>(seed + i * 7 + (i >> 8));
+}
+
+static bool same(const Buffer &a, const Buffer &b)
+{
+    return !std::memcmp(a.data, b.data, static_cast<size_t>(BYTES));
+}
+
+static void copy_all(VkCommandBuffer cb, const Buffer &from, const Buffer &to)
+{
+    const VkBufferCopy region{0, 0, BYTES};
+    vkCmdCopyBuffer(cb, from.buffer, to.buffer, 1, &region);
+}
+
+static void host_readable(VkCommandBuffer cb)
+{
+    memory_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+}
+
+static void wait_with_memory(VkCommandBuffer cb, uint32_t count, const VkEvent *events,
+    VkPipelineStageFlags from, VkAccessFlags written, VkPipelineStageFlags to,
+    VkAccessFlags read)
+{
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = written;
+    barrier.dstAccessMask = read;
+    vkCmdWaitEvents(cb, count, events, from, to, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+static void passed(const char *group, const char *name, unsigned before)
+{
+    std::printf("%s %s %s\n", failures == before ? "PASS" : "FAIL", group, name);
+}
+
+// A command buffer with transfer work only: nothing is bound.
+static VkCommandBuffer begin_transfer(Env &env,
+    VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+{
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = env.pool;
+    allocate.level = level;
+    allocate.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    OK(vkAllocateCommandBuffers(env.device, &allocate, &cb));
+    VkCommandBufferInheritanceInfo inheritance{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) info.pInheritanceInfo = &inheritance;
+    OK(vkBeginCommandBuffer(cb, &info));
+    return cb;
+}
+
+static void test_wait_transfer(Env &env)
+{
+    const VkAccessFlags read = VK_ACCESS_TRANSFER_READ_BIT;
+    const VkPipelineStageFlags transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkEvent first = create_event(env), second = create_event(env);
+    unsigned before = failures;
+    // Signaled by the host before the submission.
+    pattern(env.source, 11);
+    std::memset(env.second.data, 0, static_cast<size_t>(BYTES));
+    VkCommandBuffer cb = begin_transfer(env);
+    wait_with_memory(cb, 1, &first, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT,
+        transfer, read);
+    copy_all(cb, env.source, env.second);
+    host_readable(cb);
+    OK(vkEndCommandBuffer(cb));
+    OK(vkSetEvent(env.device, first));
+    submit_and_wait(env, cb);
+    EXPECT(same(env.source, env.second));
+    EXPECT(vkGetEventStatus(env.device, first) == VK_EVENT_SET);
+    passed("wait-events", "host-signal", before);
+    // Set and waited for in one command buffer, with a buffer barrier.
+    before = failures;
+    OK(vkResetEvent(env.device, first));
+    pattern(env.source, 29);
+    std::memset(env.second.data, 0, static_cast<size_t>(BYTES));
+    std::memset(env.third.data, 0, static_cast<size_t>(BYTES));
+    cb = begin_transfer(env);
+    copy_all(cb, env.source, env.second);
+    vkCmdSetEvent(cb, first, transfer);
+    VkBufferMemoryBarrier buffer_barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    buffer_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    buffer_barrier.dstAccessMask = read;
+    buffer_barrier.srcQueueFamilyIndex = buffer_barrier.dstQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    buffer_barrier.buffer = env.second.buffer;
+    buffer_barrier.size = VK_WHOLE_SIZE;
+    vkCmdWaitEvents(cb, 1, &first, transfer, transfer, 0, nullptr, 1, &buffer_barrier,
+        0, nullptr);
+    copy_all(cb, env.second, env.third);
+    host_readable(cb);
+    OK(vkEndCommandBuffer(cb));
+    EXPECT(vkGetEventStatus(env.device, first) == VK_EVENT_RESET);
+    submit_and_wait(env, cb);
+    EXPECT(same(env.source, env.third));
+    EXPECT(vkGetEventStatus(env.device, first) == VK_EVENT_SET);
+    passed("wait-events", "set-then-wait", before);
+    // Set by an earlier submission.
+    before = failures;
+    OK(vkResetEvent(env.device, first));
+    pattern(env.source, 47);
+    std::memset(env.third.data, 0, static_cast<size_t>(BYTES));
+    VkCommandBuffer signal = begin_transfer(env);
+    copy_all(signal, env.source, env.second);
+    vkCmdSetEvent(signal, first, transfer);
+    OK(vkEndCommandBuffer(signal));
+    submit_and_wait(env, signal);
+    cb = begin_transfer(env);
+    wait_with_memory(cb, 1, &first, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, transfer, read);
+    copy_all(cb, env.second, env.third);
+    host_readable(cb);
+    OK(vkEndCommandBuffer(cb));
+    submit_and_wait(env, cb);
+    EXPECT(same(env.source, env.third));
+    passed("wait-events", "earlier-submission", before);
+    // Two events at once, one from the host and one from the queue.
+    before = failures;
+    OK(vkResetEvent(env.device, first));
+    OK(vkResetEvent(env.device, second));
+    pattern(env.source, 63);
+    std::memset(env.third.data, 0, static_cast<size_t>(BYTES));
+    cb = begin_transfer(env);
+    copy_all(cb, env.source, env.second);
+    vkCmdSetEvent(cb, second, transfer);
+    const VkEvent both[2] = {first, second};
+    wait_with_memory(cb, 2, both, transfer | VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transfer, read);
+    copy_all(cb, env.second, env.third);
+    host_readable(cb);
+    OK(vkEndCommandBuffer(cb));
+    OK(vkSetEvent(env.device, first));
+    submit_and_wait(env, cb);
+    EXPECT(same(env.source, env.third));
+    EXPECT(vkGetEventStatus(env.device, second) == VK_EVENT_SET);
+    passed("wait-events", "two-events", before);
+    // Recorded in a secondary command buffer.
+    before = failures;
+    OK(vkResetEvent(env.device, first));
+    pattern(env.source, 81);
+    std::memset(env.third.data, 0, static_cast<size_t>(BYTES));
+    VkCommandBuffer secondary = begin_transfer(env, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+    wait_with_memory(secondary, 1, &first, transfer, VK_ACCESS_TRANSFER_WRITE_BIT, transfer,
+        read);
+    copy_all(secondary, env.second, env.third);
+    OK(vkEndCommandBuffer(secondary));
+    cb = begin_transfer(env);
+    copy_all(cb, env.source, env.second);
+    vkCmdSetEvent(cb, first, transfer);
+    vkCmdExecuteCommands(cb, 1, &secondary);
+    host_readable(cb);
+    OK(vkEndCommandBuffer(cb));
+    submit_and_wait(env, cb);
+    EXPECT(same(env.source, env.third));
+    passed("wait-events", "secondary", before);
+    vkDestroyEvent(env.device, first, nullptr);
+    vkDestroyEvent(env.device, second, nullptr);
+}
+
+// The layout transitions of an image are carried by the waits alone.
+static void test_wait_image(Env &env)
+{
+    const unsigned before = failures;
+    const uint32_t width = 32, height = 32; // 4096 bytes
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.extent = {width, height, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_LINEAR; // transfer images of this driver
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImage image = VK_NULL_HANDLE;
+    OK(vkCreateImage(env.device, &info, nullptr, &image));
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(env.device, image, &requirements);
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate.allocationSize = requirements.size;
+    while (!(requirements.memoryTypeBits & (1u << allocate.memoryTypeIndex)))
+        ++allocate.memoryTypeIndex;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    OK(vkAllocateMemory(env.device, &allocate, nullptr, &memory));
+    OK(vkBindImageMemory(env.device, image, memory, 0));
+    const VkEvent ready = create_event(env), written = create_event(env);
+    pattern(env.source, 101);
+    std::memset(env.third.data, 0, static_cast<size_t>(BYTES));
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {width, height, 1};
+    VkCommandBuffer cb = begin_transfer(env);
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    vkCmdWaitEvents(cb, 1, &ready, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdCopyBufferToImage(cb, env.source.buffer, image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vkCmdSetEvent(cb, written, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    vkCmdWaitEvents(cb, 1, &written, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, nullptr, 0, nullptr, 1, &barrier);
+    // This driver accepts a copy only if the image is in the layout it names.
+    vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        env.third.buffer, 1, &region);
+    host_readable(cb);
+    OK(vkEndCommandBuffer(cb));
+    OK(vkSetEvent(env.device, ready));
+    submit_and_wait(env, cb);
+    EXPECT(same(env.source, env.third));
+    passed("wait-events", "image-layouts", before);
+    vkDestroyEvent(env.device, ready, nullptr);
+    vkDestroyEvent(env.device, written, nullptr);
+    vkDestroyImage(env.device, image, nullptr);
+    vkFreeMemory(env.device, memory, nullptr);
+}
+
+static double milliseconds()
+{
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return 1000.0 * double(now.QuadPart) / double(frequency.QuadPart);
+}
+
+// How long a long submission should stay pending, and the least a wait on it
+// must take.
+static const double PENDING_MS = 1000.0, BLOCKED_AT_LEAST_MS = 200.0;
+
+// A long submission is many dispatches of one invocation. Each stores to the
+// same word, so each one depends on the one before it.
+static void long_dispatches(Env &env, VkCommandBuffer cb, uint32_t count)
+{
+    bind(env, cb, MARKER);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i)
+            memory_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT);
+        vkCmdDispatch(cb, 1, 1, 1);
+    }
+}
+
+static double timed_dispatches(Env &env, uint32_t count)
+{
+    poison_marker(env);
+    VkCommandBuffer cb = begin(env);
+    long_dispatches(env, cb, count);
+    finish(cb);
+    const double start = milliseconds();
+    submit_and_wait(env, cb);
+    const double elapsed = milliseconds() - start;
+    EXPECT(word(env.marker, STORE) == RAN);
+    vkFreeCommandBuffers(env.device, env.pool, 1, &cb);
+    return elapsed;
+}
+
+// Number of dispatches that keeps the queue busy for about PENDING_MS.
+static uint32_t calibrate(Env &env)
+{
+    const uint32_t sample = 256;
+    timed_dispatches(env, 16); // first-use costs
+    const double each = timed_dispatches(env, sample) / sample;
+    double count = each > 0 ? PENDING_MS / each : 8000;
+    if (count < sample) count = sample;
+    if (count > 8000) count = 8000;
+    std::printf("calibration: %.3f ms per dispatch, %u dispatches\n", each, uint32_t(count));
+    return uint32_t(count);
+}
+
+// The compute stage in vkCmdSetEvent and vkCmdWaitEvents while the queue still
+// has the work: long work, the event, a wait for it, and one more store to the
+// word the long work stores to, which only that wait orders.
+static void test_wait_compute(Env &env, uint32_t count)
+{
+    const unsigned before = failures;
+    const VkEvent produced = create_event(env);
+    poison_marker(env);
+    VkCommandBuffer cb = begin(env);
+    long_dispatches(env, cb, count);
+    vkCmdSetEvent(cb, produced, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    wait_with_memory(cb, 1, &produced, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT);
+    bind(env, cb, MARKER);
+    vkCmdDispatch(cb, 1, 1, 1);
+    finish(cb);
+    OK(vkResetFences(env.device, 1, &env.fence));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cb;
+    const double start = milliseconds();
+    OK(vkQueueSubmit(env.queue, 1, &submit, env.fence));
+    // The queue sets the event when it gets there, not when the work is queued.
+    const VkResult at_return = vkGetEventStatus(env.device, produced);
+    EXPECT(at_return == VK_EVENT_RESET);
+    VkResult status = at_return;
+    while (status == VK_EVENT_RESET && milliseconds() - start < 30000) {
+        Sleep(1);
+        status = vkGetEventStatus(env.device, produced);
+    }
+    const double set_after = milliseconds() - start;
+    EXPECT(status == VK_EVENT_SET);
+    EXPECT(set_after >= BLOCKED_AT_LEAST_MS);
+    OK(vkWaitForFences(env.device, 1, &env.fence, VK_TRUE, SECONDS_30));
+    EXPECT(marker_ran(env));
+    std::printf("event at submit return=%d, set after %.1f ms\n", int(at_return), set_after);
+    passed("wait-events", "compute-stage-pending", before);
+    // vkCmdResetEvent on the compute stage.
+    const unsigned reset_before = failures;
+    poison_marker(env);
+    VkCommandBuffer reset = begin(env);
+    vkCmdResetEvent(reset, produced, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    bind(env, reset, MARKER);
+    vkCmdDispatch(reset, 1, 1, 1);
+    finish(reset);
+    submit_and_wait(env, reset);
+    EXPECT(vkGetEventStatus(env.device, produced) == VK_EVENT_RESET);
+    EXPECT(marker_ran(env));
+    passed("wait-events", "compute-reset", reset_before);
+    vkDestroyEvent(env.device, produced, nullptr);
+}
+
+// A shader store that only the event wait hands to a transfer, read back
+// through the copy.
+static void test_wait_compute_to_transfer(Env &env)
+{
+    const unsigned before = failures;
+    const VkEvent produced = create_event(env);
+    std::memset(env.tail.data, 0xa5, static_cast<size_t>(BYTES));
+    std::memset(env.third.data, 0, static_cast<size_t>(BYTES));
+    VkCommandBuffer cb = begin(env);
+    bind(env, cb, TAIL);
+    vkCmdDispatch(cb, 1, 1, 1);
+    vkCmdSetEvent(cb, produced, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    wait_with_memory(cb, 1, &produced, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT);
+    copy_all(cb, env.tail, env.third);
+    finish(cb);
+    submit_and_wait(env, cb);
+    EXPECT(word(env.third, STORE) == RAN);
+    EXPECT(word(env.third, 0) == POISON && word(env.third, STORE + 4) == POISON);
+    EXPECT(vkGetEventStatus(env.device, produced) == VK_EVENT_SET);
+    passed("wait-events", "compute-to-transfer", before);
+    vkDestroyEvent(env.device, produced, nullptr);
+}
+
+static void run_wait_events(Env &env)
+{
+    test_wait_transfer(env);
+    test_wait_image(env);
+    test_wait_compute_to_transfer(env);
+    test_wait_compute(env, calibrate(env));
+}
+
+// ---- wait-idle ---------------------------------------------------------------
+static void wait_idle_case(Env &env, const char *name, bool whole_device, uint32_t count)
+{
+    const unsigned before = failures;
+    poison_marker(env);
+    std::memset(env.tail.data, 0xa5, static_cast<size_t>(BYTES));
+    const VkEvent done = create_event(env);
+    VkCommandBuffer cb = begin(env);
+    long_dispatches(env, cb, count);
+    // The last store of the submission, to a buffer of its own, and then the
+    // event: the queue sets it only when it has got past every dispatch.
+    bind(env, cb, TAIL);
+    vkCmdDispatch(cb, 1, 1, 1);
+    vkCmdSetEvent(cb, done, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    finish(cb);
+    OK(vkResetFences(env.device, 1, &env.fence));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cb;
+    const double start = milliseconds();
+    OK(vkQueueSubmit(env.queue, 1, &submit, env.fence));
+    const double submitted = milliseconds();
+    const VkResult pending = vkGetFenceStatus(env.device, env.fence);
+    const VkResult event_pending = vkGetEventStatus(env.device, done);
+    const VkResult zero_wait = vkWaitForFences(env.device, 1, &env.fence, VK_TRUE, 0);
+    const double called = milliseconds();
+    const VkResult result = whole_device ? vkDeviceWaitIdle(env.device) :
+        vkQueueWaitIdle(env.queue);
+    const double returned = milliseconds();
+    // No further wait: these hold because the idle wait returned.
+    const VkResult retired = vkGetFenceStatus(env.device, env.fence);
+    const VkResult event_after = vkGetEventStatus(env.device, done);
+    const uint32_t tail_after = word(env.tail, STORE);
+    EXPECT(pending == VK_NOT_READY && zero_wait == VK_TIMEOUT);
+    EXPECT(event_pending == VK_EVENT_RESET);
+    EXPECT(event_after == VK_EVENT_SET);
+    EXPECT(result == VK_SUCCESS);
+    EXPECT(retired == VK_SUCCESS);
+    EXPECT(tail_after == RAN);
+    EXPECT(word(env.marker, STORE) == RAN);
+    EXPECT(returned - called >= BLOCKED_AT_LEAST_MS);
+    EXPECT(submitted - start < (returned - start) / 4);
+    // Nothing is pending now: both waits return at once.
+    const double idle = milliseconds();
+    EXPECT(vkQueueWaitIdle(env.queue) == VK_SUCCESS);
+    EXPECT(vkDeviceWaitIdle(env.device) == VK_SUCCESS);
+    const double idle_ms = milliseconds() - idle;
+    EXPECT(idle_ms < 50);
+    std::printf("%s: %u dispatches; vkQueueSubmit %.1f ms; at return fence=%d event=%d; wait "
+        "blocked %.1f ms, result=%d, fence=%d event=%d last-store=%u; idle waits %.3f ms\n",
+        name, count, submitted - start, int(pending), int(event_pending), returned - called,
+        int(result), int(retired), int(event_after), tail_after, idle_ms);
+    passed("wait-idle", name, before);
+    vkFreeCommandBuffers(env.device, env.pool, 1, &cb);
+    vkDestroyEvent(env.device, done, nullptr);
+}
+
+// The next vkQueueSubmit runs behind the pending one.
+static void submit_order_case(Env &env, uint32_t count)
+{
+    const unsigned before = failures;
+    poison_marker(env);
+    std::memset(env.tail.data, 0xa5, static_cast<size_t>(BYTES));
+    VkCommandBuffer first = begin(env);
+    long_dispatches(env, first, count);
+    finish(first);
+    VkCommandBuffer second = begin(env);
+    bind(env, second, TAIL);
+    vkCmdDispatch(second, 1, 1, 1);
+    finish(second);
+    VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    OK(vkCreateSemaphore(env.device, &semaphore_info, nullptr, &semaphore));
+    OK(vkResetFences(env.device, 1, &env.fence));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &first;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &semaphore;
+    OK(vkQueueSubmit(env.queue, 1, &submit, env.fence));
+    EXPECT(vkGetFenceStatus(env.device, env.fence) == VK_NOT_READY);
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkSubmitInfo next{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    next.waitSemaphoreCount = 1;
+    next.pWaitSemaphores = &semaphore;
+    next.pWaitDstStageMask = &stage;
+    next.commandBufferCount = 1;
+    next.pCommandBuffers = &second;
+    OK(vkQueueSubmit(env.queue, 1, &next, VK_NULL_HANDLE));
+    EXPECT(vkGetFenceStatus(env.device, env.fence) == VK_SUCCESS);
+    OK(vkQueueWaitIdle(env.queue));
+    EXPECT(word(env.tail, STORE) == RAN && word(env.marker, STORE) == RAN);
+    vkDestroySemaphore(env.device, semaphore, nullptr);
+    passed("wait-idle", "next-submit-behind-pending", before);
+}
+
+static void run_wait_idle(Env &env)
+{
+    const uint32_t count = calibrate(env);
+    wait_idle_case(env, "vkQueueWaitIdle", false, count);
+    wait_idle_case(env, "vkDeviceWaitIdle", true, count);
+    // Again, in the other order, on the same device.
+    wait_idle_case(env, "vkDeviceWaitIdle-again", true, count);
+    wait_idle_case(env, "vkQueueWaitIdle-again", false, count);
+    submit_order_case(env, count);
+}
+
 // Application allocator that records its live blocks.
 struct Ledger {
     VkAllocationCallbacks callbacks{};
@@ -611,6 +1138,10 @@ int main(int argc, char **argv)
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(env.physical, &properties);
         std::printf("device=%s family=%u\n", properties.deviceName, env.family);
+        // Every limit and format feature a scene relies on is asserted from each
+        // call's own arguments by vulkan_limit_gates.hpp: the compute pipeline's
+        // local size and set layout, descriptor ranges, group counts (direct and
+        // indirect), the transfer image's format tuple and live allocations.
         create_compute_env(env);
         body(env);
         destroy_compute_env(env);
@@ -618,7 +1149,10 @@ int main(int argc, char **argv)
     };
     group("dispatch-indirect", [&] { compute(run_dispatch_indirect); });
     group("headless", run_headless);
+    group("wait-events", [&] { compute(run_wait_events); });
+    group("wait-idle", [&] { compute(run_wait_idle); });
     NEED(groups);
+    limit_gates::summary();
     if (failures)
         std::printf("RESULT FAIL: %u groups, %u checks, %u failures\n", groups, checks, failures);
     else

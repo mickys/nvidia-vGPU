@@ -3,9 +3,10 @@
 // graphics-capable device. Included by osvgpu_vulkan_icd.cpp. The event object
 // itself and its four host commands live in the main file.
 //
-// Execution model. vkQueueSubmit runs every command on the calling thread and
-// returns after the last one, so events change state in queue order. Valid
-// usage never needs the queue to wait for a later action of the application:
+// Execution model. The queue executes every command in submission order, on the
+// thread that called vkQueueSubmit or, for compute and synchronization work, on
+// the queue worker (vulkan/queue_worker.inc), so events change state in queue
+// order. Valid usage never needs the queue to wait for a later action of the application:
 // an event a command buffer waits on must be signaled by an earlier command,
 // or by the host before the submission (queue forward progress), and the host
 // must not set an event that a pending command buffer waits on
@@ -45,7 +46,8 @@ struct VkQueryPool_T {
 };
 
 // Every stage a graphics and transfer queue supports on a device with no
-// geometry or tessellation features. There is no compute queue.
+// geometry or tessellation features. A device with the compute profile adds
+// COMPUTE_SHADER in graphics_queue_stage_mask.
 static constexpr VkPipelineStageFlags osvgpu_graphics_queue_stages =
     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
     VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
@@ -61,7 +63,9 @@ static constexpr VkPipelineStageFlags osvgpu_graphics_queue_stages =
 static bool graphics_queue_stage_mask(VkDevice device, VkPipelineStageFlags stages,
     bool host_allowed)
 {
-    return stages && !(stages & ~(osvgpu_graphics_queue_stages |
+    const VkPipelineStageFlags compute = compute_enabled(device) ?
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0;
+    return stages && !(stages & ~(osvgpu_graphics_queue_stages | compute |
             osvgpu_draw_sync_stages(device))) &&
         (host_allowed || !(stages & VK_PIPELINE_STAGE_HOST_BIT));
 }

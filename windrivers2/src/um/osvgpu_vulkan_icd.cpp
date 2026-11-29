@@ -1133,6 +1133,10 @@ struct VkDevice_T {
     // application callback runs while command_pool_lock is held.
     SRWLOCK command_pool_lock;
     bool queue_busy;
+    // vulkan/queue_worker.inc: the thread of the last submission that did not
+    // execute on its caller, and whether that submission is still in flight.
+    HANDLE queue_worker;
+    bool queue_deferred; // guarded by sync_lock
     bool lost;
     // vulkan/host_objects.inc. private_data_lock is a leaf lock.
     SRWLOCK private_data_lock;
@@ -6447,9 +6451,12 @@ static VkResult reserve_planned_semaphore(VkDevice device, osvgpu_submission &su
     return VK_SUCCESS;
 }
 
-// The transfer backend waits for its completion event before a successful
-// QueueSubmit returns. With one externally synchronized queue, no work remains
-// for an idle call to drain; a failed submission permanently loses this device.
+// vulkan/queue_worker.inc
+static void join_queue_worker(VkDevice device);
+
+// queue_busy covers a submission until it has retired, including one that the
+// queue worker still executes after vkQueueSubmit returned. A failed submission
+// permanently loses this device.
 static VKAPI_ATTR VkResult VKAPI_CALL queue_wait_idle(VkQueue queue)
 {
     if (!queue || !queue->owner || queue != &queue->owner->queue)
@@ -13254,6 +13261,7 @@ static VkResult fail_submission_after_work(VkDevice device, osvgpu_submission &s
     AcquireSRWLockExclusive(&device->sync_lock);
     device->lost = true;
     device->queue_busy = false;
+    device->queue_deferred = false;
 #ifdef OSVGPU_WDDM_FIXTURE
     const bool owns_timeline_progress = !device->timeline_progressing;
     progress_timeline_queue(device);
@@ -15093,12 +15101,16 @@ VkResult osvgpu_submit_inputs::copy(uint32_t count, const VkSubmitInfo *source)
     return VK_SUCCESS;
 }
 
+#include "vulkan/queue_worker.inc"
+
 static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count,
     const VkSubmitInfo *submits, VkFence fence)
 {
     if (!queue || !queue->owner || (count && !submits))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice device = queue->owner;
+    // Queue order: an earlier submission on the worker retires first.
+    join_queue_worker(device);
 
     AcquireSRWLockExclusive(&device->sync_lock);
     if (device->lost) {
@@ -15151,7 +15163,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     retry_pending_staging(device->transfer);
     retry_device_buffer_destroys(device);
 #endif
-    osvgpu_submission submission{};
+    // On the heap: the queue worker may outlive this call with it.
+    struct submission_owner {
+        osvgpu_submission *item;
+        ~submission_owner() { delete item; }
+    } owned{new (std::nothrow) osvgpu_submission{}};
+    if (!owned.item) {
+        AcquireSRWLockExclusive(&device->sync_lock);
+        device->queue_busy = false;
+        WakeAllConditionVariable(&device->sync_changed);
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    osvgpu_submission &submission = *owned.item;
     const VkResult input_result = submission.inputs.copy(count, submits);
     AcquireSRWLockExclusive(&device->sync_lock);
     if (input_result != VK_SUCCESS || device->lost) {
@@ -15255,38 +15279,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         return staging_result;
     }
 
-    // The WDDM helper returns only after its D3DKMT CPU event is observed, so
-    // each batch's wait, commands, and signals can be committed in order. A
-    // transport failure after work may have started is sticky device loss.
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto &batch = submits[i];
-        AcquireSRWLockExclusive(&device->sync_lock);
-        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
-            find_semaphore(device, batch.pWaitSemaphores[j])->signaled = false;
-        ReleaseSRWLockExclusive(&device->sync_lock);
-
-        for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
-            auto *buffer = batch.pCommandBuffers[j];
-            const NTSTATUS status = execute_command_stream(device, submission, buffer);
-            if (status != STATUS_SUCCESS)
-                return fail_submission_after_work(device, submission);
-        }
-        AcquireSRWLockExclusive(&device->sync_lock);
-        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
-            find_semaphore(device, batch.pSignalSemaphores[j])->signaled = true;
-        WakeAllConditionVariable(&device->sync_changed);
-        ReleaseSRWLockExclusive(&device->sync_lock);
+    if (queue_worker_enabled() && worker_submission(count, submits) &&
+            start_queue_worker(device, owned.item)) {
+        owned.item = nullptr; // the worker's now
+        return VK_SUCCESS;
     }
-
-    release_submission_staging(device, submission);
-    AcquireSRWLockExclusive(&device->sync_lock);
-    release_submission_layouts(submission, true);
-    release_submission_commands(submission, true);
-    release_submit_reservations(submission);
-    device->queue_busy = false;
-    WakeAllConditionVariable(&device->sync_changed);
-    ReleaseSRWLockExclusive(&device->sync_lock);
-    return VK_SUCCESS;
+    return run_submission(device, submission);
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -15466,6 +15464,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
     if (!device) return;
+    join_queue_worker(device);
     AcquireSRWLockExclusive(&device->sync_lock);
     device->memory_tearing_down = true;
     while (compute_tiles_enabled(device) && device->queue_busy)

@@ -1532,7 +1532,7 @@ $(BUILD)/test_vulkan_dispatch_indirect_fixture.exe $(BUILD)/test_vulkan_dispatch
 .PHONY: vulkan-compute-sync-native-test
 vulkan-compute-sync-native-test: $(BUILD)/test_vulkan_compute_sync_native.exe
 
-$(BUILD)/test_vulkan_compute_sync_native.exe: tests/test_vulkan_compute_sync_native.cpp Makefile
+$(BUILD)/test_vulkan_compute_sync_native.exe: tests/test_vulkan_compute_sync_native.cpp tests/vulkan_limit_gates.hpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
