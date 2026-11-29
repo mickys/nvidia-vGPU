@@ -24,8 +24,9 @@ A script that finds test targets by reading the Makefile must read these files t
 ## The UMD sweep
 
 `make umd-sweep` runs every `test_umd_*` replay and every `test_umd_draw` mode
-and fails unless all exit 0. A change to the user-mode driver is merged only with
-a clean sweep. `make test` fails if a new replay or mode is not in the sweep.
+and fails unless all exit 0; none is left out. A change to the user-mode driver
+is merged only with a clean sweep. `make test` fails if a replay source, a
+replay binary built by any rule, or a draw mode is not in the sweep.
 
 `tools/umd_sweep.sh` runs it: it builds the tree's shader compiler, and a second
 copy that exports the private tessellation compiler, then runs the target inside
@@ -59,6 +60,15 @@ windrivers2/tools/umd_sweep.sh \
     WDK_KM_LIB=$T/G04/api-review-042/deps/wdk/c/Lib/10.0.26100.0/km/x64
 ```
 
-The run ends with `UMD sweep: N of N runs passed`. Exit status 2 means an input
-is missing. Per-run logs are in `<work>/build/umd-sweep/run/logs/`. Those
+A clean run ends with `UMD sweep: N of N runs passed`. Exit status of
+`umd_sweep.sh`:
+
+| Status | Meaning |
+|---|---|
+| 0 | every run passed |
+| 1 | the tree failed the sweep: a run failed or timed out, or a replay or mode is not listed |
+| 2 | the sweep could not run: wrong usage, a missing input, a compiler, test or fixture build that failed, or a runner error |
+
+Calling `make umd-sweep` directly gives make's status, which is 2 for both kinds
+of failure. Per-run logs are in `<work>/build/umd-sweep/run/logs/`. Those
 toolchain directories are shared and must be kept.

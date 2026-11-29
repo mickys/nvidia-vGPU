@@ -23,8 +23,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+# Exit statuses; 0 is a clean sweep.
+FAILED, CANNOT_RUN = 1, 2
 RUNTIME = ("libvkd3d-shader-1.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
 COMPILER = "osvgpu-shader-compiler.dll"
 GEOMETRY = ("ps_main", "vs_main", "gs_4_0-plain")  # OSVGPU_SHADER_* order
@@ -39,7 +42,8 @@ TESSELLATION_HLSL = {name: ("tessellation-triangle.hlsl", name, f"{profile}_5_0"
                                            ("hull", "hs"), ("domain", "ds"))}
 FIXTURE_TOOLS = ("hlsl_to_dxbc.exe", "compiler-abi-probe.exe", "tessellation_fixtures.exe")
 PLAIN = ("test_umd_draw", "test_umd_d3d12_adapter", "test_umd_d3d9_caps", "test_umd_probe_record",
-         "test_umd_adapter_record", "test_umd_d3d9_context")
+         "test_umd_adapter_record", "test_umd_d3d9_context", "test_umd_counters",
+         "test_umd_format_query", "test_umd_multisample_query")
 OWNERSHIP = ("test_umd_shader_ownership", "test_umd_shader_ownership_geometry")
 # test_umd_draw modes that load the built DLL.
 DLL_MODES = ("--dxgi-flip-table", "--rgba8-4x-off", "--rgba8-4x-off-10.1", "--rgba8-4x-release",
@@ -55,14 +59,19 @@ OTHER_MODES = ("--shared-format-parity", "--geometry")
 def unlisted():
     """Test binaries and draw modes the sweep does not know about, so that a new
     one cannot go unrun unnoticed."""
-    rules = [ROOT / "Makefile", *sorted((ROOT / "mk/tests").glob("*.mk"))]
+    # Every directory of rules the Makefile includes.
+    rules = [ROOT / "Makefile", *sorted((ROOT / "tests/gl_rules").glob("*.mk")),
+             *sorted((ROOT / "mk/tests").glob("*.mk"))]
     built = {name for path in rules
              for name in re.findall(r"\$\(BUILD\)/(test_umd_[a-z0-9_]+)\.exe", path.read_text())}
+    # A replay source counts even before any rule builds it.
+    sources = {path.stem for path in (ROOT / "tests").glob("test_umd_*.c*")}
     listed = {*PLAIN, *OWNERSHIP, "test_umd_tessellation", "test_umd_spirv"}
     source = (ROOT / "tests/test_umd_draw.c").read_text()
     modes = set(re.findall(r'strcmp\(argv\[1\], "(--[a-z0-9.-]+)"\)', source))
     known = {*DLL_MODES, *MSAA4X_MODES, *OTHER_MODES}
     return ([f"test binary {name} is not in the sweep" for name in sorted(built - listed)] +
+            [f"test source {name} is not in the sweep" for name in sorted(sources - listed - built)] +
             [f"sweep lists {name}, which no rule builds" for name in sorted(listed - built)] +
             [f"test_umd_draw mode {mode} is not in the sweep" for mode in sorted(modes - known)] +
             [f"sweep lists {mode}, which test_umd_draw does not take" for mode in sorted(known - modes)])
@@ -101,7 +110,7 @@ def build_fixtures(build: Path, work: Path, compiler: Path, tess: Path, d3dcompi
                                   env=environment, stdin=subprocess.DEVNULL, stdout=output,
                                   stderr=subprocess.STDOUT, timeout=600)
         if done.returncode:
-            raise SystemExit(f"fixture build failed ({done.returncode}): {' '.join(command)}; see {log}")
+            raise RuntimeError(f"fixture build failed ({done.returncode}): {' '.join(command)}; see {log}")
 
     for table, directory in ((GEOMETRY_HLSL, geometry), (TESSELLATION_HLSL, tessellation)):
         for name, (source, entry, profile) in table.items():
@@ -129,12 +138,23 @@ def main():
     parser.add_argument("--tess-compiler", default="")
     parser.add_argument("--runner", default="wine")
     args = parser.parse_args()
+    # The verdict, for a caller that cannot see this exit status through make.
+    verdict = None if args.work is None else args.work.resolve() / "result"
+    if verdict:
+        verdict.unlink(missing_ok=True)
+
+    def record(word):
+        if verdict:
+            verdict.parent.mkdir(parents=True, exist_ok=True)
+            verdict.write_text(word + "\n")
+
     problems = unlisted()
     if problems:
         print("\n".join(problems), file=sys.stderr)
-        return 1
+        record("failed")
+        return FAILED
     if args.check_list:
-        print("UMD sweep list covers every test_umd binary and test_umd_draw mode")
+        print("UMD sweep list covers every test_umd source, binary and test_umd_draw mode")
         return 0
 
     build, work = args.build.resolve(), args.work.resolve()
@@ -159,7 +179,7 @@ def main():
     if missing:
         print("UMD sweep cannot run; nothing was skipped silently. Missing:", file=sys.stderr)
         print("\n".join("  " + line for line in missing), file=sys.stderr)
-        return 2
+        return CANNOT_RUN
 
     stage, msaa, tessellation, logs = (work / name for name in ("stage", "msaa4x", "tessellation", "logs"))
     for directory in (stage, msaa, tessellation, logs):
@@ -220,8 +240,13 @@ def main():
             for line in log.read_text(errors="replace").splitlines()[-4:]:
                 print("    " + line[:300])
     print(f"UMD sweep: {len(runs) - len(failed)} of {len(runs)} runs passed; logs in {logs}")
-    return 1 if failed else 0
+    record("failed" if failed else "passed")
+    return FAILED if failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # an unfinished sweep must not look like a failed run
+        traceback.print_exc()
+        sys.exit(CANNOT_RUN)

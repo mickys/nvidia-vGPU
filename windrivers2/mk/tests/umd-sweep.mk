@@ -8,14 +8,16 @@
 #       UMD_SWEEP_D3DCOMPILER=<Microsoft's d3dcompiler_47.dll, from the SDK>
 #
 # The shader fixtures are built from tests/shaders/ during the run.
-# tests/run_umd_sweep.py says what each input is. Missing inputs stop the sweep
-# with exit status 2; no run is skipped.
+# tests/run_umd_sweep.py says what each input is. Missing inputs stop the sweep;
+# no run is skipped. make reports every failure as 2: tools/umd_sweep.sh tells a
+# failed run (1) from a sweep that could not run (2).
 UMD_SWEEP_DIR ?= $(BUILD)/umd-sweep
 UMD_SWEEP_COMPILER ?=
 UMD_SWEEP_TESS_COMPILER ?=
 UMD_SWEEP_D3DCOMPILER ?=
 UMD_SWEEP_TESTS := draw shader_ownership shader_ownership_geometry tessellation spirv \
-    d3d12_adapter d3d9_caps d3d9_context probe_record adapter_record
+    d3d12_adapter d3d9_caps d3d9_context probe_record adapter_record \
+    counters format_query multisample_query
 
 $(BUILD)/hlsl_to_dxbc.exe: tools/hlsl_to_dxbc.c Makefile mk/tests/umd-sweep.mk
 	@mkdir -p "$(@D)"

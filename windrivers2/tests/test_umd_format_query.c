@@ -25,6 +25,7 @@ int main(void){
   adapter.adapter_info.features=rg32?OSVGPU_UMD_FEATURE_RG32_FLOAT:0;device.qualify_rgba8_4x=gate;device.last_error=lost?D3DDDIERR_DEVICEREMOVED:S_OK;const unsigned prior=calls;UINT out[]={0xa5a5a5a5,0x12345678};query[table](handle,(DXGI_FORMAT)formats[f],out);
   BOOL rgba=formats[f]==28||formats[f]==29;BOOL color=formats[f]==10||formats[f]==24||rgba||formats[f]==87||formats[f]==91||(formats[f]==16&&rg32);
   UINT expected=color?(D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE|D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE):0;
+  if(formats[f]==DXGI_FORMAT_A8_UNORM)expected=D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE; /* sampled and staged only */
   if(rgba&&gate)expected|=D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
   check(out[0]==expected,"existing profile capability bits preserved");check(out[1]==0x12345678,"format output guard");check(calls==prior,"known formats do not report capability error after loss");
  }

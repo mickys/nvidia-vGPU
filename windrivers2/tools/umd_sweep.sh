@@ -4,7 +4,7 @@
 # copy with the private tessellation export, then runs the sweep inside a
 # private mount namespace over a read-only Wine tree. Nothing is written outside
 # the work directory. See mk/tests/README.md.
-set -euo pipefail
+set -Eeuo pipefail
 
 usage() {
     cat <<'EOF'
@@ -17,7 +17,9 @@ usage: umd_sweep.sh --work <new directory under a tmp/ directory>
                     [--source <windrivers2 directory>]   (default: this one)
                     [--slice <systemd slice>]
                     [-- MAKE_VARIABLE=value ...]         (SDK_UM=... and the like)
-Exit status: make's. Needs root, for the mount namespace.
+Exit status: 0 every run passed; 1 a run failed, or a replay is not in the
+sweep; 2 the sweep could not run (usage, a missing input, a build that failed).
+Needs root, for the mount namespace.
 EOF
 }
 
@@ -60,6 +62,9 @@ if [ "${1:-}" = --inside ]; then
     "$@" WINDOWS_TEST_RUNNER="$WINELOADER"
     exit
 fi
+
+# From here on, anything that fails unexpectedly means the sweep could not run.
+trap 'exit 2' ERR
 
 source_dir=$(dirname "$(dirname "$(realpath "$0")")")
 work="" base="" mesa="" runtime="" d3dcompiler="" slice=""
@@ -110,7 +115,7 @@ limit=(nice)
 
 compile() { # source tree, output directory, log
     "${limit[@]}" python3 -B "$source_dir/tools/replay_compiler_build.py" "$1" "$2" "$mesa" > "$3" 2>&1 ||
-        { tail -20 "$3" >&2; echo "shader compiler build failed; see $3" >&2; exit 1; }
+        { tail -20 "$3" >&2; echo "shader compiler build failed; see $3" >&2; exit 2; }
 }
 compile "$source_dir" "$work/compiler" "$work/logs/compiler.log"
 cp -a "$source_dir/." "$work/tess-source/"
@@ -127,9 +132,18 @@ cp "${runtime_dlls[@]/#/$runtime/}" "$work/compiler-input/"
 printf '%s\n' '#!/bin/sh' 'exec x86_64-w64-mingw32-windres --preprocessor=x86_64-w64-mingw32-gcc-posix --preprocessor-arg=-E --preprocessor-arg=-xc-header --preprocessor-arg=-DRC_INVOKED "$@"' > "$work/windres"
 chmod +x "$work/windres"
 
+status=0
 "${limit[@]}" unshare -m bash "$(realpath "$0")" --inside "$work" "$base" \
     make -j2 -C "$source_dir" umd-sweep BUILD="$work/build" \
     WINCC=x86_64-w64-mingw32-gcc-posix WINCXX=x86_64-w64-mingw32-g++-posix WINRC="$work/windres" \
-    "$@" \
+    "$@" UMD_SWEEP_DIR="$work/build/umd-sweep" \
     UMD_SWEEP_COMPILER="$work/compiler-input" UMD_SWEEP_TESS_COMPILER="$work/tess-compiler.dll" \
-    UMD_SWEEP_D3DCOMPILER="$(realpath "$d3dcompiler")"
+    UMD_SWEEP_D3DCOMPILER="$(realpath "$d3dcompiler")" || status=$?
+# make reports every failure as 2, so take the verdict the runner recorded.
+verdict=""
+[ ! -f "$work/build/umd-sweep/run/result" ] || verdict=$(<"$work/build/umd-sweep/run/result")
+case $verdict:$status in
+    passed:0) exit 0 ;;
+    failed:*) exit 1 ;;
+    *) echo "the UMD sweep could not run to a result (make exit status $status)" >&2; exit 2 ;;
+esac
