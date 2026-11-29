@@ -1,3 +1,7 @@
+## Vulkan · Vulkan 1.0 extension absence sweep (294 rows, c03)
+
+Code commit `ea0fb772`. A catalog sweep runner (tests/test_vulkan_unsupported.cpp with a table generated from nvos/catalog.json and the frozen registry) checks every unassessed Vulkan extension row on the default device. Independent review approved native passes with the scope "Vulkan 1.0 extension absence only" for the absent extensions on signed trial 2026.11.28.17030 (c03). 294 rows rise from unassessed: the approved 297 less three that later merges implemented. See evidence.html#vulkan-extension-absence-sweep-ea0fb772.
+
 ## Vulkan · VK_KHR_shader_non_semantic_info native (c01)
 
 Code commit `cdd2f13a`. The SPIR-V compiler accepts VK_KHR_shader_non_semantic_info modules: NonSemantic extended-instruction imports, their strings and instructions are ignored, so the generated code equals that of the same module without them, and the ICD lists the extension. Independent review approved a native pass on signed trial driver 2026.11.28.11032 on round child c01 (3,736 checks). VK_KHR_shader_non_semantic_info rises from unassessed to native pass; no draw, dispatch or readback is claimed. See evidence.html#vulkan-non-semantic-info-native-cdd2f13a.
