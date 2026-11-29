@@ -203,8 +203,8 @@ static void test_expanded_texture(void)
     texture->pitch = 128;
     REJECTED(r); /* Pitch must be derived from the allocation shape. */
     texture->pitch = 64;
-    view->format = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + 20;
-    REJECTED(r); /* Unknown selector. */
+    view->format = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + 200;
+    REJECTED(r); /* Unknown selector: no sample family defines it. */
 #else
     CHECK(e.status != OSVGPU_OK && !e.words);
 #endif
@@ -213,6 +213,17 @@ static void test_expanded_texture(void)
     const struct encoded fp = encode(&r);
     CHECK(fp.status == OSVGPU_OK && fp.words);
     CHECK(fp.pools.textures[128][0] == UINT32_C(0x7017ff9b));
+    texture->format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    REJECTED(r);
+#else
+    REJECTED(r);
+#endif
+    texture->format = OSVGPU_STORAGE_FORMAT_TEXEL_2;
+    view->format = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + 75; /* R16_SINT */
+#if OSVGPU_INTERNAL_VULKAN_INTEGER_SAMPLED
+    const struct encoded integer = encode(&r);
+    CHECK(integer.status == OSVGPU_OK && integer.words);
+    CHECK(integer.pools.textures[128][0] == UINT32_C(0x60136d9b));
     texture->format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
     REJECTED(r);
 #else

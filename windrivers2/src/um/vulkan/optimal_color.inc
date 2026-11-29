@@ -170,9 +170,17 @@ static uint32_t float_sample_selector(VkFormat format)
     return osvgpu_spirv_float_sample_format(selector).texel_bytes ? selector : 0;
 }
 
+static uint32_t integer_sample_selector(VkFormat format)
+{
+    const auto selector = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + static_cast<uint32_t>(format);
+    return osvgpu_spirv_integer_sample_format(selector).texel_bytes ? selector : 0;
+}
+
 static uint32_t typed_sample_selector(VkDevice device, VkFormat format)
 {
     if (!device->transfer) return 0;
+    if (device->transfer->backend.integer_sampled && integer_sample_selector(format))
+        return integer_sample_selector(format);
     if (device->transfer->backend.float_sampled && float_sample_selector(format))
         return float_sample_selector(format);
     return device->transfer->backend.expanded_sampled ? expanded_sample_selector(format) : 0;
@@ -203,9 +211,10 @@ static bool optimal_sampled_linear_format(VkFormat format)
 static VkImageUsageFlags optimal_image_usage(VkPhysicalDevice physical, VkFormat format)
 {
     const bool legacy = optimal_sampled_format(format);
-    const uint32_t capability = float_sample_selector(format) ? OSVGPU_UMD_FEATURE3_FLOAT_SAMPLED :
-        OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED;
-    if ((legacy || float_sample_selector(format) || expanded_sample_selector(format)) &&
+    const uint32_t capability = integer_sample_selector(format) ? OSVGPU_UMD_FEATURE3_INTEGER_SAMPLED :
+        float_sample_selector(format) ? OSVGPU_UMD_FEATURE3_FLOAT_SAMPLED :
+        expanded_sample_selector(format) ? OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED : 0;
+    if ((legacy || capability) &&
         physical_sampled_supported(physical) &&
         physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED,
             legacy ? 0 : capability))

@@ -105,6 +105,27 @@ enum Format {
     RGBA8SRGB = VK_FORMAT_R8G8B8A8_SRGB, BGRA8SRGB = VK_FORMAT_B8G8R8A8_SRGB,
     ABGR8 = VK_FORMAT_A8B8G8R8_UNORM_PACK32, ABGR8S = VK_FORMAT_A8B8G8R8_SNORM_PACK32,
     ABGR8SRGB = VK_FORMAT_A8B8G8R8_SRGB_PACK32, RGB10A2 = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+    R8_UINT = VK_FORMAT_R8_UINT,
+    R8_SINT = VK_FORMAT_R8_SINT,
+    R8G8_UINT = VK_FORMAT_R8G8_UINT,
+    R8G8_SINT = VK_FORMAT_R8G8_SINT,
+    R8G8B8A8_UINT = VK_FORMAT_R8G8B8A8_UINT,
+    R8G8B8A8_SINT = VK_FORMAT_R8G8B8A8_SINT,
+    A8B8G8R8_UINT_PACK32 = VK_FORMAT_A8B8G8R8_UINT_PACK32,
+    A8B8G8R8_SINT_PACK32 = VK_FORMAT_A8B8G8R8_SINT_PACK32,
+    A2B10G10R10_UINT_PACK32 = VK_FORMAT_A2B10G10R10_UINT_PACK32,
+    R16_UINT = VK_FORMAT_R16_UINT,
+    R16_SINT = VK_FORMAT_R16_SINT,
+    R16G16_UINT = VK_FORMAT_R16G16_UINT,
+    R16G16_SINT = VK_FORMAT_R16G16_SINT,
+    R16G16B16A16_UINT = VK_FORMAT_R16G16B16A16_UINT,
+    R16G16B16A16_SINT = VK_FORMAT_R16G16B16A16_SINT,
+    R32_UINT = VK_FORMAT_R32_UINT,
+    R32_SINT = VK_FORMAT_R32_SINT,
+    R32G32_UINT = VK_FORMAT_R32G32_UINT,
+    R32G32_SINT = VK_FORMAT_R32G32_SINT,
+    R32G32B32A32_UINT = VK_FORMAT_R32G32B32A32_UINT,
+    R32G32B32A32_SINT = VK_FORMAT_R32G32B32A32_SINT,
     R16F = VK_FORMAT_R16_SFLOAT,
     R16G16F = VK_FORMAT_R16G16_SFLOAT,
     R16G16B16A16F = VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -116,10 +137,32 @@ struct TexelModel {
     unsigned bits[4], shift[4], bytes;
     bool snorm, srgb;
     unsigned float_components = 0;
+    bool integer = false, signed_integer = false;
 };
 static TexelModel texel_model(Format format)
 {
     switch (format) {
+    case R8_UINT: return {{8,0,0,0}, {0,0,0,0}, 1, false, false, 0, true, false};
+    case R8_SINT: return {{8,0,0,0}, {0,0,0,0}, 1, false, false, 0, true, true};
+    case R8G8_UINT: return {{8,8,0,0}, {0,8,0,0}, 2, false, false, 0, true, false};
+    case R8G8_SINT: return {{8,8,0,0}, {0,8,0,0}, 2, false, false, 0, true, true};
+    case R8G8B8A8_UINT: return {{8,8,8,8}, {0,8,16,24}, 4, false, false, 0, true, false};
+    case R8G8B8A8_SINT: return {{8,8,8,8}, {0,8,16,24}, 4, false, false, 0, true, true};
+    case A8B8G8R8_UINT_PACK32: return {{8,8,8,8}, {0,8,16,24}, 4, false, false, 0, true, false};
+    case A8B8G8R8_SINT_PACK32: return {{8,8,8,8}, {0,8,16,24}, 4, false, false, 0, true, true};
+    case A2B10G10R10_UINT_PACK32: return {{10,10,10,2}, {0,10,20,30}, 4, false, false, 0, true, false};
+    case R16_UINT: return {{16,0,0,0}, {0,0,0,0}, 2, false, false, 0, true, false};
+    case R16_SINT: return {{16,0,0,0}, {0,0,0,0}, 2, false, false, 0, true, true};
+    case R16G16_UINT: return {{16,16,0,0}, {0,16,0,0}, 4, false, false, 0, true, false};
+    case R16G16_SINT: return {{16,16,0,0}, {0,16,0,0}, 4, false, false, 0, true, true};
+    case R16G16B16A16_UINT: return {{16,16,16,16}, {0,16,32,48}, 8, false, false, 0, true, false};
+    case R16G16B16A16_SINT: return {{16,16,16,16}, {0,16,32,48}, 8, false, false, 0, true, true};
+    case R32_UINT: return {{32,0,0,0}, {0,0,0,0}, 4, false, false, 0, true, false};
+    case R32_SINT: return {{32,0,0,0}, {0,0,0,0}, 4, false, false, 0, true, true};
+    case R32G32_UINT: return {{32,32,0,0}, {0,32,0,0}, 8, false, false, 0, true, false};
+    case R32G32_SINT: return {{32,32,0,0}, {0,32,0,0}, 8, false, false, 0, true, true};
+    case R32G32B32A32_UINT: return {{32,32,32,32}, {0,32,64,96}, 16, false, false, 0, true, false};
+    case R32G32B32A32_SINT: return {{32,32,32,32}, {0,32,64,96}, 16, false, false, 0, true, true};
     case R16F: return {{}, {}, 2, false, false, 1};
     case R16G16F: return {{}, {}, 4, false, false, 2};
     case R16G16B16A16F: return {{}, {}, 8, false, false, 4};
@@ -184,6 +227,26 @@ static void texel(const TexelSource &source, const SamplerModel &sampler, long x
     const auto model = texel_model(source.format);
     const uint8_t *p = source.bytes + static_cast<size_t>(at[1]) * source.pitch +
         static_cast<size_t>(at[0]) * model.bytes;
+    if (model.integer) {
+        for (unsigned ch = 0; ch < 4; ++ch) {
+            const unsigned bits = model.bits[ch];
+            uint32_t value = ch == 3 ? 1u : 0u;
+            if (bits) {
+                const unsigned shift = model.shift[ch] % 8;
+                const unsigned bytes = (shift + bits + 7) / 8;
+                value = 0;
+                std::memcpy(&value, p + model.shift[ch] / 8, bytes);
+                const uint32_t mask = UINT32_MAX >> (32 - bits);
+                value = (value >> shift) & mask;
+                if (model.signed_integer && (value >> (bits - 1)))
+                    value |= ~mask;
+            }
+            value ^= value >> 16;
+            value ^= value >> 8;
+            out[ch] = (value & 255) / 255.0f;
+        }
+        return;
+    }
     if (model.float_components) {
         const unsigned component_bytes = model.bytes / model.float_components;
         for (unsigned ch = 0; ch < 4; ++ch) {
@@ -387,6 +450,7 @@ static bool optimal_profile;
 static bool expanded_profile;
 static bool float_profile;
 static bool float_off_profile;
+static bool integer_profile, integer_off_profile;
 
 #ifdef OSVGPU_SAMPLED_FIXTURE
 extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
@@ -438,8 +502,10 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         info->features3 |= OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED;
         info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT;
     }
-    if (float_profile)
+    if (float_profile || integer_profile || integer_off_profile)
         info->features3 |= OSVGPU_UMD_FEATURE3_FLOAT_SAMPLED;
+    if (integer_profile)
+        info->features3 |= OSVGPU_UMD_FEATURE3_INTEGER_SAMPLED;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -1074,6 +1140,17 @@ static std::vector<uint8_t> texel_rows(Format format, uint32_t width, uint32_t h
             texel_value(x, y, scale, rgba);
             uint8_t *p = &out[(size_t{y} * width + x) * texel_bytes(format)];
             const auto model = texel_model(format);
+            if (model.integer) {
+                for (unsigned ch = 0; ch < 4 && model.bits[ch]; ++ch) {
+                    const uint32_t value = (0x9e3779b9u * (1 + rgba[ch] + 17 * ch)) ^
+                        (x * 191u + y * 661u);
+                    for (unsigned bit = 0; bit < model.bits[ch]; ++bit) {
+                        const unsigned index = model.shift[ch] + bit;
+                        p[index / 8] |= ((value >> bit) & 1u) << (index % 8);
+                    }
+                }
+                continue;
+            }
             if (model.float_components) {
                 const unsigned component_bytes = model.bytes / model.float_components;
                 for (unsigned ch = 0; ch < model.float_components; ++ch) {
@@ -2320,25 +2397,33 @@ static void check_expanded_blit(Scene &scene, const Program &program, VkDescript
 
 static void test_optimal_upload(Scene &scene)
 {
-    constexpr uint32_t width = 17, height = 9;
+    const uint32_t width = integer_profile ? 11 : 17, height = integer_profile ? 19 : 9;
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
         (expanded_profile ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
-    Program program = create_program(scene, "sampled-combined.spv", 0, {combined_binding});
-    Sets sets = allocate_sets(program.set_layout, 1);
-    const VkSampler samplers[] = {create_sampler(nearest_edge), create_sampler(linear_edge)};
     shader_semantics(1);
-    const std::vector<Format> formats = float_profile ?
+    const std::vector<Format> formats = integer_profile ?
+        std::vector<Format>{R8_UINT, R8_SINT, R8G8_UINT, R8G8_SINT,
+            R8G8B8A8_UINT, R8G8B8A8_SINT, A8B8G8R8_UINT_PACK32, A8B8G8R8_SINT_PACK32,
+            A2B10G10R10_UINT_PACK32, R16_UINT, R16_SINT, R16G16_UINT,
+            R16G16_SINT, R16G16B16A16_UINT, R16G16B16A16_SINT, R32_UINT,
+            R32_SINT, R32G32_UINT, R32G32_SINT, R32G32B32A32_UINT,
+            R32G32B32A32_SINT} :
+        float_profile ?
         std::vector<Format>{R16F, R16G16F, R16G16B16A16F, R32F, R32G32F, R32G32B32A32F} :
         expanded_profile ?
         std::vector<Format>{BGRA4444, RGB565, ARGB1555, R8S, RG8, RG8S, RGBA8S, RGBA8SRGB,
             BGRA8SRGB, ABGR8, ABGR8S, ABGR8SRGB, RGB10A2} : std::vector<Format>{RGBA8, BGRA8, R8};
     for (Format format : formats) {
+        const auto model = texel_model(format);
+        Program program = create_program(scene, !model.integer ? "sampled-combined.spv" :
+            model.signed_integer ? "sampled-sint.spv" : "sampled-uint.spv", 0, {combined_binding});
+        Sets sets = allocate_sets(program.set_layout, 1);
+        const VkSampler samplers[] = {create_sampler(nearest_edge), create_sampler(linear_edge)};
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(physical, vk_format(format), &props);
         constexpr VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        const auto model = texel_model(format);
-        const bool linear = !model.snorm &&
+        const bool linear = !model.snorm && !model.integer &&
             (!model.float_components || model.bytes / model.float_components == 2);
         CHECK((props.optimalTilingFeatures & sampled) == sampled);
         CHECK(bool(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ==
@@ -2384,7 +2469,7 @@ static void test_optimal_upload(Scene &scene)
             draw_tile(scene, 0);
             end_pass_and_commands(scene);
             submit(scene);
-            IMAGE(round || (expanded_profile && format != RGB565) ? 1 : 0,
+            IMAGE(round || (expanded_profile && !integer_profile && format != RGB565) ? 1 : 0,
                 "block-linear upload and fragment sampling");
             std::printf("OPTIMAL_SAMPLE format=%d filter=%s PASS\n", vk_format(format),
                 round ? "linear" : "nearest");
@@ -2393,10 +2478,10 @@ static void test_optimal_upload(Scene &scene)
             check_expanded_blit(scene, program, sets.sets[0], samplers[0], texture);
         destroy_buffer(staging);
         destroy_texture(texture);
+        for (VkSampler sampler : samplers) vkDestroySampler(device, sampler, nullptr);
+        vkDestroyDescriptorPool(device, sets.pool, nullptr);
+        destroy_program(program);
     }
-    for (VkSampler sampler : samplers) vkDestroySampler(device, sampler, nullptr);
-    vkDestroyDescriptorPool(device, sets.pool, nullptr);
-    destroy_program(program);
     std::puts("PASS optimal-upload");
 }
 
@@ -3784,10 +3869,13 @@ int main(int argc, char **argv)
 #endif
     float_profile = only && !std::strcmp(only, "float-upload");
     float_off_profile = only && !std::strcmp(only, "float-bit-clear-formats");
-    expanded_profile = float_profile || float_off_profile ||
+    integer_profile = only && !std::strcmp(only, "integer-upload");
+    integer_off_profile = only && (!std::strcmp(only, "integer-bit-clear-formats") ||
+        !std::strcmp(only, "float-bit-set-formats"));
+    expanded_profile = integer_profile || integer_off_profile || float_profile || float_off_profile ||
         (only && !std::strcmp(only, "expanded-bit-set-formats")) ||
         (only && !std::strcmp(only, "expanded-upload"));
-    const bool format_table = float_off_profile ||
+    const bool format_table = integer_off_profile || float_off_profile ||
         (only && (!std::strcmp(only, "bit-clear-formats") ||
             !std::strcmp(only, "expanded-bit-set-formats")));
     optimal_profile = expanded_profile || format_table || (only && !std::strcmp(only, "optimal-upload"));

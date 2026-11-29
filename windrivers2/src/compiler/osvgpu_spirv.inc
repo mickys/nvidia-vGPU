@@ -683,10 +683,10 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 ids[w[1]].literal = w[8];
                 kind = SPV_IMAGE; result = w[1]; type = w[2]; break;
             }
-            /* A texel buffer may also hold signed or unsigned integers. */
-            REQUIRE(IS(w[2], SPV_FLOAT) ||
+            /* A texel buffer or a sampled 2D image may also hold signed or unsigned integers. */
+            REQUIRE(IS(w[2], SPV_FLOAT) || (sampled && IS(w[2], SPV_INT)) ||
                 (sampled_buffer && w[3] == SpvDimBuffer && IS(w[2], SPV_INT)));
-            if ((w[3] != SpvDim2D && w[3] != SpvDim3D && w[3] != SpvDimCube &&
+            if (((w[3] != SpvDim2D && (IS(w[2], SPV_INT) || (w[3] != SpvDim3D && w[3] != SpvDimCube))) &&
                  !(sampled_buffer && w[3] == SpvDimBuffer)) ||
                 w[4] != 0 || w[5] || w[6] ||
                 w[7] != 1 || w[8] != SpvImageFormatUnknown)
@@ -765,7 +765,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             ids[w[2]].literal = w[3];
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpConstantComposite:
-            if (compute || (fragment && IS(w[1], SPV_INT_VECTOR))) {
+            if (compute || ((fragment || sampled) && IS(w[1], SPV_INT_VECTOR))) {
                 REQUIRE(!function_section && n >= 5 && w[1] < bound && ids[w[1]].type &&
                     (spv_float_value(&ids[w[1]]) || IS(w[1], SPV_INT_VECTOR)) &&
                     ids[w[1]].components == n - 3);
@@ -1118,9 +1118,11 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(in_block && !returned &&
                 n == (op == SpvOpImageSampleImplicitLod ? 5 : 7));
-            REQUIRE(IS(w[1], SPV_VEC4) && IS(w[3], SPV_OPAQUE_VALUE) &&
-                ids[w[3]].owner == owner && IS(ids[w[3]].type, SPV_SAMPLED_IMAGE));
+            REQUIRE(IS(w[3], SPV_OPAQUE_VALUE) && ids[w[3]].owner == owner &&
+                IS(ids[w[3]].type, SPV_SAMPLED_IMAGE));
             const unsigned image = ids[ids[w[3]].type].type;
+            REQUIRE((IS(w[1], SPV_VEC4) || IS(w[1], SPV_INT_VECTOR)) &&
+                ids[w[1]].components == 4 && ids[w[1]].type == ids[image].type);
             const unsigned coord = ids[image].declaration[3] == SpvDim2D ? SPV_VEC2 : SPV_VEC3;
             REQUIRE(IS(w[4], SPV_VALUE) && IS(ids[w[4]].type, coord) &&
                 VALUE(w[4], ids[w[4]].type));
@@ -1153,6 +1155,20 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             REQUIRE(IS(w[1], SPV_INT));
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         }
+        case SpvOpBitcast: {
+            if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
+            REQUIRE(n == 4 && in_block && !returned && IS(w[3], SPV_VALUE));
+            const unsigned source = ids[w[3]].type;
+            REQUIRE(w[1] && w[1] < bound && spv_integer_value(&ids[w[1]]) &&
+                spv_integer_value(&ids[source]) && VALUE(w[3], source) &&
+                ids[w[1]].components == ids[source].components);
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        }
+        case SpvOpBitwiseAnd:
+            if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
+            REQUIRE(n == 5 && in_block && !returned && w[1] && w[1] < bound &&
+                spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]));
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpCompositeExtract: {
             if (!resources) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(n >= 5 && in_block && !returned && IS(w[3], SPV_VALUE));
@@ -1226,18 +1242,26 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             continue;
         }
         case SpvOpShiftRightLogical:
-            REQUIRE(subgroup && n == 5 && in_block && !returned && IS(w[1], SPV_INT) &&
-                VALUE(w[3], w[1]) && spv_index(ids, bound, w[4], 32));
+            /* Integer sampling takes any integer value; the subgroup compute
+             * path keeps its constant shift count. */
+            if (sampled) {
+                REQUIRE(n == 5 && in_block && !returned && w[1] && w[1] < bound &&
+                    spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]));
+            } else {
+                REQUIRE(subgroup && n == 5 && in_block && !returned && IS(w[1], SPV_INT) &&
+                    VALUE(w[3], w[1]) && spv_index(ids, bound, w[4], 32));
+            }
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpIAdd:
         case SpvOpISub:
         case SpvOpIMul:
         case SpvOpBitwiseXor:
-            REQUIRE(op != SpvOpBitwiseXor || general);
             REQUIRE(n == 5 && in_block && !returned && w[1] < bound &&
-                spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]) &&
-                (compute || (resources && !fragment &&
-                    op == SpvOpISub && ids[w[1]].components == 1)));
+                spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]));
+            REQUIRE((sampled && op == SpvOpBitwiseXor) ||
+                ((op != SpvOpBitwiseXor || general) &&
+                 (compute || (resources && !fragment &&
+                    op == SpvOpISub && ids[w[1]].components == 1))));
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpFAdd:
         case SpvOpFSub:

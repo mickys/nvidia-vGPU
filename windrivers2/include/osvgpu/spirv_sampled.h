@@ -51,6 +51,34 @@ static inline osvgpu_spirv_sample_format osvgpu_spirv_float_sample_format(uint32
     }
 }
 
+static inline osvgpu_spirv_sample_format osvgpu_spirv_integer_sample_format(uint32_t selector)
+{
+    switch (selector - OSVGPU_SPIRV_TYPED_SAMPLE_BASE) {
+    case 13: return (osvgpu_spirv_sample_format){0x6014921du, 1, 0}; /* VK_FORMAT_R8_UINT */
+    case 14: return (osvgpu_spirv_sample_format){0x60136d9du, 1, 0}; /* VK_FORMAT_R8_SINT */
+    case 20: return (osvgpu_spirv_sample_format){0x60d49218u, 2, 0}; /* VK_FORMAT_R8G8_UINT */
+    case 21: return (osvgpu_spirv_sample_format){0x60d36d98u, 2, 0}; /* VK_FORMAT_R8G8_SINT */
+    case 41: return (osvgpu_spirv_sample_format){0x58d49208u, 4, 0}; /* VK_FORMAT_R8G8B8A8_UINT */
+    case 42: return (osvgpu_spirv_sample_format){0x58d36d88u, 4, 0}; /* VK_FORMAT_R8G8B8A8_SINT */
+    case 55: return (osvgpu_spirv_sample_format){0x58d49208u, 4, 0}; /* VK_FORMAT_A8B8G8R8_UINT_PACK32 */
+    case 56: return (osvgpu_spirv_sample_format){0x58d36d88u, 4, 0}; /* VK_FORMAT_A8B8G8R8_SINT_PACK32 */
+    case 68: return (osvgpu_spirv_sample_format){0x58d49209u, 4, 0}; /* VK_FORMAT_A2B10G10R10_UINT_PACK32 */
+    case 74: return (osvgpu_spirv_sample_format){0x6014921bu, 2, 0}; /* VK_FORMAT_R16_UINT */
+    case 75: return (osvgpu_spirv_sample_format){0x60136d9bu, 2, 0}; /* VK_FORMAT_R16_SINT */
+    case 81: return (osvgpu_spirv_sample_format){0x60d4920cu, 4, 0}; /* VK_FORMAT_R16G16_UINT */
+    case 82: return (osvgpu_spirv_sample_format){0x60d36d8cu, 4, 0}; /* VK_FORMAT_R16G16_SINT */
+    case 95: return (osvgpu_spirv_sample_format){0x58d49203u, 8, 0}; /* VK_FORMAT_R16G16B16A16_UINT */
+    case 96: return (osvgpu_spirv_sample_format){0x58d36d83u, 8, 0}; /* VK_FORMAT_R16G16B16A16_SINT */
+    case 98: return (osvgpu_spirv_sample_format){0x6014920fu, 4, 0}; /* VK_FORMAT_R32_UINT */
+    case 99: return (osvgpu_spirv_sample_format){0x60136d8fu, 4, 0}; /* VK_FORMAT_R32_SINT */
+    case 101: return (osvgpu_spirv_sample_format){0x60d49204u, 8, 0}; /* VK_FORMAT_R32G32_UINT */
+    case 102: return (osvgpu_spirv_sample_format){0x60d36d84u, 8, 0}; /* VK_FORMAT_R32G32_SINT */
+    case 107: return (osvgpu_spirv_sample_format){0x58d49201u, 16, 0}; /* VK_FORMAT_R32G32B32A32_UINT */
+    case 108: return (osvgpu_spirv_sample_format){0x58d36d81u, 16, 0}; /* VK_FORMAT_R32G32B32A32_SINT */
+    default: return (osvgpu_spirv_sample_format){0, 0, 0};
+    }
+}
+
 /* The per-stage sampled image and sampler limits the ICD reports (Vulkan 1.0's
  * required minimums); a draw can use all of them. */
 #define OSVGPU_SPIRV_SAMPLED_TEXTURES 16u
