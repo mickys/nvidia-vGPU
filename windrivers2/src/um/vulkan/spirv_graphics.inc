@@ -265,7 +265,8 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
         const bool vertex = stage.stage == VK_SHADER_STAGE_VERTEX_BIT;
         VkShaderModule module = find_shader_module(device, stage.module);
         if ((!vertex && stage.stage != VK_SHADER_STAGE_FRAGMENT_BIT) || !module ||
-            !skip_create_info_chain(stage.pNext) || stage.flags || stage.pSpecializationInfo || !stage.pName)
+            !validation_cache_chain(device, stage.pNext) || stage.flags || stage.pSpecializationInfo ||
+            !stage.pName)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         if (module->declares_draw_parameters &&
             !(device->draw_features & osvgpu_draw_feature_shader_parameters))
@@ -567,6 +568,12 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     if (result != VK_SUCCESS) {
         release_pipeline(pipeline);
         return result;
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        VkValidationCacheEXT cache_named = VK_NULL_HANDLE;
+        const auto &request = requests[info.pStages[i].stage == VK_SHADER_STAGE_VERTEX_BIT ? 0 : 1];
+        if (validation_cache_chain(device, info.pStages[i].pNext, &cache_named))
+            validation_cache_note(cache_named, request.code, size_t(request.dwords) * 4);
     }
     pipeline->draw_packet = packet;
     pipeline->dynamic_viewport = dynamic_viewport;

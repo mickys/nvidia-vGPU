@@ -41,6 +41,7 @@
 #include "osvgpu/compiler.h"
 #include "vulkan/dynamic_state.hpp"
 #include "vulkan/host_objects.hpp"
+#include "vulkan/validation_cache.hpp"
 #include "vulkan/pipeline_introspection.hpp"
 #include "vulkan/raster_state.hpp"
 #include "vulkan/subpasses.hpp"
@@ -1083,6 +1084,11 @@ struct VkDevice_T {
     VkFramebuffer framebuffers;
     uint64_t descriptor_generation;
     VkDebugUtilsObjectMetadata_T *debug_utils_metadata;
+    // vulkan/validation_cache.inc. The list is guarded by validation_lock, each
+    // cache's entries by its own lock.
+    VkValidationCacheEXT_T *validation_caches;
+    SRWLOCK validation_lock;
+    bool validation_cache_enabled;
     bool maintenance1_enabled;
     bool dedicated_allocation_enabled;
     bool maintenance3_enabled;
@@ -4353,6 +4359,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         list(entry);
     }
 #endif
+#if defined(_WIN32) && !defined(OSVGPU_RECORDING_FIXTURE)
+    {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_EXT_VALIDATION_CACHE_EXTENSION_NAME);
+        entry.specVersion = VK_EXT_VALIDATION_CACHE_SPEC_VERSION;
+        list(entry);
+    }
+#endif
 #ifdef _WIN32
     if (physical->has_pci_address) {
         VkExtensionProperties entry{};
@@ -4881,6 +4895,7 @@ static constexpr float osvgpu_max_sampler_lod_bias = 2.0f;
 #ifndef OSVGPU_RECORDING_FIXTURE
 #include "vulkan/core11_optional_features.inc"
 #endif
+#include "vulkan/validation_cache.inc"
 
 static bool sampler_info_valid(VkDevice device, const VkSamplerCreateInfo *info,
     const VkDebugUtilsObjectNameInfoEXT **debug_name)
@@ -5138,7 +5153,7 @@ static void release_pipeline(VkPipeline pipeline)
             !osvgpu_pipeline_flags_supported(device->introspection,
                 info.flags & ~VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) ||
             info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
-            !skip_create_info_chain(info.stage.pNext) || info.stage.flags ||
+            !validation_cache_chain(device, info.stage.pNext) || info.stage.flags ||
             info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
             !info.stage.pName || !info.layout) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -5302,6 +5317,9 @@ static void release_pipeline(VkPipeline pipeline)
         pipeline->next = device->pipelines;
         device->pipelines = pipeline;
         ReleaseSRWLockExclusive(&device->sync_lock);
+        VkValidationCacheEXT stage_cache = VK_NULL_HANDLE;
+        if (validation_cache_chain(device, info.stage.pNext, &stage_cache))
+            validation_cache_note(stage_cache, request.code, size_t(request.dwords) * 4);
         out[i] = pipeline;
     }
     if (first_error != VK_SUCCESS) return first_error;
@@ -5485,6 +5503,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice device,
         !skip_create_info_chain(info->pNext) || info->flags || !info->codeSize || (info->codeSize & 3u) ||
         !info->pCode || !valid_shader_module_allocator(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
+    VkValidationCacheEXT validation_cache = VK_NULL_HANDLE;
+    if (!validation_cache_chain(device, info->pNext, &validation_cache))
+        return VK_ERROR_INITIALIZATION_FAILED;
     const VkAllocationCallbacks *effective_allocator = allocator;
     if (!effective_allocator && device->allocator.pfnAllocation)
         effective_allocator = &device->allocator;
@@ -5516,6 +5537,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice device,
     module->next = device->shader_modules;
     device->shader_modules = module;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    validation_cache_note(validation_cache, info->pCode, info->codeSize);
     *out = module;
     return VK_SUCCESS;
 }
@@ -15621,6 +15643,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     }
     release_device_render_objects(device);
     release_device_query_pools(device);
+    destroy_device_validation_caches(device);
     release_device_host_objects(device);
     AcquireSRWLockExclusive(&device->command_pool_lock);
     VkCommandPool pool = device->command_pools;
@@ -15923,6 +15946,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool descriptor_update_template_enabled = false;
     bool push_descriptor_enabled = false;
     bool host_query_reset_enabled = false;
+    bool validation_cache_enabled = false;
     bool dynamic_state_enabled[3] = {};
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t profile_extensions = 0;
@@ -16004,6 +16028,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         else if (!std::strcmp(extension, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) &&
                  physical_graphics_enabled(physical))
             enabled = &host_query_reset_enabled;
+#if defined(_WIN32) && !defined(OSVGPU_RECORDING_FIXTURE)
+        else if (!std::strcmp(extension, VK_EXT_VALIDATION_CACHE_EXTENSION_NAME))
+            enabled = &validation_cache_enabled;
+#endif
         else if (!std::strcmp(extension, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
                  physical_push_descriptor_supported(physical))
             enabled = &push_descriptor_enabled;
@@ -16161,6 +16189,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     InitializeSRWLock(&device->sync_lock);
     InitializeSRWLock(&device->command_pool_lock);
     InitializeSRWLock(&device->private_data_lock);
+    InitializeSRWLock(&device->validation_lock);
     InitializeConditionVariable(&device->sync_changed);
     device->physical = physical;
     device->transfer = transfer;
@@ -16193,6 +16222,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->descriptor_update_template_enabled = descriptor_update_template_enabled;
     device->push_descriptor_enabled = push_descriptor_enabled;
     device->host_query_reset_enabled = host_query_reset_enabled;
+    device->validation_cache_enabled = validation_cache_enabled;
     device->private_data_enabled = private_data_enabled;
     device->deferred_host_operations_enabled = deferred_host_operations_enabled;
     device->memory_priority_feature = memory_priority_feature_requested;
@@ -16979,6 +17009,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (auto proc = osvgpu_transfer2_device_proc(device, name)) return proc;
     if (auto proc = osvgpu_host_image_copy_device_proc(device, name)) return proc;
     if (auto proc = host_query_reset_device_proc(device, name)) return proc;
+    if (auto proc = validation_cache_proc(name, device)) return proc;
 #else
     (void)device; (void)name;
 #endif
@@ -17430,6 +17461,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     if (auto proc = osvgpu_transfer2_instance_proc(instance, name)) return proc;
     if (auto proc = osvgpu_host_image_copy_instance_proc(instance, name)) return proc;
     if (auto proc = host_query_reset_instance_proc(instance, name)) return proc;
+    if (auto proc = validation_cache_proc(name, VK_NULL_HANDLE)) return proc;
 #endif
 #undef PROC
     return nullptr;

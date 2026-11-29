@@ -12997,15 +12997,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 18);
-    VkExtensionProperties extensions[18]{};
+        VK_SUCCESS && extension_count == 19);
+    VkExtensionProperties extensions[19]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 18;
+    extension_count = 19;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 18 &&
+        VK_SUCCESS && extension_count == 19 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -13043,7 +13043,9 @@ int main()
             VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME) == 0 &&
         extensions[16].specVersion == VK_KHR_FORMAT_FEATURE_FLAGS_2_SPEC_VERSION &&
         std::strcmp(extensions[17].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) == 0 &&
-        extensions[17].specVersion == VK_EXT_HOST_IMAGE_COPY_SPEC_VERSION);
+        extensions[17].specVersion == VK_EXT_HOST_IMAGE_COPY_SPEC_VERSION &&
+        std::strcmp(extensions[18].extensionName, VK_EXT_VALIDATION_CACHE_EXTENSION_NAME) == 0 &&
+        extensions[18].specVersion == VK_EXT_VALIDATION_CACHE_SPEC_VERSION);
     for (const auto &extension : extensions) {
         assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));
