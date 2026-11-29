@@ -66,18 +66,11 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_color_image(VkCommandBuffer command_
     record_clear_color_image(command_buffer, image, layout, color, range_count, ranges);
 }
 
-// No image has more than one sample, so no call to the resolve commands is
-// valid. They resolve because Vulkan 1.0 and VK_KHR_copy_commands2 require the
-// entry points. The blit commands are in vulkan/image_blit.inc and
-// vkCmdCopyQueryPoolResults is in vulkan/query_copy_marker.inc.
-
-static VKAPI_ATTR void VKAPI_CALL unsupported_cmd_resolve_image(VkCommandBuffer buffer,
-    VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageResolve *)
-{ reject_command(buffer); }
-
-static VKAPI_ATTR void VKAPI_CALL unsupported_cmd_resolve_image2(VkCommandBuffer buffer,
-    const VkResolveImageInfo2 *)
-{ reject_command(buffer); }
+// The resolve commands are in osvgpu_vulkan_icd.cpp with the other image
+// recorders. Without 4x colour (physical_rgba8_msaa4) no image can be their
+// source, and a call fails the recording. The blit commands are in
+// vulkan/image_blit.inc and vkCmdCopyQueryPoolResults is in
+// vulkan/query_copy_marker.inc.
 
 // Valid only on a queue with VK_QUEUE_SPARSE_BINDING_BIT, which no family has.
 static VKAPI_ATTR VkResult VKAPI_CALL unsupported_queue_bind_sparse(VkQueue, uint32_t,
@@ -105,7 +98,7 @@ static PFN_vkVoidFunction transfer2_core_proc(const char *name)
     const osvgpu_transfer2_proc table[] = {
         TRANSFER2_PROC(vkCmdClearColorImage, cmd_clear_color_image),
         TRANSFER2_PROC(vkCmdBlitImage, cmd_blit_image),
-        TRANSFER2_PROC(vkCmdResolveImage, unsupported_cmd_resolve_image),
+        TRANSFER2_PROC(vkCmdResolveImage, cmd_resolve_image),
         TRANSFER2_PROC(vkQueueBindSparse, unsupported_queue_bind_sparse),
     };
     return find_transfer2_proc(table, sizeof(table) / sizeof(table[0]), name);
@@ -120,7 +113,7 @@ static PFN_vkVoidFunction copy_commands2_proc(const char *name)
         TRANSFER2_PROC(vkCmdCopyBufferToImage2KHR, cmd_copy_buffer_to_image2),
         TRANSFER2_PROC(vkCmdCopyImageToBuffer2KHR, cmd_copy_image_to_buffer2),
         TRANSFER2_PROC(vkCmdBlitImage2KHR, cmd_blit_image2),
-        TRANSFER2_PROC(vkCmdResolveImage2KHR, unsupported_cmd_resolve_image2),
+        TRANSFER2_PROC(vkCmdResolveImage2KHR, cmd_resolve_image2),
     };
     return find_transfer2_proc(table, sizeof(table) / sizeof(table[0]), name);
 }

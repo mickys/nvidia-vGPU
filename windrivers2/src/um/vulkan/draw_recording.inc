@@ -567,8 +567,11 @@ static bool framebuffer_fits_render_pass(VkDevice device, VkRenderPass render_pa
     for (uint32_t i = 0; i < render_pass->attachment_count; ++i) {
         const VkAttachmentDescription &description = render_pass->attachments[i];
         VkImageView view = find_live_image_view(device, framebuffer->attachments[i]);
+        // Single-sampled, or the attachments of the 4x colour profile.
         if (!view || view->format != description.format ||
-            description.samples != VK_SAMPLE_COUNT_1_BIT) return false;
+            (description.samples != VK_SAMPLE_COUNT_1_BIT &&
+                !rgba8_msaa4_subpass(render_pass)) ||
+            view->image->samples != description.samples) return false;
         const VkImageUsageFlags usage = view->image->usage;
         if (!image_allows(usage, layout_required_usage(description.initialLayout)) ||
             !image_allows(usage, layout_required_usage(description.finalLayout)))

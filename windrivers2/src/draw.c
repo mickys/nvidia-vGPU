@@ -1106,7 +1106,11 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
             (pipeline->vertex_inputs ? 4u : 3u) + (index && index->allocation != 3) +
                 (depth_control != 0))
         return OSVGPU_DRAW_INVALID;
-    if ((!depth_control && alloc[0].flags) || alloc[0].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+    /* Without depth, the one flagged target is the 4x colour attachment. */
+    const int msaa4_color = OSVGPU_INTERNAL_RGBA8_MSAA4 &&
+        alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    if ((!depth_control && alloc[0].flags && !msaa4_color) ||
+        alloc[0].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
         return OSVGPU_DRAW_UNSUPPORTED;
 
     /* The existing packet carries the D3D sign convention. Encode the Vulkan
@@ -1779,13 +1783,15 @@ static int spirv_submission(const void *data,
                 return OSVGPU_DRAW_INVALID;
             if (alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X) {
                 const int32_t *bounds = packet->state.scissor;
+                /* A part of the target only with the 4x colour switch. */
                 if (packet->operation != OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK ||
-                    bounds[0] || bounds[1] || bounds[2] != (int32_t)alloc[0].width ||
-                    bounds[3] != (int32_t)alloc[0].height)
+                    (!OSVGPU_INTERNAL_RGBA8_MSAA4 &&
+                        (bounds[0] || bounds[1] || bounds[2] != (int32_t)alloc[0].width ||
+                         bounds[3] != (int32_t)alloc[0].height)))
                     return OSVGPU_DRAW_INVALID;
-                return osvgpu_encode_c997_rgba8_4x_clear(alloc[0].gpu_va, alloc[0].pitch,
+                return osvgpu_encode_c997_rgba8_4x_clear_rect(alloc[0].gpu_va, alloc[0].pitch,
                     alloc[0].width, alloc[0].height, (uint32_t)alloc[0].bytes,
-                    color, push, capacity, written);
+                    bounds, color, push, capacity, written);
             }
             if (alloc[0].flags) return OSVGPU_DRAW_INVALID;
             if (attachment_work)
@@ -1821,6 +1827,9 @@ static int spirv_submission(const void *data,
         .vertex_outputs = packet->vertex_outputs,
         .fragment_inputs = packet->fragment_inputs,
     };
+    /* The other path clears the target as pitch memory first. */
+    if (!attachment_work && alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X)
+        return OSVGPU_DRAW_INVALID;
     if (attachment_work)
         return osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
             alloc, count, instances, indexed, uniform ? uniform->uniform : NULL, draw_refs, raster, output, shared_index_bytes, 0,

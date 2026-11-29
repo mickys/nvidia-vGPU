@@ -4371,6 +4371,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             if (OSVGPU_INTERNAL_D16_MSAA4 && OSVGPU_INTERNAL_D16_READBACK &&
                 OSVGPU_INTERNAL_D16_UPLOAD && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY)
                 info->features3 |= OSVGPU_UMD_FEATURE3_D16_MSAA4;
+            /* Colour 4x shares F04-06's gate and has its own switch. */
+            if (OSVGPU_INTERNAL_RGBA8_MSAA4 &&
+                (info->features3 & OSVGPU_UMD_FEATURE3_D16_MSAA4))
+                info->features3 |= OSVGPU_UMD_FEATURE3_RGBA8_MSAA4;
         }
         if (OSVGPU_INTERNAL_VULKAN_OCCLUSION && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;

@@ -386,6 +386,11 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 #ifndef OSVGPU_INTERNAL_D16_MSAA4
 #define OSVGPU_INTERNAL_D16_MSAA4 0
 #endif
+/* 4x RGBA8 colour render targets and the RGBA8 4x resolve command. */
+#define OSVGPU_UMD_FEATURE3_RGBA8_MSAA4 0x00000020u
+#ifndef OSVGPU_INTERNAL_RGBA8_MSAA4
+#define OSVGPU_INTERNAL_RGBA8_MSAA4 0
+#endif
 
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE 0x00000002u
 #define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID 0x00000020u

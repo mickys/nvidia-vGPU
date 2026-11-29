@@ -320,7 +320,9 @@ int main(int argc, char **argv)
     CHECK(limits->maxImageDimension2D >= MAX_DIMENSION && limits->maxImageArrayLayers == 1);
     CHECK(limits->maxFramebufferWidth == MAX_DIMENSION && limits->maxFramebufferHeight == MAX_DIMENSION &&
         limits->maxFramebufferLayers == 1 && limits->maxColorAttachments == 1);
-    CHECK(limits->framebufferColorSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    /* 1x is required; the 4x RGBA8 path may add VK_SAMPLE_COUNT_4_BIT, nothing else. */
+    CHECK((limits->framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
+        !(limits->framebufferColorSampleCounts & ~(VkSampleCountFlags)(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)));
     CHECK(limits->maxViewports == 1 && limits->maxViewportDimensions[0] == MAX_DIMENSION &&
         limits->maxViewportDimensions[1] == MAX_DIMENSION && limits->viewportBoundsRange[0] == 0 &&
         limits->viewportBoundsRange[1] == MAX_DIMENSION);
@@ -464,7 +466,12 @@ int main(int argc, char **argv)
          VK_FORMAT_FEATURE_TRANSFER_DST_BIT));
     CHECK((format_info.linearTilingFeatures & blits) == 0 ||
         (format_info.linearTilingFeatures & blits) == blits);
-    CHECK(!format_info.optimalTilingFeatures && !format_info.bufferFeatures);
+    /* Optimal RGBA8 is absent, or it is the 4x colour path's attachment and
+     * transfer source, nothing more. */
+    const VkFormatFeatureFlags optimal_color = format_info.optimalTilingFeatures;
+    CHECK((!optimal_color || optimal_color ==
+            (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) &&
+        !format_info.bufferFeatures);
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format_info);
     CHECK(format_info.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT &&
         !format_info.linearTilingFeatures && !format_info.optimalTilingFeatures);
@@ -476,8 +483,14 @@ int main(int argc, char **argv)
         image_info.maxExtent.depth == 1 && image_info.maxMipLevels == 1 &&
         image_info.maxArrayLayers == 1 && image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
         image_info.maxResourceSize == MAX_DIMENSION * MAX_DIMENSION * 4);
-    CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
-        VK_IMAGE_TILING_OPTIMAL, usage, 0, &image_info) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    if (!optimal_color) {
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL, usage, 0, &image_info) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    } else {
+        VK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL, usage, 0, &image_info));
+        CHECK(image_info.sampleCounts == (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT));
+    }
     CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &image_info) ==
         VK_ERROR_FORMAT_NOT_SUPPORTED);

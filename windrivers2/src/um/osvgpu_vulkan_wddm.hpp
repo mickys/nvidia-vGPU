@@ -379,6 +379,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_compute_subgroup;
     bool isolated_general_compute;
     bool d16_upload, d16_readback, d16_msaa4;
+    bool rgba8_msaa4;
     bool occlusion;
     bool timestamp; // OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP
     // Held while one packet is built, submitted and waited for. A device
@@ -1245,6 +1246,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING);
     state.d16_msaa4 = state.d16_readback &&
         (info.features3 & OSVGPU_UMD_FEATURE3_D16_MSAA4);
+    state.rgba8_msaa4 = state.d16_msaa4 && state.spirv_attachment_work &&
+        (info.features3 & OSVGPU_UMD_FEATURE3_RGBA8_MSAA4);
     state.spirv_compute_store = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) != 0;
     state.spirv_raster_state = state.spirv_graphics_uniform &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE);

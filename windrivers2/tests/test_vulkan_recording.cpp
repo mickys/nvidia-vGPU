@@ -121,6 +121,14 @@ static bool fail_msaa_allocation = false;
 // Reports the WDDM graphics path's capabilities (test_graphics_path_precedence).
 static bool spirv_render_pass = false;
 static uint32_t spirv_capabilities = 0; // OSVGPU_UMD_FEATURE2_SPIRV_*
+static uint32_t resolve_capabilities = 0; // OSVGPU_UMD_FEATURE3_*
+// A staged resolve: the fake GPU writes resolve_pattern into the region of the
+// scratch attachment it is given.
+static bool write_resolve_pattern = false;
+static unsigned char resolve_pattern(uint32_t x, uint32_t y, uint32_t channel)
+{
+    return static_cast<unsigned char>(x * 7 + y * 13 + channel * 61 + 1);
+}
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 {
@@ -138,6 +146,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
     if (spirv_render_pass) info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
     info->reserved = spirv_capabilities;
+    info->features3 = resolve_capabilities;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -192,9 +201,21 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
         last_resolve.dst_width == 33 && last_resolve.dst_height == 24);
     const osvgpu_rgba8_resolve_region expected[] = {
         {3, 5, 9, 7, 18, 12}, {1, 2, 2, 3, 4, 5}, {6, 7, 7, 8, 5, 6},
-        {1, 2, 2, 3, 4, 5}, {3, 5, 9, 7, 18, 12}};
+        {1, 2, 2, 3, 4, 5}, {3, 5, 9, 7, 18, 12}, {3, 5, 9, 7, 18, 12}};
     CHECK(resolves < sizeof(expected) / sizeof(expected[0]) &&
         !std::memcmp(&last_resolve.region, &expected[resolves], sizeof(expected[0])));
+    if (write_resolve_pattern) {
+        // The scratch attachment has the destination's extent and the colour
+        // attachment pitch.
+        const auto layout = osvgpu_wddm_rgba8_attachment_layout(last_resolve.dst_width,
+            last_resolve.dst_height);
+        auto *bytes = static_cast<unsigned char *>(const_cast<void *>(destination_backing));
+        const auto &r = last_resolve.region;
+        for (uint32_t y = r.dst_y; y < r.dst_y + r.height; ++y)
+            for (uint32_t x = r.dst_x; x < r.dst_x + r.width; ++x)
+                for (uint32_t c = 0; c < 4; ++c)
+                    bytes[y * layout.pitch + x * 4 + c] = resolve_pattern(x, y, c);
+    }
     ++resolves;
     args->pNewCommandBuffer = command_buffer;
     args->NewCommandBufferSize = sizeof(command_buffer);
@@ -5475,9 +5496,10 @@ static int test_image_resolve()
     const VkImageResolve region{color, {3, 5, 0}, color, {9, 7, 0}, {18, 12, 1}};
     constexpr auto src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     constexpr auto dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    // The public command records the same resolve as the fixture export.
     begin(w, buffer);
     public_resolve(buffer, source.handle, src_layout, destination.handle, dst_layout, 1, &region);
-    CHECK(w.vk.vkEndCommandBuffer(buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(w.vk.vkEndCommandBuffer(buffer) == VK_SUCCESS);
     const auto transition = [&](VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
         VkAccessFlags src, VkAccessFlags dst) {
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -5559,6 +5581,56 @@ static int test_image_resolve()
     CHECK(submit(w, buffer) == VK_SUCCESS);
     CHECK(fixture::resolves == 4 && fixture::completions == 4 && fixture::readbacks == 1);
 
+    // vkCmdResolveImage into a linear transfer image: the miniport resolves into
+    // a scratch attachment of the destination's extent, and the driver copies
+    // exactly the region into the image's memory.
+    {
+        DEVICE_PROC(w.api, vkMapMemory);
+        DEVICE_PROC(w.api, vkUnmapMemory);
+        DEVICE_PROC(w.api, vkGetImageSubresourceLayout);
+        Image staged{};
+        CHECK(w.vk.vkCreateImage(device, &create, nullptr, &staged.handle) == VK_SUCCESS);
+        bind(staged);
+        void *mapped = nullptr;
+        CHECK(vkMapMemory(device, staged.memory, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+            VK_SUCCESS);
+        VkSubresourceLayout subresource{};
+        const VkImageSubresource base{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        vkGetImageSubresourceLayout(device, staged.handle, &base, &subresource);
+        auto *pixels = static_cast<unsigned char *>(mapped) + subresource.offset;
+        std::memset(pixels, 0x5a, static_cast<size_t>(subresource.rowPitch) * 24);
+        begin(w, buffer);
+        transition(source.handle, src_layout, src_layout, 0, VK_ACCESS_TRANSFER_READ_BIT);
+        transition(staged.handle, VK_IMAGE_LAYOUT_UNDEFINED, dst_layout, 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT);
+        public_resolve(buffer, source.handle, src_layout, staged.handle, dst_layout, 1,
+            &region);
+        finish(w, buffer);
+        const long before = fixture::live_allocations;
+        const auto attachment = fixture::destination_allocation;
+        const void *attachment_backing = fixture::destination_backing;
+        fixture::write_resolve_pattern = true;
+        CHECK(submit(w, buffer) == VK_SUCCESS);
+        fixture::write_resolve_pattern = false;
+        CHECK(fixture::resolves == 5 && fixture::completions == 5 && fixture::readbacks == 2);
+        CHECK(fixture::live_allocations == before); // the scratch is released
+        CHECK(fixture::destination_allocation != attachment); // the scratch was used
+        fixture::destination_allocation = attachment;
+        fixture::destination_backing = attachment_backing;
+        unsigned wrong = 0;
+        for (uint32_t y = 0; y < 24; ++y)
+            for (uint32_t x = 0; x < 33; ++x)
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const bool inside = x >= 9 && x < 27 && y >= 7 && y < 19;
+                    wrong += pixels[y * subresource.rowPitch + x * 4 + c] !=
+                        (inside ? fixture::resolve_pattern(x, y, c) : 0x5a);
+                }
+        CHECK(!wrong);
+        vkUnmapMemory(device, staged.memory);
+        w.vk.vkDestroyImage(device, staged.handle, nullptr);
+        w.vk.vkFreeMemory(device, staged.memory, nullptr);
+    }
+
     // A transport failure stops the stream before a dependent readback.
     begin(w, buffer);
     transition(destination.handle, src_layout, dst_layout,
@@ -5570,7 +5642,7 @@ static int test_image_resolve()
     finish(w, buffer);
     fixture::fail_resolve_signal = true;
     CHECK(submit(w, buffer) == VK_ERROR_DEVICE_LOST);
-    CHECK(fixture::resolves == 5 && fixture::completions == 4 && fixture::readbacks == 1);
+    CHECK(fixture::resolves == 6 && fixture::completions == 5 && fixture::readbacks == 2);
     CHECK(submit(w, buffer) == VK_ERROR_DEVICE_LOST);
 
     w.vk.vkDestroyImage(device, destination.handle, nullptr);
@@ -5583,8 +5655,189 @@ static int test_image_resolve()
     return 0;
 }
 
+// The command pool and primary of a world without its other objects.
+static void make_command_world(World &w, VkDevice device)
+{
+    w.api.device = device;
+    unsigned missing = 0;
+#define LOAD(name) \
+    w.vk.name = reinterpret_cast<PFN_##name>(w.api.gdpa(w.api.device, #name)); \
+    if (!w.vk.name) { std::printf("missing device command %s\n", #name); ++missing; }
+    DEVICE_FUNCTIONS(LOAD)
+#undef LOAD
+    CHECK(!missing);
+    VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    CHECK(w.vk.vkCreateCommandPool(device, &pool, &w.pool_tracker.callbacks, &w.pool) ==
+        VK_SUCCESS);
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = w.pool;
+    allocate.commandBufferCount = 1;
+    CHECK(w.vk.vkAllocateCommandBuffers(device, &allocate, &w.primary) == VK_SUCCESS);
+}
+
+// A bound optimal RGBA8 image with a colour view.
+static Image make_color_image(World &w, VkImageUsageFlags usage, VkSampleCountFlagBits samples)
+{
+    Image item{};
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.extent = {image_extent, image_extent, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = samples;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    CHECK(w.vk.vkCreateImage(w.api.device, &info, nullptr, &item.handle) == VK_SUCCESS);
+    VkMemoryRequirements requirements{};
+    w.vk.vkGetImageMemoryRequirements(w.api.device, item.handle, &requirements);
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate.allocationSize = requirements.size;
+    CHECK(w.vk.vkAllocateMemory(w.api.device, &allocate, nullptr, &item.memory) == VK_SUCCESS);
+    CHECK(w.vk.vkBindImageMemory(w.api.device, item.handle, item.memory, 0) == VK_SUCCESS);
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = item.handle;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = VK_FORMAT_R8G8B8A8_UNORM;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    CHECK(w.vk.vkCreateImageView(w.api.device, &view, nullptr, &item.view) == VK_SUCCESS);
+    return item;
+}
+
+// Color 4x: nothing is reported or created without the miniport's bit 5, and the
+// recorded pass has the clear, partial clear and subpass resolve with it.
+static void test_msaa_color_capabilities()
+{
+    fixture::spirv_render_pass = true;
+    fixture::spirv_capabilities = OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
+        OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
+        OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT |
+        OSVGPU_UMD_FEATURE2_D16_READBACK;
+    constexpr VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const uint32_t cases[] = {0, OSVGPU_UMD_FEATURE3_D16_MSAA4,
+        OSVGPU_UMD_FEATURE3_RGBA8_MSAA4,
+        OSVGPU_UMD_FEATURE3_D16_MSAA4 | OSVGPU_UMD_FEATURE3_RGBA8_MSAA4};
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const bool on = mode == 3;
+        fixture::resolve_capabilities = cases[mode];
+        World w;
+        make_instance(w.api, VK_API_VERSION_1_0);
+        INSTANCE_PROC(w.api, vkGetPhysicalDeviceProperties);
+        INSTANCE_PROC(w.api, vkGetPhysicalDeviceImageFormatProperties);
+        INSTANCE_PROC(w.api, vkGetPhysicalDeviceFormatProperties);
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(w.api.physical, &properties);
+        const auto &limits = properties.limits;
+        CHECK(limits.framebufferColorSampleCounts == (on ? 5u : 1u));
+        CHECK(!(limits.sampledImageColorSampleCounts & VK_SAMPLE_COUNT_4_BIT));
+        VkImageFormatProperties image{};
+        const VkResult status = vkGetPhysicalDeviceImageFormatProperties(w.api.physical,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &image);
+        CHECK(status == VK_SUCCESS ? (image.sampleCounts == (on ? 5u : 1u)) : !on);
+        if (on) CHECK(image.maxExtent.width >= 1024 && image.maxExtent.height >= 1024 &&
+            image.maxResourceSize >= 1024u * 1024u * 16u);
+        if (vkGetPhysicalDeviceImageFormatProperties(w.api.physical, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &image) == VK_SUCCESS)
+            CHECK(!(image.sampleCounts & VK_SAMPLE_COUNT_4_BIT));
+        if (on) {
+            VkFormatProperties format{};
+            vkGetPhysicalDeviceFormatProperties(w.api.physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+            CHECK((format.optimalTilingFeatures &
+                (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) ==
+                (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT));
+        }
+        const auto device = make_device(w.api, nullptr, 0, nullptr);
+        const long initial = fixture::live_allocations;
+        make_command_world(w, device);
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.extent = {1024, 1024, 1};
+        info.mipLevels = info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_4_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = usage;
+        VkImage created{};
+        CHECK((w.vk.vkCreateImage(device, &info, nullptr, &created) == VK_SUCCESS) == on);
+        if (created) w.vk.vkDestroyImage(device, created, nullptr);
+        if (on) {
+            created = VK_NULL_HANDLE;
+            info.usage = usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT; // invalid usage control
+            CHECK(w.vk.vkCreateImage(device, &info, nullptr, &created) != VK_SUCCESS);
+            Image targets[] = {
+                make_color_image(w, usage, VK_SAMPLE_COUNT_4_BIT),
+                make_color_image(w, usage, VK_SAMPLE_COUNT_1_BIT)};
+            VkAttachmentDescription attachments[2]{};
+            for (unsigned i = 0; i < 2; ++i) {
+                attachments[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+                attachments[i].samples = i ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT;
+                attachments[i].loadOp = i ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
+                    VK_ATTACHMENT_LOAD_OP_CLEAR;
+                attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                attachments[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                attachments[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                attachments[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                attachments[i].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            }
+            const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            const VkAttachmentReference resolve{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription subpass{};
+            subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            subpass.colorAttachmentCount = 1;
+            subpass.pColorAttachments = &color;
+            subpass.pResolveAttachments = &resolve;
+            VkRenderPassCreateInfo description{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+            description.attachmentCount = 2;
+            description.pAttachments = attachments;
+            description.subpassCount = 1;
+            description.pSubpasses = &subpass;
+            VkRenderPass pass{};
+            CHECK(w.vk.vkCreateRenderPass(device, &description, nullptr, &pass) == VK_SUCCESS);
+            const VkImageView views[] = {targets[0].view, targets[1].view};
+            const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                nullptr, 0, pass, 2, views, image_extent, image_extent, 1};
+            VkFramebuffer framebuffer{};
+            CHECK(w.vk.vkCreateFramebuffer(device, &framebuffer_info, nullptr, &framebuffer) ==
+                VK_SUCCESS);
+            VkClearValue clear[2]{};
+            const VkRenderPassBeginInfo begin_info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                nullptr, pass, framebuffer, {{0, 0}, {image_extent, image_extent}}, 2, clear};
+            DEVICE_PROC(w.api, vkCmdClearAttachments);
+            begin(w, w.primary);
+            w.vk.vkCmdBeginRenderPass(w.primary, &begin_info, VK_SUBPASS_CONTENTS_INLINE);
+            CHECK(!osvgpu_vulkan_fixture_recording_rejected(w.primary));
+            const uint32_t begun = osvgpu_vulkan_fixture_recorded_command_count(w.primary);
+            const VkClearAttachment attachment{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+            const VkClearRect rect{{{3, 5}, {7, 9}}, 0, 1};
+            vkCmdClearAttachments(w.primary, 1, &attachment, 1, &rect);
+            CHECK(!osvgpu_vulkan_fixture_recording_rejected(w.primary));
+            const uint32_t cleared = osvgpu_vulkan_fixture_recorded_command_count(w.primary);
+            w.vk.vkCmdEndRenderPass(w.primary);
+            CHECK(!osvgpu_vulkan_fixture_recording_rejected(w.primary));
+            std::printf("msaa4 color pass commands: begin %u, partial clear %u, end %u\n", begun,
+                cleared, osvgpu_vulkan_fixture_recorded_command_count(w.primary));
+            CHECK(cleared > begun &&
+                osvgpu_vulkan_fixture_recorded_command_count(w.primary) > cleared);
+            finish(w, w.primary);
+            w.vk.vkDestroyFramebuffer(device, framebuffer, nullptr);
+            w.vk.vkDestroyRenderPass(device, pass, nullptr);
+            for (const auto &target : targets) destroy_image(w, target);
+        }
+        w.vk.vkDestroyCommandPool(device, w.pool, &w.pool_tracker.callbacks);
+        CHECK(w.pool_tracker.live == 0 && fixture::live_allocations == initial);
+        destroy_test_device(w.api); // asserts that no child object is left
+        destroy_instance(w.api);
+    }
+    fixture::spirv_render_pass = false;
+    fixture::spirv_capabilities = fixture::resolve_capabilities = 0;
+    std::puts("PASS (fixture) color 4x is gated on both miniport bits; clear and subpass resolve record");
+}
+
 static int run_fixture()
 {
+    test_msaa_color_capabilities();
     std::puts("mode=offline-recording-fixture");
     Api api;
     test_dispatch(api);

@@ -3625,6 +3625,10 @@ int osvgpu_encode_c997_tiled_color_clear(
     size_t capacity, size_t *written);
 /* Internal encoder for a one-GOB block-linear RGBA8 4x surface.
  * The caller supplies backing validated for 4x and owns submission/state. */
+int osvgpu_encode_c997_rgba8_4x_clear_rect(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t bytes, const int32_t rect[4], const uint32_t rgba[4], uint32_t *push,
+    size_t capacity, size_t *written);
 int osvgpu_encode_c997_rgba8_4x_clear(
     uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
     uint32_t bytes, const uint32_t rgba[4], uint32_t *push,

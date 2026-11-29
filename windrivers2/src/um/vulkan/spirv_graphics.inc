@@ -91,7 +91,7 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const osvgpu_viewport_rules &viewport_rules, osvgpu_wddm_spirv_draw &packet,
     bool &dynamic_viewport, bool &dynamic_scissor, osvgpu_pipeline_raster &fixed,
     bool restrict_draws, uint32_t restriction_enabled, osvgpu_pipeline_fragment_state &fragment,
-    bool instancing = false)
+    bool instancing = false, bool msaa4 = false)
 {
     const auto *v = info.pVertexInputState;
     const auto *i = info.pInputAssemblyState;
@@ -133,7 +133,9 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const bool discard = fixed.output.discard;
     if (info.stageCount != 2 && !(discard && info.stageCount == 1)) return false;
     if (!discard && (!p || !skip_create_info_chain(p->pNext) || p->flags || !m || !skip_create_info_chain(m->pNext) || m->flags ||
-            m->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT || m->sampleShadingEnable ||
+            (m->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT &&
+                !(msaa4 && m->rasterizationSamples == VK_SAMPLE_COUNT_4_BIT)) ||
+            m->sampleShadingEnable ||
             m->alphaToCoverageEnable || m->alphaToOneEnable))
         return false;
     if (!discard && (gates.features & osvgpu_output_depth_clip_control)) {
@@ -318,6 +320,7 @@ static VkResult create_discard_pipeline(VkDevice device, VkPipelineCache cache,
     const auto module = find_shader_module(device, vertex->module);
     const auto discard_pass = find_render_pass(device, info.renderPass);
     const uint32_t subpass_count = discard_pass ? discard_pass->subpass_count : 0;
+    const bool discard_msaa4 = rgba8_msaa4_subpass(discard_pass);
     const bool objects = graphics_color_subpass(device, discard_pass, info.subpass) &&
         layout && module && (!cache || find_pipeline_cache(device, cache));
     const bool enabled = objects && (!module->declares_draw_parameters ||
@@ -341,6 +344,7 @@ static VkResult create_discard_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->allocator = effective;
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
+    pipeline->msaa4 = discard_msaa4;
     pipeline->subpass = info.subpass;
     pipeline->subpass_count = subpass_count;
     pipeline->raster = fixed;
@@ -374,7 +378,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             pipeline_gates(device), graphics_viewport_rules(device, raster_enabled(device)),
             packet, dynamic_viewport, dynamic_scissor, fixed,
             attachment_work_enabled(device), device->fragment_restriction, fragment,
-            device->transfer->backend.spirv_instancing))
+            device->transfer->backend.spirv_instancing,
+            device->transfer->backend.rgba8_msaa4))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     // A pipeline whose rasterizer discard is static never reaches the GPU.
     if (fixed.output.discard)
@@ -390,6 +395,24 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     const auto pass = find_render_pass(device, info.renderPass);
     const bool depth = !info.subpass && rgba8_subpass(pass, true) &&
         device->transfer->backend.spirv_depth_draw;
+    // Four rasterization samples exactly where the subpass has four.
+    const bool color_msaa4 = !info.subpass && rgba8_msaa4_subpass(pass);
+    if (!fixed.output.discard && info.pMultisampleState &&
+        (info.pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_4_BIT) != color_msaa4) {
+        ReleaseSRWLockShared(&device->sync_lock);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    // The 4x colour profile draws every sample, and a colour write mask must be
+    // carried out by the draw itself: masked channels are otherwise preserved
+    // by a copy through host memory, which cannot read 4x storage.
+    if (color_msaa4 && !fixed.output.discard &&
+        (fragment.dynamic_sample_mask || (fragment.sample_mask & 0xfu) != 0xfu ||
+            fragment.dynamic_color_write || !fragment.color_write ||
+            fragment.color_write_mask != (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT))) {
+        ReleaseSRWLockShared(&device->sync_lock);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const uint32_t subpass_count = pass ? pass->subpass_count : 0;
     const auto *ds = info.pDepthStencilState;
     const bool dynamic_depth_test = fixed.is_dynamic(OSVGPU_DYN_DEPTH_TEST_ENABLE);
@@ -451,6 +474,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->per_instance = info.pVertexInputState->pVertexBindingDescriptions[0].inputRate ==
         VK_VERTEX_INPUT_RATE_INSTANCE;
     pipeline->depth_attachment = depth;
+    pipeline->msaa4 = color_msaa4;
     pipeline->subpass = info.subpass;
     pipeline->subpass_count = subpass_count;
     if (depth) {
@@ -705,6 +729,80 @@ static bool graphics_rect_inside(const VkRect2D &rect, uint32_t width, uint32_t 
 }
 
 // Caller holds sync_lock.
+// The framebuffer attachment of a 4x colour pass: a live 2D view of a colour
+// attachment image with the wanted sample count, covering the framebuffer.
+// The caller holds sync_lock.
+static VkImage msaa4_attachment(VkDevice device, VkFramebuffer framebuffer, uint32_t index,
+    VkSampleCountFlagBits samples)
+{
+    const auto view = find_live_image_view(device, framebuffer->attachments[index]);
+    if (!view || view->type != VK_IMAGE_VIEW_TYPE_2D || view->range.baseArrayLayer ||
+        !(view->image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        return VK_NULL_HANDLE;
+    const auto image = view->image;
+    return image->live && !image->destroy_requested && image->graphics_id &&
+        image->samples == samples && image->format == VK_FORMAT_R8G8B8A8_UNORM &&
+        framebuffer->width <= image->extent.width &&
+        framebuffer->height <= image->extent.height ? image : VK_NULL_HANDLE;
+}
+
+static bool msaa4_attachment_layout(VkImageLayout layout)
+{
+    return layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+        layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+}
+
+// The 4x colour profile (rgba8_msaa4_subpass): the 4x target, and the resolve
+// attachment where the subpass has one. Caller holds sync_lock.
+static VkImage msaa4_pass_target(VkDevice device, const VkRenderPassBeginInfo &info,
+    VkRenderPass pass, uint64_t &framebuffer_id, VkAttachmentDescription &attachment,
+    VkImage &resolve, VkAttachmentDescription &resolve_attachment)
+{
+    resolve = VK_NULL_HANDLE;
+    if (!device->transfer->backend.rgba8_msaa4 || !attachment_work_enabled(device) ||
+        pass->subpasses[0].colors[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        return VK_NULL_HANDLE;
+    attachment = pass->attachments[0];
+    if (attachment.flags ||
+        (attachment.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            attachment.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+            attachment.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) ||
+        (attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+            attachment.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) ||
+        (attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            !msaa4_attachment_layout(attachment.initialLayout)) ||
+        (attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+            attachment.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) ||
+        !msaa4_attachment_layout(attachment.finalLayout))
+        return VK_NULL_HANDLE;
+    const bool resolving = pass->attachment_count == 2;
+    if (resolving) {
+        resolve_attachment = pass->attachments[1];
+        // The resolve replaces every texel of the render area, whatever the
+        // load operation says.
+        if (resolve_attachment.flags ||
+            pass->subpasses[0].resolves[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+            (resolve_attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                !msaa4_attachment_layout(resolve_attachment.initialLayout)) ||
+            !msaa4_attachment_layout(resolve_attachment.finalLayout))
+            return VK_NULL_HANDLE;
+    }
+    const auto framebuffer = find_framebuffer(device, info.framebuffer);
+    if (!framebuffer || !framebuffer->graphics_id || framebuffer->graphics_depth ||
+        framebuffer->layers != 1 || framebuffer->attachment_count != pass->attachment_count ||
+        !graphics_rect_inside(info.renderArea, framebuffer->width, framebuffer->height))
+        return VK_NULL_HANDLE;
+    const auto image = msaa4_attachment(device, framebuffer, 0, VK_SAMPLE_COUNT_4_BIT);
+    if (resolving) {
+        resolve = msaa4_attachment(device, framebuffer, 1, VK_SAMPLE_COUNT_1_BIT);
+        if (!resolve || (image && resolve->memory == image->memory &&
+                resolve->storage == image->storage))
+            return VK_NULL_HANDLE;
+    }
+    if (image) framebuffer_id = framebuffer->graphics_id;
+    return image;
+}
+
 static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &info,
     uint64_t &framebuffer_id, VkAttachmentDescription &attachment, bool attachment_work,
     VkImage &depth_image, VkAttachmentDescription &depth_attachment)
@@ -892,8 +990,24 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
         start_color_subpass(buffer);
         return;
     }
-    const auto image = render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer,
-        attachment, attachment_work, depth_image, depth_attachment);
+    const auto begun = find_render_pass(buffer->owner, info->renderPass);
+    const bool msaa4 = rgba8_msaa4_subpass(begun);
+    VkImage msaa_resolve_image = VK_NULL_HANDLE;
+    VkAttachmentDescription msaa_resolve_attachment{};
+    const auto image = msaa4 ?
+        msaa4_pass_target(buffer->owner, *info, begun, buffer->graphics_framebuffer,
+            attachment, msaa_resolve_image, msaa_resolve_attachment) :
+        render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer,
+            attachment, attachment_work, depth_image, depth_attachment);
+    buffer->graphics_msaa4 = msaa4 && image;
+    buffer->graphics_msaa_source = msaa_resolve_image ? image : VK_NULL_HANDLE;
+    buffer->graphics_msaa_destination = image ? msaa_resolve_image : VK_NULL_HANDLE;
+    if (buffer->graphics_msaa_destination) {
+        buffer->graphics_msaa_source_id = image->graphics_id;
+        buffer->graphics_msaa_destination_id = msaa_resolve_image->graphics_id;
+        buffer->graphics_msaa_initial = msaa_resolve_attachment.initialLayout;
+        buffer->graphics_msaa_final = msaa_resolve_attachment.finalLayout;
+    }
     const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     const bool clear_depth = depth_image && depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     if (image && (!clear || (info->clearValueCount && info->pClearValues)) &&
@@ -968,11 +1082,52 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
     }
 }
 
+// vkCmdEndRenderPass in the 4x colour profile: the subpass resolve attachment
+// receives the render area, after the last draw and before the colour
+// attachment's final transition. The record takes the resolve attachment from
+// its initial to its final layout.
+static void record_subpass_color_resolve(VkCommandBuffer buffer)
+{
+    const VkRect2D &area = buffer->graphics_render_area;
+    if (!area.extent.width || !area.extent.height) return;
+    auto *region = static_cast<osvgpu_rgba8_resolve_region *>(allocate_command_storage(
+        buffer->pool, sizeof(osvgpu_rgba8_resolve_region),
+        alignof(osvgpu_rgba8_resolve_region)));
+    if (!region) {
+        buffer->bad_command = true;
+        buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    auto *command = allocate_recorded_command(buffer,
+        osvgpu_recorded_command_type::image_resolve);
+    if (!command) {
+        free_command_storage(buffer->pool, region);
+        return;
+    }
+    const uint32_t x = static_cast<uint32_t>(area.offset.x);
+    const uint32_t y = static_cast<uint32_t>(area.offset.y);
+    *region = {x, y, x, y, area.extent.width, area.extent.height};
+    command->image = buffer->graphics_msaa_source;
+    command->image2 = buffer->graphics_msaa_destination;
+    command->resolve_source_id = buffer->graphics_msaa_source_id;
+    command->resolve_destination_id = buffer->graphics_msaa_destination_id;
+    command->image_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    command->draw_old_layout = buffer->graphics_msaa_initial;
+    command->image_layout2 = buffer->graphics_msaa_final;
+    command->region_count = 1;
+    command->payload = region;
+    command->resolve_subpass = true;
+}
+
 static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buffer)
 {
     if (!command_buffer_recording(buffer)) return;
     if (buffer->conditional == osvgpu_conditional_in_pass) buffer->bad_command = true;
     if (end_color_subpasses(buffer)) return;
+    if (buffer->graphics_target && buffer->graphics_msaa_destination)
+        record_subpass_color_resolve(buffer);
+    buffer->graphics_msaa4 = false;
+    buffer->graphics_msaa_source = buffer->graphics_msaa_destination = nullptr;
     if (!buffer->graphics_target) buffer->bad_command = true;
     else if (attachment_work_enabled(buffer->owner))
         record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, buffer->graphics_final_layout);
@@ -1077,6 +1232,7 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     if (!buffer->graphics_target ||
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
         !pipeline || pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
+        pipeline->msaa4 != buffer->graphics_msaa4 ||
         !graphics_pipeline_in_subpass(buffer, pipeline) ||
         !raster_resolve_draw(buffer, pipeline->raster, raster) ||
         (!extended && (indices || first || first_instance || vertices != 3 || instances != 1))) {
@@ -1165,6 +1321,11 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     }
     osvgpu_draw_fragment_state fragment{};
     if (!raster.discard && !resolve_draw_fragment_state(dynamic, pipeline->fragment, fragment)) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+    // As at pipeline creation: 4x storage cannot be preserved through the host.
+    if (buffer->graphics_msaa4 && fragment.preserve_channels) {
         buffer->bad_command = true;
         return nullptr;
     }

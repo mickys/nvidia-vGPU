@@ -2056,9 +2056,9 @@ int osvgpu_encode_c997_tiled_color_clear(
         layout.bytes, 0, height, rgba, push, capacity, written);
 }
 
-int osvgpu_encode_c997_rgba8_4x_clear(
+int osvgpu_encode_c997_rgba8_4x_clear_rect(
     uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
-    uint32_t bytes, const uint32_t rgba[4], uint32_t *push,
+    uint32_t bytes, const int32_t rect[4], const uint32_t rgba[4], uint32_t *push,
     size_t capacity, size_t *written)
 {
     struct osvgpu_mip_layout layout;
@@ -2072,10 +2072,19 @@ int osvgpu_encode_c997_rgba8_4x_clear(
 
     /* C997 SET_ANTI_ALIAS MODE_2X2. Target dimensions describe sample
      * storage, while surface clip and clear rectangle use logical pixels. */
-    return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
+    return encode_color_clear_rect(gpu_va, pitch, width, height,
         osvgpu_color_target_format(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM),
         layout.texel_bytes, layout.bytes, 2, layout.levels[0].height,
-        rgba, push, capacity, written);
+        rect, rgba, push, capacity, written);
+}
+
+int osvgpu_encode_c997_rgba8_4x_clear(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t bytes, const uint32_t rgba[4], uint32_t *push,
+    size_t capacity, size_t *written)
+{
+    return osvgpu_encode_c997_rgba8_4x_clear_rect(gpu_va, pitch, width, height,
+        bytes, NULL, rgba, push, capacity, written);
 }
 
 int osvgpu_encode_nv9097_report_semaphore(

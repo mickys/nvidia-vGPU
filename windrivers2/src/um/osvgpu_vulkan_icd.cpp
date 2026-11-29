@@ -481,6 +481,10 @@ struct VkRecordedCommand {
     uint64_t draw_input_id;
     VkImageLayout draw_input_layout;
 #endif
+    // An image_resolve record made by vkCmdEndRenderPass for a subpass resolve
+    // attachment, and one whose destination is a transfer image (resolved into
+    // a scratch attachment first).
+    bool resolve_subpass, resolve_staged;
     bool draw_depth_layout, draw_depth_clear;
     uint32_t draw_depth_value;
     VkBuffer draw_indices;
@@ -832,6 +836,7 @@ struct VkPipeline_T {
     bool graphics, per_instance, compute_grid, compute_tiled, compute_dispatch_base;
     uint32_t draw_ids, compute_storage_offset;
     bool depth_attachment, depth_test, depth_write;
+    bool msaa4; // made for the 4x colour profile
     uint32_t subpass, subpass_count; // Of the graphics pipeline's render pass.
     VkCompareOp depth_compare;
     bool dynamic_viewport, dynamic_scissor;
@@ -1025,6 +1030,12 @@ struct VkCommandBuffer_T {
     // The WDDM graphics path (vulkan/spirv_graphics.inc).
     uint64_t graphics_target, graphics_framebuffer, graphics_depth;
     VkImageLayout graphics_depth_final_layout;
+    // The 4x colour profile of the active render pass, and its resolve
+    // attachment, if any.
+    bool graphics_msaa4;
+    VkImage graphics_msaa_source, graphics_msaa_destination;
+    uint64_t graphics_msaa_source_id, graphics_msaa_destination_id;
+    VkImageLayout graphics_msaa_initial, graphics_msaa_final;
     uint32_t graphics_clear[4];
     VkBuffer graphics_vertices, graphics_indices;
     osvgpu_vertex_binding graphics_binding; // Of graphics_vertices.
@@ -1463,6 +1474,8 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     buffer->commands = nullptr;
     buffer->graphics_target = 0;
     buffer->graphics_depth = 0;
+    buffer->graphics_msaa4 = false;
+    buffer->graphics_msaa_source = buffer->graphics_msaa_destination = nullptr;
     buffer->graphics_vertices = nullptr;
     buffer->graphics_binding = {};
     buffer->graphics_indices = nullptr;
@@ -3745,7 +3758,9 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
     bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr,
-    bool *large_image = nullptr, bool *d16_msaa4 = nullptr);
+    bool *large_image = nullptr, bool *d16_msaa4 = nullptr, uint32_t *features3 = nullptr);
+static bool physical_rgba8_msaa4(VkPhysicalDevice physical);
+static osvgpu_umd_resource_desc rgba8_4x_attachment_desc(VkExtent2D extent);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false,
     bool *msaa4 = nullptr);
 
@@ -3918,6 +3933,9 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             if (physical_depth_enabled(physical, false, &msaa4))
                 limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT |
                     (msaa4 ? VK_SAMPLE_COUNT_4_BIT : 0);
+            // 4x images cannot be sampled, so the sampled counts stay 1x.
+            if (physical_rgba8_msaa4(physical))
+                limits.framebufferColorSampleCounts |= VK_SAMPLE_COUNT_4_BIT;
             limits.maxColorAttachments = 1;
             limits.discreteQueuePriorities = 1;
             limits.lineWidthRange[0] = limits.lineWidthRange[1] = 1.0f;
@@ -4013,12 +4031,13 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
     bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup,
-    bool *large_image, bool *d16_msaa4)
+    bool *large_image, bool *d16_msaa4, uint32_t *features3)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
     if (large_image) *large_image = false;
     if (d16_msaa4) *d16_msaa4 = false;
+    if (features3) *features3 = 0;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -4059,6 +4078,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
         (!(indexed || extended) || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED)))
         flags |= VK_QUEUE_GRAPHICS_BIT;
+    if (features3 && (flags & VK_QUEUE_GRAPHICS_BIT)) *features3 = info.features3;
     if (d16_msaa4)
         *d16_msaa4 = (flags & VK_QUEUE_GRAPHICS_BIT) &&
             (info.reserved & OSVGPU_UMD_FEATURE2_D16_READBACK) &&
@@ -4120,6 +4140,18 @@ static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback, boo
         readback, nullptr, 0, false, false, nullptr, nullptr, msaa4) & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
+// 4x RGBA8 colour render targets and their resolve. The
+// winsys gate (rgba8_msaa4): F04-06's 4x D16 path, attachment work and the
+// miniport's colour bit.
+static bool physical_rgba8_msaa4(VkPhysicalDevice physical)
+{
+    bool d16 = false;
+    uint32_t features3 = 0;
+    return (physical_shader_queue_flags(physical, true, true, true, false, false, false, true,
+        true, nullptr, 0, false, false, nullptr, nullptr, &d16, &features3) & VK_QUEUE_GRAPHICS_BIT) != 0 &&
+        d16 && (features3 & OSVGPU_UMD_FEATURE3_RGBA8_MSAA4);
+}
+
 static osvgpu_mip_level d16_attachment_layout(VkExtent3D extent,
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
 {
@@ -4130,6 +4162,9 @@ static osvgpu_mip_level d16_attachment_layout(VkExtent3D extent,
     return level;
 }
 
+// Usage of the 4x colour attachments and their 1x optimal peers.
+static constexpr VkImageUsageFlags osvgpu_msaa_color_usage =
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 static constexpr VkImageUsageFlags rgba8_usage =
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
@@ -4164,6 +4199,9 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     }
+    if (format == VK_FORMAT_R8G8B8A8_UNORM && physical_rgba8_msaa4(physical))
+        out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
     if (format == VK_FORMAT_R8G8B8A8_UNORM && physical_graphics_enabled(physical))
         out->linearTilingFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
@@ -4204,6 +4242,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out->maxResourceSize = OSVGPU_RESOURCE_MAX_BYTES;
+        return VK_SUCCESS;
+    }
+    // An optimal RGBA8 colour attachment, also a resolve source, at 1x or 4x.
+    if (format == VK_FORMAT_R8G8B8A8_UNORM && type == VK_IMAGE_TYPE_2D &&
+        tiling == VK_IMAGE_TILING_OPTIMAL && !flags &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        !(usage & ~osvgpu_msaa_color_usage) && physical_rgba8_msaa4(physical)) {
+        out->maxExtent = graphics_max_extent(true);
+        out->maxMipLevels = out->maxArrayLayers = 1;
+        out->sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        const auto largest = rgba8_4x_attachment_desc(
+            {out->maxExtent.width, out->maxExtent.height});
+        if (!largest.allocation_bytes) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        out->maxResourceSize = largest.allocation_bytes;
         return VK_SUCCESS;
     }
     // A color attachment has its own allocation layout. Every other usage of
@@ -9095,14 +9147,20 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
         info->mipLevels == 1 && info->arrayLayers == 1 &&
         info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED;
-    const bool rgba8 = rgba8_shape && info->tiling == VK_IMAGE_TILING_LINEAR &&
+    // The optimal 1x and 4x RGBA8 colour attachments of physical_rgba8_msaa4.
+    const bool msaa_color_shape = rgba8_shape && device->transfer->backend.rgba8_msaa4 &&
+        info->tiling == VK_IMAGE_TILING_OPTIMAL && !info->pNext &&
+        (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        !(info->usage & ~osvgpu_msaa_color_usage);
+    const bool rgba8 = rgba8_shape &&
+        (info->tiling == VK_IMAGE_TILING_LINEAR || msaa_color_shape) &&
         info->samples == VK_SAMPLE_COUNT_1_BIT &&
         // Without a color attachment use the image is a linear transfer image,
         // which needs maintenance1. Without that extension a source-only image
         // is made as an attachment, as before.
         (private_resolve || (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
             !device->maintenance1_enabled);
-    const bool rgba8_4x = private_resolve && rgba8_shape && !info->pNext &&
+    const bool rgba8_4x = (private_resolve || msaa_color_shape) && rgba8_shape && !info->pNext &&
         info->tiling == VK_IMAGE_TILING_OPTIMAL && info->samples == VK_SAMPLE_COUNT_4_BIT;
     osvgpu_mip_layout optimal_layout{};
     const bool optimal_color = device && device->transfer &&
@@ -12175,13 +12233,20 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image_to_buffer(VkCommandBuffer comma
         destination, source, layout, count, regions);
 }
 
-#ifdef OSVGPU_RECORDING_TEST_FIXTURE
+// vkCmdResolveImage and vkCmdResolveImage2KHR: box resolve of a 4x RGBA8 colour
+// attachment by the miniport (WDDM command RGBA8_4X_RESOLVE). A destination
+// with the colour attachment layout is written directly; any other single-
+// sampled RGBA8 destination must be a linear transfer image, which receives
+// the pixels from a scratch attachment through host memory.
 static bool resolve_region_header_valid(const VkImageResolve &) { return true; }
 
 static bool resolve_region_header_valid(const VkImageResolve2 &region)
 {
     return region.sType == VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2 && !region.pNext;
 }
+
+// The scratch attachment has the destination's extent.
+static constexpr uint32_t resolve_scratch_limit = OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
 
 template <typename Region>
 static void record_image_resolve(VkCommandBuffer buffer,
@@ -12192,7 +12257,10 @@ static void record_image_resolve(VkCommandBuffer buffer,
     if (!graphics_enabled(buffer->owner) || buffer->graphics_target ||
         !source || !destination || source->owner != buffer->owner ||
         destination->owner != buffer->owner || !source->live || !destination->live ||
-        !source->graphics_id || !destination->graphics_id ||
+        !source->graphics_id ||
+        (!destination->graphics_id && (destination->tiling != VK_IMAGE_TILING_LINEAR ||
+            !destination->storage || destination->extent.width > resolve_scratch_limit ||
+            destination->extent.height > resolve_scratch_limit)) ||
         source->format != VK_FORMAT_R8G8B8A8_UNORM ||
         destination->format != VK_FORMAT_R8G8B8A8_UNORM ||
         source->samples != VK_SAMPLE_COUNT_4_BIT ||
@@ -12242,13 +12310,40 @@ static void record_image_resolve(VkCommandBuffer buffer,
     command->image = source;
     command->image2 = destination;
     command->resolve_source_id = source->graphics_id;
-    command->resolve_destination_id = destination->graphics_id;
+    // A transfer image has no graphics id: its serial names it at submission.
+    command->resolve_staged = !destination->graphics_id;
+    command->resolve_destination_id = command->resolve_staged ?
+        destination->serial : destination->graphics_id;
+    if (command->resolve_staged)
+        command->size = osvgpu_wddm_rgba8_attachment_layout(destination->extent.width,
+            destination->extent.height).bytes;
     command->image_layout = source_layout;
     command->image_layout2 = destination_layout;
     command->region_count = count;
     command->payload = saved;
 }
 
+static VKAPI_ATTR void VKAPI_CALL cmd_resolve_image(VkCommandBuffer buffer, VkImage source,
+    VkImageLayout source_layout, VkImage destination, VkImageLayout destination_layout,
+    uint32_t count, const VkImageResolve *regions)
+{
+    record_image_resolve(buffer, source, source_layout, destination, destination_layout,
+        count, regions);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_resolve_image2(VkCommandBuffer buffer,
+    const VkResolveImageInfo2 *info)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2 || info->pNext) {
+        buffer->bad_command = true;
+        return;
+    }
+    record_image_resolve(buffer, info->srcImage, info->srcImageLayout,
+        info->dstImage, info->dstImageLayout, info->regionCount, info->pRegions);
+}
+
+#ifdef OSVGPU_RECORDING_TEST_FIXTURE
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_resolve_image(
     VkCommandBuffer buffer, VkImage source, VkImageLayout source_layout, VkImage destination,
     VkImageLayout destination_layout, uint32_t count, const VkImageResolve *regions)
@@ -12259,13 +12354,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_resolve_image(
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_resolve_image2(
     VkCommandBuffer buffer, const VkResolveImageInfo2 *info)
 {
-    if (!command_buffer_recording(buffer)) return;
-    if (!info || info->sType != VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2 || info->pNext) {
-        buffer->bad_command = true;
-        return;
-    }
-    record_image_resolve(buffer, info->srcImage, info->srcImageLayout,
-        info->dstImage, info->dstImageLayout, info->regionCount, info->pRegions);
+    cmd_resolve_image2(buffer, info);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_resolve_image2_khr(
@@ -12281,6 +12370,9 @@ static bool valid_image_copy_region(VkImage source, VkImage destination,
     // Formats of one texel size are copy-compatible: the bytes move unchanged.
     return source && destination && transfer_texel_bytes(source) &&
         transfer_texel_bytes(source) == transfer_texel_bytes(destination) &&
+        // The driver has no copy of multisampled storage.
+        source->samples == VK_SAMPLE_COUNT_1_BIT &&
+        destination->samples == VK_SAMPLE_COUNT_1_BIT &&
         !destination->graphics_id && valid_r8_subresource(region.srcSubresource) &&
         valid_r8_subresource(region.dstSubresource) &&
         valid_image_rectangle(source, region.srcOffset.x, region.srcOffset.y,
@@ -12402,6 +12494,8 @@ static void record_blit_image(VkCommandBuffer command_buffer,
         source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
         !source->live || !destination->live || !transfer_texel_bytes(source) ||
         !transfer_texel_bytes(destination) || destination->graphics_id ||
+        source->samples != VK_SAMPLE_COUNT_1_BIT ||
+        destination->samples != VK_SAMPLE_COUNT_1_BIT ||
         optimal_numeric_class(source->format) != optimal_numeric_class(destination->format) ||
         ((source->optimal_color_layout.count || destination->optimal_color_layout.count) &&
             (!command_buffer->owner->transfer ||
@@ -13493,7 +13587,7 @@ static VkResult prepare_staged_command(VkDevice device, osvgpu_submission &submi
     const bool image_blit = command->type == osvgpu_recorded_command_type::image_blit;
     if ((command->type != osvgpu_recorded_command_type::update &&
         command->type != osvgpu_recorded_command_type::fill && !self_image_copy && !clear_image &&
-        !image_blit) || !command->size) return VK_SUCCESS;
+        !image_blit && !command->resolve_staged) || !command->size) return VK_SUCCESS;
     const VkDeviceSize rounded = (command->size + 4095u) & ~VkDeviceSize(4095u);
     if (rounded > osvgpu_wddm_max_buffer_bytes || rounded > UINT_MAX)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -13510,13 +13604,16 @@ static VkResult prepare_staged_command(VkDevice device, osvgpu_submission &submi
             std::memcpy(bytes + offset, command->clear_texel, texel);
     } else if (command->type == osvgpu_recorded_command_type::update)
         std::memcpy(bytes, command->payload, static_cast<size_t>(command->size));
-    else if (!self_image_copy && !image_blit)
+    else if (!self_image_copy && !image_blit && !command->resolve_staged)
         for (VkDeviceSize offset = 0; offset < command->size; offset += sizeof(uint32_t))
             std::memcpy(bytes + offset, &command->fill_value, sizeof(uint32_t));
     bool owned = false;
-    const NTSTATUS status = osvgpu_create_wddm_buffer(
-        device->transfer->backend.device, staging->backing, staging->bytes,
-        staging->allocation, owned, transfer_calls());
+    const NTSTATUS status = command->resolve_staged ?
+        osvgpu_create_wddm_rgba8_attachment(device->transfer->backend.device,
+            staging->backing, staging->bytes, command->image2->extent.width,
+            command->image2->extent.height, staging->allocation, owned, transfer_calls()) :
+        osvgpu_create_wddm_buffer(device->transfer->backend.device, staging->backing,
+            staging->bytes, staging->allocation, owned, transfer_calls());
     if (!owned) staging->allocation = 0;
     if (status != STATUS_SUCCESS || !owned || !staging->allocation)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -14166,21 +14263,65 @@ static NTSTATUS submit_graphics_draw(VkDevice device, osvgpu_submission &submiss
 #include "vulkan/draw_indirect.inc"
 #include "vulkan/dispatch_indirect.inc"
 
-static NTSTATUS execute_image_resolve(VkDevice device, const VkRecordedCommand &command)
+static NTSTATUS submit_rgba8_resolve(VkDevice device, VkImage source,
+    D3DKMT_HANDLE destination, uint32_t width, uint32_t height,
+    const osvgpu_rgba8_resolve_region &region)
+{
+    const D3DKMT_HANDLE allocations[] = {source->storage->allocation, destination};
+    const osvgpu_wddm_rgba8_4x_resolve packet{
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(packet),
+        OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE,
+        source->extent.width, source->extent.height, width, height, region};
+    return osvgpu_submit_wddm_packet(device->transfer->backend, transfer_calls(),
+        &packet, sizeof(packet), allocations, 2, 1);
+}
+
+// Copies the resolved rectangle from the scratch attachment, whose extent is the
+// destination's, into the destination's host memory.
+static NTSTATUS copy_resolve_scratch(VkDevice device, osvgpu_submission_staging &scratch,
+    VkImage destination, const osvgpu_rgba8_resolve_region &region)
+{
+    D3DKMT_LOCK lock{};
+    lock.hDevice = device->transfer->backend.device;
+    lock.hAllocation = scratch.allocation;
+    lock.Flags.ReadOnly = 1;
+    lock.Flags.LockEntire = 1;
+    NTSTATUS status = transfer_calls().lock(&lock);
+    if (status != STATUS_SUCCESS) return status;
+    if (lock.hAllocation) scratch.allocation = lock.hAllocation;
+    const auto layout = osvgpu_wddm_rgba8_attachment_layout(destination->extent.width,
+        destination->extent.height);
+    const auto *from = static_cast<const uint8_t *>(lock.pData);
+    VkBuffer storage = destination->storage;
+    if (from && storage->memory && storage->memory->backing) {
+        auto *to = static_cast<uint8_t *>(storage->memory->backing) + storage->memory_offset;
+        for (uint32_t row = 0; row < region.height; ++row)
+            std::memcpy(to + (region.dst_y + row) * destination->row_pitch + region.dst_x * 4ull,
+                from + (region.dst_y + row) * static_cast<size_t>(layout.pitch) +
+                    region.dst_x * 4ull, region.width * 4ull);
+        MemoryBarrier(); // before a later packet reads the destination
+    }
+    const D3DKMT_UNLOCK unlock{lock.hDevice, 1, &scratch.allocation};
+    status = transfer_calls().unlock(&unlock);
+    return !from && status == STATUS_SUCCESS ? STATUS_INVALID_PARAMETER : status;
+}
+
+static NTSTATUS execute_image_resolve(VkDevice device, VkRecordedCommand &command,
+    osvgpu_submission &submission)
 {
     const VkImage source = command.image, destination = command.image2;
     auto *regions = static_cast<const osvgpu_rgba8_resolve_region *>(command.payload);
-    const D3DKMT_HANDLE allocations[] = {source->storage->allocation,
-        destination->storage->allocation};
-    auto &backend = device->transfer->backend;
+    osvgpu_submission_staging *scratch = nullptr;
+    if (command.resolve_staged) {
+        scratch = take_staging(submission, &command);
+        if (!scratch || !scratch->allocation) return STATUS_NO_MEMORY;
+    }
     for (uint32_t i = 0; i < command.region_count; ++i) {
-        const osvgpu_wddm_rgba8_4x_resolve packet{
-            OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(packet),
-            OSVGPU_WDDM_COMMAND_RGBA8_4X_RESOLVE,
-            source->extent.width, source->extent.height, destination->extent.width,
-            destination->extent.height, regions[i]};
-        const NTSTATUS status = osvgpu_submit_wddm_packet(backend, transfer_calls(),
-            &packet, sizeof(packet), allocations, 2, 1);
+        NTSTATUS status = submit_rgba8_resolve(device, source,
+            scratch ? scratch->allocation : destination->storage->allocation,
+            destination->extent.width, destination->extent.height, regions[i]);
+        if (status == STATUS_SUCCESS && scratch)
+            status = copy_resolve_scratch(device, *scratch, destination, regions[i]);
         if (status != STATUS_SUCCESS) return status;
     }
     return STATUS_SUCCESS;
@@ -14264,7 +14405,7 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             command->type == osvgpu_recorded_command_type::image_to_buffer) {
             status = execute_buffer_image_copy(device, command);
         } else if (command->type == osvgpu_recorded_command_type::image_resolve) {
-            status = execute_image_resolve(device, *command);
+            status = execute_image_resolve(device, *command, submission);
         } else if (command->type == osvgpu_recorded_command_type::image_copy) {
             status = execute_image_copy(device, command,
                 command->image == command->image2 && command->size ?
@@ -14899,13 +15040,29 @@ static bool live_resolve_binding(VkDevice device, VkImage handle, uint64_t id)
     return false;
 }
 
+// Caller holds sync_lock. A transfer image destination, named by its serial.
+static bool live_staged_resolve_destination(VkDevice device, VkImage handle, uint64_t serial)
+{
+    for (VkImage image = device->images; image; image = image->next) {
+        if (image != handle || image->serial != serial || image->graphics_id) continue;
+        const VkBuffer storage = image->storage;
+        return image->live && !image->destroy_requested && !image->destroying &&
+            image->memory && !image->memory->freed && storage && storage->live &&
+            !storage->destroy_requested && !storage->destroying && storage->allocation &&
+            storage->memory == image->memory;
+    }
+    return false;
+}
+
 static VkResult validate_image_resolve(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand &command)
 {
     const VkImage source = command.image, destination = command.image2;
     if (!graphics_enabled(device) || !transfer_calls().render || !transfer_calls().signal ||
         !live_resolve_binding(device, source, command.resolve_source_id) ||
-        !live_resolve_binding(device, destination, command.resolve_destination_id))
+        !(command.resolve_staged ?
+            live_staged_resolve_destination(device, destination, command.resolve_destination_id) :
+            live_resolve_binding(device, destination, command.resolve_destination_id)))
         return VK_ERROR_INITIALIZATION_FAILED;
 
     const auto source_desc = rgba8_4x_attachment_desc({source->extent.width, source->extent.height});
@@ -14913,7 +15070,10 @@ static VkResult validate_image_resolve(VkDevice device, osvgpu_submission &submi
         destination->extent.width, destination->extent.height);
     if (!source_desc.allocation_bytes || source->size != source_desc.allocation_bytes ||
         source->row_pitch != source_desc.pitch || !destination_desc.bytes ||
-        destination->size != destination_desc.bytes || destination->row_pitch != destination_desc.pitch ||
+        (!command.resolve_staged && (destination->size != destination_desc.bytes ||
+            destination->row_pitch != destination_desc.pitch)) ||
+        (command.resolve_staged && (!destination->memory->backing ||
+            command.size != destination_desc.bytes)) ||
         source->storage->allocation == destination->storage->allocation)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (source->memory == destination->memory) {
@@ -14923,11 +15083,19 @@ static VkResult validate_image_resolve(VkDevice device, osvgpu_submission &submi
             return VK_ERROR_INITIALIZATION_FAILED;
     }
     const auto *source_plan = submission_layout(submission, source);
-    const auto *destination_plan = submission_layout(submission, destination);
+    auto *destination_plan = submission_layout(submission, destination);
     if (!source_plan || !destination_plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (source_plan->layout != command.image_layout ||
-        destination_plan->layout != command.image_layout2)
+    if (source_plan->layout != command.image_layout)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (command.resolve_subpass) {
+        // The render pass moves the resolve attachment between its layouts.
+        if (command.draw_old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                destination_plan->layout != command.draw_old_layout)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        destination_plan->layout = command.image_layout2;
+    } else if (destination_plan->layout != command.image_layout2) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     VkResult result = pin_submission_image(submission, source);
     if (result == VK_SUCCESS) result = pin_submission_image(submission, destination);

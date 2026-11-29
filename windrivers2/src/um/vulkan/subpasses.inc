@@ -64,6 +64,8 @@ static bool rgba8_color_subpasses(VkRenderPass pass)
 static bool graphics_color_subpass(VkDevice device, VkRenderPass pass, uint32_t subpass)
 {
     if (rgba8_subpass(pass)) return !subpass;
+    if (rgba8_msaa4_subpass(pass))
+        return !subpass && device->transfer && device->transfer->backend.rgba8_msaa4;
     return attachment_work_enabled(device) && rgba8_color_subpasses(pass) &&
         subpass < pass->subpass_count;
 }

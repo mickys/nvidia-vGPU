@@ -50,6 +50,28 @@ static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
         !subpass.preserve_count;
 }
 
+// The 4x colour profile: one subpass with one 4x RGBA8 colour attachment, and
+// optionally a 1x RGBA8 resolve attachment as the second one. No depth.
+static bool rgba8_msaa4_subpass(VkRenderPass pass)
+{
+    if (!pass || pass->subpass_count != 1 ||
+        (pass->attachment_count != 1 && pass->attachment_count != 2))
+        return false;
+    const auto &subpass = pass->subpasses[0];
+    const auto &color = pass->attachments[0];
+    if (subpass.color_count != 1 || subpass.colors[0].attachment != 0 ||
+        subpass.input_count || subpass.preserve_count ||
+        (subpass.depth_stencil && subpass.depth_stencil->attachment != VK_ATTACHMENT_UNUSED) ||
+        color.format != VK_FORMAT_R8G8B8A8_UNORM || color.samples != VK_SAMPLE_COUNT_4_BIT)
+        return false;
+    const bool resolves = subpass.resolves &&
+        subpass.resolves[0].attachment != VK_ATTACHMENT_UNUSED;
+    if (pass->attachment_count == 1) return !resolves;
+    return resolves && subpass.resolves[0].attachment == 1 &&
+        pass->attachments[1].format == VK_FORMAT_R8G8B8A8_UNORM &&
+        pass->attachments[1].samples == VK_SAMPLE_COUNT_1_BIT;
+}
+
 static bool rgba8_color_subpasses(VkRenderPass pass); // vulkan/subpasses.inc
 
 struct VkFramebuffer_T {
@@ -406,6 +428,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_framebuffer(VkDevice device,
     // A pass with several color subpasses needs ordered attachment work
     // (vulkan/subpasses.inc).
     if (rgba8_subpass(pass) || framebuffer->graphics_depth ||
+        (device->transfer && device->transfer->backend.rgba8_msaa4 &&
+            rgba8_msaa4_subpass(pass)) ||
         (device->transfer && device->transfer->backend.spirv_attachment_work &&
             rgba8_color_subpasses(pass))) {
         if (device->next_graphics_framebuffer_id == UINT64_MAX) {

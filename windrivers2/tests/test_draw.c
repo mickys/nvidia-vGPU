@@ -1044,6 +1044,70 @@ static void test_spirv_depth_draw(void)
     puts("SPIR-V depth draw: D16 clear, compare/write, ordered color copies, and rejection checks passed");
 }
 
+/* A color-only 4x attachment-work draw: the sample space of the target, the
+ * standard sample positions and a full sample mask, with no depth target. */
+static void test_spirv_msaa4_color_draw(void)
+{
+    struct osvgpu_wddm_spirv_indexed_pass packet = {
+        .pass = {.draw = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK,
+            .vertex_bytes = 64, .fragment_bytes = 288, .vertex_gprs = 8, .fragment_gprs = 8,
+            .vertex_inputs = 1, .vertex_outputs = 1, .fragment_inputs = 1,
+            .state = {
+                .scale = {0x41800000, 0x41400000, 0x3f800000},
+                .offset = {0x41800000, 0x41400000},
+                .scissor = {3, 4, 25, 18}, .vertex_count = 3, .stride = 16,
+            },
+        }, .instances = 1},
+    };
+    struct osvgpu_draw_allocation refs[] = {
+        {0x100000, 12288, OSVGPU_UMD_RESOURCE_RGBA8_4X, 32, 24, 256,
+            OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x110000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 192, 1, 192, 0},
+        {0x120000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 416, 1, 416, 0},
+        {0x130000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 48, 1, 48, 0},
+    };
+    uint32_t push[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS];
+    const size_t capacity = sizeof(push) / sizeof(push[0]);
+    size_t words;
+    uint32_t value;
+    const int status = osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet),
+        refs, 4, 1, push, capacity, &words);
+    if (!OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
+        assert(status == OSVGPU_DRAW_INVALID && !words);
+        return;
+    }
+    if (!OSVGPU_INTERNAL_RGBA8_MSAA4) {
+        assert(status == OSVGPU_DRAW_UNSUPPORTED && !words);
+        puts("color 4x draw: disabled switch rejection passed");
+        return;
+    }
+    assert(status == OSVGPU_OK && words);
+    assert(c997_method(push, words, 0x15d0, &value) && value == 2);
+    assert(c997_method(push, words, 0x0808, &value) && value == 64);
+    /* The standard positions before the draw, the pixel centres after it. */
+    unsigned positions = 0, centres = 0, masks = 0;
+    for (size_t j = 0; j + 4 < words; ++j) {
+        if (push[j] == 0x20040478u)
+            if (push[j + 1] == 0xeaa26e26u && push[j + 4] == 0xeaa26e26u) ++positions;
+        if (push[j] == 0x20040478u && push[j + 1] == 0x88888888u) {
+            assert(positions);
+            ++centres;
+        }
+        if (push[j] == 0x200403efu && push[j + 1] == 0xffffu && push[j + 4] == 0xffffu) ++masks;
+    }
+    assert(positions == 1 && centres == 1 && masks >= 1);
+    /* Three bytes short of the sample storage, or a fifth reference. */
+    refs[0].bytes = 8192;
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet),
+        refs, 4, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    refs[0].bytes = 12288;
+    assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet),
+        refs, 4, 3, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    puts("color 4x draw: sample space, sample positions, sample mask and backing checks passed");
+}
+
 static void test_spirv_msaa_clear(void)
 {
     const uint32_t rgba[4] = {0, 0, 0x3f800000u, 0x3f800000u};
@@ -1073,10 +1137,19 @@ static void test_spirv_msaa_clear(void)
         1, 1, push, words - 1, &words) != OSVGPU_OK && !words);
     assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
         1, 0, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    /* With the 4x colour switch a smaller scissor is a rect clear; without it,
+     * refused. One outside the target is refused either way. */
     packet.pass.draw.state.scissor[2]--;
+    if (OSVGPU_INTERNAL_RGBA8_MSAA4)
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+            1, 1, push, capacity, &words) == OSVGPU_OK && words);
+    else
+        assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
+            1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    packet.pass.draw.state.scissor[2] += 2;
     assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
-        1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
-    packet.pass.draw.state.scissor[2]++;
+        1, 1, push, capacity, &words) != OSVGPU_OK && !words);
+    packet.pass.draw.state.scissor[2]--;
     target.bytes += 4096;
     assert(osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), &target,
         1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
@@ -1221,6 +1294,7 @@ static void test_c997_timestamp(void)
 int main(void)
 {
     test_c997_timestamp();
+    test_spirv_msaa4_color_draw();
     test_spirv_msaa_clear();
     test_spirv_msaa_resolve();
     test_spirv_depth_draw();
