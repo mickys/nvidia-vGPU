@@ -178,6 +178,7 @@ static inline int osvgpu_encode_ada_compute_dispatch(uint64_t qmd_gpu_va,
 #define OSVGPU_ADA_LOCAL_WINDOW_BASE UINT64_C(0xff000000)
 #define OSVGPU_ADA_WINDOW_BYTES UINT64_C(0x01000000)
 #define OSVGPU_ADA_WINDOW_DISPATCH_DWORDS 12u
+#define OSVGPU_ADA_IMAGE_DISPATCH_DWORDS 18u
 
 static inline int osvgpu_ada_compute_windows_exclude(uint64_t va, uint64_t bytes)
 {

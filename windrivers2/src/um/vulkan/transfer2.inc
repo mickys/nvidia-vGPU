@@ -6,7 +6,7 @@
 // Whether the miniport carries every copy shape the engine can be asked for. On
 // an older one, most unaligned packets are refused at submission
 // (osvgpu_copy_safe_without_pitch128).
-static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits)
+static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits, uint32_t features3)
 {
     if (!owns_physical(physical)) return false;
     const auto &calls = transfer_calls();
@@ -26,7 +26,7 @@ static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t b
         info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
         osvgpu_umd_adapter_info_check_size(&info) &&
         info.device_id == 0x26b1 &&
-        (info.reserved & bits) == bits;
+        (info.reserved & bits) == bits && (info.features3 & features3) == features3;
 }
 
 static bool physical_copy_pitch128(VkPhysicalDevice physical)

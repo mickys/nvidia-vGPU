@@ -4,6 +4,7 @@
 
 #include "osvgpu/wddm_compute_general_protocol.h"
 #include "osvgpu/wddm_compute_launch.h"
+#include "osvgpu/wddm_compute_storage_image.h"
 
 static inline int osvgpu_validate_wddm_compute_general(
     const struct osvgpu_wddm_compute_general *packet, size_t bytes)
@@ -38,9 +39,17 @@ static inline int osvgpu_validate_wddm_compute_general(
         return OSVGPU_ERR_RANGE;
     for (uint32_t i = 0; i < packet->bindings; ++i) {
         const struct osvgpu_wddm_compute_binding *view = &packet->buffer[i];
-        if (!view->bytes || ((view->offset | view->bytes) & 3u) ||
-            !view->access || (view->access & ~(OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE)))
+        const unsigned rw = OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE;
+        if (!view->bytes || ((view->offset | view->bytes) & 3u) || !(view->access & rw))
             return OSVGPU_ERR_RANGE;
+        if (view->access & OSVGPU_SPIRV_COMPUTE_IMAGE) {
+            const unsigned format = view->access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT;
+            if (view->offset || !osvgpu_storage_image_format(format).bytes ||
+                ((view->access & 255u) & ~(rw | OSVGPU_SPIRV_COMPUTE_IMAGE)))
+                return OSVGPU_ERR_RANGE;
+        } else if (view->access & ~rw) {
+            return OSVGPU_ERR_RANGE;
+        }
     }
     return OSVGPU_OK;
 }
@@ -79,8 +88,13 @@ static inline int osvgpu_build_wddm_compute_general(
             osvgpu_wddm_compute_ranges_overlap(view, control) ||
             osvgpu_wddm_compute_ranges_overlap(view, program))
             return OSVGPU_ERR_RANGE;
-        for (unsigned byte = 0; byte < 8; ++byte)
-            launch.control.cb0[i * 8 + byte] = (uint8_t)(view.va >> (byte * 8));
+        if (binding->access & OSVGPU_SPIRV_COMPUTE_IMAGE) {
+            if (view.bytes != allocation->bytes)
+                return OSVGPU_ERR_RANGE;
+        } else {
+            for (unsigned byte = 0; byte < 8; ++byte)
+                launch.control.cb0[i * 8 + byte] = (uint8_t)(view.va >> (byte * 8));
+        }
     }
     for (unsigned axis = 0; axis < 3; ++axis)
         for (unsigned byte = 0; byte < 4; ++byte)
@@ -112,6 +126,22 @@ static inline int osvgpu_build_wddm_compute_general(
         return status;
     *output = launch;
     return OSVGPU_OK;
+}
+
+static inline void osvgpu_wddm_compute_image_pool(struct osvgpu_wddm_compute_launch *launch,
+    uint64_t pool_va, uint32_t max_index)
+{
+    uint32_t *words = launch->push;
+    /* Preserve the existing window programming and move PCAS after the TIC
+     * pool setup. Reused slots require header cache invalidation. */
+    memmove(words + 14, words + 8, 4 * sizeof(*words));
+    words[8] = 0x20032000u | (0x1574u >> 2); /* SET_TEX_HEADER_POOL_A/B/C */
+    words[9] = (uint32_t)(pool_va >> 32);
+    words[10] = (uint32_t)pool_va;
+    words[11] = max_index;
+    words[12] = 0x20012000u | (0x1334u >> 2); /* INVALIDATE_TEXTURE_HEADER_CACHE */
+    words[13] = 0;
+    launch->push_dwords = OSVGPU_ADA_IMAGE_DISPATCH_DWORDS;
 }
 
 #endif

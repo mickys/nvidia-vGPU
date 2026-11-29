@@ -67,7 +67,7 @@ struct osvgpu_wddm_compute_control {
 
 struct osvgpu_wddm_compute_launch {
     struct osvgpu_wddm_compute_control control;
-    uint32_t push[OSVGPU_ADA_WINDOW_DISPATCH_DWORDS];
+    uint32_t push[OSVGPU_ADA_IMAGE_DISPATCH_DWORDS];
     size_t push_dwords;
     uint32_t grid_image, tiled_image;
     uint32_t store_value, storage_offset;

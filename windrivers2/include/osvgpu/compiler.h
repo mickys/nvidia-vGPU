@@ -138,8 +138,12 @@ struct osvgpu_spirv_compute {
 #define OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI 2u
 /* Private physical-mode WDDM launch profile. */
 #define OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI 3u
+#define OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI 4u
 #define OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS 16u
 #define OSVGPU_SPIRV_COMPUTE_ACCESSES 64u
+/* Image access records carry the SPIR-V ImageFormat in bytes. The normal
+ * byte-range meaning is retained for buffer records. */
+#define OSVGPU_SPIRV_COMPUTE_IMAGE 4u
 #define OSVGPU_SPIRV_COMPUTE_READ 1u
 #define OSVGPU_SPIRV_COMPUTE_WRITE 2u
 #define OSVGPU_SPIRV_COMPUTE_DYNAMIC_ADDRESS 1u

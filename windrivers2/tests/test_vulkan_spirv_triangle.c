@@ -336,7 +336,10 @@ int main(int argc, char **argv)
             limits->maxPerStageDescriptorUniformBuffers +
             limits->maxPerStageDescriptorStorageBuffers +
             limits->maxPerStageDescriptorSampledImages + limits->maxColorAttachments :
-            limits->maxUniformBufferRange ? 2u : 1u));
+            /* Compute storage images (storage-image switch) raise the per-stage total. */
+            limits->maxPerStageDescriptorStorageImages > (limits->maxUniformBufferRange ? 2u : 1u) ?
+                limits->maxPerStageDescriptorStorageImages :
+                limits->maxUniformBufferRange ? 2u : 1u));
     CHECK(limits->lineWidthRange[0] == 1 && limits->lineWidthRange[1] == 1 &&
         limits->lineWidthGranularity == 0);
     CHECK(limits->subPixelPrecisionBits == 4 && limits->viewportSubPixelBits == 4);

@@ -9,6 +9,7 @@
  * SampledBuffer capability, float, signed and unsigned uniform texel buffers
  * read by OpImageFetch. */
 #include "compiler/spirv/spirv.h"
+#include "osvgpu/wddm_compute_storage_image.h"
 
 enum {
     SPV_MAX_WORDS = 4096, SPV_MAX_IDS = 1024, SPV_MAX_ENTRIES = 16,
@@ -283,7 +284,8 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
 
     const bool fragment = in->stage == OSVGPU_SPIRV_FRAGMENT;
     const bool relaxed = code[1] >= 0x00010300;
-    const bool general = compute && compute->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI;
+    const bool images = compute && compute->abi == OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI;
+    const bool general = images || (compute && compute->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI);
     unsigned shared_bytes = 0;
     struct spv_id ids[SPV_MAX_IDS] = {0};
     struct spv_entry entries[SPV_MAX_ENTRIES] = {0};
@@ -326,6 +328,10 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
     const bool subgroup = compute && code[1] == 0x00010300 &&
         code[7] == ((2u << 16) | SpvOpCapability) && code[8] == SpvCapabilityGroupNonUniform;
     if (subgroup) preamble += 2;
+    if (images && !subgroup && in->dwords - preamble >= 5 &&
+        code[preamble] == ((2u << 16) | SpvOpCapability) &&
+        code[preamble + 1] == SpvCapabilityStorageImageExtendedFormats)
+        preamble += 2;
     bool draw_parameters = false;
     if (resources && !fragment && !compute && in->dwords - preamble >= 2 &&
         code[preamble] == ((2u << 16) | SpvOpCapability) &&
@@ -591,25 +597,41 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             if (n != 3) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(IS(w[2], SPV_VOID));
             kind = SPV_FUNCTION_TYPE; result = w[1]; break;
-        case SpvOpTypeImage:
-            if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
-            /* A texel buffer may also hold signed or unsigned integers. */
-            REQUIRE(!function_section && n == 9 && (IS(w[2], SPV_FLOAT) ||
-                (sampled_buffer && w[3] == SpvDimBuffer && IS(w[2], SPV_INT))));
+        case SpvOpTypeImage: {
+            if (!sampled && !images) return OSVGPU_COMPILE_UNSUPPORTED;
+            REQUIRE(!function_section && n == 9 && IS(w[1], SPV_UNDEFINED));
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-            if (w[3] == SpvDimSubpassData) {
-                REQUIRE(input_attachment && !w[4] && !w[5] && !w[6] &&
+            if (sampled && w[3] == SpvDimSubpassData) {
+                REQUIRE(IS(w[2], SPV_FLOAT) && input_attachment && !w[4] && !w[5] && !w[6] &&
                     w[7] == 2 && w[8] == SpvImageFormatUnknown);
                 ids[w[1]].subpass_data = true;
                 kind = SPV_IMAGE; result = w[1]; type = w[2]; break;
             }
 #endif
+            if (images) {
+                /* Compute storage images (image profile): 2D, nonsampled, one of the storage formats. */
+                if (w[3] != SpvDim2D || w[4] != 0 || w[5] || w[6])
+                    return OSVGPU_COMPILE_UNSUPPORTED;
+                const struct osvgpu_storage_image_format format = osvgpu_storage_image_format(w[8]);
+                REQUIRE(w[7] == 2 && format.bytes);
+                if (format.type_code == 3 || format.type_code == 4) {
+                    REQUIRE(IS(w[2], SPV_INT) && ids[w[2]].literal == (format.type_code == 3));
+                } else {
+                    REQUIRE(IS(w[2], SPV_FLOAT));
+                }
+                ids[w[1]].literal = w[8];
+                kind = SPV_IMAGE; result = w[1]; type = w[2]; break;
+            }
+            /* A texel buffer may also hold signed or unsigned integers. */
+            REQUIRE(IS(w[2], SPV_FLOAT) ||
+                (sampled_buffer && w[3] == SpvDimBuffer && IS(w[2], SPV_INT)));
             if ((w[3] != SpvDim2D && !(sampled_buffer && w[3] == SpvDimBuffer)) ||
                 w[4] != 0 || w[5] || w[6] ||
                 w[7] != 1 || w[8] != SpvImageFormatUnknown)
                 return OSVGPU_COMPILE_UNSUPPORTED;
             kind = w[3] == SpvDimBuffer ? SPV_BUFFER_IMAGE : SPV_IMAGE;
             result = w[1]; type = w[2]; break;
+        }
         case SpvOpTypeSampler:
             if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(!function_section && n == 2);
@@ -636,7 +658,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 ids[w[1]].storage = w[2];
                 kind = SPV_RESOURCE_PTR; result = w[1]; type = w[3]; break;
             }
-            if (sampled && w[2] == SpvStorageClassUniformConstant) {
+            if ((sampled || images) && w[2] == SpvStorageClassUniformConstant) {
                 REQUIRE(IS(w[3], SPV_IMAGE) || IS(w[3], SPV_SAMPLER) ||
                     IS(w[3], SPV_SAMPLED_IMAGE) || IS(w[3], SPV_BUFFER_IMAGE));
                 kind = SPV_TEXTURE_PTR; result = w[1]; type = w[3]; break;
@@ -698,7 +720,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 shared_bytes += ids[array].literal * 4;
                 kind = SPV_SHARED; result = w[2]; type = array; break;
             }
-            if (sampled && w[3] == SpvStorageClassUniformConstant) {
+            if ((sampled || images) && w[3] == SpvStorageClassUniformConstant) {
                 REQUIRE(n == 4 && IS(w[1], SPV_TEXTURE_PTR) && IS(w[2], SPV_UNDEFINED));
                 const struct spv_id *var = &ids[w[2]];
                 REQUIRE(var->has_set && var->has_binding);
@@ -867,7 +889,8 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         case SpvOpLoad:
             REQUIRE(n == 4 && in_block && !returned);
             if (IS(w[3], SPV_TEXTURE)) {
-                REQUIRE(sampled && ids[w[3]].type == w[1]);
+                REQUIRE((sampled || images) && ids[w[3]].type == w[1] && IS(w[2], SPV_UNDEFINED));
+                ids[w[2]].root = w[3];
                 kind = SPV_OPAQUE_VALUE; result = w[2]; type = w[1]; break;
             }
             unsigned input = w[3];
@@ -923,16 +946,40 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             REQUIRE(IS(w[4], SPV_OPAQUE_VALUE) && ids[w[4]].owner == owner &&
                 IS(ids[w[4]].type, SPV_SAMPLER));
             kind = SPV_OPAQUE_VALUE; result = w[2]; type = w[1]; break;
-#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
         case SpvOpImageRead:
-            REQUIRE(input_attachment && in_block && !returned && n == 5);
-            REQUIRE(IS(w[1], SPV_VEC4) && IS(w[3], SPV_OPAQUE_VALUE) &&
-                ids[w[3]].owner == owner && ids[ids[w[3]].type].subpass_data);
-            REQUIRE(IS(w[4], SPV_VALUE) && IS(ids[w[4]].type, SPV_INT_VECTOR) &&
-                ids[ids[w[4]].type].components == 2 &&
-                VALUE(w[4], ids[w[4]].type));
-            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        case SpvOpImageWrite: {
+            const bool read = op == SpvOpImageRead;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+            if (read && input_attachment) {
+                REQUIRE(in_block && !returned && n == 5);
+                REQUIRE(IS(w[1], SPV_VEC4) && IS(w[3], SPV_OPAQUE_VALUE) &&
+                    ids[w[3]].owner == owner && ids[ids[w[3]].type].subpass_data);
+                REQUIRE(IS(w[4], SPV_VALUE) && IS(ids[w[4]].type, SPV_INT_VECTOR) &&
+                    ids[ids[w[4]].type].components == 2 &&
+                    VALUE(w[4], ids[w[4]].type));
+                kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+            }
 #endif
+            REQUIRE(images && in_block && !returned && n == (read ? 5u : 4u));
+            const unsigned handle = w[read ? 3 : 1];
+            const unsigned coord = w[read ? 4 : 2];
+            REQUIRE(IS(handle, SPV_OPAQUE_VALUE) && ids[handle].owner == owner &&
+                IS(ids[handle].type, SPV_IMAGE) && IS(ids[handle].root, SPV_TEXTURE));
+            REQUIRE(IS(coord, SPV_VALUE) && IS(ids[coord].type, SPV_INT_VECTOR) &&
+                ids[ids[coord].type].components == 2 && VALUE(coord, ids[coord].type));
+            REQUIRE(read || IS(w[3], SPV_VALUE));
+            const unsigned texel = read ? w[1] : ids[w[3]].type;
+            REQUIRE((IS(texel, SPV_VEC4) || IS(texel, SPV_INT_VECTOR)) &&
+                ids[texel].components == 4 && ids[texel].type == ids[ids[handle].type].type &&
+                (read || VALUE(w[3], texel)));
+            const unsigned format = ids[ids[handle].type].literal;
+            const struct spv_id *image = &ids[ids[handle].root];
+            if (!spv_record_storage(compute, image, image, format,
+                    OSVGPU_SPIRV_COMPUTE_IMAGE | (read ? OSVGPU_SPIRV_COMPUTE_READ : OSVGPU_SPIRV_COMPUTE_WRITE)))
+                return OSVGPU_COMPILE_UNSUPPORTED;
+            if (!read) continue;
+            kind = SPV_VALUE; result = w[2]; type = texel; break;
+        }
         case SpvOpImageSampleImplicitLod:
         case SpvOpImageSampleExplicitLod:
             if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
@@ -1150,7 +1197,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
          * buffer image types differ only in their sampled type. */
         if ((kind <= SPV_OUTPUT_PTR && (!resources || kind <= SPV_FUNCTION_TYPE) &&
                 !(kind == SPV_OUTPUT_PTR && IS(type, SPV_FLOAT))) ||
-            kind == SPV_VEC2 || kind == SPV_VEC3 || kind == SPV_IMAGE ||
+            kind == SPV_VEC2 || kind == SPV_VEC3 || (kind == SPV_IMAGE && !images) ||
             kind == SPV_SAMPLER || kind == SPV_SAMPLED_IMAGE) {
             REQUIRE(!function_section && !types[kind]);
             types[kind] = result;

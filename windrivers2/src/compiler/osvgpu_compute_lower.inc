@@ -125,6 +125,28 @@ static bool lower_profile_access(nir_builder *b, nir_intrinsic_instr *instr, voi
         nir_def_replace(&instr->def, groups);
         return true;
     }
+    if (instr->intrinsic == nir_intrinsic_image_deref_load ||
+        instr->intrinsic == nir_intrinsic_image_deref_store) {
+        nir_deref_instr *deref = nir_src_as_deref(instr->src[0]);
+        nir_variable *var = deref->deref_type == nir_deref_type_var ? deref->var : NULL;
+        unsigned slot = 0;
+        if (profile->abi == OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI && var) {
+            for (; slot < profile->storage_count; ++slot)
+                if (profile->storage[slot].set == var->data.descriptor_set &&
+                    profile->storage[slot].binding == var->data.binding)
+                    break;
+        } else {
+            state->rejected = true;
+        }
+        if (state->rejected || slot == profile->storage_count) {
+            state->rejected = true;
+            return false;
+        }
+        /* Slot zero is reserved for the null texture descriptor. */
+        b->cursor = nir_before_instr(&instr->instr);
+        nir_rewrite_image_intrinsic(instr, nir_imm_int(b, slot + 1), nir_image_intrinsic_type_bindless);
+        return true;
+    }
     if (instr->intrinsic != nir_intrinsic_load_deref &&
         instr->intrinsic != nir_intrinsic_store_deref &&
         instr->intrinsic != nir_intrinsic_deref_atomic)

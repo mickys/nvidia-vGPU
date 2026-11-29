@@ -540,7 +540,9 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     struct osvgpu_spirv_sampled_resources *sampled,
     const struct osvgpu_spirv_compute_profile *profile)
 {
-    const bool general_compute = profile && profile->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI;
+    const bool image_compute = profile && profile->abi == OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI;
+    const bool general_compute = image_compute || (profile &&
+        profile->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI);
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
     const bool hull = stage == OSVGPU_TESS_HULL;
     const bool domain = stage == OSVGPU_TESS_DOMAIN;
@@ -612,6 +614,7 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     nir_foreach_variable_with_modes(var, nir,
         nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_image) {
         if(compute && var->data.mode==nir_var_mem_ssbo)continue;
+        if(image_compute && var->data.mode==nir_var_image)continue;
         if(var->data.mode==nir_var_mem_ubo && (resources || (flags&OSVGPU_COMPILE_BOUND_CBUFS)))continue;
         if(var->data.mode==nir_var_uniform && (sampled || (flags&OSVGPU_COMPILE_BOUND_TEXTURES)))continue;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS

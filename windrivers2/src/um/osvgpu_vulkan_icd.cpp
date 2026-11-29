@@ -672,6 +672,7 @@ struct osvgpu_submission_dispatch {
     const VkRecordedCommand *command;
     VkBuffer storage;
     osvgpu_wddm_compute_prepare packet;
+    VkImage images[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
 };
 struct osvgpu_submission_resource {
     osvgpu_submission_resource *next;
@@ -886,6 +887,9 @@ struct VkPipeline_T {
     struct osvgpu_compiled_program program;
     bool graphics, per_instance, compute_grid, compute_tiled, compute_dispatch_base;
     uint32_t draw_ids, compute_storage_offset;
+    uint32_t compute_local[3], compute_shared_bytes, compute_barriers, compute_access;
+    uint32_t compute_image_count;
+    struct { uint32_t binding, access; } compute_images[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
     bool depth_attachment, depth_test, depth_write;
     bool msaa4; // made for the 4x colour profile
     uint32_t subpass, subpass_count; // Of the graphics pipeline's render pass.
@@ -3816,7 +3820,9 @@ static constexpr VkExtent3D graphics_max_extent(bool extended)
 }
 static bool physical_copy_commands2_supported(VkPhysicalDevice physical); // vulkan/transfer2.inc
 static bool physical_push_descriptor_supported(VkPhysicalDevice physical); // vulkan/push_descriptors.inc
-static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits);
+static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits,
+    uint32_t features3 = 0);
+static bool physical_storage_images(VkPhysicalDevice physical);
 // vulkan/spirv_sampled.inc
 static bool physical_sampled_supported(VkPhysicalDevice physical);
 static bool sampled_enabled(VkDevice device);
@@ -4033,6 +4039,12 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.maxBoundDescriptorSets = 1;
             limits.maxPerStageDescriptorStorageBuffers = 1;
             limits.maxDescriptorSetStorageBuffers = 1;
+            if (physical_storage_images(physical)) {
+                limits.maxPerStageDescriptorStorageImages = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
+                limits.maxDescriptorSetStorageImages = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
+                limits.maxPerStageResources = std::max(limits.maxPerStageResources,
+                    OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS);
+            }
             if (!limits.maxPerStageResources) limits.maxPerStageResources = 1;
             limits.discreteQueuePriorities = 1;
             const uint32_t max_local_x = subgroup ? OSVGPU_COMPUTE_SUBGROUP_BASIC_LOCAL_X :
@@ -4312,6 +4324,8 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
                 OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     }
+    if (storage_image_format(format) && physical_storage_images(physical))
+        out->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     if (format == VK_FORMAT_D16_UNORM) {
         if (physical_depth_enabled(physical, true))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
@@ -4366,7 +4380,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     *out = {};
     if (optimal_color_storage_format(format) && type == VK_IMAGE_TYPE_2D &&
         tiling == VK_IMAGE_TILING_OPTIMAL && !flags && usage &&
-        !(usage & ~optimal_color_usage) && physical_optimal_color(physical, format)) {
+        !(usage & ~(optimal_color_usage | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+            (storage_image_format(format) && physical_storage_images(physical))) &&
+        physical_optimal_color(physical, format)) {
         out->maxExtent = {optimal_color_max_extent(format), optimal_color_max_extent(format), 1};
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
@@ -5552,13 +5569,27 @@ static void release_pipeline(VkPipeline pipeline)
                     storage_binding = true;
             }
         }
-        if (!storage_binding || (compute_enabled(device) &&
+        bool image_layout = compute_enabled(device) &&
+            device->transfer->backend.spirv_compute_storage_image && layout->set_layout_count == 1 &&
+            !layout->push_constant_range_count && !layout->set_layouts[0].flags &&
+            layout->set_layouts[0].binding_count &&
+            layout->set_layouts[0].binding_count <= OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
+        if (image_layout) {
+            const auto &set = layout->set_layouts[0];
+            for (uint32_t b = 0; b < set.binding_count; ++b) {
+                const auto &binding = set.bindings[b];
+                image_layout &= binding.descriptorCount == 1 &&
+                    binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                    binding.stageFlags == VK_SHADER_STAGE_COMPUTE_BIT;
+            }
+        }
+        if (!image_layout && (!storage_binding || (compute_enabled(device) &&
             (layout->set_layout_count != 1 ||
              (layout->set_layouts[0].flags &
                 ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) ||
              layout->set_layouts[0].binding_count != 1 ||
              layout->set_layouts[0].bindings[0].stageFlags != VK_SHADER_STAGE_COMPUTE_BIT ||
-             layout->push_constant_range_count))) {
+             layout->push_constant_range_count)))) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -5590,9 +5621,10 @@ static void release_pipeline(VkPipeline pipeline)
         char error[256]{};
         int status = compile_compute(&request, &compiled, error, sizeof(error));
         bool grid = false, static_store = false, tiled = false;
+        osvgpu_spirv_compute_profile general{};
         const bool admit_static_store = compute_enabled(device) &&
             device->transfer->backend.spirv_compute_static_store;
-        if (compute_tiles_enabled(device) && status != OSVGPU_COMPILE_NOMEM &&
+        if (!image_layout && compute_tiles_enabled(device) && status != OSVGPU_COMPILE_NOMEM &&
             (status || !osvgpu_wddm_compute_store_matches(&compiled))) {
             if (compiled.program.code) compiler_free(&compiled.program);
             compiled = {};
@@ -5601,13 +5633,48 @@ static void release_pipeline(VkPipeline pipeline)
             status = compile_wddm_compute_tile(compiler, request, compiled, error, subgroup);
             tiled = status == 0;
         }
-        if (!tiled && (compute_grid_enabled(device) || admit_static_store) &&
+        if (!image_layout && !tiled && (compute_grid_enabled(device) || admit_static_store) &&
             status != OSVGPU_COMPILE_NOMEM && (status ||
             !osvgpu_wddm_compute_store_matches(&compiled))) {
             if (compiled.program.code) compiler_free(&compiled.program);
             compiled = {};
             status = compile_wddm_compute_profile(compiler, request, compiled, error,
                 compute_grid_enabled(device), admit_static_store, grid, static_store);
+        }
+        // Command 47 from Vulkan: storage-image layouts only (features3 bit 12, image_layout).
+        if (!tiled && !grid && !static_store && !dispatch_base && status != OSVGPU_COMPILE_NOMEM &&
+            compute_enabled(device) && image_layout) {
+            if (compiled.program.code) compiler_free(&compiled.program);
+            compiled = {};
+            FARPROC profile_proc = GetProcAddress(compiler, "osvgpu_compiler_compile_spirv_compute_profile");
+            decltype(&osvgpu_compiler_compile_spirv_compute_profile) profile = nullptr;
+            std::memcpy(&profile, &profile_proc, sizeof(profile));
+            general.size = sizeof(general);
+            general.abi = image_layout ? OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI :
+                OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI;
+            general.native.program.size = sizeof(general.native.program);
+            general.native.program.abi = OSVGPU_COMPILER_ABI;
+            status = profile ? profile(&request, &general, error, sizeof(error)) : OSVGPU_COMPILE_UNSUPPORTED;
+            compiled = general.native;
+            if (!status && image_layout) {
+                const auto &set = layout->set_layouts[0];
+                if (!general.storage_count) status = OSVGPU_COMPILE_UNSUPPORTED;
+                for (uint32_t index = 0; !status && index < general.storage_count; ++index) {
+                    bool found = false;
+                    for (uint32_t b = 0; b < set.binding_count; ++b)
+                        found |= !general.storage[index].set &&
+                            general.storage[index].binding == set.bindings[b].binding;
+                    if (!found) status = OSVGPU_COMPILE_UNSUPPORTED;
+                }
+                for (uint32_t access = 0; !status && access < general.access_count; ++access)
+                    if (!(general.accesses[access].access & OSVGPU_SPIRV_COMPUTE_IMAGE))
+                        status = OSVGPU_COMPILE_UNSUPPORTED;
+            }
+            if (!status && !image_layout && (general.storage_count != 1 ||
+                    general.storage[0].set || general.storage[0].binding))
+                status = OSVGPU_COMPILE_UNSUPPORTED;
+            for (const auto &constant : general.constants.slot)
+                if (!status && constant.bytes) status = OSVGPU_COMPILE_UNSUPPORTED;
         }
         if (status != 0 || !compiled.program.code || !compiled.program.code_bytes) {
             if (compiled.program.code) compiler_free(&compiled.program);
@@ -5640,6 +5707,26 @@ static void release_pipeline(VkPipeline pipeline)
         pipeline->compute_tiled = tiled;
         pipeline->compute_dispatch_base = dispatch_base;
         pipeline->compute_storage_offset = compiled.storage_offset;
+        if (general.abi) {
+            std::memcpy(pipeline->compute_local, compiled.local_size, sizeof(pipeline->compute_local));
+            pipeline->compute_shared_bytes = compiled.shared_bytes;
+            pipeline->compute_barriers = compiled.control_barriers;
+
+            if (image_layout) {
+                pipeline->compute_image_count = general.storage_count;
+                for (uint32_t index = 0; index < general.storage_count; ++index)
+                    pipeline->compute_images[index].binding = general.storage[index].binding;
+            }
+            for (uint32_t access = 0; access < general.access_count; ++access) {
+                const auto &record = general.accesses[access];
+                if (image_layout) {
+                    pipeline->compute_images[record.slot].access |= record.access |
+                        (record.bytes << OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT);
+                } else {
+                    pipeline->compute_access |= record.access;
+                }
+            }
+        }
         const VkResult captured = capture_compute_introspection(pipeline, info.flags,
             *layout, request, compiled.program);
         if (captured != VK_SUCCESS) {
@@ -5648,7 +5735,7 @@ static void release_pipeline(VkPipeline pipeline)
             continue;
         }
         if (compute_enabled(device)) {
-            if (!tiled && !grid && !static_store && !osvgpu_wddm_compute_store_matches(&compiled)) {
+            if (!general.abi && !tiled && !grid && !static_store && !osvgpu_wddm_compute_store_matches(&compiled)) {
                 std::fprintf(stderr, "osvgpu compute: unsupported image (%u bytes, %u GPRs)\n",
                     compiled.program.code_bytes, compiled.program.gprs);
                 release_pipeline(pipeline);
@@ -9353,7 +9440,10 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         device->transfer->backend.optimal_color_copy && device->transfer->backend.copy_pitch128 &&
         info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && !info->flags &&
         info->imageType == VK_IMAGE_TYPE_2D && info->tiling == VK_IMAGE_TILING_OPTIMAL &&
-        info->usage && !(info->usage & ~optimal_color_usage) &&
+
+        info->usage && !(info->usage & ~(optimal_color_usage | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        (!(info->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+            (device->transfer->backend.spirv_compute_storage_image && storage_image_format(info->format))) &&
         info->extent.width <= optimal_color_max_extent(info->format) &&
         info->extent.height <= optimal_color_max_extent(info->format) && info->extent.depth == 1 &&
         info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -9494,7 +9584,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
 
     VkImage image = info->image;
     constexpr VkImageUsageFlags view_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT
 #ifdef OSVGPU_RECORDING_FIXTURE
         | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
 #endif

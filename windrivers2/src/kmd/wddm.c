@@ -153,7 +153,11 @@ typedef struct osvgpu_wddm_publication {
 #ifndef OSVGPU_INTERNAL_PROCESS_COMPUTE
 #define OSVGPU_INTERNAL_PROCESS_COMPUTE 0
 #endif
+#ifndef OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE
+#define OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE 0
+#endif
 #define OSVGPU_COMPUTE_PROGRAM_OFFSET 768u
+#define OSVGPU_COMPUTE_IMAGE_POOL_OFFSET 3072u
 #define OSVGPU_WDDM_COMPUTE_KIND 4u
 #define OSVGPU_WDDM_COMPUTE_GENERAL_KIND 7u
 #define OSVGPU_WDDM_D16_KIND 6u
@@ -626,10 +630,15 @@ typedef struct osvgpu_wddm_compute_general_dma {
     struct osvgpu_wddm_compute_launch launch;
     ULONG code_bytes;
     UCHAR code[OSVGPU_COMPUTE_GENERAL_MAX_CODE_BYTES];
+    ULONG image_count;
+    uint32_t image_tic[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS + 1][8];
 } osvgpu_wddm_compute_general_dma;
 
 C_ASSERT(sizeof(osvgpu_wddm_compute_general_dma) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
-C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + OSVGPU_COMPUTE_GENERAL_MAX_CODE_BYTES <= PAGE_SIZE);
+C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + OSVGPU_COMPUTE_GENERAL_MAX_CODE_BYTES <=
+    OSVGPU_COMPUTE_IMAGE_POOL_OFFSET);
+C_ASSERT(OSVGPU_COMPUTE_IMAGE_POOL_OFFSET +
+    sizeof(((osvgpu_wddm_compute_general_dma *)0)->image_tic) <= PAGE_SIZE);
 
 typedef struct osvgpu_wddm_dma_private {
     ULONG magic;
@@ -4355,6 +4364,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP;
         if (bytes == sizeof(*info) && OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE)
             info->features3 |= OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE;
+        if (bytes == sizeof(*info) && OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE &&
+            OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE &&
+            OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR &&
+            OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS)
+            info->features3 |= OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE;
         if (OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
@@ -10065,6 +10079,7 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
     osvgpu_wddm_allocation *code = NULL;
     struct osvgpu_wddm_compute_range aliases[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
     NTSTATUS status = STATUS_INVALID_PARAMETER;
+    ULONG stage = 1;
     ExAcquireFastMutex(&adapter->escape_mutex);
     for (UINT i = 0; i < args->AllocationListSize; ++i) {
         const DXGK_ALLOCATIONLIST *ref = &args->pAllocationList[i];
@@ -10073,25 +10088,34 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
             allocation->compute_owner != process || !allocation->memory_registered ||
             !allocation->backing_mdl || !allocation->backing_system_address ||
             allocation->is_standard || allocation->is_primary ||
-            allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
             MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes)
             goto done;
         if (!i) {
-            if (ref->WriteOperation || packet.code_bytes > allocation->desc.width)
+            if (allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+                ref->WriteOperation || packet.code_bytes > allocation->desc.width)
                 goto done;
             code = allocation;
         } else {
             const struct osvgpu_wddm_compute_binding *binding = &packet.buffer[i - 1];
             const BOOLEAN write = (binding->access & OSVGPU_SPIRV_COMPUTE_WRITE) != 0;
-            if (allocation == code || ref->WriteOperation != write ||
-                binding->offset > allocation->desc.width ||
-                binding->bytes > allocation->desc.width - binding->offset)
+            if (allocation == code || ref->WriteOperation != write)
                 goto done;
+            if (binding->access & OSVGPU_SPIRV_COMPUTE_IMAGE) {
+                if (!OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ||
+                    binding->bytes != allocation->desc.allocation_bytes)
+                    goto done;
+            } else if (allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+                binding->offset > allocation->desc.width ||
+                binding->bytes > allocation->desc.width - binding->offset) {
+                goto done;
+            }
         }
     }
+    stage = 2;
     status = osvgpu_wddm_setup_process_compute(process);
     if (!NT_SUCCESS(status))
         goto done;
+    stage = 3;
     for (UINT i = 0; i < packet.bindings; ++i) {
         osvgpu_wddm_allocation *allocation = args->pAllocationList[i + 1].hDeviceSpecificAllocation;
         status = osvgpu_wddm_get_compute_alias(process, allocation);
@@ -10101,6 +10125,7 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
             allocation->compute_alias_va, allocation->desc.allocation_bytes,
         };
     }
+    stage = 4;
     osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
     osvgpu_wddm_compute_general_dma *general = &data->general_compute;
     const struct osvgpu_wddm_compute_range program = {
@@ -10115,6 +10140,27 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
+    stage = 5;
+    for (UINT i = 0; i < packet.bindings; ++i) {
+        const unsigned access = packet.buffer[i].access;
+        if (!(access & OSVGPU_SPIRV_COMPUTE_IMAGE))
+            continue;
+        const osvgpu_wddm_allocation *a = args->pAllocationList[i + 1].hDeviceSpecificAllocation;
+        const struct osvgpu_draw_allocation view = {
+            .gpu_va = aliases[i].va, .bytes = aliases[i].bytes,
+            .width = a->desc.width, .height = a->desc.height, .pitch = a->desc.pitch,
+            .format = a->desc.format, .flags = a->desc.flags,
+        };
+        if (osvgpu_encode_storage_image_tic(&view, access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT,
+                general->image_tic[i + 1]) != OSVGPU_OK) {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
+        general->image_count = i + 1;
+    }
+    if (general->image_count)
+        osvgpu_wddm_compute_image_pool(&general->launch,
+            process->compute.push_gpu_va + OSVGPU_COMPUTE_IMAGE_POOL_OFFSET, general->image_count);
     general->code_bytes = packet.code_bytes;
     RtlCopyMemory(general->code, code->backing_system_address, general->code_bytes);
     data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
@@ -10130,6 +10176,8 @@ done:
     ExReleaseFastMutex(&adapter->escape_mutex);
     if (NT_SUCCESS(status))
         osvgpu_wddm_record_qword(L"ComputeGeneralChannelTrace", process->compute.channel_handle);
+    else
+        osvgpu_wddm_record_qword(L"ComputeGeneralRejectStageTrace", stage);
     return status;
 }
 
@@ -10929,6 +10977,18 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
             RtlZeroMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET, PAGE_SIZE - OSVGPU_COMPUTE_PROGRAM_OFFSET);
             RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET, packet->dma +
                 FIELD_OFFSET(osvgpu_wddm_compute_general_dma, code), code_bytes);
+            ULONG image_count;
+            RtlCopyMemory(&image_count, packet->dma +
+                FIELD_OFFSET(osvgpu_wddm_compute_general_dma, image_count), sizeof(image_count));
+            if (image_count) {
+                if (image_count > OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS) {
+                    status = STATUS_INVALID_PARAMETER;
+                    goto submit_done;
+                }
+                RtlCopyMemory(push + OSVGPU_COMPUTE_IMAGE_POOL_OFFSET, packet->dma +
+                    FIELD_OFFSET(osvgpu_wddm_compute_general_dma, image_tic),
+                    (image_count + 1) * sizeof(uint32_t) * 8);
+            }
         } else if (launch.tiled_image == 3)
             RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
                 osvgpu_compute_subgroup_basic_image, sizeof(osvgpu_compute_subgroup_basic_image));

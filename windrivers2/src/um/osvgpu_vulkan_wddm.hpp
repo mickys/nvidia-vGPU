@@ -9,6 +9,7 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/wddm_compute_tiled_profile.h"
+#include "osvgpu/wddm_compute_general_protocol.h"
 #include "osvgpu/shader.h"
 
 struct osvgpu_vulkan_discovery_backend {
@@ -378,6 +379,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
     bool spirv_compute_subgroup;
     bool isolated_general_compute;
+    bool spirv_compute_storage_image;
     bool d16_upload, d16_readback, d16_msaa4;
     bool rgba8_msaa4;
     bool occlusion;
@@ -612,7 +614,8 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
     const bool report = header[0] == OSVGPU_WDDM_COMMAND_MAGIC &&
         header[3] != OSVGPU_WDDM_COMMAND_TIMESTAMP &&
         header[3] != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR &&
-        header[3] != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT;
+        header[3] != OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT &&
+        header[3] != OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
     const UINT packet_bytes = bytes + (report ? sizeof(header) : 0);
     const UINT refs = count + report;
     if (!state.context || !state.command_buffer || state.command_buffer_bytes < packet_bytes ||
@@ -1192,6 +1195,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         const NTSTATUS binding = calls.escape(&request);
         state.isolated_general_compute = binding == STATUS_SUCCESS &&
             (info.features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE) != 0;
+        state.spirv_compute_storage_image = binding == STATUS_SUCCESS &&
+            (info.features3 & OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE) != 0;
     }
 
     context = {};

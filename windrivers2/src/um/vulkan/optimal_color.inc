@@ -3,6 +3,37 @@ static constexpr VkImageUsageFlags optimal_color_usage =
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 #include "optimal_texel.inc"
 
+static bool physical_storage_images(VkPhysicalDevice physical)
+{
+    return test_compute_queue && physical_transfer_capabilities(physical,
+        OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE | OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
+        OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 | OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS,
+        OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE);
+}
+
+static unsigned storage_image_format(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return 1;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return 2;
+    case VK_FORMAT_R32_SFLOAT: return 3;
+    case VK_FORMAT_R8G8B8A8_UNORM: return 4;
+    case VK_FORMAT_R8G8B8A8_SNORM: return 5;
+    case VK_FORMAT_R32G32_SFLOAT: return 6;
+    case VK_FORMAT_R32G32B32A32_SINT: return 21;
+    case VK_FORMAT_R16G16B16A16_SINT: return 22;
+    case VK_FORMAT_R8G8B8A8_SINT: return 23;
+    case VK_FORMAT_R32_SINT: return 24;
+    case VK_FORMAT_R32G32_SINT: return 25;
+    case VK_FORMAT_R32G32B32A32_UINT: return 30;
+    case VK_FORMAT_R16G16B16A16_UINT: return 31;
+    case VK_FORMAT_R8G8B8A8_UINT: return 32;
+    case VK_FORMAT_R32_UINT: return 33;
+    case VK_FORMAT_R32G32_UINT: return 35;
+    default: return 0;
+    }
+}
+
 static uint32_t optimal_color_storage_format(VkFormat format)
 {
     switch (optimal_texel_bytes(format)) {

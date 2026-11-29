@@ -94,11 +94,15 @@ int main(int argc, char **argv)
         limits->maxPerStageDescriptorStorageBuffers == 1 &&
         limits->maxDescriptorSetStorageBuffers == 1 &&
         /* With sampled images: every per-stage limit and the color attachment. */
+        /* Without them, at least the storage images of the compute stage (16 with the
+         * storage-image switch, else 0). */
         limits->maxPerStageResources == (limits->maxPerStageDescriptorSampledImages ?
             limits->maxPerStageDescriptorUniformBuffers +
             limits->maxPerStageDescriptorStorageBuffers +
             limits->maxPerStageDescriptorSampledImages + limits->maxColorAttachments :
-            limits->maxUniformBufferRange ? 2u : 1u) && limits->maxStorageBufferRange >= 16 &&
+            limits->maxPerStageDescriptorStorageImages > (limits->maxUniformBufferRange ? 2u : 1u) ?
+                limits->maxPerStageDescriptorStorageImages :
+                limits->maxUniformBufferRange ? 2u : 1u) && limits->maxStorageBufferRange >= 16 &&
         limits->minStorageBufferOffsetAlignment == 4);
 
     VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,

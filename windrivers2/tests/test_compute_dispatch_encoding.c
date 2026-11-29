@@ -319,11 +319,56 @@ static void test_general_launch_binding(void)
     }
 }
 
+static void test_compute_storage_image(void)
+{
+    struct osvgpu_wddm_compute_general packet = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL,
+        .code_bytes = 256, .gprs = 24, .grid = {1,1,1}, .local = {1,1,1}, .bindings = 1,
+        .buffer = {{0, 4096, OSVGPU_SPIRV_COMPUTE_IMAGE | OSVGPU_SPIRV_COMPUTE_READ |
+            (4u << OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT)}},
+    };
+    struct osvgpu_wddm_compute_launch launch;
+    const struct osvgpu_wddm_compute_range image = {0x5000, 4096};
+    const struct osvgpu_wddm_compute_range program = {0x2000, 256}, control = {0x3000, 512};
+    check(osvgpu_build_wddm_compute_general(&packet, &image, 1, program, control, 1, &launch) == OSVGPU_OK &&
+        launch.control.cb0[1] == 0, "image binding leaves the byte-addressed CB0 slot empty");
+    osvgpu_wddm_compute_image_pool(&launch, UINT64_C(0x120000c00), 1);
+    check(launch.push_dwords == 18 && launch.push[8] == 0x2003255du &&
+        launch.push[9] == 1 && launch.push[10] == 0x20000c00u && launch.push[11] == 1 &&
+        launch.push[12] == 0x200124cdu && launch.push[13] == 0 &&
+        launch.push[14] == 0x200120adu && launch.push[15] == 0x30,
+        "image pool precedes PCAS and invalidates the old header slot");
+    packet.buffer[0].bytes -= 4;
+    check(osvgpu_build_wddm_compute_general(&packet, &image, 1, program, control, 1, &launch) ==
+        OSVGPU_ERR_RANGE, "image binding rejects a truncated alias");
+    packet.buffer[0].bytes += 4;
+    packet.buffer[0].access |= 1u << 20;
+    check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE,
+        "image binding rejects unknown image format");
+
+    const unsigned formats[] = {1, 2, 3, 4, 5, 6, 21, 22, 23, 24, 25, 30, 31, 32, 33, 35};
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); ++i) {
+        const struct osvgpu_storage_image_format f = osvgpu_storage_image_format(formats[i]);
+        const struct osvgpu_draw_allocation allocation = {
+            .gpu_va = 0x5000, .width = 8, .height = 4, .pitch = (f.bytes * 8 + 63u) & ~63u, .bytes = 4096,
+            .format = f.bytes == 16 ? OSVGPU_STORAGE_FORMAT_TEXEL_16 :
+                f.bytes == 8 ? OSVGPU_STORAGE_FORMAT_TEXEL_8 : OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+            .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+        };
+        uint32_t tic[8];
+        check(osvgpu_encode_storage_image_tic(&allocation, formats[i], tic) == OSVGPU_OK &&
+            (tic[0] & 127) == f.size_code && ((tic[0] >> 7) & 7) == f.type_code,
+            "typed storage image descriptor matches its component layout");
+    }
+}
+
 int main(void)
 {
     test_compute_allocation_ranges();
     test_general_workgroup();
     test_general_launch_binding();
+    test_compute_storage_image();
     struct osvgpu_compute_qmd_input input = {
         .qmd_gpu_va = UINT64_C(0x100100000),
         .program_gpu_va = UINT64_C(0x100102000),

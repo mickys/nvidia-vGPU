@@ -2,6 +2,93 @@
 #include "osvgpu/compute_tiles.h"
 
 static VkResult pin_submission_buffer(osvgpu_submission &, VkBuffer);
+static VkResult pin_submission_image(osvgpu_submission &, VkImage);
+static osvgpu_submission_layout *submission_layout(osvgpu_submission &, VkImage);
+
+static VkResult plan_compute_images(VkDevice device, osvgpu_submission &submission,
+    const VkRecordedCommand &command, VkDescriptorSet set)
+{
+    const auto *pipeline = command.pipeline;
+    if (!device->transfer->backend.spirv_compute_storage_image)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkImage images[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS]{};
+    for (uint32_t i = 0; i < pipeline->compute_image_count; ++i) {
+        const auto &binding = pipeline->compute_images[i];
+        uint64_t index = 0;
+        if (!descriptor_range_index(set, binding.binding, 0, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, index))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const auto &descriptor = set->payloads[index].image;
+        const auto view = find_live_image_view(device, descriptor.imageView);
+        if (!view || descriptor.imageLayout != VK_IMAGE_LAYOUT_GENERAL ||
+            view->type != VK_IMAGE_VIEW_TYPE_2D || view->format != view->image->format ||
+            storage_image_format(view->format) != (binding.access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const auto image = view->image;
+        if (!(image->usage & VK_IMAGE_USAGE_STORAGE_BIT) || !image->optimal_color_layout.count ||
+            !image->live || image->destroy_requested || !image->storage ||
+            !image->memory || image->memory->freed || !image->storage->allocation)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const auto *layout = submission_layout(submission, image);
+        if (!layout) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (layout->layout != VK_IMAGE_LAYOUT_GENERAL)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const VkResult pin = pin_submission_image(submission, image);
+        if (pin != VK_SUCCESS) return pin;
+        images[i] = image;
+    }
+    auto *plan = static_cast<osvgpu_submission_dispatch *>(
+        std::calloc(1, sizeof(osvgpu_submission_dispatch)));
+    if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    std::memcpy(plan->images, images, sizeof(images));
+    plan->command = &command;
+    plan->next = submission.dispatches;
+    submission.dispatches = plan;
+    return VK_SUCCESS;
+}
+
+static NTSTATUS launch_compute_images(VkDevice device, const osvgpu_submission_dispatch &plan,
+    uint32_t x, uint32_t y, uint32_t z)
+{
+    const auto &command = *plan.command;
+    const auto *pipeline = command.pipeline;
+    auto &backend = device->transfer->backend;
+    if (!backend.spirv_compute_storage_image || command.dispatch_base[0] ||
+        command.dispatch_base[1] || command.dispatch_base[2])
+        return STATUS_NOT_SUPPORTED;
+    osvgpu_wddm_compute_general launch{};
+    launch.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    launch.version = OSVGPU_WDDM_COMMAND_VERSION;
+    launch.size = sizeof(launch);
+    launch.operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
+    launch.code_bytes = pipeline->program.code_bytes;
+    launch.gprs = pipeline->program.gprs;
+    launch.shared_bytes = pipeline->compute_shared_bytes;
+    launch.barriers = pipeline->compute_barriers;
+    launch.local_bytes = pipeline->program.local_bytes;
+    launch.grid[0] = x;
+    launch.grid[1] = y;
+    launch.grid[2] = z;
+    std::memcpy(launch.local, pipeline->compute_local, sizeof(launch.local));
+    launch.bindings = pipeline->compute_image_count;
+
+    D3DKMT_HANDLE handles[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS + 1] = {
+        pipeline->graphics_storage[0]->allocation,
+    };
+    uint64_t writes = 0;
+    for (uint32_t i = 0; i < launch.bindings; ++i) {
+        const auto image = plan.images[i];
+        const auto access = pipeline->compute_images[i].access;
+        handles[i + 1] = image->storage->allocation;
+        launch.buffer[i] = {0, static_cast<uint32_t>(image->size), access};
+        if (access & OSVGPU_SPIRV_COMPUTE_WRITE) writes |= UINT64_C(1) << (i + 1);
+    }
+
+    const NTSTATUS status = osvgpu_submit_wddm_packet_mask(backend, transfer_calls(), &launch,
+        sizeof(launch), handles, launch.bindings + 1, writes);
+    std::fprintf(stderr, "osvgpu storage image dispatch NTSTATUS=0x%08lx\n",
+        static_cast<unsigned long>(status));
+    return status;
+}
 
 // The limits and zero-grid rule of direct and indirect dispatch.
 static bool compute_grid_within_limits(uint32_t x, uint32_t y, uint32_t z)
@@ -28,6 +115,8 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
         pushed != command.pipeline->push_descriptor_layout)
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    if (command.pipeline->compute_image_count)
+        return plan_compute_images(device, submission, command, set);
     const auto layout = find_pipeline_layout(device, bind->pipeline_layout);
     if (layout->set_layout_count != 1 || layout->push_constant_range_count ||
         set->binding_count != 1 || set->payload_count != 1)
@@ -54,17 +143,19 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
     const bool tiled = command.pipeline->compute_tiled;
     const uint32_t subgroup = tiled ?
         osvgpu_compute_subgroup_bytes(command.pipeline->program.code_bytes) : 0;
+    const bool general = command.pipeline->compute_local[0] != 0;
     if (tiled && !compute_tiles_enabled(device)) return VK_ERROR_INITIALIZATION_FAILED;
     const uint32_t logical[] = {command.dispatch_x, command.dispatch_y, command.dispatch_z};
     if (grid && !compute_grid_enabled(device))
         return VK_ERROR_INITIALIZATION_FAILED;
     const uint32_t storage_offset = grid ? 0 : command.pipeline->compute_storage_offset;
-    const uint32_t store_end = command.deferred ? 0 :
+    const uint32_t store_end = command.deferred || general ? 0 :
         subgroup ? subgroup :
         tiled ? osvgpu_compute_tiled_dispatch_bytes(logical, command.dispatch_base) :
             osvgpu_wddm_compute_required_bytes(storage_offset, logical, grid);
-    if ((!command.deferred && !store_end) ||
-        view.offset % 4 || !range || range < store_end || range > available ||
+
+    if ((!command.deferred && !general && !store_end) ||
+        view.offset % 4 || (general && range % 4) || !range || range < store_end || range > available ||
         range > osvgpu_wddm_max_buffer_bytes)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -73,13 +164,14 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
     const osvgpu_wddm_compute_prepare packet{
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
         static_cast<uint32_t>(tiled ? sizeof(osvgpu_wddm_compute_tile) : sizeof(osvgpu_wddm_compute_prepare)),
-        tiled ? OSVGPU_WDDM_COMMAND_COMPUTE_TILE : OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE,
+        general ? OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL :
+            tiled ? OSVGPU_WDDM_COMMAND_COMPUTE_TILE : OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE,
         command.pipeline->program.code_bytes, command.pipeline->program.gprs,
         storage_offset, store_end, static_cast<uint32_t>(view.offset / 4),
         static_cast<uint32_t>(range / 4), OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
         {logical[0], logical[1], logical[2]}
     };
-    if (!command.deferred && !tiled &&
+    if (!command.deferred && !tiled && !general &&
         osvgpu_validate_wddm_compute_prepare_profile(&packet, sizeof(packet), grid) != OSVGPU_OK)
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkResult pin = pin_submission_buffer(submission, storage);
@@ -87,7 +179,7 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
     auto *plan = static_cast<osvgpu_submission_dispatch *>(
         std::malloc(sizeof(osvgpu_submission_dispatch)));
     if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    *plan = {submission.dispatches, &command, storage, packet};
+    *plan = {submission.dispatches, &command, storage, packet, {}};
     submission.dispatches = plan;
     return VK_SUCCESS;
 }
@@ -120,8 +212,9 @@ static bool copy_compute_store(VkBuffer storage, const osvgpu_wddm_compute_prepa
     auto *application = static_cast<uint8_t *>(storage->memory->backing) +
         static_cast<size_t>(storage->memory_offset + base);
     auto *wddm = static_cast<const uint8_t *>(read_mapping) + static_cast<size_t>(base);
-    if (packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE &&
-        osvgpu_compute_subgroup_bytes(packet.code_bytes)) {
+    if (packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL ||
+        (packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE &&
+            osvgpu_compute_subgroup_bytes(packet.code_bytes))) {
         std::memmove(application, wddm, packet.storage_min_bytes);
     } else if (packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE) {
         const uint32_t zero[] = {0, 0, 0};
@@ -164,6 +257,8 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
     auto *plan = submission.dispatches;
     while (plan && plan->command != &command) plan = plan->next;
     if (!plan) return STATUS_INVALID_PARAMETER;
+    if (command.pipeline->compute_image_count)
+        return launch_compute_images(device, *plan, x, y, z);
     auto packet = plan->packet;
     packet.group_count[0] = x;
     packet.group_count[1] = y;
@@ -174,12 +269,13 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
     if (subgroup && (x != 1 || y != 1 || z != 1 || command.dispatch_base[0] ||
         command.dispatch_base[1] || command.dispatch_base[2]))
         return STATUS_INVALID_PARAMETER;
-    packet.storage_min_bytes = subgroup ? subgroup :
+    const bool general = packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
+    packet.storage_min_bytes = general ? packet.element_count * 4 : subgroup ? subgroup :
         tiled ? osvgpu_compute_tiled_dispatch_bytes(
         packet.group_count, command.dispatch_base) :
         osvgpu_wddm_compute_required_bytes(packet.storage_offset, packet.group_count, grid);
     if (!packet.storage_min_bytes || packet.storage_min_bytes > uint64_t{packet.element_count} * 4 ||
-        (!tiled && osvgpu_validate_wddm_compute_prepare_profile(&packet, sizeof(packet), grid) != OSVGPU_OK))
+        (!tiled && !general && osvgpu_validate_wddm_compute_prepare_profile(&packet, sizeof(packet), grid) != OSVGPU_OK))
         return STATUS_INVALID_PARAMETER;
 
     auto &backend = device->transfer->backend;
@@ -189,7 +285,30 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
         command.pipeline->graphics_storage[0]->allocation, storage->allocation
     };
     NTSTATUS status = STATUS_SUCCESS;
-    if (plan->packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE) {
+    if (general) {
+        const auto *pipeline = command.pipeline;
+        if (!backend.spirv_compute_storage_image || !pipeline->compute_access ||
+            command.dispatch_base[0] || command.dispatch_base[1] || command.dispatch_base[2])
+            return STATUS_NOT_SUPPORTED;
+        osvgpu_wddm_compute_general launch{};
+        launch.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+        launch.version = OSVGPU_WDDM_COMMAND_VERSION;
+        launch.size = sizeof(launch);
+        launch.operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
+        launch.code_bytes = pipeline->program.code_bytes;
+        launch.gprs = pipeline->program.gprs;
+        launch.shared_bytes = pipeline->compute_shared_bytes;
+        launch.barriers = pipeline->compute_barriers;
+        launch.local_bytes = pipeline->program.local_bytes;
+        std::memcpy(launch.grid, packet.group_count, sizeof(launch.grid));
+        std::memcpy(launch.local, pipeline->compute_local, sizeof(launch.local));
+        launch.bindings = 1;
+        launch.buffer[0] = {packet.first_element * 4, packet.storage_min_bytes, pipeline->compute_access};
+        const bool writes = (pipeline->compute_access & OSVGPU_SPIRV_COMPUTE_WRITE) != 0;
+        status = osvgpu_submit_wddm_packet_mask(backend, calls, &launch, sizeof(launch),
+            allocations, 2, writes ? 2u : 0u);
+        if (!writes) return status;
+    } else if (plan->packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE) {
         const uint32_t logical[] = {x, y, z};
         osvgpu_compute_tiles tiles;
         if (osvgpu_compute_tiles_init(&tiles, logical, OSVGPU_COMPUTE_TILE_GROUP_BUDGET) != OSVGPU_OK)

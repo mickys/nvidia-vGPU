@@ -1,0 +1,31 @@
+OpCapability Shader
+OpCapability StorageImageExtendedFormats
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %input DescriptorSet 0
+OpDecorate %input Binding 0
+OpDecorate %output DescriptorSet 0
+OpDecorate %output Binding 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%value = @SCALAR@
+%coords = OpTypeVector %u32 2
+%texel = OpTypeVector %value 4
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%at = OpConstantComposite %coords %one %zero
+%to = OpConstantComposite %coords %zero %one
+%image = OpTypeImage %value 2D 0 0 0 2 @FORMAT@
+%image_ptr = OpTypePointer UniformConstant %image
+%input = OpVariable %image_ptr UniformConstant
+%output = OpVariable %image_ptr UniformConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%src = OpLoad %image %input
+%dst = OpLoad %image %output
+%pixel = OpImageRead %texel %src %at
+OpImageWrite %dst %to %pixel
+OpReturn
+OpFunctionEnd
