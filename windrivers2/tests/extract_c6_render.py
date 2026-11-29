@@ -51,6 +51,21 @@ for name in (
     }.get(name)
     if gate:
         print(f"#if {gate}")
+    if name == "osvgpu_wddm_render_spirv":
+        # Since the sampled path, the render entry allocates its scratch and
+        # calls the worker; both come before it in wddm.c.
+        limit = re.search(r"^#define OSVGPU_WDDM_ALLOCATION_LIST_SIZE [^\n]+$", source, re.M)
+        if not limit:
+            raise SystemExit("missing OSVGPU_WDDM_ALLOCATION_LIST_SIZE")
+        print("#ifndef OSVGPU_WDDM_ALLOCATION_LIST_SIZE")
+        print(limit.group(0))
+        print("#endif")
+        start = source.index("struct osvgpu_wddm_spirv_render_scratch {")
+        print(source[start:source.index("\n};", start) + 3])
+        helper = re.search(r"^static NTSTATUS osvgpu_wddm_render_spirv_with\([^;]+?\n\{", source, re.M)
+        if not helper:
+            raise SystemExit("missing production callback osvgpu_wddm_render_spirv_with")
+        print(source[helper.start():source.index("\n}", helper.end()) + 2])
     print(source[match.start():source.index("\n}", match.end()) + 2])
     if gate:
         print("#endif")
