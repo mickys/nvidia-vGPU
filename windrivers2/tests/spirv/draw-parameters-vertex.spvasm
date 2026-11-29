@@ -1,0 +1,68 @@
+; R, G and B encode BaseVertex, BaseInstance and DrawIndex.
+OpCapability Shader
+OpCapability DrawParameters
+OpExtension "SPV_KHR_shader_draw_parameters"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "copyPosition" %in %vi %bv %bi %di %pos %varying
+OpDecorate %in Location 0
+OpDecorate %vi BuiltIn VertexIndex
+OpDecorate %bv BuiltIn BaseVertex
+OpDecorate %bi BuiltIn BaseInstance
+OpDecorate %di BuiltIn DrawIndex
+OpDecorate %pos BuiltIn Position
+OpDecorate %varying Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%pin = OpTypePointer Input %vec
+%pi = OpTypePointer Input %int
+%pout = OpTypePointer Output %vec
+%in = OpVariable %pin Input
+%vi = OpVariable %pi Input
+%bv = OpVariable %pi Input
+%bi = OpVariable %pi Input
+%di = OpVariable %pi Input
+%pos = OpVariable %pout Output
+%varying = OpVariable %pout Output
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%two = OpConstant %float 2
+%quarter = OpConstant %float 0.25
+%rise = OpConstant %float 0.35
+%fall = OpConstant %float 0.70
+%separation = OpConstant %float 1.0
+%origin = OpConstant %float 0.5
+%eighth = OpConstant %float 0.125
+%main = OpFunction %void None %fn
+%label = OpLabel
+%vertex = OpLoad %int %vi
+%base_vertex = OpLoad %int %bv
+%base_instance = OpLoad %int %bi
+%draw_index = OpLoad %int %di
+%attr = OpLoad %vec %in
+%dx = OpCompositeExtract %float %attr 0
+%v = OpConvertSToF %float %vertex
+%base = OpConvertSToF %float %base_vertex
+%instance = OpConvertSToF %float %base_instance
+%i = OpConvertSToF %float %draw_index
+%u = OpFSub %float %v %two
+%vertex_x = OpFMul %float %u %quarter
+%square = OpFMul %float %u %u
+%down = OpFMul %float %square %fall
+%y = OpFSub %float %rise %down
+%step = OpFMul %float %i %separation
+%center = OpFSub %float %step %origin
+%shifted = OpFAdd %float %center %dx
+%x = OpFAdd %float %shifted %vertex_x
+%position = OpCompositeConstruct %vec %x %y %zero %one
+%positive_base = OpFAdd %float %base %two
+%red = OpFMul %float %positive_base %eighth
+%green = OpFMul %float %instance %quarter
+%blue = OpFMul %float %i %origin
+%color = OpCompositeConstruct %vec %red %green %blue %one
+OpStore %pos %position
+OpStore %varying %color
+OpReturn
+OpFunctionEnd

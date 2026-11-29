@@ -12,6 +12,7 @@ static constexpr uint32_t osvgpu_draw_ext_indirect_count = 1u;
 static constexpr uint32_t osvgpu_draw_ext_multi_draw = 2u;
 static constexpr uint32_t osvgpu_draw_ext_conditional = 4u;
 static constexpr uint32_t osvgpu_draw_ext_indirect_count_amd = 8u;
+static constexpr uint32_t osvgpu_draw_ext_shader_parameters = 16u;
 
 static constexpr uint32_t osvgpu_max_draw_indirect_count = 65535;
 static constexpr uint32_t osvgpu_max_multi_draw_count = 2048;
@@ -21,6 +22,7 @@ static constexpr uint32_t osvgpu_max_multi_draw_count = 2048;
 static constexpr uint32_t osvgpu_draw_feature_multi_draw_indirect = 1u;
 static constexpr uint32_t osvgpu_draw_feature_multi_draw = 2u;
 static constexpr uint32_t osvgpu_draw_feature_conditional = 4u;
+static constexpr uint32_t osvgpu_draw_feature_shader_parameters = 8u;
 
 // VkCommandBuffer_T::conditional while recording.
 enum : uint8_t {
@@ -38,6 +40,8 @@ struct osvgpu_draw_extension {
 };
 
 static constexpr osvgpu_draw_extension osvgpu_draw_extension_table[] = {
+    {VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME, VK_KHR_SHADER_DRAW_PARAMETERS_SPEC_VERSION,
+        osvgpu_draw_ext_shader_parameters},
     {VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME, VK_KHR_DRAW_INDIRECT_COUNT_SPEC_VERSION,
         osvgpu_draw_ext_indirect_count},
     {VK_EXT_MULTI_DRAW_EXTENSION_NAME, VK_EXT_MULTI_DRAW_SPEC_VERSION,
@@ -95,6 +99,11 @@ static bool osvgpu_read_core_features(VkPhysicalDevice physical,
 // structure this function does not handle.
 static bool osvgpu_draw_feature_query(VkPhysicalDevice physical, VkBaseOutStructure *chain)
 {
+    if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES) {
+        auto *out = reinterpret_cast<VkPhysicalDeviceShaderDrawParametersFeatures *>(chain);
+        out->shaderDrawParameters = physical_shader_draw_parameters(physical);
+        return true;
+    }
     if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT) {
         auto *out = reinterpret_cast<VkPhysicalDeviceConditionalRenderingFeaturesEXT *>(chain);
         out->conditionalRendering = osvgpu_draw_capable(physical);
@@ -120,7 +129,8 @@ static bool osvgpu_draw_property_query(VkPhysicalDevice physical, VkBaseOutStruc
 static bool osvgpu_is_draw_feature_struct(VkStructureType type)
 {
     return type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT ||
-        type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT;
+        type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT ||
+        type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
 }
 
 // Reads one of the two feature structures of a vkCreateDevice chain: false for
@@ -128,6 +138,12 @@ static bool osvgpu_is_draw_feature_struct(VkStructureType type)
 // is valid.
 static bool osvgpu_read_draw_features(const VkBaseInStructure &node, uint32_t &requested)
 {
+    if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES) {
+        const auto wanted = reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures &>(
+            node).shaderDrawParameters;
+        if (wanted == VK_TRUE) requested |= osvgpu_draw_feature_shader_parameters;
+        return wanted == VK_FALSE || wanted == VK_TRUE;
+    }
     if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT) {
         const auto &in = reinterpret_cast<
             const VkPhysicalDeviceConditionalRenderingFeaturesEXT &>(node);
@@ -150,9 +166,10 @@ static bool osvgpu_draw_feature_request_valid(uint32_t requested, uint32_t exten
 
 static void osvgpu_fill_draw_features(VkPhysicalDevice physical, void *chain)
 {
-    if (!osvgpu_draw_capable(physical)) return;
+    const bool draw_capable = osvgpu_draw_capable(physical);
     for (auto *item = static_cast<VkBaseOutStructure *>(chain); item; item = item->pNext)
-        osvgpu_draw_feature_query(physical, item);
+        if (draw_capable || item->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES)
+            osvgpu_draw_feature_query(physical, item);
 }
 
 #ifdef _WIN32

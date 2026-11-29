@@ -12,6 +12,7 @@ enum {
     SPV_MAX_WORDS = 4096, SPV_MAX_IDS = 1024, SPV_MAX_ENTRIES = 16,
     SPV_MAX_NAME = 63, SPV_POSITION = 17,
     SPV_VERTEX_INDEX = 18, SPV_INSTANCE_INDEX = 19,
+    SPV_BASE_VERTEX = 20, SPV_BASE_INSTANCE = 21, SPV_DRAW_INDEX = 22,
     SPV_OUTPUT_START = 17, SPV_DRAW_ID_START = 34,
 };
 
@@ -305,6 +306,20 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         preamble += 2;
     }
 #endif
+    bool draw_parameters = false;
+    if (resources && !fragment && !compute && in->dwords - preamble >= 2 &&
+        code[preamble] == ((2u << 16) | SpvOpCapability) &&
+        code[preamble + 1] == SpvCapabilityDrawParameters) {
+        static const char extension[] = "SPV_KHR_shader_draw_parameters";
+        const unsigned words = (sizeof(extension) + 3) / 4;
+        preamble += 2;
+        if (in->dwords - preamble < words + 1 ||
+            code[preamble] != (((words + 1) << 16) | SpvOpExtension) ||
+            memcmp(code + preamble + 1, extension, sizeof(extension)))
+            return OSVGPU_COMPILE_UNSUPPORTED;
+        preamble += words + 1;
+        draw_parameters = true;
+    }
     if (in->dwords - preamble < 3 ||
         code[preamble] != ((3u << 16) | SpvOpMemoryModel) ||
         code[preamble + 1] != SpvAddressingModelLogical ||
@@ -383,6 +398,12 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                     target->decoration = SPV_VERTEX_INDEX;
                 else if (resources && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInInstanceIndex)
                     target->decoration = SPV_INSTANCE_INDEX;
+                else if (draw_parameters && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInBaseVertex)
+                    target->decoration = SPV_BASE_VERTEX;
+                else if (draw_parameters && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInBaseInstance)
+                    target->decoration = SPV_BASE_INSTANCE;
+                else if (draw_parameters && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInDrawIndex)
+                    target->decoration = SPV_DRAW_INDEX;
                 else
                     return OSVGPU_COMPILE_UNSUPPORTED;
             } else {
@@ -663,7 +684,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             if (compute) {
                 REQUIRE(kind == SPV_INPUT && IS(type, SPV_INT_VECTOR));
                 ids[result].slot = decoration - 1;
-            } else if (decoration == SPV_VERTEX_INDEX || decoration == SPV_INSTANCE_INDEX) {
+            } else if (decoration >= SPV_VERTEX_INDEX && decoration <= SPV_DRAW_INDEX) {
                 if (fragment || kind != SPV_INPUT || !IS(type, SPV_INT))
                     return OSVGPU_COMPILE_UNSUPPORTED;
                 ids[result].slot = SPV_DRAW_ID_START + decoration - SPV_VERTEX_INDEX;

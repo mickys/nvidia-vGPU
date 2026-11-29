@@ -267,6 +267,9 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
         if ((!vertex && stage.stage != VK_SHADER_STAGE_FRAGMENT_BIT) || !module ||
             !skip_create_info_chain(stage.pNext) || stage.flags || stage.pSpecializationInfo || !stage.pName)
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (module->declares_draw_parameters &&
+            !(device->draw_features & osvgpu_draw_feature_shader_parameters))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         const size_t name_bytes = std::strlen(stage.pName);
         if (!name_bytes || name_bytes > 255 || module->code_size / 4 > UINT32_MAX)
             return VK_ERROR_INVALID_SHADER_NV;
@@ -298,7 +301,9 @@ static VkResult create_discard_pipeline(VkDevice device, VkPipelineCache cache,
     const uint32_t subpass_count = discard_pass ? discard_pass->subpass_count : 0;
     const bool objects = graphics_color_subpass(device, discard_pass, info.subpass) &&
         layout && module && (!cache || find_pipeline_cache(device, cache));
-    const bool valid_shader = objects && name_bytes && name_bytes <= UINT32_MAX &&
+    const bool enabled = objects && (!module->declares_draw_parameters ||
+        (device->draw_features & osvgpu_draw_feature_shader_parameters));
+    const bool valid_shader = enabled && name_bytes && name_bytes <= UINT32_MAX &&
         module->code_size / 4 <= UINT32_MAX;
     if (valid_shader) {
         const osvgpu_spirv_request request{sizeof(osvgpu_spirv_request), OSVGPU_SPIRV_ABI,
@@ -307,7 +312,7 @@ static VkResult create_discard_pipeline(VkDevice device, VkPipelineCache cache,
         identify_discard_pipeline(*layout, request, fixed, identifier);
     }
     ReleaseSRWLockShared(&device->sync_lock);
-    if (!objects) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!enabled) return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!valid_shader) return VK_ERROR_INVALID_SHADER_NV;
     auto effective = effective_pipeline_cache_allocator(device, allocator);
     auto *pipeline = allocate_vulkan_object<VkPipeline_T>(effective.pfnAllocation ? &effective : nullptr,
@@ -499,7 +504,9 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             for (uint32_t stage = 0; compile_status == 0 && stage < 2; ++stage) {
                 const auto &resources = *stages[stage];
                 const auto flag = stage ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-                if (!input_attachment_draw_supported(input != nullptr, false, resources.draw_ids, 0) ||
+                if (((resources.draw_ids & OSVGPU_SPIRV_DRAW_PARAMETERS) &&
+                        !(device->draw_features & osvgpu_draw_feature_shader_parameters)) ||
+                    !input_attachment_draw_supported(input != nullptr, false, resources.draw_ids, 0) ||
                     (resources.draw_ids && (!instancing || stage != 0)) ||
                     (stage == 0 && (resource_pipeline || resources.draw_ids) &&
                         (resources.inputs[0].components != 4 ||

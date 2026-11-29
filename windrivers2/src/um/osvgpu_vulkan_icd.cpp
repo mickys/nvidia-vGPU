@@ -460,7 +460,7 @@ struct VkRecordedCommand {
     bool draw_layout_transition;
     VkImageLayout draw_old_layout, draw_new_layout;
     osvgpu_spirv_draw draw_state;
-    uint32_t draw_instances, draw_first_instance;
+    uint32_t draw_instances, draw_first_instance, draw_ordinal;
     uint32_t draw_depth_compare; // Zero selects the color-only packet.
     bool draw_depth_write;
     osvgpu_spirv_depth_bias draw_depth_bias; // All zero: no offset.
@@ -790,6 +790,7 @@ struct VkShaderModule_T {
     VkAllocationCallbacks allocator;
     uint32_t *code;
     size_t code_size;
+    bool declares_draw_parameters;
 };
 struct VkPipeline_T {
     VkDevice_T *owner;
@@ -3697,7 +3698,7 @@ static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
-    bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false);
+    bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
@@ -3939,7 +3940,7 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
-    bool d16_readback, bool *grid, uint32_t required_features2, bool instancing)
+    bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters)
 {
     if (grid) *grid = false;
     if (!owns_physical(physical)) return 0;
@@ -3973,6 +3974,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         (!d16_readback || (info.reserved & OSVGPU_UMD_FEATURE2_D16_READBACK)) &&
         (!uniform || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM)) &&
         (!instancing || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING)) &&
+        (!draw_parameters || ((info.reserved & OSVGPU_UMD_FEATURE2_SHADER_DRAW_PARAMETERS) &&
+            (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING))) &&
         (!raster || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE)) &&
         (!output || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE)) &&
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
@@ -3995,6 +3998,12 @@ static bool physical_instancing_enabled(VkPhysicalDevice physical)
 static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, bool extended, bool attachment_work, bool uniform, bool raster, bool output)
 {
     return (physical_shader_queue_flags(physical, indexed, extended, attachment_work, uniform, raster, output) & VK_QUEUE_GRAPHICS_BIT) != 0;
+}
+
+static bool physical_shader_draw_parameters(VkPhysicalDevice physical)
+{
+    return (physical_shader_queue_flags(physical, true, true, true, false, false, false,
+        true, false, nullptr, 0, true, true) & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
 #include "vulkan/draw_extensions.inc"
@@ -4356,6 +4365,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     }
     if (osvgpu_draw_capable(physical))
         for (const auto &extension : osvgpu_draw_extension_table) {
+            if (extension.bit == osvgpu_draw_ext_shader_parameters &&
+                !physical_shader_draw_parameters(physical)) continue;
             VkExtensionProperties entry{};
             std::strcpy(entry.extensionName, extension.name);
             entry.specVersion = extension.spec_version;
@@ -5442,6 +5453,18 @@ fail:
 }
 #endif
 
+static bool spirv_declares_draw_parameters(const uint32_t *words, size_t count)
+{
+    constexpr uint32_t spirv_magic = 0x07230203;
+    constexpr uint32_t op_capability = (2u << 16) | 17u;
+    constexpr uint32_t draw_parameters = 4427;
+    if (count < 5 || words[0] != spirv_magic) return false;
+    // SPIR-V capabilities are contiguous and precede all other instructions.
+    for (size_t at = 5; count - at >= 2 && words[at] == op_capability; at += 2)
+        if (words[at + 1] == draw_parameters) return true;
+    return false;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice device,
     const VkShaderModuleCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkShaderModule *out)
@@ -5475,6 +5498,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice device,
     module->owner = device;
     module->code = static_cast<uint32_t *>(code);
     module->code_size = info->codeSize;
+    module->declares_draw_parameters = spirv_declares_draw_parameters(module->code,
+        module->code_size / sizeof(uint32_t));
     module->allocator_explicit = allocator != nullptr;
     if (effective_allocator) module->allocator = *effective_allocator;
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -13728,6 +13753,7 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
                 command->draw_indices ? static_cast<uint32_t>(command->draw_index.vertex_offset)
                     : command->draw_state.first_vertex,
                 command->draw_first_instance,
+                command->draw_ordinal,
             };
             std::memcpy(uniform->draw_id_backing, ids, sizeof(ids));
             MemoryBarrier();
@@ -15931,7 +15957,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             continue;
         }
         if (const auto *draw = osvgpu_find_draw_extension(extension)) {
-            if (!osvgpu_draw_capable(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            if (!osvgpu_draw_capable(physical) ||
+                (draw->bit == osvgpu_draw_ext_shader_parameters &&
+                    !physical_shader_draw_parameters(physical)))
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
             if (draw_extensions & draw->bit) return VK_ERROR_INITIALIZATION_FAILED;
             draw_extensions |= draw->bit;
             continue;
@@ -16097,6 +16126,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         osvgpu_icd_debug("create_device: unsupported pEnabledFeatures", 0);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if ((draw_requested & osvgpu_draw_feature_shader_parameters) &&
+        (!physical_shader_draw_parameters(physical) ||
+            (!(draw_extensions & osvgpu_draw_ext_shader_parameters) &&
+                (physical->instance->api_version < VK_API_VERSION_1_1 ||
+                    osvgpu_device_api_version < VK_API_VERSION_1_1))))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (draw_extensions & osvgpu_draw_ext_shader_parameters)
+        draw_requested |= osvgpu_draw_feature_shader_parameters;
     if (!osvgpu_draw_feature_request_valid(draw_requested, draw_extensions))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (allocator && (!allocator->pfnAllocation || !allocator->pfnFree))

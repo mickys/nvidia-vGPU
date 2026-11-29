@@ -485,13 +485,21 @@ static bool osvgpu_lower_spirv_draw_ids(nir_builder *b, nir_intrinsic_instr *loa
 {
     const struct osvgpu_spirv_resources *resources = data;
     const bool vertex = load->intrinsic == nir_intrinsic_load_vertex_id;
-    if (vertex ? !(resources->draw_ids & OSVGPU_SPIRV_VERTEX_INDEX) :
-        load->intrinsic != nir_intrinsic_load_base_instance)
-        return false;
+    uint32_t offset;
+    switch (load->intrinsic) {
+    case nir_intrinsic_load_vertex_id:
+        if (!(resources->draw_ids & OSVGPU_SPIRV_VERTEX_INDEX)) return false;
+        offset = 0;
+        break;
+    case nir_intrinsic_load_first_vertex: offset = 0; break;
+    case nir_intrinsic_load_base_instance: offset = 4; break;
+    case nir_intrinsic_load_draw_id: offset = 8; break;
+    default: return false;
+    }
 
     b->cursor = nir_before_instr(&load->instr);
     nir_def *value = nir_ldc_nv(b, 1, 32, nir_imm_int(b, OSVGPU_SPIRV_DRAW_CBUF),
-        nir_imm_int(b, vertex ? 0 : 4), .align_mul = 4, .align_offset = 0);
+        nir_imm_int(b, offset), .align_mul = 4, .align_offset = 0);
     if (vertex)
         value = nir_iadd(b, nir_load_vertex_id(b), value);
     nir_def_rewrite_uses(&load->def, value);

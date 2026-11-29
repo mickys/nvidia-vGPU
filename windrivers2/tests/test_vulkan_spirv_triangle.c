@@ -150,6 +150,25 @@ static void compute_vertex_barrier(VkCommandBuffer command, VkBuffer vertex,
         0, 0, NULL, 1, &barrier, 0, NULL);
 }
 
+static int has_extension(VkPhysicalDevice physical, const char *name)
+{
+    uint32_t count = 0;
+    VkResult status = physical ?
+        vkEnumerateDeviceExtensionProperties(physical, NULL, &count, NULL) :
+        vkEnumerateInstanceExtensionProperties(NULL, &count, NULL);
+    CHECK(status == VK_SUCCESS && count);
+    VkExtensionProperties *items = calloc(count, sizeof(*items));
+    CHECK(items);
+    status = physical ? vkEnumerateDeviceExtensionProperties(physical, NULL, &count, items) :
+        vkEnumerateInstanceExtensionProperties(NULL, &count, items);
+    CHECK(status == VK_SUCCESS);
+    int found = 0;
+    for (uint32_t i = 0; i < count; ++i)
+        found |= !strcmp(name, items[i].extensionName);
+    free(items);
+    return found;
+}
+
 int main(int argc, char **argv)
 {
     const VkBool32 compute_first = argc == 2 && !strcmp(argv[1], "--compute-first");
@@ -159,6 +178,11 @@ int main(int argc, char **argv)
     CHECK(argc <= 2);
     const uint32_t first_instance = argc == 2 && !strcmp(argv[1], "indexed16-first-instance");
     const char *mode = argc == 2 ? argv[1] : "dynamic";
+    const int draw_parameters = !strncmp(mode, "draw-parameters-", 16);
+    const int parameter_multi = draw_parameters && strstr(mode, "-multi") != NULL;
+    const int parameter_indirect = draw_parameters && strstr(mode, "-indirect") != NULL;
+    const int parameter_indexed = draw_parameters && strstr(mode, "-indexed") != NULL;
+    const uint32_t parameter_draw_count = parameter_multi || parameter_indirect ? 2 : 1;
     const int ids_high = !strcmp(mode, "instances-high");
     const int ids_reference = !strcmp(mode, "instances-high-reference");
     const int ids_only = ids_high || ids_reference;
@@ -166,13 +190,13 @@ int main(int argc, char **argv)
     const int depth_instancing = !strncmp(mode, "instances-depth", 15);
     const int depth_instance_read_only = !strcmp(mode, "instances-depth-read-only");
     const int depth_indexed_indirect = !strcmp(mode, "instances-depth-indexed-indirect");
-    const int instance_indexed = !strcmp(mode, "instances-indexed") ||
+    const int instance_indexed = parameter_indexed || !strcmp(mode, "instances-indexed") ||
         !strcmp(mode, "instances-indexed-indirect") || depth_indexed_indirect ||
         !strcmp(mode, "instances-depth-indexed");
-    const int instance_indirect = !strcmp(mode, "instances-indirect") ||
+    const int instance_indirect = parameter_indirect || !strcmp(mode, "instances-indirect") ||
         !strcmp(mode, "instances-indexed-indirect") || depth_indexed_indirect ||
         !strcmp(mode, "instances-depth-indirect");
-    const int instancing = !strncmp(mode, "instances-", 10);
+    const int instancing = draw_parameters || !strncmp(mode, "instances-", 10);
     const uint32_t base_instance = ids_high ? (1u << 27) : instance_zero ? 0 : 1;
     const int indexed16 = instance_indexed || first_instance || (argc == 2 && !strcmp(argv[1], "indexed16"));
     const int shared_index = argc == 2 && !strcmp(argv[1], "shared-index");
@@ -266,10 +290,17 @@ int main(int argc, char **argv)
         memcpy(&test_driver.pfnGetInstanceProcAddr, &entry, sizeof(entry));
         printf("test ICD %s\n", test_icd);
     }
+    const char *properties_extension = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    if (parameter_multi) CHECK(has_extension(VK_NULL_HANDLE, properties_extension));
+    const char *instance_extensions[2];
+    uint32_t instance_extension_count = 0;
+    if (test_icd) instance_extensions[instance_extension_count++] = test_extension;
+    if (parameter_multi) instance_extensions[instance_extension_count++] = properties_extension;
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pNext = test_icd ? &test_drivers : NULL,
-        .enabledExtensionCount = test_icd ? 1 : 0, .ppEnabledExtensionNames = &test_extension,
+        .enabledExtensionCount = instance_extension_count,
+        .ppEnabledExtensionNames = instance_extensions,
         .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .apiVersion = VK_API_VERSION_1_0}}, NULL, &instance));
     VkPhysicalDevice physical;
@@ -310,8 +341,8 @@ int main(int argc, char **argv)
         limits->maxMemoryAllocationCount);
     if (instance_indirect) {
         printf("Indirect draws required=%u supported=%u\n",
-            (uint32_t)1, limits->maxDrawIndirectCount);
-        CHECK(limits->maxDrawIndirectCount >= 1);
+            (uint32_t)parameter_draw_count, limits->maxDrawIndirectCount);
+        CHECK(limits->maxDrawIndirectCount >= parameter_draw_count);
     }
     CHECK(limits->maxMemoryAllocationCount >= scene_allocations && limits->minMemoryMapAlignment == 64 &&
         limits->bufferImageGranularity == 1 && limits->nonCoherentAtomSize == 1 &&
@@ -354,18 +385,51 @@ int main(int argc, char **argv)
     CHECK(!mixed_compute || (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT));
     free(queues);
     const float priority = 1;
-    const VkPhysicalDeviceFeatures enabled = {.drawIndirectFirstInstance = instance_indirect};
+    const VkPhysicalDeviceFeatures enabled = {
+        .drawIndirectFirstInstance = instance_indirect, .multiDrawIndirect = parameter_indirect};
+    VkPhysicalDeviceMultiDrawFeaturesEXT multi_feature = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT};
+    const char *parameter_extensions[] = {VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME,
+        VK_EXT_MULTI_DRAW_EXTENSION_NAME};
+    if (draw_parameters) {
+        CHECK(device_info.apiVersion == VK_API_VERSION_1_0);
+        CHECK(has_extension(physical, parameter_extensions[0]));
+        CHECK(!parameter_multi || has_extension(physical, parameter_extensions[1]));
+        CHECK(limits->maxViewportDimensions[0] >= 24 && limits->maxViewportDimensions[1] >= 16);
+        CHECK(!parameter_indexed || limits->maxDrawIndexedIndexValue >= 4);
+        if (parameter_multi) {
+            PFN_vkGetPhysicalDeviceFeatures2KHR features2 = (PFN_vkGetPhysicalDeviceFeatures2KHR)
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR");
+            CHECK(features2);
+            VkPhysicalDeviceFeatures2 features = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                .pNext = &multi_feature};
+            features2(physical, &features);
+            CHECK(multi_feature.multiDraw);
+            PFN_vkGetPhysicalDeviceProperties2KHR properties2 = (PFN_vkGetPhysicalDeviceProperties2KHR)
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR");
+            CHECK(properties2);
+            VkPhysicalDeviceMultiDrawPropertiesEXT multi_limits = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = &multi_limits};
+            properties2(physical, &properties);
+            CHECK(multi_limits.maxMultiDrawCount >= parameter_draw_count);
+        }
+    }
     if (instance_indirect) {
         VkPhysicalDeviceFeatures supported;
         vkGetPhysicalDeviceFeatures(physical, &supported);
         CHECK(supported.drawIndirectFirstInstance);
+        CHECK(!parameter_indirect || supported.multiDrawIndirect);
     }
     VkDevice device;
     VK(vkCreateDevice(physical, &(VkDeviceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pEnabledFeatures = instance_indirect ? &enabled : NULL,
-        .enabledExtensionCount = template_uniform,
-        .ppEnabledExtensionNames = template_uniform ?
+        .pNext = parameter_multi ? &multi_feature : NULL,
+        .enabledExtensionCount = draw_parameters ? (unsigned)(1 + parameter_multi) : (unsigned)template_uniform,
+        .ppEnabledExtensionNames = draw_parameters ? parameter_extensions : template_uniform ?
             (const char *const[]){VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME} : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -512,7 +576,8 @@ int main(int argc, char **argv)
     const float instance_data[][4] = {{0.60f, 0.75f, 0.50f, 1},
         {depth_instancing ? 0 : -0.08f, 0.50f, 0.25f, 1},
         {depth_instancing ? 0 : 0.16f, 0.25f, 0.75f, 1}};
-    if (ids_only) {
+    if (draw_parameters) memset(vertex_data, 0, sizeof(vertices));
+    else if (ids_only) {
         for (unsigned i = 1; i <= 3; ++i)
             memcpy((float *)vertex_data + 4 * i, instance_data[0], sizeof(instance_data[0]));
     } else if (instancing) memcpy(vertex_data, instance_data, sizeof(instance_data));
@@ -544,9 +609,12 @@ int main(int argc, char **argv)
     VkBuffer indirect = VK_NULL_HANDLE;
     VkDeviceMemory indirect_memory = VK_NULL_HANDLE;
     if (instance_indirect) {
-        const VkDrawIndirectCommand ordinary = {3, 2, 1, base_instance};
-        const VkDrawIndexedIndirectCommand indexed_args = {3, 2, 1, -1, base_instance};
-        const size_t bytes = indexed ? sizeof(indexed_args) : sizeof(ordinary);
+        const VkDrawIndirectCommand ordinary[] = {
+            {3, parameter_indirect ? 1u : 2u, 1, base_instance}, {3, 1, 1, 2}};
+        const VkDrawIndexedIndirectCommand indexed_args[] = {
+            {3, parameter_indirect ? 1u : 2u, 1, -1, base_instance}, {3, 1, 1, -1, 2}};
+        const size_t bytes = parameter_draw_count *
+            (indexed ? sizeof(indexed_args[0]) : sizeof(ordinary[0]));
         VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = bytes, .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT}, NULL, &indirect));
         vkGetBufferMemoryRequirements(device, indirect, &req);
@@ -675,7 +743,7 @@ int main(int argc, char **argv)
                 .pBufferInfo = &descriptor}, 0, NULL);
         }
     }
-    VkShaderModule vs = shader(device, depth_instancing ? "instance-depth-vertex.spv" : ids_high ? "instance-vertex-high.spv" :
+    VkShaderModule vs = shader(device, draw_parameters ? "draw-parameters-vertex.spv" : depth_instancing ? "instance-depth-vertex.spv" : ids_high ? "instance-vertex-high.spv" :
         instancing ? "instance-vertex.spv" : (dual_push || mixed_push) ? "push-constant-vertex.spv" :
         vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
     VkShaderModule fs = shader(device, depth_uniform || mixed_push ? "uniform-combine.spv" :
@@ -854,9 +922,15 @@ int main(int argc, char **argv)
             instance_indirect, shared_index);
         bind_index(cmd, index, index_offset, indexed16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (instance_indexed) {
-            if (instance_indirect)
-                vkCmdDrawIndexedIndirect(cmd, indirect, 0, 1, sizeof(VkDrawIndexedIndirectCommand));
-            else draw_indexed(cmd, 3, 2, 1, base, base_instance);
+            if (parameter_multi) {
+                PFN_vkCmdDrawMultiIndexedEXT draw_multi_indexed = (PFN_vkCmdDrawMultiIndexedEXT)
+                    vkGetDeviceProcAddr(device, "vkCmdDrawMultiIndexedEXT");
+                CHECK(draw_multi_indexed);
+                const VkMultiDrawIndexedInfoEXT draws[] = {{1, 3, -1}, {1, 3, -1}};
+                draw_multi_indexed(cmd, 2, draws, 1, base_instance, sizeof(draws[0]), NULL);
+            } else if (instance_indirect)
+                vkCmdDrawIndexedIndirect(cmd, indirect, 0, parameter_draw_count, sizeof(VkDrawIndexedIndirectCommand));
+            else draw_indexed(cmd, 3, draw_parameters ? 1 : 2, 1, base, base_instance);
         } else {
             draw_indexed(cmd, 6, 1, 1, base, first_instance);
             draw_indexed(cmd, 6, 0, 1, base, 0);
@@ -864,8 +938,15 @@ int main(int argc, char **argv)
     } else if (instancing) {
         printf("draw vertexCount=3 instanceCount=2 firstVertex=1 firstInstance=%u indirect=%d\n",
             base_instance, instance_indirect);
-        if (instance_indirect) vkCmdDrawIndirect(cmd, indirect, 0, 1, sizeof(VkDrawIndirectCommand));
-        else vkCmdDraw(cmd, 3, 2, 1, base_instance);
+        if (parameter_multi) {
+            PFN_vkCmdDrawMultiEXT draw_multi = (PFN_vkCmdDrawMultiEXT)
+                vkGetDeviceProcAddr(device, "vkCmdDrawMultiEXT");
+            CHECK(draw_multi);
+            const VkMultiDrawInfoEXT draws[] = {{1, 3}, {1, 3}};
+            draw_multi(cmd, 2, draws, 1, base_instance, sizeof(draws[0]));
+        } else if (instance_indirect)
+            vkCmdDrawIndirect(cmd, indirect, 0, parameter_draw_count, sizeof(VkDrawIndirectCommand));
+        else vkCmdDraw(cmd, 3, draw_parameters ? 1 : 2, 1, base_instance);
     } else if (push_constants) {
         CHECK(vkGetInstanceProcAddr(instance, "vkCmdPushConstants"));
         PFN_vkCmdPushConstants push = (PFN_vkCmdPushConstants)
@@ -1035,6 +1116,28 @@ int main(int argc, char **argv)
             CHECK(copied[6] == query_sentinel);
             vkDestroyQueryPool(device, occlusion_pool, NULL);
             puts("PASS exact occlusion counts and availability");
+        } else if (draw_parameters) {
+            const unsigned char background[] = {255,0,255,255};
+            const unsigned char first[] = {indexed ? 32 : 96,64,0,255};
+            const unsigned char second[] = {indexed ? 32 : 96,parameter_indirect ? 127 : 64,127,255};
+            unsigned covered = 0;
+            for (unsigned y = 0; y < height; ++y) {
+                for (unsigned x = 0; x < width; ++x) {
+                    const unsigned char *expected = background;
+                    if (y >= 8 && y < 14) {
+                        const double half_width = 3.0 * (13.8 - (y + 0.5)) / 5.6;
+                        if (fabs((x + 0.5) - 8.0) < half_width) expected = first;
+                        if (parameter_draw_count == 2 && fabs((x + 0.5) - 20.0) < half_width)
+                            expected = second;
+                    }
+                    const unsigned char *actual = (const unsigned char *)mapped + 4 * (y * width + x);
+                    if (!pixel_matches(actual, expected, expected != background))
+                        pixel(mapped, x, y, expected, expected != background);
+                    covered += expected != background;
+                }
+            }
+            CHECK(covered == 18 * parameter_draw_count);
+            printf("PASS %s all %u pixels (%u covered)\n", mode, width * height, covered);
         } else if (depth_instancing) {
             const unsigned char near_color[4] = {64,127,64,255};
             const unsigned char far_color[4] = {127,64,191,255};

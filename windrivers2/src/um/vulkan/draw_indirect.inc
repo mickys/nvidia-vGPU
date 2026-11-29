@@ -202,6 +202,7 @@ static NTSTATUS execute_indirect_draw(VkDevice device, osvgpu_submission &submis
         draw.draw_state.vertex_count = count;
         draw.draw_state.first_vertex = first;
         draw.draw_instances = instances;
+        draw.draw_ordinal = i;
         draw.draw_first_instance = read_buffer_word(deferred.arguments, at + (indexed ? 16 : 12));
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
         if (!input_attachment_draw_supported(record->pipeline->input_attachment, false, 0,
@@ -254,18 +255,20 @@ static void record_multi_draw(VkCommandBuffer buffer, bool indexed, uint32_t dra
         // stride is any value.
         const unsigned char *bytes = static_cast<const unsigned char *>(draws) +
             static_cast<size_t>(stride) * i;
+        VkRecordedCommand *record;
         if (indexed) {
             VkMultiDrawIndexedInfoEXT info;
             std::memcpy(&info, bytes, sizeof(info));
-            record_graphics_draw(buffer, info.indexCount, instances, info.firstIndex,
+            record = record_graphics_draw(buffer, info.indexCount, instances, info.firstIndex,
                 first_instance, buffer->graphics_indices,
                 vertex_offset ? *vertex_offset : info.vertexOffset);
         } else {
             VkMultiDrawInfoEXT info;
             std::memcpy(&info, bytes, sizeof(info));
-            record_graphics_draw(buffer, info.vertexCount, instances, info.firstVertex,
+            record = record_graphics_draw(buffer, info.vertexCount, instances, info.firstVertex,
                 first_instance, VK_NULL_HANDLE, 0);
         }
+        if (record) record->draw_ordinal = i;
     }
 }
 
