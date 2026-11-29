@@ -164,6 +164,7 @@ OSVGPU_INTERNAL_SUBGROUP_BASIC ?= 0
 OSVGPU_INTERNAL_PROCESS_COMPUTE ?= 0
 # Cull, front face and triangle topology packet; needs both switches above/below.
 OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
+OSVGPU_INTERNAL_POINT_LIST ?= 0
 # Primitive restart, polygon mode and colour blend packet; needs the raster one.
 OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE ?= 0
 OSVGPU_INTERNAL_SPIRV_UINT8_INDEX ?= 0
@@ -235,6 +236,10 @@ override UMD_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_D3D10_1
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
+
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_POINT_LIST
+
+VULKAN_ICD_POINT_FLAGS += -DOSVGPU_INTERNAL_POINT_LIST=$(OSVGPU_INTERNAL_POINT_LIST)
 
 override feature_defines = $(foreach flag,$(1),-D$(flag)=$(strip $($(flag))))
 override feature_values = $(foreach flag,$(1),$(call release_shell_quote,$(flag)=$(strip $($(flag)))))
@@ -1003,6 +1008,7 @@ $(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulka
 	  $(VULKAN_ICD_TRIAL_FLAGS) \
 	  $(VULKAN_ICD_SUBGROUP_FLAGS) \
 	  $(VULKAN_ICD_PRESENT_FLAGS) \
+	  $(VULKAN_ICD_POINT_FLAGS) \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid $(VULKAN_ICD_PRESENT_LIBS)
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json

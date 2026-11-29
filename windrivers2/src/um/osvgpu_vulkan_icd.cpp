@@ -4014,6 +4014,8 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.maxColorAttachments = 1;
             limits.discreteQueuePriorities = 1;
             limits.lineWidthRange[0] = limits.lineWidthRange[1] = 1.0f;
+            if (OSVGPU_INTERNAL_POINT_LIST && physical_raster_enabled(physical))
+                limits.pointSizeRange[0] = limits.pointSizeRange[1] = 1.0f;
             limits.optimalBufferCopyOffsetAlignment = 4;
             limits.optimalBufferCopyRowPitchAlignment = 4;
         }

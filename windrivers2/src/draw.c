@@ -615,6 +615,10 @@ static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
         v[0]|=(1u<<16)|(2u<<11)|(1u<<1);
     else
         v[0]|=zero_to_one|(3u<<11)|(2u<<1);
+#if OSVGPU_INTERNAL_POINT_LIST
+    if (vulkan && d->topology == 1)
+        v[0] |= 1u << 10; /* LINE_POINT_CULL_GUARDBAND_SCALE_1 */
+#endif
     vertex_method(push,&n,0x193c,v,1);
     v[0]=0;vertex_method(push,&n,0x1004,v,1);
     v[1]=0;vertex_method(push,&n,0x0df8,v,2); /* window offsets */
@@ -1234,7 +1238,8 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         if ((raster->flags & ~OSVGPU_SPIRV_RASTER_FLAGS_MASK) || raster->reserved ||
             (raster->flags & (OSVGPU_SPIRV_RASTER_CULL_FRONT | OSVGPU_SPIRV_RASTER_CULL_BACK)) ==
                 (OSVGPU_SPIRV_RASTER_CULL_FRONT | OSVGPU_SPIRV_RASTER_CULL_BACK) ||
-            raster->topology > OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_FAN ||
+            raster->topology > (OSVGPU_INTERNAL_POINT_LIST ? OSVGPU_SPIRV_TOPOLOGY_POINT_LIST :
+                OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_FAN) ||
             !draw.buffer_count || raster->vertex_offset % 4 ||
             raster->vertex_offset >= alloc[3].width)
             return OSVGPU_DRAW_INVALID;
@@ -1246,6 +1251,8 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         if (raster->topology != OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_LIST) draw.topology = 5;
         if (raster->topology == OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_FAN)
             vulkan.hw_primitive = 6; /* C997 TRIANGLE_FAN */
+        if (raster->topology == OSVGPU_SPIRV_TOPOLOGY_POINT_LIST)
+            draw.topology = 1; /* C997 POINTS, from the shared draw topology. */
         draw.buffers[0].offset = raster->vertex_offset;
     }
     if (output) {

@@ -228,6 +228,10 @@ struct osvgpu_wddm_spirv_depth_clear_rect {
 #define OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_LIST 0u
 #define OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_STRIP 1u
 #define OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_FAN 2u
+#define OSVGPU_SPIRV_TOPOLOGY_POINT_LIST 3u
+#ifndef OSVGPU_INTERNAL_POINT_LIST
+#define OSVGPU_INTERNAL_POINT_LIST 0
+#endif
 struct osvgpu_spirv_raster_state {
     uint32_t flags, topology;
     uint32_t vertex_offset; /* Bytes into the vertex allocation, 4-aligned. */

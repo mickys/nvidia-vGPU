@@ -155,6 +155,7 @@ struct description {
     bool no_output_state = false; // Null viewport, multisample and blend state.
     bool null_attachments = false;
     float line_width = 1;
+    VkViewport viewport = full_viewport;
     bool depth_bias = false, logic_op = false;
 };
 
@@ -183,7 +184,7 @@ static VkResult make_output_pipeline(const description &state, VkPipeline &pipel
     assembly.primitiveRestartEnable = state.restart;
     VkPipelineViewportStateCreateInfo views{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     views.viewportCount = views.scissorCount = 1;
-    views.pViewports = &full_viewport;
+    views.pViewports = &state.viewport;
     views.pScissors = &full_scissor;
     for (VkDynamicState item : state.dynamic) {
         if (item == VK_DYNAMIC_STATE_VIEWPORT) views.pViewports = nullptr;
@@ -2257,6 +2258,117 @@ static void core_dynamic_suite()
 }
 #endif
 
+#ifndef OSVGPU_WDDM_FIXTURE
+static void point_clipping_suite()
+{
+    const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        gipa(instance, "vkGetPhysicalDeviceProperties2"));
+    NEED(properties2);
+    VkPhysicalDevicePointClippingProperties clipping{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    properties.pNext = &clipping;
+    properties2(physical, &properties);
+    NEED(properties.properties.apiVersion >= VK_API_VERSION_1_1);
+    NEED(clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES);
+    const auto &limits = properties.properties.limits;
+    NEED(limits.pointSizeRange[0] <= 1 && limits.pointSizeRange[1] >= 1);
+    std::printf("POINT_PROFILE clipping=%u size=%g..%g\n",
+        clipping.pointClippingBehavior, limits.pointSizeRange[0], limits.pointSizeRange[1]);
+    NEED(limits.maxMemoryAllocationCount >= 5 && limits.maxFramebufferWidth >= extent &&
+        limits.maxFramebufferHeight >= extent && limits.maxFramebufferLayers >= 1 &&
+        limits.maxColorAttachments >= 1 && limits.maxViewports >= 1 &&
+        limits.maxImageDimension2D >= extent && limits.maxImageArrayLayers >= 1 &&
+        limits.maxViewportDimensions[0] >= 32 && limits.maxViewportDimensions[1] >= 32 &&
+        limits.viewportBoundsRange[0] <= 16 && limits.viewportBoundsRange[1] >= 48 &&
+        limits.maxVertexInputBindings >= 1 && limits.maxVertexInputAttributes >= 1 &&
+        limits.maxVertexInputBindingStride >= 16 && limits.maxVertexOutputComponents >= 4 &&
+        limits.maxFragmentOutputAttachments >= 1 && limits.maxFragmentCombinedOutputResources >= 1 &&
+        (limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT));
+    uint32_t count = 1;
+    VkQueueFamilyProperties family{};
+    p_vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, &family);
+    NEED(count == 1 && family.queueCount >= 1 && (family.queueFlags & VK_QUEUE_GRAPHICS_BIT));
+    VkFormatProperties format{};
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    const auto required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    NEED((format.linearTilingFeatures & required) == required);
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format);
+    NEED(format.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+    const auto image_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    NEED(image_properties);
+    VkImageFormatProperties image_limits{};
+    NEED(image_properties(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &image_limits) == VK_SUCCESS);
+    NEED(image_limits.maxExtent.width >= extent && image_limits.maxExtent.height >= extent &&
+        image_limits.maxMipLevels >= 1 && image_limits.maxArrayLayers >= 1 &&
+        (image_limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
+        image_limits.maxResourceSize >= extent * extent * 4);
+
+    device_request request;
+    request.eds1 = request.eds2 = request.eds3 = request.fill = false;
+    NEED(make_output_device(request) == VK_SUCCESS);
+    load_device_functions();
+    create_resources();
+    p_vkDestroyShaderModule(device, vertex_shader, nullptr);
+    vertex_shader = load_shader("point-clipping-vertex.spv");
+    constant_shader = load_shader("constant-color.spv");
+    // Each outside XY center is a quarter pixel past the inset viewport.
+    // The one-pixel square straddles the clip plane and can cover a pixel
+    // in the surrounding framebuffer if the center is not clipped.
+    const struct specimen { float x, y, z; bool visible; } points[] = {
+        {16.25f, 20.5f, .5f, true}, {15.75f, 21.5f, .5f, false},
+        {47.75f, 24.5f, .5f, true}, {48.25f, 25.5f, .5f, false},
+        {26.5f, 16.25f, .5f, true}, {27.5f, 15.75f, .5f, false},
+        {30.5f, 47.75f, .5f, true}, {31.5f, 48.25f, .5f, false},
+        {34.5f, 28.5f, .125f, true}, {35.5f, 29.5f, -.125f, false},
+        {38.5f, 32.5f, .875f, true}, {39.5f, 33.5f, 1.125f, false},
+    };
+    void *mapped = nullptr;
+    NEED(p_vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *vertices = static_cast<float *>(mapped);
+    for (const auto &point : points) {
+        *vertices++ = (point.x - 32) / 16;
+        *vertices++ = (point.y - 32) / 16;
+        *vertices++ = point.z;
+        *vertices++ = 1;
+    }
+    p_vkUnmapMemory(device, vertex_memory);
+    description state;
+    state.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    state.viewport = {16, 16, 32, 32, 0, 1};
+    const VkPipeline pipeline = output_pipeline(state);
+    output_case("point-list-all-clip-planes", [&] {
+        bind(pipeline);
+        vertices_at(0);
+        draw(static_cast<uint32_t>(std::size(points)));
+    }, [&] {
+        uint32_t different = 0;
+        for (uint32_t y = 0; y < extent; ++y)
+            for (uint32_t x = 0; x < extent; ++x) {
+                bool visible = false;
+                for (const auto &point : points)
+                    visible |= point.visible && x == static_cast<uint32_t>(point.x) &&
+                        y == static_cast<uint32_t>(point.y);
+                if (!pixel_is(x, y, visible ? source_colour : clear_colour, 0)) {
+                    if (different < 12) std::printf("POINT_PIXEL_MISMATCH x=%u y=%u visible=%d\n", x, y, visible);
+                    ++different;
+                }
+            }
+        std::printf("POINT_PIXELS compared=%u mismatches=%u\n", extent * extent, different);
+        CHECK(different == 0);
+    }, {});
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    pipelines.clear();
+    p_vkDestroyShaderModule(device, constant_shader, nullptr);
+    destroy_resources();
+    p_vkDestroyDevice(device, nullptr);
+}
+#endif
+
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2269,12 +2381,15 @@ int main(int argc, char **argv)
     create_instance(nullptr, nullptr);
 #else
     if (argc < 3 || argc > 4 || (std::strcmp(argv[1], "output") &&
-            std::strcmp(argv[1], "absent") && std::strcmp(argv[1], "core"))) {
-        std::printf("usage: %s output|absent|core <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
+            std::strcmp(argv[1], "absent") && std::strcmp(argv[1], "core") &&
+            std::strcmp(argv[1], "points"))) {
+        std::printf("usage: %s output|absent|core|points <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
         return 2;
     }
     const bool absent = !std::strcmp(argv[1], "absent");
-    create_instance(argv[2], argc == 4 ? argv[3] : nullptr);
+    const bool points_mode = !std::strcmp(argv[1], "points");
+    create_instance(argv[2], argc == 4 ? argv[3] : nullptr, true,
+        points_mode ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0);
     VkPhysicalDeviceProperties properties;
     p_vkGetPhysicalDeviceProperties(physical, &properties);
     std::printf("device '%s' vendor=0x%04x device=0x%04x api=%u.%u driver=%u\n",
@@ -2288,6 +2403,12 @@ int main(int argc, char **argv)
     LOAD(vkGetPhysicalDeviceProperties2KHR)
 #undef LOAD
 #ifndef OSVGPU_WDDM_FIXTURE
+    if (points_mode) {
+        point_clipping_suite();
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("POINT_CLIPPING failures=%d cases=%d\n", failures, cases_run);
+        return failures ? 1 : 0;
+    }
     if (!std::strcmp(argv[1], "core")) {
         core_dynamic_suite();
         p_vkDestroyInstance(instance, nullptr);

@@ -144,7 +144,10 @@ static bool raster_pipeline_values(const VkPipelineInputAssemblyStateCreateInfo 
         return assembly.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
             !rasterization.cullMode;
     // A dynamic topology stays in the static topology's class.
-    if (!raster_triangle_topology(assembly.topology)) return false;
+    const bool points = OSVGPU_INTERNAL_POINT_LIST &&
+        assembly.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
+        !fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_TOPOLOGY) && !assembly.primitiveRestartEnable;
+    if (!points && !raster_triangle_topology(assembly.topology)) return false;
     if (!fixed.is_dynamic(OSVGPU_DYN_CULL_MODE)) {
         if (rasterization.cullMode & ~VkCullModeFlags{VK_CULL_MODE_FRONT_AND_BACK})
             return false;
@@ -215,7 +218,8 @@ static bool raster_resolve_draw(VkCommandBuffer buffer, const osvgpu_pipeline_ra
         state->front_face : fixed.front_face;
     const VkPrimitiveTopology topology = fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_TOPOLOGY) ?
         state->primitive_topology : fixed.topology;
-    if (!raster_triangle_topology(topology)) return false;
+    const bool points = OSVGPU_INTERNAL_POINT_LIST && topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    if (!points && !raster_triangle_topology(topology)) return false;
     draw = {};
     draw.stride = fixed.stride;
     if (fixed.is_dynamic(osvgpu_raster_binding_stride)) {
@@ -233,16 +237,17 @@ static bool raster_resolve_draw(VkCommandBuffer buffer, const osvgpu_pipeline_ra
     }
     // With stride zero all vertices coincide, so every triangle has no area. In
     // line and point mode such a triangle would still produce fragments.
-    draw.empty = discard || cull == VK_CULL_MODE_FRONT_AND_BACK ||
-        (!draw.stride && !draw.output.polygon_mode);
+    draw.empty = discard || (!points && (cull == VK_CULL_MODE_FRONT_AND_BACK ||
+        (!draw.stride && !draw.output.polygon_mode)));
     // The front face matters only while something is culled.
-    if (cull) {
+    if (cull && !points) {
         draw.packet.flags =
             ((cull & VK_CULL_MODE_FRONT_BIT) ? OSVGPU_SPIRV_RASTER_CULL_FRONT : 0u) |
             ((cull & VK_CULL_MODE_BACK_BIT) ? OSVGPU_SPIRV_RASTER_CULL_BACK : 0u) |
             (face == VK_FRONT_FACE_COUNTER_CLOCKWISE ? OSVGPU_SPIRV_RASTER_FRONT_CCW : 0u);
     }
     draw.packet.topology =
+        points ? OSVGPU_SPIRV_TOPOLOGY_POINT_LIST :
         topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ?
             OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_STRIP :
         topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ?

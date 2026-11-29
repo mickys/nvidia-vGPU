@@ -15,8 +15,9 @@ enum {
     SPV_MAX_NAME = 63, SPV_POSITION = 17,
     SPV_VERTEX_INDEX = 18, SPV_INSTANCE_INDEX = 19,
     SPV_BASE_VERTEX = 20, SPV_BASE_INSTANCE = 21, SPV_DRAW_INDEX = 22,
-    SPV_DEVICE_INDEX = 23,
-    SPV_OUTPUT_START = 17, SPV_DRAW_ID_START = 34, SPV_DEVICE_INDEX_SLOT = 39,
+    SPV_DEVICE_INDEX = 23, SPV_POINT_SIZE = 24,
+    SPV_OUTPUT_START = 17, SPV_POINT_SIZE_SLOT = 34, SPV_DRAW_ID_START = 35,
+    SPV_DEVICE_INDEX_SLOT = 40,
 };
 
 enum spv_kind {
@@ -429,6 +430,8 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                     target->decoration = w[3] + 1;
                 else if (w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInPosition)
                     target->decoration = SPV_POSITION;
+                else if (!fragment && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInPointSize)
+                    target->decoration = SPV_POINT_SIZE;
                 else if (resources && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInVertexIndex)
                     target->decoration = SPV_VERTEX_INDEX;
                 else if (resources && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInInstanceIndex)
@@ -651,7 +654,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 (fragment ? w[2] == SpvStorageClassInput : w[2] == SpvStorageClassOutput) &&
                 (IS(w[3], SPV_VEC2) || IS(w[3], SPV_VEC3));
             const bool device_index_type = device_group && w[2] == SpvStorageClassInput && IS(w[3], SPV_INT);
-            if (!device_index_type && !IS(w[3], SPV_VEC4) && !generic_varying &&
+            const bool point_size_ptr = !fragment && w[2] == SpvStorageClassOutput &&
+                IS(w[3], SPV_FLOAT);
+            if (!device_index_type && !IS(w[3], SPV_VEC4) && !generic_varying && !point_size_ptr &&
                 (!resources || fragment || w[2] != SpvStorageClassInput ||
                  !(IS(w[3], SPV_VEC2) || IS(w[3], SPV_VEC3) || spv_integer_value(&ids[w[3]]))))
                 return OSVGPU_COMPILE_UNSUPPORTED;
@@ -759,8 +764,12 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 if (fragment || kind != SPV_INPUT || !IS(type, SPV_INT))
                     return OSVGPU_COMPILE_UNSUPPORTED;
                 ids[result].slot = SPV_DRAW_ID_START + decoration - SPV_VERTEX_INDEX;
+            } else if (decoration == SPV_POINT_SIZE) {
+                REQUIRE(kind == SPV_OUTPUT && IS(type, SPV_FLOAT));
+                ids[result].slot = SPV_POINT_SIZE_SLOT;
             } else {
-                if ((decoration == SPV_POSITION &&
+                if ((kind == SPV_OUTPUT && IS(type, SPV_FLOAT)) ||
+                    (decoration == SPV_POSITION &&
                     (fragment || kind == SPV_INPUT || !IS(type, SPV_VEC4))) ||
                     (fragment && kind == SPV_OUTPUT && decoration != 1))
                     return OSVGPU_COMPILE_UNSUPPORTED;
@@ -1088,6 +1097,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             }
             REQUIRE(n == 3 && in_block && !returned && IS(w[1], SPV_OUTPUT));
             REQUIRE(VALUE(w[2], ids[w[1]].type));
+            // The point profile programs a fixed hardware point size of 1.
+            if (ids[w[1]].decoration == SPV_POINT_SIZE)
+                REQUIRE(ids[w[2]].literal == UINT32_C(0x3f800000));
             uint64_t slot = UINT64_C(1) << ids[w[1]].slot;
             used |= slot;
             written |= slot;
@@ -1136,7 +1148,8 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         /* The sampled profile admits one image shape and one sampled-image
          * operand type. Both are unique, as is the operandless sampler. Texel
          * buffer image types differ only in their sampled type. */
-        if ((kind <= SPV_OUTPUT_PTR && (!resources || kind <= SPV_FUNCTION_TYPE)) ||
+        if ((kind <= SPV_OUTPUT_PTR && (!resources || kind <= SPV_FUNCTION_TYPE) &&
+                !(kind == SPV_OUTPUT_PTR && IS(type, SPV_FLOAT))) ||
             kind == SPV_VEC2 || kind == SPV_VEC3 || kind == SPV_IMAGE ||
             kind == SPV_SAMPLER || kind == SPV_SAMPLED_IMAGE) {
             REQUIRE(!function_section && !types[kind]);

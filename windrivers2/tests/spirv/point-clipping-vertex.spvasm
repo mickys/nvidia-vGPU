@@ -1,0 +1,25 @@
+; Size one is the only advertised size in the fixed-size point preview.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "copyPosition" %in %position %point_size
+OpDecorate %in Location 0
+OpDecorate %position BuiltIn Position
+OpDecorate %point_size BuiltIn PointSize
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%pin = OpTypePointer Input %vec
+%pout = OpTypePointer Output %vec
+%psize = OpTypePointer Output %float
+%in = OpVariable %pin Input
+%position = OpVariable %pout Output
+%point_size = OpVariable %psize Output
+%one = OpConstant %float 1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%v = OpLoad %vec %in
+OpStore %position %v
+OpStore %point_size %one
+OpReturn
+OpFunctionEnd

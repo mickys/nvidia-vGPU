@@ -299,7 +299,8 @@ static VkPhysicalDevice physical;
 static VkDevice device;
 static VkQueue queue;
 
-static void create_instance(const char *loader, const char *icd, bool properties2 = true)
+static void create_instance(const char *loader, const char *icd, bool properties2 = true,
+    uint32_t api_version = VK_API_VERSION_1_0)
 {
 #ifdef OSVGPU_WDDM_FIXTURE
     (void)loader;
@@ -317,7 +318,7 @@ static void create_instance(const char *loader, const char *icd, bool properties
     const char *names[2] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
         VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME};
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.apiVersion = VK_API_VERSION_1_0;
+    app.apiVersion = api_version;
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
     info.enabledExtensionCount = properties2;
