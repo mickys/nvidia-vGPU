@@ -1,3 +1,7 @@
+## Vulkan · memory budget and dedicated allocation native (c01)
+
+Code commit `363f1c60`. The ICD advertises VK_EXT_memory_budget, reporting a per-process heap usage that tracks every allocation, rollback, free and device destruction, and VK_KHR_dedicated_allocation on the default Vulkan 1.0 device. Independent review approved native passes on signed trial driver 2026.11.28.11033 on round child c01: budget and usage deltas per allocation and free, and dedicated buffers and a linear R8 image with checked readback. Both extension rows rise from unassessed to native pass. See evidence.html#vulkan-memory-budget-dedicated-native-363f1c60.
+
 ## Vulkan · vkCmdCopyQueryPoolResults re-qualified with resource gates (c03)
 
 Code commit `0d4e22ff`. Test-only re-qualification of vkCmdCopyQueryPoolResults. The query-copy runner now picks host-visible coherent memory types allowed by each resource, gates live allocations on maxMemoryAllocationCount, checks type, alignment and capacity at every bind, and queries the exact image tuple; all invalid-usage sections are confined to the offline fixture. Signed trial 2026.11.28.13047 on round child c03 passed 11,817 copy and 1,068 get checks. The row stays native pass with the narrower reviewed scope: available occlusion results copied into a guarded destination with complete-page comparison. See evidence.html#vulkan-query-copy-resource-gates-native-0d4e22ff.
