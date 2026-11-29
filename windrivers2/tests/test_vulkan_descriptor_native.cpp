@@ -23,6 +23,12 @@
 //
 // Groups: push-gating, push-draw, push-merge, push-template, push-switch,
 // push-immutable, push-compute.
+//
+// A loader run makes only valid calls, within the limits and features the driver
+// reports: checked before the groups run, and again for each set layout,
+// pipeline layout and sampler the runner creates. Refusals of invalid calls are
+// checked in the fixture builds. push-immutable needs a sampler in a set layout, so a
+// loader run skips it on a driver that reports none.
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -426,6 +432,17 @@ static const Rgb rgb_red{255, 0, 0}, rgb_green{0, 255, 0}, rgb_blue{0, 0, 255},
 // ---------------------------------------------------------------------------
 // Resources.
 
+// Live VkDeviceMemory objects, checked against maxMemoryAllocationCount before
+// each allocation. check_use is defined with the layout checks below.
+static uint32_t live_allocations;
+static void check_use(const std::string &limit, uint32_t used, uint32_t reported);
+
+static void free_memory(VkDeviceMemory memory)
+{
+    vkFreeMemory(device, memory, nullptr);
+    --live_allocations;
+}
+
 static VkDeviceMemory allocate_memory(const VkMemoryRequirements &requirements)
 {
     VkPhysicalDeviceMemoryProperties memory_properties{};
@@ -439,7 +456,10 @@ static VkDeviceMemory allocate_memory(const VkMemoryRequirements &requirements)
         info.allocationSize = requirements.size;
         info.memoryTypeIndex = i;
         VkDeviceMemory memory = VK_NULL_HANDLE;
+        check_use("maxMemoryAllocationCount", live_allocations + 1,
+            properties.limits.maxMemoryAllocationCount);
         OK(vkAllocateMemory(device, &info, nullptr, &memory));
+        ++live_allocations;
         return memory;
     }
     CHECK(!"no host-visible coherent memory type");
@@ -476,7 +496,7 @@ static void destroy_buffer(HostBuffer &b)
 {
     vkUnmapMemory(device, b.memory);
     vkDestroyBuffer(device, b.buffer, nullptr);
-    vkFreeMemory(device, b.memory, nullptr);
+    free_memory(b.memory);
 }
 
 static std::vector<uint32_t> read_words(const char *path)
@@ -653,7 +673,7 @@ static void destroy_scene(Scene &scene)
     vkDestroyRenderPass(device, scene.pass, nullptr);
     vkDestroyImageView(device, scene.view, nullptr);
     vkDestroyImage(device, scene.image, nullptr);
-    vkFreeMemory(device, scene.image_memory, nullptr);
+    free_memory(scene.image_memory);
 }
 
 // A pipeline over one set layout and its push constant ranges.
@@ -663,6 +683,101 @@ struct Shaders {
     VkPipeline pipeline = VK_NULL_HANDLE;
 };
 
+// Every set layout, pipeline layout and sampler this runner creates stays within
+// each limit it uses, as the driver reports it.
+static uint32_t max_push_descriptors;
+static std::map<VkDescriptorSetLayout, std::vector<VkDescriptorSetLayoutBinding>> set_bindings;
+
+static void check_use(const std::string &limit, uint32_t used, uint32_t reported)
+{
+    static std::map<std::string, uint32_t> printed;
+    if (!used) return;
+    if (used > reported) {
+        std::printf("FAIL limit %s: uses %u, the driver reports %u\n", limit.c_str(), used,
+            reported);
+        std::exit(1);
+    }
+    if (used > printed[limit]) {
+        printed[limit] = used;
+        std::printf("  limit %s: uses %u of %u\n", limit.c_str(), used, reported);
+    }
+}
+
+// The descriptor limits of one pipeline layout over `bindings`
+// (VUID-VkPipelineLayoutCreateInfo-descriptorType-03016 and following, and
+// VUID-VkGraphicsPipelineCreateInfo-layout-01688 for the resources). The fixture
+// links the ICD, whose graphics profile has no samplers; it runs the sampler
+// layout anyway, so only a loader run holds the two sampler limits.
+static void check_layout_limits(const std::vector<VkDescriptorSetLayoutBinding> &bindings)
+{
+    enum { SAMPLER, UNIFORM, UNIFORM_DYNAMIC, STORAGE, STORAGE_DYNAMIC, SAMPLED, IMAGE, INPUT,
+        KINDS };
+    const VkShaderStageFlagBits stages[] = {VK_SHADER_STAGE_VERTEX_BIT,
+        VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT};
+    const char *stage_names[] = {"vertex", "fragment", "compute"};
+    uint32_t total[KINDS]{}, stage[3][KINDS]{};
+    for (const auto &binding : bindings) {
+        bool kind[KINDS]{};
+        switch (binding.descriptorType) {
+        case VK_DESCRIPTOR_TYPE_SAMPLER: kind[SAMPLER] = true; break;
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+            kind[SAMPLER] = kind[SAMPLED] = true; break;
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: kind[SAMPLED] = true; break;
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: kind[IMAGE] = true; break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: kind[UNIFORM] = true; break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            kind[UNIFORM] = kind[UNIFORM_DYNAMIC] = true; break;
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: kind[STORAGE] = true; break;
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            kind[STORAGE] = kind[STORAGE_DYNAMIC] = true; break;
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: kind[INPUT] = true; break;
+        default: CHECK(!"a descriptor type with no limit here");
+        }
+        for (int k = 0; k < KINDS; ++k) {
+            if (!kind[k]) continue;
+            total[k] += binding.descriptorCount;
+            for (int i = 0; i < 3; ++i)
+                if (binding.stageFlags & stages[i]) stage[i][k] += binding.descriptorCount;
+        }
+    }
+    const VkPhysicalDeviceLimits &l = properties.limits;
+    if (!offline) check_use("maxDescriptorSetSamplers", total[SAMPLER], l.maxDescriptorSetSamplers);
+    check_use("maxDescriptorSetUniformBuffers", total[UNIFORM], l.maxDescriptorSetUniformBuffers);
+    check_use("maxDescriptorSetUniformBuffersDynamic", total[UNIFORM_DYNAMIC],
+        l.maxDescriptorSetUniformBuffersDynamic);
+    check_use("maxDescriptorSetStorageBuffers", total[STORAGE], l.maxDescriptorSetStorageBuffers);
+    check_use("maxDescriptorSetStorageBuffersDynamic", total[STORAGE_DYNAMIC],
+        l.maxDescriptorSetStorageBuffersDynamic);
+    check_use("maxDescriptorSetSampledImages", total[SAMPLED], l.maxDescriptorSetSampledImages);
+    check_use("maxDescriptorSetStorageImages", total[IMAGE], l.maxDescriptorSetStorageImages);
+    check_use("maxDescriptorSetInputAttachments", total[INPUT],
+        l.maxDescriptorSetInputAttachments);
+    for (int i = 0; i < 3; ++i) {
+        const std::string in = std::string(" (") + stage_names[i] + ")";
+        if (!offline)
+            check_use("maxPerStageDescriptorSamplers" + in, stage[i][SAMPLER],
+                l.maxPerStageDescriptorSamplers);
+        check_use("maxPerStageDescriptorUniformBuffers" + in, stage[i][UNIFORM],
+            l.maxPerStageDescriptorUniformBuffers);
+        check_use("maxPerStageDescriptorStorageBuffers" + in, stage[i][STORAGE],
+            l.maxPerStageDescriptorStorageBuffers);
+        check_use("maxPerStageDescriptorSampledImages" + in, stage[i][SAMPLED],
+            l.maxPerStageDescriptorSampledImages);
+        check_use("maxPerStageDescriptorStorageImages" + in, stage[i][IMAGE],
+            l.maxPerStageDescriptorStorageImages);
+        check_use("maxPerStageDescriptorInputAttachments" + in, stage[i][INPUT],
+            l.maxPerStageDescriptorInputAttachments);
+        // Samplers are not resources; the fragment stage also counts the pass's
+        // one color attachment. Only the stages a layout names are counted.
+        uint32_t resources = stage[i][UNIFORM] + stage[i][STORAGE] + stage[i][SAMPLED] +
+            stage[i][IMAGE] + stage[i][INPUT];
+        if (resources && stages[i] == VK_SHADER_STAGE_FRAGMENT_BIT) ++resources;
+        check_use("maxPerStageResources" + in, resources, l.maxPerStageResources);
+    }
+}
+
 static VkDescriptorSetLayout create_set_layout(VkDescriptorSetLayoutCreateFlags flags,
     const std::vector<VkDescriptorSetLayoutBinding> &bindings)
 {
@@ -670,8 +785,14 @@ static VkDescriptorSetLayout create_set_layout(VkDescriptorSetLayoutCreateFlags 
     info.flags = flags;
     info.bindingCount = static_cast<uint32_t>(bindings.size());
     info.pBindings = bindings.data();
+    if (flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) {
+        uint32_t pushed = 0;
+        for (const auto &binding : bindings) pushed += binding.descriptorCount;
+        check_use("maxPushDescriptors", pushed, max_push_descriptors);
+    }
     VkDescriptorSetLayout out = VK_NULL_HANDLE;
     OK(vkCreateDescriptorSetLayout(device, &info, nullptr, &out));
+    set_bindings[out] = bindings;
     return out;
 }
 
@@ -683,6 +804,15 @@ static VkPipelineLayout create_layout(VkDescriptorSetLayout set_layout,
     info.pSetLayouts = &set_layout;
     info.pushConstantRangeCount = static_cast<uint32_t>(ranges.size());
     info.pPushConstantRanges = ranges.data();
+    check_use("maxBoundDescriptorSets", info.setLayoutCount,
+        properties.limits.maxBoundDescriptorSets);
+    for (const auto &range : ranges)
+        check_use("maxPushConstantsSize", range.offset + range.size,
+            properties.limits.maxPushConstantsSize);
+    if (set_layout) {
+        CHECK(set_bindings.count(set_layout));
+        check_layout_limits(set_bindings[set_layout]);
+    }
     VkPipelineLayout out = VK_NULL_HANDLE;
     OK(vkCreatePipelineLayout(device, &info, nullptr, &out));
     return out;
@@ -760,12 +890,13 @@ static VkPipeline create_graphics(const Scene &scene, VkPipelineLayout layout,
     return pipeline;
 }
 
-// The result of creating the uniform-buffer pipeline over `layout`.
+// The result of creating a pipeline over `layout` with the two-uniform shaders:
+// the vertex stage reads binding 0 and the fragment stage binding 1.
 static VkResult try_graphics(const Scene &scene, VkPipelineLayout layout)
 {
     VkResult result = VK_SUCCESS;
-    const VkPipeline pipeline = create_graphics(scene, layout, "vertex.spv", "copyPosition",
-        "uniform.spv", "shade", -1, &result);
+    const VkPipeline pipeline = create_graphics(scene, layout, "uniform-vertex.spv",
+        "copyPosition", "uniform-combine.spv", "shade", 1, &result);
     if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
     return result;
 }
@@ -1277,13 +1408,13 @@ static void test_push_compute(Scene &scene)
 }
 
 // A layout of two uniform buffers beside an immutable sampler. Partial pushes
-// must keep what earlier compatible pushes wrote. No shader path of this driver
-// reads a set with a sampler binding (pipeline creation refuses it, checked
-// here), so only the offline build can see the pushed descriptors; a loader run
-// checks that the same calls record and submit.
+// must keep what earlier compatible pushes wrote. This group binds no pipeline,
+// so only the offline build can see the pushed descriptors; a loader run checks
+// that the same calls record and submit.
 static void test_push_immutable(Scene &scene)
 {
     VkSampler samplers[2]{};
+    check_use("maxSamplerAllocationCount", 2, properties.limits.maxSamplerAllocationCount);
     for (VkSampler &sampler : samplers) {
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         info.maxLod = 0.25f;
@@ -1346,11 +1477,12 @@ static void test_push_immutable(Scene &scene)
     vkDestroyDescriptorUpdateTemplateKHR(device, vertex_only, nullptr);
     vkDestroyDescriptorUpdateTemplateKHR(device, fragment_only, nullptr);
     if (!offline) {
-        // Why no draw can show this set: no pipeline takes a sampler binding.
-        const VkResult refused = try_graphics(scene, layouts[0]);
+        // A driver without sampled images refuses a pipeline over this layout;
+        // one with them may create it.
+        const VkResult result = try_graphics(scene, layouts[0]);
         std::printf("  graphics pipeline with a sampler binding in set 0: VkResult %d\n",
-            int(refused));
-        CHECK(refused == VK_ERROR_FEATURE_NOT_PRESENT);
+            int(result));
+        CHECK(result == VK_SUCCESS || result == VK_ERROR_FEATURE_NOT_PRESENT);
     }
     for (int i = 0; i < 3; ++i) {
         vkDestroyPipelineLayout(device, layouts[i], nullptr);
@@ -1446,26 +1578,16 @@ static void test_push_gating()
     const auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(
         vkGetDeviceProcAddr(plain, "vkDestroyDevice"));
     // The recorder fixture build resolves the push names on every device.
+    // Creating a push set layout on this device would be invalid usage;
+    // test_vulkan_recording_fixture checks that the ICD refuses it.
     if (!offline) {
         CHECK(!vkGetDeviceProcAddr(plain, "vkCmdPushDescriptorSetKHR"));
         CHECK(!vkGetDeviceProcAddr(plain, "vkCmdPushDescriptorSetWithTemplateKHR"));
-        const auto create = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
-            vkGetDeviceProcAddr(plain, "vkCreateDescriptorSetLayout"));
-        CHECK(create);
-        const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-            VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo info{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
-        info.bindingCount = 1;
-        info.pBindings = &binding;
-        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-        const VkResult refused = create(plain, &info, nullptr, &layout);
-        std::printf("  push set layout without the extension: VkResult %d\n", int(refused));
-        CHECK(refused != VK_SUCCESS && !layout);
     }
     destroy(plain, nullptr);
-    // More descriptors than maxPushDescriptors are refused.
+#ifdef OSVGPU_WDDM_FIXTURE
+    // More descriptors than maxPushDescriptors are refused. Invalid usage, so
+    // only the fixture build, which calls the ICD directly, makes the call.
     const VkDescriptorSetLayoutBinding wide{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 33,
         VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -1475,7 +1597,83 @@ static void test_push_gating()
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     CHECK(vkCreateDescriptorSetLayout(device, &info, nullptr, &layout) != VK_SUCCESS &&
         !layout);
+#endif
     std::printf("PASS push-gating\n");
+}
+
+// What the groups use, as the driver reports it.
+static void check_reported_limits()
+{
+    const VkPhysicalDeviceLimits &l = properties.limits;
+    VkPhysicalDevicePushDescriptorPropertiesKHR push{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 chain{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &push};
+    vkGetPhysicalDeviceProperties2KHR(physical, &chain);
+    // Each set layout checks its own count against this.
+    max_push_descriptors = push.maxPushDescriptors;
+    CHECK(l.maxBoundDescriptorSets >= 1);
+    if (graphics_queue) {
+        CHECK(l.maxPerStageDescriptorUniformBuffers >= 1 &&
+            l.maxDescriptorSetUniformBuffers >= 2 && l.maxPerStageResources >= 2);
+        CHECK(l.maxUniformBufferRange >= 16 && l.minUniformBufferOffsetAlignment &&
+            SLOT_BYTES % l.minUniformBufferOffsetAlignment == 0);
+        CHECK(l.maxVertexInputAttributes >= 1 && l.maxVertexInputBindings >= 1 &&
+            l.maxVertexInputBindingStride >= 16);
+        CHECK(l.maxVertexOutputComponents >= 8 && l.maxFragmentInputComponents >= 4);
+        CHECK(l.maxFragmentOutputAttachments >= 1 && l.maxColorAttachments >= 1);
+        CHECK(l.maxViewports >= 1 && l.maxViewportDimensions[0] >= WIDTH &&
+            l.maxViewportDimensions[1] >= HEIGHT);
+        CHECK(l.maxFramebufferWidth >= WIDTH && l.maxFramebufferHeight >= HEIGHT &&
+            l.maxFramebufferLayers >= 1 &&
+            (l.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT));
+        // The viewport is (0, 0, WIDTH, HEIGHT).
+        CHECK(l.viewportBoundsRange[0] <= 0.0f &&
+            l.viewportBoundsRange[1] >= static_cast<float>(WIDTH > HEIGHT ? WIDTH : HEIGHT));
+        const auto format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+            gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
+        const auto image_properties =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+                gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+        CHECK(format_properties && image_properties);
+        VkFormatProperties vertex{}, color{};
+        format_properties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &vertex);
+        format_properties(physical, color_format, &color);
+        CHECK((vertex.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
+            (color.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
+        VkImageFormatProperties image{};
+        OK(image_properties(physical, color_format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &image));
+        // The target has one mip level and one array layer.
+        CHECK(image.maxExtent.width >= WIDTH && image.maxExtent.height >= HEIGHT &&
+            image.maxMipLevels >= 1 && image.maxArrayLayers >= 1 &&
+            (image.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+    }
+    if (compute_queue) {
+        CHECK(l.maxPerStageDescriptorStorageBuffers >= 1 &&
+            l.maxDescriptorSetStorageBuffers >= 1);
+        CHECK(l.maxStorageBufferRange >= 256 && l.minStorageBufferOffsetAlignment &&
+            256 % l.minStorageBufferOffsetAlignment == 0);
+        CHECK(l.maxComputeWorkGroupCount[0] >= 1 && l.maxComputeWorkGroupCount[1] >= 1 &&
+            l.maxComputeWorkGroupCount[2] >= 1);
+        // The LocalSize of compute.spv, which push-compute runs.
+        const std::vector<uint32_t> words = read_words("compute.spv");
+        unsigned local_sizes = 0;
+        for (size_t at = 5; at < words.size();) {
+            const uint32_t count = words[at] >> 16;
+            CHECK(count && at + count <= words.size());
+            if ((words[at] & 0xffff) == 16 && count == 6 && words[at + 2] == 17) {
+                const uint32_t *size = &words[at + 3];
+                for (int axis = 0; axis < 3; ++axis)
+                    check_use("maxComputeWorkGroupSize[" + std::to_string(axis) + "]",
+                        size[axis], l.maxComputeWorkGroupSize[axis]);
+                check_use("maxComputeWorkGroupInvocations", size[0] * size[1] * size[2],
+                    l.maxComputeWorkGroupInvocations);
+                ++local_sizes;
+            }
+            at += count;
+        }
+        CHECK(local_sizes == 1);
+    }
 }
 
 template <typename Function>
@@ -1563,6 +1761,8 @@ int main(int argc, char **argv)
     CHECK(queue);
     fragment_color_at(0);
 
+    check_reported_limits();
+
     const auto wants = [only](const char *name) { return !only || !std::strcmp(only, name); };
     unsigned groups = 0, skipped = 0;
     Scene scene;
@@ -1581,6 +1781,14 @@ int main(int argc, char **argv)
         if (group.compute ? !compute_queue : !graphics_queue) {
             std::printf("SKIP %s: no %s queue\n", group.name,
                 group.compute ? "compute" : "graphics");
+            ++skipped;
+            continue;
+        }
+        if (!offline && !std::strcmp(group.name, "push-immutable") &&
+            (!properties.limits.maxPerStageDescriptorSamplers ||
+                !properties.limits.maxDescriptorSetSamplers)) {
+            std::printf("SKIP push-immutable: the driver reports no samplers, so a set "
+                "layout with one would exceed its limits (offline build covers it)\n");
             ++skipped;
             continue;
         }
