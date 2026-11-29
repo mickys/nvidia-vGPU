@@ -12,24 +12,28 @@ static uint32_t graphics_float_bits(float value)
     return bits;
 }
 
-static bool graphics_viewport_axis(float origin, float size, uint32_t limit)
+static bool graphics_viewport_axis(float origin, float size, double lowest, double highest)
 {
+    // Whether [origin, origin + size], with size >= 0, lies in the bounds.
     // Subtract the larger operand from the bound. This also catches an
     // arbitrarily small positive operand when the larger equals the bound.
-    return origin >= 0 && size > 0 &&
-        double(std::min(origin, size)) <= double(limit) - std::max(origin, size);
+    return origin >= lowest && origin <= highest &&
+        double(std::min(origin, size)) <= highest - std::max(origin, size);
 }
 
 // What the device and miniport let a viewport be.
 struct osvgpu_viewport_rules {
     bool negative_height; // VK_KHR_maintenance1: height may be zero or negative.
     bool depth_range;     // The raster profile: any minDepth and maxDepth.
+    bool large_bounds;    // Large render targets: viewportBoundsRange is [-2d, 2d - 1].
 };
 
 static osvgpu_viewport_rules graphics_viewport_rules(VkDevice device, bool raster)
 {
     return {raster && (device->maintenance1_enabled ||
-        osvgpu_device_api_version >= VK_API_VERSION_1_1), raster};
+        osvgpu_device_api_version >= VK_API_VERSION_1_1), raster,
+        device->transfer && device->transfer->backend.spirv_extended &&
+        device->transfer->backend.large_render_target};
 }
 
 // Every viewport that is valid for the device within the reported limits. A
@@ -37,16 +41,18 @@ static osvgpu_viewport_rules graphics_viewport_rules(VkDevice device, bool raste
 static bool graphics_viewport(const VkViewport &vp, VkExtent3D extent,
     const osvgpu_viewport_rules &rules, osvgpu_spirv_draw &state, osvgpu_depth_range &depth)
 {
-    // The reported viewport coordinate bound is shared by both axes.
+    // The reported viewport coordinate bounds are shared by both axes.
+    const double lowest = rules.large_bounds ? -2.0 * extent.width : 0.0;
+    const double highest = rules.large_bounds ? 2.0 * extent.width - 1 : extent.width;
     const float tall = std::fabs(vp.height);
-    if (vp.width > extent.width || !(tall <= extent.height) ||
-        !graphics_viewport_axis(vp.x, vp.width, extent.width))
+    if (!(vp.width > 0) || vp.width > extent.width || !(tall <= extent.height) ||
+        !graphics_viewport_axis(vp.x, vp.width, lowest, highest))
         return false;
     if (vp.height > 0) {
-        if (!graphics_viewport_axis(vp.y, vp.height, extent.width)) return false;
+        if (!graphics_viewport_axis(vp.y, vp.height, lowest, highest)) return false;
     } else if (!rules.negative_height ||
-        // y and y + height both lie in the bounds; the second is the lower one.
-        !(vp.y >= tall && vp.y <= extent.width)) {
+        // [y + height, y] in the bounds, seen with the axis reversed.
+        !graphics_viewport_axis(-vp.y, tall, -highest, -lowest)) {
         return false;
     }
     if (rules.depth_range ?
@@ -169,7 +175,7 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     if (p->viewportCount != (fixed.is_dynamic(OSVGPU_DYN_VIEWPORT_COUNT) ? 0u : 1u) ||
         p->scissorCount != (fixed.is_dynamic(OSVGPU_DYN_SCISSOR_COUNT) ? 0u : 1u))
         return false;
-    const auto extent = graphics_max_extent(extended);
+    const auto extent = graphics_color_extent(extended, viewport_rules.large_bounds);
     if ((!dynamic_viewport && (!p->pViewports || !graphics_viewport(p->pViewports[0], extent,
             viewport_rules, packet.state, fixed.depth))) ||
         (!dynamic_scissor && (!p->pScissors || !graphics_scissor(p->pScissors[0], packet.state))))
@@ -1722,11 +1728,12 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     auto state = pipeline->draw_packet.state;
     const auto *dynamic = buffer->dynamic_state;
     osvgpu_depth_range depth = pipeline->raster.depth;
+    const auto viewport_rules = graphics_viewport_rules(buffer->owner,
+        raster_enabled(buffer->owner));
     if (!raster.discard && ((pipeline->dynamic_viewport &&
             (!dynamic || !(dynamic->viewport_mask & 1) || !graphics_viewport(dynamic->viewports[0],
-                graphics_max_extent(extended),
-                graphics_viewport_rules(buffer->owner, raster_enabled(buffer->owner)), state,
-                depth))) ||
+                graphics_color_extent(extended, viewport_rules.large_bounds),
+                viewport_rules, state, depth))) ||
         (pipeline->dynamic_scissor &&
             (!dynamic || !(dynamic->scissor_mask & 1) || !graphics_scissor(dynamic->scissors[0], state))))) {
         buffer->bad_command = true;

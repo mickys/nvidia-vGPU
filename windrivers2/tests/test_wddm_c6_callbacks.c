@@ -1397,10 +1397,13 @@ static void spirv_draw(void)
     extended_clear.draw.size = sizeof(extended_clear);
     extended_clear.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS;
     struct osvgpu_draw_allocation boundary = views[0];
-    boundary.width = OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
+    /* A linear colour target reaches 4096 with the large render switch. */
+    const uint32_t widest = OSVGPU_LARGE_RENDER_TARGET_ENABLED ?
+        OSVGPU_LARGE_RENDER_MAX_DIMENSION : OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
+    boundary.width = widest;
     boundary.height = 1;
     boundary.pitch = (boundary.width * 4 + 255) & ~255u;
-    boundary.bytes = 8192;
+    boundary.bytes = widest * 8u;
     CHECK(osvgpu_encode_c997_spirv_submission(&extended_clear.draw, sizeof(extended_clear),
         &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
     CHECK(osvgpu_encode_c997_spirv_submission(&pass.draw, sizeof(pass),
@@ -1409,7 +1412,23 @@ static void spirv_draw(void)
     boundary.pitch = (boundary.width * 4 + 255) & ~255u;
     CHECK(osvgpu_encode_c997_spirv_submission(&extended_clear.draw, sizeof(extended_clear),
         &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
-    printf("SPIR-V offline: first vertex 1, vertex count 6, instance count 2 and bounds passed\n");
+    /* The other axis, then the whole square target with its whole backing. */
+    boundary.width = 1;
+    boundary.height = widest;
+    boundary.pitch = 256;
+    boundary.bytes = (widest + 1u) * 256u + 4096u - ((widest + 1u) * 256u) % 4096u;
+    CHECK(osvgpu_encode_c997_spirv_submission(&extended_clear.draw, sizeof(extended_clear),
+        &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    ++boundary.height;
+    CHECK(osvgpu_encode_c997_spirv_submission(&extended_clear.draw, sizeof(extended_clear),
+        &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
+    boundary.width = boundary.height = widest;
+    boundary.pitch = widest * 4u;
+    boundary.bytes = (uint64_t)boundary.pitch * widest;
+    CHECK(osvgpu_encode_c997_spirv_submission(&extended_clear.draw, sizeof(extended_clear),
+        &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    printf("SPIR-V offline: first vertex 1, vertex count 6, instance count 2 and bounds passed "
+           "(widest target %u)\n", widest);
 
     struct osvgpu_wddm_spirv_indexed_pass work = {.pass = extended_clear};
     work.pass.draw.size = sizeof(work);
@@ -2927,7 +2946,12 @@ void mainCRTStartup(void)
         OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS ? OSVGPU_UMD_FEATURE3_COMPUTE_IMAGE_ATOMICS : 0;
     const uint32_t base = isolated && OSVGPU_INTERNAL_GENERAL_DISPATCH_BASE ?
         OSVGPU_UMD_FEATURE3_GENERAL_DISPATCH_BASE : 0;
-    CHECK(info.features3 == (timestamp | ((isolated | images | atomics | base))));
+    const uint32_t large =
+        (OSVGPU_INTERNAL_LARGE_IMAGE_BACKING && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?
+            OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING : 0u) |
+        (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
+            OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET : 0u);
+    CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large));
     /* Both forms of the record, through the same query. The buffer is larger
      * than either, so bytes past the form returned must stay untouched. */
     static const struct { UINT asked, written; } forms[] = {

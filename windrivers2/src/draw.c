@@ -604,11 +604,49 @@ struct c997_vulkan {
      * validated holds their magnitudes with the D3D signs. */
     uint32_t scale_y, scale_z;
     uint32_t negative_one_to_one;
+    /* Nonzero: primitives are clipped to the viewport's X and Y extent. */
+    uint32_t clip_viewport;
     /* Nonzero: the index view's bound, where one allocation also holds the
      * vertices and its view width is the vertex bound. */
     uint32_t index_bytes;
     const struct osvgpu_wddm_spirv_depth_stencil_draw *depth_stencil;
 };
+
+/* float32 bits with a magnitude of at most 65536 (finite_bounded) as a fixed
+ * point value with 24 fraction bits, truncated. The miniport uses no floating
+ * point here. */
+static int64_t viewport_fixed24(uint32_t bits)
+{
+    const uint32_t exponent = (bits >> 23) & 0xffu;
+    uint64_t mantissa = bits & 0x7fffffu;
+    if (exponent) mantissa |= 0x800000u;
+    /* value = mantissa * 2^(e - 150), e = max(exponent, 1). */
+    const int shift = (int)(exponent ? exponent : 1u) - 126;
+    const uint64_t magnitude = shift >= 0 ? mantissa << shift :
+        shift > -64 ? mantissa >> -shift : 0;
+    return bits >> 31 ? -(int64_t)magnitude : (int64_t)magnitude;
+}
+
+/* The first pixel of the target whose centre is at or past "edge". */
+static uint32_t viewport_first_pixel(int64_t edge, uint32_t size)
+{
+    const int64_t half_pixel = INT64_C(1) << 23, one = INT64_C(1) << 24;
+    const int64_t past = edge - half_pixel;
+    if (past <= 0) return 0;
+    const uint64_t pixel = (uint64_t)(past + one - 1) >> 24;
+    return pixel < size ? (uint32_t)pixel : size;
+}
+
+/* One axis of the viewport clip rectangle, (width << 16) | start: the pixels of
+ * the target whose centres lie in [offset - |scale|, offset + |scale|). */
+static uint32_t viewport_clip_axis(uint32_t offset, uint32_t scale, uint32_t size)
+{
+    const int64_t centre = viewport_fixed24(offset);
+    const int64_t half = viewport_fixed24(scale & 0x7fffffffu);
+    const uint32_t start = viewport_first_pixel(centre - half, size);
+    const uint32_t end = viewport_first_pixel(centre + half, size);
+    return start | ((end > start ? end - start : 0u) << 16);
+}
 
 static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
@@ -632,6 +670,12 @@ static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
     transform[7]=0; /* default snap-grid precision */
     vertex_method(push,&n,0x0a00,transform,8);
     clip[0]=d->width<<16;clip[1]=d->height<<16;
+    /* The guard band lets the rasterizer reach past the viewport, so only
+     * this rectangle keeps a primitive inside it. */
+    if (vulkan && vulkan->clip_viewport)
+        for (uint32_t axis = 0; axis < 2; ++axis)
+            clip[axis] = viewport_clip_axis(transform[3 + axis], transform[axis],
+                axis ? d->height : d->width);
     clip[2]=d->depth_min;clip[3]=d->depth_max;
     vertex_method(push,&n,0x0c00,clip,4);
     for(uint32_t i=0;i<16;i++){
@@ -1281,7 +1325,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
     }
     struct c997_vulkan vulkan = {.scale_y = state->scale[1], .scale_z = state->scale[2],
         .negative_one_to_one = negative_one_to_one, .index_bytes = shared_index_bytes,
-        .depth_stencil = depth_stencil};
+        .depth_stencil = depth_stencil, .clip_viewport = 1};
     if (depth_stencil && depth_stencil->front_ccw)
         draw.flags |= OSVGPU_DRAW_FRONT_CCW;
     if (depth_stencil && depth_stencil->stencil_enable) {
@@ -1850,8 +1894,11 @@ static int spirv_submission(const void *data,
     }
     if (packet->operation != OSVGPU_WDDM_COMMAND_SPIRV_DRAW) {
         const int legacy = packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS;
-        const uint32_t max_width = legacy ? OSVGPU_SPIRV_LEGACY_WIDTH : OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
-        const uint32_t max_height = legacy ? OSVGPU_SPIRV_LEGACY_HEIGHT : OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
+        /* Only a linear target reaches past 1024. */
+        const uint32_t pass_limit = OSVGPU_LARGE_RENDER_TARGET_ENABLED && !alloc[0].flags ?
+            OSVGPU_LARGE_RENDER_MAX_DIMENSION : OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
+        const uint32_t max_width = legacy ? OSVGPU_SPIRV_LEGACY_WIDTH : pass_limit;
+        const uint32_t max_height = legacy ? OSVGPU_SPIRV_LEGACY_HEIGHT : pass_limit;
         if (alloc[0].width > max_width || alloc[0].height > max_height ||
             (legacy && (packet->state.first_vertex ||
                 (packet->state.vertex_count && packet->state.vertex_count != 3))))

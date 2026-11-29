@@ -3959,6 +3959,15 @@ static constexpr VkExtent3D graphics_max_extent(bool extended)
         OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION, 1} :
         VkExtent3D{OSVGPU_SPIRV_LEGACY_WIDTH, OSVGPU_SPIRV_LEGACY_HEIGHT, 1};
 }
+// The extent of linear RGBA8 colour targets, and with them of framebuffers and
+// viewports. Other attachments keep graphics_max_extent.
+static constexpr VkExtent3D graphics_color_extent(bool extended, bool large)
+{
+    return extended && large ? VkExtent3D{OSVGPU_LARGE_RENDER_MAX_DIMENSION,
+        OSVGPU_LARGE_RENDER_MAX_DIMENSION, 1} : graphics_max_extent(extended);
+}
+static_assert(OSVGPU_LARGE_RENDER_MAX_DIMENSION == osvgpu_max_framebuffer_dimension, "");
+static bool physical_large_render(VkPhysicalDevice physical);
 static bool physical_copy_commands2_supported(VkPhysicalDevice physical); // vulkan/transfer2.inc
 static bool physical_push_descriptor_supported(VkPhysicalDevice physical); // vulkan/push_descriptors.inc
 static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits,
@@ -3985,7 +3994,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool *tiles = nullptr, bool multiview = false,
     bool *spatial_sample = nullptr,
     bool *full_cube = nullptr,
-    bool *optimal_mips = nullptr);
+    bool *optimal_mips = nullptr,
+    bool *large_render = nullptr);
 static bool physical_rgba8_msaa4(VkPhysicalDevice physical);
 static osvgpu_umd_resource_desc rgba8_4x_attachment_desc(VkExtent2D extent);
 static bool physical_d24s8_supported(VkPhysicalDevice physical);
@@ -4205,11 +4215,14 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
                 limits.maxDrawIndexedIndexValue = OSVGPU_SPIRV_MAX_INDEX;
             if (osvgpu_draw_capable(physical))
                 limits.maxDrawIndirectCount = 65535; // osvgpu_max_draw_indirect_count
-            const auto extent = graphics_max_extent(physical_graphics_enabled(physical, false, true));
+            const bool large_render = physical_large_render(physical);
+            const auto extent = graphics_color_extent(
+                physical_graphics_enabled(physical, false, true), large_render);
             limits.maxViewports = 1;
             limits.maxViewportDimensions[0] = extent.width;
             limits.maxViewportDimensions[1] = extent.height;
-            limits.viewportBoundsRange[1] = extent.width;
+            limits.viewportBoundsRange[0] = large_render ? -2.0f * extent.width : 0.0f;
+            limits.viewportBoundsRange[1] = large_render ? 2.0f * extent.width - 1 : extent.width;
             limits.viewportSubPixelBits = 4;
             limits.maxFramebufferWidth = extent.width;
             limits.maxFramebufferHeight = extent.height;
@@ -4348,7 +4361,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
     bool *large_image, bool *d16_msaa4, uint32_t *features3, bool *tiles,
     bool multiview, bool *spatial_sample,
     bool *full_cube,
-    bool *optimal_mips)
+    bool *optimal_mips,
+    bool *large_render)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
@@ -4358,6 +4372,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
     if (spatial_sample) *spatial_sample = false;
     if (full_cube) *full_cube = false;
     if (optimal_mips) *optimal_mips = false;
+    if (large_render) *large_render = false;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -4383,6 +4398,9 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
     if (full_cube) *full_cube = (info.features3 & OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING) != 0;
     if (spatial_sample)
         *spatial_sample = (info.features3 & OSVGPU_UMD_FEATURE3_SPIRV_SPATIAL_TEXTURES) != 0;
+    if (large_render)
+        *large_render = (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING) &&
+            (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET);
     VkQueueFlags flags = 0;
     if ((info.reserved & required_features2) == required_features2 &&
         (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) &&
@@ -4442,6 +4460,14 @@ static bool physical_instancing_enabled(VkPhysicalDevice physical)
 static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, bool extended, bool attachment_work, bool uniform, bool raster, bool output)
 {
     return (physical_shader_queue_flags(physical, indexed, extended, attachment_work, uniform, raster, output) & VK_QUEUE_GRAPHICS_BIT) != 0;
+}
+
+static bool physical_large_render(VkPhysicalDevice physical)
+{
+    bool large = false;
+    return (physical_shader_queue_flags(physical, false, true, false, false, false, false,
+        false, false, nullptr, 0, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr,
+        nullptr, nullptr, &large) & VK_QUEUE_GRAPHICS_BIT) != 0 && large;
 }
 
 static bool physical_shader_draw_parameters(VkPhysicalDevice physical)
@@ -4768,14 +4794,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
         tiling == VK_IMAGE_TILING_LINEAR && !(usage & ~rgba8_usage) &&
         (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && physical_graphics_enabled(physical);
     if (type == VK_IMAGE_TYPE_2D && ((gdi_color && !flags) || rgba_color)) {
-        out->maxExtent = graphics_max_extent(physical_graphics_enabled(physical, false, true));
+        // Large render targets are plain linear RGBA8 only.
+        const auto ordinary = graphics_max_extent(physical_graphics_enabled(physical, false, true));
+        out->maxExtent = rgba_color && format == VK_FORMAT_R8G8B8A8_UNORM && !flags ?
+            graphics_color_extent(physical_graphics_enabled(physical, false, true),
+                physical_large_render(physical)) : ordinary;
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out->maxResourceSize = osvgpu_wddm_rgba8_attachment_layout(
-            out->maxExtent.width, out->maxExtent.height).bytes;
+            out->maxExtent.width, out->maxExtent.height, OSVGPU_LARGE_IMAGE_MAX_BYTES).bytes;
+        const bool large_extent = out->maxExtent.width > ordinary.width;
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
-        // A GDI swapchain image has one layer.
+        // Layer counts multiply the ordinary extent; a large target is bounded
+        // by its single-layer size below. A GDI swapchain image has one layer.
         out->maxArrayLayers = rgba_color ? osvgpu_color_attachment_layers : 1u;
+        if (large_extent)
+            out->maxResourceSize = osvgpu_wddm_rgba8_attachment_layout(
+                ordinary.width, ordinary.height).bytes;
         out->maxResourceSize *= out->maxArrayLayers;
 #endif
         bool large_layers = false;
@@ -4787,6 +4822,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
             out->maxResourceSize = std::max<VkDeviceSize>(out->maxResourceSize,
                 osvgpu_wddm_max_buffer_bytes);
         }
+        if (large_extent)
+            out->maxResourceSize = std::max<VkDeviceSize>(out->maxResourceSize,
+                OSVGPU_LARGE_IMAGE_MAX_BYTES);
         return VK_SUCCESS;
     }
     if (format == VK_FORMAT_D24_UNORM_S8_UINT && type == VK_IMAGE_TYPE_2D &&
@@ -9989,6 +10027,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     }
     const auto graphics_extent = graphics_max_extent(graphics_enabled(device) &&
         device->transfer->backend.spirv_extended);
+    const auto color_extent = graphics_color_extent(graphics_enabled(device) &&
+        device->transfer->backend.spirv_extended,
+        graphics_enabled(device) && device->transfer->backend.large_render_target);
     const VkImageUsageFlags color_usage = rgba8_usage |
         (private_resolve && info && info->samples == VK_SAMPLE_COUNT_1_BIT ?
             VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
@@ -9998,6 +10039,10 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
         rgba8_extended_attachment(info->format, info->flags);
 #endif
+    // Only plain linear 1x RGBA8 targets reach the large extent.
+    const auto target_extent = info && info->format == VK_FORMAT_R8G8B8A8_UNORM && !info->flags &&
+        info->tiling == VK_IMAGE_TILING_LINEAR && info->samples == VK_SAMPLE_COUNT_1_BIT ?
+        color_extent : graphics_extent;
     const bool layered_color = device && device->transfer && info &&
         device->transfer->backend.full_cube_backing && !private_resolve &&
         info->tiling == VK_IMAGE_TILING_LINEAR && info->samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -10006,8 +10051,8 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     const bool rgba8_shape = graphics_enabled(device) && info && rgba8_attachment &&
         info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && info->imageType == VK_IMAGE_TYPE_2D &&
         info->usage && !(info->usage & ~color_usage) &&
-        info->extent.width && info->extent.width <= graphics_extent.width &&
-        info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
+        info->extent.width && info->extent.width <= target_extent.width &&
+        info->extent.height && info->extent.height <= target_extent.height && info->extent.depth == 1 &&
         info->mipLevels == 1 && info->arrayLayers &&
         (info->arrayLayers == 1 || layered_color ||
             (!private_resolve && info->arrayLayers <= osvgpu_color_attachment_layers &&
@@ -10141,7 +10186,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const uint32_t row_alignment = sampled ? OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT : 1u;
     const auto color_layout = rgba8 ? osvgpu_wddm_rgba8_attachment_layout(
-        info->extent.width, info->extent.height) :
+        info->extent.width, info->extent.height, OSVGPU_LARGE_IMAGE_MAX_BYTES) :
         osvgpu_wddm_rgba8_layout{};
     const auto depth_layout = depth_attachment ? depth_attachment_layout(
         packed_depth ? OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT : OSVGPU_DXGI_FORMAT_D16_UNORM,
@@ -10158,6 +10203,12 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         // F02-31's cap on the layer counts it adds.
         if (info->arrayLayers > osvgpu_color_attachment_layers &&
                 rounded > osvgpu_wddm_max_buffer_bytes)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        // Layers above the ordinary extent share the large single-layer bound,
+        // the reported maxResourceSize.
+        if (info->arrayLayers > 1 && (info->extent.width > graphics_extent.width ||
+                info->extent.height > graphics_extent.height) &&
+                rounded > OSVGPU_LARGE_IMAGE_MAX_BYTES)
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     else if (depth_attachment) {

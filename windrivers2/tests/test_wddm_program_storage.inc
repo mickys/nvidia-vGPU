@@ -346,6 +346,7 @@ static void test_partial_program_set(void)
 int main(void)
 {
     test_allocation_formats();
+    test_render_target_admission();
     test_malformed_uploads();
     test_program_lifetime();
     test_partial_program_set();

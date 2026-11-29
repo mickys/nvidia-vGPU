@@ -248,8 +248,12 @@ static inline NTSTATUS osvgpu_create_wddm_linear_allocation(D3DKMT_HANDLE device
     if (!device || !backing || !desc.width || !desc.height || !desc.pitch ||
         (desc.allocation_bytes & 4095u) ||
         (reinterpret_cast<ULONG_PTR>(backing) & 4095u) ||
+        // Only a miniport with the matching feature bits admits the large sizes:
+        // buffers (large backing) and linear RGBA8 colour targets (large render).
         desc.allocation_bytes > (desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ?
-            OSVGPU_FULL_CUBE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes) ||
+            OSVGPU_FULL_CUBE_MAX_BYTES :
+            !desc.flags && desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ?
+            OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes) ||
         static_cast<uint64_t>(desc.pitch) * desc.height > desc.allocation_bytes)
         return STATUS_INVALID_PARAMETER;
     desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
@@ -313,12 +317,12 @@ struct osvgpu_wddm_rgba8_layout {
 };
 
 static inline osvgpu_wddm_rgba8_layout osvgpu_wddm_rgba8_attachment_layout(
-    UINT width, UINT height)
+    UINT width, UINT height, UINT byte_limit = osvgpu_wddm_max_buffer_bytes)
 {
     if (!width || !height) return {};
     const uint64_t pitch = (uint64_t{width} * 4 + OSVGPU_UMD_ROW_ALIGNMENT - 1) &
         ~uint64_t{OSVGPU_UMD_ROW_ALIGNMENT - 1};
-    if (pitch > osvgpu_wddm_max_buffer_bytes / height) return {};
+    if (pitch > byte_limit / height) return {};
     const uint64_t bytes = (pitch * height + 4095u) & ~uint64_t{4095};
     return {static_cast<UINT>(pitch), static_cast<UINT>(bytes)};
 }
@@ -327,7 +331,9 @@ static inline NTSTATUS osvgpu_create_wddm_rgba8_attachment(D3DKMT_HANDLE device,
     void *backing, UINT backing_bytes, UINT width, UINT height, D3DKMT_HANDLE &handle,
     bool &owned, const osvgpu_wddm_calls &calls)
 {
-    const auto layout = osvgpu_wddm_rgba8_attachment_layout(width, height);
+    // backing_bytes bounds the size; the caller sizes it for what the adapter admits.
+    const auto layout = osvgpu_wddm_rgba8_attachment_layout(width, height,
+        OSVGPU_LARGE_IMAGE_MAX_BYTES);
     osvgpu_umd_resource_desc desc{};
     desc.width = width;
     desc.height = height;
@@ -392,6 +398,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
     bool optimal_mip_chains;
     bool large_image_backing, spirv_spatial_textures, full_cube_backing;
+    bool large_render_target;
     bool optimal_color_copy, optimal_color_blit, optimal_color_formats, optimal_color_sampled, optimal_rgba8_target;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
@@ -1299,6 +1306,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.full_cube_backing = (info.features3 & OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING) != 0;
     state.optimal_mip_chains = (info.features3 & OSVGPU_UMD_FEATURE3_SPIRV_MIP_CHAINS) != 0;
     state.large_image_backing = (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING) != 0;
+    state.large_render_target = state.large_image_backing &&
+        (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET) != 0;
     state.optimal_color_copy = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) != 0;
     state.optimal_color_sampled = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED) != 0;
     state.optimal_rgba8_target = (info.features3 & OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET) != 0;

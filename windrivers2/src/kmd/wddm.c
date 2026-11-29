@@ -4341,6 +4341,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_INTERNAL_FULL_CUBE_BACKING &&
             (info->features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING))
             info->features3 |= OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING;
+        if (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
+            info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -7769,7 +7771,12 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     page_count = desc->allocation_bytes / PAGE_SIZE;
     const BOOLEAN rg32_array = desc->format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
         (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY);
+    const BOOLEAN large_color_target = OSVGPU_LARGE_RENDER_TARGET_ENABLED && !owns_backing_pages &&
+        !desc->flags && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+        desc->width <= OSVGPU_LARGE_RENDER_MAX_DIMENSION &&
+        desc->height <= OSVGPU_LARGE_RENDER_MAX_DIMENSION;
     const ULONG max_pages = rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES :
+        large_color_target ? OSVGPU_LARGE_IMAGE_MAX_PAGES :
         desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?
         OSVGPU_TRANSPORT_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES;
     if (page_count > max_pages)

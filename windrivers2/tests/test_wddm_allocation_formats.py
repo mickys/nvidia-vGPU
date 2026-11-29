@@ -340,6 +340,74 @@ static void test_allocation_formats(void)
     }
 }
 """ + r"""
+/* Colour target admission through the same block. A linear RGBA8 target keeps
+ * the ordinary 16 MiB (4096 pages) unless the large render switch and the large
+ * backing switch are both on. Then it reaches 64 MiB, up to 4096 on each axis. */
+static void test_render_target_admission(void)
+{
+    const int large_buffer = OSVGPU_INTERNAL_LARGE_IMAGE_BACKING;
+    const int large_render = OSVGPU_LARGE_RENDER_TARGET_ENABLED;
+    const enum backing large_target = large_render ? user_pages : rejected;
+    const UINT MiB = 1024u * 1024u;
+    osvgpu_umd_resource_desc target = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(target), .width = 4096, .height = 1024, .pitch = 16384,
+        .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        .allocation_bytes = 16 * MiB, .user_address = PAGE_SIZE
+    };
+    assert(OSVGPU_RESOURCE_MAX_BYTES == 16 * MiB);
+    assert(classify(&target, sizeof(target)) == user_pages);
+    /* One row past the ordinary limit. */
+    target.height = 1025;
+    target.allocation_bytes = 16 * MiB + 4 * PAGE_SIZE;
+    assert(classify(&target, sizeof(target)) == large_target);
+    /* The whole 4096x4096 target. */
+    target.height = 4096;
+    target.allocation_bytes = 64 * MiB;
+    assert(classify(&target, sizeof(target)) == large_target);
+    target.allocation_bytes += PAGE_SIZE;
+    assert(classify(&target, sizeof(target)) == rejected);
+    /* Past either axis, although under 64 MiB. */
+    target.width = 4097;
+    target.height = 1025;
+    target.pitch = 16448;
+    target.allocation_bytes = 4117 * PAGE_SIZE;
+    assert(classify(&target, sizeof(target)) == rejected);
+    target.width = 1025;
+    target.height = 4097;
+    target.pitch = 4160;
+    target.allocation_bytes = 4162 * PAGE_SIZE;
+    assert(classify(&target, sizeof(target)) == rejected);
+    /* Only RGBA8: the same large shape in another 4-byte format is refused. */
+    target.width = 4096;
+    target.height = 1024;
+    target.pitch = 16384;
+    target.allocation_bytes = 16 * MiB;
+    target.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    assert(classify(&target, sizeof(target)) == user_pages);
+    target.height = 4096;
+    target.allocation_bytes = 64 * MiB;
+    assert(classify(&target, sizeof(target)) == rejected);
+    /* Pages the miniport would allocate itself keep the ordinary limit. */
+    osvgpu_wddm_primary_desc surface = {
+        .magic = OSVGPU_WDDM_STANDARD_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION,
+        .size = sizeof(surface), .width = 4096, .height = 4096, .pitch = 16384,
+        .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM
+    };
+    assert(classify(&surface, sizeof(surface)) == rejected);
+    /* Buffers follow the large backing switch alone. */
+    osvgpu_umd_resource_desc buffer = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(buffer), .width = 64 * MiB, .height = 1, .pitch = 64 * MiB,
+        .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = 64 * MiB,
+        .user_address = PAGE_SIZE
+    };
+    assert(classify(&buffer, sizeof(buffer)) == (large_buffer ? user_pages : rejected));
+    /* What the memory registration step after admission can carry. */
+    assert(!large_render || (OSVGPU_TRANSPORT_MAX_BYTES >= 64 * MiB &&
+        OSVGPU_RESOURCE_PFN_TABLES * OSVGPU_PFN_TABLE_ENTRIES >= 64 * MiB / PAGE_SIZE));
+}
+""" + r"""
 /* Compile the production GS branch with the public build setting. */
 #define OSVGPU_INTERNAL_GEOMETRY_DRAW 0
 #define OSVGPU_DRAW_REJECTION() (-1)
@@ -370,6 +438,16 @@ static int public_geometry_gate(const struct draw_device *device)
                              "-I", str(ROOT / "include"), str(source),
                              str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
+        # Every combination of the large backing and large render switches.
+        for backing, render in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            subprocess.run(cc + [f"-DOSVGPU_INTERNAL_LARGE_IMAGE_BACKING={backing}",
+                             f"-DOSVGPU_INTERNAL_LARGE_RENDER_TARGET={render}",
+                             "-std=c11", "-Wall", "-Wextra", "-Werror",
+                             "-I", str(ROOT / "include"), str(source),
+                             str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+            print(f"render-target admission: large backing {backing}, large render {render}: ok",
+                  flush=True)
     print("WDDM allocation formats and modeled PROGRAM storage passed")
     if args.triangle is not None:
         print("VS/GS/PS copies match verified SPH/code bytes and have zero page padding")
