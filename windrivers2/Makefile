@@ -47,6 +47,8 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	python3 tests/test_publish_nvos.py
 	python3 tests/test_wddm_adapter_bits.py
 	python3 tests/run_umd_sweep.py --check-list
+	CC="$(CC)" python3 tests/test_wddm_fence_notification.py
+	CC="$(CC)" python3 tests/test_wddm_debug_snapshot.py
 
 $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/kmd/osvgpu_wddm_program.inc src/shader.c include/osvgpu/program_upload.h include/osvgpu/shader.h
 	mkdir -p $(BUILD)

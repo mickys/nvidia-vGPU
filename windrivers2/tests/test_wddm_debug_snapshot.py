@@ -64,7 +64,7 @@ typedef struct { ULONG fence_id, dma_bytes, diagnostic_kind; } osvgpu_wddm_submi
     assert len(fields) == len(used)
     adapter = "typedef struct {\n" + "\n".join(fields) + "\n} osvgpu_wddm_adapter;\n"
     packer = "static LONG64 osvgpu_wddm_packet_breadcrumb" + fragment(
-        "static LONG64 osvgpu_wddm_packet_breadcrumb", "static NTSTATUS osvgpu_wddm_start_graphics_packet")
+        "static LONG64 osvgpu_wddm_packet_breadcrumb", "\n}\n") + "\n}\n"
     cases = r"""
 int main(void)
 {

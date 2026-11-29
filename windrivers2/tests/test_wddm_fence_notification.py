@@ -32,7 +32,13 @@ typedef struct {
 /* PUBLICATION_TYPES */
 typedef unsigned char *PUCHAR;
 typedef void VOID, *PEX_TIMER;
-typedef struct { uint64_t deadline; UINT fence_id, diagnostic_kind; } osvgpu_wddm_submit_packet;
+/* Only the pointer is used: these cases run graphics packets, never compute. */
+typedef struct { void *push_page, *userd_page; } osvgpu_wddm_compute_channel;
+typedef struct {
+    osvgpu_wddm_compute_channel *compute_channel;
+    uint64_t deadline;
+    UINT fence_id, diagnostic_kind;
+} osvgpu_wddm_submit_packet;
 typedef void *PVOID, *HANDLE;
 typedef struct {
     UINT NodeOrdinal, EngineOrdinal, PreemptionFenceId;
@@ -995,8 +1001,12 @@ def fixture(source):
     notify = notify.split("static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data", 1)[0]
     head = source.split("static ULONGLONG osvgpu_wddm_head_time(", 1)[1]
     head = "static ULONGLONG osvgpu_wddm_head_time(" + head.split("static NTSTATUS osvgpu_wddm_start_graphics_packet(", 1)[0]
+    # The completion DPC and the call that queues it belong to packet
+    # publication, which is replaced here; test_wddm_c6_callbacks.c runs them.
+    head = head.split("static VOID osvgpu_wddm_kick_graphics_completion(", 1)[0]
     timer = source.split("typedef struct osvgpu_wddm_fault_report", 1)[1]
     timer = timer.split("static NTSTATUS APIENTRY osvgpu_wddm_submit_virtual_unavailable", 1)[0]
+    timer = timer.split("static VOID osvgpu_wddm_completion_kick_dpc(", 1)[0]
     dpc = source.rsplit("static VOID APIENTRY osvgpu_wddm_dpc(", 1)[1]
     dpc = dpc.split("static NTSTATUS APIENTRY osvgpu_wddm_query_child_relations", 1)[0]
     begin = source.index("typedef enum osvgpu_wddm_publication_state {")

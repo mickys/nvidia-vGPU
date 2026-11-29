@@ -36,15 +36,10 @@ DLL_MODES = ("--dxgi-flip-table", "--rgba8-4x-off", "--rgba8-4x-off-10.1", "--rg
              "--rgba8-4x-release-10.1", "--rgba8-production", "--rgba8-production-10.0",
              "--staging-busy-10.1", "--staging-subresources-10.0", "--staging-subresources-10.1",
              "--array-sample-10.0", "--array-sample-10.1", "--d3d11-uav-clear", "--d3d11-uav-create")
-# This one asks for 4x MSAA, which only a DLL built with
-# OSVGPU_INTERNAL_RGBA8_4X=1 can admit.
-MSAA4X_MODE = "--rgba8-4x-on"
+# These ask for 4x MSAA, which only a DLL built with OSVGPU_INTERNAL_RGBA8_4X=1
+# can admit. The compiled ones also load the shader compiler beside that DLL.
+MSAA4X_MODES = ("--rgba8-4x-on", "--rgba8-4x-compiled", "--rgba8-4x-compiled-10.0")
 OTHER_MODES = ("--shared-format-parity", "--geometry")
-EXCLUDED_MODES = {
-    mode: "an older private sRGB resolve profile; fails against the stock and the 4x DLL "
-          "(test_private_srgb_resolve), cause not investigated"
-    for mode in ("--rgba8-4x-compiled", "--rgba8-4x-compiled-10.0")
-}
 
 
 def unlisted():
@@ -56,7 +51,7 @@ def unlisted():
     listed = {*PLAIN, *OWNERSHIP, "test_umd_tessellation", "test_umd_spirv"}
     source = (ROOT / "tests/test_umd_draw.c").read_text()
     modes = set(re.findall(r'strcmp\(argv\[1\], "(--[a-z0-9.-]+)"\)', source))
-    known = {*DLL_MODES, MSAA4X_MODE, *OTHER_MODES, *EXCLUDED_MODES}
+    known = {*DLL_MODES, *MSAA4X_MODES, *OTHER_MODES}
     return ([f"test binary {name} is not in the sweep" for name in sorted(built - listed)] +
             [f"sweep lists {name}, which no rule builds" for name in sorted(listed - built)] +
             [f"test_umd_draw mode {mode} is not in the sweep" for mode in sorted(modes - known)] +
@@ -150,8 +145,8 @@ def main():
     runs.append(("test_umd_spirv", stage, "test_umd_spirv", [umd]))
     runs.append(("test_umd_draw--shared-format-parity", stage, "test_umd_draw", ["--shared-format-parity"]))
     runs += [(f"test_umd_draw{mode}", stage, "test_umd_draw", [mode, umd]) for mode in DLL_MODES]
-    runs.append((f"test_umd_draw{MSAA4X_MODE}", stage, "test_umd_draw",
-                 [MSAA4X_MODE, windows_path(msaa / "osvgpu-wddm-umd.dll")]))
+    runs += [(f"test_umd_draw{mode}", stage, "test_umd_draw",
+              [mode, windows_path(msaa / "osvgpu-wddm-umd.dll")]) for mode in MSAA4X_MODES]
     runs.append(("test_umd_draw--geometry", stage, "test_umd_draw",
                  ["--geometry", *(windows_path(geometry / f"{name}.dxbc")
                                   for name in ("vs_main", "gs_4_0-plain", "ps_main"))]))
@@ -171,8 +166,6 @@ def main():
             failed.append(name)
             for line in log.read_text(errors="replace").splitlines()[-4:]:
                 print("    " + line[:300])
-    for mode, reason in EXCLUDED_MODES.items():
-        print(f"excluded test_umd_draw {mode}: {reason}")
     print(f"UMD sweep: {len(runs) - len(failed)} of {len(runs)} runs passed; logs in {logs}")
     return 1 if failed else 0
 

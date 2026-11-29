@@ -1555,8 +1555,11 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
     UINT quality = UINT_MAX, support = UINT_MAX;
     funcs->pfnCheckMultisampleQualityLevels(handle, format, 4, &quality);
     funcs->pfnCheckFormatSupport(handle, format, &support);
-    assert(!quality && !(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
-                                    D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
+    /* The sRGB view of the 4x colour format is answered like the UNORM one:
+     * only where 4x is admitted, and never as a loadable surface. */
+    assert(quality == (UINT)enabled &&
+        !!(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == !!enabled &&
+        !(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD));
     osvgpu_umd_resource resources[3] = {0};
     const D3D10DDI_HRESOURCE source = {&resources[0]};
     const D3D10DDI_HRTRESOURCE stock = {(HANDLE)11};
