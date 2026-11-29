@@ -208,6 +208,16 @@ static void test_expanded_texture(void)
 #else
     CHECK(e.status != OSVGPU_OK && !e.words);
 #endif
+    view->format = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + 76; /* R16_SFLOAT */
+#if OSVGPU_INTERNAL_VULKAN_FLOAT_SAMPLED
+    const struct encoded fp = encode(&r);
+    CHECK(fp.status == OSVGPU_OK && fp.words);
+    CHECK(fp.pools.textures[128][0] == UINT32_C(0x7017ff9b));
+    texture->format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    REJECTED(r);
+#else
+    REJECTED(r);
+#endif
 }
 
 static void test_texture_headers(void)

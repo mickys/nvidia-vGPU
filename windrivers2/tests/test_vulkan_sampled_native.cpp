@@ -105,14 +105,27 @@ enum Format {
     RGBA8SRGB = VK_FORMAT_R8G8B8A8_SRGB, BGRA8SRGB = VK_FORMAT_B8G8R8A8_SRGB,
     ABGR8 = VK_FORMAT_A8B8G8R8_UNORM_PACK32, ABGR8S = VK_FORMAT_A8B8G8R8_SNORM_PACK32,
     ABGR8SRGB = VK_FORMAT_A8B8G8R8_SRGB_PACK32, RGB10A2 = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+    R16F = VK_FORMAT_R16_SFLOAT,
+    R16G16F = VK_FORMAT_R16G16_SFLOAT,
+    R16G16B16A16F = VK_FORMAT_R16G16B16A16_SFLOAT,
+    R32F = VK_FORMAT_R32_SFLOAT,
+    R32G32F = VK_FORMAT_R32G32_SFLOAT,
+    R32G32B32A32F = VK_FORMAT_R32G32B32A32_SFLOAT,
 };
 struct TexelModel {
     unsigned bits[4], shift[4], bytes;
     bool snorm, srgb;
+    unsigned float_components = 0;
 };
 static TexelModel texel_model(Format format)
 {
     switch (format) {
+    case R16F: return {{}, {}, 2, false, false, 1};
+    case R16G16F: return {{}, {}, 4, false, false, 2};
+    case R16G16B16A16F: return {{}, {}, 8, false, false, 4};
+    case R32F: return {{}, {}, 4, false, false, 1};
+    case R32G32F: return {{}, {}, 8, false, false, 2};
+    case R32G32B32A32F: return {{}, {}, 16, false, false, 4};
     case BGRA4444: return {{4,4,4,4}, {4,8,12,0}, 2, false, false};
     case RGB565: return {{5,6,5,0}, {11,5,0,0}, 2, false, false};
     case ARGB1555: return {{5,5,5,1}, {10,5,0,15}, 2, false, false};
@@ -171,6 +184,23 @@ static void texel(const TexelSource &source, const SamplerModel &sampler, long x
     const auto model = texel_model(source.format);
     const uint8_t *p = source.bytes + static_cast<size_t>(at[1]) * source.pitch +
         static_cast<size_t>(at[0]) * model.bytes;
+    if (model.float_components) {
+        const unsigned component_bytes = model.bytes / model.float_components;
+        for (unsigned ch = 0; ch < 4; ++ch) {
+            if (ch >= model.float_components) {
+                out[ch] = ch == 3 ? 1.0f : 0.0f;
+            } else if (component_bytes == 2) {
+                uint16_t word;
+                std::memcpy(&word, p + 2 * ch, sizeof(word));
+                // The generated inputs are positive normal binary16 values.
+                out[ch] = std::ldexp(1.0f + (word & 1023) / 1024.0f,
+                    static_cast<int>(word >> 10) - 15);
+            } else {
+                std::memcpy(&out[ch], p + 4 * ch, sizeof(float));
+            }
+        }
+        return;
+    }
     uint32_t word = 0;
     std::memcpy(&word, p, model.bytes);
     for (unsigned ch = 0; ch < 4; ++ch) {
@@ -355,6 +385,8 @@ static void buffer_texel(VkFormat format, const uint8_t *p, float (&out)[4])
 
 static bool optimal_profile;
 static bool expanded_profile;
+static bool float_profile;
+static bool float_off_profile;
 
 #ifdef OSVGPU_SAMPLED_FIXTURE
 extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
@@ -406,6 +438,8 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         info->features3 |= OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED;
         info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT;
     }
+    if (float_profile)
+        info->features3 |= OSVGPU_UMD_FEATURE3_FLOAT_SAMPLED;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -1040,6 +1074,22 @@ static std::vector<uint8_t> texel_rows(Format format, uint32_t width, uint32_t h
             texel_value(x, y, scale, rgba);
             uint8_t *p = &out[(size_t{y} * width + x) * texel_bytes(format)];
             const auto model = texel_model(format);
+            if (model.float_components) {
+                const unsigned component_bytes = model.bytes / model.float_components;
+                for (unsigned ch = 0; ch < model.float_components; ++ch) {
+                    const float value = (32 + rgba[ch] % 192) / 256.0f;
+                    if (component_bytes == 2) {
+                        int exp;
+                        const float fraction = std::frexp(value, &exp);
+                        const uint16_t half = ((exp + 14) << 10) |
+                            static_cast<unsigned>((2.0f * fraction - 1.0f) * 1024.0f);
+                        std::memcpy(p + 2 * ch, &half, sizeof(half));
+                    } else {
+                        std::memcpy(p + 4 * ch, &value, sizeof(value));
+                    }
+                }
+                continue;
+            }
             uint32_t word = 0;
             for (unsigned ch = 0; ch < 4; ++ch) {
                 if (!model.bits[ch]) continue;
@@ -2277,7 +2327,9 @@ static void test_optimal_upload(Scene &scene)
     Sets sets = allocate_sets(program.set_layout, 1);
     const VkSampler samplers[] = {create_sampler(nearest_edge), create_sampler(linear_edge)};
     shader_semantics(1);
-    const std::vector<Format> formats = expanded_profile ?
+    const std::vector<Format> formats = float_profile ?
+        std::vector<Format>{R16F, R16G16F, R16G16B16A16F, R32F, R32G32F, R32G32B32A32F} :
+        expanded_profile ?
         std::vector<Format>{BGRA4444, RGB565, ARGB1555, R8S, RG8, RG8S, RGBA8S, RGBA8SRGB,
             BGRA8SRGB, ABGR8, ABGR8S, ABGR8SRGB, RGB10A2} : std::vector<Format>{RGBA8, BGRA8, R8};
     for (Format format : formats) {
@@ -2285,7 +2337,9 @@ static void test_optimal_upload(Scene &scene)
         vkGetPhysicalDeviceFormatProperties(physical, vk_format(format), &props);
         constexpr VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        const bool linear = !texel_model(format).snorm;
+        const auto model = texel_model(format);
+        const bool linear = !model.snorm &&
+            (!model.float_components || model.bytes / model.float_components == 2);
         CHECK((props.optimalTilingFeatures & sampled) == sampled);
         CHECK(bool(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ==
             linear);
@@ -3728,8 +3782,14 @@ int main(int argc, char **argv)
         std::printf("ICD: %s (direct driver loading)\n", paths[1]);
     }
 #endif
-    expanded_profile = only && !std::strcmp(only, "expanded-upload");
-    const bool format_table = only && !std::strcmp(only, "bit-clear-formats");
+    float_profile = only && !std::strcmp(only, "float-upload");
+    float_off_profile = only && !std::strcmp(only, "float-bit-clear-formats");
+    expanded_profile = float_profile || float_off_profile ||
+        (only && !std::strcmp(only, "expanded-bit-set-formats")) ||
+        (only && !std::strcmp(only, "expanded-upload"));
+    const bool format_table = float_off_profile ||
+        (only && (!std::strcmp(only, "bit-clear-formats") ||
+            !std::strcmp(only, "expanded-bit-set-formats")));
     optimal_profile = expanded_profile || format_table || (only && !std::strcmp(only, "optimal-upload"));
     instance = make_instance();
 #define LOAD(name) name = reinterpret_cast<PFN_##name>(gipa(instance, #name)); CHECK(name);

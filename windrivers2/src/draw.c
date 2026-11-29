@@ -2148,8 +2148,15 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
         t->height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION || !mapped(a))
         return OSVGPU_DRAW_INVALID;
     if (t->source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
-#if defined(OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED) && OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED
-        const osvgpu_spirv_sample_format typed = osvgpu_spirv_expanded_sample_format(t->format);
+#if OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED || OSVGPU_INTERNAL_VULKAN_FLOAT_SAMPLED
+        osvgpu_spirv_sample_format typed = {0};
+#if OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED
+        typed = osvgpu_spirv_expanded_sample_format(t->format);
+#endif
+#if OSVGPU_INTERNAL_VULKAN_FLOAT_SAMPLED
+        if (!typed.texel_bytes)
+            typed = osvgpu_spirv_float_sample_format(t->format);
+#endif
         if (typed.texel_bytes) {
             struct osvgpu_mip_layout layout;
             if (t->reserved || t->pitch || t->width != a->width || t->height != a->height ||
