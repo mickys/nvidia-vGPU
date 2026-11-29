@@ -1,3 +1,7 @@
+## Vulkan · maximum allocation size boundary (c02)
+
+Code commit `3a20edd8`. A new native runner, tests/test_vulkan_memory_allocation_boundary.c with its target in mk/tests, allocates exactly the reported 1 GiB maxMemoryAllocationSize on the host-visible coherent heap and a page-rounded pair that fills it. Independent review approved native passes on signed trial driver 2026.11.28.16815 on round child c02. vkAllocateMemory and maxMemoryAllocationSize keep their native pass and gain this boundary scope. See evidence.html#vulkan-allocation-boundary-native-3a20edd8.
+
 ## Vulkan · VK_KHR_maintenance3 1,024-entry set, host side (c02)
 
 Code commit `00a9290f`. A new native runner, tests/test_vulkan_maintenance3_execution.c with its target in mk/tests, takes one 1,024-entry descriptor set through VK_KHR_maintenance3 layout support, layout and pool creation, allocation and both update calls. Independent review approved this host-side native evidence from signed trial driver 2026.11.28.16816 on round child c02. Executing the 1,024 entries in shaders stays blocked: the device reports set-wide descriptor limits summing to at most three. No row changes status. See evidence.html#vulkan-maintenance3-execution-native-00a9290f.
