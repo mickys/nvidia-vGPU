@@ -1,3 +1,7 @@
+## Vulkan · queue worker; vkQueueWaitIdle, vkDeviceWaitIdle and vkCmdWaitEvents native (c04)
+
+Code commit `7d417f4e`. Submissions that record only compute work (binds, dispatches, barriers and event commands) now run on a queue worker thread: vkQueueSubmit returns before they complete, and a later failure is reported as VK_ERROR_DEVICE_LOST by the waits and status queries. All other submissions still complete inside vkQueueSubmit. Independent review approved native passes for vkQueueWaitIdle, vkDeviceWaitIdle and vkCmdWaitEvents on combined signed trial driver 2026.11.28.14029 on round child c04, with every runner command checked against the reported limits. The idle-completion profile keeps its native pass for transfer work and notes the worker. See evidence.html#vulkan-queue-worker-wait-idle-native-7d417f4e.
+
 ## Vulkan · VK_EXT_pci_bus_info native (c04)
 
 Code commit `8bff9e89`. The ICD advertises VK_EXT_pci_bus_info on a Vulkan 1.0 instance that enables VK_KHR_get_physical_device_properties2, for an adapter whose PCI address it has verified: it opens the adapter by LUID, reads the D3DKMT address and the device location, and checks bus, device and function before advertising. Independent review approved native passes on combined signed trial driver 2026.11.28.16060 on round child c04: the extension is listed and enabled, and VkPhysicalDevicePCIBusInfoPropertiesEXT replaced all four sentinels with the location an independent DXGI/D3DKMT lookup reported. A nonzero PCI segment is not exercised. See evidence.html#vulkan-pci-bus-info-native-8bff9e89.
