@@ -4,6 +4,7 @@
 #include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
+#include "osvgpu/rpc_poll.h"
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/wddm_compute_general.h"
@@ -446,6 +447,9 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG rpc_sequence;
     FAST_MUTEX rpc_mutex;
     FAST_MUTEX escape_mutex;
+    /* Host reply latency, updated under rpc_mutex. */
+    ULONG rpc_latency_buckets[OSVGPU_RPC_LATENCY_BUCKETS];
+    ULONG rpc_latency_max_us;
     osvgpu_wddm_primary_binding primary_binding;
     osvgpu_wddm_flip_latch flip_latch;
     volatile BOOLEAN display_source_visible;
@@ -1719,6 +1723,63 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
     return STATUS_SUCCESS;
 }
 
+typedef struct osvgpu_wddm_rpc_waiter {
+    osvgpu_wddm_adapter *adapter;
+    LARGE_INTEGER start;
+    LARGE_INTEGER frequency;
+    ULONG send_put;
+} osvgpu_wddm_rpc_waiter;
+
+static uint64_t osvgpu_wddm_rpc_elapsed_us(void *context)
+{
+    const osvgpu_wddm_rpc_waiter *waiter = context;
+    const LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+    return (uint64_t)(now.QuadPart - waiter->start.QuadPart) * 1000000u /
+        (uint64_t)waiter->frequency.QuadPart;
+}
+
+static int osvgpu_wddm_rpc_request_consumed(void *context)
+{
+    const osvgpu_wddm_rpc_waiter *waiter = context;
+    const PUCHAR send = (PUCHAR)waiter->adapter->send_page;
+    KeMemoryBarrier();
+    return *(volatile ULONG *)(send + 8) == *(volatile ULONG *)(send + 12);
+}
+
+static int osvgpu_wddm_rpc_reply_ready(void *context)
+{
+    const osvgpu_wddm_rpc_waiter *waiter = context;
+    const osvgpu_wddm_adapter *adapter = waiter->adapter;
+    KeMemoryBarrier();
+    const ULONG result = *(volatile ULONG *)((PUCHAR)adapter->message_page + 16);
+    KeMemoryBarrier();
+    return osvgpu_rpc_reply_posted(result, OSVGPU_RPC_RESULT_PENDING,
+        *(volatile ULONG *)((PUCHAR)adapter->send_page + 12), waiter->send_put,
+        *(volatile ULONG *)((PUCHAR)adapter->recv_page + 8),
+        *(volatile ULONG *)((PUCHAR)adapter->recv_page + 12));
+}
+
+static void osvgpu_wddm_rpc_stall(void *context, uint32_t microseconds)
+{
+    UNREFERENCED_PARAMETER(context);
+    KeStallExecutionProcessor(microseconds);
+}
+
+static void osvgpu_wddm_rpc_sleep(void *context, uint32_t microseconds)
+{
+    LARGE_INTEGER delay;
+    UNREFERENCED_PARAMETER(context);
+    delay.QuadPart = -10LL * (LONGLONG)microseconds;
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+static const osvgpu_rpc_wait_ops osvgpu_wddm_rpc_consume_ops = {
+    osvgpu_wddm_rpc_elapsed_us, osvgpu_wddm_rpc_request_consumed,
+    osvgpu_wddm_rpc_stall, osvgpu_wddm_rpc_sleep};
+static const osvgpu_rpc_wait_ops osvgpu_wddm_rpc_reply_ops = {
+    osvgpu_wddm_rpc_elapsed_us, osvgpu_wddm_rpc_reply_ready,
+    osvgpu_wddm_rpc_stall, osvgpu_wddm_rpc_sleep};
+
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
                                          ULONG sequence)
@@ -1728,7 +1789,8 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     uint32_t header[8];
     size_t count = 0;
     size_t i;
-    ULONG attempt;
+    osvgpu_wddm_rpc_waiter waiter = {0};
+    uint64_t waited_us = 0;
     PHYSICAL_ADDRESS physical;
     LARGE_INTEGER trace_time;
 
@@ -1753,17 +1815,13 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                 &message_hi, &message_lo) != OSVGPU_OK)
         goto fail;
 
-    for (attempt = 0; attempt < 200; ++attempt) {
-        LARGE_INTEGER delay;
-        delay.QuadPart = -100000LL;
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-        KeMemoryBarrier();
-        put = *(volatile ULONG *)((PUCHAR)adapter->send_page + 8);
-        get = *(volatile ULONG *)((PUCHAR)adapter->send_page + 12);
-        if (put == get)
-            break;
-    }
-    if (attempt == 200 || put >= OSVGPU_RING_BYTES ||
+    waiter.adapter = adapter;
+    waiter.start = KeQueryPerformanceCounter(&waiter.frequency);
+    if (!osvgpu_rpc_wait(&osvgpu_wddm_rpc_consume_ops, &waiter, NULL))
+        goto fail;
+    put = *(volatile ULONG *)((PUCHAR)adapter->send_page + 8);
+    get = *(volatile ULONG *)((PUCHAR)adapter->send_page + 12);
+    if (put >= OSVGPU_RING_BYTES ||
         (put % OSVGPU_RING_ENTRY_BYTES) != 0 || get != put)
         goto fail;
 
@@ -1789,17 +1847,14 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
         }
     }
 
-    for (attempt = 0; attempt < 200; ++attempt) {
-        LARGE_INTEGER delay;
-        uint32_t result;
-        delay.QuadPart = -100000LL;
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-        result = *(volatile ULONG *)((PUCHAR)adapter->message_page + 16);
-        if (result != OSVGPU_RPC_RESULT_PENDING)
-            break;
-    }
-    if (attempt == 200)
+    waiter.send_put = put_after;
+    waiter.start = KeQueryPerformanceCounter(&waiter.frequency);
+    if (!osvgpu_rpc_wait(&osvgpu_wddm_rpc_reply_ops, &waiter, &waited_us))
         goto fail;
+    KeMemoryBarrier();
+    ++adapter->rpc_latency_buckets[osvgpu_rpc_latency_bucket(waited_us)];
+    if (waited_us > adapter->rpc_latency_max_us)
+        adapter->rpc_latency_max_us = (ULONG)waited_us;
     for (i = 0; i < RTL_NUMBER_OF(header); ++i)
         header[i] = *(volatile ULONG *)((PUCHAR)adapter->message_page + i * 4);
     osvgpu_wddm_record_qword(L"RpcLastRequestTrace",
@@ -8511,6 +8566,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_device(HANDLE device_handle)
     if (device == NULL || device->magic != OSVGPU_WDDM_DEVICE_MAGIC)
         return STATUS_INVALID_PARAMETER;
     device->magic = 0;
+    /* PASSIVE_LEVEL and outside the RPC mutex, so registry writes work here.
+     * The counters may move while being copied; they are only diagnostics. */
+    osvgpu_wddm_record_value(L"RpcReplyLatencyBucketsTrace", REG_BINARY,
+                             device->adapter->rpc_latency_buckets,
+                             sizeof(device->adapter->rpc_latency_buckets));
+    osvgpu_wddm_record_qword(L"RpcReplyLatencyMaxUsTrace",
+                             device->adapter->rpc_latency_max_us);
     osvgpu_wddm_release_process(device->process);
     ExFreePoolWithTag(device, OSVGPU_WDDM_DEVICE_TAG);
     return STATUS_SUCCESS;

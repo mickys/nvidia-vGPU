@@ -413,6 +413,8 @@ $(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/w
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
+$(BUILD)/wddm.obj: include/osvgpu/rpc_poll.h
+
 $(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

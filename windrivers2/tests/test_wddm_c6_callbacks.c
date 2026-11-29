@@ -2,6 +2,7 @@
 /* Opt-in C6 replay using the current extracted Render, Patch and Submit bodies. */
 #include <ntddk.h>
 #include <dispmprt.h>
+#include "osvgpu/rpc_poll.h"
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/wddm_compute_general.h"
