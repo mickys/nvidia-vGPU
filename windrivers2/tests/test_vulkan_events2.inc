@@ -149,9 +149,13 @@ void event2_not_exposed(Device &device)
         {set2_command, "vkCmdSetEvent2KHR"}, {"vkCmdSetEvent2", "vkCmdSetEvent2"},
         {reset2_command, "vkCmdResetEvent2KHR"}, {"vkCmdResetEvent2", "vkCmdResetEvent2"},
         {wait2_command, "vkCmdWaitEvents2KHR"}, {"vkCmdWaitEvents2", "vkCmdWaitEvents2"}};
+    // As not_exposed.
+    const bool offered = device.kind != profile::transfer &&
+        device.kind != profile::compute;
     for (const auto &item : names)
         check(item.command, !gdpa(device.handle, item.name) &&
-            !gipa(device.instance, item.name),
+            !gipa(device.instance, item.name) ==
+                (!offered || !std::strstr(item.name, "KHR")),
             std::string("unresolved: ") + item.name + " on " + profile_name(device.kind),
             __LINE__);
 }

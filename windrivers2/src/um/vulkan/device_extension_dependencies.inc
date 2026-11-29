@@ -23,6 +23,8 @@ static const osvgpu_device_extension_dependency osvgpu_device_extension_dependen
     {VK_EXT_PRIVATE_DATA_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_PCI_BUS_INFO_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
+    // Listed with graphics (vulkan/synchronization2.inc).
+    {VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     // Listed with graphics (vulkan/host_query_reset.inc).
     {VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {"VK_EXT_memory_budget", &VkInstance_T::properties2_enabled},

@@ -492,14 +492,12 @@ struct VkRecordedCommand {
     unsigned char clear_texel[16];
     VkPipelineStageFlags src_stage, dst_stage;
     VkPipelineStageFlags2 src_stage2, dst_stage2;
-#ifdef OSVGPU_WDDM_FIXTURE
     // The legacy barrier arrays above cannot hold 64-bit access masks.
     VkAccessFlags2 src_access2, dst_access2;
     // vulkan/events2.inc. dependency2 is set in a vkCmdSetEvent2 record, and
     // wait_dependencies2, one per event, in a vkCmdWaitEvents2 record.
     osvgpu_dependency2 *dependency2;
     osvgpu_dependency2 **wait_dependencies2;
-#endif
     bool barrier2_no_layout_transition;
     VkDependencyFlags dependency_flags;
     uint32_t memory_barrier_count, buffer_barrier_count;
@@ -616,10 +614,8 @@ struct osvgpu_submission_event {
     osvgpu_submission_event *next;
     VkEvent event;
     bool signaled, changes_state;
-#ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_event_signal signal;
     const osvgpu_dependency2 *dependency2;
-#endif
 };
 struct osvgpu_submission_events {
     osvgpu_submission_event *head = nullptr;
@@ -841,12 +837,9 @@ struct VkEvent_T {
     uint32_t pending_uses;
     bool destroy_requested;
     bool signaled;
-#ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_event_signal signal;
     osvgpu_dependency2 *dependency2; // of a signaled event only
-#endif
 };
-#ifdef OSVGPU_WDDM_FIXTURE
 // Every change of a signaled state goes through here. The caller holds
 // sync_lock. A set of a signaled event has no effect, so its first signal
 // stays. Returns the dependency the event gives up, to be released unlocked.
@@ -860,7 +853,6 @@ static osvgpu_dependency2 *change_event_signal(VkEvent_T *event, bool signaled,
     event->signaled = signaled;
     return retired;
 }
-#endif
 struct VkPipelineCache_T {
     VkDevice_T *owner;
     VkPipelineCache_T *next;
@@ -981,10 +973,8 @@ struct VkCommandBuffer_T {
     VkCommandPool pool;
     VkCommandBuffer_T *next;
     bool live, bad_command;
-#ifdef OSVGPU_WDDM_FIXTURE
     // Set while vkCmdSetEvent2 asks for the barrier checks alone.
     bool barrier_check_only;
-#endif
     uint8_t conditional; // osvgpu_conditional_*, vulkan/draw_indirect.inc
     VkResult recording_error;
     // Atomic because resetting or freeing a secondary invalidates the primaries
@@ -1113,6 +1103,9 @@ struct VkDevice_T {
     bool descriptor_update_template_enabled;
     bool push_descriptor_enabled; // VK_KHR_push_descriptor
     bool host_query_reset_enabled; // VK_EXT_host_query_reset
+    // VK_KHR_synchronization2 (vulkan/synchronization2.inc). The feature also
+    // allows an empty legacy stage mask and the two generic image layouts.
+    bool synchronization2_enabled, synchronization2_feature;
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t api_version, profile_extensions;
     osvgpu_profile_features features; // vulkan/recording_profile.inc
@@ -1361,7 +1354,6 @@ static void free_command_storage(VkCommandPool pool, void *storage)
 
 static void release_draw_state(VkCommandBuffer);
 
-#ifdef OSVGPU_WDDM_FIXTURE
 static void release_recorded_dependencies2(VkCommandPool pool,
     const VkRecordedCommand &command)
 {
@@ -1371,7 +1363,6 @@ static void release_recorded_dependencies2(VkCommandPool pool,
         release_dependency2(command.wait_dependencies2[i]);
     free_command_storage(pool, command.wait_dependencies2);
 }
-#endif
 
 static void free_recorded_commands(VkCommandBuffer buffer)
 {
@@ -1417,9 +1408,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->memory_barriers);
         free_command_storage(buffer->pool, command->buffer_barriers);
         free_command_storage(buffer->pool, command->image_barriers);
-#ifdef OSVGPU_WDDM_FIXTURE
         release_recorded_dependencies2(buffer->pool, *command);
-#endif
         free_command_storage(buffer->pool, command->wait_events);
         free_command_storage(buffer->pool, command->secondary_buffers);
         free_command_storage(buffer->pool, command->descriptor_sets);
@@ -4384,6 +4373,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         list(entry);
     }
 #endif
+#if defined(_WIN32) && !defined(OSVGPU_RECORDING_FIXTURE)
+    // vulkan/synchronization2.inc: offered with graphics.
+    if (physical_graphics_enabled(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_SYNCHRONIZATION_2_SPEC_VERSION;
+        list(entry);
+    }
+#endif
 #ifdef _WIN32
     if (physical->has_pci_address) {
         VkExtensionProperties entry{};
@@ -5590,7 +5588,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_event(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_EVENT_CREATE_INFO ||
-        !skip_create_info_chain(info->pNext) || info->flags ||
+        !skip_create_info_chain(info->pNext) ||
+        // synchronization2 adds the device-only event, which the host may not
+        // set, reset or query. This driver needs no other treatment for it.
+        (info->flags & ~(device->synchronization2_enabled ?
+            static_cast<VkEventCreateFlags>(VK_EVENT_CREATE_DEVICE_ONLY_BIT) : 0u)) ||
         !event_allocator_valid(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkAllocationCallbacks effective_allocator =
@@ -5634,9 +5636,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
     ReleaseSRWLockExclusive(&device->sync_lock);
     debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_EVENT,
         debug_utils_handle_key(found));
-#ifdef OSVGPU_WDDM_FIXTURE
     release_dependency2(found->dependency2);
-#endif
     free_vulkan_object(found, found->allocator);
 }
 
@@ -6010,12 +6010,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL set_event(VkDevice device, VkEvent event)
     AcquireSRWLockExclusive(&device->sync_lock);
     VkEvent found = find_event(device, event);
     if (found) {
-#ifdef OSVGPU_WDDM_FIXTURE
         // Retires nothing: only an unsignaled event changes, and it holds none.
         change_event_signal(found, true, osvgpu_event_signal::host, nullptr);
-#else
-        found->signaled = true;
-#endif
         WakeAllConditionVariable(&device->sync_changed);
     }
     ReleaseSRWLockExclusive(&device->sync_lock);
@@ -6027,16 +6023,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL reset_event(VkDevice device, VkEvent event
     if (!device || !event) return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkEvent found = find_event(device, event);
-#ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_dependency2 *const retired = found ? change_event_signal(found, false,
         osvgpu_event_signal::host, nullptr) : nullptr;
-#else
-    if (found) found->signaled = false;
-#endif
     ReleaseSRWLockExclusive(&device->sync_lock);
-#ifdef OSVGPU_WDDM_FIXTURE
     release_dependency2(retired);
-#endif
     return found ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -6103,6 +6093,7 @@ static bool graphics_enabled(VkDevice device);
 
 static bool wddm_wait_stage_mask_valid(VkDevice device, VkPipelineStageFlags stages)
 {
+    if (!stages && device->synchronization2_feature) return true;
     // The draw stages the device has are valid beside any valid mask.
     const VkPipelineStageFlags rest = stages & ~osvgpu_draw_sync_stages(device);
     if (stages && !rest) return true;
@@ -8589,6 +8580,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL free_descriptor_sets(VkDevice device,
     ReleaseSRWLockExclusive(&device->sync_lock);
     release_descriptor_set_list(released, set_allocator);
     return VK_SUCCESS;
+}
+
+// VK_KHR_synchronization2: ATTACHMENT_OPTIMAL and READ_ONLY_OPTIMAL name the
+// attachment or the read-only layout of the image's aspect. Barriers and render
+// passes keep the specific layout, so layout tracking has one name for each.
+static VkImageLayout canonical_layout(const VkDevice_T *device, bool color,
+    VkImageLayout layout)
+{
+    if (!device->synchronization2_feature) return layout;
+    if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)
+        return color ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (layout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL)
+        return color ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    return layout;
 }
 
 #include "vulkan/render_pass.inc"
@@ -12617,6 +12624,11 @@ static bool valid_barrier_image_range(VkImage image, const VkImageSubresourceRan
             range.layerCount == VK_REMAINING_ARRAY_LAYERS));
 }
 
+static VkImageLayout canonical_layout(VkImage image, VkImageLayout layout)
+{
+    return canonical_layout(image->owner, image->format != VK_FORMAT_D16_UNORM, layout);
+}
+
 static bool valid_image_layout(VkImage image, VkImageLayout layout, bool new_layout)
 {
     if (image->format == VK_FORMAT_D16_UNORM) {
@@ -12654,6 +12666,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     const bool depth = graphics && command_buffer->owner->transfer->backend.spirv_depth_draw;
     const VkDevice owner = recording ? command_buffer->owner : VK_NULL_HANDLE;
     const auto valid_stages = [compute, graphics, depth, owner](VkPipelineStageFlags stages) {
+        // VK_PIPELINE_STAGE_NONE.
+        if (!stages && owner && owner->synchronization2_feature) return true;
         const VkPipelineStageFlags rest = stages & ~osvgpu_draw_sync_stages(owner);
         if (stages && !rest) return true;
         return (compute || depth) ?
@@ -12708,8 +12722,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
             !barrier.pNext && (same_ignored || same_family) && image &&
             image->owner == command_buffer->owner && image->live && !image->destroy_requested &&
             valid_barrier_image_range(image, range) &&
-            valid_image_layout(image, barrier.oldLayout, false) &&
-            valid_image_layout(image, barrier.newLayout, true) &&
+            valid_image_layout(image, canonical_layout(image, barrier.oldLayout), false) &&
+            valid_image_layout(image, canonical_layout(image, barrier.newLayout), true) &&
             valid_access(barrier.srcAccessMask, src_stage) &&
             valid_access(barrier.dstAccessMask, dst_stage);
     }
@@ -12718,9 +12732,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
             command_buffer->bad_command = true;
         return;
     }
-#ifdef OSVGPU_WDDM_FIXTURE
     if (command_buffer->barrier_check_only) return;
-#endif
     auto *command = allocate_recorded_command(command_buffer,
         osvgpu_recorded_command_type::barrier);
     if (!command) return;
@@ -12765,11 +12777,15 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
         }
         std::memcpy(command->image_barriers, image_barriers,
             static_cast<size_t>(image_barrier_count) * sizeof(VkImageMemoryBarrier));
+        for (uint32_t i = 0; i < image_barrier_count; ++i) {
+            VkImageMemoryBarrier &kept = command->image_barriers[i];
+            kept.oldLayout = canonical_layout(kept.image, kept.oldLayout);
+            kept.newLayout = canonical_layout(kept.image, kept.newLayout);
+        }
     }
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
-// Private fixture entry point only. Synchronization2 records one legacy
+// Synchronization2 records one legacy
 // recorder node per barrier so unrelated barrier scopes never get ORed.
 // The WDDM callback model has no native pipeline barrier packet; the recorder
 // preserves order, resources and image layout plans for the supported subset.
@@ -12973,8 +12989,8 @@ static bool barrier2_dependency_well_formed(VkCommandBuffer cb,
             !valid_barrier_image_range(image, r) ||
             // Equal layouts mean no transition, and both values are ignored.
             (b.oldLayout != b.newLayout &&
-                (!valid_image_layout(image, b.oldLayout, false) ||
-                 !valid_image_layout(image, b.newLayout, true))) ||
+                (!valid_image_layout(image, canonical_layout(image, b.oldLayout), false) ||
+                 !valid_image_layout(image, canonical_layout(image, b.newLayout), true))) ||
             !validate_stages(b.srcStageMask, b.dstStageMask) ||
             !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
             !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) return false;
@@ -13052,7 +13068,7 @@ static bool lower_barrier2_dependency(VkCommandBuffer cb, const VkDependencyInfo
     return true;
 }
 
-static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependencyInfo *info)
+static void cmd_pipeline_barrier2(VkCommandBuffer cb, const VkDependencyInfo *info)
 {
     // Ask once for the whole dependency, before anything is appended.
     if (command_buffer_recording(cb) && !cb->bad_command &&
@@ -13069,10 +13085,11 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
     if (!lower_barrier2_dependency(cb, info, total ? total : 1, false))
         rollback_barrier2_recording(cb, tail);
 }
+#ifdef OSVGPU_WDDM_FIXTURE
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_pipeline_barrier2(
-    VkCommandBuffer cb, const VkDependencyInfo *info) { cmd_pipeline_barrier2_fixture(cb, info); }
+    VkCommandBuffer cb, const VkDependencyInfo *info) { cmd_pipeline_barrier2(cb, info); }
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_pipeline_barrier2_khr(
-    VkCommandBuffer cb, const VkDependencyInfoKHR *info) { cmd_pipeline_barrier2_fixture(cb, info); }
+    VkCommandBuffer cb, const VkDependencyInfoKHR *info) { cmd_pipeline_barrier2(cb, info); }
 extern "C" uint32_t osvgpu_vulkan_fixture_barrier2_record_count(VkCommandBuffer cb)
 {
     uint32_t count = 0;
@@ -14052,19 +14069,12 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             command->type == osvgpu_recorded_command_type::reset_event) {
             AcquireSRWLockExclusive(&device->sync_lock);
             VkEvent event = find_event(device, command->event);
-#ifdef OSVGPU_WDDM_FIXTURE
             osvgpu_dependency2 *const retired = event ? change_event_signal(event,
                 command->type == osvgpu_recorded_command_type::set_event,
                 command->dependency2 ? osvgpu_event_signal::dependency2 :
                     osvgpu_event_signal::command, command->dependency2) : nullptr;
-#else
-            if (event) event->signaled =
-                command->type == osvgpu_recorded_command_type::set_event;
-#endif
             ReleaseSRWLockExclusive(&device->sync_lock);
-#ifdef OSVGPU_WDDM_FIXTURE
             release_dependency2(retired);
-#endif
             if (!event) status = STATUS_INVALID_HANDLE;
         } else if (command->type == osvgpu_recorded_command_type::wait_events) {
             AcquireSRWLockExclusive(&device->sync_lock);
@@ -14075,7 +14085,6 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
                         status = STATUS_INVALID_HANDLE;
                         break;
                     }
-#ifdef OSVGPU_WDDM_FIXTURE
                     // Checked again here: a timeline submission is validated
                     // before the work queued ahead of it has run.
                     if (event->signaled && !event_wait_admits(event->signal,
@@ -14084,7 +14093,6 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
                         status = STATUS_UNSUCCESSFUL;
                         break;
                     }
-#endif
                     if (event->signaled) break;
                     if (device->lost) {
                         status = STATUS_UNSUCCESSFUL;
@@ -14208,7 +14216,6 @@ static void release_submission_layouts(osvgpu_submission &submission, bool retir
     }
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
 // The layout transitions of a vkCmdSetEvent2 or vkCmdWaitEvents2 dependency, by
 // the rules of a barrier: the old layout is the tracked one or UNDEFINED, and
 // equal layouts are no transition. The caller holds sync_lock.
@@ -14220,16 +14227,15 @@ static VkResult plan_dependency2_layouts(VkDevice device,
     for (uint32_t i = 0; i < dependency.image_count; ++i) {
         const VkImageMemoryBarrier2 &barrier = dependency.images[i];
         if (barrier.oldLayout == barrier.newLayout) continue;
+        const VkImageLayout before = canonical_layout(barrier.image, barrier.oldLayout);
         auto *planned = submission_layout(submission, barrier.image);
         if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        if (barrier.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-                planned->layout != barrier.oldLayout)
+        if (before != VK_IMAGE_LAYOUT_UNDEFINED && planned->layout != before)
             return VK_ERROR_INITIALIZATION_FAILED;
-        planned->layout = barrier.newLayout;
+        planned->layout = canonical_layout(barrier.image, barrier.newLayout);
     }
     return VK_SUCCESS;
 }
-#endif
 
 #ifdef OSVGPU_WDDM_FIXTURE
 static int fixture_command_allocations_before_failure = -1;
@@ -14398,7 +14404,6 @@ static VkResult pin_submission_event(osvgpu_submission &submission, VkEvent even
     return VK_SUCCESS;
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
 // A vkCmdSetEvent2 dependency names resources that no barrier node holds yet.
 static VkResult pin_dependency2_resources(osvgpu_submission &submission,
     const osvgpu_dependency2 &dependency)
@@ -14414,7 +14419,6 @@ static VkResult pin_dependency2_resources(osvgpu_submission &submission,
     }
     return result;
 }
-#endif
 
 static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
     VkCommandBuffer buffer)
@@ -14484,10 +14488,8 @@ static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
         case osvgpu_recorded_command_type::set_event:
         case osvgpu_recorded_command_type::reset_event:
             result = pin_submission_event(submission, command->event);
-#ifdef OSVGPU_WDDM_FIXTURE
             if (result == VK_SUCCESS && command->dependency2)
                 result = pin_dependency2_resources(submission, *command->dependency2);
-#endif
             break;
         case osvgpu_recorded_command_type::wait_events:
             for (uint32_t i = 0; result == VK_SUCCESS && i < command->wait_event_count; ++i)
@@ -15088,11 +15090,9 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
         } else if ((command->type == osvgpu_recorded_command_type::set_event ||
             command->type == osvgpu_recorded_command_type::reset_event) &&
             graphics_enabled(device)) {
-#ifdef OSVGPU_WDDM_FIXTURE
             if (command->dependency2 &&
                     !dependency2_resources_live(device, *command->dependency2))
                 return VK_ERROR_INITIALIZATION_FAILED;
-#endif
             const VkResult result = validate_event_command(device, submission, *command);
             if (result != VK_SUCCESS) return result;
         } else if (command->type == osvgpu_recorded_command_type::set_event ||
@@ -15415,116 +15415,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     return run_submission(device, submission);
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
-struct osvgpu_submit2_inputs {
-    osvgpu_submit_inputs legacy{};
-    VkTimelineSemaphoreSubmitInfo *timeline = nullptr;
-    uint32_t initialized_timeline = 0;
 
-    ~osvgpu_submit2_inputs()
-    {
-        for (uint32_t i = 0; i < initialized_timeline; ++i) {
-            std::free(const_cast<uint64_t *>(timeline[i].pWaitSemaphoreValues));
-            std::free(const_cast<uint64_t *>(timeline[i].pSignalSemaphoreValues));
-        }
-        std::free(timeline);
-    }
-};
-
-extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2(VkQueue queue, uint32_t count,
-    const VkSubmitInfo2 *submits, VkFence fence)
-{
-    if (!queue || !queue->owner || (count && !submits))
-        return VK_ERROR_INITIALIZATION_FAILED;
-
-    // This fixture models one unprotected device. Validate those submit
-    // properties before adapting to the shared legacy ownership path.
-    if (!count) return queue_submit(queue, 0, nullptr, fence);
-    osvgpu_submit2_inputs inputs{};
-    inputs.legacy.batches = allocate_submit_array<VkSubmitInfo>(count);
-    if (!inputs.legacy.batches) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    inputs.timeline = allocate_submit_array<VkTimelineSemaphoreSubmitInfo>(count);
-    if (!inputs.timeline) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto &src = submits[i];
-        if (src.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO_2 || src.pNext ||
-            src.flags != 0 ||
-            (src.waitSemaphoreInfoCount && !src.pWaitSemaphoreInfos) ||
-            (src.commandBufferInfoCount && !src.pCommandBufferInfos) ||
-            (src.signalSemaphoreInfoCount && !src.pSignalSemaphoreInfos))
-            return VK_ERROR_INITIALIZATION_FAILED;
-        const uint32_t wait_count = src.waitSemaphoreInfoCount;
-        const uint32_t command_count = src.commandBufferInfoCount;
-        const uint32_t signal_count = src.signalSemaphoreInfoCount;
-        auto *waits = wait_count ? allocate_submit_array<VkSemaphore>(wait_count) : nullptr;
-        auto *wait_stages = wait_count ?
-            allocate_submit_array<VkPipelineStageFlags>(wait_count) : nullptr;
-        auto *wait_values = wait_count ? allocate_submit_array<uint64_t>(wait_count) : nullptr;
-        auto *commands = command_count ?
-            allocate_submit_array<VkCommandBuffer>(command_count) : nullptr;
-        auto *signals = signal_count ? allocate_submit_array<VkSemaphore>(signal_count) : nullptr;
-        auto *signal_values = signal_count ? allocate_submit_array<uint64_t>(signal_count) : nullptr;
-        auto &dst = inputs.legacy.batches[i];
-        dst = {};
-        dst.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        dst.waitSemaphoreCount = wait_count;
-        dst.pWaitSemaphores = waits;
-        dst.pWaitDstStageMask = wait_stages;
-        dst.commandBufferCount = command_count;
-        dst.pCommandBuffers = commands;
-        dst.signalSemaphoreCount = signal_count;
-        dst.pSignalSemaphores = signals;
-        ++inputs.legacy.initialized;
-        auto &timeline = inputs.timeline[i];
-        timeline = {};
-        timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-        timeline.waitSemaphoreValueCount = wait_count;
-        timeline.pWaitSemaphoreValues = wait_values;
-        timeline.signalSemaphoreValueCount = signal_count;
-        timeline.pSignalSemaphoreValues = signal_values;
-        ++inputs.initialized_timeline;
-        dst.pNext = &timeline;
-        if ((wait_count && (!waits || !wait_stages || !wait_values)) ||
-            (command_count && !commands) || (signal_count && (!signals || !signal_values)))
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-        for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
-            const auto &sem = src.pWaitSemaphoreInfos[j];
-            if (sem.sType != VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO || sem.pNext ||
-                sem.deviceIndex != 0 || !wddm_wait_stage_mask_valid(queue->owner,
-                    static_cast<VkPipelineStageFlags>(sem.stageMask)) ||
-                static_cast<uint64_t>(static_cast<VkPipelineStageFlags>(sem.stageMask)) != sem.stageMask)
-                return VK_ERROR_INITIALIZATION_FAILED;
-            waits[j] = sem.semaphore;
-            wait_stages[j] = static_cast<VkPipelineStageFlags>(sem.stageMask);
-            wait_values[j] = sem.value;
-        }
-        for (uint32_t j = 0; j < src.commandBufferInfoCount; ++j) {
-            const auto &cmd = src.pCommandBufferInfos[j];
-            if (cmd.sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO || cmd.pNext ||
-                cmd.deviceMask != 1)
-                return VK_ERROR_INITIALIZATION_FAILED;
-            commands[j] = cmd.commandBuffer;
-        }
-        for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; ++j) {
-            const auto &sem = src.pSignalSemaphoreInfos[j];
-            if (sem.sType != VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO || sem.pNext ||
-                sem.deviceIndex != 0 || !wddm_wait_stage_mask_valid(queue->owner,
-                    static_cast<VkPipelineStageFlags>(sem.stageMask)) ||
-                static_cast<uint64_t>(static_cast<VkPipelineStageFlags>(sem.stageMask)) != sem.stageMask ||
-                sem.stageMask != VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
-                return VK_ERROR_INITIALIZATION_FAILED;
-            signals[j] = sem.semaphore;
-            signal_values[j] = sem.value;
-        }
-    }
-    return queue_submit(queue, count, inputs.legacy.batches, fence);
-}
-extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2_khr(
-    VkQueue queue, uint32_t count, const VkSubmitInfo2KHR *submits, VkFence fence)
-{
-    return osvgpu_vulkan_fixture_queue_submit2(queue, count, submits, fence);
-}
-#endif
+#include "vulkan/synchronization2.inc"
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_set_buffer_gpu_address(
@@ -15731,9 +15623,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     }
     while (event) {
         VkEvent next = event->next;
-#ifdef OSVGPU_WDDM_FIXTURE
         release_dependency2(event->dependency2);
-#endif
         free_vulkan_object(event, event->allocator);
         event = next;
     }
@@ -15826,6 +15716,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool private_data_enabled = false;
     bool private_data_feature_requested = false;
     bool host_query_reset_feature_requested = false;
+    bool synchronization2_feature_requested = false;
     bool deferred_host_operations_enabled = false;
     VkBool32 dynamic_state_feature_requested = VK_FALSE; // vulkan/raster_state.inc
     uint32_t output_features = 0; // vulkan/output_state.inc
@@ -15918,6 +15809,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                     const VkPhysicalDeviceHostQueryResetFeatures &>(node).hostQueryReset ==
                     VK_TRUE;
             } else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
+                synchronization2_feature_requested = reinterpret_cast<
+                    const VkPhysicalDeviceSynchronization2Features &>(node).synchronization2 ==
+                    VK_TRUE;
+            } else if (node.sType ==
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT) {
                 memory_priority_feature_requested = reinterpret_cast<
                     const VkPhysicalDeviceMemoryPriorityFeaturesEXT &>(node)
@@ -15967,6 +15863,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool host_query_reset_enabled = false;
     bool debug_marker_enabled = false;
     bool validation_cache_enabled = false;
+    bool synchronization2_enabled = false;
     bool dynamic_state_enabled[3] = {};
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t profile_extensions = 0;
@@ -16056,6 +15953,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         else if (!std::strcmp(extension, VK_EXT_DEBUG_MARKER_EXTENSION_NAME))
             enabled = &debug_marker_enabled;
 #endif
+#ifndef OSVGPU_RECORDING_FIXTURE
+        else if (!std::strcmp(extension, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) &&
+                 physical_graphics_enabled(physical))
+            enabled = &synchronization2_enabled;
+#endif
         else if (!std::strcmp(extension, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
                  physical_push_descriptor_supported(physical))
             enabled = &push_descriptor_enabled;
@@ -16116,6 +16018,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if (private_data_feature_requested && !private_data_enabled)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (host_query_reset_feature_requested && !host_query_reset_enabled)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (synchronization2_feature_requested && !synchronization2_enabled)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkResult introspection_result =
         resolve_introspection_device(physical, introspection);
@@ -16249,6 +16153,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->host_query_reset_enabled = host_query_reset_enabled;
     device->debug_marker_enabled = debug_marker_enabled;
     device->validation_cache_enabled = validation_cache_enabled;
+    device->synchronization2_enabled = synchronization2_enabled;
+    device->synchronization2_feature = synchronization2_feature_requested;
     device->private_data_enabled = private_data_enabled;
     device->deferred_host_operations_enabled = deferred_host_operations_enabled;
     device->memory_priority_feature = memory_priority_feature_requested;
@@ -16348,6 +16254,10 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
         fill_restriction_features(device, out->pNext);
     if (owns_physical(device) && skip_create_info_chain(out->pNext))
         report_host_query_reset_features(device, out->pNext);
+#ifndef OSVGPU_RECORDING_FIXTURE
+    if (owns_physical(device) && skip_create_info_chain(out->pNext))
+        report_synchronization2_features(device, out->pNext);
+#endif
 #endif
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext)
@@ -16372,9 +16282,6 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
             timeline->timelineSemaphore = owns_physical(device) && device->instance->properties2_enabled
                 ? VK_TRUE : VK_FALSE;
 #endif
-        } else if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
-            auto *sync2 = reinterpret_cast<VkPhysicalDeviceSynchronization2Features *>(chain);
-            sync2->synchronization2 = VK_FALSE;
         }
     }
 #endif
@@ -17037,6 +16944,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (auto proc = host_query_reset_device_proc(device, name)) return proc;
     if (auto proc = debug_marker_proc(name, device, false)) return proc;
     if (auto proc = validation_cache_proc(name, device)) return proc;
+    if (auto proc = synchronization2_device_proc(device, name)) return proc;
 #else
     (void)device; (void)name;
 #endif
@@ -17493,6 +17401,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
         return proc;
 #endif
     if (auto proc = validation_cache_proc(name, VK_NULL_HANDLE)) return proc;
+    if (auto proc = synchronization2_instance_proc(instance, name)) return proc;
 #endif
 #undef PROC
     return nullptr;

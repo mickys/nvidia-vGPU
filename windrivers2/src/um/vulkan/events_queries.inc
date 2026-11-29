@@ -65,7 +65,9 @@ static bool graphics_queue_stage_mask(VkDevice device, VkPipelineStageFlags stag
 {
     const VkPipelineStageFlags compute = compute_enabled(device) ?
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0;
-    return stages && !(stages & ~(osvgpu_graphics_queue_stages | compute |
+    // synchronization2 makes the empty mask (VK_PIPELINE_STAGE_NONE) valid.
+    return (stages || device->synchronization2_feature) &&
+        !(stages & ~(osvgpu_graphics_queue_stages | compute |
             osvgpu_draw_sync_stages(device))) &&
         (host_allowed || !(stages & VK_PIPELINE_STAGE_HOST_BIT));
 }
@@ -176,11 +178,9 @@ static VKAPI_ATTR void VKAPI_CALL cmd_wait_events(VkCommandBuffer buffer,
 }
 
 // Submit-time model of event states, in queue order. Caller holds sync_lock.
-#ifdef OSVGPU_WDDM_FIXTURE
 // Defined with the other submission layout planning.
 static VkResult plan_dependency2_layouts(VkDevice device,
     osvgpu_submission &submission, const osvgpu_dependency2 &dependency);
-#endif
 
 static osvgpu_submission_event *plan_event(VkDevice device,
     osvgpu_submission &submission, VkEvent event)
@@ -192,10 +192,8 @@ static osvgpu_submission_event *plan_event(VkDevice device,
     if (!item) return nullptr;
     item->event = event;
     item->signaled = find_event(device, event)->signaled;
-#ifdef OSVGPU_WDDM_FIXTURE
     item->signal = event->signal;
     item->dependency2 = event->dependency2;
-#endif
     // Only event mutations affect later submissions. A prior wait stores a
     // validation snapshot but does not change the event.
     if (submission.timeline_queue_owner) {
@@ -203,10 +201,8 @@ static osvgpu_submission_event *plan_event(VkDevice device,
             for (auto *state = prior->events.head; state; state = state->next) {
                 if (state->event != event || !state->changes_state) continue;
                 item->signaled = state->signaled;
-#ifdef OSVGPU_WDDM_FIXTURE
                 item->signal = state->signal;
                 item->dependency2 = state->dependency2;
-#endif
                 break;
             }
         }
@@ -228,7 +224,6 @@ static VkResult validate_event_command(VkDevice device,
             auto *plan = plan_event(device, submission, command.wait_events[i]);
             if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (!plan->signaled) return VK_ERROR_INITIALIZATION_FAILED;
-#ifdef OSVGPU_WDDM_FIXTURE
             const osvgpu_dependency2 *const waited =
                 command.wait_dependencies2 ? command.wait_dependencies2[i] : nullptr;
             if (!event_wait_admits(plan->signal, plan->dependency2, waited))
@@ -239,14 +234,12 @@ static VkResult validate_event_command(VkDevice device,
                     plan_dependency2_layouts(device, submission, *waited);
                 if (layouts != VK_SUCCESS) return layouts;
             }
-#endif
         }
         return VK_SUCCESS;
     }
     if (!find_event(device, command.event)) return VK_ERROR_INITIALIZATION_FAILED;
     auto *plan = plan_event(device, submission, command.event);
     if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
-#ifdef OSVGPU_WDDM_FIXTURE
     // As in change_event_signal: the first signal of a signaled event stays.
     if (command.type == osvgpu_recorded_command_type::set_event && !plan->signaled) {
         plan->signal = command.dependency2 ? osvgpu_event_signal::dependency2 :
@@ -258,7 +251,6 @@ static VkResult validate_event_command(VkDevice device,
             if (layouts != VK_SUCCESS) return layouts;
         }
     }
-#endif
     plan->signaled = command.type == osvgpu_recorded_command_type::set_event;
     plan->changes_state = true;
     return VK_SUCCESS;

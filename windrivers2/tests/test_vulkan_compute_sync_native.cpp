@@ -223,6 +223,11 @@ static void open_instance(Env &env, const std::vector<const char *> &extensions)
     vkGetDeviceProcAddr = limit_gates::get_device_proc_addr;
 }
 
+// Added by test_vulkan_synchronization2.cpp, which includes this file for its
+// harness: device extensions beyond maintenance1 and their feature chain.
+static std::vector<const char *> extra_device_extensions;
+static const void *extra_device_chain;
+
 static void create_device(Env &env)
 {
     const float priority = 1.0f;
@@ -231,12 +236,15 @@ static void create_device(Env &env)
     queue.queueCount = 1;
     queue.pQueuePriorities = &priority;
     // This driver records vkCmdFillBuffer only with maintenance1 enabled.
-    const char *extension = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
+    std::vector<const char *> extensions{VK_KHR_MAINTENANCE1_EXTENSION_NAME};
+    extensions.insert(extensions.end(), extra_device_extensions.begin(),
+        extra_device_extensions.end());
     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    info.pNext = extra_device_chain;
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue;
-    info.enabledExtensionCount = 1;
-    info.ppEnabledExtensionNames = &extension;
+    info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+    info.ppEnabledExtensionNames = extensions.data();
     OK(vkCreateDevice(env.physical, &info, nullptr, &env.device));
 #define LOAD(name) load(name, vkGetDeviceProcAddr(env.device, #name)); NEED(name);
     DEVICE_FUNCTIONS(LOAD)
@@ -1093,6 +1101,7 @@ static void run_headless()
     vkDestroyInstance(env.instance, nullptr);
 }
 
+#ifndef OSVGPU_COMPUTE_SYNC_NO_MAIN
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1159,3 +1168,4 @@ int main(int argc, char **argv)
         std::printf("RESULT PASS: %u groups, %u checks\n", groups, checks);
     return failures ? 1 : 0;
 }
+#endif

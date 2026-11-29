@@ -290,6 +290,17 @@ struct Device {
 
     const VkAllocationCallbacks *device_callbacks = nullptr;
 
+    // Set by extension_rules: the whole extension list and feature chain of the
+    // next device, whether its instance enables properties2, and a place for
+    // vkCreateDevice's result. With the last set, a failed creation is kept.
+    struct Request {
+        std::vector<const char *> extensions;
+        const void *chain = nullptr;
+        bool properties2 = true;
+        VkResult result = VK_SUCCESS;
+    };
+    static inline Request *request = nullptr;
+
     explicit Device(profile p, const VkAllocationCallbacks *pool_allocator = nullptr,
         const char *extension_name = nullptr,
         const VkAllocationCallbacks *device_allocator = nullptr,
@@ -312,7 +323,7 @@ struct Device {
         const char *instance_extension =
             VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
         VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-        instance_info.enabledExtensionCount = 1;
+        instance_info.enabledExtensionCount = request && !request->properties2 ? 0 : 1;
         instance_info.ppEnabledExtensionNames = &instance_extension;
         NEED(cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"))(
             &instance_info, nullptr, &instance) == VK_SUCCESS);
@@ -347,10 +358,19 @@ struct Device {
             info.pNext = &timeline_features;
             enabled_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
         }
+        if (request) {
+            enabled_extensions = request->extensions;
+            info.pNext = request->chain;
+        }
         info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
         info.ppEnabledExtensionNames = enabled_extensions.data();
-        NEED(cast<PFN_vkCreateDevice>(gipa(instance, "vkCreateDevice"))(
-            physical, &info, device_allocator, &handle) == VK_SUCCESS);
+        const VkResult created = cast<PFN_vkCreateDevice>(gipa(instance, "vkCreateDevice"))(
+            physical, &info, device_allocator, &handle);
+        if (request) {
+            request->result = created;
+            if (created != VK_SUCCESS) return;
+        }
+        NEED(created == VK_SUCCESS);
         const auto gdpa = cast<PFN_vkGetDeviceProcAddr>(gipa(instance, "vkGetDeviceProcAddr"));
 #define LOAD(name) name = cast<PFN_vk##name>(gdpa(handle, "vk" #name)); NEED(name);
         DEVICE_FUNCTIONS(LOAD)
@@ -364,8 +384,10 @@ struct Device {
 
     ~Device()
     {
-        DestroyCommandPool(handle, pool, pool_callbacks);
-        DestroyDevice(handle, device_callbacks);
+        if (handle) {
+            DestroyCommandPool(handle, pool, pool_callbacks);
+            DestroyDevice(handle, device_callbacks);
+        }
         cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"))(instance, nullptr);
     }
 
@@ -894,9 +916,13 @@ void ordered_execution(Device &device)
     device.destroy(c);
 }
 
-// Nothing of synchronization2 or marker2 is offered.
+// These devices do not enable VK_KHR_synchronization2: their device lookup
+// resolves none of it, and the core 1.3 names never resolve. The extension and
+// feature are offered with graphics, where instance lookup finds the KHR names.
 void not_exposed(Device &device)
 {
+    const bool offered = device.kind != profile::transfer &&
+        device.kind != profile::compute;
     const auto gdpa = cast<PFN_vkGetDeviceProcAddr>(gipa(device.instance, "vkGetDeviceProcAddr"));
     const struct { const char *command, *name; } names[] = {
         {barrier2_command, "vkCmdPipelineBarrier2KHR"},
@@ -904,7 +930,10 @@ void not_exposed(Device &device)
         {marker2_command, "vkCmdWriteBufferMarker2AMD"},
         {"vkQueueSubmit2KHR", "vkQueueSubmit2KHR"}};
     for (const auto &item : names)
-        check(item.command, !gdpa(device.handle, item.name) && !gipa(device.instance, item.name),
+        check(item.command, !gdpa(device.handle, item.name) &&
+            !gipa(device.instance, item.name) ==
+                (!offered || (!std::strstr(item.name, "KHR") &&
+                    !std::strstr(item.name, "AMD"))),
             std::string("unresolved: ") + item.name + " on " + profile_name(device.kind),
             __LINE__);
     const auto enumerate = cast<PFN_vkEnumerateDeviceExtensionProperties>(
@@ -913,9 +942,11 @@ void not_exposed(Device &device)
     NEED(enumerate(device.physical, nullptr, &count, nullptr) == VK_SUCCESS);
     std::vector<VkExtensionProperties> extensions(count);
     NEED(enumerate(device.physical, nullptr, &count, extensions.data()) == VK_SUCCESS);
+    bool listed = false;
     for (const auto &extension : extensions)
-        CHECK(barrier2_command,
-            std::strcmp(extension.extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME));
+        listed = listed ||
+            !std::strcmp(extension.extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    CHECK(barrier2_command, listed == offered);
     const auto features2 = cast<PFN_vkGetPhysicalDeviceFeatures2KHR>(
         gipa(device.instance, "vkGetPhysicalDeviceFeatures2KHR"));
     NEED(features2);
@@ -925,10 +956,11 @@ void not_exposed(Device &device)
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     features.pNext = &sync2;
     features2(device.physical, &features);
-    CHECK(barrier2_command, !sync2.synchronization2);
+    CHECK(barrier2_command, !sync2.synchronization2 == !offered);
 }
 
 #include "test_vulkan_events2.inc"
+#include "test_vulkan_sync2_extension.inc"
 
 } // namespace
 
@@ -960,5 +992,6 @@ int main()
         ordered_execution(device);
     }
     event2_tests();
+    extension_rules();
     finish();
 }

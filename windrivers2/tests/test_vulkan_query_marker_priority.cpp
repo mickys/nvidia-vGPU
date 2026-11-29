@@ -645,8 +645,8 @@ void premise_checks()
     CHECK(priority_name, listed(list, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME, 1) &&
         listed(list, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME, 1));
     CHECK(marker_name, listed(list, VK_AMD_BUFFER_MARKER_EXTENSION_NAME, 1));
-    // The core 1.3 and synchronization2 spellings are not offered.
-    CHECK(marker_name, !listed(list, "VK_KHR_synchronization2"));
+    // VK_KHR_synchronization2 is offered with graphics.
+    CHECK(marker_name, listed(list, "VK_KHR_synchronization2") == graphics());
 
     // The features, in a chain with a structure the driver does not know.
     VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable{

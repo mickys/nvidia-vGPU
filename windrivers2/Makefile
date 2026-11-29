@@ -1133,7 +1133,7 @@ $(BUILD)/test_vulkan_events_queries_fixture.exe: tests/test_vulkan_events_querie
 .PHONY: vulkan-barrier2-test
 vulkan-barrier2-test: $(BUILD)/test_vulkan_barrier2_fixture.exe
 
-$(BUILD)/test_vulkan_barrier2_fixture.exe: tests/test_vulkan_barrier2.cpp tests/test_vulkan_events2.inc src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_barrier2_fixture.exe: tests/test_vulkan_barrier2.cpp tests/test_vulkan_events2.inc tests/test_vulkan_sync2_extension.inc src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \

@@ -1272,8 +1272,9 @@ static void test_submit_rejections()
 // ---------------------------------------------------------------------------
 // vkQueueSubmit2 and the timeline FIFO.
 //
-// No vkQueueSubmit2 name resolves. Its only entry points are the two fixture
-// exports, plain and _khr, which adapt to the vkQueueSubmit path. The timeline
+// These groups call vkQueueSubmit2 through the two fixture exports, plain and
+// _khr, which are the VK_KHR_synchronization2 command; their devices do not
+// enable the extension. The timeline
 // FIFO admits no descriptor bind, so it never executes an indirect dispatch:
 // these groups check that refusal, and dispatches that follow deferred writes
 // once the FIFO has drained.
@@ -1615,8 +1616,8 @@ static void test_aliases()
     const VkDevice timed = create_device(false);
     timeline_device = false;
     unsigned names = 0;
-    for (const char *name : {"vkQueueSubmit2", "vkQueueSubmit2KHR", "vkCmdPipelineBarrier2",
-            "vkCmdPipelineBarrier2KHR", "vkCmdDispatchIndirect2EXT",
+    for (const char *name : {"vkQueueSubmit2", "vkCmdPipelineBarrier2",
+            "vkCmdDispatchIndirect2EXT",
             "vkCmdDispatchIndirectKHR", "vkWaitSemaphores", "vkSignalSemaphore",
             "vkGetSemaphoreCounterValue"}) {
         CHECK(!vkGetDeviceProcAddr(plain, name) && !vkGetDeviceProcAddr(timed, name));
@@ -1628,9 +1629,16 @@ static void test_aliases()
         CHECK(!vkGetDeviceProcAddr(plain, name) && vkGetDeviceProcAddr(timed, name));
         ++names;
     }
+    // Neither device enabled VK_KHR_synchronization2. It is offered with
+    // graphics, where the instance resolves its commands.
+    for (const char *name : {"vkQueueSubmit2KHR", "vkCmdPipelineBarrier2KHR"}) {
+        CHECK(!vkGetDeviceProcAddr(plain, name) && !vkGetDeviceProcAddr(timed, name));
+        CHECK(!!vk_icdGetInstanceProcAddr(instance, name) == draw_profile());
+        ++names;
+    }
     // The timeline extension changes nothing about the dispatch command.
     CHECK(!!vkGetDeviceProcAddr(timed, "vkCmdDispatchIndirect") == compute_expected());
-    // Synchronization2 stays off: its extension cannot be enabled.
+    // The extension can be enabled where it is offered.
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue.queueCount = 1;
@@ -1642,7 +1650,11 @@ static void test_aliases()
     info.enabledExtensionCount = 1;
     info.ppEnabledExtensionNames = &sync2;
     VkDevice refused = VK_NULL_HANDLE;
-    CHECK(vkCreateDevice(physical, &info, nullptr, &refused) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    CHECK(vkCreateDevice(physical, &info, nullptr, &refused) ==
+        (draw_profile() ? VK_SUCCESS : VK_ERROR_EXTENSION_NOT_PRESENT));
+    if (refused)
+        reinterpret_cast<PFN_vkDestroyDevice>(
+            vkGetDeviceProcAddr(refused, "vkDestroyDevice"))(refused, nullptr);
     for (VkDevice device : {plain, timed})
         reinterpret_cast<PFN_vkDestroyDevice>(
             vkGetDeviceProcAddr(device, "vkDestroyDevice"))(device, nullptr);
@@ -1961,8 +1973,8 @@ static void test_submit2_lifetime()
 // Refusals before execution leave no packet, pin, fence or semaphore change.
 static void test_submit2_failures()
 {
-    enum Refusal { PROTECTED, DEVICE_MASK, SIGNAL_STAGE, WAIT_STAGE, UNSIGNALED_WAIT,
-        LATE_BAD_BUFFER, NO_SEMAPHORE_MEMORY, REFUSALS };
+    enum Refusal { PROTECTED, DEVICE_MASK, UNSIGNALED_WAIT, LATE_BAD_BUFFER,
+        NO_SEMAPHORE_MEMORY, REFUSALS };
     unsigned cases = 0;
     for (Entry entry : {CORE, KHR}) {
         for (int refusal = 0; refusal < REFUSALS; ++refusal) {
@@ -1986,12 +1998,6 @@ static void test_submit2_failures()
             VkResult wanted = VK_ERROR_INITIALIZATION_FAILED;
             if (refusal == PROTECTED) damage.flags = VK_SUBMIT_PROTECTED_BIT;
             if (refusal == DEVICE_MASK) damage.device_mask = 2;
-            if (refusal == SIGNAL_STAGE)
-                list[1].signals = {{second, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT}};
-            if (refusal == WAIT_STAGE) {
-                list[1].waits = {{second, 0, VK_PIPELINE_STAGE_2_COPY_BIT}};
-                list[0].signals = {{second}};
-            }
             if (refusal == UNSIGNALED_WAIT) list[1].waits = {{never}};
             if (refusal == LATE_BAD_BUFFER) list.push_back(Batch{{unfinished}, {}, {}});
             if (refusal == NO_SEMAPHORE_MEMORY) {

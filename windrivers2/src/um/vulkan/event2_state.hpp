@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
-// State of the private synchronization2 event commands (vulkan/events2.inc),
+// State of the synchronization2 event commands (vulkan/events2.inc),
 // and the rule for which vkCmdWaitEvents or vkCmdWaitEvents2 an event's signal
-// satisfies. Compiled into fixtures only. Included by osvgpu_vulkan_icd.cpp.
-#ifdef OSVGPU_WDDM_FIXTURE
+// satisfies. Included by osvgpu_vulkan_icd.cpp.
 
 // An immutable copy of one VkDependencyInfo with no pNext chains and no flags,
 // in one allocation. The record that holds it and every event that the record
@@ -141,4 +140,3 @@ static bool event_wait_admits(osvgpu_event_signal signal,
         return false;
     }
 }
-#endif

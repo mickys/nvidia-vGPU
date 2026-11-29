@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// vkCmdSetEvent2, vkCmdResetEvent2 and vkCmdWaitEvents2. Private fixture entry
-// points only: synchronization2 stays unexposed. Included by
+// vkCmdSetEvent2, vkCmdResetEvent2 and vkCmdWaitEvents2 (VK_KHR_synchronization2,
+// vulkan/synchronization2.inc). Included by
 // osvgpu_vulkan_icd.cpp after the barrier2 recorder and
 // vulkan/events_queries.inc, whose event records, queue planning, pinning and
 // execution these use.
@@ -23,7 +23,6 @@
 // so there the vkCmdWaitEvents2 makes the transitions of its dependency. Both
 // are planned with the event state (validate_event_command); the barrier nodes
 // of a wait make none.
-#ifdef OSVGPU_WDDM_FIXTURE
 
 // VUID-vkCmdSetEvent2-srcStageMask-09391 and dstStageMask-09392.
 static bool dependency_info_names_host(const VkDependencyInfo &info)
@@ -49,7 +48,7 @@ static bool event2_recording(VkCommandBuffer cb)
     return command_buffer_recording(cb) && !cb->bad_command;
 }
 
-static void cmd_set_event2_fixture(VkCommandBuffer cb, VkEvent event,
+static void cmd_set_event2(VkCommandBuffer cb, VkEvent event,
     const VkDependencyInfo *info)
 {
     if (!event2_recording(cb) ||
@@ -80,7 +79,7 @@ static void cmd_set_event2_fixture(VkCommandBuffer cb, VkEvent event,
     command->dependency2 = dependency;
 }
 
-static void cmd_reset_event2_fixture(VkCommandBuffer cb, VkEvent event,
+static void cmd_reset_event2(VkCommandBuffer cb, VkEvent event,
     VkPipelineStageFlags2 stage)
 {
     if (!event2_recording(cb)) return;
@@ -101,7 +100,7 @@ static void cmd_reset_event2_fixture(VkCommandBuffer cb, VkEvent event,
     command->src_stage2 = stage;
 }
 
-static void cmd_wait_events2_fixture(VkCommandBuffer cb, uint32_t count,
+static void cmd_wait_events2(VkCommandBuffer cb, uint32_t count,
     const VkEvent *events, const VkDependencyInfo *infos)
 {
     if (!event2_recording(cb) ||
@@ -175,25 +174,26 @@ static bool dependency2_resources_live(VkDevice device, const osvgpu_dependency2
     return true;
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_set_event2(
     VkCommandBuffer cb, VkEvent event, const VkDependencyInfo *info)
-{ cmd_set_event2_fixture(cb, event, info); }
+{ cmd_set_event2(cb, event, info); }
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_set_event2_khr(
     VkCommandBuffer cb, VkEvent event, const VkDependencyInfoKHR *info)
-{ cmd_set_event2_fixture(cb, event, info); }
+{ cmd_set_event2(cb, event, info); }
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_reset_event2(
     VkCommandBuffer cb, VkEvent event, VkPipelineStageFlags2 stage)
-{ cmd_reset_event2_fixture(cb, event, stage); }
+{ cmd_reset_event2(cb, event, stage); }
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_reset_event2_khr(
     VkCommandBuffer cb, VkEvent event, VkPipelineStageFlags2KHR stage)
-{ cmd_reset_event2_fixture(cb, event, stage); }
+{ cmd_reset_event2(cb, event, stage); }
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_wait_events2(
     VkCommandBuffer cb, uint32_t count, const VkEvent *events, const VkDependencyInfo *infos)
-{ cmd_wait_events2_fixture(cb, count, events, infos); }
+{ cmd_wait_events2(cb, count, events, infos); }
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_wait_events2_khr(
     VkCommandBuffer cb, uint32_t count, const VkEvent *events,
     const VkDependencyInfoKHR *infos)
-{ cmd_wait_events2_fixture(cb, count, events, infos); }
+{ cmd_wait_events2(cb, count, events, infos); }
 
 // Fixture introspection: the comparison that a wait makes, on any two infos.
 extern "C" bool osvgpu_vulkan_fixture_dependency2_equal(const VkDependencyInfo *a,

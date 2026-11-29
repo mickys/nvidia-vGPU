@@ -124,6 +124,37 @@ static VkResult validate_render_pass_info(const VkRenderPassCreateInfo *info)
     return VK_SUCCESS;
 }
 
+// synchronization2's generic layouts become the layout of the referenced
+// attachment's aspect (canonical_layout). The arrays are this render pass's own
+// copies.
+static void canonical_render_pass_layouts(VkDevice device,
+    const VkAttachmentDescription *attachments, uint32_t attachment_count,
+    const osvgpu_subpass *subpasses, uint32_t subpass_count)
+{
+    // The depth and stencil formats are one block of VkFormat values.
+    const auto color = [attachments](uint32_t index) {
+        const VkFormat format = attachments[index].format;
+        return format < VK_FORMAT_D16_UNORM || format > VK_FORMAT_D32_SFLOAT_S8_UINT;
+    };
+    for (uint32_t i = 0; i < attachment_count; ++i) {
+        auto &item = const_cast<VkAttachmentDescription &>(attachments[i]);
+        item.initialLayout = canonical_layout(device, color(i), item.initialLayout);
+        item.finalLayout = canonical_layout(device, color(i), item.finalLayout);
+    }
+    const auto references = [&](const VkAttachmentReference *items, uint32_t count) {
+        for (uint32_t i = 0; items && i < count; ++i)
+            if (items[i].attachment < attachment_count)
+                const_cast<VkAttachmentReference &>(items[i]).layout = canonical_layout(
+                    device, color(items[i].attachment), items[i].layout);
+    };
+    for (uint32_t i = 0; i < subpass_count; ++i) {
+        references(subpasses[i].inputs, subpasses[i].input_count);
+        references(subpasses[i].colors, subpasses[i].color_count);
+        references(subpasses[i].resolves, subpasses[i].color_count);
+        references(subpasses[i].depth_stencil, 1);
+    }
+}
+
 template <typename T>
 static const T *copy_render_pass_array(uint8_t *&cursor, const T *source, size_t count)
 {
@@ -223,6 +254,8 @@ static VkResult create_render_pass_object(VkDevice device,
             subpass.input_aspects = copy_render_pass_array(cursor, input_aspects[i],
                 source.inputAttachmentCount);
     }
+    canonical_render_pass_layouts(device, render_pass->attachments,
+        info->attachmentCount, subpasses, info->subpassCount);
     render_pass->subpasses = subpasses;
     render_pass->attachment_count = info->attachmentCount;
     render_pass->subpass_count = info->subpassCount;

@@ -444,7 +444,10 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     supported_sync2.synchronization2 = VK_TRUE;
     features.pNext = &supported_sync2;
     get_features2(physical, &features);
-    assert(supported_sync2.synchronization2 == VK_FALSE);
+    // vulkan/synchronization2.inc: offered with graphics. This test's device
+    // never enables it, so its device commands stay unresolved below; instance
+    // lookup follows what the adapter offers.
+    const VkBool32 offers_sync2 = supported_sync2.synchronization2;
 
     const char *timeline_extension[] = { VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
         VK_KHR_MAINTENANCE1_EXTENSION_NAME };
@@ -507,7 +510,8 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     const auto queue_submit2_core = osvgpu_vulkan_fixture_queue_submit2;
     assert(create_semaphore && destroy_semaphore && get_counter && signal && wait && queue_submit);
     assert(!gdpa(device, "vkQueueSubmit2") && !gdpa(device, "vkQueueSubmit2KHR"));
-    assert(!gipa(instance, "vkQueueSubmit2") && !gipa(instance, "vkQueueSubmit2KHR"));
+    assert(!gipa(instance, "vkQueueSubmit2") &&
+        !gipa(instance, "vkQueueSubmit2KHR") == !offers_sync2);
 
     VkSemaphoreTypeCreateInfo type{};
     type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
