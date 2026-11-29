@@ -7240,6 +7240,16 @@
       "api": "Vulkan",
       "name": "VkPhysicalDeviceMultiviewFeatures.multiview",
       "description": "Native pass on the signed trial driver only: signed session 2026.11.28.14037 on vgpu-round-c02 (host edi), the BUNDLE-graphics tip (tree 07d0c8f8, bundle switches and F01 defines, Vulkan 1.0 device; loaded SYS, ICD and compiler matching the package; the system loader selected the installed DriverStore ICD). The raster-state runner's layered-storage, view-local, layered-depth, maintenance2 and renderpass2 modes (F01-09c) read multiview = 1, enabled it with VK_KHR_multiview and rendered through view masks 0x1 and 0x11 into layered RGBA8 and D16 attachments, checking each layer's pixels. Not covered: multiviewGeometryShader, multiviewTessellationShader, and the full maxMultiviewViewCount of 6 (no run used more than view index 4). Evidence: ./evidence.html#goal3-5-consistency-pass."
+    },
+    {
+      "api": "DXGI",
+      "name": "Fullscreen transition",
+      "description": "Fullscreen transition on the selected Windows adapter. Project evidence: SetFullscreenState returned S_OK on a flip-model swap chain and 60 of 60 frames matched, composed by DWM (trial 2026.11.29.5310, card #33)."
+    },
+    {
+      "api": "DXGI",
+      "name": "Flip discard",
+      "description": "Flip discard capability on the selected Windows adapter. Project evidence: a 192x192 flip-discard window matched 60 of 60 frames, composed by DWM (trial 2026.11.29.5310, card #33)."
     }
   ]
 }
