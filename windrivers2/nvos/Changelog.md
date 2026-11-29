@@ -1,3 +1,7 @@
+## Vulkan · compute allocation ownership (offline)
+
+Code commit `45328f09`. The miniport tags every allocation type (buffers, linear and optimal images) with its owning process for the per-process compute contexts. Offline pass; no native row. See evidence.html#merge-f05-01b-45328f09.
+
 ## Vulkan · draw-indirect gating accepts drawIndirectFirstInstance
 
 Code commit `a0816cf1`. The draw-indirect runner's gating group expected device creation with drawIndirectFirstInstance to be refused, which stopped being true when firstInstance support merged (41ce3fd8), so native runs failed there (trials 17522 and 17523). When the feature is reported it is now enabled and an indirect draw with firstInstance 7 is checked; otherwise the refusal is still checked. Test change only; no row changes. See evidence.html#vulkan-draw-indirect-gating-fix-a0816cf1.
