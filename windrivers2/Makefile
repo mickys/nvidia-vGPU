@@ -1492,6 +1492,17 @@ vulkan-unsupported-table:
 vulkan-unsupported-table-check:
 	python3 tools/gen_vulkan_unsupported.py --check "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
 
+# Catalog absence is generated from the selected registry snapshot and row set.
+VK_CATALOG_REGISTRY ?= $(VK_REGISTRY)
+VULKAN_CATALOG_TABLE := $(BUILD)/vulkan_catalog_sweep.inc
+$(VULKAN_CATALOG_TABLE): nvos/catalog.json tools/gen_vulkan_catalog_sweep.py tools/gen_vulkan_unsupported.py tests/vulkan_registry_supplement.xml $(VK_CATALOG_REGISTRY)
+	@mkdir -p "$(@D)"
+	python3 -B tools/gen_vulkan_catalog_sweep.py nvos/catalog.json "$(VK_CATALOG_REGISTRY)" tests/vulkan_registry_supplement.xml "$@"
+
+$(BUILD)/test_vulkan_catalog_sweep.exe: tests/test_vulkan_unsupported.cpp tests/vulkan_catalog_sweep.hpp $(VULKAN_CATALOG_TABLE) $(VULKAN_UNSUPPORTED_TABLE) Makefile
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" -I"$(BUILD)" -DOSVGPU_VULKAN_CATALOG_SWEEP \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 vulkan-unsupported-test: $(BUILD)/test_vulkan_unsupported.exe $(BUILD)/test_vulkan_unsupported_fixture.exe
 
 $(BUILD)/test_vulkan_unsupported.exe: tests/test_vulkan_unsupported.cpp $(VULKAN_UNSUPPORTED_TABLE) Makefile

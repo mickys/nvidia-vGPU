@@ -405,7 +405,7 @@ static std::string joined(const std::vector<const char *> &names)
     return text.empty() ? "-" : text;
 }
 
-static void run_path(const Path &path)
+[[maybe_unused]] static void run_path(const Path &path)
 {
     std::printf("=== path=%s\n", path.label);
     const unsigned failures_before = failures;
@@ -680,6 +680,19 @@ static void run_path(const Path &path)
         driver.instance, nullptr);
 }
 
+#ifdef OSVGPU_VULKAN_CATALOG_SWEEP
+#include "vulkan_catalog_sweep.hpp"
+#endif
+
+static void run_selected_path(const Path &path)
+{
+#ifdef OSVGPU_VULKAN_CATALOG_SWEEP
+    run_catalog_path(path);
+#else
+    run_path(path);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -702,7 +715,7 @@ int main(int argc, char **argv)
         reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk_icdGetInstanceProcAddr), true,
         reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk_icdGetPhysicalDeviceProcAddr),
         nullptr, nullptr};
-    run_path(direct);
+    run_selected_path(direct);
 #else
     if (argc != 3) {
         std::fprintf(stderr, "usage: %s <vulkan-1.dll> <icd.dll>\n", argv[0]);
@@ -737,10 +750,10 @@ int main(int argc, char **argv)
     list.pDrivers = &driver;
     const Path through_loader{"loader", export_of(loader, "vkGetInstanceProcAddr"), false,
         nullptr, &list, VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME};
-    run_path(through_loader);
+    run_selected_path(through_loader);
     const Path direct{"icd", export_of(icd, "vk_icdGetInstanceProcAddr"), true,
         export_of(icd, "vk_icdGetPhysicalDeviceProcAddr"), nullptr, nullptr};
-    run_path(direct);
+    run_selected_path(direct);
 #endif
     std::printf("checks=%u failures=%u\n", checks, failures);
     std::printf("robustness (no valid request exists) checks=%u failures=%u\n",
