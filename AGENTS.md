@@ -13,6 +13,12 @@ Keep the combined resource use of all project jobs within 50% of the machine. Ap
 
 Work follows `windrivers2/PLAN6.md`: Windows guests are disposable children on a gated base image, managed with `vgpu-rounds` on `edi` (root `/mnt/vgpu`). Lanes G01–G04 map to slots `vgpu-round-c01`..`c04`; the old `windrivers-w11-*` guests are retired.
 
+## Memory balloon statistics (done 2026-11-29)
+
+Slot domains have `<memballoon model='virtio'><stats period='5'/></memballoon>` on their own root port (bus `0x05`), and base `b0003` carries the virtio-win 0.1.302 balloon driver and `BalloonService` (`vgpu-rounds base build --support /mnt/support/virtio-win-0.1.302.iso --publish`). `virsh domstats vgpu-round-c0N --balloon` reports `available`, `unused` and `usable`, which VM Watcher reads.
+
+The vGPU passthrough pins all guest memory, so the balloon cannot reclaim memory; it is for statistics only. Keep `currentMemory` equal to `memory`. The service reports the statistics; the driver alone reports none. A base built from a release package inherits both from its parent base.
+
 ## Operating safeguards
 
 - Treat paths outside `~/.t3/worktrees/vgpu-drivers/` as read-only unless the user reviews the exact operation first.

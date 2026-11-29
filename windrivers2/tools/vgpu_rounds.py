@@ -374,7 +374,7 @@ $r | ConvertTo-Json -Compress
 BALLOON_PS = r"""$ErrorActionPreference='Stop'
 $dev=@(Get-PnpDevice -PresentOnly | Where-Object InstanceId -match '^PCI\\VEN_1AF4&DEV_10(02|45)')
 if($dev.Count -ne 1){throw "need exactly one virtio balloon device ($($dev.Count))"}
-$src=@(Get-Volume | Where-Object DriveLetter | ForEach-Object { foreach($sub in 'Balloon\w11\amd64','Balloon\w10\amd64',''){
+$src=@(Get-Volume | Where-Object DriveLetter | ForEach-Object { foreach($sub in 'Balloon\w11\amd64','Balloon\w10\amd64','.'){
     $p=Join-Path "$($_.DriveLetter):\" $sub; if(Test-Path (Join-Path $p 'balloon.inf')){ $p; break } } })
 if($src.Count -ne 1){throw "balloon media not found ($($src.Count))"}
 foreach($n in 'balloon.cat','balloon.sys','blnsvr.exe'){ $s=Get-AuthenticodeSignature (Join-Path $src[0] $n); if($s.Status -ne 'Valid'){throw "signature $n $($s.Status)"} }
