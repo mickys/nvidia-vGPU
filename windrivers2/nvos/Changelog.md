@@ -1,3 +1,7 @@
+## Vulkan · push descriptors re-qualified with limit gates (c02)
+
+Code commit `ee9bf557`. The installed descriptor runner now holds every reported limit it uses: live allocations against maxMemoryAllocationCount, image mip and layer limits, maxFramebufferLayers, viewportBoundsRange and the compute module's LocalSize against the work-group limits. Independent review approved the re-qualification of the push-descriptor scenes on signed trial driver 2026.11.28.12026 on round child c02. Test change only; both push-descriptor rows keep their native scope. See evidence.html#vulkan-push-descriptors-requalified-ee9bf557.
+
 ## Vulkan · maximum allocation size boundary (c02)
 
 Code commit `3a20edd8`. A new native runner, tests/test_vulkan_memory_allocation_boundary.c with its target in mk/tests, allocates exactly the reported 1 GiB maxMemoryAllocationSize on the host-visible coherent heap and a page-rounded pair that fills it. Independent review approved native passes on signed trial driver 2026.11.28.16815 on round child c02. vkAllocateMemory and maxMemoryAllocationSize keep their native pass and gain this boundary scope. See evidence.html#vulkan-allocation-boundary-native-3a20edd8.
