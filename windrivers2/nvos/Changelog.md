@@ -1,3 +1,7 @@
+## Vulkan · Build/protocol: third capability word (features3) in the adapter record
+
+Code commit `1aef3115`. Protocol only; no checklist row changes. The private WDDM adapter-capability record gains a third capability word, features3, in a 28-byte form; the miniport still answers the 24-byte form for older clients. Every record reader in the ICD and UMDs checks the reply size and clears features3 on a 24-byte reply, and the probe bounds its copy by the requested size. Signed trial 2026.11.28.13040 on round child c03 checked 24- and 28-byte clients against the new miniport and the released 357 driver, and refused other sizes. The second capability word is full; later capabilities use features3. See evidence.html#wddm-features3-record-1aef3115.
+
 ## Vulkan · sticky device loss on the transfer path native (c02)
 
 Code commit `b4b9d2d3`. A trial-only ICD switch can fail one chosen packet's render, signal or completion wait after the real GPU work has completed. Independent review approved a native pass for the queue/device idle completion profile on signed trial driver 2026.11.28.16808 on round child c02: for each of render, signal and wait, packet 1 completed, packet 2 hit the injected failure, both idle calls returned sticky VK_ERROR_DEVICE_LOST, a later valid submit was refused without any backend call, and a recreated device completed packet 3 with a checked copy. The row rises from offline to native pass. See evidence.html#vulkan-idle-fault-native-b4b9d2d3.
