@@ -53,6 +53,11 @@ static constexpr frame unorm_frames[] = {
 
 static constexpr int default_size = 192;
 
+// --no-capture presents without reading the screen. A GDI screen capture can
+// itself make the compositor read window surfaces back, which would hide
+// whether ordinary composition copies them. Pixels are then not checked.
+static bool skip_capture = false;
+
 static void pump_messages()
 {
     MSG msg;
@@ -412,6 +417,10 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
             const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
             if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
         }
+        if (skip_capture) {
+            Sleep(50);
+            continue;
+        }
         PHASE_CALL(number, "capture",
             capture(window, size, expected, i < 2 ? path : nullptr, frame_count > 2)
                 ? S_OK : E_FAIL, status);
@@ -421,7 +430,7 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
             return false;
         }
     }
-    printf("FramesChecked=%u\n", frame_count);
+    printf(skip_capture ? "FramesPresentedUnchecked=%u\n" : "FramesChecked=%u\n", frame_count);
     return passed;
 }
 
@@ -445,6 +454,8 @@ static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
 
 static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
 {
+    skip_capture = argc >= 2 && !strcmp(argv[argc - 1], "--no-capture");
+    if (skip_capture) --argc;
     const bool event_query = argc >= 2 && !strcmp(argv[argc - 1], "--event-query");
     if (event_query) --argc;
     const char *phase_path = nullptr;
@@ -487,7 +498,7 @@ static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
         (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
             "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard> <capture-prefix> "
-            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count] [--phase-log new-file] [--event-query]\n",
+            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count] [--phase-log new-file] [--event-query] [--no-capture]\n",
             argv[0]);
         return 2;
     }
