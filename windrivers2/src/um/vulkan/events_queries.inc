@@ -270,18 +270,43 @@ static bool owns_query_pool(VkDevice device, uint64_t key)
     return false;
 }
 
+// A page that the GPU writes small reports into.
+static void release_report_page(osvgpu_transfer_owner *owner,
+    osvgpu_pending_staging *report)
+{
+    if (!report) return;
+    if (report->allocation && osvgpu_destroy_wddm_buffer(owner->backend.device,
+            report->allocation, transfer_calls()) != STATUS_SUCCESS) {
+        defer_staging_destroy(owner, report);
+    } else {
+        if (report->backing) VirtualFree(report->backing, 0, MEM_RELEASE);
+        std::free(report);
+    }
+}
+
+static VkResult create_report_page(VkDevice device, osvgpu_pending_staging **out)
+{
+    *out = nullptr;
+    auto *report = static_cast<osvgpu_pending_staging *>(
+        std::calloc(1, sizeof(osvgpu_pending_staging)));
+    if (!report) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    report->backing = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    bool owned = false;
+    const NTSTATUS status = report->backing ? osvgpu_create_wddm_buffer(
+        device->transfer->backend.device, report->backing, 4096,
+        report->allocation, owned, transfer_calls()) : STATUS_NO_MEMORY;
+    if (!owned) report->allocation = 0;
+    if (status != STATUS_SUCCESS || !report->allocation) {
+        release_report_page(device->transfer, report);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    *out = report;
+    return VK_SUCCESS;
+}
+
 static void free_query_pool_object(VkQueryPool pool)
 {
-    if (auto *report = pool->report) {
-        auto *owner = pool->owner->transfer;
-        if (report->allocation && osvgpu_destroy_wddm_buffer(owner->backend.device,
-                report->allocation, transfer_calls()) != STATUS_SUCCESS) {
-            defer_staging_destroy(owner, report);
-        } else {
-            if (report->backing) VirtualFree(report->backing, 0, MEM_RELEASE);
-            std::free(report);
-        }
-    }
+    release_report_page(pool->owner->transfer, pool->report);
     const VkAllocationCallbacks allocator = pool->allocator;
     if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, pool->slots);
     else std::free(pool->slots);
@@ -343,21 +368,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_query_pool(VkDevice device,
     // A pool the GPU writes into has a report page.
     if ((pool->type == VK_QUERY_TYPE_OCCLUSION && device->transfer->backend.occlusion) ||
         (pool->type == VK_QUERY_TYPE_TIMESTAMP && device->transfer->backend.timestamp)) {
-        auto *report = static_cast<osvgpu_pending_staging *>(std::calloc(1, sizeof(*pool->report)));
-        pool->report = report;
-        if (!report) {
+        const VkResult result = create_report_page(device, &pool->report);
+        if (result != VK_SUCCESS) {
             free_query_pool_object(pool);
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-        }
-        report->backing = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        bool owned = false;
-        const NTSTATUS status = report->backing ? osvgpu_create_wddm_buffer(
-            device->transfer->backend.device, report->backing, 4096,
-            report->allocation, owned, transfer_calls()) : STATUS_NO_MEMORY;
-        if (!owned) report->allocation = 0;
-        if (status != STATUS_SUCCESS || !report->allocation) {
-            free_query_pool_object(pool);
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return result;
         }
     }
     AcquireSRWLockExclusive(&device->sync_lock);

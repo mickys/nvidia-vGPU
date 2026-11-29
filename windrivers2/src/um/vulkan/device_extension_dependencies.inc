@@ -30,6 +30,8 @@ static const osvgpu_device_extension_dependency osvgpu_device_extension_dependen
     {"VK_EXT_memory_budget", &VkInstance_T::properties2_enabled},
     // vulkan/debug_marker.inc.
     {VK_EXT_DEBUG_MARKER_EXTENSION_NAME, &VkInstance_T::debug_report_enabled},
+    {"VK_EXT_calibrated_timestamps", &VkInstance_T::properties2_enabled},
+    {"VK_KHR_calibrated_timestamps", &VkInstance_T::properties2_enabled},
     {VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     // Listed by fixture builds only.

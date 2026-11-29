@@ -289,9 +289,18 @@ static bool owns_physical(VkPhysicalDevice physical)
     return physical && physical->published.load(std::memory_order_acquire) && physical->instance;
 }
 
-/* VK_KHR_calibrated_timestamps cannot be advertised until this ICD has a
- * monotonic device timestamp producer.  Keep the host half independently
- * testable so QPC semantics and bounded sampling are ready for that gate. */
+static bool physical_timestamps_enabled(VkPhysicalDevice physical); // vulkan/timestamp_query.inc
+// vulkan/calibrated_timestamps.inc
+static bool physical_calibrated_timestamps_supported(VkPhysicalDevice physical);
+static PFN_vkVoidFunction calibrated_timestamps_command(const char *name, bool ext, bool khr);
+static PFN_vkVoidFunction calibrated_timestamps_physical_proc(VkInstance instance,
+    const char *name);
+static PFN_vkVoidFunction calibrated_timestamps_instance_proc(VkInstance instance,
+    const char *name);
+
+/* The host half of calibration, kept independently testable with controlled
+ * counter reads. VK_EXT/KHR_calibrated_timestamps itself, with the device
+ * timer, is vulkan/calibrated_timestamps.inc. */
 struct osvgpu_qpc_sample {
     uint64_t value;
     uint64_t frequency;
@@ -1157,6 +1166,10 @@ struct VkDevice_T {
     // vulkan/memory_priority.inc and vulkan/query_copy_marker.inc.
     bool memory_priority_feature, pageable_memory_extension_enabled;
     bool buffer_marker_enabled;
+    // vulkan/calibrated_timestamps.inc
+    bool calibrated_ext_enabled, calibrated_khr_enabled;
+    SRWLOCK calibration_lock;
+    struct osvgpu_pending_staging *calibration_report;
 #ifdef OSVGPU_WDDM_FIXTURE
     HANDLE event_wait_entered;
 #endif
@@ -3695,7 +3708,6 @@ static bool physical_copy_commands2_supported(VkPhysicalDevice physical); // vul
 static bool physical_push_descriptor_supported(VkPhysicalDevice physical); // vulkan/push_descriptors.inc
 static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits);
 static bool physical_copy_pitch128(VkPhysicalDevice physical); // vulkan/transfer2.inc
-static bool physical_timestamps_enabled(VkPhysicalDevice physical); // vulkan/timestamp_query.inc
 // vulkan/host_image_copy.inc
 static bool physical_host_image_copy_supported(VkPhysicalDevice physical);
 static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
@@ -4385,6 +4397,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
         entry.specVersion = VK_KHR_SYNCHRONIZATION_2_SPEC_VERSION;
+        list(entry);
+    }
+#endif
+#if defined(_WIN32) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (physical_calibrated_timestamps_supported(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        entry.specVersion = VK_EXT_CALIBRATED_TIMESTAMPS_SPEC_VERSION;
+        list(entry);
+        std::strcpy(entry.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_CALIBRATED_TIMESTAMPS_SPEC_VERSION;
         list(entry);
     }
 #endif
@@ -13705,6 +13728,7 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 
 #include "vulkan/events_queries.inc"
 #include "vulkan/host_query_reset.inc"
+#include "vulkan/calibrated_timestamps.inc"
 #include "vulkan/events2.inc"
 #include "vulkan/spirv_compute.inc"
 #include "vulkan/query_copy_marker.inc"
@@ -15561,6 +15585,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     release_device_query_pools(device);
     destroy_device_validation_caches(device);
     destroy_device_markers(device);
+    release_report_page(device->transfer, device->calibration_report);
+    device->calibration_report = nullptr;
     release_device_host_objects(device);
     AcquireSRWLockExclusive(&device->command_pool_lock);
     VkCommandPool pool = device->command_pools;
@@ -15735,6 +15761,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool memory_priority_enabled = false;
     bool pageable_memory_enabled = false;
     bool buffer_marker_enabled = false;
+    bool calibrated_ext_enabled = false, calibrated_khr_enabled = false;
     bool memory_priority_feature_requested = false;
     bool pageable_memory_feature_requested = false;
     bool timeline_extension_enabled = false;
@@ -15981,6 +16008,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &memory_budget_enabled;
         else if (!std::strcmp(extension, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME))
             enabled = &dedicated_allocation_enabled;
+        else if (!std::strcmp(extension, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
+                 physical_calibrated_timestamps_supported(physical))
+            enabled = &calibrated_ext_enabled;
+        else if (!std::strcmp(extension, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
+                 physical_calibrated_timestamps_supported(physical))
+            enabled = &calibrated_khr_enabled;
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
         else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
                  physical_raster_enabled(physical))
@@ -16125,6 +16158,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     InitializeSRWLock(&device->private_data_lock);
     InitializeSRWLock(&device->marker_lock);
     InitializeSRWLock(&device->validation_lock);
+    InitializeSRWLock(&device->calibration_lock);
     InitializeConditionVariable(&device->sync_changed);
     device->physical = physical;
     device->transfer = transfer;
@@ -16166,6 +16200,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->memory_priority_feature = memory_priority_feature_requested;
     device->pageable_memory_extension_enabled = pageable_memory_enabled;
     device->buffer_marker_enabled = buffer_marker_enabled;
+    device->calibrated_ext_enabled = calibrated_ext_enabled;
+    device->calibrated_khr_enabled = calibrated_khr_enabled;
 #ifdef OSVGPU_RECORDING_FIXTURE
     device->profile_extensions = profile_extensions;
     device->api_version = device_api;
@@ -16191,6 +16227,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         osvgpu_icd_debug("create_device: transfer queue NTSTATUS", static_cast<unsigned long>(status));
         destroy_device(device, allocator);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (calibrated_ext_enabled || calibrated_khr_enabled) {
+        const VkResult result = create_report_page(device, &device->calibration_report);
+        if (result != VK_SUCCESS) {
+            destroy_device(device, allocator);
+            return result;
+        }
     }
     // Last, so that a failure here takes the ordinary destroy path.
     if (private_data_enabled &&
@@ -16946,6 +16989,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (auto command = host_object_proc_addr(device, name))
         return command;
     if (auto proc = osvgpu_transfer2_device_proc(device, name)) return proc;
+    if (auto proc = calibrated_timestamps_command(name, device->calibrated_ext_enabled,
+            device->calibrated_khr_enabled)) return proc;
     if (auto proc = osvgpu_host_image_copy_device_proc(device, name)) return proc;
     if (auto proc = host_query_reset_device_proc(device, name)) return proc;
     if (auto proc = debug_marker_proc(name, device, false)) return proc;
@@ -17140,6 +17185,8 @@ vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
     if (instance->properties2_enabled &&
         instance->tooling_info_available.load(std::memory_order_acquire))
         PDPROC(vkGetPhysicalDeviceToolPropertiesEXT, get_tool_properties);
+    if (auto command = calibrated_timestamps_physical_proc(instance, name))
+        return command;
 #undef PDPROC
     return nullptr;
 }
@@ -17400,6 +17447,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     if (auto command = host_object_proc_addr(VK_NULL_HANDLE, name, instance))
         return command;
     if (auto proc = osvgpu_transfer2_instance_proc(instance, name)) return proc;
+    if (auto proc = calibrated_timestamps_instance_proc(instance, name)) return proc;
     if (auto proc = osvgpu_host_image_copy_instance_proc(instance, name)) return proc;
     if (auto proc = host_query_reset_instance_proc(instance, name)) return proc;
 #ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE

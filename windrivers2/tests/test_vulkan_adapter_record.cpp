@@ -12,7 +12,7 @@
 //
 // The stand-in miniport also reports the third-word timestamp bit. With the
 // 24-byte form that word is not written, and the stale bytes in its place have
-// the bit set: no timestamps may be offered then.
+// the bit set: no timestamps or calibrated timestamps may be offered then.
 #define VK_NO_PROTOTYPES
 #include "vulkan_image_fake_kmt.hpp"
 #include <vulkan/vulkan.h>
@@ -80,6 +80,7 @@ void run(UINT bytes, bool usable)
     VkQueueFlags flags = 0;
     bool copy_commands2 = false;
     uint32_t timestamp_bits = 0;
+    bool calibrated = false;
     VkResult device_result = VK_ERROR_UNKNOWN;
     if (usable && count == 1) {
         CHECK(enumerate(instance, &count, &physical) == VK_SUCCESS && count == 1);
@@ -105,10 +106,14 @@ void run(UINT bytes, bool usable)
         CHECK(extensions(physical, nullptr, &extension_count, nullptr) == VK_SUCCESS);
         std::vector<VkExtensionProperties> list(extension_count);
         CHECK(extensions(physical, nullptr, &extension_count, list.data()) == VK_SUCCESS);
-        for (const auto &item : list)
+        for (const auto &item : list) {
             if (!std::strcmp(item.extensionName, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME))
                 copy_commands2 = true;
+            if (!std::strcmp(item.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+                calibrated = true;
+        }
         CHECK(copy_commands2);
+        CHECK(calibrated == third_word);
 
         const float priority = 1.0f;
         VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -128,9 +133,9 @@ void run(UINT bytes, bool usable)
     }
     command<PFN_vkDestroyInstance>(instance, "vkDestroyInstance")(instance, nullptr);
     std::printf("%s miniport record=%u: enumerated=%u queue-flags=0x%x copy_commands2=%d "
-        "timestampValidBits=%u create-device=%d\n",
+        "timestampValidBits=%u calibrated_timestamps=%d create-device=%d\n",
         failures == failures_before ? "PASS" : "FAIL", bytes, enumerated, flags,
-        copy_commands2, timestamp_bits, usable ? device_result : 0);
+        copy_commands2, timestamp_bits, calibrated, usable ? device_result : 0);
 }
 
 } // namespace

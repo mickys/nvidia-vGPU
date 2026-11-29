@@ -1193,6 +1193,21 @@ $(BUILD)/test_vulkan_loader_runtime_native.exe: tests/test_vulkan_loader_runtime
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -ladvapi32
 
+# VK_EXT/KHR_calibrated_timestamps: native runner and fake KMT replay.
+.PHONY: vulkan-calibrated-timestamps-test
+vulkan-calibrated-timestamps-test: $(BUILD)/test_vulkan_calibrated_timestamps.exe $(BUILD)/test_vulkan_calibrated_timestamps_fixture.exe
+
+$(BUILD)/test_vulkan_calibrated_timestamps.exe: tests/test_vulkan_calibrated_timestamps.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_calibrated_timestamps_fixture.exe: tests/test_vulkan_calibrated_timestamps.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
+
 # vkCmdWriteTimestamp and timestamp queries: native runner and fake KMT replay.
 .PHONY: vulkan-timestamp-test
 vulkan-timestamp-test: $(BUILD)/test_vulkan_timestamp.exe $(BUILD)/test_vulkan_timestamp_fixture.exe

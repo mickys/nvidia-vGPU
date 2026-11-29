@@ -376,6 +376,10 @@ struct osvgpu_wddm_probe_state {
     bool d16_upload, d16_readback;
     bool occlusion;
     bool timestamp; // OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP
+    // Held while one packet is built, submitted and waited for. A device
+    // command such as calibration may submit while another thread executes a
+    // queue submission on the same context.
+    SRWLOCK packet_lock;
     D3DKMT_HANDLE occlusion_allocation;
     const void *occlusion_report;
     uint64_t occlusion_samples;
@@ -581,6 +585,11 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
     const osvgpu_wddm_calls &calls, const void *packet, UINT bytes,
     const D3DKMT_HANDLE *allocations, UINT count, uint64_t write_mask)
 {
+    struct packet_guard {
+        SRWLOCK *lock;
+        explicit packet_guard(SRWLOCK &value) : lock(&value) { AcquireSRWLockExclusive(lock); }
+        ~packet_guard() { ReleaseSRWLockExclusive(lock); }
+    } guard(state.packet_lock);
     uint32_t header[4]{};
     if (state.occlusion_allocation && bytes >= sizeof(header))
         std::memcpy(header, packet, sizeof(header));
