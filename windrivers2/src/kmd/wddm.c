@@ -4441,6 +4441,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
         if (OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET;
+        if (OSVGPU_SPIRV_OPTIMAL_32BIT_TARGET_ENABLED)
+            info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_32BIT_TARGET;
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
@@ -7694,8 +7696,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
            (osvgpu_color_texel_bytes(desc->format) ||
             (OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED && osvgpu_rgba8_is_srgb(desc->format) &&
              osvgpu_umd_mip_count(desc->flags) == 1) ||
-            (OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED &&
-             osvgpu_color_target_16bit(desc->format).texel_bytes &&
+            (((OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED &&
+               osvgpu_color_target_16bit(desc->format).texel_bytes) ||
+              (OSVGPU_SPIRV_OPTIMAL_32BIT_TARGET_ENABLED &&
+               osvgpu_color_target_32bit(desc->format).texel_bytes)) &&
              osvgpu_umd_mip_count(desc->flags) == 1) ||
             (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR && (desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
                 (OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS && osvgpu_optimal_color_texel_bytes(desc->format)))))) ||
@@ -9504,7 +9508,9 @@ static BOOLEAN osvgpu_wddm_copy_optimal_view(const osvgpu_wddm_allocation *a,
          !(OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED &&
            OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(a->desc.format))) &&
          !(OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED &&
-           osvgpu_color_target_16bit(a->desc.format).texel_bytes)) ||
+           osvgpu_color_target_16bit(a->desc.format).texel_bytes) &&
+         !(OSVGPU_SPIRV_OPTIMAL_32BIT_TARGET_ENABLED &&
+           osvgpu_color_target_32bit(a->desc.format).texel_bytes)) ||
         (!OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS &&
          a->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
          a->desc.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) ||

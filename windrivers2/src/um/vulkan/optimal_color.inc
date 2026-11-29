@@ -91,6 +91,15 @@ static uint32_t optimal_color_target_format(VkFormat format)
     case VK_FORMAT_R16G16B16A16_SFLOAT: return OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
     case VK_FORMAT_R16G16B16A16_UINT: return 12;
     case VK_FORMAT_R16G16B16A16_SINT: return 14;
+    case VK_FORMAT_R32_SFLOAT: return OSVGPU_STORAGE_FORMAT_R32_FLOAT_TARGET;
+    case VK_FORMAT_R32_UINT: return OSVGPU_STORAGE_FORMAT_R32_UINT_TARGET;
+    case VK_FORMAT_R32_SINT: return OSVGPU_STORAGE_FORMAT_R32_SINT_TARGET;
+    case VK_FORMAT_R32G32_SFLOAT: return OSVGPU_STORAGE_FORMAT_RG32_FLOAT_TARGET;
+    case VK_FORMAT_R32G32_UINT: return OSVGPU_STORAGE_FORMAT_RG32_UINT_TARGET;
+    case VK_FORMAT_R32G32_SINT: return OSVGPU_STORAGE_FORMAT_RG32_SINT_TARGET;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return OSVGPU_STORAGE_FORMAT_RGBA32_FLOAT_TARGET;
+    case VK_FORMAT_R32G32B32A32_UINT: return OSVGPU_STORAGE_FORMAT_RGBA32_UINT_TARGET;
+    case VK_FORMAT_R32G32B32A32_SINT: return OSVGPU_STORAGE_FORMAT_RGBA32_SINT_TARGET;
     default: return optimal_rgba8_target_format(format);
     }
 }
@@ -99,6 +108,7 @@ static uint32_t optimal_color_target_capability(VkFormat format)
 {
     const uint32_t storage = optimal_color_target_format(format);
     if (!storage) return 0;
+    if (osvgpu_color_target_32bit(storage).method) return OSVGPU_UMD_FEATURE3_OPTIMAL_32BIT_TARGET;
     return osvgpu_color_target_16bit(storage).method ? OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET :
         OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
 }

@@ -91,25 +91,58 @@ static inline uint32_t osvgpu_color_texel_bytes(uint32_t format)
 
 /* C997 render selectors for the typed 16-bit component allocations.
  * The storage identifiers are the matching DXGI format numbers. */
-typedef struct osvgpu_16bit_color_target {
+typedef struct osvgpu_typed_color_target {
     uint32_t method, texel_bytes;
     int integer;
-} osvgpu_16bit_color_target;
+} osvgpu_typed_color_target;
 
-static inline osvgpu_16bit_color_target osvgpu_color_target_16bit(uint32_t format)
+static inline osvgpu_typed_color_target osvgpu_color_target_16bit(uint32_t format)
 {
     switch (format) {
-    case 54: return (osvgpu_16bit_color_target){0xf2u, 2, 0}; /* R16_FLOAT */
-    case 57: return (osvgpu_16bit_color_target){0xf1u, 2, 1}; /* R16_UINT */
-    case 59: return (osvgpu_16bit_color_target){0xf0u, 2, 1}; /* R16_SINT */
-    case 34: return (osvgpu_16bit_color_target){0xdeu, 4, 0}; /* RG16_FLOAT */
-    case 36: return (osvgpu_16bit_color_target){0xddu, 4, 1}; /* RG16_UINT */
-    case 38: return (osvgpu_16bit_color_target){0xdcu, 4, 1}; /* RG16_SINT */
-    case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: return (osvgpu_16bit_color_target){0xcau, 8, 0};
-    case 12: return (osvgpu_16bit_color_target){0xc9u, 8, 1}; /* RGBA16_UINT */
-    case 14: return (osvgpu_16bit_color_target){0xc8u, 8, 1}; /* RGBA16_SINT */
-    default: return (osvgpu_16bit_color_target){0, 0, 0};
+    case 54: return (osvgpu_typed_color_target){0xf2u, 2, 0}; /* R16_FLOAT */
+    case 57: return (osvgpu_typed_color_target){0xf1u, 2, 1}; /* R16_UINT */
+    case 59: return (osvgpu_typed_color_target){0xf0u, 2, 1}; /* R16_SINT */
+    case 34: return (osvgpu_typed_color_target){0xdeu, 4, 0}; /* RG16_FLOAT */
+    case 36: return (osvgpu_typed_color_target){0xddu, 4, 1}; /* RG16_UINT */
+    case 38: return (osvgpu_typed_color_target){0xdcu, 4, 1}; /* RG16_SINT */
+    case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: return (osvgpu_typed_color_target){0xcau, 8, 0};
+    case 12: return (osvgpu_typed_color_target){0xc9u, 8, 1}; /* RGBA16_UINT */
+    case 14: return (osvgpu_typed_color_target){0xc8u, 8, 1}; /* RGBA16_SINT */
+    default: return (osvgpu_typed_color_target){0, 0, 0};
     }
+}
+
+/* Separate block-linear identities for the Vulkan 32-bit targets. */
+#define OSVGPU_STORAGE_FORMAT_R32_FLOAT_TARGET 0x20029u
+#define OSVGPU_STORAGE_FORMAT_R32_UINT_TARGET 0x2002au
+#define OSVGPU_STORAGE_FORMAT_R32_SINT_TARGET 0x2002bu
+#define OSVGPU_STORAGE_FORMAT_RG32_FLOAT_TARGET 0x20010u
+#define OSVGPU_STORAGE_FORMAT_RG32_UINT_TARGET 0x20011u
+#define OSVGPU_STORAGE_FORMAT_RG32_SINT_TARGET 0x20012u
+#define OSVGPU_STORAGE_FORMAT_RGBA32_FLOAT_TARGET 0x20002u
+#define OSVGPU_STORAGE_FORMAT_RGBA32_UINT_TARGET 0x20003u
+#define OSVGPU_STORAGE_FORMAT_RGBA32_SINT_TARGET 0x20004u
+
+static inline osvgpu_typed_color_target osvgpu_color_target_32bit(uint32_t format)
+{
+    switch (format) {
+    case OSVGPU_STORAGE_FORMAT_R32_FLOAT_TARGET: return (osvgpu_typed_color_target){0xe5u, 4, 0};
+    case OSVGPU_STORAGE_FORMAT_R32_UINT_TARGET: return (osvgpu_typed_color_target){0xe4u, 4, 1};
+    case OSVGPU_STORAGE_FORMAT_R32_SINT_TARGET: return (osvgpu_typed_color_target){0xe3u, 4, 1};
+    case OSVGPU_STORAGE_FORMAT_RG32_FLOAT_TARGET: return (osvgpu_typed_color_target){0xcbu, 8, 0};
+    case OSVGPU_STORAGE_FORMAT_RG32_UINT_TARGET: return (osvgpu_typed_color_target){0xcdu, 8, 1};
+    case OSVGPU_STORAGE_FORMAT_RG32_SINT_TARGET: return (osvgpu_typed_color_target){0xccu, 8, 1};
+    case OSVGPU_STORAGE_FORMAT_RGBA32_FLOAT_TARGET: return (osvgpu_typed_color_target){0xc0u, 16, 0};
+    case OSVGPU_STORAGE_FORMAT_RGBA32_UINT_TARGET: return (osvgpu_typed_color_target){0xc2u, 16, 1};
+    case OSVGPU_STORAGE_FORMAT_RGBA32_SINT_TARGET: return (osvgpu_typed_color_target){0xc1u, 16, 1};
+    default: return (osvgpu_typed_color_target){0, 0, 0};
+    }
+}
+
+static inline osvgpu_typed_color_target osvgpu_color_target_typed(uint32_t format)
+{
+    const osvgpu_typed_color_target typed16 = osvgpu_color_target_16bit(format);
+    return typed16.method ? typed16 : osvgpu_color_target_32bit(format);
 }
 
 static inline uint32_t osvgpu_color_target_format(uint32_t format)

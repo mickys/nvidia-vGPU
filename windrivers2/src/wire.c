@@ -2052,7 +2052,7 @@ int osvgpu_encode_c997_tiled_color_clear_rect(
         bytes > OSVGPU_RESOURCE_MAX_BYTES || gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - gpu_va)
         return OSVGPU_ERR_RANGE;
-    const uint32_t typed = osvgpu_color_target_16bit(format).method;
+    const uint32_t typed = osvgpu_color_target_typed(format).method;
     return encode_color_clear_rect(gpu_va, pitch, width, height,
         typed ? typed : osvgpu_color_target_format(format), layout.texel_bytes,
         layout.bytes, 0, height, rect, rgba, push, capacity, written);

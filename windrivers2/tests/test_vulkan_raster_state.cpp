@@ -93,6 +93,7 @@ static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 static bool optimal_target_profile;
 static bool optimal_target_bit;
 static bool optimal_target_16bit;
+static bool optimal_target_32bit;
 static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 {
     if (args->PrivateDriverDataSize != sizeof(osvgpu_umd_adapter_info))
@@ -124,6 +125,8 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
     if (optimal_target_16bit)
         info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET;
+    if (optimal_target_32bit)
+        info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_32BIT_TARGET;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)

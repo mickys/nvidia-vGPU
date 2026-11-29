@@ -2519,7 +2519,10 @@ static void optimal_rgba8_suite(bool enabled)
 static const int32_t signed_source[] = {-800, -1000, 1000, 32000};
 static const uint32_t unsigned_source[] = {40000, 43000, 50000, 60000};
 
-static void optimal_16bit_suite(bool enabled)
+static const int32_t signed_32_source[] = {-800000000, -1000000000, 1000000000, 2000000000};
+static const uint32_t unsigned_32_source[] = {4000000000u, 3000000000u, 500000000u, 600000000u};
+
+static void optimal_typed_suite(bool enabled, bool wide)
 {
     const auto format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
         gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
@@ -2531,7 +2534,7 @@ static void optimal_16bit_suite(bool enabled)
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     enum numeric { floating, unsigned_int, signed_int };
     struct target_case { VkFormat format; numeric type; unsigned channels; uint32_t hardware; };
-    const target_case targets[] = {
+    const target_case narrow[] = {
         {VK_FORMAT_R16_SFLOAT, floating, 1, 0xf2}, {VK_FORMAT_R16_UINT, unsigned_int, 1, 0xf1},
         {VK_FORMAT_R16_SINT, signed_int, 1, 0xf0},
         {VK_FORMAT_R16G16_SFLOAT, floating, 2, 0xde}, {VK_FORMAT_R16G16_UINT, unsigned_int, 2, 0xdd},
@@ -2540,6 +2543,17 @@ static void optimal_16bit_suite(bool enabled)
         {VK_FORMAT_R16G16B16A16_UINT, unsigned_int, 4, 0xc9},
         {VK_FORMAT_R16G16B16A16_SINT, signed_int, 4, 0xc8},
     };
+    const target_case wide_formats[] = {
+        {VK_FORMAT_R32_SFLOAT, floating, 1, 0xe5}, {VK_FORMAT_R32_UINT, unsigned_int, 1, 0xe4},
+        {VK_FORMAT_R32_SINT, signed_int, 1, 0xe3},
+        {VK_FORMAT_R32G32_SFLOAT, floating, 2, 0xcb}, {VK_FORMAT_R32G32_UINT, unsigned_int, 2, 0xcd},
+        {VK_FORMAT_R32G32_SINT, signed_int, 2, 0xcc},
+        {VK_FORMAT_R32G32B32A32_SFLOAT, floating, 4, 0xc0},
+        {VK_FORMAT_R32G32B32A32_UINT, unsigned_int, 4, 0xc2},
+        {VK_FORMAT_R32G32B32A32_SINT, signed_int, 4, 0xc1},
+    };
+    const auto &targets = wide ? wide_formats : narrow;
+    const unsigned component_bytes = wide ? 4 : 2;
     if (enabled) {
         device_request request{};
         request.eds1 = request.eds2 = request.eds3 = request.fill = false;
@@ -2557,15 +2571,16 @@ static void optimal_16bit_suite(bool enabled)
     }
 #endif
     for (const auto &target : targets) {
-        const std::string name = "optimal-16bit-" + std::to_string(target.format);
+        const std::string name = (wide ? "optimal-32bit-" : "optimal-16bit-") + std::to_string(target.format);
         current_case = name.c_str();
         VkFormatProperties features{};
         format_properties(physical, target.format, &features);
         constexpr VkFormatFeatureFlags attachment = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
         constexpr VkFormatFeatureFlags blend = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         const bool fp = target.type == floating;
+        const bool blending_supported = fp && !wide;
         CHECK((features.optimalTilingFeatures & (attachment | blend)) ==
-            (enabled ? attachment | (fp ? blend : 0u) : 0u));
+            (enabled ? attachment | (blending_supported ? blend : 0u) : 0u));
         VkImageFormatProperties limits{};
         VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
         info.format = target.format;
@@ -2585,29 +2600,30 @@ static void optimal_16bit_suite(bool enabled)
             limits.maxExtent.height == v2.maxExtent.height && limits.maxExtent.depth == v2.maxExtent.depth &&
             limits.maxMipLevels == v2.maxMipLevels && limits.maxArrayLayers == v2.maxArrayLayers &&
             limits.sampleCounts == v2.sampleCounts && limits.maxResourceSize == v2.maxResourceSize);
-        create_resources(target.format, info.tiling, limits.maxResourceSize, target.channels * 2);
+        create_resources(target.format, info.tiling, limits.maxResourceSize, target.channels * component_bytes);
         void *mapped = nullptr;
         NEED(p_vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
         constexpr float triangle[][4] = {{-1, -1, 0.5f, 1}, {3, -1, 0.5f, 1}, {-1, 3, 0.5f, 1}};
         std::memcpy(mapped, triangle, sizeof(triangle));
         p_vkUnmapMemory(device, vertex_memory);
         constant_shader = load_shader(fp ? "target-float.spv" :
-            target.type == unsigned_int ? "target-uint.spv" : "target-sint.spv");
+            target.type == unsigned_int ? (wide ? "target-uint32.spv" : "target-uint.spv") :
+            (wide ? "target-sint32.spv" : "target-sint.spv"));
         VkClearValue clear{};
-        [[maybe_unused]] uint16_t clear_bits[4]{};
+        [[maybe_unused]] uint32_t clear_bits[4]{};
         for (unsigned i = 0; i < 4; ++i) {
             if (fp) {
                 clear.color.float32[i] = 0.25f;
-                clear_bits[i] = 0x3400;
+                clear_bits[i] = wide ? 0x3e800000u : 0x3400u;
             } else if (target.type == unsigned_int) {
                 clear.color.uint32[i] = 500 + 77 * i;
-                clear_bits[i] = static_cast<uint16_t>(clear.color.uint32[i]);
+                clear_bits[i] = clear.color.uint32[i];
             } else {
                 clear.color.int32[i] = -700 + 85 * int(i);
-                clear_bits[i] = static_cast<uint16_t>(clear.color.int32[i]);
+                clear_bits[i] = static_cast<uint32_t>(clear.color.int32[i]);
             }
         }
-        for (unsigned mode = 0; mode < (fp ? 3u : 2u); ++mode) {
+        for (unsigned mode = 0; mode < (blending_supported ? 3u : 2u); ++mode) {
             description desc{};
             if (mode == 2) {
                 desc.blend = blending(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
@@ -2640,17 +2656,19 @@ static void optimal_16bit_suite(bool enabled)
                 CHECK(fake::method_values(packet.push, 0x1360) == std::vector<uint32_t>{uint32_t(mode == 2)});
             }
 #else
-            uint16_t model[4]{};
+            uint32_t model[4]{};
             for (unsigned c = 0; c < target.channels; ++c) {
-                model[c] = mode == 0 ? clear_bits[c] :
-                    fp ? (mode == 2 && c < 3 ? 0x3600 : 0x3800) :
-                    target.type == signed_int ? static_cast<uint16_t>(signed_source[c]) :
-                    static_cast<uint16_t>(unsigned_source[c]);
+                if (!mode) model[c] = clear_bits[c];
+                else if (fp) model[c] = wide ? 0x3f000000u : mode == 2 && c < 3 ? 0x3600u : 0x3800u;
+                else if (target.type == signed_int)
+                    model[c] = static_cast<uint32_t>(wide ? signed_32_source[c] : signed_source[c]);
+                else model[c] = wide ? unsigned_32_source[c] : unsigned_source[c];
+                if (!wide) model[c] &= 0xffffu;
             }
             bool match = true;
             for (unsigned i = 0; i < extent * extent * target.channels; ++i) {
-                uint16_t actual;
-                std::memcpy(&actual, pixels + i * sizeof(actual), sizeof(actual));
+                uint32_t actual = 0;
+                std::memcpy(&actual, pixels + i * component_bytes, component_bytes);
                 if (actual == model[i % target.channels]) continue;
                 std::printf("mismatch %s mode=%u component=%u got=%04x expected=%04x\n",
                     name.c_str(), mode, i, actual, model[i % target.channels]);
@@ -2677,17 +2695,21 @@ int main(int argc, char **argv)
     const bool optimal_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-rgba8");
     const bool typed = argc >= 2 && !std::strcmp(argv[1], "optimal-16bit");
     const bool typed_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-16bit");
-    if (optimal || optimal_absent || typed || typed_absent) {
+    const bool wide = argc >= 2 && !std::strcmp(argv[1], "optimal-32bit");
+    const bool wide_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-32bit");
+    if (optimal || optimal_absent || typed || typed_absent || wide || wide_absent) {
 #ifdef OSVGPU_WDDM_FIXTURE
         fake::raster_bit = fake::output_bit = fake::optimal_target_profile = true;
-        fake::optimal_target_bit = optimal || typed || typed_absent;
-        fake::optimal_target_16bit = typed;
+        fake::optimal_target_bit = optimal || typed || typed_absent || wide || wide_absent;
+        fake::optimal_target_16bit = typed || wide || wide_absent;
+        fake::optimal_target_32bit = wide;
         create_instance(nullptr, nullptr);
 #else
         if (argc != 4) return 2;
         create_instance(argv[2], argv[3]);
 #endif
-        if (typed || typed_absent) optimal_16bit_suite(typed);
+        if (wide || wide_absent) optimal_typed_suite(wide, true);
+        else if (typed || typed_absent) optimal_typed_suite(typed, false);
         else optimal_rgba8_suite(optimal);
         p_vkDestroyInstance(instance, nullptr);
         std::printf("RESULT %s checks=%d failures=%d\n", failures ? "fail" : "pass", checks, failures);
