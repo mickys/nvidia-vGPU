@@ -1,0 +1,43 @@
+; A combined image sampler (binding 0) times a uniform color (binding 4).
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %varying %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %varying Location 0
+OpDecorate %color Location 0
+OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %ubo DescriptorSet 0
+OpDecorate %ubo Binding 4
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%pt = OpTypePointer UniformConstant %sampled
+%block = OpTypeStruct %vec4
+%pblock = OpTypePointer Uniform %block
+%pvalue = OpTypePointer Uniform %vec4
+%pin = OpTypePointer Input %vec2
+%pout = OpTypePointer Output %vec4
+%tex = OpVariable %pt UniformConstant
+%ubo = OpVariable %pblock Uniform
+%varying = OpVariable %pin Input
+%color = OpVariable %pout Output
+%zero = OpConstant %uint 0
+%main = OpFunction %void None %fn
+%start = OpLabel
+%uv = OpLoad %vec2 %varying
+%both = OpLoad %sampled %tex
+%rgba = OpImageSampleImplicitLod %vec4 %both %uv
+%ptr = OpAccessChain %pvalue %ubo %zero
+%scale = OpLoad %vec4 %ptr
+%product = OpFMul %vec4 %rgba %scale
+OpStore %color %product
+OpReturn
+OpFunctionEnd

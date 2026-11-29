@@ -430,6 +430,24 @@ struct VkDebugUtilsLabelRecord_T;
 struct osvgpu_descriptor_payload;
 struct VkDescriptorSet_T;
 static constexpr uint32_t osvgpu_max_push_descriptors = 32;
+// Set 0 of a graphics pipeline: one uniform buffer per stage and the fragment
+// stage's textures and samplers, as separate descriptors at their limits.
+static constexpr uint32_t osvgpu_max_graphics_bindings =
+    2 + OSVGPU_SPIRV_SAMPLED_TEXTURES + OSVGPU_SPIRV_SAMPLED_SAMPLERS;
+// Samplers and sampled images in one pipeline layout on a device with the
+// sampled path; per stage the limit is the packet's slot count. Both are the
+// Vulkan 1.0 required minimums, as are the per-stage values.
+static constexpr uint32_t osvgpu_max_set_sampled_descriptors = 96;
+static_assert(OSVGPU_SPIRV_SAMPLED_TEXTURES >= 16 && OSVGPU_SPIRV_SAMPLED_SAMPLERS >= 16,
+    "the sampled limits are the required minimums");
+// The fragment texture and sampler slots of a pipeline's shader, each with the
+// set 0 binding that supplies it (vulkan/spirv_sampled.inc).
+struct osvgpu_pipeline_sampled {
+    uint32_t texture_count, sampler_count;
+    struct {
+        uint32_t slot, binding;
+    } textures[OSVGPU_SPIRV_SAMPLED_TEXTURES], samplers[OSVGPU_SPIRV_SAMPLED_SAMPLERS];
+};
 enum class osvgpu_recorded_command_type { copy, buffer_to_image, upload_d16, readback_d16, image_to_buffer, image_copy, image_blit, image_resolve, clear_image, clear_depth_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end, copy_query_results, buffer_marker, write_timestamp };
 struct osvgpu_pending_staging;
 static constexpr uint32_t osvgpu_max_push_ranges = 6;
@@ -666,6 +684,7 @@ struct osvgpu_submission_uniform_draw {
     } copies[2];
     D3DKMT_HANDLE draw_ids;
     void *draw_id_backing;
+    osvgpu_submission_textures textures;
 };
 struct osvgpu_submission {
     osvgpu_submit_inputs inputs;
@@ -767,6 +786,7 @@ struct VkImage_T {
 struct VkImageView_T {
     VkDevice_T *owner;
     VkImage image;
+    uint64_t serial; // descriptors keep it to detect a destroyed or reused view
     VkImageView_T *next;
     VkAllocationCallbacks allocator;
     VkImageViewType type;
@@ -823,8 +843,11 @@ struct VkPipeline_T {
     VkDescriptorSetLayoutBinding input_binding;
 #endif
     osvgpu_pending_staging *graphics_storage[2];
-    VkDescriptorSetLayoutBinding uniform_layout[2];
+    VkDescriptorSetLayoutBinding uniform_layout[osvgpu_max_graphics_bindings];
+    // Owned copies of the immutable samplers uniform_layout points to.
+    VkSampler layout_immutables[osvgpu_max_graphics_bindings];
     uint32_t uniform_layout_count;
+    osvgpu_pipeline_sampled sampled;
     bool push_descriptor_layout; // set 0 takes pushed descriptors
     osvgpu_spirv_cbuf uniforms[2];
     uint32_t uniform_slots[2];
@@ -3708,6 +3731,11 @@ static constexpr VkExtent3D graphics_max_extent(bool extended)
 static bool physical_copy_commands2_supported(VkPhysicalDevice physical); // vulkan/transfer2.inc
 static bool physical_push_descriptor_supported(VkPhysicalDevice physical); // vulkan/push_descriptors.inc
 static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t bits);
+// vulkan/spirv_sampled.inc
+static bool physical_sampled_supported(VkPhysicalDevice physical);
+static bool sampled_enabled(VkDevice device);
+static VkImageView find_live_image_view(VkDevice device, VkImageView view); // vulkan/render_pass.inc
+static bool sampled_descriptor_type(VkDescriptorType type);
 static bool physical_copy_pitch128(VkPhysicalDevice physical); // vulkan/transfer2.inc
 // vulkan/host_image_copy.inc
 static bool physical_host_image_copy_supported(VkPhysicalDevice physical);
@@ -3856,6 +3884,13 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.maxPerStageDescriptorInputAttachments = input_limit;
             limits.maxDescriptorSetInputAttachments = input_limit;
 #endif
+            if (physical_sampled_supported(physical)) {
+                limits.maxPerStageDescriptorSamplers = OSVGPU_SPIRV_SAMPLED_SAMPLERS;
+                limits.maxPerStageDescriptorSampledImages = OSVGPU_SPIRV_SAMPLED_TEXTURES;
+                limits.maxDescriptorSetSamplers = osvgpu_max_set_sampled_descriptors;
+                limits.maxDescriptorSetSampledImages = osvgpu_max_set_sampled_descriptors;
+                limits.sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+            }
             limits.maxVertexInputAttributes = 1;
             limits.maxVertexInputBindings = 1;
             limits.maxVertexInputBindingStride = 16;
@@ -3914,6 +3949,14 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             out->limits.timestampPeriod = 1.0f; // the GPU timer counts nanoseconds
             out->limits.timestampComputeAndGraphics = VK_TRUE;
         }
+        // With sampled images, every per-stage descriptor limit together with
+        // the fragment stage's color attachment.
+        if (graphics && out->limits.maxPerStageDescriptorSampledImages)
+            out->limits.maxPerStageResources =
+                out->limits.maxPerStageDescriptorUniformBuffers +
+                out->limits.maxPerStageDescriptorStorageBuffers +
+                out->limits.maxPerStageDescriptorSampledImages +
+                out->limits.maxColorAttachments;
         if (graphics || compute) return;
         // Object-model limits for the transfer-only implementation.
         out->limits.maxBoundDescriptorSets = 4;
@@ -4126,6 +4169,9 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
         if (physical_blit_supported(physical)) // nearest filter only
             out->linearTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT |
                 VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if (physical_sampled_supported(physical))
+            out->linearTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 #ifdef OSVGPU_WDDM_FIXTURE
         if (format == VK_FORMAT_R8_UNORM)
             out->linearTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -4173,15 +4219,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
         out->maxResourceSize = VkDeviceSize{1} << 31;
         return VK_SUCCESS;
     }
+    // Sampled linear images: 2D, without host transfer, whose MEMCPY form
+    // needs the tight rows these images do not have.
+    const bool sampled = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) && physical &&
+        physical->instance && owns_physical(physical) &&
+        physical_sampled_supported(physical);
+    const VkImageUsageFlags allowed_usage = supported_image_usage |
+        (sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
     if (!physical || !physical->instance ||
         !owns_physical(physical) ||
         !linear_texel_bytes(format) ||
-        // Only R8 has the fixture's private sampled usage.
-        (format != VK_FORMAT_R8_UNORM && (usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
+        // Without the sampled path only R8 has the fixture's private usage.
+        (!sampled && format != VK_FORMAT_R8_UNORM && (usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
+        (sampled && (type != VK_IMAGE_TYPE_2D || (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))) ||
         (type != VK_IMAGE_TYPE_1D && type != VK_IMAGE_TYPE_2D) ||
         tiling != VK_IMAGE_TILING_LINEAR || !usage || flags ||
-        ((usage & ~supported_image_usage) &&
-            ((usage & ~(supported_image_usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) ||
+        ((usage & ~allowed_usage) &&
+            ((usage & ~(allowed_usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) ||
                 !physical_host_image_copy_supported(physical))))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     bool large_image = false;
@@ -4192,6 +4246,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     // One axis can use the whole byte limit.
     const uint32_t texels = byte_limit / linear_texel_bytes(format);
     out->maxExtent = {texels, texels, 1};
+    if (sampled)
+        out->maxExtent = {std::min<uint32_t>(texels, OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION),
+            std::min<uint32_t>(texels, OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION), 1};
     if (type == VK_IMAGE_TYPE_1D) out->maxExtent.height = 1;
     out->maxMipLevels = 1;
     out->maxArrayLayers = 1;
@@ -6646,17 +6703,20 @@ static bool round_buffer_requirements(VkDeviceSize size, VkDeviceSize &rounded,
     return rounded <= byte_limit;
 }
 
+// `pitch_alignment` rounds each row up, for images a texture header reads.
 static bool image_storage_requirements(VkDevice device, const VkImageCreateInfo &info,
-    VkDeviceSize &size, VkDeviceSize &rounded)
+    VkDeviceSize &size, VkDeviceSize &rounded, uint32_t pitch_alignment = 1)
 {
     if (!info.extent.width || !info.extent.height || info.extent.depth != 1 ||
         (info.imageType == VK_IMAGE_TYPE_1D && info.extent.height != 1) ||
         info.extent.width > UINT64_MAX / info.extent.height)
         return false;
     const uint32_t texel = linear_texel_bytes(info.format);
-    size = static_cast<VkDeviceSize>(info.extent.width) * info.extent.height;
-    if (!texel || size > UINT64_MAX / texel) return false;
-    size *= texel;
+    if (!texel) return false;
+    const VkDeviceSize row = (static_cast<VkDeviceSize>(info.extent.width) * texel +
+        pitch_alignment - 1) / pitch_alignment * pitch_alignment;
+    if (row > UINT64_MAX / info.extent.height) return false;
+    size = row * info.extent.height;
     const bool large = !(info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
         device->transfer && device->transfer->backend.large_image_backing;
     return round_buffer_requirements(size, rounded,
@@ -6668,7 +6728,8 @@ static bool supported_linear_image_create_info(const VkImageCreateInfo *info,
 {
     if (!info || info->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO || info->pNext ||
         info->flags || !linear_texel_bytes(info->format) ||
-        (info->format != VK_FORMAT_R8_UNORM && (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
+        (info->format != VK_FORMAT_R8_UNORM && (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+            !(enabled_usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
         (info->imageType != VK_IMAGE_TYPE_1D && info->imageType != VK_IMAGE_TYPE_2D) ||
         info->tiling != VK_IMAGE_TILING_LINEAR || !info->usage ||
         (info->usage & ~(supported_image_usage | enabled_usage)) || info->mipLevels != 1 ||
@@ -7152,6 +7213,13 @@ static VKAPI_ATTR void VKAPI_CALL update_descriptor_sets(VkDevice device,
                         break;
                     }
                 }
+            }
+            if (write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                VkDescriptorImageInfo info;
+                std::memcpy(&info, bytes, sizeof(info));
+                if (const VkImageView view = find_live_image_view(device, info.imageView))
+                    generation = view->serial;
             }
             const VkSampler immutable = descriptor_immutable_sampler(set->bindings,
                 set->binding_count, write.dstBinding, write.dstArrayElement, n,
@@ -8149,6 +8217,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     const uint64_t input_limit = graphics_input_attachment_limit(device->physical);
 #endif
+    // A device with the sampled path holds samplers and sampled images to the
+    // limits it reports.
+    const bool sampled_limits = sampled_enabled(device);
+    uint64_t samplers_per_stage[6]{};
+    uint64_t images_per_stage[6]{};
     const VkShaderStageFlags core_stages[] = {
         VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
@@ -8252,11 +8325,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
                     release_pipeline_layout(layout, layout->allocator);
                     return VK_ERROR_VALIDATION_FAILED;
                 }
-                for (uint64_t bucket : descriptor_buckets)
-                    if (bucket > 64) {
+                // Buckets 0 and 1 are samplers and sampled images.
+                for (size_t bucket = 0; bucket < 8; ++bucket)
+                    if (descriptor_buckets[bucket] > (sampled_limits && bucket < 2 ?
+                            osvgpu_max_set_sampled_descriptors : 64u)) {
                         release_pipeline_layout(layout, layout->allocator);
                         return VK_ERROR_VALIDATION_FAILED;
                     }
+                for (size_t stage = 0; sampled_limits && stage < 6; ++stage) {
+                    if (!(binding.stageFlags & core_stages[stage])) continue;
+                    const bool combined = binding.descriptorType ==
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    if (combined || binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER)
+                        samplers_per_stage[stage] += count;
+                    if (combined || binding.descriptorType ==
+                            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                        binding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
+                        images_per_stage[stage] += count;
+                    if (samplers_per_stage[stage] > OSVGPU_SPIRV_SAMPLED_SAMPLERS ||
+                        images_per_stage[stage] > OSVGPU_SPIRV_SAMPLED_TEXTURES) {
+                        release_pipeline_layout(layout, layout->allocator);
+                        return VK_ERROR_VALIDATION_FAILED;
+                    }
+                }
                 for (size_t stage = 0; binding.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
                      stage < 6; ++stage)
                     if (binding.stageFlags & core_stages[stage]) {
@@ -9027,11 +9118,26 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     // reports them without it. Transfer copies of some narrow shapes stop the
     // guest on the released miniport, and no adapter capability reports a
     // fixed encoder yet. Lift this together with such a capability.
-    if (!device || (!rgba8 && !rgba8_4x && !d16 && !optimal_color && (!device->maintenance1_enabled ||
-        !supported_linear_image_create_info(info, device->host_image_copy_feature
-            ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT) : 0u))) ||
+    // A sampled-only image records no copy.
+    const bool sampled = !rgba8 && !rgba8_4x && !d16 && info && sampled_enabled(device) &&
+        (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+        info->imageType == VK_IMAGE_TYPE_2D &&
+        !(info->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+        info->extent.width <= OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION &&
+        info->extent.height <= OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION;
+    const bool sampled_only = sampled && info->usage == VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!device || (!rgba8 && !rgba8_4x && !d16 && !optimal_color &&
+        ((!device->maintenance1_enabled && !sampled_only) ||
+        !supported_linear_image_create_info(info, (device->host_image_copy_feature
+            ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT) : 0u) |
+            (sampled ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) : 0u)))) ||
         !valid_object_allocator(allocator))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    // A device with the sampled path makes no sampled image it cannot sample.
+    if (!rgba8 && !rgba8_4x && !d16 && info && sampled_enabled(device) &&
+        (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !sampled)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const uint32_t row_alignment = sampled ? OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT : 1u;
     const auto color_layout = rgba8 ? osvgpu_wddm_rgba8_attachment_layout(
         info->extent.width, info->extent.height) :
         osvgpu_wddm_rgba8_layout{};
@@ -9043,7 +9149,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     else if (rgba8) rounded = color_layout.bytes;
     else if (d16) rounded = depth_layout.bytes;
     else if (optimal_color) rounded = (optimal_layout.bytes + osvgpu_page_bytes - 1) & ~(osvgpu_page_bytes - 1);
-    else if (!image_storage_requirements(device, *info, size, rounded))
+    else if (!image_storage_requirements(device, *info, size, rounded, row_alignment))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto *image = allocate_vulkan_object<VkImage_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -9057,10 +9163,11 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     image->samples = info->samples;
     image->usage = info->usage;
     image->layout = info->initialLayout;
-    // A linear transfer image is tightly packed.
+    // A linear transfer image is tightly packed; a sampled one pads its rows.
     image->row_pitch = rgba8_4x ? msaa.pitch : rgba8 ? color_layout.pitch : d16 ? depth_layout.row_bytes :
-        static_cast<VkDeviceSize>(info->extent.width) *
-        (optimal_color ? optimal_layout.texel_bytes : linear_texel_bytes(info->format));
+        (static_cast<VkDeviceSize>(info->extent.width) *
+         (optimal_color ? optimal_layout.texel_bytes : linear_texel_bytes(info->format)) +
+            row_alignment - 1) / row_alignment * row_alignment;
     image->size = rounded;
     if (optimal_color) image->optimal_color_layout = optimal_layout;
     image->live = true;
@@ -9167,6 +9274,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     view->live = true;
     if (allocator) view->allocator = *allocator;
     AcquireSRWLockExclusive(&device->sync_lock);
+    view->serial = ++device->descriptor_generation;
     view->next = image->views;
     image->views = view;
     ReleaseSRWLockExclusive(&device->sync_lock);
@@ -11914,6 +12022,7 @@ osvgpu_vulkan_fixture_cmd_copy_buffer2_khr(VkCommandBuffer buffer,
 #endif
 
 #include "vulkan/fragment_restriction.inc"
+#include "vulkan/spirv_sampled.inc"
 #include "vulkan/output_state.inc"
 #include "vulkan/pipeline_introspection.inc"
 #include "vulkan/raster_state.inc"
@@ -12730,6 +12839,8 @@ static bool valid_image_layout(VkImage image, VkImageLayout layout, bool new_lay
         layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
         layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
         return true;
+    if (layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        return sampled_enabled(image->owner) && (image->usage & VK_IMAGE_USAGE_SAMPLED_BIT);
     return !new_layout && (layout == VK_IMAGE_LAYOUT_UNDEFINED ||
         layout == VK_IMAGE_LAYOUT_PREINITIALIZED);
 }
@@ -12744,7 +12855,9 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     const bool recording = command_buffer_recording(command_buffer);
     const bool compute = recording && compute_enabled(command_buffer->owner);
     const bool graphics = recording && graphics_enabled(command_buffer->owner);
-    const bool depth = graphics && command_buffer->owner->transfer->backend.spirv_depth_draw;
+    // Depth draws and sampled draws both wait on shader stages.
+    const bool depth = graphics && (command_buffer->owner->transfer->backend.spirv_depth_draw ||
+        sampled_enabled(command_buffer->owner));
     const VkDevice owner = recording ? command_buffer->owner : VK_NULL_HANDLE;
     const auto valid_stages = [compute, graphics, depth, owner](VkPipelineStageFlags stages) {
         // VK_PIPELINE_STAGE_NONE.
@@ -14001,7 +14114,8 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
             command->draw_uses_raster || command->draw_uses_output ?
                 &command->draw_raster : nullptr,
             command->draw_uses_output ? &command->draw_output : nullptr,
-            instance, uniform ? uniform->draw_ids : 0);
+            instance, uniform ? uniform->draw_ids : 0,
+            uniform && uniform->textures.texture_count ? &uniform->textures : nullptr);
         fprintf(stderr, "osvgpu graphics: draw NTSTATUS=0x%08lx\n",
             static_cast<unsigned long>(status));
     }

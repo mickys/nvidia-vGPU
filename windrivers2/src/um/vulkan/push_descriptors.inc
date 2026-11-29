@@ -143,6 +143,13 @@ static VkDescriptorSet_T *fill_push_set(VkDevice device, void *storage,
             auto &payload = set->payloads[index];
             std::memset(&payload, 0, sizeof(payload));
             std::memcpy(&payload, source + element_size * n, element_size);
+            if (write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                if (const VkImageView view =
+                        find_live_image_view(device, payload.image.imageView))
+                    payload.buffer_generation = view->serial;
+                continue;
+            }
             if (write.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
                 write.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                 continue;

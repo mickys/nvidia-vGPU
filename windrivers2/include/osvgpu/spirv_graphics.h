@@ -296,6 +296,8 @@ struct osvgpu_wddm_spirv_output_draw {
 #define OSVGPU_SPIRV_OUTPUT_STATE_ENABLED 0
 #endif
 
+#include "osvgpu/spirv_sampled.h"
+
 /* Called by both the Render dispatcher and encoder. Each operation has
  * exactly one wire size. The pass operations share the advertised build gate. */
 static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
@@ -328,6 +330,9 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
     case OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW:
         return OSVGPU_SPIRV_OUTPUT_STATE_ENABLED ?
             sizeof(struct osvgpu_wddm_spirv_output_draw) : 0;
+    case OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW:
+        return OSVGPU_SPIRV_SAMPLED_ENABLED ?
+            sizeof(struct osvgpu_wddm_spirv_sampled_draw) : 0;
     case OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS:
         return sizeof(struct osvgpu_wddm_spirv_render_pass);
     case OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK:
@@ -344,6 +349,15 @@ int osvgpu_encode_c997_rgba8_clear_rect(uint64_t gpu_va, uint32_t pitch,
 int osvgpu_encode_c997_spirv_submission(const void *packet,
     size_t bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
     uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written);
+
+/* OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW. The caller uploads `pools` to
+ * `pool_va` before the pushbuffer runs; both outputs are written only on
+ * success. */
+struct osvgpu_texture_pools;
+int osvgpu_encode_c997_spirv_sampled_submission(const void *packet,
+    size_t bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint64_t write_mask, uint64_t pool_va, struct osvgpu_texture_pools *pools,
+    uint32_t *push, size_t capacity, size_t *written);
 
 /* Internal command builder for one nonindexed triangle-list draw to a
  * single-sample, pitch-linear RGBA8 UNORM attachment. Vertex inputs are

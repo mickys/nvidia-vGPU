@@ -246,6 +246,21 @@ static bool copy_fix_reported()
     return false;
 }
 
+static constexpr VkFormatFeatureFlags sampled_features =
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+
+// A miniport with the sampled path samples linear R8, RGBA8 and BGRA8 on the
+// graphics profile. The fixture build has its own private R8 profile instead.
+static bool sampled_profile()
+{
+    if (offline) return false;
+    INSTANCE_FN(vkGetPhysicalDeviceFormatProperties);
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &properties);
+    return (properties.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+}
+
 static void test_format_properties()
 {
     begin_section("format-properties");
@@ -280,10 +295,15 @@ static void test_format_properties()
     const VkFormatFeatureFlags transfer = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     CHECK((r8.linearTilingFeatures & transfer) == transfer);
+    const bool sampling = sampled_profile();
+    CHECK(!sampling || graphics_profile);
     if (!offline) {
-        // No queue can sample, store to or render to this image.
-        CHECK(!(r8.linearTilingFeatures & (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)));
+        // No queue can store to or render to this image, and only the sampled
+        // path samples it.
+        CHECK(!(r8.linearTilingFeatures & (VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)));
+        CHECK((r8.linearTilingFeatures & sampled_features) ==
+            (sampling ? sampled_features : 0));
     }
     // A blit needs the graphics queue and a miniport with the copy fix, which
     // is also what offers VK_KHR_copy_commands2.
@@ -299,6 +319,7 @@ static void test_format_properties()
     VkFormatFeatureFlags rgba8_expected = transfer;
     if (graphics_profile) rgba8_expected |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     if (graphics_profile && copy_fix_reported()) rgba8_expected |= blit;
+    if (sampling) rgba8_expected |= sampled_features;
     // The output state profile additionally supports color attachment blending.
     CHECK(rgba8.linearTilingFeatures == rgba8_expected ||
         (graphics_profile && rgba8.linearTilingFeatures ==
@@ -419,7 +440,7 @@ static void test_image_format_properties()
     const VkImageUsageFlags destination = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (const auto &value : {std::pair<VkImageUsageFlags, bool>{color, true}, {source, true},
              {color | source, true}, {destination, true}, {source | destination, true},
-             {color | destination, false}, {VK_IMAGE_USAGE_SAMPLED_BIT, false},
+             {color | destination, false}, {VK_IMAGE_USAGE_SAMPLED_BIT, sampled_profile()},
              {VK_IMAGE_USAGE_STORAGE_BIT, false}}) {
         VkImageFormatProperties out{};
         // The attachment use needs the graphics profile.
@@ -457,7 +478,7 @@ static void test_image_format_properties()
     CHECK(unsupported(VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D, both,
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT));
     CHECK(unsupported(VK_FORMAT_R64G64B64A64_SFLOAT, VK_IMAGE_TYPE_2D, both, 0));
-    if (!offline)
+    if (!offline && !sampled_profile())
         CHECK(unsupported(VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_SAMPLED_BIT, 0));
     std::printf("linear transfer formats=%zu\n", linear_transfer_formats.size());
     end_section("vkGetPhysicalDeviceImageFormatProperties "

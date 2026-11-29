@@ -327,8 +327,14 @@ int main(int argc, char **argv)
     CHECK(limits->maxVertexInputAttributes == 1 && limits->maxVertexInputBindings == 1 &&
         limits->maxVertexInputAttributeOffset == 0 && limits->maxVertexInputBindingStride == sizeof(vertices[0]));
     CHECK(limits->maxVertexOutputComponents == 68 && limits->maxFragmentInputComponents == 64);
+    /* With sampled images the resource limit covers every per-stage limit and
+     * the color attachment. */
     CHECK(limits->maxFragmentOutputAttachments == 1 && limits->maxFragmentCombinedOutputResources == 1 &&
-        limits->maxPerStageResources == (limits->maxUniformBufferRange ? 2u : 1u));
+        limits->maxPerStageResources == (limits->maxPerStageDescriptorSampledImages ?
+            limits->maxPerStageDescriptorUniformBuffers +
+            limits->maxPerStageDescriptorStorageBuffers +
+            limits->maxPerStageDescriptorSampledImages + limits->maxColorAttachments :
+            limits->maxUniformBufferRange ? 2u : 1u));
     CHECK(limits->lineWidthRange[0] == 1 && limits->lineWidthRange[1] == 1 &&
         limits->lineWidthGranularity == 0);
     CHECK(limits->subPixelPrecisionBits == 4 && limits->viewportSubPixelBits == 4);
@@ -447,8 +453,13 @@ int main(int argc, char **argv)
      * directions or not at all. */
     const VkFormatFeatureFlags blits =
         VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    /* One with the sampled path samples linear RGBA8, nearest and linear. */
+    const VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    CHECK((format_info.linearTilingFeatures & sampled) == 0 ||
+        (format_info.linearTilingFeatures & sampled) == sampled);
     CHECK((format_info.linearTilingFeatures & ~(VkFormatFeatureFlags)
-            (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | blits)) ==
+            (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | blits | sampled)) ==
         (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
          VK_FORMAT_FEATURE_TRANSFER_DST_BIT));
     CHECK((format_info.linearTilingFeatures & blits) == 0 ||

@@ -389,6 +389,7 @@ struct osvgpu_wddm_probe_state {
     const void *occlusion_report;
     uint64_t occlusion_samples;
     bool spirv_raster_state, spirv_output_state, spirv_instancing, spirv_depth_instancing;
+    bool spirv_sampled;
 
     bool pending() const
     {
@@ -549,8 +550,12 @@ static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &s
     constexpr UINT depth_instance_bytes = sizeof(osvgpu_wddm_spirv_depth_instance_draw);
     constexpr UINT widest_bytes = depth_instance_bytes > max_draw_bytes ?
         depth_instance_bytes : max_draw_bytes;
-    if (state.occlusion) return (state.spirv_depth_instancing ? widest_bytes : max_draw_bytes) +
+    constexpr UINT sampled_bytes = sizeof(osvgpu_wddm_spirv_sampled_draw);
+    static_assert(sampled_bytes >= widest_bytes, "sampled command capacity");
+    if (state.occlusion) return (state.spirv_sampled ? sampled_bytes :
+        state.spirv_depth_instancing ? widest_bytes : max_draw_bytes) +
         OSVGPU_OCCLUSION_HEADER_BYTES;
+    if (state.spirv_sampled) return sampled_bytes;
     if (state.spirv_depth_instancing) return widest_bytes;
     if (state.spirv_instancing) return max_draw_bytes;
     if (state.spirv_output_state) return output_bytes;
@@ -570,6 +575,11 @@ static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &s
 
 static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state &state)
 {
+    static_assert(OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS &&
+        OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_INSTANCE_MAX_REFS &&
+        OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS,
+        "sampled reference capacity");
+    if (state.spirv_sampled) return OSVGPU_SPIRV_SAMPLED_MAX_REFS + state.occlusion;
     if (state.spirv_depth_instancing) return OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS + state.occlusion;
     if (state.occlusion) return OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS + 1;
     if (state.spirv_depth_uniform_draw) return OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS;
@@ -924,6 +934,14 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_draw(osvgpu_wddm_probe_state &st
         allocations, vertex_buffer ? 4 : 3, 0);
 }
 
+// A draw's textures and samplers as read at submission.
+struct osvgpu_submission_textures {
+    uint32_t texture_count, sampler_count;
+    osvgpu_spirv_texture_binding textures[OSVGPU_SPIRV_SAMPLED_TEXTURES];
+    D3DKMT_HANDLE allocations[OSVGPU_SPIRV_SAMPLED_TEXTURES];
+    osvgpu_spirv_sampler_binding samplers[OSVGPU_SPIRV_SAMPLED_SAMPLERS];
+};
+
 static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, osvgpu_wddm_spirv_render_pass packet,
     D3DKMT_HANDLE color, D3DKMT_HANDLE vertex_program,
@@ -934,8 +952,15 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     const D3DKMT_HANDLE *uniform_allocations = nullptr,
     const osvgpu_spirv_raster_state *raster = nullptr,
     const osvgpu_spirv_output_state *output = nullptr,
-    osvgpu_wddm_spirv_instance_draw instance = {}, D3DKMT_HANDLE draw_ids = 0)
+    osvgpu_wddm_spirv_instance_draw instance = {}, D3DKMT_HANDLE draw_ids = 0,
+    const osvgpu_submission_textures *textures = nullptr)
 {
+    if (textures && (!state.spirv_sampled || !attachment_work ||
+            !packet.draw.state.vertex_count || !textures->texture_count ||
+            textures->texture_count > OSVGPU_SPIRV_SAMPLED_TEXTURES ||
+            !textures->sampler_count ||
+            textures->sampler_count > OSVGPU_SPIRV_SAMPLED_SAMPLERS))
+        return STATUS_NOT_SUPPORTED;
     if (output && (!state.spirv_output_state || !raster)) return STATUS_NOT_SUPPORTED;
     if (!state.spirv_render_pass || (index_buffer && !state.spirv_indexed)) return STATUS_NOT_SUPPORTED;
     if (raster && (!state.spirv_raster_state || !attachment_work || !packet.draw.state.vertex_count))
@@ -951,7 +976,8 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     // A single scheduler reference can serve both read roles.
     const UINT indexed_refs = vertex_buffer == index_buffer ? 4 : 5;
     if (instance.vertex_bytes) {
-        if (raster || output) return STATUS_NOT_SUPPORTED;
+        // The instance packet has no texture slots.
+        if (raster || output || textures) return STATUS_NOT_SUPPORTED;
         if (!state.spirv_instancing || !attachment_work || !packet.draw.state.vertex_count ||
             (uniform && !state.spirv_graphics_uniform) || (!!draw_ids != !!instance.draw_ids))
             return STATUS_NOT_SUPPORTED;
@@ -974,7 +1000,7 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
         if (draw_ids) handles[count++] = draw_ids;
         return osvgpu_submit_wddm_packet(state, calls, &instance, sizeof(instance), handles, count, 0);
     }
-    if (uniform || raster) {
+    if (uniform || raster || textures) {
         if (!state.spirv_graphics_uniform || !attachment_work || !packet.draw.state.vertex_count)
             return STATUS_NOT_SUPPORTED;
         osvgpu_wddm_spirv_uniform_draw draw{};
@@ -982,7 +1008,7 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
         packet.draw.size = sizeof(draw);
         draw.work = {packet, index_buffer ? index : osvgpu_spirv_index_binding{}};
         draw.draw_refs = index_buffer ? indexed_refs : 4;
-        D3DKMT_HANDLE handles[OSVGPU_SPIRV_UNIFORM_MAX_REFS] = {
+        D3DKMT_HANDLE handles[OSVGPU_SPIRV_SAMPLED_MAX_REFS] = {
             color, vertex_program, fragment_program, vertex_buffer, index_buffer,
         };
         UINT count = draw.draw_refs;
@@ -993,6 +1019,38 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
             while (ref < count && handles[ref] != uniform_allocations[stage]) ++ref;
             if (ref == count) handles[count++] = uniform_allocations[stage];
             draw.uniform[stage].allocation = ref;
+        }
+        if (textures) {
+            osvgpu_wddm_spirv_sampled_draw sampled{};
+            sampled.draw.draw.draw = draw;
+            if (raster) {
+                sampled.draw.draw.raster = *raster;
+                sampled.sampled.state |= OSVGPU_SPIRV_SAMPLED_RASTER;
+            }
+            if (output) {
+                sampled.draw.output = *output;
+                sampled.sampled.state |= OSVGPU_SPIRV_SAMPLED_OUTPUT;
+            }
+            auto &header = sampled.draw.draw.draw.work.pass.draw;
+            header.operation = OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW;
+            header.size = sizeof(sampled);
+            // Texture references follow the constant buffers. One image read
+            // through two slots is one reference.
+            const UINT first = count;
+            sampled.sampled.texture_count = textures->texture_count;
+            sampled.sampled.sampler_count = textures->sampler_count;
+            for (uint32_t i = 0; i < textures->texture_count; ++i) {
+                auto &binding = sampled.sampled.textures[i];
+                binding = textures->textures[i];
+                UINT ref = first;
+                while (ref < count && handles[ref] != textures->allocations[i]) ++ref;
+                if (ref == count) handles[count++] = textures->allocations[i];
+                binding.allocation = ref;
+            }
+            for (uint32_t i = 0; i < textures->sampler_count; ++i)
+                sampled.sampled.samplers[i] = textures->samplers[i];
+            return osvgpu_submit_wddm_packet(state, calls, &sampled, sizeof(sampled),
+                handles, count, 0);
         }
         if (output) {
             osvgpu_wddm_spirv_output_draw widest{{draw, *raster}, *output};
@@ -1190,6 +1248,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID) != 0;
     state.spirv_compute_static_store = state.spirv_compute_store &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STATIC_STORE) != 0;
+    state.spirv_sampled = state.spirv_output_state &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED);
     if (!state.command_buffer || state.command_buffer_bytes < osvgpu_wddm_command_capacity(state) ||
         !state.allocation_list || state.allocation_list_size < osvgpu_wddm_reference_capacity(state))
         return STATUS_NOT_SUPPORTED;

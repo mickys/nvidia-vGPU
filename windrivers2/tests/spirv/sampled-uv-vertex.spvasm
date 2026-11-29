@@ -1,0 +1,34 @@
+; Position from the first two vertex components, texture coordinates from the
+; last two.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "uvPosition" %in %pos %uv
+OpDecorate %in Location 0
+OpDecorate %pos BuiltIn Position
+OpDecorate %uv Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%pin = OpTypePointer Input %vec4
+%pout = OpTypePointer Output %vec4
+%puv = OpTypePointer Output %vec2
+%in = OpVariable %pin Input
+%pos = OpVariable %pout Output
+%uv = OpVariable %puv Output
+%half = OpConstant %float 0.5
+%one = OpConstant %float 1
+%main = OpFunction %void None %fn
+%start = OpLabel
+%v = OpLoad %vec4 %in
+%x = OpCompositeExtract %float %v 0
+%y = OpCompositeExtract %float %v 1
+%s = OpCompositeExtract %float %v 2
+%t = OpCompositeExtract %float %v 3
+%position = OpCompositeConstruct %vec4 %x %y %half %one
+%coord = OpCompositeConstruct %vec2 %s %t
+OpStore %pos %position
+OpStore %uv %coord
+OpReturn
+OpFunctionEnd

@@ -213,7 +213,9 @@ static NTSTATUS upload_graphics_program(VkDevice device, const osvgpu_compiled_p
 // Lock their registries while resolving handles, then compile outside the lock.
 static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
     const VkGraphicsPipelineCreateInfo &info, osvgpu_spirv_request (&requests)[2],
-    VkDescriptorSetLayoutBinding (&uniform_layout)[2], uint32_t &uniform_layout_count,
+    VkDescriptorSetLayoutBinding (&uniform_layout)[osvgpu_max_graphics_bindings],
+    VkSampler (&layout_immutables)[osvgpu_max_graphics_bindings],
+    uint32_t &uniform_layout_count,
     osvgpu_graphics_push_layout &push_layout, bool &push_descriptor_layout,
     VkDescriptorSetLayoutBinding *input_binding)
 {
@@ -232,10 +234,14 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
             layout->set_layout_count != 1 || layout->flags)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         const auto &set = layout->set_layouts[0];
+        const bool sampled = sampled_enabled(device);
         if ((set.flags & ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) ||
-            !set.binding_count || set.binding_count > 2)
+            !set.binding_count ||
+            set.binding_count > (sampled ? osvgpu_max_graphics_bindings : 2u))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         push_descriptor_layout = set.flags != 0;
+        // At most one uniform buffer per stage; textures and samplers belong
+        // to the fragment stage.
         VkShaderStageFlags occupied = 0;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
         if (input_binding && set.binding_count == 1 && !layout->push_constant_range_count &&
@@ -249,12 +255,23 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
             (void)input_binding;
         for (uint32_t i = 0; i < set.binding_count; ++i) {
             const auto &binding = set.bindings[i];
-            if (binding.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+            if (sampled && sampled_descriptor_type(binding.descriptorType)) {
+                if (binding.descriptorCount != 1 ||
+                    binding.stageFlags != VK_SHADER_STAGE_FRAGMENT_BIT)
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+            } else if (binding.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
                 binding.descriptorCount != 1 || (occupied & binding.stageFlags) ||
-                (binding.stageFlags & ~(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)))
+                (binding.stageFlags & ~(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT))) {
                 return VK_ERROR_FEATURE_NOT_PRESENT;
-            occupied |= binding.stageFlags;
+            } else {
+                occupied |= binding.stageFlags;
+            }
             uniform_layout[i] = binding;
+            uniform_layout[i].pImmutableSamplers = nullptr;
+            if (binding.pImmutableSamplers) {
+                layout_immutables[i] = binding.pImmutableSamplers[0];
+                uniform_layout[i].pImmutableSamplers = &layout_immutables[i];
+            }
         }
             uniform_layout_count = set.binding_count;
         }
@@ -363,7 +380,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     if (fixed.output.discard)
         return create_discard_pipeline(device, cache, info, allocator, fixed, out);
     osvgpu_spirv_request requests[2]{};
-    VkDescriptorSetLayoutBinding uniform_layout[2]{};
+    VkDescriptorSetLayoutBinding uniform_layout[osvgpu_max_graphics_bindings]{};
+    VkSampler layout_immutables[osvgpu_max_graphics_bindings]{};
     uint32_t uniform_layout_count = 0;
     osvgpu_graphics_push_layout push_layout{};
     bool push_descriptor_layout = false;
@@ -396,7 +414,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     if ((depth || (graphics_color_subpass(device, pass, info.subpass) &&
             (!ds || raster_enabled(device)))) && valid_depth_state)
         lookup = graphics_shader_requests(device, cache, info, requests,
-            uniform_layout, uniform_layout_count, push_layout, push_descriptor_layout, input);
+            uniform_layout, layout_immutables, uniform_layout_count, push_layout,
+            push_descriptor_layout, input);
     if (lookup == VK_SUCCESS)
         identify_graphics_pipeline(requests, uniform_layout, uniform_layout_count,
             push_layout, packet, dynamic_viewport, dynamic_scissor, depth,
@@ -407,9 +426,16 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             depth && dynamic_depth_compare, fixed, fragment, identifier);
     ReleaseSRWLockShared(&device->sync_lock);
     if (lookup != VK_SUCCESS) return lookup;
-    if (!input_attachment_draw_supported(input != nullptr,
-            info.pVertexInputState->pVertexBindingDescriptions[0].inputRate ==
-                VK_VERTEX_INPUT_RATE_INSTANCE, 0, 0))
+    bool sampled_layout = false;
+    for (uint32_t i = 0; i < uniform_layout_count; ++i)
+        sampled_layout |= sampled_descriptor_type(uniform_layout[i].descriptorType);
+    // The sampled draw packet has no depth attachment.
+    if (sampled_layout && depth) return VK_ERROR_FEATURE_NOT_PRESENT;
+    // Nor, like the input-attachment packet, any instance fetch state.
+    const bool instance_rate = info.pVertexInputState->pVertexBindingDescriptions[0].inputRate ==
+        VK_VERTEX_INPUT_RATE_INSTANCE;
+    if ((sampled_layout && instance_rate) ||
+        !input_attachment_draw_supported(input != nullptr, instance_rate, 0, 0))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (can_test_depth && !device->transfer->backend.spirv_depth_uniform_draw &&
         (uniform_layout_count || push_layout.count))
@@ -438,8 +464,12 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
 #endif
     pipeline->uniform_layout_count = uniform_layout_count;
     pipeline->push_descriptor_layout = push_descriptor_layout;
+    std::memcpy(pipeline->layout_immutables, layout_immutables, sizeof(layout_immutables));
     pipeline->graphics_push_layout = push_layout;
     std::memcpy(pipeline->uniform_layout, uniform_layout, sizeof(uniform_layout));
+    for (uint32_t i = 0; i < uniform_layout_count; ++i)
+        if (pipeline->uniform_layout[i].pImmutableSamplers)
+            pipeline->uniform_layout[i].pImmutableSamplers = &pipeline->layout_immutables[i];
     pipeline->compiler_module = load_pipeline_compiler();
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
     if (pipeline->compiler_module) {
@@ -461,11 +491,11 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                 const osvgpu_spirv_request *, osvgpu_spirv_graphics_resources *, char *, uint32_t);
             const bool resource_pipeline = uniform_layout_count || push_layout.count;
             const bool instancing = device->transfer->backend.spirv_instancing;
-            auto resource_address = (resource_pipeline || instancing) ? GetProcAddress(pipeline->compiler_module,
-                "osvgpu_compiler_compile_spirv_graphics_resources") : nullptr;
-            resource_compile_fn compile_resources;
-            std::memcpy(&compile_resources, &resource_address, sizeof(compile_resources));
-            int compile_status;
+            auto resource_address = (resource_pipeline || instancing) ?
+                GetProcAddress(pipeline->compiler_module, sampled_layout ?
+                    "osvgpu_compiler_compile_spirv_graphics_sampled" :
+                    "osvgpu_compiler_compile_spirv_graphics_resources") : nullptr;
+            int compile_status = OSVGPU_COMPILE_UNSUPPORTED;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
             if (input) {
                 // The sampled compiler owns descriptor reflection and the generated programs.
@@ -491,7 +521,28 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                     compile_status = OSVGPU_COMPILE_UNSUPPORTED;
             } else
 #endif
-            {
+            if (sampled_layout && resource_address) {
+                // The same resource output, followed by the texture slots.
+                using sampled_compile_fn = int (*)(const osvgpu_spirv_request *,
+                    const osvgpu_spirv_request *, osvgpu_spirv_graphics_sampled *,
+                    char *, uint32_t);
+                sampled_compile_fn compile_sampled;
+                std::memcpy(&compile_sampled, &resource_address, sizeof(compile_sampled));
+                auto *output = static_cast<osvgpu_spirv_graphics_sampled *>(
+                    std::calloc(1, sizeof(osvgpu_spirv_graphics_sampled)));
+                if (output) {
+                    output->resources = compiled;
+                    compile_status = compile_sampled(&requests[0], &requests[1], output,
+                        error, sizeof(error));
+                    compiled = output->resources;
+                    if (!compile_status && !map_sampled_slots(*output, uniform_layout,
+                            uniform_layout_count, pipeline->sampled))
+                        compile_status = OSVGPU_COMPILE_UNSUPPORTED;
+                    std::free(output);
+                }
+            } else if (!sampled_layout) {
+                resource_compile_fn compile_resources;
+                std::memcpy(&compile_resources, &resource_address, sizeof(compile_resources));
                 compile_status = resource_pipeline ?
                     (compile_resources ? compile_resources(&requests[0], &requests[1], &compiled,
                         error, sizeof(error)) : OSVGPU_COMPILE_UNSUPPORTED) :
@@ -509,7 +560,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                 if (((resources.draw_ids & OSVGPU_SPIRV_DRAW_PARAMETERS) &&
                         !(device->draw_features & osvgpu_draw_feature_shader_parameters)) ||
                     !input_attachment_draw_supported(input != nullptr, false, resources.draw_ids, 0) ||
-                    (resources.draw_ids && (!instancing || stage != 0)) ||
+                    (resources.draw_ids && (sampled_layout || !instancing || stage != 0)) ||
                     (stage == 0 && (resource_pipeline || resources.draw_ids) &&
                         (resources.inputs[0].components != 4 ||
                          resources.inputs[0].format != OSVGPU_SPIRV_INPUT_FLOAT)))
@@ -522,6 +573,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                     bool found = false;
                     for (uint32_t i = 0; i < uniform_layout_count; ++i)
                         found |= uniform_layout[i].binding == uniform.binding &&
+                            uniform_layout[i].descriptorType ==
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
                             (uniform_layout[i].stageFlags & flag);
                     uint32_t end = OSVGPU_SPIRV_UNIFORM_MAX_BYTES;
                     if (uniform.push_constant) {

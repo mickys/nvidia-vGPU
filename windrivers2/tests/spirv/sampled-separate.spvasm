@@ -1,0 +1,50 @@
+; Two sampled images (bindings 1 and 2) read with one sampler (binding 3):
+; red and blue come from the first, green and alpha from the second, so the two
+; image bindings cannot be exchanged unnoticed.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %varying %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %varying Location 0
+OpDecorate %color Location 0
+OpDecorate %first DescriptorSet 0
+OpDecorate %first Binding 1
+OpDecorate %second DescriptorSet 0
+OpDecorate %second Binding 2
+OpDecorate %samplerVar DescriptorSet 0
+OpDecorate %samplerVar Binding 3
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampler = OpTypeSampler
+%sampled = OpTypeSampledImage %image
+%pi = OpTypePointer UniformConstant %image
+%ps = OpTypePointer UniformConstant %sampler
+%pin = OpTypePointer Input %vec2
+%pout = OpTypePointer Output %vec4
+%first = OpVariable %pi UniformConstant
+%second = OpVariable %pi UniformConstant
+%samplerVar = OpVariable %ps UniformConstant
+%varying = OpVariable %pin Input
+%color = OpVariable %pout Output
+%main = OpFunction %void None %fn
+%start = OpLabel
+%uv = OpLoad %vec2 %varying
+%i = OpLoad %image %first
+%j = OpLoad %image %second
+%s = OpLoad %sampler %samplerVar
+%a = OpSampledImage %sampled %i %s
+%b = OpSampledImage %sampled %j %s
+%x = OpImageSampleImplicitLod %vec4 %a %uv
+%y = OpImageSampleImplicitLod %vec4 %b %uv
+%r = OpCompositeExtract %float %x 0
+%g = OpCompositeExtract %float %y 1
+%u = OpCompositeExtract %float %x 2
+%w = OpCompositeExtract %float %y 3
+%mix = OpCompositeConstruct %vec4 %r %g %u %w
+OpStore %color %mix
+OpReturn
+OpFunctionEnd

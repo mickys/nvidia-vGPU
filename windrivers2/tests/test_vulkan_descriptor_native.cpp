@@ -362,6 +362,7 @@ static void check_snapshot(VkCommandBuffer, uint32_t, uint32_t,
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
     X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceProperties2KHR) \
+    X(vkGetPhysicalDeviceFormatProperties) \
     X(vkCreateDevice) X(vkGetDeviceProcAddr)
 
 #define DEVICE_FUNCTIONS(X) \
@@ -890,8 +891,8 @@ static VkPipeline create_graphics(const Scene &scene, VkPipelineLayout layout,
     return pipeline;
 }
 
-// The result of creating a pipeline over `layout` with the two-uniform shaders:
-// the vertex stage reads binding 0 and the fragment stage binding 1.
+// The result of creating, over `layout`, the pipeline whose vertex stage reads
+// binding 0 and whose fragment stage reads binding 1.
 static VkResult try_graphics(const Scene &scene, VkPipelineLayout layout)
 {
     VkResult result = VK_SUCCESS;
@@ -1477,12 +1478,17 @@ static void test_push_immutable(Scene &scene)
     vkDestroyDescriptorUpdateTemplateKHR(device, vertex_only, nullptr);
     vkDestroyDescriptorUpdateTemplateKHR(device, fragment_only, nullptr);
     if (!offline) {
-        // A driver without sampled images refuses a pipeline over this layout;
-        // one with them may create it.
+        // These shaders sample nothing, so no draw here shows this set. A driver
+        // without sampled images refuses the pipeline; one with them takes the
+        // layout (test_vulkan_sampled_native shows the retention there).
+        VkFormatProperties format{};
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+        const bool sampled =
+            (format.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
         const VkResult result = try_graphics(scene, layouts[0]);
-        std::printf("  graphics pipeline with a sampler binding in set 0: VkResult %d\n",
-            int(result));
-        CHECK(result == VK_SUCCESS || result == VK_ERROR_FEATURE_NOT_PRESENT);
+        std::printf("  graphics pipeline with a sampler binding in set 0 (%s driver): "
+            "VkResult %d\n", sampled ? "sampling" : "non-sampling", int(result));
+        CHECK(result == (sampled ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT));
     }
     for (int i = 0; i < 3; ++i) {
         vkDestroyPipelineLayout(device, layouts[i], nullptr);

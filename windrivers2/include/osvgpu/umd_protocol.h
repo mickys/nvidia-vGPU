@@ -352,6 +352,8 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 #ifndef OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL
 #define OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL 0
 #endif
+/* Fragment textures and samplers (draw operation 43). */
+#define OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED 0x00100000u
 
 /* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS 0x00040000u

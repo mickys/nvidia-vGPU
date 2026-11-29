@@ -4385,6 +4385,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLIP_ENABLE;
         if (OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL && OSVGPU_SPIRV_OUTPUT_STATE_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLIP_CONTROL;
+        if (OSVGPU_SPIRV_SAMPLED_ENABLED)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED;
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
@@ -9532,19 +9534,34 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
 }
 
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
-static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
-{
-    osvgpu_wddm_context *context = context_handle;
+/* The longest inner SPIR-V packet and the largest reference list. With
+ * sixteen textures they are too large to keep on the kernel stack. */
+struct osvgpu_wddm_spirv_render_scratch {
     union {
-        struct osvgpu_wddm_spirv_output_draw output;
+        struct osvgpu_wddm_spirv_output_draw wide;
         struct osvgpu_wddm_spirv_instance_draw instance;
         struct osvgpu_wddm_spirv_depth_instance_draw depth_instance;
-    } packet;
+        struct osvgpu_wddm_spirv_sampled_draw sampled;
+    } command;
+    struct osvgpu_draw_allocation views[OSVGPU_SPIRV_SAMPLED_MAX_REFS];
+};
+
+static NTSTATUS osvgpu_wddm_render_spirv_with(HANDLE context_handle,
+    INOUT_PDXGKARG_RENDER args, struct osvgpu_wddm_spirv_render_scratch *scratch)
+{
+    osvgpu_wddm_context *context = context_handle;
+    struct osvgpu_wddm_spirv_output_draw *const packet = &scratch->command.wide;
     uint32_t header[4];
     UINT bytes = args->CommandLength;
     UINT refs = args->AllocationListSize;
     ULONGLONG report_va = 0;
-    struct osvgpu_draw_allocation views[OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS];
+    C_ASSERT(OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS);
+    C_ASSERT(OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS);
+    C_ASSERT(OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_INSTANCE_MAX_REFS);
+    C_ASSERT(OSVGPU_SPIRV_SAMPLED_MAX_REFS <= OSVGPU_WDDM_ALLOCATION_LIST_SIZE - 1u);
+    C_ASSERT(sizeof(scratch->command.sampled) >= sizeof(scratch->command.wide));
+    C_ASSERT(sizeof(scratch->command.sampled) >= sizeof(scratch->command.instance));
+    C_ASSERT(sizeof(scratch->command.sampled) >= sizeof(scratch->command.depth_instance));
     uint64_t write_mask = 0;
     size_t words = 0;
     const size_t capacity = OSVGPU_C997_BACKED_DRAW_MAX_DWORDS +
@@ -9552,20 +9569,20 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS * sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS >=
         OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS);
-    C_ASSERT(sizeof(packet) >= sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw));
-    C_ASSERT(sizeof(packet) >= sizeof(struct osvgpu_wddm_spirv_depth_bias_draw));
+    C_ASSERT(sizeof(scratch->command) >= sizeof(struct osvgpu_wddm_spirv_depth_uniform_draw));
+    C_ASSERT(sizeof(scratch->command) >= sizeof(struct osvgpu_wddm_spirv_depth_bias_draw));
     C_ASSERT((OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS) *
         sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
         !context->device->adapter || args->CommandLength < offsetof(struct osvgpu_wddm_spirv_draw, vertex_bytes) ||
-        bytes > sizeof(packet) + OSVGPU_OCCLUSION_HEADER_BYTES ||
-        !args->pAllocationList || !refs || refs > RTL_NUMBER_OF(views) + 1 ||
+        bytes > sizeof(scratch->command) + OSVGPU_OCCLUSION_HEADER_BYTES ||
+        !args->pAllocationList || !refs || refs > RTL_NUMBER_OF(scratch->views) + 1 ||
         !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
         args->MultipassOffset)
         return STATUS_INVALID_PARAMETER;
-    RtlZeroMemory(&packet, sizeof(packet));
+    RtlZeroMemory(scratch, sizeof(*scratch));
     __try {
         const UCHAR *data = args->pCommand;
         RtlCopyMemory(header, data, sizeof(header));
@@ -9595,9 +9612,9 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
                     return STATUS_INVALID_PARAMETER;
             report_va = report->gpu_virtual_address;
         }
-        if (bytes > sizeof(packet) || refs > RTL_NUMBER_OF(views))
+        if (bytes > sizeof(scratch->command) || refs > RTL_NUMBER_OF(scratch->views))
             return STATUS_INVALID_PARAMETER;
-        RtlCopyMemory(&packet, data, bytes);
+        RtlCopyMemory(&scratch->command, data, bytes);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -9611,19 +9628,42 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
             MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes)
             return STATUS_INVALID_PARAMETER;
         if (ref->WriteOperation) write_mask |= UINT64_C(1) << i;
-        views[i] = (struct osvgpu_draw_allocation){
+        scratch->views[i] = (struct osvgpu_draw_allocation){
             allocation->gpu_virtual_address, allocation->desc.allocation_bytes,
             allocation->desc.flags, allocation->desc.width, allocation->desc.height,
             allocation->desc.pitch, allocation->desc.format,
         };
     }
+    const ULONG operation = packet->draw.draw.work.pass.draw.operation;
+    const BOOLEAN sampled = operation == OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW;
+    /* A sampled draw also needs the texture pools its headers go into. */
     uint32_t *push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
-        capacity * sizeof(*push), OSVGPU_WDDM_CONTEXT_TAG);
+        capacity * sizeof(*push) + (sampled ? sizeof(struct osvgpu_texture_pools) : 0),
+        OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
+    struct osvgpu_texture_pools *pools =
+        sampled ? (struct osvgpu_texture_pools *)(push + capacity) : NULL;
     const size_t prefix_words = report_va ? 6 : 0;
     const size_t extra_words = report_va ? OSVGPU_OCCLUSION_METHOD_WORDS : 0;
-    int result = osvgpu_encode_c997_spirv_submission(&packet,
-        bytes, views, refs, write_mask, push + prefix_words, capacity - extra_words, &words);
+    int result = OSVGPU_DRAW_INVALID;
+    if (sampled) {
+        /* The pool address goes into the pushbuffer, so it exists first. */
+        osvgpu_wddm_adapter *adapter = context->device->adapter;
+        ExAcquireFastMutex(&adapter->escape_mutex);
+        NTSTATUS backed = osvgpu_wddm_prepare_texture_backing(adapter);
+        ExReleaseFastMutex(&adapter->escape_mutex);
+        if (!NT_SUCCESS(backed)) {
+            ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
+            return backed;
+        }
+        result = osvgpu_encode_c997_spirv_sampled_submission(&scratch->command.sampled,
+            bytes, scratch->views, refs, write_mask, adapter->texture_backing->gpu_virtual_address,
+            pools, push + prefix_words, capacity - extra_words, &words);
+    } else {
+        result = osvgpu_encode_c997_spirv_submission(&scratch->command,
+            bytes, scratch->views, refs, write_mask, push + prefix_words, capacity - extra_words,
+            &words);
+    }
     if (result == OSVGPU_OK && report_va) {
         /* One pushbuffer owns the counter from reset through report. The
          * shared graphics channel can switch submitters between packets. */
@@ -9651,10 +9691,10 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
             status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         } else {
             osvgpu_wddm_adapter *adapter = context->device->adapter;
-            if (packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
-                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW ||
-                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW ||
-                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW) {
+            if (operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
+                operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW ||
+                operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW ||
+                operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW) {
                 status = osvgpu_wddm_setup_twod(adapter);
             } else {
                 ExAcquireFastMutex(&adapter->escape_mutex);
@@ -9669,6 +9709,11 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
                 dma->size = sizeof(*dma);
                 dma->dma_buffer = args->pDmaBuffer;
                 dma->dma_bytes = (ULONG)(words * sizeof(*push));
+                if (sampled) {
+                    /* SubmitCommand uploads the pools ahead of this DMA. */
+                    RtlCopyMemory(&dma->textures, pools, sizeof(dma->textures));
+                    dma->has_textures = 1;
+                }
                 args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma->dma_bytes;
                 /* Report the private record written by this Render call. */
                 args->pDmaBufferPrivateData = (PUCHAR)dma + sizeof(*dma);
@@ -9676,6 +9721,16 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
         }
     }
     ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
+    return status;
+}
+
+static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
+{
+    struct osvgpu_wddm_spirv_render_scratch *scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*scratch), OSVGPU_WDDM_CONTEXT_TAG);
+    if (!scratch) return STATUS_INSUFFICIENT_RESOURCES;
+    const NTSTATUS status = osvgpu_wddm_render_spirv_with(context_handle, args, scratch);
+    ExFreePoolWithTag(scratch, OSVGPU_WDDM_CONTEXT_TAG);
     return status;
 }
 

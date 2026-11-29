@@ -842,6 +842,12 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     if(pool_bind){
         memcpy(push+n,pool_bind,OSVGPU_TEXTURE_POOL_BIND_WORDS*sizeof(uint32_t));
         n+=OSVGPU_TEXTURE_POOL_BIND_WORDS;
+        if(vulkan){
+            /* The application's CPU or a copy may have written the texels. */
+            const uint32_t zero_value=0;
+            vertex_method(push,&n,0x0110,&zero_value,1); /* WAIT_FOR_IDLE */
+            vertex_method(push,&n,0x1288,&zero_value,1); /* Invalidate texture data */
+        }
     }
     encode_target_state(d,alloc,allocation_count,push+n,capacity-n,&part,depth_packet);n+=part;
     encode_viewport_state(d,alloc,allocation_count,push+n,capacity-n,&part,vulkan);n+=part;
@@ -1082,7 +1088,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
     const struct osvgpu_spirv_output_state *output, uint32_t shared_index_bytes,
     uint32_t depth_control, const struct osvgpu_spirv_depth_bias *bias,
     const struct osvgpu_wddm_spirv_instance_draw *instance,
-    uint32_t *push, size_t capacity, size_t *written)
+    const uint32_t *pool_bind, uint32_t *push, size_t capacity, size_t *written)
 {
     if (written) *written = 0;
     if (!pipeline || !state || !alloc ||
@@ -1256,7 +1262,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         draw.count = 1;
     }
     return osvgpu_encode_c997_draw_internal(&draw, alloc, allocation_count,
-        push, capacity, written, NULL, index, first, count, NULL, 0, NULL, NULL, &vulkan);
+        push, capacity, written, pool_bind, index, first, count, NULL, 0, NULL, NULL, &vulkan);
 }
 
 int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
@@ -1269,7 +1275,7 @@ int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
     }
     return osvgpu_encode_c997_spirv_draw_internal(pipeline, state, alloc,
         allocation_count, 1, NULL, NULL, allocation_count, NULL, NULL, 0, 0, NULL,
-        NULL, push, capacity, written);
+        NULL, NULL, push, capacity, written);
 }
 
 static int osvgpu_encode_c997_spirv_depth_draw(
@@ -1367,7 +1373,7 @@ static int osvgpu_encode_c997_spirv_depth_draw(
     size_t draw_words;
     int status = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &draw->state,
         alloc, linear, packet->instances, indexed ? &index : NULL, uniform, draw_refs,
-        NULL, NULL, 0, depth_control, bias, instance ? &step : NULL,
+        NULL, NULL, 0, depth_control, bias, instance ? &step : NULL, NULL,
         draw_push, sizeof(draw_push) / sizeof(draw_push[0]), &draw_words);
     if (status != OSVGPU_OK) return status;
 
@@ -1600,9 +1606,10 @@ int osvgpu_encode_c997_rgba8_4x_resolve(const void *packet, size_t bytes,
     return status;
 }
 
-int osvgpu_encode_c997_spirv_submission(const void *data,
+static int spirv_submission(const void *data,
     size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
-    uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written)
+    uint64_t write_mask, const uint32_t *pool_bind, uint32_t *push, size_t capacity,
+    size_t *written)
 {
     if (!written) return OSVGPU_DRAW_INVALID;
     *written = 0;
@@ -1794,7 +1801,7 @@ int osvgpu_encode_c997_spirv_submission(const void *data,
     if (attachment_work)
         return osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
             alloc, count, instances, indexed, uniform ? uniform->uniform : NULL, draw_refs, raster, output, shared_index_bytes, 0,
-            NULL, instance, push, capacity, written);
+            NULL, instance, pool_bind, push, capacity, written);
     size_t draw_words, clear_words;
     uint32_t clear[OSVGPU_NV9097_CLEAR_DWORDS];
     int result = osvgpu_encode_c997_linear_color_clear(alloc[0].gpu_va,
@@ -1803,11 +1810,232 @@ int osvgpu_encode_c997_spirv_submission(const void *data,
     if (result != OSVGPU_OK) return OSVGPU_DRAW_INVALID;
     if (clear_words > capacity) return OSVGPU_DRAW_NO_SPACE;
     result = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
-        alloc, count, instances, indexed, NULL, count, NULL, NULL, 0, 0, NULL, NULL, push + clear_words,
-        capacity - clear_words, &draw_words);
+        alloc, count, instances, indexed, NULL, count, NULL, NULL, 0, 0, NULL, NULL, NULL,
+        push + clear_words, capacity - clear_words, &draw_words);
     if (result != OSVGPU_OK) return result;
     memcpy(push, clear, clear_words * sizeof(*push));
     *written = clear_words + draw_words;
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_c997_spirv_submission(const void *data,
+    size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
+    uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written)
+{
+    /* A sampled packet needs a texture pool: it has its own entry point. */
+    uint32_t operation = 0;
+    if (data && bytes >= offsetof(struct osvgpu_wddm_spirv_depth_clear, value))
+        memcpy(&operation, (const char *)data +
+            offsetof(struct osvgpu_wddm_spirv_depth_clear, operation), sizeof(operation));
+    if (operation == OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW) {
+        if (written) *written = 0;
+        return OSVGPU_DRAW_INVALID;
+    }
+    return spirv_submission(data, bytes, alloc, count, write_mask, NULL, push, capacity,
+        written);
+}
+
+/* The texture header of one binding over its allocation. */
+static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
+    const struct osvgpu_draw_allocation *a, uint32_t tic[8])
+{
+    if (!t->width || !t->height || t->width > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION ||
+        t->height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION || t->reserved || !mapped(a))
+        return OSVGPU_DRAW_INVALID;
+    if (t->source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
+        /* An image description of the allocation itself, never a buffer. */
+        if (t->pitch || a->flags == OSVGPU_UMD_RESOURCE_BUFFER || t->width != a->width ||
+            t->height != a->height || t->format != a->format ||
+            osvgpu_texture_header(a, tic))
+            return OSVGPU_DRAW_INVALID;
+        return OSVGPU_OK;
+    }
+    const uint32_t texel = t->format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? 1u :
+        t->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        t->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? 4u : 0u;
+    if (t->source != OSVGPU_SPIRV_TEXTURE_LINEAR || !texel ||
+        a->flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        t->pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
+        t->pitch < t->width * texel ||
+        t->pitch > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION * 4u + OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
+        a->gpu_va % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
+        (uint64_t)t->pitch * t->height > a->width || a->width > a->bytes)
+        return OSVGPU_DRAW_INVALID;
+    struct osvgpu_draw_allocation view = {
+        .gpu_va = a->gpu_va, .bytes = (uint64_t)t->pitch * t->height,
+        .width = t->width, .height = t->height, .pitch = t->pitch,
+        .format = t->format == OSVGPU_SPIRV_FORMAT_R8_UNORM ?
+            OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM : t->format,
+    };
+    if (t->format == OSVGPU_SPIRV_FORMAT_R8_UNORM) {
+        /* The shared color encoder has no one-byte format. Build the header of
+         * an RGBA8 view whose pitch holds the one-byte rows, then give it the
+         * R8 component sizes and the (R, 0, 0, 1) swizzle. */
+        if (t->pitch < t->width * 4u) {
+            view.width = t->pitch / 4u;
+        }
+        if (osvgpu_texture_header(&view, tic))
+            return OSVGPU_DRAW_INVALID;
+        /* NV_C997 COMPONENTS_SIZES R8 (0x1d), NUM_UNORM, X=R, Y=0, Z=0, W=1.0. */
+        tic[0] = 0x1du | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
+            (2u << 19) | (0u << 22) | (0u << 25) | (7u << 28);
+        tic[4] = (tic[4] & ~0xffffu) | (t->width - 1u);
+        return OSVGPU_OK;
+    }
+    return osvgpu_texture_header(&view, tic) ? OSVGPU_DRAW_INVALID : OSVGPU_OK;
+}
+
+static int sampled_sampler_header(const struct osvgpu_spirv_sampler_binding *b,
+    uint32_t tsc[8])
+{
+    const uint32_t address[3] = {b->address_u, b->address_v, b->address_w};
+    struct osvgpu_texture_sampler sampler = {
+        .min_linear = b->min_linear, .mag_linear = b->mag_linear, .mip_filter = 0,
+        .min_lod = b->min_lod, .max_lod = b->max_lod, .lod_bias = b->lod_bias,
+    };
+    uint32_t border = 0, clamped[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        if (address[i] < OSVGPU_SPIRV_ADDRESS_WRAP ||
+            address[i] > OSVGPU_SPIRV_ADDRESS_BORDER)
+            return OSVGPU_DRAW_INVALID;
+        if (address[i] == OSVGPU_SPIRV_ADDRESS_BORDER) border |= 1u << i;
+        clamped[i] = address[i] == OSVGPU_SPIRV_ADDRESS_BORDER ?
+            OSVGPU_SPIRV_ADDRESS_CLAMP_EDGE : address[i];
+    }
+    sampler.address_u = clamped[0];
+    sampler.address_v = clamped[1];
+    sampler.address_w = clamped[2];
+    if ((border ? b->border_color > OSVGPU_SPIRV_BORDER_OPAQUE_WHITE : b->border_color) ||
+        osvgpu_sampler_header(&sampler, tsc))
+        return OSVGPU_DRAW_INVALID;
+    /* C997 address selector 3 is the sampler's border color (words 4-7). */
+    for (unsigned i = 0; i < 3; ++i)
+        if (border & (1u << i))
+            tsc[0] = (tsc[0] & ~(7u << (3u * i))) | (3u << (3u * i));
+    if (border) {
+        const uint32_t one = UINT32_C(0x3f800000);
+        const uint32_t color = b->border_color == OSVGPU_SPIRV_BORDER_OPAQUE_WHITE ? one : 0;
+        tsc[4] = tsc[5] = tsc[6] = color;
+        tsc[7] = b->border_color == OSVGPU_SPIRV_BORDER_TRANSPARENT_BLACK ? 0 : one;
+    }
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_c997_spirv_sampled_submission(const void *data,
+    size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
+    uint64_t write_mask, uint64_t pool_va, struct osvgpu_texture_pools *pools,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!written) return OSVGPU_DRAW_INVALID;
+    *written = 0;
+    if (!data || !alloc || !pools || !push || count > OSVGPU_SPIRV_SAMPLED_MAX_REFS ||
+        bytes != sizeof(struct osvgpu_wddm_spirv_sampled_draw) ||
+        osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW) != bytes ||
+        write_mask != 1)
+        return OSVGPU_DRAW_INVALID;
+    /* `data` is the caller's private, stable, aligned copy. Only the inner
+     * draw, whose header is rewritten, is copied again: the miniport runs this
+     * on a kernel stack. */
+    const struct osvgpu_wddm_spirv_sampled_draw *packet = data;
+    struct osvgpu_wddm_spirv_output_draw inner;
+    memcpy(&inner, &packet->draw, sizeof(inner));
+    struct osvgpu_wddm_spirv_draw *header = &inner.draw.draw.work.pass.draw;
+    struct osvgpu_wddm_spirv_uniform_draw *uniform = &inner.draw.draw;
+    const struct osvgpu_spirv_sampled_state *sampled = &packet->sampled;
+    if (header->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        header->version != OSVGPU_WDDM_COMMAND_VERSION || header->size != bytes ||
+        header->operation != OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW ||
+        sampled->reserved || (sampled->state & ~(OSVGPU_SPIRV_SAMPLED_RASTER |
+            OSVGPU_SPIRV_SAMPLED_OUTPUT)) ||
+        ((sampled->state & OSVGPU_SPIRV_SAMPLED_OUTPUT) &&
+            !(sampled->state & OSVGPU_SPIRV_SAMPLED_RASTER)) ||
+        (!(sampled->state & OSVGPU_SPIRV_SAMPLED_RASTER) &&
+            !zero(&inner.draw.raster, sizeof(inner.draw.raster))) ||
+        (!(sampled->state & OSVGPU_SPIRV_SAMPLED_OUTPUT) &&
+            !zero(&inner.output, sizeof(inner.output))) ||
+        !sampled->texture_count || sampled->texture_count > OSVGPU_SPIRV_SAMPLED_TEXTURES ||
+        !sampled->sampler_count || sampled->sampler_count > OSVGPU_SPIRV_SAMPLED_SAMPLERS ||
+        !zero(&sampled->textures[sampled->texture_count],
+            (OSVGPU_SPIRV_SAMPLED_TEXTURES - sampled->texture_count) *
+                sizeof(sampled->textures[0])) ||
+        !zero(&sampled->samplers[sampled->sampler_count],
+            (OSVGPU_SPIRV_SAMPLED_SAMPLERS - sampled->sampler_count) *
+                sizeof(sampled->samplers[0])) ||
+        !header->state.vertex_count || header->vertex_inputs != 1 ||
+        uniform->draw_refs < 4 || uniform->draw_refs > 5 || uniform->draw_refs >= count)
+        return OSVGPU_DRAW_INVALID;
+    /* Textures are the last references; each one is used. */
+    uint32_t first = (uint32_t)count;
+    for (uint32_t i = 0; i < sampled->texture_count; ++i)
+        if (sampled->textures[i].allocation < first)
+            first = sampled->textures[i].allocation;
+    if (first < uniform->draw_refs || first >= count) return OSVGPU_DRAW_INVALID;
+    uint32_t used = 0;
+    uint32_t words_out[8]; /* Validation only; the pools are filled at the end. */
+    for (uint32_t i = 0; i < sampled->texture_count; ++i) {
+        const struct osvgpu_spirv_texture_binding *t = &sampled->textures[i];
+        if (t->allocation >= count || t->slot >= OSVGPU_TEXTURE_SLOTS ||
+            sampled_texture_header(t, &alloc[t->allocation], words_out))
+            return OSVGPU_DRAW_INVALID;
+        for (uint32_t j = 0; j < i; ++j)
+            if (sampled->textures[j].slot == t->slot) return OSVGPU_DRAW_INVALID;
+        used |= 1u << (t->allocation - first);
+    }
+    if (used != (1u << (count - first)) - 1u) return OSVGPU_DRAW_INVALID;
+    for (uint32_t i = 0; i < sampled->sampler_count; ++i) {
+        const struct osvgpu_spirv_sampler_binding *b = &sampled->samplers[i];
+        if (b->slot >= OSVGPU_SAMPLER_SLOTS || sampled_sampler_header(b, words_out))
+            return OSVGPU_DRAW_INVALID;
+        for (uint32_t j = 0; j < i; ++j)
+            if (sampled->samplers[j].slot == b->slot) return OSVGPU_DRAW_INVALID;
+    }
+    /* A texture is never the render target or another reference's memory. */
+    for (uint32_t i = first; i < count; ++i)
+        for (uint32_t j = 0; j < first; ++j)
+            if (alloc[i].gpu_va < alloc[j].gpu_va + alloc[j].bytes &&
+                alloc[j].gpu_va < alloc[i].gpu_va + alloc[i].bytes)
+                return OSVGPU_DRAW_INVALID;
+    uint32_t bind[OSVGPU_TEXTURE_POOL_BIND_WORDS];
+    if (osvgpu_texture_pool_bind(pool_va, bind, OSVGPU_TEXTURE_POOL_BIND_WORDS))
+        return OSVGPU_DRAW_INVALID;
+
+    /* The remaining state is the uniform, raster or output draw, or ordinary
+     * attachment work, over the references before the first texture. */
+    size_t inner_bytes;
+    if (sampled->state & OSVGPU_SPIRV_SAMPLED_OUTPUT) {
+        header->operation = OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW;
+        inner_bytes = sizeof(struct osvgpu_wddm_spirv_output_draw);
+    } else if (sampled->state & OSVGPU_SPIRV_SAMPLED_RASTER) {
+        header->operation = OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW;
+        inner_bytes = sizeof(struct osvgpu_wddm_spirv_raster_draw);
+    } else if (uniform->uniform[0].range || uniform->uniform[1].range) {
+        header->operation = OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW;
+        inner_bytes = sizeof(struct osvgpu_wddm_spirv_uniform_draw);
+    } else {
+        if (!zero(uniform->uniform, sizeof(uniform->uniform)) || uniform->draw_refs != first)
+            return OSVGPU_DRAW_INVALID;
+        header->operation = OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK;
+        inner_bytes = sizeof(struct osvgpu_wddm_spirv_indexed_pass);
+    }
+    header->size = (uint32_t)inner_bytes;
+    size_t words = 0;
+    const int status = spirv_submission(&inner, inner_bytes, alloc, first,
+        write_mask, bind, push, capacity, &words);
+    if (status != OSVGPU_OK) return status;
+    /* Every binding was validated above, so these cannot fail. */
+    memset(pools, 0, sizeof(*pools));
+    for (uint32_t i = 0; i < sampled->texture_count; ++i) {
+        const struct osvgpu_spirv_texture_binding *t = &sampled->textures[i];
+        if (sampled_texture_header(t, &alloc[t->allocation],
+                pools->textures[OSVGPU_TEXTURE_SLOTS + t->slot]))
+            return OSVGPU_DRAW_INVALID;
+    }
+    for (uint32_t i = 0; i < sampled->sampler_count; ++i) {
+        const struct osvgpu_spirv_sampler_binding *b = &sampled->samplers[i];
+        if (sampled_sampler_header(b, pools->samplers[OSVGPU_SAMPLER_SLOTS + b->slot]))
+            return OSVGPU_DRAW_INVALID;
+    }
+    *written = words;
     return OSVGPU_OK;
 }
 

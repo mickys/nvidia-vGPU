@@ -89,7 +89,7 @@ $(BUILD)/test_twod_bytes: src/wire.c tests/test_twod_bytes.c include/osvgpu/wire
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_twod_bytes.c
 
-$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
 
@@ -170,6 +170,8 @@ OSVGPU_INTERNAL_SPIRV_UINT8_INDEX ?= 0
 OSVGPU_INTERNAL_SPIRV_LIST_RESTART ?= 0
 OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE ?= 0
 OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL ?= 0
+# Fragment textures and samplers; needs the output state packet.
+OSVGPU_INTERNAL_SPIRV_SAMPLED ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT ?= 0
@@ -214,6 +216,7 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_TIMESTAMP
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_PROCESS_COMPUTE
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_LARGE_IMAGE_BACKING
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_SAMPLED
 override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_SPIRV_SUBMIT \
 	OSVGPU_ENABLE_D3D10_CLEAR OSVGPU_INTERNAL_RGBA8_4X \
@@ -290,7 +293,7 @@ $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
@@ -315,7 +318,7 @@ $(BUILD)/c6-queue.inc: tests/extract_c6_queue.py src/kmd/wddm.c
 
 # Force the opt-in branch even when the normal SYS configuration leaves it off.
 C6_WDDM_CFLAGS = $(WDDM_CFLAGS) -UOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=1 -DOSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
-$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/umd_protocol.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/umd_protocol.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -c -o $(BUILD)/c6-callbacks.obj $<
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-shader.obj src/shader.c
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-wire.obj src/wire.c
@@ -360,11 +363,11 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
-$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
 $(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config $(DRAW_INTERNAL_HEADERS)
@@ -526,7 +529,7 @@ UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_u
 UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
 	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
 	src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \
-	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h \
+	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h \
 	src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h \
 	include/osvgpu/shader.h include/osvgpu/compiler.h include/osvgpu/spirv_compute.h include/osvgpu/umd_protocol.h \
 	include/osvgpu/wire.h include/dxmini.h
@@ -762,7 +765,7 @@ SHADER_OWNERSHIP_HEADERS := include/dxmini.h \
   $(addprefix src/um/osvgpu_umd_,copy.inc d3d12.inc draw.inc mip.inc pipeline.inc shader.inc states.inc)
 
 $(BUILD)/test_umd_shader_ownership_geometry.exe: SHADER_GEOMETRY_FLAGS = -DOSVGPU_INTERNAL_GEOMETRY_DRAW=1
-$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
@@ -771,7 +774,7 @@ $(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geomet
 	  $(SHADER_GEOMETRY_FLAGS) -o $@ $< src/shader.c src/draw.c src/wire.c -ladvapi32
 
 # CPU-only private tessellation replay with the real UMD shader/draw paths.
-$(BUILD)/test_umd_tessellation.exe: tests/test_umd_tessellation.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_tessellation.inc src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_umd_tessellation.exe: tests/test_umd_tessellation.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_tessellation.inc src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
@@ -817,7 +820,7 @@ $(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu
 	  -o $@ $<
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
-$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/test_umd_uav_clear.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/test_umd_uav_clear.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \
@@ -942,7 +945,7 @@ $(BUILD)/osvgpu-desktop-paint.exe: src/um/osvgpu_desktop_paint.c
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o $@ $< -luser32 -lgdi32
 
 # Production SPIR-V UMD callbacks, with runtime callback doubles.
-$(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h src/draw.c src/wire.c src/shader.c $(BUILD)/osvgpu-wddm-umd.dll $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h src/draw.c src/wire.c src/shader.c $(BUILD)/osvgpu-wddm-umd.dll $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
@@ -980,7 +983,7 @@ $(BUILD)/vulkan-idle-faults.config: FORCE
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 
-$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config $(BUILD)/vulkan-idle-faults.config src/um/vulkan/idle_faults_trial.inc
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config $(BUILD)/vulkan-idle-faults.config src/um/vulkan/idle_faults_trial.inc
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ -DOSVGPU_VULKAN_TEST_COMPUTE=$(OSVGPU_INTERNAL_SPIRV_COMPUTE) \
@@ -1002,7 +1005,7 @@ $(BUILD)/test_vulkan_icd.exe: tests/test_vulkan_icd.cpp Makefile
 .PHONY: vulkan-transfer-qualification
 vulkan-transfer-qualification: $(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll $(BUILD)/test_vulkan_transfer_qualification.exe
 
-$(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
@@ -1013,7 +1016,7 @@ $(BUILD)/test_vulkan_transfer_qualification.exe: tests/test_vulkan_transfer_qual
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DEVICE_MEMORY_REQUIREMENTS_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1033,12 +1036,12 @@ $(BUILD)/test_vulkan_descriptor_bind_points.exe $(BUILD)/test_vulkan_descriptor_
 	  -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -x c++ src/shader.c -lgdi32 -ldxgi -ldxguid
 
-$(BUILD)/test_vulkan_wddm_spirv_draw.exe: tests/test_vulkan_wddm_spirv_draw.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h Makefile
+$(BUILD)/test_vulkan_wddm_spirv_draw.exe: tests/test_vulkan_wddm_spirv_draw.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_compute_pipeline.exe: tests/test_vulkan_compute_pipeline.cpp tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_compute_pipeline.exe: tests/test_vulkan_compute_pipeline.cpp tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1059,7 +1062,7 @@ $(BUILD)/test_vulkan_core_basics.exe: tests/test_vulkan_core_basics.cpp tests/vu
 .PHONY: vulkan-core-lifetime-test
 vulkan-core-lifetime-test: $(BUILD)/test_vulkan_core_lifetime.exe
 
-$(BUILD)/test_vulkan_core_lifetime.exe: tests/test_vulkan_core_lifetime.cpp tests/vulkan_pool_lifetime.hpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_core_lifetime.exe: tests/test_vulkan_core_lifetime.cpp tests/vulkan_pool_lifetime.hpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1076,7 +1079,7 @@ $(BUILD)/test_vulkan_host_objects.exe: tests/test_vulkan_host_objects.cpp Makefi
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_host_objects_fixture.exe: tests/test_vulkan_host_objects.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_host_objects_fixture.exe: tests/test_vulkan_host_objects.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1104,7 +1107,7 @@ $(BUILD)/vulkan_fake_wire.o: src/wire.c include/osvgpu/wire.h include/osvgpu/mip
 	mkdir -p "$(BUILD)"
 	$(WINCC) -std=c11 -O2 -Iinclude -c -o "$@" "$<"
 
-$(BUILD)/test_vulkan_memory_fixture.exe $(BUILD)/test_vulkan_copy_compat.exe: $(BUILD)/%.exe: tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+$(BUILD)/test_vulkan_memory_fixture.exe $(BUILD)/test_vulkan_copy_compat.exe: $(BUILD)/%.exe: tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
@@ -1128,7 +1131,7 @@ $(BUILD)/test_vulkan_events_queries.exe: tests/test_vulkan_events_queries.cpp Ma
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_events_queries_fixture.exe: tests/test_vulkan_events_queries.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_events_queries_fixture.exe: tests/test_vulkan_events_queries.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1139,7 +1142,7 @@ $(BUILD)/test_vulkan_events_queries_fixture.exe: tests/test_vulkan_events_querie
 .PHONY: vulkan-barrier2-test
 vulkan-barrier2-test: $(BUILD)/test_vulkan_barrier2_fixture.exe
 
-$(BUILD)/test_vulkan_barrier2_fixture.exe: tests/test_vulkan_barrier2.cpp tests/test_vulkan_events2.inc tests/test_vulkan_sync2_extension.inc src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_barrier2_fixture.exe: tests/test_vulkan_barrier2.cpp tests/test_vulkan_events2.inc tests/test_vulkan_sync2_extension.inc src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1157,7 +1160,7 @@ $(BUILD)/test_vulkan_fragment_restriction.exe: tests/test_vulkan_fragment_restri
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_fragment_restriction_fixture.exe: tests/test_vulkan_fragment_restriction.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_fragment_restriction_fixture.exe: tests/test_vulkan_fragment_restriction.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_FRAGMENT_RESTRICTION_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1173,7 +1176,7 @@ $(BUILD)/test_vulkan_transfer2.exe: tests/test_vulkan_transfer2.cpp Makefile
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_transfer2_fixture.exe: tests/test_vulkan_transfer2.cpp tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+$(BUILD)/test_vulkan_transfer2_fixture.exe: tests/test_vulkan_transfer2.cpp tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
@@ -1236,7 +1239,7 @@ $(BUILD)/test_vulkan_host_image_copy.exe: tests/test_vulkan_host_image_copy.cpp 
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_host_image_copy_fixture.exe: tests/test_vulkan_host_image_copy.cpp tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+$(BUILD)/test_vulkan_host_image_copy_fixture.exe: tests/test_vulkan_host_image_copy.cpp tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
@@ -1254,13 +1257,13 @@ $(BUILD)/test_vulkan_linear_formats.exe: tests/test_vulkan_linear_formats.cpp Ma
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
 # The ICD against both forms of the adapter record (24 and 28 bytes).
-$(BUILD)/test_vulkan_adapter_record_fixture.exe: tests/test_vulkan_adapter_record.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_adapter_record_fixture.exe: tests/test_vulkan_adapter_record.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
 
-$(BUILD)/test_vulkan_linear_formats_fixture.exe: tests/test_vulkan_linear_formats.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_linear_formats_fixture.exe: tests/test_vulkan_linear_formats.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
@@ -1273,11 +1276,11 @@ vulkan-clear-depth-stencil-test: $(BUILD)/test_vulkan_clear_depth_stencil_fixtur
 
 CLEAR_DEPTH_ENCODER := $(BUILD)/vulkan_clear_depth_draw.o $(BUILD)/vulkan_fake_wire.o
 
-$(BUILD)/vulkan_clear_depth_draw.o: src/draw.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h $(DRAW_INTERNAL_HEADERS) Makefile
+$(BUILD)/vulkan_clear_depth_draw.o: src/draw.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h $(DRAW_INTERNAL_HEADERS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCC) -std=c11 -O2 -Iinclude -DOSVGPU_INTERNAL_SPIRV_SUBMIT=1 -DOSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 -c -o "$@" "$<"
 
-$(BUILD)/test_vulkan_clear_depth_stencil_fixture.exe: tests/test_vulkan_clear_depth_stencil.cpp $(CLEAR_DEPTH_ENCODER) src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_clear_depth_stencil_fixture.exe: tests/test_vulkan_clear_depth_stencil.cpp $(CLEAR_DEPTH_ENCODER) src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
@@ -1293,7 +1296,7 @@ $(BUILD)/osvgpu-vulkan-enum.exe: src/um/osvgpu_vulkan_enum.cpp Makefile
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -ldxgi -ldxguid
 
-$(BUILD)/osvgpu-vulkan-wddm-diag.exe: src/um/osvgpu_vulkan_wddm_diag.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h Makefile
+$(BUILD)/osvgpu-vulkan-wddm-diag.exe: src/um/osvgpu_vulkan_wddm_diag.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-ignored-attributes -O2 -Iinclude -Isrc/um -idirafter "$(SDK_SHARED)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -ldxgi -ldxguid
@@ -1317,7 +1320,7 @@ $(BUILD)/test_vulkan_dynamic_state_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGP
 $(BUILD)/test_vulkan_dynamic_state_core13_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGPU_DYNAMIC_STATE_FIXTURE \
   -DOSVGPU_FIXTURE_DEVICE_API_VERSION=VK_API_VERSION_1_3
 
-$(VULKAN_DYNAMIC_STATE_FIXTURES): tests/test_vulkan_dynamic_state.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(VULKAN_DYNAMIC_STATE_FIXTURES): tests/test_vulkan_dynamic_state.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(DYNAMIC_STATE_DEFINES) -static \
@@ -1326,7 +1329,7 @@ $(VULKAN_DYNAMIC_STATE_FIXTURES): tests/test_vulkan_dynamic_state.cpp src/um/osv
 .PHONY: vulkan-copy-probe
 vulkan-copy-probe: $(BUILD)/osvgpu-vulkan-copy-probe.exe
 
-$(BUILD)/osvgpu-vulkan-copy-probe.exe: src/um/osvgpu_vulkan_copy_probe.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h Makefile
+$(BUILD)/osvgpu-vulkan-copy-probe.exe: src/um/osvgpu_vulkan_copy_probe.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -municode -static -Wl,--no-insert-timestamp \
@@ -1342,7 +1345,7 @@ $(BUILD)/test_vulkan_objects.exe: tests/test_vulkan_objects.cpp Makefile
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_objects_fixture.exe: tests/test_vulkan_objects.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_objects_fixture.exe: tests/test_vulkan_objects.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_OBJECTS_FIXTURE -static \
@@ -1387,11 +1390,11 @@ $(BUILD)/test_vulkan_raster_state.exe: tests/test_vulkan_raster_state.cpp Makefi
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/raster_draw.o $(BUILD)/raster_wire.o: $(BUILD)/raster_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+$(BUILD)/raster_draw.o $(BUILD)/raster_wire.o: $(BUILD)/raster_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
 	@mkdir -p "$(@D)"
 	$(WINCC) -std=c11 -O2 -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -c -o "$@" "$<"
 
-$(BUILD)/test_vulkan_raster_state_fixture.exe: tests/test_vulkan_raster_state.cpp $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_raster_state_fixture.exe: tests/test_vulkan_raster_state.cpp $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(VULKAN_RASTER_DEFINES) \
@@ -1404,7 +1407,7 @@ vulkan-raster-encoder-test: $(BUILD)/test_vulkan_raster_encoder_on $(BUILD)/test
 
 $(BUILD)/test_vulkan_raster_encoder_on: RASTER_SWITCH := 1
 $(BUILD)/test_vulkan_raster_encoder_off: RASTER_SWITCH := 0
-$(BUILD)/test_vulkan_raster_encoder_on $(BUILD)/test_vulkan_raster_encoder_off: tests/test_vulkan_raster_encoder.c src/draw.c src/wire.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+$(BUILD)/test_vulkan_raster_encoder_on $(BUILD)/test_vulkan_raster_encoder_off: tests/test_vulkan_raster_encoder.c src/draw.c src/wire.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
 	@mkdir -p "$(@D)"
 	$(CC) $(CFLAGS) -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=$(RASTER_SWITCH) \
 	  -o "$@" src/draw.c src/wire.c tests/test_vulkan_raster_encoder.c
@@ -1440,11 +1443,11 @@ $(BUILD)/test_vulkan_depth_clip_control.exe: tests/test_vulkan_depth_clip_contro
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/output_draw.o $(BUILD)/output_wire.o: $(BUILD)/output_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+$(BUILD)/output_draw.o $(BUILD)/output_wire.o: $(BUILD)/output_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
 	@mkdir -p "$(@D)"
 	$(WINCC) -std=c11 -O2 -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 -c -o "$@" "$<"
 
-$(BUILD)/test_vulkan_output_state_fixture.exe: tests/test_vulkan_output_state.cpp tests/test_vulkan_raster_state.cpp $(BUILD)/output_draw.o $(BUILD)/output_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_output_state_fixture.exe: tests/test_vulkan_output_state.cpp tests/test_vulkan_raster_state.cpp $(BUILD)/output_draw.o $(BUILD)/output_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(VULKAN_RASTER_DEFINES) \
@@ -1477,7 +1480,7 @@ vulkan-output-encoder-test: $(OUTPUT_ENCODERS)
 	$(BUILD)/test_vulkan_output_encoder_10
 	$(BUILD)/test_vulkan_output_encoder_01
 
-$(OUTPUT_ENCODERS): $(BUILD)/test_vulkan_output_encoder_%: tests/test_vulkan_output_encoder.c src/draw.c src/wire.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
+$(OUTPUT_ENCODERS): $(BUILD)/test_vulkan_output_encoder_%: tests/test_vulkan_output_encoder.c src/draw.c src/wire.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
 	@mkdir -p "$(@D)"
 	$(CC) $(CFLAGS) -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=$(if $(filter 1%,$*),1,0) \
 	  -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=$(if $(filter %1,$*),1,0) \
@@ -1514,7 +1517,7 @@ $(BUILD)/test_vulkan_unsupported.exe: tests/test_vulkan_unsupported.cpp $(VULKAN
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_unsupported_fixture.exe: tests/test_vulkan_unsupported.cpp $(VULKAN_UNSUPPORTED_TABLE) src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_unsupported_fixture.exe: tests/test_vulkan_unsupported.cpp $(VULKAN_UNSUPPORTED_TABLE) src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
@@ -1531,7 +1534,7 @@ $(BUILD)/test_vulkan_draw_indirect.exe: tests/test_vulkan_draw_indirect.cpp Make
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_draw_indirect_fixture.exe: tests/test_vulkan_draw_indirect.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_draw_indirect_fixture.exe: tests/test_vulkan_draw_indirect.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DRAW_INDIRECT_FIXTURE -static \
@@ -1548,7 +1551,7 @@ $(BUILD)/test_vulkan_descriptor_native.exe: tests/test_vulkan_descriptor_native.
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_descriptor_native_fixture.exe: tests/test_vulkan_descriptor_native.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_descriptor_native_fixture.exe: tests/test_vulkan_descriptor_native.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DESCRIPTOR_FIXTURE -static \
@@ -1572,7 +1575,7 @@ vulkan-dispatch-indirect-test: $(BUILD)/test_vulkan_dispatch_indirect_fixture.ex
 $(BUILD)/test_vulkan_dispatch_indirect_fixture.exe: private dispatch_compute_gate := 1
 $(BUILD)/test_vulkan_dispatch_indirect_gate0_fixture.exe: private dispatch_compute_gate := 0
 
-$(BUILD)/test_vulkan_dispatch_indirect_fixture.exe $(BUILD)/test_vulkan_dispatch_indirect_gate0_fixture.exe: tests/test_vulkan_dispatch_indirect.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_dispatch_indirect_fixture.exe $(BUILD)/test_vulkan_dispatch_indirect_gate0_fixture.exe: tests/test_vulkan_dispatch_indirect.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_VULKAN_TEST_COMPUTE=$(dispatch_compute_gate) -static \
@@ -1645,7 +1648,7 @@ $(BUILD)/test_vulkan_images.exe: tests/test_vulkan_images.cpp tests/vulkan_optim
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_images_fixture.exe: tests/test_vulkan_images.cpp tests/vulkan_optimal_image_test.inc tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_images_fixture.exe: tests/test_vulkan_images.cpp tests/vulkan_optimal_image_test.inc tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
@@ -1660,12 +1663,12 @@ VULKAN_DEBUG_CHAINS := $(BUILD)/debug-chains/test_vulkan_debug_chains.exe \
 .PHONY: vulkan-debug-chains-test
 vulkan-debug-chains-test: $(VULKAN_DEBUG_CHAINS)
 
-$(BUILD)/debug-chains/osvgpu-shader-compiler.dll: tests/vulkan_stub_compiler.cpp include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+$(BUILD)/debug-chains/osvgpu-shader-compiler.dll: tests/vulkan_stub_compiler.cpp include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -shared -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/debug-chains/test_vulkan_debug_chains.exe: tests/test_vulkan_debug_chains.cpp tests/vulkan_debug_split_label_checks.hpp tests/vulkan_debug_alloc.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/debug-chains/test_vulkan_debug_chains.exe: tests/test_vulkan_debug_chains.cpp tests/vulkan_debug_split_label_checks.hpp tests/vulkan_debug_alloc.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
@@ -1682,7 +1685,7 @@ $(BUILD)/test_vulkan_recording.exe: tests/test_vulkan_recording.cpp Makefile
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_recording_fixture.exe: tests/test_vulkan_recording.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_recording_fixture.exe: tests/test_vulkan_recording.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_RECORDING_FIXTURE \
@@ -1699,7 +1702,7 @@ $(BUILD)/test_vulkan_headless_surface.exe: tests/test_vulkan_headless_surface.cp
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -luser32
 
-$(BUILD)/test_vulkan_headless_surface_fixture.exe: tests/test_vulkan_headless_surface.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_headless_surface_fixture.exe: tests/test_vulkan_headless_surface.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
@@ -1719,7 +1722,7 @@ $(BUILD)/test_vulkan_pipeline_introspection.exe: tests/test_vulkan_pipeline_intr
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_pipeline_introspection_fixture.exe: tests/test_vulkan_pipeline_introspection.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+$(BUILD)/test_vulkan_pipeline_introspection_fixture.exe: tests/test_vulkan_pipeline_introspection.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_INTROSPECTION_FIXTURE -static \
@@ -1849,7 +1852,7 @@ $(BUILD)/test_vulkan_query_marker_priority.exe: tests/test_vulkan_query_marker_p
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_query_marker_priority_fixture.exe: tests/test_vulkan_query_marker_priority.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_query_marker_priority_fixture.exe: tests/test_vulkan_query_marker_priority.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \

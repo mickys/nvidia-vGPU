@@ -184,7 +184,7 @@ static void hash_graphics_depth_bias(osvgpu_sha256 &hash, const osvgpu_pipeline_
 
 // The caller holds sync_lock, so the modules behind requests are stable.
 static void identify_graphics_pipeline(const osvgpu_spirv_request (&requests)[2],
-    const VkDescriptorSetLayoutBinding (&uniforms)[2], uint32_t uniform_count,
+    const VkDescriptorSetLayoutBinding *uniforms, uint32_t uniform_count,
     const osvgpu_graphics_push_layout &push_layout, const osvgpu_wddm_spirv_draw &packet,
     bool dynamic_viewport, bool dynamic_scissor, bool depth_attachment,
     uint32_t depth_compare, bool depth_write, bool depth_test, bool dynamic_depth_test, bool dynamic_depth_write,

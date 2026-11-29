@@ -1,0 +1,122 @@
+; Sixteen combined image samplers (set 0, bindings 0..15), the per-stage limit,
+; each sampled once and added. Textures with distinct bits make a missing or
+; repeated binding change the sum.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %varying %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %varying Location 0
+OpDecorate %color Location 0
+OpDecorate %t0 DescriptorSet 0
+OpDecorate %t0 Binding 0
+OpDecorate %t1 DescriptorSet 0
+OpDecorate %t1 Binding 1
+OpDecorate %t2 DescriptorSet 0
+OpDecorate %t2 Binding 2
+OpDecorate %t3 DescriptorSet 0
+OpDecorate %t3 Binding 3
+OpDecorate %t4 DescriptorSet 0
+OpDecorate %t4 Binding 4
+OpDecorate %t5 DescriptorSet 0
+OpDecorate %t5 Binding 5
+OpDecorate %t6 DescriptorSet 0
+OpDecorate %t6 Binding 6
+OpDecorate %t7 DescriptorSet 0
+OpDecorate %t7 Binding 7
+OpDecorate %t8 DescriptorSet 0
+OpDecorate %t8 Binding 8
+OpDecorate %t9 DescriptorSet 0
+OpDecorate %t9 Binding 9
+OpDecorate %t10 DescriptorSet 0
+OpDecorate %t10 Binding 10
+OpDecorate %t11 DescriptorSet 0
+OpDecorate %t11 Binding 11
+OpDecorate %t12 DescriptorSet 0
+OpDecorate %t12 Binding 12
+OpDecorate %t13 DescriptorSet 0
+OpDecorate %t13 Binding 13
+OpDecorate %t14 DescriptorSet 0
+OpDecorate %t14 Binding 14
+OpDecorate %t15 DescriptorSet 0
+OpDecorate %t15 Binding 15
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%pt = OpTypePointer UniformConstant %sampled
+%pin = OpTypePointer Input %vec2
+%pout = OpTypePointer Output %vec4
+%t0 = OpVariable %pt UniformConstant
+%t1 = OpVariable %pt UniformConstant
+%t2 = OpVariable %pt UniformConstant
+%t3 = OpVariable %pt UniformConstant
+%t4 = OpVariable %pt UniformConstant
+%t5 = OpVariable %pt UniformConstant
+%t6 = OpVariable %pt UniformConstant
+%t7 = OpVariable %pt UniformConstant
+%t8 = OpVariable %pt UniformConstant
+%t9 = OpVariable %pt UniformConstant
+%t10 = OpVariable %pt UniformConstant
+%t11 = OpVariable %pt UniformConstant
+%t12 = OpVariable %pt UniformConstant
+%t13 = OpVariable %pt UniformConstant
+%t14 = OpVariable %pt UniformConstant
+%t15 = OpVariable %pt UniformConstant
+%varying = OpVariable %pin Input
+%color = OpVariable %pout Output
+%main = OpFunction %void None %fn
+%start = OpLabel
+%uv = OpLoad %vec2 %varying
+%c0 = OpLoad %sampled %t0
+%x0 = OpImageSampleImplicitLod %vec4 %c0 %uv
+%c1 = OpLoad %sampled %t1
+%x1 = OpImageSampleImplicitLod %vec4 %c1 %uv
+%c2 = OpLoad %sampled %t2
+%x2 = OpImageSampleImplicitLod %vec4 %c2 %uv
+%c3 = OpLoad %sampled %t3
+%x3 = OpImageSampleImplicitLod %vec4 %c3 %uv
+%c4 = OpLoad %sampled %t4
+%x4 = OpImageSampleImplicitLod %vec4 %c4 %uv
+%c5 = OpLoad %sampled %t5
+%x5 = OpImageSampleImplicitLod %vec4 %c5 %uv
+%c6 = OpLoad %sampled %t6
+%x6 = OpImageSampleImplicitLod %vec4 %c6 %uv
+%c7 = OpLoad %sampled %t7
+%x7 = OpImageSampleImplicitLod %vec4 %c7 %uv
+%c8 = OpLoad %sampled %t8
+%x8 = OpImageSampleImplicitLod %vec4 %c8 %uv
+%c9 = OpLoad %sampled %t9
+%x9 = OpImageSampleImplicitLod %vec4 %c9 %uv
+%c10 = OpLoad %sampled %t10
+%x10 = OpImageSampleImplicitLod %vec4 %c10 %uv
+%c11 = OpLoad %sampled %t11
+%x11 = OpImageSampleImplicitLod %vec4 %c11 %uv
+%c12 = OpLoad %sampled %t12
+%x12 = OpImageSampleImplicitLod %vec4 %c12 %uv
+%c13 = OpLoad %sampled %t13
+%x13 = OpImageSampleImplicitLod %vec4 %c13 %uv
+%c14 = OpLoad %sampled %t14
+%x14 = OpImageSampleImplicitLod %vec4 %c14 %uv
+%c15 = OpLoad %sampled %t15
+%x15 = OpImageSampleImplicitLod %vec4 %c15 %uv
+%s1 = OpFAdd %vec4 %x0 %x1
+%s2 = OpFAdd %vec4 %s1 %x2
+%s3 = OpFAdd %vec4 %s2 %x3
+%s4 = OpFAdd %vec4 %s3 %x4
+%s5 = OpFAdd %vec4 %s4 %x5
+%s6 = OpFAdd %vec4 %s5 %x6
+%s7 = OpFAdd %vec4 %s6 %x7
+%s8 = OpFAdd %vec4 %s7 %x8
+%s9 = OpFAdd %vec4 %s8 %x9
+%s10 = OpFAdd %vec4 %s9 %x10
+%s11 = OpFAdd %vec4 %s10 %x11
+%s12 = OpFAdd %vec4 %s11 %x12
+%s13 = OpFAdd %vec4 %s12 %x13
+%s14 = OpFAdd %vec4 %s13 %x14
+%s15 = OpFAdd %vec4 %s14 %x15
+OpStore %color %s15
+OpReturn
+OpFunctionEnd

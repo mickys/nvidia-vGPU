@@ -1,0 +1,30 @@
+; One combined image sampler at set 0, binding 0.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %varying %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %varying Location 0
+OpDecorate %color Location 0
+OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%pt = OpTypePointer UniformConstant %sampled
+%pin = OpTypePointer Input %vec2
+%pout = OpTypePointer Output %vec4
+%tex = OpVariable %pt UniformConstant
+%varying = OpVariable %pin Input
+%color = OpVariable %pout Output
+%main = OpFunction %void None %fn
+%start = OpLabel
+%uv = OpLoad %vec2 %varying
+%both = OpLoad %sampled %tex
+%rgba = OpImageSampleImplicitLod %vec4 %both %uv
+OpStore %color %rgba
+OpReturn
+OpFunctionEnd

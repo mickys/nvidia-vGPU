@@ -673,10 +673,24 @@ static void test_queries()
     // A blit needs a graphics queue and the copy fix.
     const VkFormatFeatureFlags blit_bits = has_graphics() && copy_fix() ?
         VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT : 0;
+    // A miniport with the sampled path samples all three formats. The fixture
+    // build has its own private R8 profile instead.
+    bool sampling = false;
+#ifndef OSVGPU_TEST_FAKE_KMT
+    {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &properties);
+        sampling = has_graphics() &&
+            (properties.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    }
+#endif
     for (const Format &format : formats) {
         VkFormatProperties properties{};
         vkGetPhysicalDeviceFormatProperties(physical, format.value, &properties);
         VkFormatFeatureFlags expected = copy_bits | blit_bits;
+        if (sampling)
+            expected |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if (format.value == VK_FORMAT_R8G8B8A8_UNORM && has_graphics())
             expected |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
         // --blend: the adapter's miniport was built with blend state.
@@ -727,14 +741,16 @@ static void test_queries()
             {color, rgba && has_graphics()}, {color | src, rgba && has_graphics()},
             {color | dst, false}, {VK_IMAGE_USAGE_STORAGE_BIT, false},
 #ifndef OSVGPU_TEST_FAKE_KMT
-            {VK_IMAGE_USAGE_SAMPLED_BIT, false},
+            {VK_IMAGE_USAGE_SAMPLED_BIT, sampling},
 #endif
         };
         for (const VkImageType type : {VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D})
             for (const Case &item : cases) {
                 const bool attachment = item.usage & color;
+                // Attachments and sampled images are 2D.
                 const bool wanted = item.supported && type != VK_IMAGE_TYPE_3D &&
-                    !(attachment && type != VK_IMAGE_TYPE_2D);
+                    !((attachment || (item.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) &&
+                        type != VK_IMAGE_TYPE_2D);
                 VkImageFormatProperties out{};
                 const VkResult result = vkGetPhysicalDeviceImageFormatProperties(physical,
                     format.value, type, VK_IMAGE_TILING_LINEAR, item.usage, 0, &out);
