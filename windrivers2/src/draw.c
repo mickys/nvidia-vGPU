@@ -2061,6 +2061,9 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
         return OSVGPU_DRAW_INVALID;
     if (t->source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
         /* An image description of the allocation itself, never a buffer. */
+        if (a->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
+            !OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED)
+            return OSVGPU_DRAW_INVALID;
         if (t->pitch || t->reserved || a->flags == OSVGPU_UMD_RESOURCE_BUFFER || t->width != a->width ||
             t->height != a->height || t->format != a->format ||
             osvgpu_texture_header(a, tic))
@@ -2104,9 +2107,7 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
         }
         if (osvgpu_texture_header(&view, tic))
             return OSVGPU_DRAW_INVALID;
-        /* NV_C997 COMPONENTS_SIZES R8 (0x1d), NUM_UNORM, X=R, Y=0, Z=0, W=1.0. */
-        tic[0] = 0x1du | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
-            (2u << 19) | (0u << 22) | (0u << 25) | (7u << 28);
+        tic[0] = osvgpu_color_texture_word(OSVGPU_ESCAPE_FORMAT_R8_UNORM);
         tic[4] = (tic[4] & ~0xffffu) | (t->width - 1u);
     } else if (osvgpu_texture_header(&view, tic)) {
         return OSVGPU_DRAW_INVALID;

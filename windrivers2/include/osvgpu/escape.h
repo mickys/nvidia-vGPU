@@ -23,7 +23,8 @@ static inline uint32_t osvgpu_optimal_color_texel_bytes(uint32_t format)
     switch (format) {
     case OSVGPU_ESCAPE_FORMAT_R8_UNORM: return 1;
     case OSVGPU_STORAGE_FORMAT_TEXEL_2: return 2;
-    case OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM: return 4;
+    case OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM:
+    case OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM: return 4;
     case OSVGPU_STORAGE_FORMAT_TEXEL_8: return 8;
     case OSVGPU_STORAGE_FORMAT_TEXEL_16: return 16;
     default: return 0;

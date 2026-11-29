@@ -10,4 +10,5 @@ $(SAMPLED_ENCODERS): $(BUILD)/test_vulkan_sampled_encoder_%: tests/test_vulkan_s
 	@mkdir -p "$(@D)"
 	$(CC) $(CFLAGS) -Iinclude $(VULKAN_RASTER_DEFINES) -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 \
 	  -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 -DOSVGPU_INTERNAL_SPIRV_SAMPLED=$* \
+	  -DOSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED=$(OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED) \
 	  -o "$@" src/draw.c src/wire.c tests/test_vulkan_sampled_encoder.c

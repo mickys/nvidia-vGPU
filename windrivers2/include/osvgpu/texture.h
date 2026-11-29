@@ -9,6 +9,9 @@
  * This word is shared by the block-linear and pitch-linear headers. */
 static inline uint32_t osvgpu_color_texture_word(uint32_t format)
 {
+    if (format == OSVGPU_ESCAPE_FORMAT_R8_UNORM)
+        return 0x1du | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
+            (2u << 19) | (7u << 28); /* R8 UNORM, (R, 0, 0, 1). */
     if (format == OSVGPU_DXGI_FORMAT_RG32_FLOAT)
         return 4u | (7u << 7) | (7u << 10) | (7u << 13) | (7u << 16) |
             (2u << 19) | (3u << 22) | (7u << 28); /* R32_G32, FLOAT, RG01 */

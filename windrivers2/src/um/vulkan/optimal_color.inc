@@ -49,6 +49,8 @@ static unsigned storage_image_format(VkFormat format)
 
 static uint32_t optimal_color_storage_format(VkFormat format)
 {
+    if (format == VK_FORMAT_B8G8R8A8_UNORM)
+        return OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     switch (optimal_texel_bytes(format)) {
     case 1: return OSVGPU_ESCAPE_FORMAT_R8_UNORM;
     case 2: return OSVGPU_STORAGE_FORMAT_TEXEL_2;
@@ -75,6 +77,27 @@ static bool physical_optimal_color(VkPhysicalDevice physical, VkFormat format)
     return physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
         OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 |
         (baseline_optimal_color(format) ? 0u : OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS));
+}
+
+static bool optimal_sampled_format(VkFormat format)
+{
+    return baseline_optimal_color(format) || format == VK_FORMAT_B8G8R8A8_UNORM;
+}
+
+static VkImageUsageFlags optimal_image_usage(VkPhysicalDevice physical, VkFormat format)
+{
+    if (optimal_sampled_format(format) && physical_sampled_supported(physical) &&
+        physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED))
+        return optimal_color_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+    return optimal_color_usage;
+}
+
+static VkImageUsageFlags optimal_image_usage(VkDevice device, VkFormat format)
+{
+    if (optimal_sampled_format(format) && sampled_enabled(device) &&
+        device->transfer->backend.optimal_color_sampled)
+        return optimal_color_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+    return optimal_color_usage;
 }
 
 static uint32_t transfer_texel_bytes(VkImage image)

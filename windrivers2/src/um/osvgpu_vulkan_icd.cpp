@@ -4606,6 +4606,9 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     if (optimal_color_storage_format(format) && physical_optimal_color(physical, format)) {
         out->optimalTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if (optimal_image_usage(physical, format) & VK_IMAGE_USAGE_SAMPLED_BIT)
+            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if (physical_graphics_enabled(physical) && physical_transfer_capabilities(physical,
                 OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
@@ -4673,9 +4676,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     *out = {};
     if (optimal_color_storage_format(format) && type == VK_IMAGE_TYPE_2D &&
         tiling == VK_IMAGE_TILING_OPTIMAL && !flags && usage &&
-        !(usage & ~(optimal_color_usage | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        !(usage & ~(optimal_image_usage(physical, format) | VK_IMAGE_USAGE_STORAGE_BIT)) &&
         (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-
             (storage_image_format(format) && physical_storage_images(physical)) ||
             (storage_atomic_format(format) && physical_storage_image_atomics(physical))) &&
         physical_optimal_color(physical, format)) {
@@ -9953,9 +9955,8 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && !info->flags &&
         info->imageType == VK_IMAGE_TYPE_2D && info->tiling == VK_IMAGE_TILING_OPTIMAL &&
 
-        info->usage && !(info->usage & ~(optimal_color_usage | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+        info->usage && !(info->usage & ~(optimal_image_usage(device, info->format) | VK_IMAGE_USAGE_STORAGE_BIT)) &&
         (!(info->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-
             (device->transfer->backend.spirv_compute_storage_image && storage_image_format(info->format)) ||
             (device->transfer->backend.spirv_compute_image_atomics && storage_atomic_format(info->format))) &&
         info->extent.width <= optimal_color_max_extent(info->format) &&

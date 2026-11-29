@@ -275,7 +275,7 @@ static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
     uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
 {
     const uint32_t storage_texel = osvgpu_optimal_color_texel_bytes(format);
-    if (storage_texel && format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+    if (storage_texel && !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format))
         return count == 1 ? osvgpu_one_gob_mip_layout_make(storage_texel, width, height, count, out) : -1;
     if (format == OSVGPU_DXGI_FORMAT_BGRX8_SRGB ||
         (format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM && count < 2) ||

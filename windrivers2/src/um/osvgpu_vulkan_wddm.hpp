@@ -377,7 +377,7 @@ struct osvgpu_wddm_probe_state {
     bool destination_locked;
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
     bool large_image_backing, spirv_spatial_textures, full_cube_backing;
-    bool optimal_color_copy, optimal_color_blit, optimal_color_formats;
+    bool optimal_color_copy, optimal_color_blit, optimal_color_formats, optimal_color_sampled;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
@@ -1284,6 +1284,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.full_cube_backing = (info.features3 & OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING) != 0;
     state.large_image_backing = (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING) != 0;
     state.optimal_color_copy = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) != 0;
+    state.optimal_color_sampled = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED) != 0;
     state.optimal_color_formats = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS) != 0;
     state.optimal_color_blit = state.optimal_color_copy &&
         (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT);

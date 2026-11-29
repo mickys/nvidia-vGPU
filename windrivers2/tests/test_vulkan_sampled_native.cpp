@@ -49,6 +49,7 @@
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #ifdef OSVGPU_SAMPLED_FIXTURE
+#include <osvgpu/mip_layout.h>
 #define WIN32_NO_STATUS
 #include <windows.h>
 #include <dxgi1_2.h>
@@ -96,6 +97,7 @@
 enum Wrap { WRAP_REPEAT, WRAP_MIRROR, WRAP_EDGE, WRAP_BORDER };
 enum Border { BORDER_TRANSPARENT_BLACK, BORDER_OPAQUE_BLACK, BORDER_OPAQUE_WHITE };
 enum Format { RGBA8, BGRA8, R8 };
+static uint32_t texel_bytes(Format format) { return format == R8 ? 1 : 4; }
 
 struct SamplerModel {
     bool min_linear, mag_linear;
@@ -309,6 +311,8 @@ static void buffer_texel(VkFormat format, const uint8_t *p, float (&out)[4])
     }
 }
 
+static bool optimal_profile;
+
 #ifdef OSVGPU_SAMPLED_FIXTURE
 extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
 extern "C" void WINAPI osvgpu_vulkan_set_discovery_backend(VkInstance,
@@ -319,7 +323,7 @@ static const LUID luid{0x1234, 0};
 static unsigned char command_buffer[4096];
 // The miniport gives every context 64 entries.
 static D3DDDI_ALLOCATIONLIST allocation_list[64];
-struct Allocation { unsigned char *backing; UINT bytes, width, height, pitch; };
+struct Allocation { unsigned char *backing; UINT bytes, width, height, pitch, format, flags; };
 static std::map<D3DKMT_HANDLE, Allocation> allocations;
 static D3DKMT_HANDLE next_allocation = 100;
 // How the bound fragment shader combines its textures: 1 one sample, 2 red and
@@ -351,6 +355,10 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM |
         OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE |
         OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE | OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED;
+    if (optimal_profile)
+        info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
+            OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS |
+            OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -376,7 +384,7 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
     desc->gpu_virtual_address = 0x100000000ull + (uint64_t{info.hAllocation} << 24);
     allocations[info.hAllocation] = {static_cast<unsigned char *>(
         const_cast<void *>(info.pSystemMem)), desc->allocation_bytes,
-        desc->width, desc->height, desc->pitch};
+        desc->width, desc->height, desc->pitch, desc->format, desc->flags};
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *args)
@@ -554,6 +562,7 @@ static bool sampled_draw(const osvgpu_wddm_spirv_sampled_draw &packet, UINT refs
             textures < 1 || textures > 2 || packet.sampled.sampler_count != 1)
         return false;
     uint32_t images = 0;
+    std::vector<uint8_t> unpacked[2];
     for (uint32_t i = 0; i < packet.sampled.texture_count; ++i) {
         const auto &binding = packet.sampled.textures[i];
         if (binding.source == OSVGPU_SPIRV_TEXTURE_BUFFER) {
@@ -575,15 +584,34 @@ static bool sampled_draw(const osvgpu_wddm_spirv_sampled_draw &packet, UINT refs
             textured.texels = {memory.backing + binding.pitch, format, binding.width};
             continue;
         }
-        if (binding.allocation >= refs || binding.source != OSVGPU_SPIRV_TEXTURE_LINEAR ||
-            binding.pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT)
-            return false;
+        if (binding.allocation >= refs) return false;
         const Allocation &memory =
             allocations.at(allocation_list[binding.allocation].hAllocation);
-        if (uint64_t{binding.pitch} * binding.height > memory.bytes) return false;
-        textured.texture[images++] = {memory.backing, binding.pitch, binding.width, binding.height,
-            binding.format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? R8 :
-            binding.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? BGRA8 : RGBA8};
+        const auto format = binding.format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? R8 :
+            binding.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? BGRA8 : RGBA8;
+        if (binding.source == OSVGPU_SPIRV_TEXTURE_LINEAR) {
+            if (binding.pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
+                uint64_t{binding.pitch} * binding.height > memory.bytes) return false;
+            textured.texture[images++] = {memory.backing, binding.pitch, binding.width, binding.height, format};
+        } else if (optimal_profile && binding.source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
+            osvgpu_mip_layout layout{};
+            if (binding.pitch || binding.width != memory.width || binding.height != memory.height ||
+                binding.format != memory.format ||
+                osvgpu_mip_layout_from_resource(memory.format, memory.width, memory.height,
+                    memory.pitch, memory.bytes, memory.flags, &layout) || layout.count != 1)
+                return false;
+            const size_t pitch = size_t{memory.width} * texel_bytes(format);
+            unpacked[images].resize(pitch * memory.height);
+            for (uint32_t y = 0; y < memory.height; ++y)
+                for (uint32_t x = 0; x < memory.width; ++x) {
+                    uint32_t offset = 0;
+                    if (osvgpu_mip_texel_offset(&layout, 0, x, y, &offset)) return false;
+                    std::memcpy(unpacked[images].data() + y * pitch + x * texel_bytes(format),
+                        memory.backing + offset, texel_bytes(format));
+                }
+            textured.texture[images] = {unpacked[images].data(), pitch, memory.width, memory.height, format};
+            ++images;
+        } else return false;
     }
     if (shader_mode >= 5) {
         if (!textured.texels.bytes || images != (shader_mode == 6 ? 1u : 0u)) return false;
@@ -627,7 +655,8 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
 {
     uint32_t header[4];
     std::memcpy(header, command_buffer, sizeof(header));
-    if (header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER) {
+    if (header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER ||
+        (optimal_profile && header[3] == OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR)) {
         osvgpu_wddm_buffer_copy copy;
         std::memcpy(&copy, command_buffer, sizeof(copy));
         const Allocation &from = allocations.at(allocation_list[0].hAllocation);
@@ -941,7 +970,6 @@ static VkFormat vk_format(Format format)
     return format == R8 ? VK_FORMAT_R8_UNORM : format == BGRA8 ?
         VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
 }
-static uint32_t texel_bytes(Format format) { return format == R8 ? 1 : 4; }
 
 // A texel's channel values (as RGBA, before any format swizzle). `scale`
 // separates the contents of different images.
@@ -1004,7 +1032,8 @@ static void one_shot(Scene &scene);
 // preinitialized and it moves to `layout`; otherwise it is left undefined.
 static Texture create_texture(Scene &scene, Format format, uint32_t width, uint32_t height,
     int scale, VkImageLayout layout, bool host_content = true,
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT)
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+    VkImageTiling tiling = VK_IMAGE_TILING_LINEAR)
 {
     Texture out{format, width, height};
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -1013,7 +1042,7 @@ static Texture create_texture(Scene &scene, Format format, uint32_t width, uint3
     info.extent = {width, height, 1};
     info.mipLevels = info.arrayLayers = 1;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.tiling = VK_IMAGE_TILING_LINEAR;
+    info.tiling = tiling;
     info.usage = usage;
     info.initialLayout = host_content ? VK_IMAGE_LAYOUT_PREINITIALIZED :
         VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1022,6 +1051,11 @@ static Texture create_texture(Scene &scene, Format format, uint32_t width, uint3
     vkGetImageMemoryRequirements(device, out.image, &requirements);
     out.memory = allocate_memory(requirements);
     OK(vkBindImageMemory(device, out.image, out.memory, 0));
+    if (tiling == VK_IMAGE_TILING_OPTIMAL) {
+        CHECK(!host_content);
+        out.view = create_view(out.image, vk_format(format));
+        return out;
+    }
     const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
     VkSubresourceLayout placed{};
     vkGetImageSubresourceLayout(device, out.image, &subresource, &placed);
@@ -1056,7 +1090,7 @@ static Texture create_texture(Scene &scene, Format format, uint32_t width, uint3
 static void destroy_texture(Texture &texture)
 {
     vkDestroyImageView(device, texture.view, nullptr);
-    vkUnmapMemory(device, texture.memory);
+    if (texture.mapped) vkUnmapMemory(device, texture.memory);
     vkDestroyImage(device, texture.image, nullptr);
     vkFreeMemory(device, texture.memory, nullptr);
 }
@@ -2124,6 +2158,73 @@ static void test_upload(Scene &scene)
     std::printf("PASS upload\n");
 }
 
+static void test_optimal_upload(Scene &scene)
+{
+    constexpr uint32_t width = 17, height = 9;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    Program program = create_program(scene, "sampled-combined.spv", 0, {combined_binding});
+    Sets sets = allocate_sets(program.set_layout, 1);
+    const VkSampler samplers[] = {create_sampler(nearest_edge), create_sampler(linear_edge)};
+    shader_semantics(1);
+    for (Format format : {RGBA8, BGRA8, R8}) {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(physical, vk_format(format), &props);
+        constexpr VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        CHECK((props.optimalTilingFeatures & sampled) == sampled);
+        VkImageFormatProperties limits{};
+        OK(vkGetPhysicalDeviceImageFormatProperties(physical, vk_format(format),
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits));
+        CHECK(limits.maxExtent.width >= width && limits.maxExtent.height >= height &&
+            limits.maxExtent.depth >= 1 && limits.maxMipLevels >= 1 &&
+            limits.maxArrayLayers >= 1 && (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+        Texture texture = create_texture(scene, format, width, height, 0,
+            VK_IMAGE_LAYOUT_UNDEFINED, false, usage, VK_IMAGE_TILING_OPTIMAL);
+        texture.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        HostBuffer staging = create_buffer(width * height * texel_bytes(format),
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        for (unsigned round = 0; round < 2; ++round) {
+            const auto &model = round ? linear_edge : nearest_edge;
+            const auto &uv = round ? edge_uv : full_uv;
+            same_uv(scene, uv);
+            write_image(sets.sets[0], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                image_info(texture, samplers[round]));
+            texture.texels = texel_rows(format, width, height, 7 + round);
+            std::memcpy(staging.mapped, texture.texels.data(), texture.texels.size());
+            begin_commands(scene);
+            image_transition(scene, texture, round ? texture.layout : VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                round ? VK_ACCESS_SHADER_READ_BIT : 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {width, height, 1};
+            vkCmdCopyBufferToImage(scene.cmd, staging.buffer, texture.image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            image_transition(scene, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, texture.layout,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            expect_clear();
+            expect(0, texture, model, uv);
+            begin_pass(scene);
+            bind_program(scene, program);
+            bind_set(scene, program, sets.sets[0]);
+            draw_tile(scene, 0);
+            end_pass_and_commands(scene);
+            submit(scene);
+            IMAGE(round ? 1 : 0, "block-linear upload and fragment sampling");
+            std::printf("OPTIMAL_SAMPLE format=%d filter=%s PASS\n", vk_format(format),
+                round ? "linear" : "nearest");
+        }
+        destroy_buffer(staging);
+        destroy_texture(texture);
+    }
+    for (VkSampler sampler : samplers) vkDestroySampler(device, sampler, nullptr);
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    std::puts("PASS optimal-upload");
+}
+
 static const float tints[3][4] = {{1.0f, 0.5f, 0.25f, 1.0f}, {0.0f, 1.0f, 1.0f, 0.5f},
     {1.0f, 1.0f, 1.0f, 1.0f}};
 
@@ -3123,6 +3224,7 @@ int main(int argc, char **argv)
         std::printf("ICD: %s (direct driver loading)\n", paths[1]);
     }
 #endif
+    optimal_profile = only && !std::strcmp(only, "optimal-upload");
     instance = make_instance();
 #define LOAD(name) name = reinterpret_cast<PFN_##name>(gipa(instance, #name)); CHECK(name);
     INSTANCE_FUNCTIONS(LOAD)
@@ -3158,6 +3260,43 @@ int main(int argc, char **argv)
         return require_graphics ? 3 : 0;
     }
     CHECK(family.queueFlags & VK_QUEUE_GRAPHICS_BIT);
+    if (optimal_profile) {
+        const auto &limits = properties.limits;
+        std::printf("SAMPLED_LIMITS stageSamplers=%u stageImages=%u setSamplers=%u setImages=%u colorSamples=0x%x\n",
+            limits.maxPerStageDescriptorSamplers, limits.maxPerStageDescriptorSampledImages,
+            limits.maxDescriptorSetSamplers, limits.maxDescriptorSetSampledImages,
+            limits.sampledImageColorSampleCounts);
+        CHECK(limits.maxPerStageDescriptorSamplers >= 1 &&
+            limits.maxPerStageDescriptorSampledImages >= 1 &&
+            limits.maxDescriptorSetSamplers >= 1 && limits.maxDescriptorSetSampledImages >= 1 &&
+            (limits.sampledImageColorSampleCounts & VK_SAMPLE_COUNT_1_BIT));
+        CHECK(limits.maxBoundDescriptorSets >= 1 && limits.maxPerStageResources >= 2 &&
+            limits.maxSamplerAllocationCount >= 2 && limits.maxImageDimension2D >= WIDTH &&
+            limits.maxImageDimension2D >= HEIGHT && limits.maxImageArrayLayers >= 1);
+        CHECK(limits.maxColorAttachments >= 1 && limits.maxFragmentOutputAttachments >= 1 &&
+            limits.maxFragmentCombinedOutputResources >= 1 && limits.maxFramebufferLayers >= 1 &&
+            limits.maxFramebufferWidth >= WIDTH && limits.maxFramebufferHeight >= HEIGHT &&
+            (limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT));
+        CHECK(limits.maxViewports >= 1 && limits.maxViewportDimensions[0] >= WIDTH &&
+            limits.maxViewportDimensions[1] >= HEIGHT && limits.viewportBoundsRange[0] <= 0 &&
+            limits.viewportBoundsRange[1] >= WIDTH && limits.viewportBoundsRange[1] >= HEIGHT);
+        CHECK(limits.maxVertexInputBindings >= 1 && limits.maxVertexInputAttributes >= 1 &&
+            limits.maxVertexInputBindingStride >= 16 && limits.maxVertexOutputComponents >= 2 &&
+            limits.maxFragmentInputComponents >= 2);
+        constexpr VkFormatFeatureFlags attachment = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+        CHECK((rgba.linearTilingFeatures & attachment) == attachment);
+        VkImageFormatProperties target{};
+        OK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &target));
+        CHECK(target.maxExtent.width >= WIDTH && target.maxExtent.height >= HEIGHT &&
+            target.maxExtent.depth >= 1 && target.maxMipLevels >= 1 &&
+            target.maxArrayLayers >= 1 && (target.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+        VkFormatProperties vertex{};
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &vertex);
+        CHECK(vertex.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+    }
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueCount = 1;
@@ -3165,6 +3304,16 @@ int main(int argc, char **argv)
     const char *extensions[3] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME,
         VK_KHR_MAINTENANCE1_EXTENSION_NAME};
+    if (optimal_profile) {
+        uint32_t advertised_count = 0;
+        OK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &advertised_count, nullptr));
+        std::vector<VkExtensionProperties> advertised(advertised_count);
+        OK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &advertised_count, advertised.data()));
+        for (const char *extension : extensions)
+            CHECK(std::any_of(advertised.begin(), advertised.end(), [extension](const auto &entry) {
+                return !std::strcmp(extension, entry.extensionName);
+            }));
+    }
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
@@ -3183,6 +3332,7 @@ int main(int argc, char **argv)
         {"spatial", test_spatial}, {"limits", test_limits}, {"gating", test_gating}, {"nearest", test_nearest}, {"linear", test_linear},
         {"address", test_address}, {"filters", test_filters}, {"separate", test_separate},
         {"immutable", test_immutable}, {"update", test_update}, {"upload", test_upload},
+        {"optimal-upload", test_optimal_upload},
         {"tint", test_tint}, {"push", test_push}, {"push-immutable", test_push_immutable},
         {"texel-formats", test_texel_formats}, {"texel-families", test_texel_families},
         {"texel-views", test_texel_views},
@@ -3191,8 +3341,8 @@ int main(int argc, char **argv)
     };
     unsigned groups = 0;
     for (const auto &group : table) {
-        if (only && std::strcmp(only, group.name)) continue;
-        if (!only && group.run == test_spatial) continue;
+        if (only ? std::strcmp(only, group.name) :
+                (group.run == test_spatial || !std::strcmp(group.name, "optimal-upload"))) continue;
         group.run(scene);
         ++groups;
     }

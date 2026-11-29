@@ -227,6 +227,24 @@ static void test_texture_headers(void)
     const struct encoded own = encode(&r);
     CHECK(own.status == OSVGPU_OK);
     CHECK(own.pools.textures[128][3] == 64u >> 5);
+    struct request optimal = r;
+    optimal.alloc[TEXTURE].flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    struct encoded tiled = encode(&optimal);
+    CHECK(tiled.status == OSVGPU_OK);
+    CHECK(tiled.pools.textures[128][2] == ((uint32_t)(va >> 32) | 3u << 21));
+    CHECK(!tiled.pools.textures[128][3] && !tiled.pools.textures[128][7]);
+    optimal.alloc[TEXTURE].format = optimal.packet.sampled.textures[0].format =
+        OSVGPU_ESCAPE_FORMAT_R8_UNORM;
+#if OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED
+    tiled = encode(&optimal);
+    CHECK(tiled.status == OSVGPU_OK);
+    CHECK(tiled.pools.textures[128][0] == UINT32_C(0x7012491d));
+    CHECK(tiled.pools.textures[128][2] == ((uint32_t)(va >> 32) | 3u << 21));
+    CHECK((tiled.pools.textures[128][4] & 0xffffu) == 3);
+    optimal.alloc[TEXTURE].pitch = 32;
+#endif
+    REJECTED(optimal);
     {
         struct request bad = r;
         bad.packet.sampled.textures[0].pitch = 64; REJECTED(bad);

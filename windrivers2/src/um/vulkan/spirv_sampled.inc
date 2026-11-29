@@ -170,22 +170,32 @@ static bool resolve_sampled_image(VkImage image, VkImageViewType type, osvgpu_sp
     if ((cube || volume) && !image->owner->transfer->backend.spirv_spatial_textures) return false;
     const uint32_t planes = volume ? image->extent.depth : cube ? image->array_layers : 1u;
     const uint32_t format = sampled_dxgi_format(image->format);
-    if (!format || image->tiling != VK_IMAGE_TILING_LINEAR || image->graphics_id ||
+    if (!format || image->graphics_id ||
         image->samples != VK_SAMPLE_COUNT_1_BIT ||
         !(image->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
         !image->extent.width || !image->extent.height ||
         image->extent.width > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION ||
-        image->extent.height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION ||
-        image->row_pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
-        image->plane_pitch * planes > image->size)
+        image->extent.height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION)
         return false;
-    out.source = volume ? OSVGPU_SPIRV_TEXTURE_LINEAR_3D :
-        cube ? OSVGPU_SPIRV_TEXTURE_LINEAR_CUBE : OSVGPU_SPIRV_TEXTURE_LINEAR;
-    out.reserved = volume ? planes : 0;
     out.format = format;
     out.width = image->extent.width;
     out.height = image->extent.height;
-    out.pitch = static_cast<uint32_t>(image->row_pitch);
+    if (image->optimal_color_layout.count) {
+        if (!(optimal_image_usage(image->owner, image->format) & VK_IMAGE_USAGE_SAMPLED_BIT))
+            return false;
+        out.source = OSVGPU_SPIRV_TEXTURE_ALLOCATION;
+        out.pitch = 0;
+    } else {
+        if (image->tiling != VK_IMAGE_TILING_LINEAR ||
+            image->row_pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
+            image->row_pitch * image->extent.height > image->size)
+            return false;
+        if (image->plane_pitch * planes > image->size) return false;
+        out.source = volume ? OSVGPU_SPIRV_TEXTURE_LINEAR_3D :
+            cube ? OSVGPU_SPIRV_TEXTURE_LINEAR_CUBE : OSVGPU_SPIRV_TEXTURE_LINEAR;
+        out.reserved = volume ? planes : 0;
+        out.pitch = static_cast<uint32_t>(image->row_pitch);
+    }
     return true;
 }
 
