@@ -18,6 +18,9 @@
 #include <d3d12umddi.h>
 #endif
 #include <string.h>
+#if OSVGPU_DDI_TRACE
+#include <stdio.h>
+#endif
 #include <math.h>
 
 #include "osvgpu/escape.h"
@@ -85,8 +88,20 @@ static void osvgpu_trace_ddi(const char *message, DWORD length)
                 return;
         }
     }
-    /* Keep the legacy log available when ETW is unavailable. */
-    HANDLE file = CreateFileA("C:\\ProgramData\\osvgpu\\umd-ddi-trace.txt",
+    /* Keep the legacy log available when ETW is unavailable. If the trace
+     * directory exists, each process writes <exe>-<pid>.log there instead, so
+     * that every line has an owner (tools/logon_ddi_trace.py). */
+    char path[MAX_PATH * 2] = "C:\\ProgramData\\osvgpu\\umd-ddi-trace.txt";
+    const DWORD directory = GetFileAttributesA("C:\\ProgramData\\osvgpu\\trace");
+    if (directory != INVALID_FILE_ATTRIBUTES && (directory & FILE_ATTRIBUTE_DIRECTORY)) {
+        char exe[MAX_PATH] = "";
+        const DWORD got = GetModuleFileNameA(NULL, exe, sizeof(exe) - 1);
+        const char *name = got ? strrchr(exe, '\\') : NULL;
+        _snprintf(path, sizeof(path) - 1, "C:\\ProgramData\\osvgpu\\trace\\%s-%lu.log",
+            name ? name + 1 : "unknown", (unsigned long)GetCurrentProcessId());
+        path[sizeof(path) - 1] = '\0';
+    }
+    HANDLE file = CreateFileA(path,
         FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file != INVALID_HANDLE_VALUE) {
@@ -158,6 +173,23 @@ static void osvgpu_trace_words(const char *label, const UINT *words, UINT count)
     line[n++] = '\n';
     osvgpu_trace_ddi(line, n);
 }
+
+/* A refused CalcPrivate*Size reaches the application as E_OUTOFMEMORY with no
+ * pfnSetErrorCb, so the trace names the refusing source line. */
+static SIZE_T osvgpu_refused_size_at(const char *file, int source_line)
+{
+    char label[70];
+    const char *name = file;
+    for (; *file; ++file)
+        if (*file == '/' || *file == '\\') name = file + 1;
+    _snprintf(label, sizeof(label) - 1, "Refused size %s line", name);
+    label[sizeof(label) - 1] = '\0';
+    osvgpu_trace_status(label, (HRESULT)source_line);
+    return (SIZE_T)-1;
+}
+#define OSVGPU_REFUSED_SIZE osvgpu_refused_size_at(__FILE__, __LINE__)
+#else
+#define OSVGPU_REFUSED_SIZE ((SIZE_T)-1)
 #endif
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
@@ -1687,14 +1719,14 @@ static SIZE_T APIENTRY osvgpu_calc_dsv(D3D10DDI_HDEVICE handle,
     const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args)
 {
     return osvgpu_dsv_resource_10(osvgpu_device_from_handle(handle), args) ?
-        sizeof(osvgpu_umd_dsv) : (SIZE_T)-1;
+        sizeof(osvgpu_umd_dsv) : OSVGPU_REFUSED_SIZE;
 }
 
 static SIZE_T APIENTRY osvgpu_calc_dsv_11(D3D10DDI_HDEVICE handle,
     const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *args)
 {
     return osvgpu_dsv_resource_11(osvgpu_device_from_handle(handle), args) ?
-        sizeof(osvgpu_umd_dsv) : (SIZE_T)-1;
+        sizeof(osvgpu_umd_dsv) : OSVGPU_REFUSED_SIZE;
 }
 
 static void osvgpu_init_dsv(osvgpu_umd_device *device, osvgpu_umd_dsv *view,
@@ -1803,7 +1835,7 @@ static SIZE_T APIENTRY osvgpu_calc_srv_10_1(D3D10DDI_HDEVICE handle,
     const D3D10_1DDIARG_CREATESHADERRESOURCEVIEW *args)
 {
     D3D10DDIARG_CREATESHADERRESOURCEVIEW desc;
-    return osvgpu_translate_srv_10_1(args,&desc) ? osvgpu_calc_srv(handle,&desc) : (SIZE_T)-1;
+    return osvgpu_translate_srv_10_1(args,&desc) ? osvgpu_calc_srv(handle,&desc) : OSVGPU_REFUSED_SIZE;
 }
 
 static void APIENTRY osvgpu_create_srv_10_1(D3D10DDI_HDEVICE handle,
@@ -2382,7 +2414,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected device or args\r\n",
                          sizeof("ResourceCalc rejected device or args\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
 #if OSVGPU_DDI_TRACE
     }
     osvgpu_trace_ddi("ResourceCalc entered\r\n",
@@ -2422,22 +2454,22 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             args->MiscFlags != 0 || (args->BindFlags & ~bindings) != 0 ||
             args->pMipInfoList[0].TexelWidth == 0 ||
             args->pMipInfoList[0].TexelWidth > OSVGPU_UMD_MAX_RESOURCE_BYTES)
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         if (args->Usage == D3D10_DDI_USAGE_DYNAMIC) {
             if (args->MapFlags != D3D10_DDI_CPU_ACCESS_WRITE)
-                return (SIZE_T)-1;
+                return OSVGPU_REFUSED_SIZE;
         } else if (args->Usage == D3D10_DDI_USAGE_STAGING) {
             if (args->BindFlags != 0 || args->MapFlags == 0 ||
                 (args->MapFlags & ~(D3D10_DDI_CPU_ACCESS_READ |
                     D3D10_DDI_CPU_ACCESS_WRITE)) != 0)
-                return (SIZE_T)-1;
+                return OSVGPU_REFUSED_SIZE;
         } else if (args->Usage == D3D10_DDI_USAGE_DEFAULT ||
                    args->Usage == D3D10_DDI_USAGE_IMMUTABLE) {
             if (args->MapFlags != 0 ||
                 (args->Usage == D3D10_DDI_USAGE_IMMUTABLE &&
                  args->pInitialDataUP == NULL))
-                return (SIZE_T)-1;
-        } else return (SIZE_T)-1;
+                return OSVGPU_REFUSED_SIZE;
+        } else return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
     const BOOL cube = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE;
@@ -2445,7 +2477,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         args->Usage != D3D10_DDI_USAGE_DEFAULT || args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
         args->MapFlags || args->MiscFlags || args->pPrimaryDesc || !args->pInitialDataUP ||
         args->ArraySize != 6 || args->SampleDesc.Count != 1 || args->SampleDesc.Quality))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     const BOOL texture_1d = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D;
     if ((texture_1d && (args->Format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
                         args->SampleDesc.Count != 1)) ||
@@ -2454,7 +2486,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected dimension\r\n",
                          sizeof("ResourceCalc rejected dimension\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     }
     if (args->SampleDesc.Count == 4 && args->Format != DXGI_FORMAT_D24_UNORM_S8_UINT) {
         struct osvgpu_mip_layout layout;
@@ -2480,7 +2512,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             !args->pMipInfoList || args->pMipInfoList[0].TexelDepth != 1 ||
             osvgpu_rgba8_4x_layout_make(args->pMipInfoList[0].TexelWidth,
                 args->pMipInfoList[0].TexelHeight, &layout))
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
     if (args->Format == DXGI_FORMAT_R24G8_TYPELESS) {
@@ -2493,7 +2525,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             !args->pMipInfoList[0].TexelWidth || !args->pMipInfoList[0].TexelHeight ||
             args->pMipInfoList[0].TexelWidth > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
             args->pMipInfoList[0].TexelHeight > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
     const DXGI_FORMAT depth_format = osvgpu_depth_storage_format(args->Format);
@@ -2514,11 +2546,11 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                     args->pMipInfoList[0].TexelHeight, &level) :
                 osvgpu_depth_layout_make(depth_format, args->pMipInfoList[0].TexelWidth,
                     args->pMipInfoList[0].TexelHeight, &level)))
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
     if (osvgpu_bc_block_bytes(args->Format))
-        return osvgpu_validate_bc_resource(device, args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
+        return osvgpu_validate_bc_resource(device, args) ? sizeof(osvgpu_umd_resource) : OSVGPU_REFUSED_SIZE;
     /* BGRX uses typed, initialized 2D shader resources. UNORM may also
      * use the one-GOB mip layout; sRGB remains pitch-linear. */
     if (osvgpu_bgrx8_format(args->Format) &&
@@ -2528,7 +2560,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
          (args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB && args->MipLevels != 1) ||
          args->ArraySize != 1 || !args->pMipInfoList ||
          args->pMipInfoList[0].TexelDepth != 1 || !args->pInitialDataUP))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     if (args->Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
         const D3D10DDI_MIPINFO *mip = args->pMipInfoList;
         const D3D10_DDIARG_SUBRESOURCE_UP *initial = args->pInitialDataUP;
@@ -2540,11 +2572,11 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             args->MipLevels != 1 || args->ArraySize != 1 || !mip || mip->TexelDepth != 1 ||
             (texture_1d && mip->TexelHeight != 1) || !initial || !initial->pSysMem ||
             osvgpu_rgba32_float_pitch_layout(mip->TexelWidth, mip->TexelHeight, &pitch, &bytes))
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         const UINT row_bytes = mip->TexelWidth * OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
         if (initial->SysMemPitch < row_bytes ||
             (UINT64)(mip->TexelHeight - 1) * initial->SysMemPitch + row_bytes > SIZE_MAX)
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
     const UINT storage_format = osvgpu_rgba8_storage_format(args->Format);
@@ -2554,7 +2586,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected format\r\n",
                          sizeof("ResourceCalc rejected format\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     }
     /* A8 is a single-level texture to sample or to stage: no render target. */
     if (args->Format == DXGI_FORMAT_A8_UNORM &&
@@ -2578,17 +2610,17 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected mip array or sample\r\n",
                          sizeof("ResourceCalc rejected mip array or sample\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     }
     if (args->Format == DXGI_FORMAT_R10G10B10A2_UNORM && args->MiscFlags)
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     const BOOL rg32 = args->Format == DXGI_FORMAT_R32G32_FLOAT;
     if (rg32 && !osvgpu_rg32_float_capable(device))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     if (!cube && osvgpu_color_is_offscreen_float(args->Format) &&
         (args->MipLevels != 1 || args->MiscFlags || args->pMipInfoList[0].TexelDepth != 1 ||
          (args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MapFlags)))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     if (args->ArraySize > 1 ||
         (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1)) {
         const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
@@ -2599,17 +2631,17 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                 !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE) ||
                 args->Usage != D3D10_DDI_USAGE_DEFAULT || args->BindFlags != binds ||
                 args->MapFlags)
-                return (SIZE_T)-1;
+                return OSVGPU_REFUSED_SIZE;
         } else if (args->Usage == D3D10_DDI_USAGE_STAGING) {
             /* Typed sRGB uses the same linear allocation layout as UNORM. */
             if ((!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format) &&
                  !osvgpu_rgba8_is_srgb(args->Format)) || args->BindFlags ||
                 !args->MapFlags || (args->MapFlags & ~access))
-                return (SIZE_T)-1;
+                return OSVGPU_REFUSED_SIZE;
         } else if (!cube && ((args->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
                    args->Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
                    args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags)) {
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         }
         UINT array_bytes;
         const UINT width = args->pMipInfoList[0].TexelWidth;
@@ -2620,13 +2652,13 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                     args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
                  !osvgpu_linear_mip_layout(width, height, args->MipLevels,
                     args->ArraySize, &layout))))
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         for (UINT mip = 0; mip < layout.count; ++mip) {
             const D3D10DDI_MIPINFO *info = &args->pMipInfoList[mip];
             const struct osvgpu_mip_level *level = &layout.levels[mip];
             if (info->TexelWidth != level->width || info->TexelHeight != level->height ||
                 info->TexelDepth != 1)
-                return (SIZE_T)-1;
+                return OSVGPU_REFUSED_SIZE;
         }
         if (args->pInitialDataUP) {
             /* Subresource order is mip + array slice * mip count. */
@@ -2635,7 +2667,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                 const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[sub];
                 if (!initial->pSysMem || initial->SysMemPitch < level->width * texel_bytes ||
                     (UINT64)(level->height - 1) * initial->SysMemPitch + level->width * texel_bytes > SIZE_MAX)
-                    return (SIZE_T)-1;
+                    return OSVGPU_REFUSED_SIZE;
             }
         }
         return sizeof(osvgpu_umd_resource);
@@ -2652,14 +2684,14 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             (args->Usage == D3D10_DDI_USAGE_IMMUTABLE && !args->pInitialDataUP) ||
             osvgpu_color_mip_layout_make(storage_format, args->pMipInfoList[0].TexelWidth,
                 args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout))
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         for (UINT i=0;i<layout.count;++i) {
             if (args->pMipInfoList[i].TexelWidth != layout.levels[i].width ||
                 args->pMipInfoList[i].TexelHeight != layout.levels[i].height ||
                 args->pMipInfoList[i].TexelDepth != 1 ||
                 (args->pInitialDataUP && (!args->pInitialDataUP[i].pSysMem ||
                  args->pInitialDataUP[i].SysMemPitch < layout.levels[i].width * texel_bytes)))
-                return (SIZE_T)-1;
+                return OSVGPU_REFUSED_SIZE;
         }
         return sizeof(osvgpu_umd_resource);
     }
@@ -2670,12 +2702,12 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected usage\r\n",
                          sizeof("ResourceCalc rejected usage\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     }
     if (args->Usage == D3D10_DDI_USAGE_IMMUTABLE &&
         (args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags != 0 ||
          args->pInitialDataUP == NULL || args->pInitialDataUP[0].pSysMem == NULL))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     /* A plain RGBA8-family Texture2D can be a copy operand without views. */
     const BOOL copy_only = !args->BindFlags &&
         args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
@@ -2692,7 +2724,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected default bind flags\r\n",
                          sizeof("ResourceCalc rejected default bind flags\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     }
     /* Mandatory primaries, and the optional ones that may flip, use the
      * standard-allocation path with VidMm-owned scanout backing. Other
@@ -2705,7 +2737,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             !(args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) ||
             (args->pPrimaryDesc != NULL &&
              !(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL)))
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
     }
     if (args->pPrimaryDesc != NULL &&
         (!(args->BindFlags & D3D10_DDI_BIND_PRESENT) ||
@@ -2714,7 +2746,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
          (!(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL) &&
           args->pInitialDataUP != NULL) ||
          (args->pPrimaryDesc->Flags & (DXGI_DDI_PRIMARY_STEREO | DXGI_DDI_PRIMARY_INDIRECT))))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     if (args->Usage == D3D10_DDI_USAGE_STAGING &&
         (args->BindFlags != 0 ||
          (args->MapFlags & (D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE)) == 0 ||
@@ -2723,7 +2755,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected staging bind flags\r\n",
                          sizeof("ResourceCalc rejected staging bind flags\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     }
     if (args->pMipInfoList[0].TexelWidth == 0 ||
         args->pMipInfoList[0].TexelHeight == 0 ||
@@ -2733,12 +2765,12 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         osvgpu_trace_ddi("ResourceCalc rejected dimensions\r\n",
                          sizeof("ResourceCalc rejected dimensions\r\n") - 1);
 #endif
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     }
     if (args->pInitialDataUP != NULL &&
         (args->pInitialDataUP[0].pSysMem == NULL ||
          args->pInitialDataUP[0].SysMemPitch < args->pMipInfoList[0].TexelWidth * texel_bytes))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_ddi("ResourceCalc accepted\r\n",
                      sizeof("ResourceCalc accepted\r\n") - 1);
@@ -3309,7 +3341,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size_11(D3D10DDI_HDEVICE han
     const D3D11DDIARG_CREATERESOURCE *args)
 {
     return SUCCEEDED(osvgpu_resource_11(handle, args, NULL, (D3D10DDI_HRTRESOURCE){0})) ?
-        sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
+        sizeof(osvgpu_umd_resource) : OSVGPU_REFUSED_SIZE;
 }
 
 static void APIENTRY osvgpu_create_resource_11(D3D10DDI_HDEVICE handle,
@@ -3519,26 +3551,26 @@ static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
     osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
     osvgpu_umd_resource *resource;
     if (device == NULL || args == NULL)
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     resource = osvgpu_resource_from_handle(args->hDrvResource);
     if (resource == NULL || resource->device != device ||
         !resource->allocated || resource->usage != D3D10_DDI_USAGE_DEFAULT ||
         !osvgpu_color_texel_bytes(resource->desc.format) ||
         (resource->bind_flags & D3D10_DDI_BIND_RENDER_TARGET) == 0)
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     const UINT levels = max(1u, osvgpu_umd_mip_count(resource->desc.flags));
     UINT layers = 1;
     if (resource->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_mip_layout layout;
         if (resource->desc.format != OSVGPU_DXGI_FORMAT_RG32_FLOAT ||
             osvgpu_array_layout_from_resource(&resource->desc, &layout))
-            return (SIZE_T)-1;
+            return OSVGPU_REFUSED_SIZE;
         layers = osvgpu_umd_layer_count(resource->desc.flags);
     }
     if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         args->Tex2D.MipSlice >= levels || args->Tex2D.FirstArraySlice >= layers ||
         args->Tex2D.ArraySize != 1 || !osvgpu_color_view_compatible(resource, args->Format, TRUE))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     return sizeof(osvgpu_umd_rtv);
 }
 
@@ -4217,6 +4249,9 @@ static void APIENTRY osvgpu_check_format_support(
         (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
          format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("CheckFormatSupport answer", (HRESULT)*support);
+#endif
 }
 
 static void APIENTRY osvgpu_check_multisample(
@@ -4243,6 +4278,11 @@ static void APIENTRY osvgpu_check_multisample(
          format == DXGI_FORMAT_R8G8B8A8_UNORM ||
          format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         *quality_levels = 1;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("CheckMultisample format", (HRESULT)format);
+    osvgpu_trace_status("CheckMultisample count", (HRESULT)sample_count);
+    osvgpu_trace_status("CheckMultisample answer", (HRESULT)*quality_levels);
+#endif
 }
 
 static void APIENTRY osvgpu_check_counter_info(

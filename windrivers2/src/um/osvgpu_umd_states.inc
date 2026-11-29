@@ -42,7 +42,7 @@ static void osvgpu_trace_state_raster(const D3D10_DDI_RASTERIZER_DESC *d)
 #define OSVGPU_STATE_LIFETIME(kind,suffix,desc_type,handle_type,rt_type,tag,field) \
 static SIZE_T APIENTRY osvgpu_calc_private_##suffix##_state_size( \
     D3D10DDI_HDEVICE h,CONST desc_type *desc) \
-{ return osvgpu_device_from_handle(h) && desc ? sizeof(osvgpu_umd_##kind) : (SIZE_T)-1; } \
+{ return osvgpu_device_from_handle(h) && desc ? sizeof(osvgpu_umd_##kind) : OSVGPU_REFUSED_SIZE; } \
 static void APIENTRY osvgpu_create_##suffix##_state(D3D10DDI_HDEVICE h, \
     CONST desc_type *desc,handle_type handle,rt_type runtime) \
 { \

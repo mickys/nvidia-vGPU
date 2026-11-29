@@ -398,7 +398,7 @@ static SIZE_T APIENTRY osvgpu_calc_shader_size(D3D10DDI_HDEVICE handle,
         outputs > OSVGPU_SHADER_MAX_SIGNATURES ||
         (inputs != 0 && io->pInputSignature == NULL) ||
         (outputs != 0 && io->pOutputSignature == NULL))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     return sizeof(osvgpu_umd_shader) + count * sizeof(UINT) +
         (inputs + outputs) * sizeof(D3D10DDIARG_SIGNATURE_ENTRY);
 }
@@ -533,7 +533,7 @@ static SIZE_T APIENTRY osvgpu_calc_gs_so_10(D3D10DDI_HDEVICE handle,
 {
     if (!osvgpu_validate_so_decl_10(args, io) ||
         (args->pShaderCode[0] >> 16) != OSVGPU_SHADER_GEOMETRY)
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     return osvgpu_calc_shader_size(handle, args->pShaderCode, io);
 }
 
@@ -590,7 +590,7 @@ static __attribute__((unused)) SIZE_T APIENTRY osvgpu_calc_gs_so_11(D3D10DDI_HDE
     D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entries[OSVGPU_SO_MAX_DECLARATIONS];
     D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT legacy;
     return osvgpu_translate_so_decl_11(args, &legacy, entries) ?
-        osvgpu_calc_gs_so_10(handle, &legacy, io) : (SIZE_T)-1;
+        osvgpu_calc_gs_so_10(handle, &legacy, io) : OSVGPU_REFUSED_SIZE;
 }
 
 static __attribute__((unused)) void APIENTRY osvgpu_create_gs_so_11(D3D10DDI_HDEVICE handle,

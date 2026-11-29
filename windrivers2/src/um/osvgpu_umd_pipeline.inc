@@ -11,13 +11,13 @@ static SIZE_T APIENTRY osvgpu_calc_layout(D3D10DDI_HDEVICE handle,
     CONST D3D10DDIARG_CREATEELEMENTLAYOUT *args)
 {
     if (!osvgpu_device_from_handle(handle) || !args || args->NumElements > 32 ||
-        (args->NumElements && !args->pVertexElements)) return (SIZE_T)-1;
+        (args->NumElements && !args->pVertexElements)) return OSVGPU_REFUSED_SIZE;
     for (UINT i = 0; i < args->NumElements; ++i) {
         const D3D10DDIARG_INPUT_ELEMENT_DESC *e = &args->pVertexElements[i];
         if (e->InputSlot >= 32 || e->InputRegister >= 32 ||
             (e->InputSlotClass != D3D10_DDI_INPUT_PER_VERTEX_DATA &&
              e->InputSlotClass != D3D10_DDI_INPUT_PER_INSTANCE_DATA) ||
-            e->Format == DXGI_FORMAT_UNKNOWN) return (SIZE_T)-1;
+            e->Format == DXGI_FORMAT_UNKNOWN) return OSVGPU_REFUSED_SIZE;
     }
     return sizeof(osvgpu_umd_layout);
 }
@@ -311,26 +311,26 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a, BOOL require_array_backing)
 {
     osvgpu_umd_device *d=osvgpu_device_from_handle(h);
-    if(!d || !a)return (SIZE_T)-1;
+    if(!d || !a)return OSVGPU_REFUSED_SIZE;
     osvgpu_umd_resource *r=osvgpu_resource_from_handle(a->hDrvResource);
     if(!r || r->device!=d || !r->allocated ||
-       !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return (SIZE_T)-1;
+       !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return OSVGPU_REFUSED_SIZE;
     if (r->texture_1d)
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D &&
             osvgpu_color_view_compatible(r, a->Format, FALSE) &&
             !a->Tex1D.MostDetailedMip && a->Tex1D.MipLevels == 1 &&
             !a->Tex1D.FirstArraySlice && a->Tex1D.ArraySize == 1 ?
-            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
     if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB))
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
             osvgpu_bc1_srgb_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
                 a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
-            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
     if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3))
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
             osvgpu_bc3_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
                 a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
-            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
     if ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
         r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) {
         struct osvgpu_mip_layout layout;
@@ -342,34 +342,34 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
             !osvgpu_array_layout_from_resource(&r->desc, &layout) &&
             a->TexCube.MipLevels && a->TexCube.MostDetailedMip < layout.count &&
             a->TexCube.MipLevels <= layout.count - a->TexCube.MostDetailedMip ?
-            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
     }
     if (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY)) {
         HRESULT status = osvgpu_array_srv_status(r, a);
         return (require_array_backing ? SUCCEEDED(status) : status != E_INVALIDARG) ?
-            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
     }
     if(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER){
-        if(a->ResourceDimension!=D3D10DDIRESOURCE_BUFFER)return (SIZE_T)-1;
+        if(a->ResourceDimension!=D3D10DDIRESOURCE_BUFFER)return OSVGPU_REFUSED_SIZE;
         UINT element_bytes=osvgpu_buffer_format_bytes(a->Format);
         UINT64 end=((UINT64)a->Buffer.FirstElement+a->Buffer.NumElements)*element_bytes;
         if(!element_bytes || !a->Buffer.NumElements ||
-           end>r->desc.width || end>r->desc.allocation_bytes)return (SIZE_T)-1;
+           end>r->desc.width || end>r->desc.allocation_bytes)return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_srv);
     }
     if(a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
        !osvgpu_color_view_compatible(r,a->Format,FALSE) ||
        a->Tex2D.FirstArraySlice || a->Tex2D.ArraySize!=1)
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     UINT levels=1;
     if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
         struct osvgpu_mip_layout layout;
         if(osvgpu_mip_layout_from_resource(r->desc.format,r->desc.width,r->desc.height,
-            r->desc.pitch,r->desc.allocation_bytes,r->desc.flags,&layout))return (SIZE_T)-1;
+            r->desc.pitch,r->desc.allocation_bytes,r->desc.flags,&layout))return OSVGPU_REFUSED_SIZE;
         levels=layout.count;
-    } else if(r->desc.flags) return (SIZE_T)-1;
+    } else if(r->desc.flags) return OSVGPU_REFUSED_SIZE;
     if(!a->Tex2D.MipLevels || a->Tex2D.MostDetailedMip>=levels ||
-       a->Tex2D.MipLevels>levels-a->Tex2D.MostDetailedMip)return (SIZE_T)-1;
+       a->Tex2D.MipLevels>levels-a->Tex2D.MostDetailedMip)return OSVGPU_REFUSED_SIZE;
     return sizeof(osvgpu_umd_srv);
 }
 /* Failure-only scalar diagnostics: no callback or validation changes. */
@@ -490,7 +490,7 @@ static SIZE_T APIENTRY osvgpu_calc_srv_11(D3D10DDI_HDEVICE handle,
 {
     D3D10DDIARG_CREATESHADERRESOURCEVIEW desc;
     return osvgpu_translate_srv_11(args, &desc) ?
-        osvgpu_calc_srv_impl(handle, &desc, TRUE) : (SIZE_T)-1;
+        osvgpu_calc_srv_impl(handle, &desc, TRUE) : OSVGPU_REFUSED_SIZE;
 }
 
 static void APIENTRY osvgpu_create_srv_11(D3D10DDI_HDEVICE handle,
@@ -523,12 +523,12 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     if (!device || !args || args->ResourceDimension != D3D10DDIRESOURCE_BUFFER ||
         args->Buffer.Flags || !args->Buffer.NumElements)
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     osvgpu_umd_resource *resource = osvgpu_resource_from_handle(args->hDrvResource);
     if (!resource || resource->device != device || !resource->allocated ||
         resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
         !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS))
-        return (SIZE_T)-1;
+        return OSVGPU_REFUSED_SIZE;
     UINT element_bytes = args->Format == DXGI_FORMAT_R16_UINT ? 2u :
         args->Format == DXGI_FORMAT_R16G16_UINT ? 4u :
         (args->Format == DXGI_FORMAT_R32_UINT ||
@@ -539,7 +539,7 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
         osvgpu_buffer_format_bytes(args->Format);
     UINT64 end = ((UINT64)args->Buffer.FirstElement + args->Buffer.NumElements) * element_bytes;
     return element_bytes && end <= resource->desc.width &&
-        end <= resource->desc.allocation_bytes ? sizeof(osvgpu_umd_uav) : (SIZE_T)-1;
+        end <= resource->desc.allocation_bytes ? sizeof(osvgpu_umd_uav) : OSVGPU_REFUSED_SIZE;
 }
 
 static void APIENTRY osvgpu_create_uav_11(D3D10DDI_HDEVICE handle,

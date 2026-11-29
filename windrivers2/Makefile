@@ -44,6 +44,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	python3 tests/test_firefox_gpu_activity.py
 	python3 tests/test_wddm_release.py
 	python3 tests/test_vgpu_rounds.py
+	python3 tests/test_logon_ddi_trace.py
 	python3 tests/test_publish_nvos.py
 	python3 tests/test_wddm_adapter_bits.py
 	python3 tests/run_umd_sweep.py --check-list
