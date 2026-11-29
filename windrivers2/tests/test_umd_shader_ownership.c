@@ -716,8 +716,12 @@ int main(int argc, char **argv)
     funcs.pfnGsSetShader(handle, gs);
     UINT old_renders = renders;
     UINT old_errors = errors;
+    const UINT old_refused = device.refused_draws;
     funcs.pfnDraw(handle, 3, 0);
-    assert(renders == old_renders && errors == old_errors + 1 && last_error == D3DDDIERR_DEVICEREMOVED);
+    /* A draw the driver cannot express is dropped and counted; the device
+     * stays (card #15). */
+    assert(renders == old_renders && errors == old_errors &&
+        device.refused_draws == old_refused + 1 && device.last_error == DXGI_ERROR_UNSUPPORTED);
 #endif
 
     const void *gs_backing = shader_backing(gs);

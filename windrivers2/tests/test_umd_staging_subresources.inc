@@ -81,7 +81,21 @@ static HRESULT APIENTRY allocate_staging_mip(HANDLE handle, D3DDDICB_ALLOCATE *a
         assert(info->PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc));
         allocation->desc = *(const osvgpu_umd_resource_desc *)info->pPrivateDriverData;
         allocation->data = (BYTE *)info->pSystemMem;
-        assert(allocation->data && allocation->desc.user_address == (ULONG_PTR)allocation->data);
+        if (info->pSystemMem) {
+            assert(allocation->desc.user_address == (ULONG_PTR)allocation->data);
+        } else {
+            /* A shared surface names no memory of its creator: the miniport
+             * backs it with VidMm's section pages, which start zeroed. This
+             * replay shares only linear BGRA8. The mock is not told whether
+             * a resource is shared, so it checks the description. */
+            assert(!allocation->desc.user_address && !allocation->desc.flags &&
+                !allocation->desc.gpu_virtual_address &&
+                allocation->desc.format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                allocation->desc.allocation_bytes);
+            allocation->data = VirtualAlloc(NULL, allocation->desc.allocation_bytes,
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert(allocation->data);
+        }
     }
     info->hAllocation = ++staging_mip_count;
     return S_OK;
