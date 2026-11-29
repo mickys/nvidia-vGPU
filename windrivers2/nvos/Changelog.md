@@ -1,3 +1,7 @@
+## Vulkan · isolated compute capability, features3 bit 3 (offline)
+
+Code commit `3dd8d203`. Third-word feature bit 3 is reported only when process isolation is active and the 28-byte reply is used; the ICD adapter record reads it. Offline pass; no native row. See evidence.html#merge-f05-02c-3dd8d203.
+
 ## Vulkan · general compute launch, command 47, with Ada memory windows (signed 17524)
 
 Code commit `103af9dd`. Two merges published together, as the coordinator asked (F05-02 alone faulted once): F05-02 (code commit 22325f0f) adds a private general compute profile to the compiler and a general compute launch through WDDM command 47; F05-02b (code commit @SHORT@) places its memory windows so they do not overlap. The compute fixer's signed trial 2026.11.28.17524 on c04 (F05-02, 02b and 02c together) passed the private command-47 runner and the loader regressions with 0 host Xid lines. These are driver-internal verdicts with no Vulkan checklist row. See evidence.html#merge-f05-02b-103af9dd.
