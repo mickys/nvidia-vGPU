@@ -197,6 +197,7 @@ typedef struct osvgpu_umd_device {
     BOOL trace_present;
     BOOL gpu_color_copy;
     BOOL batched_color_copy;
+    BOOL flip_primaries;
     UINT pending_command_bytes, pending_allocations;
     osvgpu_umd_blend *blend_state;
     osvgpu_umd_depth *depth_state;
@@ -1949,6 +1950,10 @@ static HRESULT APIENTRY osvgpu_create_device(
      * through runtime locks, which stalls on the GPU twice per draw. */
     device->gpu_color_copy = TRUE;
     device->batched_color_copy = TRUE;
+    /* Set to 0 to present DXGI's optional primaries by copy again. */
+    WCHAR flip_primaries[2];
+    device->flip_primaries = !(GetEnvironmentVariableW(L"OSVGPU_FLIP_PRIMARIES",
+        flip_primaries, ARRAYSIZE(flip_primaries)) == 1 && flip_primaries[0] == L'0');
     WCHAR gpu_copy[2];
     if (GetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", gpu_copy, ARRAYSIZE(gpu_copy)) == 1) {
         device->gpu_color_copy = gpu_copy[0] == L'1' || gpu_copy[0] == L'2';
@@ -2632,8 +2637,9 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
 #endif
         return (SIZE_T)-1;
     }
-    /* Optional primaries use copy presentation; mandatory primaries use
-     * the standard-allocation path, with VidMm-owned scanout backing. */
+    /* Mandatory primaries, and the optional ones that may flip, use the
+     * standard-allocation path with VidMm-owned scanout backing. Other
+     * optional primaries are presented by copy. */
     if ((args->pPrimaryDesc != NULL || (args->BindFlags & D3D10_DDI_BIND_PRESENT)) &&
         !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format)) {
         /* A copy-presented sRGB buffer keeps its typed view and stores encoded
@@ -2719,6 +2725,25 @@ static HRESULT osvgpu_upload_through_lock(const osvgpu_umd_resource *resource,
     unlock.phAllocations = &lock.hAllocation;
     const HRESULT released = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
     return lock.pData == NULL ? E_FAIL : released;
+}
+
+/* DXGI flips to a primary the miniport describes; for others it copies each
+ * frame to such a primary. Describe the optional primaries a compositor asks
+ * for: displayable, single BGRA8 images. A shared surface keeps its section
+ * backing, and initial data needs client pages. */
+static BOOL osvgpu_optional_primary_flips(const D3D10DDIARG_CREATERESOURCE *args,
+    const osvgpu_umd_resource *resource)
+{
+    const DXGI_DDI_PRIMARY_DESC *primary = args->pPrimaryDesc;
+    return primary && (primary->Flags & DXGI_DDI_PRIMARY_OPTIONAL) &&
+        !(primary->Flags & ~(DXGI_DDI_PRIMARY_OPTIONAL | DXGI_DDI_PRIMARY_NONPREROTATED)) &&
+        (args->MiscFlags & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE) &&
+        !(args->MiscFlags & (D3D10_DDI_RESOURCE_MISC_SHARED |
+                             D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT)) &&
+        args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        args->Format == DXGI_FORMAT_B8G8R8A8_UNORM && !resource->desc.flags &&
+        args->MipLevels == 1 && args->ArraySize == 1 && args->SampleDesc.Count == 1 &&
+        !args->pInitialDataUP;
 }
 
 /* Size queries run the same layout preparation without allocating backing. */
@@ -2908,7 +2933,8 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
         resource = output;
     }
     mandatory_primary = args->pPrimaryDesc != NULL &&
-        !(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL);
+        (!(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL) ||
+         (device->flip_primaries && osvgpu_optional_primary_flips(args, resource)));
     memset(&allocate, 0, sizeof(allocate));
     memset(&allocation_info, 0, sizeof(allocation_info));
     if (mandatory_primary) {

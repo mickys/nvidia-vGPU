@@ -595,6 +595,45 @@ static void check_vidpn_timing(void)
     CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
           osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
 
+    /* DxgKrnl delivers flips through MPO3: one enabled plane reaches the same
+     * latch, without a lock, and the same allocation checks. */
+    {
+        static DXGK_PRIMARYCONTEXTDATA context;
+        static DXGK_PRIMARYCONTEXTDATA *contexts[] = {&context};
+        static DXGK_MULTIPLANE_OVERLAY_PLANE3 plane;
+        static DXGK_MULTIPLANE_OVERLAY_PLANE3 *planes[] = {&plane};
+        static DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 mpo;
+        context.hAllocation = (HANDLE)&flipped;
+        context.SegmentId = (WORD)address.PrimarySegment;
+        context.SegmentAddress.QuadPart = 0x2345000;
+        plane.InputFlags.Enabled = 1;
+        plane.ContextCount = 1;
+        plane.ppContextData = contexts;
+        plane.PlaneAttributes.SrcRect.right = plane.PlaneAttributes.DstRect.right = 800;
+        plane.PlaneAttributes.SrcRect.bottom = plane.PlaneAttributes.DstRect.bottom = 600;
+        mpo.PlaneCount = 1;
+        mpo.ppPlanes = planes;
+        const unsigned before_mpo = lock_acquires;
+        const LONG arms_before = adapter.flip_arm_count;
+        CHECK(osvgpu_wddm_set_source_address_mpo3(&adapter, &mpo) == STATUS_SUCCESS);
+        CHECK(lock_acquires == before_mpo && adapter.flip_arm_count == arms_before + 1);
+        CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary);
+        CHECK(osvgpu_wddm_flip_latch_vblank(&adapter.flip_latch, &adapter.primary_binding));
+        CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &flipped &&
+              osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x2345000);
+        context.SegmentId++;
+        CHECK(osvgpu_wddm_set_source_address_mpo3(&adapter, &mpo) == STATUS_INVALID_PARAMETER);
+        CHECK(!osvgpu_wddm_flip_latch_vblank(&adapter.flip_latch, &adapter.primary_binding));
+        context.SegmentId--;
+        context.hAllocation = (HANDLE)&primary;
+        context.SegmentAddress.QuadPart = 0x1234000;
+        plane.InputFlags.FlipImmediate = 1;
+        CHECK(osvgpu_wddm_set_source_address_mpo3(&adapter, &mpo) == STATUS_SUCCESS);
+        CHECK(lock_acquires == before_mpo);
+        CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
+              osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
+    }
+
     signal->TotalSize.cy++;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
     CHECK(!vidpn_refs && arms == 1 && !cancels && period == 165792);

@@ -829,6 +829,7 @@ static void test_event_query(void)
     osvgpu_destroy_query(handle, query);
 }
 
+static BOOL last_present_primary, expect_section_backed_present;
 static HRESULT APIENTRY allocate_present_test(HANDLE handle,D3DDDICB_ALLOCATE *args)
 {
     (void)handle;assert(args->NumAllocations==1);
@@ -840,9 +841,45 @@ static HRESULT APIENTRY allocate_present_test(HANDLE handle,D3DDDICB_ALLOCATE *a
         assert(desc->magic==OSVGPU_WDDM_PRIMARY_MAGIC && desc->width==32 && desc->height==32);
         assert(desc->pitch>=128 && desc->allocation_bytes>=desc->pitch*32);
         assert(desc->format==DXGI_FORMAT_B8G8R8A8_UNORM);
-    }else assert(info->pSystemMem);
+    }else assert(info->pSystemMem || expect_section_backed_present);
+    last_present_primary=info->Flags.Primary;
     if(fail_present_allocation)return E_OUTOFMEMORY;
     args->pAllocationInfo2[0].hAllocation=888;return S_OK;
+}
+/* A displayable optional primary is allocated like the mandatory one, so DXGI
+ * may flip to it. Every other shape stays on copy presentation. */
+static void test_flippable_optional_primary(osvgpu_umd_device *device,D3D10DDI_HDEVICE h,
+    D3D10DDIARG_CREATERESOURCE *args,DXGI_DDI_PRIMARY_DESC *primary)
+{
+    const D3D10DDIARG_CREATERESOURCE saved=*args;
+    D3D10DDI_HRTRESOURCE runtime={0};
+    static BYTE texels[32*128];
+    const D3D10_DDIARG_SUBRESOURCE_UP data={texels,128,sizeof(texels)};
+    enum { flips, switched_off, not_displayable, shared, discard, srgb, with_data, cases };
+    for(unsigned variant=0;variant<cases;variant++){
+        *args=saved;device->flip_primaries=variant!=switched_off;
+        args->MiscFlags=D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE;
+        if(variant==not_displayable)args->MiscFlags=0;
+        if(variant==shared)args->MiscFlags|=D3D10_DDI_RESOURCE_MISC_SHARED;
+        if(variant==discard)args->MiscFlags|=D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT;
+        if(variant==srgb)args->Format=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        if(variant==with_data)args->pInitialDataUP=&data;
+        primary->Flags=DXGI_DDI_PRIMARY_OPTIONAL;primary->DriverFlags=0;
+        expect_section_backed_present=variant==shared;
+        osvgpu_umd_resource resource={0};D3D10DDI_HRESOURCE rh={&resource};
+        last_present_primary=FALSE;device->last_error=S_OK;
+        osvgpu_create_resource(h,args,rh,runtime);
+        assert(resource.allocated && resource.allocation==888);
+        const BOOL no_scanout=
+            !!(primary->DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT);
+        if(variant==flips)
+            assert(last_present_primary && !no_scanout && !resource.pixels);
+        else
+            assert(!last_present_primary && no_scanout);
+        if(resource.pixels)assert(VirtualFree(resource.pixels,0,MEM_RELEASE));
+    }
+    expect_section_backed_present=FALSE;device->flip_primaries=FALSE;
+    *args=saved;primary->Flags=0;primary->DriverFlags=0;
 }
 static void test_present_resource(void)
 {
@@ -879,6 +916,7 @@ static void test_present_resource(void)
     osvgpu_create_resource(h,&args,rh,runtime);
     assert(resource.allocated && resource.allocation==888 && !resource.pixels);
     assert(!(primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT));
+    test_flippable_optional_primary(&device,h,&args,&primary);
     args.pPrimaryDesc=NULL;args.Usage=D3D10_DDI_USAGE_IMMUTABLE;
     args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
     assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);

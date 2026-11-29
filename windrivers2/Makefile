@@ -319,7 +319,8 @@ $(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc sr
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) -O2 -c -o $(BUILD)/test_wddm_mpo.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
-	  $(BUILD)/test_wddm_mpo.obj $(WIN_KERNEL32_IMPORT)
+	  $(BUILD)/test_wddm_mpo.obj $(WIN_KERNEL32_IMPORT) \
+	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
 # Exercise the stop DDIs with WDK declarations and mocked kernel services.
 .PHONY: test-wddm-stop

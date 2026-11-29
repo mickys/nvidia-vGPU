@@ -7,6 +7,18 @@ typedef struct {
     osvgpu_wddm_primary_binding primary_binding;
     osvgpu_wddm_flip_latch flip_latch;
 } osvgpu_wddm_adapter;
+/* Stand-in for the source-address path; test_wddm_stop.c runs the real one. */
+static DXGKARG_SETVIDPNSOURCEADDRESS bound;
+static unsigned bind_calls;
+static NTSTATUS bind_status;
+static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
+    IN_CONST_HANDLE adapter_handle, IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS args)
+{
+    (void)adapter_handle;
+    bound = *args;
+    ++bind_calls;
+    return bind_status;
+}
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 #define CHECK(x) do { if (!(x)) ExitProcess(__LINE__); } while (0)
@@ -58,6 +70,59 @@ void mainCRTStartup(void)
     args.InputFlags.RetryAtLowerIrql = 1;
     CHECK(callback(&adapter, &args) == STATUS_SUCCESS);
     CHECK(osvgpu_wddm_mpo3_disables == 2);
+
+    /* An enabled plane zero is a flip: its allocation, segment and address go
+     * to the source-address path as a next-vsync or immediate MMIO flip. */
+    DXGK_PRIMARYCONTEXTDATA context = {0};
+    DXGK_PRIMARYCONTEXTDATA *contexts[] = {&context};
+    context.hAllocation = (HANDLE)0xc000;
+    context.SegmentId = 1;
+    context.SegmentAddress.QuadPart = 0xc03ca000;
+    args.InputFlags.Value = 0;
+    RtlZeroMemory(&plane, sizeof(plane));
+    plane.InputFlags.Enabled = 1;
+    plane.ContextCount = 1;
+    plane.ppContextData = contexts;
+    plane.PlaneAttributes.SrcRect.right = plane.PlaneAttributes.DstRect.right = 800;
+    plane.PlaneAttributes.SrcRect.bottom = plane.PlaneAttributes.DstRect.bottom = 600;
+    plane.OutputFlags.Value = args.OutputFlags.Value = 0xffffffff;
+    bind_calls = 0;
+    CHECK(callback(&adapter, &args) == STATUS_SUCCESS && bind_calls == 1);
+    CHECK(bound.hAllocation == (HANDLE)0xc000 && bound.PrimarySegment == 1 &&
+          bound.PrimaryAddress.QuadPart == 0xc03ca000 && bound.VidPnSourceId == 0);
+    CHECK(bound.ContextCount == 1 && bound.Flags.FlipOnNextVSync &&
+          !bound.Flags.FlipImmediate && !bound.Flags.ModeChange);
+    CHECK(args.OutputFlags.Value == 0 && plane.OutputFlags.Value == 0);
+    plane.InputFlags.FlipImmediate = 1;
+    CHECK(callback(&adapter, &args) == STATUS_SUCCESS && bind_calls == 2);
+    CHECK(bound.Flags.FlipImmediate && !bound.Flags.FlipOnNextVSync);
+    plane.InputFlags.FlipImmediate = 0;
+
+    /* A refusal from that path is the callback's result and is counted. */
+    const LONG rejected = osvgpu_wddm_mpo3_enabled_rejections;
+    bind_status = STATUS_NOT_SUPPORTED;
+    plane.OutputFlags.Value = args.OutputFlags.Value = 0xffffffff;
+    CHECK(callback(&adapter, &args) == STATUS_NOT_SUPPORTED && bind_calls == 3);
+    CHECK(args.OutputFlags.Value == 0xffffffff && plane.OutputFlags.Value == 0xffffffff);
+    CHECK(osvgpu_wddm_mpo3_enabled_rejections == rejected + 1);
+    bind_status = STATUS_SUCCESS;
+
+    /* Incomplete, scaled, cropped or non-zero-layer planes are not passed on. */
+#define REFUSED() CHECK(callback(&adapter, &args) == STATUS_INVALID_PARAMETER && bind_calls == 3)
+    plane.ContextCount = 0; REFUSED(); plane.ContextCount = 1;
+    plane.ppContextData = NULL; REFUSED(); plane.ppContextData = contexts;
+    contexts[0] = NULL; REFUSED(); contexts[0] = &context;
+    context.hAllocation = NULL; REFUSED(); context.hAllocation = (HANDLE)0xc000;
+    plane.PlaneAttributes.DstRect.right = 400; REFUSED();
+    plane.PlaneAttributes.DstRect.right = 800;
+    plane.PlaneAttributes.SrcRect.left = 1; REFUSED();
+    plane.PlaneAttributes.SrcRect.left = 0;
+    plane.LayerIndex = 1; REFUSED(); plane.LayerIndex = 0;
+#undef REFUSED
+    CHECK(osvgpu_wddm_mpo3_enabled_rejections == rejected + 8);
+    CHECK(osvgpu_wddm_mpo3_disables == 2);
+    args.InputFlags.Value = 0;
+    RtlZeroMemory(&plane, sizeof(plane));
 
     /* Flip latch: a next-vsync flip is scanned only from the vblank. */
     osvgpu_wddm_flip_latch latch = {0};

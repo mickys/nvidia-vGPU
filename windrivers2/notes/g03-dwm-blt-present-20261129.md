@@ -9,6 +9,10 @@
 - **Making them scan-out capable is not done.** An opt-in trial stopped the blits, but it was never checked for
   correct pixels, and the host went down while it was running. Nothing from that trial is in this change.
 
+**Correction (card #41):** the opt-in trial below did not make DWM flip. The miniport refused every flip, so DWM
+stalled on its first one, which is why it stopped blitting. The events with id 259 were that flip, resubmitted at
+each vblank (about 56 a second). See `g03-dwm-flip-20261129.md`.
+
 Round r0006, base b0003, slot c03. Signed trial 2026.11.29.5307 = main `b70f0688` built with `OSVGPU_DDI_TRACE=1`,
 Code 0, `dwm.exe` on the OSVGPU UMD.
 
