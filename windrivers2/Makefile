@@ -1738,6 +1738,8 @@ $(BUILD)/test_gl_texgen_pixels.exe: tests/test_gl_texgen_pixels.cpp src/um/osvgp
 
 # Independent test rules avoid parallel additions at the same Makefile location.
 -include $(sort $(wildcard tests/gl_rules/*.mk))
+# The same for native test targets: one file each in mk/tests/ (see its README).
+-include $(sort $(wildcard mk/tests/*.mk))
 
 # Private loader-dispatch control; never installed as a driver.
 $(BUILD)/vulkan-transfer-control-icd.dll: tests/vulkan_transfer_control_icd.cpp Makefile
