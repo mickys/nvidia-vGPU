@@ -1,3 +1,7 @@
+## Vulkan · VK_KHR_image_format_list native for non-mutable images (c01)
+
+Code commit `dc68a664`. The ICD lists VK_KHR_image_format_list and accepts VkImageFormatListCreateInfo on images. Independent review approved a native pass for non-mutable images only on signed trial driver 2026.11.28.11037 on round child c01 (5,643 checks). The extension rises from unassessed to native pass with that scope. See evidence.html#vulkan-image-format-list-native-dc68a664.
+
 ## Vulkan · global priority EXT/KHR and priority query native (c01)
 
 Code commit `55bc922a`. The ICD implements VK_EXT_global_priority, VK_KHR_global_priority and VK_EXT_global_priority_query (src/um/vulkan/global_priority.inc): LOW and MEDIUM queue priorities are granted, HIGH and REALTIME refused with VK_ERROR_NOT_PERMITTED_KHR, and the queue family reports exactly those two. Independent review approved native passes on signed trial driver 2026.11.28.11038 on round child c01. The three extensions rise from unassessed to native pass; no host-scheduling effect is claimed. See evidence.html#vulkan-global-priority-native-55bc922a.
