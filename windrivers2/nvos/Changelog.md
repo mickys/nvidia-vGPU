@@ -1,3 +1,7 @@
+## Vulkan · host event commands native (c02)
+
+Code commit `32105a96`. The events runner gains an events-only installed mode that runs only the host and command event sections through the loader's installed driver, with counts that hold only those sections. Independent review approved native passes for the five host event commands on signed trial driver 2026.11.28.12025 on round child c02 (two runs, 10 commands, 0 failures). The five rows rise from blocked (no graphics or compute queue on the released driver) to native pass on the trial driver. See evidence.html#vulkan-host-events-native-32105a96.
+
 ## Vulkan · push descriptors re-qualified with limit gates (c02)
 
 Code commit `ee9bf557`. The installed descriptor runner now holds every reported limit it uses: live allocations against maxMemoryAllocationCount, image mip and layer limits, maxFramebufferLayers, viewportBoundsRange and the compute module's LocalSize against the work-group limits. Independent review approved the re-qualification of the push-descriptor scenes on signed trial driver 2026.11.28.12026 on round child c02. Test change only; both push-descriptor rows keep their native scope. See evidence.html#vulkan-push-descriptors-requalified-ee9bf557.
