@@ -101,8 +101,9 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto *b = info.pColorBlendState;
     const bool raster = gates.raster;
     // create_spirv_pipeline judges the subpass against the render pass.
+    // Shader admission excludes tessellation stages, so the tessellation
+    // state is ignored even when the application supplies a pointer.
     if (!skip_create_info_chain(info.pNext) || info.subpass >= osvgpu_max_graphics_subpasses ||
-        info.pTessellationState ||
         !v || !skip_create_info_chain(v->pNext) || v->flags || v->vertexBindingDescriptionCount != 1 ||
         v->vertexAttributeDescriptionCount != 1 || !i || !skip_create_info_chain(i->pNext) || i->flags ||
         !r || !skip_create_info_chain(r->pNext) || r->flags || r->depthClampEnable)
