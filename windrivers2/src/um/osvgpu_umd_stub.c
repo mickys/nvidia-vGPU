@@ -1936,6 +1936,13 @@ static HRESULT APIENTRY osvgpu_create_device(
         trace_present, ARRAYSIZE(trace_present)) == 1 && trace_present[0] == L'1';
     if (device->trace_present)
         InitOnceExecuteOnce(&osvgpu_present_trace_once, osvgpu_register_present_trace, NULL, NULL);
+    /* A depth draw into a linear colour target (a swap-chain buffer or DWM
+     * primary) renders to a tiled backing. By default the 2D engine fills it
+     * and writes it back inside the draw's own GPU submission. For this
+     * variable, 1 submits each GPU copy separately and 0 copies on the CPU
+     * through runtime locks, which stalls on the GPU twice per draw. */
+    device->gpu_color_copy = TRUE;
+    device->batched_color_copy = TRUE;
     WCHAR gpu_copy[2];
     if (GetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", gpu_copy, ARRAYSIZE(gpu_copy)) == 1) {
         device->gpu_color_copy = gpu_copy[0] == L'1' || gpu_copy[0] == L'2';

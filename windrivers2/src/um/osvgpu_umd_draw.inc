@@ -754,11 +754,13 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
             status = osvgpu_get_tiled_render_backing(target, target_mip, &backing);
             if (FAILED(status)) return status;
         }
-        batch_backing = !mip_backing && device->batched_color_copy &&
+        /* The miniport refuses batching for geometry draws, and the linear
+         * target needs one more allocation slot. Both use the separate copies. */
+        batch_backing = !mip_backing && !gs && device->batched_color_copy &&
             OSVGPU_ESCAPE_FORMAT_IS_RGBA8(target->desc.format) &&
-            target->usage == D3D10_DDI_USAGE_DEFAULT;
+            target->usage == D3D10_DDI_USAGE_DEFAULT &&
+            references < OSVGPU_DRAW_MAX_ALLOCATIONS;
         if (batch_backing) {
-            if (references == OSVGPU_DRAW_MAX_ALLOCATIONS) return OSVGPU_DRAW_REJECTION();
             resources[references++] = target;
             command.flags |= OSVGPU_DRAW_BATCHED_BACKING;
         } else {

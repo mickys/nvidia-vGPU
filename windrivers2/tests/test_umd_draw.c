@@ -1495,6 +1495,28 @@ static HRESULT APIENTRY unexpected_shared_render(HANDLE handle, D3DDDICB_RENDER 
     return E_FAIL;
 }
 
+/* A new device batches the tiled-backing copies of linear depth targets into
+ * the draw. OSVGPU_GPU_COLOR_COPY still selects the other copy paths. */
+static void test_color_copy_default(PFND3D10DDI_CREATEDEVICE create_device,
+    D3D10DDI_HADAPTER adapter, D3D10DDIARG_CREATEDEVICE args)
+{
+    static const struct { const WCHAR *value; BOOL gpu, batched; } cases[] = {
+        {NULL, TRUE, TRUE}, {L"0", FALSE, FALSE}, {L"1", TRUE, FALSE},
+        {L"2", TRUE, TRUE},
+    };
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        (void)SetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", cases[i].value);
+        assert(create_device(adapter, &args) == S_OK);
+        const osvgpu_umd_device *device = args.hDrvDevice.pDrvPrivate;
+        assert(device->gpu_color_copy == cases[i].gpu);
+        assert(device->batched_color_copy == cases[i].batched);
+        args.pDeviceFuncs->pfnDestroyDevice(args.hDrvDevice);
+    }
+    assert(SetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", NULL) ||
+           GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    puts("UMD color copy: batched backing by default, 0/1/2 overrides pass");
+}
+
 static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
     PFND3D10DDI_OPENADAPTER open_adapter, BOOL legacy)
 {
@@ -1527,6 +1549,12 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
             .hDrvDevice = handles[i], .pKTCallbacks = &callbacks, .pDeviceFuncs = &funcs[i],
             .pUMCallbacks = &core,
         };
+        static BOOL color_copy_checked;
+        if (!color_copy_checked) {
+            test_color_copy_default(adapter_funcs.pfnCreateDevice, adapter.hAdapter,
+                create_device);
+            color_copy_checked = TRUE;
+        }
         assert(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &create_device) == S_OK);
     }
     osvgpu_umd_resource resources[2];
