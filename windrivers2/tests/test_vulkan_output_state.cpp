@@ -2522,7 +2522,12 @@ static const uint32_t unsigned_source[] = {40000, 43000, 50000, 60000};
 static const int32_t signed_32_source[] = {-800000000, -1000000000, 1000000000, 2000000000};
 static const uint32_t unsigned_32_source[] = {4000000000u, 3000000000u, 500000000u, 600000000u};
 
-static void optimal_typed_suite(bool enabled, bool wide)
+static const int32_t signed_small_source[] = {-91, -101, 33, 110};
+static const uint32_t unsigned_small_source[] = {199, 91, 50, 2};
+static constexpr double normalized_source[] = {0.5, 0.75, 0.125, 0.5};
+static constexpr double normalized_clear[] = {0.25, 0.375, 0.625, 0.0};
+
+static void optimal_typed_suite(bool enabled, bool wide, bool packed = false)
 {
     const auto format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
         gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
@@ -2532,7 +2537,7 @@ static void optimal_typed_suite(bool enabled, bool wide)
         gipa(instance, "vkGetPhysicalDeviceImageFormatProperties2KHR"));
     NEED(format_properties && image_properties && image_properties2);
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    enum numeric { floating, unsigned_int, signed_int };
+    enum numeric { floating, unsigned_int, signed_int, unorm };
     struct target_case { VkFormat format; numeric type; unsigned channels; uint32_t hardware; };
     const target_case narrow[] = {
         {VK_FORMAT_R16_SFLOAT, floating, 1, 0xf2}, {VK_FORMAT_R16_UINT, unsigned_int, 1, 0xf1},
@@ -2552,7 +2557,22 @@ static void optimal_typed_suite(bool enabled, bool wide)
         {VK_FORMAT_R32G32B32A32_UINT, unsigned_int, 4, 0xc2},
         {VK_FORMAT_R32G32B32A32_SINT, signed_int, 4, 0xc1},
     };
-    const auto &targets = wide ? wide_formats : narrow;
+    const target_case packed_formats[] = {
+        {VK_FORMAT_R5G6B5_UNORM_PACK16, unorm, 3, 0xe8},
+        {VK_FORMAT_A1R5G5B5_UNORM_PACK16, unorm, 4, 0xe9},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, unorm, 4, 0xd1},
+        {VK_FORMAT_A2B10G10R10_UINT_PACK32, unsigned_int, 4, 0xd2},
+        {VK_FORMAT_R8_UNORM, unorm, 1, 0xf3}, {VK_FORMAT_R8_UINT, unsigned_int, 1, 0xf6},
+        {VK_FORMAT_R8_SINT, signed_int, 1, 0xf5},
+        {VK_FORMAT_R8G8_UNORM, unorm, 2, 0xea}, {VK_FORMAT_R8G8_UINT, unsigned_int, 2, 0xed},
+        {VK_FORMAT_R8G8_SINT, signed_int, 2, 0xec},
+        {VK_FORMAT_R8G8B8A8_UINT, unsigned_int, 4, 0xd9},
+        {VK_FORMAT_R8G8B8A8_SINT, signed_int, 4, 0xd8},
+        {VK_FORMAT_A8B8G8R8_UINT_PACK32, unsigned_int, 4, 0xd9},
+        {VK_FORMAT_A8B8G8R8_SINT_PACK32, signed_int, 4, 0xd8},
+    };
+    const target_case *targets = packed ? packed_formats : wide ? wide_formats : narrow;
+    const size_t count = packed ? ARRAYSIZE(packed_formats) : ARRAYSIZE(narrow);
     const unsigned component_bytes = wide ? 4 : 2;
     if (enabled) {
         device_request request{};
@@ -2570,14 +2590,16 @@ static void optimal_typed_suite(bool enabled, bool wide)
         }
     }
 #endif
-    for (const auto &target : targets) {
-        const std::string name = (wide ? "optimal-32bit-" : "optimal-16bit-") + std::to_string(target.format);
+    for (size_t row = 0; row < count; ++row) {
+        const auto &target = targets[row];
+        const std::string name = (packed ? "optimal-packed-" : wide ? "optimal-32bit-" : "optimal-16bit-") +
+            std::to_string(target.format);
         current_case = name.c_str();
         VkFormatProperties features{};
         format_properties(physical, target.format, &features);
         constexpr VkFormatFeatureFlags attachment = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
         constexpr VkFormatFeatureFlags blend = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
-        const bool fp = target.type == floating;
+        const bool fp = target.type == floating || target.type == unorm;
         const bool blending_supported = fp && !wide;
         CHECK((features.optimalTilingFeatures & (attachment | blend)) ==
             (enabled ? attachment | (blending_supported ? blend : 0u) : 0u));
@@ -2600,26 +2622,29 @@ static void optimal_typed_suite(bool enabled, bool wide)
             limits.maxExtent.height == v2.maxExtent.height && limits.maxExtent.depth == v2.maxExtent.depth &&
             limits.maxMipLevels == v2.maxMipLevels && limits.maxArrayLayers == v2.maxArrayLayers &&
             limits.sampleCounts == v2.sampleCounts && limits.maxResourceSize == v2.maxResourceSize);
-        create_resources(target.format, info.tiling, limits.maxResourceSize, target.channels * component_bytes);
+        unsigned texel_bytes = target.channels * (packed ? 1 : component_bytes);
+        if (target.hardware == 0xe8 || target.hardware == 0xe9) texel_bytes = 2;
+        create_resources(target.format, info.tiling, limits.maxResourceSize, texel_bytes);
         void *mapped = nullptr;
         NEED(p_vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
         constexpr float triangle[][4] = {{-1, -1, 0.5f, 1}, {3, -1, 0.5f, 1}, {-1, 3, 0.5f, 1}};
         std::memcpy(mapped, triangle, sizeof(triangle));
         p_vkUnmapMemory(device, vertex_memory);
-        constant_shader = load_shader(fp ? "target-float.spv" :
-            target.type == unsigned_int ? (wide ? "target-uint32.spv" : "target-uint.spv") :
-            (wide ? "target-sint32.spv" : "target-sint.spv"));
+        constant_shader = load_shader(fp ? (packed ? "target-norm.spv" : "target-float.spv") :
+            target.type == unsigned_int ?
+                (packed ? "target-uint8.spv" : wide ? "target-uint32.spv" : "target-uint.spv") :
+                (packed ? "target-sint8.spv" : wide ? "target-sint32.spv" : "target-sint.spv"));
         VkClearValue clear{};
         [[maybe_unused]] uint32_t clear_bits[4]{};
         for (unsigned i = 0; i < 4; ++i) {
             if (fp) {
-                clear.color.float32[i] = 0.25f;
+                clear.color.float32[i] = packed ? static_cast<float>(normalized_clear[i]) : 0.25f;
                 clear_bits[i] = wide ? 0x3e800000u : 0x3400u;
             } else if (target.type == unsigned_int) {
-                clear.color.uint32[i] = 500 + 77 * i;
+                clear.color.uint32[i] = packed ? (i == 3 ? 1 : 5 + 7 * i) : 500 + 77 * i;
                 clear_bits[i] = clear.color.uint32[i];
             } else {
-                clear.color.int32[i] = -700 + 85 * int(i);
+                clear.color.int32[i] = packed ? -70 + 8 * int(i) : -700 + 85 * int(i);
                 clear_bits[i] = static_cast<uint32_t>(clear.color.int32[i]);
             }
         }
@@ -2657,25 +2682,67 @@ static void optimal_typed_suite(bool enabled, bool wide)
             }
 #else
             uint32_t model[4]{};
-            for (unsigned c = 0; c < target.channels; ++c) {
-                if (!mode) model[c] = clear_bits[c];
-                else if (fp) model[c] = wide ? 0x3f000000u : mode == 2 && c < 3 ? 0x3600u : 0x3800u;
-                else if (target.type == signed_int)
-                    model[c] = static_cast<uint32_t>(wide ? signed_32_source[c] : signed_source[c]);
-                else model[c] = wide ? unsigned_32_source[c] : unsigned_source[c];
-                if (!wide) model[c] &= 0xffffu;
+            if (packed) {
+                unsigned bits[4] = {8, 8, 8, 8}, shift[4] = {0, 8, 16, 24};
+                if (target.hardware == 0xe8) {
+                    bits[0] = 5; bits[1] = 6; bits[2] = 5;
+                    shift[0] = 11; shift[1] = 5; shift[2] = 0;
+                } else if (target.hardware == 0xe9) {
+                    bits[0] = bits[1] = bits[2] = 5; bits[3] = 1;
+                    shift[0] = 10; shift[1] = 5; shift[2] = 0; shift[3] = 15;
+                } else if (target.hardware == 0xd1 || target.hardware == 0xd2) {
+                    bits[0] = bits[1] = bits[2] = 10; bits[3] = 2;
+                    shift[0] = 0; shift[1] = 10; shift[2] = 20; shift[3] = 30;
+                }
+                for (unsigned c = 0; c < target.channels; ++c) {
+                    const unsigned mask = (1u << bits[c]) - 1;
+                    if (fp) {
+                        const double stored_clear = std::round(normalized_clear[c] * mask) / mask;
+                        const double value = mode == 0 ? normalized_clear[c] :
+                            mode == 1 || c == 3 ? normalized_source[c] :
+                            (normalized_source[c] + stored_clear) / 2;
+                        model[c] = static_cast<uint32_t>(std::round(value * mask));
+                    } else {
+                        const uint32_t source = target.type == signed_int ?
+                            static_cast<uint32_t>(signed_small_source[c]) : unsigned_small_source[c];
+                        model[c] = (mode ? source : clear_bits[c]) & mask;
+                    }
+                }
+                bool match = true;
+                for (unsigned i = 0; i < extent * extent && match; ++i) {
+                    uint32_t texel = 0;
+                    std::memcpy(&texel, pixels + i * texel_bytes, texel_bytes);
+                    for (unsigned c = 0; c < target.channels; ++c) {
+                        const uint32_t actual = (texel >> shift[c]) & ((1u << bits[c]) - 1);
+                        if (std::abs(int(actual) - int(model[c])) <= (fp && (bits[c] > 1 || mode) ? 1 : 0)) continue;
+                        std::printf("mismatch %s mode=%u pixel=%u channel=%u got=%x expected=%x\n",
+                            name.c_str(), mode, i, c, actual, model[c]);
+                        match = false;
+                        break;
+                    }
+                }
+                CHECK(match);
+            } else {
+                for (unsigned c = 0; c < target.channels; ++c) {
+                    if (!mode) model[c] = clear_bits[c];
+                    else if (fp) model[c] = wide ? 0x3f000000u : mode == 2 && c < 3 ? 0x3600u : 0x3800u;
+                    else if (target.type == signed_int)
+                        model[c] = static_cast<uint32_t>(wide ? signed_32_source[c] : signed_source[c]);
+                    else model[c] = wide ? unsigned_32_source[c] : unsigned_source[c];
+                    if (!wide) model[c] &= 0xffffu;
+                }
+                bool match = true;
+                for (unsigned i = 0; i < extent * extent * target.channels; ++i) {
+                    uint32_t actual = 0;
+                    std::memcpy(&actual, pixels + i * component_bytes, component_bytes);
+                    if (actual == model[i % target.channels]) continue;
+                    std::printf("mismatch %s mode=%u component=%u got=%04x expected=%04x\n",
+                        name.c_str(), mode, i, actual, model[i % target.channels]);
+                    match = false;
+                    break;
+                }
+                CHECK(match);
             }
-            bool match = true;
-            for (unsigned i = 0; i < extent * extent * target.channels; ++i) {
-                uint32_t actual = 0;
-                std::memcpy(&actual, pixels + i * component_bytes, component_bytes);
-                if (actual == model[i % target.channels]) continue;
-                std::printf("mismatch %s mode=%u component=%u got=%04x expected=%04x\n",
-                    name.c_str(), mode, i, actual, model[i % target.channels]);
-                match = false;
-                break;
-            }
-            CHECK(match);
 #endif
             std::printf("OPTIMAL_TARGET %s %s\n", name.c_str(),
                 mode == 0 ? "clear" : mode == 1 ? "opaque" : "blend");
@@ -2697,18 +2764,22 @@ int main(int argc, char **argv)
     const bool typed_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-16bit");
     const bool wide = argc >= 2 && !std::strcmp(argv[1], "optimal-32bit");
     const bool wide_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-32bit");
-    if (optimal || optimal_absent || typed || typed_absent || wide || wide_absent) {
+    const bool packed = argc >= 2 && !std::strcmp(argv[1], "optimal-packed");
+    const bool packed_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-packed");
+    if (optimal || optimal_absent || typed || typed_absent || wide || wide_absent || packed || packed_absent) {
 #ifdef OSVGPU_WDDM_FIXTURE
         fake::raster_bit = fake::output_bit = fake::optimal_target_profile = true;
-        fake::optimal_target_bit = optimal || typed || typed_absent || wide || wide_absent;
-        fake::optimal_target_16bit = typed || wide || wide_absent;
-        fake::optimal_target_32bit = wide;
+        fake::optimal_target_bit = optimal || typed || typed_absent || wide || wide_absent || packed || packed_absent;
+        fake::optimal_target_16bit = typed || wide || wide_absent || packed || packed_absent;
+        fake::optimal_target_32bit = wide || packed || packed_absent;
+        fake::optimal_target_packed = packed;
         create_instance(nullptr, nullptr);
 #else
         if (argc != 4) return 2;
         create_instance(argv[2], argv[3]);
 #endif
-        if (wide || wide_absent) optimal_typed_suite(wide, true);
+        if (packed || packed_absent) optimal_typed_suite(packed, false, true);
+        else if (wide || wide_absent) optimal_typed_suite(wide, true);
         else if (typed || typed_absent) optimal_typed_suite(typed, false);
         else optimal_rgba8_suite(optimal);
         p_vkDestroyInstance(instance, nullptr);

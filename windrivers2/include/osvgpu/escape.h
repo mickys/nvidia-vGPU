@@ -139,10 +139,45 @@ static inline osvgpu_typed_color_target osvgpu_color_target_32bit(uint32_t forma
     }
 }
 
+/* Vulkan packed and narrow targets, separate from the D3D surface IDs. */
+#define OSVGPU_STORAGE_FORMAT_RGB565_UNORM_TARGET 0x201e8u
+#define OSVGPU_STORAGE_FORMAT_A1RGB555_UNORM_TARGET 0x201e9u
+#define OSVGPU_STORAGE_FORMAT_RGB10A2_UNORM_TARGET 0x201d1u
+#define OSVGPU_STORAGE_FORMAT_RGB10A2_UINT_TARGET 0x201d2u
+#define OSVGPU_STORAGE_FORMAT_R8_UNORM_TARGET 0x201f3u
+#define OSVGPU_STORAGE_FORMAT_R8_UINT_TARGET 0x201f6u
+#define OSVGPU_STORAGE_FORMAT_R8_SINT_TARGET 0x201f5u
+#define OSVGPU_STORAGE_FORMAT_RG8_UNORM_TARGET 0x201eau
+#define OSVGPU_STORAGE_FORMAT_RG8_UINT_TARGET 0x201edu
+#define OSVGPU_STORAGE_FORMAT_RG8_SINT_TARGET 0x201ecu
+#define OSVGPU_STORAGE_FORMAT_RGBA8_UINT_TARGET 0x201d9u
+#define OSVGPU_STORAGE_FORMAT_RGBA8_SINT_TARGET 0x201d8u
+
+static inline osvgpu_typed_color_target osvgpu_color_target_packed(uint32_t format)
+{
+    switch (format) {
+    case OSVGPU_STORAGE_FORMAT_RGB565_UNORM_TARGET: return (osvgpu_typed_color_target){0xe8u, 2, 0};
+    case OSVGPU_STORAGE_FORMAT_A1RGB555_UNORM_TARGET: return (osvgpu_typed_color_target){0xe9u, 2, 0};
+    case OSVGPU_STORAGE_FORMAT_RGB10A2_UNORM_TARGET: return (osvgpu_typed_color_target){0xd1u, 4, 0};
+    case OSVGPU_STORAGE_FORMAT_RGB10A2_UINT_TARGET: return (osvgpu_typed_color_target){0xd2u, 4, 1};
+    case OSVGPU_STORAGE_FORMAT_R8_UNORM_TARGET: return (osvgpu_typed_color_target){0xf3u, 1, 0};
+    case OSVGPU_STORAGE_FORMAT_R8_UINT_TARGET: return (osvgpu_typed_color_target){0xf6u, 1, 1};
+    case OSVGPU_STORAGE_FORMAT_R8_SINT_TARGET: return (osvgpu_typed_color_target){0xf5u, 1, 1};
+    case OSVGPU_STORAGE_FORMAT_RG8_UNORM_TARGET: return (osvgpu_typed_color_target){0xeau, 2, 0};
+    case OSVGPU_STORAGE_FORMAT_RG8_UINT_TARGET: return (osvgpu_typed_color_target){0xedu, 2, 1};
+    case OSVGPU_STORAGE_FORMAT_RG8_SINT_TARGET: return (osvgpu_typed_color_target){0xecu, 2, 1};
+    case OSVGPU_STORAGE_FORMAT_RGBA8_UINT_TARGET: return (osvgpu_typed_color_target){0xd9u, 4, 1};
+    case OSVGPU_STORAGE_FORMAT_RGBA8_SINT_TARGET: return (osvgpu_typed_color_target){0xd8u, 4, 1};
+    default: return (osvgpu_typed_color_target){0, 0, 0};
+    }
+}
+
 static inline osvgpu_typed_color_target osvgpu_color_target_typed(uint32_t format)
 {
     const osvgpu_typed_color_target typed16 = osvgpu_color_target_16bit(format);
-    return typed16.method ? typed16 : osvgpu_color_target_32bit(format);
+    if (typed16.method) return typed16;
+    const osvgpu_typed_color_target typed32 = osvgpu_color_target_32bit(format);
+    return typed32.method ? typed32 : osvgpu_color_target_packed(format);
 }
 
 static inline uint32_t osvgpu_color_target_format(uint32_t format)

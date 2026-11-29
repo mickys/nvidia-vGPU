@@ -47,8 +47,11 @@ static osvgpu_typed_color_target spirv_typed_target(const struct osvgpu_draw_all
         return (osvgpu_typed_color_target){0, 0, 0};
     const osvgpu_typed_color_target typed = OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED ?
         osvgpu_color_target_16bit(a->format) : (osvgpu_typed_color_target){0, 0, 0};
-    return typed.method || !OSVGPU_SPIRV_OPTIMAL_32BIT_TARGET_ENABLED ?
-        typed : osvgpu_color_target_32bit(a->format);
+    if (typed.method) return typed;
+    const osvgpu_typed_color_target wide = OSVGPU_SPIRV_OPTIMAL_32BIT_TARGET_ENABLED ?
+        osvgpu_color_target_32bit(a->format) : (osvgpu_typed_color_target){0, 0, 0};
+    return wide.method || !OSVGPU_SPIRV_OPTIMAL_PACKED_TARGET_ENABLED ?
+        wide : osvgpu_color_target_packed(a->format);
 }
 
 static int spirv_optimal_color_target(const struct osvgpu_draw_allocation *a)

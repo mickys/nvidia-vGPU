@@ -4669,7 +4669,7 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
         if (physical_optimal_color_target(physical, format)) {
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
             if (optimal_color_target_capability(format) != OSVGPU_UMD_FEATURE3_OPTIMAL_32BIT_TARGET &&
-                !osvgpu_color_target_16bit(optimal_color_target_format(format)).integer)
+                !osvgpu_color_target_typed(optimal_color_target_format(format)).integer)
                 out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         }
         if (physical_graphics_enabled(physical) && physical_transfer_capabilities(physical,
