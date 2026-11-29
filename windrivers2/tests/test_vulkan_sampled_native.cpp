@@ -2520,6 +2520,80 @@ static void test_optimal_upload(Scene &scene)
     std::puts("PASS optimal-upload");
 }
 
+static void test_subtexel_precision(Scene &scene)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    VkPhysicalDeviceProperties2KHR query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR};
+    vkGetPhysicalDeviceProperties2KHR(physical, &query);
+    CHECK(properties.limits.subTexelPrecisionBits >= 4 &&
+        properties.limits.subTexelPrecisionBits == query.properties.limits.subTexelPrecisionBits);
+
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkFormatProperties format{};
+    vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    CHECK((format.optimalTilingFeatures & required) == required);
+    VkImageFormatProperties limits{};
+    OK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits));
+    CHECK(limits.maxExtent.width >= 2 && limits.maxExtent.height >= 2 &&
+        limits.maxExtent.depth >= 1 && limits.maxMipLevels >= 1 &&
+        limits.maxArrayLayers >= 1 && (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+    Texture texture = create_texture(scene, RGBA8, 2, 2, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+        false, usage, VK_IMAGE_TILING_OPTIMAL);
+    texture.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    // R measures horizontal phase and G measures vertical phase. B is the
+    // checkerboard term, making the comparison sensitive to both weights.
+    texture.texels = {0,0,0,255, 255,0,255,255, 0,255,255,255, 255,255,0,255};
+    HostBuffer staging = create_buffer(texture.texels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::memcpy(staging.mapped, texture.texels.data(), texture.texels.size());
+    Program program = create_program(scene, "sampled-combined.spv", 0, {combined_binding});
+    Sets sets = allocate_sets(program.set_layout, 1);
+    const VkSampler sampler = create_sampler(linear_edge);
+    write_image(sets.sets[0], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        image_info(texture, sampler));
+
+    // Two tiles cover horizontal phases 0..11 and 4..15. The first sixteen
+    // rows in each tile cover all vertical phases at exactly 1/16 spacing.
+    Uv ranges[TILES]{};
+    constexpr float origin = (0.5f - 0.5f / 16) / 2;
+    for (int tile = 0; tile < 2; ++tile) {
+        const float horizontal = origin + tile * 4.0f / 32;
+        ranges[tile] = {horizontal, origin, horizontal + TILE_WIDTH / 32.0f,
+            origin + TILE_HEIGHT / 32.0f};
+    }
+    write_vertices(scene, ranges);
+    expect_clear();
+    for (int tile = 0; tile < 2; ++tile) expect(tile, texture, linear_edge, ranges[tile]);
+    shader_semantics(1);
+    begin_commands(scene);
+    image_transition(scene, texture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {2, 2, 1};
+    vkCmdCopyBufferToImage(scene.cmd, staging.buffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    image_transition(scene, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, texture.layout,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    begin_pass(scene);
+    bind_program(scene, program);
+    bind_set(scene, program, sets.sets[0]);
+    for (unsigned tile = 0; tile < 2; ++tile) draw_tile(scene, tile);
+    end_pass_and_commands(scene);
+    submit(scene);
+    IMAGE(1, "all 256 combinations of four-bit bilinear phase");
+    vkDestroySampler(device, sampler, nullptr);
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    destroy_buffer(staging);
+    destroy_texture(texture);
+    std::puts("PASS subtexel-precision");
+}
+
 static const float tints[3][4] = {{1.0f, 0.5f, 0.25f, 1.0f}, {0.0f, 1.0f, 1.0f, 0.5f},
     {1.0f, 1.0f, 1.0f, 1.0f}};
 
@@ -3917,7 +3991,8 @@ int main(int argc, char **argv)
     const bool format_table = packed_float_off_profile || integer_off_profile || float_off_profile ||
         (only && (!std::strcmp(only, "bit-clear-formats") ||
             !std::strcmp(only, "expanded-bit-set-formats")));
-    optimal_profile = expanded_profile || format_table || (only && !std::strcmp(only, "optimal-upload"));
+    optimal_profile = expanded_profile || format_table ||
+        (only && (!std::strcmp(only, "optimal-upload") || !std::strcmp(only, "subtexel-precision")));
     instance = make_instance();
 #define LOAD(name) name = reinterpret_cast<PFN_##name>(gipa(instance, #name)); CHECK(name);
     INSTANCE_FUNCTIONS(LOAD)
@@ -4051,6 +4126,7 @@ int main(int argc, char **argv)
         {"optimal-upload", test_optimal_upload}, {"optimal-mips", test_optimal_mips},
         {"optimal-spatial-mips", test_optimal_spatial_mips},
         {"optimal-full-mips", test_optimal_full_mip_chains},
+        {"subtexel-precision", test_subtexel_precision},
         {"tint", test_tint}, {"push", test_push}, {"push-immutable", test_push_immutable},
         {"texel-formats", test_texel_formats}, {"texel-families", test_texel_families},
         {"texel-views", test_texel_views},
@@ -4062,7 +4138,7 @@ int main(int argc, char **argv)
         // An upload profile names itself with --only and runs the optimal upload group.
         if (expanded_profile) { if (group.run != test_optimal_upload) continue; }
         else if (only ? std::strcmp(only, group.name) :
-                (group.run == test_optimal_mips || group.run == test_optimal_spatial_mips ||
+                (group.run == test_subtexel_precision || group.run == test_optimal_mips || group.run == test_optimal_spatial_mips ||
                     group.run == test_optimal_full_mip_chains || group.run == test_spatial ||
                     !std::strcmp(group.name, "optimal-upload"))) continue;
         group.run(scene);
