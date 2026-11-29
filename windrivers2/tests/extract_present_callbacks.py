@@ -12,10 +12,13 @@ for name in (
     "OSVGPU_WDDM_ALLOCATION_MAGIC", "OSVGPU_WDDM_RESOURCE_MAGIC",
     "OSVGPU_WDDM_CONTEXT_MAGIC", "OSVGPU_WDDM_DEVICE_MAGIC",
     "OSVGPU_WDDM_DMA_PRIVATE_MAGIC", "OSVGPU_WDDM_MAX_ALLOC_PAGES",
+    "OSVGPU_WDDM_D16_KIND", "OSVGPU_WDDM_D16_PATCH_ID",
     "OSVGPU_APERTURE_SEGMENT_ID", "OSVGPU_APERTURE_BASE", "OSVGPU_APERTURE_SIZE",
     "OSVGPU_APERTURE_PAGE_COUNT", "OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES",
 ):
     print(re.search(rf"^#define {name} .+$", source, re.M)[0])
+print(re.search(r"^typedef struct osvgpu_wddm_d16_batch \{.*?^\} osvgpu_wddm_d16_batch;",
+                source, re.M | re.S)[0])
 print(re.search(r"^enum osvgpu_wddm_allocation_operation \{.*?^\};", source, re.M | re.S)[0])
 for name in ("compute_channel", "process", "device", "context", "resource", "allocation", "dma_private",
              "present_operand", "present_event", "allocation_event", "present_rejection",
@@ -40,6 +43,15 @@ print(source[route_layout_start:route_layout_end])
 start = source.find("#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE\n#define")
 if start >= 0:
     print(source[start:source.index("\n#endif", start) + len("\n#endif")])
+# Exercise the real backing retirement for the isolated ownership cases.
+for name in ("free_rm_object", "drop_compute_alias", "free_gpu_backing"):
+    fn = re.search(
+        rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",
+        source, re.M | re.S,
+    )[0]
+    if name == "free_gpu_backing":
+        fn = fn.replace("osvgpu_wddm_free_gpu_backing", "test_isolated_free_gpu_backing")
+    print(fn)
 for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
     "begin_allocation_trace", "emit_allocation_trace",

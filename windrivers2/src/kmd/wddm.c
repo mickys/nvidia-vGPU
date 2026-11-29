@@ -8209,8 +8209,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
             status = STATUS_INVALID_PARAMETER;
             goto done;
         }
+        /* All private allocations can be referenced by their creator's
+         * isolated VAS. Consumers opening an existing allocation do not own it. */
         if (OSVGPU_INTERNAL_PROCESS_COMPUTE && args->Flags.Create &&
-            allocation->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER &&
             !allocation->is_standard && !allocation->is_primary) {
             ExAcquireFastMutex(&device->adapter->escape_mutex);
             osvgpu_wddm_process *process = osvgpu_wddm_bound_compute_process(device);

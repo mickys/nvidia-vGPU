@@ -33,9 +33,11 @@ typedef struct {
     LIST_ENTRY allocations;
     FAST_MUTEX escape_mutex;
     KSPIN_LOCK vsync_lock;
+
     volatile BOOLEAN display_source_visible;
-#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     KSPIN_LOCK graphics_submit_lock;
+    struct osvgpu_wddm_allocation *d16_active_source, *d16_active_destination;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     LIST_ENTRY clear_reference_allocations;
     ULONGLONG clear_reference_sequence;
 #endif
@@ -254,6 +256,27 @@ static NTSTATUS mock_instance_property(PDEVICE_OBJECT pdo, const DEVPROPKEY *key
 #define PsIsSystemThread(thread) (identity_system_thread)
 #define IoGetDevicePropertyData mock_instance_property
 
+static ULONG isolated_free_handles[3], isolated_free_count;
+static BOOLEAN isolated_fail_alias;
+
+static ULONG osvgpu_wddm_next_rpc_sequence(osvgpu_wddm_adapter *adapter)
+{
+    CHECK(adapter && isolated_free_count < RTL_NUMBER_OF(isolated_free_handles));
+    return isolated_free_count + 1;
+}
+
+static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
+    ULONG function, ULONG bytes, ULONG sequence)
+{
+    CHECK(function == OSVGPU_FN_FREE && bytes == OSVGPU_FREE_MESSAGE &&
+          sequence == isolated_free_count + 1);
+    ULONG handle;
+    memcpy(&handle, (const BYTE *)adapter->message_page + OSVGPU_RPC_HEADER_BYTES + 8,
+        sizeof(handle));
+    isolated_free_handles[isolated_free_count++] = handle;
+    return isolated_fail_alias ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+}
+
 #include "present_callbacks.inc"
 
 static osvgpu_present_route_v1 route_event;
@@ -342,7 +365,12 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *adapter,
         fail_free_backing_once = FALSE;
         return STATUS_UNSUCCESSFUL;
     }
-    allocation->gpu_virtual_address = 0;
+    if (allocation->compute_owner) {
+        const NTSTATUS status = test_isolated_free_gpu_backing(adapter, allocation);
+        if (!NT_SUCCESS(status)) return status;
+    } else {
+        allocation->gpu_virtual_address = 0;
+    }
     ++freed_backings;
     return STATUS_SUCCESS;
 }
@@ -1912,8 +1940,68 @@ static void check_fp16_cube_allocation(void)
         OSVGPU_INTERNAL_FP16_CUBE_STORAGE);
 }
 
+static void check_compute_allocation_ownership(void)
+{
+    if (!OSVGPU_INTERNAL_PROCESS_COMPUTE) return;
+    ULONG message[PAGE_SIZE / sizeof(ULONG)] = {0}, send[4] = {0};
+    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    InitializeListHead(&adapter.allocations);
+    adapter.dxgk.DxgkCbAcquireHandleData = acquire_data;
+    adapter.dxgk.DxgkCbReleaseHandleData = release_data;
+    osvgpu_wddm_process owner = {0}, foreign = {0};
+    InitializeListHead(&owner.compute_aliases);
+    InitializeListHead(&foreign.compute_aliases);
+    osvgpu_wddm_device creator = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter,
+        .process = &owner, .compute_binding = OSVGPU_COMPUTE_BINDING_BOUND};
+    osvgpu_wddm_device consumer = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter,
+        .process = &foreign, .compute_binding = OSVGPU_COMPUTE_BINDING_BOUND};
+    const ULONG flags[] = {OSVGPU_UMD_RESOURCE_BUFFER, 0,
+        OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)};
+    const char *kinds[] = {"buffer", "linear-image", "optimal-image"};
+    for (unsigned i = 0; i < RTL_NUMBER_OF(flags); ++i) {
+        if (i == 2 && !OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR) continue;
+        osvgpu_umd_resource_desc desc = {
+            .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+            .size = sizeof(desc), .width = i ? 16 : PAGE_SIZE, .height = i ? 8 : 1,
+            .pitch = i ? 64 : PAGE_SIZE, .format = i ? OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM : 0,
+            .flags = flags[i], .allocation_bytes = PAGE_SIZE,
+            .user_address = (ULONG_PTR)external_storage,
+        };
+        osvgpu_wddm_allocation *allocation = create_and_open(&creator, &desc, sizeof(desc),
+            desc.pitch, FALSE);
+        CHECK(allocation->compute_owner == &owner && owner.compute_aliases.Flink == &allocation->compute_alias_link);
+        DXGK_OPENALLOCATIONINFO info = {.hAllocation = published};
+        DXGKARG_OPENALLOCATION open = {.NumAllocations = 1, .pOpenAllocation = &info};
+        CHECK(osvgpu_wddm_open_allocation(&consumer, &open) == STATUS_SUCCESS);
+        CHECK(allocation->compute_owner == &owner && IsListEmpty(&foreign.compute_aliases));
+        allocation->compute_alias_handle = 0xc1e00001;
+        allocation->compute_alias_va = 0x200000000ull;
+        allocation->virtual_handle = 0xc1e00002;
+        allocation->virtual_reserved = TRUE;
+        allocation->memory_handle = 0xc1e00003;
+        allocation->memory_registered = TRUE;
+        retiring = allocation;
+        HANDLE handle = allocation;
+        DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &handle};
+        isolated_free_count = 0;
+        isolated_fail_alias = TRUE;
+        CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_DEVICE_BUSY);
+        CHECK(isolated_free_count == 1 && isolated_free_handles[0] == 0xc1e00001);
+        CHECK(allocation->backing_mdl && allocation->memory_registered && allocation->virtual_reserved &&
+            allocation->compute_owner == &owner);
+        isolated_free_count = 0;
+        isolated_fail_alias = FALSE;
+        CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_SUCCESS);
+        CHECK(isolated_free_count == 3 && isolated_free_handles[0] == 0xc1e00001 &&
+            isolated_free_handles[1] == 0xc1e00002 && isolated_free_handles[2] == 0xc1e00003);
+        CHECK(IsListEmpty(&owner.compute_aliases) && IsListEmpty(&adapter.allocations));
+        printf("COMPUTE_ALLOCATION_OWNERSHIP=PASS %s\n", kinds[i]);
+    }
+}
+
 void mainCRTStartup(void)
 {
+    check_compute_allocation_ownership();
     check_buffer_va_copyback();
     check_bc1_draw_allocation();
     check_bc3_srgb_draw_gate();
