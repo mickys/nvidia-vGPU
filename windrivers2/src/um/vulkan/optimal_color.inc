@@ -158,23 +158,45 @@ static bool physical_optimal_color(VkPhysicalDevice physical, VkFormat format)
         (baseline_optimal_color(format) ? 0u : OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS));
 }
 
+static uint32_t expanded_sample_selector(VkFormat format)
+{
+    const auto selector = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + static_cast<uint32_t>(format);
+    return osvgpu_spirv_expanded_sample_format(selector).texel_bytes ? selector : 0;
+}
+
 static bool optimal_sampled_format(VkFormat format)
 {
     return baseline_optimal_color(format) || format == VK_FORMAT_B8G8R8A8_UNORM;
 }
 
+static bool optimal_sampled_linear_format(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R8_SNORM:
+    case VK_FORMAT_R8G8_SNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+        return false;
+    default:
+        return optimal_sampled_format(format) || expanded_sample_selector(format);
+    }
+}
+
 static VkImageUsageFlags optimal_image_usage(VkPhysicalDevice physical, VkFormat format)
 {
-    if (optimal_sampled_format(format) && physical_sampled_supported(physical) &&
-        physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED))
+    const bool legacy = optimal_sampled_format(format);
+    if ((legacy || expanded_sample_selector(format)) && physical_sampled_supported(physical) &&
+        physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED,
+            legacy ? 0 : OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED))
         return optimal_color_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
     return optimal_color_usage;
 }
 
 static VkImageUsageFlags optimal_image_usage(VkDevice device, VkFormat format)
 {
-    if (optimal_sampled_format(format) && sampled_enabled(device) &&
-        device->transfer->backend.optimal_color_sampled)
+    if (sampled_enabled(device) && device->transfer->backend.optimal_color_sampled &&
+        (optimal_sampled_format(format) || (device->transfer->backend.expanded_sampled &&
+            expanded_sample_selector(format))))
         return optimal_color_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
     return optimal_color_usage;
 }

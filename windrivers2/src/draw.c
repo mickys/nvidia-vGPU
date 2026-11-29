@@ -2148,6 +2148,23 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
         t->height > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION || !mapped(a))
         return OSVGPU_DRAW_INVALID;
     if (t->source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
+#if defined(OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED) && OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED
+        const osvgpu_spirv_sample_format typed = osvgpu_spirv_expanded_sample_format(t->format);
+        if (typed.texel_bytes) {
+            struct osvgpu_mip_layout layout;
+            if (t->reserved || t->pitch || t->width != a->width || t->height != a->height ||
+                a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+                typed.texel_bytes != osvgpu_optimal_color_texel_bytes(a->format) ||
+                a->bytes > OSVGPU_RESOURCE_MAX_BYTES ||
+                osvgpu_mip_layout_from_resource(a->format, a->width, a->height, a->pitch,
+                    (uint32_t)a->bytes, a->flags, &layout) ||
+                osvgpu_mip_texture_header(a, 0, 1, tic))
+                return OSVGPU_DRAW_INVALID;
+            tic[0] = typed.tic;
+            tic[4] |= typed.srgb << 22;
+            return OSVGPU_OK;
+        }
+#endif
         /* An image description of the allocation itself, never a buffer. */
         if (a->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
             !OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED)

@@ -178,6 +178,38 @@ static int only_slots(const struct osvgpu_texture_pools *pools, uint32_t texture
     return 1;
 }
 
+static void test_expanded_texture(void)
+{
+    struct request r = base_request();
+    struct osvgpu_spirv_texture_binding *view = &r.packet.sampled.textures[0];
+    struct osvgpu_draw_allocation *texture = &r.alloc[TEXTURE];
+    texture->format = OSVGPU_STORAGE_FORMAT_TEXEL_2;
+    texture->flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    texture->width = view->width;
+    texture->height = view->height;
+    texture->pitch = 64;
+    view->source = OSVGPU_SPIRV_TEXTURE_ALLOCATION;
+    view->pitch = 0;
+    view->format = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + 17; /* R8G8_SNORM */
+    const struct encoded e = encode(&r);
+#if OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED
+    CHECK(e.status == OSVGPU_OK && e.words);
+    /* G8R8 component sizes 0x18, four SNORM type fields, R/G/0/1. */
+    CHECK(e.pools.textures[128][0] == UINT32_C(0x70d12498));
+    CHECK((e.pools.textures[128][4] & (1u << 22)) == 0);
+    texture->format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    REJECTED(r); /* A known selector cannot cross the storage width. */
+    texture->format = OSVGPU_STORAGE_FORMAT_TEXEL_2;
+    texture->pitch = 128;
+    REJECTED(r); /* Pitch must be derived from the allocation shape. */
+    texture->pitch = 64;
+    view->format = OSVGPU_SPIRV_TYPED_SAMPLE_BASE + 20;
+    REJECTED(r); /* Unknown selector. */
+#else
+    CHECK(e.status != OSVGPU_OK && !e.words);
+#endif
+}
+
 static void test_texture_headers(void)
 {
     struct request r = base_request();
@@ -700,6 +732,7 @@ int main(void)
     CHECK(sizeof(r.packet) == sizeof(struct osvgpu_wddm_spirv_output_draw) + 16 + 16 * 72);
     CHECK(osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW) == sizeof(r.packet));
     test_texture_headers();
+    test_expanded_texture();
     test_sampler_headers();
     test_pools_and_push();
     test_all_slots();

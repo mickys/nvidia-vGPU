@@ -97,8 +97,34 @@
 
 enum Wrap { WRAP_REPEAT, WRAP_MIRROR, WRAP_EDGE, WRAP_BORDER };
 enum Border { BORDER_TRANSPARENT_BLACK, BORDER_OPAQUE_BLACK, BORDER_OPAQUE_WHITE };
-enum Format { RGBA8, BGRA8, R8 };
-static uint32_t texel_bytes(Format format) { return format == R8 ? 1 : 4; }
+enum Format {
+    RGBA8 = VK_FORMAT_R8G8B8A8_UNORM, BGRA8 = VK_FORMAT_B8G8R8A8_UNORM, R8 = VK_FORMAT_R8_UNORM,
+    BGRA4444 = VK_FORMAT_B4G4R4A4_UNORM_PACK16, RGB565 = VK_FORMAT_R5G6B5_UNORM_PACK16,
+    ARGB1555 = VK_FORMAT_A1R5G5B5_UNORM_PACK16, R8S = VK_FORMAT_R8_SNORM,
+    RG8 = VK_FORMAT_R8G8_UNORM, RG8S = VK_FORMAT_R8G8_SNORM, RGBA8S = VK_FORMAT_R8G8B8A8_SNORM,
+    RGBA8SRGB = VK_FORMAT_R8G8B8A8_SRGB, BGRA8SRGB = VK_FORMAT_B8G8R8A8_SRGB,
+    ABGR8 = VK_FORMAT_A8B8G8R8_UNORM_PACK32, ABGR8S = VK_FORMAT_A8B8G8R8_SNORM_PACK32,
+    ABGR8SRGB = VK_FORMAT_A8B8G8R8_SRGB_PACK32, RGB10A2 = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+};
+struct TexelModel {
+    unsigned bits[4], shift[4], bytes;
+    bool snorm, srgb;
+};
+static TexelModel texel_model(Format format)
+{
+    switch (format) {
+    case BGRA4444: return {{4,4,4,4}, {4,8,12,0}, 2, false, false};
+    case RGB565: return {{5,6,5,0}, {11,5,0,0}, 2, false, false};
+    case ARGB1555: return {{5,5,5,1}, {10,5,0,15}, 2, false, false};
+    case RGB10A2: return {{10,10,10,2}, {0,10,20,30}, 4, false, false};
+    case R8: case R8S: return {{8,0,0,0}, {0,0,0,0}, 1, format == R8S, false};
+    case RG8: case RG8S: return {{8,8,0,0}, {0,8,0,0}, 2, format == RG8S, false};
+    case BGRA8: case BGRA8SRGB: return {{8,8,8,8}, {16,8,0,24}, 4, false, format == BGRA8SRGB};
+    default: return {{8,8,8,8}, {0,8,16,24}, 4, format == RGBA8S || format == ABGR8S,
+        format == RGBA8SRGB || format == ABGR8SRGB};
+    }
+}
+static uint32_t texel_bytes(Format format) { return texel_model(format).bytes; }
 
 struct SamplerModel {
     bool min_linear, mag_linear;
@@ -115,7 +141,7 @@ struct TexelSource {
 };
 
 static void texel(const TexelSource &source, const SamplerModel &sampler, long x, long y,
-    float (&out)[4])
+    float (&out)[4], bool replicate_rgb565 = false)
 {
     const long size[2] = {static_cast<long>(source.width), static_cast<long>(source.height)};
     long at[2] = {x, y};
@@ -142,18 +168,33 @@ static void texel(const TexelSource &source, const SamplerModel &sampler, long x
             break;
         }
     }
+    const auto model = texel_model(source.format);
     const uint8_t *p = source.bytes + static_cast<size_t>(at[1]) * source.pitch +
-        static_cast<size_t>(at[0]) * (source.format == R8 ? 1 : 4);
-    if (source.format == R8) {
-        out[0] = p[0] / 255.0f;
-        out[1] = out[2] = 0.0f;
-        out[3] = 1.0f;
-        return;
+        static_cast<size_t>(at[0]) * model.bytes;
+    uint32_t word = 0;
+    std::memcpy(&word, p, model.bytes);
+    for (unsigned ch = 0; ch < 4; ++ch) {
+        if (!model.bits[ch]) {
+            out[ch] = ch == 3 ? 1.0f : 0.0f;
+            continue;
+        }
+        const unsigned mask = (1u << model.bits[ch]) - 1;
+        const unsigned value = (word >> model.shift[ch]) & mask;
+        float decoded = static_cast<float>(value) / mask;
+        if (replicate_rgb565 && source.format == RGB565) {
+            const unsigned bits = model.bits[ch];
+            decoded = static_cast<float>((value << (8 - bits)) | (value >> (2 * bits - 8))) /
+                255.0f;
+        }
+        if (model.snorm) {
+            const int signed_value = value > 127 ? int(value) - 256 : int(value);
+            decoded = std::max(-1.0f, signed_value / 127.0f);
+        }
+        if (model.srgb && ch < 3)
+            decoded = decoded <= 0.04045f ? decoded / 12.92f :
+                std::pow((decoded + 0.055f) / 1.055f, 2.4f);
+        out[ch] = decoded;
     }
-    out[0] = p[source.format == BGRA8 ? 2 : 0] / 255.0f;
-    out[1] = p[1] / 255.0f;
-    out[2] = p[source.format == BGRA8 ? 0 : 2] / 255.0f;
-    out[3] = p[3] / 255.0f;
 }
 
 // One sample at normalized (s, t). rho is the texel step per pixel.
@@ -167,7 +208,7 @@ static void sample(const TexelSource &source, const SamplerModel &sampler, float
     const float v = t * static_cast<float>(source.height);
     if (!linear) {
         texel(source, sampler, static_cast<long>(std::floor(u)),
-            static_cast<long>(std::floor(v)), out);
+            static_cast<long>(std::floor(v)), out, true);
         return;
     }
     const float a = u - 0.5f, b = v - 0.5f;
@@ -313,6 +354,7 @@ static void buffer_texel(VkFormat format, const uint8_t *p, float (&out)[4])
 }
 
 static bool optimal_profile;
+static bool expanded_profile;
 
 #ifdef OSVGPU_SAMPLED_FIXTURE
 extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
@@ -360,6 +402,10 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
         info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
             OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS |
             OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED;
+    if (expanded_profile) {
+        info->features3 |= OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED;
+        info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT;
+    }
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -588,7 +634,9 @@ static bool sampled_draw(const osvgpu_wddm_spirv_sampled_draw &packet, UINT refs
         if (binding.allocation >= refs) return false;
         const Allocation &memory =
             allocations.at(allocation_list[binding.allocation].hAllocation);
-        const auto format = binding.format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? R8 :
+        const auto format = binding.format >= OSVGPU_SPIRV_TYPED_SAMPLE_BASE ?
+            static_cast<Format>(binding.format - OSVGPU_SPIRV_TYPED_SAMPLE_BASE) :
+            binding.format == OSVGPU_SPIRV_FORMAT_R8_UNORM ? R8 :
             binding.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? BGRA8 : RGBA8;
         if (binding.source == OSVGPU_SPIRV_TEXTURE_LINEAR) {
             if (binding.pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
@@ -597,7 +645,7 @@ static bool sampled_draw(const osvgpu_wddm_spirv_sampled_draw &packet, UINT refs
         } else if (optimal_profile && binding.source == OSVGPU_SPIRV_TEXTURE_ALLOCATION) {
             osvgpu_mip_layout layout{};
             if (binding.pitch || binding.width != memory.width || binding.height != memory.height ||
-                binding.format != memory.format ||
+                (binding.format < OSVGPU_SPIRV_TYPED_SAMPLE_BASE && binding.format != memory.format) ||
                 osvgpu_mip_layout_from_resource(memory.format, memory.width, memory.height,
                     memory.pitch, memory.bytes, memory.flags, &layout) || layout.count != 1)
                 return false;
@@ -968,8 +1016,7 @@ static void destroy_scene(Scene &scene)
 
 static VkFormat vk_format(Format format)
 {
-    return format == R8 ? VK_FORMAT_R8_UNORM : format == BGRA8 ?
-        VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    return static_cast<VkFormat>(format);
 }
 
 // A texel's channel values (as RGBA, before any format swizzle). `scale`
@@ -992,13 +1039,16 @@ static std::vector<uint8_t> texel_rows(Format format, uint32_t width, uint32_t h
             uint8_t rgba[4];
             texel_value(x, y, scale, rgba);
             uint8_t *p = &out[(size_t{y} * width + x) * texel_bytes(format)];
-            if (format == R8) p[0] = rgba[0];
-            else if (format == BGRA8) {
-                p[0] = rgba[2];
-                p[1] = rgba[1];
-                p[2] = rgba[0];
-                p[3] = rgba[3];
-            } else std::memcpy(p, rgba, 4);
+            const auto model = texel_model(format);
+            uint32_t word = 0;
+            for (unsigned ch = 0; ch < 4; ++ch) {
+                if (!model.bits[ch]) continue;
+                const unsigned mask = (1u << model.bits[ch]) - 1;
+                const uint32_t value = model.snorm ? uint32_t(int(rgba[ch]) - 85) & mask :
+                    (rgba[ch] * mask + 127u) / 255u;
+                word |= value << model.shift[ch];
+            }
+            std::memcpy(p, &word, model.bytes);
         }
     return out;
 }
@@ -2159,20 +2209,87 @@ static void test_upload(Scene &scene)
     std::printf("PASS upload\n");
 }
 
+static void check_expanded_blit(Scene &scene, const Program &program, VkDescriptorSet set,
+    VkSampler sampler, Texture &source)
+{
+    const auto blit = reinterpret_cast<PFN_vkCmdBlitImage>(vkGetDeviceProcAddr(device, "vkCmdBlitImage"));
+    CHECK(blit);
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const uint32_t width = source.width * 2, height = source.height * 2;
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &properties);
+    CHECK(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    VkImageFormatProperties limits{};
+    OK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits));
+    CHECK(limits.maxExtent.width >= width && limits.maxExtent.height >= height &&
+        limits.maxExtent.depth >= 1 && limits.maxMipLevels >= 1 &&
+        limits.maxArrayLayers >= 1 && (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+    Texture result = create_texture(scene, RGBA8, width, height, 0,
+        VK_IMAGE_LAYOUT_UNDEFINED, false, usage, VK_IMAGE_TILING_OPTIMAL);
+    result.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    result.texels.resize(size_t{width} * height * 4);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            float channels[4]{};
+            sample(source.source(), linear_edge, (x + 0.5f) / width, (y + 0.5f) / height, 0.5f, channels);
+            for (unsigned c = 0; c < 4; ++c)
+                result.texels[(size_t{y} * width + x) * 4 + c] = unorm8(channels[c]);
+        }
+    }
+    same_uv(scene, edge_uv);
+    write_image(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info(result, sampler));
+    begin_commands(scene);
+    image_transition(scene, source, source.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    image_transition(scene, result, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageBlit region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.srcOffsets[1] = {int32_t(source.width), int32_t(source.height), 1};
+    region.dstOffsets[1] = {int32_t(width), int32_t(height), 1};
+    blit(scene.cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        result.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+    image_transition(scene, result, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, result.layout,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    expect_clear();
+    expect(0, result, nearest_edge, edge_uv);
+    begin_pass(scene);
+    bind_program(scene, program);
+    bind_set(scene, program, set);
+    draw_tile(scene, 0);
+    end_pass_and_commands(scene);
+    submit(scene);
+    IMAGE(1, "expanded format linear blit");
+    std::printf("EXPANDED_BLIT format=%d PASS\n", vk_format(source.format));
+    destroy_texture(result);
+}
+
 static void test_optimal_upload(Scene &scene)
 {
     constexpr uint32_t width = 17, height = 9;
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        (expanded_profile ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     Program program = create_program(scene, "sampled-combined.spv", 0, {combined_binding});
     Sets sets = allocate_sets(program.set_layout, 1);
     const VkSampler samplers[] = {create_sampler(nearest_edge), create_sampler(linear_edge)};
     shader_semantics(1);
-    for (Format format : {RGBA8, BGRA8, R8}) {
+    const std::vector<Format> formats = expanded_profile ?
+        std::vector<Format>{BGRA4444, RGB565, ARGB1555, R8S, RG8, RG8S, RGBA8S, RGBA8SRGB,
+            BGRA8SRGB, ABGR8, ABGR8S, ABGR8SRGB, RGB10A2} : std::vector<Format>{RGBA8, BGRA8, R8};
+    for (Format format : formats) {
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(physical, vk_format(format), &props);
         constexpr VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        const bool linear = !texel_model(format).snorm;
         CHECK((props.optimalTilingFeatures & sampled) == sampled);
+        CHECK(bool(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ==
+            linear);
+        if (expanded_profile) CHECK(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
         VkImageFormatProperties limits{};
         OK(vkGetPhysicalDeviceImageFormatProperties(physical, vk_format(format),
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits));
@@ -2184,7 +2301,7 @@ static void test_optimal_upload(Scene &scene)
         texture.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         HostBuffer staging = create_buffer(width * height * texel_bytes(format),
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        for (unsigned round = 0; round < 2; ++round) {
+        for (unsigned round = 0; round < (linear ? 2u : 1u); ++round) {
             const auto &model = round ? linear_edge : nearest_edge;
             const auto &uv = round ? edge_uv : full_uv;
             same_uv(scene, uv);
@@ -2213,10 +2330,13 @@ static void test_optimal_upload(Scene &scene)
             draw_tile(scene, 0);
             end_pass_and_commands(scene);
             submit(scene);
-            IMAGE(round ? 1 : 0, "block-linear upload and fragment sampling");
+            IMAGE(round || (expanded_profile && format != RGB565) ? 1 : 0,
+                "block-linear upload and fragment sampling");
             std::printf("OPTIMAL_SAMPLE format=%d filter=%s PASS\n", vk_format(format),
                 round ? "linear" : "nearest");
         }
+        if (expanded_profile && linear)
+            check_expanded_blit(scene, program, sets.sets[0], samplers[0], texture);
         destroy_buffer(staging);
         destroy_texture(texture);
     }
@@ -3608,7 +3728,9 @@ int main(int argc, char **argv)
         std::printf("ICD: %s (direct driver loading)\n", paths[1]);
     }
 #endif
-    optimal_profile = only && !std::strcmp(only, "optimal-upload");
+    expanded_profile = only && !std::strcmp(only, "expanded-upload");
+    const bool format_table = only && !std::strcmp(only, "bit-clear-formats");
+    optimal_profile = expanded_profile || format_table || (only && !std::strcmp(only, "optimal-upload"));
     instance = make_instance();
 #define LOAD(name) name = reinterpret_cast<PFN_##name>(gipa(instance, #name)); CHECK(name);
     INSTANCE_FUNCTIONS(LOAD)
@@ -3616,6 +3738,16 @@ int main(int argc, char **argv)
     uint32_t count = 1;
     OK(vkEnumeratePhysicalDevices(instance, &count, &physical));
     CHECK(count == 1);
+    if (format_table) {
+        for (int i = 1; i <= 184; ++i) {
+            VkFormatProperties masks{};
+            vkGetPhysicalDeviceFormatProperties(physical, static_cast<VkFormat>(i), &masks);
+            std::printf("FORMAT,%d,%08x,%08x,%08x\n", i, masks.linearTilingFeatures,
+                masks.optimalTilingFeatures, masks.bufferFeatures);
+        }
+        vkDestroyInstance(instance, nullptr);
+        return 0;
+    }
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(physical, &properties);
     CHECK(properties.vendorID == 0x10de && properties.deviceID == 0x26b1);
@@ -3727,7 +3859,9 @@ int main(int argc, char **argv)
     };
     unsigned groups = 0;
     for (const auto &group : table) {
-        if (only ? std::strcmp(only, group.name) :
+        // An upload profile names itself with --only and runs the optimal upload group.
+        if (expanded_profile) { if (group.run != test_optimal_upload) continue; }
+        else if (only ? std::strcmp(only, group.name) :
                 (group.run == test_optimal_mips || group.run == test_optimal_spatial_mips ||
                     group.run == test_optimal_full_mip_chains || group.run == test_spatial ||
                     !std::strcmp(group.name, "optimal-upload"))) continue;

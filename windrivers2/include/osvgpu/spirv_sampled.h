@@ -11,6 +11,33 @@
  * always draws. */
 #define OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW 43u
 
+/* A typed sampler selector occupies the existing format field. Allocation
+ * metadata still determines the entire backing layout. */
+#define OSVGPU_SPIRV_TYPED_SAMPLE_BASE 0x31000u
+typedef struct osvgpu_spirv_sample_format {
+    uint32_t tic, texel_bytes, srgb;
+} osvgpu_spirv_sample_format;
+
+static inline osvgpu_spirv_sample_format osvgpu_spirv_expanded_sample_format(uint32_t selector)
+{
+    switch (selector - OSVGPU_SPIRV_TYPED_SAMPLE_BASE) {
+    case 3: return (osvgpu_spirv_sample_format){0x2b1a4912u, 2, 0}; /* VK_FORMAT_B4G4R4A4_UNORM_PACK16 */
+    case 4: return (osvgpu_spirv_sample_format){0x74e24915u, 2, 0}; /* VK_FORMAT_R5G6B5_UNORM_PACK16 */
+    case 8: return (osvgpu_spirv_sample_format){0x54e24914u, 2, 0}; /* VK_FORMAT_A1R5G5B5_UNORM_PACK16 */
+    case 10: return (osvgpu_spirv_sample_format){0x7011249du, 1, 0}; /* VK_FORMAT_R8_SNORM */
+    case 16: return (osvgpu_spirv_sample_format){0x70d24918u, 2, 0}; /* VK_FORMAT_R8G8_UNORM */
+    case 17: return (osvgpu_spirv_sample_format){0x70d12498u, 2, 0}; /* VK_FORMAT_R8G8_SNORM */
+    case 38: return (osvgpu_spirv_sample_format){0x58d12488u, 4, 0}; /* VK_FORMAT_R8G8B8A8_SNORM */
+    case 43: return (osvgpu_spirv_sample_format){0x58d24908u, 4, 1}; /* VK_FORMAT_R8G8B8A8_SRGB */
+    case 50: return (osvgpu_spirv_sample_format){0x54e24908u, 4, 1}; /* VK_FORMAT_B8G8R8A8_SRGB */
+    case 51: return (osvgpu_spirv_sample_format){0x58d24908u, 4, 0}; /* VK_FORMAT_A8B8G8R8_UNORM_PACK32 */
+    case 52: return (osvgpu_spirv_sample_format){0x58d12488u, 4, 0}; /* VK_FORMAT_A8B8G8R8_SNORM_PACK32 */
+    case 57: return (osvgpu_spirv_sample_format){0x58d24908u, 4, 1}; /* VK_FORMAT_A8B8G8R8_SRGB_PACK32 */
+    case 64: return (osvgpu_spirv_sample_format){0x58d24909u, 4, 0}; /* VK_FORMAT_A2B10G10R10_UNORM_PACK32 */
+    default: return (osvgpu_spirv_sample_format){0, 0, 0};
+    }
+}
+
 /* The per-stage sampled image and sampler limits the ICD reports (Vulkan 1.0's
  * required minimums); a draw can use all of them. */
 #define OSVGPU_SPIRV_SAMPLED_TEXTURES 16u

@@ -170,7 +170,9 @@ static bool resolve_sampled_image(VkImage image, VkImageViewType type, osvgpu_sp
     const bool volume = type == VK_IMAGE_VIEW_TYPE_3D;
     if ((cube || volume) && !image->owner->transfer->backend.spirv_spatial_textures) return false;
     const uint32_t planes = volume ? image->extent.depth : cube ? image->array_layers : 1u;
-    const uint32_t format = sampled_dxgi_format(image->format);
+    const uint32_t format = image->optimal_color_layout.count && image->owner->transfer->backend.expanded_sampled &&
+        expanded_sample_selector(image->format) ? expanded_sample_selector(image->format) :
+        sampled_dxgi_format(image->format);
     if (!format || image->graphics_id ||
         image->samples != VK_SAMPLE_COUNT_1_BIT ||
         !(image->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||

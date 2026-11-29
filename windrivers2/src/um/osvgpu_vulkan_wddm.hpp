@@ -419,7 +419,7 @@ struct osvgpu_wddm_probe_state {
     const void *occlusion_report;
     uint64_t occlusion_samples;
     bool spirv_raster_state, spirv_output_state, spirv_instancing, spirv_depth_instancing;
-    bool spirv_sampled;
+    bool spirv_sampled, expanded_sampled;
 
     bool pending() const
     {
@@ -1310,6 +1310,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.large_render_target = state.large_image_backing &&
         (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET) != 0;
     state.optimal_color_copy = (info.reserved & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) != 0;
+    state.expanded_sampled = (info.features3 & OSVGPU_UMD_FEATURE3_EXPANDED_SAMPLED) != 0;
     state.optimal_color_sampled = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED) != 0;
     state.optimal_color_target_bits = info.features3 &
         (OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET | OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET |

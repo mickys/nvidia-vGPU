@@ -4663,9 +4663,11 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     if (optimal_color_storage_format(format) && physical_optimal_color(physical, format)) {
         out->optimalTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if (optimal_image_usage(physical, format) & VK_IMAGE_USAGE_SAMPLED_BIT)
-            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if (optimal_image_usage(physical, format) & VK_IMAGE_USAGE_SAMPLED_BIT) {
+            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            if (optimal_sampled_linear_format(format))
+                out->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        }
         if (physical_optimal_color_target(physical, format)) {
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
             if (optimal_color_target_capability(format) != OSVGPU_UMD_FEATURE3_OPTIMAL_32BIT_TARGET &&
@@ -13728,9 +13730,10 @@ static void record_blit_image(VkCommandBuffer command_buffer,
         !count || !regions ||
         (filter != VK_FILTER_NEAREST && filter != VK_FILTER_LINEAR) ||
         (filter == VK_FILTER_LINEAR &&
-            (!linear_texel_bytes(source->format) || !sampled_enabled(command_buffer->owner) ||
-                (source->optimal_color_layout.count &&
-                    !command_buffer->owner->transfer->backend.optimal_color_sampled))) ||
+            (source->optimal_color_layout.count ?
+                !optimal_sampled_linear_format(source->format) ||
+                !(optimal_image_usage(command_buffer->owner, source->format) & VK_IMAGE_USAGE_SAMPLED_BIT) :
+                !linear_texel_bytes(source->format) || !sampled_enabled(command_buffer->owner))) ||
         source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
         !source->live || !destination->live || !transfer_texel_bytes(source) ||
         !transfer_texel_bytes(destination) || linear_graphics_attachment(destination) ||
