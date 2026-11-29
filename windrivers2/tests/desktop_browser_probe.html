@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Page for tools/check_desktop_browser.ps1. Flat colour blocks at fixed CSS
+     pixel positions, painted by the browser's own compositor, and a WebGL canvas
+     that is cleared to one colour on every animation frame. The title reports
+     the WebGL renderer and the number of frames drawn. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>OSVGPU-BROWSER starting</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: rgb(32, 64, 96); }
+  div, canvas { position: absolute; }
+  #origin { left: 0; top: 0; width: 24px; height: 24px; background: rgb(255, 0, 255); }
+  #red { left: 40px; top: 40px; width: 160px; height: 120px; background: rgb(208, 48, 32); }
+  #green { left: 220px; top: 40px; width: 160px; height: 120px; background: rgb(48, 176, 64); }
+  #blue { left: 400px; top: 40px; width: 160px; height: 120px; background: rgb(32, 80, 208); }
+  #layer { left: 40px; top: 190px; width: 160px; height: 120px; background: rgb(240, 192, 16);
+           will-change: transform; transform: translateZ(0); }
+  #gl { left: 220px; top: 190px; width: 160px; height: 120px; }
+  /* Keeps the page presenting; not part of the checked area. */
+  #spinner { left: 400px; top: 190px; width: 40px; height: 40px; background: rgb(200, 200, 200);
+             animation: turn 1s linear infinite; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="origin"></div>
+<div id="red"></div>
+<div id="green"></div>
+<div id="blue"></div>
+<div id="layer"></div>
+<canvas id="gl" width="160" height="120"></canvas>
+<div id="spinner"></div>
+<script>
+  const gl = document.getElementById('gl').getContext('webgl', { antialias: false });
+  let renderer = 'no-webgl', frames = 0;
+  if (gl) {
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    renderer = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  }
+  function draw() {
+    if (gl) {
+      gl.clearColor(16 / 255, 200 / 255, 168 / 255, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    frames++;
+    if (frames % 30 === 0)
+      document.title = 'OSVGPU-BROWSER frames=' + frames + ' dpr=' + devicePixelRatio + ' renderer=' + renderer;
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+</script>
+</body>
+</html>

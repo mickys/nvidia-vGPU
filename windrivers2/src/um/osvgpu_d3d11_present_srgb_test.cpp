@@ -2,7 +2,7 @@
 #include <d3d11.h>
 #include <dcomp.h>
 #include <dwmapi.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,20 +74,20 @@ static bool pixel_matches(const BYTE *pixel, const frame &test, int tolerance)
         abs(pixel[0] - test.expected[2]) <= tolerance;
 }
 
-static unsigned count_client_matches(const BYTE *client, int stride, int size,
-    const frame &test, int tolerance)
+static unsigned count_client_matches(const BYTE *client, int stride, int client_width,
+    int client_height, const frame &test, int tolerance)
 {
     unsigned count = 0;
-    for (int y = 0; y < size; ++y) {
+    for (int y = 0; y < client_height; ++y) {
         const BYTE *pixel = client + static_cast<size_t>(y) * stride * 4;
-        for (int x = 0; x < size; ++x, pixel += 4)
+        for (int x = 0; x < client_width; ++x, pixel += 4)
             count += pixel_matches(pixel, test, tolerance);
     }
     return count;
 }
 
-static bool capture(HWND window, int size, const frame &test, const char *path,
-    bool check_full_client)
+static bool capture(HWND window, int client_width, int client_height, const frame &test,
+    const char *path, bool check_full_client)
 {
     const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -95,7 +95,7 @@ static bool capture(HWND window, int size, const frame &test, const char *path,
     const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     POINT origin = {};
     if (!ClientToScreen(window, &origin) || origin.x < left || origin.y < top ||
-        origin.x + size > left + width || origin.y + size > top + height)
+        origin.x + client_width > left + width || origin.y + client_height > top + height)
         return false;
 
     BITMAPINFO info = {};
@@ -119,10 +119,12 @@ static bool capture(HWND window, int size, const frame &test, const char *path,
         const auto *pixels = static_cast<const BYTE *>(bits);
         const size_t client_offset = static_cast<size_t>(origin.y - top) * width + origin.x - left;
         const BYTE *client = pixels + client_offset * 4;
-        const unsigned client_pixels = static_cast<unsigned>(size * size);
-        const LONG low = size / 4, high = 3 * size / 4;
-        const POINT samples[] = {{low, low}, {high, low}, {size / 2, size / 2},
-                                 {low, high}, {high, high}};
+        const unsigned client_pixels = static_cast<unsigned>(client_width * client_height);
+        const LONG low = client_width / 4, high = 3 * client_width / 4;
+        const LONG upper = client_height / 4, lower = 3 * client_height / 4;
+        const POINT samples[] = {{low, upper}, {high, upper},
+                                 {client_width / 2, client_height / 2},
+                                 {low, lower}, {high, lower}};
         for (unsigned attempt = 0; attempt < 40; ++attempt) {
             pump_messages();
             captured = BitBlt(memory, 0, 0, width, height, screen, left, top,
@@ -138,7 +140,8 @@ static bool capture(HWND window, int size, const frame &test, const char *path,
                 matches &= pixel_matches(p, test, 1);
             }
             if (matches && owns_samples && check_full_client)
-                matches = count_client_matches(client, width, size, test, 1) == client_pixels;
+                matches = count_client_matches(client, width, client_width, client_height,
+                    test, 1) == client_pixels;
             if (matches && owns_samples) break;
             Sleep(50);
         }
@@ -160,7 +163,7 @@ static bool capture(HWND window, int size, const frame &test, const char *path,
         else if (!owns_samples) fprintf(stderr, "Probe window does not own all sample points\n");
         if (captured && owns_samples)
             printf("DesktopExactClientPixels=%u/%u\n",
-                count_client_matches(client, width, size, test, 0),
+                count_client_matches(client, width, client_width, client_height, test, 0),
                 client_pixels);
         for (const auto &sample : samples) {
             if (!captured) break;
@@ -181,29 +184,29 @@ static bool capture(HWND window, int size, const frame &test, const char *path,
 // Optional diagnostic. Mapping waits for the copy, so keep this out of
 // the ordinary presentation path where it could mask an ordering problem.
 static bool read_back(ID3D11DeviceContext *context, ID3D11Texture2D *buffer,
-    ID3D11Texture2D *staging, int size, const frame &test, bool bgra, bool exact)
+    ID3D11Texture2D *staging, int width, int height, const frame &test, bool bgra, bool exact)
 {
     context->CopyResource(staging, buffer);
     D3D11_MAPPED_SUBRESOURCE map = {};
     CHECK(context->Map(staging, 0, D3D11_MAP_READ, 0, &map));
-    const BYTE *p = static_cast<const BYTE *>(map.pData) + size / 2 * map.RowPitch + size / 2 * 4;
+    const BYTE *p = static_cast<const BYTE *>(map.pData) + height / 2 * map.RowPitch + width / 2 * 4;
     const int rgba[] = {p[bgra ? 2 : 0], p[1], p[bgra ? 0 : 2], p[3]};
     printf("BackBufferRGBA=%d,%d,%d,%d\n", rgba[0], rgba[1], rgba[2], rgba[3]);
     unsigned matches = 0;
     if (exact) {
-        for (int y = 0; y < size; ++y) {
+        for (int y = 0; y < height; ++y) {
             const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
-            for (int x = 0; x < size; ++x) {
+            for (int x = 0; x < width; ++x) {
                 const BYTE *pixel = row + x * 4;
                 matches += pixel[bgra ? 2 : 0] == test.expected[0] &&
                     pixel[1] == test.expected[1] &&
                     pixel[bgra ? 0 : 2] == test.expected[2] && pixel[3] == 255;
             }
         }
-        printf("ExactBackBufferPixels=%u/%d\n", matches, size * size);
+        printf("ExactBackBufferPixels=%u/%d\n", matches, width * height);
     }
     context->Unmap(staging, 0);
-    if (exact) return matches == size * size;
+    if (exact) return matches == static_cast<unsigned>(width * height);
     return abs(rgba[0] - test.expected[0]) <= 1 && abs(rgba[1] - test.expected[1]) <= 1 &&
         abs(rgba[2] - test.expected[2]) <= 1 && rgba[3] == 255;
 }
@@ -245,7 +248,7 @@ static HRESULT wait_for_event(ID3D11DeviceContext *context, ID3D11Query *event)
     return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 }
 
-static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
+static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
     bool readback, bool flush, UINT sync_interval, const char *gate, unsigned frame_count,
     osvgpu_test_phase_log &phases, bool event_query)
 {
@@ -278,6 +281,14 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
             printf("AdapterOutput=%ls Attached=%u WindowMonitor=%u\n",
                 output_desc.DeviceName, output_desc.AttachedToDesktop,
                 output_desc.Monitor == MonitorFromWindow(window, MONITOR_DEFAULTTONULL));
+        // Which presentations the system says it can scan out without composing.
+        ComPtr<IDXGIOutput6> output6;
+        if (SUCCEEDED(output.As(&output6))) {
+            UINT support = 0;
+            const HRESULT queried = output6->CheckHardwareCompositionSupport(&support);
+            printf("HardwareCompositionSupport=0x%x status=0x%08lx\n", support,
+                static_cast<unsigned long>(queried));
+        }
     }
 
     ComPtr<ID3D11Device> device;
@@ -291,13 +302,33 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
     const bool created_identity = osvgpu_test_adapter_identity(device.Get(), adapter.Get(), true, &phases);
     if (!phases.record(0, "device_create_result", "end", created_identity ? S_OK : E_FAIL)) return false;
     if (!created_identity) return false;
+    // Reported for software that needs more than feature level 10_1.
+    D3D11_FEATURE_DATA_D3D11_OPTIONS options = {};
+    const HRESULT options_status = device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,
+        &options, sizeof(options));
+    const D3D_FEATURE_LEVEL eleven = D3D_FEATURE_LEVEL_11_0;
+    const HRESULT eleven_status = D3D11CreateDevice(warp ? nullptr : adapter.Get(),
+        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &eleven, 1,
+        D3D11_SDK_VERSION, nullptr, nullptr, nullptr);
+    printf("D3D11Options status=0x%08lx ConstantBufferOffsetting=%d ConstantBufferPartialUpdate=%d "
+        "FeatureLevel11_0Create=0x%08lx\n", static_cast<unsigned long>(options_status),
+        options.ConstantBufferOffsetting, options.ConstantBufferPartialUpdate,
+        static_cast<unsigned long>(eleven_status));
 
     const bool composition = !strcmp(mode, "composition");
     const bool discard = !strcmp(mode, "hwnd-discard");
     const bool blit_sequential = !strcmp(mode, "hwnd-blit-sequential");
-    const bool flip_discard = !strcmp(mode, "hwnd-flip-discard");
+    // Both cover the whole monitor: a borderless window, which the system may
+    // promote to direct flip, and DXGI exclusive fullscreen.
+    const bool fullscreen = !strcmp(mode, "fullscreen");
+    const bool covering = fullscreen || !strcmp(mode, "hwnd-covering");
+    const bool flip_discard = !strcmp(mode, "hwnd-flip-discard") || covering;
+    RECT client = {};
+    if (!GetClientRect(window, &client)) return false;
+    const int client_width = client.right, client_height = client.bottom;
     DXGI_SWAP_CHAIN_DESC1 desc = {};
-    desc.Width = desc.Height = size;
+    desc.Width = client_width;
+    desc.Height = client_height;
     desc.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -346,6 +377,32 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
     if (actual.SwapEffect != desc.SwapEffect || actual.BufferCount != desc.BufferCount)
         return false;
 
+    // Leaves exclusive mode on every path; DXGI refuses to release the chain in it.
+    struct exclusive_mode {
+        IDXGISwapChain1 *chain = nullptr;
+        ~exclusive_mode() { if (chain) chain->SetFullscreenState(FALSE, nullptr); }
+    } exclusive;
+    if (fullscreen) {
+        ComPtr<IDXGIOutput> output;
+        CHECK(chain->GetContainingOutput(&output));
+        CHECK_PHASE(0, "set_fullscreen", chain->SetFullscreenState(TRUE, output.Get()));
+        exclusive.chain = chain.Get();
+        Sleep(1000);
+        pump_messages();
+        // A flip-model chain must resize its buffers after the transition.
+        CHECK(chain->ResizeBuffers(0, client_width, client_height, DXGI_FORMAT_UNKNOWN, 0));
+        BOOL is_fullscreen = FALSE;
+        CHECK(chain->GetFullscreenState(&is_fullscreen, nullptr));
+        printf("Fullscreen=%d\n", is_fullscreen);
+        if (!is_fullscreen) return false;
+    }
+
+    // DXGI's own report of how each frame reached the screen: composed by the
+    // compositor, or scanned out from the application's buffer.
+    ComPtr<IDXGISwapChainMedia> media;
+    if (!discard && !blit_sequential) chain.As(&media);
+    unsigned presentation_modes[4] = {}, presentation_unknown = 0;
+
     ComPtr<ID3D11Texture2D> buffer;
     CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)));
     D3D11_RENDER_TARGET_VIEW_DESC view = {};
@@ -389,7 +446,8 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
         }
         if (readback) {
             PHASE_CALL(number, "readback",
-                read_back(context.Get(), buffer.Get(), staging.Get(), size, expected, bgra, !srgb)
+                read_back(context.Get(), buffer.Get(), staging.Get(), client_width, client_height,
+                    expected, bgra, !srgb)
                     ? S_OK : E_FAIL, status);
             passed &= status == S_OK;
         }
@@ -412,6 +470,14 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
                 i + 1, indexed_chain->GetCurrentBackBufferIndex());
         pump_messages();
         CHECK_PHASE(number, "dwm_flush", DwmFlush());
+        if (media) {
+            DXGI_FRAME_STATISTICS_MEDIA statistics = {};
+            const HRESULT queried = media->GetFrameStatisticsMedia(&statistics);
+            if (queried == S_OK && static_cast<unsigned>(statistics.CompositionMode) < 4)
+                ++presentation_modes[statistics.CompositionMode];
+            else
+                ++presentation_unknown;
+        }
         char path[MAX_PATH];
         if (i < 2) {
             const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
@@ -422,7 +488,8 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
             continue;
         }
         PHASE_CALL(number, "capture",
-            capture(window, size, expected, i < 2 ? path : nullptr, frame_count > 2)
+            capture(window, client_width, client_height, expected,
+                i < 2 ? path : nullptr, frame_count > 2)
                 ? S_OK : E_FAIL, status);
         passed &= status == S_OK;
         if (frame_count > 2 && !passed) {
@@ -430,6 +497,13 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
             return false;
         }
     }
+    if (media)
+        printf("PresentationModes composed=%u overlay=%u none=%u composition_failure=%u unknown=%u\n",
+            presentation_modes[DXGI_FRAME_PRESENTATION_MODE_COMPOSED],
+            presentation_modes[DXGI_FRAME_PRESENTATION_MODE_OVERLAY],
+            presentation_modes[DXGI_FRAME_PRESENTATION_MODE_NONE],
+            presentation_modes[DXGI_FRAME_PRESENTATION_MODE_COMPOSITION_FAILURE],
+            presentation_unknown);
     printf(skip_capture ? "FramesPresentedUnchecked=%u\n" : "FramesChecked=%u\n", frame_count);
     return passed;
 }
@@ -437,6 +511,7 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
 struct monitor_selection {
     const char *name;
     RECT work_area;
+    RECT monitor_area;
     bool found;
 };
 
@@ -448,6 +523,7 @@ static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
     if (!GetMonitorInfoA(monitor, &info) || _stricmp(info.szDevice, selection.name))
         return TRUE;
     selection.work_area = info.rcWork;
+    selection.monitor_area = info.rcMonitor;
     selection.found = true;
     return FALSE;
 }
@@ -494,10 +570,11 @@ static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
         (!bgra && !rgba) ||
         (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") &&
          strcmp(argv[3], "hwnd-discard") && strcmp(argv[3], "hwnd-blit-sequential") &&
-         strcmp(argv[3], "hwnd-flip-discard")) ||
+         strcmp(argv[3], "hwnd-flip-discard") && strcmp(argv[3], "hwnd-covering") &&
+         strcmp(argv[3], "fullscreen")) ||
         (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
-            "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard> <capture-prefix> "
+            "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard|hwnd-covering|fullscreen> <capture-prefix> "
             "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count] [--phase-log new-file] [--event-query] [--no-capture]\n",
             argv[0]);
         return 2;
@@ -515,29 +592,38 @@ static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
     printf("PrePresent=%s SyncInterval=%u\n", readback ? "readback" : flush ? "flush" : "none",
         sync_interval);
     if (!SetProcessDPIAware()) return 1;
-    RECT area = {};
+    RECT area = {}, monitor_area = {};
     if (argc >= 6) {
-        monitor_selection selection = {argv[5], {}, false};
+        monitor_selection selection = {argv[5], {}, {}, false};
         EnumDisplayMonitors(nullptr, nullptr, select_monitor, reinterpret_cast<LPARAM>(&selection));
         if (!selection.found) {
             fprintf(stderr, "Display device unavailable: %s\n", argv[5]);
             return 1;
         }
         area = selection.work_area;
+        monitor_area = selection.monitor_area;
     } else if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0)) {
         return 1;
+    } else {
+        SetRect(&monitor_area, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     }
     if (area.right - area.left < size || area.bottom - area.top < size) return 1;
+    const bool whole_monitor = !strcmp(argv[3], "hwnd-covering") || !strcmp(argv[3], "fullscreen");
+    const int window_width = whole_monitor ? monitor_area.right - monitor_area.left : size;
+    const int window_height = whole_monitor ? monitor_area.bottom - monitor_area.top : size;
+    const int window_x = whole_monitor ? monitor_area.left :
+        area.left + (area.right - area.left - size) / 2;
+    const int window_y = whole_monitor ? monitor_area.top :
+        area.top + (area.bottom - area.top - size) / 2;
     HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"STATIC", L"DXGI presentation test", WS_POPUP | SS_NOTIFY, area.left + (area.right - area.left - size) / 2,
-        area.top + (area.bottom - area.top - size) / 2, size, size, nullptr, nullptr,
-        GetModuleHandleW(nullptr), nullptr);
+        L"STATIC", L"DXGI presentation test", WS_POPUP | SS_NOTIFY, window_x, window_y,
+        window_width, window_height, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) return 1;
     ShowWindow(window, SW_SHOWNOACTIVATE);
     pump_messages();
     const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
-    printf("ClientSize=%dx%d\n", size, size);
-    const bool ok = run(window, size, !strcmp(argv[1], "warp"), bgra, srgb,
+    printf("ClientSize=%dx%d\n", window_width, window_height);
+    const bool ok = run(window, !strcmp(argv[1], "warp"), bgra, srgb,
         argv[3], argv[4], readback, flush, sync_interval, argc == 8 ? argv[7] : nullptr,
         frame_count, phases, event_query);
     if (!phases.record(0, "window_destroy", "begin")) {
