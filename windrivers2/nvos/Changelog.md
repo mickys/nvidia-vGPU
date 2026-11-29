@@ -1,3 +1,7 @@
+## Vulkan · VK_KHR_shader_non_semantic_info native (c01)
+
+Code commit `cdd2f13a`. The SPIR-V compiler accepts VK_KHR_shader_non_semantic_info modules: NonSemantic extended-instruction imports, their strings and instructions are ignored, so the generated code equals that of the same module without them, and the ICD lists the extension. Independent review approved a native pass on signed trial driver 2026.11.28.11032 on round child c01 (3,736 checks). VK_KHR_shader_non_semantic_info rises from unassessed to native pass; no draw, dispatch or readback is claimed. See evidence.html#vulkan-non-semantic-info-native-cdd2f13a.
+
 ## Vulkan · core dynamic line width and blend constants native (c02)
 
 Code commit `e5e9661a`. The output-state runner gains a core Vulkan 1.0 dynamic-state mode with no dynamic-state extensions. Independent review approved native passes on signed trial driver 2026.11.28.16812 on round child c02: vkCmdSetLineWidth (width 1.0 only; wideLines is false) and vkCmdSetBlendConstants. vkCmdSetDepthBounds and the three stencil setters stay blocked with device-reported reasons (depthBounds false; no stencil-bearing format has tiling features). vkMergePipelineCaches is held: an empty-cache merge is only a smoke call. See evidence.html#vulkan-core-dynamic-state-native-e5e9661a.
