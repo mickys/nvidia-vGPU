@@ -8,18 +8,26 @@
 //   osvgpu-d2d-scene-test --warp     WARP against WARP (checks the test itself)
 //   --dump <dir>                     write both images of each failing scene,
 //                                    128x64 BGRA8, as <dir>\<scene>-{reference,actual}.bgra
+//   --mirror                         replay every scene's draws on WARP (see below), print
+//                                    each one and the context methods each side called
 //
 // A scene fails when a call fails, when either device is removed, or when a
 // pixel differs by more than TOLERANCE in any channel. "ink" is the number of
 // reference pixels that differ from the clear colour; a scene with no ink proves
 // nothing and fails.
 //
-// The antialiased Direct2D scenes are not exact: edge coverage there differs
-// from WARP, by up to 36 of 255 when measured, for a reason not yet known (the
-// d3d-slivers and d3d-edge-ramps scenes, which draw thin triangles and ramps
-// directly, do match). In those scenes a differing pixel is accepted only where
-// the reference has an edge, a neighbour differing from it by more than
-// EDGE_STEP, and only up to the scene's edge limit. Everything else must match.
+// The antialiased Direct2D scenes need another reference, because Direct2D does
+// not draw to WARP through Direct3D: the immediate context of a WARP device gets
+// no Draw call from it, while the vGPU's gets ordinary triangle draws. The two
+// images are two Direct2D renderings, not the same calls rendered twice, and
+// their edge coverage differs by up to 36 of 255. So in those scenes each draw
+// Direct2D makes on the vGPU is repeated alone on a WARP Direct3D device, from
+// the same inputs and starting target (osvgpu_d3d11_draw_replay.hpp), and every
+// pixel must then match within TOLERANCE: "replayed" draws, none "replay_failed".
+// The replay trusts the buffers and textures as read back from the vGPU. Against
+// Direct2D's own WARP image the result is still bounded: a pixel may differ only
+// where that image has an edge, a neighbour differing from it by more than
+// EDGE_STEP, and only up to the scene's edge limit.
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -33,6 +41,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "osvgpu_test_adapter.hpp"
+#include "osvgpu_d3d11_draw_replay.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -745,6 +754,8 @@ static const scene scenes[] = {
         d3d_wireframe},
 };
 
+static bool watch_draws = false;
+
 static HRESULT render(const scene &test, IDXGIAdapter *adapter, bool report_identity,
     UINT *pixels, bool *hardware_target)
 {
@@ -759,6 +770,8 @@ static HRESULT render(const scene &test, IDXGIAdapter *adapter, bool report_iden
         return hr;
     }
     if (report_identity && !osvgpu_test_adapter_identity(device.Get(), adapter))
+        return E_FAIL;
+    if (watch_draws && !draw_replay::attach(device.Get(), context.Get()))
         return E_FAIL;
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<ID2D1Factory1> factory;
@@ -891,10 +904,13 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool warp_only = false;
+    bool mirror_draws = false;
     const char *only = nullptr, *dump_directory = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--warp"))
             warp_only = true;
+        else if (!strcmp(argv[i], "--mirror"))
+            mirror_draws = true;
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc)
             dump_directory = argv[++i];
         else
@@ -925,13 +941,31 @@ int main(int argc, char **argv)
             continue;
         ++run;
         bool reference_hardware = false, actual_hardware = false;
+        // The antialiased scenes replay their draws on WARP (see the top of
+        // this file). Not with --warp: Direct2D issues no draws to WARP.
+        watch_draws = test.edge_limit || mirror_draws;
+        const bool replayed_scene = !warp_only && test.edge_limit;
+        draw_replay::scene_name = test.name;
+        draw_replay::printing = mirror_draws;
+        draw_replay::mirroring = false;
+        draw_replay::draw_number = 0;
         HRESULT hr = render(test, nullptr, false, reference, &reference_hardware);
+        const UINT reference_draws = draw_replay::draw_number;
+        if (mirror_draws)
+            draw_replay::report_methods("reference");
         if (FAILED(hr)) {
             printf("scene %s FAIL reference hr=0x%08lx\n", test.name, static_cast<unsigned long>(hr));
             ++failed;
             continue;
         }
+        draw_replay::draw_number = 0;
+        draw_replay::mirroring = !warp_only && watch_draws;
+        draw_replay::replay_draws = draw_replay::replay_failed = 0;
+        draw_replay::replay_worst = 0;
+        draw_replay::replay_tolerance = TOLERANCE;
         hr = render(test, adapter.Get(), identity, actual, &actual_hardware);
+        if (mirror_draws)
+            draw_replay::report_methods("actual");
         identity = false;
         if (FAILED(hr)) {
             printf("scene %s FAIL hr=0x%08lx\n", test.name, static_cast<unsigned long>(hr));
@@ -958,12 +992,18 @@ int main(int argc, char **argv)
         }
         const bool pixels_ok = test.edge_limit ?
             !interior && worst <= test.edge_limit : !different;
-        const bool ok = ink && pixels_ok && (warp_only || actual_hardware);
+        const bool replay_ok = !replayed_scene ||
+            (draw_replay::replay_draws && !draw_replay::replay_failed);
+        const bool ok = ink && pixels_ok && replay_ok && (warp_only || actual_hardware);
         printf("scene %s %s ink=%u actual_ink=%u different=%u max_delta=%d hardware_target=%u",
             test.name, ok ? "PASS" : "FAIL", ink, actual_ink, different, worst,
             actual_hardware ? 1 : 0);
         if (test.edge_limit)
             printf(" interior_different=%u edge_limit=%d", interior, test.edge_limit);
+        if (watch_draws && !warp_only)
+            printf(" reference_draws=%u replayed=%u replay_failed=%u replay_max_delta=%d",
+                reference_draws, draw_replay::replay_draws, draw_replay::replay_failed,
+                draw_replay::replay_worst);
         if (!strncmp(test.name, "text-", 5))
             printf(" reference_colour_fringes=%u", fringes);
         if (different)
