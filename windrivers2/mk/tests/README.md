@@ -20,3 +20,45 @@ A file here only adds targets. Feature switches and shared variables stay in the
 
 A script that finds test targets by reading the Makefile must read these files too, for example
 `grep -ho '^vulkan[a-z0-9-]*-test:' Makefile mk/tests/*.mk`.
+
+## The UMD sweep
+
+`make umd-sweep` runs every `test_umd_*` replay and every `test_umd_draw` mode
+and fails unless all exit 0. A change to the user-mode driver is merged only with
+a clean sweep. `make test` fails if a new replay or mode is not in the sweep.
+
+`tools/umd_sweep.sh` runs it: it builds the tree's shader compiler, and a second
+copy that exports the private tessellation compiler, then runs the target inside
+a private mount namespace over a read-only Wine tree. The shader fixtures are
+built during the run from `tests/shaders/`; no binary is stored in the
+repository. It needs root, and these from outside the repository:
+
+| Option | What |
+|---|---|
+| `--wine-base` | an extracted Wine 64-bit tree (`usr/lib/wine`, `usr/share/wine`) |
+| `--mesa-build` | a Mesa cross-build that has linked the shader compiler once |
+| `--runtime-dlls` | `libvkd3d-shader-1.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll` |
+| `--d3dcompiler` | the Windows SDK's redistributable `d3dcompiler_47.dll` (x64) |
+| after `--` | the Makefile's header variables (`SDK_UM`, `WDK_UM`, ...) |
+
+On this workstation, from the checkout to test, with a new work directory:
+
+```sh
+T=~/.t3/worktrees/vgpu-drivers/tmp/runs
+wdk=$T/G03/api-d3d11-compute-scheduler-01/dependencies/wdk/c/Include/10.0.26100.0
+sdk=$T/G04/api-merge-003/extract
+windrivers2/tools/umd_sweep.sh \
+    --work $T/MERGER/<run-id>/sweep --slice vgpuwork.slice \
+    --wine-base $T/G02/api-merge-004/extract/wine \
+    --mesa-build $T/G03/release-357/compiler/mesa-nak-windows \
+    --runtime-dlls $T/G03/release-357c/iso-stage/wddm \
+    --d3dcompiler $sdk/sdk/c/Redist/D3D/x64/d3dcompiler_47.dll \
+    -- SDK_SHARED=$T/G04/api-review-042/deps/sdk-shared \
+    SDK_UM=$sdk/sdk/c/Include/10.0.26100.0/um WDK_UM=$sdk/wdk/c/Include/10.0.26100.0/um \
+    WDK_SHARED=$wdk/shared WDK_KM=$wdk/km \
+    WDK_KM_LIB=$T/G04/api-review-042/deps/wdk/c/Lib/10.0.26100.0/km/x64
+```
+
+The run ends with `UMD sweep: N of N runs passed`. Exit status 2 means an input
+is missing. Per-run logs are in `<work>/build/umd-sweep/run/logs/`. Those
+toolchain directories are shared and must be kept.

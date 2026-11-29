@@ -3,8 +3,10 @@
 """Run every UMD replay with the arguments and files it needs, and fail unless
 each exits 0. `make umd-sweep` builds the binaries and calls this.
 
-Three inputs are not in the repository:
-  --fixtures       directory with geometry/ and tessellation/ shader archives
+The shader fixtures are built during the run from tests/shaders/: DXBC with
+Microsoft's HLSL compiler, then shader program headers and code with the
+compiler under test. Three inputs are not in the repository:
+  --d3dcompiler    d3dcompiler_47.dll, the SDK's redistributable (what fxc uses)
   --compiler       directory with osvgpu-shader-compiler.dll built from the tree
                    under test, libvkd3d-shader-1.dll, libgcc_s_seh-1.dll and
                    libwinpthread-1.dll
@@ -28,6 +30,14 @@ COMPILER = "osvgpu-shader-compiler.dll"
 GEOMETRY = ("ps_main", "vs_main", "gs_4_0-plain")  # OSVGPU_SHADER_* order
 TESSELLATION = tuple(f"{stage}.{kind}" for stage in ("hull", "domain")
                      for kind in ("dxbc", "sph", "code")) + ("vertex.dxbc", "pixel.dxbc")
+# fixture name: (source in tests/shaders, entry point, profile)
+GEOMETRY_HLSL = {"vs_main": ("geometry-passthrough.hlsl", "vs_main", "vs_4_0"),
+                 "ps_main": ("geometry-passthrough.hlsl", "ps_main", "ps_4_0"),
+                 "gs_4_0-plain": ("geometry-passthrough.hlsl", "main", "gs_4_0")}
+TESSELLATION_HLSL = {name: ("tessellation-triangle.hlsl", name, f"{profile}_5_0")
+                     for name, profile in (("vertex", "vs"), ("pixel", "ps"),
+                                           ("hull", "hs"), ("domain", "ds"))}
+FIXTURE_TOOLS = ("hlsl_to_dxbc.exe", "compiler-abi-probe.exe", "tessellation_fixtures.exe")
 PLAIN = ("test_umd_draw", "test_umd_d3d12_adapter", "test_umd_d3d9_caps", "test_umd_probe_record",
          "test_umd_adapter_record", "test_umd_d3d9_context")
 OWNERSHIP = ("test_umd_shader_ownership", "test_umd_shader_ownership_geometry")
@@ -63,6 +73,50 @@ def windows_path(path: Path) -> str:
     return str(path) if os.name == "nt" else "Z:" + str(path).replace("/", "\\")
 
 
+def build_fixtures(build: Path, work: Path, compiler: Path, tess: Path, d3dcompiler: Path,
+                   runner: list, logs: Path) -> Path:
+    """Returns a directory with geometry/ and tessellation/, built from source."""
+    scratch, fixtures = work / "generate", work / "fixtures"
+    geometry, tessellation = fixtures / "geometry", fixtures / "tessellation"
+    for directory in (scratch, geometry, tessellation):
+        directory.mkdir(parents=True, exist_ok=True)
+    for source in (*(build / tool for tool in FIXTURE_TOOLS), *(compiler / n for n in RUNTIME),
+                   compiler / COMPILER):
+        shutil.copyfile(source, scratch / source.name)
+    shutil.copyfile(d3dcompiler, scratch / "d3dcompiler_47.dll")
+    shutil.copyfile(tess, scratch / "tessellation-compiler.dll")
+    for source, _, _ in (*GEOMETRY_HLSL.values(), *TESSELLATION_HLSL.values()):
+        shutil.copyfile(ROOT / "tests/shaders" / source, scratch / source)
+    # Wine would otherwise answer with its own HLSL compiler.
+    environment = dict(os.environ)
+    environment["WINEDLLOVERRIDES"] = ";".join(
+        filter(None, (environment.get("WINEDLLOVERRIDES"), "d3dcompiler_47=n")))
+    log = logs / "fixtures.log"
+
+    def tool(*command):
+        with log.open("ab") as output:
+            output.write((" ".join(command) + "\n").encode())
+            output.flush()
+            done = subprocess.run([*runner, str(scratch / command[0]), *command[1:]], cwd=scratch,
+                                  env=environment, stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=subprocess.STDOUT, timeout=600)
+        if done.returncode:
+            raise SystemExit(f"fixture build failed ({done.returncode}): {' '.join(command)}; see {log}")
+
+    for table, directory in ((GEOMETRY_HLSL, geometry), (TESSELLATION_HLSL, tessellation)):
+        for name, (source, entry, profile) in table.items():
+            tool("hlsl_to_dxbc.exe", "d3dcompiler_47.dll", source, entry, profile, f"{name}.dxbc")
+            shutil.copyfile(scratch / f"{name}.dxbc", directory / f"{name}.dxbc")
+    for name in GEOMETRY:
+        tool("compiler-abi-probe.exe", COMPILER, f"{name}.dxbc", f"{name}.code", f"{name}.sph")
+        for kind in ("code", "sph"):
+            shutil.copyfile(scratch / f"{name}.{kind}", geometry / f"{name}.{kind}")
+    tool("tessellation_fixtures.exe", "tessellation-compiler.dll", "hull.dxbc", "domain.dxbc")
+    for name in ("hull.sph", "hull.code", "domain.sph", "domain.code"):
+        shutil.copyfile(scratch / name, tessellation / name)
+    return fixtures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -70,7 +124,7 @@ def main():
     parser.add_argument("--build", type=Path)
     parser.add_argument("--msaa4x-umd", type=Path)
     parser.add_argument("--work", type=Path)
-    parser.add_argument("--fixtures", default="")
+    parser.add_argument("--d3dcompiler", default="")
     parser.add_argument("--compiler", default="")
     parser.add_argument("--tess-compiler", default="")
     parser.add_argument("--runner", default="wine")
@@ -84,11 +138,12 @@ def main():
         return 0
 
     build, work = args.build.resolve(), args.work.resolve()
-    fixtures = Path(args.fixtures).resolve() if args.fixtures else None
+    d3dcompiler = Path(args.d3dcompiler).resolve() if args.d3dcompiler else None
     compiler = Path(args.compiler).resolve() if args.compiler else None
     tess = Path(args.tess_compiler).resolve() if args.tess_compiler else None
     needed = {f"{name}.exe": build / f"{name}.exe"
               for name in (*PLAIN, *OWNERSHIP, "test_umd_tessellation", "test_umd_spirv")}
+    needed.update({f"fixture tool {name}": build / name for name in FIXTURE_TOOLS})
     needed["the UMD DLL"] = build / "osvgpu-wddm-umd.dll"
     needed["the 4x UMD DLL"] = args.msaa4x_umd.resolve()
     missing = [f"{what}: {path}" for what, path in needed.items() if not path.is_file()]
@@ -99,12 +154,8 @@ def main():
                     if not (compiler / name).is_file()]
     if tess is None or not tess.is_file():
         missing.append("--tess-compiler (UMD_SWEEP_TESS_COMPILER) is not a file")
-    if fixtures is None:
-        missing.append("--fixtures (UMD_SWEEP_FIXTURES) is not set")
-    else:
-        wanted = [f"geometry/{name}.{kind}" for name in GEOMETRY for kind in ("dxbc", "sph", "code")]
-        wanted += [f"tessellation/{name}" for name in TESSELLATION]
-        missing += [f"fixture: {fixtures / name}" for name in wanted if not (fixtures / name).is_file()]
+    if d3dcompiler is None or not d3dcompiler.is_file():
+        missing.append("--d3dcompiler (UMD_SWEEP_D3DCOMPILER) is not a file")
     if missing:
         print("UMD sweep cannot run; nothing was skipped silently. Missing:", file=sys.stderr)
         print("\n".join("  " + line for line in missing), file=sys.stderr)
@@ -117,8 +168,10 @@ def main():
     def put(source: Path, directory: Path, name: str = ""):
         shutil.copyfile(source, directory / (name or source.name))
 
+    fixtures = build_fixtures(build, work, compiler, tess, d3dcompiler,
+                              shlex.split(args.runner), logs)
     for name, path in needed.items():
-        if name.endswith(".exe"):
+        if name.startswith("test_") and name.endswith(".exe"):
             put(path, stage)
     put(needed["the UMD DLL"], stage)
     put(needed["the 4x UMD DLL"], msaa, "osvgpu-wddm-umd.dll")
@@ -132,7 +185,7 @@ def main():
     for name in TESSELLATION:
         put(fixtures / "tessellation" / name, tessellation)
     geometry = fixtures / "geometry"
-    for path in (compiler / COMPILER, tess, *sorted(geometry.iterdir()),
+    for path in (compiler / COMPILER, tess, d3dcompiler, *sorted(geometry.iterdir()),
                  *(fixtures / "tessellation" / name for name in TESSELLATION)):
         print(f"input {hashlib.sha256(path.read_bytes()).hexdigest()} {path}")
 
