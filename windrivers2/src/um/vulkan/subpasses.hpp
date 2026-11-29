@@ -5,19 +5,29 @@
 
 static constexpr uint32_t osvgpu_max_graphics_subpasses = 8; // And attachments.
 
+static constexpr uint32_t osvgpu_graphics_color_slots =
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    4;
+#else
+    1;
+#endif
+
 struct osvgpu_graphics_pass {
     uint32_t subpass_count; // Zero outside a pass with several subpasses.
     uint32_t subpass;
-    uint32_t started; // Attachments whose load operation has been recorded.
-    uint32_t color[osvgpu_max_graphics_subpasses]; // Attachment of each subpass.
+    uint32_t view_mask[osvgpu_max_graphics_subpasses];
+    uint32_t color_count[osvgpu_max_graphics_subpasses];
+    uint32_t colors[osvgpu_max_graphics_subpasses][osvgpu_graphics_color_slots];
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    uint32_t input[osvgpu_max_graphics_subpasses]; // Attachment plus one.
-    VkImageLayout input_layout[osvgpu_max_graphics_subpasses];
+    uint32_t input[osvgpu_max_graphics_subpasses][OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS]; // Attachment plus one.
+    VkImageLayout input_layout[osvgpu_max_graphics_subpasses][OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS];
 #endif
     struct attachment {
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
         VkImageLayout read_layout;
+        uint32_t read_views, layer_count;
 #endif
+        uint32_t base_layer, started_views;
         uint64_t image; // graphics_id
         VkImageLayout initial_layout, final_layout;
         bool clear;
@@ -32,7 +42,13 @@ struct osvgpu_graphics_inheritance {
     bool depth;
     VkFormat depth_format; // VK_FORMAT_UNDEFINED without depth.
     uint32_t subpass_count, subpass;
-    uint32_t color[osvgpu_max_graphics_subpasses]; // Attachment of each subpass.
+    uint32_t view_mask;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    uint32_t input[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS];
+    VkImageLayout input_layout[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS];
+#endif
+    uint32_t color_count[osvgpu_max_graphics_subpasses];
+    uint32_t colors[osvgpu_max_graphics_subpasses][osvgpu_graphics_color_slots];
     VkFramebuffer framebuffer; // Null: any compatible framebuffer.
 };
 

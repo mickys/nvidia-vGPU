@@ -19,6 +19,12 @@ enum {
     SPV_DEVICE_INDEX = 23, SPV_POINT_SIZE = 24,
     SPV_OUTPUT_START = 17, SPV_POINT_SIZE_SLOT = 34, SPV_DRAW_ID_START = 35,
     SPV_DEVICE_INDEX_SLOT = 40,
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    /* The next free decoration and I/O slot after every one above: draw-ID
+     * decorations are 18..22 (slots 35..39), DeviceIndex 23 (slot 40),
+     * PointSize 24 (slot 34). */
+    SPV_VIEW_INDEX = 25, SPV_VIEW_INDEX_SLOT = 41,
+#endif
 };
 
 enum spv_kind {
@@ -322,11 +328,39 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
     unsigned preamble = sampled_buffer ? 9 : 7;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     bool input_attachment = false;
-    if (sampled && fragment && in->dwords - preamble >= 2 &&
-        code[preamble] == ((2u << 16) | SpvOpCapability) &&
-        code[preamble + 1] == SpvCapabilityInputAttachment) {
-        input_attachment = true;
-        preamble += 2;
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    bool multiview = false;
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) || defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+    /* The two optional capabilities may follow in either order. */
+    for (; in->dwords - preamble >= 2 &&
+           code[preamble] == ((2u << 16) | SpvOpCapability); preamble += 2) {
+        const unsigned capability = code[preamble + 1];
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        if (capability == SpvCapabilityInputAttachment && sampled && fragment && !input_attachment) {
+            input_attachment = true;
+            continue;
+        }
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+        if (capability == SpvCapabilityMultiView && resources && !compute && !multiview &&
+            in->size == sizeof(struct osvgpu_spirv_view_request)) {
+            multiview = true;
+            continue;
+        }
+#endif
+        break;
+    }
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (multiview) {
+        static const char extension[] = "SPV_KHR_multiview";
+        const unsigned length = 1 + (sizeof(extension) + 3) / 4;
+        if (in->dwords - preamble >= length &&
+            code[preamble] == ((length << 16) | SpvOpExtension) &&
+            !memcmp(code + preamble + 1, extension, sizeof(extension)))
+            preamble += length;
     }
 #endif
     const bool subgroup = compute && code[1] == 0x00010300 &&
@@ -465,11 +499,21 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                     target->decoration = SPV_BASE_INSTANCE;
                 else if (draw_parameters && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInDrawIndex)
                     target->decoration = SPV_DRAW_INDEX;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+                else if (multiview && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInViewIndex)
+                    target->decoration = SPV_VIEW_INDEX;
+#endif
                 else
                     return OSVGPU_COMPILE_UNSUPPORTED;
             } else {
                 if (!resources) return OSVGPU_COMPILE_UNSUPPORTED;
                 switch (w[2]) {
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+                case SpvDecorationFlat:
+                    REQUIRE(multiview && fragment && n == 3 &&
+                        target->decoration == SPV_VIEW_INDEX);
+                    break;
+#endif
                 case SpvDecorationArrayStride:
                     REQUIRE(compute && n == 4 && !target->stride && w[3] && w[3] <= 65536);
                     target->stride = w[3];
@@ -485,7 +529,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
                 case SpvDecorationInputAttachmentIndex:
                     REQUIRE(input_attachment && n == 4 && !target->has_input_attachment_index &&
-                        w[3] == 0);
+                        w[3] < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS);
                     target->has_input_attachment_index = true;
                     break;
 #endif
@@ -700,7 +744,11 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             const bool device_index_type = device_group && w[2] == SpvStorageClassInput && IS(w[3], SPV_INT);
             const bool point_size_ptr = !fragment && w[2] == SpvStorageClassOutput &&
                 IS(w[3], SPV_FLOAT);
-            if (!device_index_type && !IS(w[3], SPV_VEC4) && !generic_varying && !point_size_ptr &&
+            bool view_input = false;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+            view_input = multiview && w[2] == SpvStorageClassInput && IS(w[3], SPV_INT);
+#endif
+            if (!device_index_type && !IS(w[3], SPV_VEC4) && !generic_varying && !point_size_ptr && !view_input &&
                 (!resources || fragment || w[2] != SpvStorageClassInput ||
                  !(IS(w[3], SPV_VEC2) || IS(w[3], SPV_VEC3) || spv_integer_value(&ids[w[3]]))))
                 return OSVGPU_COMPILE_UNSUPPORTED;
@@ -804,6 +852,11 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                     REQUIRE(IS(type, SPV_INT_VECTOR));
                 }
                 ids[result].slot = decoration - 1;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+            } else if (decoration == SPV_VIEW_INDEX) {
+                REQUIRE(kind == SPV_INPUT && IS(type, SPV_INT));
+                ids[result].slot = SPV_VIEW_INDEX_SLOT;
+#endif
             } else if (decoration >= SPV_VERTEX_INDEX && decoration <= SPV_DRAW_INDEX) {
                 if (fragment || kind != SPV_INPUT || !IS(type, SPV_INT))
                     return OSVGPU_COMPILE_UNSUPPORTED;
@@ -815,7 +868,13 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 if ((kind == SPV_OUTPUT && IS(type, SPV_FLOAT)) ||
                     (decoration == SPV_POSITION &&
                     (fragment || kind == SPV_INPUT || !IS(type, SPV_VEC4))) ||
-                    (fragment && kind == SPV_OUTPUT && decoration != 1))
+                    (fragment && kind == SPV_OUTPUT &&
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+                     decoration > OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS
+#else
+                     decoration != 1
+#endif
+                    ))
                     return OSVGPU_COMPILE_UNSUPPORTED;
                 ids[result].slot = decoration - 1 + (kind == SPV_OUTPUT ? SPV_OUTPUT_START : 0);
             }
@@ -945,6 +1004,10 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                     // The singleton device index is lowered independently of user I/O.
                 } else if (compute) {
                     compute->reads_num_workgroups |= slot == spv_compute_builtin(SpvBuiltInNumWorkgroups) - 1;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+                } else if (slot == SPV_VIEW_INDEX_SLOT) {
+                    REQUIRE(multiview);
+#endif
                 } else if (resources && slot >= SPV_DRAW_ID_START) {
                     if (reads.slot[OSVGPU_SPIRV_DRAW_CBUF].bytes)
                         return OSVGPU_COMPILE_UNSUPPORTED;
@@ -1281,7 +1344,16 @@ static int compile_spirv_stage(const struct osvgpu_spirv_request *in,
     uint32_t *inputs, uint32_t *outputs, struct osvgpu_spirv_resources *resources,
     struct osvgpu_spirv_sampled_resources *sampled, struct spv_varyings *varyings)
 {
-    if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_SPIRV_ABI ||
+    uint32_t flags = 0;
+    bool valid_size = in && in->size == sizeof(*in);
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (in && resources && in->size == sizeof(struct osvgpu_spirv_view_request)) {
+        const struct osvgpu_spirv_view_request *view = (const void *)in;
+        valid_size = view->view_index < OSVGPU_SPIRV_VIEW_COUNT;
+        if (valid_size) flags = (view->view_index + 1) << OSVGPU_COMPILE_VIEW_SHIFT;
+    }
+#endif
+    if (!in || !out || !valid_size || in->abi != OSVGPU_SPIRV_ABI ||
         out->size != sizeof(*out) || out->abi != OSVGPU_COMPILER_ABI || out->code ||
         !in->code || (uintptr_t)in->code % sizeof(*in->code) || in->dwords < 5 ||
         !in->entry || !in->entry_bytes || in->entry_bytes > SPV_MAX_NAME ||
@@ -1305,7 +1377,7 @@ static int compile_spirv_stage(const struct osvgpu_spirv_request *in,
             "Malformed SPIR-V or entry point missing" : "SPIR-V outside the supported graphics profile");
     const uint32_t stage = in->stage == OSVGPU_SPIRV_VERTEX ? OSVGPU_SHADER_VERTEX : OSVGPU_SHADER_PIXEL;
     const char *reason = NULL;
-    status = compile_native(in->code, in->dwords, name, stage, 0, false, NULL,
+    status = compile_native(in->code, in->dwords, name, stage, flags, false, NULL,
         out, NULL, NULL, &reason, NULL, false, resources, sampled, NULL);
     if (status)
         return fail(error, error_bytes, status, reason ? reason : "SPIR-V native compilation failed");

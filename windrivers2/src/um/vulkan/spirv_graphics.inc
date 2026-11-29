@@ -219,7 +219,7 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
     VkSampler (&layout_immutables)[osvgpu_max_graphics_bindings],
     uint32_t &uniform_layout_count,
     osvgpu_graphics_push_layout &push_layout, bool &push_descriptor_layout,
-    VkDescriptorSetLayoutBinding *input_binding)
+    VkDescriptorSetLayoutBinding *input_bindings, uint32_t &input_count)
 {
     push_descriptor_layout = false;
     VkPipelineLayout layout = find_pipeline_layout(device, info.layout);
@@ -239,22 +239,31 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
         const bool sampled = sampled_enabled(device);
         if ((set.flags & ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) ||
             !set.binding_count ||
-            set.binding_count > (sampled ? osvgpu_max_graphics_bindings : 2u))
+            set.binding_count > (sampled ? osvgpu_max_graphics_bindings :
+                input_bindings ? OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS : 2u))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         push_descriptor_layout = set.flags != 0;
         // At most one uniform buffer per stage; textures and samplers belong
         // to the fragment stage.
         VkShaderStageFlags occupied = 0;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-        if (input_binding && set.binding_count == 1 && !layout->push_constant_range_count &&
-            set.bindings[0].descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
-            set.bindings[0].descriptorCount == 1 &&
-            set.bindings[0].stageFlags == VK_SHADER_STAGE_FRAGMENT_BIT) {
-            *input_binding = set.bindings[0];
+        if (input_bindings) {
+            if (set.flags || layout->push_constant_range_count)
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            for (uint32_t i = 0; i < set.binding_count; ++i) {
+                const auto &binding = set.bindings[i];
+                if (binding.descriptorType != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+                    binding.descriptorCount != 1 ||
+                    binding.stageFlags != VK_SHADER_STAGE_FRAGMENT_BIT)
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                input_bindings[i] = binding;
+            }
+            input_count = set.binding_count;
         } else
 #endif
         {
-            (void)input_binding;
+            (void)input_bindings;
+            (void)input_count;
         for (uint32_t i = 0; i < set.binding_count; ++i) {
             const auto &binding = set.bindings[i];
             if (sampled && sampled_descriptor_type(binding.descriptorType)) {
@@ -278,7 +287,7 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
             uniform_layout_count = set.binding_count;
         }
     }
-    if (input_binding && input_binding->descriptorType != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+    if (input_bindings && !input_count)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     for (uint32_t i = 0; i < 2; ++i) {
         const auto &stage = info.pStages[i];
@@ -373,9 +382,30 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     bool dynamic_viewport = false, dynamic_scissor = false;
     osvgpu_pipeline_fragment_state fragment{};
     osvgpu_pipeline_raster fixed{};
+    const VkGraphicsPipelineCreateInfo *fixed_info = &info;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    VkGraphicsPipelineCreateInfo single_color{};
+    VkPipelineColorBlendStateCreateInfo fixed_blend{};
+    const uint32_t color_count = info.pColorBlendState ? info.pColorBlendState->attachmentCount : 0;
+    if (color_count > 1) {
+        if (color_count > osvgpu_graphics_color_slots || !info.pColorBlendState->pAttachments ||
+            info.pDynamicState || info.pDepthStencilState)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        for (uint32_t i = 0; i < color_count; ++i) {
+            const auto &attachment = info.pColorBlendState->pAttachments[i];
+            if (attachment.blendEnable || attachment.colorWriteMask != 15)
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        single_color = info;
+        fixed_blend = *info.pColorBlendState;
+        fixed_blend.attachmentCount = 1;
+        single_color.pColorBlendState = &fixed_blend;
+        fixed_info = &single_color;
+    }
+#endif
     if (!info.pStages || !osvgpu_pipeline_flags_supported(device->introspection, info.flags &
             ~(device->device_group_enabled ? VK_PIPELINE_CREATE_VIEW_INDEX_FROM_DEVICE_INDEX_BIT : 0)) ||
-        !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
+        !graphics_pipeline_state(*fixed_info, device->transfer->backend.spirv_extended,
             pipeline_gates(device), graphics_viewport_rules(device, raster_enabled(device)),
             packet, dynamic_viewport, dynamic_scissor, fixed,
             attachment_work_enabled(device), device->fragment_restriction, fragment,
@@ -394,6 +424,11 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     uint8_t identifier[VK_UUID_SIZE]{};
     AcquireSRWLockShared(&device->sync_lock);
     const auto pass = find_render_pass(device, info.renderPass);
+    uint32_t views = 1;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    const uint32_t view_mask = pass && info.subpass < pass->subpass_count ? pass->subpasses[info.subpass].view_mask : 0;
+    if (view_mask) views = view_mask;
+#endif
     const bool depth = !info.subpass && rgba8_subpass(pass, true) &&
         device->transfer->backend.spirv_depth_draw;
     // Four rasterization samples exactly where the subpass has four.
@@ -431,19 +466,32 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         (!can_test_depth || dynamic_depth_compare || (ds->depthCompareOp >= VK_COMPARE_OP_NEVER &&
             ds->depthCompareOp <= VK_COMPARE_OP_ALWAYS)) : true;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    VkDescriptorSetLayoutBinding input_binding{};
+    VkDescriptorSetLayoutBinding input_bindings[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS]{};
 #endif
     VkDescriptorSetLayoutBinding *input = nullptr;
+    uint32_t input_count = 0;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    if (pass && info.subpass < subpass_count && pass->subpasses[info.subpass].input_count)
-        input = &input_binding;
+    uint32_t subpass_inputs = 0;
+    if (pass && info.subpass < subpass_count && pass->subpasses[info.subpass].input_count) {
+        input = input_bindings;
+        const auto &subpass = pass->subpasses[info.subpass];
+        for (uint32_t slot = 0; slot < subpass.input_count && slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot)
+            if (subpass.inputs[slot].attachment != VK_ATTACHMENT_UNUSED) subpass_inputs |= 1u << slot;
+    }
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (color_count > 1 && (!pass || info.subpass >= subpass_count ||
+            color_count != pass->subpasses[info.subpass].color_count || input)) {
+        ReleaseSRWLockShared(&device->sync_lock);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
 #endif
     VkResult lookup = VK_ERROR_FEATURE_NOT_PRESENT;
     if ((depth || (graphics_color_subpass(device, pass, info.subpass) &&
             (!ds || raster_enabled(device)))) && valid_depth_state)
         lookup = graphics_shader_requests(device, cache, info, requests,
             uniform_layout, layout_immutables, uniform_layout_count, push_layout,
-            push_descriptor_layout, input);
+            push_descriptor_layout, input, input_count);
     if (lookup == VK_SUCCESS)
         identify_graphics_pipeline(requests, uniform_layout, uniform_layout_count,
             push_layout, packet, dynamic_viewport, dynamic_scissor, depth,
@@ -488,6 +536,9 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->msaa4 = color_msaa4;
     pipeline->subpass = info.subpass;
     pipeline->subpass_count = subpass_count;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    pipeline->pipeline_view_mask = view_mask;
+#endif
     if (depth) {
         pipeline->depth_format = depth_format;
         if (packed && !fixed.is_dynamic(OSVGPU_DYN_FRONT_FACE))
@@ -503,7 +554,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     }
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     pipeline->input_attachment = input != nullptr;
-    pipeline->input_binding = input_binding;
+    pipeline->input_binding_count = input_count;
+    std::copy_n(input_bindings, input_count, pipeline->input_bindings);
 #endif
     pipeline->uniform_layout_count = uniform_layout_count;
     pipeline->push_descriptor_layout = push_descriptor_layout;
@@ -524,7 +576,28 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         compile_fn compile;
         std::memcpy(&compile, &compile_address, sizeof(compile));
         std::memcpy(&pipeline->compiler_free, &free_address, sizeof(free_address));
-        if (compile && pipeline->compiler_free) {
+        for (uint32_t view = 0; compile && pipeline->compiler_free &&
+            view < osvgpu_color_attachment_layers; ++view) {
+            if (!(views & (1u << view))) continue;
+            const osvgpu_spirv_request *vertex_request = &requests[0];
+            const osvgpu_spirv_request *fragment_request = &requests[1];
+            bool specialized = false;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+            osvgpu_spirv_view_request vertex_view{requests[0], view};
+            osvgpu_spirv_view_request fragment_view{requests[1], view};
+            if (view_mask) {
+                specialized = true;
+                vertex_view.base.size = sizeof(vertex_view);
+                fragment_view.base.size = sizeof(fragment_view);
+                vertex_request = &vertex_view.base;
+                fragment_request = &fragment_view.base;
+            }
+#endif
+            const auto prior_uniforms = pipeline->uniforms[0];
+            const auto prior_fragment_uniform = pipeline->uniforms[1];
+            const bool first_view = (views & ((1u << view) - 1)) == 0;
+            pipeline->uniforms[0] = {};
+            pipeline->uniforms[1] = {};
             osvgpu_spirv_graphics_resources compiled{};
             auto &pair = compiled.graphics;
             pair.vertex.size = pair.fragment.size = sizeof(pair.vertex);
@@ -532,7 +605,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             char error[256]{};
             using resource_compile_fn = int (*)(const osvgpu_spirv_request *,
                 const osvgpu_spirv_request *, osvgpu_spirv_graphics_resources *, char *, uint32_t);
-            const bool resource_pipeline = uniform_layout_count || push_layout.count;
+            const bool resource_pipeline = uniform_layout_count || push_layout.count || specialized;
             const bool instancing = device->transfer->backend.spirv_instancing;
             auto resource_address = (resource_pipeline || instancing) ?
                 GetProcAddress(pipeline->compiler_module, sampled_layout ?
@@ -553,15 +626,27 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                     sizeof(pair.vertex);
                 sampled.resources.graphics.vertex.abi = sampled.resources.graphics.fragment.abi =
                     OSVGPU_COMPILER_ABI;
-                compile_status = compile_input ? compile_input(&requests[0], &requests[1],
+                compile_status = compile_input ? compile_input(vertex_request, fragment_request,
                     &sampled, error, sizeof(error)) : OSVGPU_COMPILE_UNSUPPORTED;
                 compiled = sampled.resources;
                 const auto &fs = pair.fragment;
-                if (!compile_status && (fs.srv_mask[0] != 1 || fs.srv_mask[1] ||
-                        fs.srv_mask[2] || fs.srv_mask[3] || fs.sampler_mask ||
-                        sampled.fragment.images[0].set ||
-                        sampled.fragment.images[0].binding != input_binding.binding))
+                if (!compile_status && (!fs.srv_mask[0] || (fs.srv_mask[0] & ~subpass_inputs) ||
+                        fs.srv_mask[1] || fs.srv_mask[2] || fs.srv_mask[3] || fs.sampler_mask))
                     compile_status = OSVGPU_COMPILE_UNSUPPORTED;
+                for (uint32_t slot = 0; !compile_status && slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+                    if (!(fs.srv_mask[0] & (1u << slot))) continue;
+                    const auto &descriptor = sampled.fragment.images[slot];
+                    const auto binding = std::find_if(input_bindings, input_bindings + input_count,
+                        [&](const auto &item) { return item.binding == descriptor.binding; });
+                    if (descriptor.set || binding == input_bindings + input_count ||
+                        ((pipeline->input_mask & (1u << slot)) &&
+                         pipeline->input_descriptor_bindings[slot] != descriptor.binding)) {
+                        compile_status = OSVGPU_COMPILE_UNSUPPORTED;
+                        break;
+                    }
+                    pipeline->input_descriptor_bindings[slot] = descriptor.binding;
+                    pipeline->input_mask |= 1u << slot;
+                }
             } else
 #endif
             if (sampled_layout && resource_address) {
@@ -587,12 +672,12 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                 resource_compile_fn compile_resources;
                 std::memcpy(&compile_resources, &resource_address, sizeof(compile_resources));
                 compile_status = resource_pipeline ?
-                    (compile_resources ? compile_resources(&requests[0], &requests[1], &compiled,
+                    (compile_resources ? compile_resources(vertex_request, fragment_request, &compiled,
                         error, sizeof(error)) : OSVGPU_COMPILE_UNSUPPORTED) :
-                    compile(&requests[0], &requests[1], &pair, error, sizeof(error));
+                    compile(vertex_request, fragment_request, &pair, error, sizeof(error));
                 if (!resource_pipeline && compile_status == OSVGPU_COMPILE_UNSUPPORTED &&
                     instancing && compile_resources)
-                    compile_status = compile_resources(&requests[0], &requests[1], &compiled,
+                    compile_status = compile_resources(vertex_request, fragment_request, &compiled,
                         error, sizeof(error));
             }
             pipeline->draw_ids = compiled.vertex.draw_ids;
@@ -640,10 +725,13 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                     pipeline->uniform_slots[stage] = slot;
                 }
             }
+            if (!first_view && (std::memcmp(&prior_uniforms, &pipeline->uniforms[0], sizeof(prior_uniforms)) ||
+                    std::memcmp(&prior_fragment_uniform, &pipeline->uniforms[1], sizeof(prior_fragment_uniform))))
+                compile_status = OSVGPU_COMPILE_UNSUPPORTED;
             result = VK_ERROR_INVALID_SHADER_NV;
             if (!compile_status && pair.vertex_inputs == 1) {
-                NTSTATUS status = upload_graphics_program(device, pair.vertex, pipeline->graphics_storage[0]);
-                if (!status) status = upload_graphics_program(device, pair.fragment, pipeline->graphics_storage[1]);
+                NTSTATUS status = upload_graphics_program(device, pair.vertex, pipeline->graphics_storage[2 * view]);
+                if (!status) status = upload_graphics_program(device, pair.fragment, pipeline->graphics_storage[2 * view + 1]);
                 fprintf(stderr, "osvgpu graphics: shader upload NTSTATUS=0x%08lx\n",
                     static_cast<unsigned long>(status));
                 result = status == STATUS_SUCCESS ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -654,13 +742,17 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                 packet.vertex_inputs = pair.vertex_inputs;
                 packet.vertex_outputs = pair.vertex_outputs;
                 packet.fragment_inputs = pair.fragment_inputs;
-                if (result == VK_SUCCESS)
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+                if (specialized) pipeline->view_packets[view] = packet;
+#endif
+                if (result == VK_SUCCESS && first_view)
                     result = capture_graphics_introspection(pipeline, info.flags, identifier, pair);
             } else {
                 fprintf(stderr, "osvgpu graphics: compiler status=%d %s\n", compile_status, error);
             }
             if (pair.vertex.code) pipeline->compiler_free(&pair.vertex);
             if (pair.fragment.code) pipeline->compiler_free(&pair.fragment);
+            if (result != VK_SUCCESS) break;
         }
     }
     if (result != VK_SUCCESS) {
@@ -825,13 +917,16 @@ static VkImage msaa4_pass_target(VkDevice device, const VkRenderPassBeginInfo &i
 
 static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &info,
     uint64_t &framebuffer_id, VkAttachmentDescription &attachment, bool attachment_work,
-    VkImage &depth_image, VkAttachmentDescription &depth_attachment)
+    VkImage &depth_image, VkAttachmentDescription &depth_attachment,
+    uint32_t &view_mask, uint32_t &base_layer, uint32_t &depth_base_layer)
 {
     auto pass = find_render_pass(device, info.renderPass);
     const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
     if (!depth && !rgba8_subpass(pass)) return VK_NULL_HANDLE;
     const bool multisample = rgba8_d24s8_msaa4_subpass(pass);
     if (multisample && !device->transfer->backend.rgba8_msaa4) return VK_NULL_HANDLE;
+    const uint32_t mask = pass->subpasses[0].view_mask;
+    if (mask && !attachment_work) return VK_NULL_HANDLE;
     if (depth) {
         const auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depth_attachment = pass->attachments[1];
@@ -851,7 +946,8 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
             (depth_attachment.finalLayout != layout &&
              depth_attachment.finalLayout != VK_IMAGE_LAYOUT_GENERAL &&
              depth_attachment.finalLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
-             !(depth_attachment.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+             !((depth_attachment.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                (mask && device->transfer->backend.d16_readback)) &&
                 depth_attachment.finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) ||
             pass->subpasses[0].depth_stencil->layout != layout)
             return VK_NULL_HANDLE;
@@ -890,23 +986,30 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
                  framebuffer->width != info.renderArea.extent.width ||
                  framebuffer->height != info.renderArea.extent.height))) return VK_NULL_HANDLE;
         const auto view = find_live_image_view(device, framebuffer->attachments[0]);
-        if (!view || view->type != VK_IMAGE_VIEW_TYPE_2D) return VK_NULL_HANDLE;
+        if (!view || (view->type != VK_IMAGE_VIEW_TYPE_2D &&
+            (!mask || view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY))) return VK_NULL_HANDLE;
+        if (mask && mask >= (1u << view->range.layerCount)) return VK_NULL_HANDLE;
         auto image = view->image;
-        if (image->format != attachment.format || !image->live || image->destroy_requested || !image->graphics_id ||
-            !(image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        if (view->format != attachment.format || !image->live || image->destroy_requested || !image->graphics_id ||
+            !(view->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
             framebuffer->width > image->extent.width ||
             framebuffer->height > image->extent.height ||
             (!attachment_work && (framebuffer->width != image->extent.width ||
                 framebuffer->height != image->extent.height))) return VK_NULL_HANDLE;
         if (depth) {
             const auto view = find_live_image_view(device, framebuffer->attachments[1]);
-            if (!view || view->format != depth_attachment.format) return VK_NULL_HANDLE;
+            if (!view || view->format != depth_attachment.format ||
+                !(view->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return VK_NULL_HANDLE;
             auto candidate = view->image;
             if (!candidate->live || candidate->destroy_requested || !candidate->graphics_id ||
                 framebuffer->width > candidate->extent.width ||
                 framebuffer->height > candidate->extent.height)
                 return VK_NULL_HANDLE;
+            if (mask && mask >= (1u << view->range.layerCount)) return VK_NULL_HANDLE;
+            if (depth_attachment.finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+                !(candidate->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return VK_NULL_HANDLE;
             depth_image = candidate;
+            depth_base_layer = view->range.baseArrayLayer;
         }
 #ifdef OSVGPU_RECORDING_FIXTURE
         // VUID-vkCmdBeginRenderPass-initialLayout-00898: checked by the recording
@@ -916,6 +1019,8 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
             !(image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return VK_NULL_HANDLE;
 #endif
         framebuffer_id = framebuffer->graphics_id;
+        view_mask = mask;
+        base_layer = view->range.baseArrayLayer;
         return image;
     }
     return VK_NULL_HANDLE;
@@ -932,6 +1037,9 @@ static VkRecordedCommand *record_render_pass_work(VkCommandBuffer buffer)
         command->draw_image_id = buffer->graphics_target;
         command->draw_framebuffer_id = buffer->graphics_framebuffer;
         command->draw_depth_id = buffer->graphics_depth;
+        command->draw_view_mask = buffer->graphics_view_mask;
+        command->draw_base_layer = buffer->graphics_base_layer;
+        command->draw_depth_base_layer = buffer->graphics_depth_base_layer;
         std::memcpy(command->draw_clear, buffer->graphics_clear, sizeof(command->draw_clear));
     }
     return command;
@@ -1039,7 +1147,8 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
         msaa4_pass_target(buffer->owner, *info, begun, buffer->graphics_framebuffer,
             attachment, msaa_resolve_image, msaa_resolve_attachment) :
         render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer,
-            attachment, attachment_work, depth_image, depth_attachment);
+            attachment, attachment_work, depth_image, depth_attachment,
+            buffer->graphics_view_mask, buffer->graphics_base_layer, buffer->graphics_depth_base_layer);
     buffer->graphics_msaa4 = msaa4 && image;
     buffer->graphics_msaa_source = msaa_resolve_image ? image : VK_NULL_HANDLE;
     buffer->graphics_msaa_destination = image ? msaa_resolve_image : VK_NULL_HANDLE;
@@ -1204,6 +1313,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buff
         record_attachment_layout(buffer, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             buffer->graphics_depth_final_layout, true);
     buffer->graphics_target = 0;
+    buffer->graphics_view_mask = buffer->graphics_base_layer = buffer->graphics_depth_base_layer = 0;
     buffer->graphics_depth = 0;
 }
 
@@ -1332,6 +1442,12 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     const bool extended = buffer->owner->transfer->backend.spirv_extended;
     const uint64_t end = uint64_t(first) + vertices;
     osvgpu_raster_draw raster{};
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (pipeline && pipeline->pipeline_view_mask != buffer->graphics_view_mask) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+#endif
     if (!buffer->graphics_target || !pass_takes_inline_work(buffer) ||
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
         !pipeline || pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
@@ -1476,6 +1592,17 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
         state.stride |= OSVGPU_SPIRV_DRAW_NEGATIVE_ONE_TO_ONE;
     }
     command->draw_state = state;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (buffer->graphics_pass.color_count[buffer->graphics_pass.subpass] > 1) {
+        if (indices || offset || raster.uses_packet || raster.uses_output || instance_packet ||
+            buffer->query_pool || pipeline->uniform_layout_count || pipeline->graphics_push_layout.count) {
+            buffer->bad_command = true;
+            return nullptr;
+        }
+        if (!buffer->graphics_inherit.active)
+            record_color_outputs(buffer->graphics_pass, *command);
+    }
+#endif
     if (deferred && raster.empty) fragment.no_coverage = true;
     command->draw_depth_compare = depth_compare;
     command->draw_depth_write = depth_write;
@@ -1509,15 +1636,22 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     if (pipeline->input_attachment) {
         const auto &scope = buffer->graphics_pass;
-        if (!scope.subpass_count || !scope.input[scope.subpass] || offset || command->draw_indices ||
+        if (!scope.subpass_count || offset || command->draw_indices ||
             command->draw_uses_raster || command->draw_uses_output ||
             command->draw_depth_compare || buffer->query_pool) {
             buffer->bad_command = true;
             return nullptr;
         }
-        const auto &input = scope.attachments[scope.input[scope.subpass] - 1];
-        command->draw_input_id = input.image;
-        command->draw_input_layout = input.read_layout;
+        command->draw_input_mask = pipeline->input_mask;
+        for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+            if (!(pipeline->input_mask & (1u << slot))) continue;
+            if (!scope.input[scope.subpass][slot]) {
+                buffer->bad_command = true;
+                return nullptr;
+            }
+            const auto &input = scope.attachments[scope.input[scope.subpass][slot] - 1];
+            command->draw_inputs[slot] = {input.image, input.base_layer, input.layer_count, input.read_layout};
+        }
     }
 #endif
     command->pipeline = pipeline; // The preceding bind record holds the reference.

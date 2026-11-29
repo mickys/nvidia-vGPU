@@ -1,0 +1,53 @@
+; SPIR-V 1.0 fragment. Each output channel comes from a different input attachment.
+OpCapability Shader
+OpCapability InputAttachment
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %input0 DescriptorSet 0
+OpDecorate %input0 Binding 3
+OpDecorate %input0 InputAttachmentIndex 0
+OpDecorate %input1 DescriptorSet 0
+OpDecorate %input1 Binding 2
+OpDecorate %input1 InputAttachmentIndex 1
+OpDecorate %input2 DescriptorSet 0
+OpDecorate %input2 Binding 1
+OpDecorate %input2 InputAttachmentIndex 2
+OpDecorate %input3 DescriptorSet 0
+OpDecorate %input3 Binding 0
+OpDecorate %input3 InputAttachmentIndex 3
+OpDecorate %out Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%color = OpTypeVector %float 4
+%int = OpTypeInt 32 1
+%ivec2 = OpTypeVector %int 2
+%image = OpTypeImage %float SubpassData 0 0 0 2 Unknown
+%pimage = OpTypePointer UniformConstant %image
+%pcolor = OpTypePointer Output %color
+%input0 = OpVariable %pimage UniformConstant
+%input1 = OpVariable %pimage UniformConstant
+%input2 = OpVariable %pimage UniformConstant
+%input3 = OpVariable %pimage UniformConstant
+%out = OpVariable %pcolor Output
+%zero = OpConstant %int 0
+%offset = OpConstantComposite %ivec2 %zero %zero
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%attachment0 = OpLoad %image %input0
+%pixel0 = OpImageRead %color %attachment0 %offset
+%red0 = OpCompositeExtract %float %pixel0 0
+%attachment1 = OpLoad %image %input1
+%pixel1 = OpImageRead %color %attachment1 %offset
+%red1 = OpCompositeExtract %float %pixel1 0
+%attachment2 = OpLoad %image %input2
+%pixel2 = OpImageRead %color %attachment2 %offset
+%red2 = OpCompositeExtract %float %pixel2 0
+%attachment3 = OpLoad %image %input3
+%pixel3 = OpImageRead %color %attachment3 %offset
+%red3 = OpCompositeExtract %float %pixel3 0
+%pixel = OpCompositeConstruct %color %red0 %red1 %red2 %red3
+OpStore %out %pixel
+OpReturn
+OpFunctionEnd

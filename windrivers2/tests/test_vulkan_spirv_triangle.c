@@ -323,9 +323,11 @@ int main(int argc, char **argv)
         limits->maxVertexOutputComponents, limits->maxFragmentInputComponents,
         limits->maxFragmentOutputAttachments, limits->maxFragmentCombinedOutputResources,
         limits->maxImageArrayLayers);
-    CHECK(limits->maxImageDimension2D >= MAX_DIMENSION && limits->maxImageArrayLayers == 1);
+    /* The scenes use one layer and one colour attachment; layered and
+     * multiple-attachment profiles may report more. */
+    CHECK(limits->maxImageDimension2D >= MAX_DIMENSION && limits->maxImageArrayLayers >= 1);
     CHECK(limits->maxFramebufferWidth == MAX_DIMENSION && limits->maxFramebufferHeight == MAX_DIMENSION &&
-        limits->maxFramebufferLayers == 1 && limits->maxColorAttachments == 1);
+        limits->maxFramebufferLayers >= 1 && limits->maxColorAttachments >= 1);
     /* 1x is required; the 4x RGBA8 path may add VK_SAMPLE_COUNT_4_BIT, nothing else. */
     CHECK((limits->framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
         !(limits->framebufferColorSampleCounts & ~(VkSampleCountFlags)(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)));
@@ -335,14 +337,12 @@ int main(int argc, char **argv)
     CHECK(limits->maxVertexInputAttributes == 1 && limits->maxVertexInputBindings == 1 &&
         limits->maxVertexInputAttributeOffset == 0 && limits->maxVertexInputBindingStride == sizeof(vertices[0]));
     CHECK(limits->maxVertexOutputComponents == 68 && limits->maxFragmentInputComponents == 64);
-    /* With sampled images the resource limit covers every per-stage limit and
-     * the color attachment. */
-    CHECK(limits->maxFragmentOutputAttachments == 1 && limits->maxFragmentCombinedOutputResources == 1 &&
-        limits->maxPerStageResources == (limits->maxPerStageDescriptorSampledImages ?
-            limits->maxPerStageDescriptorUniformBuffers +
-            limits->maxPerStageDescriptorStorageBuffers +
+    CHECK(limits->maxFragmentOutputAttachments >= 1 && limits->maxFragmentCombinedOutputResources >= 1 &&
+        /* At least main's totals: with sampled images every per-stage limit and the
+         * color attachments, otherwise the largest compute or graphics set. */
+        limits->maxPerStageResources >= (limits->maxPerStageDescriptorSampledImages ?
+            limits->maxPerStageDescriptorUniformBuffers + limits->maxPerStageDescriptorStorageBuffers +
             limits->maxPerStageDescriptorSampledImages + limits->maxColorAttachments :
-            /* Compute storage images (storage-image switch) raise the per-stage total. */
             max3(limits->maxPerStageDescriptorStorageImages, limits->maxPerStageDescriptorStorageBuffers,
                 limits->maxUniformBufferRange ? 2u : 1u)));
     CHECK(limits->lineWidthRange[0] == 1 && limits->lineWidthRange[1] == 1 &&
@@ -493,8 +493,8 @@ int main(int argc, char **argv)
         VK_IMAGE_TILING_LINEAR, usage, 0, &image_info));
     CHECK(image_info.maxExtent.width == MAX_DIMENSION && image_info.maxExtent.height == MAX_DIMENSION &&
         image_info.maxExtent.depth == 1 && image_info.maxMipLevels == 1 &&
-        image_info.maxArrayLayers == 1 && image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
-        image_info.maxResourceSize == MAX_DIMENSION * MAX_DIMENSION * 4);
+        image_info.maxArrayLayers >= 1 && image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
+        image_info.maxResourceSize >= MAX_DIMENSION * MAX_DIMENSION * 4);
     if (!optimal_color) {
         CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
             VK_IMAGE_TILING_OPTIMAL, usage, 0, &image_info) == VK_ERROR_FORMAT_NOT_SUPPORTED);
@@ -564,7 +564,7 @@ int main(int argc, char **argv)
         VK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_D16_UNORM,
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, depth_usage, 0, &image_info));
         CHECK(image_info.maxExtent.width == MAX_DIMENSION && image_info.maxExtent.height == MAX_DIMENSION &&
-            image_info.maxMipLevels == 1 && image_info.maxArrayLayers == 1 &&
+            image_info.maxMipLevels == 1 && image_info.maxArrayLayers >= 1 &&
             (image_info.sampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
             !(image_info.sampleCounts & ~(VkSampleCountFlags)(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)) &&
             image_info.maxResourceSize >= (UINT64_C(1) << 31));

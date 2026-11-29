@@ -44,7 +44,7 @@ static bool fixture_image_descriptor_valid(VkDevice device, VkDescriptorType typ
     if (type == VK_DESCRIPTOR_TYPE_SAMPLER) return true;
     const VkImageView view = find_live_image_view(device, info.imageView);
     // 00337
-    if (!view || !(view->image->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return false;
+    if (!view || !(view->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return false;
     // 04149 and 04150, for the colour views that exist here.
     return info.imageLayout == VK_IMAGE_LAYOUT_GENERAL ||
         info.imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||

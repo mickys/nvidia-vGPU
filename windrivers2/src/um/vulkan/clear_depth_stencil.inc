@@ -9,7 +9,6 @@
 // rendering does not apply to this command.
 
 // Submission bookkeeping, defined later in osvgpu_vulkan_icd.cpp.
-static osvgpu_submission_layout *submission_layout(osvgpu_submission &submission, VkImage image);
 static VkResult pin_submission_image(osvgpu_submission &submission, VkImage image);
 static VkResult pin_submission_buffer(osvgpu_submission &submission, VkBuffer buffer);
 

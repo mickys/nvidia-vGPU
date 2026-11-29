@@ -505,6 +505,14 @@ struct osvgpu_graphics_push_layout {
 
 #include "vulkan/event2_state.hpp"
 struct osvgpu_deferred_read; // vulkan/draw_indirect.inc
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+struct osvgpu_draw_input {
+    uint64_t image;
+    uint32_t base_layer, layer_count;
+    VkImageLayout layout;
+};
+#endif
+
 struct VkRecordedCommand {
     VkRecordedCommand *next;
     osvgpu_recorded_command_type type;
@@ -515,6 +523,7 @@ struct VkRecordedCommand {
     bool conditional_applies;
     VkBuffer source, destination;
     uint64_t d16_buffer_generation, d16_image_id;
+    uint32_t d16_layer;
     osvgpu_wddm_d16_upload d16_transfer;
     VkImageAspectFlags d24s8_read_aspect;
     VkShaderStageFlags push_stages;
@@ -524,8 +533,11 @@ struct VkRecordedCommand {
     uint64_t resolve_source_id, resolve_destination_id;
     uint64_t draw_image_id, draw_framebuffer_id, draw_depth_id;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    uint64_t draw_input_id;
-    VkImageLayout draw_input_layout;
+    osvgpu_draw_input draw_inputs[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS];
+    uint32_t draw_input_mask;
+    uint32_t draw_color_count;
+    uint64_t draw_extra_colors[3];
+    uint32_t draw_extra_base_layers[3];
 #endif
     // An image_resolve record made by vkCmdEndRenderPass for a subpass resolve
     // attachment, and one whose destination is a transfer image (resolved into
@@ -538,6 +550,7 @@ struct VkRecordedCommand {
     uint32_t draw_clear[4];
     bool draw_layout_transition;
     VkImageLayout draw_old_layout, draw_new_layout;
+    uint32_t draw_view_mask, draw_base_layer, draw_depth_base_layer;
     osvgpu_spirv_draw draw_state;
     uint32_t draw_instances, draw_first_instance, draw_ordinal;
     uint32_t draw_depth_compare; // Zero selects the color-only packet.
@@ -658,6 +671,7 @@ struct osvgpu_submission_staging {
 };
 struct osvgpu_submission_layout {
     osvgpu_submission_layout *next;
+    uint32_t layer;
     VkImage image;
     VkImageLayout layout;
 };
@@ -741,6 +755,12 @@ struct osvgpu_submission_uniform_draw {
     void *draw_id_backing;
     osvgpu_submission_textures textures;
 };
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+static constexpr uint32_t osvgpu_color_attachment_layers = 6;
+#else
+static constexpr uint32_t osvgpu_color_attachment_layers = 1;
+#endif
+
 struct osvgpu_submission {
     osvgpu_submit_inputs inputs;
     osvgpu_submission_staging *head, *tail, *cursor;
@@ -751,7 +771,8 @@ struct osvgpu_submission {
     osvgpu_submission_uniform_draw *uniform_draws;
     osvgpu_submission_dispatch *dispatches;
     VkQueryPool active_query;
-    uint64_t occlusion_samples;
+    uint64_t occlusion_samples[osvgpu_color_attachment_layers];
+    uint32_t occlusion_count;
     VkFence fence;
     osvgpu_submission_events events;
     osvgpu_submission_timeline_values *timeline_values;
@@ -815,6 +836,10 @@ struct VkDeviceMemory_T {
     bool mapped, freed, owns_backing;
     float priority; // vulkan/memory_priority.inc, guarded by sync_lock
 };
+// The trial build can allocate independent WDDM render targets for array
+// layers. Keep the production image profile single-layer until the graphics
+// recorder and submission path can select these allocations.
+
 struct VkImage_T {
     VkDevice_T *owner;
     VkImage_T *next;
@@ -834,6 +859,7 @@ struct VkImage_T {
     VkAllocationCallbacks allocator;
     VkImageType type;
     VkFormat format;
+    VkImageCreateFlags flags;
     VkImageLayout create_initial_layout;
     VkExtent3D extent;
     VkImageTiling tiling;
@@ -841,9 +867,33 @@ struct VkImage_T {
     VkImageUsageFlags usage;
     VkImageLayout layout;
     VkDeviceSize row_pitch, size;
+    VkDeviceSize layer_stride;
+    uint32_t array_layers;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    VkBuffer additional_layers[osvgpu_color_attachment_layers - 1];
+    VkImageLayout additional_layouts[osvgpu_color_attachment_layers - 1];
+#endif
     uint32_t pending_uses;
     bool live, destroy_requested, destroying;
 };
+static VkBuffer image_layer_storage(VkImage image, uint32_t layer)
+{
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (layer && layer < image->array_layers) return image->additional_layers[layer - 1];
+#endif
+    return layer ? nullptr : image->storage;
+}
+
+static VkImageLayout &image_layer_layout(VkImage image, uint32_t layer)
+{
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (layer) return image->additional_layouts[layer - 1];
+#else
+    (void)layer;
+#endif
+    return image->layout;
+}
+
 struct VkImageView_T {
     VkDevice_T *owner;
     VkImage image;
@@ -852,6 +902,7 @@ struct VkImageView_T {
     VkAllocationCallbacks allocator;
     VkImageViewType type;
     VkFormat format;
+    VkImageUsageFlags usage;
     VkImageSubresourceRange range;
     bool live;
 };
@@ -909,9 +960,15 @@ struct VkPipeline_T {
     osvgpu_wddm_spirv_draw draw_packet;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     bool input_attachment;
-    VkDescriptorSetLayoutBinding input_binding;
+    uint32_t input_binding_count, input_mask;
+    VkDescriptorSetLayoutBinding input_bindings[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS];
+    uint32_t input_descriptor_bindings[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS];
 #endif
-    osvgpu_pending_staging *graphics_storage[2];
+    osvgpu_pending_staging *graphics_storage[2 * osvgpu_color_attachment_layers];
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    osvgpu_wddm_spirv_draw view_packets[osvgpu_color_attachment_layers];
+    uint32_t pipeline_view_mask;
+#endif
     VkDescriptorSetLayoutBinding uniform_layout[osvgpu_max_graphics_bindings];
     // Owned copies of the immutable samplers uniform_layout points to.
     VkSampler layout_immutables[osvgpu_max_graphics_bindings];
@@ -1093,6 +1150,7 @@ struct VkCommandBuffer_T {
     VkRecordedCommand *executes;
     // The WDDM graphics path (vulkan/spirv_graphics.inc).
     uint64_t graphics_target, graphics_framebuffer, graphics_depth;
+    uint32_t graphics_view_mask, graphics_base_layer, graphics_depth_base_layer;
     VkImageLayout graphics_depth_final_layout;
     // The 4x colour profile of the active render pass, and its resolve
     // attachment, if any.
@@ -1545,6 +1603,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     }
     buffer->commands = nullptr;
     buffer->graphics_target = 0;
+    buffer->graphics_view_mask = buffer->graphics_base_layer = buffer->graphics_depth_base_layer = 0;
     buffer->graphics_depth = 0;
     buffer->graphics_msaa4 = false;
     buffer->graphics_msaa_source = buffer->graphics_msaa_destination = nullptr;
@@ -3907,9 +3966,8 @@ static bool compute_tiles_enabled(VkDevice device)
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
 static uint32_t graphics_input_attachment_limit(VkPhysicalDevice physical)
 {
-    // The internal RGBA8 path binds a single fragment input. The Vulkan minimum
-    // is four, so this limit is restricted to the internal graphics build.
-    return physical_graphics_enabled(physical, false, true, true, true) ? 1u : 0u;
+    // The samplerless RGBA8 path has four fragment input slots.
+    return physical_graphics_enabled(physical, false, true, true, true) ? OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS : 0u;
 }
 #endif
 
@@ -3989,7 +4047,11 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->limits.maxImageDimension2D = static_cast<uint32_t>(osvgpu_wddm_max_buffer_bytes);
         if (graphics) {
             auto &limits = out->limits;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+            limits.maxImageArrayLayers = osvgpu_color_attachment_layers;
+#else
             limits.maxImageArrayLayers = 1;
+#endif
             limits.bufferImageGranularity = 1; // Each binding starts on a separate backing page.
             limits.minTexelBufferOffsetAlignment = 1;
             limits.minUniformBufferOffsetAlignment = 1;
@@ -4011,6 +4073,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             const auto input_limit = graphics_input_attachment_limit(physical);
             limits.maxPerStageDescriptorInputAttachments = input_limit;
             limits.maxDescriptorSetInputAttachments = input_limit;
+            if (input_limit) limits.maxPerStageResources = input_limit + 1;
 #endif
             if (physical_sampled_supported(physical)) {
                 limits.maxPerStageDescriptorSamplers = OSVGPU_SPIRV_SAMPLED_SAMPLERS;
@@ -4052,6 +4115,13 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
                 limits.framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT |
                     (physical_rgba8_msaa4(physical) ? VK_SAMPLE_COUNT_4_BIT : 0);
             limits.maxColorAttachments = 1;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+            if (input_limit) {
+                limits.maxColorAttachments = osvgpu_graphics_color_slots;
+                limits.maxFragmentOutputAttachments = osvgpu_graphics_color_slots;
+                limits.maxFragmentCombinedOutputResources = osvgpu_graphics_color_slots;
+            }
+#endif
             limits.discreteQueuePriorities = 1;
             limits.lineWidthRange[0] = limits.lineWidthRange[1] = 1.0f;
             if (OSVGPU_INTERNAL_POINT_LIST && physical_raster_enabled(physical))
@@ -4061,7 +4131,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         }
         if (compute) {
             auto &limits = out->limits;
-            limits.maxImageArrayLayers = 1;
+            if (!graphics) limits.maxImageArrayLayers = 1;
             limits.bufferImageGranularity = 1;
             limits.minTexelBufferOffsetAlignment = 1;
             if (!limits.minUniformBufferOffsetAlignment)
@@ -4355,6 +4425,14 @@ static constexpr VkImageUsageFlags rgba8_usage =
 static constexpr VkImageUsageFlags d16_usage =
     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+static bool rgba8_extended_attachment(VkFormat format, VkImageCreateFlags flags)
+{
+    return format == VK_FORMAT_B8G8R8A8_UNORM &&
+        flags == (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+}
+#endif
+
 static bool physical_output_enabled(VkPhysicalDevice physical); // vulkan/output_state.inc
 static bool physical_blit_supported(VkPhysicalDevice physical); // vulkan/image_blit.inc
 
@@ -4468,16 +4546,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
 #else
     const bool gdi_color = false;
 #endif
-    // A color attachment has its own allocation layout.
-    const bool rgba_color = format == VK_FORMAT_R8G8B8A8_UNORM &&
+    // A color attachment has its own allocation layout. Every other usage of
+    // RGBA8 is a linear transfer image.
+    bool rgba8_attachment = format == VK_FORMAT_R8G8B8A8_UNORM && !flags;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    rgba8_attachment |= rgba8_extended_attachment(format, flags);
+#endif
+    const bool rgba_color = rgba8_attachment &&
         tiling == VK_IMAGE_TILING_LINEAR && !(usage & ~rgba8_usage) &&
         (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && physical_graphics_enabled(physical);
-    if (type == VK_IMAGE_TYPE_2D && !flags && (gdi_color || rgba_color)) {
+    if (type == VK_IMAGE_TYPE_2D && ((gdi_color && !flags) || rgba_color)) {
         out->maxExtent = graphics_max_extent(physical_graphics_enabled(physical, false, true));
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out->maxResourceSize = osvgpu_wddm_rgba8_attachment_layout(
             out->maxExtent.width, out->maxExtent.height).bytes;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+        // A GDI swapchain image has one layer.
+        out->maxArrayLayers = rgba_color ? osvgpu_color_attachment_layers : 1u;
+        out->maxResourceSize *= out->maxArrayLayers;
+#endif
         return VK_SUCCESS;
     }
     if (format == VK_FORMAT_D24_UNORM_S8_UINT && type == VK_IMAGE_TYPE_2D &&
@@ -4506,6 +4594,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
             out->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
         // The resource-size bound is independent of the tighter extent limits.
         out->maxResourceSize = VkDeviceSize{1} << 31;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+        out->maxArrayLayers = osvgpu_color_attachment_layers;
+#endif
         return VK_SUCCESS;
     }
     // Sampled linear images: 2D, without host transfer, whose MEMCPY form
@@ -9540,13 +9631,21 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     const VkImageUsageFlags color_usage = rgba8_usage |
         (private_resolve && info && info->samples == VK_SAMPLE_COUNT_1_BIT ?
             VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
-    const bool rgba8_shape = graphics_enabled(device) && info &&
-        info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && !info->flags &&
-        info->format == VK_FORMAT_R8G8B8A8_UNORM && info->imageType == VK_IMAGE_TYPE_2D &&
+    bool rgba8_attachment = info && info->format == VK_FORMAT_R8G8B8A8_UNORM && !info->flags;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    rgba8_attachment |= info && !private_resolve &&
+        (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        rgba8_extended_attachment(info->format, info->flags);
+#endif
+    const bool rgba8_shape = graphics_enabled(device) && info && rgba8_attachment &&
+        info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && info->imageType == VK_IMAGE_TYPE_2D &&
         info->usage && !(info->usage & ~color_usage) &&
         info->extent.width && info->extent.width <= graphics_extent.width &&
         info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
-        info->mipLevels == 1 && info->arrayLayers == 1 &&
+        info->mipLevels == 1 && info->arrayLayers &&
+        (info->arrayLayers == 1 ||
+            (!private_resolve && info->arrayLayers <= osvgpu_color_attachment_layers &&
+                (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))) &&
         info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED;
     // The optimal 1x and 4x RGBA8 colour attachments of physical_rgba8_msaa4.
     const bool msaa_color_shape = rgba8_shape && device->transfer->backend.rgba8_msaa4 &&
@@ -9608,9 +9707,10 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)))) &&
         info->extent.width && info->extent.width <= graphics_extent.width &&
         info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
-        info->mipLevels == 1 && info->arrayLayers == 1 &&
+        info->mipLevels == 1 && info->arrayLayers &&
+        info->arrayLayers <= (packed_depth ? 1u : osvgpu_color_attachment_layers) &&
         (info->samples == VK_SAMPLE_COUNT_1_BIT ||
-            (info->samples == VK_SAMPLE_COUNT_4_BIT && (packed_depth ?
+            (info->samples == VK_SAMPLE_COUNT_4_BIT && info->arrayLayers == 1 && (packed_depth ?
                 device->transfer->backend.rgba8_msaa4 : device->transfer->backend.d16_msaa4) &&
                 info->usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
         info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9650,8 +9750,14 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         {info->extent.width, info->extent.height}) : osvgpu_umd_resource_desc{};
     if (rgba8_4x && !msaa.allocation_bytes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (rgba8_4x) rounded = msaa.allocation_bytes;
-    else if (rgba8) rounded = color_layout.bytes;
-    else if (depth_attachment) rounded = depth_layout.bytes;
+    else if (rgba8) {
+        if (!color_layout.bytes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        rounded = VkDeviceSize{color_layout.bytes} * info->arrayLayers;
+    }
+    else if (depth_attachment) {
+        if (!depth_layout.bytes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        rounded = VkDeviceSize{depth_layout.bytes} * info->arrayLayers;
+    }
     else if (optimal_color) rounded = (optimal_layout.bytes + osvgpu_page_bytes - 1) & ~(osvgpu_page_bytes - 1);
     else if (!image_storage_requirements(device, *info, size, rounded, row_alignment))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -9661,6 +9767,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     image->owner = device;
     image->type = info->imageType;
     image->format = info->format;
+    image->flags = info->flags;
     image->create_initial_layout = info->initialLayout;
     image->extent = info->extent;
     image->tiling = info->tiling;
@@ -9674,6 +9781,8 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
             row_alignment - 1) / row_alignment * row_alignment;
     image->size = rounded;
     if (optimal_color) image->optimal_color_layout = optimal_layout;
+    image->array_layers = info->arrayLayers;
+    image->layer_stride = rounded / info->arrayLayers;
     image->live = true;
     if (allocator) image->allocator = *allocator;
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -9729,10 +9838,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO ||
-        !skip_create_info_chain(info->pNext) || info->flags ||
+        info->flags ||
         !valid_object_allocator(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    const VkImageViewUsageCreateInfo *usage_info = nullptr;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    if (walk_create_info_chain(info->pNext, [&](const VkBaseInStructure &node) {
+            if (node.sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
+                if (usage_info) return VK_ERROR_VALIDATION_FAILED;
+                usage_info = reinterpret_cast<const VkImageViewUsageCreateInfo *>(&node);
+            }
+            return VK_SUCCESS;
+        }) != VK_SUCCESS) return VK_ERROR_INITIALIZATION_FAILED;
+#else
+    if (!skip_create_info_chain(info->pNext)) return VK_ERROR_INITIALIZATION_FAILED;
+#endif
     VkImage image = info->image;
     constexpr VkImageUsageFlags view_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT
@@ -9743,6 +9864,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     if (!image || image->owner != device || !image->live || !image->memory ||
         !(image->usage & view_usage))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkImageUsageFlags usage = usage_info ? usage_info->usage : image->usage;
+    if (!usage || (usage & ~image->usage)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    bool compatible_format = info->format == image->format;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    if (rgba8_extended_attachment(image->format, image->flags)) {
+        compatible_format |= info->format == VK_FORMAT_R8G8B8A8_UNORM;
+        if (info->format == VK_FORMAT_B8G8R8A8_UNORM &&
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+#endif
     // Only identity semantics are implemented; explicit channel selectors are
     // equivalent to IDENTITY for their respective output components.
     const VkComponentMapping &c = info->components;
@@ -9763,11 +9895,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     const VkImageAspectFlags aspects = packed ?
         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT :
         image->format == VK_FORMAT_D16_UNORM ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    if (!compatible_type || info->format != image->format ||
+    const uint32_t available = range.baseArrayLayer < image->array_layers
+        ? image->array_layers - range.baseArrayLayer : 0;
+    const uint32_t layer_count = range.layerCount == VK_REMAINING_ARRAY_LAYERS
+        ? available : range.layerCount;
+    const bool array_view = info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+        info->viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    if (!compatible_type || !compatible_format ||
         !range.aspectMask || (range.aspectMask & ~aspects) || range.baseMipLevel != 0 ||
         (range.levelCount != 1 && range.levelCount != VK_REMAINING_MIP_LEVELS) ||
-        range.baseArrayLayer != 0 ||
-        (range.layerCount != 1 && range.layerCount != VK_REMAINING_ARRAY_LAYERS))
+        !layer_count || layer_count > available || (!array_view && layer_count != 1))
         return VK_ERROR_FEATURE_NOT_PRESENT;
 
     auto *view = allocate_vulkan_object<VkImageView_T>(allocator,
@@ -9777,7 +9914,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     view->image = image;
     view->type = info->viewType;
     view->format = info->format;
+    view->usage = usage;
     view->range = range;
+    view->range.layerCount = layer_count;
     view->live = true;
     if (allocator) view->allocator = *allocator;
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -10004,41 +10143,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory2(VkDevice device,
 static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice, VkBuffer,
     const VkAllocationCallbacks *);
 
-static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
-    VkImage image, VkDeviceMemory memory, VkDeviceSize offset)
+static VkResult bind_image_layer(VkDevice device, VkImage image,
+    VkDeviceMemory memory, VkDeviceSize offset, VkBuffer *out)
 {
-    if (!device || !image || image->owner != device || !image->live || image->storage ||
-        !memory || (offset & (osvgpu_page_bytes - 1)))
-        return VK_ERROR_MEMORY_MAP_FAILED;
-    AcquireSRWLockExclusive(&device->sync_lock);
-    const bool range_invalid = offset > memory->size ||
-        image->size > memory->size - offset;
-    const bool wrong_dedicated_image = memory->dedicated_buffer_generation ||
-        (memory->dedicated_image_serial &&
-            (memory->dedicated_image_serial != image->serial || offset));
-    if (device->memory_tearing_down || memory->owner != device || memory->freed ||
-        wrong_dedicated_image || range_invalid) {
-        ReleaseSRWLockExclusive(&device->sync_lock);
-        return range_invalid ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_MEMORY_MAP_FAILED;
-    }
-    if (memory->image_refs >= osvgpu_max_memory_allocations) {
-        ReleaseSRWLockExclusive(&device->sync_lock);
-        return VK_ERROR_TOO_MANY_OBJECTS;
-    }
-    ++memory->image_refs;
-    ReleaseSRWLockExclusive(&device->sync_lock);
-
     const VkAllocationCallbacks *allocator = image->allocator.pfnAllocation
         ? &image->allocator : nullptr;
     VkBuffer storage = allocate_vulkan_object<VkBuffer_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-    if (!storage) {
-        release_memory_reference(device, memory, true);
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
+    if (!storage) return VK_ERROR_OUT_OF_HOST_MEMORY;
     storage->owner = device;
     storage->slot = UINT32_MAX;
-    storage->size = image->size;
+    storage->size = image->layer_stride;
     storage->attachment_samples = image->samples;
     if (image->format == VK_FORMAT_D16_UNORM)
         storage->depth_attachment_format = OSVGPU_DXGI_FORMAT_D16_UNORM;
@@ -10068,21 +10183,61 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
             unlink_buffer(device, storage);
             free_vulkan_object(storage, storage->allocator);
         }
-        release_memory_reference(device, memory, true);
         return result;
+    }
+    *out = storage;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
+    VkImage image, VkDeviceMemory memory, VkDeviceSize offset)
+{
+    if (!device || !image || image->owner != device || !image->live || image->storage ||
+        !memory || (offset & (osvgpu_page_bytes - 1)))
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    const bool range_invalid = offset > memory->size ||
+        image->size > memory->size - offset;
+    const bool wrong_dedicated_image = memory->dedicated_buffer_generation ||
+        (memory->dedicated_image_serial &&
+            (memory->dedicated_image_serial != image->serial || offset));
+    if (device->memory_tearing_down || memory->owner != device || memory->freed ||
+        wrong_dedicated_image || range_invalid) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return range_invalid ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    if (memory->image_refs >= osvgpu_max_memory_allocations) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    ++memory->image_refs;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+
+    VkBuffer layers[osvgpu_color_attachment_layers]{};
+    uint32_t bound = 0;
+    VkResult result = VK_SUCCESS;
+    for (; bound < image->array_layers; ++bound) {
+        result = bind_image_layer(device, image, memory,
+            offset + bound * image->layer_stride, &layers[bound]);
+        if (result != VK_SUCCESS) break;
     }
     AcquireSRWLockExclusive(&device->sync_lock);
     const bool memory_was_freed = memory->owner != device || memory->freed ||
         device->memory_tearing_down;
-    if (!memory_was_freed) {
-        image->storage = storage;
+    if (result == VK_SUCCESS && !memory_was_freed) {
+        image->storage = layers[0];
         image->memory = memory;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+        for (uint32_t i = 1; i < bound; ++i)
+            image->additional_layers[i - 1] = layers[i];
+#endif
     }
     ReleaseSRWLockExclusive(&device->sync_lock);
-    if (memory_was_freed) {
-        destroy_buffer(device, storage, nullptr);
+    if (result != VK_SUCCESS || memory_was_freed) {
+        for (uint32_t i = 0; i < bound; ++i)
+            destroy_buffer(device, layers[i], nullptr);
         release_memory_reference(device, memory, true);
-        return VK_ERROR_MEMORY_MAP_FAILED;
+        return result != VK_SUCCESS ? result : VK_ERROR_MEMORY_MAP_FAILED;
     }
     return VK_SUCCESS;
 }
@@ -10544,10 +10699,15 @@ static VKAPI_ATTR void VKAPI_CALL get_image_subresource_layout(VkDevice device,
     if (!device || !image || image->owner != device || !image->live ||
         image->tiling != VK_IMAGE_TILING_LINEAR || !subresource ||
         subresource->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
-        subresource->mipLevel || subresource->arrayLayer)
+        subresource->mipLevel || subresource->arrayLayer >= image->array_layers)
         return;
+    const VkImageSubresource first_layer{subresource->aspectMask, 0, 0};
     linear_image_subresource_layout(image->row_pitch, image->extent.height,
-        subresource, out);
+        &first_layer, out);
+    if (image->array_layers > 1) {
+        out->offset = image->layer_stride * subresource->arrayLayer;
+        out->arrayPitch = image->layer_stride;
+    }
 }
 
 // Shared implementation for the Vulkan 1.4 / maintenance5 / host-image-copy
@@ -10777,7 +10937,7 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
     const bool wrong_dedicated_buffer = memory->dedicated_buffer_generation &&
         (image_serial || memory->dedicated_buffer_generation != buffer->generation || offset);
     const bool wrong_dedicated_image = memory->dedicated_image_serial &&
-        (memory->dedicated_image_serial != image_serial || offset);
+        memory->dedicated_image_serial != image_serial;
     if (device->memory_tearing_down || memory->owner != device || memory->freed ||
         wrong_dedicated_buffer || wrong_dedicated_image) {
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -11078,6 +11238,10 @@ static void finish_destroy_image(VkDevice device, VkImage image)
     if (image->storage) {
         VkDeviceMemory memory = image->memory;
         destroy_buffer(device, image->storage, nullptr);
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+        for (uint32_t layer = 1; layer < image->array_layers; ++layer)
+            destroy_buffer(device, image->additional_layers[layer - 1], nullptr);
+#endif
         release_memory_reference(device, memory, true);
     }
     image->live = false;
@@ -12566,6 +12730,9 @@ osvgpu_vulkan_fixture_cmd_copy_buffer2_khr(VkCommandBuffer buffer,
 #endif
 
 #include "vulkan/fragment_restriction.inc"
+// Submission bookkeeping, defined later: one entry per image layer.
+static osvgpu_submission_layout *submission_layout(osvgpu_submission &submission, VkImage image,
+    uint32_t layer = 0);
 #include "vulkan/spirv_sampled.inc"
 #include "vulkan/output_state.inc"
 #include "vulkan/pipeline_introspection.inc"
@@ -12602,7 +12769,10 @@ static bool valid_image_rectangle(VkImage image, int32_t x, int32_t y, int32_t z
 static bool valid_buffer_image_region(VkBuffer buffer, VkImage image,
     const VkBufferImageCopy &region)
 {
-    if (!buffer || !image || !valid_r8_subresource(region.imageSubresource) ||
+    const auto &subresource = region.imageSubresource;
+    if (!buffer || !image || subresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+        subresource.mipLevel || subresource.layerCount != 1 ||
+        subresource.baseArrayLayer >= image->array_layers ||
         !valid_image_rectangle(image, region.imageOffset.x, region.imageOffset.y,
             region.imageOffset.z, region.imageExtent))
         return false;
@@ -14296,9 +14466,11 @@ static NTSTATUS submit_image_row(VkDevice device,
 // Calls read with the CPU address of a color attachment's texels, whose rows are
 // image->row_pitch apart. Every earlier packet has been waited for.
 template <typename Read>
-static NTSTATUS read_color_attachment(VkDevice device, VkImage image, Read read)
+static NTSTATUS read_color_attachment(VkDevice device, VkImage image, Read read,
+    uint32_t layer = 0)
 {
-    VkBuffer linear = image->storage;
+    VkBuffer linear = image_layer_storage(image, layer);
+    if (!linear || !linear->allocation) return STATUS_INVALID_HANDLE;
     auto &backend = device->transfer->backend;
     D3DKMT_LOCK lock{};
     lock.hDevice = backend.device;
@@ -14348,17 +14520,19 @@ static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *co
         if (to_image || !buffer->memory || !buffer->memory->backing)
             return STATUS_INVALID_PARAMETER;
         auto *destination = static_cast<uint8_t *>(buffer->memory->backing) + buffer->memory_offset;
-        return read_color_attachment(device, command->image, [&](const uint8_t *source) {
-            for (uint32_t i = 0; i < command->region_count; ++i) {
-                const auto &region = command->image_regions[i];
+        for (uint32_t i = 0; i < command->region_count; ++i) {
+            const auto &region = command->image_regions[i];
+            const NTSTATUS status = read_color_attachment(device, command->image, [&](const uint8_t *source) {
                 const VkDeviceSize row = region.bufferRowLength ?
                     region.bufferRowLength : region.imageExtent.width;
                 for (uint32_t y = 0; y < region.imageExtent.height; ++y)
                     copy_color_attachment_row(command->image, destination + region.bufferOffset + y * row * 4,
                         source + (region.imageOffset.y + y) * command->image->row_pitch +
                             region.imageOffset.x * 4, region.imageExtent.width);
-            }
-        });
+            }, region.imageSubresource.baseArrayLayer);
+            if (status != STATUS_SUCCESS) return status;
+        }
+        return STATUS_SUCCESS;
     }
     const VkDeviceSize texel = transfer_texel_bytes(command->image);
     for (uint32_t i = 0; i < command->region_count; ++i) {
@@ -14515,24 +14689,19 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 #include "vulkan/query_copy_marker.inc"
 
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-// Reuse the validated textured-draw packet with one samplerless, pitch-linear
-// RGBA8 input surface. All five scheduler references are separate resources.
-static NTSTATUS submit_input_attachment_draw(VkDevice device,
-    const osvgpu_wddm_spirv_render_pass &pass, VkImage color,
-    D3DKMT_HANDLE output, D3DKMT_HANDLE vertex, D3DKMT_HANDLE fragment,
-    D3DKMT_HANDLE vertices, D3DKMT_HANDLE input)
+// The legacy textured encoders accept the same shader and viewport state.
+static bool setup_textured_attachment_draw(osvgpu_wddm_draw &draw,
+    const osvgpu_wddm_spirv_render_pass &pass, VkImage color, uint32_t bytes, uint32_t operation)
 {
     const auto &programs = pass.draw;
     const auto &state = programs.state;
-    if (!input || programs.vertex_inputs != 1 || !state.stride ||
+    if (programs.vertex_inputs != 1 || !state.stride ||
         state.scale[2] != 0x3f800000u || state.offset[2])
-        return STATUS_INVALID_PARAMETER;
-    osvgpu_wddm_textured_draw packet{};
-    auto &draw = packet.draw;
+        return false;
     draw.magic = OSVGPU_WDDM_COMMAND_MAGIC;
     draw.version = OSVGPU_WDDM_COMMAND_VERSION;
-    draw.size = sizeof(packet);
-    draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+    draw.size = bytes;
+    draw.operation = operation;
     draw.vs = 1;
     draw.ps = 2;
     draw.vs_bytes = programs.vertex_bytes;
@@ -14557,11 +14726,56 @@ static NTSTATUS submit_input_attachment_draw(VkDevice device,
     draw.buffers[0] = {3, 0, state.stride, 0};
     draw.attributes[0] = {0, 0, state.vertex_offsets[0], 2, 0, 0};
     draw.blend.write_mask = 15;
-    packet.textures.srv_mask[1][0] = 1;
-    packet.textures.allocations[1][0] = 4;
-    const D3DKMT_HANDLE handles[] = {output, vertex, fragment, vertices, input};
+    return true;
+}
+
+static NTSTATUS submit_input_attachment_draw(VkDevice device,
+    const osvgpu_wddm_spirv_render_pass &pass, VkImage color,
+    D3DKMT_HANDLE output, D3DKMT_HANDLE vertex, D3DKMT_HANDLE fragment,
+    D3DKMT_HANDLE vertices, const D3DKMT_HANDLE *inputs, uint32_t mask)
+{
+    osvgpu_wddm_textured_draw packet{};
+    if (!mask || !setup_textured_attachment_draw(packet.draw, pass, color, sizeof(packet),
+            OSVGPU_WDDM_COMMAND_TEXTURED_DRAW))
+        return STATUS_INVALID_PARAMETER;
+    packet.textures.srv_mask[1][0] = mask;
+    D3DKMT_HANDLE handles[4 + OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS] = {
+        output, vertex, fragment, vertices};
+    uint32_t count = 4;
+    for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+        if (!(mask & (1u << slot))) continue;
+        if (!inputs[slot]) return STATUS_INVALID_HANDLE;
+        packet.textures.allocations[1][slot] = count;
+        handles[count++] = inputs[slot];
+    }
     return osvgpu_submit_wddm_packet(device->transfer->backend, transfer_calls(),
-        &packet, sizeof(packet), handles, 5, 0);
+        &packet, sizeof(packet), handles, count, 0);
+}
+
+static NTSTATUS submit_multi_color_draw(VkDevice device,
+    const osvgpu_wddm_spirv_render_pass &pass, VkImage color,
+    D3DKMT_HANDLE output, D3DKMT_HANDLE vertex, D3DKMT_HANDLE fragment,
+    D3DKMT_HANDLE vertices, const D3DKMT_HANDLE *extra, uint32_t color_count)
+{
+    osvgpu_wddm_textured_mrt_draw packet{};
+    auto &mrt = packet.draw.mrt;
+    if (color_count < 2 || color_count > 4 ||
+        !setup_textured_attachment_draw(mrt.draw, pass, color, sizeof(packet),
+            OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW))
+        return STATUS_INVALID_PARAMETER;
+    mrt.target_count = color_count;
+    D3DKMT_HANDLE handles[7] = {output, vertex, fragment, vertices};
+    uint64_t writable = 1;
+    for (uint32_t i = 0; i < color_count - 1; ++i) {
+        if (!extra[i]) return STATUS_INVALID_HANDLE;
+        const uint32_t ref = 4 + i;
+        handles[ref] = extra[i];
+        mrt.additional_targets[i] = ref;
+        mrt.additional_blend[i].write_mask = 15;
+        writable |= UINT64_C(1) << ref;
+    }
+    return osvgpu_submit_wddm_packet_mask(device->transfer->backend, transfer_calls(),
+        &packet, sizeof(packet), handles, color_count + 3, writable);
 }
 #endif
 
@@ -14569,40 +14783,57 @@ static NTSTATUS submit_input_attachment_draw(VkDevice device,
 // state (uniform resources) refers to; "values" equals it, or is a copy of it
 // that holds the parameters of one indirect draw (vulkan/draw_indirect.inc).
 // The copy keeps every other field, the fragment restriction among them.
-static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission &submission,
-    const VkRecordedCommand *record, const VkRecordedCommand &values)
+static NTSTATUS submit_graphics_view(VkDevice device, osvgpu_submission &submission,
+    const VkRecordedCommand *record, const VkRecordedCommand &values, uint32_t view)
 {
     const VkRecordedCommand *command = &values;
     NTSTATUS status = STATUS_SUCCESS;
     VkImage image = VK_NULL_HANDLE, depth = VK_NULL_HANDLE;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    VkImage input = VK_NULL_HANDLE;
+    VkImage inputs[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS]{};
+    VkImage extra_colors[3]{};
 #endif
     for (auto *pin = submission.resources; pin; pin = pin->next) {
         if (!pin->image) continue;
         auto candidate = static_cast<VkImage>(pin->object);
         if (candidate->graphics_id == command->draw_image_id) image = candidate;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-        if (command->draw_input_id && candidate->graphics_id == command->draw_input_id)
-            input = candidate;
+        for (uint32_t slot = 1; slot < command->draw_color_count; ++slot)
+            if (candidate->graphics_id == command->draw_extra_colors[slot - 1])
+                extra_colors[slot - 1] = candidate;
+        for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot)
+            if ((command->draw_input_mask & (1u << slot)) &&
+                candidate->graphics_id == command->draw_inputs[slot].image)
+                inputs[slot] = candidate;
 #endif
         if (command->draw_depth_id && candidate->graphics_id == command->draw_depth_id)
             depth = candidate;
     }
     if (!image || (command->draw_depth_id && !depth)) return STATUS_INVALID_HANDLE;
+    const VkBuffer color = image_layer_storage(image, command->draw_base_layer + view);
+    if (!color) return STATUS_INVALID_HANDLE;
+    const VkBuffer depth_storage = depth ? image_layer_storage(depth, command->draw_depth_base_layer + view) : nullptr;
+    if (depth && !depth_storage) return STATUS_INVALID_HANDLE;
     if (command->draw_depth_clear) {
         if (depth->format == VK_FORMAT_D24_UNORM_S8_UINT)
             return osvgpu_submit_wddm_depth_stencil_clear(device->transfer->backend,
                 transfer_calls(), depth->storage->allocation, command->draw_depth_value,
                 command->draw_stencil_value, command->draw_depth_aspects, command->draw_state.scissor);
         return osvgpu_submit_wddm_depth_clear(device->transfer->backend, transfer_calls(),
-            depth->storage->allocation, command->draw_depth_value, command->draw_state.scissor);
+            depth_storage->allocation, command->draw_depth_value, command->draw_state.scissor);
     }
     auto *pipeline = command->pipeline;
     osvgpu_wddm_spirv_render_pass packet{};
     packet.draw.state = command->draw_state;
+    uint32_t program_offset = 0;
     if (pipeline) {
         packet.draw = pipeline->draw_packet;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+        if (pipeline->pipeline_view_mask) {
+            packet.draw = pipeline->view_packets[view];
+            program_offset = 2 * view;
+        }
+#endif
         packet.draw.state = command->draw_state;
         packet.instances = command->draw_instances;
         const auto extent = image->extent;
@@ -14658,7 +14889,7 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
     osvgpu_preserved_channels preserved;
     if (fragment.preserve_channels && packet.draw.state.vertex_count &&
         !preserved.save(static_cast<unsigned char *>(image->memory->backing) +
-            image->storage->memory_offset, static_cast<size_t>(image->row_pitch),
+            color->memory_offset, static_cast<size_t>(image->row_pitch),
             packet.draw.state.scissor, fragment.preserve_channels))
         return STATUS_NO_MEMORY;
     const uint32_t box_count = fragment.discard_enabled ?
@@ -14711,9 +14942,9 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
                 draw.draw_ids = instance.draw_ids;
                 status = osvgpu_submit_wddm_depth_instance_draw(device->transfer->backend,
                     transfer_calls(), draw, image->tiled_color->allocation,
-                    pipeline->graphics_storage[0]->allocation,
-                    pipeline->graphics_storage[1]->allocation, command->source->allocation,
-                    depth->storage->allocation, image->storage->allocation,
+                    pipeline->graphics_storage[program_offset]->allocation,
+                    pipeline->graphics_storage[program_offset + 1]->allocation, command->source->allocation,
+                    depth_storage->allocation, color->allocation,
                     command->draw_indices ? command->draw_indices->allocation : 0,
                     uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr,
                     uniform ? uniform->draw_ids : 0);
@@ -14735,13 +14966,13 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
                             command->draw_stencil[1]};
                         status = osvgpu_submit_wddm_depth_stencil_draw(device->transfer->backend,
                             transfer_calls(), stencil, image->tiled_color->allocation,
-                            pipeline->graphics_storage[0]->allocation,
-                            pipeline->graphics_storage[1]->allocation, command->source->allocation,
-                            depth->storage->allocation, image->storage->allocation);
+                            pipeline->graphics_storage[program_offset]->allocation,
+                            pipeline->graphics_storage[program_offset + 1]->allocation, command->source->allocation,
+                            depth_storage->allocation, color->allocation);
                     } else status = osvgpu_submit_wddm_depth_draw(device->transfer->backend, transfer_calls(), draw,
-                        image->tiled_color->allocation, pipeline->graphics_storage[0]->allocation,
-                        pipeline->graphics_storage[1]->allocation, command->source->allocation,
-                        depth->storage->allocation, image->storage->allocation,
+                        image->tiled_color->allocation, pipeline->graphics_storage[program_offset]->allocation,
+                        pipeline->graphics_storage[program_offset + 1]->allocation, command->source->allocation,
+                        depth_storage->allocation, color->allocation,
                         uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr,
                         command->draw_depth_bias);
                     if (status != STATUS_SUCCESS) return status;
@@ -14750,22 +14981,45 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
             continue;
         }
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-        if (command->draw_input_id) {
-            const auto source = input ? input->storage : nullptr;
-            if (!source || !source->allocation || !pipeline) return STATUS_INVALID_HANDLE;
-            status = submit_input_attachment_draw(device, packet, image, image->storage->allocation,
-                pipeline->graphics_storage[0]->allocation,
-                pipeline->graphics_storage[1]->allocation,
-                command->source->allocation, source->allocation);
+        if (command->draw_color_count > 1) {
+            if (!pipeline || command->draw_input_mask) return STATUS_INVALID_PARAMETER;
+            D3DKMT_HANDLE extra[3]{};
+            for (uint32_t slot = 1; slot < command->draw_color_count; ++slot) {
+                if (!extra_colors[slot - 1]) return STATUS_INVALID_HANDLE;
+                const auto layer = image_layer_storage(extra_colors[slot - 1],
+                    command->draw_extra_base_layers[slot - 1] + view);
+                if (!layer || !layer->allocation) return STATUS_INVALID_HANDLE;
+                extra[slot - 1] = layer->allocation;
+            }
+            status = submit_multi_color_draw(device, packet, image, color->allocation,
+                pipeline->graphics_storage[program_offset]->allocation,
+                pipeline->graphics_storage[program_offset + 1]->allocation,
+                command->source->allocation, extra, command->draw_color_count);
+            continue;
+        }
+        if (command->draw_input_mask) {
+            if (!pipeline) return STATUS_INVALID_HANDLE;
+            D3DKMT_HANDLE handles[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS]{};
+            for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+                if (!(command->draw_input_mask & (1u << slot))) continue;
+                const auto storage = inputs[slot] ? image_layer_storage(inputs[slot],
+                    command->draw_inputs[slot].base_layer + view) : nullptr;
+                if (!storage || !storage->allocation) return STATUS_INVALID_HANDLE;
+                handles[slot] = storage->allocation;
+            }
+            status = submit_input_attachment_draw(device, packet, image, color->allocation,
+                pipeline->graphics_storage[program_offset]->allocation,
+                pipeline->graphics_storage[program_offset + 1]->allocation,
+                command->source->allocation, handles, command->draw_input_mask);
             fprintf(stderr, "osvgpu graphics: input attachment draw NTSTATUS=0x%08lx\n",
                 static_cast<unsigned long>(status));
             continue;
         }
 #endif
         status = osvgpu_submit_wddm_spirv_render_pass(device->transfer->backend,
-            transfer_calls(), packet, image->storage->allocation,
-            pipeline ? pipeline->graphics_storage[0]->allocation : 0,
-            pipeline ? pipeline->graphics_storage[1]->allocation : 0,
+            transfer_calls(), packet, color->allocation,
+            pipeline ? pipeline->graphics_storage[program_offset]->allocation : 0,
+            pipeline ? pipeline->graphics_storage[program_offset + 1]->allocation : 0,
             pipeline ? command->source->allocation : 0,
             packet.draw.state.vertex_count && command->draw_indices ? command->draw_indices->allocation : 0,
             command->draw_index, attachment_work,
@@ -14786,19 +15040,30 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
 static NTSTATUS submit_graphics_draw(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand *record, const VkRecordedCommand &values)
 {
-    const auto pool = submission.active_query;
-    if (!pool || !pool->report || !values.pipeline)
-        return submit_graphics_draw_packets(device, submission, record, values);
-
+    const uint32_t mask = values.draw_view_mask ? values.draw_view_mask : 1;
     auto &backend = device->transfer->backend;
-    backend.occlusion_allocation = pool->report->allocation;
-    backend.occlusion_report = pool->report->backing;
-    backend.occlusion_samples = 0;
-    const NTSTATUS status = submit_graphics_draw_packets(device, submission, record, values);
-    submission.occlusion_samples += backend.occlusion_samples;
-    backend.occlusion_allocation = 0;
-    backend.occlusion_report = nullptr;
-    return status;
+    const auto pool = submission.active_query;
+    const bool count = pool && pool->report && values.pipeline;
+    uint32_t index = 0;
+    for (uint32_t view = 0; view < osvgpu_color_attachment_layers; ++view) {
+        if (!(mask & (1u << view))) continue;
+        if (count) {
+            backend.occlusion_allocation = pool->report->allocation;
+            backend.occlusion_report = pool->report->backing;
+            backend.occlusion_samples = 0;
+        }
+        const NTSTATUS status = submit_graphics_view(device, submission, record, values, view);
+        if (count) {
+            const uint32_t slot = submission.occlusion_count == 1 ? 0 : index;
+            if (slot < submission.occlusion_count && status == STATUS_SUCCESS)
+                submission.occlusion_samples[slot] += backend.occlusion_samples;
+            backend.occlusion_allocation = 0;
+            backend.occlusion_report = nullptr;
+        }
+        if (status != STATUS_SUCCESS) return status;
+        ++index;
+    }
+    return STATUS_SUCCESS;
 }
 
 #include "vulkan/draw_indirect.inc"
@@ -15084,10 +15349,10 @@ extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int count)
 }
 #endif
 
-static osvgpu_submission_layout *submission_layout(osvgpu_submission &submission, VkImage image)
+static osvgpu_submission_layout *submission_layout(osvgpu_submission &submission, VkImage image, uint32_t layer)
 {
     for (auto *entry = submission.layouts; entry; entry = entry->next)
-        if (entry->image == image) return entry;
+        if (entry->image == image && entry->layer == layer) return entry;
 #ifdef OSVGPU_WDDM_FIXTURE
     if (fixture_layout_allocations_before_failure == 0) return nullptr;
     if (fixture_layout_allocations_before_failure > 0) --fixture_layout_allocations_before_failure;
@@ -15095,14 +15360,15 @@ static osvgpu_submission_layout *submission_layout(osvgpu_submission &submission
     auto *entry = static_cast<osvgpu_submission_layout *>(std::calloc(1, sizeof(osvgpu_submission_layout)));
     if (!entry) return nullptr;
     entry->image = image;
-    entry->layout = image->layout;
+    entry->layer = layer;
+    entry->layout = image_layer_layout(image, layer);
     // Enqueue validates under sync_lock. A prior queued transition may still
     // be waiting on its semaphore, and will precede this entry on the queue.
     if (auto device = submission.timeline_queue_owner) {
         for (auto *prior = device->timeline_head; prior && prior != &submission;
              prior = prior->timeline_next) {
             for (auto *layout = prior->layouts; layout; layout = layout->next) {
-                if (layout->image == image) {
+                if (layout->image == image && layout->layer == layer) {
                     entry->layout = layout->layout;
                     break;
                 }
@@ -15119,7 +15385,7 @@ static void release_submission_layouts(osvgpu_submission &submission, bool retir
     while (submission.layouts) {
         auto *entry = submission.layouts;
         submission.layouts = entry->next;
-        if (retire) entry->image->layout = entry->layout;
+        if (retire) image_layer_layout(entry->image, entry->layer) = entry->layout;
         std::free(entry);
     }
 }
@@ -15552,31 +15818,45 @@ static VkResult pin_graphics_input(VkDevice device, osvgpu_submission &submissio
     const auto layout = find_pipeline_layout(device, bind->pipeline_layout);
     const auto set = find_device_descriptor_set(device, bind->descriptor_sets[0]);
     osvgpu_pipeline_set_layout expected{};
-    expected.binding_count = 1;
-    expected.bindings = &draw.pipeline->input_binding;
+    expected.binding_count = draw.pipeline->input_binding_count;
+    expected.bindings = draw.pipeline->input_bindings;
     if (!layout || layout->generation != bind->descriptor_layout_generation ||
         !set || set->generation != bind->descriptor_set_generations[0] ||
         !descriptor_set_layout_compatible(expected, set) || set->layout_flags)
         return VK_ERROR_INITIALIZATION_FAILED;
-    uint64_t index = 0;
-    if (!descriptor_payload_index(set, draw.pipeline->input_binding.binding, 0, index) ||
-        index >= set->payload_count) return VK_ERROR_INITIALIZATION_FAILED;
-    const auto &descriptor = set->payloads[index].image;
-    const auto expected_image = find_graphics_image(device, draw, false, draw.draw_input_id);
-    const auto view = find_live_image_view(device, descriptor.imageView);
-    if (!view || !expected_image || view->image != expected_image ||
-        view->format != VK_FORMAT_R8G8B8A8_UNORM ||
-        view->range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
-        view->range.baseArrayLayer || view->range.layerCount != 1 ||
-        !(view->image->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ||
-        descriptor.imageLayout != draw.draw_input_layout)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    const auto *planned = submission_layout(submission, expected_image);
-    if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (planned->layout != draw.draw_input_layout || !expected_image->storage ||
-        !expected_image->storage->allocation) return VK_ERROR_INITIALIZATION_FAILED;
-    const VkResult pin = pin_submission_image(submission, expected_image);
-    return pin == VK_SUCCESS ? pin_submission_buffer(submission, expected_image->storage) : pin;
+    for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+        if (!(draw.draw_input_mask & (1u << slot))) continue;
+        const auto &input = draw.draw_inputs[slot];
+        uint64_t index = 0;
+        if (!descriptor_payload_index(set, draw.pipeline->input_descriptor_bindings[slot], 0, index) ||
+            index >= set->payload_count) return VK_ERROR_INITIALIZATION_FAILED;
+        const auto &descriptor = set->payloads[index].image;
+        const auto expected_image = find_graphics_image(device, draw, false, input.image);
+        const auto view = find_live_image_view(device, descriptor.imageView);
+        if (!view || !expected_image || view->image != expected_image ||
+            view->format != VK_FORMAT_R8G8B8A8_UNORM ||
+            view->range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+            view->range.baseArrayLayer != input.base_layer ||
+            view->range.layerCount != input.layer_count ||
+            !(view->image->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ||
+            descriptor.imageLayout != input.layout)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const VkResult pin = pin_submission_image(submission, expected_image);
+        if (pin != VK_SUCCESS) return pin;
+        const uint32_t mask = draw.draw_view_mask ? draw.draw_view_mask : 1u;
+        for (uint32_t view_index = 0; view_index < view->range.layerCount; ++view_index) {
+            if (!(mask & (1u << view_index))) continue;
+            const uint32_t layer = view->range.baseArrayLayer + view_index;
+            const VkBuffer storage = image_layer_storage(expected_image, layer);
+            if (!storage || !storage->allocation) return VK_ERROR_INITIALIZATION_FAILED;
+            const auto *planned = submission_layout(submission, expected_image, layer);
+            if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (planned->layout != input.layout) return VK_ERROR_INITIALIZATION_FAILED;
+            const VkResult buffer_pin = pin_submission_buffer(submission, storage);
+            if (buffer_pin != VK_SUCCESS) return buffer_pin;
+        }
+    }
+    return VK_SUCCESS;
 }
 #endif
 
@@ -15773,15 +16053,46 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                 !index->memory || index->memory->freed))
                 return VK_ERROR_INITIALIZATION_FAILED;
             VkResult pin = pin_submission_image(submission, image);
-            if (pin == VK_SUCCESS) pin = pin_submission_buffer(submission, image->storage);
+            const uint32_t mask = target.draw_view_mask ? target.draw_view_mask : 1;
+            for (uint32_t view = 0; pin == VK_SUCCESS && view < osvgpu_color_attachment_layers; ++view) {
+                if (!(mask & (1u << view))) continue;
+                const auto storage = image_layer_storage(image, target.draw_base_layer + view);
+                if (!storage || !storage->allocation) return VK_ERROR_INITIALIZATION_FAILED;
+                pin = pin_submission_buffer(submission, storage);
+            }
             if (pin == VK_SUCCESS && depth) pin = pin_submission_image(submission, depth);
-            if (pin == VK_SUCCESS && depth) pin = pin_submission_buffer(submission, depth->storage);
+            for (uint32_t view = 0; pin == VK_SUCCESS && depth && view < osvgpu_color_attachment_layers; ++view) {
+                if (!(mask & (1u << view))) continue;
+                const auto storage = image_layer_storage(depth, target.draw_depth_base_layer + view);
+                if (!storage || !storage->allocation) return VK_ERROR_INITIALIZATION_FAILED;
+                pin = pin_submission_buffer(submission, storage);
+            }
             if (pin == VK_SUCCESS && vertex) pin = pin_submission_buffer(submission, vertex);
             if (pin == VK_SUCCESS && index) pin = pin_submission_buffer(submission, index);
             if (pin != VK_SUCCESS) return pin;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-            if (command->draw_input_id) {
-                pin = pin_graphics_input(device, submission, *command, uniform_bind);
+            for (uint32_t slot = 1; slot < target.draw_color_count; ++slot) {
+                const auto output = find_graphics_image(device, target, false, target.draw_extra_colors[slot - 1]);
+                if (!output || !output->memory || output->memory->freed ||
+                    output->extent.width != image->extent.width || output->extent.height != image->extent.height ||
+                    output->row_pitch != image->row_pitch) return VK_ERROR_INITIALIZATION_FAILED;
+                pin = pin_submission_image(submission, output);
+                if (pin != VK_SUCCESS) return pin;
+                for (uint32_t view = 0; view < osvgpu_color_attachment_layers; ++view) {
+                    if (!(mask & (1u << view))) continue;
+                    const uint32_t layer = target.draw_extra_base_layers[slot - 1] + view;
+                    const auto storage = image_layer_storage(output, layer);
+                    if (!storage || !storage->allocation) return VK_ERROR_INITIALIZATION_FAILED;
+                    const auto *planned = submission_layout(submission, output, layer);
+                    if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    if (planned->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    pin = pin_submission_buffer(submission, storage);
+                    if (pin != VK_SUCCESS) return pin;
+                }
+            }
+            if (target.draw_input_mask) {
+                pin = pin_graphics_input(device, submission, target, uniform_bind);
                 if (pin != VK_SUCCESS) return pin;
             }
 #endif
@@ -15789,33 +16100,35 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                 pin = resolve_graphics_resources(device, submission, *command, uniform_bind, push);
                 if (pin != VK_SUCCESS) return pin;
             }
-            if (depth && command->draw_depth_layout) {
-                auto *planned_depth = submission_layout(submission, depth);
-                if (!planned_depth) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                if (command->draw_old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
-                    planned_depth->layout != command->draw_old_layout)
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                planned_depth->layout = command->draw_new_layout;
-                continue;
+            if (depth && (command->draw_depth_layout || !command->draw_layout_transition)) {
+                for (uint32_t view = 0; view < osvgpu_color_attachment_layers; ++view) {
+                    if (!(mask & (1u << view))) continue;
+                    auto *planned_depth = submission_layout(submission, depth,
+                        target.draw_depth_base_layer + view);
+                    if (!planned_depth) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    const auto required = command->draw_depth_layout ? command->draw_old_layout :
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    if (required != VK_IMAGE_LAYOUT_UNDEFINED && planned_depth->layout != required)
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    if (command->draw_depth_layout) planned_depth->layout = command->draw_new_layout;
+                }
+                if (command->draw_depth_layout) continue;
             }
-            if (depth && !command->draw_layout_transition) {
-                const auto *planned_depth = submission_layout(submission, depth);
-                if (!planned_depth) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                if (planned_depth->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                    return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            auto *planned = submission_layout(submission, image);
-            if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
-            if (command->draw_layout_transition) {
-                if (command->draw_old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
-                    planned->layout != command->draw_old_layout)
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                planned->layout = command->draw_new_layout;
-            } else if (attachment_work_enabled(device)) {
-                if (planned->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                    return VK_ERROR_INITIALIZATION_FAILED;
-            } else {
-                planned->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            for (uint32_t view = 0; view < osvgpu_color_attachment_layers; ++view) {
+                if (!(mask & (1u << view))) continue;
+                auto *planned = submission_layout(submission, image, target.draw_base_layer + view);
+                if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                if (command->draw_layout_transition) {
+                    if (command->draw_old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                        planned->layout != command->draw_old_layout)
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    planned->layout = command->draw_new_layout;
+                } else if (attachment_work_enabled(device)) {
+                    if (planned->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                } else {
+                    planned->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                }
             }
         } else if (command->type == osvgpu_recorded_command_type::copy) {
             auto *source = command->source;
@@ -15842,14 +16155,9 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             VkBuffer buffer_resource = command->type ==
                 osvgpu_recorded_command_type::buffer_to_image ? command->source :
                     command->destination;
-            auto *planned = image && image->owner == device && image->live ?
-                submission_layout(submission, image) : nullptr;
-            if (image && image->owner == device && image->live && !planned)
-                return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (!image || image->owner != device || !image->live || !image->storage ||
                 !image->storage->live || image->storage->destroy_requested ||
                 !image->storage->allocation || !image->memory || image->memory->freed ||
-                !planned || planned->layout != command->image_layout ||
                 !buffer_resource || buffer_resource->owner != device ||
                 !buffer_resource->live || buffer_resource->destroy_requested ||
                 !buffer_resource->memory || buffer_resource->memory->freed ||
@@ -15861,9 +16169,19 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     (command->image_layout != VK_IMAGE_LAYOUT_GENERAL &&
                         command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)))
                 return VK_ERROR_INITIALIZATION_FAILED;
-            for (uint32_t i = 0; i < command->region_count; ++i)
-                if (!valid_buffer_image_region(buffer_resource, image, command->image_regions[i]))
+            for (uint32_t i = 0; i < command->region_count; ++i) {
+                const auto &region = command->image_regions[i];
+                if (!valid_buffer_image_region(buffer_resource, image, region))
                     return VK_ERROR_INITIALIZATION_FAILED;
+                const uint32_t layer = region.imageSubresource.baseArrayLayer;
+                const VkBuffer storage = image_layer_storage(image, layer);
+                if (!storage || !storage->allocation) return VK_ERROR_INITIALIZATION_FAILED;
+                auto *planned = submission_layout(submission, image, layer);
+                if (!planned) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                if (planned->layout != command->image_layout) return VK_ERROR_INITIALIZATION_FAILED;
+                const VkResult pin = pin_submission_buffer(submission, storage);
+                if (pin != VK_SUCCESS) return pin;
+            }
             if (buffer_resource->memory == image->memory && image->optimal_color_layout.count &&
                 storage_ranges_overlap(buffer_resource, image->storage))
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -15877,7 +16195,8 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                         buffer_region.bufferRowLength : buffer_region.imageExtent.width);
                     for (uint32_t j = 0; j < command->region_count; ++j) {
                         const auto &image_region = command->image_regions[j];
-                        const VkDeviceSize image_base = image->storage->memory_offset +
+                        const auto storage = image_layer_storage(image, image_region.imageSubresource.baseArrayLayer);
+                        const VkDeviceSize image_base = storage->memory_offset +
                             static_cast<VkDeviceSize>(image_region.imageOffset.y) * image->row_pitch +
                             static_cast<VkDeviceSize>(image_region.imageOffset.x) * texel_bytes;
                         if (!image_rows_disjoint(buffer_base, row_pitch, image_base, image->row_pitch,

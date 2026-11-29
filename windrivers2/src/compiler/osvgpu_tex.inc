@@ -152,8 +152,23 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
             usage->invalid = true;
             return false;
         }
-        t = osvgpu_texture_slot(tv, usage->sampled->images, &usage->image_count,
-            OSVGPU_SPIRV_IMAGE_SLOTS);
+        if (input_attachment) {
+            t = tv->data.index;
+            if (t >= OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS) {
+                usage->invalid = true;
+                return false;
+            }
+            struct osvgpu_spirv_descriptor *input = &usage->sampled->images[t];
+            if ((usage->resources[0] & (1u << t)) &&
+                (input->set != tv->data.descriptor_set || input->binding != tv->data.binding)) {
+                usage->invalid = true;
+                return false;
+            }
+            *input = (struct osvgpu_spirv_descriptor){tv->data.descriptor_set, tv->data.binding};
+        } else {
+            t = osvgpu_texture_slot(tv, usage->sampled->images, &usage->image_count,
+                OSVGPU_SPIRV_IMAGE_SLOTS);
+        }
         s = sv ? osvgpu_texture_slot(sv, usage->sampled->samplers, &usage->sampler_count,
             OSVGPU_SPIRV_SAMPLER_SLOTS) : 0;
         if (t >= OSVGPU_SPIRV_IMAGE_SLOTS || s >= OSVGPU_SPIRV_SAMPLER_SLOTS) {

@@ -3,7 +3,6 @@
 
 static VkResult pin_submission_buffer(osvgpu_submission &, VkBuffer);
 static VkResult pin_submission_image(osvgpu_submission &, VkImage);
-static osvgpu_submission_layout *submission_layout(osvgpu_submission &, VkImage);
 
 static VkResult plan_compute_images(VkDevice device, osvgpu_submission &submission,
     const VkRecordedCommand &command, VkDescriptorSet set)

@@ -2481,6 +2481,20 @@ static int textured_mrt_state(const struct osvgpu_wddm_textured_mrt_draw *packet
     const struct osvgpu_draw_index *index=&packet->draw.index;
     if(!index->format && !zero(index,sizeof(*index)))return reject(reason,1,OSVGPU_DRAW_INVALID);
     const struct osvgpu_wddm_mrt_draw *mrt=&packet->draw.mrt;
+    struct osvgpu_wddm_mrt_draw normalized;
+#if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (mrt->draw.flags & OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) {
+        if (index->format || mrt->draw.depth_control ||
+            (mrt->draw.flags & ~OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) != OSVGPU_DRAW_SCISSOR ||
+            mrt->target_count > 4)
+            return reject(reason, 11, OSVGPU_DRAW_INVALID);
+        normalized = *mrt;
+        normalized.draw.flags &= ~OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT;
+        mrt = &normalized;
+    }
+#else
+    (void)normalized;
+#endif
     int status=build_mrt_state(mrt,index->format?index:NULL,alloc,count,base,state,words,reason);
     if(status)return status;
     uint32_t targets[OSVGPU_DRAW_COLOR_TARGETS];
@@ -2518,8 +2532,17 @@ int osvgpu_textured_mrt_draw_prepare(const struct osvgpu_wddm_textured_mrt_draw 
         return reject(reason,11,OSVGPU_DRAW_INVALID);
     const struct osvgpu_wddm_draw *draw=&packet->draw.mrt.draw;
     const struct osvgpu_draw_index *index=&packet->draw.index;
+    const struct c997_vulkan *viewport = NULL;
+#if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    struct c997_vulkan input_viewport = {0};
+    if (draw->flags & OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) {
+        input_viewport.scale_y = base.viewport_scale[1] & 0x7fffffffu;
+        input_viewport.scale_z = base.viewport_scale[2];
+        viewport = &input_viewport;
+    }
+#endif
     status=osvgpu_encode_c997_draw_internal(&base,alloc,count,push,capacity,written,bind,
-        index->format?index:NULL,draw->first,draw->count,state,words,NULL,NULL,0);
+        index->format?index:NULL,draw->first,draw->count,state,words,NULL,NULL,viewport);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,alloc,count,base.target,pools);
 }
@@ -2566,16 +2589,24 @@ int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *packet
 #if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     if (base.flags & OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) {
         const struct osvgpu_draw_textures *textures = &packet->textures;
-        if (!a || count != 5 || base.target || base.depth_control ||
+        const uint32_t mask = textures->srv_mask[1][0];
+        if (!a || !mask || (mask & ~0xfu) || base.target || base.depth_control ||
+            count != 4 + (size_t)__builtin_popcount(mask) ||
             (base.flags & ~OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT) != OSVGPU_DRAW_SCISSOR ||
-            textures->allocations[1][0] != 4 || textures->srv_mask[1][0] != 1 ||
             textures->srv_mask[1][1] || textures->srv_mask[1][2] ||
             textures->srv_mask[1][3] || textures->srv_mask[0][0] ||
             textures->srv_mask[0][1] || textures->srv_mask[0][2] ||
             textures->srv_mask[0][3] || textures->sampler_mask[0] ||
-            textures->sampler_mask[1] || a[4].flags ||
-            a[4].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+            textures->sampler_mask[1])
             return reject(reason, 11, OSVGPU_DRAW_INVALID);
+        unsigned input = 4;
+        for (unsigned slot = 0; slot < 4; ++slot) {
+            if (!(mask & (1u << slot))) continue;
+            if (textures->allocations[1][slot] != input || a[input].flags ||
+                a[input].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+                return reject(reason, 11, OSVGPU_DRAW_INVALID);
+            ++input;
+        }
         base.flags &= ~OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT;
     }
 #endif

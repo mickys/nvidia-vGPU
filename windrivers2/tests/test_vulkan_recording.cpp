@@ -1735,7 +1735,9 @@ static void test_create_render_pass2(World &w, const char *name)
     };
 #define BAD(...) rejected(__LINE__, [](PassDescription2 &d) { __VA_ARGS__; })
     BAD(d.info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
-    BAD(d.info.pNext = &d.dependencies[0]);
+    BAD(d.info.pNext = &d.dependencies[0];
+        d.dependencies[0].pNext = &d.dependencies[0]);
+    BAD(d.dependencies[0].pNext = &d.dependencies[0]);
     BAD(d.info.flags = 1);
     BAD(d.info.subpassCount = 0);
     BAD(d.info.correlatedViewMaskCount = 1);
@@ -1783,6 +1785,14 @@ static void test_create_render_pass2(World &w, const char *name)
 #undef BAD
     VkRenderPass none{};
     CHECK(create(w.api.device, nullptr, nullptr, &none) != VK_SUCCESS && !none);
+    VkBaseInStructure ignored{static_cast<VkStructureType>(0x7ffffffe)};
+    valid.info.pNext = &ignored;
+    valid.dependencies[0].pNext = &ignored;
+    CHECK(create(w.api.device, &valid.info, nullptr, &pass) == VK_SUCCESS);
+    w.vk.vkDestroyRenderPass(w.api.device, pass, nullptr);
+    valid.info.pNext = nullptr;
+    valid.dependencies[0].pNext = nullptr;
+
     // Subpass 1 may preserve attachment 2, written by subpass 0 (which it depends
     // on), when it does not otherwise use it.
     valid.preserve[0] = 2;
@@ -2028,6 +2038,101 @@ static void test_render_pass_instance(World &w, const PassCalls &calls, bool ver
     w.vk.vkDestroyRenderPass(w.api.device, objects.pass, nullptr);
     std::printf("PASS (fixture) %s\n", calls.label);
 }
+
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+static void test_input_attachment_aspects(World &w)
+{
+    VkAttachmentDescription attachment{};
+    attachment.format = VK_FORMAT_D24_UNORM_S8_UINT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const VkAttachmentReference input{0, attachment.finalLayout};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.inputAttachmentCount = 1;
+    subpass.pInputAttachments = &input;
+    VkInputAttachmentAspectReference aspect{0, 0, VK_IMAGE_ASPECT_STENCIL_BIT};
+    VkRenderPassInputAttachmentAspectCreateInfo aspects{
+        VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO, nullptr, 1, &aspect};
+    VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    info.pNext = &aspects;
+    info.attachmentCount = 1;
+    info.pAttachments = &attachment;
+    info.subpassCount = 1;
+    info.pSubpasses = &subpass;
+    VkRenderPass pass{};
+    CHECK(w.vk.vkCreateRenderPass(w.api.device, &info, nullptr, &pass) == VK_SUCCESS);
+    const VkImageAspectFlags expected = aspect.aspectMask;
+    aspect.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    CHECK(osvgpu_vulkan_fixture_render_pass_input_aspects(w.api.device, pass, 0, 1, &expected));
+    w.vk.vkDestroyRenderPass(w.api.device, pass, nullptr);
+    const auto reject = [&] {
+        pass = VK_NULL_HANDLE;
+        CHECK(w.vk.vkCreateRenderPass(w.api.device, &info, nullptr, &pass) ==
+            VK_ERROR_VALIDATION_FAILED);
+        CHECK(!pass);
+    };
+    reject();
+    aspect.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    aspect.inputAttachmentIndex = 1;
+    reject();
+    aspect.inputAttachmentIndex = 0;
+    aspect.subpass = 1;
+    reject();
+    std::printf("PASS maintenance2 input aspect storage and validation\n");
+}
+#endif
+
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+static void test_view_local_dependencies(World &w)
+{
+    uint32_t masks[] = {1u << 2, 1u << 0};
+    int32_t offset = 2;
+    uint32_t correlation[] = {1u << 0, 1u << 2};
+    VkRenderPassMultiviewCreateInfo multiview{VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO};
+    multiview.subpassCount = 2;
+    multiview.pViewMasks = masks;
+    multiview.dependencyCount = 1;
+    multiview.pViewOffsets = &offset;
+    multiview.correlationMaskCount = 2;
+    multiview.pCorrelationMasks = correlation;
+    VkSubpassDescription subpasses[2]{};
+    for (auto &subpass : subpasses) subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    VkSubpassDependency dependency{0, 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_DEPENDENCY_VIEW_LOCAL_BIT | VK_DEPENDENCY_BY_REGION_BIT};
+    VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    info.pNext = &multiview;
+    info.subpassCount = 2;
+    info.pSubpasses = subpasses;
+    info.dependencyCount = 1;
+    info.pDependencies = &dependency;
+    const auto check = [&](VkResult expected) {
+        VkRenderPass pass{};
+        CHECK(w.vk.vkCreateRenderPass(w.api.device, &info, nullptr, &pass) == expected);
+        if (pass) w.vk.vkDestroyRenderPass(w.api.device, pass, nullptr);
+    };
+    check(VK_SUCCESS);
+    offset = -2;
+    std::swap(masks[0], masks[1]);
+    check(VK_SUCCESS);
+    dependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    check(VK_ERROR_VALIDATION_FAILED);
+    dependency.dependencyFlags |= VK_DEPENDENCY_VIEW_LOCAL_BIT;
+    dependency.dstSubpass = 0;
+    check(VK_ERROR_VALIDATION_FAILED);
+    dependency.dstSubpass = VK_SUBPASS_EXTERNAL;
+    check(VK_ERROR_VALIDATION_FAILED);
+    dependency.dstSubpass = 1;
+    multiview.dependencyCount = 2;
+    check(VK_ERROR_VALIDATION_FAILED);
+    multiview.dependencyCount = 1;
+    correlation[1] = correlation[0];
+    check(VK_ERROR_VALIDATION_FAILED);
+}
+#endif
 
 static void test_render_pass_instances(World &w)
 {
@@ -5858,6 +5963,12 @@ static int run_fixture()
     test_create_render_pass2(w, "vkCreateRenderPass2");
     test_create_render_pass2(w, "vkCreateRenderPass2KHR");
     test_render_pass_instances(w);
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    test_input_attachment_aspects(w);
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    test_view_local_dependencies(w);
+#endif
     test_dynamic_rendering(w, "vkCmdBeginRendering", "vkCmdEndRendering");
     test_dynamic_rendering(w, "vkCmdBeginRenderingKHR", "vkCmdEndRenderingKHR");
     const Descriptors descriptors = make_descriptors(w);

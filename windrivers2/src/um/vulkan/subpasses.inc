@@ -16,17 +16,29 @@ static bool graphics_subpass_inputs_supported(VkRenderPass pass, uint32_t index)
     const auto &subpass = pass->subpasses[index];
     if (!subpass.input_count) return true;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    // An earlier, distinct RGBA8 color write supplies input attachment zero.
-    if (pass->subpass_count != 2 || index != 1 || subpass.input_count != 1 ||
-        pass->subpasses[0].color_count != 1 || subpass.color_count != 1)
-        return false;
-    const auto &input = subpass.inputs[0];
-    return input.attachment != VK_ATTACHMENT_UNUSED &&
-        input.attachment == pass->subpasses[0].colors[0].attachment &&
-        input.attachment != subpass.colors[0].attachment &&
-        (input.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-         input.layout == VK_IMAGE_LAYOUT_GENERAL) &&
-        (!subpass.input_aspects || subpass.input_aspects[0] == VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!index || index + 1 != pass->subpass_count || subpass.input_count > OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS ||
+        subpass.color_count != 1) return false;
+    uint32_t inputs = 0;
+    for (uint32_t slot = 0; slot < subpass.input_count; ++slot) {
+        const auto &input = subpass.inputs[slot];
+        if (input.attachment == VK_ATTACHMENT_UNUSED) continue;
+        if (input.attachment >= pass->attachment_count ||
+            input.attachment == subpass.colors[0].attachment ||
+            (inputs & (1u << input.attachment)) ||
+            (input.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+             input.layout != VK_IMAGE_LAYOUT_GENERAL) ||
+            (subpass.input_aspects && subpass.input_aspects[slot] != VK_IMAGE_ASPECT_COLOR_BIT))
+            return false;
+        bool written = false;
+        for (uint32_t earlier = 0; earlier < index; ++earlier) {
+            const auto &producer = pass->subpasses[earlier];
+            if (producer.color_count == 1 && producer.colors[0].attachment == input.attachment)
+                written = true;
+        }
+        if (!written) return false;
+        inputs |= 1u << input.attachment;
+    }
+    return true;
 #else
     return false;
 #endif
@@ -46,21 +58,26 @@ static bool pass_takes_inline_work(VkCommandBuffer buffer)
 
 static bool rgba8_color_subpasses(VkRenderPass pass)
 {
-    if (!pass || pass->subpass_count < 2 ||
+    if (!pass || (!pass->subpass_count ||
+            (pass->subpass_count == 1 && pass->subpasses[0].color_count <= 1)) ||
         pass->subpass_count > osvgpu_max_graphics_subpasses ||
         !pass->attachment_count || pass->attachment_count > osvgpu_max_graphics_subpasses)
         return false;
     uint32_t used = 0;
     for (uint32_t i = 0; i < pass->subpass_count; ++i) {
         const auto &subpass = pass->subpasses[i];
-        if (subpass.flags || !graphics_subpass_inputs_supported(pass, i) || subpass.color_count != 1 ||
-            subpass.colors[0].attachment == VK_ATTACHMENT_UNUSED ||
-            subpass.colors[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
-            (subpass.resolves && subpass.resolves[0].attachment != VK_ATTACHMENT_UNUSED) ||
-            (subpass.depth_stencil &&
-                subpass.depth_stencil->attachment != VK_ATTACHMENT_UNUSED))
+        if (subpass.flags || !subpass.color_count || subpass.color_count > osvgpu_graphics_color_slots ||
+            !graphics_subpass_inputs_supported(pass, i) ||
+            (subpass.depth_stencil && subpass.depth_stencil->attachment != VK_ATTACHMENT_UNUSED))
             return false;
-        used |= 1u << subpass.colors[0].attachment;
+        for (uint32_t slot = 0; slot < subpass.color_count; ++slot) {
+            const auto &color = subpass.colors[slot];
+            if (color.attachment >= pass->attachment_count ||
+                color.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                (subpass.resolves && subpass.resolves[slot].attachment != VK_ATTACHMENT_UNUSED))
+                return false;
+            used |= 1u << color.attachment;
+        }
     }
     // An attachment that no subpass uses is not part of the profile.
     if (used != (1u << pass->attachment_count) - 1) return false;
@@ -101,13 +118,23 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
         return false;
     osvgpu_graphics_pass next{};
     next.subpass_count = pass->subpass_count;
+    uint32_t attachment_masks[osvgpu_max_graphics_subpasses]{};
     for (uint32_t i = 0; i < pass->subpass_count; ++i) {
-        next.color[i] = pass->subpasses[i].colors[0].attachment;
+        const auto &subpass = pass->subpasses[i];
+        next.view_mask[i] = subpass.view_mask;
+        next.color_count[i] = subpass.color_count;
+        for (uint32_t slot = 0; slot < subpass.color_count; ++slot) {
+            const uint32_t attachment = subpass.colors[slot].attachment;
+            next.colors[i][slot] = attachment;
+            attachment_masks[attachment] |= next.view_mask[i];
+        }
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-        if (pass->subpasses[i].input_count) {
-            const auto &input = pass->subpasses[i].inputs[0];
-            next.input[i] = input.attachment + 1;
-            next.input_layout[i] = input.layout;
+        for (uint32_t slot = 0; slot < pass->subpasses[i].input_count; ++slot) {
+            const auto &input = pass->subpasses[i].inputs[slot];
+            if (input.attachment == VK_ATTACHMENT_UNUSED) continue;
+            next.input[i][slot] = input.attachment + 1;
+            attachment_masks[input.attachment] |= next.view_mask[i];
+            next.input_layout[i][slot] = input.layout;
         }
 #endif
     }
@@ -126,7 +153,9 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
             (clear && (i >= info.clearValueCount || !info.pClearValues)))
             return false;
         const auto view = find_live_image_view(device, framebuffer->attachments[i]);
-        if (!view || view->type != VK_IMAGE_VIEW_TYPE_2D ||
+        if (!view || (view->type != VK_IMAGE_VIEW_TYPE_2D &&
+                (!attachment_masks[i] || view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY)) ||
+            attachment_masks[i] >= (1u << view->range.layerCount) ||
             view->format != VK_FORMAT_R8G8B8A8_UNORM)
             return false;
         const auto image = view->image;
@@ -140,6 +169,10 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
             if (next.attachments[j].image == image->graphics_id) return false;
         auto &target = next.attachments[i];
         target.image = image->graphics_id;
+        target.base_layer = view->range.baseArrayLayer;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        target.layer_count = view->range.layerCount;
+#endif
         target.initial_layout = description.initialLayout;
         target.final_layout = description.finalLayout;
         target.clear = clear;
@@ -150,29 +183,46 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
     return true;
 }
 
-// Makes the current subpass's attachment the draw target and, on its first use,
-// records its layout transition and load operation.
-static void start_color_subpass(VkCommandBuffer buffer)
+// A view first used as an input needs the same load operation as a view
+// first used as a color output. Record it before the read-layout transition.
+static void start_color_attachment(VkCommandBuffer buffer,
+    osvgpu_graphics_pass::attachment &target, uint32_t mask)
 {
-    auto &state = buffer->graphics_pass;
-    const uint32_t index = state.color[state.subpass];
-    const auto &target = state.attachments[index];
-#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    if (state.input[state.subpass]) {
-        auto &input = state.attachments[state.input[state.subpass] - 1];
-        input.read_layout = state.input_layout[state.subpass];
-        buffer->graphics_target = input.image;
-        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            input.read_layout);
-    }
-#endif
+    const uint32_t selected = mask ? mask : 1u;
+    const uint32_t first_use = selected & ~target.started_views;
     buffer->graphics_target = target.image;
-    if (state.started & (1u << index)) return;
-    state.started |= 1u << index;
+    buffer->graphics_base_layer = target.base_layer;
+    buffer->graphics_view_mask = mask;
+    if (!first_use) return;
+    target.started_views |= first_use;
+    buffer->graphics_view_mask = mask ? first_use : 0;
     record_attachment_layout(buffer, target.initial_layout,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (target.clear)
         record_attachment_clear(buffer, buffer->graphics_render_area, target.clear_value);
+    buffer->graphics_view_mask = mask;
+}
+
+static void start_color_subpass(VkCommandBuffer buffer)
+{
+    auto &state = buffer->graphics_pass;
+    const uint32_t mask = state.view_mask[state.subpass];
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+        const uint32_t binding = state.input[state.subpass][slot];
+        if (!binding) continue;
+        auto &input = state.attachments[binding - 1];
+        start_color_attachment(buffer, input, mask);
+        input.read_layout = state.input_layout[state.subpass][slot];
+        input.read_views = mask ? mask : 1u;
+        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            input.read_layout);
+    }
+#endif
+    for (uint32_t slot = state.color_count[state.subpass]; slot-- > 0;) {
+        const uint32_t index = state.colors[state.subpass][slot];
+        start_color_attachment(buffer, state.attachments[index], mask);
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL spirv_cmd_next_subpass(VkCommandBuffer buffer,
@@ -202,17 +252,28 @@ static bool end_color_subpasses(VkCommandBuffer buffer)
     if (!state.subpass_count) return false;
     if (state.subpass + 1 != state.subpass_count) buffer->bad_command = true;
     for (uint32_t i = 0; i < osvgpu_max_graphics_subpasses; ++i) {
-        if (!(state.started & (1u << i))) continue;
         const auto &target = state.attachments[i];
+        if (!target.started_views) continue;
         buffer->graphics_target = target.image;
-        VkImageLayout last_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        buffer->graphics_base_layer = target.base_layer;
+        const bool multiview = state.view_mask[0] != 0;
+        uint32_t color_views = target.started_views;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-        if (target.read_layout) last_layout = target.read_layout;
+        if (target.read_views) {
+            buffer->graphics_view_mask = multiview ? target.read_views : 0;
+            record_attachment_layout(buffer, target.read_layout, target.final_layout);
+            color_views &= ~target.read_views;
+        }
 #endif
-        record_attachment_layout(buffer, last_layout, target.final_layout);
+        if (color_views) {
+            buffer->graphics_view_mask = multiview ? color_views : 0;
+            record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                target.final_layout);
+        }
     }
     state = {};
     buffer->graphics_target = 0;
+    buffer->graphics_view_mask = buffer->graphics_base_layer = 0;
     return true;
 }
 
@@ -240,8 +301,12 @@ static bool graphics_inheritance(VkDevice device,
     bool valid = true;
     if (rgba8_color_subpasses(pass)) {
         next.subpass_count = pass->subpass_count;
-        for (uint32_t i = 0; i < pass->subpass_count; ++i)
-            next.color[i] = pass->subpasses[i].colors[0].attachment;
+        for (uint32_t i = 0; i < pass->subpass_count; ++i) {
+            const auto &subpass = pass->subpasses[i];
+            next.color_count[i] = subpass.color_count;
+            for (uint32_t slot = 0; slot < subpass.color_count; ++slot)
+                next.colors[i][slot] = subpass.colors[slot].attachment;
+        }
     } else if (rgba8_subpass(pass)) {
         next.subpass_count = 1;
     } else if (rgba8_subpass(pass, true) && pass->attachment_count == 2 &&
@@ -257,6 +322,18 @@ static bool graphics_inheritance(VkDevice device,
         valid = false;
     }
     valid = valid && next.subpass < next.subpass_count;
+    if (valid) {
+        const auto &subpass = pass->subpasses[next.subpass];
+        next.view_mask = subpass.view_mask;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        for (uint32_t slot = 0; slot < subpass.input_count; ++slot) {
+            const auto &input = subpass.inputs[slot];
+            if (input.attachment == VK_ATTACHMENT_UNUSED) continue;
+            next.input[slot] = input.attachment + 1;
+            next.input_layout[slot] = input.layout;
+        }
+#endif
+    }
     if (valid && info.framebuffer) {
         const auto framebuffer = find_framebuffer(device, info.framebuffer);
         valid = framebuffer && framebuffer->graphics_id &&
@@ -277,8 +354,19 @@ static void start_inherited_recording(VkCommandBuffer buffer,
     buffer->graphics_depth = inherit.depth ? osvgpu_inherited_target : 0;
     buffer->graphics_depth_format = inherit.depth_format;
     buffer->graphics_pass.subpass_count =
-        inherit.subpass_count > 1 ? inherit.subpass_count : 0;
+        inherit.color_count[inherit.subpass] ? inherit.subpass_count : 0;
     buffer->graphics_pass.subpass = inherit.subpass;
+    buffer->graphics_pass.color_count[inherit.subpass] = inherit.color_count[inherit.subpass];
+    buffer->graphics_view_mask = inherit.view_mask;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+        if (!inherit.input[slot]) continue;
+        buffer->graphics_pass.input[inherit.subpass][slot] = inherit.input[slot];
+        auto &input = buffer->graphics_pass.attachments[inherit.input[slot] - 1];
+        input.image = osvgpu_inherited_target;
+        input.read_layout = inherit.input_layout[slot];
+    }
+#endif
     // Submission clips every draw to the executing primary's render area.
     buffer->graphics_render_area = {{0, 0}, {INT32_MAX, INT32_MAX}};
 }
@@ -333,11 +421,15 @@ static bool admit_pass_execution(VkCommandBuffer primary, uint32_t count,
         const auto &inherit = secondaries[i]->graphics_inherit;
         if (!inherit.active || inherit.subpass != pass.subpass ||
             inherit.subpass_count != subpass_count ||
+            inherit.view_mask != primary->graphics_view_mask ||
             inherit.depth != (primary->graphics_depth != 0) ||
             (inherit.depth && inherit.depth_format != primary->graphics_depth_format))
             return false;
-        for (uint32_t s = 0; s < pass.subpass_count; ++s)
-            if (inherit.color[s] != pass.color[s]) return false;
+        for (uint32_t s = 0; s < pass.subpass_count; ++s) {
+            if (inherit.color_count[s] != pass.color_count[s]) return false;
+            for (uint32_t slot = 0; slot < pass.color_count[s]; ++slot)
+                if (inherit.colors[s][slot] != pass.colors[s][slot]) return false;
+        }
         if (inherit.framebuffer) {
             AcquireSRWLockShared(&primary->owner->sync_lock);
             const auto framebuffer = find_framebuffer(primary->owner, inherit.framebuffer);
@@ -360,6 +452,19 @@ static bool admit_pass_execution(VkCommandBuffer primary, uint32_t count,
     return true;
 }
 
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+static void record_color_outputs(const osvgpu_graphics_pass &pass, VkRecordedCommand &record)
+{
+    if (!pass.subpass_count) return;
+    record.draw_color_count = pass.color_count[pass.subpass];
+    for (uint32_t slot = 1; slot < record.draw_color_count; ++slot) {
+        const auto &target = pass.attachments[pass.colors[pass.subpass][slot]];
+        record.draw_extra_colors[slot - 1] = target.image;
+        record.draw_extra_base_layers[slot - 1] = target.base_layer;
+    }
+}
+#endif
+
 // Stores in a primary's execute record what its secondaries inherit.
 static void record_pass_execution(VkCommandBuffer primary, VkRecordedCommand &execute)
 {
@@ -367,6 +472,20 @@ static void record_pass_execution(VkCommandBuffer primary, VkRecordedCommand &ex
     execute.draw_image_id = primary->graphics_target;
     execute.draw_framebuffer_id = primary->graphics_framebuffer;
     execute.draw_depth_id = primary->graphics_depth;
+    execute.draw_view_mask = primary->graphics_view_mask;
+    execute.draw_base_layer = primary->graphics_base_layer;
+    execute.draw_depth_base_layer = primary->graphics_depth_base_layer;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    const auto &pass = primary->graphics_pass;
+    record_color_outputs(pass, execute);
+    if (pass.subpass_count) {
+        for (uint32_t slot = 0; slot < OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS; ++slot) {
+            if (!pass.input[pass.subpass][slot]) continue;
+            const auto &input = pass.attachments[pass.input[pass.subpass][slot] - 1];
+            execute.draw_inputs[slot] = {input.image, input.base_layer, input.layer_count, input.read_layout};
+        }
+    }
+#endif
     graphics_scissor(primary->graphics_render_area, execute.draw_state);
     primary->graphics_drew = true;
 }
@@ -380,6 +499,18 @@ static VkRecordedCommand inherited_draw(const VkRecordedCommand &draw,
     placed.draw_image_id = execute.draw_image_id;
     placed.draw_framebuffer_id = execute.draw_framebuffer_id;
     placed.draw_depth_id = execute.draw_depth_id;
+    placed.draw_view_mask = execute.draw_view_mask;
+    placed.draw_base_layer = execute.draw_base_layer;
+    placed.draw_depth_base_layer = execute.draw_depth_base_layer;
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    if (draw.pipeline && execute.draw_color_count > 1) {
+        placed.draw_color_count = execute.draw_color_count;
+        std::memcpy(placed.draw_extra_colors, execute.draw_extra_colors, sizeof(placed.draw_extra_colors));
+        std::memcpy(placed.draw_extra_base_layers, execute.draw_extra_base_layers, sizeof(placed.draw_extra_base_layers));
+    }
+    if (draw.draw_input_mask)
+        std::memcpy(placed.draw_inputs, execute.draw_inputs, sizeof(placed.draw_inputs));
+#endif
     auto *scissor = placed.draw_state.scissor;
     const auto *area = execute.draw_state.scissor;
     scissor[0] = std::max(scissor[0], area[0]);

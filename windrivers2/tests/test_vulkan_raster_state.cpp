@@ -64,6 +64,11 @@ static unsigned reports;
 static bool output_bit = false; // tests/test_vulkan_output_state.cpp sets it.
 struct allocation { bool live; osvgpu_umd_resource_desc desc; void *backing; };
 static allocation allocations[4096];
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+static unsigned allocations_until_failure;
+static std::vector<uintptr_t> color_targets;
+static std::vector<std::vector<uint8_t>> fragment_programs;
+#endif
 alignas(16) static unsigned char command_buffer[4096];
 static D3DDDI_ALLOCATIONLIST refs[16];
 struct submission {
@@ -123,6 +128,10 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
 }
 static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
 {
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (allocations_until_failure && !--allocations_until_failure)
+        return STATUS_NO_MEMORY;
+#endif
     auto &info = args->pAllocationInfo[0];
     auto *desc = static_cast<osvgpu_umd_resource_desc *>(
         const_cast<void *>(info.pPrivateDriverData));
@@ -198,6 +207,17 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     if (draw.state.vertex_count) draws.push_back(s);
     if (s.count) targets.push_back({refs[0].hAllocation, draw.state.vertex_count});
     if (s.status != OSVGPU_OK) return STATUS_INVALID_PARAMETER;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (draw.state.vertex_count && s.count >= 3) {
+        const auto *program = static_cast<const uint8_t *>(allocations[refs[2].hAllocation].backing);
+        fragment_programs.emplace_back(program, program + OSVGPU_SHADER_HEADER_BYTES + draw.fragment_bytes);
+    }
+    for (UINT i = 0; i < s.count; ++i) {
+        const auto &allocation = allocations[refs[i].hAllocation];
+        if (refs[i].WriteOperation && allocation.desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+            color_targets.push_back(reinterpret_cast<uintptr_t>(allocation.backing));
+    }
+#endif
     if (report) {
         // Use distinct high and low halves to exercise 64-bit accumulation.
         const uint64_t value = 0x100000015ull + reports++;
@@ -266,7 +286,7 @@ static constexpr bool fixture_build = false;
     X(vkGetPhysicalDeviceFeatures2KHR) X(vkGetPhysicalDeviceProperties) \
     X(vkGetPhysicalDeviceFormatProperties)
 #define DEVICE_FUNCTIONS(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateImage) \
-    X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) \
+    X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkGetImageSubresourceLayout) X(vkAllocateMemory) X(vkFreeMemory) \
     X(vkBindImageMemory) X(vkCreateBuffer) X(vkDestroyBuffer) \
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateRenderPass) X(vkDestroyRenderPass) \
@@ -395,7 +415,12 @@ static VkBool32 reported_feature()
 
 static bool with_maintenance1; // make_device also enables VK_KHR_maintenance1.
 
-static VkResult make_device(bool extension, int feature) // -1 chains no feature struct.
+// -1 chains no extended dynamic state feature struct.
+static VkResult make_device(bool extension, int feature
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    , bool multiview = false, bool maintenance2 = false, bool renderpass2 = false
+#endif
+)
 {
     const float priority = 1;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -404,12 +429,39 @@ static VkResult make_device(bool extension, int feature) // -1 chains no feature
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extended{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     extended.extendedDynamicState = feature > 0 ? VK_TRUE : VK_FALSE;
-    const char *names[2];
+    const char *names[5];
     uint32_t name_count = 0;
     if (extension) names[name_count++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
     if (with_maintenance1) names[name_count++] = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     info.pNext = feature >= 0 ? &extended : nullptr;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    VkPhysicalDeviceMultiviewFeatures views{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
+    if (multiview) {
+        VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &views};
+        p_vkGetPhysicalDeviceFeatures2KHR(physical, &supported);
+        if (!views.multiview) return VK_ERROR_FEATURE_NOT_PRESENT;
+        const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
+            gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
+        if (!query) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        VkPhysicalDeviceMultiviewProperties view_limits{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            &view_limits};
+        query(physical, &properties);
+        if (view_limits.maxMultiviewViewCount < 6 ||
+            view_limits.maxMultiviewInstanceIndex < (1u << 27) - 1)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        views.multiview = VK_TRUE;
+        views.multiviewGeometryShader = VK_FALSE;
+        views.multiviewTessellationShader = VK_FALSE;
+        views.pNext = info.pNext ? &extended : nullptr;
+        info.pNext = &views;
+        names[name_count++] = VK_KHR_MULTIVIEW_EXTENSION_NAME;
+    }
+    if (maintenance2 || renderpass2) names[name_count++] = VK_KHR_MAINTENANCE_2_EXTENSION_NAME;
+    if (renderpass2) names[name_count++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+#endif
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue_info;
     info.enabledExtensionCount = name_count;
@@ -569,6 +621,511 @@ static void fill_geometry()
     p_vkUnmapMemory(device, both_memory);
 }
 
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_OUTPUT_STATE_TEST)
+static VkPipeline make_layered_test_pipeline(VkRenderPass layered_pass, uint32_t subpass, bool with_depth);
+
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+static bool renderpass2_trial;
+#endif
+#ifndef OSVGPU_WDDM_FIXTURE
+static void check_layered_image_limits(const VkImageCreateInfo &image, const char *format)
+{
+    auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    NEED(properties);
+    VkImageFormatProperties limits{};
+    NEED(properties(physical, image.format, image.imageType, image.tiling,
+        image.usage, image.flags, &limits) == VK_SUCCESS);
+    std::printf("%s reported array layers=%u, requested=%u\n",
+        format, limits.maxArrayLayers, image.arrayLayers);
+    NEED(limits.maxArrayLayers >= image.arrayLayers);
+    NEED(limits.maxMipLevels >= image.mipLevels && (limits.sampleCounts & image.samples));
+    NEED(limits.maxExtent.width >= image.extent.width &&
+        limits.maxExtent.height >= image.extent.height &&
+        limits.maxExtent.depth >= image.extent.depth);
+
+}
+#endif
+
+static void check_layered_storage(bool view_local, [[maybe_unused]] bool maintenance2, bool with_depth)
+{
+    VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image_info.extent = {extent, extent, 1};
+    image_info.mipLevels = image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImage single;
+    NEED(p_vkCreateImage(device, &image_info, nullptr, &single) == VK_SUCCESS);
+    VkMemoryRequirements requirements;
+    p_vkGetImageMemoryRequirements(device, single, &requirements);
+    p_vkDestroyImage(device, single, nullptr);
+    VkImage layered;
+    image_info.arrayLayers = 6;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    if (maintenance2) {
+        PFN_vkGetPhysicalDeviceImageFormatProperties image_format_properties;
+        image_format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+            gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+        NEED(image_format_properties);
+        auto get_features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+            gipa(instance, "vkGetPhysicalDeviceFeatures"));
+        NEED(get_features);
+        VkPhysicalDeviceFeatures features{};
+        get_features(physical, &features);
+        NEED(features.tessellationShader == VK_FALSE);
+        VkImageFormatProperties properties{};
+        const VkImageCreateFlags block = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+            VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+        NEED(image_format_properties(physical, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, block, &properties) ==
+            VK_ERROR_FORMAT_NOT_SUPPORTED);
+        auto compressed = image_info;
+        compressed.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        compressed.flags = block;
+        compressed.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        compressed.tiling = VK_IMAGE_TILING_OPTIMAL;
+        compressed.arrayLayers = 1;
+        VkImage unsupported{};
+        NEED(p_vkCreateImage(device, &compressed, nullptr, &unsupported) == VK_ERROR_FEATURE_NOT_PRESENT);
+        NEED(unsupported == VK_NULL_HANDLE);
+
+        image_info.format = VK_FORMAT_B8G8R8A8_UNORM;
+        image_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        NEED(image_format_properties(physical, image_info.format, VK_IMAGE_TYPE_2D,
+            image_info.tiling, image_info.usage, 0, &properties) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+        NEED(image_format_properties(physical, image_info.format, VK_IMAGE_TYPE_2D,
+            image_info.tiling, image_info.usage, image_info.flags, &properties) == VK_SUCCESS);
+    }
+#else
+    (void)maintenance2;
+#endif
+#ifndef OSVGPU_WDDM_FIXTURE
+    check_layered_image_limits(image_info, "RGBA8");
+#endif
+    NEED(p_vkCreateImage(device, &image_info, nullptr, &layered) == VK_SUCCESS);
+    VkMemoryRequirements layered_requirements;
+    p_vkGetImageMemoryRequirements(device, layered, &layered_requirements);
+    NEED(layered_requirements.size == requirements.size * image_info.arrayLayers);
+    auto layered_memory = allocate(layered_requirements);
+#ifdef OSVGPU_WDDM_FIXTURE
+    const auto live_allocations = [] {
+        std::set<uintptr_t> backing;
+        for (const auto &allocation : fake::allocations)
+            if (allocation.live)
+                backing.insert(reinterpret_cast<uintptr_t>(allocation.backing));
+        return backing;
+    };
+    const auto before = live_allocations();
+    fake::allocations_until_failure = 4;
+    NEED(p_vkBindImageMemory(device, layered, layered_memory, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    NEED(live_allocations() == before);
+#endif
+    NEED(p_vkBindImageMemory(device, layered, layered_memory, 0) == VK_SUCCESS);
+    void *mapping = nullptr;
+    NEED(p_vkMapMemory(device, layered_memory, 0, VK_WHOLE_SIZE, 0, &mapping) == VK_SUCCESS);
+#ifdef OSVGPU_WDDM_FIXTURE
+    const auto bound = live_allocations();
+#endif
+    for (uint32_t layer = 0; layer < image_info.arrayLayers; ++layer) {
+        const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, layer};
+        VkSubresourceLayout layout;
+        p_vkGetImageSubresourceLayout(device, layered, &subresource, &layout);
+        NEED(layout.offset == requirements.size * layer);
+#ifdef OSVGPU_WDDM_FIXTURE
+        NEED(bound.count(reinterpret_cast<uintptr_t>(mapping) + layout.offset) == 1);
+#endif
+        NEED(layout.arrayPitch == requirements.size && layout.rowPitch >= extent * 4);
+    }
+    VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = layered;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    VkImageViewUsageCreateInfo restricted{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    if (maintenance2) {
+        view_info.pNext = &restricted;
+        restricted.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VkImageView invalid{};
+        NEED(p_vkCreateImageView(device, &view_info, nullptr, &invalid) == VK_ERROR_FEATURE_NOT_PRESENT);
+        NEED(!invalid);
+        restricted.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+#endif
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 5};
+    VkImageView layered_view;
+    NEED(p_vkCreateImageView(device, &view_info, nullptr, &layered_view) == VK_SUCCESS);
+    const VkAttachmentDescription attachment{0, view_info.format, VK_SAMPLE_COUNT_1_BIT,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    VkImage depth_image{};
+    VkDeviceMemory depth_memory{};
+    VkImageView depth_view{};
+    if (with_depth) {
+        auto depth_info = image_info;
+        depth_info.format = VK_FORMAT_D16_UNORM;
+        depth_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        depth_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#ifndef OSVGPU_WDDM_FIXTURE
+        check_layered_image_limits(depth_info, "D16");
+#endif
+        NEED(p_vkCreateImage(device, &depth_info, nullptr, &depth_image) == VK_SUCCESS);
+        VkMemoryRequirements depth_requirements;
+        p_vkGetImageMemoryRequirements(device, depth_image, &depth_requirements);
+        depth_memory = allocate(depth_requirements);
+        NEED(p_vkBindImageMemory(device, depth_image, depth_memory, 0) == VK_SUCCESS);
+        auto depth_view_info = view_info;
+        depth_view_info.image = depth_image;
+        depth_view_info.format = depth_info.format;
+        depth_view_info.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 6};
+        NEED(p_vkCreateImageView(device, &depth_view_info, nullptr, &depth_view) == VK_SUCCESS);
+    }
+    const VkAttachmentDescription attachments[] = {attachment,
+        {0, VK_FORMAT_D16_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+         VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}};
+    const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color;
+    if (with_depth) subpass.pDepthStencilAttachment = &depth_ref;
+    const VkSubpassDescription subpasses[] = {subpass, subpass};
+    const uint32_t masks[] = {view_local ? 1u : 0x11u, 0x10u};
+    const int32_t offsets[] = {-4, 0, 0};
+    VkSubpassDependency dependencies[] = {
+        {0, 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_DEPENDENCY_VIEW_LOCAL_BIT | VK_DEPENDENCY_BY_REGION_BIT},
+        {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, 0},
+        {1, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, 0},
+    };
+    if (with_depth) {
+        dependencies[1].srcStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dependencies[1].srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    VkRenderPassMultiviewCreateInfo multiview{VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO};
+    multiview.subpassCount = view_local ? 2 : 1;
+    multiview.pViewMasks = masks;
+    if (view_local) {
+        multiview.dependencyCount = 3;
+        multiview.pViewOffsets = offsets;
+    }
+    VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, &multiview};
+    pass_info.attachmentCount = with_depth ? 2 : 1;
+    pass_info.pAttachments = attachments;
+    pass_info.subpassCount = multiview.subpassCount;
+    pass_info.pSubpasses = subpasses;
+    pass_info.dependencyCount = view_local ? multiview.dependencyCount : 1;
+    pass_info.pDependencies = view_local ? dependencies : &dependencies[1];
+    VkRenderPass layered_pass;
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+    PFN_vkCmdBeginRenderPass2KHR begin2{};
+    PFN_vkCmdNextSubpass2KHR next2{};
+    PFN_vkCmdEndRenderPass2KHR end2{};
+    if (renderpass2_trial) {
+        PFN_vkCreateRenderPass2KHR create2;
+        load_one(create2, "vkCreateRenderPass2KHR");
+        load_one(begin2, "vkCmdBeginRenderPass2KHR");
+        load_one(next2, "vkCmdNextSubpass2KHR");
+        load_one(end2, "vkCmdEndRenderPass2KHR");
+        const VkAttachmentDescription2 attachment2{VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+            nullptr, attachment.flags, attachment.format, attachment.samples, attachment.loadOp,
+            attachment.storeOp, attachment.stencilLoadOp, attachment.stencilStoreOp,
+            attachment.initialLayout, attachment.finalLayout};
+        const VkAttachmentReference2 color2{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr,
+            color.attachment, color.layout, VK_IMAGE_ASPECT_COLOR_BIT};
+        VkSubpassDescription2 subpasses2[2]{};
+        for (unsigned i = 0; i < 2; ++i) {
+            auto &description = subpasses2[i];
+            description.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            description.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            description.viewMask = masks[i];
+            description.colorAttachmentCount = 1;
+            description.pColorAttachments = &color2;
+        }
+        VkSubpassDependency2 dependencies2[3]{};
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto &d = dependencies[i];
+            dependencies2[i] = {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, nullptr,
+                d.srcSubpass, d.dstSubpass, d.srcStageMask, d.dstStageMask,
+                d.srcAccessMask, d.dstAccessMask, d.dependencyFlags, offsets[i]};
+        }
+        const VkRenderPassCreateInfo2 pass2{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+            nullptr, 0, 1, &attachment2, 2, subpasses2, 3, dependencies2, 0, nullptr};
+        NEED(create2(device, &pass2, nullptr, &layered_pass) == VK_SUCCESS);
+    } else
+#endif
+    {
+        NEED(p_vkCreateRenderPass(device, &pass_info, nullptr, &layered_pass) == VK_SUCCESS);
+    }
+    const VkImageView views[] = {layered_view, depth_view};
+    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        nullptr, 0, layered_pass, pass_info.attachmentCount, views, extent, extent, 1};
+    VkFramebuffer layered_framebuffer;
+    NEED(p_vkCreateFramebuffer(device, &framebuffer_info, nullptr, &layered_framebuffer) == VK_SUCCESS);
+#ifndef OSVGPU_WDDM_FIXTURE
+    auto untouched_view_info = view_info;
+    untouched_view_info.pNext = nullptr;
+    untouched_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    untouched_view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView untouched_view{};
+    NEED(p_vkCreateImageView(device, &untouched_view_info, nullptr, &untouched_view) == VK_SUCCESS);
+    auto untouched_subpass = subpass;
+    untouched_subpass.pDepthStencilAttachment = nullptr;
+    auto untouched_pass_info = pass_info;
+    untouched_pass_info.attachmentCount = 1;
+    untouched_pass_info.pSubpasses = &untouched_subpass;
+    untouched_pass_info.pNext = nullptr;
+    untouched_pass_info.subpassCount = 1;
+    untouched_pass_info.dependencyCount = 1;
+    untouched_pass_info.pDependencies = &dependencies[1];
+    VkRenderPass untouched_pass{};
+    NEED(p_vkCreateRenderPass(device, &untouched_pass_info, nullptr, &untouched_pass) == VK_SUCCESS);
+    auto untouched_framebuffer_info = framebuffer_info;
+    untouched_framebuffer_info.renderPass = untouched_pass;
+    untouched_framebuffer_info.attachmentCount = 1;
+    untouched_framebuffer_info.pAttachments = &untouched_view;
+    VkFramebuffer untouched_framebuffer{};
+    NEED(p_vkCreateFramebuffer(device, &untouched_framebuffer_info, nullptr, &untouched_framebuffer) == VK_SUCCESS);
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+    if (maintenance2) {
+        restricted.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkImageView transfer_view{};
+        NEED(p_vkCreateImageView(device, &view_info, nullptr, &transfer_view) == VK_SUCCESS);
+        auto negative_info = framebuffer_info;
+        negative_info.pAttachments = &transfer_view;
+        VkFramebuffer invalid{};
+        NEED(p_vkCreateFramebuffer(device, &negative_info, nullptr, &invalid) == VK_ERROR_VALIDATION_FAILED);
+        NEED(invalid == VK_NULL_HANDLE);
+        p_vkDestroyImageView(device, transfer_view, nullptr);
+    }
+#endif
+    const VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPool layered_pool;
+    NEED(p_vkCreateCommandPool(device, &pool_info, nullptr, &layered_pool) == VK_SUCCESS);
+    const VkCommandBufferAllocateInfo allocate_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        nullptr, layered_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBuffer layered_command;
+    NEED(p_vkAllocateCommandBuffers(device, &allocate_info, &layered_command) == VK_SUCCESS);
+    PFN_vkCreateQueryPool create_query;
+    PFN_vkDestroyQueryPool destroy_query;
+    PFN_vkCmdResetQueryPool reset_query;
+    PFN_vkCmdBeginQuery begin_query;
+    PFN_vkCmdEndQuery end_query;
+    PFN_vkGetQueryPoolResults get_query;
+    load_one(create_query, "vkCreateQueryPool");
+    load_one(destroy_query, "vkDestroyQueryPool");
+    load_one(reset_query, "vkCmdResetQueryPool");
+    load_one(begin_query, "vkCmdBeginQuery");
+    load_one(end_query, "vkCmdEndQuery");
+    load_one(get_query, "vkGetQueryPoolResults");
+    const VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        nullptr, 0, VK_QUERY_TYPE_OCCLUSION, 4, 0};
+    VkQueryPool query_pool;
+    NEED(create_query(device, &query_info, nullptr, &query_pool) == VK_SUCCESS);
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    NEED(p_vkBeginCommandBuffer(layered_command, &begin) == VK_SUCCESS);
+    reset_query(layered_command, query_pool, 0, 4);
+    VkClearValue clears[2]{{{{0, 1, 0, 1}}}};
+    clears[1].depthStencil = {1.0f, 0};
+    const VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+        layered_pass, layered_framebuffer, {{0, 0}, {extent, extent}}, pass_info.attachmentCount, clears};
+    VkPipeline layered_pipeline = make_layered_test_pipeline(layered_pass, 0, with_depth);
+    VkPipeline second_pipeline{};
+    if (view_local) second_pipeline = make_layered_test_pipeline(layered_pass, 1, false);
+    VkDeviceMemory triangle_memory;
+    const VkBuffer triangle = make_buffer(48, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, triangle_memory);
+    void *geometry = nullptr;
+    NEED(p_vkMapMemory(device, triangle_memory, 0, VK_WHOLE_SIZE, 0, &geometry) == VK_SUCCESS);
+    const float vertices[] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1};
+    std::memcpy(geometry, vertices, sizeof(vertices));
+    p_vkUnmapMemory(device, triangle_memory);
+    const VkDeviceSize offset = 0;
+#ifndef OSVGPU_WDDM_FIXTURE
+    const VkClearValue untouched_clear{{{0, 0, 1, 1}}};
+    const VkRenderPassBeginInfo untouched_render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        nullptr, untouched_pass, untouched_framebuffer, render.renderArea, 1, &untouched_clear};
+    p_vkCmdBeginRenderPass(layered_command, &untouched_render, VK_SUBPASS_CONTENTS_INLINE);
+    p_vkCmdEndRenderPass(layered_command);
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+    const VkSubpassBeginInfo begin_info{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr,
+        VK_SUBPASS_CONTENTS_INLINE};
+    const VkSubpassEndInfo end_info{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+    if (renderpass2_trial) begin2(layered_command, &render, &begin_info);
+    else
+#endif
+        p_vkCmdBeginRenderPass(layered_command, &render, VK_SUBPASS_CONTENTS_INLINE);
+    p_vkCmdBindPipeline(layered_command, VK_PIPELINE_BIND_POINT_GRAPHICS, layered_pipeline);
+    p_vkCmdBindVertexBuffers(layered_command, 0, 1, &triangle, &offset);
+    if (!view_local && !with_depth) begin_query(layered_command, query_pool, 1, 0);
+    p_vkCmdDraw(layered_command, 3, 1, 0, 0);
+    if (!view_local && !with_depth) end_query(layered_command, query_pool, 1);
+    if (view_local) {
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+        if (renderpass2_trial) next2(layered_command, &begin_info, &end_info);
+        else
+#endif
+        {
+            PFN_vkCmdNextSubpass next;
+            load_one(next, "vkCmdNextSubpass");
+            next(layered_command, VK_SUBPASS_CONTENTS_INLINE);
+        }
+        p_vkCmdBindPipeline(layered_command, VK_PIPELINE_BIND_POINT_GRAPHICS, second_pipeline);
+        p_vkCmdBindVertexBuffers(layered_command, 0, 1, &triangle, &offset);
+        p_vkCmdDraw(layered_command, 3, 1, 0, 0);
+    }
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+    if (renderpass2_trial) end2(layered_command, &end_info);
+    else
+#endif
+        p_vkCmdEndRenderPass(layered_command);
+#ifndef OSVGPU_WDDM_FIXTURE
+    constexpr VkDeviceSize layer_bytes = extent * extent * 4;
+    VkDeviceMemory readback_memory;
+    const VkDeviceSize readback_size = (with_depth ? 4 : 3) * layer_bytes;
+    VkBuffer readback = make_buffer(readback_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        readback_memory);
+    VkBufferImageCopy copies[3]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        copies[i].bufferOffset = i * layer_bytes;
+        copies[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1 + 4 * i, 1};
+        copies[i].imageExtent = {extent, extent, 1};
+    }
+    copies[2].bufferOffset = 2 * layer_bytes;
+    copies[2].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copies[2].imageExtent = {extent, extent, 1};
+    p_vkCmdCopyImageToBuffer(layered_command, layered, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        readback, 3, copies);
+    if (with_depth) {
+        for (unsigned i = 0; i < 2; ++i) {
+            VkBufferImageCopy depth_copy{};
+            depth_copy.bufferOffset = 3 * layer_bytes + i * layer_bytes / 2;
+            depth_copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 4 * i, 1};
+            depth_copy.imageExtent = {extent, extent, 1};
+            p_vkCmdCopyImageToBuffer(layered_command, depth_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                readback, 1, &depth_copy);
+        }
+    }
+    const VkBufferMemoryBarrier host_read{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, readback, 0, readback_size};
+    p_vkCmdPipelineBarrier(layered_command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host_read, 0, nullptr);
+#endif
+    NEED(p_vkEndCommandBuffer(layered_command) == VK_SUCCESS);
+    const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr,
+        1, &layered_command, 0, nullptr};
+    VkFence completion;
+    const VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    NEED(p_vkCreateFence(device, &fence_info, nullptr, &completion) == VK_SUCCESS);
+#ifdef OSVGPU_WDDM_FIXTURE
+    fake::color_targets.clear();
+    fake::fragment_programs.clear();
+    fake::reports = 0;
+#endif
+    p_vkGetDeviceQueue(device, 0, 0, &queue);
+    NEED(p_vkQueueSubmit(queue, 1, &submit, completion) == VK_SUCCESS);
+    NEED(p_vkWaitForFences(device, 1, &completion, VK_TRUE, 1000000000) == VK_SUCCESS);
+#ifdef OSVGPU_WDDM_FIXTURE
+    const auto address = reinterpret_cast<uintptr_t>(mapping);
+    const auto first = address + requirements.size;
+    const auto fifth = address + 5 * requirements.size;
+    const std::vector<uintptr_t> expected{first, fifth, first, fifth};
+    NEED(fake::color_targets == expected);
+    NEED(fake::fragment_programs.size() == 2);
+    NEED(fake::fragment_programs[0] != fake::fragment_programs[1]);
+#else
+    void *readback_mapping = nullptr;
+    NEED(p_vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &readback_mapping) == VK_SUCCESS);
+    const auto *pixels = static_cast<const uint8_t *>(readback_mapping);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto *pixel = pixels + i * layer_bytes + (2 * extent + 2) * 4;
+        std::printf("layer %u pixel %u %u %u %u\n", 1 + 4 * i, pixel[0], pixel[1], pixel[2], pixel[3]);
+        NEED(pixel[0] == (i ? 255 : 0) && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255);
+        const auto *clear_pixel = pixels + i * layer_bytes +
+            ((extent - 2) * extent + extent - 2) * 4;
+        std::printf("layer %u clear %u %u %u %u\n", 1 + 4 * i,
+            clear_pixel[0], clear_pixel[1], clear_pixel[2], clear_pixel[3]);
+        NEED(clear_pixel[0] == 0 && clear_pixel[1] == 255 &&
+             clear_pixel[2] == 0 && clear_pixel[3] == 255);
+    }
+    const uint8_t blue[] = {0, 0, 255, 255};
+    for (uint32_t pixel = 0; pixel < extent * extent; ++pixel)
+        NEED(!std::memcmp(pixels + 2 * layer_bytes + pixel * 4, blue, sizeof(blue)));
+    std::printf("layer 0 unchanged blue pixels=%u\n", extent * extent);
+    if (with_depth) {
+        for (unsigned i = 0; i < 2; ++i) {
+            uint16_t depth_value = 0;
+            std::memcpy(&depth_value, pixels + 3 * layer_bytes + i * layer_bytes / 2 +
+                (2 * extent + 2) * 2, sizeof(depth_value));
+            const int expected = i ? 49151 : 16384;
+            std::printf("depth layer %u = %u\n", 4 * i, depth_value);
+            NEED(std::abs(int(depth_value) - expected) <= 1);
+            uint16_t depth_clear = 0;
+            std::memcpy(&depth_clear, pixels + 3 * layer_bytes + i * layer_bytes / 2 +
+                ((extent - 2) * extent + extent - 2) * 2, sizeof(depth_clear));
+            std::printf("depth layer %u clear = %u\n", 4 * i, depth_clear);
+            NEED(depth_clear == 65535);
+        }
+    }
+    p_vkUnmapMemory(device, readback_memory);
+    p_vkDestroyBuffer(device, readback, nullptr);
+    p_vkFreeMemory(device, readback_memory, nullptr);
+#endif
+    if (!view_local && !with_depth) {
+    uint64_t results[4][2]{};
+    NEED(get_query(device, query_pool, 0, 4, sizeof(results), results, sizeof(results[0]),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_NOT_READY);
+    NEED(results[0][1] == 0 && results[1][1] == 1 && results[2][1] == 1 && results[3][1] == 0);
+#ifdef OSVGPU_WDDM_FIXTURE
+    NEED(results[1][0] == 0x100000015ull && results[2][0] == 0x100000016ull);
+#else
+    NEED(results[1][0] && results[1][0] == results[2][0]);
+#endif
+    }
+    destroy_query(device, query_pool, nullptr);
+    p_vkDestroyFence(device, completion, nullptr);
+    p_vkDestroyCommandPool(device, layered_pool, nullptr);
+    p_vkDestroyBuffer(device, triangle, nullptr);
+    p_vkFreeMemory(device, triangle_memory, nullptr);
+    p_vkDestroyPipeline(device, layered_pipeline, nullptr);
+    if (second_pipeline) p_vkDestroyPipeline(device, second_pipeline, nullptr);
+    p_vkDestroyPipelineLayout(device, layout, nullptr);
+    p_vkDestroyShaderModule(device, vertex_shader, nullptr);
+    p_vkDestroyShaderModule(device, fragment_shader, nullptr);
+#ifndef OSVGPU_WDDM_FIXTURE
+    p_vkDestroyFramebuffer(device, untouched_framebuffer, nullptr);
+    p_vkDestroyRenderPass(device, untouched_pass, nullptr);
+    p_vkDestroyImageView(device, untouched_view, nullptr);
+#endif
+    p_vkDestroyFramebuffer(device, layered_framebuffer, nullptr);
+    p_vkDestroyRenderPass(device, layered_pass, nullptr);
+    p_vkDestroyImageView(device, layered_view, nullptr);
+    if (with_depth) {
+        p_vkDestroyImageView(device, depth_view, nullptr);
+        p_vkDestroyImage(device, depth_image, nullptr);
+        p_vkFreeMemory(device, depth_memory, nullptr);
+    }
+    p_vkUnmapMemory(device, layered_memory);
+    p_vkDestroyImage(device, layered, nullptr);
+#ifdef OSVGPU_WDDM_FIXTURE
+    NEED(live_allocations() == before);
+#endif
+    p_vkFreeMemory(device, layered_memory, nullptr);
+}
+#endif
+
 static void create_resources()
 {
     VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -689,6 +1246,7 @@ struct pipeline_state {
     const void *viewport_next = nullptr;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkVertexInputRate rate = VK_VERTEX_INPUT_RATE_VERTEX;
+    uint32_t color_attachments = 1;
 };
 
 static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
@@ -737,12 +1295,12 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     VkPipelineMultisampleStateCreateInfo samples{
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     samples.rasterizationSamples = state.samples;
-    VkPipelineColorBlendAttachmentState blend_attachment{};
-    blend_attachment.colorWriteMask = 15;
+    VkPipelineColorBlendAttachmentState blend_attachments[4]{};
+    for (auto &attachment : blend_attachments) attachment.colorWriteMask = 15;
     VkPipelineColorBlendStateCreateInfo blend{
         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blend.attachmentCount = 1;
-    blend.pAttachments = &blend_attachment;
+    blend.attachmentCount = state.color_attachments;
+    blend.pAttachments = blend_attachments;
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = static_cast<uint32_t>(state.dynamic.size());
     dynamic.pDynamicStates = state.dynamic.data();
@@ -764,6 +1322,29 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     pipeline = VK_NULL_HANDLE;
     return p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
 }
+
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_OUTPUT_STATE_TEST)
+static VkPipeline make_layered_test_pipeline(VkRenderPass layered_pass, uint32_t subpass, bool with_depth)
+{
+    if (!subpass) {
+        vertex_shader = load_shader(with_depth ? "multiview-depth-vertex.spv" : "vertex.spv");
+        fragment_shader = load_shader("multiview-fragment.spv");
+        const VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        NEED(p_vkCreatePipelineLayout(device, &layout_info, nullptr, &layout) == VK_SUCCESS);
+    }
+    pass = layered_pass;
+    VkPipeline pipeline;
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth.depthTestEnable = VK_TRUE;
+    depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+    pipeline_state state;
+    state.depth_stencil = with_depth ? &depth : nullptr;
+    state.subpass = subpass;
+    NEED(make_pipeline(state, pipeline) == VK_SUCCESS);
+    return pipeline;
+}
+#endif
 
 static VkPipeline need_pipeline(const pipeline_state &state)
 {
@@ -2832,6 +3413,48 @@ static void d24s8_native(bool multisample = false)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (argc == 2 && !std::strcmp(argv[1], "layered-storage")) {
+        fake::occlusion_bit = true;
+        create_instance(nullptr, nullptr);
+#else
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+    renderpass2_trial = argc == 3 && !std::strcmp(argv[1], "renderpass2");
+#endif
+    if (argc == 3 && (!std::strcmp(argv[1], "layered-storage") ||
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+        renderpass2_trial ||
+#endif
+        !std::strcmp(argv[1], "view-local") ||
+        !std::strcmp(argv[1], "maintenance2") ||
+        !std::strcmp(argv[1], "layered-depth"))) {
+        create_instance(argv[2], nullptr);
+#endif
+        current_case = "layered-storage";
+#ifdef OSVGPU_WDDM_FIXTURE
+        NEED(make_device(false, -1) == VK_SUCCESS);
+#else
+        bool use_renderpass2 = false;
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+        use_renderpass2 = renderpass2_trial;
+#endif
+        NEED(make_device(false, -1, true, !std::strcmp(argv[1], "maintenance2"),
+            use_renderpass2) == VK_SUCCESS);
+#endif
+        load_device_functions();
+        bool view_local = !std::strcmp(argv[1], "view-local");
+#ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2
+        view_local |= renderpass2_trial;
+#endif
+        check_layered_storage(view_local, !std::strcmp(argv[1], "maintenance2"),
+            !std::strcmp(argv[1], "layered-depth"));
+        p_vkDestroyDevice(device, nullptr);
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("layered-storage checks=%d failures=%d\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+#endif
 #ifdef OSVGPU_WDDM_FIXTURE
     const bool absent = argc == 2 && !std::strcmp(argv[1], "no-raster-bit");
     push_cases = argc == 2 && !std::strcmp(argv[1], "push-constants");

@@ -531,6 +531,17 @@ static void compute_shared_type_info(const struct glsl_type *type,
     *size = component_bytes * glsl_get_vector_elements(type);
     *alignment = component_bytes;
 }
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+/* Private flags used only by the validated SPIR-V graphics request. */
+#define OSVGPU_COMPILE_VIEW_SHIFT 24u
+static bool osvgpu_specialize_view_index(nir_builder *b, nir_intrinsic_instr *load, void *data)
+{
+    if (load->intrinsic != nir_intrinsic_load_view_index) return false;
+    b->cursor = nir_before_instr(&load->instr);
+    nir_def_replace(&load->def, nir_imm_int(b, *(const uint32_t *)data));
+    return true;
+}
+#endif
 
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
@@ -628,6 +639,15 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared, compute_shared_type_info);
         nir_lower_explicit_io(nir, nir_var_mem_shared, nir_address_format_32bit_offset);
     }
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    uint32_t view = flags >> OSVGPU_COMPILE_VIEW_SHIFT;
+    if (view) {
+        --view;
+        nir_shader_intrinsics_pass(nir, osvgpu_specialize_view_index,
+            nir_metadata_control_flow, &view);
+        nir_opt_dce(nir);
+    }
+#endif
     uint32_t cb_mask=0;
     if (compute) {
         const bool lowered = physical_store ?

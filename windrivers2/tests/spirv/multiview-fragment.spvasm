@@ -1,0 +1,31 @@
+; SPDX-License-Identifier: MIT
+OpCapability Shader
+OpCapability MultiView
+OpExtension "SPV_KHR_multiview"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %view %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %view BuiltIn ViewIndex
+OpDecorate %view Flat
+OpDecorate %color Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%pin = OpTypePointer Input %int
+%pout = OpTypePointer Output %vec
+%view = OpVariable %pin Input
+%color = OpVariable %pout Output
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%quarter = OpConstant %float 0.25
+%shade = OpFunction %void None %fn
+%label = OpLabel
+%index = OpLoad %int %view
+%asfloat = OpConvertSToF %float %index
+%red = OpFMul %float %asfloat %quarter
+%pixel = OpCompositeConstruct %vec %red %zero %zero %one
+OpStore %color %pixel
+OpReturn
+OpFunctionEnd

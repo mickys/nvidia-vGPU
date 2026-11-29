@@ -556,16 +556,18 @@ static VKAPI_ATTR void VKAPI_CALL cmd_begin_query(VkCommandBuffer buffer,
 {
     uint64_t id = 0;
     VkQueryType type{};
+    const uint32_t views = buffer && buffer->graphics_view_mask ?
+        static_cast<uint32_t>(__builtin_popcount(buffer->graphics_view_mask)) : 1;
     // occlusionQueryPrecise is not supported, so no flag is valid.
     if (!command_buffer_recording(buffer) || !graphics_enabled(buffer->owner) ||
         flags || buffer->query_pool ||
-        !owned_query_range(buffer->owner, pool, query, 1, id, type) ||
+        !owned_query_range(buffer->owner, pool, query, views, id, type) ||
         type != VK_QUERY_TYPE_OCCLUSION) {
         reject_recording(buffer);
         return;
     }
     if (!record_query_command(buffer, osvgpu_recorded_command_type::begin_query,
-            pool, id, query, 1))
+            pool, id, query, views))
         return;
     buffer->query_pool = pool;
     buffer->query_index = query;
@@ -578,17 +580,19 @@ static VKAPI_ATTR void VKAPI_CALL cmd_end_query(VkCommandBuffer buffer,
 {
     uint64_t id = 0;
     VkQueryType type{};
+    const uint32_t views = buffer && buffer->graphics_view_mask ?
+        static_cast<uint32_t>(__builtin_popcount(buffer->graphics_view_mask)) : 1;
     // The query must end in the scope (render pass or not) it began in.
     if (!command_buffer_recording(buffer) || !pool || buffer->query_pool != pool ||
         buffer->query_index != query ||
         buffer->query_render_target != buffer->graphics_target ||
         (buffer->query_saw_work && !buffer->owner->transfer->backend.occlusion) ||
-        !owned_query_range(buffer->owner, pool, query, 1, id, type)) {
+        !owned_query_range(buffer->owner, pool, query, views, id, type)) {
         reject_recording(buffer);
         return;
     }
     if (record_query_command(buffer, osvgpu_recorded_command_type::end_query,
-            pool, id, query, 1))
+            pool, id, query, views))
         buffer->query_pool = VK_NULL_HANDLE;
 }
 
@@ -625,16 +629,16 @@ static NTSTATUS execute_query_command(VkDevice device, osvgpu_submission &submis
                 osvgpu_query_state::reset :
             command.type == osvgpu_recorded_command_type::begin_query ?
                 osvgpu_query_state::active : osvgpu_query_state::available;
-        const uint64_t value = state == osvgpu_query_state::available ?
-            submission.occlusion_samples : 0;
         if (state == osvgpu_query_state::active) {
             submission.active_query = pool;
-            submission.occlusion_samples = 0;
+            submission.occlusion_count = command.query_count;
+            std::memset(submission.occlusion_samples, 0, sizeof(submission.occlusion_samples));
         } else if (state == osvgpu_query_state::available) {
             submission.active_query = VK_NULL_HANDLE;
         }
         for (uint32_t i = 0; i < command.query_count; ++i)
-            pool->slots[command.query_first + i] = {value, state};
+            pool->slots[command.query_first + i] = {
+                state == osvgpu_query_state::available ? submission.occlusion_samples[i] : 0, state};
         WakeAllConditionVariable(&device->sync_changed);
     }
     ReleaseSRWLockExclusive(&device->sync_lock);

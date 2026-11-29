@@ -34,26 +34,34 @@ struct target {
     VkImage image;
     VkImageView view;
     VkDeviceMemory memory;
+    uint32_t layer;
 };
-static target targets_[max_targets];
+static target targets_[5];
 static VkBuffer all_readback;
 static VkDeviceMemory all_readback_memory;
 static const unsigned char *all_pixels;
 typedef std::vector<unsigned char> picture;
 
-static void create_targets(bool input_attachment = false)
+static void create_targets(uint32_t inputs = 0, bool layered_input = false)
 {
-    for (auto &item : targets_) {
+    const uint32_t count = std::max(max_targets, inputs + 1);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto &item = targets_[i];
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         info.imageType = VK_IMAGE_TYPE_2D;
         info.format = VK_FORMAT_R8G8B8A8_UNORM;
         info.extent = {extent, extent, 1};
         info.mipLevels = info.arrayLayers = 1;
+        if (layered_input) {
+            item.layer = &item == &targets_[0] ? 2 : 4;
+            info.arrayLayers = 6;
+        }
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.tiling = VK_IMAGE_TILING_LINEAR;
         info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if (input_attachment && &item == &targets_[0]) {
+        if (i < inputs)
             info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        if ((info.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) || layered_input) {
             const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
                 gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
             VkImageFormatProperties limits{};
@@ -63,7 +71,7 @@ static void create_targets(bool input_attachment = false)
                 limits.maxExtent.width >= extent && limits.maxExtent.height >= extent &&
                 limits.maxExtent.depth >= info.extent.depth &&
                 limits.maxMipLevels >= info.mipLevels && (limits.sampleCounts & info.samples) &&
-                limits.maxResourceSize >= image_bytes);
+                limits.maxResourceSize >= static_cast<VkDeviceSize>(image_bytes) * info.arrayLayers);
             std::printf("input image limits %ux%ux%u layers=%u mips=%u samples=0x%x bytes=%llu\n",
                 limits.maxExtent.width, limits.maxExtent.height, limits.maxExtent.depth,
                 limits.maxArrayLayers, limits.maxMipLevels, limits.sampleCounts,
@@ -78,10 +86,10 @@ static void create_targets(bool input_attachment = false)
         view_info.image = item.image;
         view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
         view_info.format = info.format;
-        view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, item.layer, 1};
         NEED(p_vkCreateImageView(device, &view_info, nullptr, &item.view) == VK_SUCCESS);
     }
-    all_readback = make_buffer(max_targets * image_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    all_readback = make_buffer(count * image_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         all_readback_memory);
     void *mapped;
     NEED(p_vkMapMemory(device, all_readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped) ==
@@ -125,7 +133,8 @@ static VkSubpassDependency readback_dependency(uint32_t subpass)
 }
 
 static multi_pass make_multi_pass(const std::vector<uint32_t> &colors, uint32_t count,
-    const std::vector<attachment_use> &uses, VkPipelineLayout input_layout = VK_NULL_HANDLE)
+    const std::vector<attachment_use> &uses, VkPipelineLayout input_layout = VK_NULL_HANDLE,
+    uint32_t input_count = 1)
 {
     multi_pass out;
     out.colors = colors;
@@ -159,16 +168,19 @@ static multi_pass make_multi_pass(const std::vector<uint32_t> &colors, uint32_t 
             bool before = false, after = false;
             for (uint32_t s = 0; s < subpass_count; ++s)
                 if (colors[s] == a) (s < i ? before : after) = true;
-            if (before && after) preserves[i].push_back(a);
+            if (before && (after || (input_layout && a < input_count && i < subpass_count - 1)))
+                preserves[i].push_back(a);
         }
         subpasses[i].preserveAttachmentCount = static_cast<uint32_t>(preserves[i].size());
         subpasses[i].pPreserveAttachments = preserves[i].data();
     }
-    const VkAttachmentReference input{0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::vector<VkAttachmentReference> inputs;
     if (input_layout) {
-        NEED(subpass_count == 2 && count == 2 && colors[0] == 0 && colors[1] == 1);
-        subpasses[1].inputAttachmentCount = 1;
-        subpasses[1].pInputAttachments = &input;
+        NEED(subpass_count == input_count + 1 && count == subpass_count);
+        for (uint32_t i = 0; i < input_count; ++i)
+            inputs.push_back({i, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        subpasses.back().inputAttachmentCount = input_count;
+        subpasses.back().pInputAttachments = inputs.data();
     }
     std::vector<VkSubpassDependency> dependencies;
     for (uint32_t i = 1; i < subpass_count; ++i)
@@ -190,10 +202,13 @@ static multi_pass make_multi_pass(const std::vector<uint32_t> &colors, uint32_t 
             }
     for (uint32_t last : last_uses) dependencies.push_back(readback_dependency(last));
     if (input_layout) {
-        dependencies[0].dstStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        dependencies[0].dstAccessMask |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
         dependencies.back().srcStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dependencies.back().srcAccessMask |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        for (uint32_t i = 0; i < input_count; ++i)
+            dependencies.push_back({i, subpass_count - 1,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+                VK_DEPENDENCY_BY_REGION_BIT});
     }
     // A LOAD reads what an earlier pass wrote and moved out of the attachment
     // layout: its first subpass waits for that write and chains behind the
@@ -237,9 +252,9 @@ static multi_pass make_multi_pass(const std::vector<uint32_t> &colors, uint32_t 
         state.subpass = i;
         const auto saved_layout = layout;
         const auto saved_fragment = fragment_shader;
-        if (input_layout && i == 1) {
+        if (input_layout && i == subpass_count - 1) {
             layout = input_layout;
-            fragment_shader = load_shader("input-attachment-fragment.spv");
+            fragment_shader = load_shader(input_count == 4 ? "four-input-fragment.spv" : "input-attachment-fragment.spv");
         }
         out.pipelines.push_back(need_pipeline(state));
         if (fragment_shader != saved_fragment)
@@ -306,7 +321,7 @@ static void copy_targets(uint32_t count)
     for (uint32_t i = 0; i < count; ++i) {
         VkBufferImageCopy region{};
         region.bufferOffset = i * image_bytes;
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, targets_[i].layer, 1};
         region.imageExtent = {extent, extent, 1};
         p_vkCmdCopyImageToBuffer(command, targets_[i].image,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, all_readback, 1, &region);
@@ -419,6 +434,7 @@ struct subpass_case {
     packet_list packets;
     int submissions = 1;
     VkSubpassContents first = VK_SUBPASS_CONTENTS_INLINE;
+    const VkClearValue *clear_values = clears;
 };
 
 static void run_subpass_case(const subpass_case &item)
@@ -426,7 +442,7 @@ static void run_subpass_case(const subpass_case &item)
     current_case = item.name;
     const int before = failures;
     begin_recording();
-    begin_multi(*item.passes, clears, item.first);
+    begin_multi(*item.passes, item.clear_values, item.first);
     item.record(*item.passes);
     p_vkCmdEndRenderPass(command);
     copy_targets(item.passes->attachments);
@@ -461,9 +477,9 @@ static void check_input_attachment_limits(const VkPhysicalDeviceLimits &limits)
     std::printf("input descriptor limits per-stage=%u pipeline=%u sets=%u stage-resources=%u\n",
         limits.maxPerStageDescriptorInputAttachments, limits.maxDescriptorSetInputAttachments,
         limits.maxBoundDescriptorSets, limits.maxPerStageResources);
-    NEED(limits.maxPerStageDescriptorInputAttachments == 1);
-    NEED(limits.maxDescriptorSetInputAttachments == 1);
-    NEED(limits.maxBoundDescriptorSets >= 1 && limits.maxPerStageResources >= 2);
+    NEED(limits.maxPerStageDescriptorInputAttachments >= 4);
+    NEED(limits.maxDescriptorSetInputAttachments >= 4);
+    NEED(limits.maxBoundDescriptorSets >= 1 && limits.maxPerStageResources >= 5);
     NEED(limits.maxColorAttachments >= 1 && limits.maxFragmentOutputAttachments >= 1);
     NEED(limits.maxFramebufferWidth >= extent && limits.maxFramebufferHeight >= extent);
     NEED(limits.maxFramebufferLayers >= 1 && (limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT));
@@ -474,59 +490,7 @@ static void check_input_attachment_limits(const VkPhysicalDeviceLimits &limits)
         limits.maxVertexInputBindingStride >= pipeline_state{}.stride);
 }
 
-static void input_attachment_case()
-{
-    current_case = "input-attachment";
-    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
-        1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    const VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        nullptr, 0, 1, &binding};
-    VkDescriptorSetLayout set_layout{};
-    NEED(p_vkCreateDescriptorSetLayout(device, &set_info, nullptr, &set_layout) == VK_SUCCESS);
-    const VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        nullptr, 0, 1, &set_layout, 0, nullptr};
-    VkPipelineLayout input_layout{};
-    NEED(p_vkCreatePipelineLayout(device, &layout_info, nullptr, &input_layout) == VK_SUCCESS);
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1};
-    const VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        nullptr, 0, 1, 1, &size};
-    VkDescriptorPool pool{};
-    NEED(p_vkCreateDescriptorPool(device, &pool_info, nullptr, &pool) == VK_SUCCESS);
-    const VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        nullptr, pool, 1, &set_layout};
-    VkDescriptorSet set{};
-    NEED(p_vkAllocateDescriptorSets(device, &allocate, &set) == VK_SUCCESS);
-    const VkDescriptorImageInfo source{VK_NULL_HANDLE, targets_[0].view,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
-        0, 0, 1, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, &source, nullptr, nullptr};
-    p_vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
 
-    const VkPipeline plain = need_pipeline(pipeline_state{});
-    const auto producer = reference(clears[0], {left_run}, plain);
-    const auto backdrop = reference(clears[1], {}, plain);
-    const auto covered = reference(clears[1], {both_run}, plain);
-    auto expected = backdrop;
-    for (uint32_t i = 0; i < image_bytes; i += 4)
-        if (std::memcmp(covered.data() + i, backdrop.data() + i, 4))
-            std::memcpy(expected.data() + i, producer.data() + i, 4);
-    NEED(expected != backdrop && expected != producer);
-    NEED(texel_is(expected, 41, 16, 255, 0, 255));
-    auto passes = make_multi_pass({0, 1}, 2, std::vector<attachment_use>(2), input_layout);
-    run_subpass_case({"input-attachment-previous-color", &passes,
-        [&](const multi_pass &item) {
-            subpass_draw(item, 0, left_run);
-            next_subpass();
-            p_vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                input_layout, 0, 1, &set, 0, nullptr);
-            subpass_draw(item, 1, both_run);
-        }, {producer, expected}, {}});
-    destroy_multi_pass(passes);
-    p_vkDestroyPipeline(device, plain, nullptr);
-    p_vkDestroyDescriptorPool(device, pool, nullptr);
-    p_vkDestroyPipelineLayout(device, input_layout, nullptr);
-    p_vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
-}
 #endif
 
 static void next_subpass_cases()
@@ -743,6 +707,160 @@ static VkCommandBuffer continue_pass(VkRenderPass pass_handle, uint32_t subpass,
 
 static void execute(const std::vector<VkCommandBuffer> &list)
 { p_vkCmdExecuteCommands(command, static_cast<uint32_t>(list.size()), list.data()); }
+
+#if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && !defined(OSVGPU_WDDM_FIXTURE)
+static void input_attachment_case(bool secondary, uint32_t input_count)
+{
+    current_case = "input-attachment";
+    VkDescriptorSetLayoutBinding bindings[4]{};
+    for (uint32_t i = 0; i < input_count; ++i)
+        bindings[i] = {input_count - 1 - i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+            1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        nullptr, 0, input_count, bindings};
+    VkDescriptorSetLayout set_layout{};
+    NEED(p_vkCreateDescriptorSetLayout(device, &set_info, nullptr, &set_layout) == VK_SUCCESS);
+    const VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        nullptr, 0, 1, &set_layout, 0, nullptr};
+    VkPipelineLayout input_layout{};
+    NEED(p_vkCreatePipelineLayout(device, &layout_info, nullptr, &input_layout) == VK_SUCCESS);
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, input_count};
+    const VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        nullptr, 0, 1, 1, &size};
+    VkDescriptorPool pool{};
+    NEED(p_vkCreateDescriptorPool(device, &pool_info, nullptr, &pool) == VK_SUCCESS);
+    const VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        nullptr, pool, 1, &set_layout};
+    VkDescriptorSet set{};
+    NEED(p_vkAllocateDescriptorSets(device, &allocate, &set) == VK_SUCCESS);
+    VkDescriptorImageInfo sources[4]{};
+    VkWriteDescriptorSet writes[4]{};
+    for (uint32_t i = 0; i < input_count; ++i) {
+        sources[i] = {VK_NULL_HANDLE, targets_[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
+            bindings[i].binding, 0, 1, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, &sources[i], nullptr, nullptr};
+    }
+    p_vkUpdateDescriptorSets(device, input_count, writes, 0, nullptr);
+
+    const VkPipeline plain = need_pipeline(pipeline_state{});
+    const VkClearValue four_clears[] = {clear_of(0.2f, 0, 0), clear_of(0.4f, 0, 0),
+        clear_of(0.6f, 0, 0), clear_of(0.8f, 0, 0), clear_of(0, 1, 1)};
+    const VkClearValue *values = input_count == 4 ? four_clears : clears;
+    std::vector<picture> pictures;
+    std::vector<uint32_t> colors;
+    for (uint32_t i = 0; i < input_count; ++i) {
+        pictures.push_back(reference(values[i], {left_run}, plain));
+        colors.push_back(i);
+    }
+    colors.push_back(input_count);
+    const auto backdrop = reference(values[input_count], {}, plain);
+    const auto covered = reference(values[input_count], {both_run}, plain);
+    auto expected = backdrop;
+    for (uint32_t i = 0; i < image_bytes; i += 4) {
+        if (!std::memcmp(covered.data() + i, backdrop.data() + i, 4)) continue;
+        if (input_count == 4)
+            for (uint32_t slot = 0; slot < input_count; ++slot)
+                expected[i + slot] = pictures[slot][i];
+        else
+            std::memcpy(expected.data() + i, pictures[0].data() + i, 4);
+    }
+    NEED(expected != backdrop && expected != pictures[0]);
+    if (input_count == 4) {
+        const auto *sample = expected.data() + (16 * extent + 41) * 4;
+        NEED(sample[0] == 51 && sample[1] == 102 && sample[2] == 153 && sample[3] == 204);
+    } else {
+        NEED(texel_is(expected, 41, 16, 255, 0, 255));
+    }
+    pictures.push_back(expected);
+    auto passes = make_multi_pass(colors, input_count + 1,
+        std::vector<attachment_use>(input_count + 1), input_layout, input_count);
+    run_subpass_case({input_count == 4 ? "four-input-attachments" : "input-attachment-previous-color", &passes,
+        [&](const multi_pass &item) {
+            for (uint32_t i = 0; i < input_count; ++i) {
+                if (i) next_subpass();
+                subpass_draw(item, i, left_run);
+            }
+            const auto draw_input = [&] {
+                p_vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    input_layout, 0, 1, &set, 0, nullptr);
+                subpass_draw(item, input_count, both_run);
+            };
+            if (secondary) {
+                next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+                execute({continue_pass(item.pass, input_count, item.framebuffer, draw_input)});
+            } else {
+                next_subpass();
+                draw_input();
+            }
+        }, pictures, {}, 1, VK_SUBPASS_CONTENTS_INLINE, values});
+    destroy_multi_pass(passes);
+    p_vkDestroyPipeline(device, plain, nullptr);
+    p_vkDestroyDescriptorPool(device, pool, nullptr);
+    p_vkDestroyPipelineLayout(device, input_layout, nullptr);
+    p_vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+}
+static void four_color_case()
+{
+    current_case = "four-color-attachments";
+    constexpr uint32_t count = 4;
+    multi_pass item{};
+    item.colors = {0};
+    item.attachments = count;
+    VkAttachmentDescription descriptions[count]{};
+    VkAttachmentReference references[count]{};
+    VkImageView views[count]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        descriptions[i] = {0, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+        references[i] = {i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        views[i] = targets_[i].view;
+    }
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = count;
+    subpass.pColorAttachments = references;
+    const auto dependency = readback_dependency(0);
+    const VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr,
+        0, count, descriptions, 1, &subpass, 1, &dependency};
+    NEED(p_vkCreateRenderPass(device, &pass_info, nullptr, &item.pass) == VK_SUCCESS);
+    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        nullptr, 0, item.pass, count, views, extent, extent, 1};
+    NEED(p_vkCreateFramebuffer(device, &framebuffer_info, nullptr, &item.framebuffer) == VK_SUCCESS);
+
+    const auto saved_pass = pass;
+    const auto saved_fragment = fragment_shader;
+    pass = item.pass;
+    fragment_shader = load_shader("four-color-fragment.spv");
+    pipeline_state state{};
+    state.color_attachments = count;
+    item.pipelines.push_back(need_pipeline(state));
+    p_vkDestroyShaderModule(device, fragment_shader, nullptr);
+    fragment_shader = saved_fragment;
+    pass = saved_pass;
+
+    const VkClearValue background = clear_of(0, 0, 0);
+    const VkClearValue values[count] = {background, background, background, background};
+    const unsigned char colors[count][4] = {
+        {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}};
+    const auto plain = need_pipeline(pipeline_state{});
+    const auto coverage = reference(background, {left_run}, plain);
+    const auto empty = reference(background, {}, plain);
+    NEED(coverage != empty);
+    std::vector<picture> expected(count, empty);
+    for (uint32_t i = 0; i < image_bytes; i += 4)
+        if (std::memcmp(coverage.data() + i, empty.data() + i, 4))
+            for (uint32_t a = 0; a < count; ++a)
+                std::memcpy(expected[a].data() + i, colors[a], 4);
+    run_subpass_case({"four-color-attachments", &item,
+        [](const multi_pass &targets) { subpass_draw(targets, 0, left_run); },
+        expected, {}, 1, VK_SUBPASS_CONTENTS_INLINE, values});
+    p_vkDestroyPipeline(device, plain, nullptr);
+    destroy_multi_pass(item);
+}
+
+#endif
 
 // A secondary that draws "run" in subpass "subpass" of "item".
 static VkCommandBuffer secondary_draw(const multi_pass &item, uint32_t subpass,
@@ -1449,7 +1567,9 @@ int main(int argc, char **argv)
     }
     bool input_case = false;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-    input_case = argc == 3 && !std::strcmp(argv[2], "--input-attachment");
+    const bool layered_input = argc == 3 && !std::strcmp(argv[2], "--layered-input-attachment");
+    const bool four_inputs = argc == 3 && !std::strcmp(argv[2], "--four-input-attachments");
+    input_case = four_inputs || layered_input || (argc == 3 && !std::strcmp(argv[2], "--input-attachment"));
 #endif
     create_instance(argv[1], argc == 3 && !input_case ? argv[2] : nullptr);
     VkPhysicalDeviceProperties properties;
@@ -1461,6 +1581,12 @@ int main(int argc, char **argv)
     NEED(properties.vendorID == 0x10de && properties.deviceID == 0x26b1);
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     if (input_case) check_input_attachment_limits(properties.limits);
+    if (four_inputs) {
+        NEED(properties.limits.maxColorAttachments >= 4);
+        NEED(properties.limits.maxFragmentOutputAttachments >= 4);
+        NEED(properties.limits.maxFragmentCombinedOutputResources >= 4);
+    }
+    if (layered_input) NEED(properties.limits.maxImageArrayLayers >= 6);
 #endif
 #endif
     NEED(make_device(false, -1) == VK_SUCCESS);
@@ -1472,8 +1598,12 @@ int main(int argc, char **argv)
     create_resources();
 #if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && !defined(OSVGPU_WDDM_FIXTURE)
     if (input_case) {
-        create_targets(true);
-        input_attachment_case();
+        const uint32_t input_count = four_inputs ? 4 : 1;
+        create_targets(input_count, layered_input);
+        if (layered_input) std::printf("input base layer=%u output base layer=%u\n",
+            targets_[0].layer, targets_[1].layer);
+        input_attachment_case(layered_input, input_count);
+        if (four_inputs) four_color_case();
         destroy_targets();
         destroy_resources();
         p_vkDestroyDevice(device, nullptr);

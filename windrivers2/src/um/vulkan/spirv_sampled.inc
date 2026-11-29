@@ -150,7 +150,6 @@ static VkBufferView find_live_buffer_view(VkDevice device, VkBufferView view)
 
 static VkResult pin_submission_buffer(osvgpu_submission &, VkBuffer);
 static VkResult pin_submission_image(osvgpu_submission &, VkImage);
-static osvgpu_submission_layout *submission_layout(osvgpu_submission &, VkImage);
 
 // Where a texture's layout comes from. Linear images are read as pitch-linear
 // texels of their buffer allocation. A source with its own image description

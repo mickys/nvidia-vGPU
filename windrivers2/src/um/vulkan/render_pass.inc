@@ -9,7 +9,7 @@
 struct osvgpu_subpass {
     VkSubpassDescriptionFlags flags;
     VkPipelineBindPoint bind_point;
-    uint32_t input_count, color_count, preserve_count;
+    uint32_t input_count, color_count, preserve_count, view_mask;
     const VkAttachmentReference *inputs;
     const VkAttachmentReference *colors;
     const VkAttachmentReference *resolves;      // null, or color_count entries
@@ -29,6 +29,9 @@ struct VkRenderPass_T {
     const osvgpu_subpass *subpasses;
     const VkAttachmentDescription *attachments;
     const VkSubpassDependency *dependencies;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    const int32_t *view_offsets; // One per dependency, or null for implicit zero offsets.
+#endif
 };
 
 static bool rgba8_d24s8_msaa4_subpass(VkRenderPass pass)
@@ -219,6 +222,25 @@ static VkRenderPass find_render_pass(VkDevice device, VkRenderPass render_pass)
     return VK_NULL_HANDLE;
 }
 
+static VkImageAspectFlags format_aspects(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_X8_D24_UNORM_PACK32:
+    case VK_FORMAT_D32_SFLOAT:
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case VK_FORMAT_S8_UINT:
+        return VK_IMAGE_ASPECT_STENCIL_BIT;
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    default:
+        return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+
+
 // input_aspects is null, or one array per subpass (null without inputs).
 static VkResult create_render_pass_object(VkDevice device,
     const VkRenderPassCreateInfo *info, const VkImageAspectFlags *const *input_aspects,
@@ -230,6 +252,87 @@ static VkResult create_render_pass_object(VkDevice device,
     const VkResult validation = validate_render_pass_info(info);
     if (validation != VK_SUCCESS) return validation;
 
+    const VkRenderPassMultiviewCreateInfo *multiview = nullptr;
+    const VkRenderPassInputAttachmentAspectCreateInfo *legacy_aspects = nullptr;
+    if (walk_create_info_chain(info->pNext, [&](const VkBaseInStructure &node) {
+#ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
+            if (node.sType == VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO) {
+                if (legacy_aspects || input_aspects) return VK_ERROR_VALIDATION_FAILED;
+                legacy_aspects = reinterpret_cast<const VkRenderPassInputAttachmentAspectCreateInfo *>(&node);
+            }
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+            if (node.sType == VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO)
+                multiview = reinterpret_cast<const VkRenderPassMultiviewCreateInfo *>(&node);
+#else
+            (void)node;
+#endif
+            return VK_SUCCESS;
+        }) != VK_SUCCESS) return VK_ERROR_VALIDATION_FAILED;
+    if (multiview && multiview->subpassCount) {
+        if (multiview->subpassCount != info->subpassCount || !multiview->pViewMasks)
+            return VK_ERROR_VALIDATION_FAILED;
+        const bool enabled = multiview->pViewMasks[0] != 0;
+        for (uint32_t i = 0; i < info->subpassCount; ++i) {
+            const uint32_t mask = multiview->pViewMasks[i];
+            if ((mask != 0) != enabled || mask >= (1u << osvgpu_color_attachment_layers))
+                return VK_ERROR_VALIDATION_FAILED;
+        }
+    }
+
+    if (legacy_aspects) {
+        if (!legacy_aspects->aspectReferenceCount || !legacy_aspects->pAspectReferences)
+            return VK_ERROR_VALIDATION_FAILED;
+        for (uint32_t i = 0; i < legacy_aspects->aspectReferenceCount; ++i) {
+            const auto &reference = legacy_aspects->pAspectReferences[i];
+            if (reference.subpass >= info->subpassCount) return VK_ERROR_VALIDATION_FAILED;
+            const auto &subpass = info->pSubpasses[reference.subpass];
+            if (reference.inputAttachmentIndex >= subpass.inputAttachmentCount ||
+                !reference.aspectMask || (reference.aspectMask & ~(VK_IMAGE_ASPECT_COLOR_BIT |
+                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
+                return VK_ERROR_VALIDATION_FAILED;
+            const auto attachment = subpass.pInputAttachments[reference.inputAttachmentIndex].attachment;
+            if (attachment != VK_ATTACHMENT_UNUSED &&
+                (reference.aspectMask & ~format_aspects(info->pAttachments[attachment].format)))
+                return VK_ERROR_VALIDATION_FAILED;
+        }
+    }
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    const bool multiview_enabled = multiview && multiview->subpassCount &&
+        multiview->pViewMasks[0] != 0;
+    const int32_t *view_offsets = nullptr;
+    if (multiview && multiview->dependencyCount) {
+        if (multiview->dependencyCount != info->dependencyCount || !multiview->pViewOffsets)
+            return VK_ERROR_VALIDATION_FAILED;
+        view_offsets = multiview->pViewOffsets;
+    }
+    if (multiview && multiview->correlationMaskCount) {
+        if (!multiview_enabled || !multiview->pCorrelationMasks ||
+            multiview->correlationMaskCount > osvgpu_color_attachment_layers)
+            return VK_ERROR_VALIDATION_FAILED;
+        uint32_t correlated = 0;
+        for (uint32_t i = 0; i < multiview->correlationMaskCount; ++i) {
+            const uint32_t mask = multiview->pCorrelationMasks[i];
+            if ((mask & correlated) || mask >= (1u << osvgpu_color_attachment_layers))
+                return VK_ERROR_VALIDATION_FAILED;
+            correlated |= mask;
+        }
+    }
+    for (uint32_t i = 0; i < info->dependencyCount; ++i) {
+        const auto &dependency = info->pDependencies[i];
+        const bool local = (dependency.dependencyFlags & VK_DEPENDENCY_VIEW_LOCAL_BIT) != 0;
+        const bool external = dependency.srcSubpass == VK_SUBPASS_EXTERNAL ||
+            dependency.dstSubpass == VK_SUBPASS_EXTERNAL;
+        const bool self = dependency.srcSubpass == dependency.dstSubpass;
+        const int32_t offset = view_offsets ? view_offsets[i] : 0;
+        if ((local && (!multiview_enabled || external)) ||
+            (offset && (!local || self)) ||
+            (self && multiview_enabled && !local &&
+                __builtin_popcount(multiview->pViewMasks[dependency.srcSubpass]) > 1))
+            return VK_ERROR_VALIDATION_FAILED;
+    }
+#endif
+
     // Subpass records hold pointers and go first; the rest is 4-byte aligned.
     static_assert(alignof(VkAttachmentDescription) == 4 &&
         alignof(VkSubpassDependency) == 4 && alignof(VkAttachmentReference) == 4,
@@ -237,6 +340,9 @@ static VkResult create_render_pass_object(VkDevice device,
     size_t bytes = info->subpassCount * sizeof(osvgpu_subpass) +
         info->attachmentCount * sizeof(VkAttachmentDescription) +
         info->dependencyCount * sizeof(VkSubpassDependency);
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (view_offsets) bytes += info->dependencyCount * sizeof(*view_offsets);
+#endif
     for (uint32_t i = 0; i < info->subpassCount; ++i) {
         const VkSubpassDescription &subpass = info->pSubpasses[i];
         const size_t references = static_cast<size_t>(subpass.inputAttachmentCount) +
@@ -245,7 +351,7 @@ static VkResult create_render_pass_object(VkDevice device,
             (subpass.pDepthStencilAttachment ? 1 : 0);
         bytes += references * sizeof(VkAttachmentReference) +
             subpass.preserveAttachmentCount * sizeof(uint32_t) +
-            (input_aspects ? subpass.inputAttachmentCount * sizeof(VkImageAspectFlags) : 0);
+            ((input_aspects || legacy_aspects) ? subpass.inputAttachmentCount * sizeof(VkImageAspectFlags) : 0);
     }
 
     const VkAllocationCallbacks effective =
@@ -271,11 +377,17 @@ static VkResult create_render_pass_object(VkDevice device,
         info->attachmentCount);
     render_pass->dependencies = copy_render_pass_array(cursor, info->pDependencies,
         info->dependencyCount);
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    render_pass->view_offsets = copy_render_pass_array(cursor, view_offsets,
+        info->dependencyCount);
+#endif
     for (uint32_t i = 0; i < info->subpassCount; ++i) {
         const VkSubpassDescription &source = info->pSubpasses[i];
         osvgpu_subpass &subpass = subpasses[i];
         subpass = {};
         subpass.flags = source.flags;
+        if (multiview && multiview->subpassCount)
+            subpass.view_mask = multiview->pViewMasks[i];
         subpass.bind_point = source.pipelineBindPoint;
         subpass.input_count = source.inputAttachmentCount;
         subpass.color_count = source.colorAttachmentCount;
@@ -293,6 +405,20 @@ static VkResult create_render_pass_object(VkDevice device,
         if (input_aspects)
             subpass.input_aspects = copy_render_pass_array(cursor, input_aspects[i],
                 source.inputAttachmentCount);
+        if (legacy_aspects && subpass.input_count) {
+            auto *masks = reinterpret_cast<VkImageAspectFlags *>(cursor);
+            cursor += subpass.input_count * sizeof(*masks);
+            for (uint32_t j = 0; j < subpass.input_count; ++j) {
+                const auto attachment = subpass.inputs[j].attachment;
+                masks[j] = attachment == VK_ATTACHMENT_UNUSED ? 0 :
+                    format_aspects(info->pAttachments[attachment].format);
+            }
+            for (uint32_t j = 0; j < legacy_aspects->aspectReferenceCount; ++j) {
+                const auto &reference = legacy_aspects->pAspectReferences[j];
+                if (reference.subpass == i) masks[reference.inputAttachmentIndex] = reference.aspectMask;
+            }
+            subpass.input_aspects = masks;
+        }
     }
     canonical_render_pass_layouts(device, render_pass->attachments,
         info->attachmentCount, subpasses, info->subpassCount);
@@ -385,10 +511,10 @@ static bool framebuffer_matches_render_pass(VkDevice device,
             const auto &subpass = render_pass->subpasses[j];
             for (uint32_t k = 0; k < subpass.color_count; ++k)
                 if (subpass.colors[k].attachment == i &&
-                    !(image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+                    !(view->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
                     return false;
             if (subpass.depth_stencil && subpass.depth_stencil->attachment == i &&
-                !(image->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                !(view->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
                 return false;
         }
     }

@@ -53,6 +53,13 @@ struct osvgpu_spirv_request {
     const uint32_t *code;
     const char *entry; /* ASCII, entry_bytes excludes the terminator. */
 };
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+#define OSVGPU_SPIRV_VIEW_COUNT 6u
+struct osvgpu_spirv_view_request {
+    struct osvgpu_spirv_request base;
+    uint32_t view_index;
+};
+#endif
 struct osvgpu_compiled_program {
     uint32_t size, abi, stage, sm, code_bytes, gprs, local_bytes, cb_mask;
     uint32_t srv_mask[4], sampler_mask;
@@ -105,6 +112,7 @@ struct osvgpu_spirv_graphics_resources {
 /* The program's srv_mask and sampler_mask identify populated slots.
  * Fragment TIC indices are 128 + image slot and TSC indices are 16 +
  * sampler slot. A combined descriptor appears in both arrays. */
+#define OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS 4u
 #define OSVGPU_SPIRV_IMAGE_SLOTS 128u
 #define OSVGPU_SPIRV_SAMPLER_SLOTS 16u
 struct osvgpu_spirv_descriptor {
