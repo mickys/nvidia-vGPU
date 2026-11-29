@@ -49,7 +49,12 @@ typedef struct {
     osvgpu_wddm_flip_latch flip_latch;
     volatile LONG vsync_enabled, display_mode_active;
     volatile LONG flip_arm_count, flip_latch_count;
+    ULONG resource_handles;
 } osvgpu_wddm_adapter;
+
+/* These cases publish no host handles, so the extracted free path never
+ * holds a suffix to release. test_wddm_resource_handles.py covers that. */
+#define osvgpu_wddm_release_resource_handle(handles, suffix) CHECK(!(suffix))
 
 typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
 static NTSTATUS osvgpu_wddm_allocate_gpu_backing(osvgpu_wddm_adapter *,

@@ -2069,9 +2069,9 @@ static void submit_and_park_compute(void *opaque)
 
 static void resource_handle_exhaustion(void)
 {
-    volatile LONG sequence = 0;
+    static osvgpu_wddm_resource_handles handles;
     for (ULONG suffix = OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE + 1; suffix <= 0xffffu; ++suffix) {
-        const ULONG actual = osvgpu_wddm_reserve_resource_handle(&sequence);
+        const ULONG actual = osvgpu_wddm_reserve_resource_handle(&handles);
         CHECK(actual == suffix);
         CHECK((0xc1d30000u | actual) != OSVGPU_COMPUTE_USERD_H_MEMORY &&
               (0xc1d30000u | actual) != OSVGPU_COMPUTE_GPFIFO_H_MEMORY &&
@@ -2079,11 +2079,18 @@ static void resource_handle_exhaustion(void)
               (0xc1d90000u | actual) != OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY &&
               (0xc1d90000u | actual) != OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY);
     }
-    const LONG exhausted = sequence;
-    for (ULONG retry = 0; retry < 0x10000u; ++retry)
-        CHECK(!osvgpu_wddm_reserve_resource_handle(&sequence) && sequence == exhausted);
-    sequence = -3;
-    CHECK(!osvgpu_wddm_reserve_resource_handle(&sequence) && sequence == -3);
+    for (ULONG retry = 0; retry < 3u; ++retry)
+        CHECK(!osvgpu_wddm_reserve_resource_handle(&handles));
+    osvgpu_wddm_release_resource_handle(&handles, 0x1234u);
+    CHECK(osvgpu_wddm_reserve_resource_handle(&handles) == 0x1234u);
+    CHECK(!osvgpu_wddm_reserve_resource_handle(&handles));
+    /* A freed suffix waits behind every other free one. */
+    osvgpu_wddm_release_resource_handle(&handles, 0x100u);
+    osvgpu_wddm_release_resource_handle(&handles, 0x8000u);
+    const ULONG first = osvgpu_wddm_reserve_resource_handle(&handles);
+    osvgpu_wddm_release_resource_handle(&handles, first);
+    CHECK(first == 0x100u || first == 0x8000u);
+    CHECK(osvgpu_wddm_reserve_resource_handle(&handles) == (first == 0x100u ? 0x8000u : 0x100u));
 }
 
 static void compute_submission(void)

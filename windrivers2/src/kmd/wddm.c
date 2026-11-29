@@ -188,6 +188,13 @@ typedef struct osvgpu_wddm_d16_batch {
 C_ASSERT(sizeof(osvgpu_wddm_d16_batch) % sizeof(ULONG) == 0);
 #define OSVGPU_COMPUTE_RELEASE_VALUE 1u
 #define OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE 0x20u
+/* Resource objects use the 16-bit suffixes above the base. */
+#define OSVGPU_RUNTIME_RESOURCE_HANDLES (0xffffu - OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE)
+
+typedef struct osvgpu_wddm_resource_handles {
+    volatile LONG used[0x10000u / 32u]; /* One bit for each suffix. */
+    volatile LONG cursor;
+} osvgpu_wddm_resource_handles;
 
 C_ASSERT((OSVGPU_COMPUTE_USERD_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
 C_ASSERT((OSVGPU_COMPUTE_GPFIFO_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
@@ -208,6 +215,7 @@ typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
 typedef struct osvgpu_wddm_resolve_dma {
     osvgpu_wddm_allocation *images[2];
     ULONG image_handles[2];
+    ULONGLONG image_serials[2];
     struct osvgpu_rgba8_4x_resolve_state upload;
     uint32_t push[OSVGPU_C997_RESOLVE_MAX_DWORDS];
 } osvgpu_wddm_resolve_dma;
@@ -430,7 +438,8 @@ typedef struct osvgpu_wddm_adapter {
 #ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
     LIST_ENTRY program_allocations;
 #endif
-    volatile LONG resource_handle_sequence;
+    osvgpu_wddm_resource_handles resource_handles;
+    ULONGLONG allocation_serial;
     ULONG compute_handle_sequence;
     ULONG first_process_compute_channel;
     LIST_ENTRY compute_processes;
@@ -605,6 +614,8 @@ typedef struct osvgpu_wddm_allocation {
     ULONG page_count;
     ULONG memory_handle;
     ULONG virtual_handle;
+    ULONG handle_suffix; /* Held until the host has freed both objects. */
+    ULONGLONG serial;    /* Never reused, unlike the handles and the address. */
     osvgpu_wddm_process *compute_owner;
     LIST_ENTRY compute_alias_link;
     ULONG compute_alias_handle;
@@ -7032,19 +7043,42 @@ static VOID osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *allocation)
     }
 }
 
-/* Zero is the initial sequence. Once the last suffix is issued, leave
- * the counter at its limit for the lifetime of this namespace. */
-static ULONG osvgpu_wddm_reserve_resource_handle(volatile LONG *sequence)
+/* Returns a free suffix, or zero when every one is held. The search starts
+ * after the last suffix issued, so a freed one is reused as late as possible. */
+static ULONG osvgpu_wddm_reserve_resource_handle(
+    osvgpu_wddm_resource_handles *handles)
 {
-    const ULONG limit = 0xffffu - OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE;
-    LONG current = InterlockedCompareExchange(sequence, 0, 0);
-    while ((ULONG)current < limit) {
-        const LONG observed = InterlockedCompareExchange(sequence, current + 1, current);
-        if (observed == current)
-            return OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE + (ULONG)current + 1u;
-        current = observed;
+    for (ULONG tried = 0; tried < OSVGPU_RUNTIME_RESOURCE_HANDLES; ++tried) {
+        const ULONG index = ((ULONG)InterlockedIncrement(&handles->cursor) - 1u) %
+            OSVGPU_RUNTIME_RESOURCE_HANDLES;
+        const ULONG suffix = OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE + 1u + index;
+        volatile LONG *word = &handles->used[suffix / 32u];
+        const LONG bit = (LONG)(1u << (suffix % 32u));
+        LONG current = InterlockedCompareExchange(word, 0, 0);
+        while (!(current & bit)) {
+            const LONG observed =
+                InterlockedCompareExchange(word, current | bit, current);
+            if (observed == current)
+                return suffix;
+            current = observed;
+        }
     }
     return 0;
+}
+
+static VOID osvgpu_wddm_release_resource_handle(
+    osvgpu_wddm_resource_handles *handles, ULONG suffix)
+{
+    volatile LONG *word = &handles->used[suffix / 32u];
+    const LONG bit = (LONG)(1u << (suffix % 32u));
+    LONG current = InterlockedCompareExchange(word, 0, 0);
+    while (current & bit) {
+        const LONG observed =
+            InterlockedCompareExchange(word, current & ~bit, current);
+        if (observed == current)
+            return;
+        current = observed;
+    }
 }
 
 static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
@@ -7068,12 +7102,13 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
         allocation->backing_mdl == NULL || allocation->page_count == 0 ||
         allocation->page_count > OSVGPU_TRANSPORT_MAX_PAGES)
         return STATUS_DEVICE_PROTOCOL_ERROR;
-    object_id = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
-        osvgpu_wddm_reserve_resource_handle(&adapter->resource_handle_sequence) :
-        (ULONG)InterlockedIncrement(&adapter->resource_handle_sequence) +
-            OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE;
-    if ((OSVGPU_INTERNAL_SPIRV_COMPUTE && object_id == 0) || object_id > 0xffffu)
+    object_id = osvgpu_wddm_reserve_resource_handle(&adapter->resource_handles);
+    if (object_id == 0)
         return STATUS_INSUFFICIENT_RESOURCES;
+    /* Only the free path releases the suffix, once the host holds neither
+     * object. A failed allocation keeps it until then. */
+    allocation->handle_suffix = object_id;
+    allocation->serial = ++adapter->allocation_serial;
     /* Function 4 memory handles are in c1d3xxxx and VA handles in c1d9xxxx.
      * c1d40001/c1da0001 are other object namespaces, not memory objects. */
     allocation->memory_handle = 0xc1d30000u | object_id;
@@ -7385,6 +7420,11 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(
             return status;
         allocation->memory_registered = FALSE;
         allocation->memory_handle = 0;
+    }
+    if (allocation->handle_suffix) {
+        osvgpu_wddm_release_resource_handle(&adapter->resource_handles,
+            allocation->handle_suffix);
+        allocation->handle_suffix = 0;
     }
     return status;
 }
@@ -10383,6 +10423,7 @@ static NTSTATUS osvgpu_wddm_render_resolve(HANDLE context_handle, INOUT_PDXGKARG
     for (UINT i = 0; i < RTL_NUMBER_OF(images); ++i) {
         data->resolve.images[i] = images[i];
         data->resolve.image_handles[i] = images[i]->memory_handle;
+        data->resolve.image_serials[i] = images[i]->serial;
     }
     data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
     data->size = sizeof(*data);
@@ -10988,8 +11029,8 @@ static NTSTATUS osvgpu_wddm_upload_resolve(osvgpu_wddm_adapter *adapter,
     return STATUS_SUCCESS;
 }
 
-/* Only live allocations on this adapter can be pinned. Match both the
- * object and its host handle to reject recycled kernel pool addresses. */
+/* Only live allocations on this adapter can be pinned. Pool addresses and host
+ * handles are both reused, so also match the allocation's serial number. */
 static BOOLEAN osvgpu_wddm_pin_resolve_images(osvgpu_wddm_adapter *adapter,
     const osvgpu_wddm_resolve_dma *resolve, osvgpu_wddm_submit_packet *packet)
 {
@@ -11000,7 +11041,8 @@ static BOOLEAN osvgpu_wddm_pin_resolve_images(osvgpu_wddm_adapter *adapter,
             CONTAINING_RECORD(entry, osvgpu_wddm_allocation, adapter_link);
         for (UINT i = 0; i < RTL_NUMBER_OF(images); ++i) {
             if (image == resolve->images[i] && !image->resolve_destroying &&
-                image->memory_handle == resolve->image_handles[i])
+                image->memory_handle == resolve->image_handles[i] &&
+                image->serial == resolve->image_serials[i])
                 images[i] = image;
         }
         if (images[0] && images[1])
