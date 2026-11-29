@@ -10,8 +10,9 @@
 // so stage masks are checked and then carried out as the whole queue order.
 //
 // Offered with graphics, like events. The core 1.3 names are not resolved: the
-// device reports Vulkan 1.0. timestampValidBits is zero, so no
-// vkCmdWriteTimestamp2KHR can be valid on this queue.
+// device reports Vulkan 1.0. vkCmdWriteTimestamp2KHR goes to the timestamp
+// queries (vulkan/timestamp_query.inc); without them timestampValidBits is
+// zero and every call is refused there.
 
 // The KHR command of VK_AMD_buffer_marker that this extension adds. At most one
 // stage; NONE writes as early as the order allows, which is the same place.
@@ -32,10 +33,21 @@ static VKAPI_ATTR void VKAPI_CALL cmd_write_buffer_marker2(VkCommandBuffer buffe
         marker);
 }
 
+// The KHR form of vkCmdWriteTimestamp: at most one stage, mapped like the
+// buffer marker above; NONE writes as early as the order allows.
 static VKAPI_ATTR void VKAPI_CALL cmd_write_timestamp2(VkCommandBuffer buffer,
-    VkPipelineStageFlags2, VkQueryPool, uint32_t)
+    VkPipelineStageFlags2 stage, VkQueryPool pool, uint32_t query)
 {
-    reject_recording(buffer);
+    VkPipelineStageFlags legacy = 0;
+    if (!command_buffer_recording(buffer) ||
+        !buffer->owner->synchronization2_enabled || (stage & (stage - 1)) ||
+        !barrier2_stage(stage, legacy)) {
+        reject_recording(buffer);
+        return;
+    }
+    cmd_write_timestamp(buffer, static_cast<VkPipelineStageFlagBits>(
+        legacy ? legacy : static_cast<VkPipelineStageFlags>(
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)), pool, query);
 }
 
 // The VkSubmitInfo form of a vkQueueSubmit2KHR call. vkQueueSubmit copies what
