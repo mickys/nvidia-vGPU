@@ -14,9 +14,10 @@
 // advertised type is coherent, where both are permitted no-ops). Every byte a
 // submission writes is first set to a value that differs from the expected one.
 //
-// The numbered sections use valid Vulkan only. Malformed or invalid inputs are
-// confined to the last section, "robustness", which is counted separately and
-// supports no conformance or per-command claim.
+// The native program makes valid Vulkan calls only. Malformed or invalid inputs
+// are compiled into the fixture alone (OSVGPU_TEST_FAKE_KMT): its last section,
+// "robustness", and a few marked blocks. They are counted separately and
+// support no conformance or per-command claim.
 #ifdef OSVGPU_TEST_FAKE_KMT
 #include "vulkan_fake_kmt.hpp"
 #else
@@ -68,6 +69,7 @@ static VkPhysicalDeviceMemoryProperties memory_properties;
 static VkPhysicalDeviceLimits limits;
 static uint32_t host_type = UINT32_MAX;
 static bool has_map_memory2;
+static bool has_memory_budget, has_dedicated_allocation;
 
 #define INSTANCE_FN(name) auto name = reinterpret_cast<PFN_##name>(gipa(instance, #name))
 #define DEVICE_FN(name) auto name = reinterpret_cast<PFN_##name>(gdpa(device, #name))
@@ -265,10 +267,18 @@ static void create_test_device()
     std::vector<VkExtensionProperties> available(count);
     REQUIRE(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, available.data()) ==
         VK_SUCCESS);
-    for (const auto &extension : available)
+    for (const auto &extension : available) {
         if (!std::strcmp(extension.extensionName, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME))
             has_map_memory2 = true;
+        if (!std::strcmp(extension.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+            has_memory_budget = extension.specVersion == VK_EXT_MEMORY_BUDGET_SPEC_VERSION;
+        if (!std::strcmp(extension.extensionName, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME))
+            has_dedicated_allocation =
+                extension.specVersion == VK_KHR_DEDICATED_ALLOCATION_SPEC_VERSION;
+    }
     CHECK(has_map_memory2);
+    CHECK(has_memory_budget);
+    CHECK(has_dedicated_allocation);
 
     // A device without the extensions must not expose their commands.
     device = make_device({});
@@ -285,6 +295,9 @@ static void create_test_device()
     std::vector<const char *> extensions{VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME};
     if (has_map_memory2) extensions.push_back(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+    if (has_memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (has_dedicated_allocation)
+        extensions.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
     device = make_device(extensions);
     REQUIRE(device);
     DEVICE_FN(vkGetDeviceQueue);
@@ -351,6 +364,8 @@ static void test_device_memory()
     CHECK(!((reinterpret_cast<uintptr_t>(data) - 1000) % limits.minMemoryMapAlignment));
     CHECK(static_cast<uint8_t *>(data)[0] == static_cast<uint8_t>(1000 * 7));
     CHECK(static_cast<uint8_t *>(data)[2999] == static_cast<uint8_t>(3999 * 7));
+    // The ranges' offsets and sizes are multiples of the atom size.
+    REQUIRE(limits.nonCoherentAtomSize && !(512 % limits.nonCoherentAtomSize));
     VkMappedMemoryRange ranges[2]{};
     for (auto &range : ranges) {
         range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
@@ -1065,9 +1080,11 @@ static void test_bind_and_churn()
     end_section("vkBindBufferMemory2KHR vkBindBufferMemory");
 }
 
-// Malformed or invalid input. These calls break valid usage (the broken rule is
-// named at each one), so they are regression checks of this driver only. They
-// are not evidence that any command works and no claim rests on them.
+#ifdef OSVGPU_TEST_FAKE_KMT
+// Malformed or invalid input, fixture only. These calls break valid usage (the
+// broken rule is named at each one), so they are regression checks of this
+// driver only. They are not evidence that any command works and no claim rests
+// on them.
 static void test_robustness()
 {
     begin_section("robustness");
@@ -1131,6 +1148,283 @@ static void test_robustness()
     ROBUST(memory == VK_NULL_HANDLE);
     end_section("invalid-input behaviour only");
 }
+#endif
+
+// ---- VK_EXT_memory_budget ------------------------------------------------
+// The budget of the one heap and the bytes this process holds in it.
+struct budget_reading { VkDeviceSize budget, usage; };
+static budget_reading read_budget()
+{
+    INSTANCE_FN(vkGetPhysicalDeviceMemoryProperties2KHR);
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    std::memset(budget.heapBudget, 0xee, sizeof(budget.heapBudget));
+    std::memset(budget.heapUsage, 0xee, sizeof(budget.heapUsage));
+    VkPhysicalDeviceMemoryProperties2 properties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+    vkGetPhysicalDeviceMemoryProperties2KHR(physical, &properties);
+    CHECK(properties.pNext == &budget && !budget.pNext &&
+        budget.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
+    const uint32_t heaps = properties.memoryProperties.memoryHeapCount;
+    CHECK(heaps == memory_properties.memoryHeapCount && heaps == 1);
+    CHECK(budget.heapBudget[0] > 0 &&
+        budget.heapBudget[0] <= properties.memoryProperties.memoryHeaps[0].size);
+    bool zero = true;
+    for (uint32_t i = heaps; i < VK_MAX_MEMORY_HEAPS; ++i)
+        zero &= !budget.heapBudget[i] && !budget.heapUsage[i];
+    CHECK(zero);
+    return {budget.heapBudget[0], budget.heapUsage[0]};
+}
+
+static void test_memory_budget()
+{
+    begin_section("memory-budget");
+    DEVICE_FN(vkFreeMemory);
+    const budget_reading start = read_budget();
+    CHECK(start.usage < memory_properties.memoryHeaps[0].size);
+    // Each allocation adds at least its size, and at most its size rounded up to
+    // a 64 KiB granule, and freeing returns exactly to the earlier value.
+    const VkDeviceSize sizes[] = {8u << 20, 4097, 1, 3u << 20};
+    // They are all held at once.
+    REQUIRE(limits.maxMemoryAllocationCount >= 4);
+    VkDeviceSize held_bytes = 0;
+    for (const VkDeviceSize size : sizes) held_bytes += (size + 65535) & ~VkDeviceSize{65535};
+    REQUIRE(held_bytes <= memory_properties.memoryHeaps[
+        memory_properties.memoryTypes[host_type].heapIndex].size);
+    std::vector<VkDeviceMemory> held;
+    std::vector<VkDeviceSize> after{start.usage};
+    for (const VkDeviceSize size : sizes) {
+        held.push_back(allocate(size));
+        REQUIRE(held.back());
+        const budget_reading now = read_budget();
+        const VkDeviceSize added = now.usage - after.back();
+        CHECK(now.usage >= after.back() && added >= size && added <= ((size + 65535) & ~VkDeviceSize{65535}));
+        std::printf("budget=%llu usage=%llu after allocating %llu\n",
+            static_cast<unsigned long long>(now.budget),
+            static_cast<unsigned long long>(now.usage), static_cast<unsigned long long>(size));
+        after.push_back(now.usage);
+    }
+#ifdef OSVGPU_TEST_FAKE_KMT
+    // Fixture only: asking for more than the heap breaks
+    // VUID-vkAllocateMemory-pAllocateInfo-01713. A refused allocation holds
+    // nothing.
+    DEVICE_FN(vkAllocateMemory);
+    VkMemoryAllocateInfo huge{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    huge.allocationSize = memory_properties.memoryHeaps[0].size + 1;
+    huge.memoryTypeIndex = host_type;
+    VkDeviceMemory refused = VK_NULL_HANDLE;
+    ROBUST(vkAllocateMemory(device, &huge, nullptr, &refused) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    ROBUST(read_budget().usage == after.back());
+#endif
+    // The usage is the process's: a second device's memory is counted too, and
+    // leaves with it.
+    const VkDevice first = device;
+    const VkDevice other = make_device({});
+    REQUIRE(other);
+    {
+        device = other;
+        VkDeviceMemory memory = allocate(1u << 20);
+        REQUIRE(memory);
+        CHECK(read_budget().usage == after.back() + (1u << 20));
+        DEVICE_FN(vkDestroyDevice);
+        const auto free_other = reinterpret_cast<PFN_vkFreeMemory>(gdpa(other, "vkFreeMemory"));
+        free_other(other, memory, nullptr);
+        CHECK(read_budget().usage == after.back());
+        vkDestroyDevice(other, nullptr);
+        device = first;
+    }
+    CHECK(read_budget().usage == after.back());
+    while (!held.empty()) {
+        vkFreeMemory(device, held.back(), nullptr);
+        held.pop_back();
+        after.pop_back();
+        CHECK(read_budget().usage == after.back());
+    }
+    CHECK(read_budget().usage == start.usage);
+    end_section("VK_EXT_memory_budget vkGetPhysicalDeviceMemoryProperties2KHR");
+}
+
+// ---- VK_KHR_dedicated_allocation ------------------------------------------
+// Fills the structure with values the query must overwrite.
+static VkMemoryDedicatedRequirements stale_dedicated(void *next = nullptr)
+{
+    return {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, next, 7, 7};
+}
+
+static void test_dedicated_allocation()
+{
+    begin_section("dedicated-allocation");
+    DEVICE_FN(vkCreateBuffer); DEVICE_FN(vkDestroyBuffer);
+    DEVICE_FN(vkGetBufferMemoryRequirements2KHR); DEVICE_FN(vkBindBufferMemory);
+    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
+    DEVICE_FN(vkGetImageMemoryRequirements2KHR); DEVICE_FN(vkBindImageMemory);
+    DEVICE_FN(vkFreeMemory); DEVICE_FN(vkMapMemory); DEVICE_FN(vkUnmapMemory);
+    DEVICE_FN(vkCmdCopyBufferToImage); DEVICE_FN(vkCmdCopyImageToBuffer);
+    DEVICE_FN(vkCmdPipelineBarrier);
+    constexpr uint32_t width = 128, height = 32, bytes = width * height;
+    // Two buffer allocations and one image allocation are held at once.
+    REQUIRE(limits.maxMemoryAllocationCount >= 3);
+    // The exact image this section creates must be supported.
+    {
+        INSTANCE_FN(vkGetPhysicalDeviceImageFormatProperties);
+        VkImageFormatProperties tuple{};
+        REQUIRE(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8_UNORM,
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0,
+            &tuple) == VK_SUCCESS);
+        REQUIRE(limits.maxImageDimension2D >= width && tuple.maxExtent.width >= width &&
+            tuple.maxExtent.height >= height && tuple.maxMipLevels >= 1 &&
+            tuple.maxArrayLayers >= 1 && (tuple.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+    }
+    VkBuffer buffers[2]{};
+    VkDeviceMemory memories[3]{};
+    void *mapped[2]{};
+    for (int i = 0; i < 2; ++i) {
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = bytes;
+        info.usage = i ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        REQUIRE(vkCreateBuffer(device, &info, nullptr, &buffers[i]) == VK_SUCCESS);
+        VkBufferMemoryRequirementsInfo2 query{
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, nullptr, buffers[i]};
+        VkMemoryDedicatedRequirements dedicated = stale_dedicated();
+        void *query_chain = &dedicated;
+#ifdef OSVGPU_TEST_FAKE_KMT
+        // Fixture only (not a legal chain): the second query puts the structure
+        // behind one the driver does not know.
+        VkBaseOutStructure unknown{static_cast<VkStructureType>(0x7ffffff0),
+            reinterpret_cast<VkBaseOutStructure *>(&dedicated)};
+        if (i) query_chain = &unknown;
+#endif
+        VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            query_chain};
+        vkGetBufferMemoryRequirements2KHR(device, &query, &requirements);
+        CHECK(dedicated.prefersDedicatedAllocation == VK_FALSE &&
+            dedicated.requiresDedicatedAllocation == VK_FALSE);
+        CHECK(dedicated.sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS &&
+            !dedicated.pNext && requirements.memoryRequirements.size >= bytes);
+#ifdef OSVGPU_TEST_FAKE_KMT
+        ROBUST(unknown.sType == static_cast<VkStructureType>(0x7ffffff0));
+#endif
+        REQUIRE(requirements.memoryRequirements.memoryTypeBits & (1u << host_type));
+        const VkMemoryDedicatedAllocateInfo owner{
+            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, VK_NULL_HANDLE,
+            buffers[i]};
+        memories[i] = allocate(requirements.memoryRequirements.size, &owner);
+        REQUIRE(memories[i]);
+        CHECK(vkBindBufferMemory(device, buffers[i], memories[i], 0) == VK_SUCCESS);
+        REQUIRE(vkMapMemory(device, memories[i], 0, VK_WHOLE_SIZE, 0, &mapped[i]) == VK_SUCCESS);
+    }
+    VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = VK_FORMAT_R8_UNORM;
+    image_info.extent = {width, height, 1};
+    image_info.mipLevels = image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImage image = VK_NULL_HANDLE;
+    REQUIRE(vkCreateImage(device, &image_info, nullptr, &image) == VK_SUCCESS);
+    VkImageMemoryRequirementsInfo2 image_query{
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, nullptr, image};
+    VkMemoryDedicatedRequirements dedicated = stale_dedicated();
+    VkMemoryRequirements2 image_requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        &dedicated};
+    vkGetImageMemoryRequirements2KHR(device, &image_query, &image_requirements);
+    CHECK(dedicated.prefersDedicatedAllocation == VK_FALSE &&
+        dedicated.requiresDedicatedAllocation == VK_FALSE);
+    REQUIRE(image_requirements.memoryRequirements.memoryTypeBits & (1u << host_type));
+    const VkMemoryDedicatedAllocateInfo image_owner{
+        VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, image, VK_NULL_HANDLE};
+    memories[2] = allocate(image_requirements.memoryRequirements.size, &image_owner);
+    REQUIRE(memories[2]);
+    CHECK(vkBindImageMemory(device, image, memories[2], 0) == VK_SUCCESS);
+
+    // Bytes through the three dedicated allocations: buffer, image, buffer.
+    std::vector<uint8_t> pattern(bytes);
+    fill_random(pattern);
+    std::memcpy(mapped[0], pattern.data(), bytes);
+    std::memset(mapped[1], 0, bytes);
+    Commands commands;
+    commands.create();
+    commands.begin();
+    const auto layout = [&](VkAccessFlags from, VkAccessFlags to, VkImageLayout old_layout,
+        VkImageLayout new_layout) {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = from;
+        barrier.dstAccessMask = to;
+        barrier.oldLayout = old_layout;
+        barrier.newLayout = new_layout;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(commands.buffers[0], VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    };
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {width, height, 1};
+    layout(0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyBufferToImage(commands.buffers[0], buffers[0], image, VK_IMAGE_LAYOUT_GENERAL, 1,
+        &region);
+    // The image's bytes are written before the next copy reads them.
+    layout(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdCopyImageToBuffer(commands.buffers[0], image, VK_IMAGE_LAYOUT_GENERAL, buffers[1], 1,
+        &region);
+    // The host reads these bytes through the mapping after the fence.
+    commands.dependency(0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    commands.end();
+    {
+        DEVICE_FN(vkQueueSubmit); DEVICE_FN(vkWaitForFences);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = commands.buffers;
+        REQUIRE(vkQueueSubmit(queue, 1, &submit, commands.fence) == VK_SUCCESS);
+        REQUIRE(vkWaitForFences(device, 1, &commands.fence, VK_TRUE, 30000000000ull) ==
+            VK_SUCCESS);
+    }
+    CHECK(first_difference(mapped[1], pattern.data(), bytes) == bytes);
+    commands.destroy();
+    vkDestroyImage(device, image, nullptr);
+    for (int i = 0; i < 2; ++i) {
+        vkUnmapMemory(device, memories[i]);
+        vkDestroyBuffer(device, buffers[i], nullptr);
+    }
+    for (VkDeviceMemory memory : memories) vkFreeMemory(device, memory, nullptr);
+
+#ifdef OSVGPU_TEST_FAKE_KMT
+    // Fixture only, both invalid usage: without the extension the structure is
+    // left alone, and the extension without its dependency is refused.
+    {
+        const VkDevice first = device;
+        const VkDevice plain = make_device({VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME});
+        REQUIRE(plain);
+        device = plain;
+        DEVICE_FN(vkCreateBuffer); DEVICE_FN(vkDestroyBuffer);
+        DEVICE_FN(vkGetBufferMemoryRequirements2KHR); DEVICE_FN(vkDestroyDevice);
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = 4096;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        REQUIRE(vkCreateBuffer(device, &info, nullptr, &buffer) == VK_SUCCESS);
+        VkBufferMemoryRequirementsInfo2 query{
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, nullptr, buffer};
+        VkMemoryDedicatedRequirements untouched = stale_dedicated();
+        VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &untouched};
+        vkGetBufferMemoryRequirements2KHR(device, &query, &requirements);
+        ROBUST(untouched.prefersDedicatedAllocation == 7 &&
+            untouched.requiresDedicatedAllocation == 7);
+        vkDestroyBuffer(device, buffer, nullptr);
+        vkDestroyDevice(device, nullptr);
+        device = first;
+        ROBUST(make_device({VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME}) == VK_NULL_HANDLE);
+    }
+#endif
+    end_section("VK_KHR_dedicated_allocation vkGetBufferMemoryRequirements2KHR "
+        "vkGetImageMemoryRequirements2KHR");
+}
 
 int main(int argc, char **argv)
 {
@@ -1154,7 +1448,11 @@ int main(int argc, char **argv)
     test_copy_buffer();
     test_fill_and_update();
     test_bind_and_churn();
+    test_memory_budget();
+    test_dedicated_allocation();
+#ifdef OSVGPU_TEST_FAKE_KMT
     test_robustness();
+#endif
     DEVICE_FN(vkDestroyDevice);
     vkDestroyDevice(device, nullptr);
     INSTANCE_FN(vkDestroyInstance);

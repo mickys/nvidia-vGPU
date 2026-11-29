@@ -1076,6 +1076,7 @@ struct VkDevice_T {
     uint64_t descriptor_generation;
     VkDebugUtilsObjectMetadata_T *debug_utils_metadata;
     bool maintenance1_enabled;
+    bool dedicated_allocation_enabled;
     bool maintenance3_enabled;
     uint32_t dynamic_state_groups; // vulkan/dynamic_state.inc
     uint32_t fragment_restriction; // OSVGPU_RESTRICT_* enabled on this device
@@ -1686,6 +1687,8 @@ static void finish_memory_operation(VkDevice device)
     ReleaseSRWLockExclusive(&device->sync_lock);
 }
 
+#include "vulkan/memory_info.inc"
+
 static void release_memory_object(VkDevice accounting_device,
     VkDeviceMemory memory, bool account_bytes, bool tracked_operation)
 {
@@ -1698,10 +1701,12 @@ static void release_memory_object(VkDevice accounting_device,
         VirtualFree(memory->backing, 0, MEM_RELEASE);
     if (account_bytes && accounting_device) {
         AcquireSRWLockExclusive(&accounting_device->sync_lock);
+        const VkDeviceSize held = accounting_device->allocated_memory_bytes;
         if (memory->committed_size <= accounting_device->allocated_memory_bytes)
             accounting_device->allocated_memory_bytes -= memory->committed_size;
         else
             accounting_device->allocated_memory_bytes = 0;
+        osvgpu_process_memory_bytes -= held - accounting_device->allocated_memory_bytes;
         ReleaseSRWLockExclusive(&accounting_device->sync_lock);
     }
     free_vulkan_object(memory, memory->allocator);
@@ -4179,7 +4184,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
-    constexpr uint32_t base_extension_count = 13
+    constexpr uint32_t base_extension_count = 15
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
         + 3
 #endif
@@ -4193,7 +4198,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VK_EXT_PRIVATE_DATA_SPEC_VERSION, VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION,
         VK_KHR_MAINTENANCE3_SPEC_VERSION,
         VK_EXT_MEMORY_PRIORITY_SPEC_VERSION,
-        VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_SPEC_VERSION, VK_AMD_BUFFER_MARKER_SPEC_VERSION
+        VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_SPEC_VERSION, VK_AMD_BUFFER_MARKER_SPEC_VERSION,
+        VK_EXT_MEMORY_BUDGET_SPEC_VERSION, VK_KHR_DEDICATED_ALLOCATION_SPEC_VERSION
         , VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
         , VK_EXT_EXTENDED_DYNAMIC_STATE_SPEC_VERSION,
@@ -4212,7 +4218,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VK_KHR_MAINTENANCE3_EXTENSION_NAME,
         VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME,
         VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME,
-        VK_AMD_BUFFER_MARKER_EXTENSION_NAME
+        VK_AMD_BUFFER_MARKER_EXTENSION_NAME,
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME
         , VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
         , VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
@@ -9079,7 +9086,7 @@ static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements2(VkDevice devic
         info->sType != VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 ||
         !info->buffer) return;
     get_buffer_memory_requirements(device, info->buffer, &out->memoryRequirements);
-    if constexpr (Core) clear_dedicated_requirements(out);
+    if (Core || device->dedicated_allocation_enabled) clear_dedicated_requirements(out);
 }
 
 template <bool Core = false>
@@ -9092,7 +9099,7 @@ static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements2(VkDevice device
         info->sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 ||
         !info->image || info->pNext) return;
     get_image_memory_requirements(device, info->image, &out->memoryRequirements);
-    if constexpr (Core) clear_dedicated_requirements(out);
+    if (Core || device->dedicated_allocation_enabled) clear_dedicated_requirements(out);
 }
 
 template <bool Core = false>
@@ -9849,10 +9856,12 @@ static void rollback_memory_reservation(VkDevice device, VkDeviceSize committed)
 {
     AcquireSRWLockExclusive(&device->sync_lock);
     if (device->memory_allocation_count) --device->memory_allocation_count;
+    const VkDeviceSize held = device->allocated_memory_bytes;
     if (committed <= device->allocated_memory_bytes)
         device->allocated_memory_bytes -= committed;
     else
         device->allocated_memory_bytes = 0;
+    osvgpu_process_memory_bytes -= held - device->allocated_memory_bytes;
     if (device->memory_operations_in_flight)
         --device->memory_operations_in_flight;
     WakeAllConditionVariable(&device->sync_changed);
@@ -9888,6 +9897,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     // Reserve both advertised limits before invoking reentrant user callbacks.
     ++device->memory_allocation_count;
     device->allocated_memory_bytes += committed;
+    osvgpu_process_memory_bytes += committed;
     ++device->memory_operations_in_flight;
     ReleaseSRWLockExclusive(&device->sync_lock);
 
@@ -15617,6 +15627,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     VkDeviceMemory memory = device->memories;
     device->memories = nullptr;
     device->memory_allocation_count = 0;
+    osvgpu_process_memory_bytes -= device->allocated_memory_bytes;
     device->allocated_memory_bytes = 0;
     for (VkDeviceMemory item = memory; item; item = item->next) {
         item->owner = nullptr;
@@ -15657,6 +15668,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     bool maintenance1_enabled = false;
+    bool memory_budget_enabled = false, dedicated_allocation_enabled = false;
     bool maintenance3_enabled = false;
     bool bind_memory2_enabled = false;
     bool memory_requirements2_enabled = false;
@@ -15896,6 +15908,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &pageable_memory_enabled;
         else if (!std::strcmp(extension, VK_AMD_BUFFER_MARKER_EXTENSION_NAME))
             enabled = &buffer_marker_enabled;
+        else if (!std::strcmp(extension, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+            enabled = &memory_budget_enabled;
+        else if (!std::strcmp(extension, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME))
+            enabled = &dedicated_allocation_enabled;
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
         else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
                  physical_raster_enabled(physical))
@@ -15959,6 +15975,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if ((memory_priority_enabled && !physical->instance->properties2_enabled) ||
         (pageable_memory_enabled && !memory_priority_enabled))
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+    // On a 1.0 device VK_KHR_dedicated_allocation needs
+    // VK_KHR_get_memory_requirements2. The budget extension's instance
+    // dependency is in vulkan/device_extension_dependencies.inc.
+    if (dedicated_allocation_enabled && !memory_requirements2_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    (void)memory_budget_enabled; // A physical-device query: no device state.
     if ((memory_priority_feature_requested && !memory_priority_enabled) ||
         (pageable_memory_feature_requested && !pageable_memory_enabled))
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -16027,6 +16049,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->transfer = transfer;
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
+    device->dedicated_allocation_enabled = dedicated_allocation_enabled;
     device->maintenance3_enabled = maintenance3_enabled;
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
     device->dynamic_state_groups = dynamic_state_groups_for(osvgpu_device_api_version,
@@ -16451,7 +16474,10 @@ static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties2(
 
 static VKAPI_ATTR void VKAPI_CALL get_memory_properties2(
     VkPhysicalDevice device, VkPhysicalDeviceMemoryProperties2 *out)
-{ get_memory_properties(device, &out->memoryProperties); }
+{
+    get_memory_properties(device, &out->memoryProperties);
+    write_memory_budget(out->memoryProperties, out->pNext);
+}
 
 static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties2(
     VkPhysicalDevice device, const VkPhysicalDeviceSparseImageFormatInfo2 *info,

@@ -6860,8 +6860,8 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     uint32_t supported_extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &supported_extension_count,
         nullptr) == VK_SUCCESS);
-    VkExtensionProperties supported_extensions[16]{};
-    assert(supported_extension_count <= 16);
+    VkExtensionProperties supported_extensions[64]{};
+    assert(supported_extension_count <= 64);
     assert(enumerate_device_extensions(physical, nullptr, &supported_extension_count,
         supported_extensions) == VK_SUCCESS);
     bool template_extension_advertised = false;
@@ -12997,15 +12997,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 16);
-    VkExtensionProperties extensions[16]{};
+        VK_SUCCESS && extension_count == 18);
+    VkExtensionProperties extensions[18]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 16;
+    extension_count = 18;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 16 &&
+        VK_SUCCESS && extension_count == 18 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -13030,15 +13030,20 @@ int main()
         extensions[10].specVersion == VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_SPEC_VERSION &&
         std::strcmp(extensions[11].extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0 &&
         extensions[11].specVersion == VK_AMD_BUFFER_MARKER_SPEC_VERSION &&
-        std::strcmp(extensions[12].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
-        extensions[12].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION &&
-        std::strcmp(extensions[13].extensionName, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME) == 0 &&
-        extensions[13].specVersion == VK_KHR_COPY_COMMANDS_2_SPEC_VERSION &&
-        std::strcmp(extensions[14].extensionName,
+        std::strcmp(extensions[12].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0 &&
+        extensions[12].specVersion == VK_EXT_MEMORY_BUDGET_SPEC_VERSION &&
+        std::strcmp(extensions[13].extensionName,
+            VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME) == 0 &&
+        extensions[13].specVersion == VK_KHR_DEDICATED_ALLOCATION_SPEC_VERSION &&
+        std::strcmp(extensions[14].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
+        extensions[14].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION &&
+        std::strcmp(extensions[15].extensionName, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME) == 0 &&
+        extensions[15].specVersion == VK_KHR_COPY_COMMANDS_2_SPEC_VERSION &&
+        std::strcmp(extensions[16].extensionName,
             VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME) == 0 &&
-        extensions[14].specVersion == VK_KHR_FORMAT_FEATURE_FLAGS_2_SPEC_VERSION &&
-        std::strcmp(extensions[15].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) == 0 &&
-        extensions[15].specVersion == VK_EXT_HOST_IMAGE_COPY_SPEC_VERSION);
+        extensions[16].specVersion == VK_KHR_FORMAT_FEATURE_FLAGS_2_SPEC_VERSION &&
+        std::strcmp(extensions[17].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) == 0 &&
+        extensions[17].specVersion == VK_EXT_HOST_IMAGE_COPY_SPEC_VERSION);
     for (const auto &extension : extensions) {
         assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));
