@@ -1,3 +1,7 @@
+## Vulkan · per-process compute contexts (driver internals, peer rerun outstanding)
+
+Code commit `c33d2022`. Behind the default-off switch OSVGPU_INTERNAL_PROCESS_COMPUTE, the miniport binds each OS-validated device to its kernel process and gives each bound process its own compute address space and channel. The handoff was rejected only for a missing live-allocation gate in the peer runner; the merger added that gate (the review's minimal change). The signed peer scenes have not been rerun with the gated runner, so the publication and teardown rows stay held. No Vulkan checklist row is involved. See evidence.html#merge-f05-01c-c33d2022.
+
 ## Vulkan · VK_EXT_pipeline_creation_feedback native (c01)
 
 Code commit `b5fbfa52`. The ICD implements VK_EXT_pipeline_creation_feedback (src/um/vulkan/pipeline_feedback.inc) for graphics and compute pipelines: a VALID whole-pipeline duration measured around creation, and zero stage entries. Independent review approved a native pass on signed trial driver 2026.11.28.11039 on round child c01 (55 checks). The extension rises from unassessed to native pass; no per-stage feedback is claimed. See evidence.html#vulkan-pipeline-creation-feedback-native-b5fbfa52.
