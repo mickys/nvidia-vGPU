@@ -1,3 +1,7 @@
+## Vulkan · VK_KHR_maintenance3 1,024-entry set, host side (c02)
+
+Code commit `00a9290f`. A new native runner, tests/test_vulkan_maintenance3_execution.c with its target in mk/tests, takes one 1,024-entry descriptor set through VK_KHR_maintenance3 layout support, layout and pool creation, allocation and both update calls. Independent review approved this host-side native evidence from signed trial driver 2026.11.28.16816 on round child c02. Executing the 1,024 entries in shaders stays blocked: the device reports set-wide descriptor limits summing to at most three. No row changes status. See evidence.html#vulkan-maintenance3-execution-native-00a9290f.
+
 ## Vulkan · vkCmdWriteTimestamp2KHR routed to the timestamp queries
 
 Code commit `3fade726`. vkCmdWriteTimestamp2KHR now records through vkCmdWriteTimestamp, with its single synchronization2 stage mapped as vkCmdWriteBufferMarker2AMD does, as the G04-06d handoff asked once G03-04c's timestamps landed. Default builds report zero timestamp bits and still refuse the call. No row changes: vkCmdWriteTimestamp2KHR stays unassessed until a native run. See evidence.html#vulkan-write-timestamp2-routing-3fade726.
