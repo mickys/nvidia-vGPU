@@ -1,3 +1,7 @@
+## Vulkan · sampled images (SPIR-V sampling) re-qualified on signed 12027 and 12029
+
+Code commit `7546bafb`. Behind the default-off switch OSVGPU_INTERNAL_SPIRV_SAMPLED, the ICD, compiler and miniport sample linear images in SPIR-V fragment shaders: separate, combined and immutable samplers, texture headers with row-pitch alignment, and the sampled draw packet. Independent review approved the 16 sampled-image rows of G02-03e as native, re-qualified on signed trial 12027 with the completed image-tuple gates; tester T3's signed trial 12029 on the rebased tree passed again together with the F03 draw chain. All 16 rows were already native pass and keep their status, label and link. See evidence.html#vulkan-sampled-images-native-7546bafb.
+
 ## Vulkan · tessellation state ignored on vertex/fragment pipelines (no row change)
 
 Code commit `62757f2d`. Graphics pipeline creation now ignores pTessellationState when no tessellation stage is present, as the CTS helper supplies one. No stock fixture or native runner passes a non-null pTessellationState, so the runs show no regression only. No checklist row changes. See evidence.html#merge-f02-34-62757f2d.
