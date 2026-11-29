@@ -11,6 +11,12 @@
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Failed: %s\n", #expr); return 1; } } while (0)
 #define VK(expr) do { VkResult result = (expr); printf("%s = %d\n", #expr, result); if (result != VK_SUCCESS) return 1; } while (0)
 
+static uint32_t max3(uint32_t a, uint32_t b, uint32_t c)
+{
+    const uint32_t m = a > b ? a : b;
+    return m > c ? m : c;
+}
+
 int main(int argc, char **argv)
 {
     const int timeline_mode = argc == 2 && !strcmp(argv[1], "--timeline");
@@ -91,8 +97,10 @@ int main(int argc, char **argv)
     CHECK(limits->optimalBufferCopyOffsetAlignment == copy_alignment &&
         limits->optimalBufferCopyRowPitchAlignment == copy_alignment);
     CHECK(limits->maxBoundDescriptorSets == 1 &&
-        limits->maxPerStageDescriptorStorageBuffers == 1 &&
-        limits->maxDescriptorSetStorageBuffers == 1 &&
+        /* One storage buffer, or the four-buffer compute bank (VULKAN_COMPUTE_STORAGE). */
+        (limits->maxPerStageDescriptorStorageBuffers == 1 ||
+            limits->maxPerStageDescriptorStorageBuffers == 4) &&
+        limits->maxDescriptorSetStorageBuffers == limits->maxPerStageDescriptorStorageBuffers &&
         /* With sampled images: every per-stage limit and the color attachment. */
         /* Without them, at least the storage images of the compute stage (16 with the
          * storage-image switch, else 0). */
@@ -100,9 +108,8 @@ int main(int argc, char **argv)
             limits->maxPerStageDescriptorUniformBuffers +
             limits->maxPerStageDescriptorStorageBuffers +
             limits->maxPerStageDescriptorSampledImages + limits->maxColorAttachments :
-            limits->maxPerStageDescriptorStorageImages > (limits->maxUniformBufferRange ? 2u : 1u) ?
-                limits->maxPerStageDescriptorStorageImages :
-                limits->maxUniformBufferRange ? 2u : 1u) && limits->maxStorageBufferRange >= 16 &&
+            max3(limits->maxPerStageDescriptorStorageImages, limits->maxPerStageDescriptorStorageBuffers,
+                limits->maxUniformBufferRange ? 2u : 1u)) && limits->maxStorageBufferRange >= 16 &&
         limits->minStorageBufferOffsetAlignment == 4);
 
     VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,

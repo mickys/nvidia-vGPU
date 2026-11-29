@@ -165,6 +165,8 @@ OSVGPU_INTERNAL_SUBGROUP_BASIC ?= 0
 OSVGPU_INTERNAL_PROCESS_COMPUTE ?= 0
 OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ?= 0
 OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS ?= 0
+OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE ?= 0
+VULKAN_ICD_STORAGE_FLAGS += -DOSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE=$(OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE)
 # Cull, front face and triangle topology packet; needs both switches above/below.
 OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
 OSVGPU_INTERNAL_POINT_LIST ?= 0
@@ -1015,6 +1017,7 @@ $(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulka
 	  $(VULKAN_ICD_SUBGROUP_FLAGS) \
 	  $(VULKAN_ICD_PRESENT_FLAGS) \
 	  $(VULKAN_ICD_POINT_FLAGS) \
+	  $(VULKAN_ICD_STORAGE_FLAGS) \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid $(VULKAN_ICD_PRESENT_LIBS)
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json

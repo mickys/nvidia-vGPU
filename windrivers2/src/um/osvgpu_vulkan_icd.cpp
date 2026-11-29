@@ -673,6 +673,8 @@ struct osvgpu_submission_dispatch {
     VkBuffer storage;
     osvgpu_wddm_compute_prepare packet;
     VkImage images[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
+    osvgpu_wddm_compute_general general{};
+    VkBuffer buffers[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS]{};
 };
 struct osvgpu_submission_resource {
     osvgpu_submission_resource *next;
@@ -887,6 +889,7 @@ struct VkPipeline_T {
     struct osvgpu_compiled_program program;
     bool graphics, per_instance, compute_grid, compute_tiled, compute_dispatch_base;
     uint32_t draw_ids, compute_storage_offset;
+    osvgpu_spirv_compute_profile *general_compute;
     uint32_t compute_local[3], compute_shared_bytes, compute_barriers, compute_access;
     uint32_t compute_image_count;
     struct { uint32_t binding, access; } compute_images[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
@@ -4053,8 +4056,14 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.optimalBufferCopyRowPitchAlignment = graphics ? 4 : 1;
             limits.maxStorageBufferRange = osvgpu_wddm_max_buffer_bytes;
             limits.maxBoundDescriptorSets = 1;
-            limits.maxPerStageDescriptorStorageBuffers = 1;
-            limits.maxDescriptorSetStorageBuffers = 1;
+            // Two to four storage buffers in one compute set go through command 47
+            // (OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE with isolated general compute, features3 bit 3).
+            const bool storage_bank = OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE && test_compute_queue &&
+                physical_transfer_capabilities(physical, OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE,
+                    OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE);
+            limits.maxPerStageDescriptorStorageBuffers = storage_bank ? 4 : 1;
+            limits.maxDescriptorSetStorageBuffers = storage_bank ? 4 : 1;
+            if (storage_bank) limits.maxPerStageResources = std::max(limits.maxPerStageResources, 4u);
             if (physical_storage_images(physical) || physical_storage_image_atomics(physical)) {
                 limits.maxPerStageDescriptorStorageImages = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
                 limits.maxDescriptorSetStorageImages = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
@@ -5503,12 +5512,54 @@ static void release_pipeline(VkPipeline pipeline)
     if (pipeline->compiler_free && pipeline->program.code)
         pipeline->compiler_free(&pipeline->program);
     if (pipeline->compiler_module) FreeLibrary(pipeline->compiler_module);
+    std::free(pipeline->general_compute);
     osvgpu_release_pipeline_introspection(pipeline->introspection, pipeline->allocator);
     free_vulkan_object(pipeline, pipeline->allocator);
 }
 
 #include "vulkan/compute_grid.inc"
 #include "vulkan/compute_specialization.inc"
+
+static bool compute_storage_layout(VkPipelineLayout layout)
+{
+    if (layout->set_layout_count != 1 || layout->push_constant_range_count ||
+        layout->set_layouts[0].flags)
+        return false;
+    const auto &set = layout->set_layouts[0];
+    if (set.binding_count < 2 || set.binding_count > 4)
+        return false;
+    for (uint32_t i = 0; i < set.binding_count; ++i) {
+        const auto &b = set.bindings[i];
+        if (b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+            b.descriptorCount != 1 || b.stageFlags != VK_SHADER_STAGE_COMPUTE_BIT)
+            return false;
+    }
+    return true;
+}
+
+static int validate_compute_storage(VkPipelineLayout layout,
+    const osvgpu_spirv_compute_profile &profile)
+{
+    const auto &set = layout->set_layouts[0];
+    if (!profile.storage_count || profile.storage_count > set.binding_count ||
+        !profile.access_count || profile.access_count > OSVGPU_SPIRV_COMPUTE_ACCESSES ||
+        profile.reads_num_workgroups || profile.native.program.cb_mask != 1u)
+        return OSVGPU_COMPILE_UNSUPPORTED;
+    for (uint32_t i = 0; i < profile.storage_count; ++i) {
+        const auto &binding = profile.storage[i];
+        bool found = false;
+        for (uint32_t j = 0; j < set.binding_count; ++j)
+            found |= binding.binding == set.bindings[j].binding;
+        if (binding.set || !found) return OSVGPU_COMPILE_UNSUPPORTED;
+    }
+    for (uint32_t i = 0; i < profile.access_count; ++i) {
+        const auto &access = profile.accesses[i];
+        if (access.slot >= profile.storage_count || access.stride || !access.bytes ||
+            ((access.offset | access.bytes) & 3u))
+            return OSVGPU_COMPILE_UNSUPPORTED;
+    }
+    return 0;
+}
 
 #include "vulkan/pipeline_feedback.inc"
 
@@ -5607,7 +5658,9 @@ static void release_pipeline(VkPipeline pipeline)
                     binding.stageFlags == VK_SHADER_STAGE_COMPUTE_BIT;
             }
         }
-        if (!image_layout && (!storage_binding || (compute_enabled(device) &&
+        const bool multi_storage = OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE && compute_enabled(device) &&
+            device->transfer->backend.isolated_general_compute && compute_storage_layout(layout);
+        if (!image_layout && !multi_storage && (!storage_binding || (compute_enabled(device) &&
             (layout->set_layout_count != 1 ||
              (layout->set_layouts[0].flags &
                 ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) ||
@@ -5649,7 +5702,7 @@ static void release_pipeline(VkPipeline pipeline)
         const bool admit_static_store = compute_enabled(device) &&
             device->transfer->backend.spirv_compute_static_store;
         const bool general_base = dispatch_base && general_dispatch_base_enabled(device);
-        if (!image_layout && !general_base && compute_tiles_enabled(device) && status != OSVGPU_COMPILE_NOMEM &&
+        if (!multi_storage && !image_layout && !general_base && compute_tiles_enabled(device) && status != OSVGPU_COMPILE_NOMEM &&
             (status || !osvgpu_wddm_compute_store_matches(&compiled))) {
             if (compiled.program.code) compiler_free(&compiled.program);
             compiled = {};
@@ -5658,7 +5711,7 @@ static void release_pipeline(VkPipeline pipeline)
             status = compile_wddm_compute_tile(compiler, request, compiled, error, subgroup);
             tiled = status == 0;
         }
-        if (!image_layout && !general_base && !tiled && (compute_grid_enabled(device) || admit_static_store) &&
+        if (!multi_storage && !image_layout && !general_base && !tiled && (compute_grid_enabled(device) || admit_static_store) &&
             status != OSVGPU_COMPILE_NOMEM && (status ||
             !osvgpu_wddm_compute_store_matches(&compiled))) {
             if (compiled.program.code) compiler_free(&compiled.program);
@@ -5670,7 +5723,7 @@ static void release_pipeline(VkPipeline pipeline)
         // pinned profiles do not take, when the isolated general path is available (features3 bit 3).
         if (!tiled && !grid && !static_store && (!dispatch_base || general_base) &&
             status != OSVGPU_COMPILE_NOMEM && compute_enabled(device) &&
-            (image_layout || general_base ||
+            (multi_storage || image_layout || general_base ||
              (device->transfer->backend.isolated_general_compute &&
               (status || !osvgpu_wddm_compute_store_matches(&compiled))))) {
             if (compiled.program.code) compiler_free(&compiled.program);
@@ -5707,7 +5760,9 @@ static void release_pipeline(VkPipeline pipeline)
                         status = OSVGPU_COMPILE_UNSUPPORTED;
                 }
             }
-            if (!status && !image_layout && (general.storage_count != 1 ||
+            if (!status && multi_storage)
+                status = validate_compute_storage(layout, general);
+            if (!status && !image_layout && !multi_storage && (general.storage_count != 1 ||
                     general.storage[0].set || general.storage[0].binding))
                 status = OSVGPU_COMPILE_UNSUPPORTED;
             for (const auto &constant : general.constants.slot)
@@ -5764,6 +5819,16 @@ static void release_pipeline(VkPipeline pipeline)
                     pipeline->compute_access |= record.access;
                 }
             }
+        }
+        if (multi_storage) {
+            pipeline->general_compute = static_cast<osvgpu_spirv_compute_profile *>(
+                std::malloc(sizeof(general)));
+            if (!pipeline->general_compute) {
+                release_pipeline(pipeline);
+                if (first_error == VK_SUCCESS) first_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+                continue;
+            }
+            *pipeline->general_compute = general;
         }
         const VkResult captured = capture_compute_introspection(pipeline, info.flags,
             *layout, request, compiled.program);

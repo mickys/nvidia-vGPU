@@ -6,60 +6,6 @@
 #include "osvgpu/wddm_compute_launch.h"
 #include "osvgpu/wddm_compute_storage_image.h"
 
-static inline int osvgpu_validate_wddm_compute_general(
-    const struct osvgpu_wddm_compute_general *packet, size_t bytes)
-{
-    if (!packet || (bytes != sizeof(*packet) && bytes != OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES))
-        return OSVGPU_ERR_ARGUMENT;
-    if (packet->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
-        packet->version != OSVGPU_WDDM_COMMAND_VERSION ||
-        packet->size != bytes || packet->operation != OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL)
-        return OSVGPU_ERR_FORMAT;
-    if (!packet->code_bytes || (packet->code_bytes & 15u) ||
-        packet->code_bytes > OSVGPU_COMPUTE_GENERAL_MAX_CODE_BYTES ||
-        !packet->gprs || packet->gprs > 255 ||
-        packet->shared_bytes > OSVGPU_COMPUTE_GENERAL_MAX_SHARED_BYTES ||
-        packet->local_bytes || /* This profile has no local scratch backing. */
-        packet->barriers > 16 ||
-        packet->bindings > OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS)
-        return OSVGPU_ERR_RANGE;
-
-    const uint32_t local_limit[] = {1024, 1024, 64};
-    uint64_t groups = 1, threads = 1;
-    for (unsigned i = 0; i < 3; ++i) {
-        const uint32_t base = bytes == sizeof(*packet) ? packet->base[i] : 0;
-        if (base > OSVGPU_COMPUTE_GROUP_COUNT_LIMIT || !packet->grid[i] ||
-            packet->grid[i] > OSVGPU_COMPUTE_GROUP_COUNT_LIMIT - base ||
-            !packet->local[i] || packet->local[i] > local_limit[i])
-            return OSVGPU_ERR_RANGE;
-        groups *= packet->grid[i];
-        threads *= packet->local[i];
-    }
-    if (groups > OSVGPU_COMPUTE_GENERAL_MAX_GROUPS || threads > 1024 ||
-        packet->gprs * threads > 65536 ||
-        groups * threads > OSVGPU_COMPUTE_GENERAL_MAX_INVOCATIONS)
-        return OSVGPU_ERR_RANGE;
-    for (uint32_t i = 0; i < packet->bindings; ++i) {
-        const struct osvgpu_wddm_compute_binding *view = &packet->buffer[i];
-        const unsigned rw = OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE;
-        if (!view->bytes || ((view->offset | view->bytes) & 3u) || !(view->access & rw))
-            return OSVGPU_ERR_RANGE;
-        if (view->access & OSVGPU_SPIRV_COMPUTE_IMAGE) {
-            const unsigned format = view->access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT;
-
-            const unsigned flags = view->access & 255u;
-            if (view->offset || !osvgpu_storage_image_format(format).bytes ||
-                (flags & ~(rw | OSVGPU_SPIRV_COMPUTE_IMAGE | OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC)) ||
-                ((flags & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) &&
-                 (!osvgpu_storage_image_atomic_format(format) || (flags & rw) != rw)))
-                return OSVGPU_ERR_RANGE;
-        } else if (view->access & ~rw) {
-            return OSVGPU_ERR_RANGE;
-        }
-    }
-    return OSVGPU_OK;
-}
-
 static inline int osvgpu_build_wddm_compute_general(
     const struct osvgpu_wddm_compute_general *packet,
     const struct osvgpu_wddm_compute_range *allocations, size_t allocation_count,

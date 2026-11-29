@@ -30,7 +30,7 @@ static inline struct osvgpu_storage_image_format osvgpu_storage_image_format(uns
     case 32: return (struct osvgpu_storage_image_format){4, 4, 0x08, 4}; /* Rgba8ui */
     case 33: return (struct osvgpu_storage_image_format){4, 1, 0x0f, 4}; /* R32ui */
     case 35: return (struct osvgpu_storage_image_format){8, 2, 0x04, 4}; /* Rg32ui */
-    default: return (struct osvgpu_storage_image_format){0};
+    default: return (struct osvgpu_storage_image_format){0, 0, 0, 0};
     }
 }
 

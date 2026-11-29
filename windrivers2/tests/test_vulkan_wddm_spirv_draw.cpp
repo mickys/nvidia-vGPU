@@ -236,6 +236,86 @@ static void check_mixed_replacement_views(bool compute_first)
     CHECK(mixed_round == 2 && signals == prev_signals + 2);
 }
 
+static unsigned general_mixed_renders;
+static bool general_mixed_compute_first, general_mixed_dispatch_base;
+#ifdef OSVGPU_SPIRV_SAMPLED_MAX_REFS
+static constexpr UINT general_mixed_bytes =
+    sizeof(osvgpu_wddm_spirv_sampled_draw) + OSVGPU_OCCLUSION_HEADER_BYTES;
+static constexpr UINT general_mixed_refs = OSVGPU_SPIRV_SAMPLED_MAX_REFS + 1;
+#else
+static constexpr UINT general_mixed_bytes =
+    sizeof(osvgpu_wddm_spirv_output_draw) + OSVGPU_OCCLUSION_HEADER_BYTES;
+static constexpr UINT general_mixed_refs = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS + 1;
+#endif
+static uint32_t general_mixed_commands[2][(general_mixed_bytes + 3) / 4];
+static D3DDDI_ALLOCATIONLIST general_mixed_allocations[2][general_mixed_refs];
+
+static NTSTATUS APIENTRY render_general_mixed(D3DKMT_RENDER *args)
+{
+    const unsigned current = general_mixed_renders++;
+    CHECK(current < 2 && args->hContext == 42);
+    const bool compute = (current == 0) == general_mixed_compute_first;
+    CHECK(general_mixed_commands[current][3] == (compute ?
+        OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL : OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW));
+    CHECK(args->CommandLength == (compute ? (general_mixed_dispatch_base ? sizeof(osvgpu_wddm_compute_general) :
+        OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES) :
+        sizeof(osvgpu_wddm_spirv_output_draw)));
+    CHECK(args->AllocationCount == (compute ? 2u : 4u));
+    CHECK(args->NewCommandBufferSize == general_mixed_bytes);
+    CHECK(args->NewAllocationListSize == general_mixed_refs);
+    args->pNewCommandBuffer = general_mixed_commands[1 - current];
+    args->pNewAllocationList = general_mixed_allocations[1 - current];
+    return STATUS_SUCCESS;
+}
+
+static void check_general_mixed_replacement_views(bool compute_first, bool dispatch_base)
+{
+    general_mixed_renders = 0;
+    general_mixed_compute_first = compute_first;
+    general_mixed_dispatch_base = dispatch_base;
+    fail_signal = false;
+    osvgpu_wddm_calls calls{};
+    calls.render = render_general_mixed;
+    calls.signal = signal;
+    osvgpu_wddm_probe_state state{};
+    state.context = 42;
+    state.spirv_compute_store = state.isolated_general_compute = true;
+    state.general_dispatch_base = dispatch_base;
+    state.spirv_render_pass = state.spirv_extended = state.spirv_indexed = true;
+    state.spirv_attachment_work = state.spirv_graphics_uniform = true;
+    state.spirv_raster_state = state.spirv_output_state = state.occlusion = true;
+#ifdef OSVGPU_SPIRV_SAMPLED_MAX_REFS
+    state.spirv_sampled = true;
+#endif
+    state.command_buffer = general_mixed_commands[0];
+    state.command_buffer_bytes = general_mixed_bytes;
+    state.allocation_list = general_mixed_allocations[0];
+    state.allocation_list_size = general_mixed_refs;
+    const UINT prev_signals = signals;
+    for (unsigned i = 0; i < 2; ++i) {
+        if ((i == 0) == compute_first) {
+            osvgpu_wddm_compute_general packet{};
+            packet.operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
+            packet.size = dispatch_base ? sizeof(packet) : OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES;
+            const D3DKMT_HANDLE allocations[] = {20, 21};
+            CHECK(osvgpu_submit_wddm_packet(state, calls, &packet, packet.size,
+                allocations, 2, 1) == STATUS_SUCCESS);
+        } else {
+            osvgpu_wddm_spirv_render_pass packet{};
+            packet.draw.state.vertex_count = 3;
+            packet.instances = 1;
+            const osvgpu_spirv_raster_state raster{};
+            const osvgpu_spirv_output_state output{};
+            CHECK(osvgpu_submit_wddm_spirv_render_pass(state, calls, packet, 10, 11, 12, 13,
+                0, {}, true, nullptr, nullptr, &raster, &output) == STATUS_SUCCESS);
+        }
+    }
+    CHECK(general_mixed_renders == 2 && signals == prev_signals + 2);
+    std::printf("PASS mixed general compute and graphics order=%s bytes=%u refs=%u extended=%u\n",
+        compute_first ? "compute-first" : "graphics-first", general_mixed_bytes, general_mixed_refs,
+        static_cast<unsigned>(dispatch_base));
+}
+
 alignas(osvgpu_wddm_spirv_uniform_draw) static unsigned char depth_commands[2]
     [sizeof(osvgpu_wddm_spirv_uniform_draw)];
 static D3DDDI_ALLOCATIONLIST depth_refs[2][OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
@@ -388,6 +468,11 @@ static void check_rgba8_4x_clear()
 
 int main()
 {
+    check_general_mixed_replacement_views(true, false);
+    check_general_mixed_replacement_views(false, false);
+    check_general_mixed_replacement_views(true, true);
+    check_general_mixed_replacement_views(false, true);
+    signals = 0;
     test_draw_allocations();
     osvgpu_wddm_probe_state state{};
     state.context = 42;

@@ -169,6 +169,12 @@ static int has_extension(VkPhysicalDevice physical, const char *name)
     return found;
 }
 
+static uint32_t max3(uint32_t a, uint32_t b, uint32_t c)
+{
+    const uint32_t m = a > b ? a : b;
+    return m > c ? m : c;
+}
+
 int main(int argc, char **argv)
 {
     const VkBool32 compute_first = argc == 2 && !strcmp(argv[1], "--compute-first");
@@ -337,9 +343,8 @@ int main(int argc, char **argv)
             limits->maxPerStageDescriptorStorageBuffers +
             limits->maxPerStageDescriptorSampledImages + limits->maxColorAttachments :
             /* Compute storage images (storage-image switch) raise the per-stage total. */
-            limits->maxPerStageDescriptorStorageImages > (limits->maxUniformBufferRange ? 2u : 1u) ?
-                limits->maxPerStageDescriptorStorageImages :
-                limits->maxUniformBufferRange ? 2u : 1u));
+            max3(limits->maxPerStageDescriptorStorageImages, limits->maxPerStageDescriptorStorageBuffers,
+                limits->maxUniformBufferRange ? 2u : 1u)));
     CHECK(limits->lineWidthRange[0] == 1 && limits->lineWidthRange[1] == 1 &&
         limits->lineWidthGranularity == 0);
     CHECK(limits->subPixelPrecisionBits == 4 && limits->viewportSubPixelBits == 4);
@@ -376,8 +381,9 @@ int main(int argc, char **argv)
     if (mixed_compute) {
         const uint32_t local_x = limits->maxComputeWorkGroupInvocations;
         CHECK((local_x == 1 || local_x == 2) &&
-            limits->maxPerStageDescriptorStorageBuffers == 1 &&
-            limits->maxDescriptorSetStorageBuffers == 1 &&
+            (limits->maxPerStageDescriptorStorageBuffers == 1 ||
+                limits->maxPerStageDescriptorStorageBuffers == 4) &&
+            limits->maxDescriptorSetStorageBuffers == limits->maxPerStageDescriptorStorageBuffers &&
             limits->maxStorageBufferRange >= 16 && limits->minStorageBufferOffsetAlignment == 4);
         for (unsigned axis = 0; axis < 3; ++axis)
             CHECK(limits->maxComputeWorkGroupCount[axis] == (local_x == 2 ? 4u : 65535u) &&

@@ -1,0 +1,40 @@
+; SPDX-License-Identifier: MIT
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block BufferBlock
+OpMemberDecorate %block 0 Offset 12
+OpDecorate %in0 DescriptorSet 0
+OpDecorate %in0 Binding 0
+OpDecorate %in1 DescriptorSet 0
+OpDecorate %in1 Binding 1
+OpDecorate %in2 DescriptorSet 0
+OpDecorate %in2 Binding 2
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 3
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%block = OpTypeStruct %uint
+%pblock = OpTypePointer Uniform %block
+%puint = OpTypePointer Uniform %uint
+%in0 = OpVariable %pblock Uniform
+%in1 = OpVariable %pblock Uniform
+%in2 = OpVariable %pblock Uniform
+%out = OpVariable %pblock Uniform
+%zero = OpConstant %uint 0
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%p0 = OpAccessChain %puint %in0 %zero
+%p1 = OpAccessChain %puint %in1 %zero
+%p2 = OpAccessChain %puint %in2 %zero
+%p3 = OpAccessChain %puint %out %zero
+%a = OpLoad %uint %p0
+%b = OpLoad %uint %p1
+%c = OpLoad %uint %p2
+%sum = OpIAdd %uint %a %b
+%result = OpIMul %uint %sum %c
+OpStore %p3 %result
+OpReturn
+OpFunctionEnd

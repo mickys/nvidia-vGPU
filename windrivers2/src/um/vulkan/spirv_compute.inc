@@ -114,6 +114,75 @@ static bool compute_grid_empty(uint32_t x, uint32_t y, uint32_t z)
     return !x || !y || !z;
 }
 
+// The descriptor offsets address WDDM backing, which starts at the Vulkan
+// memory binding offset. Application memory gets only the written spans back.
+static VkResult plan_general_compute(VkDevice device, osvgpu_submission &submission,
+    const VkRecordedCommand &command, VkDescriptorSet set)
+{
+    const auto &profile = *command.pipeline->general_compute;
+    osvgpu_submission_dispatch planned{};
+    planned.command = &command;
+    auto &packet = planned.general;
+    packet.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    packet.version = OSVGPU_WDDM_COMMAND_VERSION;
+    if (!encode_general_dispatch_base(device->transfer->backend, command, packet))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    packet.operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
+    packet.code_bytes = profile.native.program.code_bytes;
+    packet.gprs = profile.native.program.gprs;
+    packet.shared_bytes = profile.native.shared_bytes;
+    packet.local_bytes = profile.native.program.local_bytes;
+    packet.barriers = profile.native.control_barriers;
+    packet.bindings = profile.storage_count;
+    std::memcpy(packet.local, profile.native.local_size, sizeof(packet.local));
+    packet.grid[0] = command.dispatch_x;
+    packet.grid[1] = command.dispatch_y;
+    packet.grid[2] = command.dispatch_z;
+    for (uint32_t i = 0; i < packet.bindings; ++i) {
+        uint64_t index = 0;
+        if (!descriptor_payload_index(set, profile.storage[i].binding, 0, index) ||
+            index >= set->payload_count)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const auto &payload = set->payloads[index];
+        const auto &descriptor = payload.buffer;
+        VkBuffer buffer = device->owned_buffers;
+        while (buffer && buffer != descriptor.buffer) buffer = buffer->next;
+        if (!buffer || !payload.buffer_generation ||
+            buffer->generation != payload.buffer_generation || !buffer->live ||
+            buffer->destroy_requested || buffer->destroying || !buffer->memory ||
+            buffer->memory->freed || !buffer->allocation ||
+            !(buffer->usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+            descriptor.offset >= buffer->size || descriptor.offset % 4)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const auto available = buffer->size - descriptor.offset;
+        const auto range = descriptor.range == VK_WHOLE_SIZE ? available : descriptor.range;
+        if (!range || range > available || range > osvgpu_wddm_max_buffer_bytes)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        uint32_t access_mask = 0, end = 0;
+        for (uint32_t j = 0; j < profile.access_count; ++j) {
+            const auto &access = profile.accesses[j];
+            if (access.slot != i) continue;
+            if (access.offset > range || access.bytes > range - access.offset)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            access_mask |= access.access;
+            end = std::max(end, access.offset + access.bytes);
+        }
+        if (!end || !access_mask) return VK_ERROR_INITIALIZATION_FAILED;
+        const VkResult pin = pin_submission_buffer(submission, buffer);
+        if (pin != VK_SUCCESS) return pin;
+        planned.buffers[i] = buffer;
+        packet.buffer[i] = {static_cast<uint32_t>(descriptor.offset), end, access_mask};
+    }
+    if (!command.deferred && osvgpu_validate_wddm_compute_general(&packet, packet.size) != OSVGPU_OK)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *plan = static_cast<osvgpu_submission_dispatch *>(std::malloc(sizeof(planned)));
+    if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    planned.next = submission.dispatches;
+    *plan = planned;
+    submission.dispatches = plan;
+    return VK_SUCCESS;
+}
+
 // sync_lock protects descriptor payloads and the buffer registry. The submission
 // keeps the resolved allocation pinned. The bind record retains the pipeline.
 // Indirect store validation waits until execution knows the grid is nonempty.
@@ -130,6 +199,13 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
     if (command.pipeline->compute_image_count)
         return plan_compute_images(device, submission, command, set);
     const auto layout = find_pipeline_layout(device, bind->pipeline_layout);
+    if (!layout) return VK_ERROR_INITIALIZATION_FAILED;
+    if (command.pipeline->general_compute) {
+        if (pushed || !compute_storage_layout(layout) ||
+            !descriptor_set_layout_compatible(layout->set_layouts[0], set))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        return plan_general_compute(device, submission, command, set);
+    }
     if (layout->set_layout_count != 1 || layout->push_constant_range_count ||
         set->binding_count != 1 || set->payload_count != 1)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -191,7 +267,7 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
     auto *plan = static_cast<osvgpu_submission_dispatch *>(
         std::malloc(sizeof(osvgpu_submission_dispatch)));
     if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    *plan = {submission.dispatches, &command, storage, packet, {}};
+    *plan = {submission.dispatches, &command, storage, packet, {}, {}, {}};
     submission.dispatches = plan;
     return VK_SUCCESS;
 }
@@ -262,6 +338,63 @@ struct osvgpu_compute_tile_fault {
 static thread_local osvgpu_compute_tile_fault *compute_tile_fault;
 #endif
 
+static NTSTATUS launch_general_compute(VkDevice device,
+    const osvgpu_submission_dispatch &plan, uint32_t x, uint32_t y, uint32_t z)
+{
+    auto packet = plan.general;
+    packet.grid[0] = x;
+    packet.grid[1] = y;
+    packet.grid[2] = z;
+    if (osvgpu_validate_wddm_compute_general(&packet, packet.size) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
+    D3DKMT_HANDLE handles[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS + 1]{};
+    handles[0] = plan.command->pipeline->graphics_storage[0]->allocation;
+    uint64_t writes = 0;
+    for (uint32_t i = 0; i < packet.bindings; ++i) {
+        handles[i + 1] = plan.buffers[i]->allocation;
+        if (packet.buffer[i].access & OSVGPU_SPIRV_COMPUTE_WRITE)
+            writes |= UINT64_C(1) << (i + 1);
+    }
+    auto &backend = device->transfer->backend;
+    const auto &calls = transfer_calls();
+    NTSTATUS status = osvgpu_submit_wddm_packet_mask(backend, calls, &packet,
+        packet.size, handles, packet.bindings + 1, writes);
+    if (status != STATUS_SUCCESS) return status;
+    const auto &profile = *plan.command->pipeline->general_compute;
+    for (uint32_t i = 0; i < packet.bindings; ++i) {
+        if (!(packet.buffer[i].access & OSVGPU_SPIRV_COMPUTE_WRITE)) continue;
+        VkBuffer buffer = plan.buffers[i];
+        D3DKMT_LOCK lock{};
+        lock.hDevice = backend.device;
+        lock.hAllocation = buffer->allocation;
+        lock.Flags.ReadOnly = 1;
+        lock.Flags.LockEntire = 1;
+        status = calls.lock(&lock);
+        if (status != STATUS_SUCCESS) return status;
+        const D3DKMT_HANDLE locked = lock.hAllocation ? lock.hAllocation : buffer->allocation;
+        if (locked != buffer->allocation) {
+            AcquireSRWLockExclusive(&device->sync_lock);
+            buffer->allocation = locked;
+            ReleaseSRWLockExclusive(&device->sync_lock);
+        }
+        if (lock.pData) {
+            auto *memory = static_cast<uint8_t *>(buffer->memory->backing) + buffer->memory_offset;
+            auto *backing = static_cast<const uint8_t *>(lock.pData);
+            for (uint32_t j = 0; j < profile.access_count; ++j) {
+                const auto &access = profile.accesses[j];
+                if (access.slot != i || !(access.access & OSVGPU_SPIRV_COMPUTE_WRITE)) continue;
+                const size_t offset = size_t{packet.buffer[i].offset} + access.offset;
+                std::memmove(memory + offset, backing + offset, access.bytes);
+            }
+        }
+        const D3DKMT_UNLOCK unlock{backend.device, 1, &locked};
+        status = calls.unlock(&unlock);
+        if (status != STATUS_SUCCESS) return status;
+        if (!lock.pData) return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
 // Submits the planned job of a nonempty grid and returns its store to the host.
 static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission &submission,
     const VkRecordedCommand &command, uint32_t x, uint32_t y, uint32_t z)
@@ -271,6 +404,8 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
     if (!plan) return STATUS_INVALID_PARAMETER;
     if (command.pipeline->compute_image_count)
         return launch_compute_images(device, *plan, x, y, z);
+    if (command.pipeline->general_compute)
+        return launch_general_compute(device, *plan, x, y, z);
     auto packet = plan->packet;
     packet.group_count[0] = x;
     packet.group_count[1] = y;

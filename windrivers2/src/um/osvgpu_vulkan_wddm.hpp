@@ -10,6 +10,10 @@
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/wddm_compute_tiled_profile.h"
 #include "osvgpu/wddm_compute_general_protocol.h"
+
+#ifndef OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE
+#define OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE 0
+#endif
 #include "osvgpu/shader.h"
 
 struct osvgpu_vulkan_discovery_backend {
@@ -378,7 +382,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
     bool spirv_compute_subgroup;
-    bool isolated_general_compute, general_dispatch_base;
+    bool isolated_general_compute, general_dispatch_base, process_bound;
     bool spirv_compute_storage_image, spirv_compute_image_atomics;
     bool d16_upload, d16_readback, d16_msaa4;
     bool rgba8_msaa4;
@@ -545,7 +549,7 @@ static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
 
 /* Every replacement view must fit the largest packet allowed on this
  * context. A small submit can be followed by any other negotiated operation. */
-static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &state)
+static inline UINT osvgpu_wddm_legacy_command_capacity(const osvgpu_wddm_probe_state &state)
 {
     constexpr UINT instance_bytes = sizeof(osvgpu_wddm_spirv_instance_draw);
     constexpr UINT output_bytes = sizeof(osvgpu_wddm_spirv_output_draw);
@@ -576,7 +580,7 @@ static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &s
     return sizeof(osvgpu_wddm_buffer_copy);
 }
 
-static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state &state)
+static inline UINT osvgpu_wddm_legacy_reference_capacity(const osvgpu_wddm_probe_state &state)
 {
     static_assert(OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS &&
         OSVGPU_SPIRV_SAMPLED_MAX_REFS >= OSVGPU_SPIRV_INSTANCE_MAX_REFS &&
@@ -596,6 +600,27 @@ static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state 
 #ifdef OSVGPU_TRIAL_IDLE_FAULTS
 #include "vulkan/idle_faults_trial.inc"
 #endif
+
+static inline bool osvgpu_wddm_can_submit_general_compute(const osvgpu_wddm_probe_state &state)
+{
+    return state.isolated_general_compute ||
+        state.spirv_compute_storage_image || state.spirv_compute_image_atomics;
+}
+
+static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &state)
+{
+    const UINT legacy = osvgpu_wddm_legacy_command_capacity(state);
+    const UINT general = state.general_dispatch_base ? sizeof(osvgpu_wddm_compute_general) :
+        OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES;
+    return osvgpu_wddm_can_submit_general_compute(state) && general > legacy ? general : legacy;
+}
+
+static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state &state)
+{
+    const UINT legacy = osvgpu_wddm_legacy_reference_capacity(state);
+    const UINT general = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS + 1;
+    return osvgpu_wddm_can_submit_general_compute(state) && general > legacy ? general : legacy;
+}
 
 /* The caller retains resident allocations and the context through retirement.
  * If submission or completion fails, do not assume the packet was discarded. */
@@ -1193,7 +1218,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         request.PrivateDriverDataSize = sizeof(bind);
         // A previous miniport or unbound device retains its pinned compute path.
         const NTSTATUS binding = calls.escape(&request);
-        state.isolated_general_compute = binding == STATUS_SUCCESS &&
+        state.process_bound = binding == STATUS_SUCCESS;
+        state.isolated_general_compute = state.process_bound &&
             (info.features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE) != 0;
         state.general_dispatch_base = state.isolated_general_compute &&
             (info.features3 & OSVGPU_UMD_FEATURE3_GENERAL_DISPATCH_BASE) != 0;

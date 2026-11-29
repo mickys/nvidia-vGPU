@@ -159,9 +159,21 @@ NTSTATUS APIENTRY bind_isolated(const D3DKMT_ESCAPE *args)
     return binding_accepted ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 }
 
+NTSTATUS APIENTRY create_isolated_context(D3DKMT_CREATECONTEXT *args)
+{
+    static D3DDDI_ALLOCATIONLIST references[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS + 1];
+    const NTSTATUS status = osvgpu_fake_kmt::create_context(args);
+    if (status == STATUS_SUCCESS) {
+        args->pAllocationList = references;
+        args->AllocationListSize = ARRAYSIZE(references);
+    }
+    return status;
+}
+
 void check_isolated()
 {
     auto calls = fixture_wddm_calls;
+    calls.create_context = create_isolated_context;
     calls.query_adapter = query_isolated;
     calls.escape = bind_isolated;
     const LUID luid{1, 0};
