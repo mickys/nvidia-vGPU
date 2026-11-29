@@ -6,6 +6,10 @@
 // offers none of the extensions that add the other names. Those other entries
 // need the push-descriptor recorders and the recording-fixture device.
 
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+static constexpr uint32_t OSVGPU_EXT_CREATE_RENDERPASS2 = 1u << 2;
+#endif
+
 struct osvgpu_recording_command {
     const char *name;
     PFN_vkVoidFunction function;
@@ -56,6 +60,16 @@ static const osvgpu_recording_command osvgpu_recording_commands[] = {
     OSVGPU_CORE(vkCmdNextSubpass, cmd_next_subpass, VK_API_VERSION_1_0),
     OSVGPU_CORE(vkCmdEndRenderPass, cmd_end_render_pass, VK_API_VERSION_1_0),
     OSVGPU_CORE(vkCmdPushConstants, cmd_push_constants, VK_API_VERSION_1_0),
+#if defined(OSVGPU_RECORDING_FIXTURE) || (defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW))
+    OSVGPU_EXTENSION(vkCreateRenderPass2KHR, create_render_pass2,
+        OSVGPU_EXT_CREATE_RENDERPASS2),
+    OSVGPU_EXTENSION(vkCmdBeginRenderPass2KHR, cmd_begin_render_pass2,
+        OSVGPU_EXT_CREATE_RENDERPASS2),
+    OSVGPU_EXTENSION(vkCmdNextSubpass2KHR, cmd_next_subpass2,
+        OSVGPU_EXT_CREATE_RENDERPASS2),
+    OSVGPU_EXTENSION(vkCmdEndRenderPass2KHR, cmd_end_render_pass2,
+        OSVGPU_EXT_CREATE_RENDERPASS2),
+#endif
 #ifdef OSVGPU_RECORDING_FIXTURE
     OSVGPU_CORE(vkCreateDescriptorUpdateTemplate, create_descriptor_update_template,
         VK_API_VERSION_1_1),
@@ -81,14 +95,6 @@ static const osvgpu_recording_command osvgpu_recording_commands[] = {
         cmd_push_descriptor_set_with_template, VK_API_VERSION_1_4),
     OSVGPU_CORE(vkCmdPushDescriptorSetWithTemplate2,
         cmd_push_descriptor_set_with_template2, VK_API_VERSION_1_4),
-    OSVGPU_EXTENSION(vkCreateRenderPass2KHR, create_render_pass2,
-        OSVGPU_EXT_CREATE_RENDERPASS2),
-    OSVGPU_EXTENSION(vkCmdBeginRenderPass2KHR, cmd_begin_render_pass2,
-        OSVGPU_EXT_CREATE_RENDERPASS2),
-    OSVGPU_EXTENSION(vkCmdNextSubpass2KHR, cmd_next_subpass2,
-        OSVGPU_EXT_CREATE_RENDERPASS2),
-    OSVGPU_EXTENSION(vkCmdEndRenderPass2KHR, cmd_end_render_pass2,
-        OSVGPU_EXT_CREATE_RENDERPASS2),
     OSVGPU_EXTENSION(vkCmdBeginRenderingKHR, cmd_begin_rendering,
         OSVGPU_EXT_DYNAMIC_RENDERING),
     OSVGPU_EXTENSION(vkCmdEndRenderingKHR, cmd_end_rendering,
@@ -141,6 +147,9 @@ static bool recording_device_proc(VkDevice device, const char *name,
         !std::strncmp(name, "vkCmdPushDescriptorSetWithTemplate", 34))
         available = device->descriptor_update_template_enabled ||
             device->api_version >= VK_API_VERSION_1_1;
+#elif defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+    if (command->extensions == OSVGPU_EXT_CREATE_RENDERPASS2)
+        available = device->renderpass2_enabled;
 #else
     (void)device;
 #endif
@@ -157,6 +166,17 @@ static bool recording_instance_proc(VkInstance instance, const char *name,
 #ifdef OSVGPU_RECORDING_FIXTURE
     // The fixture device offers every extension in the table.
     available = !command->core_version || instance->api_version >= command->core_version;
+#elif defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && (defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY))
+    if (command->extensions == OSVGPU_EXT_CREATE_RENDERPASS2) {
+        discovery_lock_guard guard(instance->discovery_lock);
+        if (discover_instance_adapters(instance) == VK_SUCCESS)
+            for (uint32_t i = 0; i < instance->physical_count; ++i) {
+                auto physical = instance->physical_devices[i];
+                if (physical->seen_generation == instance->adapter_generation &&
+                    physical_renderpass2_supported(physical))
+                    available = true;
+            }
+    }
 #else
     (void)instance;
 #endif

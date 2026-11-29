@@ -248,7 +248,7 @@ static bool valid_attachment_description2(const VkDevice_T *device,
     const VkAttachmentDescription2 &item)
 {
     const bool color = format_aspects(item.format) == VK_IMAGE_ASPECT_COLOR_BIT;
-    return item.sType == VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2 && !item.pNext &&
+    return item.sType == VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2 && skip_create_info_chain(item.pNext) &&
         !(item.flags & ~VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) &&
         item.format != VK_FORMAT_UNDEFINED &&
         item.samples && !(item.samples & (item.samples - 1)) &&
@@ -271,7 +271,7 @@ enum class osvgpu_reference_role { input, color, resolve, depth_stencil };
 static bool valid_reference2(const VkAttachmentReference2 &reference,
     const VkRenderPassCreateInfo2 *info, osvgpu_reference_role role)
 {
-    if (reference.sType != VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 || reference.pNext)
+    if (reference.sType != VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 || !skip_create_info_chain(reference.pNext))
         return false;
     if (reference.attachment == VK_ATTACHMENT_UNUSED) return true;
     if (reference.attachment >= info->attachmentCount) return false;
@@ -326,7 +326,7 @@ static VkResult validate_render_pass_info2(const VkDevice_T *device,
     const VkRenderPassCreateInfo2 *info)
 {
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2)
-    const bool multiview_available = graphics_enabled(const_cast<VkDevice_T *>(device));
+    const bool multiview_available = device->multiview_enabled;
 #else
     const bool multiview_available = false;
 #endif
@@ -346,7 +346,8 @@ static VkResult validate_render_pass_info2(const VkDevice_T *device,
             return VK_ERROR_VALIDATION_FAILED;
     for (uint32_t i = 0; i < info->subpassCount; ++i) {
         const VkSubpassDescription2 &subpass = info->pSubpasses[i];
-        if (subpass.sType != VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2 || subpass.pNext ||
+        if (subpass.sType != VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2 ||
+            !skip_create_info_chain(subpass.pNext) ||
             (subpass.viewMask && !multiview_available) ||
             subpass.colorAttachmentCount > OSVGPU_MAX_SCOPE_COLORS ||
             subpass.inputAttachmentCount > osvgpu_max_render_pass_elements ||
@@ -505,7 +506,11 @@ static VkResult validate_render_pass_info2(const VkDevice_T *device,
     const VkRenderPassMultiviewCreateInfo views{VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO,
         nullptr, info->subpassCount, view_masks, info->dependencyCount, view_offsets,
         info->correlatedViewMaskCount, info->pCorrelatedViewMasks};
-    converted.pNext = &views;
+    for (uint32_t i = 0; i < info->subpassCount; ++i)
+        if (view_masks[i]) {
+            converted.pNext = &views;
+            break;
+        }
 #endif
     const VkResult result = create_render_pass_object(device, &converted, aspects,
         allocator, out);
@@ -772,12 +777,14 @@ static VKAPI_ATTR void VKAPI_CALL cmd_end_render_pass(VkCommandBuffer buffer)
 
 static bool valid_subpass_begin(const VkSubpassBeginInfo *info)
 {
-    return info && info->sType == VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO && !info->pNext;
+    return info && info->sType == VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO &&
+        skip_create_info_chain(info->pNext);
 }
 
 static bool valid_subpass_end(const VkSubpassEndInfo *info)
 {
-    return info && info->sType == VK_STRUCTURE_TYPE_SUBPASS_END_INFO && !info->pNext;
+    return info && info->sType == VK_STRUCTURE_TYPE_SUBPASS_END_INFO &&
+        skip_create_info_chain(info->pNext);
 }
 
 #ifdef OSVGPU_INTERNAL_VULKAN_RENDERPASS2

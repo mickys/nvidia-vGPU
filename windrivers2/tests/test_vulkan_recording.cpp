@@ -1788,10 +1788,16 @@ static void test_create_render_pass2(World &w, const char *name)
     VkBaseInStructure ignored{static_cast<VkStructureType>(0x7ffffffe)};
     valid.info.pNext = &ignored;
     valid.dependencies[0].pNext = &ignored;
+    valid.attachments[0].pNext = &ignored;
+    valid.colors0[0].pNext = &ignored;
+    valid.subpasses[0].pNext = &ignored;
     CHECK(create(w.api.device, &valid.info, nullptr, &pass) == VK_SUCCESS);
     w.vk.vkDestroyRenderPass(w.api.device, pass, nullptr);
     valid.info.pNext = nullptr;
     valid.dependencies[0].pNext = nullptr;
+    valid.attachments[0].pNext = nullptr;
+    valid.colors0[0].pNext = nullptr;
+    valid.subpasses[0].pNext = nullptr;
 
     // Subpass 1 may preserve attachment 2, written by subpass 0 (which it depends
     // on), when it does not otherwise use it.

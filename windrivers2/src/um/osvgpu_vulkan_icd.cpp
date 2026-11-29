@@ -1263,6 +1263,9 @@ struct VkDevice_T {
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
     bool maintenance2_enabled;
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+    bool renderpass2_enabled;
+#endif
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
     bool multiview_enabled;
 #endif
@@ -4479,6 +4482,13 @@ static bool rgba8_extended_attachment(VkFormat format, VkImageCreateFlags flags)
 }
 #endif
 
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+static bool physical_renderpass2_supported(VkPhysicalDevice physical)
+{
+    return physical_multiview_supported(physical) && physical_maintenance2_supported(physical);
+}
+#endif
+
 static bool d16_depth_read_only(VkImageLayout layout)
 {
     return layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
@@ -4880,6 +4890,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, VK_KHR_MAINTENANCE_2_EXTENSION_NAME);
         entry.specVersion = VK_KHR_MAINTENANCE_2_SPEC_VERSION;
+        list(entry);
+    }
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (physical_renderpass2_supported(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_CREATE_RENDERPASS_2_SPEC_VERSION;
         list(entry);
     }
 #endif
@@ -17069,6 +17087,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
     bool maintenance2_enabled = false;
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    bool renderpass2_enabled = false;
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
     bool multiview_extension = false;
     bool multiview_requested = false;
@@ -17333,6 +17354,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &maintenance2_enabled;
         }
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+        else if (!std::strcmp(extension, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) {
+            if (!physical_renderpass2_supported(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            enabled = &renderpass2_enabled;
+        }
+#endif
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
             enabled = &maintenance3_enabled;
         else if (!std::strcmp(extension, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME))
@@ -17468,6 +17495,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
     if (multiview_requested && !multiview_extension) return VK_ERROR_FEATURE_NOT_PRESENT;
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+    if (renderpass2_enabled && osvgpu_device_api_version < VK_API_VERSION_1_1 &&
+        (!multiview_extension || !maintenance2_enabled))
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
 #endif
     // On a 1.0 device its two dependencies have to be enabled with it.
     if (host_image_copy_enabled && (!physical->instance->properties2_enabled ||
@@ -17571,6 +17603,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->dedicated_allocation_enabled = dedicated_allocation_enabled;
 #if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
     device->maintenance2_enabled = maintenance2_enabled;
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    device->renderpass2_enabled = renderpass2_enabled;
 #endif
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
     device->multiview_enabled = multiview_requested;

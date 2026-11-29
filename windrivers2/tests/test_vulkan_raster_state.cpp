@@ -477,6 +477,24 @@ static VkResult make_device(bool extension, int feature
         names[name_count++] = VK_KHR_MULTIVIEW_EXTENSION_NAME;
     }
     if (maintenance2 || renderpass2) names[name_count++] = VK_KHR_MAINTENANCE_2_EXTENSION_NAME;
+    if (maintenance2 || renderpass2) {
+        auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+        NEED(enumerate);
+        uint32_t count = 0;
+        NEED(enumerate(physical, nullptr, &count, nullptr) == VK_SUCCESS);
+        std::vector<VkExtensionProperties> entries(count);
+        NEED(enumerate(physical, nullptr, &count, entries.data()) == VK_SUCCESS);
+        const auto advertised = [&](const char *name, uint32_t version) {
+            for (const auto &entry : entries)
+                if (!std::strcmp(entry.extensionName, name) && entry.specVersion >= version)
+                    return true;
+            return false;
+        };
+        NEED(advertised(VK_KHR_MAINTENANCE_2_EXTENSION_NAME, VK_KHR_MAINTENANCE_2_SPEC_VERSION));
+        if (renderpass2)
+            NEED(advertised(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_SPEC_VERSION));
+    }
     if (renderpass2) names[name_count++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
 #endif
     info.queueCreateInfoCount = 1;
