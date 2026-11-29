@@ -50,7 +50,7 @@ static BOOL osvgpu_is_target(D3DKMT_HANDLE adapter,
     return query(&args) >= 0 &&
            info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
            info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
-           info.size == sizeof(info) && info.device_id == 0x26b1u;
+           osvgpu_umd_adapter_info_check_size(&info) && info.device_id == 0x26b1u;
 }
 
 int wmain(void)

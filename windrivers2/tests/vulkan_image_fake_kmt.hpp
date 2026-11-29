@@ -41,6 +41,10 @@ static allocation last_attachment;
 static bool fixed_copy = true;
 // Extra second-word capability bits, for the compute queue profile.
 static UINT extra_adapter_bits;
+// The size the miniport reports and writes: the full record, or the 24-byte base
+// form of a miniport built before features3. Other values model a record of an
+// unknown size.
+static UINT miniport_record_bytes = sizeof(osvgpu_umd_adapter_info);
 // Count and ignore every packet that is not a byte copy (render passes).
 static bool accept_other_packets;
 static unsigned long other_packets;
@@ -60,11 +64,11 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 {
     if (args->PrivateDriverDataSize != sizeof(osvgpu_umd_adapter_info))
         return STATUS_INVALID_PARAMETER;
-    auto *info = static_cast<osvgpu_umd_adapter_info *>(args->pPrivateDriverData);
-    *info = {};
+    osvgpu_umd_adapter_info record{};
+    auto *info = &record;
     info->magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC;
     info->version = OSVGPU_UMD_ADAPTER_INFO_VERSION;
-    info->size = sizeof(*info);
+    info->size = miniport_record_bytes;
     info->device_id = 0x26b1;
     info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
     if (graphics_capable)
@@ -79,6 +83,10 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     if (fixed_copy) info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
 #endif
     info->reserved |= extra_adapter_bits;
+    // The bytes the miniport did not write come back to the caller stale.
+    std::memset(args->pPrivateDriverData, 0xa5, sizeof(record));
+    std::memcpy(args->pPrivateDriverData, &record, miniport_record_bytes < sizeof(record) ?
+        miniport_record_bytes : sizeof(record));
     return STATUS_SUCCESS;
 }
 

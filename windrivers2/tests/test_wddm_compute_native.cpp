@@ -13,7 +13,7 @@
 static void detail(const D3DKMT_OPENADAPTERFROMLUID *a) { std::printf(" adapter=%08x", a->hAdapter); }
 static void detail(const D3DKMT_QUERYADAPTERINFO *a)
 {
-    if (a->PrivateDriverDataSize < sizeof(osvgpu_umd_adapter_info)) return;
+    if (a->PrivateDriverDataSize < OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES) return;
     const auto *i = static_cast<const osvgpu_umd_adapter_info *>(a->pPrivateDriverData);
     std::printf(" magic=%08x version=%u size=%u device=%04x features=%08x",
         i->magic, i->version, i->size, i->device_id, i->features);

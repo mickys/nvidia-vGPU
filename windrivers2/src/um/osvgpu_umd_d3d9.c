@@ -92,7 +92,7 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *args)
         return status;
     if (info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
         info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
-        info.size != sizeof(info) || info.device_id != 0x26b1u ||
+        !osvgpu_umd_adapter_info_check_size(&info) || info.device_id != 0x26b1u ||
         (info.features & OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR) == 0)
         return D3DERR_NOTAVAILABLE;
 

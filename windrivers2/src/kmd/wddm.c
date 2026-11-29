@@ -4054,20 +4054,26 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     osvgpu_wddm_record_qai(qai_sequence, L"Time100ns",
                            (ULONGLONG)qai_time.QuadPart);
     if (query->Type == DXGKQAITYPE_UMDRIVERPRIVATE) {
-        osvgpu_umd_adapter_info *info = query->pOutputData;
+        osvgpu_umd_adapter_info record;
+        osvgpu_umd_adapter_info *info = &record;
+        UINT bytes;
         /* UM driver private queries may include an opaque input request.
          * It is not interpreted here; validate only a conservative bound and
-         * return the adapter capability record through pOutputData. */
-        if (query->InputDataSize > 4096 || info == NULL ||
-            query->OutputDataSize < sizeof(*info)) {
+         * return the adapter capability record through pOutputData. A caller
+         * built before features3 asks for the 24-byte base form. */
+        if (query->InputDataSize > 4096 || query->pOutputData == NULL ||
+            (query->OutputDataSize != OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES &&
+             query->OutputDataSize < sizeof(record))) {
             osvgpu_wddm_record_qai(qai_sequence, L"Status",
                                    STATUS_BUFFER_TOO_SMALL);
             return STATUS_BUFFER_TOO_SMALL;
         }
+        bytes = query->OutputDataSize < sizeof(record) ?
+            OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES : (UINT)sizeof(record);
         RtlZeroMemory(info, sizeof(*info));
         info->magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC;
         info->version = OSVGPU_UMD_ADAPTER_INFO_VERSION;
-        info->size = sizeof(*info);
+        info->size = bytes;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -4158,6 +4164,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_SCENE_SAMPLER;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
+        RtlCopyMemory(query->pOutputData, &record, bytes);
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }

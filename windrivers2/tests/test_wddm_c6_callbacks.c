@@ -2736,6 +2736,52 @@ void mainCRTStartup(void)
             OSVGPU_UMD_FEATURE2_D16_READBACK)) ==
         (OSVGPU_INTERNAL_D16_READBACK && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
             OSVGPU_UMD_FEATURE2_D16_READBACK : 0u));
+    CHECK(sizeof(info) == 28u && info.size == sizeof(info));
+    CHECK(info.features3 == 0u);
+    /* Both forms of the record, through the same query. The buffer is larger
+     * than either, so bytes past the form returned must stay untouched. */
+    static const struct { UINT asked, written; } forms[] = {
+        {24u, 24u}, {28u, 28u}, {64u, 28u},
+        {0u, 0u}, {23u, 0u}, {25u, 0u}, {27u, 0u},
+    };
+    for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); ++f) {
+        uint8_t buffer[64];
+        memset(buffer, 0xa5, sizeof(buffer));
+        DXGKARG_QUERYADAPTERINFO form_query = {
+            .Type = DXGKQAITYPE_UMDRIVERPRIVATE, .pOutputData = buffer,
+            .OutputDataSize = forms[f].asked,
+        };
+        CHECK(c6_query_private(&form_query) ==
+            (forms[f].written ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL));
+        for (size_t i = forms[f].written; i < sizeof(buffer); ++i)
+            CHECK(buffer[i] == 0xa5);
+        if (!forms[f].written)
+            continue;
+        /* What a current reader does: ask for 28 bytes, get either form and
+         * read features3 only after the size check. */
+        osvgpu_umd_adapter_info got;
+        memset(&got, 0xa5, sizeof(got));
+        memcpy(&got, buffer, forms[f].written);
+        CHECK(got.size == forms[f].written);
+        CHECK(osvgpu_umd_adapter_info_check_size(&got));
+        CHECK(got.features3 == (forms[f].written == 28u ? info.features3 : 0u));
+        /* Apart from size, the two forms hold the same first 24 bytes. */
+        CHECK(got.magic == info.magic && got.version == info.version &&
+              got.device_id == info.device_id && got.features == info.features &&
+              got.reserved == info.reserved);
+        if (forms[f].written == 24u) {
+            printf("C6_ADAPTER_INFO_BASE=");
+            for (size_t i = 0; i < 24u; ++i)
+                printf("%02x", buffer[i]);
+            printf("\n");
+        }
+    }
+    static const uint32_t unknown_sizes[] = {0u, 20u, 23u, 25u, 27u, 29u, 32u};
+    for (size_t i = 0; i < sizeof(unknown_sizes) / sizeof(unknown_sizes[0]); ++i) {
+        osvgpu_umd_adapter_info got = info;
+        got.size = unknown_sizes[i];
+        CHECK(!osvgpu_umd_adapter_info_check_size(&got));
+    }
     printf("C6_ADAPTER_INFO=");
     const uint8_t *bytes = (const uint8_t *)&info;
     for (size_t i = 0; i < sizeof(info); ++i)

@@ -2177,7 +2177,7 @@ static HRESULT osvgpu_open_adapter(D3D10DDIARG_OPENADAPTER *args)
     if (FAILED(status) ||
         adapter->adapter_info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
         adapter->adapter_info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
-        adapter->adapter_info.size != sizeof(adapter->adapter_info) ||
+        !osvgpu_umd_adapter_info_check_size(&adapter->adapter_info) ||
         adapter->adapter_info.device_id != 0x26b1u ||
         (adapter->adapter_info.features &
          OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR) == 0) {

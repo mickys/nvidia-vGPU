@@ -787,6 +787,20 @@ $(BUILD)/test_umd_d3d9_caps.exe: tests/test_umd_d3d9_caps.c include/osvgpu/umd_p
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $<
 
+# The UMD probe's saved copy of the adapter record, from its real callback.
+$(BUILD)/test_umd_probe_record.exe: tests/test_umd_probe_record.c src/um/osvgpu_umd_probe.c include/osvgpu/umd_protocol.h
+	mkdir -p $(dir $@)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -o $@ $<
+
+# Direct3D adapter open against both forms of the adapter record. With
+# --kernel it opens any UMD build against the installed miniport.
+$(BUILD)/test_umd_adapter_record.exe: tests/test_umd_adapter_record.c include/osvgpu/umd_protocol.h $(BUILD)/osvgpu-wddm-umd.dll
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -Iinclude \
+	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o $@ $< -ldxgi -ldxguid
+
 $(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu/umd_protocol.h $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
@@ -1198,6 +1212,13 @@ $(BUILD)/test_vulkan_linear_formats.exe: tests/test_vulkan_linear_formats.cpp Ma
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+# The ICD against both forms of the adapter record (24 and 28 bytes).
+$(BUILD)/test_vulkan_adapter_record_fixture.exe: tests/test_vulkan_adapter_record.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
 
 $(BUILD)/test_vulkan_linear_formats_fixture.exe: tests/test_vulkan_linear_formats.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"

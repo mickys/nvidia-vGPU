@@ -72,7 +72,9 @@ int wmain(void)
         args.Type = KMTQAITYPE_UMDRIVERPRIVATE;
         args.pPrivateDriverData = &info;
         args.PrivateDriverDataSize = sizeof(info);
-        if (query(&args) >= 0 && info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC && info.device_id == 0x26b1u)
+        if (query(&args) >= 0 && info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
+            info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
+            osvgpu_umd_adapter_info_check_size(&info) && info.device_id == 0x26b1u)
             state.adapter = adapters[index].hAdapter;
     }
     if (state.adapter != 0) {

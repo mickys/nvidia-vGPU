@@ -4,15 +4,20 @@ from pathlib import Path
 import re
 
 header = Path(__file__).resolve().parents[1] / "include/osvgpu/umd_protocol.h"
-words: dict[int, dict[int, str]] = {16: {}, 20: {}}
+words: dict[int, dict[int, str]] = {16: {}, 20: {}, 24: {}}
 for name, value in re.findall(
-    r"^#define (OSVGPU_UMD_(?:FEATURE2?|ADAPTER)_[A-Z0-9_]+) (0x[0-9a-fA-F]+|[0-9]+)u\b",
+    r"^#define (OSVGPU_UMD_(?:FEATURE[23]?|ADAPTER)_[A-Z0-9_]+) (0x[0-9a-fA-F]+|[0-9]+)u\b",
     header.read_text(),
     re.M,
 ):
     if name.startswith("OSVGPU_UMD_ADAPTER_INFO_"):
         continue
-    offset = 16 if name.startswith("OSVGPU_UMD_FEATURE_") else 20
+    if name.startswith("OSVGPU_UMD_FEATURE_"):
+        offset = 16
+    elif name.startswith("OSVGPU_UMD_FEATURE3_"):
+        offset = 24
+    else:
+        offset = 20
     mask = int(value, 0)  # Assignments are written in hexadecimal and decimal.
     assert 0 < mask <= 0x80000000 and not (mask & (mask - 1)), (name, value)
     assert mask not in words[offset], (offset, value, name, words[offset].get(mask))

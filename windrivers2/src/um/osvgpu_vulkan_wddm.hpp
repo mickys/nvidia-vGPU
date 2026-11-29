@@ -982,7 +982,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         return status;
     if (info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
         info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
-        info.size != sizeof(info) || info.device_id != 0x26b1 ||
+        !osvgpu_umd_adapter_info_check_size(&info) || info.device_id != 0x26b1 ||
         !(info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY))
         return STATUS_NOT_SUPPORTED;
 

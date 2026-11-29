@@ -116,7 +116,8 @@ int rm_open(Rm *rm)
         query.pPrivateDriverData = &info;
         query.PrivateDriverDataSize = sizeof info;
         if (query_adapter(&query) >= 0 && info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
-            info.device_id == 0x26b1u) {
+            info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
+            osvgpu_umd_adapter_info_check_size(&info) && info.device_id == 0x26b1u) {
             g.adapter = open_args.hAdapter;
         } else {
             D3DKMT_CLOSEADAPTER close_args = { open_args.hAdapter };

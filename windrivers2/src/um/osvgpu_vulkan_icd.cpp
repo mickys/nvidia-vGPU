@@ -3933,8 +3933,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
     const NTSTATUS close_status = calls.close_adapter(&close);
     if (close_status != STATUS_SUCCESS) return 0;
     if (status != STATUS_SUCCESS || info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
-        info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION || info.size != sizeof(info) ||
-        info.device_id != 0x26b1)
+        info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
+        !osvgpu_umd_adapter_info_check_size(&info) || info.device_id != 0x26b1)
         return 0;
     VkQueueFlags flags = 0;
     if ((info.reserved & required_features2) == required_features2 &&

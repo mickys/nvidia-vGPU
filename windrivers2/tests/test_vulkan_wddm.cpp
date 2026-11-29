@@ -12902,7 +12902,8 @@ int main()
             std::strcmp(pitch_value, "1") == 0));
         const bool pitch128 = std::strcmp(pitch_value, "1") == 0;
         // Assert the actual byte-20 wire assignment independently of the macros.
-        static_assert(sizeof(adapter_info) == 24 && offsetof(osvgpu_umd_adapter_info, reserved) == 20);
+        static_assert(sizeof(adapter_info) == 28 && offsetof(osvgpu_umd_adapter_info, reserved) == 20 &&
+            offsetof(osvgpu_umd_adapter_info, features3) == 24);
         assert((adapter_info.reserved & 0x23u) ==
             (pitch128 ? 1u : 0u) + (enabled ? 2u : 0u) + (grid_bit ? 0x20u : 0u));
         assert(!!(adapter_info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY) == pitch128);

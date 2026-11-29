@@ -281,7 +281,8 @@ static bool confirm_adapter(LUID luid, const locked_file &miniport)
                  static_cast<ULONG>(status), static_cast<ULONG>(closed),
                  static_cast<ULONG>(info.features));
     return status == 0 && closed == 0 && info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
-           info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION && info.size == sizeof(info) &&
+           info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
+           osvgpu_umd_adapter_info_check_size(&info) &&
            info.device_id == 0x26b1 && (info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY);
 }
 #else

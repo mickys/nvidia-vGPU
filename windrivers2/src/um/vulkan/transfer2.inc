@@ -23,7 +23,8 @@ static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t b
     const D3DKMT_CLOSEADAPTER close{adapter.hAdapter};
     if (calls.close_adapter(&close) != STATUS_SUCCESS) return false;
     return status == STATUS_SUCCESS && info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
-        info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION && info.size == sizeof(info) &&
+        info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
+        osvgpu_umd_adapter_info_check_size(&info) &&
         info.device_id == 0x26b1 &&
         (info.reserved & bits) == bits;
 }

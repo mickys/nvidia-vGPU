@@ -112,7 +112,8 @@ static HRESULT APIENTRY query_adapter_info_cb(
     LONG status;
 
     if (query == NULL || query->private_data == NULL ||
-        query->private_data_size != sizeof(osvgpu_umd_adapter_info))
+        (query->private_data_size != OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES &&
+         query->private_data_size != sizeof(osvgpu_umd_adapter_info)))
         return E_INVALIDARG;
     args.adapter = (ULONG)(ULONG_PTR)adapter_handle;
     args.type = 0; /* DXGKQAITYPE_UMDRIVERPRIVATE */
@@ -126,8 +127,21 @@ static HRESULT APIENTRY query_adapter_info_cb(
              ((osvgpu_umd_adapter_info *)query->private_data)->size,
              ((osvgpu_umd_adapter_info *)query->private_data)->device_id,
              ((osvgpu_umd_adapter_info *)query->private_data)->features);
-    if (status >= 0)
-        memcpy(&g_last_info, query->private_data, sizeof(g_last_info));
+    if (status >= 0) {
+        /* A copy in the full form, kept only if its reply size fits the request
+         * and passes the size check the other readers use. That check clears
+         * features3 for the 24-byte form: the miniport did not write the
+         * caller's buffer past the size its reply reports. The request is 24
+         * or 28 bytes, checked above. */
+        osvgpu_umd_adapter_info reply;
+        memset(&reply, 0, sizeof(reply));
+        memcpy(&reply, query->private_data, query->private_data_size);
+        if (reply.size <= query->private_data_size &&
+            osvgpu_umd_adapter_info_check_size(&reply))
+            g_last_info = reply;
+        else
+            memset(&g_last_info, 0, sizeof(g_last_info));
+    }
     return status >= 0 ? S_OK : (HRESULT)status;
 }
 

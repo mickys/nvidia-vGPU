@@ -281,7 +281,26 @@ typedef struct osvgpu_umd_adapter_info {
     uint32_t device_id;
     uint32_t features;
     uint32_t reserved; /* Second capability word. */
+    uint32_t features3; /* Third capability word. */
 } osvgpu_umd_adapter_info;
+
+/* The record has two forms, both version 1. The base form is the 24 bytes
+ * before features3, with size 24: a miniport built before that field writes
+ * it, and the current miniport returns it to a caller that asks for 24 bytes.
+ * A caller that asks for 28 bytes or more gets the full record, size 28. */
+#define OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES 24u
+
+/* For a reader that queried sizeof(osvgpu_umd_adapter_info) bytes. Returns
+ * nonzero if the record has one of the two sizes. In the base form nothing
+ * wrote features3, so it is set to zero here. */
+static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *info)
+{
+    if (info->size == OSVGPU_UMD_ADAPTER_INFO_BASE_BYTES) {
+        info->features3 = 0u;
+        return 1;
+    }
+    return info->size == sizeof(*info);
+}
 /* Feature word 2: copy pitch uses bit 0, compute store reserves bit 1. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_INDEXED 4u
 #define OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED 8u
@@ -379,10 +398,10 @@ _Static_assert(sizeof(osvgpu_wddm_command) == 56,
 #endif
 
 #if defined(__cplusplus)
-static_assert(sizeof(osvgpu_umd_adapter_info) == 24,
+static_assert(sizeof(osvgpu_umd_adapter_info) == 28,
               "UMD adapter info ABI");
 #else
-_Static_assert(sizeof(osvgpu_umd_adapter_info) == 24,
+_Static_assert(sizeof(osvgpu_umd_adapter_info) == 28,
                "UMD adapter info ABI");
 #endif
 
