@@ -13760,9 +13760,29 @@ static NTSTATUS submit_graphics_draw_packets(VkDevice device, osvgpu_submission 
             scissor[3] = boxes[box].y1;
         }
         if (depth_test) {
-            const uint32_t triangles = packet.draw.state.vertex_count / 3;
             status = ensure_tiled_color(device, image);
             if (status != STATUS_SUCCESS) return status;
+            if (instance.vertex_bytes) {
+                osvgpu_wddm_spirv_depth_instance_draw draw{};
+                draw.draw.draw.depth = {packet.draw, packet.instances,
+                    command->draw_depth_compare, command->draw_depth_write};
+                draw.draw.bias = command->draw_depth_bias;
+                if (command->draw_indices) draw.index = command->draw_index;
+                draw.first_instance = instance.first_instance;
+                draw.vertex_bytes = instance.vertex_bytes;
+                draw.per_instance = instance.per_instance;
+                draw.draw_ids = instance.draw_ids;
+                status = osvgpu_submit_wddm_depth_instance_draw(device->transfer->backend,
+                    transfer_calls(), draw, image->tiled_color->allocation,
+                    pipeline->graphics_storage[0]->allocation,
+                    pipeline->graphics_storage[1]->allocation, command->source->allocation,
+                    depth->storage->allocation, image->storage->allocation,
+                    command->draw_indices ? command->draw_indices->allocation : 0,
+                    uniform ? uniform->bindings : nullptr, uniform ? uniform->allocations : nullptr,
+                    uniform ? uniform->draw_ids : 0);
+                continue;
+            }
+            const uint32_t triangles = packet.draw.state.vertex_count / 3;
             osvgpu_wddm_spirv_depth_draw draw{packet.draw, 1,
                 command->draw_depth_compare, command->draw_depth_write};
             draw.draw.state.vertex_count = 3;

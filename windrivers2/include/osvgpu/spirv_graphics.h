@@ -46,6 +46,7 @@ struct osvgpu_wddm_spirv_draw {
 #define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR 30u
 #define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR_RECT 33u
 #define OSVGPU_WDDM_COMMAND_SPIRV_INSTANCE_DRAW 44u
+#define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW 45u
 #define OSVGPU_SPIRV_LEGACY_WIDTH 32u
 #define OSVGPU_SPIRV_LEGACY_HEIGHT 24u
 #define OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION 1024u
@@ -182,6 +183,15 @@ struct osvgpu_wddm_spirv_depth_bias_draw {
     struct osvgpu_spirv_depth_bias bias;
 };
 
+/* Tiled color, VS, FS, vertices, D16, optional separate indices and
+ * uniforms, optional draw IDs, then the linear color copy. */
+#define OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS 10u
+struct osvgpu_wddm_spirv_depth_instance_draw {
+    struct osvgpu_wddm_spirv_depth_bias_draw draw;
+    struct osvgpu_spirv_index_binding index;
+    uint32_t first_instance, vertex_bytes, per_instance, draw_ids;
+};
+
 /* A full-surface D16 clear with the depth allocation as its sole reference. */
 struct osvgpu_wddm_spirv_depth_clear {
     uint32_t magic, version, size, operation;
@@ -292,6 +302,8 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
         return sizeof(struct osvgpu_wddm_spirv_depth_bias_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_INSTANCE_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_instance_draw);
+    case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW:
+        return sizeof(struct osvgpu_wddm_spirv_depth_instance_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_uniform_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW:

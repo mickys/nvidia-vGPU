@@ -1,5 +1,6 @@
 /* MIT. Native Vulkan loader test for the WDDM SPIR-V graphics profile. */
 #include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,10 +163,15 @@ int main(int argc, char **argv)
     const int ids_reference = !strcmp(mode, "instances-high-reference");
     const int ids_only = ids_high || ids_reference;
     const int instance_zero = !strcmp(mode, "instances-zero-base") || ids_reference;
+    const int depth_instancing = !strncmp(mode, "instances-depth", 15);
+    const int depth_instance_read_only = !strcmp(mode, "instances-depth-read-only");
+    const int depth_indexed_indirect = !strcmp(mode, "instances-depth-indexed-indirect");
     const int instance_indexed = !strcmp(mode, "instances-indexed") ||
-        !strcmp(mode, "instances-indexed-indirect");
+        !strcmp(mode, "instances-indexed-indirect") || depth_indexed_indirect ||
+        !strcmp(mode, "instances-depth-indexed");
     const int instance_indirect = !strcmp(mode, "instances-indirect") ||
-        !strcmp(mode, "instances-indexed-indirect");
+        !strcmp(mode, "instances-indexed-indirect") || depth_indexed_indirect ||
+        !strcmp(mode, "instances-depth-indirect");
     const int instancing = !strncmp(mode, "instances-", 10);
     const uint32_t base_instance = ids_high ? (1u << 27) : instance_zero ? 0 : 1;
     const int indexed16 = instance_indexed || first_instance || (argc == 2 && !strcmp(argv[1], "indexed16"));
@@ -183,7 +189,7 @@ int main(int argc, char **argv)
     const int depth_combined = !strcmp(mode, "depth-combined");
     const int depth_uniform = !strcmp(mode, "depth-uniform");
     const int depth_push = !strcmp(mode, "depth-push");
-    const int depth = depth_push || depth_uniform || depth_far || depth_near_first || depth_far_first || depth_read_only ||
+    const int depth = depth_instancing || depth_push || depth_uniform || depth_far || depth_near_first || depth_far_first || depth_read_only ||
         depth_clear_zero || depth_combined;
     const int multipass = !strcmp(mode, "multipass");
     const int vertex_uniform = !strcmp(mode, "vertex-uniform");
@@ -216,6 +222,10 @@ int main(int argc, char **argv)
     // Keep the query copy beyond the image readback's byte range.
     const VkDeviceSize query_offset = (pixel_bytes + 7u) & ~(VkDeviceSize)7u;
     const VkDeviceSize query_stride = 2 * sizeof(uint64_t);
+    const VkDeviceSize depth_copy_offset = (pixel_bytes + 127u) & ~(VkDeviceSize)127u;
+    const unsigned depth_row_texels = 64;
+    const unsigned depth_copy_rows = height - 1;
+    const VkDeviceSize depth_copy_bytes = depth_copy_rows * depth_row_texels * sizeof(uint16_t);
     const uint64_t query_sentinel = UINT64_C(0xfeedfacecafebeef);
     printf("Target extent %ux%u\n", width, height);
     float vertices[][4] = {
@@ -406,7 +416,8 @@ int main(int argc, char **argv)
     vkGetImageMemoryRequirements(device, image, &image_req);
     VkBuffer buffer;
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = occlusion ? query_offset + 4 * query_stride : pixel_bytes,
+        .size = depth_instancing ? depth_copy_offset + depth_copy_bytes :
+            occlusion ? query_offset + 4 * query_stride : pixel_bytes,
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &buffer));
     vkGetBufferMemoryRequirements(device, buffer, &req);
     const VkDeviceSize buffer_offset = (image_req.size + req.alignment - 1) &
@@ -430,13 +441,21 @@ int main(int argc, char **argv)
     VkImageView depth_view = VK_NULL_HANDLE;
     VkDeviceMemory depth_memory = VK_NULL_HANDLE;
     if (depth) {
-        const VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        const VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            (depth_instancing ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
         CHECK(limits->framebufferDepthSampleCounts == VK_SAMPLE_COUNT_1_BIT);
         vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &format_info);
-        /* The driver may also report the D16 clear path, TRANSFER_DST. */
-        CHECK((format_info.optimalTilingFeatures & ~(VkFormatFeatureFlags)
-                VK_FORMAT_FEATURE_TRANSFER_DST_BIT) ==
-                VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT &&
+        /* The D16 clear path adds TRANSFER_DST and the readback path TRANSFER_SRC.
+         * Depth instancing copies the image out, so it needs both. No other
+         * optimal-tiling feature may be reported. */
+        const VkFormatFeatureFlags depth_features = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            (depth_instancing ? VK_FORMAT_FEATURE_TRANSFER_SRC_BIT : 0);
+        printf("D16 optimal features=0x%x required=0x%x\n", format_info.optimalTilingFeatures, depth_features);
+        CHECK((format_info.optimalTilingFeatures & depth_features) == depth_features &&
+            !(format_info.optimalTilingFeatures & ~(VkFormatFeatureFlags)(
+                VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) &&
             !format_info.linearTilingFeatures && !format_info.bufferFeatures);
         VK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_D16_UNORM,
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, depth_usage, 0, &image_info));
@@ -464,6 +483,8 @@ int main(int argc, char **argv)
     }
     void *mapped;
     VK(vkMapMemory(device, shared_memory, buffer_offset, VK_WHOLE_SIZE, 0, &mapped));
+    if (depth_instancing)
+        memset((unsigned char *)mapped + depth_copy_offset, 0xa5, (size_t)depth_copy_bytes);
     uint64_t *copied_queries = NULL;
     if (occlusion) {
         copied_queries = (uint64_t *)((unsigned char *)mapped + query_offset);
@@ -489,7 +510,8 @@ int main(int argc, char **argv)
     const VkDeviceSize vertex_bytes = req.size;
     memset(vertex_data, 0xa5, (size_t)vertex_bytes);
     const float instance_data[][4] = {{0.60f, 0.75f, 0.50f, 1},
-        {-0.08f, 0.50f, 0.25f, 1}, {0.16f, 0.25f, 0.75f, 1}};
+        {depth_instancing ? 0 : -0.08f, 0.50f, 0.25f, 1},
+        {depth_instancing ? 0 : 0.16f, 0.25f, 0.75f, 1}};
     if (ids_only) {
         for (unsigned i = 1; i <= 3; ++i)
             memcpy((float *)vertex_data + 4 * i, instance_data[0], sizeof(instance_data[0]));
@@ -653,7 +675,7 @@ int main(int argc, char **argv)
                 .pBufferInfo = &descriptor}, 0, NULL);
         }
     }
-    VkShaderModule vs = shader(device, ids_high ? "instance-vertex-high.spv" :
+    VkShaderModule vs = shader(device, depth_instancing ? "instance-depth-vertex.spv" : ids_high ? "instance-vertex-high.spv" :
         instancing ? "instance-vertex.spv" : (dual_push || mixed_push) ? "push-constant-vertex.spv" :
         vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
     VkShaderModule fs = shader(device, depth_uniform || mixed_push ? "uniform-combine.spv" :
@@ -705,7 +727,7 @@ int main(int argc, char **argv)
             .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT},
         .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-            .depthTestEnable = depth, .depthWriteEnable = depth && !depth_read_only,
+            .depthTestEnable = depth, .depthWriteEnable = depth && !depth_read_only && !depth_instance_read_only,
             .depthCompareOp = VK_COMPARE_OP_LESS},
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
@@ -793,7 +815,8 @@ int main(int argc, char **argv)
     }
     vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = pass, .framebuffer = framebuffer,
-        .renderArea = depth ? (VkRect2D){{1,1},{width-2,height-3}} : (VkRect2D){{0,0},{width,height}},
+        .renderArea = depth_instancing ? (VkRect2D){{0,0},{width,depth_copy_rows}} :
+            depth ? (VkRect2D){{1,1},{width-2,height-3}} : (VkRect2D){{0,0},{width,height}},
         .clearValueCount = depth ? 2 : 1, .pClearValues = (VkClearValue[]){
             {.color.float32 = {1,0,1,1}}, {.depthStencil = {depth_clear_zero || depth_read_only ? 0.0f : 1.0f, 0}}}},
         VK_SUBPASS_CONTENTS_INLINE);
@@ -938,6 +961,27 @@ int main(int argc, char **argv)
     vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
         &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .imageExtent = {width, height, 1}});
+    if (depth_instancing) {
+        const VkImageMemoryBarrier depth_to_copy = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = depth_image,
+            .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, NULL, 0, NULL, 1, &depth_to_copy);
+        vkCmdCopyImageToBuffer(cmd, depth_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
+            &(VkBufferImageCopy){.bufferOffset = depth_copy_offset,
+                .bufferRowLength = depth_row_texels,
+                .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+                .imageExtent = {width, depth_copy_rows, 1}});
+    }
     if (occlusion) {
         const VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
         vkCmdCopyQueryPoolResults(cmd, occlusion_pool, 0, 3, buffer, query_offset,
@@ -991,6 +1035,42 @@ int main(int argc, char **argv)
             CHECK(copied[6] == query_sentinel);
             vkDestroyQueryPool(device, occlusion_pool, NULL);
             puts("PASS exact occlusion counts and availability");
+        } else if (depth_instancing) {
+            const unsigned char near_color[4] = {64,127,64,255};
+            const unsigned char far_color[4] = {127,64,191,255};
+            const unsigned char background[4] = {255,0,255,255};
+            const unsigned char *bytes = mapped;
+            unsigned coverage = 0, mismatches = 0;
+            for (unsigned row = 0; row < depth_copy_rows; ++row) {
+                for (unsigned col = 0; col < depth_row_texels; ++col) {
+                    uint16_t actual;
+                    memcpy(&actual, bytes + depth_copy_offset +
+                        (row * depth_row_texels + col) * sizeof(actual), sizeof(actual));
+                    if (col >= width) {
+                        CHECK(actual == 0xa5a5);
+                        continue;
+                    }
+                    const double x = col + 0.5, y = row + 0.5;
+                    const int inside = y >= 8.2 && y < 13.8 &&
+                        fabs(x - 14.0) < 3.0 * (13.8 - y) / 5.6;
+                    coverage += inside;
+                    const unsigned char *actual_color = bytes + 4 * (row * width + col);
+                    const unsigned char *expected = inside ?
+                        (depth_instance_read_only ? far_color : near_color) : background;
+                    const uint16_t want = inside && !depth_instance_read_only ? 0 : UINT16_MAX;
+                    if (actual != want || !pixel_matches(actual_color, expected, inside)) {
+                        if (mismatches < 6)
+                            printf("Depth mismatch (%u,%u) z=%u expected=%u RGBA=%u,%u,%u,%u\n",
+                                col, row, actual, want, actual_color[0], actual_color[1],
+                                actual_color[2], actual_color[3]);
+                        ++mismatches;
+                    }
+                }
+            }
+            printf("D16 instance scene %s coverage=%u pairs=%u mismatches=%u writes=%d\n",
+                mode, coverage, width * depth_copy_rows, mismatches, !depth_instance_read_only);
+            CHECK(coverage && !mismatches);
+            printf("PASS %s exact D16 and color readback\n", mode);
         } else if (instancing) {
             const unsigned char background[4] = {255,0,255,255};
             const unsigned char colors[][4] = {

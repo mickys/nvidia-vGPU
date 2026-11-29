@@ -4108,7 +4108,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                 OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
                 OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW |
                 OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_UNIFORM_DRAW |
-                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS | OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING;
+                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS | OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING |
+                OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING;
             /* The D16 readback packet, in the builds that accept it. The
              * upload bit stays reserved. */
             if (OSVGPU_INTERNAL_D16_READBACK)
@@ -9071,12 +9072,13 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     union {
         struct osvgpu_wddm_spirv_output_draw output;
         struct osvgpu_wddm_spirv_instance_draw instance;
+        struct osvgpu_wddm_spirv_depth_instance_draw depth_instance;
     } packet;
     uint32_t header[4];
     UINT bytes = args->CommandLength;
     UINT refs = args->AllocationListSize;
     ULONGLONG report_va = 0;
-    struct osvgpu_draw_allocation views[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
+    struct osvgpu_draw_allocation views[OSVGPU_SPIRV_DEPTH_INSTANCE_MAX_REFS];
     uint64_t write_mask = 0;
     size_t words = 0;
     const size_t capacity = OSVGPU_C997_BACKED_DRAW_MAX_DWORDS +
@@ -9185,7 +9187,8 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
             osvgpu_wddm_adapter *adapter = context->device->adapter;
             if (packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW ||
                 packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_UNIFORM_DRAW ||
-                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW) {
+                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW ||
+                packet.output.draw.draw.work.pass.draw.operation == OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_INSTANCE_DRAW) {
                 status = osvgpu_wddm_setup_twod(adapter);
             } else {
                 ExAcquireFastMutex(&adapter->escape_mutex);

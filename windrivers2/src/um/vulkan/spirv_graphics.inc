@@ -1102,7 +1102,11 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
             fragment.preserve_channels |= 15u & ~raster.output.blend.write_mask;
             raster.uses_output = raster.output.polygon_mode || raster.output.blend.enable;
         }
-        if (indices || raster.uses_packet || raster.uses_output || instance_packet) {
+        const bool depth_instancing = instance_packet &&
+            buffer->owner->transfer->backend.spirv_depth_instancing;
+        if ((instance_packet && !depth_instancing) ||
+            (indices && (!depth_instancing || indices == buffer->graphics_vertices)) ||
+            raster.uses_packet || raster.uses_output) {
             buffer->bad_command = true;
             return nullptr;
         }

@@ -1,0 +1,51 @@
+; Overlapping instances have distinct depth and color. Instance 1 writes Z=0.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "copyPosition" %in %vi %ii %pos %varying
+OpDecorate %in Location 0
+OpDecorate %vi BuiltIn VertexIndex
+OpDecorate %ii BuiltIn InstanceIndex
+OpDecorate %pos BuiltIn Position
+OpDecorate %varying Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%pin = OpTypePointer Input %vec
+%pi = OpTypePointer Input %int
+%pout = OpTypePointer Output %vec
+%in = OpVariable %pin Input
+%vi = OpVariable %pi Input
+%ii = OpVariable %pi Input
+%pos = OpVariable %pout Output
+%varying = OpVariable %pout Output
+%one = OpConstant %float 1
+%two = OpConstant %float 2
+%quarter = OpConstant %float 0.25
+%rise = OpConstant %float 0.35
+%fall = OpConstant %float 0.70
+%main = OpFunction %void None %fn
+%label = OpLabel
+%vertex = OpLoad %int %vi
+%instance = OpLoad %int %ii
+%attr = OpLoad %vec %in
+%dx = OpCompositeExtract %float %attr 0
+%green = OpCompositeExtract %float %attr 1
+%blue = OpCompositeExtract %float %attr 2
+%v = OpConvertSToF %float %vertex
+%i = OpConvertSToF %float %instance
+%u = OpFSub %float %v %two
+%vertex_x = OpFMul %float %u %quarter
+%square = OpFMul %float %u %u
+%down = OpFMul %float %square %fall
+%y = OpFSub %float %rise %down
+%x = OpFAdd %float %dx %vertex_x
+%red = OpFMul %float %i %quarter
+%z = OpFSub %float %red %quarter
+%position = OpCompositeConstruct %vec %x %y %z %one
+%color = OpCompositeConstruct %vec %red %green %blue %one
+OpStore %pos %position
+OpStore %varying %color
+OpReturn
+OpFunctionEnd
