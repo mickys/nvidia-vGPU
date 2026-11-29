@@ -1,3 +1,7 @@
+## Vulkan · 4x RGBA8 colour MSAA resolve on the signed trial driver (c01)
+
+Code commit `efc7dc7f`. Behind the default-off switch OSVGPU_INTERNAL_RGBA8_MSAA4, the miniport renders 4x RGBA8 colour attachments (third-word bit 5) and resolves them, and the ICD reports framebufferColorSampleCounts 0x5 and implements vkCmdResolveImage and vkCmdResolveImage2KHR for a 4x optimal source and a 1x linear destination. The review held the rows for three limit gates and a signed rerun; the graphics fixer added the gates and its signed trial 14041 passed the installed and direct modes. The two resolve rows rise from blocked and framebufferColorSampleCounts from unassessed to native pass, on the trial driver only. See evidence.html#vulkan-rgba8-msaa4-resolve-native-efc7dc7f.
+
 ## Vulkan · 4x D16 depth reporting and creation on the signed trial driver
 
 Code commit `c40345f2`. Behind the default-off switch OSVGPU_INTERNAL_D16_MSAA4, the miniport accepts 4x D16 depth images (third-word bit 1) with a SAMPLE_ZERO resolve on readback, and the ICD reports framebufferDepthSampleCounts 0x5 and the 4x D16 optimal tuple. Independent review approved native passes on signed trial 17013 for the reporting and creation rows; the graphics fixer's signed trial 14041 on the main-based tree passed the D16 MSAA runner and all 19 draw-chain scenes. framebufferDepthSampleCounts rises from unassessed to native pass on the trial driver; three already-native rows record the 4x D16 scope. See evidence.html#vulkan-d16-msaa4-native-c40345f2.
