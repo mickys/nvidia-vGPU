@@ -298,6 +298,53 @@ static bool valid_reference2(const VkAttachmentReference2 &reference,
     return false;
 }
 
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+static VkResult read_d16_subpass_resolve(const VkDevice_T *device,
+    const VkRenderPassCreateInfo2 *info, const VkSubpassDescription2 &subpass,
+    osvgpu_subpass_depth_resolve &out)
+{
+    const VkSubpassDescriptionDepthStencilResolve *resolve = nullptr;
+    const VkResult result = walk_create_info_chain(subpass.pNext, [&](const VkBaseInStructure &node) {
+        if (node.sType != VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE)
+            return VK_SUCCESS;
+        if (resolve) return VK_ERROR_VALIDATION_FAILED;
+        resolve = reinterpret_cast<const VkSubpassDescriptionDepthStencilResolve *>(&node);
+        return VK_SUCCESS;
+    });
+    if (result != VK_SUCCESS || !resolve) return result;
+    const auto *destination = resolve->pDepthStencilResolveAttachment;
+    if (!destination || destination->attachment == VK_ATTACHMENT_UNUSED) return VK_SUCCESS;
+#ifdef OSVGPU_RECORDING_FIXTURE
+    const bool enabled = device->api_version >= VK_API_VERSION_1_2 ||
+        (device->profile_extensions & OSVGPU_EXT_DEPTH_STENCIL_RESOLVE);
+#else
+    const bool enabled = device->depth_stencil_resolve_enabled;
+#endif
+    if (!enabled || !device->transfer || !device->transfer->backend.rgba8_msaa4)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const auto *source = subpass.pDepthStencilAttachment;
+    if (!source || source->attachment >= info->attachmentCount ||
+        destination->attachment == source->attachment ||
+        !valid_reference2(*destination, info, osvgpu_reference_role::depth_stencil))
+        return VK_ERROR_VALIDATION_FAILED;
+    const auto &src = info->pAttachments[source->attachment];
+    const auto &dst = info->pAttachments[destination->attachment];
+    const bool packed = src.format == VK_FORMAT_D24_UNORM_S8_UINT;
+    if (src.format != dst.format ||
+        (packed ? (!device->transfer->backend.d24s8 ||
+            resolve->stencilResolveMode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) :
+            src.format != VK_FORMAT_D16_UNORM) ||
+        src.samples != VK_SAMPLE_COUNT_4_BIT || dst.samples != VK_SAMPLE_COUNT_1_BIT ||
+        resolve->depthResolveMode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT ||
+        !d16_render_layout(const_cast<VkDevice_T *>(device), destination->layout) ||
+        d16_depth_read_only(destination->layout))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    out.mode = resolve->depthResolveMode;
+    out.destination = {destination->attachment, destination->layout};
+    return VK_SUCCESS;
+}
+#endif
+
 // Repeated uses of one attachment in a subpass share a layout, and a preserved
 // attachment has no other use.
 static bool consistent_subpass_uses2(const VkSubpassDescription2 &subpass)
@@ -420,6 +467,9 @@ static VkResult validate_render_pass_info2(const VkDevice_T *device,
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2)
     bytes += info->subpassCount * sizeof(uint32_t) + info->dependencyCount * sizeof(int32_t);
 #endif
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    bytes += info->subpassCount * sizeof(osvgpu_subpass_depth_resolve);
+#endif
     const VkAllocationCallbacks effective =
         effective_pipeline_cache_allocator(device, allocator);
     void *scratch = effective.pfnAllocation
@@ -512,8 +562,20 @@ static VkResult validate_render_pass_info2(const VkDevice_T *device,
             break;
         }
 #endif
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    auto *depth_resolves = reinterpret_cast<osvgpu_subpass_depth_resolve *>(
+        take(info->subpassCount * sizeof(osvgpu_subpass_depth_resolve)));
+    VkResult result = VK_SUCCESS;
+    for (uint32_t i = 0; i < info->subpassCount && result == VK_SUCCESS; ++i) {
+        depth_resolves[i] = {};
+        result = read_d16_subpass_resolve(device, info, info->pSubpasses[i], depth_resolves[i]);
+    }
+    if (result == VK_SUCCESS)
+        result = create_render_pass_object(device, &converted, aspects, allocator, out, depth_resolves);
+#else
     const VkResult result = create_render_pass_object(device, &converted, aspects,
         allocator, out);
+#endif
     if (effective.pfnFree) effective.pfnFree(effective.pUserData, scratch);
     else std::free(scratch);
     return result;

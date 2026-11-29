@@ -420,6 +420,9 @@ static bool with_maintenance1; // make_device also enables VK_KHR_maintenance1.
 static VkResult make_device(bool extension, int feature
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
     , bool multiview = false, bool maintenance2 = false, bool renderpass2 = false
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    , bool depth_resolve = false
+#endif
 #endif
 )
 {
@@ -496,6 +499,18 @@ static VkResult make_device(bool extension, int feature
             NEED(advertised(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_SPEC_VERSION));
     }
     if (renderpass2) names[name_count++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    if (depth_resolve) {
+        uint32_t count = 0;
+        NEED(p_vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr) == VK_SUCCESS);
+        std::vector<VkExtensionProperties> entries(count);
+        NEED(p_vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, entries.data()) == VK_SUCCESS);
+        NEED(std::any_of(entries.begin(), entries.end(), [](const auto &item) {
+            return !std::strcmp(item.extensionName, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+        }));
+        names[name_count++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
+    }
+#endif
 #endif
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue_info;
@@ -3423,8 +3438,210 @@ static void d24s8_native(bool multisample = false)
 #endif
 
 #ifndef OSVGPU_OUTPUT_STATE_TEST
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && !defined(OSVGPU_WDDM_FIXTURE)
+static int test_public_depth_resolve(const char *loader, bool stencil)
+{
+    current_case = stencil ? "render-pass-2-d24s8-sample-zero" : "render-pass-2-d16-sample-zero";
+    const VkFormat depth_format = stencil ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D16_UNORM;
+    const VkImageAspectFlags depth_aspects = VK_IMAGE_ASPECT_DEPTH_BIT |
+        (stencil ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT) : 0u);
+    create_instance(loader, nullptr);
+    NEED(make_device(false, -1, true, true, true, true) == VK_SUCCESS);
+    load_device_functions();
+    const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
+        gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    const auto format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    NEED(properties2 && format_properties);
+    VkPhysicalDeviceDepthStencilResolveProperties resolve_properties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &resolve_properties};
+    properties2(physical, &properties);
+    NEED(resolve_properties.supportedDepthResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+    NEED(resolve_properties.supportedStencilResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+    const auto &limits = properties.properties.limits;
+    NEED(!stencil || (limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT));
+    NEED((limits.framebufferDepthSampleCounts & limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) &&
+        limits.maxFramebufferWidth >= extent && limits.maxFramebufferHeight >= extent &&
+        limits.maxFramebufferLayers >= 1 && limits.maxColorAttachments >= 1 &&
+        limits.maxViewportDimensions[0] >= extent && limits.maxViewportDimensions[1] >= extent);
+
+    create_resources();
+    VkImage targets[3]{};
+    VkDeviceMemory memory[3]{};
+    VkImageView views[3]{};
+    const VkAttachmentReference2 refs[] = {
+        {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 0,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT},
+        {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 1,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depth_aspects},
+        {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 2,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depth_aspects}};
+    VkAttachmentDescription2 attachments[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
+        VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image_info.imageType = VK_IMAGE_TYPE_2D;
+        image_info.format = i ? depth_format : VK_FORMAT_R8G8B8A8_UNORM;
+        image_info.extent = {extent, extent, 1};
+        image_info.mipLevels = image_info.arrayLayers = 1;
+        image_info.samples = i == 2 ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT;
+        image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image_info.usage = i ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (i == 2) image_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkImageFormatProperties format{};
+        NEED(format_properties(physical, image_info.format, image_info.imageType, image_info.tiling,
+            image_info.usage, 0, &format) == VK_SUCCESS);
+        NEED((format.sampleCounts & image_info.samples) && format.maxArrayLayers >= 1 &&
+            format.maxMipLevels >= 1 && format.maxExtent.width >= extent && format.maxExtent.height >= extent);
+        NEED(p_vkCreateImage(device, &image_info, nullptr, &targets[i]) == VK_SUCCESS);
+        VkMemoryRequirements requirements{};
+        p_vkGetImageMemoryRequirements(device, targets[i], &requirements);
+        NEED(requirements.size <= format.maxResourceSize);
+        memory[i] = allocate(requirements);
+        NEED(p_vkBindImageMemory(device, targets[i], memory[i], 0) == VK_SUCCESS);
+        VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view_info.image = targets[i];
+        view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format = image_info.format;
+        view_info.subresourceRange = {refs[i].aspectMask, 0, 1, 0, 1};
+        NEED(p_vkCreateImageView(device, &view_info, nullptr, &views[i]) == VK_SUCCESS);
+        attachments[i] = {VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2, nullptr, 0,
+            image_info.format, image_info.samples, i < 2 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            i == 2 ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            i == 1 && stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            i == 2 && stencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_UNDEFINED, i == 2 ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : refs[i].layout};
+    }
+
+    const VkSubpassDescriptionDepthStencilResolve resolve{
+        VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE, nullptr,
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, stencil ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE, &refs[2]};
+    VkSubpassDescription2 subpass{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, &resolve};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = refs;
+    subpass.pDepthStencilAttachment = &refs[1];
+    const VkSubpassDependency2 dependency{VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, nullptr,
+        0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0, 0};
+    VkRenderPassCreateInfo2 pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+    pass_info.attachmentCount = 3;
+    pass_info.pAttachments = attachments;
+    pass_info.subpassCount = 1;
+    pass_info.pSubpasses = &subpass;
+    pass_info.dependencyCount = 1;
+    pass_info.pDependencies = &dependency;
+    PFN_vkCreateRenderPass2KHR create2;
+    PFN_vkCmdBeginRenderPass2KHR begin2;
+    PFN_vkCmdEndRenderPass2KHR end2;
+    load_one(create2, "vkCreateRenderPass2KHR");
+    load_one(begin2, "vkCmdBeginRenderPass2KHR");
+    load_one(end2, "vkCmdEndRenderPass2KHR");
+    const auto original_pass = pass;
+    NEED(create2(device, &pass_info, nullptr, &pass) == VK_SUCCESS);
+    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        nullptr, 0, pass, 3, views, extent, extent, 1};
+    VkFramebuffer resolved_framebuffer{};
+    NEED(p_vkCreateFramebuffer(device, &framebuffer_info, nullptr, &resolved_framebuffer) == VK_SUCCESS);
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+    depth.stencilTestEnable = stencil;
+    depth.front = depth.back = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+        VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 0x95};
+    pipeline_state state{};
+    state.depth_stencil = &depth;
+    state.samples = VK_SAMPLE_COUNT_4_BIT;
+    VkPipeline pipeline{};
+    NEED(make_pipeline(state, pipeline) == VK_SUCCESS);
+    const VkCommandBufferBeginInfo commands{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    NEED(p_vkBeginCommandBuffer(command, &commands) == VK_SUCCESS);
+    VkClearValue clears[2]{};
+    clears[1].depthStencil = {1, 0x3c};
+    const VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+        pass, resolved_framebuffer, full_scissor, 2, clears};
+    const VkSubpassBeginInfo start{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE};
+    const VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+    begin2(command, &begin, &start);
+    bind(pipeline);
+    vertices_at(at_pair);
+    draw(3);
+    end2(command, &end);
+    VkBufferImageCopy copies[2]{};
+    auto &copy = copies[0];
+    copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    copy.imageExtent = {extent, extent, 1};
+    VkDeviceMemory resolve_memory{};
+    constexpr VkDeviceSize stencil_offset = extent * extent * sizeof(uint32_t);
+    VkBuffer resolve_buffer = readback;
+    if (stencil) {
+        resolve_buffer = make_buffer(stencil_offset + extent * extent, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            resolve_memory);
+        copies[1] = copy;
+        copies[1].bufferOffset = stencil_offset;
+        copies[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    p_vkCmdCopyImageToBuffer(command, targets[2], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, resolve_buffer,
+        stencil ? 2 : 1, copies);
+    const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &host, 0, nullptr, 0, nullptr);
+    NEED(p_vkEndCommandBuffer(command) == VK_SUCCESS);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command;
+    NEED(p_vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    NEED(p_vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    constexpr uint32_t covered_pixel = 16 * extent + 9;
+    constexpr uint32_t clear_pixel = 16 * extent + 41;
+    if (stencil) {
+        void *mapped;
+        NEED(p_vkMapMemory(device, resolve_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+        const auto *z = static_cast<const uint32_t *>(mapped);
+        const auto *s = static_cast<const uint8_t *>(mapped) + stencil_offset;
+        CHECK(z[covered_pixel] == 0x800000 || z[covered_pixel] == 0x7fffff);
+        CHECK(z[clear_pixel] == 0xffffff);
+        CHECK(s[covered_pixel] == 0x95);
+        CHECK(s[clear_pixel] == 0x3c);
+        std::printf("D24S8 Vulkan SAMPLE_ZERO drawn=%06x/%02x clear=%06x/%02x\n",
+            z[covered_pixel], s[covered_pixel], z[clear_pixel], s[clear_pixel]);
+        p_vkUnmapMemory(device, resolve_memory);
+        p_vkDestroyBuffer(device, resolve_buffer, nullptr);
+        p_vkFreeMemory(device, resolve_memory, nullptr);
+    } else {
+        uint16_t covered{}, untouched{};
+        std::memcpy(&covered, pixels + covered_pixel * 2, sizeof(covered));
+        std::memcpy(&untouched, pixels + clear_pixel * 2, sizeof(untouched));
+        CHECK(covered == 32768 || covered == 32767);
+        CHECK(untouched == 65535);
+        std::printf("D16 Vulkan SAMPLE_ZERO drawn=%u clear=%u\n", covered, untouched);
+    }
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    p_vkDestroyFramebuffer(device, resolved_framebuffer, nullptr);
+    p_vkDestroyRenderPass(device, pass, nullptr);
+    pass = original_pass;
+    for (unsigned i = 0; i < 3; ++i) {
+        p_vkDestroyImageView(device, views[i], nullptr);
+        p_vkDestroyImage(device, targets[i], nullptr);
+        p_vkFreeMemory(device, memory[i], nullptr);
+    }
+    destroy_resources();
+    p_vkDestroyDevice(device, nullptr);
+    p_vkDestroyInstance(instance, nullptr);
+    return failures ? 1 : 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && !defined(OSVGPU_WDDM_FIXTURE)
+    if (argc == 3 && !std::strcmp(argv[1], "depth-stencil-resolve"))
+        return test_public_depth_resolve(argv[2], false);
+    if (argc == 3 && !std::strcmp(argv[1], "stencil-resolve"))
+        return test_public_depth_resolve(argv[2], true);
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
 #ifdef OSVGPU_WDDM_FIXTURE

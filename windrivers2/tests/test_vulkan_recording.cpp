@@ -1151,16 +1151,18 @@ static Buffer make_buffer(World &w, VkBufferUsageFlags usage)
     return item;
 }
 
-static Image make_image(World &w, VkImageUsageFlags usage)
+static Image make_image(World &w, VkImageUsageFlags usage,
+    VkFormat format = VK_FORMAT_R8_UNORM,
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, VkImageTiling tiling = VK_IMAGE_TILING_LINEAR)
 {
     Image item{};
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = VK_FORMAT_R8_UNORM;
+    info.format = format;
     info.extent = {image_extent, image_extent, 1};
     info.mipLevels = info.arrayLayers = 1;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.tiling = VK_IMAGE_TILING_LINEAR;
+    info.samples = samples;
+    info.tiling = tiling;
     info.usage = usage;
     CHECK(w.vk.vkCreateImage(w.api.device, &info, nullptr, &item.handle) == VK_SUCCESS);
     VkMemoryRequirements requirements{};
@@ -1172,15 +1174,16 @@ static Image make_image(World &w, VkImageUsageFlags usage)
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view.image = item.handle;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view.format = VK_FORMAT_R8_UNORM;
-    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    view.format = format;
+    view.subresourceRange = {format == VK_FORMAT_D16_UNORM ?
+        VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     // Views need a usage the image was created with; the no_color control has
     // SAMPLED only.
     CHECK(w.vk.vkCreateImageView(w.api.device, &view, nullptr, &item.view) == VK_SUCCESS);
     return item;
 }
 
-static void make_world(World &w, VkDevice device)
+static void make_world_pool(World &w, VkDevice device)
 {
     w.api.device = device;
     unsigned missing = 0;
@@ -1201,6 +1204,11 @@ static void make_world(World &w, VkDevice device)
     allocate.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
     CHECK(w.vk.vkAllocateCommandBuffers(w.api.device, &allocate, &w.secondary) ==
         VK_SUCCESS);
+}
+
+static void make_world(World &w, VkDevice device)
+{
+    make_world_pool(w, device);
     w.vertex_a = make_buffer(w, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     w.vertex_b = make_buffer(w, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     w.index = make_buffer(w, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -5946,10 +5954,103 @@ static void test_msaa_color_capabilities()
     std::puts("PASS (fixture) color 4x is gated on both miniport bits; clear and subpass resolve record");
 }
 
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2)
+static void test_d16_resolve_graphics_recording()
+{
+    fixture::spirv_render_pass = true;
+    fixture::spirv_capabilities = OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
+        OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
+        OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_DRAW | OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_CLEAR_RECT |
+        OSVGPU_UMD_FEATURE2_D16_READBACK;
+    fixture::resolve_capabilities = OSVGPU_UMD_FEATURE3_D16_MSAA4 | OSVGPU_UMD_FEATURE3_RGBA8_MSAA4;
+    World w;
+    make_instance(w.api, VK_API_VERSION_1_4, true);
+    const VkPhysicalDeviceDynamicRenderingFeatures feature{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, nullptr, VK_TRUE};
+    const auto device = make_device(w.api, &feature, 0, nullptr);
+    const long initial = fixture::live_allocations;
+    make_world_pool(w, device);
+    Image targets[] = {
+        make_image(w, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_TILING_OPTIMAL),
+        make_image(w, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_FORMAT_D16_UNORM,
+            VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_TILING_OPTIMAL),
+        make_image(w, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_FORMAT_D16_UNORM,
+            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL)};
+    const VkAttachmentReference2 refs[] = {
+        {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 0,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT},
+        {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 1,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT},
+        {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 2,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT}};
+    VkAttachmentDescription2 attachments[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
+        attachments[i] = {VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2, nullptr, 0,
+            i ? VK_FORMAT_D16_UNORM : VK_FORMAT_R8G8B8A8_UNORM,
+            i == 2 ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT,
+            i == 2 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
+            i == 2 ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_UNDEFINED, refs[i].layout};
+    }
+    const VkSubpassDescriptionDepthStencilResolve resolve{
+        VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE, nullptr,
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, VK_RESOLVE_MODE_NONE, &refs[2]};
+    VkSubpassDescription2 subpass{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, &resolve};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = refs;
+    subpass.pDepthStencilAttachment = &refs[1];
+    VkRenderPassCreateInfo2 description{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+    description.attachmentCount = 3;
+    description.pAttachments = attachments;
+    description.subpassCount = 1;
+    description.pSubpasses = &subpass;
+    DEVICE_PROC(w.api, vkCreateRenderPass2);
+    DEVICE_PROC(w.api, vkCmdBeginRenderPass2);
+    DEVICE_PROC(w.api, vkCmdEndRenderPass2);
+    VkRenderPass pass{};
+    CHECK(vkCreateRenderPass2(device, &description, nullptr, &pass) == VK_SUCCESS);
+    const VkImageView views[] = {targets[0].view, targets[1].view, targets[2].view};
+    const VkFramebufferCreateInfo framebuffer_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        nullptr, 0, pass, 3, views, image_extent, image_extent, 1};
+    VkFramebuffer framebuffer{};
+    CHECK(w.vk.vkCreateFramebuffer(device, &framebuffer_info, nullptr, &framebuffer) == VK_SUCCESS);
+    VkClearValue clear[2]{};
+    clear[1].depthStencil.depth = 1;
+    const VkRenderPassBeginInfo begin_info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+        pass, framebuffer, {{0, 0}, {image_extent, image_extent}}, 2, clear};
+    const VkSubpassBeginInfo start{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE};
+    const VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+    begin(w, w.primary);
+    vkCmdBeginRenderPass2(w.primary, &begin_info, &start);
+    CHECK(!osvgpu_vulkan_fixture_recording_rejected(w.primary));
+    CHECK(osvgpu_vulkan_fixture_recorded_command_count(w.primary) == 4);
+    vkCmdEndRenderPass2(w.primary, &end);
+    CHECK(!osvgpu_vulkan_fixture_recording_rejected(w.primary));
+    CHECK(osvgpu_vulkan_fixture_recorded_command_count(w.primary) == 7);
+    finish(w, w.primary);
+    w.vk.vkDestroyFramebuffer(device, framebuffer, nullptr);
+    w.vk.vkDestroyRenderPass(device, pass, nullptr);
+    for (const auto &target : targets) destroy_image(w, target);
+    w.vk.vkDestroyCommandPool(device, w.pool, &w.pool_tracker.callbacks);
+    CHECK(w.pool_tracker.live == 0 && fixture::live_allocations == initial);
+    destroy_test_device(w.api);
+    destroy_instance(w.api);
+    fixture::spirv_render_pass = false;
+    fixture::spirv_capabilities = fixture::resolve_capabilities = 0;
+    std::puts("PASS (fixture) D16 4x pass records SAMPLE_ZERO resolve before final depth transition");
+}
+#endif
+
 static int run_fixture()
 {
     test_msaa_color_capabilities();
     std::puts("mode=offline-recording-fixture");
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2)
+    test_d16_resolve_graphics_recording();
+#endif
     Api api;
     test_dispatch(api);
     test_feature_negotiation(api);

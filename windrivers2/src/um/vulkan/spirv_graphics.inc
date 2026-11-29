@@ -433,7 +433,10 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         device->transfer->backend.spirv_depth_draw;
     // Four rasterization samples exactly where the subpass has four.
     const bool color_msaa4 = !info.subpass && rgba8_msaa4_subpass(pass);
-    const bool four_samples = color_msaa4 || rgba8_d24s8_msaa4_subpass(pass);
+    bool four_samples = color_msaa4 || rgba8_d24s8_msaa4_subpass(pass);
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    four_samples |= rgba8_depth_resolve_subpass(pass);
+#endif
     if (!fixed.output.discard && info.pMultisampleState &&
         (info.pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_4_BIT) != four_samples) {
         ReleaseSRWLockShared(&device->sync_lock);
@@ -924,7 +927,12 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
     auto pass = find_render_pass(device, info.renderPass);
     const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
     if (!depth && !rgba8_subpass(pass)) return VK_NULL_HANDLE;
-    const bool multisample = rgba8_d24s8_msaa4_subpass(pass);
+    bool msaa_resolve = false;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    msaa_resolve = rgba8_depth_resolve_subpass(pass);
+    if (msaa_resolve && !device->transfer->backend.rgba8_msaa4) return VK_NULL_HANDLE;
+#endif
+    const bool multisample = msaa_resolve || rgba8_d24s8_msaa4_subpass(pass);
     if (multisample && !device->transfer->backend.rgba8_msaa4) return VK_NULL_HANDLE;
     const uint32_t mask = pass->subpasses[0].view_mask;
     if (mask && !attachment_work) return VK_NULL_HANDLE;
@@ -1163,6 +1171,29 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
         buffer->graphics_msaa_initial = msaa_resolve_attachment.initialLayout;
         buffer->graphics_msaa_final = msaa_resolve_attachment.finalLayout;
     }
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    buffer->graphics_resolve_source = nullptr;
+    buffer->graphics_resolve_destination = nullptr;
+    const auto active_pass = find_render_pass(buffer->owner, info->renderPass);
+    if (image && depth_image && rgba8_depth_resolve_subpass(active_pass)) {
+        const auto fb = find_framebuffer(buffer->owner, info->framebuffer);
+        const auto view = fb ? find_live_image_view(buffer->owner, fb->attachments[2]) : nullptr;
+        if (view && view->format == depth_image->format &&
+            (view->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+            view->range.baseArrayLayer == 0 && view->image->samples == VK_SAMPLE_COUNT_1_BIT &&
+            view->image->extent.width >= fb->width && view->image->extent.height >= fb->height) {
+            buffer->graphics_resolve_source = depth_image;
+            buffer->graphics_resolve_d24s8 = depth_image->format == VK_FORMAT_D24_UNORM_S8_UINT;
+            buffer->graphics_resolve_destination = view->image;
+            buffer->graphics_resolve_source_id = depth_image->graphics_id;
+            buffer->graphics_resolve_destination_id = view->image->graphics_id;
+            buffer->graphics_resolve_initial = active_pass->attachments[2].initialLayout;
+            buffer->graphics_resolve_final = active_pass->attachments[2].finalLayout;
+        } else {
+            buffer->bad_command = true;
+        }
+    }
+#endif
     const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     const bool clear_depth = depth_image && depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     const bool clear_stencil = depth_image && depth_image->format == VK_FORMAT_D24_UNORM_S8_UINT &&
@@ -1314,6 +1345,27 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buff
     else if (attachment_work_enabled(buffer->owner))
         record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, buffer->graphics_final_layout);
     else if (!buffer->graphics_drew) record_render_pass_work(buffer);
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    if (buffer->graphics_resolve_destination) {
+        auto *resolve = allocate_recorded_command(buffer, osvgpu_recorded_command_type::image_resolve);
+        if (resolve) {
+            resolve->d16_resolve = true;
+            resolve->d24s8_resolve = buffer->graphics_resolve_d24s8;
+            resolve->image = buffer->graphics_resolve_source;
+            resolve->image2 = buffer->graphics_resolve_destination;
+            resolve->resolve_source_id = buffer->graphics_resolve_source_id;
+            resolve->resolve_destination_id = buffer->graphics_resolve_destination_id;
+            resolve->image_layout = buffer->graphics_depth_reference_layout;
+            resolve->draw_old_layout = buffer->graphics_resolve_initial;
+            resolve->image_layout2 = buffer->graphics_resolve_final;
+            graphics_scissor(buffer->graphics_render_area, resolve->draw_state);
+            const uint32_t bytes_per_pixel = resolve->d24s8_resolve ? 16 : 8;
+            resolve->size = VkDeviceSize{bytes_per_pixel} * buffer->graphics_render_area.extent.width *
+                buffer->graphics_render_area.extent.height;
+        }
+        buffer->graphics_resolve_source = buffer->graphics_resolve_destination = nullptr;
+    }
+#endif
     if (buffer->graphics_depth)
         record_attachment_layout(buffer, buffer->graphics_depth_reference_layout,
             buffer->graphics_depth_final_layout, true);

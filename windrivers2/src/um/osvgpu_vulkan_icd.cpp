@@ -531,6 +531,9 @@ struct VkRecordedCommand {
     VkImage image2;
     uint64_t object_serials[4]; // vulkan/transfer_identity.inc
     uint64_t resolve_source_id, resolve_destination_id;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    bool d16_resolve, d24s8_resolve;
+#endif
     uint64_t draw_image_id, draw_framebuffer_id, draw_depth_id;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     osvgpu_draw_input draw_inputs[OSVGPU_SPIRV_INPUT_ATTACHMENT_SLOTS];
@@ -1160,6 +1163,12 @@ struct VkCommandBuffer_T {
     uint64_t graphics_msaa_source_id, graphics_msaa_destination_id;
     VkImageLayout graphics_msaa_initial, graphics_msaa_final;
     VkFormat graphics_depth_format;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    VkImage graphics_resolve_source, graphics_resolve_destination;
+    uint64_t graphics_resolve_source_id, graphics_resolve_destination_id;
+    VkImageLayout graphics_resolve_initial, graphics_resolve_final;
+    bool graphics_resolve_d24s8;
+#endif
     uint32_t graphics_clear[4];
     VkBuffer graphics_vertices, graphics_indices;
     osvgpu_vertex_binding graphics_binding; // Of graphics_vertices.
@@ -1260,6 +1269,9 @@ struct VkDevice_T {
     bool validation_cache_enabled;
     bool maintenance1_enabled;
     bool dedicated_allocation_enabled;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    bool depth_stencil_resolve_enabled;
+#endif
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
     bool maintenance2_enabled;
 #endif
@@ -4489,6 +4501,14 @@ static bool physical_renderpass2_supported(VkPhysicalDevice physical)
 }
 #endif
 
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+static bool physical_depth_stencil_resolve_supported(VkPhysicalDevice physical)
+{
+    bool msaa4 = false;
+    return physical_renderpass2_supported(physical) && physical_rgba8_msaa4(physical) &&
+        physical_d24s8_supported(physical) && physical_depth_enabled(physical, true, &msaa4) && msaa4;
+}
+#endif
 static bool d16_depth_read_only(VkImageLayout layout)
 {
     return layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
@@ -4901,6 +4921,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         list(entry);
     }
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (physical_depth_stencil_resolve_supported(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_DEPTH_STENCIL_RESOLVE_SPEC_VERSION;
+        list(entry);
+    }
+#endif
+
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
     if (raster_extension_available(physical)) {
         VkExtensionProperties entry{};
@@ -14334,9 +14363,13 @@ static VkResult prepare_staged_command(VkDevice device, osvgpu_submission &submi
     const bool clear_image = command->type == osvgpu_recorded_command_type::clear_image;
     // A blit's staging bytes are written when it executes.
     const bool image_blit = command->type == osvgpu_recorded_command_type::image_blit;
+    bool resolve_scratch = false;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    resolve_scratch = command->type == osvgpu_recorded_command_type::image_resolve && command->d16_resolve;
+#endif
     if ((command->type != osvgpu_recorded_command_type::update &&
         command->type != osvgpu_recorded_command_type::fill && !self_image_copy && !clear_image &&
-        !image_blit && !command->resolve_staged && !command->d24s8_read_aspect) || !command->size) return VK_SUCCESS;
+        !image_blit && !resolve_scratch && !command->resolve_staged && !command->d24s8_read_aspect) || !command->size) return VK_SUCCESS;
     const VkDeviceSize rounded = (command->size + 4095u) & ~VkDeviceSize(4095u);
     if (rounded > osvgpu_wddm_max_buffer_bytes || rounded > UINT_MAX)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -14353,7 +14386,7 @@ static VkResult prepare_staged_command(VkDevice device, osvgpu_submission &submi
             std::memcpy(bytes + offset, command->clear_texel, texel);
     } else if (command->type == osvgpu_recorded_command_type::update)
         std::memcpy(bytes, command->payload, static_cast<size_t>(command->size));
-    else if (!self_image_copy && !image_blit && !command->resolve_staged && !command->d24s8_read_aspect)
+    else if (!self_image_copy && !image_blit && !resolve_scratch && !command->resolve_staged && !command->d24s8_read_aspect)
         for (VkDeviceSize offset = 0; offset < command->size; offset += sizeof(uint32_t))
             std::memcpy(bytes + offset, &command->fill_value, sizeof(uint32_t));
     bool owned = false;
@@ -15025,6 +15058,20 @@ static NTSTATUS submit_graphics_view(VkDevice device, osvgpu_submission &submiss
             }
             continue;
         }
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+        if (pipeline && image->samples == VK_SAMPLE_COUNT_4_BIT && depth) {
+            if (!depth_test || !depth || depth->samples != VK_SAMPLE_COUNT_4_BIT ||
+                !command->source || uniform || instance.vertex_bytes ||
+                command->draw_indices || osvgpu_spirv_depth_bias_present(&command->draw_depth_bias))
+                return STATUS_NOT_SUPPORTED;
+            osvgpu_wddm_spirv_depth_draw draw{packet.draw, packet.instances,
+                command->draw_depth_compare, command->draw_depth_write};
+            return osvgpu_submit_wddm_depth_draw(device->transfer->backend, transfer_calls(), draw,
+                color->allocation, pipeline->graphics_storage[program_offset]->allocation,
+                pipeline->graphics_storage[program_offset + 1]->allocation, command->source->allocation,
+                depth_storage->allocation, 0);
+        }
+#endif
         if (depth_test) {
             status = ensure_tiled_color(device, image);
             if (status != STATUS_SUCCESS) return status;
@@ -15317,7 +15364,18 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             command->type == osvgpu_recorded_command_type::image_to_buffer) {
             status = execute_buffer_image_copy(device, command);
         } else if (command->type == osvgpu_recorded_command_type::image_resolve) {
-            status = execute_image_resolve(device, *command, submission);
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+            if (command->d16_resolve) {
+                auto *scratch = take_staging(submission, command);
+                const auto &box = command->draw_state.scissor;
+                status = scratch ? osvgpu_submit_wddm_d16_sample_zero(device->transfer->backend,
+                    transfer_calls(), command->image->storage->allocation,
+                    command->image2->storage->allocation, scratch->allocation, scratch->backing,
+                    scratch->bytes, box[0], box[1], box[2] - box[0], box[3] - box[1],
+                    command->d24s8_resolve) : STATUS_NO_MEMORY;
+            } else
+#endif
+                status = execute_image_resolve(device, *command, submission);
         } else if (command->type == osvgpu_recorded_command_type::image_copy) {
             status = execute_image_copy(device, command,
                 command->image == command->image2 && command->size ?
@@ -15997,6 +16055,37 @@ static VkResult validate_image_resolve(VkDevice device, osvgpu_submission &submi
             live_resolve_binding(device, destination, command.resolve_destination_id)))
         return VK_ERROR_INITIALIZATION_FAILED;
 
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    if (command.d16_resolve) {
+        const auto &box = command.draw_state.scissor;
+        const VkFormat format = command.d24s8_resolve ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D16_UNORM;
+        const uint32_t bytes_per_pixel = command.d24s8_resolve ? 16 : 8;
+        if (!device->transfer->backend.d16_msaa4 ||
+            (command.d24s8_resolve && !device->transfer->backend.d24s8) ||
+            source->format != format || destination->format != format ||
+            source->samples != VK_SAMPLE_COUNT_4_BIT ||
+            destination->samples != VK_SAMPLE_COUNT_1_BIT || source->memory == destination->memory ||
+            !(source->usage & destination->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+            box[0] < 0 || box[1] < 0 || box[0] >= box[2] || box[1] >= box[3] ||
+            uint32_t(box[2]) > std::min(source->extent.width, destination->extent.width) ||
+            uint32_t(box[3]) > std::min(source->extent.height, destination->extent.height) ||
+            command.size != VkDeviceSize{bytes_per_pixel} * (box[2] - box[0]) * (box[3] - box[1]))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        auto *src_layout = submission_layout(submission, source);
+        auto *dst_layout = submission_layout(submission, destination);
+        if (!src_layout || !dst_layout) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (src_layout->layout != command.image_layout ||
+            (command.draw_old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                dst_layout->layout != command.draw_old_layout))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        dst_layout->layout = command.image_layout2;
+        VkResult result = pin_submission_image(submission, source);
+        if (result == VK_SUCCESS) result = pin_submission_image(submission, destination);
+        if (result == VK_SUCCESS) result = pin_submission_buffer(submission, source->storage);
+        if (result == VK_SUCCESS) result = pin_submission_buffer(submission, destination->storage);
+        return result;
+    }
+#endif
     const auto source_desc = rgba8_4x_attachment_desc({source->extent.width, source->extent.height});
     const auto destination_desc = osvgpu_wddm_rgba8_attachment_layout(
         destination->extent.width, destination->extent.height);
@@ -17084,6 +17173,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     }
     bool maintenance1_enabled = false;
     bool memory_budget_enabled = false, dedicated_allocation_enabled = false;
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    bool depth_stencil_resolve_enabled = false;
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
     bool maintenance2_enabled = false;
 #endif
@@ -17360,6 +17452,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &renderpass2_enabled;
         }
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+        else if (!std::strcmp(extension, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) {
+            if (!physical_depth_stencil_resolve_supported(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            enabled = &depth_stencil_resolve_enabled;
+        }
+#endif
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
             enabled = &maintenance3_enabled;
         else if (!std::strcmp(extension, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME))
@@ -17501,6 +17599,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
 #endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (depth_stencil_resolve_enabled && !renderpass2_enabled &&
+        osvgpu_device_api_version < VK_API_VERSION_1_2)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
     // On a 1.0 device its two dependencies have to be enabled with it.
     if (host_image_copy_enabled && (!physical->instance->properties2_enabled ||
             !physical_host_image_copy_supported(physical) || !copy_commands2_enabled ||
@@ -17601,6 +17704,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
     device->dedicated_allocation_enabled = dedicated_allocation_enabled;
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    device->depth_stencil_resolve_enabled = depth_stencil_resolve_enabled;
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && !defined(OSVGPU_RECORDING_FIXTURE)
     device->maintenance2_enabled = maintenance2_enabled;
 #endif
@@ -17895,6 +18001,16 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
             subgroup.supportedStages = supported ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
             subgroup.supportedOperations = supported ? VK_SUBGROUP_FEATURE_BASIC_BIT : 0;
             subgroup.quadOperationsInAllStages = VK_FALSE;
+            continue;
+        }
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && defined(OSVGPU_INTERNAL_VULKAN_RENDERPASS2) && defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES) {
+            auto &resolve = *reinterpret_cast<VkPhysicalDeviceDepthStencilResolveProperties *>(chain);
+            const bool supported = physical_depth_stencil_resolve_supported(device);
+            resolve.supportedDepthResolveModes = supported ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+            resolve.supportedStencilResolveModes = resolve.supportedDepthResolveModes;
+            resolve.independentResolveNone = resolve.independentResolve = VK_FALSE;
             continue;
         }
 #endif

@@ -6,6 +6,13 @@
 // rendering. Framebuffers keep their attachment handles and dimensions, and do
 // not keep the render pass, which an application may destroy first.
 
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+struct osvgpu_subpass_depth_resolve {
+    VkResolveModeFlagBits mode;
+    VkAttachmentReference destination;
+};
+#endif
+
 struct osvgpu_subpass {
     VkSubpassDescriptionFlags flags;
     VkPipelineBindPoint bind_point;
@@ -15,6 +22,9 @@ struct osvgpu_subpass {
     const VkAttachmentReference *resolves;      // null, or color_count entries
     const VkAttachmentReference *depth_stencil; // null, or one entry
     const uint32_t *preserves;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    osvgpu_subpass_depth_resolve depth_resolve;
+#endif
     const VkImageAspectFlags *input_aspects; // null unless made by vkCreateRenderPass2
 };
 
@@ -50,11 +60,37 @@ static bool rgba8_d24s8_msaa4_subpass(VkRenderPass pass)
         pass->attachments[1].samples == VK_SAMPLE_COUNT_4_BIT;
 }
 
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+static bool rgba8_depth_resolve_subpass(VkRenderPass pass)
+{
+    if (!pass || pass->attachment_count != 3 || pass->subpass_count != 1)
+        return false;
+    const auto &subpass = pass->subpasses[0];
+    return !subpass.view_mask && subpass.color_count == 1 &&
+        subpass.colors[0].attachment == 0 && !subpass.input_count &&
+        !subpass.preserve_count &&
+        (!subpass.resolves || subpass.resolves[0].attachment == VK_ATTACHMENT_UNUSED) &&
+        subpass.depth_stencil && subpass.depth_stencil->attachment == 1 &&
+        subpass.depth_resolve.mode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT &&
+        subpass.depth_resolve.destination.attachment == 2 &&
+        pass->attachments[0].format == VK_FORMAT_R8G8B8A8_UNORM &&
+        pass->attachments[0].samples == VK_SAMPLE_COUNT_4_BIT &&
+        (pass->attachments[1].format == VK_FORMAT_D16_UNORM ||
+        pass->attachments[1].format == VK_FORMAT_D24_UNORM_S8_UINT) &&
+        pass->attachments[1].samples == VK_SAMPLE_COUNT_4_BIT &&
+        pass->attachments[2].format == pass->attachments[1].format &&
+        pass->attachments[2].samples == VK_SAMPLE_COUNT_1_BIT;
+}
+#endif
+
 // Compatibility signature for the RGBA8 graphics path with optional D16. Attachment
 // load/store operations and layouts do not participate in compatibility.
 static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
 {
     if (depth && rgba8_d24s8_msaa4_subpass(pass)) return true;
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    if (depth && rgba8_depth_resolve_subpass(pass)) return true;
+#endif
     if (!pass || pass->attachment_count != (depth ? 2u : 1u) || pass->subpass_count != 1)
         return false;
     const auto &attachment = pass->attachments[0];
@@ -244,7 +280,11 @@ static VkImageAspectFlags format_aspects(VkFormat format)
 // input_aspects is null, or one array per subpass (null without inputs).
 static VkResult create_render_pass_object(VkDevice device,
     const VkRenderPassCreateInfo *info, const VkImageAspectFlags *const *input_aspects,
-    const VkAllocationCallbacks *allocator, VkRenderPass *out)
+    const VkAllocationCallbacks *allocator, VkRenderPass *out
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+    , const osvgpu_subpass_depth_resolve *depth_resolves = nullptr
+#endif
+)
 {
     if (!out) return VK_ERROR_VALIDATION_FAILED;
     *out = VK_NULL_HANDLE;
@@ -389,6 +429,9 @@ static VkResult create_render_pass_object(VkDevice device,
         const VkSubpassDescription &source = info->pSubpasses[i];
         osvgpu_subpass &subpass = subpasses[i];
         subpass = {};
+#ifdef OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE
+        if (depth_resolves) subpass.depth_resolve = depth_resolves[i];
+#endif
         subpass.flags = source.flags;
         if (multiview && multiview->subpassCount)
             subpass.view_mask = multiview->pViewMasks[i];
