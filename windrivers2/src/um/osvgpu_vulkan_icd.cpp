@@ -4210,6 +4210,13 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
                         OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED,
                         OSVGPU_UMD_FEATURE3_INTEGER_SAMPLED))
                     limits.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+                bool optimal_mips = false;
+                physical_shader_queue_flags(physical, false, false, false, false, false, false,
+                    false, false, nullptr, 0, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr,
+                    nullptr, &optimal_mips);
+                if (optimal_mips && physical_transfer_capabilities(physical,
+                        OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED))
+                    limits.mipmapPrecisionBits = 4;
             }
             limits.maxVertexInputAttributes = 1;
             limits.maxVertexInputBindings = 1;

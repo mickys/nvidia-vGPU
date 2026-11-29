@@ -1305,12 +1305,13 @@ static void destroy_texture(Texture &texture)
     vkFreeMemory(device, texture.memory, nullptr);
 }
 
-static VkSampler create_sampler(const SamplerModel &model)
+static VkSampler create_sampler(const SamplerModel &model,
+    VkSamplerMipmapMode mip_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST)
 {
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     info.magFilter = model.mag_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     info.minFilter = model.min_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.mipmapMode = mip_mode;
     const auto mode = [](Wrap wrap) {
         return wrap == WRAP_REPEAT ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
             wrap == WRAP_MIRROR ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT :
@@ -3525,6 +3526,111 @@ static void test_spatial(Scene &scene)
     }
 }
 
+static void test_mipmap_precision(Scene &scene)
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    VkPhysicalDeviceProperties2KHR query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR};
+    vkGetPhysicalDeviceProperties2KHR(physical, &query);
+    CHECK(properties.limits.mipmapPrecisionBits >= 4 &&
+        query.properties.limits.mipmapPrecisionBits == properties.limits.mipmapPrecisionBits);
+    Texture image{RGBA8, 2, 2};
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = vk_format(RGBA8);
+    info.extent = {2, 2, 1};
+    info.mipLevels = 2;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkFormatProperties format{};
+    vkGetPhysicalDeviceFormatProperties(physical, info.format, &format);
+    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    CHECK((format.optimalTilingFeatures & required) == required);
+    VkImageFormatProperties limits{};
+    OK(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, info.imageType,
+        info.tiling, info.usage, 0, &limits));
+    CHECK(limits.maxExtent.width >= 2 && limits.maxExtent.height >= 2 &&
+        limits.maxExtent.depth >= 1 && limits.maxMipLevels >= 2 &&
+        limits.maxArrayLayers >= 1 && (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT));
+    OK(vkCreateImage(device, &info, nullptr, &image.image));
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device, image.image, &requirements);
+    CHECK(requirements.size <= limits.maxResourceSize);
+    image.memory = allocate_memory(requirements);
+    OK(vkBindImageMemory(device, image.image, image.memory, 0));
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = image.image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = info.format;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1};
+    OK(vkCreateImageView(device, &view, nullptr, &image.view));
+    image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    HostBuffer upload = create_buffer(20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    constexpr uint8_t lower[] = {0,255,0,255}, upper[] = {255,0,255,255};
+    for (size_t i = 0; i < 4; ++i) std::memcpy(upload.mapped + 4 * i, lower, 4);
+    std::memcpy(upload.mapped + 16, upper, 4);
+    VkBufferImageCopy copies[2]{};
+    copies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copies[0].imageExtent = {2, 2, 1};
+    copies[1].bufferOffset = 16;
+    copies[1].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1};
+    copies[1].imageExtent = {1, 1, 1};
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image.image;
+    barrier.subresourceRange = view.subresourceRange;
+    begin_commands(scene);
+    vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
+    vkCmdCopyBufferToImage(scene.cmd, upload.buffer, image.image, barrier.newLayout, 2, copies);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = barrier.newLayout;
+    barrier.newLayout = image.layout;
+    vkCmdPipelineBarrier(scene.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
+    OK(vkEndCommandBuffer(scene.cmd));
+    one_shot(scene);
+
+    Program program = create_program(scene, "sampled-combined.spv", 0, {combined_binding});
+    Sets sets = allocate_sets(program.set_layout, TILES);
+    const Uv center{0.5f, 0.5f, 0.5f, 0.5f};
+    same_uv(scene, center);
+    shader_semantics(1);
+    // 16 binary-exact levels, 0/16 through 15/16, between two solid mips.
+    for (unsigned base = 0; base < 16; base += TILES) {
+        Texture reference[TILES]{};
+        VkSampler samplers[TILES]{};
+        expect_clear();
+        for (unsigned tile = 0; tile < TILES; ++tile) {
+            const float fraction = (base + tile) / 16.0f;
+            const SamplerModel sampler{false, false, WRAP_EDGE, WRAP_EDGE,
+                BORDER_TRANSPARENT_BLACK, fraction, fraction, 0};
+            samplers[tile] = create_sampler(sampler, VK_SAMPLER_MIPMAP_MODE_LINEAR);
+            write_image(sets.sets[tile], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                image_info(image, samplers[tile]));
+            reference[tile] = Texture{RGBA8, 1, 1};
+            reference[tile].texels = {unorm8(fraction), unorm8(1 - fraction),
+                unorm8(fraction), 255};
+            expect(tile, reference[tile], nearest_edge, center);
+        }
+        draw_sets(scene, program, sets.sets, TILES);
+        IMAGE(1, "exact 1/16 LOD fractions between two distinct mip levels");
+        for (VkSampler sampler : samplers) vkDestroySampler(device, sampler, nullptr);
+    }
+    vkDestroyDescriptorPool(device, sets.pool, nullptr);
+    destroy_program(program);
+    destroy_buffer(upload);
+    destroy_texture(image);
+    std::puts("PASS mipmap-precision");
+}
+
 static void test_optimal_mips(Scene &scene)
 {
     constexpr uint32_t edge = 8, levels = 4;
@@ -4124,6 +4230,7 @@ int main(int argc, char **argv)
         {"address", test_address}, {"filters", test_filters}, {"separate", test_separate},
         {"immutable", test_immutable}, {"update", test_update}, {"upload", test_upload},
         {"optimal-upload", test_optimal_upload}, {"optimal-mips", test_optimal_mips},
+        {"mipmap-precision", test_mipmap_precision},
         {"optimal-spatial-mips", test_optimal_spatial_mips},
         {"optimal-full-mips", test_optimal_full_mip_chains},
         {"subtexel-precision", test_subtexel_precision},
@@ -4138,7 +4245,7 @@ int main(int argc, char **argv)
         // An upload profile names itself with --only and runs the optimal upload group.
         if (expanded_profile) { if (group.run != test_optimal_upload) continue; }
         else if (only ? std::strcmp(only, group.name) :
-                (group.run == test_subtexel_precision || group.run == test_optimal_mips || group.run == test_optimal_spatial_mips ||
+                (group.run == test_mipmap_precision || group.run == test_subtexel_precision || group.run == test_optimal_mips || group.run == test_optimal_spatial_mips ||
                     group.run == test_optimal_full_mip_chains || group.run == test_spatial ||
                     !std::strcmp(group.name, "optimal-upload"))) continue;
         group.run(scene);
