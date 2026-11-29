@@ -366,7 +366,17 @@ $r.Bugchecks=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Mi
 $b=@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object InstanceId -match '^PCI\\VEN_1AF4&DEV_10(02|45)')
 if($b.Count -eq 1){ $r.BalloonCode=(Get-PnpDeviceProperty -InstanceId $b[0].InstanceId -KeyName DEVPKEY_Device_ProblemCode).Data }
 $r.BalloonService=[string](Get-Service BalloonService -ErrorAction SilentlyContinue).Status
-$r | ConvertTo-Json -Compress
+# A D3D device on the vGPU is what loads the UMD into DWM. A driver on which no
+# device can be created leaves DWM without it, or crashing and being restarted.
+$r.Dwm=@(Get-Process dwm -ErrorAction SilentlyContinue | ForEach-Object { [ordered]@{Pid=$_.Id
+    Umd=[bool]@($_.Modules | Where-Object ModuleName -eq 'osvgpu-wddm-umd.dll').Count} })
+# DwmFaults stays null, which fails the gate, if the log cannot be read.
+try { $r.DwmFaults=@(Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$os.LastBootUpTime} -ErrorAction Stop |
+    Where-Object { ($_.ProviderName -eq 'Application Error' -and $_.Id -eq 1000 -and $_.Properties[0].Value -eq 'dwm.exe') -or
+        ($_.ProviderName -eq 'Dwminit' -and ($_.Level -in 1,2,3 -or $_.Message -match 'exited')) } |
+    ForEach-Object { '{0} {1}: {2}' -f $_.ProviderName, $_.Id, ($_.Message -split "`n")[0].Trim() }) }
+catch { if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){ $r.DwmFaults=@() } else { $r.DwmFaults=$null } }
+$r | ConvertTo-Json -Compress -Depth 4
 """
 
 # The vGPU pins all guest memory, so the balloon never reclaims any. It is
@@ -964,9 +974,19 @@ class Rounds:
             problems.append(f"balloon service {g.get('BalloonService')}")
         if g.get("Bugchecks"):
             problems.append(f"{g['Bugchecks']} bugcheck events")
+        dwm = g.get("Dwm") or []
+        if not dwm:
+            problems.append("no dwm.exe")
+        elif not all(p.get("Umd") is True for p in dwm):
+            problems.append("dwm.exe without osvgpu-wddm-umd.dll")
+        faults = g.get("DwmFaults")
+        if faults is None:
+            problems.append("DWM events unreadable")
+        elif faults:
+            problems.append(f"{len(faults)} DWM fault events since boot, first: {faults[0]}")
         if problems:
             raise RuntimeError(f"{dom}: gate failed: {'; '.join(problems)}")
-        self.say(f"{dom}: gate pass {g.get('Version')} code 0, desktop {','.join(g['Explorer'])}")
+        self.say(f"{dom}: gate pass {g.get('Version')} code 0, desktop {','.join(g['Explorer'])}, dwm on osvgpu")
         return g
 
     # ---- rounds and children

@@ -19,7 +19,7 @@ from check_wddm_version import check_version  # noqa: E402
 
 GATE_OK = {"Computer": "VGPU-BASE", "Boot": "2026-11-27T07:00:00", "Version": "2026.11.27.358", "Oem": "oem7.inf",
            "Code": 0, "Service": "Running", "Explorer": ["VGPU-BASE\\micky"], "TestSigning": True, "Bugchecks": 0,
-           "Store": ["oem7.inf:2026.11.27.358"]}
+           "Store": ["oem7.inf:2026.11.27.358"], "Dwm": [{"Pid": 1172, "Umd": True}], "DwmFaults": []}
 
 
 class FakeHost:
@@ -595,6 +595,35 @@ class RoundsTest(unittest.TestCase):
         iso, pins = self._pins()
         with self.assertRaises(vr.Refused):
             self.t.base_build(iso, pins, support_iso=support)
+
+    def test_base_build_gate_requires_dwm_on_the_vgpu_without_faults(self):
+        seed_base(self.t, self.root)
+        iso, pins = self._pins()
+        crash = "Application Error 1000: Faulting application name: dwm.exe"
+        good = {"Pid": 1172, "Umd": True}
+        for change, reason in (
+                ({"Dwm": []}, "no dwm.exe"),
+                ({"Dwm": None}, "no dwm.exe"),
+                ({"Dwm": [{"Pid": 1172, "Umd": False}]}, "without osvgpu-wddm-umd.dll"),
+                ({"Dwm": [good, {"Pid": 2000, "Umd": False}]}, "without osvgpu-wddm-umd.dll"),
+                ({"DwmFaults": [crash, "Dwminit 9009: exited"]},
+                 "2 DWM fault events since boot, first: Application Error 1000"),
+                ({"DwmFaults": None}, "DWM events unreadable")):
+            with self.subTest(change=change):
+                self.host.gate = dict(GATE_OK, **change)
+                with self.assertRaisesRegex(RuntimeError, "gate failed: .*" + reason):
+                    self.t.base_build(iso, pins, publish=True)
+                self.assertEqual(self.t.current_base()["id"], "base/b0001")
+                self.t.gc(apply=True)
+        # A gate report that lacks both fields is refused for both reasons.
+        self.host.gate = {k: v for k, v in GATE_OK.items() if k not in ("Dwm", "DwmFaults")}
+        with self.assertRaisesRegex(RuntimeError, "no dwm.exe; DWM events unreadable"):
+            self.t.base_build(iso, pins)
+        self.t.gc(apply=True)
+        self.host.gate = dict(GATE_OK)
+        bid = self.t.base_build(iso, pins, publish=True)
+        meta = json.loads((self.root / "bases" / bid / "base.json").read_text())
+        self.assertEqual((meta["gate"]["detail"]["Dwm"], meta["gate"]["detail"]["DwmFaults"]), ([good], []))
 
     def test_killed_build_is_reported_and_collected(self):
         seed_base(self.t, self.root)
