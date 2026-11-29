@@ -13390,12 +13390,23 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image(VkCommandBuffer command_buffer,
             for (uint32_t j = 0; j < count; ++j) {
                 const auto &src = regions[i];
                 const auto &dst = regions[j];
+                if (src.srcSubresource.mipLevel != dst.dstSubresource.mipLevel ||
+                    !(src.srcSubresource.aspectMask & dst.dstSubresource.aspectMask))
+                    continue;
+                const VkDeviceSize source_plane = VkDeviceSize{src.srcSubresource.baseArrayLayer} +
+                    static_cast<uint32_t>(src.srcOffset.z);
+                const VkDeviceSize destination_plane = VkDeviceSize{dst.dstSubresource.baseArrayLayer} +
+                    static_cast<uint32_t>(dst.dstOffset.z);
                 const uint64_t sx = static_cast<uint32_t>(src.srcOffset.x);
                 const uint64_t sy = static_cast<uint32_t>(src.srcOffset.y);
                 const uint64_t dx = static_cast<uint32_t>(dst.dstOffset.x);
                 const uint64_t dy = static_cast<uint32_t>(dst.dstOffset.y);
                 if (sx < dx + dst.extent.width && dx < sx + src.extent.width &&
-                    sy < dy + dst.extent.height && dy < sy + src.extent.height) {
+                    sy < dy + dst.extent.height && dy < sy + src.extent.height &&
+                    source_plane < destination_plane +
+                        transfer_plane_count(dst.dstSubresource, dst.extent) &&
+                    destination_plane < source_plane +
+                        transfer_plane_count(src.srcSubresource, src.extent)) {
                     command_buffer->bad_command = true;
                     return;
                 }
