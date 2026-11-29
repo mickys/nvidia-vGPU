@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_pci_bus_info native (c04)
+
+Code commit `8bff9e89`. The ICD advertises VK_EXT_pci_bus_info on a Vulkan 1.0 instance that enables VK_KHR_get_physical_device_properties2, for an adapter whose PCI address it has verified: it opens the adapter by LUID, reads the D3DKMT address and the device location, and checks bus, device and function before advertising. Independent review approved native passes on combined signed trial driver 2026.11.28.16060 on round child c04: the extension is listed and enabled, and VkPhysicalDevicePCIBusInfoPropertiesEXT replaced all four sentinels with the location an independent DXGI/D3DKMT lookup reported. A nonzero PCI segment is not exercised. See evidence.html#vulkan-pci-bus-info-native-8bff9e89.
+
 ## Vulkan · memory budget and dedicated allocation native (c01)
 
 Code commit `363f1c60`. The ICD advertises VK_EXT_memory_budget, reporting a per-process heap usage that tracks every allocation, rollback, free and device destruction, and VK_KHR_dedicated_allocation on the default Vulkan 1.0 device. Independent review approved native passes on signed trial driver 2026.11.28.11033 on round child c01: budget and usage deltas per allocation and free, and dedicated buffers and a linear R8 image with checked readback. Both extension rows rise from unassessed to native pass. See evidence.html#vulkan-memory-budget-dedicated-native-363f1c60.
