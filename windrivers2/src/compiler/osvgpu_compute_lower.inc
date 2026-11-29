@@ -108,7 +108,10 @@ static bool lower_profile_access(nir_builder *b, nir_intrinsic_instr *instr, voi
         b->cursor = nir_before_instr(&instr->instr);
         nir_def *base;
         if (instr->intrinsic == nir_intrinsic_load_base_workgroup_id &&
-            profile->abi == OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI) {
+
+            (profile->abi == OSVGPU_SPIRV_COMPUTE_TILED_PROFILE_ABI ||
+             profile->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI ||
+             profile->abi == OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI)) {
             base = nir_ldc_nv(b, 3, 32, nir_imm_int(b, 0),
                 nir_imm_int(b, OSVGPU_SPIRV_COMPUTE_GROUP_BASE_OFFSET), .align_mul = 4);
             base = nir_u2uN(b, base, instr->def.bit_size);

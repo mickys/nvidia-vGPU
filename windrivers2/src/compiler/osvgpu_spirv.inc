@@ -279,14 +279,17 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
     const unsigned bound = code[3];
     if (code[0] != SpvMagicNumber || !bound || code[4])
         return OSVGPU_COMPILE_INVALID;
-    if ((code[1] != 0x00010000 && !(compute && code[1] == 0x00010300)) ||
+
+    const bool images = compute && compute->abi == OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI;
+    const bool general = images || (compute && compute->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI);
+    const uint32_t version = code[1];
+    if ((version != 0x00010000 && !(compute && version == 0x00010300) &&
+            !(general && (version == 0x00010100 || version == 0x00010200))) ||
         bound > SPV_MAX_IDS)
         return OSVGPU_COMPILE_UNSUPPORTED;
 
     const bool fragment = in->stage == OSVGPU_SPIRV_FRAGMENT;
-    const bool relaxed = code[1] >= 0x00010300;
-    const bool images = compute && compute->abi == OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI;
-    const bool general = images || (compute && compute->abi == OSVGPU_SPIRV_COMPUTE_GENERAL_PROFILE_ABI);
+    const bool relaxed = general || version == 0x00010300;
     unsigned shared_bytes = 0;
     struct spv_id ids[SPV_MAX_IDS] = {0};
     struct spv_entry entries[SPV_MAX_ENTRIES] = {0};
@@ -333,6 +336,19 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         code[preamble] == ((2u << 16) | SpvOpCapability) &&
         code[preamble + 1] == SpvCapabilityStorageImageExtendedFormats)
         preamble += 2;
+    static const char storage_extension[] = "SPV_KHR_storage_buffer_storage_class";
+    const unsigned extension_words = (sizeof(storage_extension) + 3u) / 4u;
+    const bool storage_extension_declared = general && in->dwords >= preamble + extension_words + 4 &&
+        code[preamble] == (((1u + extension_words) << 16) | SpvOpExtension) &&
+        !memcmp(code + preamble + 1, storage_extension, sizeof(storage_extension));
+    if (storage_extension_declared) {
+        const unsigned padding = extension_words * 4u - sizeof(storage_extension);
+        const char *end = (const char *)(code + preamble + 1) + sizeof(storage_extension);
+        for (unsigned i = 0; i < padding; ++i)
+            if (end[i]) return OSVGPU_COMPILE_INVALID;
+        preamble += extension_words + 1;
+    }
+    const bool storage_buffer_class = compute && (version == 0x00010300 || storage_extension_declared);
     bool draw_parameters = false;
     if (resources && !fragment && !compute && in->dwords - preamble >= 2 &&
         code[preamble] == ((2u << 16) | SpvOpCapability) &&
@@ -657,7 +673,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             }
             if (resources && (w[2] == SpvStorageClassUniform ||
                               w[2] == SpvStorageClassPushConstant ||
-                              (compute && w[2] == SpvStorageClassStorageBuffer && code[1] >= 0x00010300))) {
+                              (storage_buffer_class && w[2] == SpvStorageClassStorageBuffer))) {
                 REQUIRE(IS(w[1], SPV_UNDEFINED) && w[3] && w[3] < bound);
                 REQUIRE(spv_float_value(&ids[w[3]]) || IS(w[3], SPV_MATRIX) || IS(w[3], SPV_STRUCT) ||
                     (compute && (spv_integer_value(&ids[w[3]]) || IS(w[3], SPV_RUNTIME_ARRAY))));

@@ -9,7 +9,7 @@
 static inline int osvgpu_validate_wddm_compute_general(
     const struct osvgpu_wddm_compute_general *packet, size_t bytes)
 {
-    if (!packet || bytes != sizeof(*packet))
+    if (!packet || (bytes != sizeof(*packet) && bytes != OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES))
         return OSVGPU_ERR_ARGUMENT;
     if (packet->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         packet->version != OSVGPU_WDDM_COMMAND_VERSION ||
@@ -27,7 +27,9 @@ static inline int osvgpu_validate_wddm_compute_general(
     const uint32_t local_limit[] = {1024, 1024, 64};
     uint64_t groups = 1, threads = 1;
     for (unsigned i = 0; i < 3; ++i) {
-        if (!packet->grid[i] || packet->grid[i] > OSVGPU_COMPUTE_GROUP_COUNT_LIMIT ||
+        const uint32_t base = bytes == sizeof(*packet) ? packet->base[i] : 0;
+        if (base > OSVGPU_COMPUTE_GROUP_COUNT_LIMIT || !packet->grid[i] ||
+            packet->grid[i] > OSVGPU_COMPUTE_GROUP_COUNT_LIMIT - base ||
             !packet->local[i] || packet->local[i] > local_limit[i])
             return OSVGPU_ERR_RANGE;
         groups *= packet->grid[i];
@@ -64,7 +66,7 @@ static inline int osvgpu_build_wddm_compute_general(
     struct osvgpu_wddm_compute_range program, struct osvgpu_wddm_compute_range control,
     uint32_t completion_payload, struct osvgpu_wddm_compute_launch *output)
 {
-    int status = osvgpu_validate_wddm_compute_general(packet, sizeof(*packet));
+    int status = osvgpu_validate_wddm_compute_general(packet, packet ? packet->size : 0);
     if (status != OSVGPU_OK)
         return status;
     if (!output || allocation_count != (size_t)packet->bindings ||
@@ -100,10 +102,16 @@ static inline int osvgpu_build_wddm_compute_general(
                 launch.control.cb0[i * 8 + byte] = (uint8_t)(view.va >> (byte * 8));
         }
     }
-    for (unsigned axis = 0; axis < 3; ++axis)
-        for (unsigned byte = 0; byte < 4; ++byte)
+
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        const uint32_t base = packet->size == sizeof(*packet) ? packet->base[axis] : 0;
+        for (unsigned byte = 0; byte < 4; ++byte) {
             launch.control.cb0[OSVGPU_SPIRV_COMPUTE_GROUP_COUNT_OFFSET + axis * 4 + byte] =
                 (uint8_t)(packet->grid[axis] >> (byte * 8));
+            launch.control.cb0[OSVGPU_SPIRV_COMPUTE_GROUP_BASE_OFFSET + axis * 4 + byte] =
+                (uint8_t)(base >> (byte * 8));
+        }
+    }
 
     const uint32_t shared_bytes = (packet->shared_bytes + 255u) & ~255u;
     const uint16_t carveout = shared_bytes <= 16u * 1024u ? 16 :

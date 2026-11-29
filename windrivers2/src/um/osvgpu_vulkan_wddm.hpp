@@ -378,7 +378,7 @@ struct osvgpu_wddm_probe_state {
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
     bool spirv_compute_subgroup;
-    bool isolated_general_compute;
+    bool isolated_general_compute, general_dispatch_base;
     bool spirv_compute_storage_image, spirv_compute_image_atomics;
     bool d16_upload, d16_readback, d16_msaa4;
     bool rgba8_msaa4;
@@ -1195,6 +1195,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         const NTSTATUS binding = calls.escape(&request);
         state.isolated_general_compute = binding == STATUS_SUCCESS &&
             (info.features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE) != 0;
+        state.general_dispatch_base = state.isolated_general_compute &&
+            (info.features3 & OSVGPU_UMD_FEATURE3_GENERAL_DISPATCH_BASE) != 0;
         state.spirv_compute_storage_image = binding == STATUS_SUCCESS &&
             (info.features3 & OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE) != 0;
         state.spirv_compute_image_atomics = binding == STATUS_SUCCESS &&

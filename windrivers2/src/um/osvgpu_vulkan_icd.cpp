@@ -3855,6 +3855,16 @@ static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = fa
 #endif
 #endif
 static constexpr bool test_compute_queue = OSVGPU_VULKAN_TEST_COMPUTE != 0;
+#ifndef OSVGPU_VULKAN_TEST_DISPATCH_BASE
+#define OSVGPU_VULKAN_TEST_DISPATCH_BASE 0
+#endif
+// vkCmdDispatchBase on a device that reports API 1.0 (no VK_KHR_device_group) is for the WDDM
+// fixture build only. Other builds expose it only when the device reports API 1.1.
+#ifdef OSVGPU_WDDM_FIXTURE
+static constexpr bool fixture_dispatch_base = OSVGPU_VULKAN_TEST_DISPATCH_BASE != 0;
+#else
+static constexpr bool fixture_dispatch_base = false;
+#endif
 static constexpr uint32_t pinned_compute_group_count_limit =
     OSVGPU_COMPUTE_GROUP_COUNT_LIMIT;
 
@@ -3867,6 +3877,11 @@ static bool compute_enabled(VkDevice device)
 static bool compute_grid_enabled(VkDevice device)
 {
     return compute_enabled(device) && device->transfer->backend.spirv_compute_grid;
+}
+
+static bool general_dispatch_base_enabled(VkDevice device)
+{
+    return compute_enabled(device) && device->transfer->backend.general_dispatch_base;
 }
 
 static bool compute_tiles_enabled(VkDevice device)
@@ -5536,7 +5551,7 @@ static void release_pipeline(VkPipeline pipeline)
         const bool dispatch_base = (info.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
         if (info.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO ||
             !skip_create_info_chain(info.pNext) ||
-            (dispatch_base && !compute_tiles_enabled(device)) ||
+            (dispatch_base && !compute_tiles_enabled(device) && !general_dispatch_base_enabled(device)) ||
             !osvgpu_pipeline_flags_supported(device->introspection,
                 info.flags & ~VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) ||
             info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
@@ -5633,7 +5648,8 @@ static void release_pipeline(VkPipeline pipeline)
         osvgpu_spirv_compute_profile general{};
         const bool admit_static_store = compute_enabled(device) &&
             device->transfer->backend.spirv_compute_static_store;
-        if (!image_layout && compute_tiles_enabled(device) && status != OSVGPU_COMPILE_NOMEM &&
+        const bool general_base = dispatch_base && general_dispatch_base_enabled(device);
+        if (!image_layout && !general_base && compute_tiles_enabled(device) && status != OSVGPU_COMPILE_NOMEM &&
             (status || !osvgpu_wddm_compute_store_matches(&compiled))) {
             if (compiled.program.code) compiler_free(&compiled.program);
             compiled = {};
@@ -5642,7 +5658,7 @@ static void release_pipeline(VkPipeline pipeline)
             status = compile_wddm_compute_tile(compiler, request, compiled, error, subgroup);
             tiled = status == 0;
         }
-        if (!image_layout && !tiled && (compute_grid_enabled(device) || admit_static_store) &&
+        if (!image_layout && !general_base && !tiled && (compute_grid_enabled(device) || admit_static_store) &&
             status != OSVGPU_COMPILE_NOMEM && (status ||
             !osvgpu_wddm_compute_store_matches(&compiled))) {
             if (compiled.program.code) compiler_free(&compiled.program);
@@ -5650,9 +5666,13 @@ static void release_pipeline(VkPipeline pipeline)
             status = compile_wddm_compute_profile(compiler, request, compiled, error,
                 compute_grid_enabled(device), admit_static_store, grid, static_store);
         }
-        // Command 47 from Vulkan: storage-image layouts only (features3 bit 12, image_layout).
-        if (!tiled && !grid && !static_store && !dispatch_base && status != OSVGPU_COMPILE_NOMEM &&
-            compute_enabled(device) && image_layout) {
+        // Command 47 from Vulkan: storage-image layouts, general DispatchBase, and shaders the
+        // pinned profiles do not take, when the isolated general path is available (features3 bit 3).
+        if (!tiled && !grid && !static_store && (!dispatch_base || general_base) &&
+            status != OSVGPU_COMPILE_NOMEM && compute_enabled(device) &&
+            (image_layout || general_base ||
+             (device->transfer->backend.isolated_general_compute &&
+              (status || !osvgpu_wddm_compute_store_matches(&compiled))))) {
             if (compiled.program.code) compiler_free(&compiled.program);
             compiled = {};
             FARPROC profile_proc = GetProcAddress(compiler, "osvgpu_compiler_compile_spirv_compute_profile");
@@ -5693,7 +5713,8 @@ static void release_pipeline(VkPipeline pipeline)
             for (const auto &constant : general.constants.slot)
                 if (!status && constant.bytes) status = OSVGPU_COMPILE_UNSUPPORTED;
         }
-        if (status != 0 || !compiled.program.code || !compiled.program.code_bytes) {
+        if ((dispatch_base && !tiled && !general.abi) || status != 0 ||
+            !compiled.program.code || !compiled.program.code_bytes) {
             if (compiled.program.code) compiler_free(&compiled.program);
             std::fprintf(stderr, "osvgpu compute: compiler status=%d %s\n", status, error);
             FreeLibrary(compiler);
@@ -11484,7 +11505,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_dispatch_base(VkCommandBuffer buffer,
         return;
     }
     constexpr uint32_t limit = pinned_compute_group_count_limit;
-    if (!compute_tiles_enabled(buffer->owner) || base_x > limit || base_y > limit ||
+    if (base_x > limit || base_y > limit ||
         base_z > limit || group_x > limit - base_x || group_y > limit - base_y ||
         group_z > limit - base_z) {
         buffer->bad_command = true;
@@ -11492,7 +11513,10 @@ static VKAPI_ATTR void VKAPI_CALL cmd_dispatch_base(VkCommandBuffer buffer,
     }
     auto *command = record_compute_dispatch(buffer);
     if (!command) return;
-    if (!command->pipeline->compute_tiled || !command->pipeline->compute_dispatch_base) {
+    const bool general = command->pipeline->compute_local[0] &&
+        general_dispatch_base_enabled(buffer->owner);
+    if ((!general && (!command->pipeline->compute_tiled || !compute_tiles_enabled(buffer->owner))) ||
+        !command->pipeline->compute_dispatch_base) {
         buffer->bad_command = true;
         return;
     }
@@ -17419,7 +17443,8 @@ static PFN_vkVoidFunction spirv_compute_proc_addr(const char *name)
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_descriptor_sets);
     if (!std::strcmp(name, "vkCmdDispatch"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch);
-    if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+
+    if ((osvgpu_device_api_version >= VK_API_VERSION_1_1 || fixture_dispatch_base) &&
         !std::strcmp(name, "vkCmdDispatchBase"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch_base);
     if (!std::strcmp(name, "vkCmdDispatchIndirect"))

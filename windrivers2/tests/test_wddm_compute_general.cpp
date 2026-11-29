@@ -153,7 +153,7 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
         osvgpu_wddm_compute_general packet{};
         packet.magic = OSVGPU_WDDM_COMMAND_MAGIC;
         packet.version = OSVGPU_WDDM_COMMAND_VERSION;
-        packet.size = sizeof(packet);
+        packet.size = OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES;
         packet.operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
         packet.code_bytes = static_cast<uint32_t>(native.program.code_bytes);
         packet.gprs = native.program.gprs;
@@ -165,7 +165,7 @@ static bool run_scene(LUID luid, const scene &spec, const osvgpu_spirv_compute &
         packet.bindings = 1;
         packet.buffer[0] = {0, spec.words * 4, OSVGPU_SPIRV_COMPUTE_WRITE};
         const D3DKMT_HANDLE handles[] = {state.buffers[0].allocation, state.buffers[1].allocation};
-        const NTSTATUS status = osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet), handles, 2, 1);
+        const NTSTATUS status = osvgpu_submit_wddm_packet(state, calls, &packet, packet.size, handles, 2, 1);
         if (bind ? !status_ok("submit command 47", status) : status != STATUS_NOT_SUPPORTED) {
             std::fprintf(stderr, "unexpected command 47 result 0x%08lx (bound=%d)\n",
                 static_cast<unsigned long>(status), bind);

@@ -47,20 +47,30 @@ static VkResult plan_compute_images(VkDevice device, osvgpu_submission &submissi
     return VK_SUCCESS;
 }
 
+static bool encode_general_dispatch_base(const osvgpu_wddm_probe_state &backend,
+    const VkRecordedCommand &command, osvgpu_wddm_compute_general &packet)
+{
+    packet.size = OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES;
+    if (!command.dispatch_base[0] && !command.dispatch_base[1] && !command.dispatch_base[2]) return true;
+    if (!backend.general_dispatch_base || !command.pipeline->compute_dispatch_base) return false;
+    packet.size = sizeof(packet);
+    std::memcpy(packet.base, command.dispatch_base, sizeof(packet.base));
+    return true;
+}
+
 static NTSTATUS launch_compute_images(VkDevice device, const osvgpu_submission_dispatch &plan,
     uint32_t x, uint32_t y, uint32_t z)
 {
     const auto &command = *plan.command;
     const auto *pipeline = command.pipeline;
     auto &backend = device->transfer->backend;
-    if ((!backend.spirv_compute_storage_image && !backend.spirv_compute_image_atomics) ||
-        command.dispatch_base[0] ||
-        command.dispatch_base[1] || command.dispatch_base[2])
+
+    if (!backend.spirv_compute_storage_image && !backend.spirv_compute_image_atomics)
         return STATUS_NOT_SUPPORTED;
     osvgpu_wddm_compute_general launch{};
     launch.magic = OSVGPU_WDDM_COMMAND_MAGIC;
     launch.version = OSVGPU_WDDM_COMMAND_VERSION;
-    launch.size = sizeof(launch);
+    if (!encode_general_dispatch_base(backend, command, launch)) return STATUS_NOT_SUPPORTED;
     launch.operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
     launch.code_bytes = pipeline->program.code_bytes;
     launch.gprs = pipeline->program.gprs;
@@ -86,7 +96,7 @@ static NTSTATUS launch_compute_images(VkDevice device, const osvgpu_submission_d
     }
 
     const NTSTATUS status = osvgpu_submit_wddm_packet_mask(backend, transfer_calls(), &launch,
-        sizeof(launch), handles, launch.bindings + 1, writes);
+        launch.size, handles, launch.bindings + 1, writes);
     std::fprintf(stderr, "osvgpu storage image dispatch NTSTATUS=0x%08lx\n",
         static_cast<unsigned long>(status));
     return status;
@@ -289,14 +299,12 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
     NTSTATUS status = STATUS_SUCCESS;
     if (general) {
         const auto *pipeline = command.pipeline;
-        if ((!backend.spirv_compute_storage_image && !backend.spirv_compute_image_atomics) ||
-            !pipeline->compute_access ||
-            command.dispatch_base[0] || command.dispatch_base[1] || command.dispatch_base[2])
+        if (!backend.isolated_general_compute || !pipeline->compute_access)
             return STATUS_NOT_SUPPORTED;
         osvgpu_wddm_compute_general launch{};
         launch.magic = OSVGPU_WDDM_COMMAND_MAGIC;
         launch.version = OSVGPU_WDDM_COMMAND_VERSION;
-        launch.size = sizeof(launch);
+        if (!encode_general_dispatch_base(backend, command, launch)) return STATUS_NOT_SUPPORTED;
         launch.operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL;
         launch.code_bytes = pipeline->program.code_bytes;
         launch.gprs = pipeline->program.gprs;
@@ -308,7 +316,7 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
         launch.bindings = 1;
         launch.buffer[0] = {packet.first_element * 4, packet.storage_min_bytes, pipeline->compute_access};
         const bool writes = (pipeline->compute_access & OSVGPU_SPIRV_COMPUTE_WRITE) != 0;
-        status = osvgpu_submit_wddm_packet_mask(backend, calls, &launch, sizeof(launch),
+        status = osvgpu_submit_wddm_packet_mask(backend, calls, &launch, launch.size,
             allocations, 2, writes ? 2u : 0u);
         if (!writes) return status;
     } else if (plan->packet.operation == OSVGPU_WDDM_COMMAND_COMPUTE_TILE) {

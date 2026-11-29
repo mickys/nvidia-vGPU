@@ -2,6 +2,7 @@
 #ifndef OSVGPU_WDDM_COMPUTE_GENERAL_PROTOCOL_H
 #define OSVGPU_WDDM_COMPUTE_GENERAL_PROTOCOL_H
 
+#include <stddef.h>
 #include "osvgpu/compiler.h"
 #include "osvgpu/umd_protocol.h"
 
@@ -25,6 +26,9 @@ struct osvgpu_wddm_compute_general {
     uint32_t grid[3], local[3], bindings;
     struct osvgpu_wddm_compute_binding buffer[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
     uint32_t local_bytes;
+    uint32_t base[3]; /* Appended when GENERAL_DISPATCH_BASE is negotiated. */
 };
+
+#define OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES offsetof(struct osvgpu_wddm_compute_general, base)
 
 #endif

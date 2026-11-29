@@ -153,6 +153,9 @@ typedef struct osvgpu_wddm_publication {
 #ifndef OSVGPU_INTERNAL_PROCESS_COMPUTE
 #define OSVGPU_INTERNAL_PROCESS_COMPUTE 0
 #endif
+#ifndef OSVGPU_INTERNAL_GENERAL_DISPATCH_BASE
+#define OSVGPU_INTERNAL_GENERAL_DISPATCH_BASE 0
+#endif
 #ifndef OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE
 #define OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE 0
 #endif
@@ -4367,6 +4370,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP;
         if (bytes == sizeof(*info) && OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE)
             info->features3 |= OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE;
+        if (OSVGPU_INTERNAL_GENERAL_DISPATCH_BASE &&
+            (info->features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE))
+            info->features3 |= OSVGPU_UMD_FEATURE3_GENERAL_DISPATCH_BASE;
         if (bytes == sizeof(*info) && OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE &&
             OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR &&
             OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS) {
@@ -10060,7 +10066,8 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
     osvgpu_wddm_context *context = context_handle;
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
-        !args->pCommand || args->CommandLength != sizeof(struct osvgpu_wddm_compute_general) ||
+        !args->pCommand || (args->CommandLength != OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES &&
+            (!OSVGPU_INTERNAL_GENERAL_DISPATCH_BASE || args->CommandLength != sizeof(struct osvgpu_wddm_compute_general))) ||
         args->MultipassOffset || !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) || !args->pAllocationList)
         return STATUS_INVALID_PARAMETER;
@@ -10069,9 +10076,10 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
     if (!process)
         return STATUS_NOT_SUPPORTED;
 
-    struct osvgpu_wddm_compute_general packet;
+
+    struct osvgpu_wddm_compute_general packet = {0};
     __try {
-        RtlCopyMemory(&packet, args->pCommand, sizeof(packet));
+        RtlCopyMemory(&packet, args->pCommand, args->CommandLength);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }

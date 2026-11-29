@@ -301,6 +301,23 @@ static void test_general_launch_binding(void)
     check(osvgpu_build_wddm_compute_general(&packet, &overlap, 1, program, control, 1, &launch) ==
         OSVGPU_ERR_RANGE, "general launch rejects a storage alias in the window");
 
+    packet.base[0] = 255;
+    packet.base[1] = 256;
+    packet.base[2] = 513;
+    check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) == OSVGPU_OK &&
+        launch.control.cb0[144] == 255 && launch.control.cb0[149] == 1 &&
+        launch.control.cb0[152] == 1 && launch.control.cb0[153] == 2,
+        "extended packet encodes all base axes at the compiler's CB0 offset");
+    packet.base[0] = 65535;
+    check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE,
+        "extended packet rejects base plus count beyond the axis limit");
+    packet.size = OSVGPU_WDDM_COMPUTE_GENERAL_BASE_BYTES;
+    check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) == OSVGPU_OK &&
+        launch.control.cb0[144] == 0 && launch.control.cb0[149] == 0 && launch.control.cb0[153] == 0,
+        "legacy-length packet keeps the dispatch origin zero");
+    packet.size = sizeof(packet);
+    memset(packet.base, 0, sizeof(packet.base));
+
     storage.bytes = 575;
     check(osvgpu_build_wddm_compute_general(&packet, &storage, 1, program, control, 1, &launch) ==
         OSVGPU_ERR_RANGE, "general launch rejects a view extending one byte past its allocation");

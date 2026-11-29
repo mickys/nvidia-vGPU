@@ -1,0 +1,56 @@
+OpCapability Shader
+@STORAGE_EXTENSION@
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %group %global
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %group BuiltIn WorkgroupId
+OpDecorate %global BuiltIn GlobalInvocationId
+OpDecorate %words ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset @RELAXED_OFFSET@
+OpMemberDecorate %block 1 Offset 16
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%uvec3 = OpTypeVector %u32 3
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%c17 = OpConstant %u32 17
+%c409 = OpConstant %u32 409
+%words = OpTypeRuntimeArray %u32
+%block = OpTypeStruct %uvec3 %words
+%ptr = OpTypePointer StorageBuffer %block
+%vec = OpTypePointer StorageBuffer %uvec3
+%word = OpTypePointer StorageBuffer %u32
+%input = OpTypePointer Input %uvec3
+%group = OpVariable %input Input
+%global = OpVariable %input Input
+%out = OpVariable %ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%wg = OpLoad %uvec3 %group
+%gi = OpLoad %uvec3 %global
+%x = OpCompositeExtract %u32 %wg 0
+%y = OpCompositeExtract %u32 %wg 1
+%z = OpCompositeExtract %u32 %wg 2
+%global_x = OpCompositeExtract %u32 %gi 0
+%global_y = OpCompositeExtract %u32 %gi 1
+%global_z = OpCompositeExtract %u32 %gi 2
+%yx = OpIMul %u32 %y %c17
+%zx = OpIMul %u32 %z %c409
+%xy = OpIAdd %u32 %x %yx
+%index = OpIAdd %u32 %xy %zx
+%key = OpAccessChain %vec %out %zero
+%seed_vec = OpLoad %uvec3 %key
+%seed = OpCompositeExtract %u32 %seed_vec 2
+%gyc = OpIMul %u32 %global_y %c17
+%gzc = OpIMul %u32 %global_z %c409
+%gxy = OpIAdd %u32 %global_x %gyc
+%gi_linear = OpIAdd %u32 %gxy %gzc
+%value = OpIAdd %u32 %seed %gi_linear
+%dst = OpAccessChain %word %out %one %index
+OpStore %dst %value
+OpReturn
+OpFunctionEnd
