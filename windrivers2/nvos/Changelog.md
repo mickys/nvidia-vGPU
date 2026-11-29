@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_validation_cache native (c04)
+
+Code commit `7c4a036b`. The ICD implements VK_EXT_validation_cache on every adapter: create, destroy, merge and get-data over a versioned header and sorted module digests, and shader modules and pipeline stages that name a cache record the accepted module. Independent review approved native passes on combined signed trial driver 2026.11.28.14029 on round child c04. The four commands rise from native pass for unsupported dispatch to native pass, and the extension from unassessed. See evidence.html#vulkan-validation-cache-native-7c4a036b.
+
 ## Vulkan · subgroup BASIC compute preview (c02)
 
 Code commit `a874bf94`. Behind the new default-off switch OSVGPU_INTERNAL_SUBGROUP_BASIC (its own += line), the compiler, KMD and ICD admit two subgroup BASIC compute programs (exchange, and election with atomics) with subgroup size 32 on the compute stage. Independent review approved native preview passes on signed preview driver 2026.11.28.16811 on round child c02, which used an API 1.1 overlay; the stock ICD stays at API 1.0, so the rows keep their status and record the preview. General BASIC admission stays blocked. See evidence.html#vulkan-subgroup-basic-preview-a874bf94.
