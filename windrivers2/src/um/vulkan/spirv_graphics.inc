@@ -373,7 +373,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     bool dynamic_viewport = false, dynamic_scissor = false;
     osvgpu_pipeline_fragment_state fragment{};
     osvgpu_pipeline_raster fixed{};
-    if (!info.pStages || !osvgpu_pipeline_flags_supported(device->introspection, info.flags) ||
+    if (!info.pStages || !osvgpu_pipeline_flags_supported(device->introspection, info.flags &
+            ~(device->device_group_enabled ? VK_PIPELINE_CREATE_VIEW_INDEX_FROM_DEVICE_INDEX_BIT : 0)) ||
         !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
             pipeline_gates(device), graphics_viewport_rules(device, raster_enabled(device)),
             packet, dynamic_viewport, dynamic_scissor, fixed,
@@ -956,7 +957,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     VkRenderPassBeginInfo effective = *info;
     const VkResult chain_result = walk_create_info_chain(info->pNext,
         [&](const VkBaseInStructure &node) {
-            if (osvgpu_device_api_version < VK_API_VERSION_1_1 ||
+            if ((osvgpu_device_api_version < VK_API_VERSION_1_1 && !buffer->owner->device_group_enabled) ||
                 node.sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO)
                 return VK_SUCCESS;
             const auto &group = reinterpret_cast<const VkDeviceGroupRenderPassBeginInfo &>(node);

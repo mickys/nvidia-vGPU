@@ -15,7 +15,8 @@ enum {
     SPV_MAX_NAME = 63, SPV_POSITION = 17,
     SPV_VERTEX_INDEX = 18, SPV_INSTANCE_INDEX = 19,
     SPV_BASE_VERTEX = 20, SPV_BASE_INSTANCE = 21, SPV_DRAW_INDEX = 22,
-    SPV_OUTPUT_START = 17, SPV_DRAW_ID_START = 34,
+    SPV_DEVICE_INDEX = 23,
+    SPV_OUTPUT_START = 17, SPV_DRAW_ID_START = 34, SPV_DEVICE_INDEX_SLOT = 39,
 };
 
 enum spv_kind {
@@ -338,6 +339,20 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
         preamble += words + 1;
         draw_parameters = true;
     }
+    bool device_group = false;
+    if (!draw_parameters && in->dwords - preamble >= 2 &&
+        code[preamble] == ((2u << 16) | SpvOpCapability) &&
+        code[preamble + 1] == SpvCapabilityDeviceGroup) {
+        static const char extension[] = "SPV_KHR_device_group";
+        const unsigned words = (sizeof(extension) + 3) / 4;
+        preamble += 2;
+        if (in->dwords - preamble < words + 1 ||
+            code[preamble] != (((words + 1) << 16) | SpvOpExtension) ||
+            memcmp(code + preamble + 1, extension, sizeof(extension)))
+            return OSVGPU_COMPILE_UNSUPPORTED;
+        preamble += words + 1;
+        device_group = true;
+    }
     if (in->dwords - preamble < 3 ||
         code[preamble] != ((3u << 16) | SpvOpMemoryModel) ||
         code[preamble + 1] != SpvAddressingModelLogical ||
@@ -405,7 +420,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 }
             } else if (w[2] == SpvDecorationLocation || w[2] == SpvDecorationBuiltIn) {
                 REQUIRE(n == 4 && !target->decoration);
-                if (compute) {
+                if (device_group && w[2] == SpvDecorationBuiltIn && w[3] == SpvBuiltInDeviceIndex)
+                    target->decoration = SPV_DEVICE_INDEX;
+                else if (compute) {
                     REQUIRE(w[2] == SpvDecorationBuiltIn);
                     REQUIRE((target->decoration = spv_compute_builtin(w[3])) != 0);
                 } else if (w[2] == SpvDecorationLocation && w[3] < 16)
@@ -633,7 +650,8 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             const bool generic_varying = varyings &&
                 (fragment ? w[2] == SpvStorageClassInput : w[2] == SpvStorageClassOutput) &&
                 (IS(w[3], SPV_VEC2) || IS(w[3], SPV_VEC3));
-            if (!IS(w[3], SPV_VEC4) && !generic_varying &&
+            const bool device_index_type = device_group && w[2] == SpvStorageClassInput && IS(w[3], SPV_INT);
+            if (!device_index_type && !IS(w[3], SPV_VEC4) && !generic_varying &&
                 (!resources || fragment || w[2] != SpvStorageClassInput ||
                  !(IS(w[3], SPV_VEC2) || IS(w[3], SPV_VEC3) || spv_integer_value(&ids[w[3]]))))
                 return OSVGPU_COMPILE_UNSUPPORTED;
@@ -726,7 +744,10 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             REQUIRE(IS(result, SPV_UNDEFINED) && ids[result].decoration);
             type = ids[w[1]].type;
             unsigned decoration = ids[result].decoration;
-            if (compute) {
+            if (decoration == SPV_DEVICE_INDEX) {
+                REQUIRE(kind == SPV_INPUT && IS(type, SPV_INT));
+                ids[result].slot = SPV_DEVICE_INDEX_SLOT;
+            } else if (compute) {
                 REQUIRE(kind == SPV_INPUT);
                 if (decoration > 4) {
                     REQUIRE(subgroup && IS(type, SPV_INT) && !ids[type].literal);
@@ -866,7 +887,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 REQUIRE(IS(input, SPV_INPUT) && (input != w[3] || ids[input].type == w[1]));
                 unsigned slot = ids[input].slot;
                 used |= UINT64_C(1) << slot;
-                if (compute) {
+                if (slot == SPV_DEVICE_INDEX_SLOT) {
+                    // The singleton device index is lowered independently of user I/O.
+                } else if (compute) {
                     compute->reads_num_workgroups |= slot == spv_compute_builtin(SpvBuiltInNumWorkgroups) - 1;
                 } else if (resources && slot >= SPV_DRAW_ID_START) {
                     if (reads.slot[OSVGPU_SPIRV_DRAW_CBUF].bytes)

@@ -712,7 +712,7 @@ struct osvgpu_submit_inputs {
     osvgpu_submit_inputs(const osvgpu_submit_inputs &) = delete;
     osvgpu_submit_inputs &operator=(const osvgpu_submit_inputs &) = delete;
     ~osvgpu_submit_inputs();
-    VkResult copy(uint32_t count, const VkSubmitInfo *source);
+    VkResult copy(VkDevice device, uint32_t count, const VkSubmitInfo *source);
 };
 struct osvgpu_submission_uniform_draw {
     osvgpu_submission_uniform_draw *next;
@@ -1179,6 +1179,7 @@ struct VkDevice_T {
     uint32_t output_features; // vulkan/output_state.inc
     bool index_type_uint8_enabled;
     bool bind_memory2_enabled;
+    bool device_group_enabled;
     bool memory_requirements2_enabled;
     bool map_memory2_enabled;
     bool copy_commands2_enabled; // vulkan/transfer2.inc
@@ -3802,7 +3803,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
     bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr,
-    bool *large_image = nullptr, bool *d16_msaa4 = nullptr, uint32_t *features3 = nullptr);
+    bool *large_image = nullptr, bool *d16_msaa4 = nullptr, uint32_t *features3 = nullptr,
+    bool *tiles = nullptr);
 static bool physical_rgba8_msaa4(VkPhysicalDevice physical);
 static osvgpu_umd_resource_desc rgba8_4x_attachment_desc(VkExtent2D extent);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false,
@@ -4080,7 +4082,7 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
     bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup,
-    bool *large_image, bool *d16_msaa4, uint32_t *features3)
+    bool *large_image, bool *d16_msaa4, uint32_t *features3, bool *tiles)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
@@ -4134,6 +4136,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
             (info.features3 & OSVGPU_UMD_FEATURE3_D16_MSAA4);
     if (test_compute_queue && (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE)) {
         flags |= VK_QUEUE_COMPUTE_BIT;
+        if (tiles) *tiles = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES) != 0;
         if (grid) *grid = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_GRID) &&
             !(info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_TILES);
         if (subgroup)
@@ -4142,6 +4145,17 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
                 (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP);
     }
     return flags;
+}
+
+static bool physical_device_group_supported(VkPhysicalDevice physical)
+{
+    if (!owns_physical(physical) || !physical->instance->device_group_creation_enabled ||
+        physical->instance->wsi.surface_enabled)
+        return false;
+    bool tiles = false;
+    const auto queues = physical_shader_queue_flags(physical, false, false, false, false,
+        false, false, false, false, nullptr, 0, false, false, nullptr, nullptr, nullptr, nullptr, &tiles);
+    return (queues & VK_QUEUE_COMPUTE_BIT) && tiles;
 }
 
 static bool physical_instancing_enabled(VkPhysicalDevice physical)
@@ -4629,6 +4643,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
         entry.specVersion = VK_EXT_PIPELINE_CREATION_FEEDBACK_SPEC_VERSION;
+        list(entry);
+    }
+    if (physical_device_group_supported(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_DEVICE_GROUP_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_DEVICE_GROUP_SPEC_VERSION;
         list(entry);
     }
     for (uint32_t i = 0; i < physical_restriction_extension_count(physical); ++i) {
@@ -6428,9 +6448,11 @@ static VkResult snapshot_timeline_submit_values(VkDevice device,
         if (chain->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
             if (timeline_info) return VK_ERROR_INITIALIZATION_FAILED;
             timeline_info = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo *>(chain);
-        } else if (osvgpu_device_api_version < VK_API_VERSION_1_1 ||
-            (chain->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO &&
-             chain->sType != VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO)) {
+        } else if (chain->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
+            if (osvgpu_device_api_version < VK_API_VERSION_1_1 && !device->device_group_enabled)
+                return VK_ERROR_INITIALIZATION_FAILED;
+        } else if (chain->sType != VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO ||
+                   osvgpu_device_api_version < VK_API_VERSION_1_1) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
@@ -6654,7 +6676,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
     auto *entry = new (std::nothrow) osvgpu_submission{};
     if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
     entry->timeline_queue_owner = device;
-    VkResult result = entry->inputs.copy(count, submits);
+    VkResult result = entry->inputs.copy(device, count, submits);
     for (uint32_t i = 0; result == VK_SUCCESS && i < count; ++i) {
         const auto &batch = entry->inputs.batches[i];
         result = snapshot_timeline_submit_values(device, *entry, i, true);
@@ -9597,7 +9619,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
         const auto &info = infos[i];
         if (info.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO)
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        if constexpr (Core) {
+        if (Core || device->device_group_enabled) {
             const VkResult chain_result = walk_create_info_chain(info.pNext,
                 [](const VkBaseInStructure &node) {
                     if (node.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO)
@@ -9621,9 +9643,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory2(VkDevice device,
     if (!device || (!Core && !device->bind_memory2_enabled) || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &info = infos[i];
-        if (info.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO || (!Core && info.pNext))
+        if (info.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO || (!Core && !device->device_group_enabled && info.pNext))
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        if constexpr (Core) {
+        if (Core || device->device_group_enabled) {
             const VkResult chain_result = walk_create_info_chain(info.pNext,
                 [](const VkBaseInStructure &node) {
                     if (node.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO)
@@ -10265,7 +10287,7 @@ static bool memory_allocate_chain_supported(VkDevice device, const VkMemoryAlloc
         if (node.sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
             const auto &allocation = reinterpret_cast<const VkMemoryAllocateFlagsInfo &>(node);
             if (allocation.flags &&
-                (osvgpu_device_api_version < VK_API_VERSION_1_1 ||
+                ((osvgpu_device_api_version < VK_API_VERSION_1_1 && !device->device_group_enabled) ||
                  allocation.flags != VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT || allocation.deviceMask != 1))
                 return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -10997,11 +11019,11 @@ static bool inheritance_chain_valid(VkDevice device, const void *next)
     }) == VK_SUCCESS;
 }
 
-static bool singleton_command_begin(const void *next)
+static bool singleton_command_begin(VkDevice device, const void *next)
 {
     if (!next) return true;
     const auto *group = static_cast<const VkDeviceGroupCommandBufferBeginInfo *>(next);
-    return osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+    return (osvgpu_device_api_version >= VK_API_VERSION_1_1 || device->device_group_enabled) &&
         group->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_COMMAND_BUFFER_BEGIN_INFO &&
         !group->pNext && group->deviceMask == 1;
 }
@@ -11011,7 +11033,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
 {
     if (!buffer || !buffer->live || !info ||
         info->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO ||
-        !singleton_command_begin(info->pNext) ||
+        !singleton_command_begin(buffer->owner, info->pNext) ||
         (info->flags & ~(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ||
@@ -13062,7 +13084,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
             valid_transfer_barrier_access(access, stages);
     };
     bool valid = recording && valid_stages(src_stage) && valid_stages(dst_stage) &&
-        !(dependency_flags & ~VK_DEPENDENCY_BY_REGION_BIT) &&
+        !(dependency_flags & ~(VK_DEPENDENCY_BY_REGION_BIT |
+            (owner->device_group_enabled ? VK_DEPENDENCY_DEVICE_GROUP_BIT : 0))) &&
         (!memory_barrier_count || memory_barriers) &&
         (!buffer_barrier_count || buffer_barriers) &&
         (!image_barrier_count || image_barriers) &&
@@ -15626,7 +15649,7 @@ static bool singleton_submit_group(const VkSubmitInfo &submit, const VkDeviceGro
     return true;
 }
 
-VkResult osvgpu_submit_inputs::copy(uint32_t count, const VkSubmitInfo *source)
+VkResult osvgpu_submit_inputs::copy(VkDevice device, uint32_t count, const VkSubmitInfo *source)
 {
     if (!count) return VK_SUCCESS;
     batches = allocate_submit_array<VkSubmitInfo>(count);
@@ -15643,21 +15666,22 @@ VkResult osvgpu_submit_inputs::copy(uint32_t count, const VkSubmitInfo *source)
         const VkResult chain_result = walk_create_info_chain(src.pNext,
             [&](const VkBaseInStructure &node) {
                 if (node.sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
-                    if (osvgpu_device_api_version < VK_API_VERSION_1_1 && node.pNext)
+                    if (osvgpu_device_api_version < VK_API_VERSION_1_1 &&
+                        !device->device_group_enabled && node.pNext)
                         return VK_ERROR_INITIALIZATION_FAILED;
                     timeline_present = true;
                     return VK_SUCCESS;
                 }
-                if (osvgpu_device_api_version >= VK_API_VERSION_1_1) {
-                    if (node.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
-                        group = &reinterpret_cast<const VkDeviceGroupSubmitInfo &>(node);
-                        return singleton_submit_group(src, *group)
-                            ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    if (node.sType == VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO)
-                        return reinterpret_cast<const VkProtectedSubmitInfo &>(node).protectedSubmit
-                            ? VK_ERROR_FEATURE_NOT_PRESENT : VK_SUCCESS;
+                if ((osvgpu_device_api_version >= VK_API_VERSION_1_1 || device->device_group_enabled) &&
+                    node.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
+                    group = &reinterpret_cast<const VkDeviceGroupSubmitInfo &>(node);
+                    return singleton_submit_group(src, *group)
+                        ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
                 }
+                if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+                    node.sType == VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO)
+                    return reinterpret_cast<const VkProtectedSubmitInfo &>(node).protectedSubmit
+                        ? VK_ERROR_FEATURE_NOT_PRESENT : VK_SUCCESS;
                 return VK_ERROR_INITIALIZATION_FAILED;
             });
         if (chain_result != VK_SUCCESS) return chain_result;
@@ -15762,7 +15786,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     osvgpu_submission &submission = *owned.item;
-    const VkResult input_result = submission.inputs.copy(count, submits);
+    const VkResult input_result = submission.inputs.copy(device, count, submits);
     AcquireSRWLockExclusive(&device->sync_lock);
     if (input_result != VK_SUCCESS || device->lost) {
         const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : input_result;
@@ -16166,6 +16190,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool memory_budget_enabled = false, dedicated_allocation_enabled = false;
     bool maintenance3_enabled = false;
     bool bind_memory2_enabled = false;
+    bool device_group_enabled = false;
     bool memory_requirements2_enabled = false;
     bool map_memory2_enabled = false;
     bool copy_commands2_enabled = false;
@@ -16213,7 +16238,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
      * something this device lacks is an error. */
     const VkResult chain_result = walk_create_info_chain(info->pNext,
         [&](const VkBaseInStructure &node) {
-            if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+            if ((osvgpu_device_api_version >= VK_API_VERSION_1_1 ||
+                 physical->instance->device_group_creation_enabled) &&
                 node.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) {
                 const auto &group = reinterpret_cast<const VkDeviceGroupDeviceCreateInfo &>(node);
                 return !group.physicalDeviceCount || (group.physicalDeviceCount == 1 &&
@@ -16402,6 +16428,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &maintenance3_enabled;
         else if (!std::strcmp(extension, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME))
             enabled = &bind_memory2_enabled;
+        else if (!std::strcmp(extension, VK_KHR_DEVICE_GROUP_EXTENSION_NAME) &&
+                 physical_device_group_supported(physical))
+            enabled = &device_group_enabled;
         else if (!std::strcmp(extension, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
             enabled = &memory_requirements2_enabled;
         else if (!std::strcmp(extension, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME))
@@ -16636,6 +16665,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if (restriction_enabled & OSVGPU_RESTRICT_DYNAMIC_STATE3)
         device->dynamic_state_groups |= osvgpu_dynamic_group_eds3_base;
     device->bind_memory2_enabled = bind_memory2_enabled;
+    device->device_group_enabled = device_group_enabled;
     device->memory_requirements2_enabled = memory_requirements2_enabled;
     device->map_memory2_enabled = map_memory2_enabled;
     device->copy_commands2_enabled = copy_commands2_enabled;
@@ -17229,6 +17259,14 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 #endif
     if (!std::strcmp(name, "vkGetDeviceQueue"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue);
+    if (device->device_group_enabled) {
+        if (!std::strcmp(name, "vkGetDeviceGroupPeerMemoryFeaturesKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(get_singleton_peer_memory_features);
+        if (!std::strcmp(name, "vkCmdSetDeviceMaskKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(cmd_set_singleton_device_mask);
+        if (!std::strcmp(name, "vkCmdDispatchBaseKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch_base);
+    }
     // Vulkan 1.1 names resolve only on a device that reports 1.1 or later.
     if (osvgpu_device_api_version >= VK_API_VERSION_1_1) {
         if (!std::strcmp(name, "vkGetDeviceGroupPeerMemoryFeatures"))
@@ -17697,6 +17735,11 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
         PROC(vkEnumeratePhysicalDeviceGroups, enumerate_physical_device_groups);
     if (instance->device_group_creation_enabled)
         PROC(vkEnumeratePhysicalDeviceGroupsKHR, enumerate_physical_device_groups);
+    if (instance->device_group_creation_enabled && !instance->wsi.surface_enabled) {
+        PROC(vkGetDeviceGroupPeerMemoryFeaturesKHR, get_singleton_peer_memory_features);
+        PROC(vkCmdSetDeviceMaskKHR, cmd_set_singleton_device_mask);
+        PROC(vkCmdDispatchBaseKHR, cmd_dispatch_base);
+    }
     PROC(vkGetPhysicalDeviceFeatures, get_features);
     PROC(vkGetPhysicalDeviceProperties, get_properties);
     PROC(vkGetPhysicalDeviceFormatProperties, get_format_properties);

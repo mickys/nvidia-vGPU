@@ -20,6 +20,7 @@ struct osvgpu_device_extension_dependency {
 };
 
 static const osvgpu_device_extension_dependency osvgpu_device_extension_dependencies[] = {
+    {VK_KHR_DEVICE_GROUP_EXTENSION_NAME, &VkInstance_T::device_group_creation_enabled},
     {VK_EXT_PRIVATE_DATA_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_PCI_BUS_INFO_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, &VkInstance_T::properties2_enabled},

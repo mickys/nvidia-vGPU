@@ -559,11 +559,13 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         .phys_ssbo_addr_format = nir_address_format_64bit_global,
         .shared_addr_format = nir_address_format_32bit_offset,
     };
+    nir_shader_compiler_options singleton_options = *nak_nir_options(nak);
+    singleton_options.lower_device_index_to_zero = true;
     nir = spirv_to_nir(words, word_count, NULL,
         compute ? MESA_SHADER_COMPUTE : geometry ? MESA_SHADER_GEOMETRY :
         hull ? MESA_SHADER_TESS_CTRL : domain ? MESA_SHADER_TESS_EVAL :
         stage == OSVGPU_SHADER_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
-        entry, &options, nak_nir_options(nak));
+        entry, &options, &singleton_options);
     if (!nir) { status = OSVGPU_COMPILE_FAILED; goto native_done; }
     if (hull || domain) {
         if (!tessellation_nir_io(nir, hull) ||
