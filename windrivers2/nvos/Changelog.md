@@ -1,3 +1,7 @@
+## Vulkan · large linear image backing (signed 14031, no row change)
+
+Code commit `e178bf8c`. Behind the default-off switch OSVGPU_INTERNAL_LARGE_IMAGE_BACKING, the miniport admits up to 64 MiB of buffer-style backing for linear transfer images (third-word bit 2, allocated to F02-26) and the ICD lets linear 2D transfer images use it; without the capability the 16 MiB image limit stays. Tester T2's signed trial 2026.11.28.14031 on c02 uploaded, read back and copied a 4096x4096 RGBA8 image through the installed ICD. No checklist row changes. See evidence.html#merge-f02-26-e178bf8c.
+
 ## Vulkan · isolated compute capability, features3 bit 3 (offline)
 
 Code commit `3dd8d203`. Third-word feature bit 3 is reported only when process isolation is active and the 28-byte reply is used; the ICD adapter record reads it. Offline pass; no native row. See evidence.html#merge-f05-02c-3dd8d203.
