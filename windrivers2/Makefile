@@ -44,6 +44,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	python3 tests/test_firefox_gpu_activity.py
 	python3 tests/test_wddm_release.py
 	python3 tests/test_vgpu_rounds.py
+	python3 tests/test_publish_nvos.py
 	python3 tests/test_wddm_adapter_bits.py
 
 $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/kmd/osvgpu_wddm_program.inc src/shader.c include/osvgpu/program_upload.h include/osvgpu/shader.h
