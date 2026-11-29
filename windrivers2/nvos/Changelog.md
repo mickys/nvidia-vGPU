@@ -1,3 +1,7 @@
+## Vulkan · sticky device loss on the transfer path native (c02)
+
+Code commit `b4b9d2d3`. A trial-only ICD switch can fail one chosen packet's render, signal or completion wait after the real GPU work has completed. Independent review approved a native pass for the queue/device idle completion profile on signed trial driver 2026.11.28.16808 on round child c02: for each of render, signal and wait, packet 1 completed, packet 2 hit the injected failure, both idle calls returned sticky VK_ERROR_DEVICE_LOST, a later valid submit was refused without any backend call, and a recreated device completed packet 3 with a checked copy. The row rises from offline to native pass. See evidence.html#vulkan-idle-fault-native-b4b9d2d3.
+
 ## Vulkan · Build: one Makefile fragment per native test target
 
 Code commit `23f7fa84`. Build infrastructure only; no checklist row changes. The Makefile now optionally includes the sorted fragments windrivers2/mk/tests/*.mk, so each native test target can live in its own fragment instead of being inserted at shared positions in the Makefile; mk/tests/README.md keeps shared switches in the parent Makefile and tells target-discovery scripts to scan the fragments. With no fragments present, make's rule and variable database and a forced dry run of all 300 targets are identical to before. See evidence.html#build-mk-tests-include-23f7fa84.
