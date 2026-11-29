@@ -29,6 +29,7 @@ enum spv_kind {
     SPV_IMAGE, SPV_SAMPLER, SPV_SAMPLED_IMAGE, SPV_BUFFER_IMAGE, SPV_TEXTURE_PTR,
     SPV_TEXTURE, SPV_OPAQUE_VALUE, SPV_RUNTIME_ARRAY, SPV_BOOL,
     SPV_SHARED_ARRAY, SPV_SHARED_PTR, SPV_SHARED,
+    SPV_IMAGE_TEXEL_PTR, SPV_IMAGE_TEXEL,
 };
 
 struct spv_id {
@@ -643,8 +644,13 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             REQUIRE(!ids[w[2]].subpass_data);
 #endif
             kind = SPV_SAMPLED_IMAGE; result = w[1]; type = w[2]; break;
+
         case SpvOpTypePointer:
             REQUIRE(n == 4 && !function_section);
+            if (images && w[2] == SpvStorageClassImage) {
+                REQUIRE(IS(w[3], SPV_INT));
+                kind = SPV_IMAGE_TEXEL_PTR; result = w[1]; type = w[3]; break;
+            }
             if (general && w[2] == SpvStorageClassWorkgroup) {
                 REQUIRE(IS(w[3], SPV_SHARED_ARRAY) || IS(w[3], SPV_INT) || IS(w[3], SPV_FLOAT));
                 kind = SPV_SHARED_PTR; result = w[1]; type = w[3]; break;
@@ -946,6 +952,49 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             REQUIRE(IS(w[4], SPV_OPAQUE_VALUE) && ids[w[4]].owner == owner &&
                 IS(ids[w[4]].type, SPV_SAMPLER));
             kind = SPV_OPAQUE_VALUE; result = w[2]; type = w[1]; break;
+        case SpvOpImageTexelPointer: {
+            REQUIRE(images && n == 6 && in_block && !returned &&
+                IS(w[1], SPV_IMAGE_TEXEL_PTR) && IS(w[2], SPV_UNDEFINED) &&
+                IS(w[3], SPV_TEXTURE) && IS(ids[w[3]].type, SPV_IMAGE));
+            const struct spv_id *image = &ids[ids[w[3]].type];
+            REQUIRE((image->literal == SpvImageFormatR32i || image->literal == SpvImageFormatR32ui) &&
+                ids[w[1]].type == image->type &&
+                IS(w[4], SPV_VALUE) && IS(ids[w[4]].type, SPV_INT_VECTOR) &&
+                ids[ids[w[4]].type].components == 2 && VALUE(w[4], ids[w[4]].type) &&
+                spv_index(ids, bound, w[5], 1));
+            ids[w[2]].root = w[3];
+            kind = SPV_IMAGE_TEXEL; result = w[2]; type = image->type; break;
+        }
+        case SpvOpAtomicIAdd: {
+            /* One case for both profiles: image texel pointers (storage-image atomics) here,
+             * storage-buffer addresses (subgroup BASIC preview) below. */
+            if (n == 7 && IS(w[3], SPV_IMAGE_TEXEL)) {
+                REQUIRE(images && n == 7 && in_block && !returned && IS(w[1], SPV_INT) &&
+                    IS(w[3], SPV_IMAGE_TEXEL) && ids[w[3]].type == w[1] &&
+                    spv_index(ids, bound, w[4], SpvScopeDevice + 1) &&
+                    ids[w[4]].literal == SpvScopeDevice && spv_index(ids, bound, w[5], 1) &&
+                    VALUE(w[6], w[1]));
+                const struct spv_id *image = &ids[ids[w[3]].root];
+                const unsigned format = ids[image->type].literal;
+                if (!spv_record_storage(compute, image, image, format, OSVGPU_SPIRV_COMPUTE_IMAGE |
+                        OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC | OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE))
+                    return OSVGPU_COMPILE_UNSUPPORTED;
+                kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+            }
+            REQUIRE(subgroup && n == 7 && in_block && !returned && IS(w[1], SPV_INT) &&
+                IS(w[3], SPV_ADDRESS) && VALUE(w[6], w[1]));
+            const struct spv_id *addr = &ids[w[3]];
+            const struct spv_id *root = &ids[addr->root];
+            REQUIRE(addr->type == w[1] && addr->owner == owner && root->storage_buffer &&
+                !(addr->offset % 4) && !(addr->stride % 4));
+            REQUIRE(spv_index(ids, bound, w[4], SpvScopeSubgroup + 1) &&
+                ids[w[4]].literal == SpvScopeSubgroup &&
+                spv_index(ids, bound, w[5], 1));
+            if (!spv_record_storage(compute, root, addr, 4,
+                    OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE))
+                return OSVGPU_COMPILE_UNSUPPORTED;
+            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
+        }
         case SpvOpImageRead:
         case SpvOpImageWrite: {
             const bool read = op == SpvOpImageRead;
@@ -1088,21 +1137,6 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
                 ((semantics & acquire_release) && (semantics & memory) &&
                     !(semantics & ~(acquire_release | memory))));
             continue;
-        }
-        case SpvOpAtomicIAdd: {
-            REQUIRE(subgroup && n == 7 && in_block && !returned && IS(w[1], SPV_INT) &&
-                IS(w[3], SPV_ADDRESS) && VALUE(w[6], w[1]));
-            const struct spv_id *addr = &ids[w[3]];
-            const struct spv_id *root = &ids[addr->root];
-            REQUIRE(addr->type == w[1] && addr->owner == owner && root->storage_buffer &&
-                !(addr->offset % 4) && !(addr->stride % 4));
-            REQUIRE(spv_index(ids, bound, w[4], SpvScopeSubgroup + 1) &&
-                ids[w[4]].literal == SpvScopeSubgroup &&
-                spv_index(ids, bound, w[5], 1));
-            if (!spv_record_storage(compute, root, addr, 4,
-                    OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE))
-                return OSVGPU_COMPILE_UNSUPPORTED;
-            kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         }
         case SpvOpShiftRightLogical:
             REQUIRE(subgroup && n == 5 && in_block && !returned && IS(w[1], SPV_INT) &&

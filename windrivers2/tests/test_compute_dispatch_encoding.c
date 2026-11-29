@@ -346,6 +346,18 @@ static void test_compute_storage_image(void)
     packet.buffer[0].access |= 1u << 20;
     check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE,
         "image binding rejects unknown image format");
+    const uint32_t atomic_access = OSVGPU_SPIRV_COMPUTE_IMAGE | OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC |
+        OSVGPU_SPIRV_COMPUTE_READ | OSVGPU_SPIRV_COMPUTE_WRITE;
+    packet.buffer[0].access = atomic_access | (33u << OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT);
+    check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_OK,
+        "unsigned R32 image atomic requires both allocation access bits");
+    packet.buffer[0].access &= ~OSVGPU_SPIRV_COMPUTE_WRITE;
+    check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE,
+        "image atomic rejects a read-only allocation reference");
+    packet.buffer[0].access = atomic_access | (3u << OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT);
+    check(osvgpu_validate_wddm_compute_general(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE,
+        "image integer atomic rejects the float image format");
+
 
     const unsigned formats[] = {1, 2, 3, 4, 5, 6, 21, 22, 23, 24, 25, 30, 31, 32, 33, 35};
     for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); ++i) {

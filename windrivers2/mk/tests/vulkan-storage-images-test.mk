@@ -1,12 +1,14 @@
-# test_vulkan_storage_images.exe, a Vulkan loader program for the compute storage-image rows, and its 16
-# image-<Format>.spv shaders. The shaders are made from tests/spirv/compute-storage-image.spvasm.in for
-# Vulkan 1.0 (SPIR-V 1.0) and checked with spirv-val. The shader target is separate so that the stock
-# sweep, which builds every vulkan-*-test target, does not need SPIRV-Tools:
+# test_vulkan_storage_images.exe, a Vulkan loader program for the compute storage-image rows, and its
+# shaders: image-<Format>.spv for the 16 formats and atomic-R32ui.spv, atomic-R32i.spv for --atomics-only.
+# They are made from tests/spirv/compute-storage-image.spvasm.in and compute-storage-atomic.spvasm.in for
+# Vulkan 1.0 (SPIR-V 1.0) and checked with spirv-val. The shader target is separate so that the stock sweep,
+# which builds every vulkan-*-test target, does not need SPIRV-Tools:
 #   make vulkan-storage-images-shaders SPIRV_AS=... SPIRV_VAL=...
-# The runner loads image-<Format>.spv from its working directory.
+# The runner loads its shaders from its working directory.
 VULKAN_STORAGE_IMAGE_FORMATS := Rgba8 Rgba8Snorm Rgba8ui Rgba8i Rgba16ui Rgba16i Rgba16f R32ui R32i R32f \
 	Rg32ui Rg32i Rg32f Rgba32ui Rgba32i Rgba32f
-VULKAN_STORAGE_IMAGE_SHADERS := $(patsubst %,$(BUILD)/storage-images/image-%.spv,$(VULKAN_STORAGE_IMAGE_FORMATS))
+VULKAN_STORAGE_IMAGE_SHADERS := $(patsubst %,$(BUILD)/storage-images/image-%.spv,$(VULKAN_STORAGE_IMAGE_FORMATS)) \
+	$(BUILD)/storage-images/atomic-R32ui.spv $(BUILD)/storage-images/atomic-R32i.spv
 SPIRV_VAL ?= spirv-val
 
 .PHONY: vulkan-storage-images-test vulkan-storage-images-shaders
@@ -15,6 +17,10 @@ vulkan-storage-images-shaders: $(VULKAN_STORAGE_IMAGE_SHADERS)
 
 # Unsigned formats use the module's own uint type; signed and float formats declare a second scalar type.
 $(BUILD)/storage-images/image-%.spv: tests/spirv/compute-storage-image.spvasm.in Makefile mk/tests/vulkan-storage-images-test.mk
+	$(VULKAN_STORAGE_IMAGE_ASSEMBLE)
+$(BUILD)/storage-images/atomic-%.spv: tests/spirv/compute-storage-atomic.spvasm.in Makefile mk/tests/vulkan-storage-images-test.mk
+	$(VULKAN_STORAGE_IMAGE_ASSEMBLE)
+define VULKAN_STORAGE_IMAGE_ASSEMBLE
 	@mkdir -p "$(@D)"
 	case "$*" in \
 	  *ui) scalar='/^%value = /d; s/%value/%u32/g' ;; \
@@ -24,6 +30,7 @@ $(BUILD)/storage-images/image-%.spv: tests/spirv/compute-storage-image.spvasm.in
 	sed -e "$$scalar" -e 's/@FORMAT@/$*/' "$<" > "$@.spvasm"
 	$(SPIRV_AS) --target-env vulkan1.0 -o "$@" "$@.spvasm"
 	$(SPIRV_VAL) --target-env vulkan1.0 "$@"
+endef
 
 $(BUILD)/test_vulkan_storage_images.exe: tests/test_vulkan_storage_images.c Makefile mk/tests/vulkan-storage-images-test.mk
 	@mkdir -p "$(@D)"

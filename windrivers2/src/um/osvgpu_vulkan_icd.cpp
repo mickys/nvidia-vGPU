@@ -3829,6 +3829,7 @@ static bool sampled_enabled(VkDevice device);
 static VkImageView find_live_image_view(VkDevice device, VkImageView view); // vulkan/render_pass.inc
 static VkBufferView find_live_buffer_view(VkDevice device, VkBufferView view);
 static bool sampled_descriptor_type(VkDescriptorType type);
+static bool physical_storage_image_atomics(VkPhysicalDevice physical);
 static bool physical_copy_pitch128(VkPhysicalDevice physical); // vulkan/transfer2.inc
 // vulkan/host_image_copy.inc
 static bool physical_host_image_copy_supported(VkPhysicalDevice physical);
@@ -4039,7 +4040,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.maxBoundDescriptorSets = 1;
             limits.maxPerStageDescriptorStorageBuffers = 1;
             limits.maxDescriptorSetStorageBuffers = 1;
-            if (physical_storage_images(physical)) {
+            if (physical_storage_images(physical) || physical_storage_image_atomics(physical)) {
                 limits.maxPerStageDescriptorStorageImages = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
                 limits.maxDescriptorSetStorageImages = OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
                 limits.maxPerStageResources = std::max(limits.maxPerStageResources,
@@ -4324,8 +4325,12 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
                 OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     }
+
     if (storage_image_format(format) && physical_storage_images(physical))
         out->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if (storage_atomic_format(format) && physical_storage_image_atomics(physical))
+        out->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
     if (format == VK_FORMAT_D16_UNORM) {
         if (physical_depth_enabled(physical, true))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
@@ -4382,7 +4387,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
         tiling == VK_IMAGE_TILING_OPTIMAL && !flags && usage &&
         !(usage & ~(optimal_color_usage | VK_IMAGE_USAGE_STORAGE_BIT)) &&
         (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-            (storage_image_format(format) && physical_storage_images(physical))) &&
+
+            (storage_image_format(format) && physical_storage_images(physical)) ||
+            (storage_atomic_format(format) && physical_storage_image_atomics(physical))) &&
         physical_optimal_color(physical, format)) {
         out->maxExtent = {optimal_color_max_extent(format), optimal_color_max_extent(format), 1};
         out->maxMipLevels = out->maxArrayLayers = 1;
@@ -5570,7 +5577,9 @@ static void release_pipeline(VkPipeline pipeline)
             }
         }
         bool image_layout = compute_enabled(device) &&
-            device->transfer->backend.spirv_compute_storage_image && layout->set_layout_count == 1 &&
+
+            (device->transfer->backend.spirv_compute_storage_image ||
+             device->transfer->backend.spirv_compute_image_atomics) && layout->set_layout_count == 1 &&
             !layout->push_constant_range_count && !layout->set_layouts[0].flags &&
             layout->set_layouts[0].binding_count &&
             layout->set_layouts[0].binding_count <= OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS;
@@ -5666,9 +5675,17 @@ static void release_pipeline(VkPipeline pipeline)
                             general.storage[index].binding == set.bindings[b].binding;
                     if (!found) status = OSVGPU_COMPILE_UNSUPPORTED;
                 }
-                for (uint32_t access = 0; !status && access < general.access_count; ++access)
-                    if (!(general.accesses[access].access & OSVGPU_SPIRV_COMPUTE_IMAGE))
+
+                const auto &backend = device->transfer->backend;
+                for (uint32_t access = 0; !status && access < general.access_count; ++access) {
+                    const auto &record = general.accesses[access];
+                    const bool atomic_format = backend.spirv_compute_image_atomics &&
+                        (record.bytes == 24 || record.bytes == 33);
+                    if (!(record.access & OSVGPU_SPIRV_COMPUTE_IMAGE) ||
+                        (!backend.spirv_compute_storage_image && !atomic_format) ||
+                        ((record.access & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) && !atomic_format))
                         status = OSVGPU_COMPILE_UNSUPPORTED;
+                }
             }
             if (!status && !image_layout && (general.storage_count != 1 ||
                     general.storage[0].set || general.storage[0].binding))
@@ -9443,7 +9460,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
 
         info->usage && !(info->usage & ~(optimal_color_usage | VK_IMAGE_USAGE_STORAGE_BIT)) &&
         (!(info->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-            (device->transfer->backend.spirv_compute_storage_image && storage_image_format(info->format))) &&
+
+            (device->transfer->backend.spirv_compute_storage_image && storage_image_format(info->format)) ||
+            (device->transfer->backend.spirv_compute_image_atomics && storage_atomic_format(info->format))) &&
         info->extent.width <= optimal_color_max_extent(info->format) &&
         info->extent.height <= optimal_color_max_extent(info->format) && info->extent.depth == 1 &&
         info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&

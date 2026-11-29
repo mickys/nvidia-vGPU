@@ -144,6 +144,7 @@ struct osvgpu_spirv_compute {
 /* Image access records carry the SPIR-V ImageFormat in bytes. The normal
  * byte-range meaning is retained for buffer records. */
 #define OSVGPU_SPIRV_COMPUTE_IMAGE 4u
+#define OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC 8u
 #define OSVGPU_SPIRV_COMPUTE_READ 1u
 #define OSVGPU_SPIRV_COMPUTE_WRITE 2u
 #define OSVGPU_SPIRV_COMPUTE_DYNAMIC_ADDRESS 1u

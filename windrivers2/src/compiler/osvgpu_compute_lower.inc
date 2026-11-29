@@ -125,8 +125,10 @@ static bool lower_profile_access(nir_builder *b, nir_intrinsic_instr *instr, voi
         nir_def_replace(&instr->def, groups);
         return true;
     }
+
     if (instr->intrinsic == nir_intrinsic_image_deref_load ||
-        instr->intrinsic == nir_intrinsic_image_deref_store) {
+        instr->intrinsic == nir_intrinsic_image_deref_store ||
+        instr->intrinsic == nir_intrinsic_image_deref_atomic) {
         nir_deref_instr *deref = nir_src_as_deref(instr->src[0]);
         nir_variable *var = deref->deref_type == nir_deref_type_var ? deref->var : NULL;
         unsigned slot = 0;

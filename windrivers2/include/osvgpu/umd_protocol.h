@@ -306,6 +306,7 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 /* Feature word 3. */
 #define OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE 0x00000008u
 #define OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE 0x00001000u
+#define OSVGPU_UMD_FEATURE3_COMPUTE_IMAGE_ATOMICS 0x00020000u
 /* Feature word 2: copy pitch uses bit 0, compute store reserves bit 1. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_INDEXED 4u
 #define OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED 8u

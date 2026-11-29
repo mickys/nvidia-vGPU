@@ -156,6 +156,9 @@ typedef struct osvgpu_wddm_publication {
 #ifndef OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE
 #define OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE 0
 #endif
+#ifndef OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS
+#define OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS 0
+#endif
 #define OSVGPU_COMPUTE_PROGRAM_OFFSET 768u
 #define OSVGPU_COMPUTE_IMAGE_POOL_OFFSET 3072u
 #define OSVGPU_WDDM_COMPUTE_KIND 4u
@@ -4364,11 +4367,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_SUBGROUP;
         if (bytes == sizeof(*info) && OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE)
             info->features3 |= OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE;
-        if (bytes == sizeof(*info) && OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE &&
-            OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE &&
+        if (bytes == sizeof(*info) && OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE &&
             OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR &&
-            OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS)
-            info->features3 |= OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE;
+            OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS) {
+            if (OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE)
+                info->features3 |= OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE;
+            if (OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS)
+                info->features3 |= OSVGPU_UMD_FEATURE3_COMPUTE_IMAGE_ATOMICS;
+        }
         if (OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
@@ -10101,7 +10107,12 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
             if (allocation == code || ref->WriteOperation != write)
                 goto done;
             if (binding->access & OSVGPU_SPIRV_COMPUTE_IMAGE) {
-                if (!OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ||
+
+                const unsigned format = binding->access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT;
+                const BOOLEAN atomic_format = OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS &&
+                    osvgpu_storage_image_atomic_format(format);
+                if ((!OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE && !atomic_format) ||
+                    ((binding->access & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) && !atomic_format) ||
                     binding->bytes != allocation->desc.allocation_bytes)
                     goto done;
             } else if (allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||

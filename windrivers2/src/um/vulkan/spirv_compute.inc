@@ -9,7 +9,8 @@ static VkResult plan_compute_images(VkDevice device, osvgpu_submission &submissi
     const VkRecordedCommand &command, VkDescriptorSet set)
 {
     const auto *pipeline = command.pipeline;
-    if (!device->transfer->backend.spirv_compute_storage_image)
+    if (!device->transfer->backend.spirv_compute_storage_image &&
+        !device->transfer->backend.spirv_compute_image_atomics)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     VkImage images[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS]{};
     for (uint32_t i = 0; i < pipeline->compute_image_count; ++i) {
@@ -52,7 +53,8 @@ static NTSTATUS launch_compute_images(VkDevice device, const osvgpu_submission_d
     const auto &command = *plan.command;
     const auto *pipeline = command.pipeline;
     auto &backend = device->transfer->backend;
-    if (!backend.spirv_compute_storage_image || command.dispatch_base[0] ||
+    if ((!backend.spirv_compute_storage_image && !backend.spirv_compute_image_atomics) ||
+        command.dispatch_base[0] ||
         command.dispatch_base[1] || command.dispatch_base[2])
         return STATUS_NOT_SUPPORTED;
     osvgpu_wddm_compute_general launch{};
@@ -287,7 +289,8 @@ static NTSTATUS launch_compute_dispatch(VkDevice device, const osvgpu_submission
     NTSTATUS status = STATUS_SUCCESS;
     if (general) {
         const auto *pipeline = command.pipeline;
-        if (!backend.spirv_compute_storage_image || !pipeline->compute_access ||
+        if ((!backend.spirv_compute_storage_image && !backend.spirv_compute_image_atomics) ||
+            !pipeline->compute_access ||
             command.dispatch_base[0] || command.dispatch_base[1] || command.dispatch_base[2])
             return STATUS_NOT_SUPPORTED;
         osvgpu_wddm_compute_general launch{};

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,7 +40,7 @@ static const struct specimen cases[] = {
     {"Rgba32f", VK_FORMAT_R32G32B32A32_SFLOAT, 16, {0xbe800000, 0x3fa00000, 0x3f000000, 0x40200000}},
 };
 
-enum { WIDTH = 8, HEIGHT = 4, PLANE_BYTES = 512, DATA_BYTES = 1536 };
+enum { WIDTH = 8, HEIGHT = 4, PLANE_BYTES = 512, DATA_BYTES = 1536, ATOMIC_INVOCATIONS = 256 };
 static const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
 static uint32_t memory_type(const VkPhysicalDeviceMemoryProperties *memory, uint32_t bits,
@@ -66,7 +67,7 @@ static void image_barrier(VkCommandBuffer command, VkImage image, VkImageLayout 
 }
 
 static int run_case(const struct specimen *spec, VkPhysicalDevice physical, VkDevice device,
-    uint32_t family, VkQueue queue, const VkPhysicalDeviceMemoryProperties *memory)
+    uint32_t family, VkQueue queue, const VkPhysicalDeviceMemoryProperties *memory, bool atomics)
 {
     printf("STORAGE_IMAGE_START %s\n", spec->name);
     fflush(stdout);
@@ -75,7 +76,11 @@ static int run_case(const struct specimen *spec, VkPhysicalDevice physical, VkDe
     VkFormatProperties formats;
     vkGetPhysicalDeviceFormatProperties(physical, spec->format, &formats);
     CHECK(formats.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
-    CHECK(!(formats.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT));
+    /* Only R32_UINT and R32_SINT may report storage-image atomics; --atomics-only requires them.
+     * The default run covers every format and does not depend on the atomics switch. */
+    const bool atomic_format = spec->format == VK_FORMAT_R32_UINT || spec->format == VK_FORMAT_R32_SINT;
+    const bool atomic_bit = (formats.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) != 0;
+    CHECK(atomics ? atomic_bit : (atomic_format || !atomic_bit));
     VkImageFormatProperties properties;
     VK(vkGetPhysicalDeviceImageFormatProperties(physical, spec->format, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_OPTIMAL, usage, 0, &properties));
@@ -133,7 +138,11 @@ static int run_case(const struct specimen *spec, VkPhysicalDevice physical, VkDe
     VK(vkMapMemory(device, data_memory, 0, VK_WHOLE_SIZE, 0, &mapping));
     memset(mapping, 0x32, DATA_BYTES);
     memcpy((uint8_t *)mapping + spec->bytes, spec->pixel, spec->bytes);
+
     memset((uint8_t *)mapping + PLANE_BYTES, 0, PLANE_BYTES);
+    const uint32_t initial = spec->format == VK_FORMAT_R32_SINT ? (uint32_t)-400 : 9;
+    if (atomics)
+        memcpy((uint8_t *)mapping + PLANE_BYTES + WIDTH * spec->bytes, &initial, sizeof(initial));
     vkUnmapMemory(device, data_memory);
 
     const VkDescriptorSetLayoutBinding entries[] = {
@@ -174,7 +183,7 @@ static int run_case(const struct specimen *spec, VkPhysicalDevice physical, VkDe
     }
 
     char path[64];
-    snprintf(path, sizeof(path), "image-%s.spv", spec->name);
+    snprintf(path, sizeof(path), "%s-%s.spv", atomics ? "atomic" : "image", spec->name);
     FILE *file = fopen(path, "rb");
     CHECK(file);
     uint32_t code[4096];
@@ -218,12 +227,14 @@ static int run_case(const struct specimen *spec, VkPhysicalDevice physical, VkDe
         region.bufferOffset = i * PLANE_BYTES;
         vkCmdCopyBufferToImage(command, data, images[i], VK_IMAGE_LAYOUT_GENERAL, 1, &region);
         image_barrier(command, images[i], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-            i ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT,
+            /* The atomic read-modify-write also reads the uploaded images[1]. */
+            !i ? VK_ACCESS_SHADER_READ_BIT : atomics ?
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     }
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
-    vkCmdDispatch(command, 1, 1, 1);
+    vkCmdDispatch(command, atomics ? ATOMIC_INVOCATIONS : 1, 1, 1);
     image_barrier(command, images[1], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
         VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     region.bufferOffset = 2 * PLANE_BYTES;
@@ -245,7 +256,14 @@ static int run_case(const struct specimen *spec, VkPhysicalDevice physical, VkDe
     memcpy(expected + spec->bytes, spec->pixel, spec->bytes);
     memset(expected + PLANE_BYTES, 0, PLANE_BYTES);
     memset(expected + 2 * PLANE_BYTES, 0, WIDTH * HEIGHT * spec->bytes);
-    memcpy(expected + 2 * PLANE_BYTES + WIDTH * spec->bytes, spec->pixel, spec->bytes);
+    uint8_t *written = expected + 2 * PLANE_BYTES + WIDTH * spec->bytes;
+    if (atomics) {
+        const uint32_t sum = initial + 3 * ATOMIC_INVOCATIONS;
+        memcpy(expected + PLANE_BYTES + WIDTH * spec->bytes, &initial, sizeof(initial));
+        memcpy(written, &sum, sizeof(sum));
+    } else {
+        memcpy(written, spec->pixel, spec->bytes);
+    }
     for (unsigned i = 0; i < DATA_BYTES; ++i) {
         const uint8_t actual = ((const uint8_t *)mapping)[i];
         if (actual != expected[i]) {
@@ -266,12 +284,18 @@ static int run_case(const struct specimen *spec, VkPhysicalDevice physical, VkDe
         vkDestroyImage(device, images[i], NULL);
         vkFreeMemory(device, image_memory[i], NULL);
     }
-    printf("STORAGE_IMAGE_READBACK=PASS %s bytes=%u\n", spec->name, DATA_BYTES);
+    if (atomics)
+        printf("STORAGE_IMAGE_ATOMIC_READBACK=PASS %s invocations=%u bytes=%u value=%u\n",
+            spec->name, ATOMIC_INVOCATIONS, DATA_BYTES, initial + 3 * ATOMIC_INVOCATIONS);
+    else
+        printf("STORAGE_IMAGE_READBACK=PASS %s bytes=%u\n", spec->name, DATA_BYTES);
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const bool atomics = argc == 2 && !strcmp(argv[1], "--atomics-only");
+    CHECK(argc == 1 || atomics);
     const VkInstanceCreateInfo create = INIT(INSTANCE_CREATE_INFO);
     VkInstance instance;
     VK(vkCreateInstance(&create, NULL, &instance));
@@ -293,6 +317,8 @@ int main(void)
         CHECK(properties.limits.maxComputeWorkGroupCount[axis] >= 1 &&
             properties.limits.maxComputeWorkGroupSize[axis] >= 1);
     CHECK(properties.limits.maxComputeWorkGroupInvocations >= 1);
+    /* --atomics-only dispatches ATOMIC_INVOCATIONS x 1 x 1 workgroups. */
+    CHECK(!atomics || properties.limits.maxComputeWorkGroupCount[0] >= ATOMIC_INVOCATIONS);
     uint32_t queues = 1;
     VkQueueFamilyProperties family;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &queues, &family);
@@ -311,8 +337,17 @@ int main(void)
     CHECK(queue);
     VkPhysicalDeviceMemoryProperties memory;
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
-    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
-        if (run_case(&cases[i], physical, device, 0, queue, &memory)) return 1;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const VkFormat format = cases[i].format;
+        if (atomics && format != VK_FORMAT_R32_UINT && format != VK_FORMAT_R32_SINT) {
+            VkFormatProperties format_properties;
+            vkGetPhysicalDeviceFormatProperties(physical, format, &format_properties);
+            /* Storage-image support for these formats depends on the separate storage-image switch. */
+            CHECK(!(format_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT));
+            continue;
+        }
+        if (run_case(&cases[i], physical, device, 0, queue, &memory, atomics)) return 1;
+    }
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     return 0;

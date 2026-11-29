@@ -11,6 +11,19 @@ static bool physical_storage_images(VkPhysicalDevice physical)
         OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE);
 }
 
+static bool physical_storage_image_atomics(VkPhysicalDevice physical)
+{
+    return test_compute_queue && physical_transfer_capabilities(physical,
+        OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE | OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
+        OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 | OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS,
+        OSVGPU_UMD_FEATURE3_COMPUTE_IMAGE_ATOMICS);
+}
+
+static bool storage_atomic_format(VkFormat format)
+{
+    return format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT;
+}
+
 static unsigned storage_image_format(VkFormat format)
 {
     switch (format) {

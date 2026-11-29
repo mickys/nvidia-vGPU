@@ -34,6 +34,11 @@ static inline struct osvgpu_storage_image_format osvgpu_storage_image_format(uns
     }
 }
 
+static inline int osvgpu_storage_image_atomic_format(unsigned format)
+{
+    return format == 24 || format == 33; /* R32i and R32ui */
+}
+
 /* A single-level, single-layer, one-GOB block-linear image descriptor.
  * Kernel-owned allocation metadata supplies the VA and dimensions. */
 static inline int osvgpu_encode_storage_image_tic(

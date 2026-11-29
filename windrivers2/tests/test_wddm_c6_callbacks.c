@@ -2921,7 +2921,11 @@ void mainCRTStartup(void)
         OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE &&
         OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR &&
         OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS ? OSVGPU_UMD_FEATURE3_COMPUTE_STORAGE_IMAGE : 0;
-    CHECK(info.features3 == (timestamp | ((isolated | images))));
+    const uint32_t atomics = OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS &&
+        OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE &&
+        OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR &&
+        OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS ? OSVGPU_UMD_FEATURE3_COMPUTE_IMAGE_ATOMICS : 0;
+    CHECK(info.features3 == (timestamp | ((isolated | images | atomics))));
     /* Both forms of the record, through the same query. The buffer is larger
      * than either, so bytes past the form returned must stay untouched. */
     static const struct { UINT asked, written; } forms[] = {

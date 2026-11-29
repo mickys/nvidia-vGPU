@@ -44,8 +44,12 @@ static inline int osvgpu_validate_wddm_compute_general(
             return OSVGPU_ERR_RANGE;
         if (view->access & OSVGPU_SPIRV_COMPUTE_IMAGE) {
             const unsigned format = view->access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT;
+
+            const unsigned flags = view->access & 255u;
             if (view->offset || !osvgpu_storage_image_format(format).bytes ||
-                ((view->access & 255u) & ~(rw | OSVGPU_SPIRV_COMPUTE_IMAGE)))
+                (flags & ~(rw | OSVGPU_SPIRV_COMPUTE_IMAGE | OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC)) ||
+                ((flags & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) &&
+                 (!osvgpu_storage_image_atomic_format(format) || (flags & rw) != rw)))
                 return OSVGPU_ERR_RANGE;
         } else if (view->access & ~rw) {
             return OSVGPU_ERR_RANGE;
