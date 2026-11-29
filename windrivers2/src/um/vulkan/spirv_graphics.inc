@@ -988,7 +988,8 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     if (!command_buffer_recording(buffer)) return;
     if (!graphics_enabled(buffer->owner) || buffer->graphics_target || !info ||
         info->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO ||
-        contents != VK_SUBPASS_CONTENTS_INLINE) {
+        !valid_subpass_contents(contents) ||
+        (contents != VK_SUBPASS_CONTENTS_INLINE && !attachment_work_enabled(buffer->owner))) {
         buffer->bad_command = true;
         return;
     }
@@ -1027,6 +1028,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
         buffer->graphics_render_area = info->renderArea;
         buffer->graphics_drew = false;
         start_color_subpass(buffer);
+        buffer->graphics_contents = contents;
         return;
     }
     const auto begun = find_render_pass(buffer->owner, info->renderPass);
@@ -1081,6 +1083,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
             }
         }
         if (clear) record_attachment_clear(buffer, info->renderArea, info->pClearValues[0].color);
+        buffer->graphics_contents = contents;
     } else {
         for (unsigned i = 0; i < 4; ++i)
             buffer->graphics_clear[i] = graphics_float_bits(info->pClearValues[0].color.float32[i]);
@@ -1093,6 +1096,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
 {
     if (!command_buffer_recording(buffer)) return;
     if (!attachment_work_enabled(buffer->owner) || !buffer->graphics_target ||
+        !pass_takes_inline_work(buffer) ||
         !attachment_count || !attachments || !rect_count || !rects) {
         buffer->bad_command = true;
         return;
@@ -1181,7 +1185,12 @@ static void record_subpass_color_resolve(VkCommandBuffer buffer)
 static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buffer)
 {
     if (!command_buffer_recording(buffer)) return;
+    if (buffer->graphics_inherit.active) {
+        buffer->bad_command = true;
+        return;
+    }
     if (buffer->conditional == osvgpu_conditional_in_pass) buffer->bad_command = true;
+    buffer->graphics_contents = VK_SUBPASS_CONTENTS_INLINE;
     if (end_color_subpasses(buffer)) return;
     if (buffer->graphics_target && buffer->graphics_msaa_destination)
         record_subpass_color_resolve(buffer);
@@ -1323,7 +1332,7 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     const bool extended = buffer->owner->transfer->backend.spirv_extended;
     const uint64_t end = uint64_t(first) + vertices;
     osvgpu_raster_draw raster{};
-    if (!buffer->graphics_target ||
+    if (!buffer->graphics_target || !pass_takes_inline_work(buffer) ||
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
         !pipeline || pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
         pipeline->msaa4 != buffer->graphics_msaa4 ||

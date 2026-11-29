@@ -1110,6 +1110,8 @@ struct VkCommandBuffer_T {
     VkRect2D graphics_render_area;
     VkImageLayout graphics_final_layout;
     osvgpu_graphics_pass graphics_pass; // vulkan/subpasses.hpp
+    VkSubpassContents graphics_contents; // Of the current subpass of a primary.
+    osvgpu_graphics_inheritance graphics_inherit; // vulkan/subpasses.hpp
     // The active occlusion query (vulkan/events_queries.inc).
     VkQueryPool query_pool;
     uint32_t query_index;
@@ -1551,6 +1553,8 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     buffer->graphics_indices = nullptr;
     buffer->graphics_drew = false;
     buffer->graphics_pass = {};
+    buffer->graphics_contents = VK_SUBPASS_CONTENTS_INLINE;
+    buffer->graphics_inherit = {};
     buffer->query_pool = VK_NULL_HANDLE;
     buffer->query_saw_work = false;
     buffer->conditional = 0;
@@ -5132,7 +5136,7 @@ static void release_submission_layouts(osvgpu_submission &submission, bool retir
 static void release_submission_commands(osvgpu_submission &submission, bool retire);
 static void release_submission_staging(VkDevice device, osvgpu_submission &submission);
 static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission,
-    VkCommandBuffer buffer);
+    VkCommandBuffer buffer, const VkRecordedCommand *pass);
 static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
     VkCommandBuffer buffer);
 static void retry_device_image_destroys(VkDevice device);
@@ -7030,7 +7034,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
                 result = VK_ERROR_INITIALIZATION_FAILED;
                 break;
             }
-            result = validate_recorded_stream(device, *entry, buffer);
+            result = validate_recorded_stream(device, *entry, buffer, nullptr);
             if (result == VK_SUCCESS)
                 result = pin_recorded_stream_resources(*entry, buffer);
         }
@@ -11369,6 +11373,15 @@ static bool singleton_command_begin(VkDevice device, const void *next)
         !group->pNext && group->deviceMask == 1;
 }
 
+// Secondary graphics command buffers inside a render pass (vulkan/subpasses.inc).
+static bool graphics_inheritance(VkDevice device,
+    const VkCommandBufferInheritanceInfo &info, osvgpu_graphics_inheritance &out);
+static void start_inherited_recording(VkCommandBuffer buffer,
+    const osvgpu_graphics_inheritance &inherit);
+static void finish_inherited_recording(VkCommandBuffer buffer);
+static bool admit_pass_execution(VkCommandBuffer primary, uint32_t count,
+    const VkCommandBuffer *secondaries);
+
 static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffer,
     const VkCommandBufferBeginInfo *info)
 {
@@ -11378,8 +11391,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
         (info->flags & ~(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ||
-        (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
-            (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) ||
         ((info->flags & (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ==
             (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
@@ -11396,10 +11407,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
         (buffer->state != osvgpu_command_state::initial &&
          !(buffer->pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)))
         return VK_ERROR_INITIALIZATION_FAILED;
+    // The flag means nothing on a primary. A secondary may continue only a pass
+    // that the graphics path can execute.
+    osvgpu_graphics_inheritance inherit{};
+    if (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+        (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) &&
+        !graphics_inheritance(buffer->owner, *info->pInheritanceInfo, inherit))
+        return VK_ERROR_INITIALIZATION_FAILED;
     reset_recording(*buffer);
     buffer->usage = info->flags &
         ~static_cast<VkCommandBufferUsageFlags>(VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT);
     buffer->state = osvgpu_command_state::recording;
+    if (inherit.active) start_inherited_recording(buffer, inherit);
     return VK_SUCCESS;
 }
 
@@ -12317,6 +12336,8 @@ extern "C" void WINAPI osvgpu_vulkan_test_bind_descriptor_sets2_core(
 #include "vulkan/dynamic_state.inc"
 #include "vulkan/draw_recording.inc"
 
+static void record_pass_execution(VkCommandBuffer primary, VkRecordedCommand &execute);
+
 static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     uint32_t count, const VkCommandBuffer *secondaries)
 {
@@ -12345,6 +12366,10 @@ static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
                     return;
                 }
         }
+    }
+    if (!admit_pass_execution(primary, count, secondaries)) {
+        primary->bad_command = true;
+        return;
     }
     // The secondaries run in order: each may suspend or resume an instance.
     bool suspended = primary->draw_state && primary->draw_state->suspended;
@@ -12376,6 +12401,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     }
     std::memcpy(command->secondary_buffers, secondaries, bytes);
     command->secondary_count = count;
+    record_pass_execution(primary, *command);
     // Publish the complete record to the cross-pool scan.
     AcquireSRWLockExclusive(&primary->owner->command_pool_lock);
     command->next_execute = primary->executes;
@@ -13993,6 +14019,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
     if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (in_render_scope(buffer->draw_state)) buffer->bad_command = true;
+    finish_inherited_recording(buffer);
     AcquireSRWLockShared(&buffer->owner->sync_lock);
     if (buffer->graphics_target || buffer->query_pool || buffer->conditional)
         buffer->bad_command = true;
@@ -14842,7 +14869,7 @@ static NTSTATUS execute_image_resolve(VkDevice device, VkRecordedCommand &comman
 }
 
 static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submission,
-    VkCommandBuffer buffer)
+    VkCommandBuffer buffer, const VkRecordedCommand *pass = nullptr)
 {
     // A conditional rendering block never crosses a command buffer boundary.
     bool discard = false;
@@ -14850,7 +14877,8 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
         if (command->type == osvgpu_recorded_command_type::execute) {
             for (uint32_t i = 0; i < command->secondary_count; ++i) {
                 const NTSTATUS status = execute_command_stream(device, submission,
-                    command->secondary_buffers[i]);
+                    command->secondary_buffers[i],
+                    command->draw_framebuffer_id ? command : nullptr);
                 if (status != STATUS_SUCCESS) return status;
             }
             std::memset(buffer->push_constant_stage_valid, 0, sizeof(buffer->push_constant_stage_valid));
@@ -14887,9 +14915,16 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
         } else if (command->type == osvgpu_recorded_command_type::draw) {
             if (command->draw_layout_transition) continue;
             if (command->conditional_applies && discard) continue;
-            status = command->deferred ?
-                execute_indirect_draw(device, submission, command) :
-                submit_graphics_draw(device, submission, command, *command);
+            if (pass) {
+                const VkRecordedCommand placed = inherited_draw(*command, *pass);
+                status = command->deferred ?
+                    execute_indirect_draw(device, submission, command, placed) :
+                    submit_graphics_draw(device, submission, command, placed);
+            } else {
+                status = command->deferred ?
+                    execute_indirect_draw(device, submission, command, *command) :
+                    submit_graphics_draw(device, submission, command, *command);
+            }
         } else if (command->type == osvgpu_recorded_command_type::copy) {
             for (uint32_t r = 0; r < command->region_count && status == STATUS_SUCCESS; ++r) {
                 const auto &region = command->regions[r];
@@ -15624,7 +15659,10 @@ static VkResult validate_image_resolve(VkDevice device, osvgpu_submission &submi
 }
 
 // The caller holds sync_lock while resolving descriptors and pinning their backing.
-static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission, VkCommandBuffer buffer)
+// "pass" is the primary's execute record when "buffer" continues its render
+// pass, else null.
+static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission,
+    VkCommandBuffer buffer, const VkRecordedCommand *pass)
 {
     const VkResult reservation = reserve_command_occurrence(submission, buffer);
     if (reservation != VK_SUCCESS) return reservation;
@@ -15670,7 +15708,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     secondary->state != osvgpu_command_state::executable ||
                     (secondary->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT &&
                         secondary->submitted_once)) return VK_ERROR_INITIALIZATION_FAILED;
-                const VkResult result = validate_recorded_stream(device, submission, secondary);
+                const bool continues = command->draw_framebuffer_id != 0;
+                if (secondary->graphics_inherit.active != continues)
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                const VkResult result = validate_recorded_stream(device, submission, secondary,
+                    continues ? command : nullptr);
                 if (result != VK_SUCCESS) return result;
             }
             uniform_bind = nullptr;
@@ -15706,9 +15748,12 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                 (destination->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         };
         if (command->type == osvgpu_recorded_command_type::draw) {
-            VkImage image = find_graphics_image(device, *command);
-            VkImage depth = command->draw_depth_id ? find_graphics_image(device, *command, true) : nullptr;
-            if (command->draw_depth_id && (!depth || !depth->storage || !depth->storage->allocation ||
+            const VkRecordedCommand placed = pass ?
+                inherited_draw(*command, *pass) : VkRecordedCommand{};
+            const VkRecordedCommand &target = pass ? placed : *command;
+            VkImage image = find_graphics_image(device, target);
+            VkImage depth = target.draw_depth_id ? find_graphics_image(device, target, true) : nullptr;
+            if (target.draw_depth_id && (!depth || !depth->storage || !depth->storage->allocation ||
                     !depth->memory || depth->memory->freed))
                 return VK_ERROR_INITIALIZATION_FAILED;
             if (depth && image && depth->memory == image->memory) {
@@ -16276,7 +16321,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                 valid = false;
                 break;
             }
-            validation_result = validate_recorded_stream(device, submission, buffer);
+            validation_result = validate_recorded_stream(device, submission, buffer, nullptr);
             if (validation_result != VK_SUCCESS) {
                 valid = false;
                 break;

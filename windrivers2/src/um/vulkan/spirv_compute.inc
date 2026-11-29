@@ -531,7 +531,8 @@ static NTSTATUS execute_compute_dispatch(VkDevice device, const osvgpu_submissio
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
-static VkResult validate_recorded_stream(VkDevice, osvgpu_submission &, VkCommandBuffer);
+static VkResult validate_recorded_stream(VkDevice, osvgpu_submission &, VkCommandBuffer,
+    const VkRecordedCommand *);
 
 extern "C" bool osvgpu_vulkan_fixture_compute_tile_abort()
 {
@@ -657,7 +658,7 @@ extern "C" bool osvgpu_vulkan_fixture_compute_view()
     VkCommandBuffer_T commands{};
     commands.owner = &device;
     commands.commands = &bind_pipeline;
-    const VkResult positive = validate_recorded_stream(&device, submission, &commands);
+    const VkResult positive = validate_recorded_stream(&device, submission, &commands, nullptr);
     const auto *plan = submission.dispatches;
     uint8_t application[8192], read_mapping[4096];
     std::memset(application, 0xa5, sizeof(application));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// vkCmdNextSubpass and vkCmdSetDepthBias on the WDDM graphics path. The harness
+// vkCmdNextSubpass, vkCmdSetDepthBias and secondary command buffers inside a
+// render pass on the WDDM graphics path. The harness
 // (fake KMT, device, geometry, pipelines) is test_vulkan_raster_state.cpp.
 //
 // Native (pixels, through a Vulkan loader; vertex.spv and fragment.spv in the
@@ -20,7 +21,8 @@
 
 #include <algorithm>
 
-#define SUBPASS_FUNCTIONS(X) X(vkCmdNextSubpass) X(vkCmdClearAttachments)
+#define SUBPASS_FUNCTIONS(X) X(vkCmdNextSubpass) X(vkCmdClearAttachments) \
+    X(vkCmdDrawIndirect)
 #define DECLARE(name) static PFN_##name p_##name;
 SUBPASS_FUNCTIONS(DECLARE)
 #undef DECLARE
@@ -193,6 +195,23 @@ static multi_pass make_multi_pass(const std::vector<uint32_t> &colors, uint32_t 
         dependencies.back().srcStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dependencies.back().srcAccessMask |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
     }
+    // A LOAD reads what an earlier pass wrote and moved out of the attachment
+    // layout: its first subpass waits for that write and chains behind the
+    // earlier pass's dependency to the transfer stage.
+    for (uint32_t a = 0; a < count; ++a) {
+        if (uses[a].load != VK_ATTACHMENT_LOAD_OP_LOAD) continue;
+        for (uint32_t s = 0; s < subpass_count; ++s)
+            if (colors[s] == a) {
+                dependencies.push_back({VK_SUBPASS_EXTERNAL, s,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0});
+                break;
+            }
+    }
     VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     info.attachmentCount = count;
     info.pAttachments = descriptions.data();
@@ -258,18 +277,28 @@ static void begin_recording()
     NEED(p_vkBeginCommandBuffer(command, &info) == VK_SUCCESS);
 }
 
-static void begin_multi(const multi_pass &item, const VkClearValue *values)
+static void begin_pass(VkRenderPass pass_handle, VkFramebuffer target_framebuffer,
+    uint32_t clear_count, const VkClearValue *values, const VkRect2D &area,
+    VkSubpassContents contents)
 {
     VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    info.renderPass = item.pass;
-    info.framebuffer = item.framebuffer;
-    info.renderArea = full_scissor;
-    info.clearValueCount = item.attachments;
+    info.renderPass = pass_handle;
+    info.framebuffer = target_framebuffer;
+    info.renderArea = area;
+    info.clearValueCount = clear_count;
     info.pClearValues = values;
-    p_vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
+    p_vkCmdBeginRenderPass(command, &info, contents);
 }
 
-static void next_subpass() { p_vkCmdNextSubpass(command, VK_SUBPASS_CONTENTS_INLINE); }
+static void begin_multi(const multi_pass &item, const VkClearValue *values,
+    VkSubpassContents contents = VK_SUBPASS_CONTENTS_INLINE)
+{
+    begin_pass(item.pass, item.framebuffer, item.attachments, values, full_scissor,
+        contents);
+}
+
+static void next_subpass(VkSubpassContents contents = VK_SUBPASS_CONTENTS_INLINE)
+{ p_vkCmdNextSubpass(command, contents); }
 
 static void copy_targets(uint32_t count)
 {
@@ -303,7 +332,7 @@ static void submit_commands()
 struct vertex_run { uint32_t first, count; };
 static picture reference(const VkClearValue &clear, const std::vector<vertex_run> &runs,
     VkPipeline pipeline, const VkClearRect *clear_rect = nullptr,
-    const VkClearColorValue *clear_color = nullptr)
+    const VkClearColorValue *clear_color = nullptr, bool clear_first = false)
 {
     begin_recording();
     VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -313,14 +342,16 @@ static picture reference(const VkClearValue &clear, const std::vector<vertex_run
     info.clearValueCount = 1;
     info.pClearValues = &clear;
     p_vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
-    bind(pipeline);
-    vertices_at(at_pair);
-    for (const auto &run : runs) draw(run.count, run.first);
-    if (clear_rect) {
+    auto clear_now = [&] {
         VkClearAttachment attachment{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
         attachment.clearValue.color = *clear_color;
         p_vkCmdClearAttachments(command, 1, &attachment, 1, clear_rect);
-    }
+    };
+    if (clear_rect && clear_first) clear_now();
+    bind(pipeline);
+    vertices_at(at_pair);
+    for (const auto &run : runs) draw(run.count, run.first);
+    if (clear_rect && !clear_first) clear_now();
     NEED(end_commands() == VK_SUCCESS);
     submit_commands();
     if (fixture_build) return {};
@@ -387,6 +418,7 @@ struct subpass_case {
     std::vector<picture> want; // One for each attachment.
     packet_list packets;
     int submissions = 1;
+    VkSubpassContents first = VK_SUBPASS_CONTENTS_INLINE;
 };
 
 static void run_subpass_case(const subpass_case &item)
@@ -394,7 +426,7 @@ static void run_subpass_case(const subpass_case &item)
     current_case = item.name;
     const int before = failures;
     begin_recording();
-    begin_multi(*item.passes, clears);
+    begin_multi(*item.passes, clears, item.first);
     item.record(*item.passes);
     p_vkCmdEndRenderPass(command);
     copy_targets(item.passes->attachments);
@@ -639,9 +671,9 @@ static void next_subpass_cases()
         next_subpass();
         p_vkCmdEndRenderPass(command);
     });
-    refused("refused-secondary-contents", [&] {
+    refused("refused-next-contents-value", [&] {
         begin_multi(writing, clears);
-        p_vkCmdNextSubpass(command, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        next_subpass(static_cast<VkSubpassContents>(2));
         p_vkCmdEndRenderPass(command);
     });
     refused("refused-next-in-one-subpass-pass", [&] {
@@ -670,6 +702,370 @@ static void next_subpass_cases()
 #endif
     for (multi_pass *item : {&three, &shared, &eight, &loading, &writing})
         destroy_multi_pass(*item);
+    p_vkDestroyPipeline(device, plain, nullptr);
+}
+
+// ------------------------------------------- secondary buffers in a pass ------
+// Records a new secondary that continues "pass_handle". The harness helpers
+// write to "command", which names the secondary while "record" runs. The pool
+// frees it. With "ended" the caller judges vkEndCommandBuffer.
+static VkCommandBuffer continue_pass(VkRenderPass pass_handle, uint32_t subpass,
+    VkFramebuffer inherited, const std::function<void()> &record,
+    VkCommandBufferUsageFlags usage = 0, VkResult *ended = nullptr,
+    bool continues = true)
+{
+    VkCommandBufferAllocateInfo allocate_info{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate_info.commandPool = pool;
+    allocate_info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    allocate_info.commandBufferCount = 1;
+    VkCommandBuffer out = VK_NULL_HANDLE;
+    NEED(p_vkAllocateCommandBuffers(device, &allocate_info, &out) == VK_SUCCESS);
+    VkCommandBufferInheritanceInfo inherit{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    inherit.renderPass = pass_handle;
+    inherit.subpass = subpass;
+    inherit.framebuffer = inherited;
+    VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    info.flags = usage |
+        (continues ? VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT : 0);
+    info.pInheritanceInfo = &inherit;
+    NEED(p_vkBeginCommandBuffer(out, &info) == VK_SUCCESS);
+    const VkCommandBuffer primary = command;
+    command = out;
+    record();
+    command = primary;
+    const VkResult result = p_vkEndCommandBuffer(out);
+    if (ended) *ended = result;
+    else NEED(result == VK_SUCCESS);
+    return out;
+}
+
+static void execute(const std::vector<VkCommandBuffer> &list)
+{ p_vkCmdExecuteCommands(command, static_cast<uint32_t>(list.size()), list.data()); }
+
+// A secondary that draws "run" in subpass "subpass" of "item".
+static VkCommandBuffer secondary_draw(const multi_pass &item, uint32_t subpass,
+    vertex_run run, bool named_framebuffer, VkCommandBufferUsageFlags usage = 0)
+{
+    return continue_pass(item.pass, subpass,
+        named_framebuffer ? item.framebuffer : VK_NULL_HANDLE,
+        [&] { subpass_draw(item, subpass, run); }, usage);
+}
+
+// A whole recording with its own render passes: record, submit, check packets
+// and compare the first want.size() targets.
+static void run_recorded(const char *name, const std::function<void()> &record,
+    const std::vector<picture> &want, const packet_list &packets, int submissions = 1)
+{
+    current_case = name;
+    const int before = failures;
+    begin_recording();
+    record();
+    copy_targets(static_cast<uint32_t>(want.size()));
+    NEED(p_vkEndCommandBuffer(command) == VK_SUCCESS);
+    for (int i = 0; i < submissions; ++i) {
+#ifdef OSVGPU_WDDM_FIXTURE
+        fake::targets.clear();
+#endif
+        submit_commands();
+        check_targets(packets);
+        if (!fixture_build)
+            for (uint32_t a = 0; a < want.size(); ++a) check_picture(name, a, want[a]);
+    }
+    ++cases_run;
+    std::printf("case %s %s\n", name, failures == before ? "ok" : "FAILED");
+}
+
+static void secondary_cases()
+{
+    const VkPipeline plain = need_pipeline(pipeline_state{});
+    picture left[max_targets], right[max_targets], both[max_targets], empty[max_targets];
+    for (uint32_t a = 0; a < max_targets; ++a) {
+        left[a] = reference(clears[a], {left_run}, plain);
+        right[a] = reference(clears[a], {right_run}, plain);
+        both[a] = reference(clears[a], {both_run}, plain);
+        empty[a] = reference(clears[a], {}, plain);
+    }
+    const std::vector<attachment_use> cleared(max_targets);
+    multi_pass three = make_multi_pass({0, 1, 2}, 3, cleared);
+    multi_pass writing = make_multi_pass({0, 1}, 2, cleared);
+    const VkSubpassContents buffers = VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
+    const packet_list three_packets{{0, 0}, {0, 3}, {1, 0}, {1, 3}, {2, 0}, {2, 6}};
+
+    // One secondary per subpass, with and without the framebuffer named.
+    subpass_case every{"secondary-three-targets", &three, [](const multi_pass &item) {
+            execute({secondary_draw(item, 0, left_run, true)});
+            next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+            execute({secondary_draw(item, 1, right_run, false)});
+            next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+            execute({secondary_draw(item, 2, both_run, true)});
+        }, {left[0], right[1], both[2]}, three_packets, 2, buffers};
+    run_subpass_case(every);
+
+    // Inline and secondary subpasses in one pass, both ways round. The inline
+    // draws bind again after vkCmdExecuteCommands.
+    run_subpass_case({"secondary-inline-secondary-inline", &three,
+        [](const multi_pass &item) {
+            subpass_draw(item, 0, left_run);
+            next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+            execute({secondary_draw(item, 1, right_run, false)});
+            next_subpass();
+            subpass_draw(item, 2, both_run);
+        }, {left[0], right[1], both[2]}, three_packets});
+    subpass_case outer{"secondary-secondary-inline-secondary", &three,
+        [](const multi_pass &item) {
+            execute({secondary_draw(item, 0, left_run, false)});
+            next_subpass();
+            subpass_draw(item, 1, right_run);
+            next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+            execute({secondary_draw(item, 2, both_run, true)});
+        }, {left[0], right[1], both[2]}, three_packets, 1, buffers};
+    run_subpass_case(outer);
+
+    // A subpass of secondary contents that executes nothing.
+    subpass_case nothing{"secondary-empty-subpass", &writing, [](const multi_pass &item) {
+            execute({secondary_draw(item, 0, left_run, false)});
+            next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        }, {left[0], empty[1]}, {{0, 0}, {0, 3}, {1, 0}}, 1, buffers};
+    run_subpass_case(nothing);
+
+    // Two secondaries of one subpass run in the order given, in one call or two:
+    // a draw and an attachment clear over part of it.
+    // The rectangle holds "a" (9,16), outside the right triangle, and "b" (41,16),
+    // inside it.
+    const VkClearRect rect{{{4, 8}, {48, 16}}, 0, 1};
+    VkClearColorValue grey{};
+    grey.float32[0] = grey.float32[1] = grey.float32[2] = 0.2f;
+    grey.float32[3] = 1;
+    const picture draw_then_clear =
+        reference(clears[1], {right_run}, plain, &rect, &grey);
+    const picture clear_then_draw =
+        reference(clears[1], {right_run}, plain, &rect, &grey, true);
+    if (!fixture_build) {
+        current_case = "references";
+        // Cleared last, both texels are grey. Cleared first, only "a" stays
+        // grey: the draw covers "b".
+        CHECK(texel_is(draw_then_clear, 9, 16, 51, 51, 51) &&
+            texel_is(draw_then_clear, 41, 16, 51, 51, 51));
+        CHECK(texel_is(clear_then_draw, 9, 16, 51, 51, 51) &&
+            !texel_is(clear_then_draw, 41, 16, 51, 51, 51));
+        CHECK(draw_then_clear != clear_then_draw && draw_then_clear != right[1] &&
+            clear_then_draw != right[1]);
+    }
+    auto clearer = [&](const multi_pass &item, uint32_t subpass) {
+        return continue_pass(item.pass, subpass, VK_NULL_HANDLE, [&] {
+            VkClearAttachment attachment{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+            attachment.clearValue.color = grey;
+            p_vkCmdClearAttachments(command, 1, &attachment, 1, &rect);
+        });
+    };
+    run_subpass_case({"secondary-order-draw-clear", &writing, [&](const multi_pass &item) {
+            subpass_draw(item, 0, left_run);
+            next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+            execute({secondary_draw(item, 1, right_run, false), clearer(item, 1)});
+        }, {left[0], draw_then_clear}, {{0, 0}, {0, 3}, {1, 0}, {1, 3}, {1, 0}}});
+    run_subpass_case({"secondary-order-clear-draw", &writing, [&](const multi_pass &item) {
+            subpass_draw(item, 0, left_run);
+            next_subpass(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+            const VkCommandBuffer first = clearer(item, 1);
+            const VkCommandBuffer second = secondary_draw(item, 1, right_run, true);
+            execute({first});
+            execute({second});
+        }, {left[0], clear_then_draw}, {{0, 0}, {0, 3}, {1, 0}, {1, 0}, {1, 3}}});
+
+    // One recording with a null framebuffer, executed in two framebuffers.
+    multi_pass one = make_multi_pass({0}, 1, std::vector<attachment_use>(1));
+    VkFramebufferCreateInfo second_info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    second_info.renderPass = one.pass;
+    second_info.attachmentCount = 1;
+    second_info.pAttachments = &targets_[1].view;
+    second_info.width = second_info.height = extent;
+    second_info.layers = 1;
+    VkFramebuffer second_framebuffer = VK_NULL_HANDLE;
+    NEED(p_vkCreateFramebuffer(device, &second_info, nullptr, &second_framebuffer) ==
+        VK_SUCCESS);
+    const VkCommandBuffer shared_draw = secondary_draw(one, 0, both_run, false,
+        VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+    run_recorded("secondary-two-framebuffers", [&] {
+            begin_pass(one.pass, one.framebuffer, 1, &clears[0], full_scissor, buffers);
+            execute({shared_draw});
+            p_vkCmdEndRenderPass(command);
+            begin_pass(one.pass, second_framebuffer, 1, &clears[1], full_scissor, buffers);
+            execute({shared_draw});
+            p_vkCmdEndRenderPass(command);
+        }, {both[0], both[1]}, {{0, 0}, {0, 6}, {1, 0}, {1, 6}}, 2);
+
+    // The primary's render area clips what a secondary draws. A first pass
+    // clears the whole image; a LOAD pass with a small area then draws.
+    std::vector<attachment_use> keep(1);
+    keep[0] = {VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    multi_pass loading = make_multi_pass({0}, 1, keep);
+    const VkRect2D small{{6, 10}, {30, 17}};
+    auto clipped = [&](VkSubpassContents contents) {
+        begin_multi(one, clears);
+        p_vkCmdEndRenderPass(command);
+        begin_pass(loading.pass, loading.framebuffer, 0, nullptr, small, contents);
+        if (contents == VK_SUBPASS_CONTENTS_INLINE) subpass_draw(loading, 0, both_run);
+        else execute({secondary_draw(loading, 0, both_run, false)});
+        p_vkCmdEndRenderPass(command);
+    };
+    const packet_list clip_packets{{0, 0}, {0, 6}};
+    picture inline_clip(image_bytes);
+    if (!fixture_build) {
+        // The inline pass again, with its image read back as the reference.
+        begin_recording();
+        clipped(VK_SUBPASS_CONTENTS_INLINE);
+        copy_targets(1);
+        NEED(p_vkEndCommandBuffer(command) == VK_SUCCESS);
+        submit_commands();
+        inline_clip.assign(all_pixels, all_pixels + image_bytes);
+        current_case = "references";
+        uint32_t outside_changed = 0, inside_changed = 0;
+        for (uint32_t y = 0; y < extent; ++y)
+            for (uint32_t x = 0; x < extent; ++x) {
+                const bool inside = x >= 6 && x < 36 && y >= 10 && y < 27;
+                const bool changed = std::memcmp(&inline_clip[(y * extent + x) * 4],
+                    &empty[0][(y * extent + x) * 4], 4) != 0;
+                (inside ? inside_changed : outside_changed) += changed;
+            }
+        CHECK(!outside_changed && inside_changed && inline_clip != both[0]);
+        std::printf("render area: %u texels changed inside, %u outside\n", inside_changed,
+            outside_changed);
+    }
+    run_recorded("secondary-area-clips", [&] { clipped(buffers); }, {inline_clip},
+        clip_packets);
+
+    // vkCmdDrawIndirect in a secondary: execution reads the parameters.
+    VkDeviceMemory arguments_memory = VK_NULL_HANDLE;
+    const VkBuffer arguments = make_buffer(sizeof(VkDrawIndirectCommand),
+        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, arguments_memory);
+    {
+        void *data;
+        NEED(p_vkMapMemory(device, arguments_memory, 0, VK_WHOLE_SIZE, 0, &data) ==
+            VK_SUCCESS);
+        const VkDrawIndirectCommand values{3, 1, 3, 0}; // The right triangle.
+        std::memcpy(data, &values, sizeof(values));
+        p_vkUnmapMemory(device, arguments_memory);
+    }
+    run_recorded("secondary-indirect-draw", [&] {
+            const VkCommandBuffer indirect = continue_pass(one.pass, 0, VK_NULL_HANDLE, [&] {
+                bind(one.pipelines[0]);
+                vertices_at(at_pair);
+                p_vkCmdDrawIndirect(command, arguments, 0, 1,
+                    sizeof(VkDrawIndirectCommand));
+            });
+            begin_pass(one.pass, one.framebuffer, 1, &clears[0], full_scissor, buffers);
+            execute({indirect});
+            p_vkCmdEndRenderPass(command);
+        }, {right[0]}, {{0, 0}, {0, 3}});
+
+#ifdef OSVGPU_WDDM_FIXTURE
+    auto refused = [&](const char *name, const std::function<void()> &record) {
+        current_case = name;
+        const int before = failures;
+        begin_recording();
+        record();
+        CHECK(p_vkEndCommandBuffer(command) != VK_SUCCESS);
+        ++cases_run;
+        std::printf("case %s %s\n", name, failures == before ? "ok" : "FAILED");
+    };
+    // Two subpasses of "writing", with "body" in the first.
+    auto in_writing = [&](VkSubpassContents contents, const std::function<void()> &body) {
+        begin_multi(writing, clears, contents);
+        body();
+        next_subpass();
+        p_vkCmdEndRenderPass(command);
+    };
+    const VkCommandBuffer fits = secondary_draw(writing, 0, left_run, true);
+    // The valid form of the refusals below.
+    {
+        begin_recording();
+        in_writing(buffers, [&] { execute({fits}); });
+        current_case = "secondary-refusal-baseline";
+        CHECK(p_vkEndCommandBuffer(command) == VK_SUCCESS);
+        ++cases_run;
+    }
+    refused("refused-continue-outside-pass", [&] { execute({fits}); });
+    refused("refused-execute-in-inline-subpass", [&] {
+        in_writing(VK_SUBPASS_CONTENTS_INLINE, [&] { execute({fits}); });
+    });
+    const VkCommandBuffer plain_secondary = continue_pass(VK_NULL_HANDLE, 0,
+        VK_NULL_HANDLE, [] {}, 0, nullptr, false);
+    refused("refused-plain-secondary-in-pass", [&] {
+        in_writing(buffers, [&] { execute({plain_secondary}); });
+    });
+    refused("refused-inline-draw-in-secondary-subpass", [&] {
+        in_writing(buffers, [&] { subpass_draw(writing, 0, left_run); });
+    });
+    refused("refused-inline-clear-in-secondary-subpass", [&] {
+        in_writing(buffers, [&] {
+            VkClearAttachment attachment{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+            p_vkCmdClearAttachments(command, 1, &attachment, 1, &rect);
+        });
+    });
+    const VkCommandBuffer later = secondary_draw(writing, 1, left_run, false);
+    refused("refused-secondary-of-other-subpass", [&] {
+        in_writing(buffers, [&] { execute({later}); });
+    });
+    const VkCommandBuffer foreign = secondary_draw(three, 0, left_run, false);
+    refused("refused-secondary-of-other-pass", [&] {
+        in_writing(buffers, [&] { execute({foreign}); });
+    });
+    // A framebuffer that fits the pass but is not the one in use.
+    multi_pass twin = make_multi_pass({0, 1}, 2, cleared);
+    const VkCommandBuffer other_framebuffer = continue_pass(writing.pass, 0,
+        twin.framebuffer, [&] { subpass_draw(writing, 0, left_run); });
+    refused("refused-other-framebuffer", [&] {
+        in_writing(buffers, [&] { execute({other_framebuffer}); });
+    });
+    const VkCommandBuffer wide_clear = continue_pass(one.pass, 0, VK_NULL_HANDLE, [&] {
+        VkClearAttachment attachment{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+        const VkClearRect whole{full_scissor, 0, 1};
+        p_vkCmdClearAttachments(command, 1, &attachment, 1, &whole);
+    });
+    refused("refused-clear-outside-render-area", [&] {
+        begin_pass(one.pass, one.framebuffer, 1, &clears[0], small, buffers);
+        execute({wide_clear});
+        p_vkCmdEndRenderPass(command);
+    });
+    // Secondaries that may not end: each records something a continuation
+    // cannot hold.
+    auto unendable = [&](const char *name, const std::function<void()> &record) {
+        current_case = name;
+        const int before = failures;
+        VkResult ended = VK_SUCCESS;
+        continue_pass(writing.pass, 0, VK_NULL_HANDLE, record, 0, &ended);
+        CHECK(ended != VK_SUCCESS);
+        ++cases_run;
+        std::printf("case %s %s\n", name, failures == before ? "ok" : "FAILED");
+    };
+    unendable("refused-next-in-secondary", [] { next_subpass(); });
+    unendable("refused-end-pass-in-secondary", [] { p_vkCmdEndRenderPass(command); });
+    unendable("refused-begin-pass-in-secondary", [&] { begin_multi(writing, clears); });
+    unendable("refused-barrier-in-secondary", [] {
+        p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+    });
+    // vkBeginCommandBuffer refuses a subpass the pass does not have.
+    {
+        current_case = "refused-inherited-subpass-range";
+        VkCommandBufferInheritanceInfo inherit{
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+        inherit.renderPass = writing.pass;
+        inherit.subpass = 2;
+        VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        info.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        info.pInheritanceInfo = &inherit;
+        CHECK(p_vkBeginCommandBuffer(secondary, &info) != VK_SUCCESS);
+        ++cases_run;
+    }
+    destroy_multi_pass(twin);
+#endif
+    p_vkDestroyBuffer(device, arguments, nullptr);
+    p_vkFreeMemory(device, arguments_memory, nullptr);
+    p_vkDestroyFramebuffer(device, second_framebuffer, nullptr);
+    for (multi_pass *item : {&three, &writing, &one, &loading}) destroy_multi_pass(*item);
     p_vkDestroyPipeline(device, plain, nullptr);
 }
 
@@ -794,12 +1190,15 @@ static VkPipeline depth_pipeline(const depth_scene &scene, VkCompareOp compare,
     return pipeline;
 }
 
+// How run_depth_case records its draws.
+enum class depth_contents { inline_pass, secondary_named, secondary_unnamed };
+
 // One D16 pass that clears the depth to "depth". A fragment of z passes when z
 // plus its offset compares with that value. Each probe says whether the draw
 // reached its texel; the color there is half the position, blue half the depth.
 static void run_depth_case(const char *name, const depth_scene &scene, float depth,
     const std::function<void()> &record, const std::vector<depth_probe> &probes,
-    bool sloped = false)
+    bool sloped = false, depth_contents how = depth_contents::inline_pass)
 {
     current_case = name;
     const int before = failures;
@@ -813,8 +1212,17 @@ static void run_depth_case(const char *name, const depth_scene &scene, float dep
     info.renderArea = full_scissor;
     info.clearValueCount = 2;
     info.pClearValues = values;
-    p_vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
-    record();
+    if (how == depth_contents::inline_pass) {
+        p_vkCmdBeginRenderPass(command, &info, VK_SUBPASS_CONTENTS_INLINE);
+        record();
+    } else {
+        const VkCommandBuffer inside = continue_pass(scene.pass, 0,
+            how == depth_contents::secondary_named ? scene.framebuffer : VK_NULL_HANDLE,
+            record);
+        p_vkCmdBeginRenderPass(command, &info,
+            VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        execute({inside});
+    }
     p_vkCmdEndRenderPass(command);
     copy_targets(1);
     NEED(p_vkEndCommandBuffer(command) == VK_SUCCESS);
@@ -933,11 +1341,99 @@ static void depth_bias_cases()
         {at12_on, at24_on, at40_on, at52_off}, true);
     run_depth_case("bias-slope-positive", scene, 0.5f, [&] { sloped(16); },
         {at12_on, at24_off, at40_off, at52_off}, true);
+    // The same depth test through a secondary: it inherits the depth
+    // attachment, with and without the framebuffer named. The bias recorded in
+    // the secondary decides which fragments pass.
+    run_depth_case("secondary-depth-passes", scene, 0.5f,
+        [&] { biased(less, -200, 0, both_run); }, {a_on, b_on}, false,
+        depth_contents::secondary_named);
+    run_depth_case("secondary-depth-fails", scene, 0.5f,
+        [&] { biased(less, 200, 0, both_run); }, {a_off, b_off}, false,
+        depth_contents::secondary_unnamed);
+    // A depth clear in the secondary: depth 0 over the left half hides the draw
+    // there only.
+    run_depth_case("secondary-depth-clear-attachments", scene, 0.504f, [&] {
+        VkClearAttachment attachment{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}};
+        attachment.clearValue.depthStencil.depth = 0;
+        const VkClearRect half{{{0, 0}, {extent / 2, extent}}, 0, 1};
+        p_vkCmdClearAttachments(command, 1, &attachment, 1, &half);
+        biased(less, 0, 0, both_run);
+    }, {a_off, b_on}, false, depth_contents::secondary_unnamed);
     for (VkPipeline pipeline : {less, greater, stale, unbiased})
         p_vkDestroyPipeline(device, pipeline, nullptr);
     destroy_depth_scene(scene);
 }
 #endif
+
+// One image the runner creates: the implementation must support this exact
+// format, type, tiling and usage at the runner's size.
+static void check_image_tuple(const char *name, VkFormat format, VkImageTiling tiling,
+    VkImageUsageFlags usage)
+{
+    const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    NEED(query);
+    VkImageFormatProperties image_limits{};
+    NEED(query(physical, format, VK_IMAGE_TYPE_2D, tiling, usage, 0, &image_limits) ==
+        VK_SUCCESS);
+    NEED(image_limits.maxExtent.width >= extent && image_limits.maxExtent.height >= extent &&
+        image_limits.maxExtent.depth >= 1);
+    NEED(image_limits.maxMipLevels >= 1 && image_limits.maxArrayLayers >= 1);
+    NEED(image_limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT);
+    std::printf("image tuple %s: max %ux%u, sample counts 0x%x\n", name,
+        image_limits.maxExtent.width, image_limits.maxExtent.height,
+        image_limits.sampleCounts);
+}
+
+// What the cases rely on: the device must report it. Runs before the runner
+// creates any resource.
+static void check_limits()
+{
+    current_case = "limits";
+    VkPhysicalDeviceProperties properties;
+    p_vkGetPhysicalDeviceProperties(physical, &properties);
+    const auto &limits = properties.limits;
+    NEED(limits.maxImageDimension2D >= extent);
+    NEED(limits.maxFramebufferWidth >= extent && limits.maxFramebufferHeight >= extent);
+    NEED(limits.maxFramebufferLayers >= 1);
+    NEED(limits.maxColorAttachments >= 1);
+    NEED(limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT);
+    NEED(limits.maxViewports >= 1);
+    NEED(limits.maxViewportDimensions[0] >= extent &&
+        limits.maxViewportDimensions[1] >= extent);
+    NEED(limits.viewportBoundsRange[0] <= 0.0f &&
+        limits.viewportBoundsRange[1] >= static_cast<float>(extent));
+    // One binding of stride 16 with one attribute at offset zero.
+    NEED(limits.maxVertexInputBindings >= 1 && limits.maxVertexInputAttributes >= 1);
+    NEED(limits.maxVertexInputBindingStride >= 16);
+    NEED(limits.maxDrawIndirectCount >= 1);
+    // The most allocations live at once, in the secondary cases.
+    NEED(limits.maxMemoryAllocationCount >= 11);
+    VkFormatProperties format;
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format);
+    NEED(format.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    NEED(format.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    // The harness image and the three targets.
+    check_image_tuple("RGBA8 linear color-attachment|transfer-src", VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_TILING_LINEAR,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+#ifndef OSVGPU_WDDM_FIXTURE
+    // The depth scene (the fixture has no depth buffer and runs no depth case).
+    NEED(limits.framebufferDepthSampleCounts & VK_SAMPLE_COUNT_1_BIT);
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &format);
+    NEED(format.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    check_image_tuple("D16 optimal depth-stencil-attachment", VK_FORMAT_D16_UNORM,
+        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+#endif
+    std::printf("limits framebuffer=%ux%u viewport=%ux%u color attachments=%u vertex "
+        "stride=%u draw indirect count=%u color samples=0x%x depth samples=0x%x\n",
+        limits.maxFramebufferWidth, limits.maxFramebufferHeight,
+        limits.maxViewportDimensions[0], limits.maxViewportDimensions[1],
+        limits.maxColorAttachments, limits.maxVertexInputBindingStride,
+        limits.maxDrawIndirectCount, limits.framebufferColorSampleCounts,
+        limits.framebufferDepthSampleCounts);
+}
 
 int main(int argc, char **argv)
 {
@@ -972,6 +1468,7 @@ int main(int argc, char **argv)
 #define LOAD(name) load_one(p_##name, #name);
     SUBPASS_FUNCTIONS(LOAD)
 #undef LOAD
+    check_limits();
     create_resources();
 #if defined(OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS) && !defined(OSVGPU_WDDM_FIXTURE)
     if (input_case) {
@@ -991,11 +1488,18 @@ int main(int argc, char **argv)
     const int subpass_checks = checks, subpass_failures = failures, subpass_run = cases_run;
     std::printf("GROUP next-subpass %s cases=%d checks=%d\n",
         subpass_failures ? "FAIL" : "PASS", subpass_run, subpass_checks);
+    secondary_cases();
+    const int secondary_checks = checks, secondary_failures = failures,
+        secondary_run = cases_run;
+    std::printf("GROUP secondary-in-pass %s cases=%d checks=%d\n",
+        secondary_failures != subpass_failures ? "FAIL" : "PASS",
+        secondary_run - subpass_run, secondary_checks - subpass_checks);
 #ifndef OSVGPU_WDDM_FIXTURE
+    // Includes the depth cases that draw through secondaries.
     depth_bias_cases();
     std::printf("GROUP depth-bias %s cases=%d checks=%d\n",
-        failures != subpass_failures ? "FAIL" : "PASS", cases_run - subpass_run,
-        checks - subpass_checks);
+        failures != secondary_failures ? "FAIL" : "PASS", cases_run - secondary_run,
+        checks - secondary_checks);
 #endif
     destroy_targets();
     destroy_resources();

@@ -179,8 +179,10 @@ static VKAPI_ATTR void VKAPI_CALL cmd_draw_indexed_indirect_count(VkCommandBuffe
 }
 
 // Executes one recorded indirect command as its direct draws.
+// "values" equals "record", or is a copy that names the target of a secondary
+// executed inside a render pass.
 static NTSTATUS execute_indirect_draw(VkDevice device, osvgpu_submission &submission,
-    const VkRecordedCommand *record)
+    const VkRecordedCommand *record, const VkRecordedCommand &values)
 {
     const auto &deferred = *record->deferred;
     MemoryBarrier(); // Pairs with the writes of the completed earlier work.
@@ -197,7 +199,7 @@ static NTSTATUS execute_indirect_draw(VkDevice device, osvgpu_submission &submis
         const uint32_t instances = read_buffer_word(deferred.arguments, at + 4);
         const uint32_t first = read_buffer_word(deferred.arguments, at + 8);
         if (!count || !instances) continue;
-        VkRecordedCommand draw = *record;
+        VkRecordedCommand draw = values;
         draw.deferred = nullptr;
         draw.draw_state.vertex_count = count;
         draw.draw_state.first_vertex = first;

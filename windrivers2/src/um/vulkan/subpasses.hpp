@@ -24,3 +24,18 @@ struct osvgpu_graphics_pass {
         VkClearColorValue clear_value;
     } attachments[osvgpu_max_graphics_subpasses];
 };
+
+// The pass a secondary command buffer continues, from the
+// VkCommandBufferInheritanceInfo of vkBeginCommandBuffer.
+struct osvgpu_graphics_inheritance {
+    bool active; // Recorded with VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT.
+    bool depth;
+    VkFormat depth_format; // VK_FORMAT_UNDEFINED without depth.
+    uint32_t subpass_count, subpass;
+    uint32_t color[osvgpu_max_graphics_subpasses]; // Attachment of each subpass.
+    VkFramebuffer framebuffer; // Null: any compatible framebuffer.
+};
+
+// Stands for the target in the draws of such a secondary until a primary's
+// vkCmdExecuteCommands supplies it.
+static constexpr uint64_t osvgpu_inherited_target = UINT64_MAX;
