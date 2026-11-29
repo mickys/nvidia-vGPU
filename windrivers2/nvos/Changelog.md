@@ -1,3 +1,7 @@
+## Vulkan · vkCmdWriteTimestamp native on the signed trial driver (c03)
+
+Code commit `deb5fe27`. Behind the default-off switch OSVGPU_INTERNAL_VULKAN_TIMESTAMP (its own += line), the miniport writes GPU timestamps through WDDM command 46 and third-word feature bit 0, and the ICD reports timestampValidBits 64 and implements vkCmdWriteTimestamp with timestamp query pools. Independent review approved a native pass on signed trial driver 2026.11.28.13048 on round child c03 (392 checks). vkCmdWriteTimestamp rises from blocked to native pass on the signed trial driver only; the released driver still reports zero timestamp bits. See evidence.html#vulkan-gpu-timestamps-native-deb5fe27.
+
 ## Vulkan · VK_KHR_synchronization2 native (c04)
 
 Code commit `dfb639e1`. The ICD implements VK_KHR_synchronization2 on graphics-capable devices: the synchronization2 feature, vkCmdPipelineBarrier2KHR, the event2 commands, vkQueueSubmit2KHR with binary and timeline semaphores, and vkCmdWriteBufferMarker2AMD. Independent review approved native passes on combined signed trial driver 2026.11.28.14029 on round child c04 (8 groups, 142 checks). Most barrier mistakes cannot change a result on this serialized queue; the natively visible effects are layout transitions, event states, data flow and pending behaviour. vkCmdWriteTimestamp2KHR resolves but is not claimed. See evidence.html#vulkan-synchronization2-native-dfb639e1.
