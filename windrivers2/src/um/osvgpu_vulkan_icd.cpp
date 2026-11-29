@@ -1259,6 +1259,9 @@ struct VkDevice_T {
     bool validation_cache_enabled;
     bool maintenance1_enabled;
     bool dedicated_allocation_enabled;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    bool multiview_enabled;
+#endif
     bool maintenance3_enabled;
     uint32_t dynamic_state_groups; // vulkan/dynamic_state.inc
     uint32_t fragment_restriction; // OSVGPU_RESTRICT_* enabled on this device
@@ -3913,7 +3916,7 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
     bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr,
     bool *large_image = nullptr, bool *d16_msaa4 = nullptr, uint32_t *features3 = nullptr,
-    bool *tiles = nullptr);
+    bool *tiles = nullptr, bool multiview = false);
 static bool physical_rgba8_msaa4(VkPhysicalDevice physical);
 static osvgpu_umd_resource_desc rgba8_4x_attachment_desc(VkExtent2D extent);
 static bool physical_d24s8_supported(VkPhysicalDevice physical);
@@ -4235,7 +4238,8 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
     bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup,
-    bool *large_image, bool *d16_msaa4, uint32_t *features3, bool *tiles)
+    bool *large_image, bool *d16_msaa4, uint32_t *features3, bool *tiles,
+    bool multiview)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
@@ -4277,6 +4281,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         (!instancing || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INSTANCING)) &&
         (!draw_parameters || ((info.reserved & OSVGPU_UMD_FEATURE2_SHADER_DRAW_PARAMETERS) &&
             (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING))) &&
+        (!multiview || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_INSTANCING &&
+                       info.reserved & OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION)) &&
         (!raster || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE)) &&
         (!output || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE)) &&
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
@@ -4331,6 +4337,23 @@ static bool physical_shader_draw_parameters(VkPhysicalDevice physical)
 #include "vulkan/draw_extensions.inc"
 #include "vulkan/index_type_uint8.inc"
 #include "vulkan/global_priority.inc"
+
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+static constexpr uint32_t osvgpu_multiview_instance_limit = (1u << 27) - 1;
+
+static bool physical_multiview_supported(VkPhysicalDevice physical)
+{
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+    return owns_physical(physical) && physical->instance->properties2_enabled &&
+        (physical_shader_queue_flags(physical, true, true, true, true,
+            false, false, true, true, nullptr, 0, true, false, nullptr, nullptr, nullptr, nullptr, nullptr,
+            true) & VK_QUEUE_GRAPHICS_BIT);
+#else
+    (void)physical;
+    return false;
+#endif
+}
+#endif
 
 static bool physical_depth_clip_control(VkPhysicalDevice physical)
 {
@@ -4803,6 +4826,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         entry.specVersion = VK_KHR_IMAGE_FORMAT_LIST_SPEC_VERSION;
         list(entry);
     }
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (physical_multiview_supported(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_MULTIVIEW_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_MULTIVIEW_SPEC_VERSION;
+        list(entry);
+    }
+#endif
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
     if (raster_extension_available(physical)) {
         VkExtensionProperties entry{};
@@ -16984,6 +17015,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     }
     bool maintenance1_enabled = false;
     bool memory_budget_enabled = false, dedicated_allocation_enabled = false;
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    bool multiview_extension = false;
+    bool multiview_requested = false;
+#endif
     bool maintenance3_enabled = false;
     bool bind_memory2_enabled = false;
     bool device_group_enabled = false;
@@ -17055,6 +17090,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                     dynamic_state3_requested, physical_fragment_restriction_supported(physical)))
                 return VK_ERROR_FEATURE_NOT_PRESENT;
 #endif
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+            if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES) {
+                const auto &features = reinterpret_cast<const VkPhysicalDeviceMultiviewFeatures &>(node);
+                if (features.multiviewGeometryShader || features.multiviewTessellationShader)
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                multiview_requested = features.multiview != VK_FALSE;
+                return VK_SUCCESS;
+            }
 #endif
             if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
                 const auto &feature = reinterpret_cast<const VkPhysicalDeviceDepthClipControlFeaturesEXT &>(node);
@@ -17221,6 +17265,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         }
         bool *enabled = introspection_extension_flag(introspection, extension);
         if (enabled) {}
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+        else if (!std::strcmp(extension, VK_KHR_MULTIVIEW_EXTENSION_NAME)) {
+            if (!physical_multiview_supported(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            enabled = &multiview_extension;
+        }
+#endif
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
             enabled = &maintenance1_enabled;
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
@@ -17356,6 +17406,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if (format_feature_flags2_enabled && (!physical->instance->properties2_enabled ||
             !physical_host_image_copy_supported(physical)))
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (multiview_requested && !multiview_extension) return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
     // On a 1.0 device its two dependencies have to be enabled with it.
     if (host_image_copy_enabled && (!physical->instance->properties2_enabled ||
             !physical_host_image_copy_supported(physical) || !copy_commands2_enabled ||
@@ -17456,6 +17509,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
     device->dedicated_allocation_enabled = dedicated_allocation_enabled;
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    device->multiview_enabled = multiview_requested;
+#endif
     device->maintenance3_enabled = maintenance3_enabled;
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
     device->dynamic_state_groups = dynamic_state_groups_for(osvgpu_device_api_version,
@@ -17559,6 +17615,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysicalDeviceFeatures2 *out)
 {
     get_features(device, &out->features);
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+    if (owns_physical(device) && skip_create_info_chain(out->pNext))
+        for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain; chain = chain->pNext)
+            if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES) {
+                auto &features = *reinterpret_cast<VkPhysicalDeviceMultiviewFeatures *>(chain);
+                features.multiview = physical_multiview_supported(device);
+                features.multiviewGeometryShader = VK_FALSE;
+                features.multiviewTessellationShader = VK_FALSE;
+            }
+#endif
 #ifndef OSVGPU_RECORDING_FIXTURE
     if (owns_physical(device) && osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
         skip_create_info_chain(out->pNext))
@@ -17702,6 +17768,15 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
                 VK_FALSE;
             continue;
         }
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_RECORDING_FIXTURE)
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES) {
+            auto &properties = *reinterpret_cast<VkPhysicalDeviceMultiviewProperties *>(chain);
+            const bool supported = physical_multiview_supported(device);
+            properties.maxMultiviewViewCount = supported ? osvgpu_color_attachment_layers : 0;
+            properties.maxMultiviewInstanceIndex = supported ? osvgpu_multiview_instance_limit : 0;
+            continue;
+        }
+#endif
 #ifdef _WIN32
         if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
             chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES) {

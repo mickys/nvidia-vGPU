@@ -273,6 +273,9 @@ static VkResult create_render_pass_object(VkDevice device,
         if (multiview->subpassCount != info->subpassCount || !multiview->pViewMasks)
             return VK_ERROR_VALIDATION_FAILED;
         const bool enabled = multiview->pViewMasks[0] != 0;
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_WDDM_FIXTURE) && !defined(OSVGPU_RECORDING_FIXTURE)
+        if (enabled && !device->multiview_enabled) return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
         for (uint32_t i = 0; i < info->subpassCount; ++i) {
             const uint32_t mask = multiview->pViewMasks[i];
             if ((mask != 0) != enabled || mask >= (1u << osvgpu_color_attachment_layers))

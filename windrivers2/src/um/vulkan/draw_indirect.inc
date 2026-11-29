@@ -216,6 +216,10 @@ static NTSTATUS execute_indirect_draw(VkDevice device, osvgpu_submission &submis
                 draw.draw_first_instance, instances))
             return STATUS_INVALID_PARAMETER;
         const uint64_t instance_end = uint64_t(draw.draw_first_instance) + instances;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+        if (draw.draw_view_mask && instance_end > uint64_t(osvgpu_multiview_instance_limit) + 1)
+            return STATUS_INVALID_PARAMETER;
+#endif
         if (instance_end > uint64_t(UINT32_MAX) + 1 ||
             (record->pipeline->per_instance &&
                 !graphics_vertex_range_fits(instance_end, record->draw_vertex_stride,

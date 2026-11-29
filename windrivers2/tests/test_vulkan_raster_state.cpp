@@ -19,6 +19,7 @@
 // VULKAN_FIXTURE_COMPILER_DIR=<staged-x64-compiler-dir>. It assembles the
 // shaders and stages the compiler and its runtime DLLs beside the executable.
 #include <vulkan/vulkan.h>
+#include <algorithm>
 
 #ifdef OSVGPU_WDDM_FIXTURE
 #define WIN32_NO_STATUS
@@ -438,9 +439,21 @@ static VkResult make_device(bool extension, int feature
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
     VkPhysicalDeviceMultiviewFeatures views{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
     if (multiview) {
+        const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+        NEED(enumerate);
+        uint32_t count = 0;
+        NEED(enumerate(physical, nullptr, &count, nullptr) == VK_SUCCESS);
+        std::vector<VkExtensionProperties> extensions(count);
+        NEED(enumerate(physical, nullptr, &count, extensions.data()) == VK_SUCCESS);
+        const auto advertised = std::find_if(extensions.begin(), extensions.end(), [](const auto &entry) {
+            return !std::strcmp(entry.extensionName, VK_KHR_MULTIVIEW_EXTENSION_NAME);
+        });
+        NEED(advertised != extensions.end() && advertised->specVersion >= VK_KHR_MULTIVIEW_SPEC_VERSION);
         VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &views};
         p_vkGetPhysicalDeviceFeatures2KHR(physical, &supported);
-        if (!views.multiview) return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!views.multiview || views.multiviewGeometryShader || views.multiviewTessellationShader)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
             gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
         if (!query) return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -449,6 +462,10 @@ static VkResult make_device(bool extension, int feature
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             &view_limits};
         query(physical, &properties);
+        NEED(properties.properties.limits.maxImageArrayLayers >= 6);
+        std::printf("VK_KHR_multiview advertised spec=%u feature=%u views=%u instanceIndex=%u imageLayers=%u\n",
+            advertised->specVersion, views.multiview, view_limits.maxMultiviewViewCount,
+            view_limits.maxMultiviewInstanceIndex, properties.properties.limits.maxImageArrayLayers);
         if (view_limits.maxMultiviewViewCount < 6 ||
             view_limits.maxMultiviewInstanceIndex < (1u << 27) - 1)
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -664,6 +681,8 @@ static void check_layered_storage(bool view_local, [[maybe_unused]] bool mainten
     p_vkDestroyImage(device, single, nullptr);
     VkImage layered;
     image_info.arrayLayers = 6;
+    if (!fixture_build) std::printf("sparse view mask=0x%x with attachment base layer 1\n",
+        view_local ? 0x1u : 0x11u);
 #ifdef OSVGPU_INTERNAL_VULKAN_MAINTENANCE2
     if (maintenance2) {
         PFN_vkGetPhysicalDeviceImageFormatProperties image_format_properties;

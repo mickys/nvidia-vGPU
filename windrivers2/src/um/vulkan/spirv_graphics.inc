@@ -1476,6 +1476,12 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     const VkDeviceSize offset = buffer->graphics_binding.offset;
     const VkDeviceSize bound = buffer->graphics_binding.end - offset;
     const uint64_t instance_end = uint64_t(first_instance) + instances;
+#ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+    if (buffer->graphics_view_mask && instance_end > uint64_t(osvgpu_multiview_instance_limit) + 1) {
+        buffer->bad_command = true;
+        return nullptr;
+    }
+#endif
     const bool instance_packet = pipeline->per_instance || pipeline->draw_ids;
     if ((instance_packet && (offset || raster.stride != 16)) ||
         instance_end > uint64_t(UINT32_MAX) + 1 ||
