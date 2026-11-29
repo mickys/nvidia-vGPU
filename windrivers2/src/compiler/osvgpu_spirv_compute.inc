@@ -150,7 +150,10 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute(
             "Unsupported compute stage, target or size");
     char name[SPV_MAX_NAME + 1] = {0};
     memcpy(name, in->entry, in->entry_bytes);
-    int status = validate_compute_spirv(in, name, &result);
+    struct spv_plain_module plain;
+    int status = spv_strip_non_semantic(in, &plain, &in);
+    if (!status)
+        status = validate_compute_spirv(in, name, &result);
     if (status)
         return fail(error, error_bytes, status, status == OSVGPU_COMPILE_INVALID ?
             "Malformed SPIR-V or compute entry point missing" : "SPIR-V outside the bounded compute profile");
@@ -182,7 +185,9 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_physical_store(
     *out = result.program;
     char name[SPV_MAX_NAME + 1] = {0};
     memcpy(name, in->entry, in->entry_bytes);
+    struct spv_plain_module plain;
     if (in->sm != 89 || in->stage != OSVGPU_SPIRV_COMPUTE || in->dwords > SPV_MAX_WORDS ||
+        spv_strip_non_semantic(in, &plain, &in) ||
         !osvgpu_physical_store_probe(in->code, in->dwords, name))
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
             "SPIR-V outside the bounded physical store profile");
@@ -225,8 +230,11 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute_profile(
     char name[SPV_MAX_NAME + 1] = {0};
     memcpy(name, in->entry, in->entry_bytes);
     uint32_t inputs, outputs;
-    int status = validate_direct_spirv(in, name, &inputs, &outputs, &result.constants,
-        false, NULL, &result);
+    struct spv_plain_module plain;
+    int status = spv_strip_non_semantic(in, &plain, &in);
+    if (!status)
+        status = validate_direct_spirv(in, name, &inputs, &outputs, &result.constants,
+            false, NULL, &result);
     if (status)
         return fail(error, error_bytes, status, "SPIR-V outside the compute resource profile");
 

@@ -4438,6 +4438,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
             entry.specVersion = extension.spec_version;
             list(entry);
         }
+    // The shader compiler admits NonSemantic.* instruction sets, which change
+    // nothing (compiler/osvgpu_spirv.inc).
+    if (physical_graphics_enabled(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME);
+        entry.specVersion = VK_KHR_SHADER_NON_SEMANTIC_INFO_SPEC_VERSION;
+        list(entry);
+    }
 #endif
     if (!out) {
         *count = total;
@@ -15893,6 +15901,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if (chain_result != VK_SUCCESS) return chain_result;
     bool descriptor_update_template_enabled = false;
     bool push_descriptor_enabled = false;
+    bool non_semantic_enabled = false; // No device state: the compiler admits it.
     bool host_query_reset_enabled = false;
     bool debug_marker_enabled = false;
     bool validation_cache_enabled = false;
@@ -15994,6 +16003,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         else if (!std::strcmp(extension, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
                  physical_push_descriptor_supported(physical))
             enabled = &push_descriptor_enabled;
+        else if (!std::strcmp(extension, VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME) &&
+                 physical_graphics_enabled(physical))
+            enabled = &non_semantic_enabled;
         else if (!std::strcmp(extension, VK_EXT_PRIVATE_DATA_EXTENSION_NAME))
             enabled = &private_data_enabled;
         else if (!std::strcmp(extension, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME))

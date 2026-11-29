@@ -262,6 +262,8 @@ static unsigned spv_compute_builtin(unsigned builtin)
     }
 }
 
+#include "osvgpu_spirv_non_semantic.inc"
+
 static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const char *name,
     uint32_t *inputs, uint32_t *outputs, struct osvgpu_spirv_resources *resources,
     bool sampled, struct spv_varyings *varyings, struct osvgpu_spirv_compute_profile *compute)
@@ -1076,7 +1078,10 @@ static int compile_spirv_stage(const struct osvgpu_spirv_request *in,
 
     char name[SPV_MAX_NAME + 1] = {0};
     memcpy(name, in->entry, in->entry_bytes);
-    int status = validate_direct_spirv(in, name, inputs, outputs, resources, sampled != NULL, varyings, NULL);
+    struct spv_plain_module plain;
+    int status = spv_strip_non_semantic(in, &plain, &in);
+    if (!status)
+        status = validate_direct_spirv(in, name, inputs, outputs, resources, sampled != NULL, varyings, NULL);
     if (status)
         return fail(error, error_bytes, status, status == OSVGPU_COMPILE_INVALID ?
             "Malformed SPIR-V or entry point missing" : "SPIR-V outside the supported graphics profile");

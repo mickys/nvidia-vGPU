@@ -316,7 +316,8 @@ struct FeatureChain {
 
 // Extensions in `extensions`, their features set to `features`.
 static VkResult try_create_device(int extensions, int features, bool use_features2,
-    VkDevice *out, bool color_write = false, bool raster = false)
+    VkDevice *out, bool color_write = false, bool raster = false,
+    const char *extra = nullptr)
 {
     static const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -326,6 +327,7 @@ static VkResult try_create_device(int extensions, int features, bool use_feature
     std::vector<const char *> names;
     for (int i = 0; i < 4; ++i)
         if (extensions & (1 << i)) names.push_back(extension_names[i]);
+    if (extra) names.push_back(extra);
     VkPhysicalDeviceColorWriteEnableFeaturesEXT color_write_feature{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT};
     if (color_write) {
@@ -2257,6 +2259,241 @@ static void test_robustness()
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// VK_KHR_shader_non_semantic_info.
+static Words literal_words(const char *text)
+{
+    Words out((std::strlen(text) + 4) / 4, 0);
+    std::memcpy(out.data(), text, std::strlen(text));
+    return out;
+}
+
+static void append_instruction(Words &out, uint32_t opcode, const Words &operands)
+{
+    out.push_back(static_cast<uint32_t>(operands.size() + 1) << 16 | opcode);
+    out.insert(out.end(), operands.begin(), operands.end());
+}
+
+// "plain" with non-semantic content: the extension, an import of "set_name", an
+// OpString, a global instruction that names the string, and in every function an
+// instruction before OpReturn that names the global one.
+static Words annotate(const Words &plain, const char *set_name = "NonSemantic.osvgpu.probe",
+    bool declare_extension = true, unsigned *added = nullptr)
+{
+    Words out(plain.begin(), plain.begin() + 5);
+    uint32_t bound = plain[3];
+    const uint32_t set = bound++, text = bound++, global = bound++;
+    uint32_t void_type = 0;
+    bool string_added = false;
+    unsigned instructions = 0;
+    for (size_t at = 5; at < plain.size();) {
+        const uint32_t count = plain[at] >> 16, opcode = plain[at] & 0xffff;
+        CHECK(count && at + count <= plain.size());
+        // The debug section ends where annotations or types begin.
+        if (!string_added && (opcode == 71 || opcode == 72 || (opcode >= 19 && opcode <= 39))) {
+            Words operands{text};
+            const Words words = literal_words("added by the runner");
+            operands.insert(operands.end(), words.begin(), words.end());
+            append_instruction(out, 7 /* OpString */, operands);
+            string_added = true;
+        }
+        if (opcode == 253 /* OpReturn */) {
+            append_instruction(out, 12 /* OpExtInst */,
+                {void_type, bound++, set, 2, global, text});
+            ++instructions;
+        }
+        out.insert(out.end(), plain.begin() + static_cast<std::ptrdiff_t>(at),
+            plain.begin() + static_cast<std::ptrdiff_t>(at + count));
+        if (opcode == 17 /* OpCapability */) {
+            if (declare_extension)
+                append_instruction(out, 10 /* OpExtension */,
+                    literal_words("SPV_KHR_non_semantic_info"));
+            Words operands{set};
+            const Words words = literal_words(set_name);
+            operands.insert(operands.end(), words.begin(), words.end());
+            append_instruction(out, 11 /* OpExtInstImport */, operands);
+        }
+        if (opcode == 19 /* OpTypeVoid */) {
+            void_type = plain[at + 1];
+            append_instruction(out, 12, {void_type, global, set, 1, text});
+            ++instructions;
+        }
+        at += count;
+    }
+    out[3] = bound;
+    CHECK(void_type && string_added && instructions >= 2);
+    if (added) *added = instructions;
+    return out;
+}
+
+// Whether the oracle compiler admits "module" as a compute shader.
+static bool oracle_admits_compute(const Words &words)
+{
+    using compile_fn = int (*)(const osvgpu_spirv_request *, osvgpu_spirv_compute *, char *,
+        uint32_t);
+    const auto compile_address = GetProcAddress(compiler, "osvgpu_compiler_compile_spirv_compute");
+    const auto free_address = GetProcAddress(compiler, "osvgpu_compiler_free");
+    compile_fn compile;
+    osvgpu_compiler_free_fn release;
+    std::memcpy(&compile, &compile_address, sizeof(compile));
+    std::memcpy(&release, &free_address, sizeof(release));
+    CHECK(compile && release);
+    const osvgpu_spirv_request request{sizeof(osvgpu_spirv_request), OSVGPU_SPIRV_ABI,
+        OSVGPU_SPIRV_COMPUTE, 89, static_cast<uint32_t>(words.size()), 11, words.data(),
+        "writeResult"};
+    osvgpu_spirv_compute compiled{};
+    compiled.program.size = sizeof(compiled.program);
+    compiled.program.abi = OSVGPU_COMPILER_ABI;
+    char error[256]{};
+    const int status = compile(&request, &compiled, error, sizeof(error));
+    if (compiled.program.code) release(&compiled.program);
+    return !status;
+}
+
+// What the group's pipelines rely on, taken from the descriptions that
+// make_pipeline() and compute_info() build for it: each must be within what the
+// device reports. Called before the group creates its device or any object.
+static void check_non_semantic_limits()
+{
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(instance.physical, &properties);
+    const VkPhysicalDeviceLimits &limits = properties.limits;
+    PipelineDescription description;
+    description.fill(Objects{}, variant_a, 0);
+    const VkViewport &view = description.view;
+    CHECK(description.viewport.viewportCount <= limits.maxViewports);
+    CHECK(view.width <= static_cast<float>(limits.maxViewportDimensions[0]) &&
+        view.height <= static_cast<float>(limits.maxViewportDimensions[1]));
+    CHECK(view.x >= limits.viewportBoundsRange[0] &&
+        view.y >= limits.viewportBoundsRange[0] &&
+        view.x + view.width <= limits.viewportBoundsRange[1] &&
+        view.y + view.height <= limits.viewportBoundsRange[1]);
+    const VkVertexInputBindingDescription &binding = description.binding;
+    const VkVertexInputAttributeDescription &attribute = description.attribute;
+    CHECK(description.input.vertexBindingDescriptionCount <= limits.maxVertexInputBindings &&
+        binding.binding < limits.maxVertexInputBindings &&
+        binding.stride <= limits.maxVertexInputBindingStride);
+    CHECK(description.input.vertexAttributeDescriptionCount <=
+            limits.maxVertexInputAttributes &&
+        attribute.location < limits.maxVertexInputAttributes &&
+        attribute.offset <= limits.maxVertexInputAttributeOffset);
+    VkFormatProperties format{};
+    vkGetPhysicalDeviceFormatProperties(instance.physical, attribute.format, &format);
+    CHECK(format.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+    // make_objects(): one RGBA8 colour attachment, one sample.
+    vkGetPhysicalDeviceFormatProperties(instance.physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    CHECK((format.linearTilingFeatures | format.optimalTilingFeatures) &
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    CHECK(limits.maxColorAttachments >= 1 && limits.maxFragmentOutputAttachments >= 1);
+    CHECK(limits.framebufferColorSampleCounts & description.multisample.rasterizationSamples);
+    // The vertex shader writes Position and one vec4, which the fragment reads.
+    CHECK(limits.maxVertexOutputComponents >= 8 && limits.maxFragmentInputComponents >= 4);
+    // compute_words and make_compute_objects(): one storage buffer in one set.
+    uint32_t local[3] = {0, 0, 0};
+    for (size_t at = 5; at < compute_words.size() && compute_words[at] >> 16;
+         at += compute_words[at] >> 16)
+        if ((compute_words[at] & 0xffff) == 16 /* OpExecutionMode */ &&
+            compute_words[at] >> 16 == 6 && compute_words[at + 2] == 17 /* LocalSize */)
+            std::memcpy(local, &compute_words[at + 3], sizeof(local));
+    CHECK(local[0] && local[1] && local[2]);
+    for (int i = 0; i < 3; ++i) CHECK(local[i] <= limits.maxComputeWorkGroupSize[i]);
+    CHECK(local[0] * local[1] * local[2] <= limits.maxComputeWorkGroupInvocations);
+    CHECK(limits.maxBoundDescriptorSets >= 1 &&
+        limits.maxPerStageDescriptorStorageBuffers >= 1 &&
+        limits.maxDescriptorSetStorageBuffers >= 1 && limits.maxPerStageResources >= 1);
+    std::printf("non-semantic limits: viewport %gx%g within %ux%u and [%g, %g]; stride %u of "
+        "%u, attribute offset %u of %u; local size %ux%ux%u\n", view.width, view.height,
+        limits.maxViewportDimensions[0], limits.maxViewportDimensions[1],
+        limits.viewportBoundsRange[0], limits.viewportBoundsRange[1], binding.stride,
+        limits.maxVertexInputBindingStride, attribute.offset,
+        limits.maxVertexInputAttributeOffset, local[0], local[1], local[2]);
+}
+
+static void test_non_semantic()
+{
+    uint32_t total = 0;
+    OK(vkEnumerateDeviceExtensionProperties(instance.physical, nullptr, &total, nullptr));
+    std::vector<VkExtensionProperties> list(total);
+    OK(vkEnumerateDeviceExtensionProperties(instance.physical, nullptr, &total, list.data()));
+    int listed = 0;
+    for (const auto &item : list)
+        if (!std::strcmp(item.extensionName,
+                VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME)) {
+            ++listed;
+            CHECK(item.specVersion == VK_KHR_SHADER_NON_SEMANTIC_INFO_SPEC_VERSION);
+        }
+    CHECK(listed == 1);
+    if (!compute_family) {
+        std::puts("non-semantic: the queue family has no compute support; nothing tested");
+        return;
+    }
+    unsigned added_compute = 0, added = 0;
+    const Words compute = annotate(compute_words, "NonSemantic.osvgpu.probe", true,
+        &added_compute);
+    CHECK(oracle_admits_compute(compute_words));
+#ifdef OSVGPU_INTROSPECTION_FIXTURE
+    // The offline replay links the fixture with whatever compiler it is given.
+    if (!oracle_admits_compute(compute)) {
+        std::puts("non-semantic: SKIPPED, this compiler predates SPV_KHR_non_semantic_info");
+        return;
+    }
+#endif
+    const Words vertex = annotate(vertex_words, "NonSemantic.osvgpu.probe", true, &added);
+    const Words fragment = annotate(fragment_words);
+    CHECK(vertex.size() > vertex_words.size() && fragment.size() > fragment_words.size());
+    dump_module("non-semantic", 0, vertex);
+    dump_module("non-semantic", 1, fragment);
+    dump_module("non-semantic", 2, compute);
+
+    // What the compiler must reject: any other instruction set, and the import
+    // without the extension that SPIR-V 1.0 needs for it.
+    CHECK(!oracle_admits_compute(annotate(compute_words, "GLSL.std.450")));
+    CHECK(!oracle_admits_compute(annotate(compute_words, "NonSemantic")));
+    CHECK(!oracle_admits_compute(annotate(compute_words, "NonSemantic.osvgpu.probe", false)));
+
+    check_non_semantic_limits();
+    VkDevice handle = VK_NULL_HANDLE;
+    OK(try_create_device(EXECUTABLES, EXECUTABLES, true, &handle, false, false,
+        VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME));
+    Device d = load_device(handle, EXECUTABLES);
+    const VkPipelineCreateFlags capture =
+        VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    // Graphics: the driver's machine code for the annotated modules is the
+    // compiler's for the plain ones.
+    {
+        Objects o = make_objects(d);
+        d.vkDestroyShaderModule(d.handle, o.vertex, nullptr);
+        d.vkDestroyShaderModule(d.handle, o.fragment, nullptr);
+        const VkShaderModuleCreateInfo first = module_info(vertex);
+        const VkShaderModuleCreateInfo second = module_info(fragment);
+        OK(d.vkCreateShaderModule(d.handle, &first, nullptr, &o.vertex));
+        OK(d.vkCreateShaderModule(d.handle, &second, nullptr, &o.fragment));
+        Expected expected[2];
+        compile_expected(variant_a, expected);
+        const VkPipeline pipeline = make_pipeline(o, variant_a, capture);
+        check_representations(o, pipeline, expected);
+        std::printf("graphics: %u non-semantic instructions in the vertex module; machine "
+            "code %u + %u bytes equals the plain modules'\n", added,
+            static_cast<unsigned>(expected[0].code.size()),
+            static_cast<unsigned>(expected[1].code.size()));
+        d.vkDestroyPipeline(d.handle, pipeline, nullptr);
+        destroy_objects(o);
+    }
+    {
+        const Expected expected = compile_expected_compute(compute_words);
+        ComputeObjects c = make_compute_objects(d, compute);
+        const VkPipeline pipeline = make_compute_pipeline(c, capture);
+        Objects wrapper;
+        wrapper.d = d;
+        check_representations(wrapper, pipeline, &expected, 1);
+        std::printf("compute: %u non-semantic instructions; machine code %u bytes equals the "
+            "plain module's\n", added_compute, static_cast<unsigned>(expected.code.size()));
+        d.vkDestroyPipeline(d.handle, pipeline, nullptr);
+        destroy_compute_objects(c);
+    }
+    d.vkDestroyDevice(d.handle, nullptr);
+}
+
 struct Group { const char *name; void (*run)(); };
 static const Group groups[] = {
     {"discovery", test_discovery},
@@ -2268,6 +2505,7 @@ static const Group groups[] = {
     {"internal-representations", test_internal_representations},
     {"pipeline-properties", test_pipeline_properties},
     {"compute", test_compute},
+    {"non-semantic", test_non_semantic},
     {"host-memory", test_host_memory},
     {"threads", test_threads},
 #ifdef OSVGPU_INTROSPECTION_FIXTURE
