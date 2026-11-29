@@ -594,9 +594,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_graphics_pipelines(VkDevice device,
 {
     // Null first: an early return leaves the later entries untouched otherwise.
     for (uint32_t i = 0; i < count; ++i) out[i] = nullptr;
+    const bool feedback_enabled = device && device->pipeline_feedback_enabled && infos;
+    if (feedback_enabled)
+        for (uint32_t i = 0; i < count; ++i) clear_pipeline_feedback(infos[i].pNext);
     VkResult first_error = VK_SUCCESS;
     bool compile_required = false;
     for (uint32_t i = 0; i < count; ++i) {
+        const osvgpu_pipeline_feedback_scope feedback(feedback_enabled,
+            feedback_enabled ? infos[i].pNext : nullptr);
         VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
         if (graphics_enabled(device) && valid_pipeline_cache_allocator(allocator) && infos)
             result = osvgpu_pipeline_compile_forbidden(device->introspection, infos[i].flags) ?

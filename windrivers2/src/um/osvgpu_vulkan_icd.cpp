@@ -1115,6 +1115,7 @@ struct VkDevice_T {
     // VK_KHR_synchronization2 (vulkan/synchronization2.inc). The feature also
     // allows an empty legacy stage mask and the two generic image layouts.
     bool synchronization2_enabled, synchronization2_feature;
+    bool pipeline_feedback_enabled; // VK_EXT_pipeline_creation_feedback
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t api_version, profile_extensions;
     osvgpu_profile_features features; // vulkan/recording_profile.inc
@@ -4439,6 +4440,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         entry.specVersion = VK_EXT_HOST_QUERY_RESET_SPEC_VERSION;
         list(entry);
     }
+    if (physical_graphics_enabled(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+        entry.specVersion = VK_EXT_PIPELINE_CREATION_FEEDBACK_SPEC_VERSION;
+        list(entry);
+    }
     for (uint32_t i = 0; i < physical_restriction_extension_count(physical); ++i) {
         VkExtensionProperties entry{};
         write_restriction_extension(i, entry);
@@ -5182,6 +5189,8 @@ static void release_pipeline(VkPipeline pipeline)
 #include "vulkan/compute_grid.inc"
 #include "vulkan/compute_specialization.inc"
 
+#include "vulkan/pipeline_feedback.inc"
+
 [[maybe_unused]] static VKAPI_ATTR VkResult VKAPI_CALL create_compute_pipelines(VkDevice device,
     VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo *infos,
     const VkAllocationCallbacks *allocator, VkPipeline *out)
@@ -5197,6 +5206,8 @@ static void release_pipeline(VkPipeline pipeline)
     const bool cache_valid = !cache || find_pipeline_cache(device, cache);
     ReleaseSRWLockShared(&device->sync_lock);
     if (!cache_valid) return VK_ERROR_INITIALIZATION_FAILED;
+    if (device->pipeline_feedback_enabled)
+        for (uint32_t i = 0; i < count; ++i) clear_pipeline_feedback(infos[i].pNext);
     VkResult first_error = VK_SUCCESS;
     bool compile_required = false;
     for (uint32_t i = 0; i < count; ++i) {
@@ -5205,6 +5216,8 @@ static void release_pipeline(VkPipeline pipeline)
         if (i && !out[i - 1] &&
             osvgpu_pipeline_early_return(device->introspection, infos[i - 1].flags))
             break;
+        const osvgpu_pipeline_feedback_scope feedback(device->pipeline_feedback_enabled,
+            info.pNext);
         // Before anything else is read: with this flag a stage may name its
         // shader by identifier only, with no module.
         if (osvgpu_pipeline_compile_forbidden(device->introspection, info.flags)) {
@@ -15931,6 +15944,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool debug_marker_enabled = false;
     bool validation_cache_enabled = false;
     bool synchronization2_enabled = false;
+    bool pipeline_feedback_enabled = false;
     bool dynamic_state_enabled[3] = {};
 #ifdef OSVGPU_RECORDING_FIXTURE
     uint32_t profile_extensions = 0;
@@ -16032,6 +16046,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                  physical_graphics_enabled(physical))
             enabled = &synchronization2_enabled;
 #endif
+        else if (!std::strcmp(extension, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME) &&
+                 physical_graphics_enabled(physical))
+            enabled = &pipeline_feedback_enabled;
         else if (!std::strcmp(extension, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
                  physical_push_descriptor_supported(physical))
             enabled = &push_descriptor_enabled;
@@ -16243,6 +16260,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->validation_cache_enabled = validation_cache_enabled;
     device->synchronization2_enabled = synchronization2_enabled;
     device->synchronization2_feature = synchronization2_feature_requested;
+    device->pipeline_feedback_enabled = pipeline_feedback_enabled;
     device->private_data_enabled = private_data_enabled;
     device->deferred_host_operations_enabled = deferred_host_operations_enabled;
     device->memory_priority_feature = memory_priority_feature_requested;

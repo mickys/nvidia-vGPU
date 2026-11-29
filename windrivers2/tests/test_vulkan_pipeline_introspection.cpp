@@ -2494,12 +2494,189 @@ static void test_non_semantic()
     d.vkDestroyDevice(d.handle, nullptr);
 }
 
+// VK_EXT_pipeline_creation_feedback.
+static uint64_t clock_ns()
+{
+    LARGE_INTEGER now{}, rate{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&rate);
+    return static_cast<uint64_t>(static_cast<double>(now.QuadPart) * 1e9 /
+        static_cast<double>(rate.QuadPart));
+}
+
+// Values the driver must overwrite.
+static const VkPipelineCreationFeedback stale{0xffffffffu, ~0ull};
+
+// The feedback of one create info: the whole pipeline and up to two stages.
+struct FeedbackRequest {
+    VkPipelineCreationFeedback whole = stale, stages[2] = {stale, stale};
+    VkPipelineCreationFeedbackCreateInfo info{
+        VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+    void *chain(uint32_t stage_count, const void *tail = nullptr)
+    {
+        info.pNext = tail;
+        info.pPipelineCreationFeedback = &whole;
+        info.pipelineStageCreationFeedbackCount = stage_count;
+        info.pPipelineStageCreationFeedbacks = stage_count ? stages : nullptr;
+        return &info;
+    }
+    bool valid() const
+    { return whole.flags == VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT && whole.duration; }
+    // No feedback for a stage: no flag at all.
+    bool no_stage_feedback(uint32_t count) const
+    {
+        for (uint32_t i = 0; i < count; ++i)
+            if (stages[i].flags) return false;
+        return true;
+    }
+};
+
+static void test_creation_feedback()
+{
+    uint32_t total = 0;
+    OK(vkEnumerateDeviceExtensionProperties(instance.physical, nullptr, &total, nullptr));
+    std::vector<VkExtensionProperties> list(total);
+    OK(vkEnumerateDeviceExtensionProperties(instance.physical, nullptr, &total, list.data()));
+    int listed = 0;
+    for (const auto &item : list)
+        if (!std::strcmp(item.extensionName,
+                VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME)) {
+            ++listed;
+            CHECK(item.specVersion == VK_EXT_PIPELINE_CREATION_FEEDBACK_SPEC_VERSION);
+        }
+    CHECK(listed == 1);
+    VkDevice handle = VK_NULL_HANDLE;
+    OK(try_create_device(ALL, ALL, true, &handle, false, false,
+        VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME));
+    Device d = load_device(handle, ALL);
+    Objects o = make_objects(d);
+    const auto create = [&](uint32_t count, const VkGraphicsPipelineCreateInfo *infos,
+        VkPipeline *out, uint64_t &wall) {
+        const uint64_t before = clock_ns();
+        const VkResult result = d.vkCreateGraphicsPipelines(d.handle, VK_NULL_HANDLE, count,
+            infos, nullptr, out);
+        wall = clock_ns() - before;
+        return result;
+    };
+
+    // One pipeline, with stage entries. The reported time is the compile's: most
+    // of the time around the call, and never more than it.
+    {
+        PipelineDescription description;
+        description.fill(o, variant_a, 0);
+        FeedbackRequest request;
+        description.info.pNext = request.chain(2);
+#ifdef OSVGPU_WDDM_FIXTURE
+        // Fixture only: an invented structure type is invalid usage. The driver
+        // skips it and still reads the feedback structure behind it.
+        VkBaseInStructure unknown{static_cast<VkStructureType>(0x7ffffff0), nullptr};
+        unknown.pNext = static_cast<const VkBaseInStructure *>(description.info.pNext);
+        description.info.pNext = &unknown;
+#endif
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        uint64_t wall = 0;
+        OK(create(1, &description.info, &pipeline, wall));
+        CHECK(pipeline && request.valid() && request.no_stage_feedback(2));
+        CHECK(request.whole.duration <= wall && request.whole.duration >= wall / 2);
+        std::printf("graphics feedback: %llu ns of %llu ns around the call\n",
+            static_cast<unsigned long long>(request.whole.duration),
+            static_cast<unsigned long long>(wall));
+        d.vkDestroyPipeline(d.handle, pipeline, nullptr);
+    }
+    // A batch: each entry has its own time and together they fit the call. A
+    // count of zero stages needs no stage array; the middle entry asks for none.
+    {
+        PipelineDescription first, second, third;
+        first.fill(o, variant_a, 0);
+        second.fill(o, variant_b, 0);
+        third.fill(o, variant_c, 0);
+        FeedbackRequest one, three;
+        first.info.pNext = one.chain(0);
+        third.info.pNext = three.chain(2);
+        const VkGraphicsPipelineCreateInfo infos[3] = {first.info, second.info, third.info};
+        VkPipeline out[3]{};
+        uint64_t wall = 0;
+        OK(create(3, infos, out, wall));
+        CHECK(out[0] && out[1] && out[2] && one.valid() && three.valid() &&
+            three.no_stage_feedback(2));
+        CHECK(one.stages[0].flags == stale.flags && one.stages[0].duration == stale.duration);
+        CHECK(one.whole.duration + three.whole.duration <= wall);
+        std::printf("batch feedback: %llu + %llu ns of %llu ns\n",
+            static_cast<unsigned long long>(one.whole.duration),
+            static_cast<unsigned long long>(three.whole.duration),
+            static_cast<unsigned long long>(wall));
+        for (VkPipeline pipeline : out) d.vkDestroyPipeline(d.handle, pipeline, nullptr);
+    }
+    // Early return: the entry after the one that stopped the batch was not
+    // attempted, so its stale values become "no feedback".
+    {
+        PipelineDescription first, second, third;
+        first.fill(o, variant_a, 0);
+        second.fill(o, variant_b, VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+            VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT);
+        third.fill(o, variant_c, 0);
+        FeedbackRequest a, b, c;
+        first.info.pNext = a.chain(2);
+        second.info.pNext = b.chain(2);
+        third.info.pNext = c.chain(2);
+        const VkGraphicsPipelineCreateInfo infos[3] = {first.info, second.info, third.info};
+        VkPipeline out[3]{};
+        uint64_t wall = 0;
+        CHECK(create(3, infos, out, wall) == VK_PIPELINE_COMPILE_REQUIRED);
+        CHECK(out[0] && !out[1] && !out[2]);
+        CHECK(a.valid() && a.no_stage_feedback(2));
+        CHECK(b.no_stage_feedback(2) && b.whole.duration <= wall);
+        CHECK(!c.whole.flags && c.no_stage_feedback(2));
+        d.vkDestroyPipeline(d.handle, out[0], nullptr);
+    }
+    if (compute_family) {
+        ComputeObjects c = make_compute_objects(d, compute_words);
+        VkComputePipelineCreateInfo info = compute_info(c);
+        FeedbackRequest request;
+        info.pNext = request.chain(1);
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        const uint64_t before = clock_ns();
+        OK(d.vkCreateComputePipelines(d.handle, VK_NULL_HANDLE, 1, &info, nullptr,
+            &pipeline));
+        const uint64_t wall = clock_ns() - before;
+        CHECK(pipeline && request.valid() && request.no_stage_feedback(1));
+        CHECK(request.whole.duration <= wall && request.whole.duration >= wall / 2);
+        std::printf("compute feedback: %llu ns of %llu ns around the call\n",
+            static_cast<unsigned long long>(request.whole.duration),
+            static_cast<unsigned long long>(wall));
+        d.vkDestroyPipeline(d.handle, pipeline, nullptr);
+        destroy_compute_objects(c);
+    }
+#ifdef OSVGPU_INTROSPECTION_FIXTURE
+    // Without the extension the structure is left alone (an invalid chain).
+    {
+        Device plain = make_device(0, 0);
+        Objects other = make_objects(plain);
+        PipelineDescription description;
+        description.fill(other, variant_a, 0);
+        FeedbackRequest request;
+        description.info.pNext = request.chain(2);
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        OK(plain.vkCreateGraphicsPipelines(plain.handle, VK_NULL_HANDLE, 1,
+            &description.info, nullptr, &pipeline));
+        CHECK(request.whole.flags == stale.flags && request.whole.duration == stale.duration);
+        CHECK(request.stages[0].flags == stale.flags);
+        plain.vkDestroyPipeline(plain.handle, pipeline, nullptr);
+        destroy_objects(other);
+        plain.vkDestroyDevice(plain.handle, nullptr);
+    }
+#endif
+    destroy_objects(o);
+    d.vkDestroyDevice(d.handle, nullptr);
+}
+
 struct Group { const char *name; void (*run)(); };
 static const Group groups[] = {
     {"discovery", test_discovery},
     {"dispatch", test_dispatch},
     {"module-identifiers", test_module_identifiers},
     {"cache-control", test_cache_control},
+    {"creation-feedback", test_creation_feedback},
     {"executable-properties", test_executable_properties},
     {"statistics", test_statistics},
     {"internal-representations", test_internal_representations},
