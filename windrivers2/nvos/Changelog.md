@@ -1,3 +1,7 @@
+## Vulkan · firstInstance and instance-rate fetch on the draw commands native (c03)
+
+Code commit `41ce3fd8`. The draw commands honour firstInstance and instance-rate vertex fetch on the graphics and depth packet path: direct, indexed and indirect draws place InstanceIndex from firstInstance (up to 134217728) and fetch per-instance attributes from it, including the indirect firstInstance field. The internal input-attachment path refuses these combinations explicitly. Independent review approved native passes on signed trial driver 2026.11.28.13049 on round child c03. The four draw rows keep their native pass and gain this scope. See evidence.html#vulkan-first-instance-native-41ce3fd8.
+
 ## Vulkan · queue worker; vkQueueWaitIdle, vkDeviceWaitIdle and vkCmdWaitEvents native (c04)
 
 Code commit `7d417f4e`. Submissions that record only compute work (binds, dispatches, barriers and event commands) now run on a queue worker thread: vkQueueSubmit returns before they complete, and a later failure is reported as VK_ERROR_DEVICE_LOST by the waits and status queries. All other submissions still complete inside vkQueueSubmit. Independent review approved native passes for vkQueueWaitIdle, vkDeviceWaitIdle and vkCmdWaitEvents on combined signed trial driver 2026.11.28.14029 on round child c04, with every runner command checked against the reported limits. The idle-completion profile keeps its native pass for transfer work and notes the worker. See evidence.html#vulkan-queue-worker-wait-idle-native-7d417f4e.
