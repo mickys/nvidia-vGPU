@@ -581,6 +581,7 @@ struct VkRecordedCommand {
     VkBufferImageCopy *image_regions;
     VkImageCopy *image_copy_regions;
     VkImageBlit *image_blit_regions;
+    VkFilter image_blit_filter;
     VkImageLayout image_layout;
     VkImageLayout image_layout2;
     VkDeviceSize offset, size;
@@ -4653,7 +4654,7 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
         // RGBA8 adds these to its color attachment bits.
         out->linearTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if (physical_blit_supported(physical)) // nearest filter only
+        if (physical_blit_supported(physical))
             out->linearTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT |
                 VK_FORMAT_FEATURE_BLIT_DST_BIT;
         if (physical_sampled_supported(physical))
@@ -13482,7 +13483,12 @@ static void record_blit_image(VkCommandBuffer command_buffer,
     VkFilter filter)
 {
     if (!command_buffer_recording(command_buffer) || !source || !destination ||
-        !count || !regions || filter != VK_FILTER_NEAREST ||
+        !count || !regions ||
+        (filter != VK_FILTER_NEAREST && filter != VK_FILTER_LINEAR) ||
+        (filter == VK_FILTER_LINEAR &&
+            (!linear_texel_bytes(source->format) || !sampled_enabled(command_buffer->owner) ||
+                (source->optimal_color_layout.count &&
+                    !command_buffer->owner->transfer->backend.optimal_color_sampled))) ||
         source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
         !source->live || !destination->live || !transfer_texel_bytes(source) ||
         !transfer_texel_bytes(destination) || destination->graphics_id ||
@@ -13562,6 +13568,7 @@ static void record_blit_image(VkCommandBuffer command_buffer,
     command->image_layout2 = destination_layout;
     command->region_count = count;
     command->image_blit_regions = saved;
+    command->image_blit_filter = filter;
     command->size = texels * texel;
 }
 

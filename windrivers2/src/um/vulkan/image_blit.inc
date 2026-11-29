@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// vkCmdBlitImage and vkCmdBlitImage2KHR between the linear transfer formats
-// (vulkan/linear_format.inc), with the nearest filter. Included by osvgpu_vulkan_icd.cpp after
+// vkCmdBlitImage and vkCmdBlitImage2KHR for linear and optimal color images.
+// Included by osvgpu_vulkan_icd.cpp after
 // execute_clear_color_image.
 //
 // The copy engine cannot scale, mirror or convert. When a blit's turn comes in the
@@ -92,9 +92,64 @@ static blit_rectangle blit_destination(const VkImageBlit &region)
 
 // The texels of one region's destination rectangle in the destination format,
 // row by row without gaps. `texels` is the first byte of the source image.
-static bool resample_blit_region(VkImage source, const unsigned char *texels,
+struct blit_linear_axis { uint32_t texels[2]; double fraction; };
+
+static blit_linear_axis blit_axis(int32_t at, int32_t src0, int32_t src1,
+    int32_t dst0, int32_t dst1, uint32_t extent)
+{
+    const double coordinate = src0 + (at + 0.5 - dst0) *
+        (static_cast<double>(src1) - src0) / (static_cast<double>(dst1) - dst0) - 0.5;
+    const auto lower = static_cast<int64_t>(std::floor(coordinate));
+    // Clamping at the source rectangle also keeps in-place disjoint blits
+    // from reading across its boundary. A zero-width axis samples the edge.
+    const int64_t lo = std::min(src0, src1), hi = std::max(src0, src1);
+    const auto clamp = [&](int64_t texel) {
+        if (lo < hi) texel = std::max(lo, std::min(hi - 1, texel));
+        return static_cast<uint32_t>(blit_clamp(texel, extent));
+    };
+    return {{clamp(lower), clamp(lower + 1)}, coordinate - lower};
+}
+
+static bool resample_linear_blit_region(VkImage source, const unsigned char *texels,
     const VkImageBlit &region, VkFormat format, unsigned char *out)
 {
+    const auto target = blit_destination(region);
+    const uint32_t source_texel = transfer_texel_bytes(source);
+    const uint32_t texel = optimal_texel_bytes(format);
+    for (uint32_t row = 0; row < target.height; ++row) {
+        const auto y = blit_axis(target.y + static_cast<int32_t>(row),
+            region.srcOffsets[0].y, region.srcOffsets[1].y, region.dstOffsets[0].y,
+            region.dstOffsets[1].y, source->extent.height);
+        for (uint32_t col = 0; col < target.width; ++col, out += texel) {
+            const auto x = blit_axis(target.x + static_cast<int32_t>(col),
+                region.srcOffsets[0].x, region.srcOffsets[1].x, region.dstOffsets[0].x,
+                region.dstOffsets[1].x, source->extent.width);
+            double filtered[4]{};
+            for (unsigned j = 0; j < 2; ++j) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    const auto sx = x.texels[i], sy = y.texels[j];
+                    VkDeviceSize offset = sy * source->row_pitch + sx * source_texel;
+                    uint32_t count = 1;
+                    if (!color_row_span(source, sx, sy, source_texel, offset, count))
+                        return false;
+                    double rgba[4] = {0, 0, 0, 1};
+                    decode_color_texel(source->format, texels + offset, rgba);
+                    const double weight = (i ? x.fraction : 1 - x.fraction) *
+                        (j ? y.fraction : 1 - y.fraction);
+                    for (unsigned c = 0; c < 4; ++c) filtered[c] += rgba[c] * weight;
+                }
+            }
+            encode_color_texel(format, filtered, out);
+        }
+    }
+    return true;
+}
+
+static bool resample_blit_region(VkImage source, const unsigned char *texels,
+    const VkImageBlit &region, VkFormat format, VkFilter filter, unsigned char *out)
+{
+    if (filter == VK_FILTER_LINEAR)
+        return resample_linear_blit_region(source, texels, region, format, out);
     const uint32_t source_texel = transfer_texel_bytes(source);
     const uint32_t texel = optimal_texel_bytes(format);
     const blit_rectangle target = blit_destination(region);
@@ -153,13 +208,13 @@ static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command,
             const NTSTATUS status = read_color_attachment(device, source_image,
                 [&](const uint8_t *texels) {
                     resample_ok = resample_blit_region(source_image, texels, region, format,
-                        resampled + used);
+                        command->image_blit_filter, resampled + used);
                 });
             if (status != STATUS_SUCCESS) return status;
         } else {
             resample_ok = resample_blit_region(source_image, static_cast<const unsigned char *>(
                     source_image->memory->backing) + source->memory_offset, region, format,
-                resampled + used);
+                command->image_blit_filter, resampled + used);
         }
         if (!resample_ok) return STATUS_INVALID_PARAMETER;
         MemoryBarrier();

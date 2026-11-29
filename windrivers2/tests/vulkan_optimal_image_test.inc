@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-static void test_optimal_color(bool blit, bool expanded)
+static void test_optimal_color(bool blit, bool expanded, bool linear = false, bool tiled = true)
 {
     test_dispatch();
     INSTANCE_FN(vkGetPhysicalDeviceFormatProperties);
@@ -63,16 +63,23 @@ static void test_optimal_color(bool blit, bool expanded)
         {VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, 4, 0},
     };
     for (unsigned i = 0; i < (expanded ? sizeof(cases) / sizeof(cases[0]) : 2); ++i) {
-        const auto [format, texel, fp_component] = cases[i];
+        const auto format = cases[i].format;
+        const auto texel = cases[i].texel;
+        const auto fp_component = cases[i].fp_component;
+        if (linear && format != VK_FORMAT_R8_UNORM && format != VK_FORMAT_R8G8B8A8_UNORM &&
+            format != VK_FORMAT_B8G8R8A8_UNORM) continue;
         VkFormatProperties features{};
         vkGetPhysicalDeviceFormatProperties(physical, format, &features);
         VkFormatFeatureFlags expected_features =
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         if (blit) expected_features |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-        REQUIRE(features.optimalTilingFeatures == expected_features);
+        if (linear) expected_features |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        const auto tiling_features = tiled ? features.optimalTilingFeatures : features.linearTilingFeatures;
+        if (linear) REQUIRE((tiling_features & expected_features) == expected_features);
+        else REQUIRE(tiling_features == expected_features);
         auto info = image_create_info(width, height, VK_IMAGE_TYPE_2D);
         info.format = format;
-        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.tiling = tiled ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageFormatProperties props{};
         REQUIRE(query_image_format(format, info.imageType, info.tiling, info.usage, 0, props) == VK_SUCCESS);
@@ -140,7 +147,7 @@ static void test_optimal_color(bool blit, bool expanded)
             }
             if (blit)
                 vkCmdBlitImage(commands, source.handle, source.current, destination.handle,
-                    destination.current, 1, &nearest, VK_FILTER_NEAREST);
+                    destination.current, 1, &nearest, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
             transition(commands, destination, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             vkCmdCopyImageToBuffer(commands, source.handle, source.current, download.handle, 1, &upload_region);
             vkCmdCopyImageToBuffer(commands, destination.handle, destination.current, download.handle, 1, &download_region);
@@ -154,7 +161,26 @@ static void test_optimal_color(bool blit, bool expanded)
                 if (blit && x >= 5 && x < 53 && y >= 3 && y < 9)
                     expected = 16 + (((y - 3) / 2) * pitch + 27 - (x - 5) / 2) * texel;
                 std::memcpy(download.model.data() + original, upload.model.data() + original, texel);
-                std::memcpy(download.model.data() + copied, upload.model.data() + expected, texel);
+                if (linear && x >= 5 && x < 53 && y >= 3 && y < 9) {
+                    // Independent integer oracle for these mirrored 2x offsets.
+                    // Positions are in quarter texels and bilinear weights in sixteenths.
+                    const int sx = std::clamp(109 - 2 * (int(x) - 5), 16, 108);
+                    const int sy = std::clamp(-1 + 2 * (int(y) - 3), 0, 8);
+                    const int wx = sx % 4, wy = sy % 4;
+                    for (uint32_t c = 0; c < texel; ++c) {
+                        const auto read = [&](int px, int py) {
+                            return upload.model[16 + (py * pitch + px) * texel + c];
+                        };
+                        const int x0 = sx / 4, y0 = sy / 4;
+                        const int x1 = std::min(x0 + 1, 27), y1 = std::min(y0 + 1, 2);
+                        const int reference = ((4-wx)*(4-wy)*read(x0,y0) + wx*(4-wy)*read(x1,y0) +
+                            (4-wx)*wy*read(x0,y1) + wx*wy*read(x1,y1) + 8) / 16;
+                        CHECK(std::abs(int(download.data[copied + c]) - reference) <= 1);
+                        download.model[copied + c] = download.data[copied + c];
+                    }
+                } else {
+                    std::memcpy(download.model.data() + copied, upload.model.data() + expected, texel);
+                }
             }
         REQUIRE(download.matches("both optimal images and buffer guards"));
 #ifdef OSVGPU_TEST_FAKE_KMT
@@ -165,13 +191,17 @@ static void test_optimal_color(bool blit, bool expanded)
                 if (allocation.optimal) return allocation.backing;
             return nullptr;
         }();
-        REQUIRE(backing);
-        CHECK(!std::memcmp(backing + 16, upload.model.data() + 16 + pitch * texel, 16));
-        CHECK(!std::memcmp(backing + 512, upload.model.data() + 16 + 64, texel));
+        if (tiled) {
+            REQUIRE(backing);
+            CHECK(!std::memcmp(backing + 16, upload.model.data() + 16 + pitch * texel, 16));
+            CHECK(!std::memcmp(backing + 512, upload.model.data() + 16 + 64, texel));
+        }
 #endif
         std::printf("OPTIMAL_COPY format=%d images=2 texels=%u bytes=%u guards=pass\n",
             format, 2 * width * height, 2 * width * height * texel);
-        if (blit) std::printf("OPTIMAL_BLIT format=%d texels=288 filter=nearest mirror=x\n", format);
+        if (linear) std::printf("LINEAR_BLIT format=%d tiling=%s texels=288 tolerance=1 mirror=x\n",
+            format, tiled ? "optimal" : "linear");
+        else if (blit) std::printf("OPTIMAL_BLIT format=%d texels=288 filter=nearest mirror=x\n", format);
         download.destroy_buffer();
         upload.destroy_buffer();
         destination.destroy_image();

@@ -24,7 +24,7 @@ struct allocation { unsigned char *backing; UINT bytes; bool depth; UINT width, 
 static constexpr UINT max_allocations = 16384;
 static allocation allocations[max_allocations];
 static unsigned char command_buffer[4096];
-static D3DDDI_ALLOCATIONLIST allocation_list[OSVGPU_SPIRV_DEPTH_UNIFORM_MAX_REFS];
+static D3DDDI_ALLOCATIONLIST allocation_list[OSVGPU_SPIRV_SAMPLED_MAX_REFS];
 static unsigned long renders, rejected_renders, live_allocations;
 // Packets outside the shapes that have passed on the released 357 miniport.
 static unsigned long unaligned_packets;

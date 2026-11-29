@@ -8,7 +8,7 @@
 // graphics or compute queue, so the transfer-only profile checks lookup, limits
 // and null destruction for those commands and creates neither object.
 //
-// Native:  test_vulkan_images.exe <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit|optimal-formats>
+// Native:  test_vulkan_images.exe <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit|optimal-formats|linear-filter|format-audit>
 //   The last argument is the profile the run must find.
 //   Runs through the Khronos loader, which loads exactly the named ICD with
 //   VK_LUNARG_direct_driver_loading (exclusive mode, works when elevated).
@@ -2114,11 +2114,21 @@ static void test_image_format_list()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool optimal_only = false, optimal_blit = false, optimal_formats = false;
+    bool optimal_only = false, optimal_blit = false, optimal_formats = false, linear_filter = false;
 #ifdef OSVGPU_TEST_FAKE_KMT
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--released-shapes")) any_shape = osvgpu_fake_kmt::fixed_copy = false;
-        else if (!std::strcmp(argv[i], "--optimal-blit") ||
+        else if (!std::strcmp(argv[i], "--linear-filter")) {
+            optimal_only = optimal_blit = optimal_formats = linear_filter = true;
+            osvgpu_fake_kmt::graphics_capable = graphics_profile = true;
+            osvgpu_fake_kmt::graphics_uniform_capable = true;
+            osvgpu_fake_kmt::extra_adapter_bits |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
+                OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT | OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS |
+                OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
+                OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK | OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE |
+                OSVGPU_UMD_FEATURE2_SPIRV_OUTPUT_STATE | OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED |
+                OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED;
+        } else if (!std::strcmp(argv[i], "--optimal-blit") ||
             !std::strcmp(argv[i], "--optimal-formats")) {
             optimal_formats = !std::strcmp(argv[i], "--optimal-formats");
             if (optimal_formats)
@@ -2145,18 +2155,32 @@ int main(int argc, char **argv)
 #else
     if (argc != 4 || (std::strcmp(argv[3], "transfer-only") &&
             std::strcmp(argv[3], "graphics") && std::strcmp(argv[3], "optimal") &&
-            std::strcmp(argv[3], "optimal-blit") && std::strcmp(argv[3], "optimal-formats"))) {
-        std::puts("usage: test_vulkan_images <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit|optimal-formats>");
+            std::strcmp(argv[3], "optimal-blit") && std::strcmp(argv[3], "optimal-formats") &&
+            std::strcmp(argv[3], "linear-filter") && std::strcmp(argv[3], "format-audit"))) {
+        std::puts("usage: test_vulkan_images <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit|optimal-formats|linear-filter|format-audit>");
         return 2;
     }
-    optimal_formats = !std::strcmp(argv[3], "optimal-formats");
+    linear_filter = !std::strcmp(argv[3], "linear-filter");
+    optimal_formats = linear_filter || !std::strcmp(argv[3], "optimal-formats");
     optimal_blit = optimal_formats || !std::strcmp(argv[3], "optimal-blit");
     optimal_only = optimal_blit || !std::strcmp(argv[3], "optimal");
     graphics_profile = optimal_only || !std::strcmp(argv[3], "graphics");
+    if (!std::strcmp(argv[3], "format-audit")) graphics_profile = true;
     create_instance_and_pick(argv[1], argv[2]);
+    if (!std::strcmp(argv[3], "format-audit")) {
+        INSTANCE_FN(vkGetPhysicalDeviceFormatProperties);
+        for (int number = 1; number <= 184; ++number) {
+            VkFormatProperties props{};
+            vkGetPhysicalDeviceFormatProperties(physical, static_cast<VkFormat>(number), &props);
+            std::printf("FORMAT,%d,%08x,%08x,%08x\n", number, props.linearTilingFeatures,
+                props.optimalTilingFeatures, props.bufferFeatures);
+        }
+        return failures ? 1 : 0;
+    }
 #endif
     if (optimal_only) {
-        test_optimal_color(optimal_blit, optimal_formats);
+        test_optimal_color(optimal_blit, optimal_formats, linear_filter);
+        if (linear_filter) test_optimal_color(true, true, true, false);
         DEVICE_FN(vkDestroyCommandPool); DEVICE_FN(vkDestroyDevice);
         vkDestroyCommandPool(device, command_pool, nullptr);
         vkDestroyDevice(device, nullptr);
