@@ -6,6 +6,8 @@
 #include <dxgi1_2.h>
 #undef WIN32_NO_STATUS
 #include <winternl.h>
+#include <cfgmgr32.h>
+#include <cwchar>
 #include <ntstatus.h>
 #include "osvgpu_vulkan_wddm.hpp"
 #include "osvgpu/mip_layout.h"
@@ -200,6 +202,9 @@ struct VkPhysicalDevice_T {
     bool stable_identity_valid;
 #ifdef _WIN32
     LUID luid;
+    D3DKMT_ADAPTERADDRESS pci_address;
+    uint32_t pci_domain;
+    bool has_pci_address;
 #endif
 };
 
@@ -3369,6 +3374,8 @@ static void free_physical_device_array(VkInstance instance,
         std::free(devices);
 }
 
+#include "vulkan/pci_bus_info.inc"
+
 static VkResult add_discovered_luid(VkInstance instance, LUID luid,
     uint64_t generation, uint64_t previous_generation,
     const adapter_scan_transaction &transaction)
@@ -3427,6 +3434,9 @@ static VkResult add_discovered_luid(VkInstance instance, LUID luid,
     set_loader_magic_value(physical);
     physical->instance = instance;
     physical->luid = luid;
+#ifndef OSVGPU_WDDM_FIXTURE
+    physical->has_pci_address = physical_pci_address(luid, physical->pci_address, physical->pci_domain);
+#endif
     if (instance->discovery_backend.identity) {
         unsigned char device_uuid[VK_UUID_SIZE]{};
         unsigned char driver_uuid[VK_UUID_SIZE]{};
@@ -4310,6 +4320,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     }
 #endif
 #ifdef _WIN32
+    if (physical->has_pci_address) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+        entry.specVersion = VK_EXT_PCI_BUS_INFO_SPEC_VERSION;
+        list(entry);
+    }
     if (physical_graphics_enabled(physical)) {
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
@@ -15677,6 +15693,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool format_feature_flags2_enabled = false;
     bool host_image_copy_enabled = false;
     bool tooling_info_enabled = false;
+    bool pci_bus_info_enabled = false;
     bool private_data_enabled = false;
     bool private_data_feature_requested = false;
     bool host_query_reset_feature_requested = false;
@@ -15888,6 +15905,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &host_image_copy_enabled;
         else if (!std::strcmp(extension, VK_EXT_TOOLING_INFO_EXTENSION_NAME))
             enabled = &tooling_info_enabled;
+        else if (!std::strcmp(extension, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) && physical->has_pci_address)
+            enabled = &pci_bus_info_enabled;
         else if (!std::strcmp(extension, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
             enabled = &timeline_extension_enabled;
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
@@ -16288,6 +16307,15 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
             device->instance->properties2_enabled) {
             auto *timeline = reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreProperties *>(chain);
             timeline->maxTimelineSemaphoreValueDifference = UINT64_MAX;
+            continue;
+        }
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT &&
+            device->has_pci_address && device->instance->properties2_enabled) {
+            auto *pci = reinterpret_cast<VkPhysicalDevicePCIBusInfoPropertiesEXT *>(chain);
+            pci->pciDomain = device->pci_domain;
+            pci->pciBus = device->pci_address.BusNumber;
+            pci->pciDevice = device->pci_address.DeviceNumber;
+            pci->pciFunction = device->pci_address.FunctionNumber;
             continue;
         }
 #endif
