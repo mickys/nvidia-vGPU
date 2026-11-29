@@ -1424,6 +1424,210 @@ static VkPipeline need_pipeline(const pipeline_state &state)
     return pipeline;
 }
 
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_OUTPUT_STATE_TEST)
+static void check_ordinary_layers()
+{
+    constexpr uint32_t layers = fixture_build ? 6 : 256;
+    constexpr uint32_t selected[] = {1, layers - 1};
+    [[maybe_unused]] constexpr VkDeviceSize layer_bytes = extent * extent * 4;
+    VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image_info.extent = {extent, extent, 1};
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = layers;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#ifndef OSVGPU_WDDM_FIXTURE
+    VkPhysicalDeviceProperties properties{};
+    p_vkGetPhysicalDeviceProperties(physical, &properties);
+    NEED(properties.limits.maxImageArrayLayers >= layers);
+    NEED(properties.limits.maxFramebufferLayers >= layers);
+    check_layered_image_limits(image_info, "ordinary RGBA8");
+#endif
+    VkImage target{};
+    NEED(p_vkCreateImage(device, &image_info, nullptr, &target) == VK_SUCCESS);
+    VkMemoryRequirements requirements{};
+    p_vkGetImageMemoryRequirements(device, target, &requirements);
+    auto memory = allocate(requirements);
+    NEED(p_vkBindImageMemory(device, target, memory, 0) == VK_SUCCESS);
+
+    VkAttachmentDescription color{};
+    color.format = image_info.format;
+    color.samples = image_info.samples;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    color.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &ref;
+    const VkSubpassDependency dependencies[] = {
+        {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0},
+        {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, 0},
+    };
+    VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    pass_info.attachmentCount = 1;
+    pass_info.pAttachments = &color;
+    pass_info.subpassCount = 1;
+    pass_info.pSubpasses = &subpass;
+    pass_info.dependencyCount = 2;
+    pass_info.pDependencies = dependencies;
+    VkRenderPass clear_pass{}, draw_pass{};
+    NEED(p_vkCreateRenderPass(device, &pass_info, nullptr, &clear_pass) == VK_SUCCESS);
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    color.initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    NEED(p_vkCreateRenderPass(device, &pass_info, nullptr, &draw_pass) == VK_SUCCESS);
+
+    VkFramebuffer framebuffers[3]{};
+    VkImageView views[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = target;
+        view.viewType = i ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        view.format = image_info.format;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+            i ? selected[i - 1] : 0, i ? 1 : layers};
+        NEED(p_vkCreateImageView(device, &view, nullptr, &views[i]) == VK_SUCCESS);
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = i ? draw_pass : clear_pass;
+        fb.attachmentCount = 1;
+        fb.pAttachments = &views[i];
+        fb.width = fb.height = extent;
+        fb.layers = view.subresourceRange.layerCount;
+        NEED(p_vkCreateFramebuffer(device, &fb, nullptr, &framebuffers[i]) == VK_SUCCESS);
+    }
+
+    pass = draw_pass;
+    vertex_shader = load_shader("vertex.spv");
+    fragment_shader = load_shader("layered-red.spv");
+    const VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    NEED(p_vkCreatePipelineLayout(device, &layout_info, nullptr, &layout) == VK_SUCCESS);
+    pipeline_state state;
+    state.cull = VK_CULL_MODE_NONE;
+    const auto pipeline = need_pipeline(state);
+    constexpr float vertices[] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1};
+    VkDeviceMemory triangle_memory{};
+    const auto triangle = make_buffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, triangle_memory);
+    void *mapping{};
+    NEED(p_vkMapMemory(device, triangle_memory, 0, VK_WHOLE_SIZE, 0, &mapping) == VK_SUCCESS);
+    std::memcpy(mapping, vertices, sizeof(vertices));
+    p_vkUnmapMemory(device, triangle_memory);
+
+    const VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPool pool{};
+    NEED(p_vkCreateCommandPool(device, &pool_info, nullptr, &pool) == VK_SUCCESS);
+    const VkCommandBufferAllocateInfo alloc_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VkCommandBuffer command{};
+    NEED(p_vkAllocateCommandBuffers(device, &alloc_info, &command) == VK_SUCCESS);
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    NEED(p_vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    VkClearValue green{};
+    green.color.float32[1] = green.color.float32[3] = 1;
+    VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr,
+        clear_pass, framebuffers[0], {{0, 0}, {extent, extent}}, 1, &green};
+    const VkDeviceSize offset = 0;
+    const auto draw_triangle = [&] {
+        p_vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        p_vkCmdBindVertexBuffers(command, 0, 1, &triangle, &offset);
+        p_vkCmdDraw(command, 3, 1, 0, 0);
+    };
+    p_vkCmdBeginRenderPass(command, &render, VK_SUBPASS_CONTENTS_INLINE);
+    // Without a shader Layer output the draw addresses framebuffer layer zero.
+    draw_triangle();
+    p_vkCmdEndRenderPass(command);
+    render.renderPass = draw_pass;
+    render.clearValueCount = 0;
+    render.pClearValues = nullptr;
+    for (unsigned i = 1; i < 3; ++i) {
+        render.framebuffer = framebuffers[i];
+        p_vkCmdBeginRenderPass(command, &render, VK_SUBPASS_CONTENTS_INLINE);
+        draw_triangle();
+        p_vkCmdEndRenderPass(command);
+    }
+#ifndef OSVGPU_WDDM_FIXTURE
+    VkDeviceMemory readback_memory{};
+    const auto readback = make_buffer(layer_bytes * layers,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT, readback_memory);
+    for (uint32_t i = 0; i < layers; ++i) {
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = layer_bytes * i;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, i, 1};
+        copy.imageExtent = {extent, extent, 1};
+        p_vkCmdCopyImageToBuffer(command, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            readback, 1, &copy);
+    }
+    const VkBufferMemoryBarrier host_read{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, readback, 0, VK_WHOLE_SIZE};
+    p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, nullptr, 1, &host_read, 0, nullptr);
+#else
+    fake::color_targets.clear();
+#endif
+    NEED(p_vkEndCommandBuffer(command) == VK_SUCCESS);
+    p_vkGetDeviceQueue(device, 0, 0, &queue);
+    const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr,
+        1, &command, 0, nullptr};
+    const VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence{};
+    NEED(p_vkCreateFence(device, &fence_info, nullptr, &fence) == VK_SUCCESS);
+    NEED(p_vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    NEED(p_vkWaitForFences(device, 1, &fence, VK_TRUE, 60000000000ull) == VK_SUCCESS);
+    p_vkDestroyFence(device, fence, nullptr);
+#ifdef OSVGPU_WDDM_FIXTURE
+    NEED(fake::color_targets.size() == layers + 3);
+    for (uint32_t i = 0; i < layers; ++i)
+        NEED(fake::color_targets[i] == fake::color_targets[0] + i * (requirements.size / layers));
+    NEED(fake::color_targets[layers] == fake::color_targets[0]);
+    for (unsigned i = 0; i < 2; ++i)
+        NEED(fake::color_targets[layers + 1 + i] == fake::color_targets[selected[i]]);
+#else
+    NEED(p_vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapping) == VK_SUCCESS);
+    const auto pixels = static_cast<const uint8_t *>(mapping);
+    constexpr uint8_t green_pixel[] = {0, 255, 0, 255};
+    constexpr uint8_t red_pixel[] = {255, 0, 0, 255};
+    for (uint32_t i = 0; i < layers; ++i) {
+        const bool drawn = i == 0 || i == selected[0] || i == selected[1];
+        const auto layer = pixels + layer_bytes * i;
+        const bool good = !std::memcmp(layer + (2 * extent + 2) * 4,
+            drawn ? red_pixel : green_pixel, 4) &&
+            !std::memcmp(layer + (extent * extent - 1) * 4, green_pixel, 4);
+        if (!good) std::printf("RGBA8 mismatch in array layer %u\n", i);
+        NEED(good);
+    }
+    p_vkUnmapMemory(device, readback_memory);
+    p_vkDestroyBuffer(device, readback, nullptr);
+    p_vkFreeMemory(device, readback_memory, nullptr);
+#endif
+    p_vkDestroyCommandPool(device, pool, nullptr);
+    p_vkDestroyBuffer(device, triangle, nullptr);
+    p_vkFreeMemory(device, triangle_memory, nullptr);
+    p_vkDestroyPipeline(device, pipeline, nullptr);
+    p_vkDestroyPipelineLayout(device, layout, nullptr);
+    p_vkDestroyShaderModule(device, vertex_shader, nullptr);
+    p_vkDestroyShaderModule(device, fragment_shader, nullptr);
+    for (unsigned i = 0; i < 3; ++i) {
+        p_vkDestroyFramebuffer(device, framebuffers[i], nullptr);
+        p_vkDestroyImageView(device, views[i], nullptr);
+    }
+    p_vkDestroyRenderPass(device, draw_pass, nullptr);
+    p_vkDestroyRenderPass(device, clear_pass, nullptr);
+    p_vkDestroyImage(device, target, nullptr);
+    p_vkFreeMemory(device, memory, nullptr);
+}
+#endif
+
 static void begin_commands(PFN_vkCmdResetQueryPool reset = nullptr, VkQueryPool pool = {})
 {
     NEED(p_vkResetCommandBuffer(command, 0) == VK_SUCCESS);
@@ -3853,6 +4057,18 @@ int main(int argc, char **argv)
         return test_public_depth_resolve(argv[2], true, true);
     if (argc == 3 && !std::strcmp(argv[1], "dynamic-rendering"))
         return test_live_dynamic_rendering(argv[2]);
+#endif
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && !defined(OSVGPU_OUTPUT_STATE_TEST)
+    if (argc == (fixture_build ? 2 : 3) && !std::strcmp(argv[1], "ordinary-layers")) {
+        create_instance(fixture_build ? nullptr : argv[2], nullptr);
+        NEED(make_device(false, -1) == VK_SUCCESS);
+        load_device_functions();
+        check_ordinary_layers();
+        p_vkDestroyDevice(device, nullptr);
+        p_vkDestroyInstance(instance, nullptr);
+        std::printf("ordinary-layers checks=%d failures=%d\n", checks, failures);
+        return failures ? 1 : 0;
+    }
 #endif
     setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW

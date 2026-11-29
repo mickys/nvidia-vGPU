@@ -56,10 +56,10 @@ static bool pass_takes_inline_work(VkCommandBuffer buffer)
     return buffer->graphics_contents == VK_SUBPASS_CONTENTS_INLINE;
 }
 
-static bool rgba8_color_subpasses(VkRenderPass pass)
+static bool rgba8_color_subpasses(VkRenderPass pass, bool allow_single)
 {
     if (!pass || (!pass->subpass_count ||
-            (pass->subpass_count == 1 && pass->subpasses[0].color_count <= 1)) ||
+            (!allow_single && pass->subpass_count == 1 && pass->subpasses[0].color_count <= 1)) ||
         pass->subpass_count > osvgpu_max_graphics_subpasses ||
         !pass->attachment_count || pass->attachment_count > osvgpu_max_graphics_subpasses)
         return false;
@@ -120,11 +120,12 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
 {
     const auto framebuffer = find_framebuffer(device, info.framebuffer);
     if (!framebuffer || !framebuffer->graphics_id || framebuffer->graphics_depth ||
-        framebuffer->layers != 1 || framebuffer->attachment_count != pass->attachment_count ||
+        framebuffer->attachment_count != pass->attachment_count ||
         !graphics_rect_inside(info.renderArea, framebuffer->width, framebuffer->height))
         return false;
     osvgpu_graphics_pass next{};
     next.subpass_count = pass->subpass_count;
+    next.framebuffer_layers = framebuffer->layers;
     uint32_t attachment_masks[osvgpu_max_graphics_subpasses]{};
     for (uint32_t i = 0; i < pass->subpass_count; ++i) {
         const auto &subpass = pass->subpasses[i];
@@ -161,8 +162,10 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
             return false;
         const auto view = find_live_image_view(device, framebuffer->attachments[i]);
         if (!view || (view->type != VK_IMAGE_VIEW_TYPE_2D &&
-                (!attachment_masks[i] || view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY)) ||
-            attachment_masks[i] >= (1u << view->range.layerCount) ||
+                view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
+            framebuffer->layers > view->range.layerCount ||
+            (view->range.layerCount < 32 &&
+                (attachment_masks[i] >> view->range.layerCount)) ||
             view->format != VK_FORMAT_R8G8B8A8_UNORM)
             return false;
         const auto image = view->image;
@@ -190,6 +193,21 @@ static bool color_subpasses_targets(VkDevice device, VkRenderPass pass,
     return true;
 }
 
+// An ordinary pass uses every framebuffer layer for load/store operations.
+// Multiview continues to use the view mask carried by a single record.
+template <typename Work>
+static void for_color_attachment_layers(VkCommandBuffer buffer, Work work)
+{
+    const uint32_t base = buffer->graphics_base_layer;
+    const uint32_t layers = buffer->graphics_view_mask ? 1u :
+        buffer->graphics_pass.framebuffer_layers;
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        buffer->graphics_base_layer = base + layer;
+        work();
+    }
+    buffer->graphics_base_layer = base;
+}
+
 // A view first used as an input needs the same load operation as a view
 // first used as a color output. Record it before the read-layout transition.
 static void start_color_attachment(VkCommandBuffer buffer,
@@ -203,10 +221,12 @@ static void start_color_attachment(VkCommandBuffer buffer,
     if (!first_use) return;
     target.started_views |= first_use;
     buffer->graphics_view_mask = mask ? first_use : 0;
-    record_attachment_layout(buffer, target.initial_layout,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    if (target.clear)
-        record_attachment_clear(buffer, buffer->graphics_render_area, target.clear_value);
+    for_color_attachment_layers(buffer, [&] {
+        record_attachment_layout(buffer, target.initial_layout,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (target.clear)
+            record_attachment_clear(buffer, buffer->graphics_render_area, target.clear_value);
+    });
     buffer->graphics_view_mask = mask;
 }
 
@@ -222,8 +242,10 @@ static void start_color_subpass(VkCommandBuffer buffer)
         start_color_attachment(buffer, input, mask);
         input.read_layout = state.input_layout[state.subpass][slot];
         input.read_views = mask ? mask : 1u;
-        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            input.read_layout);
+        for_color_attachment_layers(buffer, [&] {
+            record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                input.read_layout);
+        });
     }
 #endif
     for (uint32_t slot = state.color_count[state.subpass]; slot-- > 0;) {
@@ -268,14 +290,18 @@ static bool end_color_subpasses(VkCommandBuffer buffer)
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
         if (target.read_views) {
             buffer->graphics_view_mask = multiview ? target.read_views : 0;
-            record_attachment_layout(buffer, target.read_layout, target.final_layout);
+            for_color_attachment_layers(buffer, [&] {
+                record_attachment_layout(buffer, target.read_layout, target.final_layout);
+            });
             color_views &= ~target.read_views;
         }
 #endif
         if (color_views) {
             buffer->graphics_view_mask = multiview ? color_views : 0;
-            record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                target.final_layout);
+            for_color_attachment_layers(buffer, [&] {
+                record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    target.final_layout);
+            });
         }
     }
     state = {};

@@ -1058,10 +1058,9 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
                  framebuffer->width != info.renderArea.extent.width ||
                  framebuffer->height != info.renderArea.extent.height))) return VK_NULL_HANDLE;
         const auto view = find_live_image_view(device, framebuffer->attachments[0]);
-        if (!view || (view->type != VK_IMAGE_VIEW_TYPE_2D &&
-            (!mask || view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY)) || view->format != attachment.format)
-            return VK_NULL_HANDLE;
-        if (mask && mask >= (1u << view->range.layerCount)) return VK_NULL_HANDLE;
+        if (!view || view->format != attachment.format || (view->type != VK_IMAGE_VIEW_TYPE_2D &&
+            (!mask || view->type != VK_IMAGE_VIEW_TYPE_2D_ARRAY))) return VK_NULL_HANDLE;
+        if (view->range.layerCount < 32 && (mask >> view->range.layerCount)) return VK_NULL_HANDLE;
         auto image = view->image;
         if (depth && image->optimal_color_layout.count) return VK_NULL_HANDLE;
         if (!image->live || image->destroy_requested || !image->graphics_id ||
@@ -1079,7 +1078,7 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
                 framebuffer->width > candidate->extent.width ||
                 framebuffer->height > candidate->extent.height)
                 return VK_NULL_HANDLE;
-            if (mask && mask >= (1u << view->range.layerCount)) return VK_NULL_HANDLE;
+            if (view->range.layerCount < 32 && (mask >> view->range.layerCount)) return VK_NULL_HANDLE;
             if (depth_attachment.finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
                 !(candidate->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return VK_NULL_HANDLE;
             depth_image = candidate;
@@ -1228,7 +1227,9 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     VkImage depth_image = VK_NULL_HANDLE;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
     const auto pass = find_render_pass(buffer->owner, info->renderPass);
-    if (attachment_work && rgba8_color_subpasses(pass)) {
+    const auto framebuffer = find_framebuffer(buffer->owner, info->framebuffer);
+    const bool layered = framebuffer && framebuffer->layers > 1;
+    if (attachment_work && rgba8_color_subpasses(pass, layered)) {
         const bool valid = color_subpasses_targets(buffer->owner, pass, *info,
             buffer->graphics_pass, buffer->graphics_framebuffer);
         ReleaseSRWLockShared(&buffer->owner->sync_lock);
@@ -1352,9 +1353,13 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
         }
     }
     const auto &area = buffer->graphics_render_area;
+    const uint32_t layers = buffer->graphics_view_mask ||
+        !buffer->graphics_pass.framebuffer_layers ? 1u :
+        buffer->graphics_pass.framebuffer_layers;
     for (uint32_t i = 0; i < rect_count; ++i) {
         const auto &rect = rects[i];
-        if (rect.baseArrayLayer || rect.layerCount != 1 ||
+        if (rect.baseArrayLayer >= layers || !rect.layerCount ||
+            rect.layerCount > layers - rect.baseArrayLayer ||
             rect.rect.offset.x < area.offset.x || rect.rect.offset.y < area.offset.y ||
             !graphics_rect_inside({{rect.rect.offset.x - area.offset.x,
                 rect.rect.offset.y - area.offset.y}, rect.rect.extent},
@@ -1368,15 +1373,20 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
         for (uint32_t i = 0; i < rect_count; ++i) {
             const bool depth = attachment.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT;
             const bool stencil = attachment.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT;
-            auto *command = depth || stencil ?
-                record_depth_clear(buffer, rects[i].rect,
-                    depth ? attachment.clearValue.depthStencil.depth : 0.f,
-                    stencil ? attachment.clearValue.depthStencil.stencil : 0u,
-                    (depth ? OSVGPU_CLEAR_DEPTH_ASPECT : 0u) |
-                    (stencil ? OSVGPU_CLEAR_STENCIL_ASPECT : 0u)) :
-                record_attachment_clear(buffer, rects[i].rect, attachment.clearValue.color);
-            // Only explicit attachment clears are subject to conditional rendering.
-            if (command) command->conditional_applies = true;
+            const uint32_t base = buffer->graphics_base_layer;
+            for (uint32_t layer = 0; layer < rects[i].layerCount; ++layer) {
+                buffer->graphics_base_layer = base + rects[i].baseArrayLayer + layer;
+                auto *command = depth || stencil ?
+                    record_depth_clear(buffer, rects[i].rect,
+                        depth ? attachment.clearValue.depthStencil.depth : 0.f,
+                        stencil ? attachment.clearValue.depthStencil.stencil : 0u,
+                        (depth ? OSVGPU_CLEAR_DEPTH_ASPECT : 0u) |
+                        (stencil ? OSVGPU_CLEAR_STENCIL_ASPECT : 0u)) :
+                    record_attachment_clear(buffer, rects[i].rect, attachment.clearValue.color);
+                // Only explicit attachment clears are subject to conditional rendering.
+                if (command) command->conditional_applies = true;
+            }
+            buffer->graphics_base_layer = base;
         }
     }
 }

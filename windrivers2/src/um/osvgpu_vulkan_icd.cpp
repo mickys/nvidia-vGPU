@@ -4043,6 +4043,33 @@ static uint32_t graphics_input_attachment_limit(VkPhysicalDevice physical)
 }
 #endif
 
+static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
+    VkPhysicalDevice physical, VkFormat format, VkImageType type, VkImageTiling tiling,
+    VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out);
+
+static uint32_t graphics_framebuffer_layer_limit(VkPhysicalDevice physical)
+{
+#if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(_WIN32)
+    if (!physical_graphics_enabled(physical, false, false, true)) return 1;
+    VkImageFormatProperties image{};
+    if (get_image_format_properties(physical, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            0, &image) == VK_SUCCESS) {
+#ifdef OSVGPU_WDDM_FIXTURE
+        return image.maxArrayLayers;
+#else
+        // Only enable the trial limit with the RGBA8 array backing available.
+        if (image.maxArrayLayers >= osvgpu_max_framebuffer_layers)
+            return osvgpu_max_framebuffer_layers;
+#endif
+    }
+#else
+    (void)physical;
+#endif
+    return 1;
+}
+
 static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
 {
     *out = {};
@@ -4186,7 +4213,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.viewportSubPixelBits = 4;
             limits.maxFramebufferWidth = extent.width;
             limits.maxFramebufferHeight = extent.height;
-            limits.maxFramebufferLayers = 1;
+            limits.maxFramebufferLayers = graphics_framebuffer_layer_limit(physical);
             limits.framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
             bool msaa4 = false;
             if (physical_depth_enabled(physical, false, &msaa4))

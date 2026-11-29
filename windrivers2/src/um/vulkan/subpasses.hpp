@@ -15,6 +15,7 @@ static constexpr uint32_t osvgpu_graphics_color_slots =
 struct osvgpu_graphics_pass {
     uint32_t subpass_count; // Zero outside a pass with several subpasses.
     uint32_t subpass;
+    uint32_t framebuffer_layers;
     uint32_t view_mask[osvgpu_max_graphics_subpasses];
     uint32_t color_count[osvgpu_max_graphics_subpasses];
     uint32_t colors[osvgpu_max_graphics_subpasses][osvgpu_graphics_color_slots];

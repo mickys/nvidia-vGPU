@@ -132,7 +132,7 @@ static bool rgba8_msaa4_subpass(VkRenderPass pass)
         pass->attachments[1].samples == VK_SAMPLE_COUNT_1_BIT;
 }
 
-static bool rgba8_color_subpasses(VkRenderPass pass); // vulkan/subpasses.inc
+static bool rgba8_color_subpasses(VkRenderPass pass, bool allow_single = false); // vulkan/subpasses.inc
 
 struct VkFramebuffer_T {
     VkDevice_T *owner;
@@ -547,15 +547,20 @@ static bool framebuffer_matches_render_pass(VkDevice device,
     VkRenderPass render_pass = find_render_pass(device, info->renderPass);
     if (!render_pass || render_pass->attachment_count != info->attachmentCount)
         return false;
+    const bool graphics = graphics_enabled(device);
+    if (info->layers > 1 && graphics &&
+        (!rgba8_color_subpasses(render_pass, true) || render_pass->subpasses[0].view_mask))
+        return false;
     for (uint32_t i = 0; i < info->attachmentCount; ++i) {
         VkImageView view = find_live_image_view(device, info->pAttachments[i]);
         if (!view || view->format != render_pass->attachments[i].format) return false;
         // The transfer profile keeps its existing host framebuffer contract.
-        if (!device->transfer || !device->transfer->backend.spirv_depth_draw) continue;
+        if (!graphics &&
+            (!device->transfer || !device->transfer->backend.spirv_depth_draw)) continue;
         const auto image = view->image;
         if (!image->live || image->destroy_requested ||
             info->width > image->extent.width || info->height > image->extent.height ||
-            info->layers > 1)
+            info->layers > view->range.layerCount)
             return false;
         for (uint32_t j = 0; j < render_pass->subpass_count; ++j) {
             const auto &subpass = render_pass->subpasses[j];
@@ -584,7 +589,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_framebuffer(VkDevice device,
         info->attachmentCount > osvgpu_max_render_pass_elements ||
         !info->width || info->width > osvgpu_max_framebuffer_dimension ||
         !info->height || info->height > osvgpu_max_framebuffer_dimension ||
-        !info->layers || info->layers > osvgpu_max_framebuffer_layers)
+        !info->layers || info->layers > (graphics_enabled(device) ?
+            graphics_framebuffer_layer_limit(device->physical) : osvgpu_max_framebuffer_layers))
         return VK_ERROR_VALIDATION_FAILED;
 
     const VkAllocationCallbacks effective =
