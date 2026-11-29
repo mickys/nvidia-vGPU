@@ -7661,6 +7661,22 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         osvgpu_wddm_record_qword(L"CreateAllocationDescBytesTrace",
                                  desc->allocation_bytes);
     }
+    /* A linear Vulkan array enters as a BUFFER with one plane per row.
+     * Check the plane range before handing the flat allocation to existing
+     * buffer operations. The ICD adds no new copy command. */
+    if (OSVGPU_INTERNAL_FULL_CUBE_BACKING && !owns_backing_pages &&
+        desc->version == OSVGPU_UMD_RESOURCE_VERSION &&
+        desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && !desc->format &&
+        desc->height > 1 && desc->height <= OSVGPU_UMD_MAX_LINEAR_ARRAY_LAYERS &&
+        desc->width && desc->width == desc->pitch) {
+        const ULONGLONG bytes = (ULONGLONG)desc->pitch * desc->height;
+        if (((bytes + PAGE_SIZE - 1u) & ~(ULONGLONG)(PAGE_SIZE - 1u)) !=
+            desc->allocation_bytes)
+            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        normalized_desc.width = desc->allocation_bytes;
+        normalized_desc.height = 1;
+        normalized_desc.pitch = desc->allocation_bytes;
+    }
     if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC ||
         !osvgpu_umd_resource_version_valid(desc) ||
         desc->size != sizeof(*desc) || desc->width == 0 || desc->height == 0 ||

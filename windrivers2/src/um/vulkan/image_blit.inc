@@ -239,11 +239,13 @@ static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command,
             MemoryBarrier();
             bool resample_ok = false;
             if (source_image->graphics_id) {
+                VkImageBlit slice = region;
+                slice.srcSubresource.baseArrayLayer = 0;
                 const NTSTATUS status = read_color_attachment(device, source_image,
                     [&](const uint8_t *texels) {
-                        resample_ok = resample_blit_region(source_image, texels, region, format,
-                            command->image_blit_filter, resampled + used, plane);
-                    });
+                        resample_ok = resample_blit_region(source_image, texels, slice, format,
+                            command->image_blit_filter, resampled + used, 0);
+                    }, region.srcSubresource.baseArrayLayer + plane);
                 if (status != STATUS_SUCCESS) return status;
             } else {
                 resample_ok = resample_blit_region(source_image, static_cast<const unsigned char *>(

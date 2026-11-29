@@ -172,6 +172,7 @@
 #define OSVGPU_UMD_RESOURCE_LAYER_SHIFT 16u
 #define OSVGPU_UMD_RESOURCE_LAYER_MASK 0x003f0000u
 #define OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES 32u
+#define OSVGPU_UMD_MAX_LINEAR_ARRAY_LAYERS 256u
 
 static inline uint32_t osvgpu_umd_mip_count(uint32_t flags)
 {

@@ -293,6 +293,20 @@ static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *bac
         calls, gpu_virtual_address);
 }
 
+// With bit 7, each descriptor row covers one plane of a linear array.
+static inline NTSTATUS osvgpu_create_wddm_array_buffer(D3DKMT_HANDLE device,
+    void *backing, UINT bytes, UINT plane_pitch, UINT layers,
+    D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls)
+{
+    osvgpu_umd_resource_desc desc{};
+    desc.width = plane_pitch;
+    desc.height = layers;
+    desc.pitch = plane_pitch;
+    desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    desc.allocation_bytes = bytes;
+    return osvgpu_create_wddm_linear_allocation(device, backing, desc, handle, owned, calls);
+}
+
 /* Use the same pitch for the descriptor, Vulkan memory requirements and row copies. */
 struct osvgpu_wddm_rgba8_layout {
     UINT pitch, bytes;

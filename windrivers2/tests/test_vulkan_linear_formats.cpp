@@ -1797,6 +1797,102 @@ static void test_volume_and_cube(bool same_image)
     }
 }
 
+static void test_array_layers(bool attachment)
+{
+    begin_section(attachment ? "256 RGBA8 attachment layers" : "256 RGBA8 transfer layers");
+    INSTANCE_FN(vkGetPhysicalDeviceProperties);
+    INSTANCE_FN(vkGetPhysicalDeviceImageFormatProperties);
+    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
+    DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
+    DEVICE_FN(vkGetImageSubresourceLayout); DEVICE_FN(vkCmdPipelineBarrier);
+    DEVICE_FN(vkCmdCopyBufferToImage); DEVICE_FN(vkCmdCopyImageToBuffer);
+
+    constexpr uint32_t layers = 256, width = 32, plane_bytes = width * 4;
+    auto info = image_info(formats[format_rgba], width, 1, transfer_usage);
+    info.arrayLayers = layers;
+    if (attachment) {
+        info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    const size_t stride = attachment ? 4096u : plane_bytes;
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    REQUIRE(properties.limits.maxImageArrayLayers == layers);
+    VkImageFormatProperties limits{};
+    REQUIRE(vkGetPhysicalDeviceImageFormatProperties(physical, info.format, info.imageType,
+        info.tiling, info.usage, info.flags, &limits) == VK_SUCCESS);
+    REQUIRE(limits.maxArrayLayers == layers);
+
+    Arena arena;
+    arena.create();
+    VkImage image = VK_NULL_HANDLE;
+    REQUIRE(vkCreateImage(device, &info, nullptr, &image) == VK_SUCCESS);
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device, image, &requirements);
+    REQUIRE(requirements.size == layers * stride);
+    const size_t binding = arena.take(requirements);
+    REQUIRE(vkBindImageMemory(device, image, arena.memory, binding) == VK_SUCCESS);
+    // Access the image through Vulkan commands. Compare the staging buffers
+    // and their guard bytes independently of the image's allocation.
+    std::memset(arena.compared.data() + binding, 0, requirements.size);
+    const auto upload = attachment ? Buffer{} : arena.buffer(layers * plane_bytes);
+    const auto download = arena.buffer(layers * plane_bytes);
+    Commands commands;
+    commands.create();
+    commands.begin();
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = attachment ? 0 : VK_ACCESS_HOST_WRITE_BIT;
+    barrier.dstAccessMask = attachment ? VK_ACCESS_HOST_WRITE_BIT :
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = info.initialLayout;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    vkCmdPipelineBarrier(commands.buffer, attachment ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT :
+        VK_PIPELINE_STAGE_HOST_BIT, attachment ? VK_PIPELINE_STAGE_HOST_BIT :
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    if (attachment) {
+        REQUIRE(commands.finish() == VK_SUCCESS);
+        REQUIRE(commands.submit() == VK_SUCCESS);
+        commands.begin();
+    }
+
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        const VkSubresourceLayout sentinel{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+        auto layout = sentinel;
+        const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, layer};
+        vkGetImageSubresourceLayout(device, image, &subresource, &layout);
+        // The typed color surface has a 256-byte Windows row pitch.
+        const size_t expected_row_pitch = attachment ? 256u : plane_bytes;
+        CHECK(layout.offset == layer * stride && layout.size == expected_row_pitch &&
+            layout.rowPitch == expected_row_pitch && layout.arrayPitch == stride);
+        const size_t source = attachment ? binding + layer * stride : upload.offset + layer * plane_bytes;
+        for (uint32_t byte = 0; byte < plane_bytes; ++byte)
+            arena.host_write(source + byte,
+                static_cast<uint8_t>(layer + 29 * byte));
+        const uint32_t reverse_layer = layers - 1 - layer;
+        arena.copy(source, download.offset + reverse_layer * plane_bytes, plane_bytes);
+    }
+
+    if (!attachment) {
+        VkBufferImageCopy upload_all{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},
+            {}, info.extent};
+        vkCmdCopyBufferToImage(commands.buffer, upload.handle, image, VK_IMAGE_LAYOUT_GENERAL, 1, &upload_all);
+        commands.next();
+    }
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        const VkBufferImageCopy read{VkDeviceSize{layers - 1 - layer} * plane_bytes,
+            0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1}, {}, info.extent};
+        vkCmdCopyImageToBuffer(commands.buffer, image, VK_IMAGE_LAYOUT_GENERAL, download.handle, 1, &read);
+    }
+    CHECK(commands.run(arena, "all layers, reverse readback order"));
+    commands.destroy();
+    vkDestroyImage(device, image, nullptr);
+    arena.destroy();
+    end_section("256 independently addressed layers and staging guards compared");
+}
+
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1816,6 +1912,7 @@ int main(int argc, char **argv)
     installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
 #endif
     bool large_image_only = false, volume_cube_only = false, full_cube_only = false, self_copy_only = false;
+    bool array_only = false, attachment_array_only = false;
     const char *wanted = argv[profile_argument];
     for (int i = profile_argument + 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--blend")) blend_state = true;
@@ -1823,6 +1920,8 @@ int main(int argc, char **argv)
         if (!std::strcmp(argv[i], "--volume-cube-only")) volume_cube_only = true;
         if (!std::strcmp(argv[i], "--full-cube-only")) full_cube_only = true;
         if (!std::strcmp(argv[i], "--self-copy-only")) self_copy_only = true;
+        if (!std::strcmp(argv[i], "--array-only")) array_only = true;
+        if (!std::strcmp(argv[i], "--attachment-array-only")) attachment_array_only = true;
     }
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;
     else if (!std::strcmp(wanted, "fixed")) profile = profile_kind::fixed;
@@ -1843,8 +1942,9 @@ int main(int argc, char **argv)
     std::printf("profile=%s\n", wanted);
     create_instance_and_pick(loader_path, icd_path);
     open_device();
-    if (large_image_only || volume_cube_only || full_cube_only || self_copy_only) {
-        if (volume_cube_only || self_copy_only) test_volume_and_cube(self_copy_only);
+    if (large_image_only || volume_cube_only || full_cube_only || self_copy_only || array_only || attachment_array_only) {
+        if (array_only || attachment_array_only) test_array_layers(attachment_array_only);
+        else if (volume_cube_only || self_copy_only) test_volume_and_cube(self_copy_only);
         else test_large_image(full_cube_only);
         close_device();
         INSTANCE_FN(vkDestroyInstance);
