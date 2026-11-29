@@ -1,3 +1,7 @@
+## Vulkan · vkCmdWriteTimestamp2KHR routed to the timestamp queries
+
+Code commit `3fade726`. vkCmdWriteTimestamp2KHR now records through vkCmdWriteTimestamp, with its single synchronization2 stage mapped as vkCmdWriteBufferMarker2AMD does, as the G04-06d handoff asked once G03-04c's timestamps landed. Default builds report zero timestamp bits and still refuse the call. No row changes: vkCmdWriteTimestamp2KHR stays unassessed until a native run. See evidence.html#vulkan-write-timestamp2-routing-3fade726.
+
 ## Vulkan · calibrated timestamps EXT and KHR native on the signed trial driver (c03)
 
 Code commit `6a5cc1c7`. On top of GPU timestamps, the ICD implements VK_EXT_calibrated_timestamps and VK_KHR_calibrated_timestamps: the calibrateable time domains and calibrated device and host timestamps. Independent review approved native passes on signed trial driver 2026.11.28.13048 on round child c03 (2,952 checks over both aliases). The two extensions rise from unassessed and the four commands from native pass for unsupported dispatch to native pass on the signed trial driver only. Separately, a post-merge review correction moves vkCmdWriteTimestamp2KHR to unassessed: since VK_KHR_synchronization2 merged, the command resolves, so its absence-based native pass no longer applies. See evidence.html#vulkan-calibrated-timestamps-native-6a5cc1c7.
