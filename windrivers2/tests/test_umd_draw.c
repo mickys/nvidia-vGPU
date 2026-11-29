@@ -2961,10 +2961,133 @@ static void APIENTRY error_resource11(D3D10DDI_HRTCORELAYER core, HRESULT status
     resource11_error = status;
 }
 
+/* The model keeps one runtime allocation (602) and the buffer's further
+ * backings (700 up). The GPU is a count of submissions: an event queued on the
+ * context is set once that many have completed. */
+#define DISCARD_BACKINGS 64u
+#define DISCARD_SIGNALS 128u
+static struct discard_backing {
+    void *memory;
+    BOOL live, resident;
+} discard_backings[DISCARD_BACKINGS];
+static struct discard_signal {
+    HANDLE event;
+    UINT sequence;
+} discard_signals_pending[DISCARD_SIGNALS];
+static UINT discard_pending_signals, discard_submitted, discard_completed;
 static osvgpu_umd_resource *discard_buffer;
-static BOOL discard_gpu_busy, discard_null_data;
+static BOOL discard_null_data;
 static HRESULT discard_render_result, discard_lock_result, discard_unlock_result;
-static UINT discard_renders, discard_locks, discard_unlocks;
+static HRESULT discard_internal_result, discard_signal_result;
+static UINT discard_renders, discard_locks, discard_unlocks, discard_signals;
+static UINT discard_internal_allocs, discard_internal_frees;
+
+static struct discard_backing *discard_slot(D3DKMT_HANDLE handle)
+{
+    const UINT index = handle == 602 ? 0u : handle - 699u;
+    assert(index < DISCARD_BACKINGS);
+    return &discard_backings[index];
+}
+
+static void discard_gpu_run(UINT sequence)
+{
+    if (sequence > discard_completed) discard_completed = sequence;
+    UINT kept = 0;
+    for (UINT i = 0; i < discard_pending_signals; ++i) {
+        if (discard_signals_pending[i].sequence <= discard_completed)
+            SetEvent(discard_signals_pending[i].event);
+        else
+            discard_signals_pending[kept++] = discard_signals_pending[i];
+    }
+    discard_pending_signals = kept;
+}
+
+/* A submitted draw that reads the buffer's current backing. */
+static void discard_draw(osvgpu_umd_resource *resource)
+{
+    assert(osvgpu_make_resource_resident(resource) == S_OK);
+    ++discard_submitted;
+}
+
+static DWORD WINAPI discard_complete_later(void *sequence)
+{
+    Sleep(100);
+    discard_gpu_run((UINT)(UINT_PTR)sequence);
+    return 0;
+}
+
+static HRESULT APIENTRY signal_discard(HANDLE device,
+    const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *signal)
+{
+    assert(device == (HANDLE)2 && signal->hContext == (HANDLE)3);
+    assert(signal->Flags.EnqueueCpuEvent && signal->CpuEventHandle && !signal->ObjectCount);
+    assert(WaitForSingleObject(signal->CpuEventHandle, 0) == WAIT_TIMEOUT);
+    ++discard_signals;
+    if (FAILED(discard_signal_result)) return discard_signal_result;
+    if (discard_submitted <= discard_completed) {
+        SetEvent(signal->CpuEventHandle);
+    } else {
+        assert(discard_pending_signals < DISCARD_SIGNALS);
+        discard_signals_pending[discard_pending_signals++] =
+            (struct discard_signal){signal->CpuEventHandle, discard_submitted};
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY allocate_discard(HANDLE device, D3DDDICB_ALLOCATE *allocate)
+{
+    D3DDDI_ALLOCATIONINFO2 *info = allocate->pAllocationInfo2;
+    if (allocate->hResource) {
+        const HRESULT status = allocate_resource11(device, allocate);
+        if (SUCCEEDED(status))
+            discard_backings[0] = (struct discard_backing){ .memory = (void *)info->pSystemMem, .live = TRUE };
+        return status;
+    }
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    assert(device == (HANDLE)2 && allocate->NumAllocations == 1);
+    assert(info->PrivateDriverDataSize == sizeof(*desc) && !info->Flags.Primary);
+    assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && !desc->gpu_virtual_address);
+    assert(info->pSystemMem && desc->user_address == (ULONG_PTR)info->pSystemMem);
+    if (FAILED(discard_internal_result))
+        return discard_internal_result;
+    info->hAllocation = 700 + discard_internal_allocs++;
+    struct discard_backing *backing = discard_slot(info->hAllocation);
+    assert(!backing->live);
+    *backing = (struct discard_backing){ .memory = (void *)info->pSystemMem, .live = TRUE };
+    return S_OK;
+}
+
+static HRESULT APIENTRY free_discard(HANDLE device, const D3DDDICB_DEALLOCATE *deallocate)
+{
+    if (deallocate->hResource) {
+        discard_backings[0].live = FALSE;
+        return free_resource11(device, deallocate);
+    }
+    assert(device == (HANDLE)2 && deallocate->NumAllocations == 1);
+    struct discard_backing *backing = discard_slot(*deallocate->HandleList);
+    assert(*deallocate->HandleList >= 700 && backing->live && !backing->resident);
+    backing->live = FALSE;
+    ++discard_internal_frees;
+    return S_OK;
+}
+
+static HRESULT APIENTRY resident_discard(HANDLE device, D3DDDI_MAKERESIDENT *args)
+{
+    assert(device == (HANDLE)2 && args->NumAllocations == 1);
+    struct discard_backing *backing = discard_slot(*args->AllocationList);
+    assert(backing->live && !backing->resident);
+    backing->resident = TRUE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY evict_discard(HANDLE device, D3DDDICB_EVICT *args)
+{
+    assert(device == (HANDLE)2 && args->NumAllocations == 1);
+    struct discard_backing *backing = discard_slot(*args->AllocationList);
+    assert(backing->live && backing->resident);
+    backing->resident = FALSE;
+    return S_OK;
+}
 
 static HRESULT APIENTRY render_discard(HANDLE device, D3DDDICB_RENDER *render)
 {
@@ -2972,33 +3095,32 @@ static HRESULT APIENTRY render_discard(HANDLE device, D3DDDICB_RENDER *render)
     assert(render->NumAllocations == 1 && render->CommandLength == sizeof(UINT));
     ++discard_renders;
     if (SUCCEEDED(discard_render_result))
-        discard_gpu_busy = TRUE;
+        ++discard_submitted;
     return discard_render_result;
 }
 
+/* Like the adapter, the blocking lock finishes all submitted work first. */
 static HRESULT APIENTRY lock_discard(HANDLE device, D3DDDICB_LOCK *lock)
 {
-    assert(device == (HANDLE)2 && lock->hAllocation == discard_buffer->allocation);
+    assert(device == (HANDLE)2);
+    struct discard_backing *backing = discard_slot(lock->hAllocation);
+    assert(backing->live);
     assert(lock->Flags.LockEntire && lock->Flags.WriteOnly && !lock->Flags.ReadOnly);
     assert(!lock->Flags.Discard && !lock->Flags.IgnoreSync && !lock->Flags.IgnoreReadSync);
-    assert(!lock->Flags.NoExistingReference);
+    assert(!lock->Flags.NoExistingReference && !lock->Flags.DonotWait);
     ++discard_locks;
     if (FAILED(discard_lock_result))
         return discard_lock_result;
-    if (discard_gpu_busy && lock->Flags.DonotWait)
-        return D3DDDIERR_WASSTILLDRAWING;
-    /* Model VidMm completing the read before returning a writable pointer. */
-    assert(*(BYTE *)discard_buffer->pixels == 0x4a);
-    discard_gpu_busy = FALSE;
+    discard_gpu_run(discard_submitted);
     if (!discard_null_data)
-        lock->pData = discard_buffer->pixels;
+        lock->pData = backing->memory;
     return S_OK;
 }
 
 static HRESULT APIENTRY unlock_discard(HANDLE device, const D3DDDICB_UNLOCK *unlock)
 {
     assert(device == (HANDLE)2 && unlock->NumAllocations == 1);
-    assert(*unlock->phAllocations == discard_buffer->allocation);
+    assert(discard_slot(*unlock->phAllocations)->live);
     assert(resource11_frees == 0);
     ++discard_unlocks;
     return discard_unlock_result;
@@ -3010,13 +3132,35 @@ static void APIENTRY error_discard(D3D10DDI_HRTCORELAYER core, HRESULT status)
     error_resource11(core, status);
 }
 
+static void discard_reset(void)
+{
+    memset(discard_backings, 0, sizeof(discard_backings));
+    discard_renders = discard_locks = discard_unlocks = discard_signals = 0;
+    discard_internal_allocs = discard_internal_frees = 0;
+    discard_pending_signals = discard_submitted = discard_completed = 0;
+    discard_null_data = FALSE;
+    discard_lock_result = discard_unlock_result = discard_render_result = S_OK;
+    discard_internal_result = discard_signal_result = S_OK;
+    resource11_allocs = resource11_frees = 0;
+}
+
+static void discard_expect_released(void)
+{
+    assert(resource11_frees == 1 && discard_internal_frees == discard_internal_allocs);
+    for (UINT i = 0; i < DISCARD_BACKINGS; ++i)
+        assert(!discard_backings[i].live);
+}
+
 static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     PFND3D10DDI_CREATEDEVICE create_device, D3D10DDIARG_CREATEDEVICE create, BOOL use_10_1)
 {
     D3DDDI_DEVICECALLBACKS callbacks = *create.pKTCallbacks;
-    callbacks.pfnAllocateCb = allocate_resource11;
-    callbacks.pfnDeallocateCb = free_resource11;
+    callbacks.pfnAllocateCb = allocate_discard;
+    callbacks.pfnDeallocateCb = free_discard;
+    callbacks.pfnMakeResidentCb = resident_discard;
+    callbacks.pfnEvictCb = evict_discard;
     callbacks.pfnRenderCb = render_discard;
+    callbacks.pfnSignalSynchronizationObject2Cb = signal_discard;
     callbacks.pfnLockCb = lock_discard;
     callbacks.pfnUnlockCb = unlock_discard;
     const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_discard};
@@ -3032,9 +3176,18 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
         create.pDeviceFuncs->pfnDynamicResourceMapDiscard;
     PFND3D10DDI_RESOURCEUNMAP unmap = use_10_1 ? create.p10_1DeviceFuncs->pfnDynamicResourceUnmap :
         create.pDeviceFuncs->pfnDynamicResourceUnmap;
+    PFND3D10DDI_RESOURCEMAP no_overwrite = use_10_1 ?
+        create.p10_1DeviceFuncs->pfnDynamicIABufferMapNoOverwrite :
+        create.pDeviceFuncs->pfnDynamicIABufferMapNoOverwrite;
+    PFND3D10DDI_RESOURCEUNMAP plain_unmap = use_10_1 ?
+        create.p10_1DeviceFuncs->pfnDynamicIABufferUnmap :
+        create.pDeviceFuncs->pfnDynamicIABufferUnmap;
+    PFND3D10DDI_RESOURCEUPDATESUBRESOURCEUP update = use_10_1 ?
+        create.p10_1DeviceFuncs->pfnResourceUpdateSubresourceUP :
+        create.pDeviceFuncs->pfnResourceUpdateSubresourceUP;
     PFND3D10DDI_DESTROYRESOURCE destroy = use_10_1 ? create.p10_1DeviceFuncs->pfnDestroyResource :
         create.pDeviceFuncs->pfnDestroyResource;
-    assert(device && map && unmap && destroy);
+    assert(device && map && unmap && no_overwrite && plain_unmap && update && destroy);
     D3D11DDI_DEVICEFUNCS resource_table = {0};
     osvgpu_set_resource_callbacks_11(&resource_table);
     D3D10DDI_MIPINFO mip = {64, 1, 1, 64, 1, 1};
@@ -3046,7 +3199,7 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     };
     osvgpu_umd_resource resource;
     const D3D10DDI_HRESOURCE buffer = {&resource};
-    resource11_allocs = resource11_frees = resource11_errors = 0;
+    resource11_errors = 0;
     resource11_allocate_result = S_OK;
 
     D3D10DDI_MIPINFO indirect_mip = {64, 1, 1, 64, 1, 1};
@@ -3065,14 +3218,14 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     indirect_desc.MiscFlags = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
     indirect_desc.BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER;
     assert(resource_table.pfnCalcPrivateResourceSize(handle, &indirect_desc) == (SIZE_T)-1);
-    discard_renders = discard_locks = discard_unlocks = 0;
-    discard_gpu_busy = discard_null_data = FALSE;
-    discard_lock_result = S_OK;
+
+    discard_reset();
     discard_buffer = &resource;
     assert(resource_table.pfnCalcPrivateResourceSize(handle, &desc) == sizeof(resource));
     resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
     assert(resource11_allocs == 1 && resource11_errors == 0 && resource.allocation == 602);
-    *(BYTE *)resource.pixels = 0x4a;
+    void *const original = resource.pixels;
+    *(BYTE *)original = 0x4a;
     D3D10DDI_MAPPED_SUBRESOURCE mapped = {resource.pixels, 1, 1};
     map(handle, buffer, 1, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
     assert(!mapped.pData && !mapped.RowPitch && !mapped.DepthPitch && discard_locks == 0);
@@ -3080,6 +3233,18 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &mapped);
     assert(!mapped.pData && resource11_errors == 2 && discard_locks == 0);
 
+    /* A backing the GPU was never given is overwritten where it is, with no
+     * runtime call at all. */
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(mapped.pData == original && resource.allocation == 602 &&
+        !discard_locks && !discard_signals && !discard_internal_allocs);
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(!mapped.pData && resource.mapped);
+    unmap(handle, buffer, 0);
+    assert(!discard_unlocks && !resource.mapped);
+
+    /* A failed submission stops the map. */
+    discard_draw(&resource);
     device->allocation_list[0].hAllocation = resource.allocation;
     device->pending_command_bytes = sizeof(UINT);
     device->pending_allocations = 1;
@@ -3087,64 +3252,203 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     discard_render_result = E_FAIL;
     map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
     assert(!mapped.pData && resource11_error == D3DDDIERR_DEVICEREMOVED);
-    assert(discard_renders == 1 && !discard_locks && device->render_pending);
+    assert(discard_renders == 1 && !discard_signals && device->render_pending);
+
+    /* No-overwrite neither submits that work nor waits for the GPU. */
+    no_overwrite(handle, buffer, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &mapped);
+    assert(mapped.pData == original && resource.allocation == 602);
+    assert(discard_renders == 1 && !discard_locks && !discard_signals &&
+        device->render_pending && discard_completed < discard_submitted);
+    plain_unmap(handle, buffer, 0);
+    assert(!resource.mapped && !discard_unlocks);
+
+    /* Discard of a busy buffer takes a new backing, even without waiting. The
+     * submitted work keeps the bytes it was recorded with. */
     discard_render_result = S_OK;
-    const UINT before_busy = resource11_errors;
+    const UINT errors_before = resource11_errors;
     map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
-    assert(!mapped.pData && !mapped.RowPitch && !mapped.DepthPitch &&
-        resource11_errors == before_busy + 1 && resource11_error == DXGI_DDI_ERR_WASSTILLDRAWING);
-    assert(discard_renders == 2 && discard_locks == 1 && !device->render_pending && discard_gpu_busy);
-    assert(!resource.mapped && *(BYTE *)resource.pixels == 0x4a);
-    unmap(handle, buffer, 0);
-    assert(!discard_unlocks);
-
-    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
-    assert(mapped.pData == resource.pixels && mapped.RowPitch == resource.desc.pitch &&
-        mapped.DepthPitch == resource.desc.allocation_bytes);
-    assert(!discard_gpu_busy && discard_locks == 2 && resource.allocation == 602);
+    assert(discard_renders == 2 && !device->render_pending);
+    assert(resource11_errors == errors_before && discard_signals == 1 && !discard_locks);
+    assert(resource.allocation == 700 && discard_internal_allocs == 1 &&
+        mapped.pData == resource.pixels && mapped.pData != original &&
+        resource.desc.user_address == (ULONG_PTR)resource.pixels &&
+        mapped.RowPitch == resource.desc.pitch &&
+        mapped.DepthPitch == resource.desc.allocation_bytes && resource.resident);
     *(BYTE *)mapped.pData = 0x73;
-    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
-    assert(!mapped.pData && discard_locks == 2 && resource.mapped);
-    discard_unlock_result = S_OK;
     unmap(handle, buffer, 0);
-    assert(discard_unlocks == 1 && !resource.mapped && *(BYTE *)resource.pixels == 0x73);
+    assert(*(BYTE *)original == 0x4a && !discard_unlocks);
 
-    *(BYTE *)resource.pixels = 0x4a;
+    /* Discarding again before a draw reads it changes nothing. */
     map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
-    assert(mapped.pData && discard_locks == 3);
-    discard_unlock_result = E_FAIL;
-    const UINT errors = resource11_errors;
+    assert(resource.allocation == 700 && discard_signals == 1);
     unmap(handle, buffer, 0);
-    assert(discard_unlocks == 2 && resource.mapped && resource11_errors == errors + 1 &&
-        resource11_error == D3DDDIERR_DEVICEREMOVED);
-    discard_unlock_result = S_OK;
+
+    /* The runtime's allocation is reused once its event is set. */
+    discard_draw(&resource);
+    discard_gpu_run(discard_submitted);
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(resource.allocation == 602 && mapped.pData == original &&
+        discard_internal_allocs == 1 && discard_signals == 2);
+    unmap(handle, buffer, 0);
+
+    /* The set grows while every backing is busy, up to its limit. Backing 700
+     * is idle, so it is taken first. */
+    for (UINT i = 0; i < OSVGPU_RENAME_MAX_BACKINGS - 1u; ++i) {
+        discard_draw(&resource);
+        map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD,
+            D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+        assert(mapped.pData == resource.pixels);
+        unmap(handle, buffer, 0);
+    }
+    assert(discard_internal_allocs == OSVGPU_RENAME_MAX_BACKINGS - 1u);
+    discard_draw(&resource);
+    const D3DKMT_HANDLE newest = resource.allocation;
+    const D3DKMT_HANDLE oldest = resource.rename->spare[0].allocation;
+    const UINT oldest_done = discard_signals_pending[0].sequence;
+    const UINT signals_at_limit = discard_signals;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+    assert(!mapped.pData && !resource.mapped && resource.allocation == newest &&
+        resource11_error == DXGI_DDI_ERR_WASSTILLDRAWING &&
+        discard_signals == signals_at_limit);
+    /* At the limit a waiting map waits for the oldest backing only. */
+    HANDLE gpu = CreateThread(NULL, 0, discard_complete_later,
+        (void *)(UINT_PTR)oldest_done, 0, NULL);
+    assert(gpu);
+    const ULONGLONG waited_from = GetTickCount64();
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(GetTickCount64() - waited_from >= 50 && mapped.pData &&
+        resource.allocation == oldest && discard_completed == oldest_done &&
+        discard_internal_allocs == OSVGPU_RENAME_MAX_BACKINGS - 1u && !discard_locks);
+    assert(WaitForSingleObject(gpu, INFINITE) == WAIT_OBJECT_0 && CloseHandle(gpu));
+    /* Destroying a mapped buffer owes the runtime no unlock. */
     destroy(handle, buffer);
-    assert(discard_unlocks == 3 && resource11_frees == 1);
+    assert(!discard_unlocks);
+    discard_expect_released();
 
-    /* A success with no pointer still owes an unlock, even if cleanup fails. */
-    resource11_frees = 0;
+    /* A backing that cannot be created leaves one that is waited for. */
+    discard_reset();
     resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
-    *(BYTE *)resource.pixels = 0x4a;
+    discard_internal_result = E_OUTOFMEMORY;
+    discard_draw(&resource);
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+    assert(!mapped.pData && resource11_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+    discard_internal_result = S_OK;
+    gpu = CreateThread(NULL, 0, discard_complete_later,
+        (void *)(UINT_PTR)discard_submitted, 0, NULL);
+    assert(gpu);
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(mapped.pData == resource.pixels && resource.allocation == 602 &&
+        discard_completed == discard_submitted && !discard_internal_allocs && !discard_locks);
+    assert(WaitForSingleObject(gpu, INFINITE) == WAIT_OBJECT_0 && CloseHandle(gpu));
+    unmap(handle, buffer, 0);
+    destroy(handle, buffer);
+    discard_expect_released();
+
+    /* With no event to queue, the blocking lock is the wait. The backing made
+     * for the rename is not kept. */
+    discard_reset();
+    resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    discard_signal_result = E_FAIL;
+    discard_draw(&resource);
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(mapped.pData == resource.pixels && resource.allocation == 602 &&
+        discard_locks == 1 && discard_unlocks == 1 &&
+        discard_completed == discard_submitted &&
+        discard_internal_allocs == 1 && discard_internal_frees == 1);
+    unmap(handle, buffer, 0);
+    destroy(handle, buffer);
+    discard_expect_released();
+
+    /* A buffer that cannot be renamed keeps the runtime lock. A success with no
+     * pointer still owes an unlock, even if cleanup fails. */
+    discard_reset();
+    resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    resource.gpu_copy_written = TRUE;
     discard_null_data = TRUE;
     discard_unlock_result = E_FAIL;
     map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
-    assert(!mapped.pData && discard_locks == 4 && discard_unlocks == 4 &&
+    assert(!mapped.pData && discard_locks == 1 && discard_unlocks == 1 &&
         resource11_error == D3DDDIERR_DEVICEREMOVED);
     map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
-    assert(!mapped.pData && discard_locks == 4);
+    assert(!mapped.pData && discard_locks == 1);
     discard_unlock_result = S_OK;
     destroy(handle, buffer);
-    assert(discard_unlocks == 5 && resource11_frees == 1);
+    assert(discard_unlocks == 2);
+    discard_expect_released();
 
-    resource11_frees = 0;
+    discard_reset();
     resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
-    discard_null_data = FALSE;
+    resource.gpu_copy_written = TRUE;
     discard_lock_result = E_FAIL;
     map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
     assert(!mapped.pData && !resource.mapped && !resource.dynamic_discard_locked &&
-        discard_locks == 5 && discard_unlocks == 5 && resource11_error == D3DDDIERR_DEVICEREMOVED);
+        discard_locks == 1 && !discard_unlocks && resource11_error == D3DDDIERR_DEVICEREMOVED);
     destroy(handle, buffer);
-    assert(discard_unlocks == 5 && resource11_frees == 1);
+    discard_expect_released();
+
+    /* A failed unlock keeps such a mapping; destroy retries it. */
+    discard_reset();
+    resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    resource.gpu_copy_written = TRUE;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    discard_unlock_result = E_FAIL;
+    const UINT errors = resource11_errors;
+    unmap(handle, buffer, 0);
+    assert(resource.mapped && resource11_errors == errors + 1 &&
+        resource11_error == D3DDDIERR_DEVICEREMOVED && discard_unlocks == 1);
+    discard_unlock_result = S_OK;
+    destroy(handle, buffer);
+    assert(discard_unlocks == 2);
+    discard_expect_released();
+
+    /* UpdateSubresource of a constant buffer follows the same rule. */
+    D3D11DDIARG_CREATERESOURCE constants = desc;
+    constants.Usage = D3D10_DDI_USAGE_DEFAULT;
+    constants.BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER;
+    constants.MapFlags = 0;
+    discard_reset();
+    resource_table.pfnCreateResource(handle, &constants, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    BYTE source[64];
+    for (UINT i = 0; i < sizeof(source); ++i) source[i] = (BYTE)(i + 1);
+    const UINT clean_errors = resource11_errors;
+    update(handle, buffer, 0, NULL, source, 0, 0);
+    assert(resource.allocation == 602 && !memcmp(resource.pixels, source, 64) &&
+        !discard_internal_allocs && !discard_signals);
+    discard_draw(&resource);
+    const BYTE patch[4] = {0xa0, 0xa1, 0xa2, 0xa3};
+    const D3D10_DDI_BOX box = {8, 0, 0, 12, 1, 1};
+    update(handle, buffer, 0, &box, patch, 0, 0);
+    assert(resource.allocation == 700 && discard_signals == 1);
+    assert(!memcmp(resource.pixels, source, 8) && !memcmp((BYTE *)resource.pixels + 8, patch, 4) &&
+        !memcmp((BYTE *)resource.pixels + 12, source + 12, 52));
+    assert(!memcmp(discard_slot(602)->memory, source, 64));
+    discard_draw(&resource);
+    for (UINT i = 0; i < sizeof(source); ++i) source[i] = (BYTE)(200 - i);
+    update(handle, buffer, 0, NULL, source, 0, 0);
+    assert(!memcmp(resource.pixels, source, 64) && discard_internal_allocs == 2 &&
+        resource11_errors == clean_errors && !discard_locks && !discard_unlocks &&
+        discard_completed < discard_submitted);
+    destroy(handle, buffer);
+    discard_expect_released();
+
+    /* Part of a larger buffer waits rather than copying all of it. */
+    D3D10DDI_MIPINFO large_mip = {OSVGPU_RENAME_PARTIAL_BYTES * 2u, 1, 1,
+        OSVGPU_RENAME_PARTIAL_BYTES * 2u, 1, 1};
+    D3D11DDIARG_CREATERESOURCE large = constants;
+    large.pMipInfoList = &large_mip;
+    large.BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER;
+    discard_reset();
+    resource_table.pfnCreateResource(handle, &large, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    discard_draw(&resource);
+    update(handle, buffer, 0, &box, patch, 0, 0);
+    assert(resource.allocation == 602 && !discard_internal_allocs &&
+        discard_completed == discard_submitted &&
+        discard_locks == 1 && discard_unlocks == 1);
+    /* The lock waited, so the next update needs none. */
+    update(handle, buffer, 0, &box, patch, 0, 0);
+    assert(discard_locks == 1);
+    destroy(handle, buffer);
+    discard_expect_released();
     if (use_10_1)
         create.p10_1DeviceFuncs->pfnDestroyDevice(handle);
     else

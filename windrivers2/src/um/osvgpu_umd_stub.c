@@ -323,6 +323,9 @@ struct osvgpu_umd_resource {
     UINT64 pending_paging_fence;
     BOOL gpu_copy_written;
     BOOL stencil_snapshot_valid;
+    struct osvgpu_umd_rename *rename; /* Further backings of a CPU-written buffer. */
+    BOOL gpu_referenced; /* A submission may read the current backing. */
+    BOOL map_direct;     /* Mapped through the driver's pointer, without LockCb. */
 };
 
 struct osvgpu_umd_rtv {
@@ -611,6 +614,8 @@ static HRESULT osvgpu_make_resource_resident(osvgpu_umd_resource *resource)
     HRESULT status;
     if (resource == NULL || resource->device == NULL)
         return E_INVALIDARG;
+    /* Every path that hands an allocation to the GPU comes through here. */
+    resource->gpu_referenced = TRUE;
     if (resource->resident)
         return S_OK;
     device = resource->device;
@@ -1454,6 +1459,7 @@ static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
 }
 
 #include "osvgpu_umd_shader.inc"
+#include "osvgpu_umd_rename.inc"
 #include "osvgpu_umd_pipeline.inc"
 #include "osvgpu_umd_compute.inc"
 #include "osvgpu_umd_states.inc"
@@ -3356,13 +3362,14 @@ static void APIENTRY osvgpu_destroy_resource(
     if (device == NULL || resource == NULL || resource->device != device)
         return;
     osvgpu_cancel_render_for_allocation(device, resource->allocation);
-    if (resource->mapped || resource->dynamic_discard_locked) {
+    if ((resource->mapped || resource->dynamic_discard_locked) && !resource->map_direct) {
         D3DDDICB_UNLOCK unlock = {0};
         unlock.NumAllocations = 1;
         unlock.phAllocations = &resource->map_allocation;
         device->last_error = device->callbacks->pfnUnlockCb(
             device->runtime_device.handle, &unlock);
     }
+    osvgpu_rename_release(resource);
     for (osvgpu_umd_rtv *view = device->rtv_list; view; view = view->next) {
         if (view->resource != resource) continue;
         for (UINT i = 0; i < 8; ++i)
@@ -3797,12 +3804,32 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     if (source_pitch < copy_bytes) goto failed;
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status)) goto failed;
+    const BOOL renamable = osvgpu_buffer_renamable(resource);
+    const BOOL whole = left == 0 && right == view.width;
+    if (renamable && (!resource->gpu_referenced || whole ||
+                      view.width <= OSVGPU_RENAME_PARTIAL_BYTES)) {
+        /* A busy buffer moves to another backing instead of waiting. An update
+         * of part of it carries the other bytes across. */
+        const void *previous = resource->pixels;
+        status = osvgpu_rename(resource, TRUE);
+        if (FAILED(status)) goto failed;
+        if (!whole && resource->pixels != previous)
+            memcpy(resource->pixels, previous, view.width);
+        for (y = top; y < bottom; ++y)
+            memcpy((BYTE *)resource->pixels + view.base + (SIZE_T)y * view.pitch +
+                       (SIZE_T)left * view.bpp,
+                   (const BYTE *)data + (SIZE_T)(y - top) * source_pitch,
+                   copy_bytes);
+        device->last_error = S_OK;
+        return;
+    }
     memset(&lock, 0, sizeof(lock));
     lock.hAllocation = resource->allocation;
     lock.Flags.LockEntire = TRUE;
     lock.Flags.WriteOnly = TRUE;
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
     if (FAILED(status)) goto failed;
+    if (renamable) resource->gpu_referenced = FALSE; /* The lock waited. */
     if (lock.pData != NULL)
         for (y = top; y < bottom; ++y)
             memcpy((BYTE *)lock.pData + view.base + (SIZE_T)y * view.pitch +
@@ -3915,8 +3942,23 @@ static void osvgpu_map_resource(
         lock.pData = resource->staging_map_base;
         goto mapped_level;
     }
-    status = osvgpu_submit_pending_render(device);
-    if (FAILED(status)) goto failed;
+    const BOOL streamed = resource->usage == D3D10_DDI_USAGE_DYNAMIC &&
+        osvgpu_buffer_renamable(resource) &&
+        (map_type == D3D10_DDI_MAP_WRITE_NOOVERWRITE ||
+         map_type == D3D10_DDI_MAP_WRITE_DISCARD);
+    /* No-overwrite leaves bytes in use by the GPU untouched, so neither
+     * pending nor submitted work has to finish first. */
+    if (!streamed || map_type != D3D10_DDI_MAP_WRITE_NOOVERWRITE) {
+        status = osvgpu_submit_pending_render(device);
+        if (FAILED(status)) goto failed;
+    }
+    if (streamed) {
+        status = map_type == D3D10_DDI_MAP_WRITE_DISCARD ?
+            osvgpu_rename(resource, !(flags & D3D10_DDI_MAP_FLAG_DONOTWAIT)) : S_OK;
+        lock.hAllocation = resource->allocation;
+        lock.pData = resource->pixels;
+        goto locked;
+    }
     lock.hAllocation = resource->allocation;
     lock.Flags.LockEntire = TRUE;
     /* One lock backs all mapped subresources. Select access for the allocation
@@ -3926,10 +3968,9 @@ static void osvgpu_map_resource(
     lock.Flags.WriteOnly = resource->linear_mip_count ?
         !(resource->map_flags & D3D10_DDI_CPU_ACCESS_READ) : writes && !reads;
     lock.Flags.DonotWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
-    /* Submit preceding GPU references before taking the synchronized CPU lock.
-     * Discard permits undefined old contents. Keep the same allocation and
-     * wait for its GPU readers instead of requesting a rename. */
+    /* Submit preceding GPU references before taking the synchronized CPU lock. */
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+locked:
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("ResourceMap flags", flags);
     osvgpu_trace_status("ResourceMap LockCb", status);
@@ -3954,6 +3995,7 @@ static void osvgpu_map_resource(
     resource->map_allocation = lock.hAllocation;
     resource->staging_map_base = lock.pData;
     resource->dynamic_discard_locked = dynamic_discard;
+    resource->map_direct = streamed;
 mapped_level:
     resource->mapped |= 1u << subresource;
     if (resource->linear_mip_count) {
@@ -3999,12 +4041,14 @@ static void APIENTRY osvgpu_dynamic_resource_unmap(
         subresource != 0 || !resource->dynamic_discard_locked || !resource->mapped)
         return;
     const D3DDDICB_UNLOCK unlock = {1, &resource->map_allocation};
-    if (FAILED(device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock))) {
+    if (!resource->map_direct &&
+        FAILED(device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock))) {
         /* The runtime may switch directly to destruction after device loss. */
         osvgpu_report_resource_error(device, D3DDDIERR_DEVICEREMOVED);
         return;
     }
     resource->mapped = 0;
+    resource->map_direct = FALSE;
     resource->dynamic_discard_locked = FALSE;
     resource->staging_map_base = NULL;
     resource->map_allocation = 0;
@@ -4036,8 +4080,9 @@ static void APIENTRY osvgpu_resource_unmap(
     memset(&unlock, 0, sizeof(unlock));
     unlock.NumAllocations = 1;
     unlock.phAllocations = &allocation;
-    status = device->callbacks->pfnUnlockCb(
+    status = resource->map_direct ? S_OK : device->callbacks->pfnUnlockCb(
         device->runtime_device.handle, &unlock);
+    resource->map_direct = FALSE;
     device->last_error = status;
     if (SUCCEEDED(status) || !resource->linear_mip_count) {
         resource->mapped = 0;
