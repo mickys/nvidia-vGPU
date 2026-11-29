@@ -2495,7 +2495,8 @@ static void with_device(const VkPhysicalDeviceFeatures *features, const void *ne
     vkDestroyDevice(device, nullptr);
     device = saved;
     queue = saved_queue;
-    CHECK(load_device_functions(device));
+    // The gating group calls this before the main device exists.
+    if (device) CHECK(load_device_functions(device));
 }
 
 static void test_features()
