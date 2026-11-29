@@ -559,6 +559,10 @@ static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state 
     return state.spirv_render_pass || state.spirv_submit ? 4 : 2;
 }
 
+#ifdef OSVGPU_TRIAL_IDLE_FAULTS
+#include "vulkan/idle_faults_trial.inc"
+#endif
+
 /* The caller retains resident allocations and the context through retirement.
  * If submission or completion fails, do not assume the packet was discarded. */
 static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &state,
@@ -608,7 +612,12 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
     render.NewAllocationListSize = refs > reference_capacity ? refs : reference_capacity;
     const UINT requested_bytes = render.NewCommandBufferSize;
     const UINT requested_count = render.NewAllocationListSize;
+#ifdef OSVGPU_TRIAL_IDLE_FAULTS
+    const osvgpu_idle_trial_packet trial;
+    NTSTATUS status = trial.render(calls, render);
+#else
     NTSTATUS status = calls.render(&render);
+#endif
     if (status == STATUS_SUCCESS) {
         state.command_buffer = render.pNewCommandBuffer;
         state.command_buffer_bytes = render.NewCommandBufferSize;
@@ -624,10 +633,18 @@ static inline NTSTATUS osvgpu_submit_wddm_packet_mask(osvgpu_wddm_probe_state &s
         signal.BroadcastContextArray = &state.context;
         signal.Flags.EnqueueCpuEvent = 1;
         signal.CpuEventHandle = event;
+#ifdef OSVGPU_TRIAL_IDLE_FAULTS
+        status = trial.signal(calls, signal, event);
+#else
         status = calls.signal(&signal);
+#endif
     }
     if (status == STATUS_SUCCESS) {
+#ifdef OSVGPU_TRIAL_IDLE_FAULTS
+        const DWORD wait = trial.wait(event);
+#else
         const DWORD wait = WaitForSingleObject(event, 2000);
+#endif
         if (wait != WAIT_OBJECT_0)
             status = wait == WAIT_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
     }

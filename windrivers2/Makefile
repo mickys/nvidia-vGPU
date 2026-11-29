@@ -4,6 +4,17 @@ BUILD := build
 
 OSVGPU_PACKAGE_DIR ?= out/osvgpu-wddm
 
+# Fault injection is available only to the explicit signing trial target.
+OSVGPU_TRIAL_IDLE_FAULTS ?= 0
+ifneq ($(OSVGPU_TRIAL_IDLE_FAULTS),0)
+ifneq ($(OSVGPU_TRIAL_IDLE_FAULTS),1)
+$(error OSVGPU_TRIAL_IDLE_FAULTS must be 0 or 1)
+endif
+ifneq ($(MAKECMDGOALS),wddm-trial-package)
+$(error OSVGPU_TRIAL_IDLE_FAULTS requires only the wddm-trial-package goal)
+endif
+endif
+
 # Make splits target paths on whitespace, and package recipes use shell paths.
 # Validate before Make parses BUILD targets or runs any trial prerequisites.
 ifneq ($(filter wddm-trial-package,$(MAKECMDGOALS)),)
@@ -936,13 +947,21 @@ VULKAN_HEADERS ?= /usr/include
 VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h \
 	include/osvgpu/compute_tiles.h include/osvgpu/wddm_compute_tiled_profile.h include/osvgpu/mip_layout.h
 
+VULKAN_ICD_TRIAL_FLAGS += $(if $(filter 1,$(OSVGPU_TRIAL_IDLE_FAULTS)),-DOSVGPU_TRIAL_IDLE_FAULTS)
+
+$(BUILD)/vulkan-idle-faults.config: FORCE
+	@mkdir -p "$(BUILD)"
+	@printf '%s\n' '$(OSVGPU_TRIAL_IDLE_FAULTS)' > "$@.new"
+	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
+
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 
-$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config $(BUILD)/vulkan-idle-faults.config src/um/vulkan/idle_faults_trial.inc
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ -DOSVGPU_VULKAN_TEST_COMPUTE=$(OSVGPU_INTERNAL_SPIRV_COMPUTE) \
+	  $(VULKAN_ICD_TRIAL_FLAGS) \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
