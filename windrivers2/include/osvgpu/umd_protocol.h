@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include "escape.h"
 
+#define OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING 0x00000004u
+
 #define OSVGPU_UMD_ADAPTER_INFO_MAGIC 0x4147564fu
 #define OSVGPU_UMD_ADAPTER_INFO_VERSION 1u
 /* Private single-sample alpha-to-coverage draw commands. */

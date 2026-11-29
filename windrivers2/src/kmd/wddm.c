@@ -145,7 +145,7 @@ typedef struct osvgpu_wddm_publication {
     BOOLEAN sampled, matched;
 } osvgpu_wddm_publication;
 
-#define OSVGPU_APERTURE_PAGE_COUNT 16384u
+#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ? 65536u : 16384u)
 
 /* Fixed one-store qualification program from tests/spirv/compute.spvasm.
  * Keep the executable in kernel-owned backing throughout GPU execution. */
@@ -4321,6 +4321,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC;
         info->version = OSVGPU_UMD_ADAPTER_INFO_VERSION;
         info->size = bytes;
+        if (OSVGPU_INTERNAL_LARGE_IMAGE_BACKING && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY)
+            info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -6988,7 +6990,7 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
 
     if (adapter->rpc_poisoned || adapter->message_page == NULL ||
         allocation->backing_mdl == NULL || allocation->page_count == 0 ||
-        allocation->page_count > OSVGPU_RG32_ARRAY_MAX_PAGES)
+        allocation->page_count > OSVGPU_TRANSPORT_MAX_PAGES)
         return STATUS_DEVICE_PROTOCOL_ERROR;
     object_id = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
         osvgpu_wddm_reserve_resource_handle(&adapter->resource_handle_sequence) :
@@ -7043,7 +7045,7 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     /* Function 52 reserves a page-aligned extent. For a larger alignment,
      * reserve enough room for the worst page-aligned prefix. */
     const ULONG reserve_slack = va_alignment - PAGE_SIZE;
-    if (allocation_bytes > OSVGPU_RG32_ARRAY_MAX_BYTES - reserve_slack) {
+    if (allocation_bytes > OSVGPU_TRANSPORT_MAX_BYTES - reserve_slack) {
         ExFreePoolWithTag(pfns, OSVGPU_WDDM_ALLOCATION_TAG);
         return STATUS_INVALID_PARAMETER;
     }
@@ -7690,7 +7692,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     page_count = desc->allocation_bytes / PAGE_SIZE;
     const BOOLEAN rg32_array = desc->format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
         (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY);
-    if (page_count > (rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES))
+    const ULONG max_pages = rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES :
+        desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?
+        OSVGPU_LARGE_IMAGE_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES;
+    if (page_count > max_pages)
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
 
     if (owns_backing_pages) {
@@ -9245,7 +9250,8 @@ static BOOLEAN osvgpu_wddm_buffer_view(const osvgpu_wddm_allocation *allocation,
         allocation->desc.allocation_bytes != MmGetMdlByteCount(allocation->backing_mdl) ||
         !allocation->desc.allocation_bytes ||
         (allocation->desc.allocation_bytes & (PAGE_SIZE - 1u)) ||
-        allocation->desc.allocation_bytes > OSVGPU_RESOURCE_MAX_BYTES ||
+        allocation->desc.allocation_bytes > (OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?
+            OSVGPU_LARGE_IMAGE_MAX_BYTES : OSVGPU_RESOURCE_MAX_BYTES) ||
         (allocation->desc.user_address & (PAGE_SIZE - 1u)) || !view)
         return FALSE;
     *view = (osvgpu_twod_buffer){

@@ -1471,6 +1471,139 @@ static void test_robustness()
     end_section("invalid calls are refused (no conformance claim)");
 }
 
+// Keep the staging buffer small while writing and reading all 64 MiB.
+static void test_large_image()
+{
+    begin_section("4096x4096 RGBA8 backing");
+    constexpr uint32_t edge = 4096;
+    constexpr uint32_t stripe_rows = 64;
+    constexpr uint32_t row_bytes = edge * 4;
+    constexpr uint32_t stripe_bytes = stripe_rows * row_bytes;
+    constexpr uint32_t source_y = 1023, destination_y = 2047;
+    constexpr uint32_t copy_rows = 2;
+    static_assert((source_y + 1) * row_bytes == (16u << 20));
+    static_assert((destination_y + 1) * row_bytes == (32u << 20));
+    DEVICE_FN(vkAllocateMemory); DEVICE_FN(vkFreeMemory);
+    DEVICE_FN(vkCreateImage); DEVICE_FN(vkDestroyImage);
+    DEVICE_FN(vkGetImageMemoryRequirements); DEVICE_FN(vkBindImageMemory);
+    DEVICE_FN(vkCreateBuffer); DEVICE_FN(vkDestroyBuffer);
+    DEVICE_FN(vkGetBufferMemoryRequirements); DEVICE_FN(vkBindBufferMemory);
+    DEVICE_FN(vkMapMemory); DEVICE_FN(vkUnmapMemory);
+    DEVICE_FN(vkCmdPipelineBarrier); DEVICE_FN(vkCmdCopyBufferToImage);
+    DEVICE_FN(vkCmdCopyImageToBuffer); DEVICE_FN(vkCmdCopyImage);
+
+    auto allocate = [&](const VkMemoryRequirements &req) {
+        VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        info.allocationSize = req.size;
+        constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        while (info.memoryTypeIndex < memory_properties.memoryTypeCount &&
+            (!(req.memoryTypeBits & (1u << info.memoryTypeIndex)) ||
+             (memory_properties.memoryTypes[info.memoryTypeIndex].propertyFlags & flags) != flags))
+            ++info.memoryTypeIndex;
+        REQUIRE(info.memoryTypeIndex < memory_properties.memoryTypeCount);
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        REQUIRE(vkAllocateMemory(device, &info, nullptr, &memory) == VK_SUCCESS);
+        return memory;
+    };
+
+    INSTANCE_FN(vkGetPhysicalDeviceImageFormatProperties);
+    VkImageFormatProperties limits{};
+    REQUIRE(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, transfer_usage, 0, &limits) == VK_SUCCESS);
+    CHECK(limits.maxExtent.width >= edge && limits.maxExtent.height >= edge);
+    CHECK(limits.maxResourceSize >= uint64_t{row_bytes} * edge);
+    const auto info = image_info(formats[format_rgba], edge, edge, transfer_usage);
+    VkImage image = VK_NULL_HANDLE;
+    REQUIRE(vkCreateImage(device, &info, nullptr, &image) == VK_SUCCESS);
+    VkMemoryRequirements image_req{};
+    vkGetImageMemoryRequirements(device, image, &image_req);
+    CHECK(image_req.size >= uint64_t{row_bytes} * edge);
+    VkDeviceMemory image_memory = allocate(image_req);
+    REQUIRE(vkBindImageMemory(device, image, image_memory, 0) == VK_SUCCESS);
+
+    VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = stripe_bytes;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    REQUIRE(vkCreateBuffer(device, &buffer_info, nullptr, &buffer) == VK_SUCCESS);
+    VkMemoryRequirements buffer_req{};
+    vkGetBufferMemoryRequirements(device, buffer, &buffer_req);
+    VkDeviceMemory buffer_memory = allocate(buffer_req);
+    REQUIRE(vkBindBufferMemory(device, buffer, buffer_memory, 0) == VK_SUCCESS);
+    void *mapped = nullptr;
+    REQUIRE(vkMapMemory(device, buffer_memory, 0, stripe_bytes, 0, &mapped) == VK_SUCCESS);
+    auto *bytes = static_cast<uint8_t *>(mapped);
+    auto pattern = [](uint32_t y, uint32_t x) {
+        const uint32_t value = (y * row_bytes + x) * 0x9e3779b9u;
+        return static_cast<uint8_t>((value ^ (value >> 13) ^ (value >> 25)) & 0x7fu);
+    };
+
+    Commands commands;
+    commands.create();
+    commands.begin();
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(commands.buffer, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    auto submit = [&] {
+        REQUIRE(commands.finish() == VK_SUCCESS);
+        REQUIRE(commands.submit() == VK_SUCCESS);
+    };
+    submit();
+    for (uint32_t y = 0; y < edge; y += stripe_rows) {
+        for (uint32_t i = 0; i < stripe_bytes; ++i)
+            bytes[i] = pattern(y + i / row_bytes, i % row_bytes);
+        const auto region = region_of(0, 0, 0, y, edge, stripe_rows);
+        commands.begin();
+        vkCmdCopyBufferToImage(commands.buffer, buffer, image, VK_IMAGE_LAYOUT_GENERAL,
+            1, &region);
+        submit();
+    }
+
+    auto readback = [&](bool after_copy) {
+        size_t mismatches = 0;
+        for (uint32_t y = 0; y < edge; y += stripe_rows) {
+            std::memset(bytes, 0xff, stripe_bytes);
+            const auto region = region_of(0, 0, 0, y, edge, stripe_rows);
+            commands.begin();
+            vkCmdCopyImageToBuffer(commands.buffer, image, VK_IMAGE_LAYOUT_GENERAL,
+                buffer, 1, &region);
+            submit();
+            for (uint32_t i = 0; i < stripe_bytes; ++i) {
+                const uint32_t row = y + i / row_bytes;
+                const uint32_t expected_row = after_copy && row >= destination_y &&
+                    row - destination_y < copy_rows ? source_y + row - destination_y : row;
+                if (bytes[i] != pattern(expected_row, i % row_bytes) && mismatches++ == 0)
+                    std::printf("First mismatch at row %u byte %u after_copy=%d\n",
+                        row, i % row_bytes, after_copy);
+            }
+        }
+        CHECK(mismatches == 0);
+    };
+    readback(false);
+    const VkImageCopy copy{whole_layers, {0, source_y, 0},
+        whole_layers, {0, destination_y, 0}, {edge, copy_rows, 1}};
+    commands.begin();
+    vkCmdCopyImage(commands.buffer, image, VK_IMAGE_LAYOUT_GENERAL, image,
+        VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    submit();
+    readback(true);
+    commands.destroy();
+    vkUnmapMemory(device, buffer_memory);
+    vkDestroyBuffer(device, buffer, nullptr);
+    vkFreeMemory(device, buffer_memory, nullptr);
+    vkDestroyImage(device, image, nullptr);
+    vkFreeMemory(device, image_memory, nullptr);
+    end_section("full upload and readback, then checked copy straddling 16 MiB and 32 MiB");
+}
+
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1489,9 +1622,12 @@ int main(int argc, char **argv)
     direct_icd = argc > 4 && !std::strcmp(argv[4], "--icd-direct");
     installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
 #endif
+    bool large_image_only = false;
     const char *wanted = argv[profile_argument];
-    for (int i = profile_argument + 1; i < argc; ++i)
+    for (int i = profile_argument + 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--blend")) blend_state = true;
+        if (!std::strcmp(argv[i], "--large-image-only")) large_image_only = true;
+    }
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;
     else if (!std::strcmp(wanted, "fixed")) profile = profile_kind::fixed;
     else if (!std::strcmp(wanted, "graphics")) profile = profile_kind::graphics;
@@ -1511,6 +1647,13 @@ int main(int argc, char **argv)
     std::printf("profile=%s\n", wanted);
     create_instance_and_pick(loader_path, icd_path);
     open_device();
+    if (large_image_only) {
+        test_large_image();
+        close_device();
+        INSTANCE_FN(vkDestroyInstance);
+        vkDestroyInstance(instance, nullptr);
+        return failures ? 1 : 0;
+    }
     test_queries();
     test_layout();
     if (copy_fix()) {

@@ -3716,7 +3716,8 @@ static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
     bool raster = false, bool output = false, bool depth = false, bool d16_readback = false,
-    bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr);
+    bool *grid = nullptr, uint32_t required_features2 = 0, bool instancing = false, bool draw_parameters = false, bool *subgroup = nullptr,
+    bool *large_image = nullptr);
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback = false);
 
 // Only matched trial builds and the WDDM replay may expose the pinned profile.
@@ -3965,10 +3966,12 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
     bool extended, bool attachment_work, bool uniform, bool raster, bool output, bool depth,
-    bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup)
+    bool d16_readback, bool *grid, uint32_t required_features2, bool instancing, bool draw_parameters, bool *subgroup,
+    bool *large_image)
 {
     if (grid) *grid = false;
     if (subgroup) *subgroup = false;
+    if (large_image) *large_image = false;
     if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -3988,6 +3991,8 @@ static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool 
         info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
         !osvgpu_umd_adapter_info_check_size(&info) || info.device_id != 0x26b1)
         return 0;
+    if (large_image)
+        *large_image = (info.features3 & OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING) != 0;
     VkQueueFlags flags = 0;
     if ((info.reserved & required_features2) == required_features2 &&
         (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) &&
@@ -4179,15 +4184,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
             ((usage & ~(supported_image_usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) ||
                 !physical_host_image_copy_supported(physical))))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    bool large_image = false;
+    if (!(usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+        physical_shader_queue_flags(physical, false, false, false, false, false, false,
+            false, false, nullptr, 0, false, false, nullptr, &large_image);
+    const uint32_t byte_limit = large_image ? OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes;
     // One axis can use the whole byte limit.
-    const uint32_t texels = static_cast<uint32_t>(
-        osvgpu_wddm_max_buffer_bytes / linear_texel_bytes(format));
+    const uint32_t texels = byte_limit / linear_texel_bytes(format);
     out->maxExtent = {texels, texels, 1};
     if (type == VK_IMAGE_TYPE_1D) out->maxExtent.height = 1;
     out->maxMipLevels = 1;
     out->maxArrayLayers = 1;
     out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    out->maxResourceSize = osvgpu_wddm_max_buffer_bytes;
+    out->maxResourceSize = byte_limit;
     return VK_SUCCESS;
 }
 
@@ -6627,16 +6636,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL device_wait_idle(VkDevice device)
     return queue_wait_idle(&device->queue);
 }
 
-static bool round_buffer_requirements(VkDeviceSize size, VkDeviceSize &rounded)
+static bool round_buffer_requirements(VkDeviceSize size, VkDeviceSize &rounded,
+    VkDeviceSize byte_limit = osvgpu_wddm_max_buffer_bytes)
 {
-    if (!size || size > osvgpu_wddm_max_buffer_bytes ||
+    if (!size || size > byte_limit ||
         size > UINT64_MAX - (osvgpu_page_bytes - 1))
         return false;
     rounded = (size + osvgpu_page_bytes - 1) & ~(osvgpu_page_bytes - 1);
-    return rounded <= osvgpu_wddm_max_buffer_bytes;
+    return rounded <= byte_limit;
 }
 
-static bool image_storage_requirements(const VkImageCreateInfo &info,
+static bool image_storage_requirements(VkDevice device, const VkImageCreateInfo &info,
     VkDeviceSize &size, VkDeviceSize &rounded)
 {
     if (!info.extent.width || !info.extent.height || info.extent.depth != 1 ||
@@ -6647,7 +6657,10 @@ static bool image_storage_requirements(const VkImageCreateInfo &info,
     size = static_cast<VkDeviceSize>(info.extent.width) * info.extent.height;
     if (!texel || size > UINT64_MAX / texel) return false;
     size *= texel;
-    return round_buffer_requirements(size, rounded);
+    const bool large = !(info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+        device->transfer && device->transfer->backend.large_image_backing;
+    return round_buffer_requirements(size, rounded,
+        large ? OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes);
 }
 
 static bool supported_linear_image_create_info(const VkImageCreateInfo *info,
@@ -9030,7 +9043,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     else if (rgba8) rounded = color_layout.bytes;
     else if (d16) rounded = depth_layout.bytes;
     else if (optimal_color) rounded = (optimal_layout.bytes + osvgpu_page_bytes - 1) & ~(osvgpu_page_bytes - 1);
-    else if (!image_storage_requirements(*info, size, rounded))
+    else if (!image_storage_requirements(device, *info, size, rounded))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto *image = allocate_vulkan_object<VkImage_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -9248,7 +9261,7 @@ static VKAPI_ATTR void VKAPI_CALL get_device_image_memory_requirements(
         create.pQueueFamilyIndices || (create.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
         create.initialLayout != VK_IMAGE_LAYOUT_PREINITIALIZED)) return;
     VkDeviceSize size = 0, rounded = 0;
-    if (!image_storage_requirements(create, size, rounded)) return;
+    if (!image_storage_requirements(device, create, size, rounded)) return;
     out->memoryRequirements = {rounded, osvgpu_page_bytes, 1u};
     clear_dedicated_requirements(out);
 }
@@ -9959,7 +9972,7 @@ osvgpu_vulkan_fixture_get_image_subresource_layout2(VkDevice device, VkImage ima
         info->pSubresource->pNext)
         return;
     VkDeviceSize size = 0, rounded = 0;
-    if (!image_storage_requirements(*info->pCreateInfo, size, rounded)) return;
+    if (!image_storage_requirements(device, *info->pCreateInfo, size, rounded)) return;
     linear_image_subresource_layout(info->pCreateInfo->extent.width *
             linear_texel_bytes(info->pCreateInfo->format),
         info->pCreateInfo->extent.height, &info->pSubresource->imageSubresource,
@@ -10136,7 +10149,10 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
         (offset & (osvgpu_page_bytes - 1)))
         return VK_ERROR_MEMORY_MAP_FAILED;
     VkDeviceSize requirements_size = 0;
-    if (!round_buffer_requirements(buffer->size, requirements_size) ||
+    const bool large_image = image_serial && device->transfer &&
+        device->transfer->backend.large_image_backing;
+    if (!round_buffer_requirements(buffer->size, requirements_size,
+            large_image ? OSVGPU_LARGE_IMAGE_MAX_BYTES : osvgpu_wddm_max_buffer_bytes) ||
         offset > memory->size || requirements_size > memory->size - offset)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     AcquireSRWLockExclusive(&device->sync_lock);
