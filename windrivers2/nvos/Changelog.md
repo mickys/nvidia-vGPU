@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_pipeline_creation_feedback native (c01)
+
+Code commit `b5fbfa52`. The ICD implements VK_EXT_pipeline_creation_feedback (src/um/vulkan/pipeline_feedback.inc) for graphics and compute pipelines: a VALID whole-pipeline duration measured around creation, and zero stage entries. Independent review approved a native pass on signed trial driver 2026.11.28.11039 on round child c01 (55 checks). The extension rises from unassessed to native pass; no per-stage feedback is claimed. See evidence.html#vulkan-pipeline-creation-feedback-native-b5fbfa52.
+
 ## Vulkan · VK_KHR_image_format_list native for non-mutable images (c01)
 
 Code commit `dc68a664`. The ICD lists VK_KHR_image_format_list and accepts VkImageFormatListCreateInfo on images. Independent review approved a native pass for non-mutable images only on signed trial driver 2026.11.28.11037 on round child c01 (5,643 checks). The extension rises from unassessed to native pass with that scope. See evidence.html#vulkan-image-format-list-native-dc68a664.
