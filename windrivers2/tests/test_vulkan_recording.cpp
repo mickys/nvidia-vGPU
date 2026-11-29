@@ -2100,8 +2100,35 @@ static void test_input_attachment_aspects(World &w)
 #endif
 
 #ifdef OSVGPU_INTERNAL_VULKAN_MULTIVIEW
+// View masks need a device that enabled the multiview feature
+// (VUID-VkRenderPassMultiviewCreateInfo-multiview-06555), and view 2 needs
+// maxMultiviewViewCount >= 3. The test uses its own device for that, and skips
+// when the device does not offer the feature: the recording fixture's
+// negotiated profile does not include multiview, so in that build it skips.
 static void test_view_local_dependencies(World &w)
 {
+    INSTANCE_PROC(w.api, vkGetPhysicalDeviceProperties2KHR);
+    VkPhysicalDeviceMultiviewProperties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+    vkGetPhysicalDeviceProperties2KHR(w.api.physical, &properties);
+    VkPhysicalDeviceMultiviewFeatures feature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
+    feature.multiview = VK_TRUE;
+    static const char *const extensions[] = {"VK_KHR_multiview"};
+    VkResult created = VK_ERROR_UNKNOWN;
+    const VkDevice device = limits.maxMultiviewViewCount >= 3 ?
+        make_device(w.api, &feature, 1, extensions, &created) : VK_NULL_HANDLE;
+    if (!device) {
+        std::printf("SKIP view-local dependencies: multiview feature not available "
+            "(maxMultiviewViewCount=%u, vkCreateDevice=%d)\n", limits.maxMultiviewViewCount, created);
+        return;
+    }
+    const auto create_pass = reinterpret_cast<PFN_vkCreateRenderPass>(
+        w.api.gdpa(device, "vkCreateRenderPass"));
+    const auto destroy_pass = reinterpret_cast<PFN_vkDestroyRenderPass>(
+        w.api.gdpa(device, "vkDestroyRenderPass"));
+    const auto destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(
+        w.api.gdpa(device, "vkDestroyDevice"));
+    CHECK(create_pass && destroy_pass && destroy_device);
     uint32_t masks[] = {1u << 2, 1u << 0};
     int32_t offset = 2;
     uint32_t correlation[] = {1u << 0, 1u << 2};
@@ -2125,8 +2152,8 @@ static void test_view_local_dependencies(World &w)
     info.pDependencies = &dependency;
     const auto check = [&](VkResult expected) {
         VkRenderPass pass{};
-        CHECK(w.vk.vkCreateRenderPass(w.api.device, &info, nullptr, &pass) == expected);
-        if (pass) w.vk.vkDestroyRenderPass(w.api.device, pass, nullptr);
+        CHECK(create_pass(device, &info, nullptr, &pass) == expected);
+        if (pass) destroy_pass(device, pass, nullptr);
     };
     check(VK_SUCCESS);
     offset = -2;
@@ -2145,6 +2172,9 @@ static void test_view_local_dependencies(World &w)
     multiview.dependencyCount = 1;
     correlation[1] = correlation[0];
     check(VK_ERROR_VALIDATION_FAILED);
+    destroy_device(device, nullptr);
+    std::printf("PASS view-local dependencies (maxMultiviewViewCount=%u)\n",
+        limits.maxMultiviewViewCount);
 }
 #endif
 

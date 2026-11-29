@@ -326,14 +326,15 @@ int main(int argc, char **argv)
     /* The scenes use one layer and one colour attachment; layered and
      * multiple-attachment profiles may report more. */
     CHECK(limits->maxImageDimension2D >= MAX_DIMENSION && limits->maxImageArrayLayers >= 1);
-    CHECK(limits->maxFramebufferWidth == MAX_DIMENSION && limits->maxFramebufferHeight == MAX_DIMENSION &&
+    /* The scenes use MAX_DIMENSION; the large-render profile reports more (4096). */
+    CHECK(limits->maxFramebufferWidth >= MAX_DIMENSION && limits->maxFramebufferHeight >= MAX_DIMENSION &&
         limits->maxFramebufferLayers >= 1 && limits->maxColorAttachments >= 1);
     /* 1x is required; the 4x RGBA8 path may add VK_SAMPLE_COUNT_4_BIT, nothing else. */
     CHECK((limits->framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
         !(limits->framebufferColorSampleCounts & ~(VkSampleCountFlags)(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)));
-    CHECK(limits->maxViewports == 1 && limits->maxViewportDimensions[0] == MAX_DIMENSION &&
-        limits->maxViewportDimensions[1] == MAX_DIMENSION && limits->viewportBoundsRange[0] == 0 &&
-        limits->viewportBoundsRange[1] == MAX_DIMENSION);
+    CHECK(limits->maxViewports == 1 && limits->maxViewportDimensions[0] >= MAX_DIMENSION &&
+        limits->maxViewportDimensions[1] >= MAX_DIMENSION && limits->viewportBoundsRange[0] <= 0 &&
+        limits->viewportBoundsRange[1] >= MAX_DIMENSION);
     CHECK(limits->maxVertexInputAttributes == 1 && limits->maxVertexInputBindings == 1 &&
         limits->maxVertexInputAttributeOffset == 0 && limits->maxVertexInputBindingStride == sizeof(vertices[0]));
     CHECK(limits->maxVertexOutputComponents == 68 && limits->maxFragmentInputComponents == 64);
@@ -491,7 +492,7 @@ int main(int argc, char **argv)
     VkImageFormatProperties image_info;
     VK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, usage, 0, &image_info));
-    CHECK(image_info.maxExtent.width == MAX_DIMENSION && image_info.maxExtent.height == MAX_DIMENSION &&
+    CHECK(image_info.maxExtent.width >= MAX_DIMENSION && image_info.maxExtent.height >= MAX_DIMENSION &&
         image_info.maxExtent.depth == 1 && image_info.maxMipLevels == 1 &&
         image_info.maxArrayLayers >= 1 && image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
         image_info.maxResourceSize >= MAX_DIMENSION * MAX_DIMENSION * 4);

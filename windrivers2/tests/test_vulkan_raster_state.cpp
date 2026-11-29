@@ -3782,10 +3782,14 @@ static int test_public_depth_resolve(const char *loader, bool stencil, [[maybe_u
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = refs;
     subpass.pDepthStencilAttachment = &refs[1];
+    // Depth/stencil resolves write in COLOR_ATTACHMENT_OUTPUT with
+    // COLOR_ATTACHMENT_WRITE, so the copy of the resolve target needs that scope too.
     const VkSubpassDependency2 dependency{VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, nullptr,
         0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0, 0};
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, 0, 0};
     VkRenderPassCreateInfo2 pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
     pass_info.attachmentCount = 3;
     pass_info.pAttachments = attachments;
@@ -3846,6 +3850,8 @@ static int test_public_depth_resolve(const char *loader, bool stencil, [[maybe_u
                 VK_IMAGE_LAYOUT_UNDEFINED, refs[i].layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
                 targets[i], {refs[i].aspectMask, 0, 1, 0, 1}};
         }
+        // The resolve target is written by the resolve (COLOR_ATTACHMENT_WRITE).
+        barriers[2].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0, nullptr, 3, barriers);
@@ -3868,12 +3874,14 @@ static int test_public_depth_resolve(const char *loader, bool stencil, [[maybe_u
     if (dynamic) {
         end_rendering(command);
         auto barrier = barriers[2];
-        barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         barrier.oldLayout = refs[2].layout;
         barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         p_vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &barrier);
     } else
 #endif

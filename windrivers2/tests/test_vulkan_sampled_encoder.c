@@ -712,7 +712,8 @@ static void test_validation(void)
     r = base_request(); r.alloc[TEXTURE].flags = 0; REJECTED(r);
     r = base_request(); r.packet.sampled.textures[0].reserved = 1; REJECTED(r);
     r = base_request(); r.packet.sampled.textures[0].source = 0; REJECTED(r);
-    r = base_request(); r.packet.sampled.textures[0].source = 4; REJECTED(r);
+    /* An unknown source: one past the last defined one. */
+    r = base_request(); r.packet.sampled.textures[0].source = OSVGPU_SPIRV_TEXTURE_LINEAR_CUBE + 1; REJECTED(r);
     /* A linear texture's fields do not describe a buffer view. */
     r = base_request(); r.packet.sampled.textures[0].source = OSVGPU_SPIRV_TEXTURE_BUFFER;
     REJECTED(r);
