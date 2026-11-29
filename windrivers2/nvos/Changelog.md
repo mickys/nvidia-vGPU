@@ -1,3 +1,7 @@
+## Vulkan · push and introspection evidence re-qualified (c04)
+
+Code commit `4079ae97`. Test-only re-qualification of twelve rows that were already native pass. The push and introspection runners now gate every object they create on the reported limits and assert three live allocations for the mixed and depth scenes; signed trial 2026.11.28.14028 on round child c04 passed with 11 introspection groups and 121,523 checks, and the two-allocation and short-viewport mutants stop at the new gates. The refusal claims for push-incomplete and secondary-stale-push, which relied on invalid usage, are removed from vkCmdPushConstants and vkCmdExecuteCommands. All twelve rows stay native pass with the reviewed scope recorded. See evidence.html#vulkan-push-requalification-native-4079ae97.
+
 ## Vulkan · Build/protocol: third capability word (features3) in the adapter record
 
 Code commit `1aef3115`. Protocol only; no checklist row changes. The private WDDM adapter-capability record gains a third capability word, features3, in a 28-byte form; the miniport still answers the 24-byte form for older clients. Every record reader in the ICD and UMDs checks the reply size and clears features3 on a 24-byte reply, and the probe bounds its copy by the requested size. Signed trial 2026.11.28.13040 on round child c03 checked 24- and 28-byte clients against the new miniport and the released 357 driver, and refused other sizes. The second capability word is full; later capabilities use features3. See evidence.html#wddm-features3-record-1aef3115.
