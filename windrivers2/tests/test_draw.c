@@ -1718,7 +1718,13 @@ int main(void)
             if(method==0x13b0 || method==0x13b4){
                 assert(count==1 && draw[pos]==0x3f800000);line_methods++;
             }
-            if(method==0x1418 || method==0x1570 || method==0x166c){
+            /* Wireframe edges are Direct3D aliased lines: diamond-exit
+             * coverage, as for line topologies, not one pixel wide quads. */
+            if(method==0x1418){
+                assert(count==1 && draw[pos]==((flags&OSVGPU_DRAW_WIREFRAME)?1u:0u));
+                line_methods++;
+            }
+            if(method==0x1570 || method==0x166c){
                 assert(count==1 && draw[pos]==0);line_methods++;
             }
             if(method==0xdac){

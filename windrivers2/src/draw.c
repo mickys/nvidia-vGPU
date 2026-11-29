@@ -1001,8 +1001,10 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     for(size_t i=0;i<sizeof(state)/sizeof(state[0]);i++) {
         uint32_t method=state[i][0];
         uint32_t value=method==0x1360?d->blend.enable:state[i][1];
-        /* Direct3D aliased line lists and strips use diamond-exit coverage. */
-        if(method==0x1418 && (d->topology==2 || d->topology==3))
+        /* Direct3D aliased lines (line lists and strips, and triangle edges
+         * in wireframe) use diamond-exit coverage, not one pixel wide quads. */
+        if(method==0x1418 && (d->topology==2 || d->topology==3 ||
+                              (d->flags&OSVGPU_DRAW_WIREFRAME)))
             value=1;
         if(method==0x1570 && (d->flags&OSVGPU_DRAW_SMOOTH_LINE))
             value=1;

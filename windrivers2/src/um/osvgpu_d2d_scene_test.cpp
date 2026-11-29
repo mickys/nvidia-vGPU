@@ -603,8 +603,7 @@ static HRESULT d3d_d2d_samplers(const direct3d &d)
 
 // The rasterizer states, with two triangles of opposite winding in a cell.
 // Direct2D also creates three wireframe states. This driver refuses the two with
-// MultisampleEnable. The third, d2d-wireframe, differs from WARP in a few pixels
-// beside its lines when measured (cause not known), so it runs only when named.
+// MultisampleEnable, so only the third is drawn here (d2d-wireframe).
 struct raster_values { D3D11_FILL_MODE fill; D3D11_CULL_MODE cull; BOOL scissor, multisample; };
 
 static HRESULT draw_raster_states(const direct3d &d, const raster_values *values, UINT count)
@@ -652,6 +651,50 @@ static HRESULT d3d_d2d_wireframe(const direct3d &d)
     return draw_raster_states(d, wireframe, ARRAYSIZE(wireframe));
 }
 
+// Wireframe edges without multisampling, which Direct3D draws as aliased lines,
+// at fractional positions: a fan with every slope, shared edges and both
+// windings, a strip, two thin triangles and one that leaves the target.
+static HRESULT d3d_wireframe(const direct3d &d)
+{
+    D3D11_RASTERIZER_DESC desc = {};
+    desc.FillMode = D3D11_FILL_WIREFRAME;
+    desc.CullMode = D3D11_CULL_NONE;
+    desc.DepthClipEnable = TRUE;
+    ComPtr<ID3D11RasterizerState> state;
+    SCENE_CHECK(d.device->CreateRasterizerState(&desc, &state));
+    d.context->RSSetState(state.Get());
+    static const float rim[16][2] = {
+        {29.3f, 0.2f}, {27.1f, 11.4f}, {20.6f, 20.9f}, {11.3f, 27.2f},
+        {0.1f, 29.2f}, {-11.4f, 26.9f}, {-20.8f, 20.5f}, {-27.2f, 11.1f},
+        {-29.1f, -0.3f}, {-26.9f, -11.5f}, {-20.5f, -20.6f}, {-11.1f, -27.3f},
+        {0.3f, -29.4f}, {11.6f, -27.0f}, {20.9f, -20.4f}, {27.0f, -11.2f}};
+    const float cx = 32.3f, cy = 31.7f;
+    vertex fan[16 * 3];
+    for (UINT i = 0; i < 16; ++i) {
+        const float r = 0.25f + 0.25f * (i % 4), g = 1.0f - 0.2f * (i % 5);
+        const vertex centre = {cx, cy, r, g, 0.5f, 1},
+            from = {cx + rim[i][0], cy + rim[i][1], r, g, 0.5f, 1},
+            to = {cx + rim[(i + 1) % 16][0], cy + rim[(i + 1) % 16][1], r, g, 0.5f, 1};
+        fan[3 * i] = centre;
+        fan[3 * i + 1] = i % 2 ? to : from;
+        fan[3 * i + 2] = i % 2 ? from : to;
+    }
+    SCENE_CHECK(triangles(d, fan, ARRAYSIZE(fan)));
+    const vertex others[] = {
+        {68.2f, 36.4f, 1, 1, 0, 1}, {99.7f, 37.9f, 1, 1, 0, 1}, {68.9f, 38.8f, 1, 1, 0, 1},
+        {68.3f, 44.2f, 0, 1, 1, 1}, {99.8f, 61.3f, 0, 1, 1, 1}, {69.6f, 45.1f, 0, 1, 1, 1},
+        {104.3f, -12.6f, 1, 0, 1, 1}, {151.8f, 41.2f, 1, 0, 1, 1}, {101.1f, 70.4f, 1, 0, 1, 1}};
+    SCENE_CHECK(triangles(d, others, ARRAYSIZE(others)));
+    const vertex strip[] = {
+        {66.4f, 5.3f, 1, 0.5f, 0, 1}, {69.9f, 24.8f, 0, 1, 0.5f, 1}, {77.2f, 4.1f, 0.5f, 0, 1, 1},
+        {81.6f, 27.4f, 1, 1, 1, 1}, {88.8f, 8.9f, 1, 0, 0, 1}, {92.1f, 22.2f, 0, 1, 0, 1},
+        {98.6f, 3.7f, 0, 0, 1, 1}};
+    d.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    SCENE_CHECK(triangles(d, strip, ARRAYSIZE(strip)));
+    d.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    return S_OK;
+}
+
 struct scene {
     const char *name;
     HRESULT (*draw)(const stage &);
@@ -661,7 +704,6 @@ struct scene {
     int edge_limit;
     // Set instead of draw for a plain Direct3D 11 scene.
     HRESULT (*direct)(const direct3d &) = nullptr;
-    bool only_when_named = false;
 };
 
 static const scene scenes[] = {
@@ -698,7 +740,9 @@ static const scene scenes[] = {
     {"d2d-raster-states", nullptr, {0, 0, 0, 1}, D2D1_ALPHA_MODE_PREMULTIPLIED, 0,
         d3d_d2d_raster},
     {"d2d-wireframe", nullptr, {0, 0, 0, 1}, D2D1_ALPHA_MODE_PREMULTIPLIED, 0,
-        d3d_d2d_wireframe, true},
+        d3d_d2d_wireframe},
+    {"d3d-wireframe", nullptr, {0, 0, 0, 1}, D2D1_ALPHA_MODE_PREMULTIPLIED, 0,
+        d3d_wireframe},
 };
 
 static HRESULT render(const scene &test, IDXGIAdapter *adapter, bool report_identity,
@@ -877,7 +921,7 @@ int main(int argc, char **argv)
     UINT run = 0, failed = 0;
     bool identity = !warp_only;
     for (const scene &test : scenes) {
-        if (only ? strcmp(only, test.name) : test.only_when_named)
+        if (only && strcmp(only, test.name))
             continue;
         ++run;
         bool reference_hardware = false, actual_hardware = false;
