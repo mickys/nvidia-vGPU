@@ -2124,10 +2124,11 @@ static HRESULT APIENTRY osvgpu_create_device(
      * through runtime locks, which stalls on the GPU twice per draw. */
     device->gpu_color_copy = TRUE;
     device->batched_color_copy = TRUE;
-    /* Set to 0 to present DXGI's optional primaries by copy again. */
+    /* Flipping to DXGI's optional primaries is off unless set to 1: with the
+     * vGPU as the only display, one flip-on cold boot never logged on (card #45). */
     WCHAR flip_primaries[2];
-    device->flip_primaries = !(GetEnvironmentVariableW(L"OSVGPU_FLIP_PRIMARIES",
-        flip_primaries, ARRAYSIZE(flip_primaries)) == 1 && flip_primaries[0] == L'0');
+    device->flip_primaries = GetEnvironmentVariableW(L"OSVGPU_FLIP_PRIMARIES",
+        flip_primaries, ARRAYSIZE(flip_primaries)) == 1 && flip_primaries[0] == L'1';
     WCHAR gpu_copy[2];
     if (GetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", gpu_copy, ARRAYSIZE(gpu_copy)) == 1) {
         device->gpu_color_copy = gpu_copy[0] == L'1' || gpu_copy[0] == L'2';

@@ -1595,6 +1595,25 @@ static void test_color_copy_default(PFND3D10DDI_CREATEDEVICE create_device,
     puts("UMD color copy: batched backing by default, 0/1/2 overrides pass");
 }
 
+/* DXGI's optional primaries are copy presented unless OSVGPU_FLIP_PRIMARIES is 1. */
+static void test_flip_default(PFND3D10DDI_CREATEDEVICE create_device,
+    D3D10DDI_HADAPTER adapter, D3D10DDIARG_CREATEDEVICE args)
+{
+    static const struct { const WCHAR *value; BOOL flips; } cases[] = {
+        {NULL, FALSE}, {L"0", FALSE}, {L"1", TRUE}, {L"2", FALSE}, {L"10", FALSE},
+    };
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        (void)SetEnvironmentVariableW(L"OSVGPU_FLIP_PRIMARIES", cases[i].value);
+        assert(create_device(adapter, &args) == S_OK);
+        const osvgpu_umd_device *device = args.hDrvDevice.pDrvPrivate;
+        assert(device->flip_primaries == cases[i].flips);
+        args.pDeviceFuncs->pfnDestroyDevice(args.hDrvDevice);
+    }
+    assert(SetEnvironmentVariableW(L"OSVGPU_FLIP_PRIMARIES", NULL) ||
+           GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    puts("UMD desktop flip: off by default, on only with OSVGPU_FLIP_PRIMARIES=1");
+}
+
 static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
     PFND3D10DDI_OPENADAPTER open_adapter, BOOL legacy)
 {
@@ -1630,6 +1649,8 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
         static BOOL color_copy_checked;
         if (!color_copy_checked) {
             test_color_copy_default(adapter_funcs.pfnCreateDevice, adapter.hAdapter,
+                create_device);
+            test_flip_default(adapter_funcs.pfnCreateDevice, adapter.hAdapter,
                 create_device);
             color_copy_checked = TRUE;
         }
