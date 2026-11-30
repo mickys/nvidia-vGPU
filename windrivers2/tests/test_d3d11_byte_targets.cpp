@@ -11,9 +11,11 @@
 // Judged exactly, except the blends marked "rounded": their exact result is not
 // a multiple of 1/255, so they may differ from WARP by 1. The number of texels
 // that differ and the largest difference are printed for every comparison.
-// Also judged: a device is created at the default feature levels and at 10_1 and
-// 10_0 alone, and CheckFormatSupport reports a render target exactly when a
-// texture with render-target and shader-resource binds can be created.
+// Also judged: a device is created at 10_1 and at 10_0 alone, and
+// CheckFormatSupport reports a render target exactly when a texture with
+// render-target and shader-resource binds can be created. The two devices that
+// are compared are made with the feature level list 11_0, 10_1, 10_0 (a failure
+// to make one ends the test), never with the runtime's default list.
 //
 // Usage: test_d3d11_byte_targets
 // Exit 0: every check passed. 1: a check failed. 2: setup failure.
@@ -115,7 +117,8 @@ gpu create_gpu(bool warp)
         nullptr, 0, levels, 3, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
         "D3D11CreateDevice");
     if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
-    printf("%s default feature level 0x%x\n", warp ? "warp" : "ours", selected);
+    printf("%s feature level 0x%x from the list 11_0/10_1/10_0\n", warp ? "warp" : "ours",
+        selected);
     const char *const entries[] = {"vs", "ps_pattern", "ps_constant", "ps_sample"};
     ID3DBlob *code[4] = {};
     for (UINT i = 0; i < 4; ++i)

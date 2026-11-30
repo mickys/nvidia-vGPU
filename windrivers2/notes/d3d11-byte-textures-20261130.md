@@ -69,10 +69,11 @@ offscreen targets have, at one byte a texel, with C997 colour target codes
 `0xf3` (R8) and `0xf7` (A8); the miniport's clear no longer refuses the two
 formats (its linear path still takes only four-byte texels). Offline: the clear
 and draw encoding, and exact texels through the creation upload, a copy to and
-from linear staging rows and `UpdateSubresource`. **No GPU has rendered into
-one yet**: what a clear, a draw or a blend writes needs a guest, and so does
-Direct2D, which may now take A8 targets. `_TYPELESS` parents, mip chains and
-arrays of these formats are still refused.
+from linear staging rows and `UpdateSubresource`. **No GPU had rendered into
+one when this was written.** Card #206 then ran clears, draws and blends into
+both formats on a guest (next section, "R8 and A8 render targets on a guest");
+Direct2D into an A8 target was not part of that run. `_TYPELESS` parents, mip
+chains and arrays of these formats are still refused.
 
 ## R8 and A8 render targets on a guest (card #206, 2026-11-30)
 
