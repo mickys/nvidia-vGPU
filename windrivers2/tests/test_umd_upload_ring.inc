@@ -117,7 +117,10 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     PFND3D10DDI_RESOURCECOPYREGION copy_region = use_10_1 ?
         create.p10_1DeviceFuncs->pfnResourceCopyRegion :
         create.pDeviceFuncs->pfnResourceCopyRegion;
-    assert(device && device->direct_upload && device->gpu_color_copy && update && copy_region);
+    PFND3D10DDI_OPENRESOURCE open_resource = use_10_1 ?
+        create.p10_1DeviceFuncs->pfnOpenResource : create.pDeviceFuncs->pfnOpenResource;
+    assert(device && device->direct_upload && device->gpu_color_copy && update && copy_region &&
+        open_resource);
     resource11_errors = 0;
 
     /* A one-mip block-linear texture that a draw has already read. */
@@ -259,6 +262,67 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     upload_expect_piece(&upload_copies[15], 602, 0, 256, 512, 64, texels, 640);
     upload_expect_piece(&upload_copies[16], 602, 512, 256, 128, 64, texels, 640);
     discard_gpu_run(discard_submitted);
+
+    /* A texture this device opened (another device's shared surface, a standard
+     * surface or the primary) keeps the lock, also after the GPU has used it. */
+    discard_gpu_run(discard_submitted);
+    const osvgpu_umd_resource_desc shared = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(shared), .width = 640, .height = 320, .pitch = 640 * 4,
+        .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = 640 * 4 * 320,
+    };
+    const osvgpu_umd_standard_desc standard = {
+        .magic = OSVGPU_WDDM_STANDARD_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION,
+        .size = sizeof(standard), .width = 640, .height = 320, .pitch = 640 * 4,
+        .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = 640 * 4 * 320,
+    };
+    osvgpu_umd_standard_desc primary = standard;
+    primary.magic = OSVGPU_WDDM_PRIMARY_MAGIC;
+    const struct {
+        const void *data;
+        UINT bytes;
+        enum osvgpu_pitch_origin origin;
+    } opens[] = {
+        {&shared, sizeof(shared), OSVGPU_PITCH_OPEN_UMD},
+        {&standard, sizeof(standard), OSVGPU_PITCH_OPEN_STANDARD},
+        {&primary, sizeof(primary), OSVGPU_PITCH_OPEN_PRIMARY},
+    };
+    /* The opened textures are pitch-linear: a miniport that copies into those. */
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    for (UINT i = 0; i < ARRAYSIZE(opens); ++i) {
+        D3DDDI_OPENALLOCATIONINFO info = {
+            .hAllocation = 602, .pPrivateDriverData = (void *)opens[i].data,
+            .PrivateDriverDataSize = opens[i].bytes,
+        };
+        const D3D10DDIARG_OPENRESOURCE open = {
+            .NumAllocations = 1, .pOpenAllocationInfo = &info,
+        };
+        static osvgpu_umd_resource opened;
+        const D3D10DDI_HRESOURCE opened_handle = {&opened};
+        open_resource(handle, &open, opened_handle, (D3D10DDI_HRTRESOURCE){0});
+        assert(!resource11_errors && opened.allocated && opened.pitch_origin == opens[i].origin &&
+            opened.usage == D3D10_DDI_USAGE_DEFAULT);
+        /* As after a draw that named it. */
+        opened.gpu_referenced = TRUE;
+        opened.resident = TRUE;
+        const UINT copies = upload_copy_count, locks = discard_locks;
+        upload_fill(texels, 8, 8, 0xf00000u + (i << 12));
+        update(handle, opened_handle, 0, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors);
+        assert(upload_copy_count == copies && discard_locks == locks + 1);
+        UINT first_texel;
+        memcpy(&first_texel, texture_pages + 640 * 4 + 4, sizeof(first_texel));
+        assert(first_texel == 0xf00000u + (i << 12));
+        /* Control: nothing but its origin keeps it off the ring. */
+        opened.pitch_origin = OSVGPU_PITCH_CREATE;
+        discard_gpu_run(discard_submitted);
+        update(handle, opened_handle, 0, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == copies + 1 && discard_locks == locks + 1);
+        upload_expect(&upload_copies[copies], 602, 1, 1, 8, 8, 0xf00000u + (i << 12));
+        discard_gpu_run(discard_submitted);
+    }
+    device->adapter->adapter_info.features3 = saved_features3;
 
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);

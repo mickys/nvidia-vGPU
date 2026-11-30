@@ -196,6 +196,17 @@ waits for the oldest copy only. A larger rectangle, another format, a mip chain
 or array, a shared or presentable texture, or `OSVGPU_DIRECT_UPLOAD=0` takes the
 lock as before.
 
+**Opened textures (card #153).** Until then that was true only where the shared
+or presentable texture was created. One opened with `OpenResource` (another
+device's shared surface, a standard surface or the primary) carries none of the
+creator's misc or present flags, so once the GPU had used it, it took the ring.
+The eligibility test now refuses the three opened pitch origins, in default
+builds. No wrong picture or fault from the old behaviour was seen: the CPU wrote
+only the ring surface and the copy was queued like a draw.
+`test_umd_upload_ring` opens one texture of each origin and requires the lock,
+with a control that the same texture takes the ring when only its origin is
+changed. Not run natively.
+
 **Miniport change.** A shader-only single-mip texture is pitch-linear, and
 `COPY_COLOR` took two linear surfaces only as two different flip primaries. It
 now takes any two whose address ranges (pitch times height) do not overlap, and

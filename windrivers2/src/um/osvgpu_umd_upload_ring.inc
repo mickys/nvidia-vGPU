@@ -88,6 +88,12 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
     return device->direct_upload && device->gpu_color_copy && device->context_created &&
         device->callbacks && device->callbacks->pfnSignalSynchronizationObject2Cb &&
         dst->device == device && dst->allocated && !dst->mapped &&
+        /* A shared surface or primary that was opened keeps the lock. It
+         * carries none of the creator's misc or present flags, so the tests
+         * below do not see it. */
+        dst->pitch_origin != OSVGPU_PITCH_OPEN_UMD &&
+        dst->pitch_origin != OSVGPU_PITCH_OPEN_STANDARD &&
+        dst->pitch_origin != OSVGPU_PITCH_OPEN_PRIMARY &&
         /* A texture the GPU was never given is written directly. */
         dst->gpu_referenced && dst->usage == D3D10_DDI_USAGE_DEFAULT &&
         !dst->scanout_primary && !(dst->misc_flags & ~OSVGPU_LOCAL_MISC_FLAGS) &&
