@@ -78,6 +78,10 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             /* Current TIC encoders have no Texture1D sampling contract. */
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device || r->texture_1d)
                 return OSVGPU_DRAW_REJECTION();
+            /* The view of a typeless depth buffer exists, but no encoder here
+             * samples depth storage. */
+            if (r->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH)
+                return OSVGPU_DRAW_REJECTION();
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
             const BOOL bc1_normal = v->format == DXGI_FORMAT_BC1_UNORM;

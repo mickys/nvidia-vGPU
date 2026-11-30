@@ -4549,10 +4549,101 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
     puts("WDK 11.0 resource slots match live 10.x initialization and reject unsupported descriptors");
 }
 
+/* ANGLE's WebGL depth buffer: a typeless 24/8 depth resource bound for depth
+ * and, optionally, as a shader resource (card #48). */
+static void test_typeless_depth_buffer(void)
+{
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
+    const D3D10DDI_HDEVICE handle = {&device};
+    const D3D10DDI_MIPINFO mip = {.TexelWidth = 160, .TexelHeight = 120, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .Format = DXGI_FORMAT_R24G8_TYPELESS,
+        .SampleDesc = {1, 0}, .MipLevels = 1, .ArraySize = 1,
+        .BindFlags = D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE,
+    };
+    const SIZE_T size = sizeof(osvgpu_umd_resource);
+    assert(osvgpu_resource_admission(handle, &args) == size);
+    args.BindFlags = D3D10_DDI_BIND_DEPTH_STENCIL;
+    assert(osvgpu_resource_admission(handle, &args) == size);
+    const UINT refused_binds[] = {
+        0, D3D10_DDI_BIND_SHADER_RESOURCE,
+        D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_RENDER_TARGET,
+    };
+    for (UINT i = 0; i < ARRAYSIZE(refused_binds); ++i) {
+        args.BindFlags = refused_binds[i];
+        assert(osvgpu_resource_admission(handle, &args) == OSVGPU_REFUSED_SIZE);
+    }
+    args.BindFlags = D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE;
+    args.Usage = D3D10_DDI_USAGE_DYNAMIC;
+    assert(osvgpu_resource_admission(handle, &args) == OSVGPU_REFUSED_SIZE);
+    args.Usage = D3D10_DDI_USAGE_DEFAULT;
+    args.SampleDesc.Count = 4;
+    assert(osvgpu_resource_admission(handle, &args) == OSVGPU_REFUSED_SIZE);
+    args.SampleDesc.Count = 1;
+    args.MipLevels = 2;
+    assert(osvgpu_resource_admission(handle, &args) == OSVGPU_REFUSED_SIZE);
+    args.MipLevels = 1;
+    args.MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED;
+    assert(osvgpu_resource_admission(handle, &args) == OSVGPU_REFUSED_SIZE);
+    args.MiscFlags = 0;
+    /* The typed depth format gains no shader-resource flag. */
+    args.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    assert(osvgpu_resource_admission(handle, &args) == OSVGPU_REFUSED_SIZE);
+    /* The stencil readback resource is unchanged. */
+    args.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    args.Usage = D3D10_DDI_USAGE_STAGING;
+    args.BindFlags = 0;
+    args.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+    assert(osvgpu_resource_admission(handle, &args) == size);
+
+    osvgpu_umd_resource buffer = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device, .allocated = TRUE,
+        .bind_flags = D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE,
+        .format = DXGI_FORMAT_D24_UNORM_S8_UINT, .allocation = 2,
+        .desc = {.format = DXGI_FORMAT_D24_UNORM_S8_UINT, .flags = OSVGPU_UMD_RESOURCE_DEPTH},
+    };
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW view = {
+        .hDrvResource = {&buffer}, .Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+    };
+    assert(osvgpu_calc_srv_impl(handle, &view, FALSE) == sizeof(osvgpu_umd_srv));
+    view.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    assert(osvgpu_calc_srv_impl(handle, &view, FALSE) == OSVGPU_REFUSED_SIZE);
+    view.Format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    assert(osvgpu_calc_srv_impl(handle, &view, FALSE) == OSVGPU_REFUSED_SIZE);
+    view.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    view.Tex2D.MipLevels = 2;
+    assert(osvgpu_calc_srv_impl(handle, &view, FALSE) == OSVGPU_REFUSED_SIZE);
+    view.Tex2D.MipLevels = 1;
+    view.Tex2D.ArraySize = 2;
+    assert(osvgpu_calc_srv_impl(handle, &view, FALSE) == OSVGPU_REFUSED_SIZE);
+
+    /* A draw whose shader reads that view is refused, not encoded. */
+    osvgpu_umd_srv bound = {
+        .device = &device, .resource = &buffer, .format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        .mip_count = 1, .layer_count = 1,
+    };
+    osvgpu_umd_shader pixel = {0};
+    pixel.program.srv_mask[0] = 1;
+    device.shaders[0] = &pixel;
+    device.shader_resources[1][0] = &bound;
+    struct osvgpu_draw_textures textures;
+    /* Another allocation, so the feedback-loop check is not what refuses. */
+    osvgpu_umd_resource *resources[8] = {0}, target = {.allocation = 3};
+    UINT references = 0;
+    BOOL active = FALSE;
+    assert(osvgpu_draw_textures(&device, &textures, resources, &references, &target, 0,
+                                &active) == DXGI_ERROR_UNSUPPORTED);
+    assert(active && !references && device.refusal_line);
+}
+
 int main(int argc, char **argv)
 {
     /* First: it registers the provider, whose handle later tests replace. */
     test_upload_event();
+    test_typeless_depth_buffer();
     if (argc == 3 && !strcmp(argv[1], "--d3d11-uav-clear")) {
         HMODULE umd = LoadLibraryExA(argv[2], NULL,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);

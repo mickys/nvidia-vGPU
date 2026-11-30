@@ -113,7 +113,10 @@ int wmain(int argc, wchar_t **argv)
     const bool viewport_only = fractional || (argc >= 2 && wcscmp(argv[1], L"--draw-mip-viewport") == 0);
     const bool sample_mip = argc >= 2 && wcscmp(argv[1], L"--sample-mip") == 0;
     const bool mip_draw = sample_mip || viewport_only || (argc >= 2 && wcscmp(argv[1], L"--draw-mip") == 0);
-    const bool d24s8 = argc >= 2 && wcscmp(argv[1], L"--copy-d24s8") == 0;
+    // The same checks on a typeless 24/8 depth buffer with the shader-resource
+    // flag, the way ANGLE creates a WebGL depth buffer.
+    const bool typeless = argc >= 2 && wcscmp(argv[1], L"--copy-d24s8-typeless") == 0;
+    const bool d24s8 = typeless || (argc >= 2 && wcscmp(argv[1], L"--copy-d24s8") == 0);
     const bool d32s8 = argc >= 2 && wcscmp(argv[1], L"--copy-d32s8") == 0;
     const bool packed = d24s8 || d32s8;
     const bool depth_copy = packed || (argc >= 2 && wcscmp(argv[1], L"--copy-depth") == 0);
@@ -249,6 +252,15 @@ int wmain(int argc, wchar_t **argv)
         depth.Usage = D3D11_USAGE_DEFAULT;
         depth.CPUAccessFlags = 0;
         depth.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        if (typeless) {
+            depth.Format = DXGI_FORMAT_R24G8_TYPELESS;
+            depth.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+        }
+        // A typeless resource needs the view's format spelled out.
+        D3D11_DEPTH_STENCIL_VIEW_DESC typed = {};
+        typed.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        typed.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        const D3D11_DEPTH_STENCIL_VIEW_DESC *typed_view = typeless ? &typed : nullptr;
         D3D11_DEPTH_STENCIL_DESC equal = {};
         equal.DepthEnable = TRUE;
         equal.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
@@ -261,11 +273,23 @@ int wmain(int argc, wchar_t **argv)
         };
         if (!check("CreateDepthSrc", device->CreateTexture2D(&depth,nullptr,&depth_src)) ||
             !check("CreateDepthDst", device->CreateTexture2D(&depth,nullptr,&depth_dst)) ||
-            !check("CreateDepthSrcView", device->CreateDepthStencilView(depth_src,nullptr,&depth_src_view)) ||
-            !check("CreateDepthDstView", device->CreateDepthStencilView(depth_dst,nullptr,&depth_dst_view)) ||
+            !check("CreateDepthSrcView", device->CreateDepthStencilView(depth_src,typed_view,&depth_src_view)) ||
+            !check("CreateDepthDstView", device->CreateDepthStencilView(depth_dst,typed_view,&depth_dst_view)) ||
             !check("CreateDepthEqual", device->CreateDepthStencilState(&equal,&depth_equal)))
             goto cleanup;
         context->OMSetDepthStencilState(depth_equal,0x35);
+        if (typeless) {
+            // Created only: sampling depth storage is not offered.
+            D3D11_SHADER_RESOURCE_VIEW_DESC sampled = {};
+            sampled.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            sampled.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sampled.Texture2D.MipLevels = 1;
+            ID3D11ShaderResourceView *depth_read = nullptr;
+            if (!check("CreateDepthShaderView",
+                    device->CreateShaderResourceView(depth_src,&sampled,&depth_read)))
+                goto cleanup;
+            depth_read->Release();
+        }
     }
     if (draw) {
         if (!bind_draw_pipeline(device,context,sample_mip,mrt,textured_mrt,indexed || textured_mrt)) goto cleanup;

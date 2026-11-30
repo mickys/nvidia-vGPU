@@ -357,6 +357,15 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
            end>r->desc.width || end>r->desc.allocation_bytes)return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_srv);
     }
+    /* The depth view of a typeless depth buffer: only that buffer has both
+     * depth storage and the shader-resource flag. */
+    if(r->desc.flags==OSVGPU_UMD_RESOURCE_DEPTH &&
+       r->desc.format==DXGI_FORMAT_D24_UNORM_S8_UINT)
+        return a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+            a->Format==DXGI_FORMAT_R24_UNORM_X8_TYPELESS &&
+            !a->Tex2D.MostDetailedMip && a->Tex2D.MipLevels==1 &&
+            !a->Tex2D.FirstArraySlice && a->Tex2D.ArraySize==1 ?
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
     if(a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
        !osvgpu_color_view_compatible(r,a->Format,FALSE) ||
        a->Tex2D.FirstArraySlice || a->Tex2D.ArraySize!=1)

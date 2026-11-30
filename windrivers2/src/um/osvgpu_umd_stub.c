@@ -2508,6 +2508,18 @@ static DXGI_FORMAT osvgpu_depth_storage_format(DXGI_FORMAT format)
     return format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_D32_FLOAT : format;
 }
 
+/* A typeless 24/8 depth buffer, as ANGLE creates a WebGL depth buffer: bound
+ * for depth, optionally with the shader-resource flag. It is stored and treated
+ * as D24_UNORM_S8_UINT; no shader view of it is offered. The staging resource
+ * of the same format is the stencil readback and stays apart. */
+static BOOL osvgpu_typeless_depth_buffer(CONST D3D10DDIARG_CREATERESOURCE *args)
+{
+    return args->Format == DXGI_FORMAT_R24G8_TYPELESS &&
+        args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+        (args->BindFlags == D3D10_DDI_BIND_DEPTH_STENCIL ||
+         args->BindFlags == (D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE));
+}
+
 static SIZE_T osvgpu_resource_admission(
     D3D10DDI_HDEVICE device_handle,
     CONST D3D10DDIARG_CREATERESOURCE *args)
@@ -2619,7 +2631,8 @@ static SIZE_T osvgpu_resource_admission(
             return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
-    if (args->Format == DXGI_FORMAT_R24G8_TYPELESS) {
+    const BOOL typeless_depth = osvgpu_typeless_depth_buffer(args);
+    if (args->Format == DXGI_FORMAT_R24G8_TYPELESS && !typeless_depth) {
         if (!args->pMipInfoList || args->MipLevels != 1 || args->ArraySize != 1 ||
             args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
             args->Usage != D3D10_DDI_USAGE_STAGING || args->BindFlags ||
@@ -2632,7 +2645,8 @@ static SIZE_T osvgpu_resource_admission(
             return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
-    const DXGI_FORMAT depth_format = osvgpu_depth_storage_format(args->Format);
+    const DXGI_FORMAT depth_format = typeless_depth ? DXGI_FORMAT_D24_UNORM_S8_UINT :
+        osvgpu_depth_storage_format(args->Format);
     if (osvgpu_depth_sample_bytes(depth_format)) {
         const BOOL shadow_storage = OSVGPU_INTERNAL_D32_SHADOW_STORAGE &&
             args->Format == DXGI_FORMAT_R32_TYPELESS && args->SampleDesc.Count == 1 &&
@@ -2642,7 +2656,8 @@ static SIZE_T osvgpu_resource_admission(
             (args->SampleDesc.Count != 1 &&
              !(args->SampleDesc.Count == 4 && args->Format == DXGI_FORMAT_D24_UNORM_S8_UINT)) ||
             args->SampleDesc.Quality || args->Usage != D3D10_DDI_USAGE_DEFAULT ||
-            (!shadow_storage && args->BindFlags != D3D10_DDI_BIND_DEPTH_STENCIL) ||
+            (!shadow_storage && !typeless_depth &&
+             args->BindFlags != D3D10_DDI_BIND_DEPTH_STENCIL) ||
             args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
             args->pInitialDataUP || args->pMipInfoList[0].TexelDepth != 1 ||
             (args->SampleDesc.Count == 4 ?
@@ -2993,14 +3008,15 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
     resource->desc.size = sizeof(resource->desc);
     resource->desc.width = args->pMipInfoList[0].TexelWidth;
     resource->desc.height = args->pMipInfoList[0].TexelHeight;
-    resource->format = args->Format;
+    resource->format = osvgpu_typeless_depth_buffer(args) ?
+        DXGI_FORMAT_D24_UNORM_S8_UINT : args->Format;
     resource->texture_1d = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D;
     resource->presentable = args->pPrimaryDesc != NULL ||
         (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
     resource->desc.format = osvgpu_rgba8_storage_format(args->Format);
     /* Staging uses ordinary linear four-byte backing. The resource's DDI
      * format remains R24G8_TYPELESS and has no renderable or sampled views. */
-    if (args->Format == DXGI_FORMAT_R24G8_TYPELESS)
+    if (resource->format == DXGI_FORMAT_R24G8_TYPELESS)
         resource->desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
     if ((args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
         resource->format != resource->desc.format) {
@@ -3087,9 +3103,9 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
         resource->desc.flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
         pitch = mip_layout.levels[0].row_bytes;
         allocation_bytes = (mip_layout.bytes + 4095u) & ~(SIZE_T)4095u;
-    } else if (osvgpu_depth_sample_bytes(osvgpu_depth_storage_format(args->Format))) {
+    } else if (osvgpu_depth_sample_bytes(osvgpu_depth_storage_format(resource->format))) {
         struct osvgpu_mip_level level;
-        resource->desc.format = osvgpu_depth_storage_format(args->Format);
+        resource->desc.format = osvgpu_depth_storage_format(resource->format);
         if (osvgpu_depth_layout_make(resource->desc.format, resource->desc.width,
                 resource->desc.height, &level)) { status=E_INVALIDARG; goto failed; }
         resource->desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
