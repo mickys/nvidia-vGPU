@@ -1221,6 +1221,37 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
     return unmap_pair(device, src, dst);
 }
 
+/* Where destination pixel i of `to` samples, on a source axis of `limit` texels,
+ * a span of `from` texels starting at `origin`, with its centre mapped between
+ * the two: texel *first, and *weight 256ths of the way to texel *second. As
+ * Windows does, this blends with texels just outside the span, and takes the
+ * edge texel only beyond the surface's outermost texel centres. */
+static void linear_axis(UINT i, UINT origin, UINT from, UINT to, UINT limit,
+                        UINT *first, UINT *second, UINT *weight)
+{
+    INT64 at = (INT64)(((2 * (UINT64)i + 1) * from << 15) / to) - 32768 +
+        ((INT64)origin << 16);
+    const INT64 last = (INT64)(limit - 1) << 16;
+    at = at < 0 ? 0 : at > last ? last : at;
+    *first = (UINT)(at >> 16);
+    *second = *first + 1 < limit ? *first + 1 : *first;
+    *weight = (UINT)(at >> 8) & 255u;
+}
+
+/* Four 8-bit channels of four texels, blended. */
+static UINT blend_texels(const UINT texel[4], UINT across, UINT down)
+{
+    UINT out = 0;
+    for (UINT shift = 0; shift < 32; shift += 8) {
+        const UINT top = ((texel[0] >> shift) & 255u) * (256u - across) +
+            ((texel[1] >> shift) & 255u) * across;
+        const UINT bottom = ((texel[2] >> shift) & 255u) * (256u - across) +
+            ((texel[3] >> shift) & 255u) * across;
+        out |= (top * (256u - down) + bottom * down + 32768u) >> 16 << shift;
+    }
+    return out;
+}
+
 static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
 {
     if (!args)
@@ -1228,13 +1259,15 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
     const D3DDDIBOX box = rect_box(&args->SrcRect);
     const D3DDDIBOX dst = rect_box(&args->DstRect);
     D3DDDI_BLTFLAGS flags = args->Flags;
+    BOOL linear = FALSE;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* StretchRect names its filter. A copy of equal sizes reads whole texels,
      * so either filter gives the source's own values. A stretch samples the
-     * nearest texel; there is no linear filter. */
-    if (args->SrcRect.right - args->SrcRect.left == args->DstRect.right - args->DstRect.left &&
-        args->SrcRect.bottom - args->SrcRect.top == args->DstRect.bottom - args->DstRect.top)
-        flags.Linear = 0;
+     * nearest texel or, with the linear filter, blends the four around. */
+    if (args->SrcRect.right - args->SrcRect.left != args->DstRect.right - args->DstRect.left ||
+        args->SrcRect.bottom - args->SrcRect.top != args->DstRect.bottom - args->DstRect.top)
+        linear = flags.Linear;
+    flags.Linear = 0;
     flags.Point = 0;
 #endif
     OSVGPU_D3D9_TRACE("D3D9Blt flags srcw dstw dsth", args->Flags.Value,
@@ -1264,6 +1297,11 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         src->format != target->format || !box_fits(src, &box) || !box_fits(target, &dst))
         return E_INVALIDARG;
     const BOOL video = !src->pixels || !target->pixels;
+    /* The linear filter blends 8-bit channels, and only StretchRect asks it of
+     * video surfaces. */
+    if (linear && (!video || src->bytes_per_element != 4 || target->bytes_per_element != 4 ||
+                   (src->format != D3DDDIFMT_A8R8G8B8 && src->format != D3DDDIFMT_X8R8G8B8)))
+        return D3DERR_NOTAVAILABLE;
 #if OSVGPU_INTERNAL_D3D9_HAL
     if ((video && (!copy_destination(target) || !copy_source(src, target))) ||
         src->bytes_per_element != target->bytes_per_element || !src->bytes_per_element)
@@ -1273,11 +1311,20 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         return D3DERR_NOTAVAILABLE;
 #endif
 
-    /* A snapshot also handles an overlapping blit within one surface. */
-    const SIZE_T row_bytes = (SIZE_T)src_width * src->bytes_per_element;
-    if (row_bytes > (SIZE_T)-1 / src_height)
+    /* A snapshot also handles an overlapping blit within one surface. The linear
+     * filter reads one texel around the source rectangle, where there is one. */
+    D3DDDIBOX read = box;
+    if (linear) {
+        read.Left -= box.Left ? 1 : 0;
+        read.Top -= box.Top ? 1 : 0;
+        read.Right += box.Right < src->width ? 1 : 0;
+        read.Bottom += box.Bottom < src->height ? 1 : 0;
+    }
+    const UINT read_height = read.Bottom - read.Top;
+    const SIZE_T row_bytes = (SIZE_T)(read.Right - read.Left) * src->bytes_per_element;
+    if (row_bytes > (SIZE_T)-1 / read_height)
         return E_OUTOFMEMORY;
-    BYTE *snapshot = HeapAlloc(GetProcessHeap(), 0, row_bytes * src_height);
+    BYTE *snapshot = HeapAlloc(GetProcessHeap(), 0, row_bytes * read_height);
     if (!snapshot)
         return E_OUTOFMEMORY;
     BYTE *src_base, *dst_base;
@@ -1286,14 +1333,28 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         HeapFree(GetProcessHeap(), 0, snapshot);
         return status;
     }
-    for (UINT y = 0; y < src_height; ++y)
-        memcpy(snapshot + y * row_bytes, byte_at(src_base, src, box.Left, box.Top + y, 0),
+    for (UINT y = 0; y < read_height; ++y)
+        memcpy(snapshot + y * row_bytes, byte_at(src_base, src, read.Left, read.Top + y, 0),
                row_bytes);
     /* StretchRect on video surfaces takes the texel under each destination
      * pixel's centre. A stretch between system surfaces keeps its rule, the
      * texel under the pixel's top-left corner. */
     const UINT centre = video ? 1 : 0;
-    for (UINT y = 0; y < dst_height; ++y) {
+    for (UINT y = 0; linear && y < dst_height; ++y) {
+        UINT upper, lower, down;
+        linear_axis(y, box.Top, src_height, dst_height, src->height, &upper, &lower, &down);
+        for (UINT x = 0; x < dst_width; ++x) {
+            UINT left, right, across, texel[4];
+            linear_axis(x, box.Left, src_width, dst_width, src->width, &left, &right, &across);
+            const UINT at[4][2] = {{left, upper}, {right, upper}, {left, lower}, {right, lower}};
+            for (UINT i = 0; i < 4; ++i)
+                memcpy(&texel[i], snapshot + (size_t)(at[i][1] - read.Top) * row_bytes +
+                       (size_t)(at[i][0] - read.Left) * 4, 4);
+            const UINT blended = blend_texels(texel, across, down);
+            memcpy(byte_at(dst_base, target, dst.Left + x, dst.Top + y, 0), &blended, 4);
+        }
+    }
+    for (UINT y = 0; !linear && y < dst_height; ++y) {
         const UINT sy = (UINT)((2 * (UINT64)y + centre) * src_height / (2 * (UINT64)dst_height));
         for (UINT x = 0; x < dst_width; ++x) {
             const UINT sx = (UINT)((2 * (UINT64)x + centre) * src_width /

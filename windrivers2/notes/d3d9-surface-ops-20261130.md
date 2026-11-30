@@ -196,3 +196,30 @@ matched on our adapter with no difference (tolerance 1 for the five-bit
 formats, 0 for the others), as did the test's earlier cases. The same program
 passed on adapter 0. The limits are those of the earlier formats: one stage
 operation, point filtering, one size, no mip chain.
+
+## Linear StretchRect (card #113, first piece)
+
+`StretchRect` between video surfaces with `D3DTEXF_LINEAR`, A8R8G8B8 and
+X8R8G8B8, behind the same switch; the caps add the linear bits of
+`StretchRectFilterCaps`. It runs on the CPU like the point stretch, with weights
+in 256ths, and is as slow.
+
+**The edge rule is not a clamp to the source rectangle.** Each destination pixel
+centre is mapped into the rectangle and blends the four texels around it,
+including texels just outside the rectangle. Only beyond the surface's outermost
+texel centres is the edge texel taken. The first trial (5227) clamped to the
+rectangle; on adapter 0 of the same guest, 136 of 4096 pixels of the 3x
+magnification then differed by up to 15, and 52 of the 40-to-64 one by up to 4,
+the first of each at a corner of the stretched area. With the rule above
+(trial 5228) both adapters agree with the test within 2.
+
+A linear stretch between two system-memory surfaces, or of another texel format,
+is still refused.
+
+Run natively: signed trial 2026.11.29.5228 (main `3e9af7bf` and this change,
+switch on), slot c02. `test_d3d9_surface_ops` stretches 16x16 to 48x48 from an
+offscreen plain surface, 48x48 to 16x16 from a render target and 40x40 to 64x64
+from a texture level, in both formats, with a tolerance of 2 per channel. All
+passed on our adapter (largest difference 1) and on adapter 0 (largest 1), along
+with the test's other cases. Not tried: a stretch into an offscreen plain
+surface, and a source rectangle at the surface's own edge (offline only).

@@ -967,10 +967,12 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
             CHECK(result[y][x] == (copied ? source[y - 5][x - 10] : source[y][x]));
         }
 
-    /* A stretch with a linear filter stays refused. */
-    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = video.hResource,
+    /* A linear stretch between two system surfaces stays refused. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = from_handle, .hDstResource = to_handle,
         .SrcRect = {0, 0, 6, 3}, .DstRect = {20, 6, 22, 7}, .Flags = {.Linear = 1}};
     CHECK(funcs->pfnBlt(args->hDevice, &blt) == D3DERR_NOTAVAILABLE && video_locks == 4);
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 6, 3}, .DstRect = {20, 6, 22, 7}};
     /* A point stretch takes the texel under each destination pixel's centre:
      * of 6x3 into 2x1, texels (1, 1) and (4, 1). One allocation, one lock. */
     blt.Flags = (D3DDDI_BLTFLAGS){.Point = 1};
@@ -987,6 +989,41 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     for (UINT y = 0; y < 4; ++y)
         for (UINT x = 0; x < 4; ++x)
             CHECK(result[2 + y][40 + x] == source[1 + y / 2][30 + x / 2]);
+    /* A linear stretch maps pixel centres: two texels across four pixels are
+     * taken a quarter before the first, at a quarter and three quarters of the
+     * way, and a quarter past the second. The outer two blend with the texels
+     * beside the rectangle. Values by hand. Rows 0, 7 and 8 are not looked at
+     * below. */
+    UINT *const first_row = (UINT *)(UINT_PTR)target_backing;
+    UINT *const seventh = (UINT *)((BYTE *)first_row + 7 * 512);
+    UINT *const eighth = (UINT *)((BYTE *)first_row + 8 * 512);
+    seventh[39] = 0x00000000u;
+    seventh[40] = 0x00102030u;
+    seventh[41] = 0xff90a0b0u;
+    seventh[42] = 0xffffffffu;
+    first_row[54] = 0x11111111u;
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = video.hResource,
+        .SrcRect = {40, 7, 42, 8}, .DstRect = {50, 0, 54, 1}, .Flags = {.Linear = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 7 && video_unlocks == 7);
+    CHECK(first_row[50] == 0x000c1824u && first_row[51] == 0x40304050u &&
+          first_row[52] == 0xbf708090u && first_row[53] == 0xffacb8c4u &&
+          first_row[54] == 0x11111111u);
+    /* At the surface's edge there is nothing outside to blend with. */
+    seventh[0] = 0x00102030u;
+    seventh[1] = 0xff90a0b0u;
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = video.hResource,
+        .SrcRect = {0, 7, 2, 8}, .DstRect = {60, 0, 64, 1}, .Flags = {.Linear = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 8);
+    CHECK(first_row[60] == 0x00102030u && first_row[61] == 0x40304050u);
+    /* Halving 4x2 takes the mean of each 2x2 block, rounded to nearest. */
+    for (UINT x = 0; x < 4; ++x) {
+        seventh[40 + x] = 0x04040404u * (x + 1u);
+        eighth[40 + x] = 0x04040404u * (x + 1u) + 0x02020202u;
+    }
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = video.hResource,
+        .SrcRect = {40, 7, 44, 9}, .DstRect = {56, 0, 58, 1}, .Flags = {.Linear = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 9);
+    CHECK(first_row[56] == 0x07070707u && first_row[57] == 0x0f0f0f0fu);
     D3DDDIARG_COLORFILL fill = {.hResource = video.hResource, .DstRect = {1, 2, 5, 6},
         .Color = 0x7bde2468u};
     const unsigned before = renders;

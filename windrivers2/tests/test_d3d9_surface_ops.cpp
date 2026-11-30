@@ -47,24 +47,36 @@ static void paint(image &pixels, const RECT &rect, DWORD colour)
 }
 
 static void compare(const char *what, IDirect3DSurface9 *surface, const image &expected,
-                    DWORD mask, UINT size = extent)
+                    DWORD mask, UINT size = extent, UINT tolerance = 0)
 {
     D3DLOCKED_RECT lock = {};
     if (!call("  LockRect(read)", surface->LockRect(&lock, nullptr, D3DLOCK_READONLY))) return;
-    unsigned wrong = 0;
+    unsigned wrong = 0, largest = 0;
     for (UINT y = 0; y < size; ++y) {
         const DWORD *row = reinterpret_cast<const DWORD *>(
             static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
-        for (UINT x = 0; x < size; ++x)
-            if ((row[x] & mask) != (expected[y * size + x] & mask)) {
+        for (UINT x = 0; x < size; ++x) {
+            const DWORD got = row[x] & mask, want = expected[y * size + x] & mask;
+            UINT difference = 0;
+            for (UINT shift = 0; shift < 32; shift += 8) {
+                const int d = static_cast<int>((got >> shift) & 255u) -
+                    static_cast<int>((want >> shift) & 255u);
+                if (static_cast<UINT>(d < 0 ? -d : d) > difference)
+                    difference = static_cast<UINT>(d < 0 ? -d : d);
+            }
+            if (difference > largest) largest = difference;
+            if (difference > tolerance) {
                 if (!wrong)
                     printf("  first wrong x=%u y=%u got=%08lx want=%08lx\n", x, y, row[x],
                            expected[y * size + x]);
                 ++wrong;
             }
+        }
     }
     call("  UnlockRect", surface->UnlockRect());
-    printf("check %s wrong=%u of %u\n", what, wrong, size * size);
+    printf("check %s wrong=%u of %u", what, wrong, size * size);
+    if (tolerance) printf(" tolerance=%u largest=%u", tolerance, largest);
+    printf("\n");
     if (wrong) ++failures;
 }
 
@@ -304,6 +316,61 @@ static void run_mips(IDirect3DDevice9 *device, D3DFORMAT format, const char *nam
     system->Release();
 }
 
+// The same with the linear filter: each pixel centre is mapped into the source
+// rectangle and blends the four texels around it, texels just outside the
+// rectangle included, as adapter 0 does; the edge texel is taken only beyond the
+// surface's outermost texel centres. Implementations weigh with different
+// precision, so each channel may differ by 2.
+static void stretch_linear(IDirect3DDevice9 *device, const char *what,
+                           IDirect3DSurface9 *from, const RECT &source,
+                           IDirect3DSurface9 *target, const RECT &area,
+                           IDirect3DSurface9 *readback, DWORD mask)
+{
+    const DWORD background = 0xff336699u;
+    const RECT all = {0, 0, extent, extent};
+    image expected(extent * extent);
+    paint(expected, all, background);
+    const image texels = pattern();
+    const int from_width = source.right - source.left, from_height = source.bottom - source.top;
+    const UINT width = area.right - area.left, height = area.bottom - area.top;
+    const auto place = [](UINT i, int origin, int size, UINT to, int &first, int &second,
+                          double &weight) {
+        const int limit = static_cast<int>(extent);
+        double at = origin + (i + 0.5) * size / to - 0.5;
+        at = at < 0 ? 0 : at > limit - 1 ? limit - 1 : at;
+        first = static_cast<int>(at);
+        second = first + 1 < limit ? first + 1 : first;
+        weight = at - first;
+    };
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            int left, right, upper, lower;
+            double across, down;
+            place(x, source.left, from_width, width, left, right, across);
+            place(y, source.top, from_height, height, upper, lower, down);
+            const auto at = [&](int u, int v) { return texels[v * extent + u]; };
+            DWORD out = 0;
+            for (UINT shift = 0; shift < 32; shift += 8) {
+                const auto channel = [&](DWORD t) {
+                    return static_cast<double>((t >> shift) & 255u);
+                };
+                const double value =
+                    (channel(at(left, upper)) * (1 - across) +
+                     channel(at(right, upper)) * across) * (1 - down) +
+                    (channel(at(left, lower)) * (1 - across) +
+                     channel(at(right, lower)) * across) * down;
+                out |= static_cast<DWORD>(value + 0.5) << shift;
+            }
+            expected[(area.top + y) * extent + area.left + x] = out;
+        }
+    char label[64];
+    snprintf(label, sizeof(label), "StretchRect(%s, linear)", what);
+    if (call("ColorFill(render target)", device->ColorFill(target, nullptr, background)) &&
+        call(label, device->StretchRect(from, &source, target, &area, D3DTEXF_LINEAR)) &&
+        call("GetRenderTargetData", device->GetRenderTargetData(target, readback)))
+        compare(label, readback, expected, mask, extent, 2);
+}
+
 // StretchRect with a point filter into part of a render target: each pixel takes
 // the source texel under its centre, and the pixels around keep their colour.
 // None of the three ratios puts a centre on a texel edge.
@@ -379,6 +446,11 @@ static void run_stretch(IDirect3DDevice9 *device, D3DFORMAT format, const char *
     stretch(device, "render target, 48 to 16", other, wide, target, narrow, readback, mask);
     const RECT middle = {10, 12, 50, 52}, whole = {0, 0, extent, extent};
     stretch(device, "texture, 40 to 64", level, middle, target, whole, readback, mask);
+    stretch_linear(device, "offscreen plain, 16 to 48", plain, small, target, large, readback,
+                   mask);
+    stretch_linear(device, "render target, 48 to 16", other, wide, target, narrow, readback,
+                   mask);
+    stretch_linear(device, "texture, 40 to 64", level, middle, target, whole, readback, mask);
     level->Release();
     video->Release();
     system->Release();
