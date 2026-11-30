@@ -274,3 +274,19 @@ Card #9 measured and removed no wait; card #73's first step is the section above
 This card (#9) covers the measurement and its tools. Removing the upload waits, with the measurement after,
 is card #73; DWM's copies between its flip buffers are card #72. The shell
 figures come from `002816a5` plus these records, before later changes to main.
+
+## sRGB and typeless RGBA8 and BGRA8 already take the ring (card #132, 2026-11-30)
+
+The follow-up cards listed sRGB among the formats that still lock. For RGBA8 and
+BGRA8 it does not: creation stores their sRGB and typeless forms as UNORM of the
+same channel order (`osvgpu_rgba8_storage_format`), and the ring goes by that
+storage format. `test_umd_upload_ring` now checks the four formats, with their
+bytes unchanged and no lock, and that the ring refuses BGRX8, so that one still
+locks. Offline only.
+
+Of what those cards listed, these still lock: mip chains and arrays; every format
+other than RGBA8 and BGRA8 and their sRGB and typeless forms (BGRX8, one-byte
+and block-compressed among them); shared textures, created or opened (#153), and
+presentable ones; `GenerateMips`.
+`ResourceIsStagingBusy` is unchanged too: it reports pending references itself
+and otherwise asks with a `DonotWait` lock, so it does not wait.

@@ -10,6 +10,8 @@ struct upload_copy {
 static struct upload_copy upload_copies[32];
 static UINT upload_copy_count;
 static osvgpu_umd_device *upload_device;
+/* The format each ring surface was allocated with, by handle - 700. */
+static UINT upload_surface_format[64];
 
 static HRESULT APIENTRY allocate_upload(HANDLE device, D3DDDICB_ALLOCATE *allocate)
 {
@@ -23,6 +25,8 @@ static HRESULT APIENTRY allocate_upload(HANDLE device, D3DDDICB_ALLOCATE *alloca
         desc->user_address == (ULONG_PTR)info->pSystemMem);
     if (FAILED(discard_internal_result)) return discard_internal_result;
     info->hAllocation = 700 + discard_internal_allocs++;
+    assert(info->hAllocation - 700 < ARRAYSIZE(upload_surface_format));
+    upload_surface_format[info->hAllocation - 700] = desc->format;
     struct discard_backing *backing = discard_slot(info->hAllocation);
     assert(!backing->live);
     *backing = (struct discard_backing){.memory = (void *)info->pSystemMem, .live = TRUE};
@@ -323,6 +327,41 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
         discard_gpu_run(discard_submitted);
     }
     device->adapter->adapter_info.features3 = saved_features3;
+
+    /* sRGB and typeless RGBA8 and BGRA8 textures (card #132). Creation stores
+     * each as UNORM of the same channel order (osvgpu_rgba8_storage_format),
+     * and the ring goes by that storage format: their texels go as they are,
+     * through the surfaces of that order, with no lock. */
+    static const struct { UINT format, storage; } same_bytes[] = {
+        {OSVGPU_DXGI_FORMAT_RGBA8_SRGB, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {OSVGPU_DXGI_FORMAT_RGBA8_TYPELESS, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {OSVGPU_DXGI_FORMAT_BGRA8_SRGB, OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM},
+        {OSVGPU_DXGI_FORMAT_BGRA8_TYPELESS, OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM},
+    };
+    const UINT locks_before_formats = discard_locks;
+    for (UINT i = 0; i < ARRAYSIZE(same_bytes); ++i) {
+        assert(osvgpu_rgba8_storage_format(same_bytes[i].format) ==
+               same_bytes[i].storage);
+        texture.format = (DXGI_FORMAT)same_bytes[i].format;
+        texture.desc.format = same_bytes[i].storage;
+        upload_copy_count = 0;
+        const UINT first = 0xf00000u + (i << 16);
+        upload_fill(texels, 8, 8, first);
+        update(handle, target, 0, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == 1 && discard_locks == locks_before_formats);
+        upload_expect(&upload_copies[0], 602, 1, 1, 8, 8, first);
+        assert(upload_surface_format[upload_copies[0].source - 700] ==
+               same_bytes[i].storage);
+        discard_gpu_run(discard_submitted);
+    }
+    /* BGRX8 is not one of them: its storage format stays BGRX, which the ring
+     * refuses, as the miniport's copy takes it as a Present source only. */
+    assert(osvgpu_upload_eligible(device, &texture, 1, 1, 8, 8));
+    texture.desc.format = osvgpu_rgba8_storage_format(DXGI_FORMAT_B8G8R8X8_UNORM);
+    assert(!osvgpu_upload_eligible(device, &texture, 1, 1, 8, 8));
+    texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
 
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);
