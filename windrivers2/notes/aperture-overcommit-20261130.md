@@ -203,3 +203,28 @@ replay checks that `SubmitCommand` queues the buffer's number. Not run by any te
 table, the registry writes of the two counters from a real kernel, and the wait against a real completion timer
 (the replay's sleep retires the packet itself, so that the completion timer and DxgKrnl's notification make
 progress while a paging callback sleeps is assumed, not shown).
+
+## Step 1 on a guest, no memory pressure (card #219, 2026-11-30)
+
+#201's own commit, `90f993a3` (clean tree, recorded by the trial script before the build), default switches, signed
+trial 2026.11.30.6127, slot c01, round r0009, one cold boot after the install. A live `journalctl -k -f` watch for
+`NVRM: Xid` ran on the host from before the guest started, under #201's stop rule; nothing stopped the run. The only
+workload besides the desktop was `test_d3d11_byte_targets`: `PASS checks=220 failures=0`.
+
+| Read (seconds after boot) | `VaDrainWaitCountTrace` | `VaDrainGaveUpCountTrace` | `VaFreeWhileQueuedCountTrace` | `WddmAsyncTerminalTimeoutTrace`, `VaHistoryTrace` |
+| --- | --- | --- | --- | --- |
+| first, before clearing (25) | absent | absent | 14 | absent |
+| after clearing all of them (28) | absent | absent | 15 | absent |
+| after the test (59) | absent | absent | 15 | absent |
+
+- **No wait episode and no give-up was recorded** up to 59 s after boot, although the driver counted 15 free requests
+  made with packets queued (#209's counter). That count is kept in the driver and written when it changes, so it came
+  back after the clear; it did not change during the test. Which condition spared the wait in those requests was not
+  recorded.
+- Step 1's pass conditions held: Code 0 before and after the test, the desktop on both screenshots, no recorded head
+  timeout, no minidump, no bugcheck 1001, no display or TDR event, and no `NVRM: Xid` in the host's journal for the
+  run (27 kernel lines; the same search over 16:25 to 16:26 finds that day's Xid 31). The guest then shut down
+  cleanly. Values were not read after the last read, so frees during the shutdown are not covered.
+
+**Not shown:** the wait has not been seen to run on a guest, and nothing here shows that it prevents a fault. This was
+no pressure step. The memory-pressure ban stands until the coordinator lifts it.
