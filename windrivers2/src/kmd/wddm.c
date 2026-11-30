@@ -5182,6 +5182,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;
         if (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
+#if OSVGPU_INTERNAL_D3D9_HAL
+        info->features3 |= OSVGPU_UMD_FEATURE3_COUNTED_DRAW;
+#endif
 #if OSVGPU_TIMESTAMP_PACKET_ENABLED
         info->features3 |= OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
 #endif
@@ -11288,6 +11291,91 @@ static NTSTATUS osvgpu_wddm_render_timestamp(HANDLE context_handle,
 }
 #endif
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* A Direct3D 9 occlusion query's draw. The draw behind the header goes through
+ * its ordinary path, which writes into the DMA buffer past the counter's first
+ * methods and within what is left for them at the end. */
+static NTSTATUS osvgpu_wddm_render_counted_draw(HANDLE context_handle,
+    INOUT_PDXGKARG_RENDER args)
+{
+    C_ASSERT((OSVGPU_C997_BACKED_DRAW_MAX_DWORDS + OSVGPU_C997_SAMPLE_DWORDS) *
+        sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
+    struct {
+        struct osvgpu_wddm_counted_draw counted;
+        uint32_t draw[4]; /* the draw's magic, version, size and operation */
+    } packet;
+    uint32_t begin[OSVGPU_C997_SAMPLE_BEGIN_DWORDS], end[OSVGPU_C997_SAMPLE_END_DWORDS];
+    if (!args || !args->pCommand || args->CommandLength < sizeof(packet) ||
+        !args->pAllocationList || args->AllocationListSize < 2 ||
+        !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
+        args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
+        args->MultipassOffset)
+        return STATUS_INVALID_PARAMETER;
+    __try {
+        RtlCopyMemory(&packet, args->pCommand, sizeof(packet));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* The draw path reads the draw again and refuses a changed operation. */
+    const ULONG operation = packet.draw[3];
+    if (packet.counted.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        packet.counted.version != OSVGPU_WDDM_COMMAND_VERSION ||
+        packet.counted.size != args->CommandLength ||
+        packet.counted.operation != OSVGPU_WDDM_COMMAND_COUNTED_DRAW ||
+        packet.counted.reserved ||
+        packet.counted.report_offset % sizeof(struct osvgpu_sample_report) ||
+        (operation != OSVGPU_WDDM_COMMAND_DRAW &&
+         operation != OSVGPU_WDDM_COMMAND_TEXTURED_DRAW))
+        return STATUS_INVALID_PARAMETER;
+    const UINT draw_allocations = args->AllocationListSize - 1u;
+    const DXGK_ALLOCATIONLIST *ref = &args->pAllocationList[draw_allocations];
+    const osvgpu_wddm_allocation *report = ref->hDeviceSpecificAllocation;
+    if (!ref->WriteOperation || !report ||
+        report->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        report->is_primary || report->is_standard || !report->backing_mdl ||
+        report->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        MmGetMdlByteCount(report->backing_mdl) != report->desc.allocation_bytes ||
+        report->desc.width > report->desc.allocation_bytes ||
+        report->desc.width < sizeof(struct osvgpu_sample_report) ||
+        packet.counted.report_offset >
+            report->desc.width - sizeof(struct osvgpu_sample_report) ||
+        !report->gpu_virtual_address ||
+        report->gpu_virtual_address >
+            OSVGPU_GPFIFO_GPU_VA_LIMIT - report->desc.allocation_bytes ||
+        osvgpu_encode_c997_sample_count(
+            report->gpu_virtual_address + packet.counted.report_offset,
+            begin, end) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
+    /* The draw must not name the report: it could overwrite its own count. */
+    for (UINT i = 0; i < draw_allocations; ++i)
+        if (args->pAllocationList[i].hDeviceSpecificAllocation == report)
+            return STATUS_INVALID_PARAMETER;
+    const UINT capacity = min(args->DmaSize, OSVGPU_GRAPHICS_SEMA_CPU_OFF);
+    if (capacity < sizeof(begin) + sizeof(end))
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    DXGKARG_RENDER draw = *args;
+    draw.pCommand = (const UCHAR *)args->pCommand + sizeof(packet.counted);
+    draw.CommandLength -= sizeof(packet.counted);
+    draw.AllocationListSize = draw_allocations;
+    draw.pDmaBuffer = (PUCHAR)args->pDmaBuffer + sizeof(begin);
+    draw.DmaSize = capacity - (UINT)(sizeof(begin) + sizeof(end));
+    const NTSTATUS status = operation == OSVGPU_WDDM_COMMAND_DRAW ?
+        osvgpu_wddm_render_draw(context_handle, &draw, operation) :
+        osvgpu_wddm_render_textured_draw(context_handle, &draw, operation);
+    if (!NT_SUCCESS(status))
+        return status;
+    /* The draw path advanced its pointer past its methods and filled the
+     * record; SubmitCommand takes the whole range, counter included. */
+    osvgpu_wddm_dma_private *dma = args->pDmaBufferPrivateData;
+    RtlCopyMemory(args->pDmaBuffer, begin, sizeof(begin));
+    RtlCopyMemory(draw.pDmaBuffer, end, sizeof(end));
+    dma->dma_buffer = args->pDmaBuffer;
+    dma->dma_bytes += (ULONG)(sizeof(begin) + sizeof(end));
+    args->pDmaBuffer = (PUCHAR)draw.pDmaBuffer + sizeof(end);
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_render_rect_fill(HANDLE context_handle,
     INOUT_PDXGKARG_RENDER args)
 {
@@ -11781,6 +11869,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
 #if OSVGPU_TIMESTAMP_PACKET_ENABLED
     if (header[3] == OSVGPU_WDDM_COMMAND_TIMESTAMP)
         return osvgpu_wddm_render_timestamp(context_handle, args);
+#endif
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (header[3] == OSVGPU_WDDM_COMMAND_COUNTED_DRAW)
+        return osvgpu_wddm_render_counted_draw(context_handle, args);
 #endif
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
     if (osvgpu_spirv_packet_size(header[3]) ||

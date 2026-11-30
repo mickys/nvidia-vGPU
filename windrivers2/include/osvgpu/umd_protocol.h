@@ -395,6 +395,9 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
  * build with the D3D9 switch or with the Vulkan timestamp trial. Bit 0x01000000
  * is LINEAR_COLOR_COPY on main, so this takes the free bit 0x00010000. */
 #define OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET 0x00010000u
+/* In features3. The miniport accepts OSVGPU_WDDM_COMMAND_COUNTED_DRAW, the
+ * draw of a Direct3D 9 occlusion query: set in a build with the D3D9 switch. */
+#define OSVGPU_UMD_FEATURE3_COUNTED_DRAW 0x02000000u
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
 #endif

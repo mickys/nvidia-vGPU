@@ -28,6 +28,31 @@ struct osvgpu_stencil_state {
  * report semaphore release of `marker` with the GPU time to report_va. */
 int osvgpu_encode_c997_timestamp(uint64_t report_va, uint32_t marker,
     uint32_t *push, size_t capacity, size_t *words);
+/* The draw of a Direct3D 9 occlusion query: this header, then the unchanged
+ * OSVGPU_WDDM_COMMAND_DRAW or _TEXTURED_DRAW packet. The allocation list is the
+ * draw's with one more entry at the end, a writable buffer. The miniport zeroes
+ * the samples-passed counter before the draw and writes it afterwards to the 16
+ * bytes at report_offset, in the same push buffer: every process's draws share
+ * one graphics channel, so a counter left running between packets would count
+ * their pixels too. */
+#define OSVGPU_WDDM_COMMAND_COUNTED_DRAW 50u
+struct osvgpu_wddm_counted_draw {
+    uint32_t magic, version, size, operation; /* size: header and draw packet */
+    uint32_t report_offset; /* in the last allocation, a multiple of 16 */
+    uint32_t reserved;      /* zero */
+};
+/* What the GPU writes there: the samples that passed, then its timer. */
+struct osvgpu_sample_report {
+    uint64_t samples, nanoseconds;
+};
+#define OSVGPU_C997_SAMPLE_BEGIN_DWORDS 4u
+#define OSVGPU_C997_SAMPLE_END_DWORDS 7u
+#define OSVGPU_C997_SAMPLE_DWORDS \
+    (OSVGPU_C997_SAMPLE_BEGIN_DWORDS + OSVGPU_C997_SAMPLE_END_DWORDS)
+/* The methods that go before and after the draw's own. */
+int osvgpu_encode_c997_sample_count(uint64_t report_va,
+    uint32_t begin[OSVGPU_C997_SAMPLE_BEGIN_DWORDS],
+    uint32_t end[OSVGPU_C997_SAMPLE_END_DWORDS]);
 int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *,
     uint32_t *push, size_t capacity, size_t *written);
 /* Single-sample depth targets with one GOB per block. */

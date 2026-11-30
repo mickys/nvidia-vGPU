@@ -386,6 +386,39 @@ int osvgpu_encode_c997_timestamp(uint64_t report_va, uint32_t marker,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_c997_sample_count(uint64_t report_va,
+    uint32_t begin[OSVGPU_C997_SAMPLE_BEGIN_DWORDS],
+    uint32_t end[OSVGPU_C997_SAMPLE_END_DWORDS])
+{
+    if (!begin || !end || !report_va ||
+        report_va % sizeof(struct osvgpu_sample_report) ||
+        report_va > OSVGPU_GPFIFO_GPU_VA_LIMIT - sizeof(struct osvgpu_sample_report))
+        return OSVGPU_ERR_ARGUMENT;
+    /* Immediate-data methods: with the longest batched draw (900 words) the
+     * whole push buffer still fits below the channel's semaphores. */
+    const uint32_t before[] = {
+        0x20010000u, 0xc997u, /* SET_OBJECT */
+        0x8001054cu,          /* CLEAR_REPORT_VALUE: ZPASS_PIXEL_CNT */
+        0x80010545u,          /* SET_ZPASS_PIXEL_COUNT: enable */
+    };
+    const uint32_t after[] = {
+        0x80000044u,          /* WAIT_FOR_IDLE */
+        /* SET_REPORT_SEMAPHORE_A..D: address, no payload, then REPORT_ONLY of
+         * ZPASS_PIXEL_CNT64 at pipeline location ALL, four words. */
+        0x200406c0u, (uint32_t)(report_va >> 32), (uint32_t)report_va, 0,
+        (0x15u << 23) | (0xfu << 12) | 2u,
+        0x80000545u,          /* SET_ZPASS_PIXEL_COUNT: disable */
+    };
+    _Static_assert(sizeof(before) / sizeof(before[0]) == OSVGPU_C997_SAMPLE_BEGIN_DWORDS &&
+        sizeof(after) / sizeof(after[0]) == OSVGPU_C997_SAMPLE_END_DWORDS,
+        "sample count method count");
+    for (size_t i = 0; i < OSVGPU_C997_SAMPLE_BEGIN_DWORDS; ++i)
+        begin[i] = before[i];
+    for (size_t i = 0; i < OSVGPU_C997_SAMPLE_END_DWORDS; ++i)
+        end[i] = after[i];
+    return OSVGPU_OK;
+}
+
 static int encode_stencil_state(const struct osvgpu_stencil_state *state,
     const struct osvgpu_spirv_stencil_face *back_values,
     uint32_t *push, size_t capacity, size_t *written)

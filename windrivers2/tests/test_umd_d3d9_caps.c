@@ -190,7 +190,32 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
           all[1] == D3DDDIQUERYTYPE_TIMESTAMP &&
           all[2] == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT &&
           all[3] == D3DDDIQUERYTYPE_TIMESTAMPFREQ && all[4] == (D3DDDIQUERYTYPE)0x5a5a);
+    /* With a miniport that counts a draw's samples, the occlusion query,
+     * with or without GPU times. */
+    ((osvgpu_umd_adapter_info *)adapter)->features3 |= OSVGPU_UMD_FEATURE3_COUNTED_DRAW;
+    queries.Type = D3DDDICAPS_GETD3DQUERYCOUNT;
+    queries.pData = &query_count;
+    queries.DataSize = sizeof(query_count);
+    CHECK(get_caps(adapter, &queries) == S_OK && query_count == 5);
+    D3DDDIQUERYTYPE five[6] = {0, 0, 0, 0, 0, (D3DDDIQUERYTYPE)0x5a5a};
+    queries.Type = D3DDDICAPS_GETD3DQUERYDATA;
+    queries.pData = five;
+    queries.DataSize = 5 * sizeof(five[0]) - 1;
+    CHECK(get_caps(adapter, &queries) == E_INVALIDARG);
+    queries.DataSize = sizeof(five);
+    CHECK(get_caps(adapter, &queries) == S_OK && five[3] == D3DDDIQUERYTYPE_TIMESTAMPFREQ &&
+          five[4] == D3DDDIQUERYTYPE_OCCLUSION && five[5] == (D3DDDIQUERYTYPE)0x5a5a);
     ((osvgpu_umd_adapter_info *)adapter)->features3 &= ~OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
+    queries.Type = D3DDDICAPS_GETD3DQUERYCOUNT;
+    queries.pData = &query_count;
+    queries.DataSize = sizeof(query_count);
+    CHECK(get_caps(adapter, &queries) == S_OK && query_count == 2);
+    queries.Type = D3DDDICAPS_GETD3DQUERYDATA;
+    queries.pData = query_types;
+    queries.DataSize = sizeof(query_types);
+    CHECK(get_caps(adapter, &queries) == S_OK && query_types[0] == D3DDDIQUERYTYPE_EVENT &&
+          query_types[1] == D3DDDIQUERYTYPE_OCCLUSION);
+    ((osvgpu_umd_adapter_info *)adapter)->features3 &= ~OSVGPU_UMD_FEATURE3_COUNTED_DRAW;
 #else
     /* The runtime asks and accepts a refusal. */
     caps.Type = D3DDDICAPS_GETD3DQUERYCOUNT;

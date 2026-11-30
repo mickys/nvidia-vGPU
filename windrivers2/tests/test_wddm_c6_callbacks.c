@@ -1268,6 +1268,199 @@ static void geometry_draw(void)
     CHECK(allocations == frees);
 }
 
+/* OSVGPU_WDDM_COMMAND_COUNTED_DRAW: an occlusion query's draw. The miniport
+ * must send the draw's own methods unchanged, with the counter's around them. */
+static void counted_setup(UINT i, ULONGLONG va, ULONG bytes, ULONG flags, ULONG width,
+    ULONG height, ULONG pitch, ULONG format, BOOLEAN write)
+{
+    memset(&backing[i], 0, sizeof(backing[i]));
+    backing[i].magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    backing[i].backing_mdl = &mdls[i];
+    backing[i].gpu_virtual_address = va;
+    backing[i].desc.allocation_bytes = mdls[i].ByteCount = bytes;
+    backing[i].desc.flags = flags;
+    backing[i].desc.width = width;
+    backing[i].desc.height = height;
+    backing[i].desc.pitch = pitch;
+    backing[i].desc.format = format;
+    refs[i].hDeviceSpecificAllocation = &backing[i];
+    refs[i].WriteOperation = write;
+    views[i] = (struct osvgpu_draw_allocation){va, bytes, flags, width, height, pitch, format};
+}
+
+static void counted_draw(void)
+{
+    struct {
+        struct osvgpu_wddm_counted_draw header;
+        struct osvgpu_wddm_draw draw;
+    } packet = {
+        .header = {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
+                   sizeof(packet), OSVGPU_WDDM_COMMAND_COUNTED_DRAW, 48, 0},
+        .draw = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(packet.draw), .operation = OSVGPU_WDDM_COMMAND_DRAW,
+            .width = 32, .height = 16, .pitch = 128, .format = 28,
+            .vs = 1, .ps = 2, .vs_bytes = 80, .ps_bytes = 112, .vs_gprs = 8, .ps_gprs = 8,
+            .topology = 4, .count = 3, .instances = 1, .blend = {.write_mask = 15},
+            .viewport_scale = {0x41800000, 0xc1000000, 0x3f800000},
+            .viewport_offset = {0x41800000, 0x41000000}, .depth_max = 0x3f800000,
+            .buffer_count = 1, .attribute_count = 1,
+            .buffers = {{3, 0, 16, 0}}, .attributes = {{0, 0, 0, 2, 0, 0}},
+        },
+    };
+    for (UINT i = 0; i < 4; ++i)
+        counted_setup(i, 0x130010000ULL + i * 4096, 4096, i ? OSVGPU_UMD_RESOURCE_BUFFER : 0,
+            i ? 384 : 32, i ? 1 : 16, i ? 384 : 128, i ? 0 : 28, i == 0);
+    counted_setup(4, 0x130028000ULL, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 4096, 1, 4096, 0, TRUE);
+    osvgpu_wddm_allocation *report = &backing[4];
+    struct test_submission *p = &packets[1];
+    DXGKARG_RENDER args = {
+        .pCommand = &packet, .CommandLength = sizeof(packet),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = refs, .AllocationListSize = 5,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+#if !OSVGPU_INTERNAL_D3D9_HAL
+    (void)report;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    printf("COUNTED_DRAW_DISABLED=PASS\n");
+#else
+    size_t draw_words;
+    CHECK(!osvgpu_encode_c997_draw(&packet.draw, views, 4, p->expected,
+        RTL_NUMBER_OF(p->expected), &draw_words));
+    const size_t total = draw_words + OSVGPU_C997_SAMPLE_DWORDS;
+    /* Header, then the draw's operation and the lengths. */
+    packet.header.reserved = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.header.reserved = 0;
+    packet.header.version++;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.header.version--;
+    packet.header.size--;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.header.size++;
+    packet.draw.operation = OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.draw.operation = OSVGPU_WDDM_COMMAND_COUNTED_DRAW; /* no nesting */
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.draw.operation = OSVGPU_WDDM_COMMAND_DRAW;
+    packet.draw.size--; /* the draw path's own check */
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.draw.size++;
+    args.CommandLength = sizeof(packet.header) + 8;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    args.CommandLength = sizeof(packet);
+    args.AllocationListSize = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    args.AllocationListSize = 5;
+    args.MultipassOffset = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    args.MultipassOffset = 0;
+    /* The report. */
+    packet.header.report_offset = 8;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.header.report_offset = 4096;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.header.report_offset = 0xfffffff0u;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.header.report_offset = 48;
+    refs[4].WriteOperation = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    refs[4].WriteOperation = 1;
+    report->is_primary = TRUE;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->is_primary = FALSE;
+    report->is_standard = TRUE;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->is_standard = FALSE;
+    report->desc.flags = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    report->desc.width = 8192; /* past the allocation */
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->desc.width = 4096;
+    mdls[4].ByteCount = 2048;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    mdls[4].ByteCount = 4096;
+    report->gpu_virtual_address += 8;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    report->gpu_virtual_address -= 8;
+    refs[3].hDeviceSpecificAllocation = report;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    refs[3].hDeviceSpecificAllocation = &backing[3];
+    /* One byte short of the draw and the counter around it. */
+    args.DmaSize = (UINT)total * 4 - 1;
+    check_render_failure(&args, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    args.DmaSize = OSVGPU_C997_SAMPLE_DWORDS * 4 - 1;
+    check_render_failure(&args, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    args.DmaSize = (UINT)total * 4;
+
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    memset(&p->private, 0, sizeof(p->private));
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    const uint32_t begin[] = {0x20010000u, 0xc997u, 0x8001054cu, 0x80010545u};
+    const uint32_t end[] = {0x80000044u, 0x200406c0u, 0x1u, 0x30028030u, 0,
+        0x0a80f002u, 0x80000545u};
+    CHECK(p->private.magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC &&
+        p->private.size == sizeof(p->private) && p->private.dma_buffer == p->dma &&
+        p->private.dma_bytes == total * 4 && !p->private.has_textures && !p->private.reserved);
+    CHECK(!memcmp(p->dma, begin, sizeof(begin)));
+    CHECK(!memcmp(p->dma + 4, p->expected, draw_words * 4));
+    CHECK(!memcmp(p->dma + 4 + draw_words, end, sizeof(end)) && p->dma[total] == 0xa5a5a5a5);
+    CHECK(args.pDmaBuffer == p->dma + total && args.pCommand == &packet &&
+        args.CommandLength == sizeof(packet) && args.AllocationListSize == 5 &&
+        !args.MultipassOffset && !memcmp(sites, sentinel, sizeof(sites)));
+    printf("counted draw: %zu DMA bytes, the draw's %zu unchanged inside\n",
+        total * 4, draw_words * 4);
+
+    /* The layout of a depth-tested Direct3D 9 draw: a tiled colour target,
+     * the depth buffer, and the linear target the miniport copies back to,
+     * which stays the draw's last allocation. */
+    struct osvgpu_mip_layout colour;
+    struct osvgpu_mip_level depth_level;
+    CHECK(!osvgpu_color_mip_layout_make(28, 64, 16, 1, &colour));
+    CHECK(!osvgpu_depth_layout_make(OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, 64, 16, &depth_level));
+    const ULONG tiled_bytes = (colour.bytes + 4095u) & ~4095u;
+    const ULONG depth_bytes = (depth_level.bytes + 4095u) & ~4095u;
+    counted_setup(0, 0x130100000ULL, tiled_bytes,
+        OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+        colour.levels[0].width, colour.levels[0].height, colour.levels[0].row_bytes, 28, TRUE);
+    counted_setup(4, 0x130140000ULL, depth_bytes, OSVGPU_UMD_RESOURCE_DEPTH, 64, 16,
+        depth_level.row_bytes, OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, TRUE);
+    counted_setup(5, 0x130180000ULL, 4096, 0, 64, 16, 256, 28, TRUE);
+    counted_setup(6, 0x130028000ULL, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 4096, 1, 4096, 0, TRUE);
+    packet.draw.width = 64;
+    packet.draw.pitch = colour.levels[0].row_bytes;
+    packet.draw.depth_control = 5u | (4u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT);
+    packet.draw.viewport_scale[0] = 0x42000000; /* 32 */
+    packet.draw.viewport_offset[0] = 0x42000000;
+    struct osvgpu_wddm_draw plain = packet.draw;
+    packet.draw.flags = OSVGPU_DRAW_BATCHED_BACKING;
+    args.pDmaBuffer = p->dma;
+    args.DmaSize = sizeof(p->dma);
+    args.AllocationListSize = 7;
+    CHECK(!osvgpu_encode_c997_draw(&plain, views, 5, p->expected,
+        RTL_NUMBER_OF(p->expected), &draw_words));
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    const size_t batched_words = p->private.dma_bytes / 4;
+    CHECK(batched_words > draw_words + OSVGPU_C997_SAMPLE_DWORDS &&
+        batched_words * 4 <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
+    CHECK(!memcmp(p->dma, begin, sizeof(begin)) &&
+        !memcmp(p->dma + batched_words - 7, end, sizeof(end)) &&
+        p->dma[batched_words] == 0xa5a5a5a5 && p->private.dma_buffer == p->dma &&
+        args.pDmaBuffer == p->dma + batched_words);
+    BOOLEAN found = FALSE;
+    for (size_t i = 4; i + draw_words <= batched_words - 7 && !found; ++i)
+        found = !memcmp(p->dma + i, p->expected, draw_words * 4);
+    CHECK(found);
+    printf("counted batched draw: %zu DMA bytes\n", batched_words * 4);
+    printf("COUNTED_DRAW_RENDER=PASS\n");
+#endif
+    CHECK(allocations == frees);
+}
+
 static void spirv_draw(void)
 {
     struct osvgpu_wddm_spirv_draw packet = {
@@ -3278,6 +3471,7 @@ void mainCRTStartup(void)
     geometry_draw();
     spirv_draw();
     timestamp_packet();
+    counted_draw();
     rectangle_fill();
     color_copy_primaries();
     vulkan_buffer_copy();
@@ -3325,6 +3519,8 @@ void mainCRTStartup(void)
     /* The GPU time packet bit is set in a build with the D3D9 switch too. */
     CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large |
                              OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
+                             (OSVGPU_INTERNAL_D3D9_HAL ?
+                              OSVGPU_UMD_FEATURE3_COUNTED_DRAW : 0u) |
                              (OSVGPU_TIMESTAMP_PACKET_ENABLED ?
                               OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET : 0u)));
     /* Both forms of the record, through the same query. The buffer is larger

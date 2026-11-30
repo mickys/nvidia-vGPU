@@ -144,9 +144,47 @@ The host logged no new Xid and the guest no bugcheck or display reset. So the
 - The time between the first two stamps (64 clears) was 0.327, 0.108, 4.177 and
   0.032 s. The 4.18 s round was not examined; nothing logged a reset.
 
+## Occlusion queries (card #135, 2026-11-30)
+
+Every process's draws go through one graphics channel, so a samples-passed
+counter enabled at `Begin` and read at `End` would also count other processes'
+pixels, the desktop compositor's among them. The counter therefore covers one
+draw at a time, inside that draw's own push buffer.
+
+- While any occlusion query is between `Begin` and `End`, each draw goes behind
+  an `OSVGPU_WDDM_COMMAND_COUNTED_DRAW` (50) header, with one more, writable,
+  allocation at the end of its list: a ring of 4096 reports of 16 bytes. The
+  header names the report. The `COPY_COLOR` that fills a depth-tested draw's
+  tiled target stays an ordinary packet.
+- The miniport sends the ordinary draw packet (`DRAW` or `TEXTURED_DRAW` only)
+  through its usual path and puts the counter around the methods that path
+  writes: zero and enable before them; after them wait for idle, write
+  `ZPASS_PIXEL_CNT64` to the report, disable. These are 11 words, with
+  one-word immediate methods where the value fits, so that the longest batched
+  draw (900 words) still fits the 912 below the channel's semaphores.
+- The driver numbers the counted draws. A query remembers the numbers between
+  its `Begin` and `End`, so queries may overlap. `GetData`, once the context has
+  passed the query's `End`, adds those reports. When all 4096 reports are taken,
+  the next counted draw first waits for the context and moves every report into
+  the queries that own it; a program that counts more draws than that in one
+  frame waits for the GPU once per 4096 of them.
+- The driver writes a value no draw can reach into a report before submitting.
+  A report that still holds it after the context has passed makes the query
+  fail with `E_FAIL`: never a wrong count.
+- A miniport that takes the packet sets `features3` bit `0x02000000`; without it
+  the adapter reports no occlusion query. Both are in builds with
+  `OSVGPU_INTERNAL_D3D9_HAL=1` only.
+
+Offline: the miniport replay (`counted_draw` in `test_wddm_c6_callbacks.c`)
+compares the DMA words and the refusals; `check_occlusion` in
+`test_umd_d3d9_context.c` submits real draws, shaders compiled by the compiler
+under test, to a stand-in for the GPU. The counter methods have not run on
+hardware. `test_d3d9_window_ops occlusion` compares counts that the
+rasterization rules fix; it has not run on a guest.
+
 ## Not done
 
-Occlusion queries (#135),
+A native run of the occlusion queries,
 flip-model and full-screen presents, the flip and discard swap effects as flips,
 whether present intervals are honoured, dirty rectangles, lost-device handling,
 shared resources, and the vGPU as the only display.

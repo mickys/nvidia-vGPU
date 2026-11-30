@@ -234,21 +234,26 @@ static HRESULT publish_internal(osvgpu_d3d9_device *device, osvgpu_d3d9_internal
     return publish_allocation(device, buffer, desc);
 }
 
-/* Submits one packet with its allocation list. The caller marks the
- * allocations as submitted first. */
-static HRESULT submit_packet(osvgpu_d3d9_device *device, const void *packet, UINT bytes,
-                             const D3DKMT_HANDLE *allocations, UINT writes, UINT count)
+/* Submits one packet, behind `header` if that has any bytes, with its
+ * allocation list. The caller marks the allocations as submitted first. */
+static HRESULT submit_wrapped(osvgpu_d3d9_device *device, const void *header,
+                              UINT header_bytes, const void *packet, UINT bytes,
+                              const D3DKMT_HANDLE *allocations, UINT writes, UINT count)
 {
-    if (!device->render || !device->command_buffer || device->command_buffer_size < bytes ||
+    if (!device->render || !device->command_buffer ||
+        device->command_buffer_size < header_bytes + bytes ||
         !device->allocation_list || device->allocation_list_size < count)
         return D3DERR_NOTAVAILABLE;
     for (UINT i = 0; i < count; ++i)
         device->allocation_list[i] = (D3DDDI_ALLOCATIONLIST){
             .hAllocation = allocations[i], .WriteOperation = (writes >> i) & 1u,
         };
-    memcpy(device->command_buffer, packet, bytes);
+    if (header_bytes)
+        memcpy(device->command_buffer, header, header_bytes);
+    memcpy((BYTE *)device->command_buffer + header_bytes, packet, bytes);
     D3DDDICB_RENDER render = {
-        .CommandLength = bytes, .NumAllocations = count, .hContext = device->context,
+        .CommandLength = header_bytes + bytes, .NumAllocations = count,
+        .hContext = device->context,
     };
     HRESULT status = device->render(device->runtime_device, &render);
     if (FAILED(status)) return status;
@@ -256,6 +261,104 @@ static HRESULT submit_packet(osvgpu_d3d9_device *device, const void *packet, UIN
     device->command_buffer_size = render.NewCommandBufferSize;
     device->allocation_list = render.pNewAllocationList;
     device->allocation_list_size = render.NewAllocationListSize;
+    return status;
+}
+
+static HRESULT submit_packet(osvgpu_d3d9_device *device, const void *packet, UINT bytes,
+                             const D3DKMT_HANDLE *allocations, UINT writes, UINT count)
+{
+    return submit_wrapped(device, NULL, 0, packet, bytes, allocations, writes, count);
+}
+
+/* Occlusion queries. Each report is 16 bytes. */
+#define OSVGPU_D3D9_SAMPLE_REPORTS 4096u
+#define OSVGPU_D3D9_SAMPLE_RING_BYTES \
+    (OSVGPU_D3D9_SAMPLE_REPORTS * (UINT)sizeof(struct osvgpu_sample_report))
+/* A count no draw can reach, in a report the GPU has not written. */
+#define OSVGPU_D3D9_NO_SAMPLES UINT64_MAX
+/* Past the display watchdog's two seconds, after which the context is lost. */
+#define OSVGPU_D3D9_RING_WAIT_MS 10000u
+
+static HRESULT prepare_sample_ring(osvgpu_d3d9_device *device)
+{
+    if (device->sample_ring.allocation) return S_OK;
+    if (!device->allocate || !device->deallocate) return D3DERR_NOTAVAILABLE;
+    device->sample_ring.pages = VirtualAlloc(NULL, OSVGPU_D3D9_SAMPLE_RING_BYTES,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!device->sample_ring.pages) return E_OUTOFMEMORY;
+    const HRESULT status = publish_internal(device, &device->sample_ring,
+        OSVGPU_D3D9_SAMPLE_RING_BYTES, OSVGPU_D3D9_SAMPLE_RING_BYTES);
+    if (FAILED(status) && device->sample_ring.pages && !device->sample_ring.allocation) {
+        VirtualFree(device->sample_ring.pages, 0, MEM_RELEASE);
+        device->sample_ring.pages = NULL;
+    }
+    return status;
+}
+
+/* Adds to the query the reports of its draws before `upto` that it does not
+ * hold yet. The GPU must have finished those draws. */
+static void collect_samples(const osvgpu_d3d9_device *device, osvgpu_d3d9_query *query,
+                            UINT64 upto)
+{
+    const volatile struct osvgpu_sample_report *reports = device->sample_ring.pages;
+    MemoryBarrier();
+    for (; query->first < upto; ++query->first) {
+        const UINT64 samples = reports[query->first % OSVGPU_D3D9_SAMPLE_REPORTS].samples;
+        if (samples == OSVGPU_D3D9_NO_SAMPLES)
+            query->lost = TRUE;
+        else
+            query->samples += samples;
+    }
+}
+
+/* Makes the next report free. When every one is taken, waits for the context
+ * and moves all of them into the queries that own them. */
+static HRESULT reserve_sample_report(osvgpu_d3d9_device *device)
+{
+    if (device->next_counted - device->oldest_counted < OSVGPU_D3D9_SAMPLE_REPORTS)
+        return S_OK;
+    HANDLE done;
+    const HRESULT status = signal_context(device, &done);
+    if (FAILED(status)) return status;
+    const DWORD waited = WaitForSingleObject(done, OSVGPU_D3D9_RING_WAIT_MS);
+    CloseHandle(done);
+    if (waited != WAIT_OBJECT_0) return E_FAIL;
+    for (osvgpu_d3d9_query *query = device->queries; query; query = query->next)
+        if (query->type == D3DDDIQUERYTYPE_OCCLUSION)
+            collect_samples(device, query,
+                            query->counting ? device->next_counted : query->end);
+    device->oldest_counted = device->next_counted;
+    return S_OK;
+}
+
+/* Submits a draw packet. While an occlusion query is counting it goes behind
+ * the counted-draw header, with the report ring last in the list; the caller
+ * has reserved the report. */
+static HRESULT submit_counted(osvgpu_d3d9_device *device, const void *packet, UINT bytes,
+                              const D3DKMT_HANDLE *allocations, UINT writes, UINT count)
+{
+    if (!device->counting_queries)
+        return submit_packet(device, packet, bytes, allocations, writes, count);
+    D3DKMT_HANDLE listed[8];
+    if (count >= ARRAYSIZE(listed)) return E_UNEXPECTED;
+    memcpy(listed, allocations, count * sizeof(listed[0]));
+    listed[count] = device->sample_ring.allocation;
+    const UINT report = (UINT)(device->next_counted % OSVGPU_D3D9_SAMPLE_REPORTS);
+    const struct osvgpu_wddm_counted_draw header = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = (UINT)sizeof(header) + bytes,
+        .operation = OSVGPU_WDDM_COMMAND_COUNTED_DRAW,
+        .report_offset = report * (UINT)sizeof(struct osvgpu_sample_report),
+    };
+    volatile struct osvgpu_sample_report *reports = device->sample_ring.pages;
+    reports[report].samples = OSVGPU_D3D9_NO_SAMPLES;
+    MemoryBarrier();
+    device->sample_ring.submitted = TRUE;
+    const HRESULT status = submit_wrapped(device, &header, sizeof(header), packet, bytes,
+        listed, writes | (1u << count), count + 1u);
+    /* A draw that was not submitted counts nothing and leaves the report free. */
+    if (SUCCEEDED(status))
+        ++device->next_counted;
     return status;
 }
 
@@ -754,7 +857,7 @@ static HRESULT submit_draw(osvgpu_d3d9_device *device,
                            const D3DKMT_HANDLE *allocations, UINT writes, UINT count)
 {
     if (!stage->texture)
-        return submit_packet(device, draw, sizeof(*draw), allocations, writes, count);
+        return submit_counted(device, draw, sizeof(*draw), allocations, writes, count);
     struct osvgpu_wddm_textured_draw packet = {.draw = *draw};
     packet.draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
     packet.draw.size = sizeof(packet);
@@ -764,7 +867,7 @@ static HRESULT submit_draw(osvgpu_d3d9_device *device,
     packet.textures.allocations[1][0] = texture_index;
     packet.textures.samplers[1][0] = stage->sampler;
     stage->texture->submitted = TRUE;
-    return submit_packet(device, &packet, sizeof(packet), allocations, writes, count);
+    return submit_counted(device, &packet, sizeof(packet), allocations, writes, count);
 }
 
 /* vertex_zero is the byte offset in stream 0 of the vertex that index 0, or the
@@ -898,13 +1001,21 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (SUCCEEDED(status) && alpha_test)
         status = prepare_alpha_pipeline(device, textured);
     if (FAILED(status)) return status;
-    const UINT packet_bytes = textured ? sizeof(struct osvgpu_wddm_textured_draw) :
-        sizeof(struct osvgpu_wddm_draw);
+    /* A counted draw has a header and one more allocation. */
+    const BOOL counted = device->counting_queries != 0;
+    const UINT packet_bytes = (textured ? sizeof(struct osvgpu_wddm_textured_draw) :
+        sizeof(struct osvgpu_wddm_draw)) +
+        (counted ? sizeof(struct osvgpu_wddm_counted_draw) : 0u);
     if (!device->render || !device->lock_allocation || !device->unlock_allocation ||
         !device->command_buffer || device->command_buffer_size < packet_bytes ||
         !device->allocation_list ||
-        device->allocation_list_size < (depth ? 6u : 4u) + (textured ? 1u : 0u))
+        device->allocation_list_size <
+            (depth ? 6u : 4u) + (textured ? 1u : 0u) + (counted ? 1u : 0u))
         return D3DERR_NOTAVAILABLE;
+    if (counted) {
+        status = reserve_sample_report(device);
+        if (FAILED(status)) return status;
+    }
     if (depth) {
         status = prepare_tiled_target(device, target);
         if (FAILED(status)) return status;

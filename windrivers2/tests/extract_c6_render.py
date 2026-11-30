@@ -49,7 +49,7 @@ for name in (
     "osvgpu_wddm_draw_render_slice", "osvgpu_wddm_render_draw",
     "osvgpu_wddm_bc1_draw_allocation", "osvgpu_wddm_bc3_srgb_draw_allowed", "osvgpu_wddm_render_textured_private",
     "osvgpu_wddm_render_textured_draw", "osvgpu_wddm_render_spirv",
-    "osvgpu_wddm_render_timestamp",
+    "osvgpu_wddm_render_timestamp", "osvgpu_wddm_render_counted_draw",
     "osvgpu_wddm_buffer_view", "osvgpu_wddm_copy_optimal_view", "osvgpu_wddm_render_copy",
     "osvgpu_wddm_d16_mapped", "osvgpu_wddm_d16_check_alias", "osvgpu_wddm_render_d16",
     "osvgpu_wddm_render_rect_fill",
@@ -66,6 +66,7 @@ for name in (
     gate = {
         "osvgpu_wddm_render_spirv": "OSVGPU_INTERNAL_SPIRV_SUBMIT",
         "osvgpu_wddm_render_timestamp": "OSVGPU_TIMESTAMP_PACKET_ENABLED",
+        "osvgpu_wddm_render_counted_draw": "OSVGPU_INTERNAL_D3D9_HAL",
         "osvgpu_wddm_render_resolve": "OSVGPU_SPIRV_RENDER_PASS_ENABLED",
     }.get(name)
     if gate:

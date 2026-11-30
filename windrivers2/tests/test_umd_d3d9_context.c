@@ -7,6 +7,8 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/spirv_graphics.h"
+#include "osvgpu/draw.h"
+#include "osvgpu/texture.h"
 
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
@@ -665,7 +667,7 @@ static HRESULT APIENTRY signal_query(HANDLE device,
 /* Event queries: not ready until the context signals, once per End. */
 static int check_queries(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
 {
-    D3DDDIARG_CREATEQUERY create = {.QueryType = D3DDDIQUERYTYPE_OCCLUSION};
+    D3DDDIARG_CREATEQUERY create = {.QueryType = D3DDDIQUERYTYPE_VCACHE};
     CHECK(funcs->pfnCreateQuery(device, &create) == D3DERR_NOTAVAILABLE);
     create.QueryType = D3DDDIQUERYTYPE_EVENT;
     CHECK(funcs->pfnCreateQuery(device, &create) == S_OK && create.hQuery);
@@ -2389,7 +2391,7 @@ static HRESULT APIENTRY query_info(HANDLE adapter, const D3DDDICB_QUERYADAPTERIN
         .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
         .size = sizeof(info), .device_id = 0x26b1,
         .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR,
-        .features3 = OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET,
+        .features3 = OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET | OSVGPU_UMD_FEATURE3_COUNTED_DRAW,
     };
     if (adapter != &runtime_device || query->PrivateDriverDataSize != sizeof(info))
         return E_INVALIDARG;
@@ -2593,6 +2595,405 @@ static int check_resources(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     return 0;
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* Occlusion queries need draws that are really submitted, so this device has
+ * room for draw packets, takes the driver's own allocations (shader programs,
+ * the vertex buffer, the report ring) and loads the shader compiler beside the
+ * driver. The "GPU" writes each counted draw's report as it is submitted. */
+enum { OWN_ALLOCATIONS = 16, OWN_FIRST = 100 };
+static struct { void *pages; UINT bytes; BOOL live; } own[OWN_ALLOCATIONS];
+static unsigned own_count, ring_frees;
+static D3DKMT_HANDLE ring_handle;
+static BYTE draw_commands[65536] __attribute__((aligned(8)));
+static D3DDDI_ALLOCATIONLIST draw_list[16];
+static unsigned plain_draws, counted_draws, copies;
+static UINT64 next_samples;
+static BOOL lose_samples;
+static HRESULT draw_status, ring_signal_status;
+static unsigned ring_signals;
+static BOOL signal_at_once;
+static UINT last_report_offset, last_counted_operation, last_counted_allocations;
+
+static HRESULT APIENTRY draw_context(HANDLE device, D3DDDICB_CREATECONTEXT *args)
+{
+    const HRESULT status = create_context(device, args);
+    args->pCommandBuffer = (void *)draw_commands;
+    args->CommandBufferSize = sizeof(draw_commands);
+    args->pAllocationList = draw_list;
+    args->AllocationListSize = sizeof(draw_list) / sizeof(draw_list[0]);
+    return status;
+}
+
+static HRESULT APIENTRY draw_allocate(HANDLE device, D3DDDICB_ALLOCATE *args)
+{
+    if (args->hResource)
+        return allocate_target(device, args);
+    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    if (args->NumAllocations != 1 || !desc || own_count == OWN_ALLOCATIONS ||
+        desc->user_address != (UINT64)(ULONG_PTR)info->pSystemMem)
+        return E_UNEXPECTED;
+    own[own_count].pages = (void *)(UINT_PTR)info->pSystemMem;
+    own[own_count].bytes = desc->allocation_bytes;
+    own[own_count].live = TRUE;
+    info->hAllocation = OWN_FIRST + own_count++;
+    return S_OK;
+}
+
+static HRESULT release_own(UINT count, const D3DKMT_HANDLE *handles)
+{
+    const UINT index = count == 1 && handles ? handles[0] - OWN_FIRST : OWN_ALLOCATIONS;
+    if (index >= own_count || !own[index].live)
+        return E_UNEXPECTED;
+    own[index].live = FALSE;
+    if (handles[0] == ring_handle)
+        ++ring_frees;
+    return S_OK;
+}
+
+static HRESULT APIENTRY draw_deallocate(HANDLE device, const D3DDDICB_DEALLOCATE *args)
+{
+    return args->hResource ? deallocate_target(device, args) :
+        release_own(args->NumAllocations, args->HandleList);
+}
+
+static HRESULT APIENTRY draw_deallocate2(HANDLE device, const D3DDDICB_DEALLOCATE2 *args)
+{
+    if (args->hResource == &runtime_texture)
+        return args->Flags.SynchronousDestroy ? S_OK : E_UNEXPECTED;
+    return args->hResource ? deallocate_synchronously(device, args) :
+        release_own(args->NumAllocations, args->HandleList);
+}
+
+static HRESULT APIENTRY draw_resident(HANDLE device, D3DDDI_MAKERESIDENT *args)
+{
+    (void)device;
+    args->PagingFenceValue = 0;
+    return S_OK;
+}
+
+static HRESULT APIENTRY draw_lock(HANDLE device, D3DDDICB_LOCK *args)
+{
+    (void)device;
+    const UINT index = args->hAllocation - OWN_FIRST;
+    if (index >= own_count || !own[index].live)
+        return E_UNEXPECTED;
+    args->pData = own[index].pages;
+    return S_OK;
+}
+
+static HRESULT APIENTRY draw_unlock(HANDLE device, const D3DDDICB_UNLOCK *args)
+{
+    (void)device; (void)args;
+    return S_OK;
+}
+
+static HRESULT APIENTRY draw_signal(HANDLE device,
+                                    const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *args)
+{
+    (void)device;
+    ++ring_signals;
+    if (!args->Flags.EnqueueCpuEvent || !args->CpuEventHandle)
+        return E_UNEXPECTED;
+    if (SUCCEEDED(ring_signal_status)) {
+        query_event = args->CpuEventHandle;
+        if (signal_at_once)
+            SetEvent(query_event);
+    }
+    return ring_signal_status;
+}
+
+static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
+{
+    (void)device;
+    const UINT *header = (const UINT *)draw_commands;
+    args->pNewCommandBuffer = (void *)draw_commands;
+    args->NewCommandBufferSize = sizeof(draw_commands);
+    args->pNewAllocationList = draw_list;
+    args->NewAllocationListSize = sizeof(draw_list) / sizeof(draw_list[0]);
+    if (header[0] != OSVGPU_WDDM_COMMAND_MAGIC || header[2] != args->CommandLength) {
+        unexpected_callback = TRUE;
+        return E_UNEXPECTED;
+    }
+    if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR) {
+        ++copies;
+        return S_OK;
+    }
+    if (header[3] == OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
+        header[3] == OSVGPU_WDDM_COMMAND_CLEAR_DEPTH)
+        return S_OK;
+    if (header[3] == OSVGPU_WDDM_COMMAND_DRAW ||
+        header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW) {
+        for (UINT i = 0; i < args->NumAllocations; ++i)
+            if (ring_handle && draw_list[i].hAllocation == ring_handle)
+                unexpected_callback = TRUE;
+        ++plain_draws;
+        return draw_status;
+    }
+    const struct osvgpu_wddm_counted_draw *counted = (const void *)draw_commands;
+    const UINT *inner = (const UINT *)(draw_commands + sizeof(*counted));
+    const UINT last = args->NumAllocations - 1u;
+    const UINT inner_bytes = args->CommandLength - (UINT)sizeof(*counted);
+    if (header[3] != OSVGPU_WDDM_COMMAND_COUNTED_DRAW || counted->reserved ||
+        counted->version != OSVGPU_WDDM_COMMAND_VERSION ||
+        inner[0] != OSVGPU_WDDM_COMMAND_MAGIC || inner[2] != inner_bytes ||
+        !((inner[3] == OSVGPU_WDDM_COMMAND_DRAW &&
+           inner_bytes == sizeof(struct osvgpu_wddm_draw)) ||
+          (inner[3] == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+           inner_bytes == sizeof(struct osvgpu_wddm_textured_draw))) ||
+        !ring_handle || draw_list[last].hAllocation != ring_handle ||
+        !draw_list[last].WriteOperation || counted->report_offset % 16u ||
+        counted->report_offset >= 65536u) {
+        unexpected_callback = TRUE;
+        return E_UNEXPECTED;
+    }
+    for (UINT i = 0; i < last; ++i)
+        if (draw_list[i].hAllocation == ring_handle)
+            unexpected_callback = TRUE;
+    struct osvgpu_sample_report *report = (struct osvgpu_sample_report *)
+        ((BYTE *)own[ring_handle - OWN_FIRST].pages + counted->report_offset);
+    /* The driver marks the report before the GPU may write it. */
+    if (report->samples != UINT64_MAX)
+        unexpected_callback = TRUE;
+    ++counted_draws;
+    last_report_offset = counted->report_offset;
+    last_counted_operation = inner[3];
+    last_counted_allocations = args->NumAllocations;
+    if (SUCCEEDED(draw_status) && !lose_samples)
+        report->samples = next_samples;
+    return draw_status;
+}
+
+static HRESULT issue(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device, HANDLE query, BOOL begin)
+{
+    D3DDDIARG_ISSUEQUERY args = {.hQuery = query};
+    if (begin)
+        args.Flags.Begin = 1;
+    else
+        args.Flags.End = 1;
+    return funcs->pfnIssueQuery(device, &args);
+}
+
+/* The result of a finished query, or the failure's HRESULT negated into the
+ * high half, which no count of these draws reaches. */
+static UINT64 samples_of(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device, HANDLE query)
+{
+    UINT value = 0x5a5a5a5a;
+    const D3DDDIARG_GETQUERYDATA get = {.hQuery = query, .pData = &value};
+    const HRESULT status = funcs->pfnGetQueryData(device, &get);
+    return status == S_OK ? value : (UINT64)(UINT)status << 32;
+}
+
+static int check_occlusion(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
+    const D3DDDIARG_CREATEDEVICE *base, const D3DDDI_DEVICECALLBACKS *base_callbacks,
+    D3DDDI_DEVICEFUNCS *funcs)
+{
+    D3DDDI_DEVICECALLBACKS callbacks = *base_callbacks;
+    callbacks.pfnCreateContextCb = draw_context;
+    callbacks.pfnRenderCb = draw_render;
+    callbacks.pfnAllocateCb = draw_allocate;
+    callbacks.pfnDeallocateCb = draw_deallocate;
+    callbacks.pfnDeallocate2Cb = draw_deallocate2;
+    callbacks.pfnMakeResidentCb = draw_resident;
+    callbacks.pfnLockCb = draw_lock;
+    callbacks.pfnUnlockCb = draw_unlock;
+    callbacks.pfnSignalSynchronizationObject2Cb = draw_signal;
+    D3DDDIARG_CREATEDEVICE args = *base;
+    args.hDevice = &runtime_device;
+    args.pCallbacks = &callbacks;
+    alpha_mode = FALSE;
+    draw_status = ring_signal_status = allocate_status = deallocate_status = S_OK;
+    omit_allocation = FALSE;
+    CHECK(adapter->pfnCreateDevice(adapter_handle, &args) == S_OK);
+    const HANDLE device = args.hDevice;
+
+    const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE target = {
+        .hResource = &runtime_target, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+        .Flags = {.RenderTarget = 1, .NotLockable = 1, .DiscardRenderTarget = 1},
+    };
+    CHECK(create_resource(funcs, device, &target) == S_OK);
+    const D3DDDIARG_VIEWPORTINFO viewport = {.Width = 65, .Height = 9};
+    CHECK(funcs->pfnSetViewport(device, &viewport) == S_OK);
+    const D3DDDIVERTEXELEMENT elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+        {0, 20, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL declaration = {.NumVertexElements = 3};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &declaration, elements) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+    static const BYTE vertices[3 * 28];
+    CHECK(funcs->pfnSetStreamSourceUm);
+    const D3DDDIARG_SETSTREAMSOURCEUM source = {.Stride = 28};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, vertices) == S_OK);
+    const D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST,
+                                           .PrimitiveCount = 1};
+
+    /* No query counting: an ordinary packet and no report ring. */
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(plain_draws == 1 && !counted_draws);
+
+    D3DDDIARG_CREATEQUERY create = {.QueryType = D3DDDIQUERYTYPE_OCCLUSION};
+    CHECK(funcs->pfnCreateQuery(device, &create) == S_OK);
+    const HANDLE first = create.hQuery;
+    CHECK(funcs->pfnCreateQuery(device, &create) == S_OK);
+    const HANDLE second = create.hQuery;
+    CHECK(samples_of(funcs, device, first) == (UINT64)(UINT)E_FAIL << 32); /* never ended */
+
+    /* Overlapping queries: each sums the draws between its own Begin and End. */
+    signal_at_once = FALSE;
+    const unsigned before_ring = own_count;
+    CHECK(issue(funcs, device, first, TRUE) == S_OK && own_count == before_ring + 1 &&
+          own[before_ring].bytes == 65536 && !ring_signals);
+    ring_handle = OWN_FIRST + before_ring;
+    next_samples = 100;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(counted_draws == 1 && last_report_offset == 0 && last_counted_allocations == 5 &&
+          last_counted_operation == OSVGPU_WDDM_COMMAND_DRAW);
+    CHECK(issue(funcs, device, second, TRUE) == S_OK && own_count == before_ring + 1);
+    next_samples = 20;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && last_report_offset == 16);
+    CHECK(issue(funcs, device, first, FALSE) == S_OK && ring_signals == 1);
+    const HANDLE first_event = query_event;
+    next_samples = 3;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && last_report_offset == 32);
+    CHECK(issue(funcs, device, second, FALSE) == S_OK && ring_signals == 2);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && counted_draws == 3 &&
+          plain_draws == 2);
+    CHECK(samples_of(funcs, device, first) == (UINT64)S_FALSE << 32);
+    CHECK(SetEvent(first_event) && samples_of(funcs, device, first) == 120);
+    CHECK(SetEvent(query_event) && samples_of(funcs, device, second) == 23);
+    CHECK(samples_of(funcs, device, first) == 120 && samples_of(funcs, device, second) == 23);
+    const D3DDDIARG_GETQUERYDATA no_data = {.hQuery = first};
+    CHECK(funcs->pfnGetQueryData(device, &no_data) == S_OK);
+
+    signal_at_once = TRUE;
+    /* No draws; an End without a Begin; a second Begin starting again. */
+    CHECK(issue(funcs, device, first, TRUE) == S_OK && issue(funcs, device, first, FALSE) == S_OK);
+    CHECK(samples_of(funcs, device, first) == 0);
+    CHECK(issue(funcs, device, second, FALSE) == S_OK && samples_of(funcs, device, second) == 0);
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    next_samples = 7;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    CHECK(samples_of(funcs, device, first) == (UINT64)(UINT)E_FAIL << 32);
+    next_samples = 11;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(issue(funcs, device, first, FALSE) == S_OK && samples_of(funcs, device, first) == 11);
+    /* One End finished the twice-begun query: the next draw is not counted. */
+    const unsigned counted_before = counted_draws;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && counted_draws == counted_before);
+
+    /* A report that did not arrive fails the query, never a wrong count. */
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    lose_samples = TRUE;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    lose_samples = FALSE;
+    CHECK(issue(funcs, device, first, FALSE) == S_OK);
+    CHECK(samples_of(funcs, device, first) == (UINT64)(UINT)E_FAIL << 32);
+
+    /* A draw the kernel refuses counts nothing and leaves its report free. */
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    next_samples = 5;
+    draw_status = E_OUTOFMEMORY;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_OUTOFMEMORY);
+    const UINT refused_offset = last_report_offset;
+    draw_status = S_OK;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK &&
+          last_report_offset == refused_offset);
+    CHECK(issue(funcs, device, first, FALSE) == S_OK && samples_of(funcs, device, first) == 5);
+
+    /* A count past a DWORD is the largest DWORD. */
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    next_samples = 0x100000000ull;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(issue(funcs, device, first, FALSE) == S_OK &&
+          samples_of(funcs, device, first) == 0xffffffffu);
+
+    /* More draws than the ring has reports. `second` ends early and is read
+     * only afterwards: its reports must be taken before they are used again.
+     * The driver waits for the context only when the ring is full. */
+    next_samples = 1;
+    CHECK(issue(funcs, device, first, TRUE) == S_OK && issue(funcs, device, second, TRUE) == S_OK);
+    for (UINT i = 0; i < 10; ++i)
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(issue(funcs, device, second, FALSE) == S_OK);
+    const HANDLE second_event = query_event;
+    unsigned signals = ring_signals;
+    next_samples = 2;
+    for (UINT i = 10; i < 9000; ++i)
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(ring_signals - signals == 2);
+    signals = ring_signals;
+    CHECK(issue(funcs, device, first, FALSE) == S_OK && ring_signals == signals + 1);
+    CHECK(samples_of(funcs, device, first) == 10 + 2 * 8990);
+    CHECK(SetEvent(second_event) && samples_of(funcs, device, second) == 10);
+
+    /* The wait for a free report fails: the draw is not submitted. */
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    next_samples = 1;
+    HRESULT filled = S_OK;
+    ring_signal_status = E_ACCESSDENIED;
+    unsigned submitted = 0;
+    for (; submitted < 5000 && filled == S_OK; ++submitted)
+        filled = funcs->pfnDrawPrimitive2(device, &draw);
+    CHECK(filled == E_ACCESSDENIED && submitted > 1 && submitted <= 4097);
+    ring_signal_status = S_OK;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(issue(funcs, device, first, FALSE) == S_OK &&
+          samples_of(funcs, device, first) == submitted);
+
+    /* The longest list: a depth-tested, textured draw. The copy into the tiled
+     * target before it is not counted. */
+    D3DDDIARG_CREATERESOURCE zbuffer = {
+        .hResource = &runtime_depth, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .Format = D3DDDIFMT_D24S8, .pSurfList = &surface, .SurfCount = 1,
+        .Flags = {.ZBuffer = 1},
+    };
+    CHECK(create_resource(funcs, device, &zbuffer) == S_OK);
+    D3DDDIARG_SETDEPTHSTENCIL depth = {.hZBuffer = zbuffer.hResource};
+    CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+    D3DDDIARG_RENDERSTATE depth_test = {.State = D3DDDIRS_ZENABLE, .Value = D3DZB_TRUE};
+    CHECK(funcs->pfnSetRenderState(device, &depth_test) == S_OK);
+    D3DDDIARG_CREATERESOURCE texture = {
+        .hResource = &runtime_texture, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+        .Flags = {.Texture = 1, .NotLockable = 1},
+    };
+    CHECK(create_resource(funcs, device, &texture) == S_OK);
+    CHECK(funcs->pfnSetTexture(device, 0, texture.hResource) == S_OK);
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    const unsigned copied = copies;
+    next_samples = 65 * 9;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && copies == copied + 1);
+    CHECK(last_counted_operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+          last_counted_allocations == 8);
+    CHECK(issue(funcs, device, first, FALSE) == S_OK &&
+          samples_of(funcs, device, first) == 65 * 9);
+
+    /* Destroying a counting query ends the counting. */
+    CHECK(issue(funcs, device, second, TRUE) == S_OK);
+    CHECK(funcs->pfnDestroyQuery(device, second) == S_OK);
+    const unsigned counted_end = counted_draws;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && counted_draws == counted_end);
+
+    /* A device destroyed with a query counting frees the ring. */
+    CHECK(issue(funcs, device, first, TRUE) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, texture.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, zbuffer.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, target.hResource) == S_OK);
+    CHECK(!ring_frees && funcs->pfnDestroyDevice(device) == S_OK && ring_frees == 1);
+    for (unsigned i = 0; i < own_count; ++i)
+        CHECK(!own[i].live);
+    CHECK(!unexpected_callback);
+    puts("D3D9 occlusion queries: counted draws, overlapping queries, ring reuse and "
+         "failures passed");
+    return 0;
+}
+#endif
+
 int main(void)
 {
     HMODULE dll = LoadLibraryW(L"osvgpu-wddm-umd.dll");
@@ -2764,6 +3165,7 @@ int main(void)
 #if OSVGPU_INTERNAL_D3D9_HAL
     CHECK(check_video_surface(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_hal_device(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
+    CHECK(check_occlusion(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(queue_creates && queue_destroys);
 #endif
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);

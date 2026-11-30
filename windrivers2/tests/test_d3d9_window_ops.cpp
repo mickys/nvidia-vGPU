@@ -7,7 +7,7 @@
 //
 // Usage: test_d3d9_window_ops <step> [--warp-reference]
 // Steps: draw reset swapchain backbuffers interval stretch stretchmap query
-// event timestamp ex flipex
+// event occlusion timestamp ex flipex
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
@@ -522,6 +522,129 @@ static void step_timestamp(IDirect3D9 *d3d)
     release_device(device);
 }
 
+// An axis-aligned rectangle of pre-transformed vertices. With integer corners,
+// Direct3D 9's rules light the pixels x0 to x1-1 and y0 to y1-1: exactly
+// (x1-x0)*(y1-y0) of them.
+static HRESULT draw_rectangle(IDirect3DDevice9 *device, float x0, float y0,
+    float x1, float y1, float z, DWORD colour)
+{
+    struct vertex { float x, y, z, rhw; DWORD colour; };
+    const vertex corners[] = {
+        {x0, y0, z, 1, colour}, {x1, y0, z, 1, colour}, {x0, y1, z, 1, colour},
+        {x0, y1, z, 1, colour}, {x1, y0, z, 1, colour}, {x1, y1, z, 1, colour},
+    };
+    return device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, corners, sizeof(vertex));
+}
+
+static void check_samples(const char *what, IDirect3DQuery9 *query, DWORD want)
+{
+    DWORD got = 0xffffffffu;
+    if (!query_value(query, what, &got, sizeof(got))) return;
+    printf("check %s samples=%lu want=%lu %s\n", what, got, want,
+           got == want ? "ok" : "wrong");
+    fflush(stdout);
+    if (got != want) ++failures;
+}
+
+// Occlusion queries against counts the rasterization rules fix: without and
+// with the depth test, with the alpha test, overlapping queries, a rectangle
+// partly outside the target, a Clear, and more draws than the driver has
+// report slots (4096).
+static void step_occlusion(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    pp.EnableAutoDepthStencil = TRUE;
+    pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    IDirect3DQuery9 *outer = nullptr, *inner = nullptr;
+    if (!call("CreateQuery(occlusion)",
+            device->CreateQuery(D3DQUERYTYPE_OCCLUSION, &outer)) ||
+        !call("CreateQuery(occlusion 2)",
+            device->CreateQuery(D3DQUERYTYPE_OCCLUSION, &inner))) {
+        if (outer) outer->Release();
+        release_device(device);
+        return;
+    }
+    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    device->SetRenderState(D3DRS_LIGHTING, FALSE);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    call("Clear", device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER |
+        D3DCLEAR_STENCIL, 0xff000000, 1.0f, 0));
+    call("BeginScene", device->BeginScene());
+
+    outer->Issue(D3DISSUE_BEGIN);
+    device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff202020, 1.0f, 0);
+    outer->Issue(D3DISSUE_END);
+    check_samples("a Clear only", outer, 0);
+
+    outer->Issue(D3DISSUE_BEGIN);
+    call("draw", draw_rectangle(device, 10, 10, 110, 90, 0.5f, 0xffff0000));
+    outer->Issue(D3DISSUE_END);
+    check_samples("100x80, no depth test", outer, 8000);
+
+    outer->Issue(D3DISSUE_BEGIN);
+    draw_rectangle(device, -20, 100, 20, 120, 0.5f, 0xffff0000);
+    outer->Issue(D3DISSUE_END);
+    check_samples("40x20 half outside", outer, 400);
+
+    outer->Issue(D3DISSUE_BEGIN);
+    draw_rectangle(device, 0, 0, 100, 100, 0.5f, 0xffff0000);
+    inner->Issue(D3DISSUE_BEGIN);
+    draw_rectangle(device, 0, 0, 40, 40, 0.5f, 0xff00ff00);
+    outer->Issue(D3DISSUE_END);
+    draw_rectangle(device, 0, 0, 10, 10, 0.5f, 0xff0000ff);
+    inner->Issue(D3DISSUE_END);
+    check_samples("overlapping, first", outer, 10000 + 1600);
+    check_samples("overlapping, second", inner, 1600 + 100);
+
+    device->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+    device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+    device->SetRenderState(D3DRS_ALPHAREF, 0x80);
+    outer->Issue(D3DISSUE_BEGIN);
+    draw_rectangle(device, 10, 10, 110, 90, 0.5f, 0x40ff0000);
+    draw_rectangle(device, 10, 10, 60, 90, 0.5f, 0xc0ff0000);
+    outer->Issue(D3DISSUE_END);
+    check_samples("alpha test", outer, 4000);
+    device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+
+    device->SetRenderState(D3DRS_ZENABLE, TRUE);
+    device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    device->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+    outer->Issue(D3DISSUE_BEGIN);
+    draw_rectangle(device, 20, 20, 120, 100, 0.5f, 0xffff0000);
+    outer->Issue(D3DISSUE_END);
+    check_samples("depth, empty buffer", outer, 8000);
+    outer->Issue(D3DISSUE_BEGIN);
+    draw_rectangle(device, 20, 20, 120, 100, 0.8f, 0xff00ff00);
+    outer->Issue(D3DISSUE_END);
+    check_samples("depth, hidden", outer, 0);
+    outer->Issue(D3DISSUE_BEGIN);
+    draw_rectangle(device, 70, 20, 170, 100, 0.8f, 0xff00ff00);
+    outer->Issue(D3DISSUE_END);
+    check_samples("depth, half hidden", outer, 4000);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+
+    outer->Issue(D3DISSUE_BEGIN);
+    inner->Issue(D3DISSUE_BEGIN);
+    for (int i = 0; i < 100; ++i)
+        draw_rectangle(device, 0, 0, 4, 4, 0.5f, 0xffff0000);
+    inner->Issue(D3DISSUE_END);
+    for (int i = 100; i < 5000; ++i)
+        draw_rectangle(device, 0, 0, 4, 4, 0.5f, 0xffff0000);
+    outer->Issue(D3DISSUE_END);
+    check_samples("5000 draws", outer, 5000 * 16);
+    check_samples("its first 100", inner, 100 * 16);
+
+    call("EndScene", device->EndScene());
+    inner->Release();
+    outer->Release();
+    release_device(device);
+}
+
 static void step_ex(bool flip)
 {
     IDirect3D9Ex *d3d = nullptr;
@@ -590,6 +713,7 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "query")) step_query(d3d);
     else if (!strcmp(step, "event")) step_event_query(d3d);
     else if (!strcmp(step, "timestamp")) step_timestamp(d3d);
+    else if (!strcmp(step, "occlusion")) step_occlusion(d3d);
     else if (!strcmp(step, "ex")) step_ex(false);
     else if (!strcmp(step, "flipex")) step_ex(true);
     else return 2;

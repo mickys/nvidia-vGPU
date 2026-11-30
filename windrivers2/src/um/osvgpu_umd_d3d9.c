@@ -110,21 +110,35 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
 };
 
 #if OSVGPU_INTERNAL_D3D9_HAL
-/* The queries pfnCreateQuery accepts: the event query, and with a miniport that
- * writes GPU times the three timestamp ones. Occlusion queries need a report the
- * driver does not have. */
-static const D3DDDIQUERYTYPE osvgpu_d3d9_queries[] = {
-    D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_TIMESTAMP,
-    D3DDDIQUERYTYPE_TIMESTAMPDISJOINT, D3DDDIQUERYTYPE_TIMESTAMPFREQ,
-};
-static const UINT osvgpu_d3d9_all_queries =
-    sizeof(osvgpu_d3d9_queries) / sizeof(osvgpu_d3d9_queries[0]);
-static const UINT osvgpu_d3d9_event_queries = 1;
-
 static BOOL osvgpu_d3d9_timestamps(HANDLE adapter)
 {
     return !!(((const osvgpu_umd_adapter_info *)adapter)->features3 &
               OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET);
+}
+
+static BOOL osvgpu_d3d9_occlusion(HANDLE adapter)
+{
+    return !!(((const osvgpu_umd_adapter_info *)adapter)->features3 &
+              OSVGPU_UMD_FEATURE3_COUNTED_DRAW);
+}
+
+#define OSVGPU_D3D9_MAX_QUERY_TYPES 5u
+/* The queries pfnCreateQuery accepts: the event query, with a miniport that
+ * writes GPU times the three timestamp ones, and with one that counts a draw's
+ * samples the occlusion query. */
+static UINT osvgpu_d3d9_query_types(HANDLE adapter,
+                                    D3DDDIQUERYTYPE types[OSVGPU_D3D9_MAX_QUERY_TYPES])
+{
+    UINT count = 0;
+    types[count++] = D3DDDIQUERYTYPE_EVENT;
+    if (osvgpu_d3d9_timestamps(adapter)) {
+        types[count++] = D3DDDIQUERYTYPE_TIMESTAMP;
+        types[count++] = D3DDDIQUERYTYPE_TIMESTAMPDISJOINT;
+        types[count++] = D3DDDIQUERYTYPE_TIMESTAMPFREQ;
+    }
+    if (osvgpu_d3d9_occlusion(adapter))
+        types[count++] = D3DDDIQUERYTYPE_OCCLUSION;
+    return count;
 }
 #endif
 
@@ -136,6 +150,10 @@ static HRESULT osvgpu_d3d9_answer_caps(
 
     if (adapter == NULL || args == NULL)
         return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    D3DDDIQUERYTYPE queries[OSVGPU_D3D9_MAX_QUERY_TYPES];
+    const UINT query_count = osvgpu_d3d9_query_types(adapter, queries);
+#endif
 
     switch (args->Type) {
     case D3DDDICAPS_GETFORMATCOUNT:
@@ -152,14 +170,12 @@ static HRESULT osvgpu_d3d9_answer_caps(
         break;
 #if OSVGPU_INTERNAL_D3D9_HAL
     case D3DDDICAPS_GETD3DQUERYCOUNT:
-        data = osvgpu_d3d9_timestamps(adapter) ?
-            &osvgpu_d3d9_all_queries : &osvgpu_d3d9_event_queries;
+        data = &query_count;
         size = sizeof(UINT);
         break;
     case D3DDDICAPS_GETD3DQUERYDATA:
-        data = osvgpu_d3d9_queries;
-        size = (osvgpu_d3d9_timestamps(adapter) ?
-            osvgpu_d3d9_all_queries : osvgpu_d3d9_event_queries) * sizeof(D3DDDIQUERYTYPE);
+        data = queries;
+        size = query_count * sizeof(D3DDDIQUERYTYPE);
         break;
 #endif
     default:
@@ -193,9 +209,9 @@ static HRESULT APIENTRY osvgpu_d3d9_create_device(
         flags = args->Flags.Value;
 #if OSVGPU_INTERNAL_D3D9_HAL
     const HRESULT status = osvgpu_d3d9_create_device_state(args,
-        osvgpu_d3d9_timestamps(adapter));
+        osvgpu_d3d9_timestamps(adapter), osvgpu_d3d9_occlusion(adapter));
 #else
-    const HRESULT status = osvgpu_d3d9_create_device_state(args, FALSE);
+    const HRESULT status = osvgpu_d3d9_create_device_state(args, FALSE, FALSE);
 #endif
     OSVGPU_D3D9_TRACE("D3D9CreateDevice interface version flags status",
         interface_version, version, flags, (UINT)status);

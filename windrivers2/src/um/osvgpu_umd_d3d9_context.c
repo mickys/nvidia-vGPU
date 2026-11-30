@@ -86,6 +86,11 @@ typedef struct osvgpu_d3d9_query {
 #if OSVGPU_D3D9_RESIDENCY
     osvgpu_d3d9_internal report; /* A timestamp query's, written by the GPU. */
     UINT marker; /* The last End's, which its report must carry. */
+    /* An occlusion query's draws are the counted draws `first` to `end`; those
+     * before `first` are already in `samples`. */
+    UINT64 first, end, samples;
+    BOOL counting; /* Between Begin and End. */
+    BOOL lost; /* A report did not arrive. */
 #endif
 } osvgpu_d3d9_query;
 #endif
@@ -103,6 +108,7 @@ typedef struct osvgpu_d3d9_device {
     PFND3DDDI_SIGNALSYNCHRONIZATIONOBJECT2CB signal;
     osvgpu_d3d9_query *queries;
     BOOL timestamps; /* The miniport writes GPU times. */
+    BOOL occlusion; /* The miniport takes counted draws. */
 #endif
     PFND3DDDI_LOCKCB lock_allocation;
     PFND3DDDI_UNLOCKCB unlock_allocation;
@@ -139,6 +145,12 @@ typedef struct osvgpu_d3d9_device {
     osvgpu_d3d9_program vs, ps, textured_vs, textured_ps;
     osvgpu_d3d9_program alpha_ps, alpha_textured_vs, alpha_textured_ps;
     osvgpu_d3d9_internal vertices;
+    /* While any occlusion query is counting, each draw writes the samples that
+     * passed to the next report of this ring. Draws are numbered from zero; the
+     * reports from `oldest_counted` up to `next_counted` are taken. */
+    osvgpu_d3d9_internal sample_ring;
+    UINT64 next_counted, oldest_counted;
+    UINT counting_queries;
 #endif
 } osvgpu_d3d9_device;
 
@@ -302,11 +314,16 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
 /* osvgpu_umd_d3d9_draw.inc */
 static HRESULT submit_timestamp(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *report,
                                 UINT marker);
+static HRESULT prepare_sample_ring(osvgpu_d3d9_device *device);
+static void collect_samples(const osvgpu_d3d9_device *device, osvgpu_d3d9_query *query,
+                            UINT64 upto);
 #endif
 
 static void free_query(osvgpu_d3d9_device *device, osvgpu_d3d9_query *query)
 {
 #if OSVGPU_D3D9_RESIDENCY
+    if (query->counting)
+        --device->counting_queries;
     release_internal(device, &query->report);
 #else
     (void)device;
@@ -334,7 +351,8 @@ static HRESULT APIENTRY create_query(HANDLE handle, D3DDDIARG_CREATEQUERY *args)
     const BOOL timing = args->QueryType == D3DDDIQUERYTYPE_TIMESTAMP ||
         args->QueryType == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT ||
         args->QueryType == D3DDDIQUERYTYPE_TIMESTAMPFREQ;
-    if ((args->QueryType != D3DDDIQUERYTYPE_EVENT && !(timing && device->timestamps)) ||
+    if ((args->QueryType != D3DDDIQUERYTYPE_EVENT && !(timing && device->timestamps) &&
+         !(args->QueryType == D3DDDIQUERYTYPE_OCCLUSION && device->occlusion)) ||
         !device->signal)
         return D3DERR_NOTAVAILABLE;
     osvgpu_d3d9_query *query = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*query));
@@ -358,32 +376,11 @@ static HRESULT APIENTRY destroy_query(HANDLE handle, HANDLE query)
     return S_OK;
 }
 
-/* Every command is submitted as it is made, so a signal queued here follows all
- * of them. Each End gets a new event: an earlier signal cannot satisfy it. */
-static HRESULT APIENTRY issue_query(HANDLE handle, const D3DDDIARG_ISSUEQUERY *args)
+/* A new event that is set when the context reaches this point. Every command is
+ * submitted as it is made, so that follows all of them. */
+static HRESULT signal_context(osvgpu_d3d9_device *device, HANDLE *event)
 {
-    osvgpu_d3d9_device *device = handle;
-    osvgpu_d3d9_query **slot = args ? query_slot(device, args->hQuery) : NULL;
-    if (!slot)
-        return E_INVALIDARG;
-    osvgpu_d3d9_query *query = *slot;
-    /* Only a disjoint query has a beginning, which needs nothing from the GPU. */
-    if (query->type == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT && args->Flags.Begin &&
-        !args->Flags.End)
-        return S_OK;
-    if (!args->Flags.End || args->Flags.Begin)
-        return E_INVALIDARG;
-    if (query->completion)
-        CloseHandle(query->completion);
-    query->completion = NULL;
-#if OSVGPU_D3D9_RESIDENCY
-    if (query->type == D3DDDIQUERYTYPE_TIMESTAMP) {
-        query->marker = query->marker + 1u ? query->marker + 1u : 1u;
-        const HRESULT submitted = submit_timestamp(device, &query->report, query->marker);
-        if (FAILED(submitted))
-            return submitted;
-    }
-#endif
+    *event = NULL;
     HANDLE completion = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!completion)
         return E_OUTOFMEMORY;
@@ -396,8 +393,65 @@ static HRESULT APIENTRY issue_query(HANDLE handle, const D3DDDIARG_ISSUEQUERY *a
         CloseHandle(completion);
         return status;
     }
-    query->completion = completion;
+    *event = completion;
     return S_OK;
+}
+
+/* Each End gets a new event: an earlier signal cannot satisfy it. */
+static HRESULT APIENTRY issue_query(HANDLE handle, const D3DDDIARG_ISSUEQUERY *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    osvgpu_d3d9_query **slot = args ? query_slot(device, args->hQuery) : NULL;
+    if (!slot)
+        return E_INVALIDARG;
+    osvgpu_d3d9_query *query = *slot;
+    /* A disjoint query's beginning needs nothing from the GPU. */
+    if (query->type == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT && args->Flags.Begin &&
+        !args->Flags.End)
+        return S_OK;
+#if OSVGPU_D3D9_RESIDENCY
+    /* A second Begin starts the count again. */
+    if (query->type == D3DDDIQUERYTYPE_OCCLUSION && args->Flags.Begin && !args->Flags.End) {
+        const HRESULT prepared = prepare_sample_ring(device);
+        if (FAILED(prepared))
+            return prepared;
+        if (query->completion)
+            CloseHandle(query->completion);
+        query->completion = NULL;
+        if (!query->counting)
+            ++device->counting_queries;
+        query->counting = TRUE;
+        query->first = query->end = device->next_counted;
+        query->samples = 0;
+        query->lost = FALSE;
+        return S_OK;
+    }
+#endif
+    if (!args->Flags.End || args->Flags.Begin)
+        return E_INVALIDARG;
+    if (query->completion)
+        CloseHandle(query->completion);
+    query->completion = NULL;
+#if OSVGPU_D3D9_RESIDENCY
+    if (query->type == D3DDDIQUERYTYPE_OCCLUSION) {
+        if (query->counting) {
+            query->counting = FALSE;
+            --device->counting_queries;
+        } else { /* An End without a Begin counts nothing. */
+            query->first = device->next_counted;
+            query->samples = 0;
+            query->lost = FALSE;
+        }
+        query->end = device->next_counted;
+    }
+    if (query->type == D3DDDIQUERYTYPE_TIMESTAMP) {
+        query->marker = query->marker + 1u ? query->marker + 1u : 1u;
+        const HRESULT submitted = submit_timestamp(device, &query->report, query->marker);
+        if (FAILED(submitted))
+            return submitted;
+    }
+#endif
+    return signal_context(device, &query->completion);
 }
 
 static HRESULT APIENTRY get_query_data(HANDLE handle, const D3DDDIARG_GETQUERYDATA *args)
@@ -413,9 +467,14 @@ static HRESULT APIENTRY get_query_data(HANDLE handle, const D3DDDIARG_GETQUERYDA
         return S_FALSE;
     if (wait != WAIT_OBJECT_0)
         return E_FAIL;
-    const osvgpu_d3d9_query *query = *slot;
+    osvgpu_d3d9_query *query = *slot;
     UINT64 time = 0;
 #if OSVGPU_D3D9_RESIDENCY
+    if (query->type == D3DDDIQUERYTYPE_OCCLUSION) {
+        collect_samples(handle, query, query->end);
+        if (query->lost)
+            return E_FAIL;
+    }
     if (query->type == D3DDDIQUERYTYPE_TIMESTAMP) {
         const volatile struct osvgpu_timestamp_report *report = query->report.pages;
         MemoryBarrier();
@@ -437,6 +496,11 @@ static HRESULT APIENTRY get_query_data(HANDLE handle, const D3DDDIARG_GETQUERYDA
     case D3DDDIQUERYTYPE_TIMESTAMPDISJOINT:
         *(BOOL *)args->pData = FALSE; /* No break in the timer is detected. */
         break;
+#if OSVGPU_D3D9_RESIDENCY
+    case D3DDDIQUERYTYPE_OCCLUSION: /* The result is a DWORD. */
+        *(UINT *)args->pData = query->samples > UINT_MAX ? UINT_MAX : (UINT)query->samples;
+        break;
+#endif
     default:
         *(BOOL *)args->pData = TRUE;
         break;
@@ -471,6 +535,9 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
         device->queries = query->next;
         free_query(device, query);
     }
+#if OSVGPU_D3D9_RESIDENCY
+    release_internal(device, &device->sample_ring);
+#endif
     while (device->decls) {
         osvgpu_d3d9_decl *decl = device->decls;
         device->decls = decl->next;
@@ -2106,7 +2173,8 @@ static HRESULT APIENTRY present1(HANDLE device, D3DDDIARG_PRESENT1 *args)
 }
 #endif
 
-HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL timestamps)
+HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL timestamps,
+                                        BOOL occlusion)
 {
     static const D3DDDI_DEVICEFUNCS funcs = {
         .pfnDestroyDevice = destroy_device,
@@ -2163,6 +2231,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
         return E_OUTOFMEMORY;
 
     (void)timestamps;
+    (void)occlusion;
     device->runtime_device = args->hDevice;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The runtime sets every state; these hold until it does. */
@@ -2217,6 +2286,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
     device->present = args->pCallbacks->pfnPresentCb;
     device->signal = args->pCallbacks->pfnSignalSynchronizationObject2Cb;
     device->timestamps = OSVGPU_D3D9_RESIDENCY && timestamps;
+    device->occlusion = OSVGPU_D3D9_RESIDENCY && occlusion;
 #endif
     device->lock_allocation = args->pCallbacks->pfnLockCb;
     device->unlock_allocation = args->pCallbacks->pfnUnlockCb;
