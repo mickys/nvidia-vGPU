@@ -110,11 +110,22 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
 };
 
 #if OSVGPU_INTERNAL_D3D9_HAL
-/* The queries pfnCreateQuery accepts. Occlusion and timestamp queries need
- * reports from the GPU that the driver does not have. */
-static const D3DDDIQUERYTYPE osvgpu_d3d9_queries[] = {D3DDDIQUERYTYPE_EVENT};
-static const UINT osvgpu_d3d9_query_count =
+/* The queries pfnCreateQuery accepts: the event query, and with a miniport that
+ * writes GPU times the three timestamp ones. Occlusion queries need a report the
+ * driver does not have. */
+static const D3DDDIQUERYTYPE osvgpu_d3d9_queries[] = {
+    D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_TIMESTAMP,
+    D3DDDIQUERYTYPE_TIMESTAMPDISJOINT, D3DDDIQUERYTYPE_TIMESTAMPFREQ,
+};
+static const UINT osvgpu_d3d9_all_queries =
     sizeof(osvgpu_d3d9_queries) / sizeof(osvgpu_d3d9_queries[0]);
+static const UINT osvgpu_d3d9_event_queries = 1;
+
+static BOOL osvgpu_d3d9_timestamps(HANDLE adapter)
+{
+    return !!(((const osvgpu_umd_adapter_info *)adapter)->features3 &
+              OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET);
+}
 #endif
 
 static HRESULT osvgpu_d3d9_answer_caps(
@@ -141,12 +152,14 @@ static HRESULT osvgpu_d3d9_answer_caps(
         break;
 #if OSVGPU_INTERNAL_D3D9_HAL
     case D3DDDICAPS_GETD3DQUERYCOUNT:
-        data = &osvgpu_d3d9_query_count;
-        size = sizeof(osvgpu_d3d9_query_count);
+        data = osvgpu_d3d9_timestamps(adapter) ?
+            &osvgpu_d3d9_all_queries : &osvgpu_d3d9_event_queries;
+        size = sizeof(UINT);
         break;
     case D3DDDICAPS_GETD3DQUERYDATA:
         data = osvgpu_d3d9_queries;
-        size = sizeof(osvgpu_d3d9_queries);
+        size = (osvgpu_d3d9_timestamps(adapter) ?
+            osvgpu_d3d9_all_queries : osvgpu_d3d9_event_queries) * sizeof(D3DDDIQUERYTYPE);
         break;
 #endif
     default:
@@ -178,7 +191,12 @@ static HRESULT APIENTRY osvgpu_d3d9_create_device(
         return E_INVALIDARG;
     const UINT interface_version = args->Interface, version = args->Version,
         flags = args->Flags.Value;
-    const HRESULT status = osvgpu_d3d9_create_device_state(args);
+#if OSVGPU_INTERNAL_D3D9_HAL
+    const HRESULT status = osvgpu_d3d9_create_device_state(args,
+        osvgpu_d3d9_timestamps(adapter));
+#else
+    const HRESULT status = osvgpu_d3d9_create_device_state(args, FALSE);
+#endif
     OSVGPU_D3D9_TRACE("D3D9CreateDevice interface version flags status",
         interface_version, version, flags, (UINT)status);
     (void)interface_version;

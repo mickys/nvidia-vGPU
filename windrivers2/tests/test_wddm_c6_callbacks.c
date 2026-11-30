@@ -1684,7 +1684,7 @@ static void timestamp_packet(void)
         .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
         .pAllocationList = refs, .AllocationListSize = 1,
     };
-    if (!(OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_INTERNAL_SPIRV_SUBMIT)) {
+    if (!OSVGPU_TIMESTAMP_PACKET_ENABLED) {
         check_render_failure(&args, STATUS_INVALID_PARAMETER);
         printf("TIMESTAMP_DISABLED=PASS\n");
         return;
@@ -3250,8 +3250,11 @@ void mainCRTStartup(void)
             OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING : 0u) |
         (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
             OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET : 0u);
+    /* The GPU time packet bit is set in a build with the D3D9 switch too. */
     CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large |
-                             OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY));
+                             OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
+                             (OSVGPU_TIMESTAMP_PACKET_ENABLED ?
+                              OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET : 0u)));
     /* Both forms of the record, through the same query. The buffer is larger
      * than either, so bytes past the form returned must stay untouched. */
     static const struct { UINT asked, written; } forms[] = {

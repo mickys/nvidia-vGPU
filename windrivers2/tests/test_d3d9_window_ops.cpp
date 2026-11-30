@@ -7,7 +7,7 @@
 //
 // Usage: test_d3d9_window_ops <step> [--warp-reference]
 // Steps: draw reset swapchain backbuffers interval stretch stretchmap query
-// event ex flipex
+// event timestamp ex flipex
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
@@ -454,6 +454,74 @@ static void step_event_query(IDirect3D9 *d3d)
     release_device(device);
 }
 
+// Polls one query's data, with a flush, for at most five seconds.
+static bool query_value(IDirect3DQuery9 *query, const char *name, void *data, DWORD size)
+{
+    HRESULT status = S_FALSE;
+    const DWORD begin = GetTickCount();
+    while ((status = query->GetData(data, size, D3DGETDATA_FLUSH)) == S_FALSE &&
+           GetTickCount() - begin < 5000)
+        Sleep(0);
+    if (status != S_OK) {
+        printf("%s GetData=0x%08lx\n", name, static_cast<unsigned long>(status));
+        ++failures;
+    }
+    return status == S_OK;
+}
+
+// The timestamp queries. Two times around some work come in order; a third,
+// 200 ms of sleep later, is about 0.2 s after the second at the reported
+// frequency, which a wrong frequency would not give.
+static void step_timestamp(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    IDirect3DQuery9 *disjoint = nullptr, *frequency = nullptr, *stamp[3] = {};
+    if (call("CreateQuery(disjoint)",
+            device->CreateQuery(D3DQUERYTYPE_TIMESTAMPDISJOINT, &disjoint)) &&
+        call("CreateQuery(frequency)",
+            device->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &frequency)) &&
+        call("CreateQuery(time 0)", device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &stamp[0])) &&
+        call("CreateQuery(time 1)", device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &stamp[1])) &&
+        call("CreateQuery(time 2)", device->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &stamp[2]))) {
+        // Twice, so that each query object is also used again.
+        for (int round = 0; round < 2; ++round) {
+            unsigned long long time[3] = {}, hertz = 0;
+            BOOL broken = TRUE;
+            call("Issue(disjoint begin)", disjoint->Issue(D3DISSUE_BEGIN));
+            stamp[0]->Issue(D3DISSUE_END);
+            for (int work = 0; work < 64; ++work)
+                device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u + work * 3, 1.0f, 0);
+            stamp[1]->Issue(D3DISSUE_END);
+            if (!query_value(stamp[0], "time 0", &time[0], sizeof(time[0])) ||
+                !query_value(stamp[1], "time 1", &time[1], sizeof(time[1])))
+                break;
+            Sleep(200);
+            stamp[2]->Issue(D3DISSUE_END);
+            call("Issue(disjoint end)", disjoint->Issue(D3DISSUE_END));
+            call("Issue(frequency)", frequency->Issue(D3DISSUE_END));
+            if (!query_value(stamp[2], "time 2", &time[2], sizeof(time[2])) ||
+                !query_value(disjoint, "disjoint", &broken, sizeof(broken)) ||
+                !query_value(frequency, "frequency", &hertz, sizeof(hertz)))
+                break;
+            const double work_seconds = hertz ? double(time[1] - time[0]) / double(hertz) : -1;
+            const double sleep_seconds = hertz ? double(time[2] - time[1]) / double(hertz) : -1;
+            const bool good = !broken && hertz && time[1] > time[0] && time[2] > time[1] &&
+                work_seconds < 5 && sleep_seconds >= 0.18 && sleep_seconds < 2;
+            printf("check timestamps round %d disjoint=%d hz=%llu work=%.6fs sleep=%.3fs %s\n",
+                   round, broken, hertz, work_seconds, sleep_seconds, good ? "ok" : "wrong");
+            if (!good) ++failures;
+        }
+    }
+    for (IDirect3DQuery9 *query : stamp)
+        if (query) query->Release();
+    if (frequency) frequency->Release();
+    if (disjoint) disjoint->Release();
+    release_device(device);
+}
+
 static void step_ex(bool flip)
 {
     IDirect3D9Ex *d3d = nullptr;
@@ -521,6 +589,7 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "stretchmap")) step_stretch_map(d3d);
     else if (!strcmp(step, "query")) step_query(d3d);
     else if (!strcmp(step, "event")) step_event_query(d3d);
+    else if (!strcmp(step, "timestamp")) step_timestamp(d3d);
     else if (!strcmp(step, "ex")) step_ex(false);
     else if (!strcmp(step, "flipex")) step_ex(true);
     else return 2;

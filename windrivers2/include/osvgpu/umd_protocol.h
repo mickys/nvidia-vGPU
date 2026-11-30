@@ -391,6 +391,16 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
  * ranges do not overlap. Without the bit it takes two only as two different
  * flip primaries. */
 #define OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY 0x01000000u
+/* In features3. The miniport accepts OSVGPU_WDDM_COMMAND_TIMESTAMP: set in a
+ * build with the D3D9 switch or with the Vulkan timestamp trial. Bit 0x01000000
+ * is LINEAR_COLOR_COPY on main, so this takes the free bit 0x00010000. */
+#define OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET 0x00010000u
+#ifndef OSVGPU_INTERNAL_D3D9_HAL
+#define OSVGPU_INTERNAL_D3D9_HAL 0
+#endif
+/* For #if only: the miniport builds with the packet. */
+#define OSVGPU_TIMESTAMP_PACKET_ENABLED (OSVGPU_INTERNAL_D3D9_HAL || \
+    (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_INTERNAL_SPIRV_SUBMIT))
 /* In features3. GPU timestamps for Vulkan: OSVGPU_WDDM_COMMAND_TIMESTAMP. */
 #define OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP 0x00000001u
 #ifndef OSVGPU_INTERNAL_VULKAN_TIMESTAMP

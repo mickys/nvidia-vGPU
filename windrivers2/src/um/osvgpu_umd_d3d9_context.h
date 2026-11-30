@@ -3,7 +3,8 @@
 
 #include <d3dumddi.h>
 
-HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args);
+/* timestamps: the miniport takes OSVGPU_WDDM_COMMAND_TIMESTAMP. */
+HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL timestamps);
 
 #if OSVGPU_DDI_TRACE
 /* One line in the process's trace log (osvgpu_umd_stub.c). */

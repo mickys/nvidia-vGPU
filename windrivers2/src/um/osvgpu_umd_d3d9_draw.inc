@@ -259,6 +259,31 @@ static HRESULT submit_packet(osvgpu_d3d9_device *device, const void *packet, UIN
     return status;
 }
 
+/* Asks the GPU to write its time into the query's report, after the work before
+ * it. The marker, written inverted first, tells this report from an old one. */
+static HRESULT submit_timestamp(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *report,
+                                UINT marker)
+{
+    if (!report->allocation) {
+        report->pages = VirtualAlloc(NULL, OSVGPU_PAGE_BYTES, MEM_RESERVE | MEM_COMMIT,
+                                     PAGE_READWRITE);
+        if (!report->pages) return E_OUTOFMEMORY;
+        const HRESULT published = publish_internal(device, report, OSVGPU_PAGE_BYTES,
+                                                   OSVGPU_PAGE_BYTES);
+        if (FAILED(published)) return published;
+    }
+    volatile struct osvgpu_timestamp_report *at = report->pages;
+    at->marker = ~marker;
+    MemoryBarrier();
+    const struct osvgpu_wddm_timestamp packet = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_TIMESTAMP,
+        .marker = marker,
+    };
+    report->submitted = TRUE;
+    return submit_packet(device, &packet, sizeof(packet), &report->allocation, 1u, 1u);
+}
+
 static HRESULT prepare_tiled_target(osvgpu_d3d9_device *device,
                                     osvgpu_d3d9_resource *target)
 {

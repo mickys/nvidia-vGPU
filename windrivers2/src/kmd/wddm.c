@@ -4970,6 +4970,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;
         if (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
+#if OSVGPU_TIMESTAMP_PACKET_ENABLED
+        info->features3 |= OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
+#endif
         if (OSVGPU_SPIRV_RASTER_STATE_ENABLED)
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_RASTER_STATE;
         if (OSVGPU_SPIRV_OUTPUT_STATE_ENABLED)
@@ -10920,6 +10923,10 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     return status;
 }
 
+#endif
+
+/* The GPU time packet: the D3D9 trial's timestamp queries, or Vulkan's. */
+#if OSVGPU_TIMESTAMP_PACKET_ENABLED
 /* A GPU time report into the one allocation of the list, on the graphics
  * channel. The channel's fence follows it like any other graphics packet. */
 static NTSTATUS osvgpu_wddm_render_timestamp(HANDLE context_handle,
@@ -11468,9 +11475,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         header[3] == OSVGPU_WDDM_COMMAND_INDEXED_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
         return osvgpu_wddm_render_textured_draw(context_handle,args,header[3]);
-#if OSVGPU_INTERNAL_SPIRV_SUBMIT
-    if (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && header[3] == OSVGPU_WDDM_COMMAND_TIMESTAMP)
+#if OSVGPU_TIMESTAMP_PACKET_ENABLED
+    if (header[3] == OSVGPU_WDDM_COMMAND_TIMESTAMP)
         return osvgpu_wddm_render_timestamp(context_handle, args);
+#endif
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
     if (osvgpu_spirv_packet_size(header[3]) ||
         (OSVGPU_INTERNAL_VULKAN_OCCLUSION && header[3] == OSVGPU_WDDM_COMMAND_OCCLUSION_DRAW))
         return osvgpu_wddm_render_spirv(context_handle, args);

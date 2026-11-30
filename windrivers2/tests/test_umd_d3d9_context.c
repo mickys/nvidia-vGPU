@@ -6,6 +6,7 @@
 #include <d3dumddi.h>
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/mip_layout.h"
+#include "osvgpu/spirv_graphics.h"
 
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
@@ -52,9 +53,40 @@ static int runtime_texture;
 static unsigned depth_clears, depth_frees;
 static osvgpu_wddm_command last_depth_clear;
 
+/* A timestamp query's report buffer, allocation 5, and the "GPU" writing it. */
+static void *report_pages;
+static unsigned report_allocations, report_frees, time_packets;
+static BOOL lose_report;
+static const UINT64 gpu_time = 0x0123456789abcdefull;
+
 static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
 {
     ++renders;
+    const struct osvgpu_wddm_timestamp *timing =
+        (const struct osvgpu_wddm_timestamp *)&commands[buffer_index];
+    if (timing->operation == OSVGPU_WDDM_COMMAND_TIMESTAMP) {
+        const D3DDDI_ALLOCATIONLIST *used = &lists[buffer_index];
+        if (args->CommandLength != sizeof(*timing) || args->NumAllocations != 1 ||
+            used->hAllocation != 5 || used->Value != 1 || timing->reserved ||
+            timing->magic != OSVGPU_WDDM_COMMAND_MAGIC || timing->size != sizeof(*timing) ||
+            timing->version != OSVGPU_WDDM_COMMAND_VERSION || !timing->marker ||
+            !report_pages ||
+            ((const struct osvgpu_timestamp_report *)report_pages)->marker != ~timing->marker) {
+            unexpected_callback = TRUE;
+            return E_UNEXPECTED;
+        }
+        ++time_packets;
+        if (!lose_report)
+            *(struct osvgpu_timestamp_report *)report_pages =
+                (struct osvgpu_timestamp_report){.marker = timing->marker,
+                                                 .nanoseconds = gpu_time + time_packets};
+        args->pNewCommandBuffer = &commands[1];
+        args->NewCommandBufferSize = sizeof(commands[1]);
+        args->pNewAllocationList = &lists[1];
+        args->NewAllocationListSize = 1;
+        buffer_index = 1;
+        return S_OK;
+    }
     const osvgpu_wddm_command *command = &commands[buffer_index];
     const osvgpu_wddm_rect_fill *rect = (const osvgpu_wddm_rect_fill *)command;
     const D3DDDI_ALLOCATIONLIST *list = &lists[buffer_index];
@@ -189,7 +221,8 @@ static HRESULT APIENTRY make_resident(HANDLE device, D3DDDI_MAKERESIDENT *args)
     ++residencies;
     if (device != &runtime_device || args->hPagingQueue != 7 || args->NumAllocations != 1 ||
         !args->AllocationList || (args->AllocationList[0] != 2 && args->AllocationList[0] != 3 /* depth */ &&
-         args->AllocationList[0] != 4 /* texture */ && args->AllocationList[0] != 9))
+         args->AllocationList[0] != 4 /* texture */ && args->AllocationList[0] != 5 /* report */ &&
+         args->AllocationList[0] != 9))
         return E_UNEXPECTED;
     args->PagingFenceValue = resident_fence;
     return resident_status;
@@ -242,6 +275,18 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
         info->hAllocation = 4;
         return S_OK;
     }
+    if (!args->hResource) {
+        const osvgpu_umd_resource_desc *report = info ? info->pPrivateDriverData : NULL;
+        if (device != &runtime_device || args->NumAllocations != 1 || !report ||
+            report->flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+            report->width < OSVGPU_TIMESTAMP_REPORT_BYTES || report->allocation_bytes != 4096 ||
+            report->user_address != (UINT64)(ULONG_PTR)info->pSystemMem)
+            return E_UNEXPECTED;
+        ++report_allocations;
+        report_pages = (void *)(UINT_PTR)info->pSystemMem;
+        info->hAllocation = 5;
+        return S_OK;
+    }
     if (device != &runtime_device || args->hResource != &runtime_target ||
         args->NumAllocations != 1 || !info || !info->pSystemMem ||
         !info->pPrivateDriverData || info->PrivateDriverDataSize != sizeof(osvgpu_umd_resource_desc))
@@ -265,6 +310,11 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
 
 static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCATE *args)
 {
+    if (!args->hResource && args->NumAllocations == 1 && args->HandleList &&
+        args->HandleList[0] == 5) {
+        ++report_frees;
+        return S_OK;
+    }
     if (args->hResource == &runtime_depth) {
         ++depth_frees;
         return S_OK;
@@ -282,6 +332,12 @@ static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCA
  * the call returns only after that work, so the pages are free to go then. */
 static HRESULT APIENTRY deallocate_synchronously(HANDLE device, const D3DDDICB_DEALLOCATE2 *args)
 {
+    if (!args->hResource && args->NumAllocations == 1 && args->HandleList &&
+        args->HandleList[0] == 5) {
+        if (!args->Flags.SynchronousDestroy) return E_UNEXPECTED;
+        ++report_frees;
+        return S_OK;
+    }
     if (args->hResource == &runtime_depth) {
         if (!args->Flags.SynchronousDestroy) return E_UNEXPECTED;
         ++depth_frees;
@@ -892,6 +948,63 @@ static int check_block_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     return 0;
 }
 
+/* The timestamp queries: the frequency, the disjoint flag, and a time that the
+ * GPU writes into the query's report. */
+static int check_timestamps(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    D3DDDIARG_CREATEQUERY create = {.QueryType = D3DDDIQUERYTYPE_TIMESTAMPFREQ};
+    CHECK(funcs->pfnCreateQuery(device, &create) == S_OK);
+    const HANDLE frequency = create.hQuery;
+    create.QueryType = D3DDDIQUERYTYPE_TIMESTAMPDISJOINT;
+    CHECK(funcs->pfnCreateQuery(device, &create) == S_OK);
+    const HANDLE disjoint = create.hQuery;
+    create.QueryType = D3DDDIQUERYTYPE_TIMESTAMP;
+    CHECK(funcs->pfnCreateQuery(device, &create) == S_OK);
+    const HANDLE stamp = create.hQuery;
+
+    UINT64 value = 7;
+    D3DDDIARG_GETQUERYDATA get = {.hQuery = frequency, .pData = &value};
+    D3DDDIARG_ISSUEQUERY issue = {.hQuery = frequency, .Flags = {.End = 1}};
+    CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK && SetEvent(query_event));
+    CHECK(funcs->pfnGetQueryData(device, &get) == S_OK && value == 1000000000u);
+
+    /* Only the disjoint query has a beginning, and it signals nothing. */
+    const unsigned signals = query_signals;
+    issue = (D3DDDIARG_ISSUEQUERY){.hQuery = disjoint, .Flags = {.Begin = 1}};
+    CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK && query_signals == signals);
+    issue.hQuery = stamp;
+    CHECK(funcs->pfnIssueQuery(device, &issue) == E_INVALIDARG);
+    BOOL broken = 0x5a;
+    issue = (D3DDDIARG_ISSUEQUERY){.hQuery = disjoint, .Flags = {.End = 1}};
+    CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK && SetEvent(query_event));
+    get = (D3DDDIARG_GETQUERYDATA){.hQuery = disjoint, .pData = &broken};
+    CHECK(funcs->pfnGetQueryData(device, &get) == S_OK && broken == FALSE);
+
+    /* A time: one report buffer for the query, a packet for each End. */
+    issue.hQuery = stamp;
+    get = (D3DDDIARG_GETQUERYDATA){.hQuery = stamp, .pData = &value};
+    for (UINT round = 1; round <= 2; ++round) {
+        value = 7;
+        CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK && report_allocations == 1 &&
+              time_packets == round);
+        CHECK(funcs->pfnGetQueryData(device, &get) == S_FALSE && value == 7);
+        CHECK(SetEvent(query_event));
+        CHECK(funcs->pfnGetQueryData(device, &get) == S_OK && value == gpu_time + round);
+    }
+    /* The context passed but no report came: an error, never an old time. */
+    lose_report = TRUE;
+    value = 7;
+    CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK && SetEvent(query_event));
+    CHECK(funcs->pfnGetQueryData(device, &get) == E_FAIL && value == 7);
+    lose_report = FALSE;
+
+    const unsigned frees = report_frees;
+    CHECK(funcs->pfnDestroyQuery(device, stamp) == S_OK && report_frees == frees + 1);
+    CHECK(funcs->pfnDestroyQuery(device, disjoint) == S_OK);
+    CHECK(funcs->pfnDestroyQuery(device, frequency) == S_OK && report_frees == frees + 1);
+    return 0;
+}
+
 /* An offscreen plain surface in video memory: Lock, UpdateSurface into it,
  * a copy inside it, and a copy back to system memory. */
 static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
@@ -1079,6 +1192,7 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     CHECK(check_widened_textures(args->hDevice, funcs) == 0);
     CHECK(check_block_textures(args->hDevice, funcs) == 0);
     CHECK(check_queries(args->hDevice, funcs) == 0);
+    CHECK(check_timestamps(args->hDevice, funcs) == 0);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
     alpha_mode = FALSE;
     return 0;
@@ -2033,6 +2147,7 @@ static HRESULT APIENTRY query_info(HANDLE adapter, const D3DDDICB_QUERYADAPTERIN
         .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
         .size = sizeof(info), .device_id = 0x26b1,
         .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR,
+        .features3 = OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET,
     };
     if (adapter != &runtime_device || query->PrivateDriverDataSize != sizeof(info))
         return E_INVALIDARG;

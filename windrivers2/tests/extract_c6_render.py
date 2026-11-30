@@ -46,7 +46,7 @@ for name in (
         continue
     gate = {
         "osvgpu_wddm_render_spirv": "OSVGPU_INTERNAL_SPIRV_SUBMIT",
-        "osvgpu_wddm_render_timestamp": "OSVGPU_INTERNAL_SPIRV_SUBMIT",
+        "osvgpu_wddm_render_timestamp": "OSVGPU_TIMESTAMP_PACKET_ENABLED",
         "osvgpu_wddm_render_resolve": "OSVGPU_SPIRV_RENDER_PASS_ENABLED",
     }.get(name)
     if gate:

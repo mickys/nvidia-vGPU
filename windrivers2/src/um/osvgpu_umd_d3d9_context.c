@@ -12,6 +12,7 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/shader.h"
+#include "osvgpu/spirv_graphics.h"
 #include "osvgpu/texture.h"
 
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
@@ -74,6 +75,11 @@ typedef struct osvgpu_d3d9_program {
 typedef struct osvgpu_d3d9_query {
     struct osvgpu_d3d9_query *next;
     HANDLE completion; /* Signalled when the context reaches the last End. */
+    D3DDDIQUERYTYPE type;
+#if OSVGPU_D3D9_RESIDENCY
+    osvgpu_d3d9_internal report; /* A timestamp query's, written by the GPU. */
+    UINT marker; /* The last End's, which its report must carry. */
+#endif
 } osvgpu_d3d9_query;
 #endif
 
@@ -89,6 +95,7 @@ typedef struct osvgpu_d3d9_device {
     PFND3DDDI_PRESENTCB present;
     PFND3DDDI_SIGNALSYNCHRONIZATIONOBJECT2CB signal;
     osvgpu_d3d9_query *queries;
+    BOOL timestamps; /* The miniport writes GPU times. */
 #endif
     PFND3DDDI_LOCKCB lock_allocation;
     PFND3DDDI_UNLOCKCB unlock_allocation;
@@ -280,8 +287,19 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
 }
 
 #if OSVGPU_INTERNAL_D3D9_HAL
-static void free_query(osvgpu_d3d9_query *query)
+#if OSVGPU_D3D9_RESIDENCY
+/* osvgpu_umd_d3d9_draw.inc */
+static HRESULT submit_timestamp(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *report,
+                                UINT marker);
+#endif
+
+static void free_query(osvgpu_d3d9_device *device, osvgpu_d3d9_query *query)
 {
+#if OSVGPU_D3D9_RESIDENCY
+    release_internal(device, &query->report);
+#else
+    (void)device;
+#endif
     if (query->completion)
         CloseHandle(query->completion);
     HeapFree(GetProcessHeap(), 0, query);
@@ -302,11 +320,16 @@ static HRESULT APIENTRY create_query(HANDLE handle, D3DDDIARG_CREATEQUERY *args)
     osvgpu_d3d9_device *device = handle;
     if (!device || !args)
         return E_INVALIDARG;
-    if (args->QueryType != D3DDDIQUERYTYPE_EVENT || !device->signal)
+    const BOOL timing = args->QueryType == D3DDDIQUERYTYPE_TIMESTAMP ||
+        args->QueryType == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT ||
+        args->QueryType == D3DDDIQUERYTYPE_TIMESTAMPFREQ;
+    if ((args->QueryType != D3DDDIQUERYTYPE_EVENT && !(timing && device->timestamps)) ||
+        !device->signal)
         return D3DERR_NOTAVAILABLE;
     osvgpu_d3d9_query *query = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*query));
     if (!query)
         return E_OUTOFMEMORY;
+    query->type = args->QueryType;
     query->next = device->queries;
     device->queries = query;
     args->hQuery = query;
@@ -320,7 +343,7 @@ static HRESULT APIENTRY destroy_query(HANDLE handle, HANDLE query)
         return E_INVALIDARG;
     osvgpu_d3d9_query *found = *slot;
     *slot = found->next;
-    free_query(found);
+    free_query(handle, found);
     return S_OK;
 }
 
@@ -330,12 +353,26 @@ static HRESULT APIENTRY issue_query(HANDLE handle, const D3DDDIARG_ISSUEQUERY *a
 {
     osvgpu_d3d9_device *device = handle;
     osvgpu_d3d9_query **slot = args ? query_slot(device, args->hQuery) : NULL;
-    if (!slot || !args->Flags.End || args->Flags.Begin)
+    if (!slot)
         return E_INVALIDARG;
     osvgpu_d3d9_query *query = *slot;
+    /* Only a disjoint query has a beginning, which needs nothing from the GPU. */
+    if (query->type == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT && args->Flags.Begin &&
+        !args->Flags.End)
+        return S_OK;
+    if (!args->Flags.End || args->Flags.Begin)
+        return E_INVALIDARG;
     if (query->completion)
         CloseHandle(query->completion);
     query->completion = NULL;
+#if OSVGPU_D3D9_RESIDENCY
+    if (query->type == D3DDDIQUERYTYPE_TIMESTAMP) {
+        query->marker = query->marker + 1u ? query->marker + 1u : 1u;
+        const HRESULT submitted = submit_timestamp(device, &query->report, query->marker);
+        if (FAILED(submitted))
+            return submitted;
+    }
+#endif
     HANDLE completion = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!completion)
         return E_OUTOFMEMORY;
@@ -365,8 +402,34 @@ static HRESULT APIENTRY get_query_data(HANDLE handle, const D3DDDIARG_GETQUERYDA
         return S_FALSE;
     if (wait != WAIT_OBJECT_0)
         return E_FAIL;
-    if (args->pData)
+    const osvgpu_d3d9_query *query = *slot;
+    UINT64 time = 0;
+#if OSVGPU_D3D9_RESIDENCY
+    if (query->type == D3DDDIQUERYTYPE_TIMESTAMP) {
+        const volatile struct osvgpu_timestamp_report *report = query->report.pages;
+        MemoryBarrier();
+        if (!report || report->marker != query->marker)
+            return E_FAIL; /* The context passed, the report did not arrive. */
+        time = report->nanoseconds;
+    }
+#endif
+    if (!args->pData)
+        return S_OK;
+    switch (query->type) {
+    case D3DDDIQUERYTYPE_TIMESTAMP:
+        memcpy(args->pData, &time, sizeof(time));
+        break;
+    case D3DDDIQUERYTYPE_TIMESTAMPFREQ:
+        time = 1000000000u; /* The GPU's timer counts nanoseconds. */
+        memcpy(args->pData, &time, sizeof(time));
+        break;
+    case D3DDDIQUERYTYPE_TIMESTAMPDISJOINT:
+        *(BOOL *)args->pData = FALSE; /* No break in the timer is detected. */
+        break;
+    default:
         *(BOOL *)args->pData = TRUE;
+        break;
+    }
     return S_OK;
 }
 #endif
@@ -395,7 +458,7 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
     while (device->queries) {
         osvgpu_d3d9_query *query = device->queries;
         device->queries = query->next;
-        free_query(query);
+        free_query(device, query);
     }
     while (device->decls) {
         osvgpu_d3d9_decl *decl = device->decls;
@@ -1910,7 +1973,7 @@ static HRESULT APIENTRY present1(HANDLE device, D3DDDIARG_PRESENT1 *args)
 }
 #endif
 
-HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
+HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL timestamps)
 {
     static const D3DDDI_DEVICEFUNCS funcs = {
         .pfnDestroyDevice = destroy_device,
@@ -1966,6 +2029,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     if (device == NULL)
         return E_OUTOFMEMORY;
 
+    (void)timestamps;
     device->runtime_device = args->hDevice;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The runtime sets every state; these hold until it does. */
@@ -2019,6 +2083,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
 #if OSVGPU_INTERNAL_D3D9_HAL
     device->present = args->pCallbacks->pfnPresentCb;
     device->signal = args->pCallbacks->pfnSignalSynchronizationObject2Cb;
+    device->timestamps = OSVGPU_D3D9_RESIDENCY && timestamps;
 #endif
     device->lock_allocation = args->pCallbacks->pfnLockCb;
     device->unlock_allocation = args->pCallbacks->pfnUnlockCb;

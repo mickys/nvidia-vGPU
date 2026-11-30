@@ -173,6 +173,24 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     queries.DataSize = sizeof(query_types);
     CHECK(get_caps(adapter, &queries) == S_OK && query_types[0] == D3DDDIQUERYTYPE_EVENT &&
           query_types[1] == (D3DDDIQUERYTYPE)0x5a5a);
+    /* With a miniport that writes GPU times, the three timestamp queries too.
+     * The adapter handle is the driver's copy of the miniport's record. */
+    ((osvgpu_umd_adapter_info *)adapter)->features3 |= OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
+    queries.Type = D3DDDICAPS_GETD3DQUERYCOUNT;
+    queries.pData = &query_count;
+    queries.DataSize = sizeof(query_count);
+    CHECK(get_caps(adapter, &queries) == S_OK && query_count == 4);
+    D3DDDIQUERYTYPE all[5] = {0, 0, 0, 0, (D3DDDIQUERYTYPE)0x5a5a};
+    queries.Type = D3DDDICAPS_GETD3DQUERYDATA;
+    queries.pData = all;
+    queries.DataSize = 4 * sizeof(all[0]) - 1;
+    CHECK(get_caps(adapter, &queries) == E_INVALIDARG);
+    queries.DataSize = sizeof(all);
+    CHECK(get_caps(adapter, &queries) == S_OK && all[0] == D3DDDIQUERYTYPE_EVENT &&
+          all[1] == D3DDDIQUERYTYPE_TIMESTAMP &&
+          all[2] == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT &&
+          all[3] == D3DDDIQUERYTYPE_TIMESTAMPFREQ && all[4] == (D3DDDIQUERYTYPE)0x5a5a);
+    ((osvgpu_umd_adapter_info *)adapter)->features3 &= ~OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
 #else
     /* The runtime asks and accepts a refusal. */
     caps.Type = D3DDDICAPS_GETD3DQUERYCOUNT;
