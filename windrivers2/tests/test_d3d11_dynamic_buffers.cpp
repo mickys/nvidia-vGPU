@@ -2,10 +2,14 @@
 // Direct2D-style streaming through small buffers: thousands of map/draw pairs
 // per frame. Reports the cost of each Map and UpdateSubresource, checks every
 // pixel, and times one call on a buffer that queued GPU work is still reading.
-// It also times a single draw followed by a wait.
+// It also times a single draw followed by a wait. With --latency-rounds N it then
+// times three bursts of 4096 draws (the time inside Draw, and until the GPU is
+// idle) and N rounds of 200 single draws, each followed by a wait, printing per
+// round the percentiles and how many samples took more than 1.5 ms. --pause-ms M
+// sleeps before each of those samples.
 //
 // Usage: test_d3d11_dynamic_buffers [--frames N] [--draws N] [--require-no-wait]
-//        [--warp]
+//        [--warp] [--latency-rounds N] [--pause-ms M]
 // --draws limits the pairs per frame (default 4096, one per cell), for a driver
 // too slow to finish the full frame.
 // Exit 0: pixels correct (and, with --require-no-wait, no probe call waited for
@@ -149,9 +153,12 @@ int main(int argc, char **argv)
 {
     UINT frames = 6, draws = DRAWS;
     bool require_no_wait = false, warp = false;
+    UINT latency_rounds = 0, pause_ms = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--require-no-wait")) require_no_wait = true;
         else if (!std::strcmp(argv[i], "--warp")) warp = true;
+        else if (!std::strcmp(argv[i], "--latency-rounds") && i + 1 < argc) latency_rounds = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--pause-ms") && i + 1 < argc) pause_ms = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--draws") && i + 1 < argc) draws = std::atoi(argv[++i]);
         else return 2;
@@ -371,6 +378,35 @@ int main(int argc, char **argv)
         std::printf("latency one_draw_and_wait samples=%zu p50_us=%.1f p90_us=%.1f max_us=%.1f\n",
             round_trip.size(), round_trip[round_trip.size() / 2],
             round_trip[round_trip.size() * 9 / 10], round_trip.back());
+    }
+
+    // Many small draws back to back, then many rounds of one draw and a wait:
+    // the long tail comes and goes, so one round does not show how often.
+    if (latency_rounds) {
+        for (UINT burst = 0; burst < 3; ++burst) {
+            wait_idle(query);
+            const double begun = now_us();
+            for (UINT i = 0; i < 4096; ++i) context->Draw(6, 0);
+            const double issued = now_us();
+            wait_idle(query);
+            std::printf("burst draws=4096 draw_call_us=%.1f until_idle_us_per_draw=%.1f\n",
+                (issued - begun) / 4096, (now_us() - begun) / 4096);
+        }
+        for (UINT round = 0; round < latency_rounds; ++round) {
+            std::vector<double> samples(200);
+            for (double &us : samples) {
+                if (pause_ms) Sleep(pause_ms);
+                const double begun = now_us();
+                context->Draw(6, 0);
+                wait_idle(query);
+                us = now_us() - begun;
+            }
+            std::sort(samples.begin(), samples.end());
+            UINT slow = 0;
+            for (double us : samples) slow += us > 1500.0;
+            std::printf("round=%u pause_ms=%u p50_us=%.0f p90_us=%.0f p99_us=%.0f slow_over_1500us=%u\n",
+                round, pause_ms, samples[100], samples[180], samples[198], slow);
+        }
     }
 
     // One call on a buffer that queued work is still reading. A driver that
