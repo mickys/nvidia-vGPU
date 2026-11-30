@@ -1730,7 +1730,7 @@ static void rectangle_fill(void)
     MDL pages = {.ByteCount = 4096};
     osvgpu_wddm_allocation allocation = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
         .backing_mdl = &pages, .gpu_virtual_address = 0x3200000000ull,
-        .desc = {.width = 16, .height = 16, .pitch = 64, .allocation_bytes = 4096,
+        .desc = {.width = 16, .height = 16, .pitch = 128, .allocation_bytes = 4096,
                  .format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM}};
     DXGK_ALLOCATIONLIST ref = {.hDeviceSpecificAllocation = &allocation, .WriteOperation = 1};
     DXGKARG_RENDER args = {.pCommand = &fill, .CommandLength = sizeof(fill),

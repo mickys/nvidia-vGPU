@@ -346,7 +346,7 @@ static void test_mip_copies(void)
     a.device=b.device=&d;a.allocated=b.allocated=TRUE;a.allocation=1501;b.allocation=1502;
     a.desc.width=b.desc.width=67;a.desc.height=b.desc.height=19;
     a.desc.format=b.desc.format=DXGI_FORMAT_B8G8R8A8_UNORM;
-    a.desc.pitch=layout.levels[0].row_bytes;b.desc.pitch=320;
+    a.desc.pitch=layout.levels[0].row_bytes;b.desc.pitch=384;
     a.desc.allocation_bytes=b.desc.allocation_bytes=bytes;
     a.desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(7u<<8);
     a.usage=D3D10_DDI_USAGE_DEFAULT;b.usage=D3D10_DDI_USAGE_STAGING;
@@ -360,7 +360,7 @@ static void test_mip_copies(void)
         memset(mip_copy_b,0xa5,bytes);osvgpu_copy_region(dh,bh,0,0,0,0,ah,m,NULL);
         assert(d.last_error==S_OK);
         for(UINT y=0;y<19;++y)for(UINT x=0;x<80;++x) {
-            uint32_t value;memcpy(&value,mip_copy_b+y*320+x*4,4);
+            uint32_t value;memcpy(&value,mip_copy_b+y*384+x*4,4);
             assert(value==((y<layout.levels[m].height && x<layout.levels[m].width)?
                 (0xff000000u|(m<<16)|(y<<8)|x):0xa5a5a5a5u));
         }
@@ -426,7 +426,7 @@ static void test_mip_copies(void)
     a.resident=b.resident=TRUE;
     a.desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     b.desc.flags=0;
-    b.desc.pitch=320;
+    b.desc.pitch=384;
     before=mip_copy_locks;
     osvgpu_copy_region(dh,bh,0,1,8,0,ah,0,&sector_box);
     assert(d.last_error==S_OK && mip_copy_locks==before && !d.render_pending);
@@ -447,7 +447,7 @@ static void test_mip_copies(void)
     {
         const osvgpu_umd_resource saved_a=a,saved_b=b;
         a.desc.flags=b.desc.flags=0;
-        a.desc.pitch=b.desc.pitch=320;
+        a.desc.pitch=b.desc.pitch=384;
         a.usage=b.usage=D3D10_DDI_USAGE_DEFAULT;
         a.scanout_primary=b.scanout_primary=TRUE;
         d.flip_copy=TRUE;
@@ -458,12 +458,13 @@ static void test_mip_copies(void)
         assert(d.last_error==S_OK && mip_copy_locks==before && !d.render_pending);
         assert(command.operation==OSVGPU_WDDM_COMMAND_COPY_COLOR);
         assert(d.gpu_copies==copies+1 && b.gpu_copy_written && !a.gpu_copy_written);
-        for(UINT refusal=0;refusal<4;++refusal) {
+        for(UINT refusal=0;refusal<5;++refusal) {
             const osvgpu_umd_resource good_a=a,good_b=b;
             if(refusal==0) d.flip_copy=FALSE;
             if(refusal==1) a.scanout_primary=FALSE;
             if(refusal==2) b.scanout_primary=FALSE;
             if(refusal==3) a.desc.pitch=b.desc.pitch=332;
+            if(refusal==4) a.desc.pitch=b.desc.pitch=320; /* 64- but not 128-aligned */
             copies=d.gpu_copies;before=mip_copy_locks;
             osvgpu_copy_region(dh,bh,0,1,8,0,ah,0,&sector_box);
             assert(d.last_error==S_OK && d.gpu_copies==copies && mip_copy_locks==before+2);

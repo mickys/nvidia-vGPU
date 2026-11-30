@@ -4035,7 +4035,10 @@ int osvgpu_encode_ce_push2_tail(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp
 #define OSVGPU_TWOD_RECT_DWORDS 64u
 #define OSVGPU_TWOD_COPY_DWORDS 49u
 #define OSVGPU_TWOD_FILL_DWORDS 31u
-#define OSVGPU_TWOD_PITCH_SHIFT 6u
+/* The pitch of a pitch-linear surface. With a pitch that is a multiple of 64
+ * but not of 128, FERMI_TWOD_A raises a class error (Xid 69) on Ada when the
+ * copy launches, and the host logs it. Tiled surfaces do not use this value. */
+#define OSVGPU_TWOD_PITCH_SHIFT 7u
 #define OSVGPU_TWOD_PITCH_ALIGNMENT (1u << OSVGPU_TWOD_PITCH_SHIFT)
 /* High dword of each adjacent high/low address pair in one rectangle. */
 #define OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD 11u

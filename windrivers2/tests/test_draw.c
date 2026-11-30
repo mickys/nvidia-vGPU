@@ -110,7 +110,7 @@ static void test_rgba8_4x_draw(void)
 
 static void test_backed_draw(void)
 {
-    const osvgpu_twod_surface linear={0x100010000,320,67,19,1,0,8192};
+    const osvgpu_twod_surface linear={0x100010000,384,67,19,1,0,8192};
     const osvgpu_twod_surface tiled={0x100020000,320,67,19,1,1,8192};
     uint32_t draw[OSVGPU_C997_DRAW_MAX_DWORDS];
     uint32_t stream[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS+1];

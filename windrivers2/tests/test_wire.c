@@ -8824,6 +8824,20 @@ static void test_twod_present(void)
     expect_int("2D insufficient capacity", osvgpu_encode_twod_rect(&src, &dst,
         0, 0, 0, 0, 1, 1, 0, push, 1, &n), OSVGPU_ERR_RANGE);
     expect_u32("2D rejected leaves output", push[0], 0x12345678);
+    /* The pitch of a 400-pixel row at 64-byte alignment: the engine raised a
+     * host Xid 69 for it. A tiled surface keeps its 64-byte pitch rule. */
+    osvgpu_twod_surface narrow = {0x100080000ull, 1600, 400, 300, 0, 0, 1664u * 300u};
+    expect_int("2D 64-aligned linear destination", osvgpu_encode_twod_rect(&src, &narrow,
+        0, 0, 0, 0, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    expect_u32("2D 64-aligned linear destination emits no words", (uint32_t)n, 0);
+    expect_int("2D 64-aligned linear source", osvgpu_encode_twod_rect(&narrow, &dst,
+        0, 0, 0, 0, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    narrow.pitch = 1664;
+    expect_int("2D 128-aligned linear destination", osvgpu_encode_twod_rect(&src, &narrow,
+        0, 0, 0, 0, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    osvgpu_twod_surface wide_tiled = {0x1000a0000ull, 192, 33, 9, 1, 1, 4096};
+    expect_int("2D tiled keeps a 64-byte pitch", osvgpu_encode_twod_rect(&src, &wide_tiled,
+        0, 0, 0, 0, 12, 6, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     osvgpu_twod_surface tiled = {0x1000a0000ull, 128, 17, 9, 1, 1, 2048};
     expect_int("2D upload to tiled", osvgpu_encode_twod_rect(&src, &tiled,
         5, 7, 1, 2, 12, 6, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);

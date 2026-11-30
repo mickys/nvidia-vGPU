@@ -536,7 +536,7 @@ static void replay_present_copy(const ULONG *dma, const ULONG *source, ULONG *de
     const ULONG *copy = dma + 37;
     CHECK(copy[4] == 0 && copy[5] == 1 && copy[6] == 0 && copy[7] == 1);
     CHECK(copy[8] == 0 && copy[10] == 0);
-    CHECK(dma[8] == 192 && dma[27] == 128);
+    CHECK(dma[8] == 256 && dma[27] == 128);
     CHECK(dma[9] == 23 && dma[10] == 9 && dma[28] == 19 && dma[29] == 8);
     CHECK(copy[0] < 23 && copy[1] < 9 && copy[9] < 19 && copy[11] < 8);
     CHECK(copy[2] > 0 && copy[2] <= min(23 - copy[0], 19 - copy[9]));
@@ -594,7 +594,7 @@ static void check_bgrx_present(osvgpu_wddm_context *context)
 static void check_partial_present(osvgpu_wddm_context *context)
 {
     context->device->adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
-    ULONG source_pixels[8 * 32], destination_pixels[9 * 48];
+    ULONG source_pixels[8 * 32], destination_pixels[9 * 64];
     MDL source_mdl = {0}, destination_mdl = {0};
     osvgpu_wddm_allocation source = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
         .gpu_virtual_address = 0x100000, .backing_mdl = &source_mdl,
@@ -603,7 +603,7 @@ static void check_partial_present(osvgpu_wddm_context *context)
             .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM}};
     osvgpu_wddm_allocation destination = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
         .is_primary = TRUE, .gpu_virtual_address = 0x200000, .backing_mdl = &destination_mdl,
-        .desc = {.width = 23, .height = 9, .pitch = 192,
+        .desc = {.width = 23, .height = 9, .pitch = 256,
             .allocation_bytes = sizeof(destination_pixels),
             .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM}};
     DXGK_ALLOCATIONLIST allocations[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
@@ -622,6 +622,14 @@ static void check_partial_present(osvgpu_wddm_context *context)
         source_pixels[i] = 0xff010000u + i;
     for (ULONG i = 0; i < RTL_NUMBER_OF(destination_pixels); ++i)
         destination_pixels[i] = 0x12340000u + i;
+
+    /* 192 is a multiple of 64 but not of 128: the 2D engine faults on it. */
+    destination.desc.pitch = 192;
+    args.pDmaBuffer = dma;
+    args.pPatchLocationListOut = patches;
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(!args.MultipassOffset && args.pDmaBuffer == dma && args.pPatchLocationListOut == patches);
+    destination.desc.pitch = 256;
 
     args.DmaSize = 49 * sizeof(ULONG);
     osvgpu_wddm_control_etw_logging(TRUE, 0, 0);
@@ -648,15 +656,15 @@ static void check_partial_present(osvgpu_wddm_context *context)
     puts("Present ETW: both continuation passes produced no rejection companions");
     /* Destination-indexed oracle, independent of DMA decoding and DDI rect arithmetic. */
     for (ULONG y = 0; y < 9; ++y)
-        for (ULONG x = 0; x < 48; ++x) {
-            ULONG expected = 0x12340000u + y * 48 + x;
+        for (ULONG x = 0; x < 64; ++x) {
+            ULONG expected = 0x12340000u + y * 64 + x;
             if (x >= 10 && x < 13 && y >= 5 && y < 7)
                 expected = 0xff010000u + (y - 1) * 32 + (x - 6);
             if (x == 22 && y == 8)
                 expected = 0xff010000u + 7 * 32 + 16;
-            if (destination_pixels[y * 48 + x] != expected)
-                printf("pixel (%lu,%lu): %08lx expected %08lx\n", x, y, destination_pixels[y * 48 + x], expected);
-            CHECK(destination_pixels[y * 48 + x] == expected);
+            if (destination_pixels[y * 64 + x] != expected)
+                printf("pixel (%lu,%lu): %08lx expected %08lx\n", x, y, destination_pixels[y * 64 + x], expected);
+            CHECK(destination_pixels[y * 64 + x] == expected);
         }
 
     args.SubRectCnt = 1;
@@ -1659,7 +1667,7 @@ static void check_width_boundary(osvgpu_wddm_context *context, ULONG width)
         }
         CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &standard) == STATUS_SUCCESS);
         const BOOLEAN tight = type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE;
-        const ULONG pitch = tight ? width * 4 : width == 737 ? 3008 : 2944;
+        const ULONG pitch = tight ? width * 4 : width == 737 ? 3072 : 2944;
         CHECK(desc.pitch == pitch && desc.width == width && desc.height == 480);
         CHECK(desc.allocation_bytes == ((pitch * 480 + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u)));
         if (type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE) CHECK(shadow.Pitch == pitch);

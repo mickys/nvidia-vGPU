@@ -186,9 +186,10 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
      * way, and on the CPU the first lock waited for the frame. The miniport
      * refuses other pairs, which would remove the device. */
     const BOOL primaries = device->flip_copy && src->scanout_primary && dst->scanout_primary &&
-        !(src->desc.flags | dst->desc.flags) && !sv.tiled && !dv.tiled &&
-        !((sv.pitch | dv.pitch) % OSVGPU_TWOD_PITCH_ALIGNMENT);
-    if (!linear_chain && !whole_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created &&
+        !(src->desc.flags | dst->desc.flags) && !sv.tiled && !dv.tiled;
+    const BOOL linear_pitches = !(((sv.tiled ? 0 : sv.pitch) | (dv.tiled ? 0 : dv.pitch)) %
+        OSVGPU_TWOD_PITCH_ALIGNMENT);
+    if (linear_pitches && !linear_chain && !whole_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created &&
         (primaries || (sv.tiled != dv.tiled && (src->desc.flags | dst->desc.flags) == tiled)) &&
         !src_sub && !dst_sub && sv.pitch == src->desc.pitch && dv.pitch == dst->desc.pitch &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)

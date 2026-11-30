@@ -172,14 +172,14 @@ int main(void)
     copy_case(top,dst,127,0,1,0); copy_case(src,top,0,127,1,0);
     copy_case(top,dst,0,0,128,0); copy_case(src,top,0,0,128,0);
     const unsigned boundaries = boundary_cases();
-    const osvgpu_twod_surface legacy_src = {.gpu_va=src.gpu_va,.pitch=64,
-        .width=16,.height=1,.rgba_order=1,.tiled=0,.backing_bytes=64};
-    osvgpu_twod_surface legacy_dst=legacy_src;legacy_dst.gpu_va=0xffffffffc0ull;
+    const osvgpu_twod_surface legacy_src = {.gpu_va=src.gpu_va,.pitch=128,
+        .width=16,.height=1,.rgba_order=1,.tiled=0,.backing_bytes=128};
+    osvgpu_twod_surface legacy_dst=legacy_src;legacy_dst.gpu_va=0xffffffff80ull;
     uint32_t legacy_push[49];size_t legacy_words=0;
     assert(osvgpu_encode_twod_rect(&legacy_src,&legacy_dst,0,0,0,0,16,1,0,
         legacy_push,49,&legacy_words)==OSVGPU_OK && legacy_words==49);
     assert(legacy_push[3]==0xd5 && legacy_push[22]==0xd5);
-    assert(legacy_push[11]==0xff && legacy_push[12]==0xffffffc0u);
+    assert(legacy_push[11]==0xff && legacy_push[12]==0xffffff80u);
     reject(src,src,0,1,3,49); reject(src,src,1,0,3,49); reject(src,src,0,0,1,49);
     reject(src,dst,0,0,0,49);
     reject(src,dst,0,0,OSVGPU_TWOD_BYTE_COPY_MAX+1,OSVGPU_TWOD_BYTE_COPY_DWORDS);
