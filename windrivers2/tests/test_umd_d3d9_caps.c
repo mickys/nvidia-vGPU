@@ -65,6 +65,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR |
             D3DPTADDRESSCAPS_CLAMP,
         .ZCmpCaps = 0xff, /* all eight comparisons */
+        .StencilCaps = 0x1ff, /* all eight operations, and two-sided */
         .SrcBlendCaps = blends,
         .DestBlendCaps = blends,
         .NumSimultaneousRTs = 1,

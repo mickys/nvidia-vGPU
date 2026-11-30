@@ -181,7 +181,7 @@ to zero that rejects both. Each case clears colour, depth and stencil first.
   surfaces only.
 - `ZENABLE`, `ZWRITEENABLE` and `ZFUNC` go into the draw packet while a depth
   surface is bound (`D3DCMPFUNC` has the Direct3D 10 values). With one bound, a
-  draw is refused with the stencil test on, with a w-buffer, or when the depth
+  draw is refused with a w-buffer or, if it tests depth or stencil, when the depth
   surface's size differs from the render target's.
 - The hardware takes no linear colour target beside the block-linear depth
   buffer. The driver keeps a block-linear copy of each render target that is
@@ -192,9 +192,31 @@ to zero that rejects both. Each case clears colour, depth and stencil first.
 - The caps add `ZCmpCaps` with all eight comparisons. `PrimitiveMiscCaps` still
   has no `MASKZ` bit (see the blending section).
 
-Not there yet: stencil operations, other depth formats, lockable depth, depth
-textures, multisampling. The offline test drives the stencil clear; the native
-probe clears stencil but does not read it.
+Not there yet: other depth formats, lockable depth, depth textures,
+multisampling. (The stencil test came with card #98, below.)
+
+## Stencil test (card #98)
+
+`osvgpu-api-probe d3d9-stencil` uses two overlapping squares and full-target
+quads on the D24S8 surface of card #93 and compares every pixel in six cases:
+draw where an earlier draw left a mark, and where it did not; count two squares
+with `INCR`; the write mask and the read mask against a stencil clear to 0xF0;
+`ZFAIL` marking only where the depth test fails; and two-sided mode, where a
+clockwise square increments and a counter-clockwise one decrements from a clear
+to 5.
+
+- `D3DSTENCILOP` and `D3DCMPFUNC` have the Direct3D 10 values the draw packet
+  takes. Clockwise is the front face in this path, so the `D3DRS_CCW_STENCIL*`
+  states go to the back face, and only with `TWOSIDEDSTENCILMODE` set.
+- The stencil test works with the depth test off. Either test sends the draw
+  down the block-linear copy path described above, and the depth surface counts
+  as written when depth writes are on or the stencil write mask is not zero.
+- Reference, read mask and write mask are taken to eight bits.
+- The caps report `StencilCaps` with all eight operations and `TWOSIDED`.
+
+Natively checked operations: `KEEP`, `REPLACE`, `INCR` and `DECR`. `ZERO`,
+`INCRSAT`, `DECRSAT` and `INVERT` are passed through by number and were not each
+drawn.
 
 ## Looking at the runtime again
 

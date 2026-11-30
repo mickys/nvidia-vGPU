@@ -1415,7 +1415,6 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
         D3DDDIRENDERSTATETYPE state;
         DWORD value, restored;
     } depths[] = {
-        {D3DDDIRS_STENCILENABLE, 1, 0},
         {D3DDDIRS_ZENABLE, D3DZB_USEW, D3DZB_TRUE},
         {D3DDDIRS_ZFUNC, 0, D3DCMP_LESSEQUAL},
         {D3DDDIRS_ZFUNC, D3DCMP_ALWAYS + 1, D3DCMP_LESSEQUAL},
@@ -1435,6 +1434,47 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
         }
         CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
     }
+    /* The stencil test: the default states are taken, with the depth test on or
+     * off; a bad operation or comparison is refused, and the back face's only
+     * in two-sided mode. */
+    const struct {
+        D3DDDIRENDERSTATETYPE state;
+        DWORD value, restored;
+        HRESULT one_sided, two_sided;
+    } stencils[] = {
+        {D3DDDIRS_STENCILPASS, 0, D3DSTENCILOP_KEEP,
+         D3DERR_NOTAVAILABLE, D3DERR_NOTAVAILABLE},
+        {D3DDDIRS_STENCILFAIL, D3DSTENCILOP_DECR + 1, D3DSTENCILOP_KEEP,
+         D3DERR_NOTAVAILABLE, D3DERR_NOTAVAILABLE},
+        {D3DDDIRS_STENCILFUNC, 0, D3DCMP_ALWAYS,
+         D3DERR_NOTAVAILABLE, D3DERR_NOTAVAILABLE},
+        {D3DDDIRS_STENCILZFAIL, D3DSTENCILOP_INVERT, D3DSTENCILOP_KEEP, S_OK, S_OK},
+        {D3DDDIRS_CCW_STENCILPASS, 0, D3DSTENCILOP_KEEP, S_OK, D3DERR_NOTAVAILABLE},
+        {D3DDDIRS_CCW_STENCILFUNC, 0, D3DCMP_ALWAYS, S_OK, D3DERR_NOTAVAILABLE},
+    };
+    depth_state = (D3DDDIARG_RENDERSTATE){D3DDDIRS_STENCILENABLE, 1};
+    CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+    for (UINT z = 0; z < 2; ++z) {
+        depth_state = (D3DDDIARG_RENDERSTATE){D3DDDIRS_ZENABLE, z};
+        CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        for (UINT sided = 0; sided < 2; ++sided) {
+            depth_state = (D3DDDIARG_RENDERSTATE){D3DDDIRS_TWOSIDEDSTENCILMODE, sided};
+            CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+            for (UINT i = 0; i < sizeof(stencils) / sizeof(stencils[0]); ++i) {
+                depth_state = (D3DDDIARG_RENDERSTATE){stencils[i].state, stencils[i].value};
+                CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+                CHECK(funcs->pfnDrawPrimitive2(device, &draw) ==
+                      (sided ? stencils[i].two_sided : stencils[i].one_sided));
+                depth_state.Value = stencils[i].restored;
+                CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+            }
+        }
+    }
+    depth_state = (D3DDDIARG_RENDERSTATE){D3DDDIRS_TWOSIDEDSTENCILMODE, 0};
+    CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+    depth_state = (D3DDDIARG_RENDERSTATE){D3DDDIRS_STENCILENABLE, 0};
+    CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
     /* Destroying the bound depth surface unbinds it. */
     const unsigned zfreed = depth_frees;
     CHECK(funcs->pfnDestroyResource(device, zbuffer.hResource) == S_OK &&

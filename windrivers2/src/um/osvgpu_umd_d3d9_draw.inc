@@ -13,16 +13,16 @@
  * pointer. The driver reads them while it converts, so the packet it submits is
  * not indexed.
  *
- * Covered: triangle lists, strips and fans (drawn as lists) of POSITIONT and COLOR0, one render
- * target, culling, the viewport, the scissor test, the colour write mask,
- * alpha blending, the depth test on a D24S8 surface, and one fixed-function
- * texture stage: level 0 of a video-memory A8R8G8B8 or X8R8G8B8 texture,
- * sampled with TEXCOORD0.
+ * Covered: triangle lists, strips and fans (drawn as lists) of POSITIONT and
+ * COLOR0, one render target, culling, the viewport, the scissor test, the
+ * colour write mask, alpha blending, the depth and stencil tests on a D24S8
+ * surface, and one fixed-function texture stage: level 0 of a video-memory
+ * A8R8G8B8 or X8R8G8B8 texture, sampled with TEXCOORD0.
  *
  * The hardware takes no linear colour target beside its block-linear depth
- * buffer. Such a draw goes to a block-linear copy of the render target: the
- * driver copies the target into it first, and the miniport's batched packet
- * copies the drawn rectangle back.
+ * buffer. A draw that tests either goes to a block-linear copy of the render
+ * target: the driver copies the target into it first, and the miniport's
+ * batched packet copies the drawn rectangle back.
  * Everything else the packet could not express is refused. */
 
 #define OSVGPU_D3D9_VERTEX_BYTES 65536u
@@ -481,6 +481,42 @@ static BOOL blend_state(const DWORD *state, D3DDDIFORMAT target,
     return osvgpu_blend_valid(blend);
 }
 
+static BOOL stencil_face(const DWORD *state, D3DDDIRENDERSTATETYPE fail,
+                         D3DDDIRENDERSTATETYPE depth_fail, D3DDDIRENDERSTATETYPE pass,
+                         D3DDDIRENDERSTATETYPE compare, struct osvgpu_stencil_face *face)
+{
+    const DWORD operations[3] = {state[fail], state[depth_fail], state[pass]};
+    for (UINT i = 0; i < 3; ++i)
+        if (operations[i] < D3DSTENCILOP_KEEP || operations[i] > D3DSTENCILOP_DECR)
+            return FALSE;
+    if (state[compare] < D3DCMP_NEVER || state[compare] > D3DCMP_ALWAYS)
+        return FALSE;
+    *face = (struct osvgpu_stencil_face){
+        (uint8_t)operations[0], (uint8_t)operations[1], (uint8_t)operations[2],
+        (uint8_t)state[compare],
+    };
+    return TRUE;
+}
+
+/* D3DSTENCILOP and D3DCMPFUNC have the Direct3D 10 values the packet takes.
+ * Clockwise is the front here, so the D3DRS_CCW_ states are the back face's and
+ * count only in two-sided mode. */
+static BOOL stencil_state(const DWORD *state, struct osvgpu_stencil_state *out)
+{
+    *out = (struct osvgpu_stencil_state){
+        .reference = (uint8_t)state[D3DDDIRS_STENCILREF],
+        .read_mask = (uint8_t)state[D3DDDIRS_STENCILMASK],
+        .write_mask = (uint8_t)state[D3DDDIRS_STENCILWRITEMASK],
+    };
+    if (!stencil_face(state, D3DDDIRS_STENCILFAIL, D3DDDIRS_STENCILZFAIL,
+                      D3DDDIRS_STENCILPASS, D3DDDIRS_STENCILFUNC, &out->front))
+        return FALSE;
+    out->back = out->front;
+    return !state[D3DDDIRS_TWOSIDEDSTENCILMODE] ||
+        stencil_face(state, D3DDDIRS_CCW_STENCILFAIL, D3DDDIRS_CCW_STENCILZFAIL,
+                     D3DDDIRS_CCW_STENCILPASS, D3DDDIRS_CCW_STENCILFUNC, &out->back);
+}
+
 static HRESULT APIENTRY set_stream_source(HANDLE handle, const D3DDDIARG_SETSTREAMSOURCE *args)
 {
     osvgpu_d3d9_device *device = handle;
@@ -646,16 +682,23 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         return D3DERR_NOTAVAILABLE;
     struct osvgpu_draw_blend blend;
     if (!blend_state(state, target->format, &blend)) return D3DERR_NOTAVAILABLE;
-    /* Without a bound depth buffer the depth states have no effect. */
+    /* Without a bound depth buffer the depth and stencil states have no effect. */
     osvgpu_d3d9_resource *depth = NULL;
+    BOOL depth_test = FALSE, stencil_test = FALSE;
+    struct osvgpu_stencil_state stencil = {0};
     if (device->depth_stencil) {
-        if (state[D3DDDIRS_STENCILENABLE] || state[D3DDDIRS_ZENABLE] > D3DZB_TRUE)
-            return D3DERR_NOTAVAILABLE; /* stencil, or a w-buffer */
-        if (state[D3DDDIRS_ZENABLE]) depth = device->depth_stencil;
+        if (state[D3DDDIRS_ZENABLE] > D3DZB_TRUE)
+            return D3DERR_NOTAVAILABLE; /* a w-buffer */
+        depth_test = state[D3DDDIRS_ZENABLE] != 0;
+        stencil_test = state[D3DDDIRS_STENCILENABLE] != 0;
+        if (depth_test || stencil_test) depth = device->depth_stencil;
     }
-    if (depth && (depth->width != target->width || depth->height != target->height ||
-                  state[D3DDDIRS_ZFUNC] < D3DCMP_NEVER ||
-                  state[D3DDDIRS_ZFUNC] > D3DCMP_ALWAYS))
+    if (depth && (depth->width != target->width || depth->height != target->height))
+        return D3DERR_NOTAVAILABLE;
+    if (depth_test && (state[D3DDDIRS_ZFUNC] < D3DCMP_NEVER ||
+                       state[D3DDDIRS_ZFUNC] > D3DCMP_ALWAYS))
+        return D3DERR_NOTAVAILABLE;
+    if (stencil_test && !stencil_state(state, &stencil))
         return D3DERR_NOTAVAILABLE;
 
     /* Pre-transformed vertices are placed by the viewport only as a clip. */
@@ -799,9 +842,15 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
 
     /* D3DCMPFUNC has the Direct3D 10 values the packet takes. The depth buffer
      * is allocation 4, named one-based. */
-    command.depth_control = 5u |
-        (state[D3DDDIRS_ZFUNC] << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
-        (state[D3DDDIRS_ZWRITEENABLE] ? OSVGPU_DRAW_DEPTH_WRITE : 0u);
+    command.depth_control = 5u;
+    if (depth_test)
+        command.depth_control |=
+            (state[D3DDDIRS_ZFUNC] << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
+            (state[D3DDDIRS_ZWRITEENABLE] ? OSVGPU_DRAW_DEPTH_WRITE : 0u);
+    if (stencil_test) {
+        command.depth_control |= OSVGPU_DRAW_STENCIL_ENABLE;
+        command.stencil = stencil;
+    }
     command.flags |= OSVGPU_DRAW_BATCHED_BACKING;
     command.pitch = target->tiled_pitch;
     const osvgpu_wddm_color_copy copy = {
@@ -826,7 +875,8 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     vs->buffer.submitted = ps->buffer.submitted = TRUE;
     device->vertices.submitted = TRUE;
     return submit_draw(device, &command, &stage, 5, allocations,
-        (1u << 0) | (1u << linear) | (state[D3DDDIRS_ZWRITEENABLE] ? 1u << 4 : 0u), listed);
+        (1u << 0) | (1u << linear) |
+            (osvgpu_draw_writes_depth(&command) ? 1u << 4 : 0u), listed);
 }
 
 /* The older entry, which names the first vertex by number. The runtime uses it

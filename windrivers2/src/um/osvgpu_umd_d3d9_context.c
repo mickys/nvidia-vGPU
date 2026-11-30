@@ -1625,6 +1625,15 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->stage[D3DDDITSS_ADDRESSU] = device->stage[D3DDDITSS_ADDRESSV] = D3DTADDRESS_WRAP;
     device->stage[D3DDDITSS_MINFILTER] = device->stage[D3DDDITSS_MAGFILTER] = D3DTEXF_POINT;
     device->second_stage_operation = D3DTOP_DISABLE;
+    device->states[D3DDDIRS_STENCILFAIL] = device->states[D3DDDIRS_STENCILZFAIL] =
+        device->states[D3DDDIRS_STENCILPASS] = D3DSTENCILOP_KEEP;
+    device->states[D3DDDIRS_CCW_STENCILFAIL] =
+        device->states[D3DDDIRS_CCW_STENCILZFAIL] =
+        device->states[D3DDDIRS_CCW_STENCILPASS] = D3DSTENCILOP_KEEP;
+    device->states[D3DDDIRS_STENCILFUNC] =
+        device->states[D3DDDIRS_CCW_STENCILFUNC] = D3DCMP_ALWAYS;
+    device->states[D3DDDIRS_STENCILMASK] =
+        device->states[D3DDDIRS_STENCILWRITEMASK] = 0xffffffffu;
 #endif
     device->allocate = args->pCallbacks->pfnAllocateCb;
     device->deallocate = args->pCallbacks->pfnDeallocateCb;
