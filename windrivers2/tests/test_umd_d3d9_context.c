@@ -871,6 +871,10 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
         CHECK(funcs->pfnSetTextureStageState(device, &state) == S_OK);
     }
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    /* A textured line is refused. */
+    const D3DDDIARG_DRAWPRIMITIVE2 line = {.PrimitiveType = D3DPT_LINELIST,
+                                           .PrimitiveCount = 1};
+    CHECK(funcs->pfnDrawPrimitive2(device, &line) == D3DERR_NOTAVAILABLE);
     /* Sampling the surface that is drawn into is refused. */
     CHECK(funcs->pfnSetTexture(device, 0, target) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
@@ -1430,7 +1434,7 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     submitted = renders;
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE); /* no declaration */
     CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
-    draw.PrimitiveType = D3DPT_LINELIST;
+    draw.PrimitiveType = (D3DPRIMITIVETYPE)(D3DPT_TRIANGLEFAN + 1);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
     draw.PrimitiveType = D3DPT_TRIANGLELIST;
     D3DDDIARG_RENDERSTATE testing = {.State = D3DDDIRS_ALPHATESTENABLE, .Value = 1};
@@ -1448,6 +1452,34 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
                               stream.hResource) == 0);
     CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
     CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+    /* Points and lines: each type's count of the three vertices, and what the
+     * packet cannot express. */
+    const struct {
+        D3DPRIMITIVETYPE type;
+        UINT fit;
+        D3DDDIRENDERSTATETYPE state;
+        DWORD value, restored;
+    } kinds[] = {
+        {D3DPT_POINTLIST, 3, D3DDDIRS_POINTSIZE, 0x40000000u /* 2.0f */, 0x3f800000u},
+        {D3DPT_POINTLIST, 3, D3DDDIRS_POINTSPRITEENABLE, 1, 0},
+        {D3DPT_LINELIST, 1, D3DDDIRS_ANTIALIASEDLINEENABLE, 1, 0},
+        {D3DPT_LINESTRIP, 2, D3DDDIRS_ANTIALIASEDLINEENABLE, 1, 0},
+    };
+    for (UINT i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        const D3DDDIARG_DRAWPRIMITIVE2 fits = {
+            .PrimitiveType = kinds[i].type, .PrimitiveCount = kinds[i].fit,
+        };
+        D3DDDIARG_DRAWPRIMITIVE2 over = fits;
+        ++over.PrimitiveCount;
+        CHECK(funcs->pfnDrawPrimitive2(device, &fits) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &over) == E_INVALIDARG);
+        D3DDDIARG_RENDERSTATE kind = {kinds[i].state, kinds[i].value};
+        CHECK(funcs->pfnSetRenderState(device, &kind) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &fits) == D3DERR_NOTAVAILABLE);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* triangles */
+        kind.Value = kinds[i].restored;
+        CHECK(funcs->pfnSetRenderState(device, &kind) == S_OK);
+    }
     /* Blending: what the packet takes, and what is refused. */
     const struct {
         D3DDDIRENDERSTATETYPE state;

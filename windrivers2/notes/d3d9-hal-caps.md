@@ -113,7 +113,8 @@ and every other pixel of the 64x64 target is untouched.
   Shader Model 4 tokens by the packaged compiler.
 
 Covered: triangle lists and strips with `POSITIONT` and `COLOR0`, culling, the
-viewport, the scissor test and the colour write mask. Refused: other primitive
+viewport, the scissor test and the colour write mask (points and lines came with
+card #105, below). Refused: other primitive
 types and vertex layouts, alpha test, fog, sRGB write, flat shading
 and non-solid fill (blending came with card #88 and depth with #93, below). Not
 there yet: textures, vertex or pixel shaders.
@@ -217,6 +218,25 @@ to 5.
 Natively checked operations: `KEEP`, `REPLACE`, `INCR` and `DECR`. `ZERO`,
 `INCRSAT`, `DECRSAT` and `INVERT` are passed through by number and were not each
 drawn.
+
+## Points and lines (card #105)
+
+`D3DPT_POINTLIST`, `D3DPT_LINELIST` and `D3DPT_LINESTRIP` have the Direct3D 10
+numbers the draw packet takes, which draws points of size one and aliased lines
+with the diamond-exit rule.
+
+`osvgpu-api-probe d3d9-lines` compares every pixel of six cases: five points,
+horizontal and vertical lines, two diagonals, a closed line strip, the lines
+again with `D3DRS_LASTPIXEL` off, and lines against a depth buffer. The expected
+pixels are what WARP draws: `OSVGPU_PROBE_WARP=1` runs the same probe on adapter
+0, where all six matched too (its overall verdict says `FAIL` there only because
+our driver is not loaded). A line's end pixel stays unlit with `LASTPIXEL` on as
+well as off, so the driver does not look at that state.
+
+Refused: a point size other than 1.0, point sprites, antialiased lines, and a
+point or line draw that samples a texture (the textured packet was only checked
+with triangles). Lines with fractional end points or other slopes were not
+compared.
 
 ## Looking at the runtime again
 

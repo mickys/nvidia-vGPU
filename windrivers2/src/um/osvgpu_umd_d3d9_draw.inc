@@ -13,8 +13,9 @@
  * pointer. The driver reads them while it converts, so the packet it submits is
  * not indexed.
  *
- * Covered: triangle lists, strips and fans (drawn as lists) of POSITIONT and
- * COLOR0, one render target, culling, the viewport, the scissor test, the
+ * Covered: triangle lists, strips and fans (drawn as lists), and points, line
+ * lists and line strips one pixel wide, of POSITIONT and COLOR0, one render
+ * target, culling, the viewport, the scissor test, the
  * colour write mask, alpha blending, the depth and stencil tests on a D24S8
  * surface, and one fixed-function texture stage: level 0 of a video-memory
  * A8R8G8B8 or X8R8G8B8 texture, sampled with TEXCOORD0.
@@ -629,10 +630,15 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                              const BYTE *indices, UINT index_size)
 {
     if (!primitives) return S_OK;
-    if ((type != D3DPT_TRIANGLELIST && type != D3DPT_TRIANGLESTRIP &&
-         type != D3DPT_TRIANGLEFAN) || primitives > OSVGPU_D3D9_MAX_VERTICES)
+    if (type < D3DPT_POINTLIST || type > D3DPT_TRIANGLEFAN ||
+        primitives > OSVGPU_D3D9_MAX_VERTICES)
         return D3DERR_NOTAVAILABLE;
-    const UINT count = type == D3DPT_TRIANGLESTRIP ? primitives + 2u : primitives * 3u;
+    const BOOL points = type == D3DPT_POINTLIST;
+    const BOOL lines = type == D3DPT_LINELIST || type == D3DPT_LINESTRIP;
+    const UINT count = points ? primitives :
+        type == D3DPT_LINELIST ? primitives * 2u :
+        type == D3DPT_LINESTRIP ? primitives + 1u :
+        type == D3DPT_TRIANGLESTRIP ? primitives + 2u : primitives * 3u;
     if (count > OSVGPU_D3D9_MAX_VERTICES) return D3DERR_NOTAVAILABLE;
 
     const DWORD *state = device->states;
@@ -641,11 +647,20 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         state[D3DDDIRS_FILLMODE] != D3DFILL_SOLID ||
         state[D3DDDIRS_SHADEMODE] != D3DSHADE_GOURAUD)
         return D3DERR_NOTAVAILABLE;
+    /* The packet draws points of size one and aliased lines. D3DRS_LASTPIXEL
+     * changes nothing: WARP leaves a line's end pixel unlit with either value,
+     * as the diamond-exit rule does. */
+    if ((points && (state[D3DDDIRS_POINTSIZE] != OSVGPU_D3D9_POINT_SIZE_ONE ||
+                    state[D3DDDIRS_POINTSPRITEENABLE])) ||
+        (lines && state[D3DDDIRS_ANTIALIASEDLINEENABLE]))
+        return D3DERR_NOTAVAILABLE;
 
     osvgpu_d3d9_stage stage;
     const HRESULT staged = texture_stage(device, &stage);
     if (FAILED(staged)) return staged;
     const BOOL textured = stage.texture != NULL;
+    /* The textured packet has only been checked with triangles. */
+    if (textured && (points || lines)) return D3DERR_NOTAVAILABLE;
     UINT position_offset = 0, color_offset = UINT_MAX, coord_offset = UINT_MAX;
     if (!vertex_elements(device->decl, &position_offset, &color_offset, &coord_offset) ||
         /* Without a texture the colour comes from the vertex. */
@@ -796,7 +811,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         .vs_gprs = vs->gprs, .ps_gprs = ps->gprs,
         .width = target->width, .height = target->height, .pitch = target->pitch,
         .format = target->wddm_format,
-        /* D3DPT_TRIANGLELIST and STRIP have the Direct3D 10 values. */
+        /* D3DPT_POINTLIST to D3DPT_TRIANGLESTRIP have the Direct3D 10 values. */
         .topology = type == D3DPT_TRIANGLEFAN ? D3DPT_TRIANGLELIST : type,
         .count = count, .instances = 1,
         .buffer_count = 1, .attribute_count = textured ? 3u : 2u,

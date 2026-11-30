@@ -525,6 +525,149 @@ bool d3d9_draw_blended(IDirect3DDevice9 *device, char (&detail)[256])
     return SUCCEEDED(status) && passed == wanted;
 }
 
+/* Points and one-pixel lines. The expected pixels are what Windows' WARP
+ * rasterizer draws for the same calls (run with OSVGPU_PROBE_WARP=1). Every
+ * pixel is compared; a failing case prints the runs it drew. */
+bool d3d9_draw_lines(IDirect3DDevice9 *device, char (&detail)[256])
+{
+    struct vertex { float x, y, z, rhw; D3DCOLOR color; };
+    const auto at = [](float x, float y, float z = 0.5f) {
+        return vertex{x, y, z, 1.0f, 0xffff0000u};
+    };
+    struct line_case {
+        const char *name;
+        D3DPRIMITIVETYPE type;
+        UINT primitives;
+        BOOL last_pixel;
+        vertex corners[8];
+        float depth_clear; /* 0: no depth buffer */
+    };
+    const line_case cases[] = {
+        {"points", D3DPT_POINTLIST, 5, TRUE,
+         {at(10, 10), at(20, 10), at(30, 17), at(11, 40), at(63, 63)}, 0.0f},
+        {"axis-lines", D3DPT_LINELIST, 2, TRUE,
+         {at(8, 12), at(40, 12), at(50, 8), at(50, 40)}, 0.0f},
+        {"diagonals", D3DPT_LINELIST, 2, TRUE,
+         {at(8, 8), at(40, 40), at(56, 20), at(24, 52)}, 0.0f},
+        {"strip-outline", D3DPT_LINESTRIP, 4, TRUE,
+         {at(8, 20), at(40, 20), at(40, 44), at(8, 44), at(8, 20)}, 0.0f},
+        {"last-pixel-off", D3DPT_LINELIST, 2, FALSE,
+         {at(8, 12), at(40, 12), at(50, 8), at(50, 40)}, 0.0f},
+        /* Against a depth buffer cleared to 0.75, only the nearer line shows. */
+        {"depth", D3DPT_LINELIST, 2, TRUE,
+         {at(8, 12), at(40, 12), at(50, 8, 0.9f), at(50, 40, 0.9f)}, 0.75f},
+    };
+    const auto expected = [](UINT test, int x, int y) {
+        switch (test) {
+        case 0:
+            return (x == 10 && y == 10) || (x == 20 && y == 10) || (x == 30 && y == 17) ||
+                (x == 11 && y == 40) || (x == 63 && y == 63);
+        case 1:
+        case 4:
+            return (y == 12 && x >= 8 && x < 40) || (x == 50 && y >= 8 && y < 40);
+        case 2:
+            return (x == y && x >= 8 && x < 40) ||
+                (x + y == 76 && y >= 20 && y < 52);
+        case 5:
+            return y == 12 && x >= 8 && x < 40;
+        default:
+            return (x >= 8 && x <= 40 && (y == 20 || y == 44)) ||
+                (y >= 20 && y <= 44 && (x == 8 || x == 40));
+        }
+    };
+    const auto step = [](const char *name, HRESULT result) {
+        if (FAILED(result)) {
+            printf("D3D9Step %s=0x%08lx\n", name, static_cast<unsigned long>(result));
+            fflush(stdout);
+        }
+        return result;
+    };
+    IDirect3DSurface9 *back = nullptr, *copy = nullptr, *depth = nullptr;
+    HRESULT status = step("GetRenderTarget", device->GetRenderTarget(0, &back));
+    if (SUCCEEDED(status))
+        status = step("CreateOffscreenPlainSurface",
+            device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_X8R8G8B8,
+                D3DPOOL_SYSTEMMEM, &copy, nullptr));
+    if (SUCCEEDED(status))
+        status = step("CreateDepthStencilSurface", device->CreateDepthStencilSurface(
+            extent, extent, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &depth, nullptr));
+    if (SUCCEEDED(status)) {
+        device->SetRenderState(D3DRS_LIGHTING, FALSE);
+        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        status = step("SetFVF", device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
+    }
+    const UINT wanted = static_cast<UINT>(sizeof(cases) / sizeof(cases[0]));
+    UINT passed = 0, ran = 0;
+    for (UINT test = 0; test < wanted && SUCCEEDED(status); ++test) {
+        const line_case &c = cases[test];
+        ++ran;
+        const bool tested = c.depth_clear != 0.0f;
+        status = step("SetDepthStencilSurface",
+            device->SetDepthStencilSurface(tested ? depth : nullptr));
+        device->SetRenderState(D3DRS_ZENABLE, tested);
+        device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        if (SUCCEEDED(status))
+            status = step("Clear", device->Clear(0, nullptr,
+                D3DCLEAR_TARGET | (tested ? D3DCLEAR_ZBUFFER : 0), 0xff000000u,
+                c.depth_clear, 0));
+        if (SUCCEEDED(status))
+            status = step("SetRenderState lastpixel",
+                device->SetRenderState(D3DRS_LASTPIXEL, c.last_pixel));
+        if (SUCCEEDED(status))
+            status = step("BeginScene", device->BeginScene());
+        if (SUCCEEDED(status))
+            status = step("DrawPrimitiveUP", device->DrawPrimitiveUP(
+                c.type, c.primitives, c.corners, sizeof(vertex)));
+        if (SUCCEEDED(status))
+            status = step("EndScene", device->EndScene());
+        if (SUCCEEDED(status))
+            status = step("GetRenderTargetData", device->GetRenderTargetData(back, copy));
+        D3DLOCKED_RECT lock = {};
+        if (SUCCEEDED(status))
+            status = step("LockRect", copy->LockRect(&lock, nullptr, D3DLOCK_READONLY));
+        if (FAILED(status))
+            break;
+        UINT lit = 0, bad = 0;
+        for (UINT y = 0; y < extent; ++y) {
+            const DWORD *row = reinterpret_cast<const DWORD *>(
+                static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+            for (UINT x = 0; x < extent; ++x) {
+                const bool drawn = (row[x] & 0x00ffffffu) != 0;
+                lit += drawn;
+                bad += (row[x] & 0x00ffffffu) !=
+                    (expected(test, static_cast<int>(x), static_cast<int>(y)) ?
+                        0x00ff0000u : 0u);
+            }
+        }
+        printf("D3D9Lines case=%s lit=%u wrong=%u\n", c.name, lit, bad);
+        if (bad != 0) {
+            UINT runs = 0;
+            for (UINT y = 0; y < extent && runs < 60; ++y) {
+                const DWORD *row = reinterpret_cast<const DWORD *>(
+                    static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+                for (UINT x = 0; x < extent && runs < 60;) {
+                    if ((row[x] & 0x00ffffffu) == 0) { ++x; continue; }
+                    UINT end = x;
+                    while (end < extent && (row[end] & 0x00ffffffu) != 0) ++end;
+                    printf("  y=%u x=%u..%u\n", y, x, end - 1);
+                    ++runs;
+                    x = end;
+                }
+            }
+        }
+        fflush(stdout);
+        passed += bad == 0;
+        status = step("UnlockRect", copy->UnlockRect());
+    }
+    snprintf(detail, sizeof(detail), "status=0x%08lx line cases passed=%u/%u (ran %u)",
+             static_cast<unsigned long>(status), passed, wanted, ran);
+    device->SetDepthStencilSurface(nullptr);
+    if (depth != nullptr) depth->Release();
+    if (copy != nullptr) copy->Release();
+    if (back != nullptr) back->Release();
+    return SUCCEEDED(status) && passed == wanted;
+}
+
 /* Two overlapping squares, A (8..40) and B (24..56), write the stencil buffer;
  * full-target quads drawn through it, or B itself, show the result. Each case
  * clears colour to black, depth to 1 and the stencil to a value of its own.
@@ -822,7 +965,7 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
 #else
                , int mode = 0 /* 0 present, 1 readback, 2 draw, 3 indexed draws,
                                   4 blended draws, 5 depth tests,
-                                  6 stencil tests */
+                                  6 stencil tests, 7 points and lines */
 #endif
 )
 {
@@ -862,6 +1005,16 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
             }
         }
     }
+#ifndef OSVGPU_WOW64_PROBE
+    /* A reference run of the same calls on adapter 0, Windows' WARP. */
+    char reference[2] = {};
+    if (GetEnvironmentVariableA("OSVGPU_PROBE_WARP", reference, sizeof(reference)) == 1 &&
+        reference[0] == '1') {
+        ordinal = 0;
+        ambiguous = false;
+        printf("D3D9ReferenceRun=adapter 0\n");
+    }
+#endif
     if (ordinal == UINT_MAX || ambiguous) {
         d3d->Release();
         return verdict(api, false, "no unique Direct3D 9 adapter for the OSVGPU display");
@@ -906,7 +1059,8 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "CreateDevice(HAL, %s VP)=0x%08lx",
                  hardware_vertices ? "hardware" : "software", static_cast<unsigned long>(status));
-        const char *name = mode == 6 ? "d3d9-stencil" : mode == 5 ? "d3d9-depth" :
+        const char *name = mode == 7 ? "d3d9-lines" : mode == 6 ? "d3d9-stencil" :
+            mode == 5 ? "d3d9-depth" :
             mode == 4 ? "d3d9-blend" :
             mode == 3 ? "d3d9-indexed" :
             mode == 2 ? "d3d9-draw" :
@@ -917,7 +1071,8 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
         return result;
     }
     if (mode) {
-        const bool exact = mode == 6 ? d3d9_draw_stencil(device, detail) :
+        const bool exact = mode == 7 ? d3d9_draw_lines(device, detail) :
+            mode == 6 ? d3d9_draw_stencil(device, detail) :
             mode == 5 ? d3d9_draw_depth(device, detail) :
             mode == 4 ? d3d9_draw_blended(device, detail) :
             mode == 3 ? d3d9_draw_indexed(device, detail) :
@@ -926,7 +1081,8 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
         printf("D3D9DeviceRelease=%lu\n", left);
         const bool native = GetModuleHandleW(L"osvgpu-wddm-umd.dll") != nullptr &&
             GetModuleHandleW(L"d3d9on12.dll") == nullptr;
-        const int result = verdict(mode == 6 ? "d3d9-stencil" : mode == 5 ? "d3d9-depth" :
+        const int result = verdict(mode == 7 ? "d3d9-lines" : mode == 6 ? "d3d9-stencil" :
+                                   mode == 5 ? "d3d9-depth" :
                                    mode == 4 ? "d3d9-blend" :
                                    mode == 3 ? "d3d9-indexed" :
                                    mode == 2 ? "d3d9-draw" : "d3d9-readback",
@@ -1694,7 +1850,7 @@ int wmain(int argc, wchar_t **argv)
         !staging_extent(argv[2], width) || !staging_extent(argv[3], height) ||
         (argc == 5 && wcscmp(argv[4], L"map-only") != 0)) : argc != 2) {
         fprintf(stderr, "Usage: osvgpu-api-probe d3d11-staging WIDTH HEIGHT [map-only]\n");
-        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-indexed|d3d9-blend|d3d9-depth|d3d9-stencil|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-indexed|d3d9-blend|d3d9-depth|d3d9-stencil|d3d9-lines|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
     IDXGIAdapter *adapter = nullptr;
@@ -1712,6 +1868,7 @@ int wmain(int argc, wchar_t **argv)
     if (wcscmp(argv[1], L"d3d9-blend") == 0) return probe_d3d9(desktop, output, 4);
     if (wcscmp(argv[1], L"d3d9-depth") == 0) return probe_d3d9(desktop, output, 5);
     if (wcscmp(argv[1], L"d3d9-stencil") == 0) return probe_d3d9(desktop, output, 6);
+    if (wcscmp(argv[1], L"d3d9-lines") == 0) return probe_d3d9(desktop, output, 7);
     if (wcscmp(argv[1], L"d3d9-colorfill") == 0) return probe_d3d9_colorfill(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);

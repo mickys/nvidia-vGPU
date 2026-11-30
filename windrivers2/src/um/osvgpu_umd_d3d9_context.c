@@ -22,6 +22,8 @@
 /* Reporting a WDDM 2.0 interface makes residency the driver's job. */
 #define OSVGPU_D3D9_RESIDENCY (OSVGPU_INTERNAL_D3D9_HAL && \
     D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0)
+/* D3DRS_POINTSIZE is a float in the state's bits. */
+#define OSVGPU_D3D9_POINT_SIZE_ONE 0x3f800000u
 
 #if OSVGPU_D3D9_RESIDENCY
 /* A driver allocation with no runtime resource. */
@@ -1715,6 +1717,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     /* The runtime sets every state; these hold until it does. */
     device->states[D3DDDIRS_FILLMODE] = D3DFILL_SOLID;
     device->states[D3DDDIRS_SHADEMODE] = D3DSHADE_GOURAUD;
+    device->states[D3DDDIRS_POINTSIZE] = OSVGPU_D3D9_POINT_SIZE_ONE;
     device->states[D3DDDIRS_CULLMODE] = D3DCULL_CCW;
     device->states[D3DDDIRS_COLORWRITEENABLE] = 0xf;
     device->states[D3DDDIRS_SRCBLEND] = device->states[D3DDDIRS_SRCBLENDALPHA] =
