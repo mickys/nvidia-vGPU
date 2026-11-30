@@ -18,6 +18,7 @@ typedef struct osvgpu_d3d9_resource {
     UINT pitch, slice_pitch, bytes_per_element;
     D3DDDIFORMAT format;
     BOOL buffer, volume, locked;
+    BOOL submitted; /* A submission has named the allocation. */
 } osvgpu_d3d9_resource;
 
 typedef struct osvgpu_d3d9_device {
@@ -32,6 +33,9 @@ typedef struct osvgpu_d3d9_device {
     PFND3DDDI_UNLOCKCB unlock_allocation;
     PFND3DDDI_ALLOCATECB allocate;
     PFND3DDDI_DEALLOCATECB deallocate;
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    PFND3DDDI_DEALLOCATE2CB deallocate2;
+#endif
     PFND3DDDI_DESTROYCONTEXTCB destroy_context;
     osvgpu_d3d9_resource *resources;
     osvgpu_d3d9_resource *render_target;
@@ -54,14 +58,34 @@ static osvgpu_d3d9_resource *find_resource(HANDLE device, HANDLE handle)
     return slot ? *slot : NULL;
 }
 
+/* The pages are the driver's memory, given to the kernel as pSystemMem.
+ * DeallocateCb may return while DxgKrnl still holds the destruction back for
+ * queued work that names the allocation (card #54). This device only submits
+ * clears and fills and does not track their retirement, so it destroys an
+ * allocation a submission has named synchronously: that call returns after the
+ * work, and then the pages are free to go. Without that callback they are never
+ * freed: a leak, not a use after free. On failure the pages are kept. */
 static HRESULT release_backing(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *resource)
 {
     if (resource->backing == NULL)
         return S_OK;
-    const D3DDDICB_DEALLOCATE deallocate = {.hResource = resource->runtime_resource};
-    HRESULT status = device->deallocate(device->runtime_device, &deallocate);
+    HRESULT status;
+    BOOL finished = !resource->submitted;
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    if (resource->submitted && device->deallocate2) {
+        D3DDDICB_DEALLOCATE2 synchronous = {.hResource = resource->runtime_resource};
+        synchronous.Flags.SynchronousDestroy = 1;
+        status = device->deallocate2(device->runtime_device, &synchronous);
+        finished = TRUE;
+    } else
+#endif
+    {
+        const D3DDDICB_DEALLOCATE deallocate = {.hResource = resource->runtime_resource};
+        status = device->deallocate(device->runtime_device, &deallocate);
+    }
     if (SUCCEEDED(status)) {
-        VirtualFree(resource->backing, 0, MEM_RELEASE);
+        if (finished)
+            VirtualFree(resource->backing, 0, MEM_RELEASE);
         resource->backing = NULL;
     }
     return status;
@@ -534,7 +558,7 @@ static HRESULT APIENTRY set_render_target(HANDLE handle, const D3DDDIARG_SETREND
 }
 
 static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
-                                  const osvgpu_d3d9_resource *target, D3DCOLOR color)
+                                  osvgpu_d3d9_resource *target, D3DCOLOR color)
 {
     osvgpu_wddm_command command = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
@@ -564,6 +588,7 @@ static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
     D3DDDICB_RENDER render = {
         .CommandLength = sizeof(command), .NumAllocations = 1, .hContext = device->context,
     };
+    target->submitted = TRUE; /* Even if the call fails. */
     HRESULT status = device->render(device->runtime_device, &render);
     if (FAILED(status))
         return status;
@@ -580,7 +605,7 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
 {
     osvgpu_d3d9_device *device = handle;
     if (!device || !args || (rect_count && !rects)) return E_INVALIDARG;
-    const osvgpu_d3d9_resource *target = device->render_target;
+    osvgpu_d3d9_resource *target = device->render_target;
     if (!target) return E_INVALIDARG;
     if (args->Flags != D3DCLEAR_TARGET || rect_count > 1 ||
         (rect_count && (rects[0].left || rects[0].top ||
@@ -594,7 +619,7 @@ static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *arg
 {
     osvgpu_d3d9_device *device = handle;
     if (!device || !args || !args->hResource) return E_INVALIDARG;
-    const osvgpu_d3d9_resource *target = find_resource(device, args->hResource);
+    osvgpu_d3d9_resource *target = find_resource(device, args->hResource);
     if (!target || !target->allocation) return E_INVALIDARG;
     if (args->SubResourceIndex || args->Flags.Value ||
         (target->format != D3DDDIFMT_X8R8G8B8 &&
@@ -627,6 +652,7 @@ static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *arg
             .CommandLength = sizeof(command), .NumAllocations = 1,
             .hContext = device->context,
         };
+        target->submitted = TRUE;
         HRESULT status = device->render(device->runtime_device, &render);
         if (FAILED(status)) return status;
         device->command_buffer = render.pNewCommandBuffer;
@@ -684,6 +710,9 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->runtime_device = args->hDevice;
     device->allocate = args->pCallbacks->pfnAllocateCb;
     device->deallocate = args->pCallbacks->pfnDeallocateCb;
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    device->deallocate2 = args->pCallbacks->pfnDeallocate2Cb;
+#endif
     device->destroy_context = args->pCallbacks->pfnDestroyContextCb;
 
     HRESULT status = args->pCallbacks->pfnCreateContextCb(device->runtime_device, &create);

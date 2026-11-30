@@ -21,7 +21,7 @@ static BOOL omit_context;
 static BOOL unexpected_callback;
 
 static int runtime_target;
-static unsigned allocations, deallocations;
+static unsigned allocations, deallocations, synchronous_deallocations;
 static HRESULT allocate_status, deallocate_status;
 static BOOL omit_allocation;
 static const void *target_backing;
@@ -149,6 +149,18 @@ static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCA
     ++deallocations;
     if (device != &runtime_device || args->hResource != &runtime_target || args->NumAllocations ||
         args->HandleList || !backing_committed())
+        return E_UNEXPECTED;
+    return deallocate_status;
+}
+
+/* An allocation a submission has named is destroyed synchronously (card #62):
+ * the call returns only after that work, so the pages are free to go then. */
+static HRESULT APIENTRY deallocate_synchronously(HANDLE device, const D3DDDICB_DEALLOCATE2 *args)
+{
+    ++synchronous_deallocations;
+    if (device != &runtime_device || args->hResource != &runtime_target || args->NumAllocations ||
+        args->HandleList || !args->Flags.SynchronousDestroy || args->Flags.AssumeNotInUse ||
+        !backing_committed())
         return E_UNEXPECTED;
     return deallocate_status;
 }
@@ -391,7 +403,7 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     CHECK(funcs->pfnBlt(device, &blt) == D3DERR_NOTAVAILABLE);
     deallocate_status = E_ACCESSDENIED;
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_ACCESSDENIED);
-    CHECK(deallocations == 3 && backing_committed());
+    CHECK(deallocations == 2 && synchronous_deallocations == 1 && backing_committed());
     deallocate_status = S_OK;
     CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 7);
     short_replacement = TRUE;
@@ -401,7 +413,7 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 8);
     CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_INVALIDARG);
-    CHECK(deallocations == 4 && !backing_committed());
+    CHECK(deallocations == 2 && synchronous_deallocations == 2 && !backing_committed());
 
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
     D3DDDIARG_CREATERESOURCE2 live = {
@@ -416,6 +428,72 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     CHECK(funcs->pfnCreateResource(device, &target) == S_OK);
 #endif
     CHECK(allocations == 5 && backing_committed());
+    return 0;
+}
+
+/* What happens to the pages of a render target, by whether a submission named it
+ * and whether the runtime offers the synchronous destroy. */
+static int check_destroy_after_submission(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
+    D3DDDIARG_CREATEDEVICE *args, D3DDDI_DEVICECALLBACKS *callbacks, D3DDDI_DEVICEFUNCS *funcs)
+{
+    const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
+    const D3DDDIARG_CLEAR clear = {.Flags = D3DCLEAR_TARGET, .FillColor = 0x341278e4};
+    /* 0: never submitted; 1: submitted; 2: submitted, the submission failed;
+     * 3: partial colour fill; 4: submitted, no synchronous destroy offered;
+     * 5: submitted, left to DestroyDevice. */
+    for (unsigned i = 0; i < 6; ++i) {
+        callbacks->pfnDeallocate2Cb = i == 4 ? NULL : deallocate_synchronously;
+        render_status = allocate_status = deallocate_status = S_OK;
+        omit_allocation = alpha_mode = FALSE;
+        initial_command_size = sizeof(commands[0]);
+        initial_list_size = 1;
+        omit_command_buffer = omit_allocation_list = zero_next_command = zero_next_list = FALSE;
+        short_replacement = FALSE;
+        buffer_index = 0;
+        args->hDevice = &runtime_device;
+        CHECK(adapter->pfnCreateDevice(adapter_handle, args) == S_OK);
+        D3DDDIARG_CREATERESOURCE target = {
+            .hResource = &runtime_target, .Pool = D3DDDIPOOL_VIDEOMEMORY,
+            .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+            .Flags = {.RenderTarget = 1, .NotLockable = 1},
+        };
+        CHECK(funcs->pfnCreateResource(args->hDevice, &target) == S_OK);
+        D3DDDIARG_SETRENDERTARGET bind = {.hRenderTarget = target.hResource};
+        CHECK(funcs->pfnSetRenderTarget(args->hDevice, &bind) == S_OK);
+        const void *pages = target_backing;
+        if (i == 2) {
+            render_status = E_ACCESSDENIED;
+            CHECK(funcs->pfnClear(args->hDevice, &clear, 0, NULL) == E_ACCESSDENIED);
+            render_status = S_OK;
+        } else if (i == 3) {
+            /* The mock accepts one rectangle: the whole width but one column. */
+            D3DDDIARG_COLORFILL fill = {
+                .hResource = target.hResource, .DstRect = {0, 0, 64, 9}, .Color = 0x341278e4,
+            };
+            const unsigned before = renders;
+            CHECK(funcs->pfnColorFill(args->hDevice, &fill) == S_OK && renders == before + 1);
+        } else if (i) {
+            CHECK(funcs->pfnClear(args->hDevice, &clear, 0, NULL) == S_OK);
+        }
+        const unsigned plain = deallocations, synchronous = synchronous_deallocations;
+        if (i == 5)
+            CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
+        else
+            CHECK(funcs->pfnDestroyResource(args->hDevice, target.hResource) == S_OK);
+        const BOOL waited = i != 0 && i != 4;
+        CHECK(deallocations == plain + !waited);
+        CHECK(synchronous_deallocations == synchronous + waited);
+        if (i == 4) {
+            /* No way to know when the work is done: the pages stay. */
+            CHECK(address_committed(pages));
+            CHECK(VirtualFree((void *)pages, 0, MEM_RELEASE));
+        } else {
+            CHECK(!address_committed(pages));
+        }
+        if (i != 5)
+            CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
+        CHECK(!unexpected_callback);
+    }
     return 0;
 }
 
@@ -733,6 +811,7 @@ int main(void)
     callbacks.pfnRenderCb = render_target;
     callbacks.pfnAllocateCb = allocate_target;
     callbacks.pfnDeallocateCb = deallocate_target;
+    callbacks.pfnDeallocate2Cb = deallocate_synchronously;
     args.hDevice = &runtime_device;
     CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK && creates == 4);
     UINT pixel = 0x12345678;
@@ -749,7 +828,8 @@ int main(void)
     destroy_status = E_ACCESSDENIED;
     CHECK(funcs.pfnDestroyDevice(args.hDevice) == E_ACCESSDENIED && destroys == 2);
     CHECK(funcs.pfnDestroyDevice(NULL) == E_INVALIDARG && destroys == 2);
-    CHECK(deallocations == 5 && !backing_committed());
+    /* The live target left on the device was never submitted. */
+    CHECK(deallocations == 3 && synchronous_deallocations == 2 && !backing_committed());
     CHECK(address_committed(failed_target_backing));
     CHECK(VirtualFree((void *)failed_target_backing, 0, MEM_RELEASE));
     CHECK(pixel == 0x12345678);
@@ -791,6 +871,8 @@ int main(void)
     CHECK(check_alpha_fill(args.hDevice, &funcs) == 0);
     CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK);
     CHECK(!unexpected_callback);
+    CHECK(check_destroy_after_submission(&adapter_funcs, adapter.hAdapter, &args, &callbacks,
+                                         &funcs) == 0);
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
     CHECK(FreeLibrary(dll));
     puts("D3D9 exported device lifecycle, callback failures, CPU resource transfers, render-target lifetime, and clear submission passed");
