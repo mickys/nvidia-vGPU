@@ -1,0 +1,69 @@
+# One cold boot in Code 43 at copy-engine setup: the failing step (card #159, 2026-11-30)
+
+## What the capture of the failed boot already says
+
+Card #151's run on c03 (trial 2026.11.30.6303, `e308e0ba`) had one cold boot end
+in Code 43: `StartTrace` stage 14 (copy-engine setup), `0xc0000186`
+(`STATUS_DEVICE_PROTOCOL_ERROR`). Its registry capture
+(`tmp/qualification-queue/goal6/card151/evidence/native/traces-code43.txt`)
+holds `CeWorkTokenTrace 0`.
+
+`osvgpu_wddm_setup_ce_channel` is the only writer of that value. It writes it
+only after the `GET_WORK_SUBMIT_TOKEN` control for the copy channel (stage 6)
+has returned success, and then refuses a token of 0 or above 255 with
+`0xc0000186`. A start that gets past that point leaves a non-zero value. Before
+the failed boot, the same freshly reset guest had booted with the base image's
+release driver and reached the desktop. So the 0 was written by the failed boot:
+**the exchange succeeded and the reply's token was 0.**
+
+This rests on the registry value and the code, not on a repeat of the failure.
+It has been seen once. **Why the reply held no token is not known.** The failed
+start, at about 16:26:32, came a little over a minute after another guest's vGPU
+on the same host raised Xid 31 (16:25:19), and just after that guest was powered
+off (16:26:29). The host logged no error for this guest's own vGPU process.
+Nothing shows that the two are connected. No retry was added: nothing shows that
+a second query would answer differently.
+
+## Why the RPC traces were missing
+
+`osvgpu_wddm_rpc_exchange` wrote its `RpcLast*` values while it held
+`rpc_mutex`. That is a fast mutex, so the code ran at `APC_LEVEL`, and
+`osvgpu_wddm_record_value` writes nothing above `PASSIVE_LEVEL`. **No
+`RpcLast*` value could ever reach the registry.** Writing them after the release
+for every exchange would add about ten registry writes to every allocation and
+free, so these writes are removed instead.
+
+## What is recorded now
+
+- `RpcFailureTrace` (binary, 96 bytes), for the exchange that poisons the
+  channel: version 1, the step (1 no ring descriptor, 2 previous request not
+  consumed, 3 send ring not at rest, 4 doorbell stores, 5 no reply, 6 reply
+  header mismatch, 7 acknowledge failed), function, sequence, length, send put
+  and get, microseconds waited for the reply, and the first 16 words of the
+  message page. It is written after the mutex is released, so it reaches the
+  registry when the caller runs at `PASSIVE_LEVEL`, as StartDevice does. A
+  failure under a caller that already holds a fast mutex is still not recorded.
+- `CeTokenRefusalTrace` (binary, 64 bytes): the reply's header and first eight
+  payload words, when the copy channel's token is refused.
+
+A reply that the host refuses (a non-zero result) does not poison the channel and
+writes neither value. Both are only written on a failure, so a value in the key
+may be from an earlier boot: compare it with that boot's `StartTrace`.
+
+`tests/test_wddm_rpc_failure.py` (in `make test`) runs the real exchange against
+a mock host: success and a refused result write nothing, each of the seven steps
+writes one record after the mutex is released, and a poisoned channel writes no
+second one.
+
+## Native check
+
+c03, base b0004, signed trial 2026.11.30.6310 (`main` at `674ae5fb` plus this
+change, default switches), one run. After the base release driver's boot (6000)
+the key held `CeWorkTokenTrace 24` and no `RpcLast*` value. The trial installed
+and cold booted to Code 0 with `StartTrace 0`, `CeWorkTokenTrace 24`, neither
+new value and no `RpcLast*` value, and `test_d3d11_byte_textures` passed 43 of
+43 checks as the signed-in user. No minidump, `MEMORY.DMP`, bugcheck 1001,
+display 4101 or application fault. The host's kernel journal for the run
+(17:59:30 to 18:02:38) had no `NVRM: Xid` line (32 kernel lines; the same search
+over 16:25 to 16:26 finds that day's Xid 31). The failure itself did not recur,
+so neither new record has been written on a guest.

@@ -1890,6 +1890,26 @@ static const osvgpu_rpc_wait_ops osvgpu_wddm_rpc_reply_ops = {
     osvgpu_wddm_rpc_elapsed_us, osvgpu_wddm_rpc_reply_ready,
     osvgpu_wddm_rpc_stall, osvgpu_wddm_rpc_sleep};
 
+/* Why an exchange poisoned the channel (card #159). The exchange holds
+ * rpc_mutex, a fast mutex, so it runs at APC_LEVEL, where
+ * osvgpu_wddm_record_value writes nothing: the record is built under the mutex
+ * and written after its release. That reaches the registry when the caller runs
+ * at PASSIVE_LEVEL, as StartDevice does. Only the exchange that poisons the
+ * channel writes it; later calls return before they get that far. */
+enum {
+    OSVGPU_RPC_FAILED_DESCRIPTOR = 1, /* The message page has no ring descriptor. */
+    OSVGPU_RPC_FAILED_NOT_CONSUMED,   /* The previous request was not consumed. */
+    OSVGPU_RPC_FAILED_SEND_RING,      /* The send ring indices are not at rest. */
+    OSVGPU_RPC_FAILED_STORES,         /* The doorbell stores could not be made. */
+    OSVGPU_RPC_FAILED_NO_REPLY,       /* No reply in the time allowed. */
+    OSVGPU_RPC_FAILED_REPLY_HEADER,   /* The reply is not this request's. */
+    OSVGPU_RPC_FAILED_ACK,            /* The reply could not be acknowledged. */
+};
+typedef struct osvgpu_wddm_rpc_failure {
+    ULONG version, step, function, sequence, length, send_put, send_get, waited_us;
+    ULONG reply[16]; /* The message page then: 8 header words, 8 payload words. */
+} osvgpu_wddm_rpc_failure;
+
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
                                          ULONG sequence)
@@ -1902,7 +1922,8 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_rpc_waiter waiter = {0};
     uint64_t waited_us = 0;
     PHYSICAL_ADDRESS physical;
-    LARGE_INTEGER trace_time;
+    osvgpu_wddm_rpc_failure failure = {0};
+    ULONG step;
 
     if (adapter == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -1912,14 +1933,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
-    osvgpu_wddm_record_qword(L"RpcLastRequestTrace",
-                             ((ULONGLONG)sequence << 32) | function);
-    KeQuerySystemTimePrecise(&trace_time);
-    osvgpu_wddm_record_qword(L"RpcLastRequestTime100ns",
-                             (ULONGLONG)trace_time.QuadPart);
-    osvgpu_wddm_record_qword(L"RpcLastResponseTrace",
-                             0xffffffffffffffffull);
-    osvgpu_wddm_record_qword(L"RpcLastHeaderTrace", 0);
+    step = OSVGPU_RPC_FAILED_DESCRIPTOR;
     physical = MmGetPhysicalAddress(adapter->message_page);
     if (osvgpu_ring_desc_encode((uint64_t)physical.QuadPart >> 12, 0,
                                 &message_hi, &message_lo) != OSVGPU_OK)
@@ -1927,14 +1941,17 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
 
     waiter.adapter = adapter;
     waiter.start = KeQueryPerformanceCounter(&waiter.frequency);
+    step = OSVGPU_RPC_FAILED_NOT_CONSUMED;
     if (!osvgpu_rpc_wait(&osvgpu_wddm_rpc_consume_ops, &waiter, NULL))
         goto fail;
+    step = OSVGPU_RPC_FAILED_SEND_RING;
     put = *(volatile ULONG *)((PUCHAR)adapter->send_page + 8);
     get = *(volatile ULONG *)((PUCHAR)adapter->send_page + 12);
     if (put >= OSVGPU_RING_BYTES ||
         (put % OSVGPU_RING_ENTRY_BYTES) != 0 || get != put)
         goto fail;
 
+    step = OSVGPU_RPC_FAILED_STORES;
     if (osvgpu_build_retained_next(stores, RTL_NUMBER_OF(stores), &count,
                                    put, message_hi, message_lo,
                                    &put_after) != OSVGPU_OK)
@@ -1959,6 +1976,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
 
     waiter.send_put = put_after;
     waiter.start = KeQueryPerformanceCounter(&waiter.frequency);
+    step = OSVGPU_RPC_FAILED_NO_REPLY;
     if (!osvgpu_rpc_wait(&osvgpu_wddm_rpc_reply_ops, &waiter, &waited_us))
         goto fail;
     KeMemoryBarrier();
@@ -1967,37 +1985,17 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
         adapter->rpc_latency_max_us = (ULONG)waited_us;
     for (i = 0; i < RTL_NUMBER_OF(header); ++i)
         header[i] = *(volatile ULONG *)((PUCHAR)adapter->message_page + i * 4);
-    osvgpu_wddm_record_qword(L"RpcLastRequestTrace",
-                             ((ULONGLONG)sequence << 32) | function);
-    osvgpu_wddm_record_qword(L"RpcLastResponseTrace",
-                             (ULONGLONG)header[4] |
-                             ((ULONGLONG)header[6] << 32));
-    osvgpu_wddm_record_qword(L"RpcLastHeaderTrace",
-                             (ULONGLONG)header[2] |
-                             ((ULONGLONG)header[3] << 32));
-    osvgpu_wddm_record_qword(L"RpcLastReplyWords0Trace",
-                             (ULONGLONG)header[0] |
-                             ((ULONGLONG)header[1] << 32));
-    osvgpu_wddm_record_qword(L"RpcLastReplyWords1Trace",
-                             (ULONGLONG)header[2] |
-                             ((ULONGLONG)header[3] << 32));
-    osvgpu_wddm_record_qword(L"RpcLastReplyWords2Trace",
-                             (ULONGLONG)header[4] |
-                             ((ULONGLONG)header[5] << 32));
-    osvgpu_wddm_record_qword(L"RpcLastReplyWords3Trace",
-                             (ULONGLONG)header[6] |
-                             ((ULONGLONG)header[7] << 32));
-    KeQuerySystemTimePrecise(&trace_time);
-    osvgpu_wddm_record_qword(L"RpcLastReplyTime100ns",
-                             (ULONGLONG)trace_time.QuadPart);
     /* R535 leaves the optional private-result dword at its request sentinel
      * for ordinary RPC replies; only the primary result dword is completed. */
     if (header[0] != OSVGPU_RPC_VERSION_V03_00 ||
         header[1] != OSVGPU_RPC_SIGNATURE || header[2] != length ||
         header[3] != function ||
         (header[5] != 0 && header[5] != OSVGPU_RPC_RESULT_PENDING) ||
-        header[6] != sequence)
+        header[6] != sequence) {
+        step = OSVGPU_RPC_FAILED_REPLY_HEADER;
         goto fail;
+    }
+    step = OSVGPU_RPC_FAILED_ACK;
     if (!NT_SUCCESS(osvgpu_wddm_ack_rpc_reply(adapter, put_after)))
         goto fail;
     if (header[4] != 0) {
@@ -2009,7 +2007,22 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
 
 fail:
     adapter->rpc_poisoned = TRUE;
+    failure.version = 1;
+    failure.step = step;
+    failure.function = function;
+    failure.sequence = sequence;
+    failure.length = length;
+    failure.waited_us = (ULONG)waited_us;
+    if (adapter->send_page != NULL) {
+        failure.send_put = *(volatile ULONG *)((PUCHAR)adapter->send_page + 8);
+        failure.send_get = *(volatile ULONG *)((PUCHAR)adapter->send_page + 12);
+    }
+    if (adapter->message_page != NULL)
+        for (i = 0; i < RTL_NUMBER_OF(failure.reply); ++i)
+            failure.reply[i] =
+                *(volatile ULONG *)((PUCHAR)adapter->message_page + i * 4);
     ExReleaseFastMutex(&adapter->rpc_mutex);
+    osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure, sizeof(failure));
     return STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
@@ -3593,8 +3606,14 @@ static NTSTATUS osvgpu_wddm_setup_ce_channel(osvgpu_wddm_adapter *adapter)
             ULONG work_token = *(volatile ULONG *)
                 ((PUCHAR)adapter->message_page + 0x28);
             osvgpu_wddm_record_qword(L"CeWorkTokenTrace", work_token);
-            if (work_token == 0 || work_token > 0xffu)
+            if (work_token == 0 || work_token > 0xffu) {
+                /* Seen once with a token of 0 after a successful exchange
+                 * (card #159): keep the reply's header and first payload
+                 * words. StartDevice still owns the message page here. */
+                osvgpu_wddm_record_binary(L"CeTokenRefusalTrace",
+                                          adapter->message_page, 64);
                 return STATUS_DEVICE_PROTOCOL_ERROR;
+            }
             adapter->ce_work_token = work_token;
         }
         adapter->ce_stage = 7;

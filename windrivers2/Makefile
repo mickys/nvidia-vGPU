@@ -44,6 +44,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
 	CC="$(CC)" python3 tests/test_wddm_resource_handles.py
+	CC="$(CC)" python3 tests/test_wddm_rpc_failure.py
 	CC="$(CC)" python3 tests/test_sampler_lod.py
 	python3 tests/test_firefox_gpu_activity.py
 	python3 tests/test_wddm_release.py
