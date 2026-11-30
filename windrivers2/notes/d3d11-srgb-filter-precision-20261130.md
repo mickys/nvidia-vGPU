@@ -6,7 +6,9 @@ precision the GPU filters sRGB, whether a texture-header or sampler field
 changes it, what NVIDIA's own driver returns, and whether Direct3D allows it.
 This note is the first piece: the measured precision. The rest — the vendor
 comparison or a coordinator decision on it, the unread spec parts, a
-sampler-field test and a real point-filter pass — is filed as card #225.
+sampler-field test and a real point-filter pass — is filed as card #225. Its
+point-filter pass has since run: see "The point-filter pass" at the end; the
+sections before it are #191's, from its own run.
 
 Every number below is recomputed from the run's 17,408 readings
 (`evidence/native/guest-run.txt`; one reading = one case, code and weight).
@@ -130,3 +132,38 @@ display 4101, no application fault. Host kernel journal for the run window
 search over 16:25:00-16:26:00 finds the day's Xid 31 (one line, 3016 kernel
 lines in that window). c03 was reset to base b0004 (reset 30) and is shut off
 (the reset output was not saved; `session.log` ends at "shut off").
+
+## The point-filter pass (card #225, one piece, 2026-11-30)
+
+**Run.** Slot c02, round r0009, base b0004, one cold boot after installing signed trial 2026.11.30.6233 from
+`1d51f0bf` (default switches; the package log starts with the commit, an empty `git status --porcelain` and the start
+time), the test run once as the signed-in user; the guest's copy of the `.exe` was hashed before it ran. The test now
+draws #191's four cases again with a `D3D11_FILTER_MIN_MAG_MIP_POINT` sampler, in four further rows of the same target
+(again R16G16B16A16_FLOAT), on the vGPU and WARP. Figures below are recomputed from the raw lines, each printed value
+turned back into its fp16 value first.
+
+- **The linear rows repeat #191 exactly:** all 17,408 readings, vGPU and WARP, equal those of #191's run (trial 6314,
+  `d86e7567`).
+- **A point sample reads what the linear sampler reads at a texel centre.** In all four cases, on the vGPU and on WARP,
+  the 512 point samples at k=0 and k=16 are bit-identical to the linear ones. So #191's texel-centre figures are the
+  vGPU's per-texel sRGB decode. In every column but k=8 (halfway, where either texel may be taken), each sRGB point
+  reading of the vGPU equals its nearer texel's value, and both anchor rows give the same value for each of the 256
+  codes.
+- **The decode table, read directly.** Codes 1-255 each read a value on the `2^(e-7)` grid of the code's *own* exact
+  decoded value (`e` its exponent): 255 of 255; code 0 reads 0. For comparison, only 27 of WARP's readings and 28 of
+  the exact values rounded to fp16 lie on that grid. The 256 values are distinct.
+- **It is not simply the nearest grid value:** 226 of codes 1-255 read the exact value rounded to nearest on that
+  grid; the other 29 do not.
+- **Error of the decode alone:** vGPU minus exact runs from -0.00375 linear (code 251) to +0.00312 (code 252), 113
+  codes below, 141 above, 2 equal; at most **0.956 levels** (code 251), against WARP's 0.124. Converted back to sRGB
+  codes the worst is **0.430** (WARP 0.080). #191's figures next to white, fitted from blends, reach -0.0076: those
+  fitted values lie on the brighter texel's coarser grid, these on each code's own.
+- **UNORM point rows:** the vGPU equals WARP in every column; both are within 0.124 levels of exact outside k=8.
+
+Health: Code 0 before and after, 0 minidumps, no bugcheck event, no application error and no display/TDR event; host
+`journalctl -k` from 21:42:45 to 21:50:14: 40 kernel lines, no `NVRM: Xid` (the 16:25 control search finds that day's
+Xid 31). c02 was shut down cleanly. A first attempt to start the test in the same boot ran nothing: the runner's
+quoting broke the PowerShell command, so no output file and no test process existed.
+
+This does not show that the decode is within or outside Direct3D's allowance, what NVIDIA's own driver returns, or
+whether any header or sampler field changes the table; those stay open.

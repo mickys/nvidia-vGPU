@@ -14,6 +14,14 @@
 // process) draws the same four rows; the exact value is the decoded-texel
 // bilinear blend. Raw values print one per line for offline analysis.
 //
+// Card #225: the same four cases are drawn again, into rows 4 to 7, with a
+// MIN_MAG_MIP_POINT sampler ("point-" lines). There k=0 reads the anchor and
+// k=16 reads code i, so these rows give each texel's own decoded value. The
+// exact value of a point sample is the nearer texel's; at k=8, halfway, either
+// texel may be taken, and that column is only printed. Each point case also
+// says how many of its texel-centre samples (k=0 and k=16) differ from the
+// linear ones.
+//
 // Usage: test_d3d11_srgb_precision
 // Records only. Exit 0: every picture was made. 2: setup failure.
 #include <windows.h>
@@ -49,7 +57,7 @@ float4 ps(float4 p : SV_Position) : SV_Target
 }
 )";
 
-static const UINT WIDTH = 256 * 17, ROWS = 4;
+static const UINT WIDTH = 256 * 17, CASES = 4, ROWS = 2 * CASES;
 
 static void check(HRESULT status, const char *what)
 {
@@ -61,6 +69,12 @@ static void check(HRESULT status, const char *what)
 static double decode(double s)
 {
     return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+}
+
+// The sRGB code, not rounded, of a linear value.
+static double encoded(double v)
+{
+    return 255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1 / 2.4) - 0.055);
 }
 
 typedef std::vector<float> picture; // WIDTH * ROWS * 4
@@ -123,8 +137,9 @@ static float from_half(unsigned short h)
     return static_cast<float>(h & 0x8000 ? -value : value);
 }
 
-// Renders case `row`: pairs (anchor, code) in red, sRGB or UNORM storage.
-static void draw(gpu &g, UINT row, UINT anchor, bool srgb)
+// Renders one case into `row`: pairs (anchor, code) in red, sRGB or UNORM
+// storage, sampled with `filter`.
+static void draw(gpu &g, UINT row, UINT anchor, bool srgb, D3D11_FILTER filter)
 {
     std::vector<BYTE> texels(512 * 4);
     for (UINT i = 0; i < 256; ++i) {
@@ -141,7 +156,7 @@ static void draw(gpu &g, UINT row, UINT anchor, bool srgb)
     ID3D11ShaderResourceView *source = nullptr;
     check(g.device->CreateTexture2D(&desc, &data, &texture), "CreateTexture");
     check(g.device->CreateShaderResourceView(texture, nullptr, &source), "CreateSRV");
-    const D3D11_SAMPLER_DESC sampling = {D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    const D3D11_SAMPLER_DESC sampling = {filter,
         D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
         D3D11_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D11_COMPARISON_NEVER, {0, 0, 0, 0},
         0, D3D11_FLOAT32_MAX};
@@ -205,19 +220,22 @@ int main()
     gpu warp = open_gpu(nullptr, true);
     printf("target format %u\n", static_cast<unsigned>(target_format));
 
-    const UINT anchors[ROWS] = {255, 128, 255, 128};
-    const bool srgb[ROWS] = {true, true, false, false};
-    const char *const names[ROWS] = {"srgb-anchor255", "srgb-anchor128",
+    const UINT anchors[CASES] = {255, 128, 255, 128};
+    const bool srgb[CASES] = {true, true, false, false};
+    const char *const names[CASES] = {"srgb-anchor255", "srgb-anchor128",
         "unorm-anchor255", "unorm-anchor128"};
-    for (UINT row = 0; row < ROWS; ++row) {
-        draw(ours, row, anchors[row], srgb[row]);
-        draw(warp, row, anchors[row], srgb[row]);
+    for (UINT row = 0; row < CASES; ++row) {
+        for (gpu *g : {&ours, &warp}) {
+            draw(*g, row, anchors[row], srgb[row], D3D11_FILTER_MIN_MAG_MIP_LINEAR);
+            draw(*g, row + CASES, anchors[row], srgb[row],
+                D3D11_FILTER_MIN_MAG_MIP_POINT);
+        }
     }
     const picture our = readback(ours);
     const picture other = readback(warp);
 
     double most_ours_exact = 0, most_warp_exact = 0, most_ours_warp = 0;
-    for (UINT row = 0; row < ROWS; ++row) {
+    for (UINT row = 0; row < CASES; ++row) {
         double max_oe = 0, max_we = 0, max_ow = 0;
         for (UINT i = 0; i < 256; ++i) {
             const double va = srgb[row] ? decode(anchors[row] / 255.0) : anchors[row] / 255.0;
@@ -244,6 +262,41 @@ int main()
     printf("summary: vgpu vs exact max_levels=%.4f warp vs exact max_levels=%.4f "
         "vgpu vs warp max_levels=%.4f\n", most_ours_exact * 255, most_warp_exact * 255,
         most_ours_warp * 255);
+
+    for (UINT row = 0; row < CASES; ++row) {
+        double max_oe = 0, max_we = 0, max_ow = 0, ours_codes = 0, warp_codes = 0;
+        UINT ours_differ = 0, warp_differ = 0;
+        for (UINT i = 0; i < 256; ++i) {
+            for (UINT k = 0; k < 17; ++k) {
+                const UINT code = k < 8 ? anchors[row] : i;
+                const double exact = srgb[row] ? decode(code / 255.0) : code / 255.0;
+                const size_t linear = (row * WIDTH + i * 17 + k) * 4;
+                const size_t at = linear + size_t(CASES) * WIDTH * 4;
+                const double o = our[at], b = other[at];
+                printf("raw point-%s code=%u k=%u vgpu=%.8f warp=%.8f exact=%.8f\n",
+                    names[row], i, k, o, b, exact);
+                max_ow = std::max(max_ow, std::fabs(o - b));
+                if (k == 8) continue;
+                max_oe = std::max(max_oe, std::fabs(o - exact));
+                max_we = std::max(max_we, std::fabs(b - exact));
+                if (srgb[row]) {
+                    ours_codes = std::max(ours_codes, std::fabs(encoded(o) - code));
+                    warp_codes = std::max(warp_codes, std::fabs(encoded(b) - code));
+                }
+                if (k == 0 || k == 16) {
+                    ours_differ += our[at] != our[linear];
+                    warp_differ += other[at] != other[linear];
+                }
+            }
+        }
+        printf("point case %s (k!=8): vgpu vs exact max_levels=%.4f warp vs exact "
+            "max_levels=%.4f", names[row], max_oe * 255, max_we * 255);
+        if (srgb[row])
+            printf(" vgpu max_codes=%.4f warp max_codes=%.4f", ours_codes, warp_codes);
+        printf("; vgpu vs warp, all columns, max_levels=%.4f; texel-centre samples "
+            "unlike the linear ones: vgpu %u of 512, warp %u of 512\n", max_ow * 255,
+            ours_differ, warp_differ);
+    }
     puts("DONE");
     return 0;
 }
