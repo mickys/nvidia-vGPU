@@ -249,61 +249,6 @@ static HRESULT osvgpu_get_zero_cbuf(osvgpu_umd_device *device,osvgpu_umd_resourc
     return device->zero_cbuf_status;
 }
 
-/* A 1x1 R8G8B8A8 texture of zeros: every sample or load of it returns zero, as
- * Direct3D defines for an empty shader resource slot. */
-static HRESULT osvgpu_get_zero_texture(osvgpu_umd_device *device,osvgpu_umd_resource **out)
-{
-    if(device->zero_texture){
-        if(SUCCEEDED(device->zero_texture_status))*out=device->zero_texture;
-        return device->zero_texture_status;
-    }
-    if(!device->callbacks || !device->callbacks->pfnAllocateCb ||
-        !device->callbacks->pfnDeallocateCb)return DXGI_ERROR_UNSUPPORTED;
-    struct osvgpu_mip_layout layout;
-    if(osvgpu_color_mip_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,1,1,1,&layout))
-        return DXGI_ERROR_UNSUPPORTED;
-    osvgpu_umd_resource *r=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*r));
-    if(!r)return E_OUTOFMEMORY;
-    const UINT bytes=(layout.bytes+4095u)&~4095u;
-    r->pixels=VirtualAlloc(NULL,bytes,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
-    if(!r->pixels){HeapFree(GetProcessHeap(),0,r);return E_OUTOFMEMORY;}
-    r->magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;r->device=device;
-    r->usage=D3D10_DDI_USAGE_IMMUTABLE;r->bind_flags=D3D10_DDI_BIND_SHADER_RESOURCE;
-    r->desc.magic=OSVGPU_UMD_RESOURCE_MAGIC;r->desc.version=OSVGPU_UMD_RESOURCE_VERSION;
-    r->desc.size=sizeof(r->desc);
-    r->desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
-    r->desc.format=OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
-    r->desc.width=r->desc.height=1;r->desc.pitch=layout.levels[0].row_bytes;
-    r->desc.allocation_bytes=bytes;
-    r->desc.user_address=(UINT64)(ULONG_PTR)r->pixels;
-    device->zero_texture=r; /* cache even uncertain failures; never republish blindly */
-    device->zero_texture_status=osvgpu_allocate_internal_buffer(r);
-    if(SUCCEEDED(device->zero_texture_status))*out=r;
-    return device->zero_texture_status;
-}
-
-/* The dimension of the typed resource the shader's tokens declare as t<slot>:
- * OSVGPU_DIMENSION_BUFFER, OSVGPU_DIMENSION_TEXTURE2D, another token value, or
- * 0 when there is no such declaration. */
-enum { OSVGPU_DIMENSION_BUFFER = 1, OSVGPU_DIMENSION_TEXTURE2D = 3 };
-static UINT osvgpu_declared_dimension(const osvgpu_umd_shader *shader,UINT slot)
-{
-    enum { CUSTOMDATA = 0x35, DCL_RESOURCE = 0x58 };
-    /* Token 0 is the version and token 1 the length; instructions follow. */
-    for(UINT at=2;at<shader->dwords;){
-        const UINT token=shader->code[at];
-        const BOOL custom=(token&0x7ffu)==CUSTOMDATA;
-        const UINT length=custom ? (at+1<shader->dwords ? shader->code[at+1] : 0) :
-            (token>>24)&0x7fu;
-        if(!length || length>shader->dwords-at)return 0;
-        /* Opcode, operand, register number, return types. */
-        if((token&0x7ffu)==DCL_RESOURCE && length>=4 && shader->code[at+2]==slot)
-            return (token>>11)&0x1fu;
-        at+=length;
-    }
-    return 0;
-}
-
 static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
 {
     osvgpu_umd_device *device = shader->device;

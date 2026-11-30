@@ -135,8 +135,6 @@ looked right was not checked.
 The code still refuses these legal states. None occurred in this run, so they
 were not changed:
 
-- a shader resource slot with nothing bound, **unless the shader declares it a `Texture2D` or a typed `Buffer`**
-  (see below);
 - a draw whose bound samplers name more than four `BORDER` colours other than transparent black, opaque black and
   opaque white (see below).
 
@@ -182,13 +180,36 @@ returns sample x 0.25 + 0.5) with point and linear filtering on eleven formats, 
 
 No new host Xid, no bugcheck or display reset.
 
-**An empty typed `Buffer` slot draws since card #86.** When the shader declares the slot a typed buffer, the driver
-binds one `R32G32B32A32_FLOAT` element of its zero buffer, so every load returns zero.
+**Every empty shader-resource slot, since card #145** (2026-11-30). An empty slot leaves the draw packet's SRV mask,
+whatever shape the shader declares. The miniport zeroes the whole texture pool and writes headers only for slots in
+the mask, so the slot holds an all-zero header: the hardware's null descriptor (Mesa NIL, `Descriptor::null`: "On
+Volta+, we can just use zeros", which NVK uses for `nullDescriptor`). Reads return zero and size queries report 0.
+The packet and the miniport are unchanged. This replaces the driver's zero texture and zero buffer view of cards #83
+and #86, and the reading of the shader's declarations. With no view bound in a stage, an anisotropic sampler is
+replaced by the default one, because the miniport admits an anisotropic filter only with a view.
 
-**An empty `Texture2D` slot draws since card #83** (2026-11-30). The user-mode driver binds its own 1x1 `R8G8B8A8`
-texture of zeros when the shader's `dcl_resource` declares the slot a non-array `Texture2D`, so samples and loads
-return zero. `GetDimensions` on such a slot reports 1x1 where Direct3D defines 0 (not run). Empty slots declared as
-anything else (arrays, cubes, 3D, 1D, multisampled, raw and structured buffers) still drop the draw. Compute dispatches and the Direct3D
-10 runtime path were not run. `test_d3d11_default_sampler --unbound-texture` checks it natively.
+Native, one run: c01, base `b0004`, `test_d3d11_default_sampler --empty-slots` (each case on its own device, 64x64,
+feature level 10_0), trial 2026.11.30.6106 (this change), the release driver 2026.11.30.6000 as control, and WARP.
+A drawn pixel is zero when every read is zero and every size query reports 0.
+
+| Slot declared as | Release 6000 | Trial 6106 | WARP |
+| --- | --- | --- | --- |
+| `Texture2D`, sample and load | zero | zero | zero |
+| `Texture2D.GetDimensions` | **1x1, 1 level** | zero | zero |
+| `Texture2DArray`, sample | draw dropped | zero | zero |
+| typed `Buffer`, load | zero | zero | zero |
+| `Texture2D`, 16x anisotropic sampler | zero | zero | zero |
+| `Texture2D`, white `BORDER`, coordinates outside 0..1 | **the border colour** (3072 pixels) | zero | zero |
+| `TextureCube`, sample | draw dropped | draw dropped (any cube sample is) | zero |
+| `Texture3D`, `Texture1D`; size query of an array or cube | shader rejected, device removed | the same | zero |
+
+On 6106 a `Texture2D.GetDimensions` read 4x4, one level, with a view bound and 0 after it was removed. The existing
+default, `--unbound-texture` and `--unbound-buffer` modes passed on 6106; `--border` passed, and `--border-compare`
+gave 34 matches and the 2 sRGB linear differences that card #149 recorded. No bugcheck, adapter code 0, no host Xid.
+
+The last two rows are not about empty slots and are on card #171. **Not run:** raw and structured buffer slots (not
+tried), multisampled slots (the probe's `ps_4_1` shader was rejected
+by WARP too), empty vertex-shader slots on the GPU (offline only), compute, the Direct3D 10 runtime path, and a null
+slot sampled with a custom border colour.
 
 Other applications, games and browsers were not traced.

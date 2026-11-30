@@ -6,7 +6,14 @@
 //
 // Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp] |
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
-//                                    --border [--warp] | --border-compare]
+//                                    --border [--warp] | --border-compare |
+//                                    --empty-slots [--warp]]
+// --empty-slots draws with nothing bound to t0 declared as each shape, once reading
+// it and once asking for its size, each case on its own device (a shader the vGPU
+// cannot compile removes the device): every pixel of every drawn case must read
+// (0, 0, 0, 0). A case whose shader is rejected or whose draw is dropped is listed
+// and not counted. A control with a view bound must report its size. Run it on the
+// vGPU and with --warp and compare the lines.
 // --unbound-buffer is the same as --unbound-texture for an empty Buffer<float4> slot.
 // --border samples from -0.5 to 1.5 with point filtering and BORDER addressing, with a
 // transparent black, opaque black and opaque white border colour and two others
@@ -57,6 +64,42 @@ float4 ps_scaled(Vertex v) : SV_Target { return image.Sample(state, v.uv) * 0.25
 Buffer<float4> values : register(t1);
 float4 ps_buffer(Vertex v) : SV_Target { return values.Load(int(v.uv.x * 4)); }
 )";
+
+// Red is 1 when any value read is not zero; green, blue and alpha are size queries,
+// each as value/255. An empty slot gives (0, 0, 0, 0).
+static const char empty_shader[] = R"(
+SamplerState state : register(s0);
+struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+float4 read_of(float4 value) { return float4(any(value != 0) ? 1 : 0, 0, 0, 0); }
+float4 size_of(uint a, uint b, uint c) { return float4(0, a / 255.0, b / 255.0, c / 255.0); }
+#if SHAPE == 0
+Texture2D image : register(t0);
+float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, v.uv) + image.Load(int3(1, 1, 0))); }
+float4 size(Vertex v) : SV_Target { uint w, h, m; image.GetDimensions(0, w, h, m); return size_of(w, h, m); }
+#elif SHAPE == 1
+Texture2DArray image : register(t0);
+float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, float3(v.uv, 1))); }
+float4 size(Vertex v) : SV_Target { uint w, h, e, m; image.GetDimensions(0, w, h, e, m); return size_of(w, e, m); }
+#elif SHAPE == 2
+TextureCube image : register(t0);
+float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, float3(v.uv * 2 - 1, 1))); }
+float4 size(Vertex v) : SV_Target { uint w, h, m; image.GetDimensions(0, w, h, m); return size_of(w, h, m); }
+#elif SHAPE == 3
+Texture3D image : register(t0);
+float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, float3(v.uv, 0.5))); }
+float4 size(Vertex v) : SV_Target { uint w, h, d, m; image.GetDimensions(0, w, h, d, m); return size_of(w, d, m); }
+#elif SHAPE == 4
+Texture1D image : register(t0);
+float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, v.uv.x)); }
+float4 size(Vertex v) : SV_Target { uint w, m; image.GetDimensions(0, w, m); return size_of(w, m, 0); }
+#else
+Buffer<float4> image : register(t0);
+float4 read(Vertex v) : SV_Target { return read_of(image.Load(int(v.uv.x * 4))); }
+#endif
+)";
+static const char *const empty_shapes[] = {
+    "Texture2D", "Texture2DArray", "TextureCube", "Texture3D", "Texture1D", "Buffer"};
+static const UINT EMPTY_BUFFER = 5; // read only: ps_4_0 has no size query for a buffer
 
 static const UINT EXTENT = 64, TEXELS = 4, MIP_EXTENT = 64, MIP_LEVELS = 7;
 static ID3D11Device *device;
@@ -245,30 +288,21 @@ struct BorderPicture {
     std::vector<UINT> pixels;
 };
 
-// All cases on one new device, in a fixed order.
-static std::vector<BorderPicture> border_pictures(IDXGIAdapter *adapter, bool warp)
+// A new device with the quad's vertex shader, layout and a 64x64 target.
+static void open_scene(IDXGIAdapter *adapter, bool warp, Canvas &canvas, ID3D11Buffer *&vertices)
 {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
     D3D_FEATURE_LEVEL selected;
     check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
         0, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context), "D3D11CreateDevice");
     if (!warp && !osvgpu_test_adapter_identity(device, adapter)) std::exit(2);
-    ID3DBlob *vs_code = nullptr, *ps_code = nullptr, *scaled_code = nullptr;
+    ID3DBlob *vs_code = nullptr;
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
         &vs_code, nullptr), "CompileVS");
-    check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
-        &ps_code, nullptr), "CompilePS");
-    check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps_scaled",
-        "ps_4_0", 0, 0, &scaled_code, nullptr), "CompileScaledPS");
     ID3D11VertexShader *vs;
-    ID3D11PixelShader *ps, *scaled;
     ID3D11InputLayout *layout;
     check(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr,
         &vs), "CreateVertexShader");
-    check(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr,
-        &ps), "CreatePixelShader");
-    check(device->CreatePixelShader(scaled_code->GetBufferPointer(), scaled_code->GetBufferSize(),
-        nullptr, &scaled), "CreateScaledPixelShader");
     const D3D11_INPUT_ELEMENT_DESC elements[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -277,9 +311,7 @@ static std::vector<BorderPicture> border_pictures(IDXGIAdapter *adapter, bool wa
         vs_code->GetBufferSize(), &layout), "CreateInputLayout");
     D3D11_BUFFER_DESC vertex_desc = {96, D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER,
         D3D11_CPU_ACCESS_WRITE, 0, 0};
-    ID3D11Buffer *vertices;
     check(device->CreateBuffer(&vertex_desc, nullptr, &vertices), "CreateVertices");
-    Canvas canvas;
     D3D11_TEXTURE2D_DESC desc = {EXTENT, EXTENT, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
     check(device->CreateTexture2D(&desc, nullptr, &canvas.target), "CreateTarget");
@@ -298,6 +330,24 @@ static std::vector<BorderPicture> border_pictures(IDXGIAdapter *adapter, bool wa
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(vs, nullptr, 0);
     context->RSSetState(raster);
+}
+
+// All cases on one new device, in a fixed order.
+static std::vector<BorderPicture> border_pictures(IDXGIAdapter *adapter, bool warp)
+{
+    Canvas canvas;
+    ID3D11Buffer *vertices;
+    open_scene(adapter, warp, canvas, vertices);
+    ID3DBlob *ps_code = nullptr, *scaled_code = nullptr;
+    check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
+        &ps_code, nullptr), "CompilePS");
+    check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps_scaled",
+        "ps_4_0", 0, 0, &scaled_code, nullptr), "CompileScaledPS");
+    ID3D11PixelShader *ps, *scaled;
+    check(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr,
+        &ps), "CreatePixelShader");
+    check(device->CreatePixelShader(scaled_code->GetBufferPointer(), scaled_code->GetBufferSize(),
+        nullptr, &scaled), "CreateScaledPixelShader");
 
     std::vector<BorderPicture> out;
     for (const auto &format : border_formats) {
@@ -345,6 +395,95 @@ static bool texels_only(size_t pixel)
     const float u = -0.5f + 2.0f * (pixel % EXTENT + 0.5f) / EXTENT;
     const float v = -0.5f + 2.0f * (pixel / EXTENT + 0.5f) / EXTENT;
     return u >= 0.125f && u <= 0.875f && v >= 0.125f && v <= 0.875f;
+}
+
+// One empty-slot case on a new device. Returns the picture, or nothing when the
+// shader is rejected. With bound set, a 4x4 view is drawn first and then removed:
+// the first picture goes to *with_view, the returned one is drawn empty.
+static std::vector<UINT> empty_picture(IDXGIAdapter *adapter, bool warp, UINT shape,
+    const char *entry, UINT mode, std::vector<UINT> *with_view)
+{
+    Canvas canvas;
+    ID3D11Buffer *vertices;
+    open_scene(adapter, warp, canvas, vertices);
+    std::vector<UINT> pixels;
+    const char digit[2] = {static_cast<char>('0' + shape), 0};
+    const D3D_SHADER_MACRO macros[] = {{"SHAPE", digit}, {nullptr, nullptr}};
+    ID3DBlob *code = nullptr;
+    HRESULT hr = D3DCompile(empty_shader, sizeof(empty_shader) - 1, nullptr, macros, nullptr,
+        entry, "ps_4_0", 0, 0, &code, nullptr);
+    ID3D11PixelShader *pixel = nullptr;
+    if (SUCCEEDED(hr))
+        hr = device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+            &pixel);
+    if (FAILED(hr)) {
+        std::printf("empty %s %s %u: shader rejected 0x%08lx\n", empty_shapes[shape], entry, mode,
+            static_cast<unsigned long>(hr));
+    } else {
+        // Mode 0: linear clamp; 1: 16x anisotropic; 2: point, white BORDER outside 0..1.
+        ID3D11SamplerState *state = mode == 1 ?
+            sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_CLAMP, nullptr, 16) :
+            mode == 2 ? sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_BORDER) :
+            sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP);
+        const float low = mode == 2 ? -0.5f : 0.0f, high = mode == 2 ? 1.5f : 1.0f;
+        context->PSSetShader(pixel, nullptr, 0);
+        if (with_view) {
+            ID3D11ShaderResourceView *view = texture(TEXELS, 1, false);
+            *with_view = draw(canvas, vertices, view, state, EXTENT, low, high);
+            view->Release();
+        }
+        pixels = draw(canvas, vertices, nullptr, state, EXTENT, low, high);
+        if (device->GetDeviceRemovedReason() != S_OK) {
+            std::printf("empty %s %s %u: device removed 0x%08lx\n", empty_shapes[shape], entry,
+                mode, static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+            ++failures;
+        }
+        state->Release();
+        pixel->Release();
+    }
+    context->ClearState();
+    context->Release();
+    device->Release();
+    return pixels;
+}
+
+static int empty_slots(IDXGIAdapter *adapter, bool warp)
+{
+    const UINT magenta = 0xffff00ffu;
+    UINT drawn = 0, not_drawn = 0;
+    auto judge = [&](const std::vector<UINT> &pixels, const char *shape, const char *entry,
+                     UINT mode) {
+        if (pixels.empty()) { ++not_drawn; return; }
+        UINT cleared = 0, wrong = 0;
+        for (UINT value : pixels) { cleared += value == magenta; wrong += value != 0; }
+        if (cleared == pixels.size()) {
+            ++not_drawn;
+            std::printf("empty %s %s %u: draw dropped\n", shape, entry, mode);
+            return;
+        }
+        ++drawn;
+        std::printf("empty %s %s %u: picture=%016llx nonzero=%u first=%08x\n", shape, entry, mode,
+            hash(pixels), wrong, pixels[0]);
+        expect(wrong == 0, "an empty slot reads zero and reports size zero");
+    };
+    for (UINT shape = 0; shape <= EMPTY_BUFFER; ++shape)
+        for (const char *entry : {"read", "size"})
+            if (shape != EMPTY_BUFFER || entry[0] == 'r')
+                judge(empty_picture(adapter, warp, shape, entry, 0, nullptr), empty_shapes[shape],
+                    entry, 0);
+    for (UINT mode = 1; mode <= 2; ++mode)
+        judge(empty_picture(adapter, warp, 0, "read", mode, nullptr), empty_shapes[0], "read",
+            mode);
+    // 4x4 with one level while the view is bound, zero after it is removed.
+    std::vector<UINT> bound;
+    const auto after = empty_picture(adapter, warp, 0, "size", 0, &bound);
+    std::printf("bound Texture2D size=%08x, then empty=%08x\n", bound.empty() ? magenta : bound[0],
+        after.empty() ? magenta : after[0]);
+    expect(!bound.empty() && bound[0] == 0x01040400u, "a bound view reports its size");
+    expect(!after.empty() && after[0] == 0, "the slot reports size zero once the view is removed");
+    std::printf("empty slots: %u drawn, %u not drawn\n", drawn, not_drawn);
+    std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
 }
 
 static int compare_borders(IDXGIAdapter *adapter)
@@ -426,7 +565,8 @@ int main(int argc, char **argv)
     const bool unbound_buffer = argc >= 2 && !std::strcmp(argv[1], "--unbound-buffer");
     const bool bordered = argc >= 2 && !std::strcmp(argv[1], "--border");
     const bool compared = argc == 2 && !std::strcmp(argv[1], "--border-compare");
-    const bool with_mode = mirrored || unbound || unbound_buffer || bordered;
+    const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
+    const bool with_mode = mirrored || unbound || unbound_buffer || bordered || empties;
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
@@ -448,6 +588,7 @@ int main(int argc, char **argv)
         if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     }
     if (compared) return compare_borders(adapter);
+    if (empties) return empty_slots(adapter, warp);
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
     D3D_FEATURE_LEVEL selected;
     check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,

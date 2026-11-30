@@ -105,29 +105,19 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
             *active=TRUE;
             osvgpu_umd_srv *v=device->shader_resources[stage][slot];
-            /* An empty slot is legal and reads zero. A Texture2D and a typed
-             * buffer can be stood in for; other dimensions are refused below. */
-            osvgpu_umd_srv empty;
-            const UINT dimension=v ? 0 : osvgpu_declared_dimension(shader,slot);
-            if(dimension==OSVGPU_DIMENSION_TEXTURE2D){
-                osvgpu_umd_resource *zero=NULL;
-                const HRESULT made=osvgpu_get_zero_texture(device,&zero);
-                if(FAILED(made))return made;
-                empty=(osvgpu_umd_srv){.device=device,.resource=zero,
-                    .format=DXGI_FORMAT_R8G8B8A8_UNORM,.mip_count=1,.layer_count=1};
-                v=&empty;
-            }else if(dimension==OSVGPU_DIMENSION_BUFFER &&
-                    (p->buffer_mask[slot/32]&(1u<<(slot%32)))){
-                osvgpu_umd_resource *zero=NULL;
-                const HRESULT made=osvgpu_get_zero_cbuf(device,&zero);
-                if(FAILED(made))return made;
-                empty=(osvgpu_umd_srv){.device=device,.resource=zero,
-                    .format=DXGI_FORMAT_R32G32B32A32_FLOAT,.element_count=1};
-                v=&empty;
+            /* An empty slot is legal: every read is zero and every size
+             * query reports zero. The miniport zeroes the whole texture pool
+             * and writes headers only for slots in the packet's SRV mask, and
+             * an all-zero header is the null descriptor on this hardware (Mesa
+             * NIL: from Volta on, zeros). So an empty slot leaves the mask,
+             * whatever dimension the shader declares for it. */
+            if(!v){
+                textures->srv_mask[stage][slot/32]&=~(1u<<(slot%32));
+                continue;
             }
-            osvgpu_umd_resource *r=v?v->resource:NULL;
+            osvgpu_umd_resource *r=v->resource;
             /* Current TIC encoders have no Texture1D sampling contract. */
-            if(!v || v->device!=device || !r || !r->allocated || r->device!=device || r->texture_1d)
+            if(v->device!=device || !r || !r->allocated || r->device!=device || r->texture_1d)
                 return OSVGPU_DRAW_REJECTION();
             /* The view of a typeless depth buffer exists, but no encoder here
              * samples depth storage. */
@@ -306,6 +296,14 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if (sampler && (sampler->device != device || !sampler->packet_supported))
                 return OSVGPU_DRAW_REJECTION();
             if (!sampler) sampler = &osvgpu_default_sampler;
+            /* The anisotropic rules below describe a bound view. With none in
+             * the stage, every sample reads a null header, so the filter
+             * cannot matter. */
+            if (!views && sampler->packet.mip_filter >= OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
+                sampler->packet.mip_filter <= OSVGPU_SAMPLER_ANISO_LAST) {
+                textures->samplers[stage][slot] = osvgpu_default_sampler.packet;
+                continue;
+            }
             struct osvgpu_texture_sampler packet = sampler->packet;
             if (!osvgpu_draw_border(textures, &border_colors, &sampler->desc,
                                     &packet))

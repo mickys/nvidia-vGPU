@@ -25,7 +25,7 @@ static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
 #include <stdio.h>
 #include <stdlib.h>
 static unsigned submitted;
-static BOOL expect_clear,expect_cbuf,expect_zero,expect_texture;
+static BOOL expect_clear,expect_cbuf,expect_zero,expect_texture,expect_empty_view;
 static struct osvgpu_texture_sampler last_texture_sampler;
 /* The driver's reports of dropped work: debugger lines and ETW events. */
 static char report_line[16][200];
@@ -94,6 +94,12 @@ static HRESULT APIENTRY capture_render(HANDLE handle,D3DDDICB_RENDER *render)
     }
     if(expect_texture){
         const struct osvgpu_wddm_textured_draw *packet=test_device->command_buffer;
+        if(expect_empty_view){
+            assert(render->CommandLength==sizeof(*packet) && render->NumAllocations==4);
+            assert(!packet->textures.srv_mask[1][0] && !packet->textures.allocations[1][3]);
+            assert(packet->textures.sampler_mask[1]==32 && packet->textures.samplers[1][5].min_linear==1);
+            submitted++;return S_OK;
+        }
         assert(render->CommandLength==sizeof(*packet) && render->NumAllocations==5);
         assert(packet->draw.size==sizeof(*packet) && packet->draw.operation==OSVGPU_WDDM_COMMAND_TEXTURED_DRAW);
         assert(packet->textures.srv_mask[1][0]==8 && packet->textures.allocations[1][3]==4);
@@ -179,90 +185,93 @@ static HRESULT APIENTRY free_zero(HANDLE handle,CONST D3DDDICB_DEALLOCATE *args)
     zero_evicted++; /* residency ended by destruction */
     zero_freed++;return S_OK;
 }
-static unsigned zero_textures;
-static HRESULT APIENTRY allocate_zero_texture(HANDLE handle,D3DDDICB_ALLOCATE *args)
+/* Every texture header of a pool is zero except the ones named. */
+static void expect_headers(const struct osvgpu_texture_pools *pools, int bound)
 {
-    (void)handle;assert(!args->hResource && args->NumAllocations==1);
-    D3DDDI_ALLOCATIONINFO2 *info=args->pAllocationInfo2;
-    const osvgpu_umd_resource_desc *d=info->pPrivateDriverData;
-    assert(d->flags==(OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)));
-    assert(d->format==OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM && d->width==1 && d->height==1);
-    assert(d->allocation_bytes && d->user_address==(UINT64)(ULONG_PTR)info->pSystemMem);
-    for(unsigned i=0;i<d->allocation_bytes;i++)
-        assert(((const unsigned char *)info->pSystemMem)[i]==0);
-    info->hAllocation=106;zero_textures++;return S_OK;
-}
-static HRESULT APIENTRY resident_zero_texture(HANDLE handle,D3DDDI_MAKERESIDENT *args)
-{
-    (void)handle;assert(args->NumAllocations==1 && args->AllocationList[0]==106);
-    return S_OK;
-}
-static HRESULT APIENTRY free_zero_texture(HANDLE handle,CONST D3DDDICB_DEALLOCATE *args)
-{
-    (void)handle;assert(args->NumAllocations==1 && args->HandleList[0]==106);
-    return S_OK;
+    static const uint32_t null_header[8];
+    for (int index = 0; index < 256; ++index)
+        assert(!memcmp(pools->textures[index], null_header, sizeof(null_header)) ==
+            (index != bound));
 }
 
-/* An empty slot the shader declares as Texture2D reads a 1x1 texture of zeros,
- * one declared as a typed buffer a one-element view of the zero buffer; any other
- * declaration, or none, still refuses the draw. */
+/* An empty shader-resource slot leaves the packet's SRV mask, whatever the
+ * shader declares for it, so the pool the miniport builds holds the all-zero
+ * (null) header there. Nothing is allocated: the device has no callbacks. */
 static void test_empty_texture_slot(void)
 {
-    enum { DCL_GLOBAL_FLAGS = 0x6a, DCL_RESOURCE = 0x58, BUFFER = 1, TEXTURE2D = 3,
-        CUBE = 6 };
-    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = allocate_zero_texture,
-        .pfnDeallocateCb = free_zero_texture, .pfnMakeResidentCb = resident_zero_texture};
     static osvgpu_umd_device device;
-    device = (osvgpu_umd_device){.callbacks = &callbacks, .paging_queue_created = TRUE,
-        .paging_queue = 77};
-    osvgpu_umd_shader *ps = calloc(1, sizeof(*ps) + 7 * sizeof(UINT));
-    assert(ps);
-    ps->device = &device; ps->stage = OSVGPU_SHADER_PIXEL; ps->dwords = 7;
-    ps->program.srv_mask[0] = 8;
-    const UINT code[7] = {0x50, 7, DCL_GLOBAL_FLAGS | (1u << 24),
-        DCL_RESOURCE | (CUBE << 11) | (4u << 24), 0x00107000, 3, 0x5555};
-    memcpy(ps->code, code, sizeof(code));
-    device.shaders[0] = ps;
+    device = (osvgpu_umd_device){0};
+    static osvgpu_umd_shader ps, vs;
+    ps = (osvgpu_umd_shader){.device = &device, .stage = OSVGPU_SHADER_PIXEL};
+    vs = (osvgpu_umd_shader){.device = &device, .stage = OSVGPU_SHADER_VERTEX};
+    ps.program.srv_mask[0] = 8;          /* t3 */
+    ps.program.srv_mask[2] = 1u << 6;    /* t70 */
+    ps.program.srv_mask[3] = 1u << 31;   /* t127 */
+    ps.program.buffer_mask[2] = 1u << 6; /* a typed or raw buffer */
+    ps.array_mask[3] = 1u << 31;         /* a texture array */
+    ps.cube_mask[0] = 8;                 /* a cube */
+    ps.program.sampler_mask = 1;
+    vs.program.srv_mask[0] = 1;
+    device.shaders[0] = &ps;
+    device.shaders[1] = &vs;
     osvgpu_umd_resource target = {.device = &device, .allocated = TRUE, .allocation = 1};
     osvgpu_umd_resource *resources[OSVGPU_DRAW_MAX_ALLOCATIONS] = {&target};
     static struct osvgpu_draw_textures textures;
+    static struct osvgpu_texture_pools pools;
+    const struct osvgpu_draw_allocation allocations[] = {
+        {0x100000, 4096, 0, 4, 4, 128, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x200000, 4096, 0, 4, 4, 128, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+    };
+    static const struct osvgpu_draw_textures none;
     UINT references = 1;
     BOOL active = FALSE;
-#define GATHER() (memset(&textures, 0, sizeof(textures)), references = 1, \
+#define GATHER() (memset(&textures, 0, sizeof(textures)), references = 1, active = FALSE, \
     osvgpu_draw_textures(&device, &textures, resources, &references, &target, 0, &active))
-    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !zero_textures); /* declared a cube */
-    ps->code[3] = DCL_RESOURCE | (TEXTURE2D << 11) | (4u << 24);
-    ps->code[5] = 4;                                        /* t4, not the t3 read */
-    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !zero_textures);
-    ps->code[5] = 3;
-    ps->dwords = 5;                                         /* truncated declaration */
-    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !zero_textures);
-    ps->dwords = 7;
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        assert(GATHER() == S_OK && zero_textures == 1 && active && references == 2);
-        assert(textures.allocations[1][3] == 1 && resources[1] == device.zero_texture &&
-            resources[1]->allocation == 106);
-        assert(textures.views[1][3].first == 0 && textures.views[1][3].count == 1);
-    }
-    /* A buffer declaration stands in only when the compiler also treats the slot
-     * as a typed buffer. */
-    ps->code[3] = DCL_RESOURCE | (BUFFER << 11) | (4u << 24);
-    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !device.zero_cbuf);
-    ps->program.buffer_mask[0] = 8;
-    osvgpu_umd_resource zero_buffer = {.device = &device, .allocated = TRUE, .allocation = 107,
-        .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .width = 65536,
-            .allocation_bytes = 65536}};
-    device.zero_cbuf = &zero_buffer;
-    assert(GATHER() == S_OK && references == 2 && resources[1] == &zero_buffer);
-    assert(textures.allocations[1][3] == 1 &&
-        textures.views[1][3].format == DXGI_FORMAT_R32G32B32A32_FLOAT &&
-        textures.views[1][3].first == 0 && textures.views[1][3].count == 1);
-    device.zero_cbuf = NULL;
+    /* All empty: still a textured draw, no reference, no view. */
+    assert(GATHER() == S_OK && active && references == 1);
+    assert(!memcmp(textures.srv_mask, none.srv_mask, sizeof(none.srv_mask)) &&
+        !memcmp(textures.allocations, none.allocations, sizeof(none.allocations)) &&
+        !memcmp(textures.views, none.views, sizeof(none.views)));
+    assert(textures.sampler_mask[1] == 1 &&
+        !memcmp(&textures.samplers[1][0], &osvgpu_default_sampler.packet,
+            sizeof(textures.samplers[1][0])));
+    assert(!osvgpu_texture_pools_build(&textures, allocations, 1, 0, &pools));
+    expect_headers(&pools, -1);
+
+    /* An anisotropic sampler with no view in the stage: the filter cannot
+     * matter, so the draw is not dropped. A sampler of another device is. */
+    static osvgpu_umd_sampler aniso;
+    aniso = osvgpu_default_sampler;
+    aniso.device = &device;
+    aniso.packet_supported = TRUE;
+    aniso.packet.mip_filter = OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16;
+    device.samplers[1][0] = &aniso;
+    assert(GATHER() == S_OK &&
+        !memcmp(&textures.samplers[1][0], &osvgpu_default_sampler.packet,
+            sizeof(textures.samplers[1][0])));
+    assert(!osvgpu_texture_pools_build(&textures, allocations, 1, 0, &pools));
+    static osvgpu_umd_device other;
+    aniso.device = &other;
+    assert(GATHER() == DXGI_ERROR_UNSUPPORTED);
+    device.samplers[1][0] = NULL;
+
+    /* One bound view among empty ones keeps only its own bit and header. */
+    osvgpu_umd_resource texture = {.device = &device, .allocated = TRUE, .allocation = 2,
+        .desc = {.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, .width = 4, .height = 4,
+            .pitch = 128, .allocation_bytes = 4096}};
+    osvgpu_umd_srv view = {.device = &device, .resource = &texture,
+        .format = DXGI_FORMAT_R8G8B8A8_UNORM, .mip_count = 1, .layer_count = 1};
+    ps.cube_mask[0] = 0;
+    device.shader_resources[1][3] = &view;
+    assert(GATHER() == S_OK && references == 2 && resources[1] == &texture);
+    assert(textures.srv_mask[1][0] == 8 && !textures.srv_mask[1][1] &&
+        !textures.srv_mask[1][2] && !textures.srv_mask[1][3] && !textures.srv_mask[0][0] &&
+        textures.allocations[1][3] == 1);
+    assert(!osvgpu_texture_pools_build(&textures, allocations, 2, 0, &pools));
+    expect_headers(&pools, 128 + 3);
+    device.shader_resources[1][3] = NULL;
 #undef GATHER
-    osvgpu_release_internal_buffer(device.zero_texture);
-    HeapFree(GetProcessHeap(), 0, device.zero_texture);
-    free(ps);
-    puts("UMD empty Texture2D and typed buffer slots read zeros; other declarations are refused");
+    puts("UMD empty shader-resource slots of any declared type use the null texture header");
 }
 
 /* RenderCb refuses with the scripted statuses in turn; MakeResidentCb records
@@ -2840,11 +2849,23 @@ enum {
     CUBE_BACK_BUFFER, CUBE_REFS
 };
 
+static BOOL cube_empty_t0;
+static unsigned cube_empty_submits;
+
 static HRESULT APIENTRY capture_cube_draw(HANDLE handle, D3DDDICB_RENDER *render)
 {
     const osvgpu_umd_device *device = handle;
     const struct osvgpu_wddm_indexed_draw *packet = device->command_buffer;
     const struct osvgpu_wddm_draw *draw = &packet->draw;
+    if (cube_empty_t0) {
+        /* The same draw without its texture: one reference fewer, no view. */
+        assert(render->CommandLength == sizeof(*packet) &&
+            render->NumAllocations == CUBE_REFS - 1 && draw->count == 36);
+        assert(!packet->textures.srv_mask[1][0] && !packet->textures.allocations[1][0] &&
+            packet->textures.sampler_mask[1] == 1);
+        ++cube_empty_submits;
+        return S_OK;
+    }
     assert(render->CommandLength == sizeof(*packet) && render->NumAllocations == CUBE_REFS);
     assert(draw->size == sizeof(*packet) && draw->operation == OSVGPU_WDDM_COMMAND_INDEXED_DRAW);
     assert(draw->flags == (OSVGPU_DRAW_CULL_BACK | OSVGPU_DRAW_BATCHED_BACKING));
@@ -3048,15 +3069,30 @@ static void test_tutorial07_draw(void)
     assert(resources[CUBE_VERTICES].gpu_referenced && resources[CUBE_INDICES].gpu_referenced &&
         resources[CUBE_VIEW].gpu_referenced && resources[CUBE_DEPTH].gpu_referenced);
 
-    /* Missing t0 must reject the same draw before it reaches RenderCb. */
+    /* An empty t0 is legal: the same draw is submitted without a view. */
     memset(&packet, 0, sizeof(packet));
     color->gpu_copy_written = FALSE;
     osvgpu_set_resources(h, 0, 1, &(D3D10DDI_HSHADERRESOURCEVIEW){0});
     assert(device.last_error == S_OK && !device.shader_resources[1][0]);
+    cube_empty_t0 = TRUE;
+    cube_empty_submits = 0;
     osvgpu_draw_indexed(h, 36, 0, 0);
+    cube_empty_t0 = FALSE;
+    assert(device.last_error == S_OK && cube_empty_submits == 1 && color->gpu_copy_written &&
+        !device.render_pending);
+
+    /* A view of another device still rejects it before it reaches RenderCb. */
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    static osvgpu_umd_device other;
+    osvgpu_umd_srv foreign = srv;
+    foreign.device = &other;
+    device.shader_resources[1][0] = &foreign;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    device.shader_resources[1][0] = NULL;
     assert(FAILED(device.last_error) && !color->gpu_copy_written && !device.render_pending);
     assert(packet.draw.size == 0);
-    puts("Tutorial07 indexed draw state and missing-t0 control passed");
+    puts("Tutorial07 indexed draw state, empty-t0 draw and foreign-view control passed");
 }
 
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
@@ -5573,9 +5609,15 @@ int main(int argc, char **argv)
     device.shader_resources[1][3]=&bound_view;device.samplers[1][5]=&bound_sampler;
     ps.program.srv_mask[0]=8;ps.program.sampler_mask=32;expect_texture=TRUE;
     assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==2);
-    device.shader_resources[1][3]=NULL;
+    /* An empty view slot draws: no reference and no view in the packet. */
+    device.shader_resources[1][3]=NULL;expect_empty_view=TRUE;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==3);
+    expect_empty_view=FALSE;submitted=2;
+    /* A view of another device is still refused. */
+    static osvgpu_umd_device foreign_device;
+    device.shader_resources[1][3]=&bound_view;bound_view.device=&foreign_device;
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
-    device.shader_resources[1][3]=&bound_view;sampled_gpu.allocation=target.allocation;
+    bound_view.device=&device;sampled_gpu.allocation=target.allocation;
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
     sampled_gpu.allocation=110;bound_sampler.packet_supported=FALSE;
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
@@ -5613,7 +5655,9 @@ int main(int argc, char **argv)
     osvgpu_draw(h, 3, 2);
     assert(!draw_error_calls && submitted == 2 && device.last_error == DXGI_ERROR_UNSUPPORTED);
     bound_sampler.packet_supported = TRUE;
-    device.shader_resources[1][3] = NULL;
+    osvgpu_umd_srv foreign_view = bound_view;
+    foreign_view.device = &foreign_device;
+    device.shader_resources[1][3] = &foreign_view;
     osvgpu_draw_instanced(h, 3, 1, 2, 0);
     osvgpu_draw_indexed(h, 3, 2, 0);
     assert(!draw_error_calls && submitted == 2 && device.refused_draws == refused_before + 3);
@@ -5659,7 +5703,7 @@ int main(int argc, char **argv)
     assert(!wcscmp(report_event, expected_event));
     /* Another check is another site, with its own count. */
     bound_sampler.packet_supported = TRUE;
-    device.shader_resources[1][3] = NULL;
+    device.shader_resources[1][3] = &foreign_view;
     osvgpu_draw_indexed(h, 3, 2, 0);
     assert(report_lines == 4 && reported_site(report_line[3]) &&
         reported_site(report_line[3]) != sampler_site && strstr(report_line[3], " count=1\n"));

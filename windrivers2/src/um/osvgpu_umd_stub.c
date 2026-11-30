@@ -397,8 +397,6 @@ typedef struct osvgpu_umd_device {
     HRESULT zero_cbuf_status;
     osvgpu_umd_upload_ring upload_rings[2];
     /* Stands in for an empty Texture2D slot that a shader reads. */
-    osvgpu_umd_resource *zero_texture;
-    HRESULT zero_texture_status;
     D3D10_DDI_PRIMITIVE_TOPOLOGY topology;
     D3D10_DDI_VIEWPORT viewports[16];
     D3D10_DDI_RECT scissors[16];
@@ -4840,10 +4838,6 @@ static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE device_handle)
             HeapFree(GetProcessHeap(),0,device->zero_cbuf);device->zero_cbuf=NULL;
         }
         osvgpu_upload_release(device);
-        if(device->zero_texture){
-            osvgpu_release_internal_buffer(device->zero_texture);
-            HeapFree(GetProcessHeap(),0,device->zero_texture);device->zero_texture=NULL;
-        }
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
         osvgpu_forget_spirv_device(device);
         osvgpu_release_spirv_programs(device);
