@@ -33,9 +33,11 @@ handle_types = block("#define OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE",
 bodies = "\n\n".join(function(name) for name in (
     "release_pfn_tables", "reserve_resource_handle", "release_resource_handle",
     "allocate_gpu_backing", "free_gpu_backing"))
+history = (ROOT / "src/kmd/osvgpu_wddm_va_history.inc").read_text()
 local = {name for name in re.findall(r"\b(OSVGPU_[A-Z0-9_]+)\b", bodies)
          if re.search(rf"^#define {name}\b", kmd, re.M) and name not in handle_types}
 defines = "\n".join(define(name) for name in sorted(local))
+defines += "\n" + "\n".join(re.findall(r"^#define OSVGPU_VA_(?:MAPPED|FREE) .*$", history, re.M))
 
 fixture = r"""
 #include <assert.h>
@@ -165,6 +167,12 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
 static ULONG osvgpu_wddm_next_rpc_sequence(osvgpu_wddm_adapter *adapter)
 { (void)adapter; return 1; }
 static void *osvgpu_wddm_alloc_page(void) { return calloc(1, PAGE_SIZE); }
+/* Where the real bodies call the GPU address history, counted by operation.
+ * test_wddm_present_pitch.c checks what a record holds. */
+static unsigned va_events[3];
+static ULONGLONG va_event_address;
+#define osvgpu_wddm_va_event(adapter, allocation, operation) \
+    (++va_events[operation], va_event_address = (allocation)->gpu_virtual_address)
 static void osvgpu_wddm_record_qword(const wchar_t *name, ULONGLONG value)
 { (void)name; (void)value; }
 static NTSTATUS osvgpu_wddm_drop_compute_alias(osvgpu_wddm_adapter *adapter,
@@ -202,6 +210,8 @@ int main(void)
     /* Churn: three times the handle space, with one long-lived allocation. */
     fresh(&kept);
     assert(!osvgpu_wddm_allocate_gpu_backing(&adapter, &kept));
+    assert(va_events[OSVGPU_VA_MAPPED] == 1 && !va_events[OSVGPU_VA_FREE] &&
+        kept.gpu_virtual_address && va_event_address == kept.gpu_virtual_address);
     ULONGLONG serial = kept.serial;
     for (unsigned i = 0; i < 200000u; ++i) {
         fresh(&one);
@@ -215,8 +225,12 @@ int main(void)
         assert(!osvgpu_wddm_free_gpu_backing(&adapter, &one));
         assert(!one.handle_suffix);
     }
+    const ULONGLONG kept_address = kept.gpu_virtual_address;
     assert(!osvgpu_wddm_free_gpu_backing(&adapter, &kept));
     assert(!held(&adapter) && !live_objects);
+    /* One free record, taken while the address was still there. */
+    assert(va_events[OSVGPU_VA_MAPPED] == 200001u &&
+        va_events[OSVGPU_VA_FREE] == 200001u && va_event_address == kept_address);
 
     /* The limit is on live allocations. */
     for (unsigned i = 0; i < OSVGPU_RUNTIME_RESOURCE_HANDLES; ++i) {
@@ -239,9 +253,14 @@ int main(void)
     for (int stage = OP_MEMORY; stage <= OP_MAP; ++stage) {
         fresh(&one);
         fail_at = stage;
+        const unsigned mapped = va_events[OSVGPU_VA_MAPPED];
+        const unsigned freed_events = va_events[OSVGPU_VA_FREE];
         assert(osvgpu_wddm_allocate_gpu_backing(&adapter, &one));
         assert(held(&adapter) == 1u);
         assert(!osvgpu_wddm_free_gpu_backing(&adapter, &one));
+        /* Never mapped, so no address to record on either side. */
+        assert(va_events[OSVGPU_VA_MAPPED] == mapped &&
+            va_events[OSVGPU_VA_FREE] == freed_events);
         assert(!held(&adapter) && !live_objects);
     }
 

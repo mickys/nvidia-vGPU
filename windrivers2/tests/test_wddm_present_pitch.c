@@ -3,6 +3,10 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 #include "../src/kmd/osvgpu_wddm_primary.inc"
+#include "../src/kmd/osvgpu_wddm_va_history.inc"
+/* The address history's clock: a counter, so that records can be told apart. */
+static ULONGLONG va_history_clock;
+#define KeQueryInterruptTimePrecise(qpc) (*(qpc) = 0, ++va_history_clock)
 /* No kernel here: the fixture is single threaded. */
 #define ExAcquireFastMutex(mutex) ((void)(mutex))
 #define ExReleaseFastMutex(mutex) ((void)(mutex))
@@ -57,8 +61,13 @@ typedef struct {
     ULONG resource_handles;
     osvgpu_wddm_post_display post;
     /* What DestroyAllocation looks through for queued references. */
-    struct { osvgpu_wddm_post_frame frame; } graphics_queue[128];
+    struct { osvgpu_wddm_post_frame frame; ULONG fence_id; } graphics_queue[128];
     ULONG graphics_queue_head, graphics_queue_count;
+    osvgpu_wddm_va_history va_history;
+    /* What the terminal timeout worker also writes and clears. */
+    ULONGLONG graphics_timeout_snapshot[2];
+    volatile LONG graphics_timeout_work_pending;
+    ULONGLONG va_frees_while_queued_exported;
 } osvgpu_wddm_adapter;
 
 /* These cases publish no host handles, so the extracted free path never
@@ -97,12 +106,42 @@ static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_identity_start_sequence;
 static unsigned setup_calls, owned_calls, external_calls, published;
 static ULONG setup_status;
 static ULONGLONG present_status_trace;
+static ULONGLONG va_free_queued_count_trace;
+static unsigned va_free_queued_count_writes, va_free_queued_record_writes;
+static osvgpu_wddm_va_record va_free_queued_record_trace;
+
+/* VaHistoryTrace: the copy the export allocates, and what it writes. */
+static osvgpu_wddm_va_history va_export_copy, va_export_written;
+static BOOLEAN va_export_allocation_fails;
+static unsigned va_export_writes, timeout_record_writes;
+
+static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
+{
+    if (!wcscmp(name, L"WddmAsyncTerminalTimeoutTrace"))
+        ++timeout_record_writes;
+    if (!wcscmp(name, L"VaHistoryTrace")) {
+        /* 88 bytes of header and last record, then 256 records of 56. */
+        CHECK(bytes == 14424u && bytes == sizeof(va_export_written));
+        CHECK(timeout_record_writes == va_export_writes + 1);
+        memcpy(&va_export_written, data, bytes);
+        ++va_export_writes;
+    }
+    if (!wcscmp(name, L"VaLastFreeWhileQueuedTrace")) {
+        CHECK(bytes == sizeof(va_free_queued_record_trace));
+        memcpy(&va_free_queued_record_trace, data, bytes);
+        ++va_free_queued_record_writes;
+    }
+}
 
 static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG data)
 {
     const WCHAR expected[] = L"PresentStatusTrace";
     if (!wcscmp(name, expected))
         present_status_trace = data;
+    if (!wcscmp(name, L"VaFreeWhileQueuedCountTrace")) {
+        va_free_queued_count_trace = data;
+        ++va_free_queued_count_writes;
+    }
 }
 
 static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR field, ULONGLONG value)
@@ -202,6 +241,8 @@ static unsigned pool_count;
 
 static PVOID allocate_pool(SIZE_T bytes)
 {
+    if (bytes == sizeof(va_export_copy))
+        return va_export_allocation_fails ? NULL : &va_export_copy;
     CHECK(pool_count < RTL_NUMBER_OF(pool) && bytes <= sizeof(pool[0]));
     return pool[pool_count++];
 }
@@ -2204,8 +2245,118 @@ static void check_compute_allocation_ownership(void)
     }
 }
 
+/* The GPU address history (card #158), through the real backing free: what is
+ * recorded when an address is given up with and without packets queued. The
+ * mapping's own call is in AllocateGpuBacking, which this fixture replaces, so
+ * the mapped records here are made by calling the recorder. */
+static void check_va_history(void)
+{
+    ULONG message[PAGE_SIZE / sizeof(ULONG)] = {0};
+    static osvgpu_wddm_adapter adapter;
+    adapter.message_page = message;
+    osvgpu_wddm_allocation a = {.is_standard = TRUE, .section_backed = TRUE,
+        .serial = 7, .gpu_virtual_address = 0x103f10000ull,
+        .desc = {.allocation_bytes = 0x8000},
+        .virtual_reserved = TRUE, .virtual_handle = 0xc1d90001,
+        .memory_registered = TRUE, .memory_handle = 0xc1d30001};
+    const osvgpu_wddm_va_history *history = &adapter.va_history;
+    isolated_fail_alias = FALSE;
+
+    osvgpu_wddm_va_event(&adapter, &a, OSVGPU_VA_MAPPED);
+    CHECK(history->version == 1 && history->total == 1 &&
+          history->capacity == OSVGPU_VA_HISTORY_RECORDS &&
+          history->record_bytes == sizeof(osvgpu_wddm_va_record));
+    CHECK(history->records[0].operation == OSVGPU_VA_MAPPED &&
+          history->records[0].va == 0x103f10000ull &&
+          history->records[0].bytes == 0x8000 && history->records[0].serial == 7 &&
+          history->records[0].flags == 3 && !history->records[0].queued &&
+          !history->records[0].oldest_fence && !history->records[0].newest_fence);
+    osvgpu_wddm_export_va_free_queued(&adapter);
+    CHECK(!va_free_queued_count_writes && !va_free_queued_record_writes);
+
+    /* Three packets queued across the ring's end. The host refuses the first
+     * free: the request is recorded and the address is kept. */
+    adapter.graphics_queue_head = OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1;
+    adapter.graphics_queue_count = 3;
+    adapter.graphics_queue[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1].fence_id = 7799;
+    adapter.graphics_queue[0].fence_id = 7800;
+    adapter.graphics_queue[1].fence_id = 7801;
+    isolated_free_count = 0;
+    isolated_fail_alias = TRUE;
+    CHECK(test_isolated_free_gpu_backing(&adapter, &a) == STATUS_DEVICE_BUSY);
+    CHECK(a.virtual_reserved && a.gpu_virtual_address == 0x103f10000ull);
+    CHECK(history->total == 2 && history->frees_while_queued == 1);
+    isolated_fail_alias = FALSE;
+    isolated_free_count = 0;
+    CHECK(test_isolated_free_gpu_backing(&adapter, &a) == STATUS_SUCCESS);
+    CHECK(!a.virtual_reserved && !a.gpu_virtual_address && isolated_free_count == 2);
+    CHECK(history->total == 3 && history->frees_while_queued == 2);
+    const osvgpu_wddm_va_record *r = &history->records[2];
+    CHECK(r->operation == OSVGPU_VA_FREE && r->va == 0x103f10000ull &&
+          r->bytes == 0x8000 && r->serial == 7 && r->queued == 3 &&
+          r->oldest_fence == 7799 && r->newest_fence == 7801 && r->flags == 3 &&
+          r->time_100ns > history->records[1].time_100ns);
+    CHECK(!memcmp(&history->last_free_while_queued, r, sizeof(*r)));
+    osvgpu_wddm_export_va_free_queued(&adapter);
+    CHECK(va_free_queued_count_writes == 1 && va_free_queued_count_trace == 2);
+    CHECK(va_free_queued_record_writes == 1 &&
+          !memcmp(&va_free_queued_record_trace, r, sizeof(*r)));
+    osvgpu_wddm_export_va_free_queued(&adapter);
+    CHECK(va_free_queued_count_writes == 1 && va_free_queued_record_writes == 1);
+
+    /* Nothing queued: recorded, not counted. No address: nothing to record. */
+    adapter.graphics_queue_count = 0;
+    a.virtual_reserved = TRUE;
+    a.virtual_handle = 0xc1d90001;
+    a.gpu_virtual_address = 0x100200000ull;
+    isolated_free_count = 0;
+    CHECK(test_isolated_free_gpu_backing(&adapter, &a) == STATUS_SUCCESS);
+    CHECK(history->total == 4 && history->frees_while_queued == 2 &&
+          history->records[3].operation == OSVGPU_VA_FREE &&
+          history->records[3].va == 0x100200000ull && !history->records[3].queued);
+    a.virtual_reserved = TRUE;
+    a.virtual_handle = 0xc1d90001;
+    isolated_free_count = 0;
+    CHECK(test_isolated_free_gpu_backing(&adapter, &a) == STATUS_SUCCESS);
+    CHECK(history->total == 4);
+
+    /* The ring keeps the newest records. */
+    a.gpu_virtual_address = 0x100300000ull;
+    for (unsigned i = 4; i < OSVGPU_VA_HISTORY_RECORDS + 5; ++i) {
+        a.serial = i;
+        osvgpu_wddm_va_event(&adapter, &a, OSVGPU_VA_MAPPED);
+    }
+    CHECK(history->total == OSVGPU_VA_HISTORY_RECORDS + 5);
+    CHECK(history->records[4].serial == OSVGPU_VA_HISTORY_RECORDS + 4);
+    CHECK(history->records[5].serial == 5);
+    CHECK(history->last_free_while_queued.serial == 7);
+
+    /* The terminal timeout worker writes the whole ring, after its own record,
+     * and still releases its work item when the copy cannot be allocated. */
+    const unsigned frees_before = allocation_frees;
+    adapter.graphics_timeout_work_pending = 1;
+    osvgpu_wddm_graphics_timeout_worker(NULL, &adapter);
+    CHECK(timeout_record_writes == 1 && va_export_writes == 1);
+    CHECK(!memcmp(&va_export_written, history, sizeof(*history)));
+    CHECK(allocation_frees == frees_before + 1);
+    CHECK(!adapter.graphics_timeout_work_pending);
+    va_export_allocation_fails = TRUE;
+    adapter.graphics_timeout_work_pending = 1;
+    osvgpu_wddm_graphics_timeout_worker(NULL, &adapter);
+    CHECK(timeout_record_writes == 2 && va_export_writes == 1);
+    CHECK(allocation_frees == frees_before + 1);
+    CHECK(!adapter.graphics_timeout_work_pending);
+    va_export_allocation_fails = FALSE;
+    /* The cases after this one count their own frees. */
+    allocation_frees = frees_before;
+    CHECK(!vsync_lock_depth);
+    isolated_free_count = 0;
+    puts("GPU_VA_HISTORY=PASS");
+}
+
 void mainCRTStartup(void)
 {
+    check_va_history();
     check_compute_allocation_ownership();
     check_buffer_va_copyback();
     check_bc1_draw_allocation();

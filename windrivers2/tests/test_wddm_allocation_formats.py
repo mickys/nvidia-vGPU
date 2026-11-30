@@ -286,6 +286,8 @@ static void unlock(int *mutex)
 #define KeReleaseSpinLock(lock, old) ((void)(lock), (void)(old))
 #define InterlockedIncrement(value) (++*(value))
 #define osvgpu_wddm_record_qword(name, value) ((void)(value))
+/* The GPU address history is checked in test_wddm_present_pitch.c. */
+#define osvgpu_wddm_export_va_free_queued(adapter) ((void)(adapter))
 #define osvgpu_wddm_mode_result(operation, status) (status)
 static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *a)
 {

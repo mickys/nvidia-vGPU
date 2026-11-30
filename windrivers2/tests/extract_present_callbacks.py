@@ -45,7 +45,9 @@ start = source.find("#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE\n#define")
 if start >= 0:
     print(source[start:source.index("\n#endif", start) + len("\n#endif")])
 # Exercise the real backing retirement for the isolated ownership cases.
-for name in ("free_rm_object", "drop_compute_alias", "free_gpu_backing"):
+for name in ("free_rm_object", "drop_compute_alias", "va_event",
+             "export_va_free_queued", "free_gpu_backing",
+             "export_va_history", "graphics_timeout_worker"):
     fn = re.search(
         rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",
         source, re.M | re.S,

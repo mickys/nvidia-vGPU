@@ -337,6 +337,8 @@ typedef struct {
     ULONG queue_depth;
 } osvgpu_wddm_stop_preempt_receipt;
 
+#include "osvgpu_wddm_va_history.inc"
+
 typedef struct osvgpu_wddm_adapter {
     osvgpu_preempt_capture preempt_capture;
     PDEVICE_OBJECT physical_device;
@@ -410,6 +412,8 @@ typedef struct osvgpu_wddm_adapter {
     BOOLEAN graphics_restore_twod; /* escape_mutex */
     BOOLEAN graphics_restore_compute; /* escape_mutex */
     UINT graphics_last_submitted_fence;
+    osvgpu_wddm_va_history va_history; /* graphics_submit_lock */
+    ULONGLONG va_frees_while_queued_exported;
     ULONG graphics_fence_queries;
     BOOLEAN preempt_pending;
     ULONG preempt_fence_id;
@@ -1309,6 +1313,21 @@ static VOID osvgpu_wddm_queue_graphics_snapshot(
                         DelayedWorkQueue, adapter);
 }
 
+/* PASSIVE_LEVEL. A copy, so that the lock is not held over the write. */
+static VOID osvgpu_wddm_export_va_history(osvgpu_wddm_adapter *adapter)
+{
+    KIRQL irql;
+    osvgpu_wddm_va_history *copy = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*copy), OSVGPU_WDDM_ALLOCATION_TAG);
+    if (copy == NULL)
+        return;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    RtlCopyMemory(copy, &adapter->va_history, sizeof(*copy));
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    osvgpu_wddm_record_binary(L"VaHistoryTrace", copy, sizeof(*copy));
+    ExFreePoolWithTag(copy, OSVGPU_WDDM_ALLOCATION_TAG);
+}
+
 static VOID osvgpu_wddm_graphics_timeout_worker(
     PDEVICE_OBJECT device_object, PVOID context)
 {
@@ -1318,6 +1337,7 @@ static VOID osvgpu_wddm_graphics_timeout_worker(
     osvgpu_wddm_record_binary(L"WddmAsyncTerminalTimeoutTrace",
         &adapter->graphics_timeout_snapshot,
         sizeof(adapter->graphics_timeout_snapshot));
+    osvgpu_wddm_export_va_history(adapter);
     /* Final adapter access. Stop and remove wait for the pending write. */
     InterlockedExchange(&adapter->graphics_timeout_work_pending, 0);
 }
@@ -8268,6 +8288,62 @@ static VOID osvgpu_wddm_release_resource_handle(
     }
 }
 
+/* Not called with graphics_submit_lock held. */
+static VOID osvgpu_wddm_va_event(osvgpu_wddm_adapter *adapter,
+    const osvgpu_wddm_allocation *allocation, ULONG operation)
+{
+    ULONGLONG qpc;
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    osvgpu_wddm_va_history *history = &adapter->va_history;
+    osvgpu_wddm_va_record record = {
+        .va = allocation->gpu_virtual_address,
+        .bytes = allocation->desc.allocation_bytes,
+        .time_100ns = KeQueryInterruptTimePrecise(&qpc),
+        .serial = allocation->serial,
+        .operation = operation,
+        .queued = adapter->graphics_queue_count,
+        .flags = (allocation->is_standard ? 1u : 0u) |
+            (allocation->section_backed ? 2u : 0u) |
+            (allocation->is_primary ? 4u : 0u),
+    };
+    if (record.queued != 0) {
+        record.oldest_fence =
+            adapter->graphics_queue[adapter->graphics_queue_head].fence_id;
+        record.newest_fence = adapter->graphics_queue[
+            (adapter->graphics_queue_head + record.queued - 1u) %
+                OSVGPU_WDDM_SUBMIT_QUEUE_SIZE].fence_id;
+    }
+    history->version = 1;
+    history->capacity = OSVGPU_VA_HISTORY_RECORDS;
+    history->record_bytes = sizeof(record);
+    history->records[history->total++ % OSVGPU_VA_HISTORY_RECORDS] = record;
+    if (operation == OSVGPU_VA_FREE && record.queued != 0) {
+        ++history->frees_while_queued;
+        history->last_free_while_queued = record;
+    }
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+}
+
+/* PASSIVE_LEVEL, with no mutex held (the registry write needs both). Writes
+ * only when a free was requested with packets queued since the last call. Two
+ * callers can write in the opposite order of their snapshots; the older values
+ * then stay until the next change. */
+static VOID osvgpu_wddm_export_va_free_queued(osvgpu_wddm_adapter *adapter)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    const ULONGLONG count = adapter->va_history.frees_while_queued;
+    osvgpu_wddm_va_record last = adapter->va_history.last_free_while_queued;
+    const BOOLEAN changed = count != adapter->va_frees_while_queued_exported;
+    adapter->va_frees_while_queued_exported = count;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    if (!changed)
+        return;
+    osvgpu_wddm_record_qword(L"VaFreeWhileQueuedCountTrace", count);
+    osvgpu_wddm_record_binary(L"VaLastFreeWhileQueuedTrace", &last, sizeof(last));
+}
+
 static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *allocation)
 {
@@ -8443,6 +8519,7 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
             OSVGPU_RPC_HEADER_BYTES + 0x28) != mapped_va)
         return STATUS_DEVICE_PROTOCOL_ERROR;
     allocation->gpu_virtual_address = mapped_va;
+    osvgpu_wddm_va_event(adapter, allocation, OSVGPU_VA_MAPPED);
     return STATUS_SUCCESS;
 }
 
@@ -8616,6 +8693,8 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(
                 &object, sequence) != OSVGPU_OK)
             return STATUS_DATA_ERROR;
         KeMemoryBarrier();
+        if (allocation->gpu_virtual_address)
+            osvgpu_wddm_va_event(adapter, allocation, OSVGPU_VA_FREE);
         status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_FREE,
             OSVGPU_FREE_MESSAGE, sequence);
         if (!NT_SUCCESS(status))
@@ -9438,6 +9517,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
         ExFreePoolWithTag(allocation, OSVGPU_WDDM_ALLOCATION_TAG);
     }
     ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_export_va_free_queued(adapter);
     if (resource != NULL) {
         resource->magic = 0;
         ExFreePoolWithTag(resource, OSVGPU_WDDM_RESOURCE_TAG);
@@ -13638,6 +13718,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
                 }
                 ExReleaseFastMutex(&adapter->escape_mutex);
                 osvgpu_wddm_record_qword(L"PrimaryUnbindStatusTrace", (ULONG)status);
+                osvgpu_wddm_export_va_free_queued(adapter);
                 if (!NT_SUCCESS(status))
                     return osvgpu_wddm_mode_result(4, status);
             }

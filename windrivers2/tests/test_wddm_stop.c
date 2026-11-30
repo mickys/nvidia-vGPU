@@ -23,6 +23,7 @@ static BOOLEAN test_primary_exchange(volatile LONG64 *destination,
 #undef InterlockedCompareExchange128
 #define InterlockedCompareExchange128 test_primary_exchange
 #include "../src/kmd/osvgpu_wddm_primary.inc"
+#include "../src/kmd/osvgpu_wddm_va_history.inc"
 #undef InterlockedCompareExchange128
 #include <stdio.h>
 /* The framebuffer copy's mutex; a copy must hold it. */

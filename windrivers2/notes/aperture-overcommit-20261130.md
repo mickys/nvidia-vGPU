@@ -106,3 +106,37 @@ page then means a VA was freed, or never mapped, while a sampling draw still use
   from VidMm's contract and a replay that it cannot happen.
 - A larger aperture moves the limit but fixes neither (#58 went from 64 to 256 MiB).
 - Develop and prove these with offline replays first. A native over-commit run needs the miniport side settled.
+
+## First piece of the follow-up (card #158, 2026-11-30): finding the owner of a faulting address
+
+**This fixes none of the above.** Device removal and the host fault are as described, and the safety line at the top
+still holds. Nothing was run on a guest; the checks are offline.
+
+- **GPU address history in the miniport** (`src/kmd/osvgpu_wddm_va_history.inc`). The last 256 events of allocation
+  backings: each map, and each free just before the host is asked (so a free the host refuses appears again when it is
+  retried). A record holds the range, the mapping's serial, the time, whether the allocation is standard,
+  section-backed or primary, and the miniport's queue at that moment: its depth and the oldest and newest fence.
+  Channel pages, compute aliases and GPU-MMU mappings are not recorded.
+- **Where to read it** (the driver's `Parameters` registry key):
+  - `VaHistoryTrace`: the whole ring, written by the same worker as the terminal head-timeout record, so once per
+    completion-timer lifetime and only on a head timeout (the first thing the miniport saw of the #81 fault, 5 s after
+    it). `tools/va_history.py <file> --address 0x103f14000` prints the kept records that covered an address. A fault
+    that never stalls the queue writes no history.
+  - `VaFreeWhileQueuedCountTrace` and `VaLastFreeWhileQueuedTrace`: how many times the miniport has asked the host to
+    free a recorded address while it had packets queued, and the last such record. **These are requests, not completed
+    frees:** each is counted before the host answers, so a refused one counts although nothing was given up, and its
+    retry counts again. The count in memory includes every such request, but the registry is written only from
+    DestroyAllocation and from a standard or section-backed aperture unmap: a request made elsewhere (a primary rebind,
+    say) reaches it only at their next call. Two of those callbacks running at once can each take its snapshot and then
+    write in the opposite order, which leaves the older count, or a count and a last record from different snapshots, in
+    the registry until the next change. Nothing is written while the count is zero, and the values stay across boots, so
+    delete them before a run that is meant to read them.
+- **What these values can show.** The miniport cannot tell which allocations a queued packet names, so a free requested
+  with packets queued is not by itself a free of an address in use; VidMm may well have waited for every packet that
+  names it. A history with no such request would show that for none of the recorded backings was a free asked of the
+  host while any packet sat in the miniport's queue. It says nothing about the addresses that are not recorded, or about
+  packets DxgKrnl has built and not yet submitted. A head packet that has finished on the GPU but is not yet retired
+  also counts as queued. No guest has run this, so none of these values has been read.
+- **The probe is opt-in above 96 MiB.** `test_d3d11_aperture_pressure` now defaults to 96 MiB (two instances stay at
+  192 MiB) and refuses a larger GPU-using run without `--allow-overcommit`. Binaries built before this change still
+  default to the dangerous 384 MiB.
