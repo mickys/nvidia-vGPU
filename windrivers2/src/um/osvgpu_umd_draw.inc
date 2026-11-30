@@ -183,7 +183,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                         r->desc.height, r->desc.flags) &&
                     !v->first_layer && v->layer_count == 3 && !v->first_mip && v->mip_count == 1;
                 scene_array |= scene;
-                if (stage != 1 || !p->sampler_mask || !osvgpu_array_sample_capable(device) ||
+                /* A shader that only asks for the size has no sampler. */
+                if (stage != 1 || !osvgpu_array_sample_capable(device) ||
                     (!rg32 && !srgb && v->format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
                     (rg32 && !scene && (!(device->adapter->adapter_info.features &
                                OSVGPU_UMD_FEATURE_RG32_HORIZONTAL_BLUR) ||

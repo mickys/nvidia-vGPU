@@ -10,6 +10,16 @@ static struct osvgpu_buffer_view expected_sample_view;
 static uint32_t expected_array_tic[8];
 static D3DKMT_HANDLE expected_sample_allocation;
 static unsigned paired_draw;
+/* A draw whose pixel shader only asks the array view for its size (card #171):
+ * the packet then carries the view and no sampler. */
+static BOOLEAN array_query_draw;
+static const char array_query_hlsl[] =
+    "Texture2DArray<float4> tex : register(t3);\n"
+    "float4 ps(float4 p : SV_Position) : SV_Target {\n"
+    "  uint width, height, layers, mips;\n"
+    "  tex.GetDimensions(uint(p.x) & 1, width, height, layers, mips);\n"
+    "  return float4(width, height, layers, mips) / 255.0;\n"
+    "}\n";
 
 static HRESULT APIENTRY render_array_sample(HANDLE handle, D3DDDICB_RENDER *args)
 {
@@ -28,6 +38,30 @@ static HRESULT APIENTRY render_array_sample(HANDLE handle, D3DDDICB_RENDER *args
             d->allocation_bytes, d->flags, d->width, d->height, d->pitch, d->format};
     }
     const struct osvgpu_draw_textures *t = &array_command.textures;
+    if (array_query_draw) {
+        assert(t->srv_mask[1][0] == (1u << 3) && !t->sampler_mask[1]);
+        assert(!memcmp(&t->views[1][3], &expected_sample_view, sizeof(expected_sample_view)));
+        assert(!osvgpu_textured_draw_prepare(&array_command, sizeof(array_command),
+            allocations, ARRAYSIZE(allocations), 0x1000000, &pools, push, ARRAYSIZE(push),
+            &words, &reason));
+        assert(words && !reason);
+        const uint32_t *header = pools.textures[128 + 3];
+        assert(header[1] == expected_array_tic[1] + allocations[t->allocations[1][3]].gpu_va);
+        for (UINT i = 0; i < ARRAYSIZE(expected_array_tic); ++i)
+            if (i != 1) assert(header[i] == expected_array_tic[i]);
+        /* Array views stay a pixel stage matter. */
+        struct osvgpu_wddm_textured_draw moved = array_command;
+        moved.textures.srv_mask[0][0] = moved.textures.srv_mask[1][0];
+        moved.textures.srv_mask[1][0] = 0;
+        moved.textures.views[0][3] = moved.textures.views[1][3];
+        moved.textures.views[1][3] = (struct osvgpu_buffer_view){0};
+        moved.textures.allocations[0][3] = moved.textures.allocations[1][3];
+        moved.textures.allocations[1][3] = 0;
+        assert(osvgpu_textured_draw_validate(&moved, sizeof(moved),
+            allocations, ARRAYSIZE(allocations), &reason) && reason == 11);
+        ++array_renders;
+        return S_OK;
+    }
     assert(t->srv_mask[1][0] == (1u << 3) && t->sampler_mask[1] == (1u << 5));
     assert(!memcmp(&t->views[1][3], &expected_sample_view, sizeof(expected_sample_view)));
     assert(!osvgpu_textured_draw_prepare(&array_command, sizeof(array_command),
@@ -200,6 +234,25 @@ static void test_paired_array_pixels(D3D10DDI_HDEVICE device, const D3D10DDI_DEV
     };
     const D3D10DDI_HSHADERRESOURCEVIEW null_view = {0};
     const osvgpu_umd_device *d = device.pDrvPrivate;
+    const D3D10DDI_HSHADER query_ps = create_compiled_test_shader_with_input(funcs, device,
+        FALSE, array_query_hlsl, "ps", &position, NULL);
+    const osvgpu_umd_shader *query = query_ps.pDrvPrivate;
+    assert(query->native_status == S_OK && query->array_mask[0] == (1u << 3) &&
+        !query->program.sampler_mask);
+    funcs->pfnPsSetShader(device, query_ps);
+    funcs->pfnPsSetShaderResources(device, 3, 1, &views[0]);
+    expected_sample_view = osvgpu_array_view(ranges[0].FirstArraySlice, ranges[0].ArraySize,
+        ranges[0].MostDetailedMip, ranges[0].MipLevels);
+    memcpy(expected_array_tic, tics[0], sizeof(expected_array_tic));
+    array_query_draw = TRUE;
+    const unsigned queried = array_renders;
+    funcs->pfnDraw(device, 3, 0);
+    assert(array_renders == queried + 1 && core->errors == errors && !d->render_pending);
+    array_query_draw = FALSE;
+    funcs->pfnPsSetShader(device, ps);
+    funcs->pfnDestroyShader(device, query_ps);
+    free(query_ps.pDrvPrivate);
+    puts("Array size query without a sampler: validated draw PASS");
     for (paired_draw = 0; array_sample_sequence[paired_draw]; ++paired_draw) {
         const char step = array_sample_sequence[paired_draw];
         const unsigned before = array_renders;
@@ -393,17 +446,22 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
             assert(array_renders == 2 + i && core->errors == errors);
             const UINT allocation_bytes = array.desc.allocation_bytes;
             --array.desc.allocation_bytes;
+            UINT refused = d->refused_draws;
             funcs->pfnDraw(device, 3, 0);
             array.desc.allocation_bytes = allocation_bytes;
-            assert(array_renders == 2 + i && core->errors == ++errors);
+            /* A refused draw is dropped and counted, not a device error. */
+            assert(array_renders == 2 + i && core->errors == errors &&
+                d->refused_draws == refused + 1);
             if (i == 0) {
                 osvgpu_umd_sampler biased_storage;
                 const D3D10DDI_HSAMPLER biased = {&biased_storage};
                 sampler_args.MipLODBias = 1;
                 funcs->pfnCreateSampler(device, &sampler_args, biased, (D3D10DDI_HRTSAMPLER){0});
                 funcs->pfnPsSetSamplers(device, 5, 1, &biased);
+                refused = d->refused_draws;
                 funcs->pfnDraw(device, 3, 0);
-                assert(array_renders == 2 && core->errors == ++errors);
+                assert(array_renders == 2 && core->errors == errors &&
+                    d->refused_draws == refused + 1);
                 funcs->pfnPsSetSamplers(device, 5, 1, &sampler);
                 funcs->pfnDestroySampler(device, biased);
             }

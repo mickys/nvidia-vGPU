@@ -40,6 +40,16 @@ GEOMETRY_HLSL = {"vs_main": ("geometry-passthrough.hlsl", "vs_main", "vs_4_0"),
 TESSELLATION_HLSL = {name: ("tessellation-triangle.hlsl", name, f"{profile}_5_0")
                      for name, profile in (("vertex", "vs"), ("pixel", "ps"),
                                            ("hull", "hs"), ("domain", "ds"))}
+# The array sample replay runs its draws only when the mock adapter offers both
+# array feature bits; without them it passes after one refused view. So these
+# modes get the two variables, and must say the draws ran.
+ARRAY_MODES = ("--array-sample-10.0", "--array-sample-10.1")
+ARRAY_FEATURES = {"OSVGPU_TEST_TILED_ARRAY": "1", "OSVGPU_TEST_ARRAY_SAMPLE": "1"}
+ARRAY_RAN = b"array sample=1 "
+# 2D array size queries (card #171): fixture name to the probe's mode, which
+# also checks the array mask. A failure stops the sweep.
+ARRAY_QUERIES = {"ps_array_size": "--array-query",
+                 "ps_array_size_sample": "--array-query-sample"}
 FIXTURE_TOOLS = ("hlsl_to_dxbc.exe", "compiler-abi-probe.exe", "tessellation_fixtures.exe")
 PLAIN = ("test_umd_draw", "test_umd_d3d12_adapter", "test_umd_d3d12_device",
          "test_umd_d3d9_caps", "test_umd_probe_record",
@@ -95,7 +105,8 @@ def build_fixtures(build: Path, work: Path, compiler: Path, tess: Path, d3dcompi
         shutil.copyfile(source, scratch / source.name)
     shutil.copyfile(d3dcompiler, scratch / "d3dcompiler_47.dll")
     shutil.copyfile(tess, scratch / "tessellation-compiler.dll")
-    for source, _, _ in (*GEOMETRY_HLSL.values(), *TESSELLATION_HLSL.values()):
+    for source in (*(s for s, _, _ in (*GEOMETRY_HLSL.values(), *TESSELLATION_HLSL.values())),
+                   "array-query.hlsl"):
         shutil.copyfile(ROOT / "tests/shaders" / source, scratch / source)
     # Wine would otherwise answer with its own HLSL compiler.
     environment = dict(os.environ)
@@ -121,6 +132,11 @@ def build_fixtures(build: Path, work: Path, compiler: Path, tess: Path, d3dcompi
         tool("compiler-abi-probe.exe", COMPILER, f"{name}.dxbc", f"{name}.code", f"{name}.sph")
         for kind in ("code", "sph"):
             shutil.copyfile(scratch / f"{name}.{kind}", geometry / f"{name}.{kind}")
+    for name, mode in ARRAY_QUERIES.items():
+        tool("hlsl_to_dxbc.exe", "d3dcompiler_47.dll", "array-query.hlsl", name, "ps_4_0",
+             f"{name}.dxbc")
+        tool("compiler-abi-probe.exe", COMPILER, f"{name}.dxbc", f"{name}.code", f"{name}.sph",
+             mode)
     tool("tessellation_fixtures.exe", "tessellation-compiler.dll", "hull.dxbc", "domain.dxbc")
     for name in ("hull.sph", "hull.code", "domain.sph", "domain.code"):
         shutil.copyfile(scratch / name, tessellation / name)
@@ -229,12 +245,17 @@ def main():
     for name, directory, binary, arguments in runs:
         command = [*shlex.split(args.runner), str(directory / f"{binary}.exe"), *arguments]
         log = logs / f"{name}.log"
+        array = bool(arguments) and arguments[0] in ARRAY_MODES
+        environment = {**os.environ, **ARRAY_FEATURES} if array else None
         with log.open("wb") as output:
             try:
                 status = subprocess.run(command, cwd=directory, stdin=subprocess.DEVNULL,
-                                        stdout=output, stderr=subprocess.STDOUT, timeout=600).returncode
+                                        stdout=output, stderr=subprocess.STDOUT, timeout=600,
+                                        env=environment).returncode
             except subprocess.TimeoutExpired:
                 status = "timeout"
+        if array and status == 0 and ARRAY_RAN not in log.read_bytes():
+            status = "array draws not run"
         print(f"{name}={status}", flush=True)
         if status != 0:
             failed.append(name)

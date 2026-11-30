@@ -847,8 +847,9 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 if(v->format || v->first || v->count)return -1;
                 continue;
             }
+            /* Without a sampler the shader can only ask for the size. */
             if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW) {
-                if (stage != 1 || !t->sampler_mask[stage]) return -1;
+                if (stage != 1) return -1;
                 array_sample = 1;
             }
             uint32_t index=t->allocations[stage][slot];

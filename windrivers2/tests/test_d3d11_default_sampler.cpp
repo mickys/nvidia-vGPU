@@ -7,7 +7,11 @@
 // Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp] |
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
 //                                    --border [--warp] | --border-compare |
-//                                    --empty-slots [--warp] | --empty-rest [--warp]]
+//                                    --empty-slots [--warp] | --empty-rest [--warp] |
+//                                    --array-size [--warp]]
+// --array-size asks a 16x8 RGBA8 array of 4 layers and 3 mips for its size through
+// two views (all of it, and mips 1..2 of layers 1..2), for the view's mip 0 and 1,
+// the mip given at run time, and checks width, height, layers and mip count.
 // --empty-rest covers what --empty-slots leaves out: empty raw and structured
 // buffer slots, multisampled textures, the vertex and compute stages, and a null
 // slot under a custom BORDER colour. Each case runs on its own device, once with a
@@ -453,6 +457,71 @@ static std::vector<UINT> empty_picture(IDXGIAdapter *adapter, bool warp, UINT sh
     return pixels;
 }
 
+// Texture2DArray.GetDimensions with a view bound (card #171). Pixel x of the
+// 2x2 target asks for the view's mip x.
+static const char array_size_shader[] = R"(
+Texture2DArray image : register(t0);
+float4 ps(float4 position : SV_Position) : SV_Target {
+    uint width, height, elements, mips;
+    image.GetDimensions(uint(position.x), width, height, elements, mips);
+    return float4(width, height, elements, mips) / 255.0;
+}
+)";
+
+static int array_size(IDXGIAdapter *adapter, bool warp)
+{
+    Canvas canvas;
+    ID3D11Buffer *vertices;
+    open_scene(adapter, warp, canvas, vertices);
+    ID3DBlob *code = nullptr;
+    check(D3DCompile(array_size_shader, sizeof(array_size_shader) - 1, nullptr, nullptr, nullptr,
+        "ps", "ps_4_0", 0, 0, &code, nullptr), "CompileArraySize");
+    ID3D11PixelShader *pixel = nullptr;
+    check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+        &pixel), "CreatePixelShader(array size)");
+    context->PSSetShader(pixel, nullptr, 0);
+
+    const UINT width = 16, height = 8, mips = 3, layers = 4;
+    std::vector<UINT> zeros(width * height, 0);
+    std::vector<D3D11_SUBRESOURCE_DATA> data(mips * layers);
+    for (UINT i = 0; i < mips * layers; ++i)
+        data[i] = {zeros.data(), (width >> (i % mips)) * 4, 0};
+    D3D11_TEXTURE2D_DESC desc = {width, height, mips, layers, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ID3D11Texture2D *source = nullptr;
+    check(device->CreateTexture2D(&desc, data.data(), &source), "CreateTexture2D(array)");
+
+    // {first mip, mip count, first layer, layer count}; a size is w | h<<8 | layers<<16 | mips<<24.
+    const UINT views[2][4] = {{0, 3, 0, 4}, {1, 2, 1, 2}};
+    for (const UINT *v : views) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+        view_desc.Format = desc.Format;
+        view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        view_desc.Texture2DArray = {v[0], v[1], v[2], v[3]};
+        ID3D11ShaderResourceView *view = nullptr;
+        check(device->CreateShaderResourceView(source, &view_desc, &view), "CreateArrayView");
+        const auto pixels = draw(canvas, vertices, view, nullptr, 2, 0, 1, false);
+        for (UINT mip = 0; mip < 2; ++mip) {
+            const UINT base = v[0] + mip;
+            const UINT expected = (width >> base) | (height >> base) << 8 | v[3] << 16 |
+                v[1] << 24;
+            std::printf("array size view mips %u+%u layers %u+%u, mip %u: %08x, expected %08x\n",
+                v[0], v[1], v[2], v[3], mip, pixels[mip], expected);
+            expect(pixels[mip] == expected && pixels[mip + 2] == expected,
+                "the array view reports its size");
+        }
+        view->Release();
+    }
+    expect(device->GetDeviceRemovedReason() == S_OK, "the device is not removed");
+    source->Release();
+    pixel->Release();
+    context->ClearState();
+    context->Release();
+    device->Release();
+    std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 static int empty_slots(IDXGIAdapter *adapter, bool warp)
 {
     const UINT magenta = 0xffff00ffu;
@@ -879,7 +948,9 @@ int main(int argc, char **argv)
     const bool compared = argc == 2 && !std::strcmp(argv[1], "--border-compare");
     const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
     const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
-    const bool with_mode = mirrored || unbound || unbound_buffer || bordered || empties || rest;
+    const bool array_sizes = argc >= 2 && !std::strcmp(argv[1], "--array-size");
+    const bool with_mode = mirrored || unbound || unbound_buffer || bordered || empties || rest ||
+        array_sizes;
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
@@ -903,6 +974,7 @@ int main(int argc, char **argv)
     if (compared) return compare_borders(adapter);
     if (empties) return empty_slots(adapter, warp);
     if (rest) return empty_rest(adapter, warp);
+    if (array_sizes) return array_size(adapter, warp);
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
     D3D_FEATURE_LEVEL selected;
     check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,

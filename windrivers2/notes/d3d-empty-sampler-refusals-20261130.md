@@ -269,3 +269,51 @@ first pixel; the pictures were not kept). The compute and raw/structured gaps ar
 `--empty-slots` mode passed again (6 drawn, 7 not drawn). No bugcheck, display reset, application error or host Xid.
 
 Other applications, games and browsers were not traced.
+
+## The size of a 2D texture array (card #171, first piece, 2026-11-30)
+
+`Texture2DArray.GetDimensions` in a pixel shader was refused in two places.
+
+1. **The compiler** admitted an array instruction only in the shape of a sample with a three-part coordinate, so
+   `CreatePixelShader` answered device removed. It now also admits the two size queries (size and mip count) of a 2D
+   array, in Direct3D pixel shaders, under the same array opt-in, and leaves the array coordinate rule to
+   instructions that have a coordinate (`src/compiler/osvgpu_tex.inc`).
+2. **The draw rules** of the user-mode driver and of the shared packet validator (`include/osvgpu/texture.h`, which
+   the miniport uses) refused an array view unless the pixel shader also had a sampler. A shader that only asks for
+   the size has none, so with a view bound its draw was dropped. Neither asks for one now; array views are still
+   pixel stage only, and each sampler that is bound is checked as before.
+
+**Offline.** With the tree's compiler, the old one refuses both new shaders (`tests/shaders/array-query.hlsl`: size
+only, and size plus a sample of the same slot) and the new one compiles them with the array mask; the four programs of
+`array-sample.hlsl` that compiled before (`ps_sample`, `ps_2d`, `ps_even_tie`, `ps_grad`) come out byte for byte the
+same. The UMD sweep now compiles the two shaders on every run.
+
+**The array sampling replay had not been running.** Its draws run only when `OSVGPU_TEST_TILED_ARRAY` and
+`OSVGPU_TEST_ARRAY_SAMPLE` are set. The sweep set neither, so `--array-sample-10.0` and `--array-sample-10.1` passed
+after one refused view (`array sample=0`). With them set it failed on an unchanged tree: it expected a DDI error for a
+refused draw, which has been a counted dropped draw since cards #15 and #46. Those two expectations are corrected, the
+sweep sets both variables for the two modes, and it fails them unless the output says `array sample=1`. The replay
+now also draws with a size-only shader and an array view bound and checks the packet (no sampler, the view's texture
+header, the vertex stage still refused). Restoring either old sampler rule fails it.
+
+**Native.** `c01`, base `b0004`, feature level 10_0, `test_d3d11_default_sampler`, the vGPU and WARP in one session.
+`--array-size` (new) uses a 16x8 RGBA8 array of 4 layers and 3 mips and asks for the view's mip 0 and mip 1, the
+mip given at run time. Values are width, height, layers, mip count.
+
+| Case | Trial 6115 (compiler only) | Trial 6116 (this change) | WARP |
+| --- | --- | --- | --- |
+| all of it, mip 0 | draw dropped | 16, 8, 4, 3 | the same |
+| all of it, mip 1 | draw dropped | 8, 4, 4, 3 | the same |
+| view of mips 1..2, layers 1..2, mip 0 | draw dropped | 8, 4, 2, 2 | the same |
+| the same view, mip 1 | draw dropped | 4, 2, 2, 2 | the same |
+| `--empty-slots`, `Texture2DArray.GetDimensions` | zero | zero | zero |
+
+The release driver rejected the last shader and removed the device (the table above, card #145). On 6116
+`--empty-slots` draws 7 cases and does not draw 6, all passing, and `test_d3d11_array_sample` (array sampling with a
+sampler) has 0 mismatches in 855 pixels. Both boots: adapter code 0, no minidump, bugcheck, display or TDR event
+(events read in each test session). The host's `journalctl -k` for the second session has no `NVRM: Xid` line, and for
+the first likewise. Neither run puts the aperture under pressure.
+
+**Still refused, the rest of #171:** `Texture3D` and `Texture1D` (sample and size), `TextureCube.GetDimensions`, and
+every draw that samples a cube. Not tried: `ps_5_0`, deferred contexts, the Direct3D 10 runtime, sRGB or BGRA arrays.
+`SampleLevel` and `Load` on arrays are card #194.

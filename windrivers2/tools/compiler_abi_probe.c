@@ -30,7 +30,7 @@ int main(int argc,char **argv)
     if(argc!=5 && argc!=6)return 2;
     uint32_t expected_cb=0,expected_srv=0,expected_sampler=0;
     int bound_cb=0,frontend_failure=0,tutorial07=0,geometry=0;
-    int array_sample=0, array_reject=0;
+    int array_sample=0, array_reject=0, array_query=0;
     const int reject_bound_texture = argc==6 && !strcmp(argv[5],"--expect-bound-texture-unsupported");
     if(argc==6 && !strncmp(argv[5],"--cb-mask=",10)){
         char *end;unsigned long mask=strtoul(argv[5]+10,&end,0);
@@ -43,6 +43,11 @@ int main(int argc,char **argv)
     }else if(argc==6 && !strcmp(argv[5],"--array-sample")){
         expected_srv=1u<<3;expected_sampler=1u<<5;bound_cb=1;
         array_sample=1;
+    }else if(argc==6 && (!strcmp(argv[5],"--array-query") ||
+                         !strcmp(argv[5],"--array-query-sample"))){
+        /* A size query of the 2D array at t3, alone or with a sample through s5. */
+        array_query=1;expected_srv=1u<<3;
+        expected_sampler=strcmp(argv[5],"--array-query") ? 1u<<5 : 0;
     }else if(argc==6 && !strcmp(argv[5],"--array-unsupported")){
         array_sample=1;array_reject=1;
     }else if(argc==6 && !strcmp(argv[5],"--array-disabled")){
@@ -110,6 +115,33 @@ int main(int argc,char **argv)
     }
     if(geometry && req.stage!=OSVGPU_SHADER_GEOMETRY)return 1;
     struct osvgpu_compiled_program out={.size=sizeof(out),.abi=OSVGPU_COMPILER_ABI};char error[1024]={0};
+    if(array_query){
+        /* The user-mode driver's call: compile_array, which also says which
+         * slots are arrays. Without the opt-in the shader stays refused. */
+        typedef int (*compile_array_fn)(const struct osvgpu_compile_request*,
+            struct osvgpu_compiled_program*,char*,uint32_t,uint32_t[4]);
+        p=GetProcAddress(module,"osvgpu_compiler_compile_array");compile_array_fn compile_array;
+        memcpy(&compile_array,&p,sizeof(compile_array));
+        if(!compile_array)return 1;
+        req.flags=OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|
+            OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS;
+        int refused=compile(&req,&out,error,sizeof(error));
+        printf("WithoutOptInStatus=%d Error=%s\n",refused,error);
+        if(refused!=OSVGPU_COMPILE_UNSUPPORTED || out.code)return 1;
+        req.flags|=OSVGPU_COMPILE_ARRAY_SAMPLE;
+        uint32_t arrays[4]={0};
+        int status=compile_array(&req,&out,error,sizeof(error),arrays);
+        printf("CompileStatus=%d Error=%s\n",status,error);
+        if(status || !out.code || !out.code_bytes)return 1;
+        printf("CodeBytes=%u Gprs=%u SrvMask0=%u ArrayMask0=%u SamplerMask=%u\n",
+            out.code_bytes,out.gprs,out.srv_mask[0],arrays[0],out.sampler_mask);
+        if(out.srv_mask[0]!=expected_srv || out.srv_mask[1] || out.srv_mask[2] || out.srv_mask[3] ||
+           arrays[0]!=expected_srv || arrays[1] || arrays[2] || arrays[3] ||
+           out.buffer_mask[0] || out.sampler_mask!=expected_sampler)return 1;
+        if(save(argv[3],out.code,out.code_bytes) || save(argv[4],out.sph,sizeof(out.sph)))return 1;
+        release(&out);free(blob);FreeLibrary(module);
+        puts("PASS: array size query compiles, with the array mask");return 0;
+    }
     int status=compile(&req,&out,error,sizeof(error));
     printf("CompileStatus=%d Error=%s\n",status,error);
     if(reject_bound_texture){

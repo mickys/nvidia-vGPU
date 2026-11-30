@@ -107,6 +107,12 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     bool buffer=tex->sampler_dim==GLSL_SAMPLER_DIM_BUF;
     const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
     const bool volume = usage->sampled && tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
+    /* Direct3D GetDimensions on a 2D array: its size and its mip count. The
+     * query has no coordinate, so the rules for an array sample do not apply. */
+    const bool array_query = tex->is_array && !usage->sampled &&
+        tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+        b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+        (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels);
     if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube && !volume) ||
        (cube && !usage->sampled && (!usage->allow_cube_sample || tex->is_array ||
         !osvgpu_sample_xyz_supported(b, tex, false))) ||
@@ -115,7 +121,8 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint &&
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_int))) ||
        (tex->is_array && (buffer || !usage->allow_array_sample ||
-        !osvgpu_sample_xyz_supported(b, tex, true))) || tex->is_shadow){
+        (!array_query && !osvgpu_sample_xyz_supported(b, tex, true)))) ||
+       tex->is_shadow){
         usage->invalid=true;return false;
     }
     int ti=nir_tex_instr_src_index(tex,nir_tex_src_texture_deref);
@@ -214,7 +221,7 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     if (tex->is_array) usage->arrays[word] |= bit;
     if(sv)usage->samplers|=1u<<s;
     b->cursor=nir_before_instr(instr);
-    if (tex->is_array) {
+    if (tex->is_array && !array_query) {
         int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
         nir_def *xyz = tex->src[coord].src.ssa;
         /* DXBC uses round-to-nearest-even for the array coordinate. Give
