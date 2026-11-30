@@ -5,9 +5,13 @@
 // texture, a dynamic one and textures that are drawn into. Each case reads the whole 64x64 target back and compares every pixel
 // with a value computed here.
 //
-// Usage: test_d3d9_textured_draw [--dynamic-narrow] [--warp-reference]
+// Usage: test_d3d9_textured_draw [--dynamic-narrow | --dynamic-dxt] [--warp-reference]
 // --dynamic-narrow runs only the D3DUSAGE_DYNAMIC textures of the 8 and 16 bit
 // formats: whole and partial locks between draws.
+// --dynamic-dxt runs only the lockable DXT1/3/5 cases: creation by pool and
+// usage, locks of every level, level 0 draws, and copies by UpdateSurface and
+// UpdateTexture. Its "probe" and "result" lines record calls without judging
+// them: this HAL samples level 0 only.
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation. It prints that adapter's name: where
 // the vGPU is the only display, adapter 0 is ours and nothing is compared.
@@ -20,6 +24,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 static const UINT extent = 64, small_extent = 8;
@@ -856,10 +862,490 @@ static void dynamic_narrow()
     }
 }
 
-static bool narrow_only;
+// ---- --dynamic-dxt (card #213) ----
+// Every block is one colour (index 0 with c0 > c1 = 0, one alpha), so its 16
+// texels are known without a second decoder.
+struct dxt_block {
+    UINT colour, alpha;
+};
+typedef std::vector<std::vector<dxt_block>> dxt_model; // blocks of each level
+
+static UINT dxt_side(UINT top, UINT level) { return top >> level ? top >> level : 1u; }
+static UINT dxt_across(UINT top, UINT level) { return (dxt_side(top, level) + 3u) / 4u; }
+static UINT dxt_size(D3DFORMAT format) { return format == D3DFMT_DXT1 ? 8u : 16u; }
+
+static dxt_block dxt_value(D3DFORMAT format, UINT level, UINT bx, UINT by, UINT salt)
+{
+    UINT c = (((bx * 3u + level * 7u + salt * 11u + 1u) & 31u) << 11) |
+        (((by * 5u + salt * 17u + level * 13u) & 63u) << 5) |
+        ((bx + by + salt * 5u + level * 3u) & 31u);
+    if (!c) c = 0x0841u;
+    const UINT alpha = format == D3DFMT_DXT1 ? 255u :
+        format == D3DFMT_DXT3 ? ((bx + by * 3u + salt * 7u + level) & 15u) * 17u :
+        (bx * 29u + by * 53u + salt * 97u + level * 11u + 40u) & 255u;
+    return {c, alpha};
+}
+
+static void dxt_encode(D3DFORMAT format, const dxt_block &block, BYTE *out)
+{
+    memset(out, 0, dxt_size(format));
+    BYTE *colour = out;
+    if (format == D3DFMT_DXT3) {
+        memset(out, static_cast<int>(block.alpha / 17u * 0x11u), 8);
+        colour = out + 8;
+    } else if (format == D3DFMT_DXT5) {
+        out[0] = out[1] = static_cast<BYTE>(block.alpha);
+        colour = out + 8;
+    }
+    colour[0] = static_cast<BYTE>(block.colour);
+    colour[1] = static_cast<BYTE>(block.colour >> 8);
+}
+
+static DWORD dxt_texel(const dxt_model &model, UINT top, UINT level, UINT x, UINT y)
+{
+    const dxt_block &b = model[level][(y / 4u) * dxt_across(top, level) + x / 4u];
+    return b.alpha << 24 | widened565(b.colour);
+}
+
+static dxt_model dxt_fresh(UINT top, UINT levels)
+{
+    dxt_model model(levels);
+    for (UINT i = 0; i < levels; ++i)
+        model[i].assign(dxt_across(top, i) * dxt_across(top, i), dxt_block{0, 0});
+    return model;
+}
+
+static void result(const char *what, HRESULT status)
+{
+    printf("result %s = 0x%08lx\n", what, static_cast<unsigned long>(status));
+}
+
+// Writes the blocks a block-aligned rectangle covers (nullptr: the whole level).
+static bool dxt_write(IDirect3DTexture9 *texture, D3DFORMAT format, UINT top, UINT level,
+                      const RECT *rect, DWORD flags, UINT salt, dxt_model &model)
+{
+    const LONG side = static_cast<LONG>(dxt_side(top, level));
+    const RECT area = rect ? *rect : RECT{0, 0, side, side};
+    D3DLOCKED_RECT lock = {};
+    if (!CALL(texture->LockRect(level, &lock, rect, flags))) return false;
+    printf("lock level=%u side=%ld rect=%ld,%ld,%ld,%ld flags=0x%lx pitch=%d\n", level, side,
+           area.left, area.top, area.right, area.bottom, static_cast<unsigned long>(flags),
+           lock.Pitch);
+    for (UINT by = area.top / 4u; by < (area.bottom + 3u) / 4u; ++by)
+        for (UINT bx = area.left / 4u; bx < (area.right + 3u) / 4u; ++bx) {
+            const dxt_block value = dxt_value(format, level, bx, by, salt);
+            model[level][by * dxt_across(top, level) + bx] = value;
+            dxt_encode(format, value, static_cast<BYTE *>(lock.pBits) +
+                (by - area.top / 4u) * lock.Pitch + (bx - area.left / 4u) * dxt_size(format));
+        }
+    return CALL(texture->UnlockRect(level));
+}
+
+// Every level through a read-only lock: the blocks that differ from the model.
+static void dxt_locks(const char *what, IDirect3DTexture9 *texture, D3DFORMAT format, UINT top,
+                      const dxt_model &model)
+{
+    unsigned wrong = 0, total = 0;
+    std::string levels;
+    for (UINT level = 0; level < model.size(); ++level) {
+        D3DLOCKED_RECT lock = {};
+        if (!CALL(texture->LockRect(level, &lock, nullptr, D3DLOCK_READONLY))) return;
+        const UINT across = dxt_across(top, level);
+        unsigned here = 0;
+        for (UINT by = 0; by < across; ++by)
+            for (UINT bx = 0; bx < across; ++bx) {
+                BYTE want[16];
+                dxt_encode(format, model[level][by * across + bx], want);
+                here += memcmp(static_cast<BYTE *>(lock.pBits) + by * lock.Pitch +
+                                   bx * dxt_size(format), want, dxt_size(format)) != 0;
+                ++total;
+            }
+        CALL(texture->UnlockRect(level));
+        if (here) levels += " level" + std::to_string(level) + ":" + std::to_string(here);
+        wrong += here;
+    }
+    printf("check %s read-only locks of %u levels: wrong blocks=%u of %u%s\n", what,
+           static_cast<UINT>(model.size()), wrong, total, levels.c_str());
+    if (wrong) ++failures;
+}
+
+// Level 0 drawn one texel to a pixel.
+static void dxt_draw(const char *what, IDirect3DTexture9 *texture, UINT top,
+                     const dxt_model &model)
+{
+    texture_only();
+    CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
+    begin(texture);
+    quad(0, 0, 1, 1, 0xffffffffu);
+    char name[128];
+    snprintf(name, sizeof(name), "%s level 0 draw", what);
+    finish(name, [&](UINT x, UINT y) { return dxt_texel(model, top, 0, x, y); }, 0xffffffffu, 1);
+    CALL(device->SetTexture(0, nullptr));
+}
+
+static std::vector<DWORD> read_target()
+{
+    std::vector<DWORD> pixels;
+    D3DLOCKED_RECT lock = {};
+    if (!CALL(device->GetRenderTargetData(target, readback)) ||
+        !CALL(readback->LockRect(&lock, nullptr, D3DLOCK_READONLY)))
+        return pixels;
+    for (UINT y = 0; y < extent; ++y) {
+        const DWORD *row = reinterpret_cast<const DWORD *>(
+            static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+        pixels.insert(pixels.end(), row, row + extent);
+    }
+    CALL(readback->UnlockRect());
+    return pixels;
+}
+
+// Not a check: what a draw shows when it asks for a lower level. The HAL binds
+// level 0 only, so this is recorded and judged by hand.
+static void dxt_probe_level(const char *what, IDirect3DTexture9 *texture, UINT top,
+                            const dxt_model &model, UINT level)
+{
+    texture_only();
+    CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
+    CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, level));
+    begin(texture);
+    const float a = -0.5f, b = extent - 0.5f;
+    const vertex corners[4] = {
+        {a, a, 0.5f, 1, 0xffffffffu, 0, 0}, {b, a, 0.5f, 1, 0xffffffffu, 1, 0},
+        {a, b, 0.5f, 1, 0xffffffffu, 0, 1}, {b, b, 0.5f, 1, 0xffffffffu, 1, 1},
+    };
+    CALL(device->SetFVF(textured_fvf));
+    const HRESULT drawn = device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, corners,
+                                                  sizeof(vertex));
+    CALL(device->EndScene());
+    const std::vector<DWORD> pixels = read_target();
+    unsigned not_level = 0, not_zero = 0, background_pixels = 0;
+    const UINT side = dxt_side(top, level);
+    for (UINT y = 0; y < extent && !pixels.empty(); ++y)
+        for (UINT x = 0; x < extent; ++x) {
+            const DWORD got = pixels[y * extent + x];
+            const auto far_from = [got](DWORD want) {
+                for (UINT i = 0; i < 4; ++i)
+                    if (abs(static_cast<int>(channel(got, i)) -
+                            static_cast<int>(channel(want, i))) > 1) return true;
+                return false;
+            };
+            not_level += far_from(dxt_texel(model, top, level, x * side / extent,
+                                            y * side / extent));
+            not_zero += far_from(dxt_texel(model, top, 0, x, y));
+            background_pixels += got == background;
+        }
+    printf("probe %s MAXMIPLEVEL=%u draw=0x%08lx: pixels unlike level %u=%u, unlike level 0=%u, "
+           "background=%u of %u\n", what, level, static_cast<unsigned long>(drawn), level,
+           not_level, not_zero, background_pixels, extent * extent);
+    CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0));
+    CALL(device->SetTexture(0, nullptr));
+}
+
+static IDirect3DTexture9 *dxt_create(UINT top, DWORD usage, D3DFORMAT format, D3DPOOL pool)
+{
+    IDirect3DTexture9 *texture = nullptr;
+    if (!CALL(device->CreateTexture(top, top, 0, usage, format, pool, &texture, nullptr)))
+        return nullptr;
+    return texture;
+}
+
+static bool dxt_write_chain(IDirect3DTexture9 *texture, D3DFORMAT format, UINT top, UINT salt,
+                            DWORD flags, dxt_model &model)
+{
+    for (UINT level = 0; level < model.size(); ++level)
+        if (!dxt_write(texture, format, top, level, nullptr, flags, salt, model)) return false;
+    return true;
+}
+
+// Which blocks of each level now hold `after` and not `before`; -1 for a block
+// that holds neither. Compared with `expected` blocks [first,last) on both axes.
+static void dxt_changed(const char *what, IDirect3DTexture9 *texture, D3DFORMAT format, UINT top,
+                        const dxt_model &before, const dxt_model &after,
+                        const std::vector<std::pair<UINT, UINT>> &expected, dxt_model &now)
+{
+    bool as_predicted = true;
+    for (UINT level = 0; level < before.size(); ++level) {
+        D3DLOCKED_RECT lock = {};
+        if (!CALL(texture->LockRect(level, &lock, nullptr, D3DLOCK_READONLY))) return;
+        const UINT across = dxt_across(top, level);
+        const UINT first = level < expected.size() ? expected[level].first : 0;
+        const UINT last = level < expected.size() ? expected[level].second : 0;
+        UINT changed = 0, neither = 0, x0 = across, y0 = across, x1 = 0, y1 = 0;
+        for (UINT by = 0; by < across; ++by)
+            for (UINT bx = 0; bx < across; ++bx) {
+                const UINT at = by * across + bx;
+                BYTE old_bytes[16], new_bytes[16];
+                dxt_encode(format, before[level][at], old_bytes);
+                dxt_encode(format, after[level][at], new_bytes);
+                const BYTE *got = static_cast<BYTE *>(lock.pBits) + by * lock.Pitch +
+                    bx * dxt_size(format);
+                const bool is_new = !memcmp(got, new_bytes, dxt_size(format));
+                const bool is_old = !memcmp(got, old_bytes, dxt_size(format));
+                const bool inside = bx >= first && bx < last && by >= first && by < last;
+                if (inside ? !is_new : !is_old) as_predicted = false;
+                if (is_new && !is_old) {
+                    ++changed;
+                    now[level][at] = after[level][at];
+                    if (bx < x0) x0 = bx;
+                    if (by < y0) y0 = by;
+                    if (bx + 1 > x1) x1 = bx + 1;
+                    if (by + 1 > y1) y1 = by + 1;
+                } else if (!is_old) {
+                    ++neither;
+                } else {
+                    now[level][at] = before[level][at];
+                }
+            }
+        CALL(texture->UnlockRect(level));
+        printf("  %s level %u: changed blocks=%u box=%u,%u-%u,%u neither=%u\n", what, level,
+               changed, changed ? x0 : 0, changed ? y0 : 0, x1, y1, neither);
+    }
+    printf("check %s changed blocks as predicted=%u\n", what, as_predicted ? 1u : 0u);
+    if (!as_predicted) ++failures;
+}
+
+// Chains that start at different sizes, which the driver does not handle: what
+// the application gets is recorded, not judged. Last, in case it harms the device.
+static void dxt_larger_source(D3DFORMAT format)
+{
+    puts("=== UpdateTexture from a 128 chain into a 64 chain");
+    IDirect3DTexture9 *dst = dxt_create(extent, D3DUSAGE_DYNAMIC, format, D3DPOOL_DEFAULT);
+    IDirect3DTexture9 *big = dxt_create(extent * 2, 0, format, D3DPOOL_SYSTEMMEM);
+    if (dst && big) {
+        dxt_model dst_model = dxt_fresh(extent, dst->GetLevelCount());
+        dxt_model big_model = dxt_fresh(extent * 2, big->GetLevelCount());
+        dxt_write_chain(dst, format, extent, 0, 0, dst_model);
+        dxt_write_chain(big, format, extent * 2, 7, 0, big_model);
+        result("UpdateTexture 128 chain into 64 chain", device->UpdateTexture(big, dst));
+        const dxt_model skipped(big_model.begin() + 1, big_model.end());
+        std::vector<std::pair<UINT, UINT>> all;
+        for (UINT level = 0; level < dst_model.size(); ++level)
+            all.push_back({0u, dxt_across(extent, level)});
+        dxt_model now = dst_model;
+        const unsigned before = failures;
+        dxt_changed("128 into 64 (not judged)", dst, format, extent, dst_model, skipped, all, now);
+        failures = before;
+        dxt_draw("128 into 64", dst, extent, now);
+        result("TestCooperativeLevel", device->TestCooperativeLevel());
+    }
+    if (big) big->Release();
+    if (dst) dst->Release();
+}
+
+static void dynamic_dxt()
+{
+    const struct { const char *name; D3DFORMAT format; } formats[] = {
+        {"DXT1", D3DFMT_DXT1}, {"DXT3", D3DFMT_DXT3}, {"DXT5", D3DFMT_DXT5},
+    };
+    for (const auto &f : formats) {
+        const D3DFORMAT format = f.format;
+        char what[96];
+        printf("=== %s creation by pool and usage\n", f.name);
+        const struct { const char *name; D3DPOOL pool; DWORD usage; bool must; } kinds[] = {
+            {"default, no usage", D3DPOOL_DEFAULT, 0, true},
+            {"default, dynamic", D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC, true},
+            {"managed", D3DPOOL_MANAGED, 0, true},
+            {"managed, dynamic", D3DPOOL_MANAGED, D3DUSAGE_DYNAMIC, false},
+            {"systemmem", D3DPOOL_SYSTEMMEM, 0, true},
+            {"systemmem, dynamic", D3DPOOL_SYSTEMMEM, D3DUSAGE_DYNAMIC, false},
+            {"default, dynamic, writeonly", D3DPOOL_DEFAULT,
+             D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, false},
+        };
+        for (const auto &k : kinds) {
+            printf("--- create %s %s\n", f.name, k.name);
+            IDirect3DTexture9 *texture = nullptr;
+            const HRESULT created = device->CreateTexture(extent, extent, 0, k.usage, format,
+                k.pool, &texture, nullptr);
+            snprintf(what, sizeof(what), "create %s %s", f.name, k.name);
+            result(what, created);
+            if (FAILED(created)) {
+                if (k.must) ++failures;
+                continue;
+            }
+            D3DLOCKED_RECT lock = {};
+            const HRESULT locked = texture->LockRect(0, &lock, nullptr, 0);
+            printf("levels=%lu lock level 0=0x%08lx\n", texture->GetLevelCount(),
+                   static_cast<unsigned long>(locked));
+            if (SUCCEEDED(locked)) CALL(texture->UnlockRect(0));
+            texture->Release();
+        }
+
+        const struct { const char *name; D3DPOOL pool; DWORD usage; } lockable[] = {
+            {"dynamic", D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC}, {"managed", D3DPOOL_MANAGED, 0},
+        };
+        for (const auto &k : lockable) {
+            printf("=== %s %s: locks of every level, then draws\n", f.name, k.name);
+            IDirect3DTexture9 *texture = dxt_create(extent, k.usage, format, k.pool);
+            if (!texture) continue;
+            dxt_model model = dxt_fresh(extent, texture->GetLevelCount());
+            snprintf(what, sizeof(what), "%s %s whole locks", f.name, k.name);
+            if (dxt_write_chain(texture, format, extent, 0, 0, model)) {
+                dxt_locks(what, texture, format, extent, model);
+                dxt_draw(what, texture, extent, model);
+            }
+            // One or two blocks of every level that has a block to leave alone.
+            snprintf(what, sizeof(what), "%s %s rectangle locks", f.name, k.name);
+            for (UINT level = 0; level < model.size(); ++level) {
+                const LONG side = static_cast<LONG>(dxt_side(extent, level));
+                if (side < 8) continue;
+                const RECT rect = {4, 4, side >= 16 ? 12 : 8, 8};
+                dxt_write(texture, format, extent, level, &rect, 0, 1, model);
+            }
+            dxt_locks(what, texture, format, extent, model);
+            dxt_draw(what, texture, extent, model);
+            if (k.usage & D3DUSAGE_DYNAMIC) {
+                snprintf(what, sizeof(what), "%s %s discard lock after a draw", f.name, k.name);
+                if (dxt_write(texture, format, extent, 0, nullptr, D3DLOCK_DISCARD, 2, model)) {
+                    dxt_locks(what, texture, format, extent, model);
+                    dxt_draw(what, texture, extent, model);
+                }
+                const RECT cutting = {2, 2, 6, 6};
+                D3DLOCKED_RECT lock = {};
+                const HRESULT cut = texture->LockRect(0, &lock, &cutting, 0);
+                snprintf(what, sizeof(what), "%s lock of a rectangle that cuts blocks", f.name);
+                result(what, cut);
+                if (SUCCEEDED(cut)) CALL(texture->UnlockRect(0));
+            }
+            for (UINT level = 1; level < model.size(); ++level) {
+                snprintf(what, sizeof(what), "%s %s", f.name, k.name);
+                dxt_probe_level(what, texture, extent, model, level);
+            }
+            IDirect3DSurface9 *level_one = nullptr, *small_target = nullptr;
+            if (CALL(texture->GetSurfaceLevel(1, &level_one)) &&
+                CALL(device->CreateRenderTarget(extent / 2, extent / 2, D3DFMT_A8R8G8B8,
+                    D3DMULTISAMPLE_NONE, 0, FALSE, &small_target, nullptr))) {
+                snprintf(what, sizeof(what), "%s %s StretchRect from level 1 to a target", f.name,
+                         k.name);
+                result(what, device->StretchRect(level_one, nullptr, small_target, nullptr,
+                                                 D3DTEXF_NONE));
+            }
+            if (small_target) small_target->Release();
+            if (level_one) level_one->Release();
+            snprintf(what, sizeof(what), "%s %s after the probes", f.name, k.name);
+            dxt_draw(what, texture, extent, model);
+            texture->Release();
+        }
+
+        printf("=== %s copies that end partway through a block\n", f.name);
+        IDirect3DTexture9 *dst = dxt_create(extent, D3DUSAGE_DYNAMIC, format, D3DPOOL_DEFAULT);
+        IDirect3DTexture9 *src = dxt_create(extent, 0, format, D3DPOOL_SYSTEMMEM);
+        IDirect3DSurface9 *dst0 = nullptr, *src0 = nullptr;
+        if (!dst || !src || !CALL(dst->GetSurfaceLevel(0, &dst0)) ||
+            !CALL(src->GetSurfaceLevel(0, &src0)))
+            continue;
+        dxt_model dst_model = dxt_fresh(extent, dst->GetLevelCount());
+        dxt_model src_model = dxt_fresh(extent, src->GetLevelCount());
+        dxt_write_chain(dst, format, extent, 0, 0, dst_model);
+        dxt_write_chain(src, format, extent, 9, 0, src_model);
+        const auto unchanged = [&](const char *name, HRESULT status) {
+            char label[128];
+            snprintf(label, sizeof(label), "%s %s", f.name, name);
+            result(label, status);
+            dxt_locks(label, dst, format, extent, dst_model);
+            dxt_draw(label, dst, extent, dst_model);
+        };
+        {
+            IDirect3DTexture9 *twelve = nullptr;
+            const HRESULT made = device->CreateTexture(12, 12, 0, 0, format, D3DPOOL_SYSTEMMEM,
+                                                       &twelve, nullptr);
+            snprintf(what, sizeof(what), "%s create 12x12 systemmem chain", f.name);
+            result(what, made);
+            IDirect3DSurface9 *six = nullptr;
+            if (SUCCEEDED(made) && twelve->GetLevelCount() > 1 &&
+                CALL(twelve->GetSurfaceLevel(1, &six))) {
+                D3DSURFACE_DESC desc = {};
+                CALL(six->GetDesc(&desc));
+                printf("source surface %ux%u\n", desc.Width, desc.Height);
+                D3DLOCKED_RECT lock = {};
+                if (CALL(six->LockRect(&lock, nullptr, 0))) {
+                    for (UINT by = 0; by < 2; ++by)
+                        for (UINT bx = 0; bx < 2; ++bx)
+                            dxt_encode(format, dxt_value(format, 0, bx, by, 11),
+                                static_cast<BYTE *>(lock.pBits) + by * lock.Pitch +
+                                    bx * dxt_size(format));
+                    CALL(six->UnlockRect());
+                }
+                const POINT origin = {0, 0}, inner = {8, 8};
+                unchanged("UpdateSurface of a 6x6 source to 0,0",
+                          device->UpdateSurface(six, nullptr, dst0, &origin));
+                unchanged("UpdateSurface of a 6x6 source to 8,8",
+                          device->UpdateSurface(six, nullptr, dst0, &inner));
+            }
+            if (six) six->Release();
+            if (twelve) twelve->Release();
+        }
+        {
+            const RECT six_by_six = {0, 0, 6, 6}, eight = {0, 0, 8, 8};
+            const POINT origin = {0, 0}, odd = {2, 2};
+            unchanged("UpdateSurface of rectangle 0,0,6,6 to 0,0",
+                      device->UpdateSurface(src0, &six_by_six, dst0, &origin));
+            unchanged("UpdateSurface of rectangle 0,0,8,8 to 2,2",
+                      device->UpdateSurface(src0, &eight, dst0, &odd));
+        }
+
+        printf("=== %s UpdateTexture, and a destination point 4 texels off\n", f.name);
+        snprintf(what, sizeof(what), "%s whole UpdateTexture", f.name);
+        CALL(src->AddDirtyRect(nullptr));
+        result(what, device->UpdateTexture(src, dst));
+        dst_model = src_model;
+        dxt_locks(what, dst, format, extent, dst_model);
+        dxt_draw(what, dst, extent, dst_model);
+        {
+            // New blocks in the source that mark nothing dirty, then one rectangle.
+            dxt_model next = src_model;
+            dxt_write_chain(src, format, extent, 5, D3DLOCK_NO_DIRTY_UPDATE, next);
+            const RECT dirty = {4, 4, 20, 20};
+            CALL(src->AddDirtyRect(&dirty));
+            snprintf(what, sizeof(what), "%s UpdateTexture of dirty 4,4,20,20", f.name);
+            result(what, device->UpdateTexture(src, dst));
+            // Offline rule: halve the rectangle outwards, then widen to blocks.
+            std::vector<std::pair<UINT, UINT>> predicted;
+            for (UINT level = 0; level < dst_model.size(); ++level) {
+                const UINT side = dxt_side(extent, level);
+                UINT right = (20u + (1u << level) - 1u) >> level;
+                if (right > side) right = side;
+                predicted.push_back({(4u >> level) / 4u, (right + 3u) / 4u});
+            }
+            dxt_model now = dst_model;
+            dxt_changed(what, dst, format, extent, dst_model, next, predicted, now);
+            dst_model = now;
+            dxt_draw(what, dst, extent, dst_model);
+            src_model = next;
+        }
+        {
+            // UpdateTexture takes no point; UpdateSurface is the call that does.
+            dxt_model next = dst_model;
+            dxt_write_chain(src, format, extent, 6, 0, src_model);
+            for (UINT by = 0; by < 4; ++by)
+                for (UINT bx = 0; bx < 4; ++bx)
+                    next[0][(by + 2) * dxt_across(extent, 0) + bx + 2] =
+                        src_model[0][(by + 1) * dxt_across(extent, 0) + bx + 1];
+            const RECT from = {4, 4, 20, 20};
+            const POINT to = {8, 8};
+            snprintf(what, sizeof(what), "%s UpdateSurface 4,4,20,20 to 8,8", f.name);
+            result(what, device->UpdateSurface(src0, &from, dst0, &to));
+            dxt_model now = dst_model;
+            dxt_changed(what, dst, format, extent, dst_model, next, {{2u, 6u}}, now);
+            dst_model = now;
+            dxt_draw(what, dst, extent, dst_model);
+        }
+        result("TestCooperativeLevel", device->TestCooperativeLevel());
+        if (dst0) dst0->Release();
+        if (src0) src0->Release();
+        dst->Release();
+        src->Release();
+    }
+    dxt_larger_source(D3DFMT_DXT1);
+}
+
+static bool narrow_only, dxt_only;
 
 static void run()
 {
+    if (dxt_only) {
+        dynamic_dxt();
+        return;
+    }
     if (narrow_only) {
         dynamic_narrow();
         return;
@@ -1066,6 +1552,8 @@ int main(int argc, char **argv)
             reference = true;
         else if (!strcmp(argv[i], "--dynamic-narrow"))
             narrow_only = true;
+        else if (!strcmp(argv[i], "--dynamic-dxt"))
+            dxt_only = true;
         else
             return 2;
     }

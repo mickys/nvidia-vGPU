@@ -263,9 +263,7 @@ chain, an `UpdateTexture` rectangle across the three levels, and destruction
 while locked.
 The test fails when an unlock does not unpack, when a copy leaves the shadow
 alone, when copies are not widened to whole blocks, and when a cutting lock is
-accepted. **Not run natively:** it is not known how `d3d9.dll` creates and locks
-such textures, or what it passes for the lower levels of a partial
-`UpdateTexture`.
+accepted. The native run is below.
 
 Limits found by reading the code, neither run:
 
@@ -275,8 +273,86 @@ Limits found by reading the code, neither run:
   sample, and a later partial write repairs only its own rectangle.
 - If `UpdateTexture`'s destination point on a mip chain differs from the source
   origin by 4 texels, level 0 is copied and level 1 is then refused as out of
-  phase, which leaves a partial update. It is not known whether `d3d9.dll` ever
-  sends this.
+  phase, which leaves a partial update. In the native run below, `d3d9.dll`
+  never sent such a point.
+
+### Native run of the DXT textures (card #213)
+
+`test_d3d9_textured_draw --dynamic-dxt`, for DXT1, DXT3 and DXT5, 64x64 with the
+whole chain of seven levels and single-colour blocks. Signed trial
+2026.11.30.6221 (`main` at `d1bb7331` with the new test mode,
+`OSVGPU_INTERNAL_D3D9_HAL=1`, `OSVGPU_DDI_TRACE=1`, and trace lines in `Lock`,
+`Unlock`, the copies, `Blt` and `TexBlt1` that are not in the repository), slot
+c02, round r0009, one cold boot after the install. The program ended with
+`failures=0`. It judges the level 0 draws (43, no wrong pixel, largest channel
+difference 0), the blocks that read-only locks of all seven levels return (30
+checks, no wrong block) and which blocks the two allowed partial copies change
+(6 checks). The calls reported below as refused are only recorded by it.
+
+**What `d3d9.dll` asks the driver for** (resource flags in the trace):
+
+| The application's texture | The driver's create calls |
+| --- | --- |
+| default pool, `D3DUSAGE_DYNAMIC` | video memory, `Texture`, `Dynamic` |
+| default pool, no usage | video memory, `Texture`, `NotLockable`; the application's `LockRect` fails (`D3DERR_INVALIDCALL`) |
+| managed | a system memory `Texture`, and at the first draw a video one with `Texture`, `NotLockable` |
+
+- No call asked for a video DXT texture that is lockable without being dynamic,
+  so the "lockable without the usage" path above was not reached. A managed
+  texture's video copy takes the `NotLockable` path, without a shadow.
+- No call combined `Dynamic` with `NotLockable`. `CreateTexture` offers no such
+  request: managed with `D3DUSAGE_DYNAMIC` and dynamic with
+  `D3DUSAGE_WRITEONLY` are refused by `d3d9.dll`, and system memory with
+  `D3DUSAGE_DYNAMIC` reaches the driver as a system memory texture flagged
+  `Dynamic`, which it refuses (`D3DERR_NOTAVAILABLE`, as its list of
+  system memory flags has no `Dynamic`). The refusal of a `Dynamic`,
+  `NotLockable` video DXT texture stays tested offline only.
+
+**Locks.** On a dynamic texture every level locked, whole, and every level with
+a side of 8 or more by a rectangle, which reached the driver with `AreaValid`
+and that rectangle; the discard lock after a draw reached it too. A rectangle
+that cuts blocks failed with `D3DERR_INVALIDCALL` and never reached the driver.
+Locks of a managed texture are the runtime's own (the driver saw `NotifyOnly`
+lock calls for system memory); its changes arrived as `TexBlt1`.
+
+**Lower levels cannot be drawn.** The HAL binds level 0 only. With
+`D3DSAMP_MAXMIPLEVEL` 1 to 6 (mip filter none) all 36 draws succeeded and showed
+level 0, no pixel off by more than 1 (card #217), and `d3d9.dll` refused a `StretchRect` from level 1
+(`D3DERR_INVALIDCALL`). So no application call showed the video texels of a lower
+level. The one view of them is the trial's own trace, which read the first and
+last texel of each unpacked rectangle back through the CPU lock. All 224 texels,
+on levels 0 to 6, from unlocks and from copies, fit: each equals the test's value
+for its block with one of the salts the test writes (the trace carries no salt;
+for the offset copy, the source block's with the salt used), and six are the
+black or zero texels of a lock that wrote nothing. That is no GPU read, and not
+every texel.
+
+**Copies that end partway through a block** (`UpdateSurface` of a 6x6 surface,
+level 1 of a 12x12 chain, to (0,0) and (8,8); of the rectangle (0,0,6,6); and of
+(0,0,8,8) to (2,2)): `d3d9.dll` failed each with `D3DERR_INVALIDCALL` without
+calling the driver. The shadows of all levels and level 0's video texels stayed
+as they were. **The driver's own refusal was not exercised.**
+
+**`DstPoint`.** `UpdateTexture` takes no destination point, and each call came to
+the driver as one `TexBlt1` with level 0's rectangle and a `DstPoint` equal to
+its origin, so the offset case above did not arise. After
+`AddDirtyRect(4,4,20,20)` the call returned `S_OK` and changed, by blocks,
+[1,5) on level 0, [0,3) on level 1, [0,2) on level 2 and the single first block
+on levels 3 to 6, on both axes, as predicted from the offline rule.
+`UpdateSurface` of (4,4,20,20) to (8,8) reached `Blt`, returned `S_OK` and
+changed the 16 blocks of level 0 only.
+
+**Chains that start at different sizes** (128x128 into 64x64, DXT1): one
+`TexBlt1` with the source's level 0 rectangle (0,0,128,128) and `DstPoint`
+(0,0). The driver returns `D3DERR_NOTAVAILABLE`, the application got `E_FAIL`,
+no block changed, and the device stayed usable.
+
+No bugcheck, minidump, display event, application error or hang in the guest, and
+no host Xid (`journalctl -k` over the run window, watched during the test).
+
+Not run: the failing `LockCb` in `Unlock` (offline only, by design), a cube or a
+non-square or non-power-of-two chain, linear filtering, and any comparison with
+another Direct3D 9 implementation.
 
 ## Not done
 
