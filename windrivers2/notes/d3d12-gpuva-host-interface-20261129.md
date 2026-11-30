@@ -490,3 +490,37 @@ One engine and one queue for everything. No presentation from a virtual context
 read-only access not enforced. Each virtual process uses 11 of the 65,535
 process handles, which are not reused before a restart, and each process that
 only maps uses one.
+
+### The D3DKMT test and its first run (card #167, 2026-11-30)
+
+`tests/test_wddm_virtual_native.cpp` (`make wddm-virtual-native-test`, not in
+`make test`) is the test that item 2 under "For a native check" asks for. It maps two buffers with
+`D3DKMTMapGpuVirtualAddress`, makes them resident, makes a context with
+`D3DKMTCreateContextVirtual` and runs three cases: a host semaphore release
+into the second buffer submitted with `D3DKMTSubmitCommand`, an empty
+submission, and commands at a reserved address with nothing mapped (the device
+must leave the active state). Exit 3 means Windows made no virtual context.
+
+One run on c04 (round r0009, base b0004, trial 2026.11.30.6405: `main`
+`53a2bf60` with `OSVGPU_INTERNAL_GPUMMU=1` and no probe code), as the signed-in
+user:
+
+- Every call up to the context succeeded. `MapGpuVirtualAddress` and
+  `MakeResident` returned pending and their paging fences completed. VidMm put
+  the two buffers at **`0x10000` and `0x11000`** of the test process.
+- **`D3DKMTCreateContextVirtual` returned `0xc0000017` (`STATUS_NO_MEMORY`)**,
+  the answer expected while card #182 is open. After it,
+  `GpuVaVirtualContextStatusTrace` was `0xc0000001`,
+  `GpuVaVirtualChannelStageTrace` 0, `GpuVaSpaceCountTrace` 2 (1 before the
+  test), `GpuVaMapCountTrace` 0, and the last host refusal was still `0x1a` from
+  function `0x34`.
+- **So none of the three cases has run.** What they do on a guest, and whether
+  they are right, is not known.
+- `MapGpuVirtualAddress` succeeding says nothing about the host: nothing was
+  mirrored there.
+- After the test: device code 0, no minidump, no bugcheck, no display 4101, no
+  application fault; the host's kernel journal for the run had no NVRM Xid.
+- **The console was black** in the `virsh screenshot` taken before the test and
+  in the one after it (every pixel zero), as in card #150's probe builds. This
+  build had no probe code. No run without the switch was made on this slot to
+  compare, and the cause was not looked into.
