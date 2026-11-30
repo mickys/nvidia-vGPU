@@ -457,6 +457,8 @@ TIDY_PS = r"""$ErrorActionPreference='Continue'; $ProgressPreference='SilentlyCo
 $active=(Get-CimInstance Win32_PnPSignedDriver | Where-Object DeviceID -like 'PCI\VEN_10DE&DEV_26B1*').InfName
 Get-WindowsDriver -Online | Where-Object { (Split-Path -Leaf $_.OriginalFileName) -eq 'osvgpu-wddm.inf' -and $_.Driver -ne $active } | ForEach-Object { & pnputil.exe /delete-driver $_.Driver | Out-Null; "deleted $($_.Driver)" }
 foreach($p in 'C:\Windows\MEMORY.DMP','C:\Windows\Minidump','C:\Windows\LiveKernelReports'){ if(Test-Path $p){ Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }
+# Windows logs kept WER reports again as new events after boot, where they read as faults of the run in progress.
+foreach($p in 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive','C:\ProgramData\Microsoft\Windows\WER\ReportQueue'){ if(Test-Path -LiteralPath $p){ $old=@(Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue); $old | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; "removed $($old.Count) WER reports from $p, $(@(Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue).Count) left" } }
 Get-ChildItem C:\Windows\Temp -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 foreach($l in 'System','Application','Setup','Security','Microsoft-Windows-Kernel-PnP/Configuration'){ wevtutil cl $l 2>$null }
 Optimize-Volume -DriveLetter C -ReTrim | Out-Null

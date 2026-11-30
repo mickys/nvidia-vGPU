@@ -337,6 +337,16 @@ class RoundsTest(unittest.TestCase):
         self.assertIsNone(self.host.backing.get(str(d / "work.qcow2")))
         self.assertEqual(self.t.audit(quiet=True), [])
 
+    def test_tidy_removes_kept_wer_reports_before_clearing_the_logs(self):
+        # Windows logs a kept report again after boot, so a base must keep none.
+        removal = next(line for line in vr.TIDY_PS.splitlines() if "WER\\ReportQueue" in line)
+        for folder in ("ReportArchive", "ReportQueue"):
+            self.assertIn(rf"'C:\ProgramData\Microsoft\Windows\WER\{folder}'", removal)
+        # The folders stay; only what is in them goes.
+        self.assertIn("Get-ChildItem -LiteralPath $p -Force", removal)
+        self.assertNotIn("Remove-Item -LiteralPath $p", removal)
+        self.assertLess(vr.TIDY_PS.index(removal), vr.TIDY_PS.index("wevtutil cl"))
+
     def test_base_build_rejects_shutdown_timeout_after_install(self):
         seed_base(self.t, self.root)
         iso, pins = self._pins()
