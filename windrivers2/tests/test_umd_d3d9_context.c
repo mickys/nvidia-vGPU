@@ -1748,7 +1748,14 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     draw.PrimitiveType = D3DPT_TRIANGLELIST;
     D3DDDIARG_RENDERSTATE testing = {.State = D3DDDIRS_ALPHATESTENABLE, .Value = 1};
     CHECK(funcs->pfnSetRenderState(device, &testing) == S_OK);
+    D3DDDIARG_RENDERSTATE function = {.State = D3DDDIRS_ALPHAFUNC, .Value = 0};
+    CHECK(funcs->pfnSetRenderState(device, &function) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    function.Value = D3DCMP_ALWAYS + 1;
+    CHECK(funcs->pfnSetRenderState(device, &function) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    function.Value = D3DCMP_ALWAYS;
+    CHECK(funcs->pfnSetRenderState(device, &function) == S_OK);
     testing.Value = 0;
     CHECK(funcs->pfnSetRenderState(device, &testing) == S_OK);
     draw.PrimitiveCount = 2; /* six vertices do not fit three */
@@ -1757,6 +1764,16 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     const D3DDDIARG_VIEWPORTINFO outside = {.X = 65, .Width = 8, .Height = 8};
     CHECK(funcs->pfnSetViewport(device, &outside) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+    /* Every compare function is accepted with the test on. */
+    testing.Value = 1;
+    CHECK(funcs->pfnSetRenderState(device, &testing) == S_OK);
+    for (UINT compare = D3DCMP_NEVER; compare <= D3DCMP_ALWAYS; ++compare) {
+        function.Value = compare;
+        CHECK(funcs->pfnSetRenderState(device, &function) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+    }
+    testing.Value = 0;
+    CHECK(funcs->pfnSetRenderState(device, &testing) == S_OK);
     CHECK(check_texture_stage(device, funcs, target.hResource, declaration.ShaderHandle,
                               stream.hResource) == 0);
     CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);

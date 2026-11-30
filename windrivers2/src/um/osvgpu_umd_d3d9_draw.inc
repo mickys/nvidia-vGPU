@@ -96,6 +96,84 @@ static const uint32_t osvgpu_d3d9_textured_ps[] = {
     0x0100003eu,
 };
 
+/* The alpha test, on r0 with the flat input vN: x is the reference, 0 to 255,
+ * and y, z and w say whether a smaller, an equal and a greater alpha pass. The
+ * alpha is compared as the 8-bit value it would be stored as.
+ *   mul r1.x, r0.w, l(255); round_ne r1.x, r1.x
+ *   lt r1.y, r1.x, vN.x; eq r1.z, r1.x, vN.x; lt r1.w, vN.x, r1.x
+ *   and r1.y, r1.y, vN.y; and r1.z, r1.z, vN.z; and r1.w, r1.w, vN.w
+ *   or r1.y, r1.y, r1.z; or r1.y, r1.y, r1.w; discard_z r1.y */
+#define OSVGPU_D3D9_ALPHA_TEST(N) \
+    0x07000038u, 0x00100012u, 1u, 0x0010003au, 0u, 0x00004001u, 0x437f0000u, \
+    0x05000040u, 0x00100012u, 1u, 0x0010000au, 1u, \
+    0x07000031u, 0x00100022u, 1u, 0x0010000au, 1u, 0x0010100au, (N), \
+    0x07000018u, 0x00100042u, 1u, 0x0010000au, 1u, 0x0010100au, (N), \
+    0x07000031u, 0x00100082u, 1u, 0x0010100au, (N), 0x0010000au, 1u, \
+    0x07000001u, 0x00100022u, 1u, 0x0010001au, 1u, 0x0010101au, (N), \
+    0x07000001u, 0x00100042u, 1u, 0x0010002au, 1u, 0x0010102au, (N), \
+    0x07000001u, 0x00100082u, 1u, 0x0010003au, 1u, 0x0010103au, (N), \
+    0x0700003cu, 0x00100022u, 1u, 0x0010001au, 1u, 0x0010002au, 1u, \
+    0x0700003cu, 0x00100022u, 1u, 0x0010001au, 1u, 0x0010003au, 1u, \
+    0x0300000du, 0x0010001au, 1u
+
+/* ps_4_0: the untextured draw's colour in v1, tested with v2. The vertex
+ * shader is the textured draw's, which passes three attributes through. */
+static const uint32_t osvgpu_d3d9_alpha_ps[] = {
+    0x00000040u, 95u,
+    0x03001062u, 0x001010f2u, 1u,                 /* dcl_input_ps linear v1.xyzw */
+    0x03000862u, 0x001010f2u, 2u,                 /* dcl_input_ps constant v2.xyzw */
+    0x03000065u, 0x001020f2u, 0u,                 /* dcl_output o0.xyzw */
+    0x02000068u, 2u,                              /* dcl_temps 2 */
+    0x05000036u, 0x001000f2u, 0u, 0x00101e46u, 1u, /* mov r0, v1 */
+    OSVGPU_D3D9_ALPHA_TEST(2u),
+    0x05000036u, 0x001020f2u, 0u, 0x00100e46u, 0u, /* mov o0, r0 */
+    0x0100003eu,
+};
+/* vs_4_0: mov o0 (SV_Position), v0; mov o1, v1; mov o2, v2; mov o3, v3. */
+static const uint32_t osvgpu_d3d9_alpha_textured_vs[] = {
+    0x00010040u, 48u,
+    0x0300005fu, 0x001010f2u, 0u,
+    0x0300005fu, 0x001010f2u, 1u,
+    0x0300005fu, 0x001010f2u, 2u,
+    0x0300005fu, 0x001010f2u, 3u,
+    0x04000067u, 0x001020f2u, 0u, 1u,             /* dcl_output_siv o0, position */
+    0x03000065u, 0x001020f2u, 1u,
+    0x03000065u, 0x001020f2u, 2u,
+    0x03000065u, 0x001020f2u, 3u,
+    0x05000036u, 0x001020f2u, 0u, 0x00101e46u, 0u,
+    0x05000036u, 0x001020f2u, 1u, 0x00101e46u, 1u,
+    0x05000036u, 0x001020f2u, 2u, 0x00101e46u, 2u,
+    0x05000036u, 0x001020f2u, 3u, 0x00101e46u, 3u,
+    0x0100003eu,
+};
+/* ps_4_0: the textured draw's colour, tested with v3. */
+static const uint32_t osvgpu_d3d9_alpha_textured_ps[] = {
+    0x00000040u, 138u,
+    0x0300005au, 0x00106000u, 0u,                 /* dcl_sampler s0 */
+    0x04001858u, 0x00107000u, 0u, 0x00005555u,    /* dcl_resource_texture2d t0 */
+    0x03001062u, 0x001010f2u, 1u,                 /* dcl_input_ps linear v1.xyzw */
+    0x03001062u, 0x001010f2u, 2u,                 /* dcl_input_ps linear v2.xyzw */
+    0x03000862u, 0x001010f2u, 3u,                 /* dcl_input_ps constant v3.xyzw */
+    0x03000065u, 0x001020f2u, 0u,                 /* dcl_output o0.xyzw */
+    0x02000068u, 2u,                              /* dcl_temps 2 */
+    /* sample r0, v2.xyxx, t0, s0 */
+    0x09000045u, 0x001000f2u, 0u, 0x00101046u, 2u, 0x00107e46u, 0u, 0x00106000u, 0u,
+    /* add r0, r0, l(-1) */
+    0x0a000000u, 0x001000f2u, 0u, 0x00100e46u, 0u,
+    0x00004002u, 0xbf800000u, 0xbf800000u, 0xbf800000u, 0xbf800000u,
+    /* mad r0, r0, v2.zzzw, l(1) */
+    0x0c000032u, 0x001000f2u, 0u, 0x00100e46u, 0u, 0x00101ea6u, 2u,
+    0x00004002u, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u,
+    /* mul r0, r0, v1 */
+    0x07000038u, 0x001000f2u, 0u, 0x00100e46u, 0u, 0x00101e46u, 1u,
+    OSVGPU_D3D9_ALPHA_TEST(3u),
+    0x05000036u, 0x001020f2u, 0u, 0x00100e46u, 0u, /* mov o0, r0 */
+    0x0100003eu,
+};
+_Static_assert(ARRAYSIZE(osvgpu_d3d9_alpha_ps) == 95, "alpha shader length");
+_Static_assert(ARRAYSIZE(osvgpu_d3d9_alpha_textured_vs) == 48, "alpha shader length");
+_Static_assert(ARRAYSIZE(osvgpu_d3d9_alpha_textured_ps) == 138, "alpha shader length");
+
 /* A device-private allocation (no runtime resource), resident for its life. */
 static void release_internal(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *buffer)
 {
@@ -293,6 +371,9 @@ static void release_pipeline(osvgpu_d3d9_device *device)
     release_internal(device, &device->ps.buffer);
     release_internal(device, &device->textured_vs.buffer);
     release_internal(device, &device->textured_ps.buffer);
+    release_internal(device, &device->alpha_ps.buffer);
+    release_internal(device, &device->alpha_textured_vs.buffer);
+    release_internal(device, &device->alpha_textured_ps.buffer);
     release_internal(device, &device->vertices);
 }
 
@@ -423,6 +504,34 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         .max_lod = 4095,
     };
     return S_OK;
+}
+
+/* Built on the first draw with an alpha test, after the pipeline the draw would
+ * use without one. */
+static HRESULT prepare_alpha_pipeline(osvgpu_d3d9_device *device, BOOL textured)
+{
+    static const struct osvgpu_compiler_signature
+        vs_in[] = {{0, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}},
+        vs_out[] = {{1, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}},
+        ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}},
+        ps_out[] = {{0, 0, 0xf}};
+    HRESULT status = S_OK;
+    if (!textured) {
+        if (!device->alpha_ps.buffer.allocation)
+            status = build_program(device, OSVGPU_SHADER_PIXEL, osvgpu_d3d9_alpha_ps,
+                ARRAYSIZE(osvgpu_d3d9_alpha_ps), ps_in, 2, ps_out, 1, 0,
+                &device->alpha_ps);
+        return status;
+    }
+    if (!device->alpha_textured_vs.buffer.allocation)
+        status = build_program(device, OSVGPU_SHADER_VERTEX, osvgpu_d3d9_alpha_textured_vs,
+            ARRAYSIZE(osvgpu_d3d9_alpha_textured_vs), vs_in, 4, vs_out, 4, 0,
+            &device->alpha_textured_vs);
+    if (SUCCEEDED(status) && !device->alpha_textured_ps.buffer.allocation)
+        status = build_program(device, OSVGPU_SHADER_PIXEL, osvgpu_d3d9_alpha_textured_ps,
+            ARRAYSIZE(osvgpu_d3d9_alpha_textured_ps), ps_in, 3, ps_out, 1, 1,
+            &device->alpha_textured_ps);
+    return status;
 }
 
 /* The packet takes the Direct3D 10 values, which Direct3D 9's factors 1..11,
@@ -653,8 +762,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (count > OSVGPU_D3D9_MAX_VERTICES) return D3DERR_NOTAVAILABLE;
 
     const DWORD *state = device->states;
-    if (state[D3DDDIRS_ALPHATESTENABLE] ||
-        state[D3DDDIRS_FOGENABLE] || state[D3DDDIRS_SRGBWRITEENABLE] ||
+    if (state[D3DDDIRS_FOGENABLE] || state[D3DDDIRS_SRGBWRITEENABLE] ||
         state[D3DDDIRS_FILLMODE] != D3DFILL_SOLID ||
         state[D3DDDIRS_SHADEMODE] != D3DSHADE_GOURAUD)
         return D3DERR_NOTAVAILABLE;
@@ -665,6 +773,18 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                     state[D3DDDIRS_POINTSPRITEENABLE])) ||
         (lines && state[D3DDDIRS_ANTIALIASEDLINEENABLE]))
         return D3DERR_NOTAVAILABLE;
+
+    /* A test that always passes is no test. D3DCMPFUNC minus one is the mask of
+     * the outcomes that pass: smaller 1, equal 2, greater 4. */
+    BOOL alpha_test = FALSE;
+    DWORD alpha_passes = 0;
+    if (state[D3DDDIRS_ALPHATESTENABLE]) {
+        const DWORD function = state[D3DDDIRS_ALPHAFUNC];
+        if (function < D3DCMP_NEVER || function > D3DCMP_ALWAYS)
+            return D3DERR_NOTAVAILABLE;
+        alpha_test = function != D3DCMP_ALWAYS;
+        alpha_passes = function - D3DCMP_NEVER;
+    }
 
     osvgpu_d3d9_stage stage;
     const HRESULT staged = texture_stage(device, &stage);
@@ -678,8 +798,10 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         /* Without a texture the colour comes from the vertex. */
         (textured ? coord_offset == UINT_MAX : color_offset == UINT_MAX))
         return D3DERR_NOTAVAILABLE;
-    const UINT vertex_bytes = textured ? sizeof(osvgpu_d3d9_textured_vertex) :
+    /* An alpha test adds one four-float attribute behind the others. */
+    const UINT plain_bytes = textured ? sizeof(osvgpu_d3d9_textured_vertex) :
         sizeof(osvgpu_d3d9_clip_vertex);
+    const UINT vertex_bytes = plain_bytes + (alpha_test ? 4u * sizeof(float) : 0u);
     if (count > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) return D3DERR_NOTAVAILABLE;
     const BYTE *vertex_data = device->user_stream;
     UINT64 vertex_data_bytes = INT64_MAX;
@@ -745,7 +867,11 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (left >= right || top >= bottom) return S_OK;
 
     HRESULT status = prepare_pipeline(device);
-    if (SUCCEEDED(status) && textured) status = prepare_textured_pipeline(device);
+    /* The untextured alpha test shares the textured draw's vertex shader. */
+    if (SUCCEEDED(status) && (textured || alpha_test))
+        status = prepare_textured_pipeline(device);
+    if (SUCCEEDED(status) && alpha_test)
+        status = prepare_alpha_pipeline(device, textured);
     if (FAILED(status)) return status;
     const UINT packet_bytes = textured ? sizeof(struct osvgpu_wddm_textured_draw) :
         sizeof(struct osvgpu_wddm_draw);
@@ -808,6 +934,14 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                 memcpy(to + offsetof(osvgpu_d3d9_textured_vertex, coord), coord,
                        sizeof(coord));
             }
+            if (alpha_test) {
+                const float test[4] = {
+                    (float)(state[D3DDDIRS_ALPHAREF] & 0xffu),
+                    alpha_passes & 1u ? 1.0f : 0.0f, alpha_passes & 2u ? 1.0f : 0.0f,
+                    alpha_passes & 4u ? 1.0f : 0.0f,
+                };
+                memcpy(to + plain_bytes, test, sizeof(test));
+            }
         }
     }
     D3DDDICB_UNLOCK unlock = {.NumAllocations = 1, .phAllocations = &lock.hAllocation};
@@ -817,6 +951,11 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
 
     osvgpu_d3d9_program *vs = textured ? &device->textured_vs : &device->vs;
     osvgpu_d3d9_program *ps = textured ? &device->textured_ps : &device->ps;
+    if (alpha_test) {
+        vs = textured ? &device->alpha_textured_vs : &device->textured_vs;
+        ps = textured ? &device->alpha_textured_ps : &device->alpha_ps;
+    }
+    const UINT attributes = textured ? 3u : 2u;
     struct osvgpu_wddm_draw command = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_DRAW,
@@ -828,7 +967,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         /* D3DPT_POINTLIST to D3DPT_TRIANGLESTRIP have the Direct3D 10 values. */
         .topology = type == D3DPT_TRIANGLEFAN ? D3DPT_TRIANGLELIST : type,
         .count = count, .instances = 1,
-        .buffer_count = 1, .attribute_count = textured ? 3u : 2u,
+        .buffer_count = 1, .attribute_count = attributes + (alpha_test ? 1u : 0u),
         .buffers = {{.allocation = 3, .stride = vertex_bytes}},
         .attributes = {
             {.reg = 0, .offset = 0, .format = DXGI_FORMAT_R32G32B32A32_FLOAT},
@@ -840,6 +979,10 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (textured)
         command.attributes[2] = (struct osvgpu_draw_attribute){
             .reg = 2, .offset = 32, .format = DXGI_FORMAT_R32G32B32A32_FLOAT};
+    if (alpha_test)
+        command.attributes[attributes] = (struct osvgpu_draw_attribute){
+            .reg = attributes, .offset = plain_bytes,
+            .format = DXGI_FORMAT_R32G32B32A32_FLOAT};
     /* Direct3D 9 names the winding it culls; clockwise is the front here. */
     if (state[D3DDDIRS_CULLMODE] == D3DCULL_CCW) command.flags |= OSVGPU_DRAW_CULL_BACK;
     if (state[D3DDDIRS_CULLMODE] == D3DCULL_CW) command.flags |= OSVGPU_DRAW_CULL_FRONT;

@@ -123,6 +123,7 @@ typedef struct osvgpu_d3d9_device {
     osvgpu_compiler_compile_fn compile;
     osvgpu_compiler_free_fn free_program;
     osvgpu_d3d9_program vs, ps, textured_vs, textured_ps;
+    osvgpu_d3d9_program alpha_ps, alpha_textured_vs, alpha_textured_ps;
     osvgpu_d3d9_internal vertices;
 #endif
 } osvgpu_d3d9_device;
@@ -1976,6 +1977,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->states[D3DDDIRS_BLENDFACTOR] = 0xffffffffu;
     device->states[D3DDDIRS_ZWRITEENABLE] = TRUE;
     device->states[D3DDDIRS_ZFUNC] = D3DCMP_LESSEQUAL;
+    device->states[D3DDDIRS_ALPHAFUNC] = D3DCMP_ALWAYS;
     device->stage[D3DDDITSS_COLOROP] = D3DTOP_MODULATE;
     device->stage[D3DDDITSS_ALPHAOP] = D3DTOP_SELECTARG1;
     device->stage[D3DDDITSS_COLORARG1] = device->stage[D3DDDITSS_ALPHAARG1] = D3DTA_TEXTURE;
