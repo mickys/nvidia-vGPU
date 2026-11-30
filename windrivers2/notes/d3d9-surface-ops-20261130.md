@@ -53,10 +53,35 @@ a time. **Nothing samples a texture yet.**
 
 The test's two texture cases compare all 4096 pixels after `UpdateTexture`.
 
+## Mip chains (card #89, first piece)
+
+2D textures with a mip chain, in system memory and in the default pool, behind
+the same switch. The runtime creates one resource with a surface per level
+(`SurfCount == MipLevels`), and the sub-resource index of `Lock`, `Unlock` and
+`Blt` names the level. The caps add `D3DPTEXTURECAPS_MIPMAP`.
+
+In video memory the chain is **one linear allocation**: each level follows the
+one above, with its own row pitch. The miniport takes one allocation per call
+and only sees level 0's size and the total byte count. This layout serves CPU
+copies. It is not a layout the GPU samples; sampling has to bring that.
+
+`TexBlt1` copies every level of the destination. For a partial rectangle, each
+lower level copies the same area at half the size, rounded outwards. Not
+handled: chains that start at different sizes, and a destination with more
+levels than the source (`NOTAVAILABLE`).
+
+Run once natively: signed trial 2026.11.29.5218 (main `7f26aa7e` with #84 and
+this change, switch on), slot c02. `test_d3d9_surface_ops` creates full
+seven-level 64x64 chains in both formats and compares every pixel of: each level
+after `UpdateTexture`; levels 0 to 3 after a second `UpdateTexture` with one
+dirty rectangle; level 2 after `UpdateSurface`, and level 1 beside it. All
+passed on our adapter, and the same program passed on adapter 0. The dirty
+rectangle's edges are whole numbers at all four levels, so the native run does
+not test the rounding; the offline test does, against the rule above only.
+
 ## Not done
 
-Mip chains, cube and volume
-textures, other formats (R5G6B5, A8, L8, DXT, float, depth), render targets with
-other formats, scaled or format-converting `StretchRect` on video surfaces,
-discard and no-overwrite locks, automatic mips and resolve. Sampling needs the
-draw calls of card #19.
+Cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
+render targets with other formats or with mips, scaled or format-converting
+`StretchRect` on video surfaces, discard and no-overwrite locks, automatic mips
+and resolve. Nothing samples a texture.

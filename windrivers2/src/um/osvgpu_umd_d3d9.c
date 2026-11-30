@@ -54,7 +54,7 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
     .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
     /* Textures hold data that StretchRect can read; nothing samples them yet. */
     .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
-    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,
+    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_MIPMAP,
     .MaxTextureWidth = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureHeight = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureAspectRatio = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,

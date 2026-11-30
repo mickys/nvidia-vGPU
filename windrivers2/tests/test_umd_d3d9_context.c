@@ -401,6 +401,130 @@ static HRESULT APIENTRY unlock_video(HANDLE device, const D3DDDICB_UNLOCK *args)
         args->phAllocations[0] == 2 ? S_OK : E_UNEXPECTED;
 }
 
+enum { chain = 7 }; /* 65x9 down to 1x1 */
+static const UINT chain_offset[chain] = {0, 4608, 5632, 6144, 6400, 6656, 6912};
+
+static UINT chain_width(UINT level) { return 65u >> level ? 65u >> level : 1u; }
+static UINT chain_height(UINT level) { return 9u >> level ? 9u >> level : 1u; }
+static UINT chain_pitch(UINT level) { return level ? 256u : 512u; }
+
+static UINT video_texel(UINT level, UINT x, UINT y)
+{
+    return *(const UINT *)((const BYTE *)target_backing + chain_offset[level] +
+                           y * chain_pitch(level) + x * 4);
+}
+
+/* A mipmapped texture: one video allocation holds the levels one after another.
+ * Runs on the device and with the lock mocks of check_video_surface. */
+static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    static UINT texels[chain][9][65], back[9][65];
+    D3DDDI_SURFACEINFO system[chain], local[chain];
+    for (UINT i = 0; i < chain; ++i) {
+        local[i] = (D3DDDI_SURFACEINFO){.Width = chain_width(i), .Height = chain_height(i)};
+        system[i] = local[i];
+        system[i].pSysMem = texels[i];
+        system[i].SysMemPitch = sizeof(texels[i][0]);
+        for (UINT y = 0; y < 9; ++y)
+            for (UINT x = 0; x < 65; ++x)
+                texels[i][y][x] = ((i + 1u) << 24) | (y << 8) | x;
+    }
+    D3DDDIARG_CREATERESOURCE video = {.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = local,
+        .SurfCount = chain, .MipLevels = chain, .Flags = {.Texture = 1, .NotLockable = 1}};
+    video.MipLevels = 2;
+    CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+    video.MipLevels = chain;
+    local[2].Width = 17;
+    CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+    local[2].Width = chain_width(2);
+    video.Flags.RenderTarget = 1;
+    CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+    video.Flags.RenderTarget = 0;
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+
+    D3DDDIARG_CREATERESOURCE cpu = {.hResource = &system, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = system, .SurfCount = chain,
+        .MipLevels = chain, .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &cpu) == S_OK);
+    const HANDLE from = cpu.hResource;
+
+    /* Every level has its own memory; the chain ends after the last one. */
+    D3DDDIARG_LOCK lock = {.hResource = from, .SubResourceIndex = 3};
+    D3DDDIARG_UNLOCK unlock = {.hResource = from, .SubResourceIndex = 3};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.pSurfData == texels[3] &&
+        lock.Pitch == sizeof(texels[3][0]));
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+    lock.SubResourceIndex = chain;
+    CHECK(funcs->pfnLock(device, &lock) == E_INVALIDARG);
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .SubResourceIndex = 1};
+    CHECK(funcs->pfnLock(device, &lock) == D3DERR_NOTAVAILABLE);
+
+    /* UpdateTexture: one TexBlt copies every level. */
+    D3DDDIARG_TEXBLT1 tex = {.hDstResource = video.hResource, .hSrcResource = from,
+        .SrcRect = {0, 0, 65, 9}};
+    unsigned locks = video_locks, writes = video_write_locks;
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK && video_locks == locks + chain &&
+        video_write_locks == writes + chain && video_unlocks == video_locks);
+    for (UINT i = 0; i < chain; ++i)
+        for (UINT y = 0; y < chain_height(i); ++y)
+            for (UINT x = 0; x < chain_width(i); ++x)
+                CHECK(video_texel(i, x, y) == texels[i][y][x]);
+
+    /* A partial TexBlt covers the same area of each level, rounded outwards. */
+    for (UINT i = 0; i < chain; ++i)
+        for (UINT y = 0; y < 9; ++y)
+            for (UINT x = 0; x < 65; ++x)
+                texels[i][y][x] |= 0x80000000u;
+    tex.SrcRect = (RECT){3, 1, 11, 5};
+    tex.DstPoint = (POINT){3, 1};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK);
+    for (UINT i = 0; i < chain; ++i)
+        for (UINT y = 0; y < chain_height(i); ++y)
+            for (UINT x = 0; x < chain_width(i); ++x) {
+                const BOOL inside = x >= 3u >> i && x < (11u + (1u << i) - 1u) >> i &&
+                    y >= 1u >> i && y < (5u + (1u << i) - 1u) >> i;
+                CHECK(video_texel(i, x, y) == (inside ? texels[i][y][x] :
+                      texels[i][y][x] & ~0x80000000u));
+            }
+
+    /* Two levels of one allocation share one lock. */
+    D3DDDIARG_BLT blt = {.hSrcResource = video.hResource, .hDstResource = video.hResource,
+        .SrcSubResourceIndex = 1, .SrcRect = {0, 0, 4, 2}, .DstRect = {20, 6, 24, 8}};
+    locks = video_locks;
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK && video_locks == locks + 1);
+    for (UINT y = 0; y < 2; ++y)
+        for (UINT x = 0; x < 4; ++x)
+            CHECK(video_texel(0, 20 + x, 6 + y) == video_texel(1, x, y));
+
+    /* One level back to a plain system-memory surface. */
+    D3DDDI_SURFACEINFO to = {.Width = 16, .Height = 2, .pSysMem = back,
+        .SysMemPitch = sizeof(back[0])};
+    D3DDDIARG_CREATERESOURCE readback = {.hResource = &to, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &to, .SurfCount = 1};
+    CHECK(create_resource(funcs, device, &readback) == S_OK);
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = readback.hResource,
+        .SrcSubResourceIndex = 2, .SrcRect = {0, 0, 16, 2}, .DstRect = {0, 0, 16, 2}};
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK);
+    for (UINT y = 0; y < 2; ++y)
+        for (UINT x = 0; x < 16; ++x)
+            CHECK(back[y][x] == video_texel(2, x, y));
+    blt.SrcSubResourceIndex = chain;
+    CHECK(funcs->pfnBlt(device, &blt) == E_INVALIDARG);
+
+    /* A destination with more levels than the source is not handled. */
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = video.hResource,
+        .hSrcResource = readback.hResource, .SrcRect = {0, 0, 16, 2}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+
+    const unsigned released = deallocations;
+    CHECK(funcs->pfnDestroyResource(device, readback.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, from) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK &&
+        deallocations == released + 1);
+    return 0;
+}
+
 /* An offscreen plain surface in video memory: Lock, UpdateSurface into it,
  * a copy inside it, and a copy back to system memory. */
 static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
@@ -498,6 +622,7 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     const unsigned locks = video_locks;
     CHECK(funcs->pfnLock(args->hDevice, &denied) == D3DERR_NOTAVAILABLE && video_locks == locks);
     CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    CHECK(check_mip_chain(args->hDevice, funcs) == 0);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
     alpha_mode = FALSE;
     return 0;

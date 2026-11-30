@@ -15,6 +15,8 @@
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
 #endif
+/* 8192 has fourteen levels. */
+#define OSVGPU_D3D9_MAX_LEVELS 14u
 /* Reporting a WDDM 2.0 interface makes residency the driver's job. */
 #define OSVGPU_D3D9_RESIDENCY (OSVGPU_INTERNAL_D3D9_HAL && \
     D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0)
@@ -35,6 +37,10 @@ typedef struct osvgpu_d3d9_resource {
 #if OSVGPU_INTERNAL_D3D9_HAL
     BOOL opened; /* The runtime's surface: only the destination of a present. */
 #endif
+    /* A mip chain: this is level 0, and levels 1 and up are views in mips[].
+     * A view shares the allocation, `offset` bytes in, and owns nothing. */
+    struct osvgpu_d3d9_resource *mips;
+    UINT levels, offset;
 } osvgpu_d3d9_resource;
 
 #if OSVGPU_D3D9_RESIDENCY
@@ -116,6 +122,21 @@ static osvgpu_d3d9_resource *find_resource(HANDLE device, HANDLE handle)
 {
     osvgpu_d3d9_resource **slot = resource_slot(device, handle);
     return slot ? *slot : NULL;
+}
+
+/* The surface a runtime sub-resource index names. */
+static osvgpu_d3d9_resource *level_of(osvgpu_d3d9_resource *resource, UINT index)
+{
+    if (!resource || !index)
+        return resource;
+    return index < resource->levels ? &resource->mips[index - 1] : NULL;
+}
+
+static void free_resource(osvgpu_d3d9_resource *resource)
+{
+    if (resource->mips)
+        HeapFree(GetProcessHeap(), 0, resource->mips);
+    HeapFree(GetProcessHeap(), 0, resource);
 }
 
 /* The pages are the driver's memory, given to the kernel as pSystemMem.
@@ -212,7 +233,7 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
     if (device->render_target == resource)
         device->render_target = NULL;
     *slot = resource->next;
-    HeapFree(GetProcessHeap(), 0, resource);
+    free_resource(resource);
     return S_OK;
 }
 
@@ -230,7 +251,7 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
             status = result;
         /* On terminal teardown, backing still owned by the kernel must stay pinned. */
         device->resources = resource->next;
-        HeapFree(GetProcessHeap(), 0, resource);
+        free_resource(resource);
     }
 
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -266,6 +287,40 @@ static BOOL plain_surface_flags(D3DDDI_RESOURCEFLAGS flags)
 }
 #endif
 
+static UINT mip_extent(UINT extent, UINT level)
+{
+    return extent >> level ? extent >> level : 1;
+}
+
+static UINT row_pitch(UINT width)
+{
+    return (width * 4u + OSVGPU_UMD_ROW_ALIGNMENT - 1u) & ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
+}
+
+/* One surface, or (as a HAL) the whole chain of a mipmapped 2D texture. */
+static BOOL supported_surface_count(const D3DDDIARG_CREATERESOURCE *args)
+{
+    if (args->SurfCount == 1)
+        return args->MipLevels <= 1;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (!args->SurfCount || args->MipLevels != args->SurfCount ||
+        args->SurfCount > OSVGPU_D3D9_MAX_LEVELS || !args->Flags.Texture ||
+        args->Flags.RenderTarget || args->Flags.Volume ||
+        args->Flags.VertexBuffer || args->Flags.IndexBuffer)
+        return FALSE;
+    /* Each level halves the one above it, and nothing follows 1x1. */
+    const D3DDDI_SURFACEINFO *top = args->pSurfList;
+    for (UINT i = 1; i < args->SurfCount; ++i)
+        if (args->pSurfList[i].Width != mip_extent(top->Width, i) ||
+            args->pSurfList[i].Height != mip_extent(top->Height, i) ||
+            (args->pSurfList[i - 1].Width == 1 && args->pSurfList[i - 1].Height == 1))
+            return FALSE;
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
 static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATERESOURCE *args)
 {
     const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
@@ -298,12 +353,15 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
         surface->Height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)
         return E_INVALIDARG;
 
-    const UINT pitch = (surface->Width * 4u + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
-        ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
-    const UINT bytes = (pitch * surface->Height + OSVGPU_PAGE_BYTES - 1u) &
-        ~(OSVGPU_PAGE_BYTES - 1u);
-    if (bytes > OSVGPU_RESOURCE_MAX_BYTES)
+    const UINT pitch = row_pitch(surface->Width);
+    const UINT levels = args->SurfCount;
+    UINT64 used = (UINT64)pitch * surface->Height;
+    for (UINT i = 1; i < levels; ++i)
+        used += (UINT64)row_pitch(mip_extent(surface->Width, i)) *
+            mip_extent(surface->Height, i);
+    if (used > OSVGPU_RESOURCE_MAX_BYTES - OSVGPU_PAGE_BYTES)
         return E_OUTOFMEMORY;
+    const UINT bytes = ((UINT)used + OSVGPU_PAGE_BYTES - 1u) & ~(OSVGPU_PAGE_BYTES - 1u);
 
     osvgpu_d3d9_resource *resource = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*resource));
     if (!resource)
@@ -312,6 +370,15 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     if (!resource->backing) {
         HeapFree(GetProcessHeap(), 0, resource);
         return E_OUTOFMEMORY;
+    }
+    if (levels > 1) {
+        resource->mips = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                   (levels - 1) * sizeof(*resource));
+        if (!resource->mips) {
+            VirtualFree(resource->backing, 0, MEM_RELEASE);
+            free_resource(resource);
+            return E_OUTOFMEMORY;
+        }
     }
     resource->runtime_resource = args->hResource;
     osvgpu_umd_resource_desc desc = {
@@ -343,7 +410,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     HRESULT status = device->allocate(device->runtime_device, &allocate);
     if (FAILED(status)) {
         VirtualFree(resource->backing, 0, MEM_RELEASE);
-        HeapFree(GetProcessHeap(), 0, resource);
+        free_resource(resource);
         return status;
     }
     if (!info.hAllocation) {
@@ -352,7 +419,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
          * fails, keep the pages committed for the kernel's remaining access.
          */
         release_backing(device, resource);
-        HeapFree(GetProcessHeap(), 0, resource);
+        free_resource(resource);
         return E_FAIL;
     }
 
@@ -360,7 +427,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     status = make_allocation_resident(device, info.hAllocation);
     if (FAILED(status)) {
         release_backing(device, resource);
-        HeapFree(GetProcessHeap(), 0, resource);
+        free_resource(resource);
         return status;
     }
 #endif
@@ -374,6 +441,19 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     resource->format = args->Format;
     resource->video = plain && !args->Flags.NotLockable;
     resource->wddm_format = desc.format;
+    resource->levels = levels;
+    for (UINT i = 1, offset = resource->slice_pitch; i < levels; ++i) {
+        osvgpu_d3d9_resource *level = &resource->mips[i - 1];
+        *level = (osvgpu_d3d9_resource){
+            .allocation = resource->allocation, .offset = offset,
+            .width = mip_extent(desc.width, i), .height = mip_extent(desc.height, i),
+            .depth = 1, .bytes_per_element = 4, .format = args->Format,
+            .wddm_format = desc.format,
+        };
+        level->pitch = row_pitch(level->width);
+        level->slice_pitch = level->pitch * level->height;
+        offset += level->slice_pitch;
+    }
     resource->next = device->resources;
     device->resources = resource;
     args->hResource = resource;
@@ -396,8 +476,8 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
     if (device == NULL || args == NULL || args->hResource == NULL ||
         args->pSurfList == NULL || args->Flags.CaptureBuffer)
         return E_INVALIDARG;
-    if (args->SurfCount != 1 ||
-        args->MipLevels > 1 || args->MultisampleType != D3DDDIMULTISAMPLE_NONE ||
+    if (!supported_surface_count(args) ||
+        args->MultisampleType != D3DDDIMULTISAMPLE_NONE ||
         args->MultisampleQuality ||
         (args->Rotation && args->Rotation != D3DDDI_ROTATION_IDENTITY))
         return D3DERR_NOTAVAILABLE;
@@ -450,6 +530,15 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
         (UINT_PTR)surface->pSysMem > UINTPTR_MAX - (UINT64)slice * depth)
         return E_INVALIDARG;
 
+    for (UINT i = 1; i < args->SurfCount; ++i) {
+        const D3DDDI_SURFACEINFO *level = &surface[i];
+        if (!level->pSysMem || (UINT64)level->Width * element > level->SysMemPitch ||
+            level->Height > UINT_MAX / level->SysMemPitch ||
+            (UINT_PTR)level->pSysMem >
+                UINTPTR_MAX - (UINT64)level->SysMemPitch * level->Height)
+            return E_INVALIDARG;
+    }
+
     osvgpu_d3d9_resource *resource = HeapAlloc(GetProcessHeap(), 0, sizeof(*resource));
     if (resource == NULL)
         return E_OUTOFMEMORY;
@@ -458,7 +547,24 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
         .width = surface->Width, .height = height, .depth = depth,
         .pitch = pitch, .slice_pitch = slice, .bytes_per_element = element,
         .format = args->Format, .buffer = buffer, .volume = volume,
+        .levels = args->SurfCount,
     };
+    if (args->SurfCount > 1) {
+        resource->mips = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                   (args->SurfCount - 1) * sizeof(*resource));
+        if (!resource->mips) {
+            free_resource(resource);
+            return E_OUTOFMEMORY;
+        }
+        for (UINT i = 1; i < args->SurfCount; ++i)
+            resource->mips[i - 1] = (osvgpu_d3d9_resource){
+                .pixels = (BYTE *)surface[i].pSysMem,
+                .width = surface[i].Width, .height = surface[i].Height, .depth = 1,
+                .pitch = surface[i].SysMemPitch,
+                .slice_pitch = surface[i].SysMemPitch * surface[i].Height,
+                .bytes_per_element = element, .format = args->Format,
+            };
+    }
     device->resources = resource;
     args->hResource = resource;
     return S_OK;
@@ -541,7 +647,7 @@ static HRESULT map_surface(osvgpu_d3d9_device *device, const osvgpu_d3d9_resourc
         status = device->unlock_allocation(device->runtime_device, &unlock);
         return FAILED(status) ? status : E_FAIL;
     }
-    *base = lock.pData;
+    *base = (BYTE *)lock.pData + resource->offset;
     return S_OK;
 }
 
@@ -562,9 +668,10 @@ static BYTE *byte_at(BYTE *base, const osvgpu_d3d9_resource *resource, UINT x, U
 
 static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
 {
-    if (args == NULL || args->SubResourceIndex)
+    if (args == NULL)
         return E_INVALIDARG;
-    osvgpu_d3d9_resource *resource = find_resource(device, args->hResource);
+    osvgpu_d3d9_resource *resource = level_of(find_resource(device, args->hResource),
+                                              args->SubResourceIndex);
     const D3DDDI_LOCKFLAGS supported = {
         .ReadOnly = 1, .WriteOnly = 1, .RangeValid = 1, .AreaValid = 1,
         .BoxValid = 1, .NotifyOnly = 1, .DoNotWait = 1,
@@ -613,9 +720,10 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
 
 static HRESULT APIENTRY unlock_resource(HANDLE device, const D3DDDIARG_UNLOCK *args)
 {
-    if (args == NULL || args->SubResourceIndex || args->Flags.Reserved)
+    if (args == NULL || args->Flags.Reserved)
         return E_INVALIDARG;
-    osvgpu_d3d9_resource *resource = find_resource(device, args->hResource);
+    osvgpu_d3d9_resource *resource = level_of(find_resource(device, args->hResource),
+                                              args->SubResourceIndex);
     if (resource == NULL || !resource->locked)
         return E_INVALIDARG;
     resource->locked = FALSE;
@@ -652,15 +760,21 @@ static BOOL copy_source(const osvgpu_d3d9_resource *src, const osvgpu_d3d9_resou
 #endif
 }
 
+/* One surface, or two levels of one video allocation. */
+static BOOL same_mapping(const osvgpu_d3d9_resource *src, const osvgpu_d3d9_resource *dst)
+{
+    return src == dst || (src->allocation && src->allocation == dst->allocation);
+}
+
 /* Maps both surfaces of a copy; one allocation is locked once. */
 static HRESULT map_pair(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *src,
                         const osvgpu_d3d9_resource *dst, BYTE **src_base, BYTE **dst_base)
 {
-    HRESULT status = map_surface(device, src, src == dst, src_base);
+    HRESULT status = map_surface(device, src, same_mapping(src, dst), src_base);
     if (FAILED(status))
         return status;
-    if (src == dst) {
-        *dst_base = *src_base;
+    if (same_mapping(src, dst)) {
+        *dst_base = *src_base - src->offset + dst->offset;
         return S_OK;
     }
     status = map_surface(device, dst, TRUE, dst_base);
@@ -673,7 +787,7 @@ static HRESULT unmap_pair(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource
                           const osvgpu_d3d9_resource *dst)
 {
     HRESULT status = unmap_surface(device, src);
-    if (src != dst) {
+    if (!same_mapping(src, dst)) {
         const HRESULT other = unmap_surface(device, dst);
         if (SUCCEEDED(status))
             status = other;
@@ -681,11 +795,10 @@ static HRESULT unmap_pair(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource
     return status;
 }
 
-static HRESULT copy_box(HANDLE device, HANDLE dst_handle, HANDLE src_handle,
+static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *dst,
+                        const osvgpu_d3d9_resource *src,
                         UINT x, UINT y, UINT z, const D3DDDIBOX *box, BOOL volume)
 {
-    const osvgpu_d3d9_resource *dst = find_resource(device, dst_handle);
-    const osvgpu_d3d9_resource *src = find_resource(device, src_handle);
     const UINT width = box->Right - box->Left;
     const UINT height = box->Bottom - box->Top;
     const UINT depth = box->Back - box->Front;
@@ -738,7 +851,7 @@ static HRESULT copy_box(HANDLE device, HANDLE dst_handle, HANDLE src_handle,
 
 static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
 {
-    if (!args || args->SrcSubResourceIndex || args->DstSubResourceIndex)
+    if (!args)
         return E_INVALIDARG;
     const D3DDDIBOX box = rect_box(&args->SrcRect);
     const D3DDDIBOX dst = rect_box(&args->DstRect);
@@ -767,12 +880,13 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         return E_INVALIDARG;
     const UINT src_width = box.Right - box.Left, src_height = box.Bottom - box.Top;
     const UINT dst_width = dst.Right - dst.Left, dst_height = dst.Bottom - dst.Top;
+    const osvgpu_d3d9_resource *src = level_of(find_resource(device, args->hSrcResource),
+                                               args->SrcSubResourceIndex);
+    osvgpu_d3d9_resource *target = level_of(find_resource(device, args->hDstResource),
+                                            args->DstSubResourceIndex);
     if (src_width == dst_width && src_height == dst_height)
-        return copy_box(device, args->hDstResource, args->hSrcResource,
-                        dst.Left, dst.Top, 0, &box, FALSE);
+        return copy_box(device, target, src, dst.Left, dst.Top, 0, &box, FALSE);
 
-    const osvgpu_d3d9_resource *src = find_resource(device, args->hSrcResource);
-    osvgpu_d3d9_resource *target = find_resource(device, args->hDstResource);
     if (!src || !target || src->locked || target->locked ||
         src->buffer || target->buffer || src->volume || target->volume ||
         src->format != target->format || !box_fits(src, &box) || !box_fits(target, &dst))
@@ -816,9 +930,36 @@ static HRESULT APIENTRY tex_blt1(HANDLE device, const D3DDDIARG_TEXBLT1 *args)
         return E_INVALIDARG;
     if (!supported_copy_flags(args->CopyFlags))
         return D3DERR_NOTAVAILABLE;
+    osvgpu_d3d9_resource *dst = find_resource(device, args->hDstResource);
+    osvgpu_d3d9_resource *src = find_resource(device, args->hSrcResource);
     const D3DDDIBOX box = rect_box(&args->SrcRect);
-    return copy_box(device, args->hDstResource, args->hSrcResource,
-                    args->DstPoint.x, args->DstPoint.y, 0, &box, FALSE);
+    if (!dst || !src || (dst->levels <= 1 && src->levels <= 1))
+        return copy_box(device, dst, src, args->DstPoint.x, args->DstPoint.y, 0, &box, FALSE);
+    /* The rectangle is level 0's; each lower level covers the same area at half
+     * the size, rounded outwards. Chains that start at different sizes, and a
+     * destination with more levels than the source, are not handled. */
+    if (dst->width != src->width || dst->height != src->height || dst->levels > src->levels)
+        return D3DERR_NOTAVAILABLE;
+    if (!box_fits(src, &box) || args->DstPoint.x < 0 || args->DstPoint.y < 0)
+        return E_INVALIDARG;
+    HRESULT status = S_OK;
+    for (UINT i = 0; i < (dst->levels ? dst->levels : 1) && SUCCEEDED(status); ++i) {
+        osvgpu_d3d9_resource *to = level_of(dst, i);
+        const osvgpu_d3d9_resource *from = level_of(src, i);
+        const UINT x = (UINT)args->DstPoint.x >> i, y = (UINT)args->DstPoint.y >> i;
+        D3DDDIBOX part = {
+            .Left = box.Left >> i, .Top = box.Top >> i,
+            .Right = (box.Right + (1u << i) - 1u) >> i,
+            .Bottom = (box.Bottom + (1u << i) - 1u) >> i,
+            .Front = 0, .Back = 1,
+        };
+        if (x < to->width && part.Right - part.Left > to->width - x)
+            part.Right = part.Left + (to->width - x);
+        if (y < to->height && part.Bottom - part.Top > to->height - y)
+            part.Bottom = part.Top + (to->height - y);
+        status = copy_box(device, to, from, x, y, 0, &part, FALSE);
+    }
+    return status;
 }
 
 static HRESULT APIENTRY vol_blt1(HANDLE device, const D3DDDIARG_VOLUMEBLT1 *args)
@@ -827,7 +968,8 @@ static HRESULT APIENTRY vol_blt1(HANDLE device, const D3DDDIARG_VOLUMEBLT1 *args
         return E_INVALIDARG;
     if (!supported_copy_flags(args->CopyFlags))
         return D3DERR_NOTAVAILABLE;
-    return copy_box(device, args->hDstResource, args->hSrcResource,
+    return copy_box(device, find_resource(device, args->hDstResource),
+                    find_resource(device, args->hSrcResource),
                     args->DstX, args->DstY, args->DstZ, &args->SrcBox, TRUE);
 }
 

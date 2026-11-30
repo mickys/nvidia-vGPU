@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // D3D9 surface operations that need no draws, on video-memory offscreen plain
-// surfaces and one-level textures: UpdateSurface, UpdateTexture, StretchRect,
+// surfaces and 2D textures with and without mips: UpdateSurface, UpdateTexture, StretchRect,
 // ColorFill, LockRect for reading and writing, and GetRenderTargetData. Every
 // step compares every pixel.
 //
@@ -46,24 +46,24 @@ static void paint(image &pixels, const RECT &rect, DWORD colour)
 }
 
 static void compare(const char *what, IDirect3DSurface9 *surface, const image &expected,
-                    DWORD mask)
+                    DWORD mask, UINT size = extent)
 {
     D3DLOCKED_RECT lock = {};
     if (!call("  LockRect(read)", surface->LockRect(&lock, nullptr, D3DLOCK_READONLY))) return;
     unsigned wrong = 0;
-    for (UINT y = 0; y < extent; ++y) {
+    for (UINT y = 0; y < size; ++y) {
         const DWORD *row = reinterpret_cast<const DWORD *>(
             static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
-        for (UINT x = 0; x < extent; ++x)
-            if ((row[x] & mask) != (expected[y * extent + x] & mask)) {
+        for (UINT x = 0; x < size; ++x)
+            if ((row[x] & mask) != (expected[y * size + x] & mask)) {
                 if (!wrong)
                     printf("  first wrong x=%u y=%u got=%08lx want=%08lx\n", x, y, row[x],
-                           expected[y * extent + x]);
+                           expected[y * size + x]);
                 ++wrong;
             }
     }
     call("  UnlockRect", surface->UnlockRect());
-    printf("check %s wrong=%u of %u\n", what, wrong, extent * extent);
+    printf("check %s wrong=%u of %u\n", what, wrong, size * size);
     if (wrong) ++failures;
 }
 
@@ -189,6 +189,120 @@ static void run_texture(IDirect3DDevice9 *device, D3DFORMAT format, const char *
     system->Release();
 }
 
+static const UINT levels = 7; // 64x64 down to 1x1
+
+// Every level differs from the others, and `salt` from one write to the next.
+static image level_pattern(UINT level, UINT salt)
+{
+    const UINT size = extent >> level;
+    image pixels(size * size);
+    for (UINT y = 0; y < size; ++y)
+        for (UINT x = 0; x < size; ++x)
+            pixels[y * size + x] = (((x + 2u * y + level * 29u + salt) & 255u) << 24) |
+                (((x * 4u + level * 37u) & 255u) << 16) | (((y * 4u + salt) & 255u) << 8) |
+                (((x ^ y) * 3u + level * 11u + 1u) & 255u);
+    return pixels;
+}
+
+static void write_rows(const D3DLOCKED_RECT &lock, const image &pixels, UINT size)
+{
+    for (UINT y = 0; y < size; ++y)
+        memcpy(static_cast<BYTE *>(lock.pBits) + y * lock.Pitch, &pixels[y * size], size * 4);
+}
+
+// Reads one level of a video texture back through a render target of its size.
+static void read_level(IDirect3DDevice9 *device, IDirect3DTexture9 *video, UINT level,
+                       D3DFORMAT format, const char *what, const image &expected, DWORD mask)
+{
+    const UINT size = extent >> level;
+    IDirect3DSurface9 *surface = nullptr, *target = nullptr, *readback = nullptr;
+    char label[64];
+    snprintf(label, sizeof(label), "%s level %u", what, level);
+    if (call("GetSurfaceLevel", video->GetSurfaceLevel(level, &surface)) &&
+        call("CreateRenderTarget", device->CreateRenderTarget(size, size, format,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr)) &&
+        call("CreateOffscreenPlainSurface(system)", device->CreateOffscreenPlainSurface(
+            size, size, format, D3DPOOL_SYSTEMMEM, &readback, nullptr)) &&
+        call("StretchRect(level -> render target)",
+            device->StretchRect(surface, nullptr, target, nullptr, D3DTEXF_NONE)) &&
+        call("GetRenderTargetData", device->GetRenderTargetData(target, readback)))
+        compare(label, readback, expected, mask, size);
+    if (readback) readback->Release();
+    if (target) target->Release();
+    if (surface) surface->Release();
+}
+
+// A full mip chain in video memory: UpdateTexture fills every level, a second
+// UpdateTexture copies only the dirty area of each, and UpdateSurface writes one
+// level. Nothing is sampled.
+static void run_mips(IDirect3DDevice9 *device, D3DFORMAT format, const char *name)
+{
+    const DWORD mask = format == D3DFMT_X8R8G8B8 ? 0x00ffffffu : 0xffffffffu;
+    printf("=== mips %s\n", name);
+    IDirect3DTexture9 *system = nullptr, *video = nullptr;
+    if (!call("CreateTexture(system, all levels)", device->CreateTexture(extent, extent, 0, 0,
+            format, D3DPOOL_SYSTEMMEM, &system, nullptr)) ||
+        !call("CreateTexture(default, all levels)", device->CreateTexture(extent, extent, 0, 0,
+            format, D3DPOOL_DEFAULT, &video, nullptr)))
+        return;
+    printf("level counts system=%lu default=%lu\n", system->GetLevelCount(),
+           video->GetLevelCount());
+    if (system->GetLevelCount() != levels || video->GetLevelCount() != levels) {
+        ++failures;
+        return;
+    }
+    std::vector<image> expected;
+    D3DLOCKED_RECT lock = {};
+    for (UINT i = 0; i < levels; ++i) {
+        expected.push_back(level_pattern(i, 0));
+        if (!call("LockRect(system level)", system->LockRect(i, &lock, nullptr, 0))) return;
+        write_rows(lock, expected[i], extent >> i);
+        call("UnlockRect(system level)", system->UnlockRect(i));
+    }
+    if (!call("UpdateTexture", device->UpdateTexture(system, video))) return;
+    for (UINT i = 0; i < levels; ++i)
+        read_level(device, video, i, format, "full UpdateTexture", expected[i], mask);
+
+    // New contents everywhere without marking anything dirty, then one dirty
+    // area. Its edges stay whole numbers down to level 3.
+    for (UINT i = 0; i < levels; ++i) {
+        if (!call("LockRect(system level, no dirty update)",
+                system->LockRect(i, &lock, nullptr, D3DLOCK_NO_DIRTY_UPDATE))) return;
+        write_rows(lock, level_pattern(i, 101), extent >> i);
+        call("UnlockRect(system level)", system->UnlockRect(i));
+    }
+    const RECT dirty = {8, 16, 32, 40};
+    call("AddDirtyRect", system->AddDirtyRect(&dirty));
+    if (!call("UpdateTexture(dirty area)", device->UpdateTexture(system, video))) return;
+    for (UINT i = 0; i < 4; ++i) {
+        const UINT size = extent >> i;
+        const image next = level_pattern(i, 101);
+        for (LONG y = dirty.top >> i; y < dirty.bottom >> i; ++y)
+            for (LONG x = dirty.left >> i; x < dirty.right >> i; ++x)
+                expected[i][y * size + x] = next[y * size + x];
+        read_level(device, video, i, format, "dirty UpdateTexture", expected[i], mask);
+    }
+
+    IDirect3DSurface9 *source = nullptr, *level = nullptr;
+    if (call("CreateOffscreenPlainSurface(system, 16x16)", device->CreateOffscreenPlainSurface(
+            extent >> 2, extent >> 2, format, D3DPOOL_SYSTEMMEM, &source, nullptr)) &&
+        call("LockRect(source)", source->LockRect(&lock, nullptr, 0))) {
+        expected[2] = level_pattern(2, 202);
+        write_rows(lock, expected[2], extent >> 2);
+        call("UnlockRect(source)", source->UnlockRect());
+        if (call("GetSurfaceLevel", video->GetSurfaceLevel(2, &level)) &&
+            call("UpdateSurface(level 2)",
+                device->UpdateSurface(source, nullptr, level, nullptr))) {
+            read_level(device, video, 2, format, "UpdateSurface", expected[2], mask);
+            read_level(device, video, 1, format, "neighbour of UpdateSurface", expected[1], mask);
+        }
+    }
+    if (level) level->Release();
+    if (source) source->Release();
+    video->Release();
+    system->Release();
+}
+
 int main(int argc, char **argv)
 {
     const bool reference = argc == 2 && !strcmp(argv[1], "--warp-reference");
@@ -227,6 +341,8 @@ int main(int argc, char **argv)
     run(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     run_texture(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
     run_texture(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+    run_mips(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+    run_mips(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     d3d->Release();
