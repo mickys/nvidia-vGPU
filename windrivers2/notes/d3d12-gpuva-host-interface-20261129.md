@@ -252,6 +252,87 @@ open. No aperture entry was seen in the first update.
 6203. From that I infer the followed process is not `dwm.exe`; the destroy
 path's process match has not been seen to work natively.
 
+### Where a fixed reservation can start (card #150, 2026-11-30)
+
+Slot c01, base b0004, three signed trials with `OSVGPU_INTERNAL_GPUMMU=1`,
+2026.11.30.6107 to 6109, each from `a3543d56` (which has card #100) plus
+throwaway probe code that is not in the tree. One boot each. In each, the
+session processes ran (`explorer`, `dwm`, a logged-on user) and the device
+showed code 0, **but the console was black**: the `virsh screenshot` taken
+shortly after that check is entirely zero in all three, where the same slot
+without GPU-MMU shows the desktop. The cause was not determined, and it is not
+shown that GPU-MMU causes it. No bugcheck and no host Xid. These are probe
+runs: they are not the native pass of #99 or #100.
+
+In all three the layer got no further than before: `GpuVaSpaceStatusTrace` 0,
+`GpuVaMapCountTrace` 0, `GpuVaStatusTrace` `0xc0000001`, function `0x34`
+refused with `0x1a`. **Nothing was mapped.** The probe's own map step did not
+run either, as both reservations that led to it were refused.
+
+**Reservations, function 52 with a fixed address** (trial 6107, made right after
+the first per-process space; `0x1a` is the host's refusal; accepted ones came
+back at the address asked for, and a free was sent for each, whose result was not
+recorded). The table is 6107's; 6108 and 6109 ran the same probe and gave the
+same 14 values.
+
+| VA space | bytes | address | start aligned to | answer |
+| --- | --- | --- | --- | --- |
+| as the layer makes it | 64 KiB | `0x700010000` | 64 KiB | refused `0x1a` |
+| | 64 KiB | `0x700020000` | 128 KiB | refused `0x1a` |
+| | 64 KiB | `0x700040000` | **256 KiB** | **accepted** |
+| | 64 KiB | `0x700080000` | 512 KiB | accepted |
+| | 2 MiB | `0` | (zero) | refused `0x1a` |
+| `big_page_size` 64 KiB (space accepted) | 64 KiB | `0x700010000` | 64 KiB | refused |
+| | `0x1F0000` | `0x10000` | 64 KiB | refused |
+| `big_page_size` 128 KiB (space accepted) | 64 KiB | `0x700010000` | 64 KiB | refused |
+| | 64 KiB | `0x700020000` | 128 KiB | refused |
+
+**In the space as the layer makes it,** a start aligned to 128 KiB or less was
+refused and one aligned to 256 KiB or more accepted (the starts accepted above,
+and #148's, all at `0x100000` or higher). Address 0 was refused; it was tried
+with 2 MiB only. **The other two spaces do not show whether a big page size
+moves the boundary:** the 64 KiB one was given only 64 KiB-aligned starts
+(`0x700010000`, and `0x1F0000` bytes at `0x10000`), the 128 KiB one only 64 and
+128 KiB-aligned starts, and neither a 256 KiB-aligned start or address 0. All
+that is shown is that those starts are refused there too. NVIDIA's SDK header
+says address 0 of a VA space is reserved for the null pointer (`nvos.h`,
+`NV_VASPACE_ALLOCATION_PARAMETERS`, `vaBase`, in the open 610.57.04 tree). Why
+the host wants the alignment was not found. The reservation attribute already
+asks for 4 KiB pages. Nothing below `0x100000` has been accepted yet: `0x40000`
+and `0x80000` were not tried.
+
+**So in the layer's space no reservation tried can contain `0x10000`,** where
+VidMm's first mapping was in every run: one starting there is refused (#148, and
+the alignment above), and so was one of 2 MiB at 0. `OSVGPU_GPUVA_FLOOR`'s
+comment that the host takes no reservation at 0 was seen for that size.
+Starting the first region's reservation higher would leave VidMm's low pages
+unmapped; that is not a fix.
+
+**Keeping VidMm out of the low range:** `DxgkCbReserveGpuVirtualAddressRange`,
+called in `DxgkDdiCreateProcess` (the only time it is allowed). With
+`Alignment` 0 it returns `STATUS_INVALID_PARAMETER` (6108, whose probe source
+was not kept). With a valid alignment all four forms tried succeed (6109), each
+in its own process:
+
+| `BaseAddress` | size and alignment | start returned |
+| --- | --- | --- |
+| 0 | 2 MiB | `0x200000` |
+| 0 | 1 GiB | `0x40000000` |
+| 1 GiB | 1 GiB | `0x40000000` |
+| 2 MiB | 2 MiB | `0x200000` |
+
+None starts below 2 MiB, also when `BaseAddress` is 0, so **in the forms tried
+the callback does not take the range that holds `0x10000` away from VidMm.** (The documentation says
+the first root entry is left invalid by VidMm and that reservations start after
+it; the mappings seen here are below that.) The first-mapping trace is not per
+process, so these runs do not show where VidMm maps inside a process that holds
+such a reservation.
+
+Nothing in the tree changes. What is left, none of it tried, is on card #182: a
+mapping through an `NV01_MEMORY_VIRTUAL` object over the process's space, the
+two low addresses, the other two spaces with aligned starts and address 0, a
+smaller reservation at 0, other VA space parameters, and the black console.
+
 ### Assumptions the native check has to settle
 
 1. An aperture entry's `PageAddress` is the page's number counted from the start
