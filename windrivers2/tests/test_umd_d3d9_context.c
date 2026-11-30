@@ -379,6 +379,114 @@ static int check_readback(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     return 0;
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+static unsigned video_locks, video_unlocks, video_write_locks;
+
+static HRESULT APIENTRY lock_video(HANDLE device, D3DDDICB_LOCK *args)
+{
+    ++video_locks;
+    video_write_locks += !args->Flags.ReadOnly;
+    if (device != &runtime_device || args->hAllocation != 2 || !args->Flags.LockEntire)
+        return E_UNEXPECTED;
+    args->pData = (void *)target_backing;
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_video(HANDLE device, const D3DDDICB_UNLOCK *args)
+{
+    ++video_unlocks;
+    return device == &runtime_device && args->NumAllocations == 1 && args->phAllocations &&
+        args->phAllocations[0] == 2 ? S_OK : E_UNEXPECTED;
+}
+
+/* An offscreen plain surface in video memory: Lock, UpdateSurface into it,
+ * a copy inside it, and a copy back to system memory. */
+static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
+    D3DDDIARG_CREATEDEVICE *args, D3DDDI_DEVICECALLBACKS *callbacks, D3DDDI_DEVICEFUNCS *funcs)
+{
+    callbacks->pfnLockCb = lock_video;
+    callbacks->pfnUnlockCb = unlock_video;
+    args->hDevice = &runtime_device;
+    alpha_mode = TRUE;
+    CHECK(adapter->pfnCreateDevice(adapter_handle, args) == S_OK);
+    const D3DDDI_SURFACEINFO video_surface = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE video = {
+        .hResource = &runtime_target, .Pool = D3DDDIPOOL_VIDEOMEMORY,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &video_surface, .SurfCount = 1,
+    };
+    video.Format = D3DDDIFMT_R5G6B5;
+    CHECK(create_resource(funcs, args->hDevice, &video) == D3DERR_NOTAVAILABLE);
+    video.Format = D3DDDIFMT_A8R8G8B8;
+    CHECK(create_resource(funcs, args->hDevice, &video) == S_OK);
+    static UINT source[9][65], result[9][65];
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65; ++x) {
+            source[y][x] = 0x40000000u | (y << 8) | x;
+            result[y][x] = 0xa5a5a5a5u;
+        }
+    D3DDDI_SURFACEINFO from = {.Width = 65, .Height = 9, .pSysMem = source, .SysMemPitch = 260};
+    D3DDDI_SURFACEINFO to = {.Width = 65, .Height = 9, .pSysMem = result, .SysMemPitch = 260};
+    D3DDDIARG_CREATERESOURCE cpu = {.hResource = &from, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &from, .SurfCount = 1};
+    CHECK(create_resource(funcs, args->hDevice, &cpu) == S_OK);
+    const HANDLE from_handle = cpu.hResource;
+    cpu.hResource = &to;
+    cpu.pSurfList = &to;
+    CHECK(create_resource(funcs, args->hDevice, &cpu) == S_OK);
+    const HANDLE to_handle = cpu.hResource;
+
+    /* A write lock of part of the video surface goes through LockCb. */
+    D3DDDIARG_LOCK lock = {.hResource = video.hResource, .Area = {3, 2, 8, 5},
+        .Flags = {.AreaValid = 1}};
+    D3DDDIARG_UNLOCK unlock = {.hResource = video.hResource};
+    CHECK(funcs->pfnLock(args->hDevice, &lock) == S_OK && video_locks == 1 &&
+        video_write_locks == 1 && lock.Pitch == 512 &&
+        (const BYTE *)lock.pSurfData == (const BYTE *)target_backing + 2 * 512 + 3 * 4);
+    CHECK(funcs->pfnLock(args->hDevice, &lock) == E_INVALIDARG && video_locks == 1);
+    CHECK(funcs->pfnUnlock(args->hDevice, &unlock) == S_OK && video_unlocks == 1);
+
+    /* UpdateSurface: system memory into video memory. */
+    D3DDDIARG_BLT blt = {.hSrcResource = from_handle, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 2 && video_unlocks == 2);
+    for (UINT y = 0; y < 9; ++y)
+        CHECK(!memcmp((const BYTE *)target_backing + y * 512, source[y], 260));
+
+    /* StretchRect inside one allocation, with a point filter: one lock. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 4, 2}, .DstRect = {10, 5, 14, 7}, .Flags = {.Point = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 3 && video_unlocks == 3 &&
+        video_write_locks == 3);
+
+    /* And back, through a read-only lock. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
+        .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 4 &&
+        video_write_locks == 3);
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65; ++x) {
+            const BOOL copied = x >= 10 && x < 14 && y >= 5 && y < 7;
+            CHECK(result[y][x] == (copied ? source[y - 5][x - 10] : source[y][x]));
+        }
+
+    /* A scaled copy of a video surface and other filter flags stay refused. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
+        .SrcRect = {0, 0, 4, 2}, .DstRect = {0, 0, 8, 4}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == D3DERR_NOTAVAILABLE && video_locks == 4);
+    D3DDDIARG_COLORFILL fill = {.hResource = video.hResource, .DstRect = {1, 2, 5, 6},
+        .Color = 0x7bde2468u};
+    const unsigned before = renders;
+    CHECK(funcs->pfnColorFill(args->hDevice, &fill) == S_OK && renders == before + 1);
+    CHECK(((const UINT *)((const BYTE *)target_backing + 2 * 512))[1] == 0x7bde2468u);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, from_handle) == S_OK);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, to_handle) == S_OK);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
+    alpha_mode = FALSE;
+    return 0;
+}
+#endif
+
 static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, HANDLE cpu_resource)
 {
     const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
@@ -476,11 +584,13 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
     D3DDDIARG_LOCK lock = {.hResource = target.hResource};
     CHECK(funcs->pfnLock(device, &lock) == D3DERR_NOTAVAILABLE && !lock.pSurfData);
+#if !OSVGPU_INTERNAL_D3D9_HAL /* The HAL copies between video surfaces. */
     D3DDDIARG_BLT blt = {
         .hSrcResource = target.hResource, .hDstResource = target.hResource,
         .SrcRect = {0, 0, 1, 1}, .DstRect = {0, 0, 1, 1},
     };
     CHECK(funcs->pfnBlt(device, &blt) == D3DERR_NOTAVAILABLE);
+#endif
     deallocate_status = E_ACCESSDENIED;
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_ACCESSDENIED);
     CHECK(deallocations == 2 && synchronous_deallocations == 1 && backing_committed());
@@ -1131,6 +1241,7 @@ int main(void)
     CHECK(check_destroy_after_submission(&adapter_funcs, adapter.hAdapter, &args, &callbacks,
                                          &funcs) == 0);
 #if OSVGPU_INTERNAL_D3D9_HAL
+    CHECK(check_video_surface(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_hal_device(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(queue_creates && queue_destroys);
 #endif

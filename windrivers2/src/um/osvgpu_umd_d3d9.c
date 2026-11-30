@@ -23,7 +23,12 @@ static const FORMATOP osvgpu_d3d9_formats[] = {
 #else
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif
+#if OSVGPU_INTERNAL_D3D9_HAL
+    {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
+        FORMATOP_OFFSCREENPLAIN},
+#else
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
+#endif
 };
 static const UINT osvgpu_d3d9_format_count =
     sizeof(osvgpu_d3d9_formats) / sizeof(osvgpu_d3d9_formats[0]);

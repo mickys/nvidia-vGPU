@@ -25,6 +25,7 @@ typedef struct osvgpu_d3d9_resource {
     UINT pitch, slice_pitch, bytes_per_element;
     D3DDDIFORMAT format;
     BOOL buffer, volume, locked;
+    BOOL video; /* A lockable video-memory surface: the CPU reaches it by LockCb. */
     BOOL submitted; /* A submission has named the allocation. */
 } osvgpu_d3d9_resource;
 
@@ -211,9 +212,16 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     video_pool = video_pool || args->Pool == D3DDDIPOOL_LOCALVIDMEM;
     flags.DiscardRenderTarget = 0;
 #endif
+    BOOL plain = FALSE;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* An offscreen plain surface in the default pool: the same linear
+     * allocation without the render-target use, and lockable. */
+    plain = !flags.RenderTarget;
+#endif
     if (!video_pool || (args->Format != D3DDDIFMT_X8R8G8B8 &&
         args->Format != D3DDDIFMT_A8R8G8B8) ||
-        flags.Value != supported.Value || !device->allocate || !device->deallocate)
+        (plain ? flags.Value != 0 : flags.Value != supported.Value) ||
+        !device->allocate || !device->deallocate)
         return D3DERR_NOTAVAILABLE;
     if (surface->pSysMem || surface->Depth > 1 || !surface->Width || !surface->Height ||
         surface->Width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
@@ -290,13 +298,14 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     resource->slice_pitch = pitch * surface->Height;
     resource->bytes_per_element = 4;
     resource->format = args->Format;
+    resource->video = plain;
     resource->next = device->resources;
     device->resources = resource;
     args->hResource = resource;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The runtime creates the swap chain's back buffer first and clears it
      * without calling SetRenderTarget. */
-    if (!device->render_target)
+    if (!plain && !device->render_target)
         device->render_target = resource;
 #endif
     return S_OK;
@@ -320,6 +329,11 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
 
     if (args->Flags.RenderTarget)
         return create_render_target(device, args);
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (!args->Flags.Value && (args->Pool == D3DDDIPOOL_VIDEOMEMORY ||
+                               args->Pool == D3DDDIPOOL_LOCALVIDMEM))
+        return create_render_target(device, args);
+#endif
     D3DDDI_RESOURCEFLAGS requested = args->Flags;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The runtime's own buffers for software vertex processing. Hints about
@@ -429,6 +443,48 @@ static D3DDDIBOX rect_box(const RECT *rect)
     };
 }
 
+/* The CPU address of a surface: the application's own memory, or the video
+ * allocation locked through the runtime. The lock waits for submitted work. */
+static HRESULT map_surface(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *resource,
+                           BOOL write, BYTE **base)
+{
+    if (resource->pixels) {
+        *base = resource->pixels;
+        return S_OK;
+    }
+    if (!device->lock_allocation || !device->unlock_allocation)
+        return D3DERR_NOTAVAILABLE;
+    D3DDDICB_LOCK lock = {0};
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.ReadOnly = !write;
+    HRESULT status = device->lock_allocation(device->runtime_device, &lock);
+    if (FAILED(status))
+        return status;
+    if (!lock.pData) {
+        const D3DDDICB_UNLOCK unlock = {1, &lock.hAllocation};
+        status = device->unlock_allocation(device->runtime_device, &unlock);
+        return FAILED(status) ? status : E_FAIL;
+    }
+    *base = lock.pData;
+    return S_OK;
+}
+
+static HRESULT unmap_surface(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *resource)
+{
+    if (resource->pixels)
+        return S_OK;
+    D3DKMT_HANDLE allocation = resource->allocation;
+    const D3DDDICB_UNLOCK unlock = {1, &allocation};
+    return device->unlock_allocation(device->runtime_device, &unlock);
+}
+
+static BYTE *byte_at(BYTE *base, const osvgpu_d3d9_resource *resource, UINT x, UINT y, UINT z)
+{
+    return base + z * resource->slice_pitch + y * resource->pitch +
+        x * resource->bytes_per_element;
+}
+
 static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
 {
     if (args == NULL || args->SubResourceIndex)
@@ -443,22 +499,28 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
         args->Flags.RangeValid + args->Flags.AreaValid + args->Flags.BoxValid > 1)
         return E_INVALIDARG;
 
-    if (!resource->pixels)
+    if (!resource->pixels && !resource->video)
         return D3DERR_NOTAVAILABLE;
-    BYTE *data = resource->pixels;
+    UINT offset_x = 0, offset_y = 0, offset_z = 0;
     if (args->Flags.RangeValid) {
         if (!resource->buffer || !region_fits(args->Range.Offset, args->Range.Size, resource->width))
             return E_INVALIDARG;
-        data += args->Range.Offset;
+        offset_x = args->Range.Offset;
     } else if (args->Flags.AreaValid || args->Flags.BoxValid) {
         const D3DDDIBOX box = args->Flags.AreaValid ? rect_box(&args->Area) : args->Box;
         if (resource->buffer || !!args->Flags.BoxValid != resource->volume ||
             !box_fits(resource, &box))
             return E_INVALIDARG;
-        data = pixel_at(resource, box.Left, box.Top, box.Front);
+        offset_x = box.Left;
+        offset_y = box.Top;
+        offset_z = box.Front;
     }
+    BYTE *base;
+    HRESULT status = map_surface(device, resource, !args->Flags.ReadOnly, &base);
+    if (FAILED(status))
+        return status;
     resource->locked = TRUE;
-    args->pSurfData = data;
+    args->pSurfData = byte_at(base, resource, offset_x, offset_y, offset_z);
     args->Pitch = resource->pitch;
     args->SlicePitch = resource->slice_pitch;
     return S_OK;
@@ -472,7 +534,62 @@ static HRESULT APIENTRY unlock_resource(HANDLE device, const D3DDDIARG_UNLOCK *a
     if (resource == NULL || !resource->locked)
         return E_INVALIDARG;
     resource->locked = FALSE;
-    return S_OK;
+    return unmap_surface(device, resource);
+}
+
+/* Whether the CPU may copy into this destination. Without the HAL switch only
+ * system-memory surfaces are written, and only video targets are read back. */
+static BOOL copy_destination(const osvgpu_d3d9_resource *resource)
+{
+#if OSVGPU_INTERNAL_D3D9_HAL
+    return resource->pixels || resource->allocation;
+#else
+    return resource->pixels && !resource->allocation;
+#endif
+}
+
+static BOOL copy_source(const osvgpu_d3d9_resource *src, const osvgpu_d3d9_resource *dst)
+{
+    if (src->pixels)
+        return TRUE;
+    if (!src->allocation || src->volume || (src->format != D3DDDIFMT_X8R8G8B8 &&
+                                            src->format != D3DDDIFMT_A8R8G8B8))
+        return FALSE;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    (void)dst;
+    return TRUE;
+#else
+    return !dst->allocation;
+#endif
+}
+
+/* Maps both surfaces of a copy; one allocation is locked once. */
+static HRESULT map_pair(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *src,
+                        const osvgpu_d3d9_resource *dst, BYTE **src_base, BYTE **dst_base)
+{
+    HRESULT status = map_surface(device, src, src == dst, src_base);
+    if (FAILED(status))
+        return status;
+    if (src == dst) {
+        *dst_base = *src_base;
+        return S_OK;
+    }
+    status = map_surface(device, dst, TRUE, dst_base);
+    if (FAILED(status))
+        (void)!unmap_surface(device, src); /* The mapping failure is the result. */
+    return status;
+}
+
+static HRESULT unmap_pair(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *src,
+                          const osvgpu_d3d9_resource *dst)
+{
+    HRESULT status = unmap_surface(device, src);
+    if (src != dst) {
+        const HRESULT other = unmap_surface(device, dst);
+        if (SUCCEEDED(status))
+            status = other;
+    }
+    return status;
 }
 
 static HRESULT copy_box(HANDLE device, HANDLE dst_handle, HANDLE src_handle,
@@ -488,68 +605,46 @@ static HRESULT copy_box(HANDLE device, HANDLE dst_handle, HANDLE src_handle,
         !box_fits(src, box) || !region_fits(x, width, dst->width) ||
         !region_fits(y, height, dst->height) || !region_fits(z, depth, dst->depth))
         return E_INVALIDARG;
-
-    if (!src->pixels && src->allocation && dst->pixels && !dst->allocation &&
-        !volume && (src->format == D3DDDIFMT_X8R8G8B8 ||
-                    src->format == D3DDDIFMT_A8R8G8B8)) {
-        osvgpu_d3d9_device *state = device;
-        if (!state->lock_allocation || !state->unlock_allocation)
-            return D3DERR_NOTAVAILABLE;
-        D3DDDICB_LOCK lock = {0};
-        lock.hAllocation = src->allocation;
-        lock.Flags.LockEntire = TRUE;
-        lock.Flags.ReadOnly = TRUE;
-        HRESULT status = state->lock_allocation(state->runtime_device, &lock);
-        if (FAILED(status))
-            return status;
-        if (!lock.pData) {
-            status = E_FAIL;
-        } else {
-            const UINT row_bytes = width * 4u;
-            for (UINT row = 0; row < height; ++row)
-                memcpy(pixel_at(dst, x, y + row, 0),
-                    (const BYTE *)lock.pData + (SIZE_T)(box->Top + row) * src->pitch +
-                        (SIZE_T)box->Left * 4u, row_bytes);
-            status = S_OK;
-        }
-        D3DDDICB_UNLOCK unlock = {0};
-        unlock.NumAllocations = 1;
-        unlock.phAllocations = &lock.hAllocation;
-        HRESULT released = state->unlock_allocation(state->runtime_device, &unlock);
-        return FAILED(status) ? status : released;
-    }
-    if (!dst->pixels || !src->pixels)
+    if (!copy_destination(dst) || !copy_source(src, dst))
         return D3DERR_NOTAVAILABLE;
-    const BYTE *first_src = pixel_at(src, box->Left, box->Top, box->Front);
-    BYTE *first_dst = pixel_at(dst, x, y, z);
+
+    BYTE *src_base, *dst_base;
+    HRESULT status = map_pair(device, src, dst, &src_base, &dst_base);
+    if (FAILED(status))
+        return status;
+    const BYTE *first_src = byte_at(src_base, src, box->Left, box->Top, box->Front);
+    BYTE *first_dst = byte_at(dst_base, dst, x, y, z);
     const UINT row_bytes = width * src->bytes_per_element;
-    const BYTE *end_src = pixel_at(src, box->Left, box->Bottom - 1, box->Back - 1) + row_bytes;
-    BYTE *end_dst = pixel_at(dst, x, y + height - 1, z + depth - 1) + row_bytes;
+    const BYTE *end_src = byte_at(src_base, src, box->Left, box->Bottom - 1, box->Back - 1) +
+        row_bytes;
+    BYTE *end_dst = byte_at(dst_base, dst, x, y + height - 1, z + depth - 1) + row_bytes;
     /* Aliased pitches can differ. Snapshot the source before any destination write. */
     BYTE *snapshot = NULL;
     const SIZE_T slice_bytes = (SIZE_T)row_bytes * height;
     if ((UINT_PTR)first_src < (UINT_PTR)end_dst && (UINT_PTR)first_dst < (UINT_PTR)end_src) {
-        if (slice_bytes > (SIZE_T)-1 / depth)
-            return E_OUTOFMEMORY;
-        snapshot = HeapAlloc(GetProcessHeap(), 0, slice_bytes * depth);
-        if (!snapshot)
-            return E_OUTOFMEMORY;
+        if (slice_bytes <= (SIZE_T)-1 / depth)
+            snapshot = HeapAlloc(GetProcessHeap(), 0, slice_bytes * depth);
+        if (!snapshot) {
+            status = unmap_pair(device, src, dst);
+            return FAILED(status) ? status : E_OUTOFMEMORY;
+        }
         for (UINT slice = 0; slice < depth; ++slice)
             for (UINT row = 0; row < height; ++row)
                 memcpy(snapshot + slice * slice_bytes + (SIZE_T)row * row_bytes,
-                       pixel_at(src, box->Left, box->Top + row, box->Front + slice), row_bytes);
+                       byte_at(src_base, src, box->Left, box->Top + row, box->Front + slice),
+                       row_bytes);
     }
 
     for (UINT slice = 0; slice < depth; ++slice) {
         for (UINT row = 0; row < height; ++row) {
             const BYTE *input = snapshot ? snapshot + slice * slice_bytes + (SIZE_T)row * row_bytes
-                                         : pixel_at(src, box->Left, box->Top + row, box->Front + slice);
-            memcpy(pixel_at(dst, x, y + row, z + slice), input, row_bytes);
+                : byte_at(src_base, src, box->Left, box->Top + row, box->Front + slice);
+            memcpy(byte_at(dst_base, dst, x, y + row, z + slice), input, row_bytes);
         }
     }
     if (snapshot)
         HeapFree(GetProcessHeap(), 0, snapshot);
-    return S_OK;
+    return unmap_pair(device, src, dst);
 }
 
 static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
@@ -558,7 +653,21 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         return E_INVALIDARG;
     const D3DDDIBOX box = rect_box(&args->SrcRect);
     const D3DDDIBOX dst = rect_box(&args->DstRect);
-    if (args->Flags.Value)
+    D3DDDI_BLTFLAGS flags = args->Flags;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* StretchRect names its filter. A copy of equal sizes reads whole texels,
+     * so either filter gives the source's own values. */
+    if (args->SrcRect.right - args->SrcRect.left == args->DstRect.right - args->DstRect.left &&
+        args->SrcRect.bottom - args->SrcRect.top == args->DstRect.bottom - args->DstRect.top) {
+        flags.Point = 0;
+        flags.Linear = 0;
+    }
+#endif
+    OSVGPU_D3D9_TRACE("D3D9Blt flags srcw dstw dsth", args->Flags.Value,
+        (UINT)(args->SrcRect.right - args->SrcRect.left),
+        (UINT)(args->DstRect.right - args->DstRect.left),
+        (UINT)(args->DstRect.bottom - args->DstRect.top));
+    if (flags.Value)
         return D3DERR_NOTAVAILABLE;
     if (args->SrcRect.left < 0 || args->SrcRect.top < 0 ||
         args->DstRect.left < 0 || args->DstRect.top < 0 ||
