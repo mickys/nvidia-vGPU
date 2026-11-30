@@ -105,13 +105,41 @@ place of the GPU's clear and draw, so this checks the driver's packets,
 bookkeeping and CPU resolve, not rendering. The two compiled modes stay RGBA8,
 because they also bind 4x D24S8.
 
-Nothing here has run on a GPU, and the probe
-`osvgpu-d3d11-rgba8-4x-test.exe` is still RGBA8 only. A native run may fail
-already at device creation: `edge-skia-msaa-20261130.md` (card #75) records
-the runtime failing device creation when a typed format answered 4x and its
-typeless parent did not. `B8G8R8A8_TYPELESS`, like `R8G8B8A8_TYPELESS`,
-answers 0 at 4x in this profile, so typeless parents may have to answer first.
-I found no record in `notes/` of a native NVIDIA run of this profile.
+At #140 none of this BGRA8 work had run on a GPU, and the probe
+`osvgpu-d3d11-rgba8-4x-test.exe` was still RGBA8 only; #184 added `--bgra8`,
+see below. #140 noted that a native run may fail already at device creation:
+`edge-skia-msaa-20261130.md` (card #75) records the runtime failing device
+creation when a typed format answered 4x and its typeless parent did not.
+`B8G8R8A8_TYPELESS`, like `R8G8B8A8_TYPELESS`, then answered 0 at 4x in this
+profile, so typeless parents might have to answer first.
+Until card #184, no record in `notes/` showed a native NVIDIA run of this
+profile.
+
+## First native run (card #184, 2026-11-30): the opted-in device is not created
+
+Signed trial 2026.11.30.6208 (`main` at `55fb8b99`,
+`OSVGPU_INTERNAL_RGBA8_4X=1` for UMD and miniport; the two other switches above
+are on by default), slot c02, base b0004, feature level 10_1 requested through
+`D3D11CreateDevice`. The probe gained `--bgra8` for this run (same cases,
+colours checked in B, G, R, A byte order) and prints the middle row of every
+readback.
+
+| Run | RGBA8 | BGRA8 |
+|---|---|---|
+| `--warp` | exit 0: 4x, all cases and the sample identity | exit 0 |
+| `--nvidia`, release 2026.11.30.6000 | exit 2: 4x levels 0, 1x control passed | exit 2 |
+| `--qualify-nvidia`, release 6000 | exit 2: levels 0 (a default build ignores the opt-in) | exit 2 |
+| `--nvidia`, trial 6208 (opt-in off) | exit 2: levels 0, 1x control passed | exit 2 |
+| `--qualify-nvidia`, trial 6208 | **`D3D11CreateDevice`=`0x887a0020`** (`DXGI_ERROR_DRIVER_INTERNAL_ERROR`), exit 1 | the same |
+
+So **no 4x target was created, cleared, drawn or resolved on the GPU**, and no
+pixel was compared with WARP. `--bgra8` only chooses the probe's formats: the
+device fails before any of them is used. The suspected cause is the
+one `edge-skia-msaa-20261130.md` (card #75) records on a throwaway driver, a
+typed format that answers 4x while its typeless parent answers 0; that it is the
+cause here was not shown (no DDI trace was taken). The fix belongs to card
+#155. The guest had no bugcheck or minidump, kept Code 0, and `journalctl -k`
+on the host showed no Xid in the run's window.
 
 ## The qualification device is now created (card #155, first piece, 2026-11-30)
 

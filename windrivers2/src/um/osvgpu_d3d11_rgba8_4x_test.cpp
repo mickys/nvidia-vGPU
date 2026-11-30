@@ -12,7 +12,11 @@
 using Microsoft::WRL::ComPtr;
 
 static constexpr UINT width = 9, height = 5;
-static constexpr DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
+/* --bgra8 runs the same cases with BGRA8 targets. Expected colours stay in R,
+ * G, B, A order; channel_byte says where each is in a read-back texel. */
+static DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
+static const char *format_name = "RGBA8";
+static UINT channel_byte[4] = {0, 1, 2, 3};
 
 static bool check(const char *step, HRESULT hr)
 {
@@ -55,7 +59,7 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     if (ok && sweep) {
         const auto *center = static_cast<const BYTE *>(map.pData) +
             height / 2 * map.RowPitch + width / 2 * 4;
-        sweep->covered = center[0] != 0;
+        sweep->covered = center[channel_byte[0]] != 0;
     }
     bool pixel_mismatch = false;
     for (UINT y = 0; ok && y < height; ++y) {
@@ -80,10 +84,11 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
                 divisor = covered ? 4 : 1;
             }
             for (UINT c = 0; c < 4; ++c) {
-                if (pixel[c] < value.rgba[c] / divisor ||
-                    pixel[c] > (value.rgba[c] + divisor - 1) / divisor) {
+                const BYTE got = pixel[channel_byte[c]];
+                if (got < value.rgba[c] / divisor ||
+                    got > (value.rgba[c] + divisor - 1) / divisor) {
                     printf("%s mismatch (%u,%u) channel %u: got %u expected %u/%u\n",
-                        label, x, y, c, pixel[c], value.rgba[c], divisor);
+                        label, x, y, c, got, value.rgba[c], divisor);
                     pixel_mismatch = true;
                     ok = false;
                     break;
@@ -91,6 +96,15 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
             }
             if (!ok) break;
         }
+    }
+    if (ok) {
+        /* The bytes as they came back, to compare one adapter's run with
+         * another's: the middle row, which crosses the half-covered column. */
+        printf("%s row:", label);
+        const auto *middle = static_cast<const BYTE *>(map.pData) +
+            height / 2 * map.RowPitch;
+        for (UINT x = 0; x < width * 4; ++x) printf("%s%02x", x % 4 ? "" : " ", middle[x]);
+        printf("\n");
     }
     ctx->Unmap(staging, 0);
     const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
@@ -183,7 +197,7 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix)
     UINT support = 0, levels = 0;
     CHECK(device->CheckFormatSupport(format, &support));
     CHECK(device->CheckMultisampleQualityLevels(format, 4, &levels));
-    printf("RGBA8 support=0x%x 4x levels=%u\n", support, levels);
+    printf("%s support=0x%x 4x levels=%u\n", format_name, support, levels);
     const UINT required = D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
         D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
     const bool has_4x = levels && (support & required) == required;
@@ -353,10 +367,10 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix)
     if (warp)
         desc.SampleDesc.Quality = static_cast<UINT>(D3D11_STANDARD_MULTISAMPLE_PATTERN);
     const UINT requested_quality = desc.SampleDesc.Quality;
-    printf("RGBA8 4x requested quality=0x%x\n", requested_quality);
+    printf("%s 4x requested quality=0x%x\n", format_name, requested_quality);
     CHECK(device->CreateTexture2D(&desc, nullptr, &source));
     source->GetDesc(&desc);
-    printf("RGBA8 texture reports count=%u quality=0x%x\n",
+    printf("%s texture reports count=%u quality=0x%x\n", format_name,
         desc.SampleDesc.Count, desc.SampleDesc.Quality);
     if (desc.SampleDesc.Count != 4 || desc.SampleDesc.Quality != requested_quality)
         return 1;
@@ -480,10 +494,18 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix)
 
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[argc - 1], "--bgra8")) {
+        format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        format_name = "BGRA8";
+        channel_byte[0] = 2;
+        channel_byte[2] = 0;
+        --argc;
+    }
     const bool matrix = argc == 3 && !strcmp(argv[2], "--matrix");
     if ((argc != 2 && !matrix) || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia") &&
         strcmp(argv[1], "--qualify-nvidia") && strcmp(argv[1], "--wine-software"))) {
-        fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia|--wine-software [--matrix]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia|--wine-software "
+            "[--matrix] [--bgra8]\n", argv[0]);
         return 1;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
