@@ -1,0 +1,47 @@
+# A8_UNORM and R8_UNORM default-usage textures on a guest (card #163, 2026-11-30)
+
+Native pass for #141. Signed trial 2026.11.30.6305 (`main` at `e87c6fed`,
+default switches), slot c03, `tests/test_d3d11_byte_textures.cpp`
+(`make d3d11-byte-textures-test`), as the signed-in user on our adapter
+(feature level 10_1) and, with `--warp`, on WARP (11_0). One run each.
+
+## Texels: correct
+
+A8 and R8, at 64x16 and 2048x2048: creation with initial data (rows 40 bytes
+longer than the width), `UpdateSubresource` of the whole texture (source pitch
+width+20) and of a rectangle from a wider source, `CopyResource` from staging
+and a rectangle `CopySubresourceRegion` from staging. After each step every
+texel was compared twice, through a staging readback and sampled with a point
+sampler in a draw into an RGBA8 target. On both adapters: 40 checks, no wrong
+texel. Each adapter was compared with the same expected texels.
+
+## A one-row update with source pitch 0 removes the device
+
+64x16, one row, `SrcRowPitch` 0:
+
+| Format | Our adapter | WARP |
+| --- | --- | --- |
+| A8, R8 | removed, `0x887a0020` | row updated |
+| R8G8B8A8 (control) | removed, `0x887a0020` | row updated |
+
+`osvgpu_update_untimed` refuses `source_pitch < copy_bytes` even when only one
+row is read, so the driver was handed a pitch shorter than the row, and the
+runtime removes the device on that error. For A8 this is new with #141, which
+made one-byte textures use the caller's pitch (by code; the older build was not
+run). For four-byte textures the check is older. Card #165.
+
+## R8 and A8 as render targets
+
+On our adapter `CheckFormatSupport` tells the application that A8 and R8
+support render targets, although the driver answers sample-only for them (the
+driver's answer to the runtime was not traced; the runtime may add what the
+feature level requires). Creating a 64x64 texture of either with shader-resource
+and render-target binds fails with `0x8007000e`; the device stays. WARP creates
+both.
+
+## Not covered
+
+Edge was not run: its GPU path needs the 4x sample counts that this build does
+not report (`edge-skia-msaa-20261130.md`, cards #75 and #140), and no
+diagnostic build with them was made. Mip chains, arrays, `Map` of dynamic
+textures and other one-byte uses were not run.
