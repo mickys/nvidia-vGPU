@@ -290,27 +290,84 @@ static inline int osvgpu_bc3_mip_texture_header(const struct osvgpu_draw_allocat
 {
     return osvgpu_bc_mip_texture_header(a, OSVGPU_DXGI_FORMAT_BC3_UNORM, first, count, output);
 }
+/* clc997tex.h data types. */
+enum { OSVGPU_TEXEL_SNORM = 1, OSVGPU_TEXEL_UNORM = 2, OSVGPU_TEXEL_SINT = 3,
+    OSVGPU_TEXEL_UINT = 4, OSVGPU_TEXEL_SFLOAT = 7 };
+/* The typed buffer formats (Direct3D buffer views and Vulkan uniform texel
+ * buffers), by their DXGI numbers: clc997tex.h
+ * component sizes, the data type of every component, bytes per texel and the
+ * component count. Absent components read (0, 0, 0, 1) with one of the
+ * format's kind. As in Mesa's nil_formats.csv. */
+static const struct osvgpu_texel_format {
+    uint8_t format, sizes, type, bytes, channels;
+} osvgpu_texel_formats[] = {
+    /* R8 */
+    {61, 0x1d, OSVGPU_TEXEL_UNORM, 1, 1}, {63, 0x1d, OSVGPU_TEXEL_SNORM, 1, 1},
+    {62, 0x1d, OSVGPU_TEXEL_UINT, 1, 1}, {64, 0x1d, OSVGPU_TEXEL_SINT, 1, 1},
+    /* G8R8 */
+    {49, 0x18, OSVGPU_TEXEL_UNORM, 2, 2}, {51, 0x18, OSVGPU_TEXEL_SNORM, 2, 2},
+    {50, 0x18, OSVGPU_TEXEL_UINT, 2, 2}, {52, 0x18, OSVGPU_TEXEL_SINT, 2, 2},
+    /* A8B8G8R8; 87 is B8G8R8A8 */
+    {28, 0x08, OSVGPU_TEXEL_UNORM, 4, 4}, {31, 0x08, OSVGPU_TEXEL_SNORM, 4, 4},
+    {30, 0x08, OSVGPU_TEXEL_UINT, 4, 4}, {32, 0x08, OSVGPU_TEXEL_SINT, 4, 4}, {87, 0x08, OSVGPU_TEXEL_UNORM, 4, 4},
+    /* A2B10G10R10 and BF10GF11RF11 */
+    {24, 0x09, OSVGPU_TEXEL_UNORM, 4, 4}, {25, 0x09, OSVGPU_TEXEL_UINT, 4, 4}, {26, 0x21, OSVGPU_TEXEL_SFLOAT, 4, 3},
+    /* R16, R16_G16, R16_G16_B16_A16 */
+    {57, 0x1b, OSVGPU_TEXEL_UINT, 2, 1}, {59, 0x1b, OSVGPU_TEXEL_SINT, 2, 1}, {54, 0x1b, OSVGPU_TEXEL_SFLOAT, 2, 1},
+    {36, 0x0c, OSVGPU_TEXEL_UINT, 4, 2}, {38, 0x0c, OSVGPU_TEXEL_SINT, 4, 2}, {34, 0x0c, OSVGPU_TEXEL_SFLOAT, 4, 2},
+    {12, 0x03, OSVGPU_TEXEL_UINT, 8, 4}, {14, 0x03, OSVGPU_TEXEL_SINT, 8, 4}, {10, 0x03, OSVGPU_TEXEL_SFLOAT, 8, 4},
+    /* R32, R32_G32, R32_G32_B32_A32 */
+    {42, 0x0f, OSVGPU_TEXEL_UINT, 4, 1}, {43, 0x0f, OSVGPU_TEXEL_SINT, 4, 1}, {41, 0x0f, OSVGPU_TEXEL_SFLOAT, 4, 1},
+    {17, 0x04, OSVGPU_TEXEL_UINT, 8, 2}, {18, 0x04, OSVGPU_TEXEL_SINT, 8, 2}, {16, 0x04, OSVGPU_TEXEL_SFLOAT, 8, 2},
+    {3, 0x01, OSVGPU_TEXEL_UINT, 16, 4}, {4, 0x01, OSVGPU_TEXEL_SINT, 16, 4}, {2, 0x01, OSVGPU_TEXEL_SFLOAT, 16, 4},
+};
+
+/* The first header word and the element size of a typed buffer format. */
+static inline int osvgpu_texel_buffer_word(uint32_t format, uint32_t *element, uint32_t *word0)
+{
+    for (unsigned i = 0; i < sizeof(osvgpu_texel_formats) /
+             sizeof(osvgpu_texel_formats[0]); ++i) {
+        const struct osvgpu_texel_format *f = &osvgpu_texel_formats[i];
+        if (f->format != format)
+            continue;
+        const uint32_t type = f->type;
+        /* Component sources: ZERO 0, R 2, G 3, B 4, A 5, ONE_INT 6,
+         * ONE_FLOAT 7. */
+        const int bgra = format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        const uint32_t one = type == OSVGPU_TEXEL_SINT || type == OSVGPU_TEXEL_UINT ? 6u : 7u;
+        const uint32_t x = bgra ? 4u : 2u, y = f->channels > 1 ? 3u : 0u;
+        const uint32_t z = bgra ? 2u : f->channels > 2 ? 4u : 0u;
+        const uint32_t w = f->channels > 3 ? 5u : one;
+        *element = f->bytes;
+        *word0 = f->sizes | (type << 7) | (type << 10) | (type << 13) |
+            (type << 16) | (x << 19) | (y << 22) | (z << 25) | (w << 28);
+        return 1;
+    }
+    return 0;
+}
+
 static inline uint32_t osvgpu_buffer_format_bytes(uint32_t format)
-{return format==2?16u:format==62?1u:0u;}
+{
+    uint32_t element = 0, word0 = 0;
+    return osvgpu_texel_buffer_word(format, &element, &word0) ? element : 0u;
+}
 /* Typed buffer descriptor preparation. The view range is checked against the
- * logical buffer width as well as its allocation, excluding page padding.
- * Supported views: R32G32B32A32_FLOAT and R8_UINT. */
+ * logical buffer width as well as its allocation, excluding page padding. */
 static inline int osvgpu_buffer_texture_header(const struct osvgpu_draw_allocation *a,
     uint32_t format,uint32_t first,uint32_t count,uint32_t output[8])
 {
-    uint32_t words[8]={0},element_bytes=osvgpu_buffer_format_bytes(format);
+    uint32_t words[8]={0},element_bytes=0,word0=0;
+    if(!osvgpu_texel_buffer_word(format,&element_bytes,&word0))return -1;
     if(!a || !output || a->flags!=OSVGPU_UMD_RESOURCE_BUFFER ||
-       !element_bytes || !count || !a->gpu_va || (a->gpu_va&15) ||
+       !count || !a->gpu_va || (a->gpu_va&15) ||
        a->gpu_va>=(UINT64_C(1)<<49) || !a->width || a->width>a->bytes)
         return -1;
     uint64_t offset=(uint64_t)first*element_bytes,bytes=(uint64_t)count*element_bytes;
     if(offset>a->width || bytes>a->width-offset ||
        a->bytes>(UINT64_C(1)<<49)-a->gpu_va)return -1;
     uint64_t address=a->gpu_va+offset;
-    /* clc997tex.h ONE_D_BUFFER. R8_UINT expands to (R,0,0,1). */
-    words[0]=format==2 ? 1u|(7u<<7)|(7u<<10)|(7u<<13)|(7u<<16)|
-        (2u<<19)|(3u<<22)|(4u<<25)|(5u<<28) :
-        0x1du|(4u<<7)|(4u<<10)|(4u<<13)|(4u<<16)|(2u<<19)|(6u<<28);
+    /* clc997tex.h ONE_D_BUFFER. */
+    words[0]=word0;
     words[1]=(uint32_t)address;words[2]=(uint32_t)(address>>32);
     words[3]=(count-1)>>16;
     words[4]=((count-1)&0xffffu)|(6u<<23);

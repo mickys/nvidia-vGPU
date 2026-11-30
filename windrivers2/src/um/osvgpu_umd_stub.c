@@ -260,6 +260,21 @@ static SIZE_T osvgpu_refused_size_at(const char *file, int source_line)
     return (SIZE_T)-1;
 }
 #define OSVGPU_REFUSED_SIZE osvgpu_refused_size_at(__FILE__, __LINE__)
+
+/* Every error the driver hands the runtime goes through pfnSetErrorCb; a
+ * removed device in DWM or a shell process starts here. The caller is logged
+ * as an offset into this DLL (resolve it with addr2line on the trace build). */
+extern IMAGE_DOS_HEADER __ImageBase;
+static D3D10DDI_CORELAYER_DEVICECALLBACKS osvgpu_traced_core;
+static PFND3D10DDI_SETERROR_CB osvgpu_runtime_set_error;
+
+static VOID APIENTRY osvgpu_traced_set_error(D3D10DDI_HRTCORELAYER core, HRESULT status)
+{
+    const UINT_PTR caller = (UINT_PTR)__builtin_return_address(0) - (UINT_PTR)&__ImageBase;
+    osvgpu_trace_status("SetErrorCb status", status);
+    osvgpu_trace_status("SetErrorCb caller", (HRESULT)(UINT)caller);
+    osvgpu_runtime_set_error(core, status);
+}
 #else
 #define OSVGPU_REFUSED_SIZE ((SIZE_T)-1)
 #endif
@@ -2116,6 +2131,13 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->callbacks = args->pKTCallbacks;
     device->runtime_core = args->hRTCoreLayer;
     device->core_callbacks = args->pUMCallbacks;
+#if OSVGPU_DDI_TRACE
+    /* The runtime gives every device in a process the same callback code. */
+    osvgpu_traced_core = *args->pUMCallbacks;
+    osvgpu_runtime_set_error = args->pUMCallbacks->pfnSetErrorCb;
+    osvgpu_traced_core.pfnSetErrorCb = osvgpu_traced_set_error;
+    device->core_callbacks = &osvgpu_traced_core;
+#endif
     device->device_functions = args->pDeviceFuncs;
     device->present_callback = args->DXGIBaseDDI.pDXGIBaseCallbacks != NULL ?
         args->DXGIBaseDDI.pDXGIBaseCallbacks->pfnPresentCb : NULL;

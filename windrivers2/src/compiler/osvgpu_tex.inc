@@ -113,8 +113,7 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
         (nir_alu_type_get_base_type(tex->dest_type)!=nir_type_float &&
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint &&
-         !(usage->sampled &&
-           nir_alu_type_get_base_type(tex->dest_type)==nir_type_int)))) ||
+         nir_alu_type_get_base_type(tex->dest_type)!=nir_type_int))) ||
        (tex->is_array && (buffer || !usage->allow_array_sample ||
         !osvgpu_sample_xyz_supported(b, tex, true))) || tex->is_shadow){
         usage->invalid=true;return false;

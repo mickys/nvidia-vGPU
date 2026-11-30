@@ -1027,8 +1027,15 @@ static void test_buffer_srv(void)
  a.Buffer.NumElements=61;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
  a.Buffer.NumElements=0;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
  a.Buffer.FirstElement=UINT_MAX;a.Buffer.NumElements=UINT_MAX;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
- a.Buffer.FirstElement=4;a.Buffer.NumElements=60;a.Format=DXGI_FORMAT_R32_FLOAT;
- assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);a.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+ a.Buffer.FirstElement=4;a.Buffer.NumElements=60;a.Format=DXGI_FORMAT_R32G32B32_FLOAT;
+ assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
+ /* The views Direct2D asked for in DWM and LogonUI, over the whole buffer. */
+ a.Buffer.FirstElement=0;
+ a.Format=DXGI_FORMAT_R32G32_FLOAT;a.Buffer.NumElements=128;assert(osvgpu_calc_srv(h,&a)==sizeof(v));
+ a.Format=DXGI_FORMAT_R16G16_UINT;a.Buffer.NumElements=256;assert(osvgpu_calc_srv(h,&a)==sizeof(v));
+ a.Format=DXGI_FORMAT_R16_SINT;a.Buffer.NumElements=512;assert(osvgpu_calc_srv(h,&a)==sizeof(v));
+ a.Buffer.NumElements=513;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
+ a.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;a.Buffer.FirstElement=4;a.Buffer.NumElements=60;
  osvgpu_create_srv(h,&a,vh,rt);assert(v.resource==&r && v.first_element==4 && v.element_count==60);
  osvgpu_set_resources(h,3,1,&vh);ps.program.srv_mask[0]=ps.program.buffer_mask[0]=8;
  struct osvgpu_draw_textures t;osvgpu_umd_resource *refs[OSVGPU_DRAW_MAX_ALLOCATIONS];UINT count=0;BOOL active=FALSE;

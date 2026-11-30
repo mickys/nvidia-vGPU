@@ -22,7 +22,7 @@ static void buffer_views(void)
  assert(osvgpu_buffer_texture_header(&a,2,a.width/16,1,h)==-1);
  assert(osvgpu_buffer_texture_header(&a,2,0,0,h)==-1);
  assert(osvgpu_buffer_texture_header(&a,2,UINT32_MAX,UINT32_MAX,h)==-1);
- assert(osvgpu_buffer_texture_header(&a,41,0,1,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,6,0,1,h)==-1); /* R32G32B32_FLOAT */
  a.flags=0;assert(osvgpu_buffer_texture_header(&a,2,0,1,h)==-1);
  a.flags=OSVGPU_UMD_RESOURCE_BUFFER;a.gpu_va=(UINT64_C(1)<<49)-16;
  assert(osvgpu_buffer_texture_header(&a,2,0,1,h)==-1);
@@ -58,6 +58,82 @@ static void a8_texture(void)
  struct osvgpu_draw_allocation bad=a;bad.pitch=16+8;rejected(bad);
  bad=a;bad.bytes=256*15;rejected(bad);
  bad=a;bad.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS;rejected(bad);
+}
+/* R16_SINT: DWM views a 512 KiB shader-resource buffer as 262144 signed
+ * 16-bit elements; refusing it removed DWM's device. */
+static void buffer_views_r16_sint(void)
+{
+ struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),
+ .width=524288,.bytes=528384,.flags=OSVGPU_UMD_RESOURCE_BUFFER};
+ uint32_t h[8],saved[8];
+ assert(osvgpu_buffer_format_bytes(59)==2);
+ assert(!osvgpu_buffer_texture_header(&a,59,0,262144,h));
+ assert((h[0]&127)==0x1b);
+ for(unsigned channel=0;channel<4;channel++)assert(((h[0]>>(7+3*channel))&7)==3);
+ assert(((h[0]>>19)&7)==2 && ((h[0]>>22)&7)==0 &&
+        ((h[0]>>25)&7)==0 && ((h[0]>>28)&7)==6);
+ assert(h[3]==3 && (h[4]&0xffff)==65535 && ((h[4]>>23)&15)==6);
+ assert(!osvgpu_buffer_texture_header(&a,59,5,4,h));
+ assert((((uint64_t)(h[2]&0x1ffff)<<32)|h[1])==a.gpu_va+10);
+ assert(!osvgpu_buffer_texture_header(&a,59,262143,1,h));
+ memcpy(saved,h,sizeof(h));
+ assert(osvgpu_buffer_texture_header(&a,59,262144,1,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,59,0,262145,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,59,UINT32_MAX,UINT32_MAX,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,0,0,1,h)==-1);
+ assert(!memcmp(saved,h,sizeof(h)));
+}
+/* R16G16_UINT: LogonUI views the same size of buffer as 131072 pairs; the
+ * refusal reached XAML as E_OUTOFMEMORY and ended the process. */
+static void buffer_views_rg16_uint(void)
+{
+ struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),
+ .width=524288,.bytes=528384,.flags=OSVGPU_UMD_RESOURCE_BUFFER};
+ uint32_t h[8],saved[8];
+ assert(osvgpu_buffer_format_bytes(36)==4);
+ assert(!osvgpu_buffer_texture_header(&a,36,0,131072,h));
+ assert((h[0]&127)==0x0c);
+ for(unsigned channel=0;channel<4;channel++)assert(((h[0]>>(7+3*channel))&7)==4);
+ assert(((h[0]>>19)&7)==2 && ((h[0]>>22)&7)==3 &&
+        ((h[0]>>25)&7)==0 && ((h[0]>>28)&7)==6);
+ assert(h[3]==1 && (h[4]&0xffff)==65535 && ((h[4]>>23)&15)==6);
+ assert(!osvgpu_buffer_texture_header(&a,36,5,4,h));
+ assert((((uint64_t)(h[2]&0x1ffff)<<32)|h[1])==a.gpu_va+20);
+ assert(!osvgpu_buffer_texture_header(&a,36,131071,1,h));
+ memcpy(saved,h,sizeof(h));
+ assert(osvgpu_buffer_texture_header(&a,36,131072,1,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,36,0,131073,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,45,0,1,h)==-1); /* D24S8 is not a buffer format */
+ assert(!memcmp(saved,h,sizeof(h)));
+}
+/* Every typed buffer format: element size, data type for all channels, and
+ * the (0,0,1) expansion of absent components with a one of the format's kind.
+ * Direct2D (in DWM and LogonUI) views one 512 KiB buffer as several of these. */
+static void buffer_views_format_table(void)
+{
+ static const struct { uint32_t format, bytes, channels, type; } expected[] = {
+  {2,16,4,7},{3,16,4,4},{4,16,4,3},{10,8,4,7},{12,8,4,4},{14,8,4,3},{16,8,2,7},{17,8,2,4},{18,8,2,3},
+  {24,4,4,2},{25,4,4,4},{26,4,3,7},{28,4,4,2},{30,4,4,4},{31,4,4,1},{32,4,4,3},{34,4,2,7},{36,4,2,4},
+  {38,4,2,3},{41,4,1,7},{42,4,1,4},{43,4,1,3},{49,2,2,2},{50,2,2,4},{51,2,2,1},{52,2,2,3},{54,2,1,7},
+  {57,2,1,4},{59,2,1,3},{61,1,1,2},{62,1,1,4},{63,1,1,1},{64,1,1,3},{87,4,4,2}};
+ struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),
+ .width=524288,.bytes=528384,.flags=OSVGPU_UMD_RESOURCE_BUFFER};
+ unsigned listed=0;
+ for(unsigned format=0;format<200;++format)listed+=osvgpu_buffer_format_bytes(format)!=0;
+ assert(listed==sizeof(expected)/sizeof(expected[0]));
+ for(unsigned i=0;i<sizeof(expected)/sizeof(expected[0]);++i){
+  uint32_t h[8];const uint32_t count=a.width/expected[i].bytes;
+  assert(osvgpu_buffer_format_bytes(expected[i].format)==expected[i].bytes);
+  assert(!osvgpu_buffer_texture_header(&a,expected[i].format,0,count,h));
+  assert(osvgpu_buffer_texture_header(&a,expected[i].format,1,count,h)==-1);
+  for(unsigned channel=0;channel<4;channel++)assert(((h[0]>>(7+3*channel))&7)==expected[i].type);
+  const uint32_t one=expected[i].type==3||expected[i].type==4?6u:7u;
+  const int bgra=expected[i].format==87;
+  assert(((h[0]>>19)&7)==(bgra?4u:2u));
+  assert(((h[0]>>22)&7)==(expected[i].channels>1?3u:0u));
+  assert(((h[0]>>25)&7)==(bgra?2u:expected[i].channels>2?4u:0u));
+  assert(((h[0]>>28)&7)==(expected[i].channels>3?5u:one));
+ }
 }
 static void buffer_view_transport(void)
 {
@@ -252,7 +328,8 @@ int main(void)
  mip_views();
  srgb_views();
  rgb10a2_views();
- a8_texture();buffer_views();buffer_view_transport();
+ a8_texture();buffer_views();buffer_views_r16_sint();buffer_views_rg16_uint();buffer_views_format_table();
+ buffer_view_transport();
  struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,
  .width=64,.height=32,.pitch=256,.format=28},bad;
  uint32_t h[8];assert(!osvgpu_texture_header(&a,h));
