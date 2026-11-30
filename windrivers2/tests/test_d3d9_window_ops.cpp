@@ -6,7 +6,7 @@
 // logged-on user.
 //
 // Usage: test_d3d9_window_ops <step> [--warp-reference]
-// Steps: draw reset swapchain backbuffers interval stretch query ex flipex
+// Steps: draw reset swapchain backbuffers interval stretch query event ex flipex
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
@@ -304,6 +304,43 @@ static void step_query(IDirect3D9 *d3d)
     release_device(device);
 }
 
+// The event query alone: issued after a Clear and polled until it signals,
+// several times with one query object.
+static void step_event_query(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    IDirect3DQuery9 *query = nullptr;
+    if (call("CreateQuery(event)", device->CreateQuery(D3DQUERYTYPE_EVENT, &query))) {
+        unsigned signalled = 0;
+        const unsigned rounds = 8;
+        for (unsigned round = 0; round < rounds; ++round) {
+            for (int work = 0; work < 16; ++work)
+                device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u + round * 17 + work,
+                              1.0f, 0);
+            if (FAILED(query->Issue(D3DISSUE_END))) { call("Issue(end)", E_FAIL); break; }
+            BOOL done = FALSE;
+            HRESULT status = S_FALSE;
+            const DWORD begin = GetTickCount();
+            while ((status = query->GetData(&done, sizeof(done), D3DGETDATA_FLUSH)) == S_FALSE &&
+                   GetTickCount() - begin < 5000)
+                Sleep(0);
+            BOOL again = FALSE;
+            const HRESULT repeated = query->GetData(&again, sizeof(again), 0);
+            if (status == S_OK && done && repeated == S_OK && again) ++signalled;
+            else printf("round %u GetData=0x%08lx done=%d repeated=0x%08lx\n", round,
+                        static_cast<unsigned long>(status), done,
+                        static_cast<unsigned long>(repeated));
+        }
+        printf("check event query signalled %u of %u\n", signalled, rounds);
+        if (signalled != rounds) ++failures;
+        query->Release();
+    }
+    release_device(device);
+}
+
 static void step_ex(bool flip)
 {
     IDirect3D9Ex *d3d = nullptr;
@@ -369,6 +406,7 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "interval")) step_interval(d3d);
     else if (!strcmp(step, "stretch")) step_stretch(d3d);
     else if (!strcmp(step, "query")) step_query(d3d);
+    else if (!strcmp(step, "event")) step_event_query(d3d);
     else if (!strcmp(step, "ex")) step_ex(false);
     else if (!strcmp(step, "flipex")) step_ex(true);
     else return 2;

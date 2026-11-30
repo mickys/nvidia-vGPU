@@ -146,9 +146,25 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     CHECK(get_caps(adapter, &caps) == D3DERR_NOTAVAILABLE);
     CHECK(!memcmp(output, expected, sizeof(output)));
 
-    /* The runtime asks for both and accepts a refusal, with either switch. */
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* One query type, the event query. */
+    UINT query_count = 0;
+    D3DDDIQUERYTYPE query_types[2] = {0, (D3DDDIQUERYTYPE)0x5a5a};
+    D3DDDIARG_GETCAPS queries = {.Type = D3DDDICAPS_GETD3DQUERYCOUNT, .pData = &query_count,
+        .DataSize = sizeof(query_count)};
+    CHECK(get_caps(adapter, &queries) == S_OK && query_count == 1);
+    queries.Type = D3DDDICAPS_GETD3DQUERYDATA;
+    queries.pData = query_types;
+    queries.DataSize = sizeof(query_types[0]) - 1;
+    CHECK(get_caps(adapter, &queries) == E_INVALIDARG);
+    queries.DataSize = sizeof(query_types);
+    CHECK(get_caps(adapter, &queries) == S_OK && query_types[0] == D3DDDIQUERYTYPE_EVENT &&
+          query_types[1] == (D3DDDIQUERYTYPE)0x5a5a);
+#else
+    /* The runtime asks and accepts a refusal. */
     caps.Type = D3DDDICAPS_GETD3DQUERYCOUNT;
     CHECK(get_caps(adapter, &caps) == D3DERR_NOTAVAILABLE);
+#endif
     caps.Type = D3DDDICAPS_GETGAMMARAMPCAPS;
     CHECK(get_caps(adapter, &caps) == D3DERR_NOTAVAILABLE);
     CHECK(!memcmp(output, expected, sizeof(output)));

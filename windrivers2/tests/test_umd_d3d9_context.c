@@ -590,12 +590,75 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     return 0;
 }
 
+static unsigned query_signals;
+static HRESULT query_signal_status;
+static HANDLE query_event; /* The driver's, to be set when the "GPU" gets there. */
+
+static HRESULT APIENTRY signal_query(HANDLE device,
+                                     const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *args)
+{
+    ++query_signals;
+    if (device != &runtime_device || !args || !args->hContext || args->ObjectCount ||
+        !args->Flags.EnqueueCpuEvent || !args->CpuEventHandle)
+        return E_UNEXPECTED;
+    if (SUCCEEDED(query_signal_status))
+        query_event = args->CpuEventHandle;
+    return query_signal_status;
+}
+
+/* Event queries: not ready until the context signals, once per End. */
+static int check_queries(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    D3DDDIARG_CREATEQUERY create = {.QueryType = D3DDDIQUERYTYPE_OCCLUSION};
+    CHECK(funcs->pfnCreateQuery(device, &create) == D3DERR_NOTAVAILABLE);
+    create.QueryType = D3DDDIQUERYTYPE_EVENT;
+    CHECK(funcs->pfnCreateQuery(device, &create) == S_OK && create.hQuery);
+    const HANDLE query = create.hQuery;
+
+    BOOL data = 0x5a;
+    const D3DDDIARG_GETQUERYDATA get = {.hQuery = query, .pData = &data};
+    CHECK(funcs->pfnGetQueryData(device, &get) == E_FAIL && data == 0x5a);
+
+    D3DDDIARG_ISSUEQUERY issue = {.hQuery = query, .Flags = {.Begin = 1}};
+    const unsigned before = query_signals;
+    CHECK(funcs->pfnIssueQuery(device, &issue) == E_INVALIDARG && query_signals == before);
+    issue.Flags.Value = 0;
+    issue.Flags.End = 1;
+    CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK && query_signals == before + 1);
+    CHECK(funcs->pfnGetQueryData(device, &get) == S_FALSE && data == 0x5a);
+    CHECK(SetEvent(query_event));
+    CHECK(funcs->pfnGetQueryData(device, &get) == S_OK && data == TRUE);
+    const D3DDDIARG_GETQUERYDATA no_data = {.hQuery = query};
+    CHECK(funcs->pfnGetQueryData(device, &no_data) == S_OK);
+
+    /* The signal of the earlier End does not satisfy the next one. */
+    data = 0x5a;
+    CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK && query_signals == before + 2);
+    CHECK(funcs->pfnGetQueryData(device, &get) == S_FALSE && data == 0x5a);
+
+    query_signal_status = E_FAIL;
+    CHECK(funcs->pfnIssueQuery(device, &issue) == E_FAIL);
+    CHECK(funcs->pfnGetQueryData(device, &get) == E_FAIL && data == 0x5a);
+    query_signal_status = S_OK;
+
+    CHECK(funcs->pfnDestroyQuery(device, query) == S_OK);
+    CHECK(funcs->pfnDestroyQuery(device, query) == E_INVALIDARG);
+    CHECK(funcs->pfnIssueQuery(device, &issue) == E_INVALIDARG);
+    CHECK(funcs->pfnGetQueryData(device, &get) == E_INVALIDARG);
+    /* One is left, with its event, for DestroyDevice. */
+    CHECK(funcs->pfnCreateQuery(device, &create) == S_OK);
+    issue.hQuery = create.hQuery;
+    CHECK(funcs->pfnIssueQuery(device, &issue) == S_OK);
+    return 0;
+}
+
 /* An offscreen plain surface in video memory: Lock, UpdateSurface into it,
  * a copy inside it, and a copy back to system memory. */
 static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     D3DDDIARG_CREATEDEVICE *args, D3DDDI_DEVICECALLBACKS *callbacks, D3DDDI_DEVICEFUNCS *funcs)
 {
     callbacks->pfnLockCb = lock_video;
+    callbacks->pfnSignalSynchronizationObject2Cb = signal_query;
     callbacks->pfnUnlockCb = unlock_video;
     args->hDevice = &runtime_device;
     alpha_mode = TRUE;
@@ -723,6 +786,7 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     CHECK(funcs->pfnLock(args->hDevice, &discard) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
     CHECK(check_mip_chain(args->hDevice, funcs) == 0);
+    CHECK(check_queries(args->hDevice, funcs) == 0);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
     alpha_mode = FALSE;
     return 0;

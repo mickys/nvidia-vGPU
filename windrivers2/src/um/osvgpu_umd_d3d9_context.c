@@ -68,6 +68,13 @@ typedef struct osvgpu_d3d9_program {
 } osvgpu_d3d9_program;
 #endif
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+typedef struct osvgpu_d3d9_query {
+    struct osvgpu_d3d9_query *next;
+    HANDLE completion; /* Signalled when the context reaches the last End. */
+} osvgpu_d3d9_query;
+#endif
+
 typedef struct osvgpu_d3d9_device {
     HANDLE runtime_device;
     HANDLE context;
@@ -78,6 +85,8 @@ typedef struct osvgpu_d3d9_device {
     PFND3DDDI_RENDERCB render;
 #if OSVGPU_INTERNAL_D3D9_HAL
     PFND3DDDI_PRESENTCB present;
+    PFND3DDDI_SIGNALSYNCHRONIZATIONOBJECT2CB signal;
+    osvgpu_d3d9_query *queries;
 #endif
     PFND3DDDI_LOCKCB lock_allocation;
     PFND3DDDI_UNLOCKCB unlock_allocation;
@@ -267,6 +276,98 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
     return S_OK;
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+static void free_query(osvgpu_d3d9_query *query)
+{
+    if (query->completion)
+        CloseHandle(query->completion);
+    HeapFree(GetProcessHeap(), 0, query);
+}
+
+static osvgpu_d3d9_query **query_slot(osvgpu_d3d9_device *device, HANDLE handle)
+{
+    if (!device || !handle)
+        return NULL;
+    for (osvgpu_d3d9_query **slot = &device->queries; *slot; slot = &(*slot)->next)
+        if (*slot == handle)
+            return slot;
+    return NULL;
+}
+
+static HRESULT APIENTRY create_query(HANDLE handle, D3DDDIARG_CREATEQUERY *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args)
+        return E_INVALIDARG;
+    if (args->QueryType != D3DDDIQUERYTYPE_EVENT || !device->signal)
+        return D3DERR_NOTAVAILABLE;
+    osvgpu_d3d9_query *query = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*query));
+    if (!query)
+        return E_OUTOFMEMORY;
+    query->next = device->queries;
+    device->queries = query;
+    args->hQuery = query;
+    return S_OK;
+}
+
+static HRESULT APIENTRY destroy_query(HANDLE handle, HANDLE query)
+{
+    osvgpu_d3d9_query **slot = query_slot(handle, query);
+    if (!slot)
+        return E_INVALIDARG;
+    osvgpu_d3d9_query *found = *slot;
+    *slot = found->next;
+    free_query(found);
+    return S_OK;
+}
+
+/* Every command is submitted as it is made, so a signal queued here follows all
+ * of them. Each End gets a new event: an earlier signal cannot satisfy it. */
+static HRESULT APIENTRY issue_query(HANDLE handle, const D3DDDIARG_ISSUEQUERY *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    osvgpu_d3d9_query **slot = args ? query_slot(device, args->hQuery) : NULL;
+    if (!slot || !args->Flags.End || args->Flags.Begin)
+        return E_INVALIDARG;
+    osvgpu_d3d9_query *query = *slot;
+    if (query->completion)
+        CloseHandle(query->completion);
+    query->completion = NULL;
+    HANDLE completion = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!completion)
+        return E_OUTOFMEMORY;
+    D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {
+        .hContext = device->context, .CpuEventHandle = completion,
+    };
+    signal.Flags.EnqueueCpuEvent = TRUE;
+    const HRESULT status = device->signal(device->runtime_device, &signal);
+    if (FAILED(status)) {
+        CloseHandle(completion);
+        return status;
+    }
+    query->completion = completion;
+    return S_OK;
+}
+
+static HRESULT APIENTRY get_query_data(HANDLE handle, const D3DDDIARG_GETQUERYDATA *args)
+{
+    osvgpu_d3d9_query **slot = args ? query_slot(handle, args->hQuery) : NULL;
+    if (!slot)
+        return E_INVALIDARG;
+    /* Without a successful End there is nothing that could complete. */
+    if (!(*slot)->completion)
+        return E_FAIL;
+    const DWORD wait = WaitForSingleObject((*slot)->completion, 0);
+    if (wait == WAIT_TIMEOUT)
+        return S_FALSE;
+    if (wait != WAIT_OBJECT_0)
+        return E_FAIL;
+    if (args->pData)
+        *(BOOL *)args->pData = TRUE;
+    return S_OK;
+}
+#endif
+
 static HRESULT APIENTRY destroy_device(HANDLE handle)
 {
     osvgpu_d3d9_device *device = handle;
@@ -288,6 +389,11 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
     }
 
 #if OSVGPU_INTERNAL_D3D9_HAL
+    while (device->queries) {
+        osvgpu_d3d9_query *query = device->queries;
+        device->queries = query->next;
+        free_query(query);
+    }
     while (device->decls) {
         osvgpu_d3d9_decl *decl = device->decls;
         device->decls = decl->next;
@@ -1565,6 +1671,8 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
         .pfnSetViewport = set_viewport, .pfnSetScissorRect = set_scissor_rect,
         .pfnSetTexture = set_texture, .pfnSetTextureStageState = set_texture_stage_state,
         .pfnSetDepthStencil = set_depth_stencil, .pfnOpenResource = open_resource,
+        .pfnCreateQuery = create_query, .pfnDestroyQuery = destroy_query,
+        .pfnIssueQuery = issue_query, .pfnGetQueryData = get_query_data,
         .pfnCreateVertexShaderDecl = create_vertex_decl,
         .pfnSetVertexShaderDecl = set_vertex_decl,
         .pfnDeleteVertexShaderDecl = delete_vertex_decl,
@@ -1652,6 +1760,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->render = args->pCallbacks->pfnRenderCb;
 #if OSVGPU_INTERNAL_D3D9_HAL
     device->present = args->pCallbacks->pfnPresentCb;
+    device->signal = args->pCallbacks->pfnSignalSynchronizationObject2Cb;
 #endif
     device->lock_allocation = args->pCallbacks->pfnLockCb;
     device->unlock_allocation = args->pCallbacks->pfnUnlockCb;

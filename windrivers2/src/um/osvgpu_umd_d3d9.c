@@ -93,6 +93,14 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
 #endif
 };
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* The queries pfnCreateQuery accepts. Occlusion and timestamp queries need
+ * reports from the GPU that the driver does not have. */
+static const D3DDDIQUERYTYPE osvgpu_d3d9_queries[] = {D3DDDIQUERYTYPE_EVENT};
+static const UINT osvgpu_d3d9_query_count =
+    sizeof(osvgpu_d3d9_queries) / sizeof(osvgpu_d3d9_queries[0]);
+#endif
+
 static HRESULT osvgpu_d3d9_answer_caps(
     HANDLE adapter, const D3DDDIARG_GETCAPS *args)
 {
@@ -115,6 +123,16 @@ static HRESULT osvgpu_d3d9_answer_caps(
         data = &osvgpu_d3d9_caps;
         size = sizeof(osvgpu_d3d9_caps);
         break;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    case D3DDDICAPS_GETD3DQUERYCOUNT:
+        data = &osvgpu_d3d9_query_count;
+        size = sizeof(osvgpu_d3d9_query_count);
+        break;
+    case D3DDDICAPS_GETD3DQUERYDATA:
+        data = osvgpu_d3d9_queries;
+        size = sizeof(osvgpu_d3d9_queries);
+        break;
+#endif
     default:
         return D3DERR_NOTAVAILABLE;
     }

@@ -82,9 +82,29 @@ Before the fix of #95, `reset` made the host log Xid 69
 default-pool resources of the application alive, and nothing here loses a
 device.
 
+## Event queries (card #106, first piece)
+
+The adapter reports one query type, `D3DDDIQUERYTYPE_EVENT`. `Issue(END)` queues
+a new CPU event on the context (`pfnSignalSynchronizationObject2Cb`,
+`EnqueueCpuEvent`); the driver submits every command as it is made, so the event
+follows all earlier work. `GetData` returns `S_FALSE` until it is signalled. A
+new `End` uses a new event, so an earlier signal cannot satisfy it.
+
+Run once as the logged-on user: signed trial 2026.11.29.5223 (main `5c5732e7`
+with the step above and this change, switch on), slot c02. The `event` step
+(eight rounds of sixteen clears, `Issue`, then `GetData` with
+`D3DGETDATA_FLUSH` until signalled) passed 8 of 8 on our adapter and on adapter
+0. It checks that the query completes and returns `TRUE`, not that it completes
+no earlier than the GPU's work; that ordering rests on the context signal, and
+the offline test checks only that the driver waits for it.
+
+Occlusion and timestamp queries are still refused: they need reports from the
+GPU that the driver does not have. So the `query` step still fails.
+
 ## Not done
 
-A stretch (the miniport refuses it, and the application is not told), queries,
+A stretch (the miniport refuses it, and the application is not told), occlusion
+and timestamp queries,
 flip-model and full-screen presents, the flip and discard swap effects as flips,
 whether present intervals are honoured, dirty rectangles, lost-device handling,
 shared resources, and the vGPU as the only display.
