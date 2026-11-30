@@ -408,8 +408,8 @@ int main(int argc, char **argv)
     zero_pitch(warp, DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8-control", 4);
     zero_pitch(warp, DXGI_FORMAT_A8_UNORM, "A8", 1);
     zero_pitch(warp, DXGI_FORMAT_R8_UNORM, "R8", 1);
-    // The render-target answers count only if a plain call of theirs failed.
-    printf("%s checks=%u failures=%u (of them before the render-target and zero-pitch cases: %u)\n",
+    // render_target_answers() counts nothing: its lines are only recorded.
+    printf("%s checks=%u failures=%u (of them before the zero-pitch cases: %u)\n",
            failures ? "FAIL" : "PASS", checks, failures, judged);
     return failures ? 1 : 0;
 }

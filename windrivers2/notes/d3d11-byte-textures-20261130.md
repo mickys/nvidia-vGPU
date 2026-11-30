@@ -24,17 +24,31 @@ texel. Each adapter was compared with the same expected texels.
 | A8, R8 | removed, `0x887a0020` | row updated |
 | R8G8B8A8 (control) | removed, `0x887a0020` | row updated |
 
-`osvgpu_update_untimed` refuses `source_pitch < copy_bytes` even when only one
-row is read, so the driver was handed a pitch shorter than the row, and the
-runtime removes the device on that error. For A8 this is new with #141, which
-made one-byte textures use the caller's pitch (by code; the older build was not
-run). For four-byte textures the check is older. Card #165.
+`osvgpu_update_untimed` refused `source_pitch < copy_bytes` even when only one
+row is read, and the runtime removes the device on such an error. For A8 this
+was new with #141, which made one-byte textures use the caller's pitch (by code;
+the older build was not run on a guest). For four-byte textures the check was
+older. Card #165.
 
 Card #165 makes a one-row update ignore the pitch. The test run above only
 recorded these three cases and ended `PASS checks=40 failures=0`. Since #165 it
 judges them, one check per format (device still there, every byte of the row
-written, no other byte changed), so a full run has 43 checks. The new judging
-has not run on a guest.
+written, no other byte changed), so a full run has 43 checks.
+
+## With #165 the one-row update works (card #183, 2026-11-30)
+
+Signed trial 2026.11.30.6307 (`main` at `55fb8b99`, default switches), slot c03,
+one run on each adapter: `PASS checks=43 failures=0`, exit 0, on ours and on
+WARP. For A8, R8 and the RGBA8 control the whole row was written (64, 64 and 256
+bytes), no other byte changed, and the removed reason was 0 before the update,
+before Flush, after it and at the end. After the runs: Code 0, no minidump, no
+`MEMORY.DMP`, no bugcheck 1001, no display 4101, no application fault. The
+host's kernel journal for the run (17:29:15 to 17:33:20, 59 kernel lines) had no
+`NVRM: Xid` line; the same search over 16:25 to 16:26 finds that day's Xid 31.
+
+This confirms the cause given above: #165's driver change only stops a one-row
+update from looking at the pitch, and the same calls now succeed. The pitch the
+runtime hands the driver was not traced, so its value is not on record.
 
 ## R8 and A8 as render targets
 
