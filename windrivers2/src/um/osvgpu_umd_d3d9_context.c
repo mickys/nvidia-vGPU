@@ -441,6 +441,10 @@ static UINT widened_texel_bytes(D3DDDIFORMAT format)
     case D3DDDIFMT_A8:
         return 1;
     case D3DDDIFMT_R5G6B5:
+    case D3DDDIFMT_A1R5G5B5:
+    case D3DDDIFMT_X1R5G5B5:
+    case D3DDDIFMT_A4R4G4B4:
+    case D3DDDIFMT_A8L8:
         return 2;
     default:
         return 0;
@@ -452,7 +456,7 @@ static UINT widened_texel_bytes(D3DDDIFORMAT format)
 }
 
 /* One row. A missing colour channel of A8 reads as zero, a missing alpha as
- * one. A five or six bit channel is a fraction of 31 or 63, rounded to the
+ * one. A narrow channel is a fraction of its largest value, rounded to the
  * nearest fraction of 255. */
 static void widen_row(D3DDDIFORMAT format, BYTE *to, const BYTE *from, UINT width)
 {
@@ -465,9 +469,24 @@ static void widen_row(D3DDDIFORMAT format, BYTE *to, const BYTE *from, UINT widt
         } else {
             WORD packed;
             memcpy(&packed, from + 2u * i, sizeof(packed));
-            const UINT red = packed >> 11, green = (packed >> 5) & 63u, blue = packed & 31u;
-            texel = 0xff000000u | ((red * 255u + 15u) / 31u << 16) |
-                ((green * 255u + 31u) / 63u << 8) | (blue * 255u + 15u) / 31u;
+            if (format == D3DDDIFMT_R5G6B5) {
+                const UINT red = packed >> 11, green = (packed >> 5) & 63u,
+                           blue = packed & 31u;
+                texel = 0xff000000u | ((red * 255u + 15u) / 31u << 16) |
+                    ((green * 255u + 31u) / 63u << 8) | (blue * 255u + 15u) / 31u;
+            } else if (format == D3DDDIFMT_A4R4G4B4) {
+                /* Fifteenths are exact: each nibble times 17. */
+                texel = ((packed >> 12) * 17u << 24) | (((packed >> 8) & 15u) * 17u << 16) |
+                    (((packed >> 4) & 15u) * 17u << 8) | (packed & 15u) * 17u;
+            } else if (format == D3DDDIFMT_A8L8) {
+                texel = (UINT)(packed >> 8) << 24 | (packed & 255u) * 0x010101u;
+            } else {
+                const UINT red = (packed >> 10) & 31u, green = (packed >> 5) & 31u,
+                           blue = packed & 31u;
+                texel = (format == D3DDDIFMT_X1R5G5B5 || packed >> 15 ? 0xff000000u : 0) |
+                    ((red * 255u + 15u) / 31u << 16) | ((green * 255u + 15u) / 31u << 8) |
+                    (blue * 255u + 15u) / 31u;
+            }
         }
         memcpy(to + 4u * i, &texel, sizeof(texel));
     }

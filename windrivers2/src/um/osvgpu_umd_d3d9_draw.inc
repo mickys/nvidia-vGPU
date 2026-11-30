@@ -801,10 +801,10 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                 memcpy(coord, in + coord_offset, 2 * sizeof(float));
                 coord[2] = stage.color_texture ? 1.0f : 0.0f;
                 /* The alpha of an X8R8G8B8 texel reads as one. */
+                /* Only an X8R8G8B8 texture has bytes that are not its alpha: a
+                 * converted one holds the alpha its format reads as. */
                 coord[3] = stage.alpha_texture &&
-                    (stage.texture->format == D3DDDIFMT_A8R8G8B8 ||
-                     stage.texture->format == D3DDDIFMT_A8 ||
-                     block_bytes(stage.texture->format)) ? 1.0f : 0.0f;
+                    stage.texture->format != D3DDDIFMT_X8R8G8B8 ? 1.0f : 0.0f;
                 memcpy(to + offsetof(osvgpu_d3d9_textured_vertex, coord), coord,
                        sizeof(coord));
             }

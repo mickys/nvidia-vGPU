@@ -181,3 +181,18 @@ matched: our adapter's largest difference was 0, adapter 0's was 1. The test's
 earlier cases passed. The offline test covers a copy rectangle that starts
 inside a block, and DXT5's second alpha ramp, which the native cases do not
 draw.
+
+## A1R5G5B5, X1R5G5B5, A4R4G4B4 and A8L8 textures (card #112, first piece)
+
+The same handling as L8, A8 and R5G6B5 above. The one-bit alpha of A1R5G5B5
+reads as 0 or 1, X1R5G5B5 reads with alpha one, and A8L8 reads as (L, L, L, A).
+Since every converted texture stores the alpha its format reads as, only
+X8R8G8B8 is now drawn with the texture's alpha replaced by one.
+
+Run once natively: signed trial 2026.11.29.5226 (main `1caac368` with #110 and
+this change, switch on), slot c02. `test_d3d9_textured_draw` draws a 64x64
+texture of each, one texel to a pixel, with all sixteen bits varying. All four
+matched on our adapter with no difference (tolerance 1 for the five-bit
+formats, 0 for the others), as did the test's earlier cases. The same program
+passed on adapter 0. The limits are those of the earlier formats: one stage
+operation, point filtering, one size, no mip chain.

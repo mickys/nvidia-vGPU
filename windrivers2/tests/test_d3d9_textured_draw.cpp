@@ -255,11 +255,17 @@ static IDirect3DTexture9 *packed_texture(D3DFORMAT format, UINT bytes, D3DPOOL p
     return video;
 }
 
-// L8, A8 and R5G6B5, each drawn one texel to a pixel with the texture alone.
+// The 8 and 16 bit formats, each drawn one texel to a pixel with the texture alone.
 static void packed_formats()
 {
     const auto luminance = [](UINT x, UINT y) { return (x * 3u + y * 5u + 7u) & 255u; };
     const auto alpha = [](UINT x, UINT y) { return (x * 5u + y * 3u + 11u) & 255u; };
+    // All sixteen bits vary, the top one too.
+    const auto sixteen = [](UINT x, UINT y) { return (x * 1031u + y * 523u + 77u) & 0xffffu; };
+    const auto five_bits = [](UINT w) {
+        return ((((w >> 10) & 31u) * 255u + 15u) / 31u << 16) |
+            ((((w >> 5) & 31u) * 255u + 15u) / 31u << 8) | ((w & 31u) * 255u + 15u) / 31u;
+    };
     const auto packed = [](UINT x, UINT y) {
         return ((x & 31u) << 11) | ((y & 63u) << 5) | ((x + y) & 31u);
     };
@@ -279,6 +285,24 @@ static void packed_formats()
                  (((((w >> 5) & 63u) * 255u + 31u) / 63u) << 8) |
                  (((w & 31u) * 255u + 15u) / 31u);
          }, 1},
+        {"A1R5G5B5", D3DFMT_A1R5G5B5, 2, D3DPOOL_DEFAULT, sixteen,
+         [=](UINT x, UINT y) {
+             const UINT w = sixteen(x, y);
+             return (w & 0x8000u ? 0xff000000u : 0u) | five_bits(w);
+         }, 1},
+        {"X1R5G5B5", D3DFMT_X1R5G5B5, 2, D3DPOOL_DEFAULT, sixteen,
+         [=](UINT x, UINT y) { return 0xff000000u | five_bits(sixteen(x, y)); }, 1},
+        {"A4R4G4B4", D3DFMT_A4R4G4B4, 2, D3DPOOL_DEFAULT, sixteen,
+         [=](UINT x, UINT y) {
+             const UINT w = sixteen(x, y);
+             return ((w >> 12) * 17u << 24) | (((w >> 8) & 15u) * 17u << 16) |
+                 (((w >> 4) & 15u) * 17u << 8) | (w & 15u) * 17u;
+         }, 0},
+        {"A8L8", D3DFMT_A8L8, 2, D3DPOOL_DEFAULT, sixteen,
+         [=](UINT x, UINT y) {
+             const UINT w = sixteen(x, y);
+             return (w >> 8) << 24 | (w & 255u) * 0x010101u;
+         }, 0},
         {"managed L8", D3DFMT_L8, 1, D3DPOOL_MANAGED, luminance,
          [=](UINT x, UINT y) { return 0xff000000u | luminance(x, y) * 0x010101u; }, 0},
     };

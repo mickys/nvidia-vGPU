@@ -81,6 +81,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH,
         FORMATOP_TEXTURE, FORMATOP_TEXTURE, FORMATOP_TEXTURE,
         FORMATOP_TEXTURE, FORMATOP_TEXTURE, FORMATOP_TEXTURE,
+        FORMATOP_TEXTURE, FORMATOP_TEXTURE, FORMATOP_TEXTURE, FORMATOP_TEXTURE,
     };
 #else
     const D3DCAPS9 implemented = {.DeviceType = D3DDEVTYPE_HAL};
@@ -128,6 +129,8 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
           formats[5].Format == D3DDDIFMT_R5G6B5);
     CHECK(formats[6].Format == D3DDDIFMT_DXT1 && formats[7].Format == D3DDDIFMT_DXT3 &&
           formats[8].Format == D3DDDIFMT_DXT5);
+    CHECK(formats[9].Format == D3DDDIFMT_A1R5G5B5 && formats[10].Format == D3DDDIFMT_X1R5G5B5 &&
+          formats[11].Format == D3DDDIFMT_A4R4G4B4 && formats[12].Format == D3DDDIFMT_A8L8);
 #endif
     for (UINT i = 0; i < count; ++i)
         CHECK(formats[i].Operations == operations[i] &&

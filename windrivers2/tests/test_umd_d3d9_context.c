@@ -652,12 +652,14 @@ static int check_queries(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     return 0;
 }
 
-/* L8, A8 and R5G6B5 textures: narrow in system memory, B8G8R8A8 in video
+/* Textures of 8 and 16 bit texels: narrow in system memory, B8G8R8A8 in video
  * memory, widened by the copy. Runs on the device of check_video_surface. */
 static int check_widened_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
 {
     static const struct { D3DDDIFORMAT format; UINT bytes; } cases[] = {
         {D3DDDIFMT_L8, 1}, {D3DDDIFMT_A8, 1}, {D3DDDIFMT_R5G6B5, 2},
+        {D3DDDIFMT_A1R5G5B5, 2}, {D3DDDIFMT_X1R5G5B5, 2}, {D3DDDIFMT_A4R4G4B4, 2},
+        {D3DDDIFMT_A8L8, 2},
     };
     static BYTE texels[9][65 * 2], copy[9][65 * 2];
     for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
@@ -697,10 +699,28 @@ static int check_widened_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
                     expected = (UINT)texels[y][x] << 24;
                 } else {
                     const UINT packed = texels[y][2 * x] | (UINT)texels[y][2 * x + 1] << 8;
-                    expected = 0xff000000u |
-                        ((((packed >> 11) * 527u + 23u) >> 6) << 16) |
-                        (((((packed >> 5) & 63u) * 259u + 33u) >> 6) << 8) |
-                        (((packed & 31u) * 527u + 23u) >> 6);
+                    if (cases[i].format == D3DDDIFMT_R5G6B5) {
+                        expected = 0xff000000u |
+                            ((((packed >> 11) * 527u + 23u) >> 6) << 16) |
+                            (((((packed >> 5) & 63u) * 259u + 33u) >> 6) << 8) |
+                            (((packed & 31u) * 527u + 23u) >> 6);
+                    } else if (cases[i].format == D3DDDIFMT_A4R4G4B4) {
+                        expected = 0;
+                        for (UINT n = 0; n < 4; ++n) {
+                            const UINT nibble = (packed >> (4u * n)) & 15u;
+                            expected |= (nibble << 4 | nibble) << (8u * n);
+                        }
+                    } else if (cases[i].format == D3DDDIFMT_A8L8) {
+                        const UINT l = texels[y][2 * x];
+                        expected = (UINT)texels[y][2 * x + 1] << 24 | l << 16 | l << 8 | l;
+                    } else {
+                        const BOOL clear = cases[i].format == D3DDDIFMT_A1R5G5B5 &&
+                            !(texels[y][2 * x + 1] & 0x80u);
+                        expected = (clear ? 0 : 0xff000000u) |
+                            (((((packed >> 10) & 31u) * 527u + 23u) >> 6) << 16) |
+                            (((((packed >> 5) & 31u) * 527u + 23u) >> 6) << 8) |
+                            (((packed & 31u) * 527u + 23u) >> 6);
+                    }
                 }
                 CHECK(stored == expected);
             }
