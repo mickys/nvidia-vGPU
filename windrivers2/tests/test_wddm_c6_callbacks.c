@@ -61,6 +61,48 @@ static BOOLEAN queue_kick(PKDPC dpc, PVOID first, PVOID second)
 }
 #undef KeInsertQueueDpc
 #define KeInsertQueueDpc queue_kick
+/* Processors and the setup of the completion DPC objects. */
+static ULONG active_processors = 4, current_processor, targetable = ~0u;
+static struct { PKDPC dpc; PKDEFERRED_ROUTINE routine; PVOID context; int target, importance; } dpc_setup[80];
+static UINT dpc_setups;
+static UINT dpc_slot(PKDPC dpc)
+{
+    UINT i = 0;
+    while (i < dpc_setups && dpc_setup[i].dpc != dpc) ++i;
+    CHECK(i < RTL_NUMBER_OF(dpc_setup));
+    if (i == dpc_setups) { dpc_setup[i].dpc = dpc; ++dpc_setups; }
+    return i;
+}
+static void initialize_dpc(PKDPC dpc, PKDEFERRED_ROUTINE routine, PVOID context)
+{
+    const UINT i = dpc_slot(dpc);
+    dpc_setup[i].routine = routine; dpc_setup[i].context = context;
+    dpc_setup[i].target = dpc_setup[i].importance = -1;
+}
+static NTSTATUS set_dpc_target(PKDPC dpc, PPROCESSOR_NUMBER processor)
+{
+    if (processor->Number >= targetable) return STATUS_INVALID_PARAMETER;
+    dpc_setup[dpc_slot(dpc)].target = processor->Number;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS processor_from_index(ULONG index, PPROCESSOR_NUMBER processor)
+{
+    memset(processor, 0, sizeof(*processor));
+    processor->Number = (UCHAR)index;
+    return index < active_processors ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+#undef KeInitializeDpc
+#define KeInitializeDpc initialize_dpc
+#undef KeSetTargetProcessorDpcEx
+#define KeSetTargetProcessorDpcEx set_dpc_target
+#undef KeSetImportanceDpc
+#define KeSetImportanceDpc(dpc,level) ((void)(dpc_setup[dpc_slot(dpc)].importance = (level)))
+#undef KeQueryActiveProcessorCountEx
+#define KeQueryActiveProcessorCountEx(group) (active_processors)
+#undef KeGetProcessorNumberFromIndex
+#define KeGetProcessorNumberFromIndex processor_from_index
+#undef KeGetCurrentProcessorNumberEx
+#define KeGetCurrentProcessorNumberEx(processor) (current_processor)
 static void stall(ULONG microseconds);
 #undef KeStallExecutionProcessor
 #define KeStallExecutionProcessor(us) stall(us)
@@ -459,6 +501,7 @@ static UINT binding_references;
 #define ObReferenceObject(process) do { CHECK((process) == binding_caller); ++binding_references; } while (0)
 #endif
 #include "c6-render.inc"
+static KDEFERRED_ROUTINE osvgpu_wddm_completion_kick_dpc;
 #include "c6-queue.inc"
 
 static osvgpu_wddm_adapter adapter;
@@ -2917,8 +2960,9 @@ static void run_kick(void)
 static void completion_kick(void)
 {
     kicks = stalls = finish_after_stalls = notified_fence = 0;
+    current_processor = 0;
     DXGKARG_SUBMITCOMMAND submit = scheduler_submit_head(0);
-    CHECK(kicks == 1 && kicked == &adapter.graphics_kick_dpc);
+    CHECK(kicks == 1 && kicked == &adapter.graphics_kick_dpc[0]);
 
     /* A second packet waits; retiring the first publishes and kicks it. */
     submit.SubmissionFenceId = 64;
@@ -2976,7 +3020,7 @@ static void completion_kick(void)
     now = 1000000;
     kicks = 0;
     KeAcquireSpinLock(&adapter.graphics_submit_lock, &(KIRQL){0});
-    for (UINT i = 0; i < 100; ++i, now += 1000)
+    for (UINT i = 0; i < OSVGPU_KICK_BURST_100NS / 1000 + 60; ++i, now += 1000)
         osvgpu_wddm_kick_graphics_completion(&adapter);
     CHECK(kicks == OSVGPU_KICK_BURST_100NS / 1000);
     now += OSVGPU_KICK_IDLE_100NS;
@@ -2984,7 +3028,46 @@ static void completion_kick(void)
     CHECK(kicks == OSVGPU_KICK_BURST_100NS / 1000 + 1);
     locks = 0;
     scheduler_matrix = FALSE;
-    printf("completion DPC: retirement without a timer tick, bounded wait, owned states and burst limit passed\n");
+
+    /* Setup: one object per processor, each aimed once at its own processor and
+     * sent there at once; capped; one untargeted object when targets fail. */
+    static const struct { ULONG processors, targetable, expected, aimed; } setups[] = {
+        {4, ~0u, 4, 4}, {1, ~0u, 1, 1}, {100, ~0u, OSVGPU_KICK_PROCESSORS, OSVGPU_KICK_PROCESSORS},
+        {4, 2, 2, 2}, {4, 0, 1, 0}};
+    for (UINT n = 0; n < RTL_NUMBER_OF(setups); ++n) {
+        memset(&adapter, 0, sizeof(adapter));
+        memset(dpc_setup, 0, sizeof(dpc_setup));
+        dpc_setups = 0;
+        active_processors = setups[n].processors;
+        targetable = setups[n].targetable;
+        osvgpu_wddm_init_completion_kick(&adapter);
+        CHECK(adapter.graphics_kick_processors == setups[n].expected);
+        for (UINT i = 0; i < adapter.graphics_kick_processors; ++i) {
+            const UINT at = dpc_slot(&adapter.graphics_kick_dpc[i]);
+            CHECK(dpc_setup[at].routine == osvgpu_wddm_completion_kick_dpc &&
+                  dpc_setup[at].context == &adapter);
+            if (i < setups[n].aimed)
+                CHECK(dpc_setup[at].target == (int)i && dpc_setup[at].importance == MediumHighImportance);
+            else
+                CHECK(dpc_setup[at].target == -1 && dpc_setup[at].importance == -1);
+        }
+    }
+    /* Each publication goes to the next processor's object, never to a
+     * different target for the same object. */
+    static const struct { ULONG processors, from, to; } hops[] = {
+        {4, 0, 1}, {4, 2, 3}, {4, 3, 0}, {4, 6, 3}, {2, 1, 0}, {1, 3, 0}, {0, 3, 0}};
+    for (UINT n = 0; n < RTL_NUMBER_OF(hops); ++n) {
+        memset(&adapter, 0, sizeof(adapter));
+        adapter.graphics_kick_processors = hops[n].processors;
+        current_processor = hops[n].from;
+        now += 10 * OSVGPU_KICK_IDLE_100NS;
+        KeAcquireSpinLock(&adapter.graphics_submit_lock, &(KIRQL){0});
+        osvgpu_wddm_kick_graphics_completion(&adapter);
+        locks = 0;
+        CHECK(kicked == &adapter.graphics_kick_dpc[hops[n].to]);
+    }
+    printf("completion DPC: retirement without a timer tick, bounded wait, owned states, burst limit, "
+           "per-processor setup and next-processor choice passed\n");
 }
 
 void mainCRTStartup(void)

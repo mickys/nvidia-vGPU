@@ -124,7 +124,9 @@ static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data);
  * leaves DISPATCH_LEVEL until the next timer tick. */
 #define OSVGPU_KICK_SPIN_100NS 600ull
 #define OSVGPU_KICK_IDLE_100NS 5000ull
-#define OSVGPU_KICK_BURST_100NS 40000ull
+#define OSVGPU_KICK_BURST_100NS 200000ull
+/* Processors with a completion DPC of their own; more share these. */
+#define OSVGPU_KICK_PROCESSORS 64u
 #define OSVGPU_HEAD_TIMEOUT_100NS 50000000ull
 #define OSVGPU_HEAD_ESCALATION_ATTEMPTS 3u
 typedef enum osvgpu_wddm_completion_state {
@@ -423,7 +425,8 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG graphics_dpc_queue_status;
     volatile LONG graphics_dpc_notify_count;
     PEX_TIMER graphics_completion_timer;
-    KDPC graphics_kick_dpc;
+    KDPC graphics_kick_dpc[OSVGPU_KICK_PROCESSORS];
+    ULONG graphics_kick_processors;
     ULONGLONG graphics_kick_last, graphics_kick_burst_start; /* submit lock */
     PIO_WORKITEM graphics_snapshot_work_item;
     PIO_WORKITEM graphics_timeout_work_item;
@@ -3908,6 +3911,30 @@ static void osvgpu_wddm_open_source_identity(osvgpu_wddm_adapter *adapter,
             InterlockedIncrement64(&osvgpu_wddm_identity_start_sequence));
 }
 
+/* One DPC object for each processor, its target set here once: the target of a
+ * DPC object that may be queued must not change. MediumHigh importance makes
+ * the target processor take the DPC at once. Where a target cannot be set, one
+ * object is left, which runs on the processor that queues it. KeFlushQueuedDpcs
+ * covers every processor. */
+static VOID osvgpu_wddm_init_completion_kick(osvgpu_wddm_adapter *adapter)
+{
+    const ULONG active = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    const ULONG count = active < OSVGPU_KICK_PROCESSORS ? active : OSVGPU_KICK_PROCESSORS;
+    ULONG ready;
+    for (ready = 0; ready < count; ++ready) {
+        PROCESSOR_NUMBER processor;
+        KDPC *dpc = &adapter->graphics_kick_dpc[ready];
+        KeInitializeDpc(dpc, osvgpu_wddm_completion_kick_dpc, adapter);
+        if (!NT_SUCCESS(KeGetProcessorNumberFromIndex(ready, &processor)) ||
+            !NT_SUCCESS(KeSetTargetProcessorDpcEx(dpc, &processor)))
+            break;
+        KeSetImportanceDpc(dpc, MediumHighImportance);
+    }
+    if (!ready)
+        KeInitializeDpc(&adapter->graphics_kick_dpc[0], osvgpu_wddm_completion_kick_dpc, adapter);
+    adapter->graphics_kick_processors = ready ? ready : 1u;
+}
+
 static NTSTATUS NTAPI osvgpu_wddm_add_device(
     PDEVICE_OBJECT physical_device,
     PVOID *miniport_context)
@@ -3933,8 +3960,7 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     RtlZeroMemory(adapter, sizeof(*adapter));
     InitializeListHead(&adapter->allocations);
     InitializeListHead(&adapter->compute_processes);
-    KeInitializeDpc(&adapter->graphics_kick_dpc, osvgpu_wddm_completion_kick_dpc,
-                    adapter);
+    osvgpu_wddm_init_completion_kick(adapter);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     InitializeListHead(&adapter->clear_reference_allocations);
 #endif
@@ -11381,8 +11407,13 @@ static VOID osvgpu_wddm_kick_graphics_completion(osvgpu_wddm_adapter *adapter)
     if (now - adapter->graphics_kick_last >= OSVGPU_KICK_IDLE_100NS)
         adapter->graphics_kick_burst_start = now;
     adapter->graphics_kick_last = now;
-    if (now - adapter->graphics_kick_burst_start < OSVGPU_KICK_BURST_100NS)
-        (void)KeInsertQueueDpc(&adapter->graphics_kick_dpc, NULL, NULL);
+    if (now - adapter->graphics_kick_burst_start >= OSVGPU_KICK_BURST_100NS)
+        return;
+    /* The next processor, so that the wait runs beside the thread that
+     * published and not in front of the rest of its work. */
+    const ULONG processor = adapter->graphics_kick_processors > 1u ?
+        (KeGetCurrentProcessorNumberEx(NULL) + 1u) % adapter->graphics_kick_processors : 0u;
+    (void)KeInsertQueueDpc(&adapter->graphics_kick_dpc[processor], NULL, NULL);
 }
 
 static NTSTATUS osvgpu_wddm_start_graphics_packet(
