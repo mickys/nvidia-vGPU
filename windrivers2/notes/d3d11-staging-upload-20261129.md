@@ -425,7 +425,8 @@ and otherwise asks with a `DonotWait` lock, so it does not wait.
 ## The opened primary and standard surface on a guest (card #199)
 
 **A first piece: neither case was produced.** No application was seen to be given such a surface and to write into
-it by a copy, an update or a DXGI Blt, the three traced routes. The untried and untraced routes are card #233.
+it by a copy, an update or a DXGI Blt, the three traced routes. The untried and untraced routes were card #233;
+its results, in the next section, change what this one says about the standard surface.
 
 An `OSVGPU_DDI_TRACE=1` build now logs each open's pitch origin (`OpenedOrigin`: 2 another UMD's surface, 3 standard
 surface, 4 primary) and each copy, update or DXGI Blt whose destination is an opened surface (`OpenedWrite`, whose
@@ -480,9 +481,10 @@ these two origins.
 **Not traced:** writes through `Map`, through `GenerateMips` (written under a lock, `osvgpu_umd_mip.inc`), through
 `ResolveSubresource` (its slot exists only with the 4x qualification; by the code it needs the driver's own pointer to
 the destination, which an opened surface lacks), the CPU's unordered access view clears, and the GPU's draws and
-clears. For `dwm.exe`, boot 2's upload report has no `map-write` line (it records `Map` for staging textures only),
-and it has no `genmips` line from any process. A resolve Blt writes with the CPU and does not check the destination's
-origin; it needs the 4x qualification, which this build did not have.
+clears. Treat `Map` as unobserved: boot 2's upload report records `Map` for staging textures only, and
+`OpenResource` always sets default usage, so its lack of a `map-write` line for `dwm.exe` says nothing about whether
+`dwm.exe` mapped an opened surface. The report has no `genmips` line from any process. A resolve Blt writes with the
+CPU and does not check the destination's origin; it needs the 4x qualification, which this build did not have.
 
 **Not tried:** the Direct3D 9 windowed Present (HAL off by default; it opens the window's redirection surface in the
 application and has the miniport copy into it, `d3d9-windowed-present.md`), exclusive full screen, a mode change,
@@ -495,3 +497,81 @@ stopped on a tool error (it read an output file that a launched application stil
 live host journal watch; no saved log records how the boot was ended. The next two cold boots of the same install,
 each under its own watch, came up Code 0. No cause is shown; the traces are on card #221. No minidump or bugcheck
 was seen at any check, and `journalctl -k` on the host (86 lines) had no NVRM Xid over the whole window.
+
+## An opened standard surface is written by a windowed Present; no opened primary (card #233)
+
+Signed trial 2026.11.30.6129 (`main` at `1d51f0bf`, driver sources unchanged; `OSVGPU_DDI_TRACE=1` and
+`OSVGPU_INTERNAL_D3D9_HAL=1`, both off by default), slot c01, round r0009, one install, two traced cold boots, run as
+the logged-on user. `tests/test_d3d11_opened_surfaces.cpp` grew between runs (SHA-256 of the guest binaries):
+
+| Runs | Probe |
+|---|---|
+| boot 1: `shared`, `primary`, `fullscreen` (without taking the foreground), `modeset`; also `tools/d3d9_window_present.cpp` | `c3f0cdf3…` |
+| boot 2: `bltwindow`; `fullscreen`, which did not finish | `d9b0e315…` |
+| boot 2: `fullscreen` again | `d7fff9eb…`, this source |
+
+**Standard surface (origin 3): written by Present on two routes, content right on screen.**
+
+| Route | What the process was given | What was done | Screen, read back by the same process |
+|---|---|---|---|
+| Direct3D 11, windowed blt-model swap chain (`bltwindow`) | `OpenResource`: one 320x240 standard surface, pitch 1280, its only open | two per-pixel patterns by `UpdateSubresource` into the back buffer and a clear of it; 3 Presents each, all 9 with flags `0x1` (Blt) and a destination, `PresentCb` 0 each | 0 of 76800 pixels wrong after each of the three; all 76800 differed from the expected picture before its Presents |
+| Direct3D 9 HAL, windowed `Present` | `D3D9OpenResource` 320x240, pitch 1280, format 87; the D3D9 `OpenResource` accepts only the miniport's standard-allocation descriptor | 12 `Present1` calls with flags `0x1` | four colours, 0 of 76800 pixels wrong each (4/4) |
+
+On both routes the write into the standard surface is the Present: the user-mode driver gives source and destination to
+`pfnPresentCb` and the miniport's `Present` copies (from the code and `d3d9-windowed-present.md`; the trace does not
+show which engine copied). The Direct3D 11 trace does not name the destination's allocation in its Present lines: the
+destination is taken to be the opened surface because it is the only surface that process opened and the "destination
+pitch" line is its 1280. **`OpenedWrite` does not log a Present's destination**, so this is one more route it misses.
+#199's `windows` mode used a flip-model swap chain; the flip-model Presents here had no destination. In boot 1's
+`fullscreen` mode `SetFullscreenState` failed (`0x887a0022`), so its blt-model chain presented windowed: that process
+opened one standard surface and made 30 Presents with a destination (content not read), and its 30 flip-model Presents
+had none.
+
+**Not produced on a standard surface:** an update, copy, draw, clear, `Map`, mip generation, resolve or unordered
+access clear by an application. On both routes the runtime does the open and the application gets no object for the
+surface. `dwm.exe` opens standard surfaces too (19 in boot 1, 17 in boot 2), with no `OpenedWrite` line in either
+boot. That covers copies, updates and DXGI Blts only: its logs also hold Presents with a destination (327 in boot 1,
+192 in boot 2), whose destinations were not identified.
+
+**A window's DirectX shared surface was another UMD's surface (origin 2), not a standard one.** `shared` calls
+`DwmDxGetWindowSharedSurface` (ordinal 100 of `dwmapi.dll`; Microsoft's page says it is for drivers and runtimes and
+documents it for Windows 7 only) for a 320x240 popup window painted with GDI. It returned `S_OK`, and Direct3D 11
+`OpenSharedResource` opened the handle: B8G8R8A8, default usage, bind shader resource only, misc shared.
+
+- A 64x32 `UpdateSubresource` and a 64x32 copy from a staging texture: no wrong pixel (colour channels) read on the
+  writing device, and none read through a second device that opened the same handle. Both `OpenedWrite` lines say no
+  copy packet was queued.
+- No render target bind, so the probe's clear and draw did not run. `Map` for read and for write returned
+  `0x80070057` (no CPU access). One mip level, no generate-mips flag. 2x, 4x and 8x multisample quality levels 0, so
+  this build gives no resolve source. `CreateUnorderedAccessView` returned `0x80070057`.
+- `DwmDxUpdateWindowSharedSurface`, which must follow each `S_OK`, returned 0. Whether the compositor then showed
+  the written pixels was not checked.
+
+**Primary (origin 4): none produced.** `D3DKMTGetSharedPrimaryHandle` returned status 0 with handle 0:
+
+- on the desktop (`primary`);
+- while a swap chain held exclusive full screen: blt-model and flip-model in the last `fullscreen` run
+  (`SetFullscreenState` `S_OK`, `GetFullscreenState` yes, 30 of 30 Presents each), and blt-model in the run before
+  it. Neither of those two processes opened any surface, and none of their Presents had a destination;
+- after a mode change to 1024x768 and again after the restore to 1280x800 (`modeset`).
+
+None of the 34 per-process logs on the guest at the end has an `OpenedOrigin` line with origin 4. A process that was
+given no opened primary has no resource for an update, copy, Blt, `Map`, mip generation, resolve, unordered access
+clear, draw or clear to reach. This is what these cases showed on this guest; it does not show that no Windows
+component ever opens a primary.
+
+**The run that did not finish** is put down to the probe. To take the foreground it sends a lone ALT press, which
+Windows can turn into the window's menu command, and that waits for further input. The hung thread was in the message
+pump right after bringing the second (flip-model) window forward (guest `cdb`, non-invasive: the main thread under the
+probe's `DispatchMessageW` in window-message calls, no frame of our driver or of `dxgi`/`d3d11` on that thread). The
+probe's window now ignores the menu command, and one rerun in the same boot finished with both swap-chain models. The
+menu loop itself is inferred: the stack's system frames have no symbol names.
+
+**Run health.** At the end of each boot: Code 0, no minidump, bugcheck event, application error or display/TDR event in
+the searches made. The live `journalctl -k -f` watch stopped with the session script when the probe overran, and was
+off for about 12 s and 18 s with the guest up; `journalctl -k` over the whole window (66 kernel lines, from boot 1's
+start to the reset) has no `NVRM: Xid`, and the same search over 16:25 to 16:26 finds that day's Xid 31. The child was
+then reset to the base and shut off. No memory pressure was run.
+
+**Still open:** a resolve Blt into an opened surface (it needs the 4x qualification), and `OpenedWrite` lines for
+`Map`, mip generation, resolve, unordered access clears, draws, clears and Present destinations (none is added here).
