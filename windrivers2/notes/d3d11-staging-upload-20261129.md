@@ -265,10 +265,10 @@ shares need DXGI 1.1. With the same driver build as the passing run (6218), the
 matrix refused all 24 keyed and NT textures before the test used
 `CreateDXGIFactory1` and creates them after.
 
-**An opened primary and an opened standard surface were not run:** no test that
-makes the driver open one and then uploads into it was written. Offline,
-`test_umd_upload_ring` covers all three opened origins. No bugcheck or minidump,
-Code 0, and `journalctl -k` on the host showed no Xid in the run's window.
+**An opened primary and an opened standard surface were not run** in that pass: no test that makes the driver open
+one and then uploads into it was written. Offline, `test_umd_upload_ring` covers all three opened origins. No
+bugcheck or minidump, Code 0, and `journalctl -k` on the host showed no Xid in the run's window. Card #199 looked
+for the two cases on a guest: see "The opened primary and standard surface on a guest" below.
 
 **Miniport change.** A shader-only single-mip texture is pitch-linear, and
 `COPY_COLOR` took two linear surfaces only as two different flip primaries. It
@@ -421,3 +421,77 @@ and block-compressed among them); shared textures, created or opened (#153), and
 presentable ones; `GenerateMips`.
 `ResourceIsStagingBusy` is unchanged too: it reports pending references itself
 and otherwise asks with a `DonotWait` lock, so it does not wait.
+
+## The opened primary and standard surface on a guest (card #199)
+
+**A first piece: neither case was produced.** No application was seen to be given such a surface and to write into
+it by a copy, an update or a DXGI Blt, the three traced routes. The untried and untraced routes are card #233.
+
+An `OSVGPU_DDI_TRACE=1` build now logs each open's pitch origin (`OpenedOrigin`: 2 another UMD's surface, 3 standard
+surface, 4 primary) and each copy, update or DXGI Blt whose destination is an opened surface (`OpenedWrite`, whose
+last word says whether a copy packet was queued). In the build that ran, a Blt's line came after the Resolve branch,
+so a resolve Blt would not have had one. `DXGI Blt entered` is written before that branch and is in no log of the run
+(29 logs), so no Blt of either kind was entered. The line now comes before the branch; that change did not run on a
+guest.
+
+Signed trial 2026.11.30.6121 (`main` at `a353d8a0` plus the trace lines as they were then, only that switch), slot
+c01, cold boots, upload ETW autologger on. On one traced boot, with Notepad and an Explorer window open,
+`tests/test_d3d11_opened_surfaces.cpp` ran its three modes. The probe was later changed to exit non-zero when a
+write or its read-back cannot be made; the guest ran the earlier build (SHA-256 `b5f6ce56…`), in which no write
+failed:
+
+| What was tried | Result |
+|---|---|
+| `windows`: a GDI window painted and moved 60 times, a flip-model window (60 of 60 presents), 10 `CAPTUREBLT` screen captures | ran |
+| `primary`: `D3DKMTGetSharedPrimaryHandle` | success with handle 0: nothing to open |
+| `duplication`: Desktop Duplication frame, 1280x800 BGRA8; a 64x32 `UpdateSubresource` and a 64x32 copy into it | both read back right, but this is **not** an opened surface: in the probe's process the driver got the frame through `CreateResource` (shared), and that process logged no open |
+
+The 16 per-process logs of that boot, read after the three modes, hold these opens:
+
+| Process | Opens | Standard surfaces (origin 3) | Another UMD's (origin 2) | Primaries (origin 4) |
+|---|---|---|---|---|
+| `dwm.exe` | 35 | 8: 1x1, 320x240 (3), 600x393, 1280x48, 1280x800, 1296x768 | 27, two of them 256x192, the size and number of the probe's flip-model buffers | 0 |
+| `Notepad.exe` | 2 | 0 | 2 | 0 |
+| `explorer.exe` | 1 | 0 | 1 | 0 |
+
+The other 13 logs have no open. No log of that boot has an `OpenedWrite` line or a `DXGI Blt entered` line: in the
+traced period nothing wrote into any opened surface through a copy, an update or a DXGI Blt. The same `dwm.exe` log,
+copied again after the third boot, holds one more open of origin 2 and still no write, and the third boot's
+`dwm.exe` (17 opens of origin 2, 3 standard) had no write either.
+
+**Control, that the line fires.** On the third boot, `test_d3d11_upload_cost --opened --rounds 1` (a legacy share
+that a second device creates) passed with no wrong byte. Its process logged one open of origin 2, then 11 updates
+and 1 copy into it, all with no copy packet queued, and its upload events have `copy` and `update`, no `copy-gpu`. The update and copy lines fired; the Blt line has not
+fired in any run, and no automated test covers these lines (the sweeps build with the trace off).
+
+**So, as far as this run goes:**
+
+- **Primary:** no process was given a primary. The desktop compositor opened what look to be the flip-model
+  window's buffers as another UMD's surfaces, and the kernel handed the application no shared-primary handle.
+- **Standard surface:** only `dwm.exe` was given one, and it wrote into none of them by the three traced routes.
+  A D3D11 application has no call that was found here to get one. A plain D3DKMT open would not call the user-mode
+  driver, so it would not test this path.
+
+In both cases the rule in the code does not depend on who opens: `OpenResource` never gives the driver its own
+pointer to the pages (`pixels` stays null), so `osvgpu_cpu_owned` is false, and the upload ring refuses all three
+opened origins (`test_umd_upload_ring`). That is read from the code and the offline test, not shown on a guest for
+these two origins.
+
+**Not traced:** writes through `Map`, through `GenerateMips` (written under a lock, `osvgpu_umd_mip.inc`), through
+`ResolveSubresource` (its slot exists only with the 4x qualification; by the code it needs the driver's own pointer to
+the destination, which an opened surface lacks), the CPU's unordered access view clears, and the GPU's draws and
+clears. For `dwm.exe`, boot 2's upload report has no `map-write` line (it records `Map` for staging textures only),
+and it has no `genmips` line from any process. A resolve Blt writes with the CPU and does not check the destination's
+origin; it needs the 4x qualification, which this build did not have.
+
+**Not tried:** the Direct3D 9 windowed Present (HAL off by default; it opens the window's redirection surface in the
+application and has the miniport copy into it, `d3d9-windowed-present.md`), exclusive full screen, a mode change,
+the undocumented `DwmDxGetWindowSharedSurface`. The session was a few minutes on one guest. These and the untraced
+routes are card #233.
+
+**Boot 1 of the trial ended at Code 43**: the miniport (a default build; the trace switch is the user-mode driver's)
+failed in `osvgpu_wddm_setup_ce_channel` with `0xC0000186` (start trace stage 14). That boot's session script then
+stopped on a tool error (it read an output file that a launched application still held open), which also ended its
+live host journal watch; no saved log records how the boot was ended. The next two cold boots of the same install,
+each under its own watch, came up Code 0. No cause is shown; the traces are on card #221. No minidump or bugcheck
+was seen at any check, and `journalctl -k` on the host (86 lines) had no NVRM Xid over the whole window.

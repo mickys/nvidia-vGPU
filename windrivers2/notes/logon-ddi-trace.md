@@ -19,6 +19,11 @@ In a trace build:
   `E_OUTOFMEMORY` for the application **without** calling `pfnSetErrorCb`, which
   is why a trace of errors and callbacks alone shows nothing.
 - `CheckFormatSupport` and `CheckMultisample` log their answers.
+- Each `OpenResource` also logs `OpenedOrigin` (pitch origin 2 another user-mode driver's surface, 3 standard
+  surface, 4 primary; allocation; width; height). A copy, update or DXGI Blt into an opened surface logs
+  `OpenedWrite` (operation 1 copy, 2 update, 3 Blt; origin; allocation; width; height; 1 if a copy packet was queued
+  while it ran, 0 for the lock path; a Blt, with or without Resolve, is logged on entry and says 0). `Map`,
+  `GenerateMips`, `ResolveSubresource`, unordered access view clears and the GPU's draws and clears are not logged.
 
 `summary.json` lists, per boot, the faults and per-process `refused`,
 `rejected_srv_formats` (DXGI format numbers) and `failures`. A refusal on its

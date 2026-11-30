@@ -304,6 +304,13 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     const UINT64 gpu_copies = device ? device->gpu_copies : 0;
     const HRESULT status = osvgpu_copy_untimed(device, dst, dst_sub, x, y, z, src, src_sub,
         box, linear_chain, whole_chain);
+#if OSVGPU_DDI_TRACE
+    if (dst && src)
+        osvgpu_trace_opened_write(1, dst,
+            box ? (UINT)(box->right - box->left) : src->desc.width,
+            box ? (UINT)(box->bottom - box->top) : src->desc.height,
+            device && device->gpu_copies != gpu_copies);
+#endif
     if (begin && dst && src)
         osvgpu_upload_end(begin, device && device->gpu_copies != gpu_copies ? "copy-gpu" : "copy",
             dst, dst_used, src, src_used,

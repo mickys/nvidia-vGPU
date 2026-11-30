@@ -518,6 +518,27 @@ struct osvgpu_umd_resource {
     BOOL map_direct;     /* Mapped through the driver's pointer, without LockCb. */
 };
 
+#if OSVGPU_DDI_TRACE
+/* A copy (1), update (2) or DXGI Blt (3) whose destination came from
+ * OpenResource: operation, pitch origin, allocation, width, height, and whether
+ * a copy packet was queued (the 2D engine or the upload ring) while it ran.
+ * 0 means the CPU wrote it under the lock, or nothing was written. A Blt, with
+ * or without Resolve, is logged on entry, before it is checked, and always says
+ * 0. Not logged: Map, GenerateMips, ResolveSubresource, the CPU's unordered
+ * access view clears, and the GPU's draws and clears. */
+static void osvgpu_trace_opened_write(UINT operation,
+    const osvgpu_umd_resource *resource, UINT width, UINT height, BOOL queued)
+{
+    if (!resource || (resource->pitch_origin != OSVGPU_PITCH_OPEN_UMD &&
+            resource->pitch_origin != OSVGPU_PITCH_OPEN_STANDARD &&
+            resource->pitch_origin != OSVGPU_PITCH_OPEN_PRIMARY))
+        return;
+    const UINT words[] = {operation, (UINT)resource->pitch_origin,
+        (UINT)resource->allocation, width, height, (UINT)queued};
+    osvgpu_trace_words("OpenedWrite", words, ARRAYSIZE(words));
+}
+#endif
+
 struct osvgpu_umd_rtv {
     ULONG magic;
     osvgpu_umd_resource *resource;
@@ -1501,6 +1522,16 @@ static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
 #endif
     if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL)
         return E_INVALIDARG;
+#if OSVGPU_DDI_TRACE
+    {
+        /* Before the Resolve branch, which writes a destination too. */
+        const osvgpu_umd_resource *traced =
+            osvgpu_dxgi_resource(args->hDstResource, device);
+        if (traced)
+            osvgpu_trace_opened_write(3, traced, args->DstRight - args->DstLeft,
+                args->DstBottom - args->DstTop, FALSE);
+    }
+#endif
     if (args->Flags.Resolve)
         return osvgpu_dxgi_resolve_present(args, device);
     if ((source = osvgpu_dxgi_resource(args->hSrcResource, device)) == NULL ||
@@ -3766,6 +3797,10 @@ static void APIENTRY osvgpu_open_resource(
         const UINT words[] = {resource->format, desc.format, desc.width,
             desc.height, desc.pitch};
         osvgpu_trace_words("Opened", words, ARRAYSIZE(words));
+        /* pitch origin (enum osvgpu_pitch_origin), allocation, width, height */
+        const UINT origin[] = {(UINT)pitch_origin, (UINT)resource->allocation,
+            desc.width, desc.height};
+        osvgpu_trace_words("OpenedOrigin", origin, ARRAYSIZE(origin));
     }
 #endif
     return;
@@ -4328,8 +4363,19 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     const osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
     const LONGLONG begin = osvgpu_upload_begin();
     const BOOL used = resource && resource->gpu_referenced;
+#if OSVGPU_DDI_TRACE
+    const osvgpu_umd_device *traced = osvgpu_device_from_handle(device_handle);
+    const UINT64 traced_copies = traced ? traced->gpu_copies : 0;
+#endif
     osvgpu_update_untimed(device_handle, resource_handle, subresource, box, data,
         row_pitch, depth_pitch);
+#if OSVGPU_DDI_TRACE
+    if (resource)
+        osvgpu_trace_opened_write(2, resource,
+            box ? (UINT)(box->right - box->left) : resource->desc.width,
+            box ? (UINT)(box->bottom - box->top) : resource->desc.height,
+            traced && traced->gpu_copies != traced_copies);
+#endif
     if (begin && resource) {
         const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
         osvgpu_upload_end(begin, "update", resource, used, NULL, FALSE,
