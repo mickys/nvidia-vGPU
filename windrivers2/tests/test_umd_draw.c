@@ -2323,8 +2323,8 @@ static void test_upload_event(void)
 {
     const osvgpu_umd_resource source = {.usage = D3D10_DDI_USAGE_STAGING};
     const osvgpu_umd_resource target = {.format = DXGI_FORMAT_B8G8R8A8_UNORM,
-        .usage = D3D10_DDI_USAGE_DEFAULT, .bind_flags = 0x8,
-        .desc = {.allocation_bytes = 65536}};
+        .usage = D3D10_DDI_USAGE_DEFAULT, .bind_flags = 0x8, .scanout_primary = TRUE,
+        .desc = {.allocation_bytes = 65536, .flags = 0x30}};
     present_provider_enabled = FALSE;
     assert(!osvgpu_upload_begin());
     osvgpu_upload_end(0, "copy", &target, TRUE, &source, FALSE, 16, 8, S_OK);
@@ -2338,18 +2338,23 @@ static void test_upload_event(void)
     WCHAR op[16], exe[65];
     unsigned long long us;
     unsigned w, h, bytes, format, usage, bind, used, source_used;
+    unsigned flags, source_flags, primary, source_primary;
     int source_usage;
     unsigned long status;
     assert(swscanf(upload_event, L"osvgpu-upload-v1 op=%15ls us=%llu w=%u h=%u bytes=%u fmt=%u "
-        L"dst_usage=%u dst_bind=0x%x dst_gpu=%u src_usage=%d src_gpu=%u status=0x%lx exe=%64ls",
+        L"dst_usage=%u dst_bind=0x%x dst_gpu=%u src_usage=%d src_gpu=%u status=0x%lx "
+        L"dst_flags=0x%x src_flags=0x%x dst_primary=%u src_primary=%u exe=%64ls",
         op, &us, &w, &h, &bytes, &format, &usage, &bind, &used, &source_usage, &source_used,
-        &status, exe) == 13);
+        &status, &flags, &source_flags, &primary, &source_primary, exe) == 17);
     assert(!wcscmp(op, L"copy") && w == 16 && h == 8 && bytes == 65536 &&
         format == DXGI_FORMAT_B8G8R8A8_UNORM && usage == D3D10_DDI_USAGE_DEFAULT &&
         bind == 0x8 && used == 1 && source_usage == D3D10_DDI_USAGE_STAGING &&
-        !source_used && !status && wcsstr(exe, L".exe"));
+        !source_used && !status && flags == 0x30 && !source_flags && primary == 1 &&
+        !source_primary && wcsstr(exe, L".exe"));
     puts("UMD upload record: silent when disabled, all fields when enabled");
 }
+
+#include "test_umd_present_order.inc"
 
 static void check_present_event(const WCHAR *callback, const WCHAR *fields,
                                 LONGLONG app_begin, LONGLONG app_end)
@@ -4792,6 +4797,7 @@ int main(int argc, char **argv)
     test_depth_resource_admission();
     test_srgb_window_views();
     test_mip_copies();
+    test_present_copy_order();
     test_umd_blend();
     test_umd_a8();
     test_umd_seen_resources();

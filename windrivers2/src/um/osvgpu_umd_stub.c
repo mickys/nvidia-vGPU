@@ -493,6 +493,7 @@ struct osvgpu_umd_resource {
     BOOL stencil_snapshot_valid;
     struct osvgpu_umd_rename *rename; /* Further backings of a CPU-written buffer. */
     BOOL gpu_referenced; /* A submission may read the current backing. */
+    BOOL scanout_primary; /* A miniport-described flip primary: linear, its own pages. */
     BOOL map_direct;     /* Mapped through the driver's pointer, without LockCb. */
 };
 
@@ -1065,11 +1066,12 @@ static osvgpu_umd_resource *osvgpu_dxgi_resource(DXGI_DDI_HRESOURCE handle,
         resource : NULL;
 }
 
+#include "osvgpu_umd_upload_trace.inc"
+
 /* Order Present's read after the last scheduler-tracked copy write.
  * The runtime lock waits for the allocation fence. No mapping is read. */
-static HRESULT osvgpu_wait_present_copy(osvgpu_umd_resource *resource)
+static HRESULT osvgpu_wait_present_copy_untimed(osvgpu_umd_resource *resource)
 {
-    if (!resource->gpu_copy_written) return S_OK;
     osvgpu_umd_device *device = resource->device;
     D3DDDICB_LOCK lock = {0};
     lock.hAllocation = resource->allocation;
@@ -1082,6 +1084,16 @@ static HRESULT osvgpu_wait_present_copy(osvgpu_umd_resource *resource)
     unlock.phAllocations = &lock.hAllocation;
     status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
     if (SUCCEEDED(status)) resource->gpu_copy_written = FALSE;
+    return status;
+}
+
+static HRESULT osvgpu_wait_present_copy(osvgpu_umd_resource *resource)
+{
+    if (!resource->gpu_copy_written) return S_OK;
+    const LONGLONG begin = osvgpu_upload_begin();
+    const HRESULT status = osvgpu_wait_present_copy_untimed(resource);
+    osvgpu_upload_end(begin, "present-wait", resource, TRUE, NULL, FALSE,
+        resource->desc.width, resource->desc.height, status);
     return status;
 }
 
@@ -3168,6 +3180,7 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
     mandatory_primary = args->pPrimaryDesc != NULL &&
         (!(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL) ||
          (device->flip_primaries && osvgpu_optional_primary_flips(args, resource)));
+    resource->scanout_primary = mandatory_primary;
     memset(&allocate, 0, sizeof(allocate));
     memset(&allocation_info, 0, sizeof(allocation_info));
     if (mandatory_primary) {
@@ -4029,7 +4042,6 @@ static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
     funcs->pfnSetRenderTargets = osvgpu_set_render_targets_11;
 }
 
-#include "osvgpu_umd_upload_trace.inc"
 #include "osvgpu_umd_mip.inc"
 #include "osvgpu_umd_copy.inc"
 
