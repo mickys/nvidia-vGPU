@@ -93,3 +93,42 @@ See the follow-up card: shader model 2/3 shaders and the shader DDIs, more
 texture stages (with `TEMP`, `SPECULAR`, `CONSTANT` and `RESULTARG`), fog,
 specular, sRGB, flat, wireframe and point fill, mip filtering, anisotropy,
 border addressing, texture transforms and more coordinate sets.
+
+## Comparison with an independent implementation (card #185, 2026-11-30)
+
+**The reference is Wine's own Direct3D 9, not WARP:** Wine 10.0 (Debian
+`10.0~repack-6`), its builtin `d3d9.dll` and `wined3d.dll` on Mesa 26.1.6's
+software OpenGL (`GL_RENDERER` "llvmpipe (LLVM 21.1.8, 256 bits)"), on a private
+`Xvfb`, off any guest and off any GPU. It is another project's implementation of
+the stage operations. It is not Microsoft's, so agreement with it shows that two
+independent readings of the operations agree with the test's expected values,
+not what Microsoft's rasterizer would give.
+
+One build of `test_d3d9_textured_draw` ran in both places:
+`--warp-reference` under Wine, and plain on slot c03 (signed trial
+2026.11.30.6313, `main` at `15bcc4a6`, `OSVGPU_INTERNAL_D3D9_HAL=1`). Each ran
+the same 91 checks in the same order, the 51 combiner ones among them, and each
+passed all of them, with no pixel outside its case's tolerance. **No expected
+value needed a change.** In the combiner cases the largest difference from the
+expected value was 1 level in 2 cases on `wined3d` (the two `add signed` ones)
+and in 30 cases on the vGPU; elsewhere it was 0. The two runs were not compared
+pixel by pixel. `wined3d` reports eight texture stages and the HAL one; only
+stage 0 was exercised. The adapter name it prints, "NVIDIA GeForce GTX 470"
+(`nvd3dum.dll`), is one `wined3d` makes up; the load trace shows the builtin
+`wined3d.dll` and the renderer string above.
+
+**`--warp-reference` no longer compares the driver with itself.** It used to take
+adapter 0 and report `PASS` even when that was ours. Now, if
+`osvgpu-wddm-umd.dll` is loaded for it, the test prints `NO REFERENCE`, runs no
+case and exits 2. On c03 it did that.
+
+To repeat the reference run: as root, in a private mount and network namespace
+(`unshare -mn`), run the test through
+`tools/umd_sweep.sh --inside <work dir> <Wine tree>`, with an extra tmpfs on
+`/var/lib/xkb`, `LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe` and
+`xvfb-run`. That script appends one `WINDOWS_TEST_RUNNER=` argument to the
+command, which has to be dropped before the test sees it. The script used here
+is with the card's evidence.
+
+The WARP comparison that #178 asked for has still not been made, and these
+guests cannot make it.

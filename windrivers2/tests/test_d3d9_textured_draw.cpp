@@ -13,10 +13,12 @@
 // UpdateTexture. Its "probe" and "result" lines record calls without judging
 // them: this HAL samples level 0 only.
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
-// itself against another implementation. It prints that adapter's name: where
-// the vGPU is the only display, adapter 0 is ours and nothing is compared.
+// itself against another implementation. It prints that adapter's name. Where
+// adapter 0 loads our driver, as on a guest whose only display is the vGPU,
+// nothing could be compared: it says so and exits 2 without running a case.
+// Wine's own d3d9 (wined3d) has served as the other implementation.
 // Exit 0: every call succeeded and every pixel was within the case's tolerance.
-// 1: a call failed or a pixel differed. 2: no device.
+// 1: a call failed or a pixel differed. 2: no device, or no reference.
 #include <windows.h>
 #include <d3d9.h>
 #include <cmath>
@@ -1591,11 +1593,15 @@ int main(int argc, char **argv)
         if (!ours) ++failures;
     }
     if (reference) {
+        const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
         D3DADAPTER_IDENTIFIER9 id = {};
         if (SUCCEEDED(d3d->GetAdapterIdentifier(ordinal, 0, &id)))
             printf("reference adapter \"%s\" driver %s, osvgpu-wddm-umd.dll loaded=%u\n",
-                   id.Description, id.Driver,
-                   GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr);
+                   id.Description, id.Driver, ours);
+        if (ours) {
+            puts("NO REFERENCE: adapter 0 is our own driver, so there is nothing to compare it with");
+            return 2;
+        }
     }
     D3DCAPS9 caps = {};
     if (CALL(device->GetDeviceCaps(&caps)))
