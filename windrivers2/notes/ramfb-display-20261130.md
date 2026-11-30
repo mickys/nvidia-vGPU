@@ -443,3 +443,112 @@ buffer's description to a later start, the kept mapping, and the move to a new
 buffer. A refusal is fw_cfg failing the DMA write or not finishing it; neither
 session had a way to cause that from inside the guest with this driver, and
 nothing on the host was changed. These paths have run in `test-wddm-stop` only.
+
+## More cases, one native run (card #128, 2026-11-30)
+
+Slot `c01`, base `b0004`, vGPU-only definition. Trials 2026.11.30.6103 and 6104,
+both from `490ab80c` with default switches. One session, each case once. "VNC"
+below means a picture from `virsh screenshot` or from a small RFB client. No
+driver change.
+
+### Pointer and keyboard through VNC: work
+
+A full-screen guest window logged what arrived. The client clicked at four places
+(left and right button), turned the wheel up once and typed `Ramfb 128`, Left
+and Return.
+
+- Every click and the wheel arrived. At 1280x800 each was **one pixel left of and
+  above** the point sent (640,400 arrived as 639,399). Where that rounding happens
+  was not examined.
+- The text arrived with the right case, and so did Left and Return.
+- At **1024x768** and **1920x1080**, stretched onto the 1280x800 console, each
+  position arrived within one pixel of the same relative position (for example
+  1200,700 as 959,671 and as 1799,944).
+
+### Other desktop modes: the picture is right to the eye, the copy is not cheap
+
+Counters as in "Cheaper copies", about 27 s each. A window repainting all the
+time gave 28.3 Presents a second. Percentages are of one vCPU.
+
+| Mode | State | Copies a second | One copy (mean) | Share | Read from |
+| --- | --- | --- | --- | --- | --- |
+| 1280x800 | animating | 28.1 | 0.68 ms | 1.9 % | cache, all 750 |
+| 1280x800 | idle | 0.8 | 33.8 ms | 2.8 % | primary, 21 of 22 |
+| 1024x768 | animating | **15.6** | **29.6 ms** | **46 %** | cache, all 450 |
+| 1024x768 | idle | 0.8 | 54.7 ms | 4.3 % | primary |
+| 1920x1080 | animating | **16.0** | **27.0 ms** | **43 %** | cache, all 450 |
+| 1920x1080 | idle | 0.8 | 83.7 ms | 6.4 % | primary |
+
+In another mode every copy is stretched, and that is expensive even from the
+cached source: VNC then gets little more than half of the Presents. The
+screenshots looked at (1024x768 and 1920x1080 while animating) showed the whole
+desktop; they were not compared pixel by pixel with the guest.
+
+Before the sleep test, 4 of 63 idle checks had differed from the primary (#120 saw 0 of 35).
+All 4 happened before the 1024x768 idle measurement, in a part of the session
+with probe windows, input and mode changes. What differed was not examined.
+After the wake one more differed (5 of 64 in `sleep-events.txt`).
+
+### Tearing: seen
+
+A full-screen window moved a white bar 16 pixels each composed frame (GDI, one
+`BitBlt` a frame, then `DwmFlush`). The client took 300 whole pictures at 12.5 a
+second, 1280x800, and compared the bar's position in sampled rows above the
+taskbar. **3 of 300 were torn** by the detector's count (it also counts a block of 8 or
+more sampled rows with no bar); only 2 were saved and checked by eye, the third
+was neither saved nor logged. In the two saved, the part above one row (672,
+401) showed the bar 16 pixels further on than the part below. This does not say
+where it tears: in the guest's own `BitBlt`, in the miniport's copy, or in QEMU
+reading `ramfb` while the miniport writes it. A first run counted 298 because it
+sampled the taskbar.
+
+### Sleep (S3): the guest bugchecks after the wake
+
+Windows offers S3 on this machine type (no hibernation). The base's power plan
+never sleeps by itself ("Sleep after" is 0), so this takes an explicit request.
+
+- `SetSuspendState` put the domain into `pmsuspended`. `virsh dompmwakeup` woke
+  it: the agent answered 3 s later, and about half a minute later the device
+  still showed no problem.
+- VNC was black while suspended, and still black in the captures right after the
+  wake and 10 s later.
+- **About 45 to 70 s after the resume Windows bugchecked: `0x116`
+  `VIDEO_TDR_FAILURE`**, parameter 2 `osvgpu-wddm.sys+0x7480`, parameter 3
+  `0xC00000A3` (`STATUS_DEVICE_NOT_READY`). Windows named `osvgpu-wddm.sys`.
+- The host logged no Xid. A cold start without reset worked, with the dump.
+
+By reading the code, on the return to D0 `SetPowerState` only gives `ramfb` the
+buffer again; nothing sets the vGPU's engine state up again. That a command then
+hangs and the reset fails is the likely reading; it was not shown, and `+0x7480`
+was not matched to a function. **Sleep does not work with this driver** (card
+#160).
+
+### Updating the running driver: Code 43, and VNC comes back at 800x600
+
+`pnputil /add-driver ... /install` of 6104 on the running 6103 (the repository's
+installer does not do this; it selects the package for the next cold start).
+
+- The device ended with problem 43 (`CM_PROB_FAILED_POST_START`), as
+  `tools/select_wddm_deferred.c` says a live restart does.
+- The VNC capture right after the install (16:44:29) was **black**. The captures
+  at 16:44:52 and 16:45:02 showed a **live desktop at 800x600**, so the
+  framebuffer handed back by the stopping driver came into use: a window opened
+  afterwards showed, and so did the clock. No new bugcheck, no host Xid.
+- After a clean shutdown and a cold start, 6104 ran with no problem code, at
+  1280x800.
+
+### A bugcheck with the current driver
+
+A deliberate `CRITICAL_PROCESS_DIED` on 6104: the first VNC capture, about 10 s
+later, showed the stop screen at 1280x800 at 100 %, with the stop code. Later
+captures were identical. The guest stayed on it until a hard stop about 90 s
+after the trigger. The dump read after a cold start without reset had no stack
+address in the driver.
+
+### Still not covered (card #161)
+
+A full-screen exclusive application; the cost of partial, stretched, multipass
+and fill Presents and of flips; where the tearing arises, and whether it was there
+before #120; and the coordinator's suggestion on this card (read the primary on
+the next look after a write that is not a qualifying Present), which is a
+miniport change and was not made or measured here.
