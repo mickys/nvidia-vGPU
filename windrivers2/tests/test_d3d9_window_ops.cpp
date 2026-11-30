@@ -573,6 +573,147 @@ static void check_samples(const char *what, IDirect3DQuery9 *query, DWORD want)
     if (got != want) ++failures;
 }
 
+// A textured rectangle of width x height pixels whose first pixel is (x, y).
+// The corners sit half a pixel up and left, so pixel column k samples the
+// coordinate (k + 0.5) / width: with these sizes never on a texel's edge.
+static HRESULT draw_textured(IDirect3DDevice9 *device, float x, float y,
+    float width, float height, float z, DWORD colour)
+{
+    struct vertex { float x, y, z, rhw; DWORD colour; float u, v; };
+    const float left = x - 0.5f, top = y - 0.5f;
+    const float right = left + width, bottom = top + height;
+    const vertex corners[] = {
+        {left, top, z, 1, colour, 0, 0}, {right, top, z, 1, colour, 1, 0},
+        {left, bottom, z, 1, colour, 0, 1}, {left, bottom, z, 1, colour, 0, 1},
+        {right, top, z, 1, colour, 1, 0}, {right, bottom, z, 1, colour, 1, 1},
+    };
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    return device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, corners, sizeof(vertex));
+}
+
+// A 16x16 A8R8G8B8 texture whose alpha is 255 in the texels of columns below
+// `columns` and rows below `rows`, and 0 elsewhere.
+static IDirect3DTexture9 *alpha_corner_texture(IDirect3DDevice9 *device,
+    UINT columns, UINT rows)
+{
+    IDirect3DTexture9 *system = nullptr, *video = nullptr;
+    D3DLOCKED_RECT locked;
+    if (!call("CreateTexture(system)", device->CreateTexture(16, 16, 1, 0,
+            D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &system, nullptr)))
+        return nullptr;
+    if (call("LockRect(system)", system->LockRect(0, &locked, nullptr, 0))) {
+        for (UINT row = 0; row < 16; ++row) {
+            DWORD *texels = reinterpret_cast<DWORD *>(
+                static_cast<char *>(locked.pBits) + row * locked.Pitch);
+            for (UINT column = 0; column < 16; ++column)
+                texels[column] =
+                    (column < columns && row < rows ? 0xff000000u : 0u) | 0x00406080u;
+        }
+        system->UnlockRect(0);
+        if (call("CreateTexture(default)", device->CreateTexture(16, 16, 1, 0,
+                D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &video, nullptr)) &&
+            !call("UpdateTexture", device->UpdateTexture(system, video))) {
+            video->Release();
+            video = nullptr;
+        }
+    }
+    system->Release();
+    return video;
+}
+
+// Counted draws that sample a texture (card #190). Each rectangle is 128x64
+// pixels, so a texel covers 8x4 of them.
+static void textured_counts(IDirect3DDevice9 *device, IDirect3DQuery9 *query)
+{
+    IDirect3DTexture9 *corner = alpha_corner_texture(device, 5, 3);
+    IDirect3DTexture9 *columns = alpha_corner_texture(device, 12, 16);
+    if (corner && columns) {
+        device->SetTexture(0, corner);
+        device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+
+        query->Issue(D3DISSUE_BEGIN);
+        call("textured draw", draw_textured(device, 10, 10, 128, 64, 0.5f, 0xffffffff));
+        query->Issue(D3DISSUE_END);
+        check_samples("textured, no alpha test", query, 128 * 64);
+
+        // Alpha above 0x80 passes: 5 x 3 texels of 8 x 4 pixels.
+        device->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+        device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+        device->SetRenderState(D3DRS_ALPHAREF, 0x80);
+        query->Issue(D3DISSUE_BEGIN);
+        draw_textured(device, 10, 10, 128, 64, 0.5f, 0xffffffff);
+        query->Issue(D3DISSUE_END);
+        check_samples("textured, alpha test on texture alpha", query, 15 * 32);
+
+        // The opposite comparison keeps the other texels.
+        device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_LESS);
+        query->Issue(D3DISSUE_BEGIN);
+        draw_textured(device, 10, 10, 128, 64, 0.5f, 0xffffffff);
+        query->Issue(D3DISSUE_END);
+        check_samples("textured, the discarded texels", query, 128 * 64 - 15 * 32);
+
+        // Texture alpha times vertex alpha: with 0xc0 the opaque texels still
+        // pass the test, with 0x40 none does.
+        device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+        query->Issue(D3DISSUE_BEGIN);
+        draw_textured(device, 10, 10, 128, 64, 0.5f, 0xc0ffffff);
+        query->Issue(D3DISSUE_END);
+        check_samples("textured, modulated alpha 0xc0", query, 15 * 32);
+        query->Issue(D3DISSUE_BEGIN);
+        draw_textured(device, 10, 10, 128, 64, 0.5f, 0x40ffffff);
+        query->Issue(D3DISSUE_END);
+        check_samples("textured, modulated alpha 0x40", query, 0);
+        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+
+        // With the depth test: an untextured occluder hides the left 64
+        // columns, the texture passes columns 0..95, so 32 columns count.
+        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        device->SetTexture(0, nullptr);
+        device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        device->SetRenderState(D3DRS_ZENABLE, TRUE);
+        device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        device->Clear(0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        draw_rectangle(device, 10, 10, 74, 74, 0.3f, 0xff00ff00);
+        device->SetTexture(0, columns);
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        device->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+        query->Issue(D3DISSUE_BEGIN);
+        draw_textured(device, 10, 10, 128, 64, 0.8f, 0xffffffff);
+        query->Issue(D3DISSUE_END);
+        check_samples("textured, alpha and depth test", query, 32 * 64);
+        device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        device->SetRenderState(D3DRS_ZENABLE, FALSE);
+
+        // Textured and untextured draws in one query.
+        query->Issue(D3DISSUE_BEGIN);
+        draw_textured(device, 10, 10, 128, 64, 0.5f, 0xffffffff);
+        device->SetTexture(0, nullptr);
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        draw_rectangle(device, 0, 0, 10, 10, 0.5f, 0xff0000ff);
+        query->Issue(D3DISSUE_END);
+        check_samples("textured then untextured", query, 128 * 64 + 100);
+    } else {
+        ++failures;
+    }
+    device->SetTexture(0, nullptr);
+    if (corner) corner->Release();
+    if (columns) columns->Release();
+}
+
 // Occlusion queries against counts the rasterization rules fix: without and
 // with the depth test, with the alpha test, overlapping queries, a rectangle
 // partly outside the target, a Clear, and more draws than the driver has
@@ -665,6 +806,8 @@ static void step_occlusion(IDirect3D9 *d3d)
     outer->Issue(D3DISSUE_END);
     check_samples("5000 draws", outer, 5000 * 16);
     check_samples("its first 100", inner, 100 * 16);
+
+    textured_counts(device, outer);
 
     call("EndScene", device->EndScene());
     inner->Release();

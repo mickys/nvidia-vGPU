@@ -204,12 +204,35 @@ alpha test, 8000, 0 and 4000 with the depth test, and 80000 and 1600 for a query
 around 5000 draws, which goes past the 4096 report slots, and one around its
 first 100. `query` passed (event, occlusion around a `Clear`: 0, timestamp). The
 device stayed, with no bugcheck, no display event and no host Xid. These draws
-are untextured: a counted `TEXTURED_DRAW` has still only run offline.
+are untextured; textured ones are card #190, below.
+
+**Textured draws (card #190, 2026-11-30).** The same step now also counts draws
+that sample a 16x16 `A8R8G8B8` texture with point filtering, each a 128x64
+rectangle whose alpha is 255 in some texel columns and rows and 0 elsewhere (by
+the driver's code these go out as counted `TEXTURED_DRAW`s; the packets were not
+traced). Slot c01, base b0004, signed trial 2026.11.30.6119 from `15bcc4a6` with
+`OSVGPU_INTERNAL_D3D9_HAL=1` for the miniport and the user-mode driver, cold
+boot, `occlusion` once. It passed, every count exact; D3D9 has no reference
+adapter on the guest, so the expected values are computed from the shapes:
+
+| Draws in the query | Samples |
+| --- | --- |
+| textured, no alpha test | 8192 |
+| alpha test (`GREATER` 0x80) on texture alpha, 5x3 texels pass | 480 |
+| the same with `LESS`: the other texels | 7712 |
+| alpha = texture x diffuse, diffuse alpha 0xc0, `GREATER` 0x80 | 480 |
+| the same with diffuse alpha 0x40 | 0 |
+| alpha test (12 texel columns pass) behind an occluder over the left 64 pixels, depth test | 2048 |
+| a textured and an untextured draw | 8292 |
+
+The earlier untextured counts passed again. The device stayed, with no minidump,
+bugcheck, application error or display event, and the host's `journalctl -k`
+over the session has no Xid. Not covered: filtering other than point, other
+texture formats, mip levels, `DrawIndexedPrimitive`.
 
 ## Not done
 
-A native run of occlusion queries around textured draws,
-flip-model and full-screen presents, the flip and discard swap effects as flips,
+Flip-model and full-screen presents, the flip and discard swap effects as flips,
 whether present intervals are honoured, dirty rectangles, lost-device handling,
 shared resources, and the vGPU as the only display.
 `DDCAPS_BLT` claims DirectDraw blits. `pfnBlt` does not do everything that
