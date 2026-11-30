@@ -9812,6 +9812,20 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     return osvgpu_wddm_twod_surface(allocation, surface, FALSE);
 }
 
+/* A Present blit may also read BGRX8, through the engine's X8R8G8B8 source
+ * format. It is never a destination. */
+static BOOLEAN osvgpu_wddm_present_source(const osvgpu_wddm_allocation *allocation,
+    osvgpu_twod_surface *surface)
+{
+    if (osvgpu_wddm_copy_surface(allocation, surface))
+        return TRUE;
+    /* The only format this accepts that the call above refused is BGRX8. */
+    if (!osvgpu_wddm_twod_surface(allocation, surface, TRUE))
+        return FALSE;
+    surface->rgba_order = 2;
+    return TRUE;
+}
+
 static BOOLEAN osvgpu_wddm_buffer_view(const osvgpu_wddm_allocation *allocation,
     osvgpu_twod_buffer *view)
 {
@@ -11145,7 +11159,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     if (!osvgpu_wddm_copy_surface(destination, &dst) || dst.tiled) {
         status = STATUS_INVALID_HANDLE; goto done;
     }
-    if (!args->Flags.ColorFill && (!osvgpu_wddm_copy_surface(source, &src) || src.tiled)) {
+    if (!args->Flags.ColorFill && (!osvgpu_wddm_present_source(source, &src) || src.tiled)) {
         status = STATUS_INVALID_HANDLE; goto done;
     }
     if ((args->Flags.ColorFill && source != NULL) ||

@@ -7068,7 +7068,7 @@ static int osvgpu_twod_surface_valid(const osvgpu_twod_surface *s, uint32_t pixe
         !s->width || !s->height || s->width > 65535u || s->height > 65535u ||
         s->pitch < (uint64_t)s->width * pixel_bytes ||
         (s->pitch & (OSVGPU_TWOD_PITCH_ALIGNMENT - 1u)) ||
-        s->rgba_order > 1 || s->tiled > 1)
+        s->rgba_order > 2 || s->tiled > 1)
         return 0;
     uint32_t rows = s->height;
     if (s->tiled) {
@@ -7091,7 +7091,8 @@ static int osvgpu_encode_twod_rect_format(const osvgpu_twod_surface *source,
     uint32_t values[12];
     if (push == NULL || written == NULL) return OSVGPU_ERR_ARGUMENT;
     *written = 0;
-    if (!osvgpu_twod_surface_valid(destination, pixel_bytes) || width == 0 || height == 0 ||
+    if (!osvgpu_twod_surface_valid(destination, pixel_bytes) || destination->rgba_order > 1 ||
+        width == 0 || height == 0 ||
         destination_x > destination->width || width > destination->width - destination_x ||
         destination_y > destination->height || height > destination->height - destination_y)
         return OSVGPU_ERR_RANGE;
@@ -7116,7 +7117,8 @@ static int osvgpu_encode_twod_rect_format(const osvgpu_twod_surface *source,
     values[0] = 1; TWOD(0x2dcu, 1u); /* unconditional render */
     values[0] = 3; TWOD(0x2acu, 1u); /* SRCCOPY */
     if (source != NULL) {
-        values[0] = pixel_bytes == 1u ? 0xf3u : source->rgba_order ? 0xd5u : 0xcfu;
+        values[0] = pixel_bytes == 1u ? 0xf3u : source->rgba_order == 2u ? 0xe6u :
+            source->rgba_order ? 0xd5u : 0xcfu;
         values[1] = !source->tiled; values[2] = 0; values[3] = 1; TWOD(0x230u, 4u);
         values[0] = source->pitch; values[1] = source->width; values[2] = source->height;
         values[3] = (uint32_t)(source->gpu_va >> 32);

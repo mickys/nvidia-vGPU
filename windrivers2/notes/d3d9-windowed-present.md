@@ -42,6 +42,11 @@ leaves the dword 0; not tried.)
    identical UMD was shown. The miniport's `osvgpu_wddm_twod_surface` accepts
    only RGBA8/BGRA8 (read from the code), and its refusal did not reach the
    application. A BGRA8 D3D11 blt-model window was the control and was shown.
+   Card #87 changed the miniport: the offline replay shows that this `Present`
+   returned `STATUS_INVALID_HANDLE`, and a blit now reads BGRX8 through the 2D
+   engine's `X8R8G8B8` source format. BGRX8 is still refused as a destination.
+   One native run with a scratch UMD that kept X8R8G8B8 targets BGRX8 showed the
+   four colours (4/4). The alpha written to the destination was not read back.
 
 ## Native check
 

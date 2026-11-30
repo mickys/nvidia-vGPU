@@ -547,6 +547,50 @@ static void replay_present_copy(const ULONG *dma, const ULONG *source, ULONG *de
                 source[(copy[11] + y) * (dma[27] / 4) + copy[9] + x];
 }
 
+/* A Present blit reads a BGRX8 surface as X8R8G8B8 and never writes one. */
+static void check_bgrx_present(osvgpu_wddm_context *context)
+{
+    MDL source_mdl = {0}, destination_mdl = {0};
+    osvgpu_wddm_allocation source = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .gpu_virtual_address = 0x100000, .backing_mdl = &source_mdl,
+        .desc = {.width = 64, .height = 64, .pitch = 256, .allocation_bytes = 16384,
+            .format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM}};
+    osvgpu_wddm_allocation destination = source;
+    destination.gpu_virtual_address = 0x200000;
+    destination.backing_mdl = &destination_mdl;
+    const struct { ULONG format, word; } targets[] = {
+        {OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, 0xcf},
+        {OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, 0xd5},
+    };
+    DXGK_ALLOCATIONLIST allocations[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = &source;
+    allocations[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation = &destination;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(targets); ++i) {
+        destination.desc.format = targets[i].format;
+        present(context, &source, &destination, STATUS_SUCCESS);
+        ULONG dma[OSVGPU_TWOD_RECT_DWORDS] = {0};
+        D3DDDI_PATCHLOCATIONLIST patches[2] = {0};
+        DXGKARG_PRESENT args = {.pDmaBuffer = dma, .DmaSize = sizeof(dma),
+            .pDmaBufferPrivateData = &private_data,
+            .DmaBufferPrivateDataSize = sizeof(private_data),
+            .pAllocationList = allocations, .pPatchLocationListOut = patches,
+            .PatchLocationListOutSize = RTL_NUMBER_OF(patches),
+            .SrcRect = {0, 0, 64, 64}, .DstRect = {0, 0, 64, 64}};
+        args.Flags.Blt = 1;
+        CHECK(osvgpu_wddm_present(context, &args) == STATUS_SUCCESS);
+        CHECK(dma[3] == targets[i].word && dma[22] == 0xe6);
+    }
+    destination.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    present(context, &source, &destination, STATUS_INVALID_HANDLE);
+    destination.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    source.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    present(context, &source, &destination, STATUS_INVALID_HANDLE);
+    source.desc.flags = 0;
+    source.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_SRGB;
+    present(context, &source, &destination, STATUS_INVALID_HANDLE);
+    puts("KMD BGRX8 Present: read as X8R8G8B8; refused as destination, tiled or sRGB");
+}
+
 static void check_partial_present(osvgpu_wddm_context *context)
 {
     context->device->adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
@@ -2107,6 +2151,7 @@ void mainCRTStartup(void)
         check_shared_primary(&context, ordinary);
     }
     check_partial_present(&context);
+    check_bgrx_present(&context);
     check_system_display_offset();
     const ULONG resize_widths[] = {192, 184, 192};
     const ULONG fixed_widths[] = {800, 800};

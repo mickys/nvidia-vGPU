@@ -8808,6 +8808,18 @@ static void test_twod_present(void)
         299, 0, 0, 0, 2, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
     expect_int("2D destination extent", osvgpu_encode_twod_rect(&src, &dst,
         0, 0, 799, 0, 2, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    osvgpu_twod_surface bgrx = src;
+    bgrx.rgba_order = 2;
+    expect_int("2D X8R8G8B8 source", osvgpu_encode_twod_rect(&bgrx, &dst,
+        0, 0, 0, 0, 1, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    expect_u32("2D X8R8G8B8 source format", push[22], 0xe6);
+    expect_u32("2D X8R8G8B8 destination format", push[3], 0xcf);
+    expect_int("2D X8R8G8B8 destination", osvgpu_encode_twod_rect(&src, &bgrx,
+        0, 0, 0, 0, 1, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    expect_u32("2D X8R8G8B8 destination emits no words", (uint32_t)n, 0);
+    bgrx.rgba_order = 3;
+    expect_int("2D unknown source order", osvgpu_encode_twod_rect(&bgrx, &dst,
+        0, 0, 0, 0, 1, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
     push[0] = 0x12345678;
     expect_int("2D insufficient capacity", osvgpu_encode_twod_rect(&src, &dst,
         0, 0, 0, 0, 1, 1, 0, push, 1, &n), OSVGPU_ERR_RANGE);

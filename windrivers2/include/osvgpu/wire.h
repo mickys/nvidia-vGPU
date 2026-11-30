@@ -4043,7 +4043,7 @@ int osvgpu_encode_ce_push2_tail(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp
 typedef struct osvgpu_twod_surface {
     uint64_t gpu_va;
     uint32_t pitch, width, height;
-    uint32_t rgba_order; /* 0=A8R8G8B8; 1=A8B8G8R8 */
+    uint32_t rgba_order; /* 0=A8R8G8B8; 1=A8B8G8R8; 2=X8R8G8B8, source only */
     uint32_t tiled, backing_bytes; /* tiled surfaces require a backing bound */
 } osvgpu_twod_surface;
 int osvgpu_encode_alloc_twod(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
