@@ -1197,7 +1197,12 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
 static HRESULT APIENTRY create_resource2(HANDLE device, D3DDDIARG_CREATERESOURCE2 *args)
 {
-    if (args == NULL || args->Flags.CaptureBuffer)
+    if (args == NULL)
+        return E_INVALIDARG;
+    /* Before the refusals, so that a trace shows every call. */
+    OSVGPU_D3D9_TRACE("D3D9CreateResource2 entry format flags flags2 surfaces",
+        args->Format, args->Flags.Value, args->Flags2.Value, args->SurfCount);
+    if (args->Flags.CaptureBuffer)
         return E_INVALIDARG;
     if (args->Flags2.Value)
         return D3DERR_NOTAVAILABLE;

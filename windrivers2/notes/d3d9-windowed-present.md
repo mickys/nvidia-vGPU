@@ -214,3 +214,59 @@ whether present intervals are honoured, dirty rectangles, lost-device handling,
 shared resources, and the vGPU as the only display.
 `DDCAPS_BLT` claims DirectDraw blits. `pfnBlt` does not do everything that
 claims.
+
+## Why `flipex` gets `NOTAVAILABLE`: our driver refuses the back buffer (card #169, 2026-11-30)
+
+Slot c03, base b0004, signed trial 2026.11.30.6312 (`main` at `93af644a` plus the
+trace line described below, `OSVGPU_INTERNAL_D3D9_HAL=1`, `OSVGPU_DDI_TRACE=1`),
+`test_d3d9_window_ops`, steps `ex` and `flipex`, as the signed-in user. Guest
+`d3d9.dll` 10.0.26100.9818, SHA-256 `b5fe0ccd…ffaa2c`, as above. Without a
+debugger `ex` passed and `flipex` failed with `CreateDeviceEx` = `0x8876086a`.
+
+**The runtime asks the driver for the flip-model back buffer, and
+`create_resource2` refuses it.** Until this card the function traced a call only
+after its early returns, so a refused call left no line. It now writes one on
+entry. The `flipex` trace ends with that line, its only `CreateResource2`; the 41
+lines before it match the first 41 of the `ex` trace apart from the process ID.
+Under the HAL switch the older `pfnCreateResource` is not in the function table,
+so this is the only create call the runtime can make.
+
+| | `ex` (first such call, succeeds) | `flipex` (the only call, refused) |
+| --- | --- | --- |
+| `Format` | `0x16` (`X8R8G8B8`) | `0x16` |
+| `Flags` | `0x00001081`: `RenderTarget`, `NotLockable`, `DiscardRenderTarget` | `0x00010881`: `RenderTarget`, `NotLockable`, `SharedResource`, `Texture` |
+| `Flags2` | 0 | `0x00000008`: `IsDisplayable` |
+| `SurfCount` | 1 | 1 |
+
+`create_resource2` returns `D3DERR_NOTAVAILABLE`, the code the application gets,
+for any non-zero `Flags2`. The return itself is not traced; it follows from the
+code and these arguments. The runtime's side agrees. Under `cdb`, a breakpoint
+at `d3d9!CDriverSurface::CDriverSurface+0x270`, the branch taken on the stored
+result of the surface-create call, read 0 and then `0x8876086a` for `flipex`,
+and 0 all four times for `ex`. A negative result there jumps to the code that
+records "Failed to create driver surface". That message, "Failed to unbind
+swapchain from DWM." and the ones after them appeared for `flipex` in an earlier
+run of this card (trial 2026.11.30.6311) with a breakpoint on
+`d3d9!D3DRecordHRESULT`; they report the failed call and what followed from it.
+
+**A second refusal is behind the first one (by the code, not run).** With
+`Flags2` allowed, `create_render_target` would still refuse these `Flags`: under
+the HAL switch it turns a render target that is also a texture into
+`RenderTarget` with `NotLockable`, keeps `SharedResource`, and accepts only
+`RenderTarget` with `NotLockable`. The driver has no path that creates a shared
+D3D9 resource.
+
+**What a flip-model present needs from the driver, as far as shown:** a
+`CreateResource2` that accepts `IsDisplayable` together with a render target that
+is also a texture and shared. **Not established:** what comes after that call
+succeeds: whether DWM can open a buffer made this way, how many further create
+calls follow (the test asks for two back buffers and one call was made before the
+failure), and what the present path then needs. The pool, multisample type and
+rotation of the refused call were not traced. Nothing was changed to accept the
+call, and no flip-model present has run.
+
+**Run health.** One installed child. The checks after the traced runs and at the
+end showed Code 0 and no minidump, `MEMORY.DMP`, bugcheck 1001, display 4101 or
+application fault. The host's kernel journal for the whole session (18:47:23 to
+18:52:11, 50 kernel lines) had no `NVRM: Xid` line; the same search over 16:25
+to 16:26 finds that day's Xid 31.
