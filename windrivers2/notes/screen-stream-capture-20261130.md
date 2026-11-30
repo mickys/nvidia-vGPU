@@ -117,6 +117,32 @@ code size and bindings. The interpreter runs the SPIR-V, not the SM89 code the
 compiler makes from it: **the native comparison of the GPU's output with
 `nvenc_in_tile_bgra` is still the first step on a guest.**
 
+### The pass on the GPU (card #186, 2026-11-30)
+
+**The GPU's NV12 equals `nvenc_in_tile_bgra` byte for byte at both sizes.** Slot
+c01, base b0004, signed trial 2026.11.30.6111 from `2d1abfd7` plus the runner
+below, built with `OSVGPU_INTERNAL_SPIRV_COMPUTE=1` and
+`OSVGPU_INTERNAL_PROCESS_COMPUTE=1` (both default 0), cold boot, one run.
+
+`tests/test_wddm_capture_native.cpp` (`make capture-native-test`) compiles both
+modules with the installed trial's compiler and launches them through the general
+compute command (47) on a private physical-mode context bound to a process
+compute space: code, parameters, source and picture are four allocations, in the
+compiler's slot order. The source is the offline test's pattern with a pitch of
+width + 5 pixels; the picture and the reference both start filled with `0xa5`.
+
+| Size | Picture bytes | Bytes no longer `0xa5` | Differing from the reference |
+| --- | --- | --- | --- |
+| 1280x800 | 1536000 | 1530190 | **0** |
+| 1920x1080 | 3133440 | 3098665 | **0** |
+
+No device refusal, bugcheck, display event or host Xid; the desktop looked normal
+afterwards. Both programs were 1520 and 1952 code bytes with 24 registers.
+
+Not measured: speed. Not shown: a tiled or live desktop surface as the source (the
+input is a linear buffer the test filled), the miniport's own capture channel and
+escape, which do not exist yet (card #181), or the encoder reading this picture.
+
 ## The client side
 
 The reference encoder already accepts an input it did not load: `Enc.extInput`,
