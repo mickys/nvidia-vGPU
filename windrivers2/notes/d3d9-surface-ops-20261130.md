@@ -132,11 +132,38 @@ fourth byte. At equal sizes the pair goes through the stretch loop, which maps
 each pixel to its own texel, because the copy path moves texels as they are and
 still refuses two formats (so `TexBlt` and the volume copies are unchanged).
 
-Offline only (`test_umd_d3d9_context`): both directions, every pixel, at equal
-sizes with each flag and stretched with both filters. **Not shown natively**, and
-not shown that `d3d9.dll` sends such a StretchRect to the driver at all: the
-format table in `osvgpu_umd_d3d9.c` lists no format-conversion operation. A
-native pass has to check that first.
+Offline (`test_umd_d3d9_context`): both directions, every pixel, at equal sizes
+with each flag and stretched with both filters.
+
+### Native run (card #151)
+
+**`d3d9.dll` sends these calls to the driver**, although the format table in
+`osvgpu_umd_d3d9.c` lists no format-conversion operation:
+`CheckDeviceFormatConversion` and `StretchRect` returned `S_OK` for both
+directions, and a trace build logged a `Blt` of the case's size for each of the
+24 calls, with flags 0, 1 (point) or 2 (linear) following the filter.
+
+`test_d3d9_surface_ops --convert` writes into a 64x64 render target: two
+equal sizes (40x24 from an offscreen plain surface, 37x29 from a render target)
+with no filter, point and linear, and 16 to 48, 48 to 16 and 40 to 64 with point
+and linear. Each case compares all 4096 pixels of the target, so the pixels
+around the rectangle must keep their fill (40 to 64 covers the whole target and
+has none). 48 to 16 linear samples only texel centres, so it gives the same
+pixels as point and does not test blending; 16 to 48 and 40 to 64 do. Signed trial 2026.11.30.6303 (`main`
+at `e308e0ba`, `OSVGPU_INTERNAL_D3D9_HAL=1` and `OSVGPU_DDI_TRACE=1`), slot
+c03: no wrong pixel in either direction, and alpha 0xFF in every pixel of an
+X8R8G8B8 source's rectangle. Equal sizes and point stretches were exact; linear
+stretches had a tolerance of 2 per channel, and the largest difference was 1.
+
+The reference, adapter 0 of the same guest with our device disabled (Microsoft
+Basic Render Driver, `d3d10warp.dll`), passed all A8R8G8B8 to X8R8G8B8 cases.
+**From X8R8G8B8 it differs in alpha:** it carries the source's fourth byte into
+the destination, where this driver writes 0xFF as card #119 decided. Its colour
+matched in every pixel. What a hardware vendor's driver writes there was not
+checked.
+
+Not run: other sources (a texture level), a whole-surface equal-size rectangle, a source
+rectangle at the surface's edge, and a build without the trace.
 
 ## Not done
 

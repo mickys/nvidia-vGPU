@@ -5,15 +5,19 @@
 // ColorFill, LockRect for reading and writing, and GetRenderTargetData. Every
 // step compares every pixel.
 //
-// Usage: test_d3d9_surface_ops [--warp-reference]
+// Usage: test_d3d9_surface_ops [--convert] [--warp-reference]
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
+// --convert runs only the StretchRect cases between A8R8G8B8 and X8R8G8B8. With
+// a trace build of the driver and the directory C:\ProgramData\osvgpu\trace,
+// each case also prints the Blt calls the driver saw.
 // Exit 0: every call succeeded with exact pixels. 1: a call failed or a pixel
 // differed. 2: no device.
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 static const UINT extent = 64;
@@ -520,9 +524,202 @@ static void run_dynamic(IDirect3DDevice9 *device, D3DFORMAT format, const char *
     target->Release();
 }
 
+// The driver's own trace of this process, written by a trace build when the
+// directory exists. Empty when there is none.
+static std::string driver_trace()
+{
+    char exe[MAX_PATH] = "", path[MAX_PATH * 2];
+    GetModuleFileNameA(nullptr, exe, sizeof(exe) - 1);
+    const char *name = strrchr(exe, '\\');
+    snprintf(path, sizeof(path), "C:\\ProgramData\\osvgpu\\trace\\%s-%lu.log",
+             name ? name + 1 : exe, GetCurrentProcessId());
+    std::string text;
+    if (FILE *file = fopen(path, "rb")) {
+        char chunk[4096];
+        for (size_t got; (got = fread(chunk, 1, sizeof(chunk), file)) != 0;)
+            text.append(chunk, got);
+        fclose(file);
+    }
+    return text;
+}
+
+// Prints the Blt calls traced since `mark` and says whether one has this case's
+// source width and destination size. The readback after the case is a Blt too,
+// so no case uses its 64x64 to 64x64.
+static void report_blts(size_t mark, UINT source_width, UINT width, UINT height)
+{
+    const std::string text = driver_trace();
+    if (text.empty()) {
+        puts("  no driver trace");
+        return;
+    }
+    bool reached = false;
+    for (size_t at = mark; at < text.size();) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        unsigned flags, source, across, down;
+        if (sscanf(line.c_str(), "D3D9Blt flags srcw dstw dsth %x %x %x %x",
+                   &flags, &source, &across, &down) != 4)
+            continue;
+        printf("  ddi Blt flags=0x%08x srcw=%u dstw=%u dsth=%u\n", flags, source, across,
+               down);
+        if (source == source_width && across == width && down == height) reached = true;
+    }
+    printf("  reached_driver=%u\n", reached);
+}
+
+// StretchRect from a video surface of one of A8R8G8B8 and X8R8G8B8 into part of
+// a render target of the other. An X8R8G8B8 source has no alpha, so an A8R8G8B8
+// destination gets 0xFF; the fourth byte of an X8R8G8B8 destination is
+// undefined. Equal sizes and point stretches are exact; a linear stretch may
+// differ by 2, as in stretch_linear. Every case compares the whole target, so a
+// write outside the destination rectangle is a wrong pixel.
+static void run_convert(IDirect3D9 *d3d, UINT ordinal, IDirect3DDevice9 *device,
+                        D3DFORMAT from, D3DFORMAT to, const char *name)
+{
+    printf("=== convert %s\n", name);
+    printf("CheckDeviceFormatConversion=0x%08lx\n", static_cast<unsigned long>(
+        d3d->CheckDeviceFormatConversion(ordinal, D3DDEVTYPE_HAL, from, to)));
+    const bool opaque = from == D3DFMT_X8R8G8B8 && to == D3DFMT_A8R8G8B8;
+    const DWORD mask = to == D3DFMT_X8R8G8B8 ? 0x00ffffffu : 0xffffffffu;
+    IDirect3DSurface9 *source = nullptr, *plain = nullptr, *rendered = nullptr,
+                      *target = nullptr, *readback = nullptr;
+    if (!call("CreateOffscreenPlainSurface(system, source)",
+            device->CreateOffscreenPlainSurface(extent, extent, from, D3DPOOL_SYSTEMMEM,
+                &source, nullptr)) ||
+        !call("CreateOffscreenPlainSurface(default, source)",
+            device->CreateOffscreenPlainSurface(extent, extent, from, D3DPOOL_DEFAULT,
+                &plain, nullptr)) ||
+        !call("CreateRenderTarget(source)", device->CreateRenderTarget(extent, extent, from,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &rendered, nullptr)) ||
+        !call("CreateRenderTarget(destination)", device->CreateRenderTarget(extent, extent, to,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr)) ||
+        !call("CreateOffscreenPlainSurface(system, readback)",
+            device->CreateOffscreenPlainSurface(extent, extent, to, D3DPOOL_SYSTEMMEM,
+                &readback, nullptr)))
+        return;
+    const image texels = pattern();
+    D3DLOCKED_RECT lock = {};
+    if (!call("LockRect(source)", source->LockRect(&lock, nullptr, 0))) return;
+    write_rows(lock, texels, extent);
+    call("UnlockRect(source)", source->UnlockRect());
+    if (!call("UpdateSurface", device->UpdateSurface(source, nullptr, plain, nullptr)) ||
+        !call("StretchRect(video -> render target, same format)",
+            device->StretchRect(plain, nullptr, rendered, nullptr, D3DTEXF_NONE)))
+        return;
+
+    struct shape {
+        const char *what;
+        bool from_target;
+        RECT source, area;
+    };
+    static const shape shapes[] = {
+        {"equal sizes, offscreen plain", false, {4, 8, 44, 32}, {12, 20, 52, 44}},
+        {"equal sizes, render target", true, {1, 2, 38, 31}, {20, 30, 57, 59}},
+        {"16 to 48, offscreen plain", false, {4, 8, 20, 24}, {8, 8, 56, 56}},
+        {"48 to 16, render target", true, {0, 0, 48, 48}, {2, 3, 18, 19}},
+        {"40 to 64, offscreen plain", false, {10, 12, 50, 52}, {0, 0, 64, 64}},
+    };
+    static const struct { D3DTEXTUREFILTERTYPE value; const char *name; } filters[] = {
+        {D3DTEXF_NONE, "none"}, {D3DTEXF_POINT, "point"}, {D3DTEXF_LINEAR, "linear"},
+    };
+    const DWORD background = 0x5a336699u;
+    for (const shape &s : shapes) {
+        const UINT from_width = s.source.right - s.source.left;
+        const UINT from_height = s.source.bottom - s.source.top;
+        const UINT width = s.area.right - s.area.left, height = s.area.bottom - s.area.top;
+        const bool equal = width == from_width && height == from_height;
+        for (const auto &filter : filters) {
+            if (!equal && filter.value == D3DTEXF_NONE) continue;
+            const bool blend = !equal && filter.value == D3DTEXF_LINEAR;
+            image expected(extent * extent, background);
+            for (UINT y = 0; y < height; ++y)
+                for (UINT x = 0; x < width; ++x) {
+                    DWORD value;
+                    if (blend) {
+                        const auto place = [](UINT i, int origin, int size, UINT count,
+                                              int &first, int &second, double &weight) {
+                            const int limit = static_cast<int>(extent);
+                            double at = origin + (i + 0.5) * size / count - 0.5;
+                            at = at < 0 ? 0 : at > limit - 1 ? limit - 1 : at;
+                            first = static_cast<int>(at);
+                            second = first + 1 < limit ? first + 1 : first;
+                            weight = at - first;
+                        };
+                        int left, right, upper, lower;
+                        double across, down;
+                        place(x, s.source.left, from_width, width, left, right, across);
+                        place(y, s.source.top, from_height, height, upper, lower, down);
+                        value = 0;
+                        for (UINT shift = 0; shift < 32; shift += 8) {
+                            const auto channel = [&](int u, int v) {
+                                return static_cast<double>(
+                                    (texels[v * extent + u] >> shift) & 255u);
+                            };
+                            const double mixed =
+                                (channel(left, upper) * (1 - across) +
+                                 channel(right, upper) * across) * (1 - down) +
+                                (channel(left, lower) * (1 - across) +
+                                 channel(right, lower) * across) * down;
+                            value |= static_cast<DWORD>(mixed + 0.5) << shift;
+                        }
+                    } else {
+                        value = texels[(s.source.top + (2 * y + 1) * from_height /
+                                        (2 * height)) * extent +
+                                       s.source.left + (2 * x + 1) * from_width / (2 * width)];
+                    }
+                    if (opaque) value |= 0xff000000u;
+                    expected[(s.area.top + y) * extent + s.area.left + x] = value;
+                }
+            char label[96];
+            snprintf(label, sizeof(label), "%s, %s", s.what, filter.name);
+            printf("--- %s\n", label);
+            if (!call("ColorFill(destination)",
+                    device->ColorFill(target, nullptr, background)))
+                continue;
+            const size_t mark = driver_trace().size();
+            call("StretchRect", device->StretchRect(s.from_target ? rendered : plain,
+                &s.source, target, &s.area, filter.value));
+            if (!call("GetRenderTargetData", device->GetRenderTargetData(target, readback)))
+                continue;
+            report_blts(mark, from_width, width, height);
+            compare(label, readback, expected, mask, extent, blend ? 2 : 0);
+            if (opaque) {
+                /* Colour alone, so that a difference in alpha does not hide one. */
+                char colour[112];
+                snprintf(colour, sizeof(colour), "%s, colour only", label);
+                compare(colour, readback, expected, 0x00ffffffu, extent, blend ? 2 : 0);
+            }
+            if (opaque && SUCCEEDED(readback->LockRect(&lock, &s.area, D3DLOCK_READONLY))) {
+                unsigned clear = 0;
+                for (UINT y = 0; y < height; ++y) {
+                    const DWORD *row = reinterpret_cast<const DWORD *>(
+                        static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+                    for (UINT x = 0; x < width; ++x) clear += (row[x] >> 24) != 0xffu;
+                }
+                readback->UnlockRect();
+                printf("check %s alpha_not_ff=%u of %u\n", label, clear, width * height);
+                if (clear) ++failures;
+            }
+        }
+    }
+    readback->Release();
+    target->Release();
+    rendered->Release();
+    plain->Release();
+    source->Release();
+}
+
 int main(int argc, char **argv)
 {
-    const bool reference = argc == 2 && !strcmp(argv[1], "--warp-reference");
+    bool reference = false, convert = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--warp-reference")) reference = true;
+        else if (!strcmp(argv[i], "--convert")) convert = true;
+        else { printf("unknown argument %s\n", argv[i]); return 2; }
+    }
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
     if (!d3d) return 2;
     UINT ordinal = reference ? 0 : D3DADAPTER_DEFAULT;
@@ -537,6 +734,11 @@ int main(int argc, char **argv)
         }
     }
     if (!found) { puts("no NVIDIA Direct3D 9 adapter"); return 2; }
+    if (reference) {
+        D3DADAPTER_IDENTIFIER9 id = {};
+        if (SUCCEEDED(d3d->GetAdapterIdentifier(ordinal, 0, &id)))
+            printf("reference adapter %u \"%s\" driver %s\n", ordinal, id.Description, id.Driver);
+    }
     HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                 nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -554,16 +756,21 @@ int main(int argc, char **argv)
         printf("osvgpu-wddm-umd.dll loaded=%u\n", ours);
         if (!ours) ++failures;
     }
-    run(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
-    run(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
-    run_texture(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
-    run_texture(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
-    run_mips(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
-    run_mips(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
-    run_stretch(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
-    run_stretch(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
-    run_dynamic(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
-    run_dynamic(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+    if (convert) {
+        run_convert(d3d, ordinal, device, D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8, "A8R8G8B8 to X8R8G8B8");
+        run_convert(d3d, ordinal, device, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8, "X8R8G8B8 to A8R8G8B8");
+    } else {
+        run(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+        run(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+        run_texture(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+        run_texture(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+        run_mips(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+        run_mips(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+        run_stretch(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+        run_stretch(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+        run_dynamic(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+        run_dynamic(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+    }
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     d3d->Release();
