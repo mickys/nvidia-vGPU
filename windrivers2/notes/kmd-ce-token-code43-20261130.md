@@ -59,6 +59,12 @@ was loaded, so it repeats after a reboot, and the time tells those apart. A
 `RpcFailureTrace` written after Start, by a later exchange, carries the last
 start's attempt and a later time.
 
+That match (attempt, then time) assumes the Windows system clock was not set
+backwards. After a reboot, an old record with a reused attempt id could look
+current if the clock moved back past its time, and a step backwards during a
+start could make that start's own record look older than the start. This is read
+from the code and untested (card #203's review).
+
 `tests/test_wddm_rpc_failure.py` (in `make test`) runs the real exchange against
 a mock host: success and a refused result write nothing, each of the seven steps
 writes one record after the mutex is released, and a poisoned channel writes no
@@ -79,3 +85,30 @@ display 4101 or application fault. The host's kernel journal for the run
 (17:59:30 to 18:02:38) had no `NVRM: Xid` line (32 kernel lines; the same search
 over 16:25 to 16:26 finds that day's Xid 31). The failure itself did not recur,
 so neither new record has been written on a guest.
+
+**Second native check (card #229).** c01, r0009, base b0004, signed trial
+2026.11.30.6122 (`main` at `c1702418`, default switches), one run: both values
+were looked for and found absent after the trial was installed (and so not
+deleted), then the trial cold booted. Both were looked for again on that boot,
+with the adapter disabled, and after one enable in the same boot.
+
+| Read | `StartAttemptIdTrace`, `StartTraceAttemptId` | `StartTrace` | Device | `RpcFailureTrace` | `CeTokenRefusalTrace` |
+|---|---|---|---|---|---|
+| cold boot | 1, 1 | 0 | Code 0 | absent | absent |
+| adapter disabled | 1, 1 (the boot's) | 0 | disabled | absent | absent |
+| after enable | 1, 1, with a later start time | stage 10, `0xc0000182` | Code 43 | absent | absent |
+
+**Neither record was produced, so their size and stamp are still unproven on a
+guest.** The failed second start stopped in ring preparation (phase 5,
+`osvgpu_wddm_prepare_rings`), before the first RPC and the copy-channel token.
+The only return of `0xc0000182` in that function refuses ring descriptors that
+are still valid (`RingInheritedDescriptorTrace`, which this run did not read);
+`driver-restart-same-boot-20261130.md` has the same `StartTrace` with that value
+read as 1. So the same-boot enable, as it failed here and in that note, does not
+reach the code that writes either record. Both starts of the boot had attempt id 1, as for a driver that
+was unloaded and loaded again: the id alone did not tell them apart, their start
+times did. The guest logged no clock change since boot (Kernel-General event 1:
+none at any read). No memory pressure, no injected fault; no minidump, bugcheck
+1001 or application fault, no display or TDR event; `journalctl -k` on the host
+had 27 kernel lines in the run's window with no `NVRM: Xid` (a live watch ran
+too; the 16:25 control finds that day's Xid 31).
