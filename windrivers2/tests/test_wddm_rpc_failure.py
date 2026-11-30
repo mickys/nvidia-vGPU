@@ -6,7 +6,14 @@ the step it failed at, written only once rpc_mutex is released; none for a reply
 that succeeds or that the host refuses. With the BAR unmapped it writes
 nothing (card #174). The copy channel's token step of StartDevice runs on the
 same exchange, for the record of a refused token. Both records name the start
-that wrote them (card #203)."""
+that wrote them (card #203).
+
+What poisons the channel outside the exchange is run too (card #230): guest
+info, the dynamic page map, a compute alias that cannot be freed and a
+copy-engine timeout. Each writes the same record with a step of its own, and
+none replaces the record of an exchange that had poisoned the channel first.
+The mocks do not model IRQL: that the registry takes a record only at
+PASSIVE_LEVEL is not checked here."""
 import os
 import re
 import shlex
@@ -33,7 +40,19 @@ refusal = re.search(r"^static void osvgpu_wddm_record_ce_token_refusal\([^;{]*\{
 token_step = block("    if (adapter->ce_stage == 6) {\n", "        adapter->ce_stage = 7;\n    }\n")
 body = re.search(r"^static NTSTATUS osvgpu_wddm_rpc_exchange\([^;{]*\{.*?^\}",
                  kmd, re.M | re.S)[0]
-local = sorted(name for name in set(re.findall(r"\b(OSVGPU_[A-Z0-9_]+)\b", body + token_step))
+def function(name):
+    return re.search(rf"^static (?:NTSTATUS|void) {name}\([^;{{]*\{{.*?^\}}",
+                     kmd, re.M | re.S)[0]
+
+
+helpers = function("osvgpu_wddm_fill_rpc_failure")
+sites = "\n".join(function(name) for name in (
+    "osvgpu_wddm_record_bootstrap_failure", "osvgpu_wddm_rpc_guest_info"))
+after = "\n".join(function(name) for name in (
+    "osvgpu_wddm_poison_rpc", "osvgpu_wddm_map_dynamic_system_page",
+    "osvgpu_wddm_map_compute_alias", "osvgpu_wddm_run_copy_locked"))
+local = sorted(name for name in set(re.findall(r"\b(OSVGPU_[A-Z0-9_]+)\b",
+                                              body + token_step + helpers + sites + after))
                if re.search(rf"^#define {name}\b", kmd, re.M))
 defines = "\n".join(re.search(rf"^#define {name}\b(?:[^\n]*\\\n)*[^\n]*$", kmd, re.M)[0]
                     for name in local)
@@ -44,6 +63,7 @@ fixture = r"""
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include "osvgpu/compute_qmd.h"
 #include "osvgpu/rpc_poll.h"
 #include "osvgpu/wire.h"
 
@@ -65,8 +85,21 @@ typedef struct { int64_t QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 #define STATUS_DEVICE_PROTOCOL_ERROR ((NTSTATUS)0xc0000186u)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xc00000a3u)
 #define STATUS_DATA_ERROR ((NTSTATUS)0xc000003eu)
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xc00000b5u)
+#define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011u)
+#define STATUS_DEVICE_CONFIGURATION_ERROR ((NTSTATUS)0xc0000182u)
+#define STATUS_CONFLICTING_ADDRESSES ((NTSTATUS)0xc0000018u)
+#define STATUS_ALERTED ((NTSTATUS)0x101)
 #define PAGE_SIZE 4096u
+#define PAGE_SHIFT 12
+#define MAXULONGLONG UINT64_MAX
+#define VOID void
+#define KernelMode 0
+#define UNREFERENCED_PARAMETER(x) ((void)(x))
+#define RtlZeroMemory(to, bytes) memset(to, 0, bytes)
+#define RtlFillMemory(to, bytes, value) memset(to, value, bytes)
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
+#define min(a, b) ((a) < (b) ? (a) : (b))
 
 typedef struct osvgpu_wddm_adapter {
     int rpc_mutex;
@@ -76,7 +109,21 @@ typedef struct osvgpu_wddm_adapter {
     ULONG rpc_latency_buckets[OSVGPU_RPC_LATENCY_BUCKETS];
     ULONG rpc_latency_max_us;
     ULONG ce_stage, ce_work_token;
+    /* Guest info. */
+    BOOLEAN message_published, guest_info_complete, rings_published;
+    ULONG send_pfn, recv_pfn, pci_bar0[2];
+    PHYSICAL_ADDRESS bar0_physical;
+    /* The copy-engine transfer. */
+    UCHAR *ce_userd_page, *ce_gpfifo_page, *ce_push_page, *system_memory_page,
+        *destination_page;
+    ULONGLONG system_gpu_va, destination_gpu_va;
+    BOOLEAN copy_complete;
 } osvgpu_wddm_adapter;
+static size_t RtlCompareMemory(const void *a, const void *b, size_t bytes)
+{
+    return memcmp(a, b, bytes) ? 0 : bytes;
+}
+#define READ_REGISTER_ULONG(where) (*(where))
 
 static ULONG message[1024], send_ring[1024], recv_ring[1024];
 static ULONG bar[(OSVGPU_BAR0_RPC + 0x1000u) / 4u];
@@ -114,6 +161,9 @@ static int consumes, replies, acks;
 static ULONG reply_sequence, reply_result, reply_token;
 static ULONG sent_function, sent_length, sent_sequence;
 static uint64_t clock_us;
+static int echo, calls, silent_from;
+static ULONG results[4];
+static ULONGLONG reply_va;
 static uint64_t mock_elapsed(void *c) { (void)c; return clock_us; }
 static void mock_pause(void *c, uint32_t us) { (void)c; clock_us += us; }
 static int mock_consumed(void *c) { (void)c; return consumes; }
@@ -121,6 +171,16 @@ static int mock_replied(void *c)
 {
     (void)c;
     if (!replies) return 0;
+    if (echo) {
+        if (silent_from && calls + 1 >= silent_from) return 0;
+        send_ring[3] = send_ring[2]; /* the host took the request */
+        sent_length = message[2];
+        sent_function = message[3];
+        reply_sequence = message[6];
+        reply_result = results[calls++];
+        memcpy((UCHAR *)message + OSVGPU_RPC_HEADER_BYTES + 0x40, &reply_va,
+               sizeof(reply_va));
+    }
     const ULONG words[16] = {OSVGPU_RPC_VERSION_V03_00, OSVGPU_RPC_SIGNATURE,
         sent_length, sent_function, reply_result, 0, reply_sequence, 0,
         0xc1d00001u, 0xc0de0001u, reply_token, 11, 12, 13, 14, 15};
@@ -160,9 +220,62 @@ static void osvgpu_wddm_record_binary(PWSTR name, const void *data, SIZE_T bytes
 }
 static void osvgpu_wddm_record_qword(PWSTR name, ULONGLONG value)
 {
-    assert(!mutex_depth && !wcscmp(name, L"CeWorkTokenTrace"));
+    assert(!mutex_depth);
     (void)value;
-    ++tokens_traced;
+    if (!wcscmp(name, L"CeWorkTokenTrace"))
+        ++tokens_traced;
+}
+"""
+
+site_mocks = r"""
+static ULONG next_sequence;
+static ULONG osvgpu_wddm_next_rpc_sequence(osvgpu_wddm_adapter *adapter)
+{
+    (void)adapter;
+    return ++next_sequence;
+}
+/* Guest info's wait: the host answers during the first sleep. */
+static int delay_status, guest_answers;
+static ULONG guest_reply[8];
+static int copy_completes;
+static UCHAR *copy_semaphore, *copy_destination;
+static const void *copy_expected;
+static ULONG copy_bytes;
+static NTSTATUS KeDelayExecutionThread(int mode, int alertable, LARGE_INTEGER *delay)
+{
+    (void)mode; (void)alertable; (void)delay;
+    if (delay_status) return delay_status;
+    if (guest_answers) memcpy(message, guest_reply, sizeof(guest_reply));
+    if (copy_completes) {
+        *(ULONG *)copy_semaphore = OSVGPU_CE_DMA_SEMA_C;
+        memcpy(copy_destination, copy_expected, copy_bytes);
+    }
+    return STATUS_SUCCESS;
+}
+static void osvgpu_wddm_record_rpc_trace(ULONG result, ULONG put, ULONG get,
+                                         const ULONG *response)
+{
+    assert(!mutex_depth);
+    (void)result; (void)put; (void)get; (void)response;
+}
+static void osvgpu_wddm_record_copy_trace(const void *expected, const void *actual,
+                                          ULONG semaphore, NTSTATUS status)
+{
+    (void)expected; (void)actual; (void)semaphore; (void)status;
+}
+/* Freeing the alias: the host refuses, succeeds, or the exchange itself fails
+ * and poisons the channel with a record of its own. */
+static int free_outcome, frees;
+static NTSTATUS osvgpu_wddm_free_rm_object(osvgpu_wddm_adapter *adapter,
+                                           ULONG parent, ULONG handle)
+{
+    (void)parent; (void)handle;
+    ++frees;
+    if (free_outcome == 2) {
+        adapter->rpc_poisoned = TRUE;
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return free_outcome ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
 }
 """
 
@@ -214,6 +327,186 @@ static void poisoned_once(ULONG step)
     assert(last.start_attempt == 3 && last.time_100ns == 1000 && !last.reserved);
     /* A poisoned channel refuses without another record. */
     assert(exchange() == STATUS_DEVICE_PROTOCOL_ERROR && records == 1);
+}
+
+/* One record from outside the exchange, naming what failed. */
+static void recorded(ULONG step, ULONG function, ULONG length, ULONG sequence)
+{
+    assert(!mutex_depth && adapter.rpc_poisoned && records == 1);
+    assert(last.version == 2 && last.step == step && last.function == function &&
+        last.length == length && last.sequence == sequence && !last.waited_us);
+    assert(last.start_attempt == 3 && last.time_100ns == 1000 && !last.reserved);
+}
+
+static UCHAR userd[4096], gpfifo[4096], push[4096], system_page[4096],
+    destination[4096];
+/* A BAR that reaches the usermode doorbell. */
+static ULONG doorbell_bar[OSVGPU_USERMODE_DOORBELL / 4u + 1u];
+
+static void reset_sites(void)
+{
+    reset();
+    echo = 1; calls = 0; silent_from = 0;
+    memset(results, 0, sizeof(results));
+    reply_va = 0x123400000ull;
+    next_sequence = 40;
+    delay_status = guest_answers = copy_completes = free_outcome = frees = 0;
+}
+
+/* Guest info: the channel is latched as poisoned from the publication until a
+ * valid reply is acknowledged. */
+static NTSTATUS guest_info(void)
+{
+    adapter.send_pfn = 0x111; adapter.recv_pfn = 0x222;
+    const NTSTATUS status = osvgpu_wddm_rpc_guest_info(&adapter);
+    assert(!mutex_depth);
+    return status;
+}
+static void answer_guest_info(ULONG sequence)
+{
+    const ULONG words[8] = {OSVGPU_RPC_VERSION_V03_00, OSVGPU_RPC_SIGNATURE,
+        OSVGPU_GUEST_INFO_MESSAGE, OSVGPU_FN_SET_GUEST_SYSTEM_INFO, 0, 0, sequence, 0};
+    memcpy(guest_reply, words, sizeof(words));
+    guest_answers = 1;
+}
+static void bootstrap_failed(ULONG step, NTSTATUS want)
+{
+    assert(guest_info() == want);
+    recorded(step, OSVGPU_FN_SET_GUEST_SYSTEM_INFO, OSVGPU_GUEST_INFO_MESSAGE, 1);
+    assert(adapter.message_published && !adapter.guest_info_complete);
+    /* The latch holds, and a later start adds no record. */
+    assert(guest_info() == STATUS_IO_TIMEOUT && records == 1);
+}
+static void check_guest_info(void)
+{
+    reset_sites(); answer_guest_info(1);
+    assert(guest_info() == STATUS_SUCCESS && !records && !adapter.rpc_poisoned);
+
+    /* Before the message is published nothing is latched or recorded. */
+    reset_sites(); adapter.bar0 = NULL;
+    assert(guest_info() == STATUS_DEVICE_NOT_READY && !records && !adapter.rpc_poisoned);
+
+    /* A doorbell store past the BAR, with the rings set up before. */
+    reset_sites(); adapter.rings_published = TRUE; adapter.bar0_length = 4;
+    bootstrap_failed(OSVGPU_RPC_POISONED_BOOTSTRAP_SEND, STATUS_DATA_ERROR);
+    reset_sites(); delay_status = STATUS_UNSUCCESSFUL;
+    bootstrap_failed(OSVGPU_RPC_POISONED_BOOTSTRAP_SEND, STATUS_UNSUCCESSFUL);
+    reset_sites();
+    bootstrap_failed(OSVGPU_RPC_POISONED_BOOTSTRAP_NO_REPLY, STATUS_IO_TIMEOUT);
+    reset_sites(); answer_guest_info(2);
+    bootstrap_failed(OSVGPU_RPC_POISONED_BOOTSTRAP_REPLY, STATUS_DEVICE_PROTOCOL_ERROR);
+    assert(last.reply[6] == 2);
+    reset_sites(); answer_guest_info(1); acks = 0;
+    bootstrap_failed(OSVGPU_RPC_POISONED_BOOTSTRAP_ACK, STATUS_UNSUCCESSFUL);
+}
+
+static NTSTATUS dynamic_map(ULONG memory, ULONGLONG *va)
+{
+    const NTSTATUS status = osvgpu_wddm_map_dynamic_system_page(&adapter, memory,
+        0xcafe0001u, va);
+    assert(!mutex_depth);
+    return status;
+}
+static void check_dynamic_map(void)
+{
+    ULONGLONG va = 0;
+
+    reset_sites();
+    assert(dynamic_map(0xbeef0001u, &va) == STATUS_SUCCESS && va == reply_va &&
+        !records && !adapter.rpc_poisoned && calls == 2);
+
+    /* A refused allocation poisons nothing. */
+    reset_sites(); results[0] = 0x1a;
+    assert(dynamic_map(0xbeef0001u, &va) == STATUS_UNSUCCESSFUL && !records &&
+        !adapter.rpc_poisoned);
+
+    reset_sites(); reply_va = 0x123400800ull;
+    assert(dynamic_map(0xbeef0001u, &va) == STATUS_DEVICE_PROTOCOL_ERROR);
+    recorded(OSVGPU_RPC_POISONED_MAP_ADDRESS, OSVGPU_FN_ALLOC_VIRTMEM,
+        OSVGPU_VIRTMEM_MESSAGE, 41);
+
+    reset_sites();
+    assert(dynamic_map(0, &va) == STATUS_DATA_ERROR);
+    recorded(OSVGPU_RPC_POISONED_MAP_ENCODE, OSVGPU_FN_MAP_MEMORY_DMA,
+        OSVGPU_MAP_DMA_MESSAGE, 42);
+
+    /* The host refuses the map: the record carries its reply. */
+    reset_sites(); results[1] = 0x1f;
+    assert(dynamic_map(0xbeef0001u, &va) == STATUS_UNSUCCESSFUL);
+    recorded(OSVGPU_RPC_POISONED_MAP_FAILED, OSVGPU_FN_MAP_MEMORY_DMA,
+        OSVGPU_MAP_DMA_MESSAGE, 42);
+    assert(last.reply[3] == OSVGPU_FN_MAP_MEMORY_DMA && last.reply[4] == 0x1f &&
+        last.reply[6] == 42);
+
+    /* The map's exchange fails by itself: its record is the one kept. */
+    reset_sites(); silent_from = 2;
+    assert(dynamic_map(0xbeef0001u, &va) == STATUS_DEVICE_PROTOCOL_ERROR);
+    assert(adapter.rpc_poisoned && records == 1 &&
+        last.step == OSVGPU_RPC_FAILED_NO_REPLY && last.sequence == 42);
+}
+
+static NTSTATUS alias_map(ULONGLONG *va)
+{
+    const NTSTATUS status = osvgpu_wddm_map_compute_alias(&adapter,
+        OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 1u, 0xbeef0002u,
+        OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 2u, 4096, va);
+    assert(!mutex_depth);
+    return status;
+}
+static void check_alias_free(void)
+{
+    ULONGLONG va = 0;
+
+    reset_sites();
+    assert(alias_map(&va) == STATUS_SUCCESS && va == reply_va && !frees && !records);
+
+    /* A refused map whose alias is freed again leaves the channel usable. */
+    reset_sites(); results[1] = 0x1f;
+    assert(alias_map(&va) == STATUS_UNSUCCESSFUL && frees == 1 && !records &&
+        !adapter.rpc_poisoned);
+
+    reset_sites(); results[1] = 0x1f; free_outcome = 1;
+    assert(alias_map(&va) == STATUS_UNSUCCESSFUL && frees == 1);
+    recorded(OSVGPU_RPC_POISONED_ALIAS_FREE, OSVGPU_FN_FREE, 0, 0);
+
+    /* The free's exchange poisoned the channel: nothing replaces its record. */
+    reset_sites(); results[1] = 0x1f; free_outcome = 2;
+    assert(alias_map(&va) == STATUS_UNSUCCESSFUL && frees == 1 &&
+        adapter.rpc_poisoned && !records);
+}
+
+static NTSTATUS copy(void)
+{
+    static const ULONG expected[4] = {1, 2, 3, 4};
+    ULONG output[4];
+
+    memset(userd, 0, sizeof(userd));
+    memset(push, 0, sizeof(push));
+    adapter.bar0 = doorbell_bar; adapter.bar0_length = sizeof(doorbell_bar);
+    adapter.ce_stage = 10; adapter.ce_work_token = 24;
+    adapter.ce_userd_page = userd; adapter.ce_gpfifo_page = gpfifo;
+    adapter.ce_push_page = push; adapter.system_memory_page = system_page;
+    adapter.destination_page = destination;
+    adapter.system_gpu_va = 0x100000000ull;
+    adapter.destination_gpu_va = 0x100001000ull;
+    copy_semaphore = push + OSVGPU_CE_DMA_SEMA_CPU;
+    copy_destination = destination;
+    copy_expected = expected;
+    copy_bytes = sizeof(expected);
+    const NTSTATUS status = osvgpu_wddm_run_copy_locked(&adapter,
+        adapter.system_gpu_va, expected, output, sizeof(expected));
+    assert(!mutex_depth);
+    return status;
+}
+static void check_copy(void)
+{
+    reset_sites(); copy_completes = 1;
+    assert(copy() == STATUS_SUCCESS && adapter.copy_complete && !records &&
+        !adapter.rpc_poisoned);
+
+    reset_sites();
+    assert(copy() == STATUS_IO_TIMEOUT && !adapter.copy_complete);
+    recorded(OSVGPU_RPC_POISONED_COPY, 0, 0, 0);
 }
 
 int main(void)
@@ -287,13 +580,20 @@ int main(void)
     assert(!refusals && !records && tokens_traced == 1 && adapter.ce_stage == 7 &&
         adapter.ce_work_token == 24);
 
+    check_guest_info();
+    check_dynamic_map();
+    check_alias_free();
+    check_copy();
+
     puts("RPC failure record: all steps, no record on success or host refusal; "
-         "token refusal record; both name their start");
+         "token refusal record; both name their start; guest info, dynamic map, "
+         "alias free and copy record their own steps, and keep an earlier record");
     return 0;
 }
 """
 
-source = "\n".join([fixture, defines, types, mocks, stamp, refusal, body, step, driver])
+source = "\n".join([fixture, defines, types, mocks, site_mocks, stamp, refusal, helpers,
+                    body, after, sites, step, driver])
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "rpc_failure.c"
     binary = Path(directory) / "rpc_failure"

@@ -134,6 +134,14 @@ typedef struct {
     /* No POST framebuffer here; test_wddm_stop.c covers one. */
     struct { DXGK_DISPLAY_INFORMATION info, firmware; void *view, *surface; } post;
 } osvgpu_wddm_adapter;
+/* RPC_FAILURE_STEPS */
+/* tests/test_wddm_rpc_failure.py runs the miniport's record of a failed guest
+ * info (card #230). */
+static void osvgpu_wddm_record_bootstrap_failure(
+    const osvgpu_wddm_adapter *adapter, ULONG step)
+{
+    assert(adapter->rpc_poisoned && step >= OSVGPU_RPC_POISONED_BOOTSTRAP_SEND);
+}
 static unsigned post_starts, post_stops;
 static void osvgpu_wddm_post_resume(osvgpu_wddm_adapter *adapter)
 {
@@ -733,6 +741,9 @@ int main(void)
     begin = SOURCE.index("typedef enum osvgpu_wddm_publication_state {")
     end = SOURCE.index("#define OSVGPU_APERTURE_PAGE_COUNT", begin)
     stubs = stubs.replace("/* PUBLICATION_TYPES */", SOURCE[begin:end])
+    begin = SOURCE.index("enum {\n    OSVGPU_RPC_FAILED_DESCRIPTOR")
+    stubs = stubs.replace("/* RPC_FAILURE_STEPS */",
+                          SOURCE[begin:SOURCE.index("\n};", begin) + 3])
     start = function("static NTSTATUS NTAPI osvgpu_wddm_start_device(")
     assert start.index("if (adapter->graphics_restart_blocked)") < start.index(
         "osvgpu_wddm_unmap_bar(adapter)"

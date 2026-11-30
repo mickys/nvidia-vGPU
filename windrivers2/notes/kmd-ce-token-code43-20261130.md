@@ -45,6 +45,20 @@ free, so these writes are removed instead.
   time. It is written after the mutex is released, so it reaches the
   registry when the caller runs at `PASSIVE_LEVEL`, as StartDevice does. A
   failure under a caller that already holds a fast mutex is still not recorded.
+- Since card #230, also what poisons the channel outside the exchange, in the same
+  112-byte record with a step of its own: `0x101` to `0x104`, guest info after its
+  message was published (the stores or the wait, no reply, a reply that is not its
+  own, the acknowledgement; function, length and sequence are guest info's);
+  `0x105` to `0x107`, the dynamic page map (the new virtual allocation's address is
+  unusable, its map cannot be encoded, its map failed); `0x108`, a failed compute
+  alias could not be freed (function 10, length and sequence 0); `0x109`, a
+  copy-engine transfer did not complete (function, length and sequence 0). The
+  microseconds waited are 0 in all of them, and the 16 words are the message page
+  as it is then, which for `0x108` and `0x109` need not belong to the failure.
+  Except for guest info, which keeps the channel poisoned while it runs, such a
+  record is written only where nothing had poisoned the channel before, so an
+  exchange that failed by itself keeps its own record. What is poisoned, and the
+  statuses and retries, are as before.
 - `CeTokenRefusalTrace` (binary, 80 bytes since card #203): the reply's header and
   first eight payload words, when the copy channel's token is refused, then (from
   byte 64) a version (2), the start attempt and the system time.
@@ -71,7 +85,17 @@ writes one record after the mutex is released, and a poisoned channel writes no
 second one. Since card #203 it also runs StartDevice's token step on that
 exchange: a token of 0 or above 255 writes `CeTokenRefusalTrace` without
 poisoning the channel, a usable one writes none, and both records carry the
-attempt and time they were written with.
+attempt and time they were written with. Since card #230 it runs guest info, the
+dynamic page map, the compute alias and the copy transfer too, each of the nine new
+steps, and the cases where an exchange's record has to stay. It does not model IRQL.
+
+**Which of the new records can reach a guest's registry** (read from the code; none
+has been produced on a guest): guest info, and the page maps (for the NVENC channel)
+and the copy transfer that StartDevice runs, are called without a fast mutex. Calls
+from Render, Escape, context creation and engine reset hold `escape_mutex`, so there
+the record is not written, as for the exchange's own. As the callers stand, the
+compute alias is only mapped under it, so `0x108` would not be written. Card #251
+holds this limit.
 
 ## Native check
 

@@ -6,6 +6,9 @@ import re
 import sys
 
 source = Path(sys.argv[1]).read_text()
+# The steps a poisoning outside rpc_exchange is recorded with (card #230).
+start = source.index("enum {\n    OSVGPU_RPC_FAILED_DESCRIPTOR")
+print(source[start:source.index("\n};", start) + 3])
 # Keep the production compute-channel lifecycle and its dynamic mapping helpers
 # in the controlled WDDM fixture so its RPC trace exercises the real encoders.
 for name in (

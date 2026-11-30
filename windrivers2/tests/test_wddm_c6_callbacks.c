@@ -298,6 +298,15 @@ static ULONGLONG compute_mock_u64(const UCHAR *p)
     return value;
 }
 
+/* tests/test_wddm_rpc_failure.py runs the miniport's record of a poisoning
+ * outside the exchange; here the channel only has to end poisoned. */
+static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *a, ULONG step,
+    ULONG function, ULONG length, ULONG sequence)
+{
+    (void)step; (void)function; (void)length; (void)sequence;
+    a->rpc_poisoned = TRUE;
+}
+
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     ULONG function, ULONG length, ULONG sequence)
 {

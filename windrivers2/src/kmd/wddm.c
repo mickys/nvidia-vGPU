@@ -1666,6 +1666,105 @@ static NTSTATUS osvgpu_wddm_ack_rpc_reply(osvgpu_wddm_adapter *adapter,
     return STATUS_IO_TIMEOUT;
 }
 
+enum {
+    OSVGPU_RPC_FAILED_DESCRIPTOR = 1, /* The message page has no ring descriptor. */
+    OSVGPU_RPC_FAILED_NOT_CONSUMED,   /* The previous request was not consumed. */
+    OSVGPU_RPC_FAILED_SEND_RING,      /* The send ring indices are not at rest. */
+    OSVGPU_RPC_FAILED_STORES,         /* The doorbell stores could not be made. */
+    OSVGPU_RPC_FAILED_NO_REPLY,       /* No reply in the time allowed. */
+    OSVGPU_RPC_FAILED_REPLY_HEADER,   /* The reply is not this request's. */
+    OSVGPU_RPC_FAILED_ACK,            /* The reply could not be acknowledged. */
+    /* Since card #230, what poisons the channel outside rpc_exchange. The
+     * record is the same, with these steps, and is written only where nothing
+     * had poisoned the channel before. */
+    OSVGPU_RPC_POISONED_BOOTSTRAP_SEND = 0x101, /* The first message's stores or wait. */
+    OSVGPU_RPC_POISONED_BOOTSTRAP_NO_REPLY,     /* Guest info got no reply. */
+    OSVGPU_RPC_POISONED_BOOTSTRAP_REPLY,        /* Its reply is not this request's. */
+    OSVGPU_RPC_POISONED_BOOTSTRAP_ACK,          /* Its reply could not be acknowledged. */
+    OSVGPU_RPC_POISONED_MAP_ADDRESS,  /* A new virtual allocation's address is unusable. */
+    OSVGPU_RPC_POISONED_MAP_ENCODE,   /* Its map could not be encoded. */
+    OSVGPU_RPC_POISONED_MAP_FAILED,   /* Its map failed. */
+    OSVGPU_RPC_POISONED_ALIAS_FREE,   /* A failed compute alias could not be freed. */
+    OSVGPU_RPC_POISONED_COPY,         /* A copy-engine transfer did not complete. */
+};
+typedef struct osvgpu_wddm_rpc_failure {
+    ULONG version, step, function, sequence, length, send_put, send_get, waited_us;
+    ULONG reply[16]; /* The message page then: 8 header words, 8 payload words. */
+    /* Since version 2 (card #203): see osvgpu_wddm_failure_stamp. */
+    ULONG start_attempt, reserved;
+    ULONGLONG time_100ns;
+} osvgpu_wddm_rpc_failure;
+_Static_assert(sizeof(osvgpu_wddm_rpc_failure) == 112, "RpcFailureTrace layout");
+
+/* CeTokenRefusalTrace (cards #159 and #203): the refused reply's first 64
+ * bytes, then a version and which start wrote them. */
+typedef struct osvgpu_wddm_ce_token_refusal {
+    ULONG reply[16];
+    ULONG version, start_attempt;
+    ULONGLONG time_100ns;
+} osvgpu_wddm_ce_token_refusal;
+_Static_assert(sizeof(osvgpu_wddm_ce_token_refusal) == 80, "CeTokenRefusalTrace layout");
+
+/* Which start a failure record belongs to. Both records stay in the registry
+ * until the next failure, across starts and boots. The attempt id counts the
+ * starts since the driver was loaded, so it repeats after a reboot; the system
+ * time tells those apart. A record is this start's if its attempt equals
+ * StartAttemptIdTrace and its time is not before StartAttemptTime100ns. */
+static void osvgpu_wddm_failure_stamp(ULONG *start_attempt, ULONGLONG *time_100ns)
+{
+    LARGE_INTEGER now;
+
+    KeQuerySystemTimePrecise(&now);
+    *start_attempt = (ULONG)InterlockedCompareExchange(
+        &osvgpu_wddm_start_attempt_id, 0, 0);
+    *time_100ns = (ULONGLONG)now.QuadPart;
+}
+
+static void osvgpu_wddm_record_ce_token_refusal(const void *message)
+{
+    osvgpu_wddm_ce_token_refusal refusal = {0};
+
+    RtlCopyMemory(refusal.reply, message, sizeof(refusal.reply));
+    refusal.version = 2;
+    osvgpu_wddm_failure_stamp(&refusal.start_attempt, &refusal.time_100ns);
+    osvgpu_wddm_record_binary(L"CeTokenRefusalTrace", &refusal, sizeof(refusal));
+}
+
+/* What a record says of the channel as it is now. */
+static void osvgpu_wddm_fill_rpc_failure(const osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_rpc_failure *failure, ULONG step, ULONG function, ULONG length,
+    ULONG sequence)
+{
+    size_t i;
+
+    failure->version = 2;
+    osvgpu_wddm_failure_stamp(&failure->start_attempt, &failure->time_100ns);
+    failure->step = step;
+    failure->function = function;
+    failure->sequence = sequence;
+    failure->length = length;
+    if (adapter->send_page != NULL) {
+        failure->send_put = *(volatile ULONG *)((PUCHAR)adapter->send_page + 8);
+        failure->send_get = *(volatile ULONG *)((PUCHAR)adapter->send_page + 12);
+    }
+    if (adapter->message_page != NULL)
+        for (i = 0; i < RTL_NUMBER_OF(failure->reply); ++i)
+            failure->reply[i] =
+                *(volatile ULONG *)((PUCHAR)adapter->message_page + i * 4);
+}
+
+/* Guest info keeps the channel poisoned while it runs, so a failure after its
+ * message was published is recorded here. */
+static void osvgpu_wddm_record_bootstrap_failure(
+    const osvgpu_wddm_adapter *adapter, ULONG step)
+{
+    osvgpu_wddm_rpc_failure failure = {0};
+
+    osvgpu_wddm_fill_rpc_failure(adapter, &failure, step,
+        OSVGPU_FN_SET_GUEST_SYSTEM_INFO, OSVGPU_GUEST_INFO_MESSAGE, 1);
+    osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure, sizeof(failure));
+}
+
 static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_guest_info guest = {0};
@@ -1679,6 +1778,7 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
     PHYSICAL_ADDRESS physical;
     size_t i;
     NTSTATUS status;
+    ULONG step = OSVGPU_RPC_POISONED_BOOTSTRAP_SEND;
 
     if (adapter->guest_info_complete)
         return STATUS_SUCCESS;
@@ -1755,14 +1855,18 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
     adapter->message_published = TRUE;
     for (i = 0; i < store_count; ++i) {
         if (stores[i].where == OSVGPU_STORE_RING) {
-            if (stores[i].offset > OSVGPU_RING_BYTES - sizeof(ULONG))
-                return STATUS_DATA_ERROR;
+            if (stores[i].offset > OSVGPU_RING_BYTES - sizeof(ULONG)) {
+                status = STATUS_DATA_ERROR;
+                goto failed;
+            }
             *(volatile ULONG *)((PUCHAR)adapter->send_page + stores[i].offset) =
                 stores[i].value;
             KeMemoryBarrier();
         } else if (stores[i].where == OSVGPU_STORE_BAR0) {
-            if (stores[i].offset > adapter->bar0_length - sizeof(ULONG))
-                return STATUS_DATA_ERROR;
+            if (stores[i].offset > adapter->bar0_length - sizeof(ULONG)) {
+                status = STATUS_DATA_ERROR;
+                goto failed;
+            }
             if (stores[i].offset == OSVGPU_BAR0_RPC +
                                     OSVGPU_RPC_DOORBELL) {
                 WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
@@ -1773,7 +1877,8 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
             WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 + stores[i].offset),
                                  stores[i].value);
         } else {
-            return STATUS_DATA_ERROR;
+            status = STATUS_DATA_ERROR;
+            goto failed;
         }
     }
     KeMemoryBarrier();
@@ -1796,7 +1901,7 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
         delay.QuadPart = -100000LL;
         status = KeDelayExecutionThread(KernelMode, FALSE, &delay);
         if (!NT_SUCCESS(status) && status != STATUS_ALERTED)
-            return status;
+            goto failed;
         result = *(volatile ULONG *)((PUCHAR)adapter->message_page + 16);
         if (result != OSVGPU_RPC_RESULT_PENDING)
             break;
@@ -1840,7 +1945,9 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
                                  (ULONGLONG)adapter->recv_pfn);
         osvgpu_wddm_record_qword(L"RpcPageMessageTrace",
                                  (ULONGLONG)(message_pa.QuadPart >> PAGE_SHIFT));
-        return STATUS_IO_TIMEOUT;
+        step = OSVGPU_RPC_POISONED_BOOTSTRAP_NO_REPLY;
+        status = STATUS_IO_TIMEOUT;
+        goto failed;
     }
 
     for (i = 0; i < RTL_NUMBER_OF(header); ++i)
@@ -1869,15 +1976,22 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
                                      *)((PUCHAR)adapter->send_page + 8) |
                                  ((ULONGLONG)*(volatile ULONG
                                      *)((PUCHAR)adapter->send_page + 12) << 32));
-        return STATUS_DEVICE_PROTOCOL_ERROR;
+        step = OSVGPU_RPC_POISONED_BOOTSTRAP_REPLY;
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
+        goto failed;
     }
 
+    step = OSVGPU_RPC_POISONED_BOOTSTRAP_ACK;
     status = osvgpu_wddm_ack_rpc_reply(adapter, put_after);
     if (!NT_SUCCESS(status))
-        return status;
+        goto failed;
     adapter->guest_info_complete = TRUE;
     adapter->rpc_poisoned = FALSE;
     return STATUS_SUCCESS;
+
+failed:
+    osvgpu_wddm_record_bootstrap_failure(adapter, step);
+    return status;
 }
 
 typedef struct osvgpu_wddm_rpc_waiter {
@@ -1943,58 +2057,6 @@ static const osvgpu_rpc_wait_ops osvgpu_wddm_rpc_reply_ops = {
  * and written after its release. That reaches the registry when the caller runs
  * at PASSIVE_LEVEL, as StartDevice does. Only the exchange that poisons the
  * channel writes it; later calls return before they get that far. */
-enum {
-    OSVGPU_RPC_FAILED_DESCRIPTOR = 1, /* The message page has no ring descriptor. */
-    OSVGPU_RPC_FAILED_NOT_CONSUMED,   /* The previous request was not consumed. */
-    OSVGPU_RPC_FAILED_SEND_RING,      /* The send ring indices are not at rest. */
-    OSVGPU_RPC_FAILED_STORES,         /* The doorbell stores could not be made. */
-    OSVGPU_RPC_FAILED_NO_REPLY,       /* No reply in the time allowed. */
-    OSVGPU_RPC_FAILED_REPLY_HEADER,   /* The reply is not this request's. */
-    OSVGPU_RPC_FAILED_ACK,            /* The reply could not be acknowledged. */
-};
-typedef struct osvgpu_wddm_rpc_failure {
-    ULONG version, step, function, sequence, length, send_put, send_get, waited_us;
-    ULONG reply[16]; /* The message page then: 8 header words, 8 payload words. */
-    /* Since version 2 (card #203): see osvgpu_wddm_failure_stamp. */
-    ULONG start_attempt, reserved;
-    ULONGLONG time_100ns;
-} osvgpu_wddm_rpc_failure;
-_Static_assert(sizeof(osvgpu_wddm_rpc_failure) == 112, "RpcFailureTrace layout");
-
-/* CeTokenRefusalTrace (cards #159 and #203): the refused reply's first 64
- * bytes, then a version and which start wrote them. */
-typedef struct osvgpu_wddm_ce_token_refusal {
-    ULONG reply[16];
-    ULONG version, start_attempt;
-    ULONGLONG time_100ns;
-} osvgpu_wddm_ce_token_refusal;
-_Static_assert(sizeof(osvgpu_wddm_ce_token_refusal) == 80, "CeTokenRefusalTrace layout");
-
-/* Which start a failure record belongs to. Both records stay in the registry
- * until the next failure, across starts and boots. The attempt id counts the
- * starts since the driver was loaded, so it repeats after a reboot; the system
- * time tells those apart. A record is this start's if its attempt equals
- * StartAttemptIdTrace and its time is not before StartAttemptTime100ns. */
-static void osvgpu_wddm_failure_stamp(ULONG *start_attempt, ULONGLONG *time_100ns)
-{
-    LARGE_INTEGER now;
-
-    KeQuerySystemTimePrecise(&now);
-    *start_attempt = (ULONG)InterlockedCompareExchange(
-        &osvgpu_wddm_start_attempt_id, 0, 0);
-    *time_100ns = (ULONGLONG)now.QuadPart;
-}
-
-static void osvgpu_wddm_record_ce_token_refusal(const void *message)
-{
-    osvgpu_wddm_ce_token_refusal refusal = {0};
-
-    RtlCopyMemory(refusal.reply, message, sizeof(refusal.reply));
-    refusal.version = 2;
-    osvgpu_wddm_failure_stamp(&refusal.start_attempt, &refusal.time_100ns);
-    osvgpu_wddm_record_binary(L"CeTokenRefusalTrace", &refusal, sizeof(refusal));
-}
-
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
                                          ULONG sequence)
@@ -2098,24 +2160,31 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
 
 fail:
     adapter->rpc_poisoned = TRUE;
-    failure.version = 2;
-    osvgpu_wddm_failure_stamp(&failure.start_attempt, &failure.time_100ns);
-    failure.step = step;
-    failure.function = function;
-    failure.sequence = sequence;
-    failure.length = length;
+    osvgpu_wddm_fill_rpc_failure(adapter, &failure, step, function, length,
+                                 sequence);
     failure.waited_us = (ULONG)waited_us;
-    if (adapter->send_page != NULL) {
-        failure.send_put = *(volatile ULONG *)((PUCHAR)adapter->send_page + 8);
-        failure.send_get = *(volatile ULONG *)((PUCHAR)adapter->send_page + 12);
-    }
-    if (adapter->message_page != NULL)
-        for (i = 0; i < RTL_NUMBER_OF(failure.reply); ++i)
-            failure.reply[i] =
-                *(volatile ULONG *)((PUCHAR)adapter->message_page + i * 4);
     ExReleaseFastMutex(&adapter->rpc_mutex);
     osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure, sizeof(failure));
     return STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
+/* Poisons the channel for a failure found outside rpc_exchange, and records
+ * it. Where the channel is poisoned already, the record of what did that
+ * stays. */
+static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *adapter, ULONG step,
+    ULONG function, ULONG length, ULONG sequence)
+{
+    osvgpu_wddm_rpc_failure failure = {0};
+
+    ExAcquireFastMutex(&adapter->rpc_mutex);
+    const BOOLEAN first = !adapter->rpc_poisoned;
+    adapter->rpc_poisoned = TRUE;
+    if (first)
+        osvgpu_wddm_fill_rpc_failure(adapter, &failure, step, function, length,
+                                     sequence);
+    ExReleaseFastMutex(&adapter->rpc_mutex);
+    if (first)
+        osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure, sizeof(failure));
 }
 
 static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
@@ -2578,7 +2647,8 @@ static NTSTATUS osvgpu_wddm_map_dynamic_system_page(
     if (*gpu_va == 0 || (*gpu_va & (PAGE_SIZE - 1u)) != 0 ||
         *gpu_va > MAXULONGLONG - PAGE_SIZE) {
         /* The virtual handle already exists; never allocate it again. */
-        adapter->rpc_poisoned = TRUE;
+        osvgpu_wddm_poison_rpc(adapter, OSVGPU_RPC_POISONED_MAP_ADDRESS,
+            OSVGPU_FN_ALLOC_VIRTMEM, OSVGPU_VIRTMEM_MESSAGE, sequence);
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
@@ -2592,7 +2662,8 @@ static NTSTATUS osvgpu_wddm_map_dynamic_system_page(
     sequence = osvgpu_wddm_next_rpc_sequence(adapter);
     if (osvgpu_encode_map_dma_page(adapter->message_page, PAGE_SIZE,
             &map, sequence) != OSVGPU_OK) {
-        adapter->rpc_poisoned = TRUE;
+        osvgpu_wddm_poison_rpc(adapter, OSVGPU_RPC_POISONED_MAP_ENCODE,
+            OSVGPU_FN_MAP_MEMORY_DMA, OSVGPU_MAP_DMA_MESSAGE, sequence);
         return STATUS_DATA_ERROR;
     }
     KeMemoryBarrier();
@@ -2600,7 +2671,8 @@ static NTSTATUS osvgpu_wddm_map_dynamic_system_page(
         OSVGPU_MAP_DMA_MESSAGE, sequence);
     /* Acknowledged allocation cannot be retried after a failed map. */
     if (!NT_SUCCESS(status))
-        adapter->rpc_poisoned = TRUE;
+        osvgpu_wddm_poison_rpc(adapter, OSVGPU_RPC_POISONED_MAP_FAILED,
+            OSVGPU_FN_MAP_MEMORY_DMA, OSVGPU_MAP_DMA_MESSAGE, sequence);
     return status;
 }
 
@@ -2859,7 +2931,8 @@ static NTSTATUS osvgpu_wddm_map_compute_alias(osvgpu_wddm_adapter *adapter,
     }
     if (!NT_SUCCESS(status)) {
         if (!NT_SUCCESS(osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u, alias)))
-            adapter->rpc_poisoned = TRUE;
+            osvgpu_wddm_poison_rpc(adapter, OSVGPU_RPC_POISONED_ALIAS_FREE,
+                OSVGPU_FN_FREE, 0, 0);
         return status;
     }
     *va = map.dma_offset;
@@ -4026,7 +4099,7 @@ static NTSTATUS osvgpu_wddm_run_copy_locked(osvgpu_wddm_adapter *adapter,
             return STATUS_SUCCESS;
         }
     }
-    adapter->rpc_poisoned = TRUE;
+    osvgpu_wddm_poison_rpc(adapter, OSVGPU_RPC_POISONED_COPY, 0, 0, 0);
     osvgpu_wddm_record_copy_trace(expected, actual, semaphore,
                                   STATUS_IO_TIMEOUT);
     return STATUS_IO_TIMEOUT;
