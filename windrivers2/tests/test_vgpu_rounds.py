@@ -560,6 +560,65 @@ class RoundsTest(unittest.TestCase):
         self.t.round_open()
         self.assertEqual(self.t.audit(quiet=True), [])
 
+    def defined_xml(self):
+        """Every XML handed to `virsh define` from here on."""
+        defined, run = [], self.host.run
+
+        def record(argv, **kwargs):
+            if argv[:2] == ["virsh", "define"]:
+                defined.append(Path(argv[2]).read_text())
+            return run(argv, **kwargs)
+        self.host.run = record
+        return defined
+
+    def test_slot_display_redefines_only_that_slot(self):
+        seed_base(self.t, self.root)
+        defined = self.defined_xml()
+        self.t.slot_define(4)
+        default = list(defined)
+        self.assertEqual(len(default), 4)
+        for text in default:
+            self.assertIn("<model type='vga' vram='16384' heads='1' primary='yes'/>", text)
+            self.assertIn("model='vfio-pci' display='off'>", text)
+            self.assertNotIn("ramfb", text)
+        defined.clear()
+        self.t.slot_display("c04", "ramfb")
+        self.assertEqual(len(defined), 1)
+        trial = defined[0]
+        self.assertIn("<name>vgpu-round-c04</name>", trial)
+        self.assertIn("<uuid>11111111-2222-3333-4444-555555555555</uuid>", trial)
+        self.assertIn("model='vfio-pci' display='on' ramfb='on'>", trial)
+        video = trial.split("<video>")[1].split("</video>")[0]
+        self.assertEqual(video.strip(), "<model type='none'/>")
+        self.assertIn("<graphics type='vnc' port='5964'", trial)
+        # Nothing but the display differs from the default definition.
+        def rest(text):
+            # A first definition has no UUID line; a redefinition keeps it.
+            text = text.replace("\n  <uuid>11111111-2222-3333-4444-555555555555</uuid>", "")
+            head, tail = text.split("<video>")
+            return head, tail.split("</video>")[1].replace("display='on' ramfb='on'", "display='off'")
+        self.assertEqual(rest(trial), rest(default[3]))
+        defined.clear()
+        self.t.slot_display("c04", "vga")
+        self.assertEqual(len(defined), 1)
+        self.assertEqual(defined[0].replace(
+            "\n  <uuid>11111111-2222-3333-4444-555555555555</uuid>", ""), default[3])
+        self.assertIn("slot='0x01'", defined[0].split("<video>")[1].split("</video>")[0])
+
+    def test_slot_display_refusals(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        defined = self.defined_xml()
+        for slot, display in (("c09", "ramfb"), ("c01", "qxl"), ("c02", "ramfb")):
+            with self.assertRaises(vr.Refused):
+                self.t.slot_display(slot, display)
+        self.host.doms["vgpu-round-c01"]["state"] = "running"
+        with self.assertRaises(vr.Refused):
+            self.t.slot_display("c01", "ramfb")
+        self.assertEqual(defined, [])
+        with self.assertRaises(ValueError):
+            vr.domain_xml(self.t.cfg, "n", self.root, "u", "m", 1, display="qxl")
+
     def test_slot_layout_matches_base_and_redefine_keeps_uuid(self):
         seed_base(self.t, self.root)
         self.t.slot_define(1)

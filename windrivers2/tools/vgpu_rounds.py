@@ -244,10 +244,30 @@ def next_id(prefix, existing):
     return f"{prefix}{(max(nums) + 1) if nums else 1:04d}"
 
 
-def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None, work=None):
+# What VNC shows. "vga": an emulated VGA card beside the vGPU, whose own display
+# is off. "ramfb": no emulated card; the vGPU's display is on, with a boot
+# framebuffer (ramfb) that firmware and a guest without the driver draw into.
+DISPLAYS = ("vga", "ramfb")
+
+
+def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None, work=None,
+               display="vga"):
     """Slot hardware. The PCI and drive addresses are pinned to the layout the
     base was installed on; any change makes Windows reinstall devices (and our
     driver) on every fresh overlay."""
+    if display not in DISPLAYS:
+        raise ValueError(f"unknown display {display}")
+    if display == "ramfb":
+        video = """    <video>
+      <model type='none'/>
+    </video>"""
+        mdev_display = "display='on' ramfb='on'"
+    else:
+        video = """    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+    </video>"""
+        mdev_display = "display='off'"
     source = f"\n      <source file='{media}'/>" if media else ""
     ident = f"\n  <uuid>{uuid}</uuid>" if uuid else ""
     workdisk = ""
@@ -323,11 +343,8 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None,
     <graphics type='vnc' port='{vnc}' autoport='no' listen='{cfg['vnc_listen']}' sharePolicy='ignore'>
       <listen type='address' address='{cfg['vnc_listen']}'/>
     </graphics>
-    <video>
-      <model type='vga' vram='16384' heads='1' primary='yes'/>
-      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
-    </video>
-    <hostdev mode='subsystem' type='mdev' managed='no' model='vfio-pci' display='off'>
+{video}
+    <hostdev mode='subsystem' type='mdev' managed='no' model='vfio-pci' {mdev_display}>
       <source><address uuid='{mdev}'/></source>
       <address type='pci' domain='0x0000' bus='0x03' slot='0x00' function='0x0'/>
     </hostdev>
@@ -577,6 +594,36 @@ class Rounds:
                     tmp.unlink()
                 if not known:
                     self.ledger.append("created", "domain", f"domain/{dom}")
+
+    def slot_display(self, slot, display):
+        """Redefine one slot's domain with another display; every other slot is
+        left alone. Not kept in the configuration: `slot define` goes back to
+        the default."""
+        self.require_initialised()
+        cfg = self.cfg
+        if slot not in cfg["slots"]:
+            raise Refused(f"unknown slot {slot}")
+        if display not in DISPLAYS:
+            raise Refused(f"unknown display {display}")
+        sc = cfg["slots"][slot]
+        dom = self.domain_name(slot)
+        d = self.slot_dir(slot)
+        with self.ledger.lock():
+            live = self.ledger.live()
+            if f"slot/{slot}" not in live or f"domain/{dom}" not in live:
+                raise Refused(f"{slot} is not defined (run slot define)")
+            if self.host.domstate(dom) != "shut off":
+                raise Refused(f"{dom} must be shut off to redefine")
+            uuid = self.host.run(["virsh", "domuuid", dom]).stdout.strip() or None
+            xml = domain_xml(cfg, dom, d, sc["mdev"], sc["mac"], sc["vnc"], uuid=uuid,
+                             work=d / "work.qcow2", display=display)
+            self.say(f"{slot}: redefine {dom} with display {display} (uuid {uuid})")
+            tmp = d / "domain.xml.tmp"
+            tmp.write_text(xml)
+            try:
+                self.host.run(["virsh", "define", str(tmp)])
+            finally:
+                tmp.unlink()
 
     def slot_undefine(self, slot):
         self.require_initialised()
@@ -1290,6 +1337,8 @@ def main(argv=None):
     s = sub.add_parser("slot"); ss = s.add_subparsers(dest="sub", required=True)
     x = ss.add_parser("define"); x.add_argument("count", type=int)
     x = ss.add_parser("undefine"); x.add_argument("slot")
+    x = ss.add_parser("display", help="redefine one shut-off slot with another VNC display")
+    x.add_argument("slot"); x.add_argument("display", choices=DISPLAYS)
     b = sub.add_parser("base"); bs = b.add_subparsers(dest="sub", required=True)
     x = bs.add_parser("import"); x.add_argument("dir"); x.add_argument("--src", required=True); x.add_argument("--note", default="")
     x = bs.add_parser("publish"); x.add_argument("id")
@@ -1317,6 +1366,7 @@ def main(argv=None):
         if a.cmd == "init": t.init()
         elif a.cmd == "adopt": t.adopt()
         elif a.cmd == "slot" and a.sub == "define": t.slot_define(a.count)
+        elif a.cmd == "slot" and a.sub == "display": t.slot_display(a.slot, a.display)
         elif a.cmd == "slot": t.slot_undefine(a.slot)
         elif a.cmd == "base" and a.sub == "import": t.base_import(a.dir, a.src, a.note)
         elif a.cmd == "base" and a.sub == "publish": t.base_publish(a.id)

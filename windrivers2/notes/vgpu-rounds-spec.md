@@ -90,6 +90,7 @@ A slot is the permanent pairing of one domain, one mdev, one MAC and one directo
 |---|---|
 | `init` | Create the root, empty ledger and `config.json`. Refuses if the root exists. |
 | `slot define N` | Define slots up to `cN`: mdev, domain, directory. Idempotent. |
+| `slot display cNN vga\|ramfb` | Redefine one shut-off slot with another VNC display; other slots are untouched. `slot define` goes back to `vga`, the default (`ramfb-display-20261130.md`). |
 | `slot undefine cNN` | Remove one idle slot's domain, TPM state, mdev definition and directory. |
 | `base import <dir> --src <commit>` | Register a gated standalone base already placed at `bases/bNNNN/`. |
 | `base build --package <iso> --pins <pins.json> [--publish]` | Build the next base from the current one (see Lifecycles). |
