@@ -337,9 +337,9 @@ $(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc sr
 test-wddm-stop: $(BUILD)/test_wddm_stop.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
-$(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c
+$(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c src/kmd/osvgpu_wddm_modes.inc
 	mkdir -p $(BUILD)
-	python3 $^ > $@
+	python3 tests/extract_stop_callbacks.py src/kmd/wddm.c > $@
 
 $(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c src/osvgpu_rgba8_4x_resolve.h $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -Werror=incompatible-function-pointer-types -c -o $(BUILD)/test_wddm_stop.obj $<
@@ -421,7 +421,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

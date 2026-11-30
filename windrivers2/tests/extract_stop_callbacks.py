@@ -10,7 +10,9 @@ source = Path(sys.argv[1]).read_text()
 start = source.index("#define OSVGPU_PREEMPT_RECORDS ")
 print(source[start:source.index("enum { OSVGPU_PRE_ACCEPT", start)])
 start = source.index("#define OSVGPU_VSYNC_PERIOD_100NS ")
-print(source[start:source.index("#define OSVGPU_DXGK_DRIVERCAPS", start)])
+modes = Path(sys.argv[1]).with_name("osvgpu_wddm_modes.inc").read_text()
+print(source[start:source.index("#define OSVGPU_DXGK_DRIVERCAPS", start)].replace(
+    '#include "osvgpu_wddm_modes.inc"', modes))
 start = source.index("#define OSVGPU_WDDM_ALLOCATION_MAGIC ")
 print(source[start:source.index("\n", start)])
 start = source.index("#define OSVGPU_APERTURE_SEGMENT_ID ")
@@ -53,6 +55,11 @@ for signature in (
     "static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(",
     "static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_visibility(",
     "static NTSTATUS APIENTRY osvgpu_wddm_query_device_descriptor(",
+    "static NTSTATUS osvgpu_wddm_pinned_sizes(",
+    "static BOOLEAN osvgpu_wddm_mode_fits(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_is_supported_vidpn(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_recommend_monitor_modes(",
     "static void osvgpu_wddm_free_unpublished(",
     "static void osvgpu_wddm_unmap_bar(",
     "static VOID osvgpu_wddm_wait_graphics_snapshot_workers(",

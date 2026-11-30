@@ -63,10 +63,10 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #define OSVGPU_WDDM_DMA_PRIVATE_MAGIC 0x4d445647u
 #define OSVGPU_RPC_PAGE_COUNT 3u
 #define OSVGPU_VSYNC_PERIOD_100NS 166667ll
-#define OSVGPU_VSYNC_ACTIVE_LINES 600ull
-#define OSVGPU_VSYNC_TOTAL_LINES 628ull
-/* EDID detailed timing uses a 40 MHz pixel clock over 1056 x 628. */
+/* EDID detailed timing uses a 40 MHz pixel clock over 800x600's 1056 x 628. */
+#define OSVGPU_EDID_PIXEL_RATE 40000000u
 #define OSVGPU_EDID_VSYNC_PERIOD_100NS 165792ll
+#include "osvgpu_wddm_modes.inc"
 #define OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES 0x220u
 
 /* Preserve the known driver-capability ABI offsets across interface versions. */
@@ -156,7 +156,11 @@ typedef struct osvgpu_wddm_publication {
     BOOLEAN sampled, matched;
 } osvgpu_wddm_publication;
 
-#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_FULL_CUBE_BACKING ? 131072u : OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ? 65536u : 16384u)
+/* Allocations are committed to the aperture only (local memory has no commit
+ * limit), so this bounds what all processes together keep resident. The shell
+ * needs about 80 MiB at 1024x768; with 64 MiB, application starts stalled for
+ * 40 to 60 s (card #58). The table costs one PFN per page of nonpaged pool. */
+#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_FULL_CUBE_BACKING ? 131072u : 65536u)
 
 /* Fixed one-store qualification program from tests/spirv/compute.spvasm.
  * Keep the executable in kernel-owned backing throughout GPU execution. */
@@ -468,6 +472,9 @@ typedef struct osvgpu_wddm_adapter {
     volatile BOOLEAN display_source_visible;
     volatile LONG display_mode_active;
     ULONG display_frame_period;
+    /* The committed mode's raster, for the software vblank and scan line. */
+    ULONG display_active_lines;
+    ULONG display_total_lines;
     KSPIN_LOCK vsync_lock;
     PEX_TIMER vsync_timer;
     volatile LONG vsync_enabled;
@@ -3804,8 +3811,8 @@ static VOID osvgpu_wddm_arm_vsync(osvgpu_wddm_adapter *adapter)
     ULONGLONG now = KeQueryInterruptTimePrecise(&qpc_time);
     ULONGLONG period = adapter->display_frame_period;
     ULONGLONG blank_start =
-        (period * OSVGPU_VSYNC_ACTIVE_LINES + OSVGPU_VSYNC_TOTAL_LINES - 1) /
-        OSVGPU_VSYNC_TOTAL_LINES;
+        (period * adapter->display_active_lines + adapter->display_total_lines - 1) /
+        adapter->display_total_lines;
     ULONGLONG delay = (blank_start + period - now % period) % period;
 
     if (delay == 0)
@@ -5285,6 +5292,52 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_device_descriptor(
     return STATUS_SUCCESS;
 }
 
+/* The sizes pinned in path 0's source and target mode sets; 0x0 when unpinned. */
+static NTSTATUS osvgpu_wddm_pinned_sizes(D3DKMDT_HVIDPN handle,
+    const DXGK_VIDPN_INTERFACE *vidpn, D3DKMDT_2DREGION *source_size,
+    D3DKMDT_2DREGION *target_size)
+{
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE *source_modes = NULL;
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *target_modes = NULL;
+    const D3DKMDT_VIDPN_SOURCE_MODE *source = NULL;
+    const D3DKMDT_VIDPN_TARGET_MODE *target = NULL;
+    D3DKMDT_HVIDPNSOURCEMODESET source_set = 0;
+    D3DKMDT_HVIDPNTARGETMODESET target_set = 0;
+    NTSTATUS status;
+
+    RtlZeroMemory(source_size, sizeof(*source_size));
+    RtlZeroMemory(target_size, sizeof(*target_size));
+    status = vidpn->pfnAcquireSourceModeSet(handle, 0, &source_set, &source_modes);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = source_modes->pfnAcquirePinnedModeInfo(source_set, &source);
+    if (NT_SUCCESS(status) && source != NULL) {
+        *source_size = source->Format.Graphics.PrimSurfSize;
+        status = source_modes->pfnReleaseModeInfo(source_set, source);
+    }
+    (void)vidpn->pfnReleaseSourceModeSet(handle, source_set);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = vidpn->pfnAcquireTargetModeSet(handle, 0, &target_set, &target_modes);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = target_modes->pfnAcquirePinnedModeInfo(target_set, &target);
+    if (NT_SUCCESS(status) && target != NULL) {
+        *target_size = target->VideoSignalInfo.ActiveSize;
+        status = target_modes->pfnReleaseModeInfo(target_set, target);
+    }
+    (void)vidpn->pfnReleaseTargetModeSet(handle, target_set);
+    return NT_SUCCESS(status) ? STATUS_SUCCESS : status;
+}
+
+/* Whether a mode may be offered next to the size pinned on the other side. */
+static BOOLEAN osvgpu_wddm_mode_fits(const osvgpu_wddm_display_mode *mode,
+    const D3DKMDT_2DREGION *pinned)
+{
+    return (pinned->cx == 0 && pinned->cy == 0) ||
+           (pinned->cx == mode->width && pinned->cy == mode->height);
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_is_supported_vidpn(
     IN_CONST_HANDLE adapter_handle,
     INOUT_PDXGKARG_ISSUPPORTEDVIDPN args)
@@ -5335,6 +5388,23 @@ static NTSTATUS APIENTRY osvgpu_wddm_is_supported_vidpn(
     args->IsVidPnSupported =
         path->VidPnSourceId == 0 && path->VidPnTargetId == 0;
     status = topology->pfnReleasePathInfo(topology_handle, path);
+    if (NT_SUCCESS(status) && args->IsVidPnSupported) {
+        D3DKMDT_2DREGION source_size, target_size;
+        args->IsVidPnSupported = FALSE;
+        status = osvgpu_wddm_pinned_sizes(args->hDesiredVidPn, vidpn,
+                                          &source_size, &target_size);
+        if (NT_SUCCESS(status)) {
+            const BOOLEAN has_source = source_size.cx != 0 || source_size.cy != 0;
+            const BOOLEAN has_target = target_size.cx != 0 || target_size.cy != 0;
+            args->IsVidPnSupported =
+                (!has_source || osvgpu_wddm_find_display_mode(
+                     source_size.cx, source_size.cy) != NULL) &&
+                (!has_target || osvgpu_wddm_find_display_mode(
+                     target_size.cx, target_size.cy) != NULL) &&
+                (!has_source || !has_target ||
+                 (source_size.cx == target_size.cx && source_size.cy == target_size.cy));
+        }
+    }
 done:
     osvgpu_wddm_record_qword(L"IsSupportedVidPnPathCountTrace", path_count);
     osvgpu_wddm_record_qword(L"IsSupportedVidPnResultTrace",
@@ -5544,6 +5614,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
     D3DKMDT_HVIDPNSOURCEMODESET source_set = 0;
     D3DKMDT_HVIDPNTARGETMODESET target_set = 0;
     SIZE_T path_count = 0;
+    D3DKMDT_2DREGION source_size, target_size;
+    ULONG i;
     LONG sequence = InterlockedIncrement(&osvgpu_wddm_enum_vidpn_cofunc_count);
     BOOLEAN source_is_pivot;
     BOOLEAN target_is_pivot;
@@ -5591,6 +5663,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
         status = STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
         goto done;
     }
+    status = osvgpu_wddm_pinned_sizes(args->hConstrainingVidPn, vidpn,
+                                      &source_size, &target_size);
+    if (!NT_SUCCESS(status))
+        goto done;
 
     if (!source_is_pivot) {
         status = vidpn->pfnAcquireSourceModeSet(
@@ -5608,7 +5684,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
             if (!NT_SUCCESS(status))
                 goto done;
         } else {
-            D3DKMDT_VIDPN_SOURCE_MODE *mode = NULL;
             status = vidpn->pfnReleaseSourceModeSet(args->hConstrainingVidPn,
                                                      source_set);
             source_set = 0;
@@ -5618,33 +5693,39 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
                 args->hConstrainingVidPn, 0, &source_set, &source_modes);
             if (!NT_SUCCESS(status))
                 goto done;
-            status = source_modes->pfnCreateNewModeInfo(source_set, &mode);
-            if (!NT_SUCCESS(status))
-                goto done;
-            {
-                /* Preserve the ID allocated by CreateNewModeInfo. */
-                D3DKMDT_VIDEO_PRESENT_SOURCE_MODE_ID mode_id = mode->Id;
-                RtlZeroMemory(mode, sizeof(*mode));
-                mode->Id = mode_id;
-            }
-            mode->Type = D3DKMDT_RMT_GRAPHICS;
-            mode->Format.Graphics.PrimSurfSize.cx = 800;
-            mode->Format.Graphics.PrimSurfSize.cy = 600;
-            mode->Format.Graphics.VisibleRegionSize =
-                mode->Format.Graphics.PrimSurfSize;
-            mode->Format.Graphics.Stride = 800u * 4u;
-            mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
-            mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
-            mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-            status = source_modes->pfnAddMode(source_set, mode);
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncAddSourceModeStatusTrace",
-                                     status);
-            if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-                (void)source_modes->pfnReleaseModeInfo(source_set, mode);
-                status = STATUS_SUCCESS;
-            } else if (!NT_SUCCESS(status)) {
-                (void)source_modes->pfnReleaseModeInfo(source_set, mode);
-                goto done;
+            for (i = 0; i < ARRAYSIZE(osvgpu_wddm_display_modes); ++i) {
+                const osvgpu_wddm_display_mode *offer = &osvgpu_wddm_display_modes[i];
+                D3DKMDT_VIDPN_SOURCE_MODE *mode = NULL;
+                if (!osvgpu_wddm_mode_fits(offer, &target_size))
+                    continue;
+                status = source_modes->pfnCreateNewModeInfo(source_set, &mode);
+                if (!NT_SUCCESS(status))
+                    goto done;
+                {
+                    /* Preserve the ID allocated by CreateNewModeInfo. */
+                    D3DKMDT_VIDEO_PRESENT_SOURCE_MODE_ID mode_id = mode->Id;
+                    RtlZeroMemory(mode, sizeof(*mode));
+                    mode->Id = mode_id;
+                }
+                mode->Type = D3DKMDT_RMT_GRAPHICS;
+                mode->Format.Graphics.PrimSurfSize.cx = offer->width;
+                mode->Format.Graphics.PrimSurfSize.cy = offer->height;
+                mode->Format.Graphics.VisibleRegionSize =
+                    mode->Format.Graphics.PrimSurfSize;
+                mode->Format.Graphics.Stride = offer->width * 4u;
+                mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+                mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
+                mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+                status = source_modes->pfnAddMode(source_set, mode);
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncAddSourceModeStatusTrace",
+                                         status);
+                if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                    (void)source_modes->pfnReleaseModeInfo(source_set, mode);
+                    status = STATUS_SUCCESS;
+                } else if (!NT_SUCCESS(status)) {
+                    (void)source_modes->pfnReleaseModeInfo(source_set, mode);
+                    goto done;
+                }
             }
             status = vidpn->pfnAssignSourceModeSet(
                 args->hConstrainingVidPn, 0, source_set);
@@ -5671,7 +5752,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
             if (!NT_SUCCESS(status))
                 goto done;
         } else {
-            D3DKMDT_VIDPN_TARGET_MODE *mode = NULL;
             status = vidpn->pfnReleaseTargetModeSet(args->hConstrainingVidPn,
                                                      target_set);
             target_set = 0;
@@ -5681,58 +5761,52 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
                 args->hConstrainingVidPn, 0, &target_set, &target_modes);
             if (!NT_SUCCESS(status))
                 goto done;
-            status = target_modes->pfnCreateNewModeInfo(target_set, &mode);
-            if (!NT_SUCCESS(status))
-                goto done;
-            {
-                /* Preserve the ID allocated by CreateNewModeInfo. */
-                D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID mode_id = mode->Id;
-                RtlZeroMemory(mode, sizeof(*mode));
-                mode->Id = mode_id;
-                osvgpu_wddm_record_qword(
-                    L"EnumVidPnCofuncTargetModeIdTrace", mode_id);
-            }
-            mode->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
-            mode->VideoSignalInfo.TotalSize.cx = 1056;
-            mode->VideoSignalInfo.TotalSize.cy = 628;
-            mode->VideoSignalInfo.ActiveSize.cx = 800;
-            mode->VideoSignalInfo.ActiveSize.cy = 600;
-            /* 1056*628 pixels at 60 Hz gives an exact 39,790,080 Hz
-             * pixel rate and 37,680 Hz horizontal scan rate. */
-            mode->VideoSignalInfo.VSyncFreq.Numerator = 60;
-            mode->VideoSignalInfo.VSyncFreq.Denominator = 1;
-            /* V1 AddMode rejects an initialized MinimumVSyncFreq. */
-            mode->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_UNINITIALIZED;
-            mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_UNINITIALIZED;
-            mode->VideoSignalInfo.HSyncFreq.Numerator = 37680;
-            mode->VideoSignalInfo.HSyncFreq.Denominator = 1;
-            mode->VideoSignalInfo.PixelRate = 39790080;
-            mode->VideoSignalInfo.ScanLineOrdering =
-                D3DDDI_VSSLO_PROGRESSIVE;
-            mode->WireFormatAndPreference.Rgb =
-                D3DKMDT_BITS_PER_COMPONENT_08;
-            mode->Preference = D3DKMDT_MP_PREFERRED;
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetModeSizeTrace",
-                                     sizeof(*mode));
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetPixelRateTrace",
-                                     mode->VideoSignalInfo.PixelRate);
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetVSyncNumeratorTrace",
-                                     mode->VideoSignalInfo.VSyncFreq.Numerator);
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetVSyncDenominatorTrace",
-                                     mode->VideoSignalInfo.VSyncFreq.Denominator);
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetMinVSyncNumeratorTrace",
-                                     mode->MinimumVSyncFreq.Numerator);
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetMinVSyncDenominatorTrace",
-                                     mode->MinimumVSyncFreq.Denominator);
-            status = target_modes->pfnAddMode(target_set, mode);
-            osvgpu_wddm_record_qword(L"EnumVidPnCofuncAddTargetModeStatusTrace",
-                                     status);
-            if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-                (void)target_modes->pfnReleaseModeInfo(target_set, mode);
-                status = STATUS_SUCCESS;
-            } else if (!NT_SUCCESS(status)) {
-                (void)target_modes->pfnReleaseModeInfo(target_set, mode);
-                goto done;
+            for (i = 0; i < ARRAYSIZE(osvgpu_wddm_display_modes); ++i) {
+                const osvgpu_wddm_display_mode *offer = &osvgpu_wddm_display_modes[i];
+                D3DKMDT_VIDPN_TARGET_MODE *mode = NULL;
+                if (!osvgpu_wddm_mode_fits(offer, &source_size))
+                    continue;
+                status = target_modes->pfnCreateNewModeInfo(target_set, &mode);
+                if (!NT_SUCCESS(status))
+                    goto done;
+                {
+                    /* Preserve the ID allocated by CreateNewModeInfo. */
+                    D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID mode_id = mode->Id;
+                    RtlZeroMemory(mode, sizeof(*mode));
+                    mode->Id = mode_id;
+                    osvgpu_wddm_record_qword(
+                        L"EnumVidPnCofuncTargetModeIdTrace", mode_id);
+                }
+                osvgpu_wddm_fill_signal(&mode->VideoSignalInfo, offer);
+                /* V1 AddMode rejects an initialized MinimumVSyncFreq. */
+                mode->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_UNINITIALIZED;
+                mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_UNINITIALIZED;
+                mode->WireFormatAndPreference.Rgb =
+                    D3DKMDT_BITS_PER_COMPONENT_08;
+                mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED :
+                    D3DKMDT_MP_NOTPREFERRED;
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetModeSizeTrace",
+                                         sizeof(*mode));
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetPixelRateTrace",
+                                         mode->VideoSignalInfo.PixelRate);
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetVSyncNumeratorTrace",
+                                         mode->VideoSignalInfo.VSyncFreq.Numerator);
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetVSyncDenominatorTrace",
+                                         mode->VideoSignalInfo.VSyncFreq.Denominator);
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetMinVSyncNumeratorTrace",
+                                         mode->MinimumVSyncFreq.Numerator);
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetMinVSyncDenominatorTrace",
+                                         mode->MinimumVSyncFreq.Denominator);
+                status = target_modes->pfnAddMode(target_set, mode);
+                osvgpu_wddm_record_qword(L"EnumVidPnCofuncAddTargetModeStatusTrace",
+                                         status);
+                if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                    (void)target_modes->pfnReleaseModeInfo(target_set, mode);
+                    status = STATUS_SUCCESS;
+                } else if (!NT_SUCCESS(status)) {
+                    (void)target_modes->pfnReleaseModeInfo(target_set, mode);
+                    goto done;
+                }
             }
             status = vidpn->pfnAssignTargetModeSet(
                 args->hConstrainingVidPn, 0, target_set);
@@ -6009,7 +6083,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     SIZE_T path_count = 0;
     ULONG stage = 1;
     ULONG frame_period = 0;
-    ULONG previous_period;
+    ULONG previous_period, previous_lines;
+    const osvgpu_wddm_display_mode *mode = NULL;
     BOOLEAN was_active;
     KIRQL old_irql;
     LONG sequence = InterlockedIncrement(&osvgpu_wddm_display_commit_count);
@@ -6055,15 +6130,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
             status = target_modes->pfnAcquirePinnedModeInfo(target_set, &target);
             if (!NT_SUCCESS(status)) goto done;
             stage = 7;
-            if (source == NULL || target == NULL || source->Type != D3DKMDT_RMT_GRAPHICS ||
-                source->Format.Graphics.PrimSurfSize.cx != 800 ||
-                source->Format.Graphics.PrimSurfSize.cy != 600 ||
+            if (source != NULL && source->Type == D3DKMDT_RMT_GRAPHICS)
+                mode = osvgpu_wddm_find_display_mode(
+                    source->Format.Graphics.PrimSurfSize.cx,
+                    source->Format.Graphics.PrimSurfSize.cy);
+            if (mode == NULL || target == NULL ||
                 (source->Format.Graphics.PixelFormat != D3DDDIFMT_A8R8G8B8 &&
                  source->Format.Graphics.PixelFormat != D3DDDIFMT_X8R8G8B8) ||
-                target->VideoSignalInfo.ActiveSize.cx != 800 ||
-                target->VideoSignalInfo.ActiveSize.cy != OSVGPU_VSYNC_ACTIVE_LINES ||
-                target->VideoSignalInfo.TotalSize.cx != 1056 ||
-                target->VideoSignalInfo.TotalSize.cy != OSVGPU_VSYNC_TOTAL_LINES ||
+                target->VideoSignalInfo.ActiveSize.cx != mode->width ||
+                target->VideoSignalInfo.ActiveSize.cy != mode->height ||
+                target->VideoSignalInfo.TotalSize.cx != mode->total_width ||
+                target->VideoSignalInfo.TotalSize.cy != mode->total_height ||
                 target->VideoSignalInfo.ScanLineOrdering != D3DDDI_VSSLO_PROGRESSIVE ||
                 target->VideoSignalInfo.VSyncFreq.Denominator == 0 ||
                 path->ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY ||
@@ -6071,7 +6148,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
                 status = STATUS_NOT_SUPPORTED; goto done;
             }
             const D3DKMDT_VIDEO_SIGNAL_INFO *signal = &target->VideoSignalInfo;
-            if ((signal->PixelRate != 39790080 && signal->PixelRate != 40000000) ||
+            /* The EDID's own timing exists for the first mode only. */
+            const BOOLEAN edid_timing = mode == &osvgpu_wddm_display_modes[0] &&
+                signal->PixelRate == OSVGPU_EDID_PIXEL_RATE;
+            if ((signal->PixelRate != osvgpu_wddm_pixel_rate(mode) && !edid_timing) ||
                 signal->HSyncFreq.Denominator == 0 ||
                 (ULONGLONG)signal->HSyncFreq.Numerator * signal->TotalSize.cx !=
                     signal->PixelRate * signal->HSyncFreq.Denominator ||
@@ -6080,7 +6160,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
                 status = STATUS_NOT_SUPPORTED;
                 goto done;
             }
-            frame_period = signal->PixelRate == 40000000 ?
+            frame_period = edid_timing ?
                 OSVGPU_EDID_VSYNC_PERIOD_100NS : OSVGPU_VSYNC_PERIOD_100NS;
             osvgpu_wddm_record_qword(L"CommitVidPnSourceModeTrace",
                 ((ULONGLONG)source->Format.Graphics.PrimSurfSize.cx << 32) |
@@ -6098,7 +6178,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
     was_active = adapter->display_mode_active;
     previous_period = adapter->display_frame_period;
+    previous_lines = adapter->display_total_lines;
     adapter->display_frame_period = frame_period;
+    adapter->display_active_lines = mode != NULL ? mode->height : 0;
+    adapter->display_total_lines = mode != NULL ? mode->total_height : 0;
     osvgpu_wddm_flip_cancel(&adapter->flip_latch);
     if (path_count == 0) {
         adapter->display_mode_active = 0;
@@ -6112,7 +6195,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     }
     if (adapter->vsync_enabled && adapter->vsync_timer != NULL) {
         if (adapter->display_mode_active) {
-            if (!was_active || previous_period != frame_period)
+            if (!was_active || previous_period != frame_period ||
+                previous_lines != adapter->display_total_lines)
                 osvgpu_wddm_arm_vsync(adapter);
         } else if (was_active) {
             (void)ExCancelTimer(adapter->vsync_timer, NULL);
@@ -6170,6 +6254,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_recommend_monitor_modes(
     const DXGK_MONITORSOURCEMODESET_INTERFACE *mode_set;
     NTSTATUS status;
     LARGE_INTEGER query_time;
+    ULONG i;
 
     UNREFERENCED_PARAMETER(adapter_handle);
     KeQuerySystemTimePrecise(&query_time);
@@ -6197,60 +6282,48 @@ static NTSTATUS APIENTRY osvgpu_wddm_recommend_monitor_modes(
         return STATUS_INVALID_PARAMETER;
     }
     mode_set = args->pMonitorSourceModeSetInterface;
-    status = mode_set->pfnCreateNewModeInfo(args->hMonitorSourceModeSet,
-                                             &mode);
-    osvgpu_wddm_record_qword(L"RecommendMonitorModesCreateStatusTrace",
-                             status);
-    if (!NT_SUCCESS(status)) {
-        osvgpu_wddm_record_qword(L"RecommendMonitorModesStatusTrace",
+    /* The EDID names one timing; the driver adds the virtual output's modes. */
+    for (i = 0; i < ARRAYSIZE(osvgpu_wddm_display_modes); ++i) {
+        status = mode_set->pfnCreateNewModeInfo(args->hMonitorSourceModeSet,
+                                                 &mode);
+        osvgpu_wddm_record_qword(L"RecommendMonitorModesCreateStatusTrace",
                                  status);
-        return status;
-    }
+        if (!NT_SUCCESS(status))
+            break;
 
-    /* CreateNewModeInfo assigns the monitor mode ID. */
-    mode_id = mode->Id;
-    RtlZeroMemory(mode, sizeof(*mode));
-    mode->Id = mode_id;
-    osvgpu_wddm_record_qword(L"RecommendMonitorModesModeIdTrace", mode_id);
-    mode->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
-    mode->VideoSignalInfo.TotalSize.cx = 1056;
-    mode->VideoSignalInfo.TotalSize.cy = 628;
-    mode->VideoSignalInfo.ActiveSize.cx = 800;
-    mode->VideoSignalInfo.ActiveSize.cy = 600;
-    /* Match the target's internally consistent 60 Hz virtual timing. */
-    mode->VideoSignalInfo.VSyncFreq.Numerator = 60;
-    mode->VideoSignalInfo.VSyncFreq.Denominator = 1;
-    mode->VideoSignalInfo.HSyncFreq.Numerator = 37680;
-    mode->VideoSignalInfo.HSyncFreq.Denominator = 1;
-    mode->VideoSignalInfo.PixelRate = 39790080;
-    mode->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
-    mode->Origin = D3DKMDT_MCO_DRIVER;
-    mode->Preference = D3DKMDT_MP_PREFERRED;
-    mode->ColorBasis = D3DKMDT_CB_SRGB;
-    mode->ColorCoeffDynamicRanges.FirstChannel = 8;
-    mode->ColorCoeffDynamicRanges.SecondChannel = 8;
-    mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
-    mode->ColorCoeffDynamicRanges.FourthChannel = 8;
+        /* CreateNewModeInfo assigns the monitor mode ID. */
+        mode_id = mode->Id;
+        RtlZeroMemory(mode, sizeof(*mode));
+        mode->Id = mode_id;
+        osvgpu_wddm_record_qword(L"RecommendMonitorModesModeIdTrace", mode_id);
+        osvgpu_wddm_fill_signal(&mode->VideoSignalInfo,
+                                &osvgpu_wddm_display_modes[i]);
+        mode->Origin = D3DKMDT_MCO_DRIVER;
+        mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED :
+            D3DKMDT_MP_NOTPREFERRED;
+        mode->ColorBasis = D3DKMDT_CB_SRGB;
+        mode->ColorCoeffDynamicRanges.FirstChannel = 8;
+        mode->ColorCoeffDynamicRanges.SecondChannel = 8;
+        mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
+        mode->ColorCoeffDynamicRanges.FourthChannel = 8;
 
-    status = mode_set->pfnAddMode(args->hMonitorSourceModeSet, mode);
-    osvgpu_wddm_record_qword(L"RecommendMonitorModesAddStatusTrace",
-                             status);
-    if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-        (void)mode_set->pfnReleaseModeInfo(args->hMonitorSourceModeSet, mode);
-        osvgpu_wddm_record_qword(L"RecommendMonitorModesStatusTrace",
-                                 STATUS_SUCCESS);
-        return STATUS_SUCCESS;
-    }
-    if (!NT_SUCCESS(status)) {
-        (void)mode_set->pfnReleaseModeInfo(args->hMonitorSourceModeSet, mode);
-        osvgpu_wddm_record_qword(L"RecommendMonitorModesStatusTrace",
+        /* Ownership passes to VidPN after a successful add. */
+        status = mode_set->pfnAddMode(args->hMonitorSourceModeSet, mode);
+        osvgpu_wddm_record_qword(L"RecommendMonitorModesAddStatusTrace",
                                  status);
-        return status;
+        if (!NT_SUCCESS(status) ||
+            status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
+            (void)mode_set->pfnReleaseModeInfo(args->hMonitorSourceModeSet,
+                                               mode);
+        if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
+            status = STATUS_SUCCESS;
+        if (!NT_SUCCESS(status))
+            break;
     }
-    /* Ownership passes to VidPN after a successful add. */
-    osvgpu_wddm_record_qword(L"RecommendMonitorModesStatusTrace",
-                             STATUS_SUCCESS);
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status))
+        status = STATUS_SUCCESS;
+    osvgpu_wddm_record_qword(L"RecommendMonitorModesStatusTrace", status);
+    return status;
 }
 
 #if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_1
@@ -6293,7 +6366,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_scanline(
 {
     osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
     ULONGLONG frame_phase;
-    ULONG period;
+    ULONG period, active_lines, total_lines;
     KIRQL old_irql;
     ULONG64 qpc_time;
     ULONG scanline;
@@ -6307,10 +6380,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_scanline(
         return STATUS_DEVICE_NOT_READY;
     }
     period = adapter->display_frame_period;
+    active_lines = adapter->display_active_lines;
+    total_lines = adapter->display_total_lines;
     frame_phase = KeQueryInterruptTimePrecise(&qpc_time) % period;
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
-    scanline = (ULONG)((frame_phase * OSVGPU_VSYNC_TOTAL_LINES) / period);
-    args->InVerticalBlank = (scanline >= OSVGPU_VSYNC_ACTIVE_LINES);
+    scanline = (ULONG)((frame_phase * total_lines) / period);
+    args->InVerticalBlank = (scanline >= active_lines);
     args->ScanLine = scanline;
     osvgpu_wddm_record_qword(L"GetScanLineTargetTrace",
                              args->VidPnTargetId);

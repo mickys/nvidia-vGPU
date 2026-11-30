@@ -51,7 +51,7 @@ static void unmap_bar(PVOID, SIZE_T);
 static void free_page(PVOID);
 static void free_item(PIO_WORKITEM);
 static void free_context(PVOID, ULONG);
-static void query_time(PLARGE_INTEGER);
+static void mock_system_time(PLARGE_INTEGER);
 static ULONG64 query_interrupt_time(PULONG64);
 static BOOLEAN set_timer(PEX_TIMER, LONGLONG, LONGLONG, PEXT_SET_PARAMETERS);
 static BOOLEAN cancel_timer(PEX_TIMER, PEXT_CANCEL_PARAMETERS);
@@ -65,6 +65,9 @@ static volatile LONG osvgpu_wddm_control_interrupt_call_count;
 static volatile LONG osvgpu_wddm_source_address_count;
 static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_identity_start_sequence;
 static volatile LONG osvgpu_wddm_display_commit_count;
+static volatile LONG osvgpu_wddm_is_supported_vidpn_count;
+static volatile LONG osvgpu_wddm_enum_vidpn_cofunc_count;
+static volatile LONG osvgpu_wddm_recommend_monitor_modes_count;
 
 static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
 {
@@ -138,7 +141,7 @@ static void check_lock_acquire(void)
 #define MmFreeContiguousMemory free_page
 #define IoFreeWorkItem free_item
 #define ExFreePoolWithTag free_context
-#define KeQuerySystemTimePrecise query_time
+#define KeQuerySystemTimePrecise mock_system_time
 static volatile LONG osvgpu_wddm_informational_etw_enabled;
 
 static LARGE_INTEGER source_address_clock(PLARGE_INTEGER frequency)
@@ -271,7 +274,7 @@ static void free_context(PVOID context, ULONG tag)
     CHECK(contexts++ == 0);
 }
 
-static void query_time(PLARGE_INTEGER time)
+static void mock_system_time(PLARGE_INTEGER time)
 {
     time->QuadPart = 1;
 }
@@ -378,10 +381,17 @@ static NTSTATUS APIENTRY get_topology(D3DKMDT_HVIDPN handle,
     return STATUS_SUCCESS;
 }
 
+/* The mode sets of the constraining VidPN pin nothing when these are set. */
+static BOOLEAN source_unpinned, target_unpinned;
+
 static NTSTATUS APIENTRY acquire_source_mode(D3DKMDT_HVIDPNSOURCEMODESET handle,
                                              const D3DKMDT_VIDPN_SOURCE_MODE **mode)
 {
     CHECK(handle == SOURCE_SET);
+    if (source_unpinned) {
+        *mode = NULL;
+        return STATUS_SUCCESS;
+    }
     *mode = &source_mode;
     ++vidpn_refs;
     return STATUS_SUCCESS;
@@ -399,6 +409,10 @@ static NTSTATUS APIENTRY acquire_target_mode(D3DKMDT_HVIDPNTARGETMODESET handle,
                                              const D3DKMDT_VIDPN_TARGET_MODE **mode)
 {
     CHECK(handle == TARGET_SET);
+    if (target_unpinned) {
+        *mode = NULL;
+        return STATUS_SUCCESS;
+    }
     *mode = &target_mode;
     ++vidpn_refs;
     return STATUS_SUCCESS;
@@ -458,6 +472,95 @@ static NTSTATUS APIENTRY release_target_set(D3DKMDT_HVIDPN handle,
     return STATUS_SUCCESS;
 }
 
+#define NEW_SOURCE_SET ((D3DKMDT_HVIDPNSOURCEMODESET)(ULONG_PTR)5)
+#define NEW_TARGET_SET ((D3DKMDT_HVIDPNTARGETMODESET)(ULONG_PTR)6)
+#define OFFER_LIMIT 8
+static D3DKMDT_VIDPN_SOURCE_MODE offered_sources[OFFER_LIMIT];
+static D3DKMDT_VIDPN_TARGET_MODE offered_targets[OFFER_LIMIT];
+static unsigned source_adds, target_adds, source_assigns, target_assigns;
+
+static NTSTATUS APIENTRY create_source_info(D3DKMDT_HVIDPNSOURCEMODESET set,
+                                            D3DKMDT_VIDPN_SOURCE_MODE **mode)
+{
+    CHECK(set == NEW_SOURCE_SET && source_adds < OFFER_LIMIT);
+    *mode = &offered_sources[source_adds];
+    memset(*mode, 0xcc, sizeof(**mode));
+    (*mode)->Id = 100 + source_adds;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY add_source_mode(D3DKMDT_HVIDPNSOURCEMODESET set,
+                                         D3DKMDT_VIDPN_SOURCE_MODE *mode)
+{
+    CHECK(set == NEW_SOURCE_SET && mode == &offered_sources[source_adds] &&
+          mode->Id == 100 + source_adds);
+    ++source_adds;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY create_target_info(D3DKMDT_HVIDPNTARGETMODESET set,
+                                            D3DKMDT_VIDPN_TARGET_MODE **mode)
+{
+    CHECK(set == NEW_TARGET_SET && target_adds < OFFER_LIMIT);
+    *mode = &offered_targets[target_adds];
+    memset(*mode, 0xcc, sizeof(**mode));
+    (*mode)->Id = 200 + target_adds;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY add_target_mode(D3DKMDT_HVIDPNTARGETMODESET set,
+                                         D3DKMDT_VIDPN_TARGET_MODE *mode)
+{
+    CHECK(set == NEW_TARGET_SET && mode == &offered_targets[target_adds] &&
+          mode->Id == 200 + target_adds);
+    ++target_adds;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY create_source_set(D3DKMDT_HVIDPN handle, UINT id,
+    D3DKMDT_HVIDPNSOURCEMODESET *set,
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE **iface)
+{
+    static const DXGK_VIDPNSOURCEMODESET_INTERFACE callbacks = {
+        .pfnCreateNewModeInfo = create_source_info,
+        .pfnAddMode = add_source_mode
+    };
+    CHECK(handle == VIDPN_HANDLE && id == 0);
+    *set = NEW_SOURCE_SET;
+    *iface = &callbacks;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY create_target_set(D3DKMDT_HVIDPN handle, UINT id,
+    D3DKMDT_HVIDPNTARGETMODESET *set,
+    const DXGK_VIDPNTARGETMODESET_INTERFACE **iface)
+{
+    static const DXGK_VIDPNTARGETMODESET_INTERFACE callbacks = {
+        .pfnCreateNewModeInfo = create_target_info,
+        .pfnAddMode = add_target_mode
+    };
+    CHECK(handle == VIDPN_HANDLE && id == 0);
+    *set = NEW_TARGET_SET;
+    *iface = &callbacks;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY assign_source_set(D3DKMDT_HVIDPN handle, UINT id,
+                                           D3DKMDT_HVIDPNSOURCEMODESET set)
+{
+    CHECK(handle == VIDPN_HANDLE && id == 0 && set == NEW_SOURCE_SET);
+    ++source_assigns;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY assign_target_set(D3DKMDT_HVIDPN handle, UINT id,
+                                           D3DKMDT_HVIDPNTARGETMODESET set)
+{
+    CHECK(handle == VIDPN_HANDLE && id == 0 && set == NEW_TARGET_SET);
+    ++target_assigns;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY query_vidpn(D3DKMDT_HVIDPN handle,
                                      DXGK_VIDPN_INTERFACE_VERSION version,
                                      const DXGK_VIDPN_INTERFACE **iface)
@@ -468,7 +571,11 @@ static NTSTATUS APIENTRY query_vidpn(D3DKMDT_HVIDPN handle,
         .pfnAcquireSourceModeSet = acquire_source_set,
         .pfnReleaseSourceModeSet = release_source_set,
         .pfnAcquireTargetModeSet = acquire_target_set,
-        .pfnReleaseTargetModeSet = release_target_set
+        .pfnReleaseTargetModeSet = release_target_set,
+        .pfnCreateNewSourceModeSet = create_source_set,
+        .pfnAssignSourceModeSet = assign_source_set,
+        .pfnCreateNewTargetModeSet = create_target_set,
+        .pfnAssignTargetModeSet = assign_target_set
     };
     CHECK(handle == VIDPN_HANDLE && version == callbacks.Version);
     *iface = &callbacks;
@@ -866,6 +973,235 @@ static void check_vsync(void)
     printf("WDDM synthetic vblank phase, rebind, accounting and timer detach passed\n");
 }
 
+static const ULONG expected_modes[][2] = {
+    {800, 600}, {1024, 768}, {1280, 800}, {1920, 1080}
+};
+#define EXPECTED_MODES ARRAYSIZE(expected_modes)
+
+static void check_signal(const D3DKMDT_VIDEO_SIGNAL_INFO *signal, unsigned mode)
+{
+    CHECK(signal->ActiveSize.cx == expected_modes[mode][0] &&
+          signal->ActiveSize.cy == expected_modes[mode][1]);
+    CHECK(signal->TotalSize.cx > signal->ActiveSize.cx &&
+          signal->TotalSize.cy > signal->ActiveSize.cy);
+    CHECK(signal->VSyncFreq.Numerator == 60 && signal->VSyncFreq.Denominator == 1);
+    CHECK(signal->PixelRate ==
+          (ULONGLONG)signal->TotalSize.cx * signal->TotalSize.cy * 60);
+    CHECK(signal->HSyncFreq.Denominator == 1 &&
+          (ULONGLONG)signal->HSyncFreq.Numerator * signal->TotalSize.cx ==
+              signal->PixelRate);
+    CHECK(signal->ScanLineOrdering == D3DDDI_VSSLO_PROGRESSIVE);
+}
+
+/* Runs one cofunctional enumeration; `only` limits what must be offered. */
+static void check_cofunc(D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE pivot,
+    BOOLEAN want_sources, BOOLEAN want_targets, int only)
+{
+    PDXGKDDI_ENUMVIDPNCOFUNCMODALITY cofunc = osvgpu_wddm_enum_vidpn_cofunc_modality;
+    DXGKARG_ENUMVIDPNCOFUNCMODALITY args = {
+        .hConstrainingVidPn = VIDPN_HANDLE, .EnumPivotType = pivot
+    };
+    const unsigned count = only < 0 ? EXPECTED_MODES : 1;
+
+    source_adds = target_adds = source_assigns = target_assigns = 0;
+    CHECK(cofunc(&adapter, &args) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs);
+    CHECK(source_adds == (want_sources ? count : 0) && source_assigns == want_sources);
+    CHECK(target_adds == (want_targets ? count : 0) && target_assigns == want_targets);
+    for (unsigned i = 0; i < source_adds; ++i) {
+        const unsigned mode = only < 0 ? i : (unsigned)only;
+        const D3DKMDT_GRAPHICS_RENDERING_FORMAT *format =
+            &offered_sources[i].Format.Graphics;
+        CHECK(offered_sources[i].Type == D3DKMDT_RMT_GRAPHICS);
+        CHECK(format->PrimSurfSize.cx == expected_modes[mode][0] &&
+              format->PrimSurfSize.cy == expected_modes[mode][1]);
+        CHECK(format->VisibleRegionSize.cx == format->PrimSurfSize.cx &&
+              format->VisibleRegionSize.cy == format->PrimSurfSize.cy);
+        CHECK(format->Stride == format->PrimSurfSize.cx * 4);
+    }
+    for (unsigned i = 0; i < target_adds; ++i) {
+        const unsigned mode = only < 0 ? i : (unsigned)only;
+        check_signal(&offered_targets[i].VideoSignalInfo, mode);
+        /* A two-bit enum field: NOTPREFERRED reads back as negative. */
+        CHECK((offered_targets[i].Preference & 3) ==
+              (mode ? D3DKMDT_MP_NOTPREFERRED : D3DKMDT_MP_PREFERRED));
+        CHECK(offered_targets[i].WireFormatAndPreference.Rgb ==
+              D3DKMDT_BITS_PER_COMPONENT_08);
+    }
+}
+
+static BOOLEAN supported(void)
+{
+    PDXGKDDI_ISSUPPORTEDVIDPN is_supported = osvgpu_wddm_is_supported_vidpn;
+    DXGKARG_ISSUPPORTEDVIDPN args = { .hDesiredVidPn = VIDPN_HANDLE };
+    CHECK(is_supported(&adapter, &args) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs);
+    return args.IsVidPnSupported;
+}
+
+static void pin_sizes(UINT source_cx, UINT source_cy, UINT target_cx, UINT target_cy)
+{
+    source_mode.Format.Graphics.PrimSurfSize.cx = source_cx;
+    source_mode.Format.Graphics.PrimSurfSize.cy = source_cy;
+    target_mode.VideoSignalInfo.ActiveSize.cx = target_cx;
+    target_mode.VideoSignalInfo.ActiveSize.cy = target_cy;
+}
+
+static D3DKMDT_MONITOR_SOURCE_MODE monitor_modes[OFFER_LIMIT];
+static unsigned monitor_infos, monitor_adds, monitor_releases;
+
+static NTSTATUS APIENTRY create_monitor_info(D3DKMDT_HMONITORSOURCEMODESET set,
+                                             D3DKMDT_MONITOR_SOURCE_MODE **mode)
+{
+    UNREFERENCED_PARAMETER(set);
+    CHECK(monitor_infos < OFFER_LIMIT);
+    *mode = &monitor_modes[monitor_infos];
+    memset(*mode, 0xcc, sizeof(**mode));
+    (*mode)->Id = 300 + monitor_infos++;
+    return STATUS_SUCCESS;
+}
+
+/* The first mode is already there from the EDID. */
+static NTSTATUS APIENTRY add_monitor_mode(D3DKMDT_HMONITORSOURCEMODESET set,
+                                          D3DKMDT_MONITOR_SOURCE_MODE *mode)
+{
+    UNREFERENCED_PARAMETER(set);
+    CHECK(mode == &monitor_modes[monitor_infos - 1]);
+    ++monitor_adds;
+    return monitor_adds == 1 ? STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET :
+        STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY release_monitor_info(D3DKMDT_HMONITORSOURCEMODESET set,
+    const D3DKMDT_MONITOR_SOURCE_MODE *mode)
+{
+    UNREFERENCED_PARAMETER(set);
+    CHECK(mode == &monitor_modes[0]);
+    ++monitor_releases;
+    return STATUS_SUCCESS;
+}
+
+static void check_display_modes(void)
+{
+    PDXGKDDI_COMMITVIDPN commit = osvgpu_wddm_commit_vidpn;
+    PDXGKDDI_GETSCANLINE scan = osvgpu_wddm_get_scanline;
+    PDXGKDDI_CONTROLINTERRUPT control = osvgpu_wddm_control_interrupt;
+    PDXGKDDI_RECOMMENDMONITORMODES recommend = osvgpu_wddm_recommend_monitor_modes;
+    static const DXGK_MONITORSOURCEMODESET_INTERFACE monitor_set = {
+        .pfnCreateNewModeInfo = create_monitor_info,
+        .pfnAddMode = add_monitor_mode,
+        .pfnReleaseModeInfo = release_monitor_info
+    };
+    DXGKARG_RECOMMENDMONITORMODES monitor = {
+        .pMonitorSourceModeSetInterface = &monitor_set
+    };
+    DXGKARG_GETSCANLINE scanline = {0};
+
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    init_vidpn();
+    adapter.vsync_timer = (PEX_TIMER)&vsync;
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbQueryVidPnInterface = query_vidpn;
+
+    /* Nothing pinned: every mode on both sides, in table order. */
+    source_unpinned = target_unpinned = TRUE;
+    check_cofunc(D3DKMDT_EPT_NOPIVOT, TRUE, TRUE, -1);
+    /* A pivot's own set is left alone. */
+    check_cofunc(D3DKMDT_EPT_VIDPNSOURCE, FALSE, TRUE, -1);
+    check_cofunc(D3DKMDT_EPT_VIDPNTARGET, TRUE, FALSE, -1);
+    CHECK(supported());
+    /* A pinned side limits the other one to its size. */
+    for (unsigned i = 0; i < EXPECTED_MODES; ++i) {
+        pin_sizes(expected_modes[i][0], expected_modes[i][1],
+                  expected_modes[i][0], expected_modes[i][1]);
+        source_unpinned = FALSE;
+        target_unpinned = TRUE;
+        check_cofunc(D3DKMDT_EPT_NOPIVOT, FALSE, TRUE, i);
+        CHECK(supported());
+        source_unpinned = TRUE;
+        target_unpinned = FALSE;
+        check_cofunc(D3DKMDT_EPT_NOPIVOT, TRUE, FALSE, i);
+        CHECK(supported());
+        source_unpinned = FALSE;
+        check_cofunc(D3DKMDT_EPT_NOPIVOT, FALSE, FALSE, i);
+        CHECK(supported());
+    }
+    pin_sizes(1920, 1080, 800, 600);
+    CHECK(!supported()); /* no scaling */
+    pin_sizes(1280, 720, 1280, 720);
+    CHECK(!supported()); /* not offered */
+    target_unpinned = TRUE;
+    CHECK(!supported());
+    source_unpinned = target_unpinned = FALSE;
+
+    CHECK(recommend(&adapter, &monitor) == STATUS_SUCCESS);
+    CHECK(monitor_infos == EXPECTED_MODES && monitor_adds == EXPECTED_MODES &&
+          monitor_releases == 1);
+    for (unsigned i = 0; i < EXPECTED_MODES; ++i) {
+        check_signal(&monitor_modes[i].VideoSignalInfo, i);
+        CHECK(monitor_modes[i].Id == 300 + i &&
+              monitor_modes[i].Origin == D3DKMDT_MCO_DRIVER);
+        CHECK(monitor_modes[i].Preference ==
+              (i ? D3DKMDT_MP_NOTPREFERRED : D3DKMDT_MP_PREFERRED));
+    }
+
+    /* Commit each offered mode, largest last, then go back to the first. The
+     * frame period is the same for all, so only the raster tells them apart. */
+    for (unsigned i = 0; i <= EXPECTED_MODES; ++i) {
+        const unsigned mode = i % EXPECTED_MODES;
+        D3DKMDT_VIDEO_SIGNAL_INFO *signal = &target_mode.VideoSignalInfo;
+        const ULONG height = expected_modes[mode][1];
+        const unsigned armed = arms;
+        pin_sizes(expected_modes[mode][0], height, expected_modes[mode][0], height);
+        RtlZeroMemory(signal, sizeof(*signal));
+        osvgpu_wddm_fill_signal(signal, &osvgpu_wddm_display_modes[mode]);
+        clock_ticks = 0;
+        CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+        CHECK(!vidpn_refs);
+        if (i == 0)
+            CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
+        CHECK(arms == armed + 1 && period == 166667);
+        CHECK(adapter.display_active_lines == height &&
+              adapter.display_total_lines == signal->TotalSize.cy);
+        const ULONG total = signal->TotalSize.cy;
+        CHECK(-due == (166667LL * height + total - 1) / total);
+        clock_ticks = -due - 1;
+        CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
+        CHECK(!scanline.InVerticalBlank && scanline.ScanLine == height - 1);
+        ++clock_ticks;
+        CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
+        CHECK(scanline.InVerticalBlank && scanline.ScanLine == height);
+        CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+        CHECK(arms == armed + 1);
+    }
+
+    /* Source and target must name the same offered mode, with its timing. */
+    const unsigned armed = arms;
+    D3DKMDT_VIDEO_SIGNAL_INFO *signal = &target_mode.VideoSignalInfo;
+    source_mode.Format.Graphics.PrimSurfSize.cx = 1920;
+    source_mode.Format.Graphics.PrimSurfSize.cy = 1080;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    RtlZeroMemory(signal, sizeof(*signal));
+    osvgpu_wddm_fill_signal(signal, &osvgpu_wddm_display_modes[3]);
+    signal->PixelRate = 40000000; /* the EDID timing is 800x600's alone */
+    signal->VSyncFreq.Numerator = 40000000;
+    signal->VSyncFreq.Denominator = signal->TotalSize.cx * signal->TotalSize.cy;
+    signal->HSyncFreq.Numerator = 40000000;
+    signal->HSyncFreq.Denominator = signal->TotalSize.cx;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    RtlZeroMemory(signal, sizeof(*signal));
+    osvgpu_wddm_fill_signal(signal, &osvgpu_wddm_display_modes[3]);
+    signal->TotalSize.cy++;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    CHECK(!vidpn_refs && arms == armed && adapter.display_active_lines == 600 &&
+          adapter.display_total_lines == 628);
+
+    osvgpu_wddm_stop_vsync(&adapter);
+    timers = 0;
+    clock_ticks = arms = cancels = reports = dpc_requests = 0;
+    printf("WDDM display modes: enumeration, constraints, monitor modes and per-mode raster passed\n");
+}
+
 static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
 {
     PDXGKDDI_STOP_DEVICE stop = osvgpu_wddm_stop_device;
@@ -1101,6 +1437,7 @@ void mainCRTStartup(void)
     check_primary_interleave();
     check_system_display_enable();
     check_vidpn_timing();
+    check_display_modes();
     check_vsync();
     check_stop(FALSE, FALSE);
     check_stop(TRUE, FALSE);
