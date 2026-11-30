@@ -3,7 +3,8 @@
  * address. The history tells which allocation held it, and what the miniport
  * still had queued when the address was given up. The ring is exported as
  * VaHistoryTrace with a terminal head timeout (tools/va_history.py reads it).
- * It records; it does not delay or refuse any free. */
+ * A free is recorded when it is requested. The recorder does not delay or refuse
+ * any; the wait before a free is osvgpu_wddm_drain_va_users (card #201). */
 #define OSVGPU_VA_HISTORY_RECORDS 256u
 #define OSVGPU_VA_MAPPED 1u
 #define OSVGPU_VA_FREE 2u /* recorded before the host is asked */

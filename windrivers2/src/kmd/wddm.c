@@ -287,6 +287,8 @@ typedef struct osvgpu_wddm_submit_packet {
     ULONG dma_bytes;
     ULONG has_textures;
     ULONG diagnostic_kind;
+    /* The DMA buffer's number (see note_dma_use); 0 when it is not known. */
+    ULONGLONG dma_epoch;
 #if OSVGPU_INTERNAL_GPUMMU
     /* A refused virtual submission's fence, completed with this packet. */
     ULONG skipped_fence;
@@ -408,6 +410,12 @@ typedef struct osvgpu_wddm_adapter {
 #endif
     ULONG graphics_queue_head;
     ULONG graphics_queue_count;
+    DECLSPEC_ALIGN(8) volatile LONG64 dma_epoch; /* the last number given out */
+    /* Waits before a free: one per callback that found a possible user queued,
+     * whether or not it slept or went on to free anything. Then those of them
+     * that ended with such a packet still queued. */
+    volatile LONG va_drain_waits;
+    volatile LONG va_drain_gave_up;
     ULONG graphics_queue_high_water;
     ULONGLONG graphics_report_deadline;
     LONG64 graphics_report_fence;
@@ -741,6 +749,8 @@ typedef struct osvgpu_wddm_allocation {
     ULONG virtual_handle;
     ULONG handle_suffix; /* Held until the host has freed both objects. */
     ULONGLONG serial;    /* Never reused, unlike the handles and the address. */
+    /* The newest Render or Present that listed this allocation; 0 if none. */
+    DECLSPEC_ALIGN(8) volatile LONG64 last_dma_epoch;
     osvgpu_wddm_process *compute_owner;
     LIST_ENTRY compute_alias_link;
     ULONG compute_alias_handle;
@@ -816,9 +826,10 @@ typedef struct osvgpu_wddm_dma_private {
         } clear_reference;
 #endif
     };
+    ULONGLONG dma_epoch;
 } osvgpu_wddm_dma_private;
 
-C_ASSERT(sizeof(osvgpu_wddm_dma_private) == 9248);
+C_ASSERT(sizeof(osvgpu_wddm_dma_private) == 9256);
 
 #define OSVGPU_WDDM_RESOURCE_MAGIC 0x5256474fu
 #define OSVGPU_WDDM_ALLOCATION_MAGIC 0x4156474fu
@@ -8338,6 +8349,115 @@ static VOID osvgpu_wddm_va_event(osvgpu_wddm_adapter *adapter,
     KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
 }
 
+/* Render and Present give each DMA buffer a number, write it into the DMA
+ * private data and onto every allocation in the buffer's list (card #201). The
+ * DMA buffer holds those allocations' GPU addresses. A queued packet with a
+ * number above an allocation's cannot have listed it. */
+static VOID osvgpu_wddm_note_dma_use(osvgpu_wddm_allocation *allocation, LONG64 epoch)
+{
+    if (allocation == NULL || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC)
+        return;
+    LONG64 seen = InterlockedCompareExchange64(&allocation->last_dma_epoch, 0, 0);
+    while (seen < epoch) {
+        const LONG64 observed = InterlockedCompareExchange64(
+            &allocation->last_dma_epoch, epoch, seen);
+        if (observed == seen)
+            return;
+        seen = observed;
+    }
+}
+
+/* Before Render or Present writes `bytes` of DMA private data: whatever they
+ * leave untagged then reads as an unknown buffer (number 0). */
+static VOID osvgpu_wddm_track_dma_begin(PVOID private_data, UINT bytes)
+{
+    if (private_data != NULL)
+        RtlZeroMemory(private_data, bytes);
+}
+
+/* After it: tags every record written there, whatever the callback returned (a
+ * Present that runs out of DMA buffer still submits what it wrote), and the
+ * listed allocations list[first..end). */
+static VOID osvgpu_wddm_track_dma(osvgpu_wddm_adapter *adapter,
+    const DXGK_ALLOCATIONLIST *list, UINT first, UINT end,
+    PVOID private_data, UINT bytes)
+{
+    LONG64 epoch = 0;
+    for (UINT offset = 0; private_data != NULL &&
+         bytes - offset >= sizeof(osvgpu_wddm_dma_private);
+         offset += sizeof(osvgpu_wddm_dma_private)) {
+        osvgpu_wddm_dma_private *record =
+            (osvgpu_wddm_dma_private *)((PUCHAR)private_data + offset);
+        if (record->magic != OSVGPU_WDDM_DMA_PRIVATE_MAGIC)
+            break;
+        if (epoch == 0)
+            epoch = InterlockedIncrement64(&adapter->dma_epoch);
+        record->dma_epoch = (ULONGLONG)epoch;
+    }
+    for (UINT i = first; epoch != 0 && list != NULL && i < end; ++i)
+        osvgpu_wddm_note_dma_use(
+            (osvgpu_wddm_allocation *)list[i].hDeviceSpecificAllocation, epoch);
+}
+
+#define OSVGPU_VA_DRAIN_BOUND_100NS 20000000ull /* 2 s, under TdrDdiDelay's 5 */
+
+/* Whether a queued packet may have listed an allocation last used by DMA
+ * buffer `last_use`. Holds graphics_submit_lock. */
+static BOOLEAN osvgpu_wddm_dma_may_be_queued(const osvgpu_wddm_adapter *adapter,
+    ULONGLONG last_use)
+{
+    for (ULONG i = 0; i < adapter->graphics_queue_count; ++i) {
+        const ULONGLONG epoch = adapter->graphics_queue[
+            (adapter->graphics_queue_head + i) % OSVGPU_WDDM_SUBMIT_QUEUE_SIZE].dma_epoch;
+        if (epoch == 0 || epoch <= last_use)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* Before a GPU address is freed: waits until no queued packet may have listed
+ * an allocation whose newest DMA buffer is `last_use`. PASSIVE_LEVEL, and
+ * without escape_mutex: an engine reset takes it, and DxgKrnl resets only
+ * after the other callbacks have returned. For the same reason the wait is
+ * bounded. It also stops when the queue can no longer retire. The caller then
+ * frees as before, so this narrows the window; a stalled queue does not close
+ * it. Packets DxgKrnl has not submitted yet are VidMm's to order. */
+static VOID osvgpu_wddm_drain_va_users(osvgpu_wddm_adapter *adapter, ULONGLONG last_use)
+{
+    ULONGLONG started = 0, qpc;
+    BOOLEAN waited = FALSE, gave_up = FALSE;
+    if (last_use == 0)
+        return;
+    for (;;) {
+        KIRQL irql;
+        KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+        const BOOLEAN queued = osvgpu_wddm_dma_may_be_queued(adapter, last_use);
+        const BOOLEAN stuck =
+            adapter->graphics_completion_state == OSVGPU_COMPLETION_TERMINAL ||
+            adapter->graphics_completion_state == OSVGPU_COMPLETION_RESETTING;
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+        if (!queued)
+            break;
+        const ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+        if (!waited) {
+            waited = TRUE;
+            started = now;
+        }
+        if (stuck || now - started >= OSVGPU_VA_DRAIN_BOUND_100NS) {
+            gave_up = TRUE;
+            break;
+        }
+        LARGE_INTEGER delay = {.QuadPart = -10000}; /* 1 ms */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    if (waited)
+        osvgpu_wddm_record_qword(L"VaDrainWaitCountTrace",
+            (ULONG)InterlockedIncrement(&adapter->va_drain_waits));
+    if (gave_up)
+        osvgpu_wddm_record_qword(L"VaDrainGaveUpCountTrace",
+            (ULONG)InterlockedIncrement(&adapter->va_drain_gave_up));
+}
+
 /* PASSIVE_LEVEL, with no mutex held (the registry write needs both). Writes
  * only when a free was requested with packets queued since the last call. Two
  * callers can write in the opposite order of their snapshots; the older values
@@ -9471,6 +9591,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
             allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC)
             return STATUS_INVALID_PARAMETER;
     }
+    LONG64 last_use = 0;
+    for (i = 0; i < args->NumAllocations; ++i) {
+        osvgpu_wddm_allocation *allocation =
+            (osvgpu_wddm_allocation *)args->pAllocationList[i];
+        const LONG64 use = InterlockedCompareExchange64(&allocation->last_dma_epoch, 0, 0);
+        if (use > last_use)
+            last_use = use;
+    }
+    osvgpu_wddm_drain_va_users(adapter, (ULONGLONG)last_use);
     ExAcquireFastMutex(&adapter->escape_mutex);
     KIRQL resolve_irql;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &resolve_irql);
@@ -13151,6 +13280,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     }
     packet->deadline = osvgpu_wddm_head_time() + OSVGPU_HEAD_TIMEOUT_100NS;
     packet->fence_id = args->SubmissionFenceId;
+    packet->dma_epoch = dma_private->dma_epoch;
     packet->dma_bytes = dma_private->dma_bytes;
     packet->has_textures = dma_private->has_textures;
     packet->diagnostic_kind = dma_private->reserved == 1 ? 2u : 1u;
@@ -13618,6 +13748,8 @@ static NTSTATUS osvgpu_wddm_bind_primary_pages(osvgpu_wddm_adapter *adapter,
         IoFreeMdl(pinned);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    osvgpu_wddm_drain_va_users(adapter, (ULONGLONG)InterlockedCompareExchange64(
+        &allocation->last_dma_epoch, 0, 0));
     ExAcquireFastMutex(&adapter->escape_mutex);
     status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
     if (NT_SUCCESS(status)) {
@@ -13736,6 +13868,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
 #if OSVGPU_INTERNAL_SHARED_MAP_TRACE
                 osvgpu_shared_trace_unmap(adapter, allocation);
 #endif
+                osvgpu_wddm_drain_va_users(adapter, (ULONGLONG)InterlockedCompareExchange64(
+                    &allocation->last_dma_epoch, 0, 0));
                 ExAcquireFastMutex(&adapter->escape_mutex);
                 status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
                 if (NT_SUCCESS(status)) {
@@ -14535,6 +14669,57 @@ static VOID APIENTRY osvgpu_wddm_set_stable_power_state(
     UNREFERENCED_PARAMETER(args);
 }
 
+/* DxgkDdiRender and DxgkDdiPresent: note which allocations each DMA buffer
+ * lists. Present's list has a source and, for a copy or a fill, a destination;
+ * a flip names its source alone. The private data pointer and size are read
+ * before the call, which may move them on. */
+static osvgpu_wddm_adapter *osvgpu_wddm_tracked_adapter(HANDLE context_handle)
+{
+    const osvgpu_wddm_context *context = context_handle;
+    return context != NULL && context->magic == OSVGPU_WDDM_CONTEXT_MAGIC &&
+        context->device != NULL &&
+        context->device->magic == OSVGPU_WDDM_DEVICE_MAGIC ?
+        context->device->adapter : NULL;
+}
+
+static NTSTATUS APIENTRY osvgpu_wddm_render_tracked(
+    HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
+{
+    osvgpu_wddm_adapter *adapter = osvgpu_wddm_tracked_adapter(context_handle);
+    if (adapter == NULL || args == NULL)
+        return osvgpu_wddm_render_clear(context_handle, args);
+    PVOID private_data = args->pDmaBufferPrivateData;
+    const UINT bytes = args->DmaBufferPrivateDataSize;
+    osvgpu_wddm_track_dma_begin(private_data, bytes);
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+    const NTSTATUS status = osvgpu_wddm_render_traced(context_handle, args);
+#else
+    const NTSTATUS status = osvgpu_wddm_render_clear(context_handle, args);
+#endif
+    osvgpu_wddm_track_dma(adapter, args->pAllocationList, 0,
+        args->AllocationListSize, private_data, bytes);
+    return status;
+}
+
+static NTSTATUS APIENTRY osvgpu_wddm_present_tracked(
+    HANDLE context_handle, INOUT_PDXGKARG_PRESENT args)
+{
+    osvgpu_wddm_adapter *adapter = osvgpu_wddm_tracked_adapter(context_handle);
+    /* An MMIO flip has no DMA buffer. */
+    if (adapter == NULL || args == NULL || args->pDmaBuffer == NULL)
+        return osvgpu_wddm_present(context_handle, args);
+    PVOID private_data = args->pDmaBufferPrivateData;
+    const UINT bytes = args->DmaBufferPrivateDataSize;
+    osvgpu_wddm_track_dma_begin(private_data, bytes);
+    const NTSTATUS status = osvgpu_wddm_present(context_handle, args);
+    osvgpu_wddm_track_dma(adapter, args->pAllocationList,
+        DXGK_PRESENT_SOURCE_INDEX,
+        args->Flags.Blt || args->Flags.ColorFill ?
+            DXGK_PRESENT_DESTINATION_INDEX + 1 : DXGK_PRESENT_SOURCE_INDEX + 1,
+        private_data, bytes);
+    return status;
+}
+
 NTSTATUS NTAPI DriverEntry(
     PDRIVER_OBJECT driver_object,
     PUNICODE_STRING registry_path)
@@ -14618,12 +14803,10 @@ NTSTATUS NTAPI DriverEntry(
     initialization.DxgkDdiCloseAllocation = osvgpu_wddm_close_allocation;
     initialization.DxgkDdiCreateContext = osvgpu_wddm_create_context;
     initialization.DxgkDdiDestroyContext = osvgpu_wddm_destroy_context;
-#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
-    initialization.DxgkDdiRender = osvgpu_wddm_render_traced;
-#else
-    initialization.DxgkDdiRender = osvgpu_wddm_render_clear;
-#endif
-    initialization.DxgkDdiPresent = osvgpu_wddm_present;
+    /* DMA numbering (#201) outermost; with OSVGPU_INTERNAL_SHARED_MAP_TRACE
+       the #96 shared-map counters run inside it (osvgpu_wddm_render_tracked). */
+    initialization.DxgkDdiRender = osvgpu_wddm_render_tracked;
+    initialization.DxgkDdiPresent = osvgpu_wddm_present_tracked;
     initialization.DxgkDdiIsSupportedVidPn = osvgpu_wddm_is_supported_vidpn;
     initialization.DxgkDdiRecommendFunctionalVidPn =
         osvgpu_wddm_recommend_functional_vidpn;

@@ -61,8 +61,13 @@ typedef struct {
     ULONG resource_handles;
     osvgpu_wddm_post_display post;
     /* What DestroyAllocation looks through for queued references. */
-    struct { osvgpu_wddm_post_frame frame; ULONG fence_id; } graphics_queue[128];
+    struct { osvgpu_wddm_post_frame frame; ULONG fence_id; ULONGLONG dma_epoch; }
+        graphics_queue[128];
     ULONG graphics_queue_head, graphics_queue_count;
+    /* The wait before a GPU address is freed (card #201). */
+    int graphics_completion_state;
+    DECLSPEC_ALIGN(8) volatile LONG64 dma_epoch;
+    volatile LONG va_drain_waits, va_drain_gave_up;
     osvgpu_wddm_va_history va_history;
     /* What the terminal timeout worker also writes and clears. */
     ULONGLONG graphics_timeout_snapshot[2];
@@ -93,6 +98,7 @@ static unsigned owned_unmaps, owned_page_frees, owned_mdl_frees;
 static unsigned freed_backings;
 static BOOLEAN fail_free_backing_once;
 static unsigned vsync_lock_depth;
+static int fast_mutex_depth;
 static ULONGLONG reported_primary_address;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
@@ -108,6 +114,7 @@ static ULONG setup_status;
 static ULONGLONG present_status_trace;
 static ULONGLONG va_free_queued_count_trace;
 static unsigned va_free_queued_count_writes, va_free_queued_record_writes;
+static ULONGLONG va_drain_wait_trace, va_drain_gave_up_trace;
 static osvgpu_wddm_va_record va_free_queued_record_trace;
 
 /* VaHistoryTrace: the copy the export allocates, and what it writes. */
@@ -138,6 +145,10 @@ static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG data)
     const WCHAR expected[] = L"PresentStatusTrace";
     if (!wcscmp(name, expected))
         present_status_trace = data;
+    if (!wcscmp(name, L"VaDrainWaitCountTrace"))
+        va_drain_wait_trace = data;
+    if (!wcscmp(name, L"VaDrainGaveUpCountTrace"))
+        va_drain_gave_up_trace = data;
     if (!wcscmp(name, L"VaFreeWhileQueuedCountTrace")) {
         va_free_queued_count_trace = data;
         ++va_free_queued_count_writes;
@@ -259,7 +270,8 @@ static PVOID allocate_pool(SIZE_T bytes)
 #define IoAllocateMdl(address, bytes, ...) allocate_external(address, bytes)
 #define MmProbeAndLockPages(mdl, mode, operation) probe_external(mdl, mode, operation)
 #define ExAllocatePool2(flags, bytes, tag) allocate_pool(bytes)
-#define ExAcquireFastMutex(mutex) ((void)(mutex))
+#undef ExAcquireFastMutex
+#define ExAcquireFastMutex(mutex) ((void)(mutex), ++fast_mutex_depth)
 #undef KeAcquireSpinLock
 #undef KeReleaseSpinLock
 #define KeAcquireSpinLock(lock, irql) do { (void)(lock); CHECK(vsync_lock_depth++ == 0); *(irql) = PASSIVE_LEVEL; } while (0)
@@ -272,7 +284,8 @@ static VOID APIENTRY notify_primary_vsync(HANDLE device, DXGKARGCB_NOTIFY_INTERR
     reported_primary_address = data->CrtcVsync.PhysicalAddress.QuadPart;
 }
 
-#define ExReleaseFastMutex(mutex) ((void)(mutex))
+#undef ExReleaseFastMutex
+#define ExReleaseFastMutex(mutex) ((void)(mutex), --fast_mutex_depth)
 #define MmIsAddressValid(address) ((address) != NULL)
 static void unmap_owned(PVOID address, PMDL mdl);
 static void free_owned_pages(PMDL mdl);
@@ -332,7 +345,48 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     return isolated_fail_alias ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
+/* The drain sleeps between looks at the queue. Each sleep here moves the clock
+ * 1 ms on and, when asked to, retires the head packet, as the completion timer
+ * would. No lock or fast mutex may be held across it. */
+static unsigned drain_delays, drain_retire_every;
+static osvgpu_wddm_adapter *drain_adapter;
+static NTSTATUS drain_delay(LONGLONG interval);
+#undef KeDelayExecutionThread
+#define KeDelayExecutionThread(mode, alertable, delay) drain_delay((delay)->QuadPart)
+/* Render itself is replaced: it writes two DMA private records, moves the
+ * pointer past them and says that it ran out of DMA buffer. */
+static NTSTATUS osvgpu_wddm_render_clear(HANDLE context_handle, INOUT_PDXGKARG_RENDER args);
 #include "present_callbacks.inc"
+
+static NTSTATUS drain_delay(LONGLONG interval)
+{
+    CHECK(interval == -10000 && !vsync_lock_depth && !fast_mutex_depth && drain_adapter);
+    ++drain_delays;
+    va_history_clock += 10000;
+    if (drain_retire_every && !(drain_delays % drain_retire_every) &&
+        drain_adapter->graphics_queue_count) {
+        drain_adapter->graphics_queue_head =
+            (drain_adapter->graphics_queue_head + 1) % OSVGPU_WDDM_SUBMIT_QUEUE_SIZE;
+        --drain_adapter->graphics_queue_count;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS osvgpu_wddm_render_clear(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
+{
+    CHECK(context_handle && args->DmaBufferPrivateDataSize >= 3 * sizeof(osvgpu_wddm_dma_private));
+    osvgpu_wddm_dma_private *record = args->pDmaBufferPrivateData;
+    const UCHAR *bytes = args->pDmaBufferPrivateData;
+    for (UINT i = 0; i < args->DmaBufferPrivateDataSize; ++i)
+        CHECK(!bytes[i]); /* nothing stale is left to be read as a number */
+    for (unsigned i = 0; i < 2; ++i) {
+        record[i].magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+        record[i].size = sizeof(record[i]);
+    }
+    args->pDmaBufferPrivateData = record + 2;
+    args->DmaBufferPrivateDataSize -= 2 * sizeof(*record);
+    return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+}
 
 static osvgpu_present_route_v1 route_event;
 static unsigned route_events;
@@ -416,6 +470,9 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_allocation *allocation)
 {
     CHECK(adapter && allocation == retiring && allocation->gpu_virtual_address && !vsync_lock_depth);
+    /* Whatever callback got here has waited for the packets that could name it. */
+    CHECK(!allocation->last_dma_epoch || !osvgpu_wddm_dma_may_be_queued(adapter,
+        (ULONGLONG)allocation->last_dma_epoch));
     if (fail_free_backing_once) {
         fail_free_backing_once = FALSE;
         return STATUS_UNSUCCESSFUL;
@@ -627,8 +684,13 @@ static void check_bgrx_present(osvgpu_wddm_context *context)
             .PatchLocationListOutSize = RTL_NUMBER_OF(patches),
             .SrcRect = {0, 0, 64, 64}, .DstRect = {0, 0, 64, 64}};
         args.Flags.Blt = 1;
-        CHECK(osvgpu_wddm_present(context, &args) == STATUS_SUCCESS);
+        memset(&private_data, 0xcd, sizeof(private_data));
+        CHECK(osvgpu_wddm_present_tracked(context, &args) == STATUS_SUCCESS);
         CHECK(dma[3] == targets[i].word && dma[22] == 0xe6);
+        /* The copy's DMA buffer and both its surfaces carry one number. */
+        CHECK(private_data.dma_epoch &&
+              (ULONGLONG)source.last_dma_epoch == private_data.dma_epoch &&
+              (ULONGLONG)destination.last_dma_epoch == private_data.dma_epoch);
     }
     destination.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
     present(context, &source, &destination, STATUS_INVALID_HANDLE);
@@ -2063,8 +2125,19 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
     HANDLE handle = previous;
     DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &handle};
     retiring = previous;
+    /* A queued packet that may list it: DestroyAllocation waits for it before
+     * the backing is freed, which the fake free checks. */
+    adapter->graphics_queue_head = 0;
+    adapter->graphics_queue_count = 1;
+    adapter->graphics_queue[0].dma_epoch = 3;
+    previous->last_dma_epoch = 7;
+    drain_adapter = adapter;
+    drain_delays = 0;
+    drain_retire_every = 2;
     fail_free_backing_once = TRUE;
     CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_UNSUCCESSFUL);
+    CHECK(drain_delays == 2 && !adapter->graphics_queue_count);
+    drain_retire_every = 0;
     CHECK(previous->magic && previous->backing_mdl && previous->backing_system_address && !fail_free_backing_once);
     CHECK(freed_backings == initial_frees + count - 1 && !osvgpu_wddm_primary_allocation(&adapter->primary_binding));
     CHECK(osvgpu_wddm_report_vsync(adapter) && reported_primary_address == 0);
@@ -2354,9 +2427,107 @@ static void check_va_history(void)
     puts("GPU_VA_HISTORY=PASS");
 }
 
+/* The wait before a GPU address is freed (card #201): what Render notes, and
+ * when the wait ends. */
+static void check_va_drain(void)
+{
+    static osvgpu_wddm_adapter adapter;
+    static osvgpu_wddm_allocation a = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC};
+    static osvgpu_wddm_allocation b = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC};
+    static osvgpu_wddm_allocation other;
+    static osvgpu_wddm_dma_private records[3];
+    osvgpu_wddm_device device = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter};
+    osvgpu_wddm_context context = {.magic = OSVGPU_WDDM_CONTEXT_MAGIC, .device = &device};
+    const DXGK_ALLOCATIONLIST list[3] = {
+        {.hDeviceSpecificAllocation = &a}, {.hDeviceSpecificAllocation = &b},
+        {.hDeviceSpecificAllocation = &other}};
+
+    /* Both records the callback wrote get the number, although it failed with
+     * STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER and moved the pointer on. */
+    memset(records, 0xcd, sizeof(records));
+    DXGKARG_RENDER render = {.pDmaBufferPrivateData = records,
+        .DmaBufferPrivateDataSize = sizeof(records),
+        .pAllocationList = (DXGK_ALLOCATIONLIST *)list, .AllocationListSize = 3};
+    CHECK(osvgpu_wddm_render_tracked(&context, &render) ==
+          STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    CHECK(records[0].dma_epoch == 1 && records[1].dma_epoch == 1 &&
+          !records[2].magic && !records[2].dma_epoch);
+    CHECK(a.last_dma_epoch == 1 && b.last_dma_epoch == 1 && !other.last_dma_epoch);
+    render.pDmaBufferPrivateData = records;
+    render.DmaBufferPrivateDataSize = sizeof(records);
+    render.AllocationListSize = 1;
+    CHECK(osvgpu_wddm_render_tracked(&context, &render) ==
+          STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    CHECK(records[0].dma_epoch == 2 && a.last_dma_epoch == 2 && b.last_dma_epoch == 1);
+    osvgpu_wddm_note_dma_use(&a, 1); /* never goes back */
+    CHECK(a.last_dma_epoch == 2);
+    memset(records, 0, sizeof(records)); /* nothing written: no number used */
+    osvgpu_wddm_track_dma(&adapter, list, 0, 3, records, sizeof(records));
+    CHECK(adapter.dma_epoch == 2 && a.last_dma_epoch == 2);
+
+    drain_adapter = &adapter;
+    drain_retire_every = 0;
+    va_drain_wait_trace = va_drain_gave_up_trace = 0;
+    /* Never listed: nothing to wait for, whatever is queued. */
+    adapter.graphics_queue_head = OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1;
+    adapter.graphics_queue_count = 1;
+    adapter.graphics_queue[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1].dma_epoch = 0;
+    drain_delays = 0;
+    osvgpu_wddm_drain_va_users(&adapter, 0);
+    CHECK(!drain_delays);
+    /* Only newer buffers are queued (across the ring's end): no wait. */
+    adapter.graphics_queue_count = 2;
+    adapter.graphics_queue[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1].dma_epoch = 5;
+    adapter.graphics_queue[0].dma_epoch = 6;
+    osvgpu_wddm_drain_va_users(&adapter, 4);
+    CHECK(!drain_delays && !va_drain_wait_trace);
+    /* An older one in front: until it retires, and not until the newer does. */
+    adapter.graphics_queue[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1].dma_epoch = 4;
+    drain_retire_every = 3;
+    osvgpu_wddm_drain_va_users(&adapter, 4);
+    CHECK(drain_delays == 3 && adapter.graphics_queue_count == 1 &&
+          !adapter.graphics_queue_head && va_drain_wait_trace == 1 &&
+          !va_drain_gave_up_trace);
+    /* An older number behind a newer one counts too. */
+    adapter.graphics_queue_count = 2;
+    adapter.graphics_queue[0].dma_epoch = 9;
+    adapter.graphics_queue[1].dma_epoch = 2;
+    drain_delays = 0;
+    drain_retire_every = 1;
+    osvgpu_wddm_drain_va_users(&adapter, 4);
+    CHECK(drain_delays == 2 && !adapter.graphics_queue_count);
+    /* A buffer without a number may list anything. */
+    adapter.graphics_queue_head = 0;
+    adapter.graphics_queue_count = 1;
+    adapter.graphics_queue[0].dma_epoch = 0;
+    drain_delays = 0;
+    osvgpu_wddm_drain_va_users(&adapter, 4);
+    CHECK(drain_delays == 1 && va_drain_wait_trace == 3 && !va_drain_gave_up_trace);
+    /* A packet that never retires: 2 s of 1 ms sleeps, then give up. */
+    adapter.graphics_queue_head = 0;
+    adapter.graphics_queue_count = 1;
+    adapter.graphics_queue[0].dma_epoch = 3;
+    drain_delays = 0;
+    drain_retire_every = 0;
+    osvgpu_wddm_drain_va_users(&adapter, 4);
+    CHECK(drain_delays == 2000 && adapter.graphics_queue_count == 1 &&
+          va_drain_wait_trace == 4 && va_drain_gave_up_trace == 1);
+    /* A queue that can no longer retire is not waited for. */
+    adapter.graphics_completion_state = OSVGPU_COMPLETION_TERMINAL;
+    drain_delays = 0;
+    osvgpu_wddm_drain_va_users(&adapter, 4);
+    CHECK(!drain_delays && va_drain_gave_up_trace == 2);
+    adapter.graphics_completion_state = OSVGPU_COMPLETION_RESETTING;
+    osvgpu_wddm_drain_va_users(&adapter, 4);
+    CHECK(!drain_delays && va_drain_gave_up_trace == 3);
+    CHECK(!vsync_lock_depth && !fast_mutex_depth);
+    puts("GPU_VA_DRAIN=PASS");
+}
+
 void mainCRTStartup(void)
 {
     check_va_history();
+    check_va_drain();
     check_compute_allocation_ownership();
     check_buffer_va_copyback();
     check_bc1_draw_allocation();

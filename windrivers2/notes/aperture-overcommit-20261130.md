@@ -4,8 +4,8 @@
 The driver commits between `80f2e2d4` and `df47321f` do not change UMD residency or aperture paging, except GPU-MMU
 code behind a switch that is off by default.
 
-**Safety:** do not run a GPU-using over-commit case again until the follow-up card is fixed. One such run faulted the
-host GPU (Xid 31), and the host is shared.
+**Safety:** no over-commit, shrunken-aperture or other memory-pressure run on any guest until the coordinator lifts
+the ban (`BRIEF.md`, 2026-11-30). A GPU-using over-commit run faulted the host GPU (Xid 31), and the host is shared.
 
 ## Probe
 
@@ -105,12 +105,14 @@ page then means a VA was freed, or never mapped, while a sampling draw still use
 - Miniport: never free a VA that a queued or running packet names (defer the free until that fence retires), or prove
   from VidMm's contract and a replay that it cannot happen.
 - A larger aperture moves the limit but fixes neither (#58 went from 64 to 256 MiB).
-- Develop and prove these with offline replays first. A native over-commit run needs the miniport side settled.
+- Develop and prove these with offline replays first. A native over-commit run needs the miniport side settled, and
+  may happen only after the coordinator lifts the ban.
 
 ## First piece of the follow-up (card #158, 2026-11-30): finding the owner of a faulting address
 
 **This fixes none of the above.** Device removal and the host fault are as described, and the safety line at the top
-still holds. Nothing was run on a guest; the checks are offline.
+still holds. The piece was handed in with offline checks only; card #209 later read two of its values on a guest
+(below).
 
 - **GPU address history in the miniport** (`src/kmd/osvgpu_wddm_va_history.inc`). The last 256 events of allocation
   backings: each map, and each free just before the host is asked (so a free the host refuses appears again when it is
@@ -136,7 +138,68 @@ still holds. Nothing was run on a guest; the checks are offline.
   names it. A history with no such request would show that for none of the recorded backings was a free asked of the
   host while any packet sat in the miniport's queue. It says nothing about the addresses that are not recorded, or about
   packets DxgKrnl has built and not yet submitted. A head packet that has finished on the GPU but is not yet retired
-  also counts as queued. No guest has run this, so none of these values has been read.
+  also counts as queued.
+- **On a guest (card #209, 2026-11-30):** c04, trial 2026.11.30.6407, a default build of `d1bb7331` (without card
+  #201's wait), a safe workload only, one run. About a minute after the boot `VaFreeWhileQueuedCountTrace` read 16:
+  **16 free requests** made with packets queued as of the last export, not 16 completed frees.
+  `VaLastFreeWhileQueuedTrace` decoded as one such request, for a section-backed allocation, 19.86 s into the boot with
+  1 packet queued (with `va_history.py`'s record layout and formatter; its command line reads only the whole history).
+  The record does not say whether that packet used the allocation. Both values were then deleted, and one D3D11 test
+  run left no new value. **`VaHistoryTrace` was not produced** (no head timeout), so the ring, with its map records,
+  has still not been read from a real kernel.
 - **The probe is opt-in above 96 MiB.** `test_d3d11_aperture_pressure` now defaults to 96 MiB (two instances stay at
   192 MiB) and refuses a larger GPU-using run without `--allow-overcommit`. Binaries built before this change still
   default to the dangerous 384 MiB.
+
+## Second piece (card #201, 2026-11-30): a free waits for the DMA that may list the allocation
+
+**Offline only. No guest has run this second piece, and it is active in default builds.** The device removal under
+over-commit is as described above: this changes nothing in the user-mode driver. The ban on memory-pressure runs on any
+guest stays until the coordinator lifts the ban; merging this piece does not end it.
+
+**What it does.** `DxgkDdiRender` and `DxgkDdiPresent` give each DMA buffer a number, write it into the DMA private
+data and onto every allocation in the buffer's list (Present: the source, and the destination of a copy or a fill).
+`SubmitCommand` copies it into the queued packet. Before the miniport frees a GPU address, in `DestroyAllocation`,
+in the aperture unmap of a standard or section-backed allocation and in the primary rebind, it waits until no queued
+packet has a number at or below the allocation's newest one. A packet with a newer number cannot have listed it.
+
+- An allocation no DMA buffer has listed, or one whose users have retired, is not waited for. When VidMm has waited
+  for every packet that lists an allocation, as its contract says, and packets retire in the order they were
+  rendered, there should be nothing to wait for. The completion timer notifies DxgKrnl before it takes the packet off
+  the queue, though, so a free that arrives in between can still sleep for a moment. A buffer rendered earlier and
+  still queued behind the allocation's last user (another context's, say) is waited for although it may not name it.
+- A packet without a number (a virtual submission with GPU-MMU, or a private record nothing tagged) may name
+  anything, so it is waited for. The private data is zeroed before each Render and Present, so a record cannot carry
+  a stale number.
+- The wait is outside `escape_mutex`, which an engine reset takes, sleeps 1 ms at a time and gives up after 2 s, under
+  the 5 s DxgKrnl gives a driver to leave a callback before a TDR bugcheck. It also gives up at once when the queue
+  is terminal or in reset. **Then the free goes ahead as before.**
+- **What the two counters count is wait episodes in a callback, not frees.** `VaDrainWaitCountTrace` goes up by one
+  each time one of the three callbacks finds a possible user queued, whether or not it then sleeps.
+  `DestroyAllocation` waits once, for the newest use among all the allocations of its call, and an episode counts even
+  when no free follows (`STATUS_DEVICE_BUSY`, or the host refuses the free). `VaDrainGaveUpCountTrace` counts the
+  episodes that ended with a possible user still queued, including one cut short by a reset, although that free then
+  queues behind the reset on `escape_mutex`. Both are written when they change and stay across boots.
+
+**So the address can still be freed under a queued packet** when the queue does not retire within 2 s or cannot
+retire. A hung channel that may still be reading is exactly such a case. Stop is another limit:
+`osvgpu_wddm_stop_graphics_completion` empties the queue without proof that the GPU has stopped, and a free after it
+would neither wait nor count as given up. No free is expected there (StopDevice should run alone, and the BAR is
+unmapped when it returns); this was not verified. Also not covered: DMA DxgKrnl has built but not submitted (VidMm's to order), a preempted buffer submitted
+again after the address changed (Render, not Patch, writes the addresses), and anything a buffer names without
+listing it. By reading each Render and Present function, the addresses they write belong to listed allocations or to
+the driver's own buffers, which these three paths do not free; this was not proven mechanically.
+
+**It does not explain the Xid.** The owner of `0x1_03f14000` is still unknown. This closes the first two places
+listed above only as far as the limits say, and does nothing about the third (a draw naming a surface that never got
+its backing).
+
+**Offline checks.** `test_wddm_present_pitch` runs the real numbering, Render wrapper, wait and DestroyAllocation:
+which packets are waited for, the 2 s limit, a terminal and a resetting queue, no spin lock or fast mutex held while
+sleeping, and, at every free its fake host sees, no queued packet that may list the allocation. A copy through the
+real Present wrapper tags the buffer and both surfaces. `test_wddm_allocation_formats.py` runs the real aperture
+unmap and primary rebind and requires the wait for that allocation, without `escape_mutex`, before each free. The C6
+replay checks that `SubmitCommand` queues the buffer's number. Not run by any test: the two entries in the DDI
+table, the registry writes of the two counters from a real kernel, and the wait against a real completion timer
+(the replay's sleep retires the packet itself, so that the completion timer and DxgKrnl's notification make
+progress while a paging callback sleeps is assumed, not shown).

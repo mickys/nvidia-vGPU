@@ -45,6 +45,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
 	CC="$(CC)" python3 tests/test_wddm_resource_handles.py
 	CC="$(CC)" python3 tests/test_wddm_rpc_failure.py
+	CC="$(CC)" python3 tests/test_wddm_ddi_table.py
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
 	  -fno-sanitize-recover=undefined tests/test_wddm_stretch.c -o $(BUILD)/test_wddm_stretch
 	$(BUILD)/test_wddm_stretch

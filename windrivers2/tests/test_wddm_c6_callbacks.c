@@ -730,7 +730,16 @@ static DXGKARG_SUBMITCOMMAND scheduler_submit_head(UINT kind)
         .DmaBufferPrivateDataSubmissionEndOffset = sizeof(dma),
         .SubmissionFenceId = 63,
     };
+    /* The queued packet carries its DMA buffer's number (card #201), not what
+     * the ring slot held before. */
+    dma.dma_epoch = 0x201000u + kind;
+    for (UINT i = 0; i < RTL_NUMBER_OF(adapter.graphics_queue); ++i)
+        adapter.graphics_queue[i].dma_epoch = 9;
     CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    CHECK(adapter.graphics_queue_count &&
+          adapter.graphics_queue[(adapter.graphics_queue_head +
+              adapter.graphics_queue_count - 1u) %
+              RTL_NUMBER_OF(adapter.graphics_queue)].dma_epoch == 0x201000u + kind);
     return submit;
 }
 

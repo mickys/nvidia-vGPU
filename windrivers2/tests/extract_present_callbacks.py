@@ -15,9 +15,11 @@ for name in (
     "OSVGPU_WDDM_D16_KIND", "OSVGPU_WDDM_D16_PATCH_ID",
     "OSVGPU_APERTURE_SEGMENT_ID", "OSVGPU_APERTURE_BASE", "OSVGPU_APERTURE_SIZE",
     "OSVGPU_APERTURE_PAGE_COUNT", "OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES",
-    "OSVGPU_WDDM_SUBMIT_QUEUE_SIZE",
+    "OSVGPU_WDDM_SUBMIT_QUEUE_SIZE", "OSVGPU_VA_DRAIN_BOUND_100NS",
 ):
     print(re.search(rf"^#define {name} .+$", source, re.M)[0])
+print(re.search(r"^typedef enum osvgpu_wddm_completion_state \{.*?^\} osvgpu_wddm_completion_state;",
+                source, re.M | re.S)[0])
 print(re.search(r"^typedef struct osvgpu_wddm_d16_batch \{.*?^\} osvgpu_wddm_d16_batch;",
                 source, re.M | re.S)[0])
 print(re.search(r"^enum osvgpu_wddm_allocation_operation \{.*?^\};", source, re.M | re.S)[0])
@@ -47,6 +49,8 @@ if start >= 0:
 # Exercise the real backing retirement for the isolated ownership cases.
 for name in ("free_rm_object", "drop_compute_alias", "va_event",
              "export_va_free_queued", "free_gpu_backing",
+             "note_dma_use", "track_dma_begin", "track_dma",
+             "dma_may_be_queued", "drain_va_users",
              "export_va_history", "graphics_timeout_worker"):
     fn = re.search(
         rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",
@@ -63,6 +67,7 @@ for name in (
     "close_allocation", "twod_surface", "copy_surface", "present_source", "control_etw_logging", "present_rect_valid",
     "present_describe", "present_kind", "present_covers", "present_frame",
     "present_mmio_flip", "present",
+    "tracked_adapter", "render_tracked", "present_tracked",
     "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "cache_source_identity", "open_source_identity", "set_vidpn_source_address", "system_display_write", "report_vsync",
 ):
     print(re.search(

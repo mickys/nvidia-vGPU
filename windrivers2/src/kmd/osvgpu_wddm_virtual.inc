@@ -202,6 +202,7 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     packet->dma_bytes = sizeof(command);
     packet->has_textures = 0;
     packet->diagnostic_kind = OSVGPU_WDDM_VIRTUAL_KIND;
+    packet->dma_epoch = 0; /* no allocation list: a free waits for it */
     packet->skipped_fence = 0;
     packet->frame = (osvgpu_wddm_post_frame){0};
     RtlCopyMemory(packet->dma, &command, sizeof(command));

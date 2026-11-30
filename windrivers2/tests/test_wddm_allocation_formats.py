@@ -252,12 +252,18 @@ typedef struct {
 /* The boot framebuffer copy reads the primary's pages under post.mutex, so the
  * paging paths must hold it whenever they release an allocation's backing. */
 static int post_mutex_held;
+/* Before it frees a GPU address, a paging path waits for the queued packets that
+ * may list the allocation (card #201), without escape_mutex, which an engine
+ * reset takes. test_wddm_present_pitch.c runs the wait itself. */
+static int escape_mutex_held, drained;
+#define LAST_USE 42
 typedef struct {
     ULONG magic;
     BOOLEAN is_standard, section_backed, owns_backing_pages, memory_registered;
     PMDL backing_mdl;
     PVOID backing_system_address;
     ULONGLONG gpu_virtual_address;
+    long long last_dma_epoch;
     SIZE_T page_count;
     struct { ULONG allocation_bytes; ULONGLONG user_address, gpu_virtual_address; } desc;
 } osvgpu_wddm_allocation;
@@ -272,11 +278,15 @@ typedef struct {
 static osvgpu_wddm_adapter *paging_adapter;
 static void lock(int *mutex)
 {
+    if (paging_adapter && mutex == &paging_adapter->escape_mutex)
+        assert(escape_mutex_held++ == 0);
     if (paging_adapter && mutex == &paging_adapter->post.mutex)
         assert(post_mutex_held++ == 0);
 }
 static void unlock(int *mutex)
 {
+    if (paging_adapter && mutex == &paging_adapter->escape_mutex)
+        assert(escape_mutex_held-- == 1);
     if (paging_adapter && mutex == &paging_adapter->post.mutex)
         assert(post_mutex_held-- == 1);
 }
@@ -285,6 +295,13 @@ static void unlock(int *mutex)
 #define KeAcquireSpinLock(lock, old) ((void)(lock), *(old) = 0)
 #define KeReleaseSpinLock(lock, old) ((void)(lock), (void)(old))
 #define InterlockedIncrement(value) (++*(value))
+#define InterlockedCompareExchange64(value, exchange, comparand) (*(value))
+static void osvgpu_wddm_drain_va_users(osvgpu_wddm_adapter *adapter, ULONGLONG last_use)
+{
+    (void)adapter;
+    assert(!escape_mutex_held && !post_mutex_held && last_use == LAST_USE);
+    drained = 1;
+}
 #define osvgpu_wddm_record_qword(name, value) ((void)(value))
 /* The GPU address history is checked in test_wddm_present_pitch.c. */
 #define osvgpu_wddm_export_va_free_queued(adapter) ((void)(adapter))
@@ -302,6 +319,8 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *adapter,
 {
     (void)adapter;
     ++rpcs;
+    assert(drained);
+    drained = 0;
     if (refuse_free) return HOST_REFUSED;
     memset(gpu, 0, sizeof(gpu));
     a->memory_registered = FALSE;
@@ -330,7 +349,9 @@ static osvgpu_wddm_allocation created(BOOLEAN standard, BOOLEAN section)
 {
     osvgpu_wddm_allocation a = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
         .is_standard = standard, .section_backed = section, .owns_backing_pages = TRUE,
-        .page_count = PAGES, .desc = {.allocation_bytes = PAGES * PAGE_SIZE}};
+        .page_count = PAGES, .last_dma_epoch = LAST_USE,
+        .desc = {.allocation_bytes = PAGES * PAGE_SIZE}};
+    drained = 0;
     memset(held, 0, sizeof(held));
     memset(gpu, 0, sizeof(gpu));
     refuse_free = refuse_register = FALSE;
