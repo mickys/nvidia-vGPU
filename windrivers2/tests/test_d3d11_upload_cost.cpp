@@ -5,10 +5,22 @@
 // that the bytes arrive and that GPU work queued before an upload still sees the
 // old texels.
 //
-// Usage: test_d3d11_upload_cost [--rounds N] [--require-no-wait] [--warp] [--opened]
+// Usage: test_d3d11_upload_cost [--rounds N] [--require-no-wait] [--warp]
+//        [--opened | --opened-keyed | --opened-nt | --cross-process]
 // --opened makes the sampled atlas a shared texture that a second device creates
 // and this one opens. After each "sampled" probe the creating device reads it
 // back too. A driver may make these probes wait.
+// --opened-keyed shares it with a keyed mutex, which this device holds while it
+// uses the atlas. --opened-nt shares it with an NT handle (and a keyed mutex)
+// and opens it with OpenSharedResource1. --cross-process shares it from this
+// process and runs the probes in a second one (it starts itself with
+// --open-handle), then reads the final contents back on the creating device.
+// --bgra runs with B8G8R8A8_UNORM textures from feature level 10_1 devices and
+// binds shares as render targets too: the descriptor of test_d3d11_shared_cost.
+// --share-matrix only asks CreateTexture2D for each combination of feature
+// level, format, bind flags and kind of share, and prints each answer.
+// Exit 4: making or opening that kind of share failed (the call and its result
+// are printed).
 //
 // "write" probes only hand data to the GPU; a driver need not wait in them.
 // "gpu-order" probes must either wait or keep the old bytes visible to earlier
@@ -19,7 +31,8 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +41,9 @@
 #include "../src/um/osvgpu_test_adapter.hpp"
 
 static const UINT ATLAS = 256, PATCH = 64, LOAD_SIZE = 2048, MAX_ROUNDS = 9;
+/* --bgra changes both. */
+static DXGI_FORMAT texture_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+static D3D_FEATURE_LEVEL wanted_level = D3D_FEATURE_LEVEL_10_0;
 
 static const char shader[] = R"(
 Texture2D atlas : register(t0);
@@ -78,7 +94,7 @@ static void wait_idle()
 
 static ID3D11Texture2D *texture(UINT width, UINT height, D3D11_USAGE usage, UINT bind, UINT access)
 {
-    const D3D11_TEXTURE2D_DESC desc = {width, height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+    const D3D11_TEXTURE2D_DESC desc = {width, height, 1, 1, texture_format, {1, 0},
         usage, bind, access, 0};
     ID3D11Texture2D *result = nullptr;
     check(device->CreateTexture2D(&desc, nullptr, &result), "CreateTexture2D");
@@ -134,32 +150,99 @@ static unsigned compare_staging(ID3D11Texture2D *staging, UINT seed, const char 
 static ID3D11Device *creator;
 static ID3D11DeviceContext *creator_context;
 static ID3D11Texture2D *created, *creator_readback;
+static IDXGIKeyedMutex *creator_mutex, *device_mutex;
 
-// A second device creates the atlas as a shared texture and this device opens it.
-static ID3D11Texture2D *open_shared_atlas(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type)
+enum Share { SHARE_LEGACY, SHARE_KEYED, SHARE_NT };
+
+// A share the runtime or the driver does not make is a result, not a failure.
+static void check_share(HRESULT hr, const char *operation)
 {
-    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+    if (FAILED(hr)) {
+        std::printf("share refused: %s=0x%08lx\n", operation, static_cast<unsigned long>(hr));
+        std::exit(4);
+    }
+}
+
+static void keyed(IDXGIKeyedMutex *mutex, bool acquire)
+{
+    if (!mutex) return;
+    if (acquire) {
+        const HRESULT hr = mutex->AcquireSync(0, 5000);
+        if (hr != S_OK) {
+            std::printf("AcquireSync=0x%08lx\n", static_cast<unsigned long>(hr));
+            std::exit(2);
+        }
+    } else {
+        check(mutex->ReleaseSync(0), "ReleaseSync");
+    }
+}
+
+// A second device creates the atlas as a shared texture. *handle receives its
+// shared handle.
+static void create_shared_atlas(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type, Share share,
+    HANDLE *handle)
+{
+    const D3D_FEATURE_LEVEL level = wanted_level;
     D3D_FEATURE_LEVEL selected;
     check(D3D11CreateDevice(adapter, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1,
         D3D11_SDK_VERSION, &creator, &selected, &creator_context), "CreateCreatorDevice");
-    D3D11_TEXTURE2D_DESC desc = {ATLAS, ATLAS, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
-        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED};
-    check(creator->CreateTexture2D(&desc, nullptr, &created), "CreateSharedTexture");
+    const UINT misc = share == SHARE_LEGACY ? D3D11_RESOURCE_MISC_SHARED :
+        share == SHARE_KEYED ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX :
+        D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    D3D11_TEXTURE2D_DESC desc = {ATLAS, ATLAS, 1, 1, texture_format, {1, 0},
+        D3D11_USAGE_DEFAULT,
+        /* An NT-handle share is made a render target as well. */
+        static_cast<UINT>(share == SHARE_NT || texture_format == DXGI_FORMAT_B8G8R8A8_UNORM ?
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET :
+            D3D11_BIND_SHADER_RESOURCE), 0, misc};
+    check_share(creator->CreateTexture2D(&desc, nullptr, &created), "CreateSharedTexture");
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     desc.MiscFlags = 0;
     check(creator->CreateTexture2D(&desc, nullptr, &creator_readback), "CreateCreatorReadback");
-    IDXGIResource *shared = nullptr;
-    check(created->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&shared)),
-        "QueryIDXGIResource");
-    HANDLE handle = nullptr;
-    check(shared->GetSharedHandle(&handle), "GetSharedHandle");
-    shared->Release();
+    *handle = nullptr;
+    if (share == SHARE_NT) {
+        IDXGIResource1 *shared = nullptr;
+        check_share(created->QueryInterface(__uuidof(IDXGIResource1),
+            reinterpret_cast<void **>(&shared)), "QueryIDXGIResource1");
+        check_share(shared->CreateSharedHandle(nullptr,
+            DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, handle),
+            "CreateSharedHandle");
+        shared->Release();
+    } else {
+        IDXGIResource *shared = nullptr;
+        check(created->QueryInterface(__uuidof(IDXGIResource),
+            reinterpret_cast<void **>(&shared)), "QueryIDXGIResource");
+        check_share(shared->GetSharedHandle(handle), "GetSharedHandle");
+        shared->Release();
+    }
+    if (share != SHARE_LEGACY)
+        check_share(created->QueryInterface(__uuidof(IDXGIKeyedMutex),
+            reinterpret_cast<void **>(&creator_mutex)), "QueryCreatorKeyedMutex");
     creator_context->Flush();
+}
+
+// This device opens the shared atlas, and takes its keyed mutex if it has one.
+static ID3D11Texture2D *open_atlas(HANDLE handle, Share share)
+{
     ID3D11Texture2D *opened = nullptr;
-    check(device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
-        reinterpret_cast<void **>(&opened)), "OpenSharedResource");
+    if (share == SHARE_NT) {
+        ID3D11Device1 *device1 = nullptr;
+        check_share(device->QueryInterface(__uuidof(ID3D11Device1),
+            reinterpret_cast<void **>(&device1)), "QueryID3D11Device1");
+        check_share(device1->OpenSharedResource1(handle, __uuidof(ID3D11Texture2D),
+            reinterpret_cast<void **>(&opened)), "OpenSharedResource1");
+        device1->Release();
+    } else {
+        check_share(device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
+            reinterpret_cast<void **>(&opened)), "OpenSharedResource");
+    }
+    if (share != SHARE_LEGACY) {
+        check_share(opened->QueryInterface(__uuidof(IDXGIKeyedMutex),
+            reinterpret_cast<void **>(&device_mutex)), "QueryOpenedKeyedMutex");
+        keyed(device_mutex, true);
+    }
     return opened;
 }
 
@@ -167,6 +250,11 @@ static ID3D11Texture2D *open_shared_atlas(IDXGIAdapter *adapter, D3D_DRIVER_TYPE
 // device's work.
 static unsigned compare_creator(UINT seed, const char *what)
 {
+    if (device_mutex) {
+        context->Flush();
+        keyed(device_mutex, false);
+        keyed(creator_mutex, true);
+    }
     creator_context->CopyResource(creator_readback, created);
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     check(creator_context->Map(creator_readback, 0, D3D11_MAP_READ, 0, &mapped), "MapCreator");
@@ -183,6 +271,10 @@ static unsigned compare_creator(UINT seed, const char *what)
             }
         }
     creator_context->Unmap(creator_readback, 0);
+    if (device_mutex) {
+        keyed(creator_mutex, false);
+        keyed(device_mutex, true);
+    }
     std::printf("creator_view what=%s wrong=%u of %u\n", what, wrong, PATCH * PATCH);
     return wrong;
 }
@@ -230,6 +322,79 @@ static void draw(ID3D11RenderTargetView *target, UINT extent, ID3D11PixelShader 
 enum Kind { WRITE, GPU_ORDER, READBACK };
 static const char *const kind_names[] = {"write", "gpu-order", "readback"};
 
+/* CreateTexture2D of a 256x256 default texture for each combination. Nothing is
+ * opened: this only shows what is refused. */
+static int share_matrix(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type)
+{
+    static const struct { D3D_FEATURE_LEVEL level; const char *name; } levels[] = {
+        {D3D_FEATURE_LEVEL_10_0, "10_0"}, {D3D_FEATURE_LEVEL_10_1, "10_1"}};
+    static const struct { DXGI_FORMAT format; const char *name; } formats[] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "BGRA8"}};
+    static const struct { UINT bind; const char *name; } binds[] = {
+        {D3D11_BIND_SHADER_RESOURCE, "SRV"}, {D3D11_BIND_RENDER_TARGET, "RT"},
+        {D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, "SRV+RT"}};
+    static const struct { UINT misc; const char *name; } shares[] = {
+        {D3D11_RESOURCE_MISC_SHARED, "legacy"},
+        {D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, "keyed"},
+        {D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE, "nt"}};
+    for (const auto &level : levels) {
+        ID3D11Device *on = nullptr;
+        ID3D11DeviceContext *on_context = nullptr;
+        D3D_FEATURE_LEVEL selected;
+        check(D3D11CreateDevice(adapter, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            &level.level, 1, D3D11_SDK_VERSION, &on, &selected, &on_context),
+            "MatrixDevice");
+        for (const auto &format : formats)
+            for (const auto &bind : binds)
+                for (const auto &share : shares) {
+                    const D3D11_TEXTURE2D_DESC desc = {ATLAS, ATLAS, 1, 1, format.format,
+                        {1, 0}, D3D11_USAGE_DEFAULT, bind.bind, 0, share.misc};
+                    ID3D11Texture2D *made = nullptr;
+                    const HRESULT hr = on->CreateTexture2D(&desc, nullptr, &made);
+                    std::printf("matrix level=%s format=%s bind=%s share=%s "
+                        "CreateTexture2D=0x%08lx\n", level.name, format.name, bind.name,
+                        share.name, static_cast<unsigned long>(hr));
+                    if (made) made->Release();
+                }
+        check(on->GetDeviceRemovedReason(), "MatrixDeviceRemovedReason");
+        on_context->Release();
+        on->Release();
+    }
+    return 0;
+}
+
+static int run_child_on(HANDLE handle, UINT rounds, bool warp)
+{
+    char self[MAX_PATH], command[MAX_PATH + 96];
+    if (!GetModuleFileNameA(nullptr, self, sizeof(self))) return 2;
+    std::snprintf(command, sizeof(command), "\"%s\" --rounds %u%s%s --open-handle %llx", self,
+        rounds, warp ? " --warp" : "",
+        texture_format == DXGI_FORMAT_B8G8R8A8_UNORM ? " --bgra" : "",
+        static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(handle)));
+    STARTUPINFOA startup = {};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    SetHandleInformation(startup.hStdOutput, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    SetHandleInformation(startup.hStdError, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    PROCESS_INFORMATION child = {};
+    if (!CreateProcessA(self, command, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup,
+            &child)) {
+        std::printf("CreateProcess=%lu\n", GetLastError());
+        return 2;
+    }
+    DWORD code = 2;
+    if (WaitForSingleObject(child.hProcess, 180000) != WAIT_OBJECT_0)
+        TerminateProcess(child.hProcess, 2);
+    else
+        GetExitCodeProcess(child.hProcess, &code);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return static_cast<int>(code);
+}
+
 enum Probe {
     MAP_STAGING_IDLE,       // Map(WRITE) of a staging texture the GPU never used
     MAP_STAGING_DONOTWAIT,  // the same with D3D11_MAP_FLAG_DO_NOT_WAIT
@@ -254,11 +419,25 @@ static const struct { const char *name; Kind kind; } probes[PROBES] = {
 int main(int argc, char **argv)
 {
     UINT rounds = 3;
-    bool require_no_wait = false, warp = false, use_opened = false;
+    bool require_no_wait = false, warp = false, use_opened = false, cross_process = false;
+    bool matrix = false;
+    Share share = SHARE_LEGACY;
+    HANDLE inherited = nullptr; /* the child of --cross-process */
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--require-no-wait")) require_no_wait = true;
         else if (!std::strcmp(argv[i], "--warp")) warp = true;
         else if (!std::strcmp(argv[i], "--opened")) use_opened = true;
+        else if (!std::strcmp(argv[i], "--opened-keyed")) { use_opened = true; share = SHARE_KEYED; }
+        else if (!std::strcmp(argv[i], "--opened-nt")) { use_opened = true; share = SHARE_NT; }
+        else if (!std::strcmp(argv[i], "--cross-process")) cross_process = true;
+        else if (!std::strcmp(argv[i], "--share-matrix")) matrix = true;
+        else if (!std::strcmp(argv[i], "--bgra")) {
+            texture_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            wanted_level = D3D_FEATURE_LEVEL_10_1;
+        }
+        else if (!std::strcmp(argv[i], "--open-handle") && i + 1 < argc)
+            inherited = reinterpret_cast<HANDLE>(
+                static_cast<ULONG_PTR>(std::strtoull(argv[++i], nullptr, 16)));
         else if (!std::strcmp(argv[i], "--rounds") && i + 1 < argc) rounds = std::atoi(argv[++i]);
         else return 2;
     }
@@ -267,9 +446,11 @@ int main(int argc, char **argv)
 
     IDXGIAdapter *adapter = nullptr;
     if (!warp) {
-        IDXGIFactory *factory = nullptr;
-        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
+        /* A DXGI 1.1 factory: on an adapter from CreateDXGIFactory the runtime
+         * refuses every keyed-mutex and NT-handle share with E_INVALIDARG. */
+        IDXGIFactory1 *factory = nullptr;
+        check(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory)),
+            "CreateDXGIFactory1");
         for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
             DXGI_ADAPTER_DESC info = {};
             adapter->GetDesc(&info);
@@ -279,9 +460,30 @@ int main(int argc, char **argv)
         }
         if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     }
-    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+    const D3D_FEATURE_LEVEL level = wanted_level;
     D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+    const D3D_DRIVER_TYPE driver_type = warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN;
+    if (matrix) return share_matrix(adapter, driver_type);
+    if (cross_process) {
+        /* This process only creates the atlas, and reads it back at the end. */
+        HANDLE handle;
+        create_shared_atlas(adapter, driver_type, SHARE_LEGACY, &handle);
+        std::printf("creator pid=%lu shared handle=%p\n", GetCurrentProcessId(), handle);
+        const int child = run_child_on(handle, rounds, warp);
+        std::printf("child exit=%d\n", child);
+        if (child) return child;
+        device = creator;
+        context = creator_context;
+        /* The last thing the child put in the atlas: the old bytes of the last
+         * probe's last round. */
+        const UINT last = 2 + (PROBES - 1) * 2 * MAX_ROUNDS + (rounds - 1) * 2;
+        const unsigned wrong = compare_creator(last, "after-the-child");
+        std::printf("summary creator wrong=%u\n", wrong);
+        if (wrong) return 1;
+        std::puts("PASS cross-process");
+        return 0;
+    }
+    check(D3D11CreateDevice(adapter, driver_type, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context),
         "D3D11CreateDevice");
     if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return 2;
@@ -312,10 +514,23 @@ int main(int argc, char **argv)
     ID3D11Buffer *vertices;
     check(device->CreateBuffer(&vertex_desc, &vertex_data, &vertices), "CreateBuffer");
 
-    ID3D11Texture2D *atlas = use_opened ?
-        open_shared_atlas(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN) :
-        texture(ATLAS, ATLAS, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
-    std::printf("atlas=%s\n", use_opened ? "opened-shared" : "local");
+    ID3D11Texture2D *atlas;
+    if (inherited) {
+        atlas = open_atlas(inherited, SHARE_LEGACY);
+        std::printf("opener pid=%lu\n", GetCurrentProcessId());
+    } else if (use_opened) {
+        HANDLE handle;
+        create_shared_atlas(adapter, driver_type, share, &handle);
+        atlas = open_atlas(handle, share);
+    } else {
+        atlas = texture(ATLAS, ATLAS, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    }
+    std::printf("format=%s level=0x%x\n",
+        texture_format == DXGI_FORMAT_B8G8R8A8_UNORM ? "BGRA8" : "RGBA8",
+        static_cast<unsigned>(wanted_level));
+    std::printf("atlas=%s\n", inherited ? "opened-from-another-process" : !use_opened ? "local" :
+        share == SHARE_LEGACY ? "opened-shared" : share == SHARE_KEYED ? "opened-keyed-mutex" :
+        "opened-nt-handle");
     ID3D11Texture2D *unused = texture(ATLAS, ATLAS, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
     ID3D11Texture2D *load_target = texture(LOAD_SIZE, LOAD_SIZE, D3D11_USAGE_DEFAULT,
         D3D11_BIND_RENDER_TARGET, 0);
@@ -490,6 +705,10 @@ int main(int argc, char **argv)
         wrong_total += wrong;
         if (probes[probe].kind == WRITE && (!measurable || waited || false_busy)) ++gated;
         check(device->GetDeviceRemovedReason(), "DeviceRemovedReason");
+    }
+    if (device_mutex) {
+        context->Flush();
+        keyed(device_mutex, false);
     }
     std::printf("summary wrong=%u write_probes_waited=%u\n", wrong_total, gated);
     if (wrong_total) return 1;

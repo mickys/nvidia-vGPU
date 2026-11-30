@@ -231,6 +231,45 @@ in the same guest passed `--opened` too. An opened primary or standard surface
 was not run, nor one opened from another process, nor an NT-handle or
 keyed-mutex share. No control run of a driver without the change was made.
 
+**More kinds of opened textures (card #162).** `test_d3d11_upload_cost` gained
+`--opened-keyed` (a keyed-mutex share), `--opened-nt` (an NT handle with a keyed
+mutex, opened with `OpenSharedResource1`), `--cross-process` (this process
+creates a legacy shared atlas and a second one, started with `--open-handle`,
+runs the probes on it; the creator then reads the last contents back), `--bgra`
+(B8G8R8A8 textures from feature level 10_1 devices, shares bound as render
+targets too, as in `test_d3d11_shared_cost`) and `--share-matrix`. Exit 4 means
+making or opening the share failed.
+
+Native: signed trial 2026.11.30.6218 (`main` at `8fc1afd3`, default switches),
+slot c02, `--rounds 5`, each mode under a live session of the driver's upload
+events, once with R8G8B8A8 from feature level 10_0 (a keyed share binds
+`SHADER_RESOURCE` only; an NT one also `RENDER_TARGET`) and once with `--bgra`.
+All ten runs pass with no wrong byte:
+
+| Atlas | Sampled copy / update | Copy events into the used atlas |
+|---|---|---|
+| local (controls) | no wait, 0.1 to 0.2 ms | 5 `copy-gpu` |
+| legacy share, second device of the process | waited, 96 to 97 / 82 ms | 5 `copy` of 81 to 124 ms, no `copy-gpu` |
+| keyed-mutex share | waited, 96 / 81 ms | 5 `copy` of 81 to 97 ms, no `copy-gpu` |
+| NT handle with keyed mutex | waited, 96 / 82 to 83 ms | 5 `copy` of 82 to 99 ms, no `copy-gpu` |
+| legacy share opened by a **second process**; creator's view right | waited, 96 / 81 to 82 ms | 5 `copy` of 81 to 97 ms, no `copy-gpu` |
+
+`--share-matrix` (feature level 10_0 and 10_1; R8G8B8A8 and B8G8R8A8; bind SRV,
+RT and both; legacy, keyed and NT: 36 textures of 256x256) creates all 36, as
+WARP does.
+
+**A first run (trial 6215) reported the keyed and NT shares as refused
+(`0x80070057`). That was this test's fault, not the driver's:** it took the
+adapter from `CreateDXGIFactory`, a DXGI 1.0 factory, and keyed-mutex and NT
+shares need DXGI 1.1. With the same driver build as the passing run (6218), the
+matrix refused all 24 keyed and NT textures before the test used
+`CreateDXGIFactory1` and creates them after.
+
+**An opened primary and an opened standard surface were not run:** no test that
+makes the driver open one and then uploads into it was written. Offline,
+`test_umd_upload_ring` covers all three opened origins. No bugcheck or minidump,
+Code 0, and `journalctl -k` on the host showed no Xid in the run's window.
+
 **Miniport change.** A shader-only single-mip texture is pitch-linear, and
 `COPY_COLOR` took two linear surfaces only as two different flip primaries. It
 now takes any two whose address ranges (pitch times height) do not overlap, and
