@@ -84,49 +84,37 @@ static NTSTATUS osvgpu_wddm_gpuva_resolve(void *context, UINT segment,
     return *frame != 0 ? STATUS_SUCCESS : STATUS_INVALID_ADDRESS;
 }
 
+/* The layer's "reservation". The host takes no fixed reservation that covers
+ * VidMm's first mapping at 64 KiB (cards #150 and #182), but it takes a fixed
+ * map there through an NV01_MEMORY_VIRTUAL object over a space whose base is
+ * 64 KiB. So a space has one such object, made at its first need; it serves as
+ * every region's reservation, and only the space's close frees it. Nothing
+ * holds the rest of a region against a host-placed allocation: the host gives
+ * out only what is mapped or reserved. */
 static NTSTATUS osvgpu_wddm_gpuva_reserve(void *context, ULONGLONG address,
     ULONGLONG bytes, ULONG *reservation)
 {
-    const osvgpu_wddm_process *process = context;
+    osvgpu_wddm_process *process = context;
     osvgpu_wddm_adapter *adapter = process->adapter;
+    UNREFERENCED_PARAMETER(address);
+    UNREFERENCED_PARAMETER(bytes);
     if (!osvgpu_wddm_gpuva_can_call(adapter))
         return STATUS_DEVICE_NOT_READY;
-    if (adapter->gpuva_handles >= OSVGPU_WDDM_GPUVA_HANDLE_BUDGET)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    const ULONG suffix =
-        osvgpu_wddm_reserve_resource_handle(&adapter->resource_handles);
-    if (suffix == 0)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    const osvgpu_alloc_virtmem memory = {
-        .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
-        .h_vaspace = process->virtual_channel.vas_handle,
-        .h_memory = 0xc1d90000u | suffix,
-        .flags = OSVGPU_VIRT_FLAGS | OSVGPU_VIRT_FIXED_ADDRESS,
-        .attr = OSVGPU_VIRT_ATTR, .size = bytes,
-    };
-    const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
-    NTSTATUS status = osvgpu_wddm_gpuva_rpc(adapter,
-        osvgpu_encode_alloc_virtmem_fixed_isolated(adapter->message_page,
-            PAGE_SIZE, &memory, address, sequence),
-        OSVGPU_FN_ALLOC_VIRTMEM, OSVGPU_VIRTMEM_MESSAGE, sequence);
-    if (NT_SUCCESS(status) && *(volatile ULONGLONG *)
-            ((PUCHAR)adapter->message_page + OSVGPU_RPC_HEADER_BYTES + 0x40) !=
-            address) {
-        status = STATUS_CONFLICTING_ADDRESSES;
-        if (NT_SUCCESS(osvgpu_wddm_gpuva_free(adapter, memory.h_memory)))
-            osvgpu_wddm_release_resource_handle(&adapter->resource_handles,
-                                                suffix);
-        return status;
+    if (process->gpuva_virtual == 0) {
+        const ULONG handle = osvgpu_wddm_compute_handle(adapter);
+        if (handle == 0)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        const NTSTATUS status = osvgpu_wddm_gpuva_rpc(adapter,
+            osvgpu_encode_alloc_memory_virtual(adapter->message_page, PAGE_SIZE,
+                0xc1d00001u, 0xc1d10001u, handle,
+                process->virtual_channel.vas_handle, sequence),
+            OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+        if (!NT_SUCCESS(status))
+            return status;
+        process->gpuva_virtual = handle;
     }
-    if (!NT_SUCCESS(status)) {
-        /* Reused only when the host said no; after silence it may hold it. */
-        if (status == STATUS_UNSUCCESSFUL)
-            osvgpu_wddm_release_resource_handle(&adapter->resource_handles,
-                                                suffix);
-        return status;
-    }
-    ++adapter->gpuva_handles;
-    *reservation = memory.h_memory;
+    *reservation = process->gpuva_virtual;
     return STATUS_SUCCESS;
 }
 
@@ -213,7 +201,11 @@ static NTSTATUS osvgpu_wddm_gpuva_unmap(void *context, ULONG reservation,
 
 static NTSTATUS osvgpu_wddm_gpuva_release(void *context, ULONG handle)
 {
-    osvgpu_wddm_adapter *adapter = ((osvgpu_wddm_process *)context)->adapter;
+    const osvgpu_wddm_process *process = context;
+    osvgpu_wddm_adapter *adapter = process->adapter;
+    /* The regions share the space's virtual memory object. */
+    if (handle == process->gpuva_virtual)
+        return STATUS_SUCCESS;
     const NTSTATUS status = osvgpu_wddm_gpuva_free(adapter, handle);
     if (NT_SUCCESS(status)) {
         osvgpu_wddm_release_resource_handle(&adapter->resource_handles,
@@ -327,6 +319,7 @@ static NTSTATUS osvgpu_wddm_gpuva_open(osvgpu_wddm_adapter *adapter,
     const osvgpu_alloc_vas vas = {
         .h_client = 0xc1d00001u, .h_parent = 0xc1d10001u,
         .h_object = handle, .h_class = OSVGPU_FERMI_VASPACE_A,
+        .va_base = OSVGPU_VAS_BASE_64K,
     };
     const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
     const NTSTATUS status = osvgpu_wddm_gpuva_rpc(adapter,
@@ -474,8 +467,14 @@ static NTSTATUS osvgpu_wddm_gpuva_close(osvgpu_wddm_process *process)
     if (process->gpuva.ops == NULL)
         return STATUS_SUCCESS;
     const ULONGLONG before = process->gpuva.unmaps;
-    const NTSTATUS status = osvgpu_gpuva_destroy(&process->gpuva);
+    NTSTATUS status = osvgpu_gpuva_destroy(&process->gpuva);
     process->adapter->gpuva_unmaps += process->gpuva.unmaps - before;
+    /* After the maps made through it, and before the space it covers. */
+    if (NT_SUCCESS(status) && process->gpuva_virtual != 0) {
+        status = osvgpu_wddm_gpuva_free(process->adapter, process->gpuva_virtual);
+        if (NT_SUCCESS(status))
+            process->gpuva_virtual = 0;
+    }
     /* The record is empty either way, and the process may be freed next. A
      * retried teardown comes here again, so the entry is left removable. */
     RemoveEntryList(&process->gpuva_record_link);
@@ -498,6 +497,7 @@ static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
         if (NT_SUCCESS(process->gpuva.failure))
             process->gpuva.failure = STATUS_DEVICE_NOT_READY;
         osvgpu_gpuva_discard(&process->gpuva);
+        process->gpuva_virtual = 0;
     }
     adapter->gpuva_handles = 0;
     ExReleaseFastMutex(&adapter->escape_mutex);

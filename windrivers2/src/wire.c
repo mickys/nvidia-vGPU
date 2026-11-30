@@ -1128,7 +1128,8 @@ int osvgpu_encode_alloc_vas(uint8_t *dst, size_t dst_bytes,
     /* Index 1 acquires BAR1. Nonzero flags include externally owned
      * and page-faulting, which this plugin rejects. */
     if (vas->index != 0 || vas->flags != 0 || vas->va_size != 0 ||
-        vas->big_page_size != 0 || vas->va_base != 0)
+        vas->big_page_size != 0 ||
+        (vas->va_base != 0 && vas->va_base != OSVGPU_VAS_BASE_64K))
         return OSVGPU_ERR_RANGE;
     if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE)
         return OSVGPU_ERR_RANGE;
@@ -1201,6 +1202,32 @@ static int compute_process_handle(uint32_t handle)
 {
     return (handle & 0xffff0000u) == OSVGPU_COMPUTE_PROCESS_HANDLE_BASE &&
         (handle & 0xffffu) != 0;
+}
+
+int osvgpu_encode_alloc_memory_virtual(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_client, uint32_t h_parent, uint32_t h_object, uint32_t h_vaspace,
+    uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || h_client == 0 || h_parent == 0 || h_client == h_parent ||
+        !compute_process_handle(h_object) || !compute_process_handle(h_vaspace) ||
+        h_object == h_vaspace || h_object == h_client || h_object == h_parent ||
+        h_vaspace == h_client || h_vaspace == h_parent)
+        return OSVGPU_ERR_ARGUMENT;
+    if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_OBJECT,
+                        OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, h_client);
+    put_u32(payload + 0x04, h_parent);
+    put_u32(payload + 0x08, h_object);
+    put_u32(payload + 0x0c, OSVGPU_NV01_MEMORY_VIRTUAL);
+    put_u32(payload + 0x10, OSVGPU_MEMORY_VIRTUAL_PARAM_LEN);
+    put_u32(payload + 0x28, h_vaspace);
+    return OSVGPU_OK;
 }
 
 static int encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,

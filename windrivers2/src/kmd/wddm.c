@@ -623,6 +623,7 @@ typedef struct osvgpu_wddm_process {
     BOOLEAN gpuva_listed;
     BOOLEAN gpuva_refused;  /* the host refused it an address space */
     osvgpu_gpuva_space gpuva;
+    ULONG gpuva_virtual;    /* the space's virtual memory object, or 0 */
     /* The channel for the process's virtual contexts. Its vas_handle is the
      * host address space the mapping layer fills. */
     osvgpu_wddm_compute_channel virtual_channel;

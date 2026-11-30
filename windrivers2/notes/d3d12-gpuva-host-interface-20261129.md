@@ -165,8 +165,10 @@ host calls through a table of operations.
   alive by a mapping.
 - An update unmaps only the runs whose pages it changes. A changed run's
   surviving pages are unmapped for a moment.
-- Reservations (function 52, fixed address) cover 2 MiB and live while the span
-  has a run. Nothing is mapped below 64 KiB.
+- Each 2 MiB span with a run has a "reservation" handle that its maps go
+  through. As card #99 built it, that was a function 52 reservation at a fixed
+  address; since card #182 it is the space's one virtual memory object (last
+  section). Nothing is mapped below 64 KiB.
 - The first host refusal marks the space failed: the host no longer matches
   VidMm's tables, so later updates make no host call.
 - 4 KiB entries only. Read-only is not enforced; a zero-page entry is left
@@ -175,8 +177,7 @@ host calls through a table of operations.
 The miniport (`wddm.c`) calls it from `DXGK_OPERATION_UPDATE_PAGE_TABLE`. As
 card #99 built it, it followed one process, and #148 below ran that build; card
 #100 gave every process a space of its own (last section). Each space is a
-`FERMI_VASPACE_A`, which `osvgpu_encode_alloc_virtmem_fixed_isolated` reserves
-in. A host refusal does not fail `BuildPagingBuffer`: it fails that process's
+`FERMI_VASPACE_A`, with a base of 64 KiB since card #182. A host refusal does not fail `BuildPagingBuffer`: it fails that process's
 space, and nothing is submitted on a failed space.
 
 For a native check (switch on), the registry values say what happened:
@@ -349,11 +350,11 @@ smaller reservation at 0, other VA space parameters, and the black console.
 
 ### Limits
 
-- Each run uses one resource handle suffix, and each reservation one, out of the
-  65,503 the allocations also draw from. At 64 KiB a run that is under 4 GiB
-  mapped.
+- Each run uses one resource handle suffix, out of the 65,503 the allocations
+  also draw from (before card #182 each reservation used one too). At 64 KiB a
+  run that is under 4 GiB mapped.
 - One host call per register, map, unmap and free: a fully mapped, new 64 KiB
-  unit is two calls (and one reservation per 2 MiB).
+  unit is two calls.
 
 ## Per-process spaces and virtual submission (card #100, 2026-11-30)
 
@@ -521,8 +522,8 @@ virtual context is destroyed, since the submission can run above
 
 ### For a native check
 
-1. Card #150 first: the host refuses the layer's first reservation (above), so
-   a space that maps at `0x10000` fails.
+1. The host refused the layer's first reservation (cards #148 and #150, above).
+   Card #182 maps without reservations (last section).
 2. No user-mode driver here makes a virtual context yet (the D3D12 queues are
    card #28). A test needs `D3DKMTCreateContextVirtual`,
    `D3DKMTMapGpuVirtualAddress` and `D3DKMTSubmitCommand`, and commands whose
@@ -530,8 +531,8 @@ virtual context is destroyed, since the submission can run above
 3. Open, beside the assumptions above: whether the host takes a channel group, a
    channel and both objects in the layer's space (process compute used a space of
    its own with the compute object only); whether the addresses the host picks
-   for the channel's two pages there stay clear of VidMm's, since a reservation
-   over one would be refused and fail the space; whether the channel fetches
+   for the channel's two pages there stay clear of VidMm's, since a map over one
+   would be refused and fail the space; whether the channel fetches
    commands from a range the layer mapped; and whether Windows accepts the
    context information unchanged for a virtual context.
 
@@ -539,9 +540,9 @@ virtual context is destroyed, since the submission can run above
 
 One engine and one queue for everything. No presentation from a virtual context
 (such submissions are refused), no hardware queues, 4 KiB entries only,
-read-only access not enforced. Each virtual process uses 11 of the 65,535
+read-only access not enforced. Each virtual process uses 12 of the 65,535
 process handles, which are not reused before a restart, and each process that
-only maps uses one.
+only maps uses two (its space and the space's virtual memory object).
 
 ### The D3DKMT test and its first run (card #167, 2026-11-30)
 
@@ -576,3 +577,82 @@ user:
   in the one after it (every pixel zero), as in card #150's probe builds. This
   build had no probe code. No run without the switch was made on this slot to
   compare, and the cause was not looked into.
+
+## Mapping VidMm's low pages (card #182, 2026-11-30)
+
+**The layer's first mapping, at VidMm's address `0x10000`, now succeeds on the host.** Two things changed, both behind
+`OSVGPU_INTERNAL_GPUMMU` (default 0):
+
+- the layer's `FERMI_VASPACE_A` is made with **`vaBase` `0x10000`**;
+- instead of a fixed reservation per 2 MiB, each space has **one `NV01_MEMORY_VIRTUAL` (class `0x70`) object** over it
+  (`NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS`, offset and limit 0), made at the first mapping, and every function 14 map
+  and unmap goes through that object. The space's close frees it, after the maps and before the space.
+
+Nothing now holds the unmapped rest of a 2 MiB span against a host-placed allocation in the same space.
+
+### What the host answered (two probe boots)
+
+Slot c02, base b0004, round r0009, trials 2026.11.30.6222 and 6223: `main` at `7f98272d` with
+`OSVGPU_INTERNAL_GPUMMU=1` plus throwaway probe code that is not in the tree. The probes ran once, when the first space
+was made, and mapped one registered system page. No work reached the GPU through any of these addresses.
+`0x1a` is `NV_ERR_INSUFFICIENT_RESOURCES`, `0x1f` `NV_ERR_INVALID_ARGUMENT`.
+
+| In a space with default parameters (the layer's before this card) | Answer |
+| --- | --- |
+| fixed reservation, 64 KiB at `0x700040000` (control), and a map in it | accepted |
+| fixed reservations: 64 KiB and 256 KiB at 0, 64 KiB at `0x40000`, 64 KiB at `0x80000` | refused `0x1a` |
+| `NV01_MEMORY_VIRTUAL` over the space | accepted |
+| map through it at `0x700010000` (no 64 KiB-aligned reservation was taken there) | **accepted** |
+| map through it at `0x100000` | accepted |
+| maps through it at `0x10000`, `0x20000`, `0x40000`, `0x80000`, `0xc0000`, `0xf0000`, `0xff000` | refused `0x1f` |
+
+So the alignment rule of card #150 is a rule of reservations, not of maps, and in the default space **nothing below
+1 MiB** can be mapped. Spaces with `big_page_size` 64 KiB and 128 KiB took the control reservation and refused
+128 KiB at `0x700020000`, 64 KiB and 256 KiB at 0 and 256 KiB at `0x40000`.
+
+| New space | 64 KiB reservation at `0x10000` | `NV01_MEMORY_VIRTUAL` map at `0x10000` and at `0x700010000` |
+| --- | --- | --- |
+| flags `ALLOW_ZERO_ADDRESS` (bit 8) | refused `0x1a` | accepted, both unmapped |
+| `vaBase` `0x10000`, 64 KiB big pages | refused `0x1a` | accepted, both unmapped |
+| **`vaBase` `0x10000`, default pages, no flags** (taken) | refused `0x1a` | accepted, both unmapped |
+| the flag, `vaBase` `0x10000` and 64 KiB big pages | refused `0x1a` | accepted, both unmapped |
+
+The host's reply gave `0x10000` as the base wherever it was asked for. The parameter block the miniport sends is 32
+bytes (`index`, `flags`, `vaSize`, `bigPageSize`, `vaBase`); the `NV_VASPACE_ALLOCATION_PARAMETERS` in the 610.57.04
+header has two more fields, so that header is not this host's layout. The refused rows of cards #148 and #150 are
+reservations: whether a smaller or differently placed reservation could hold `0x10000` in a space with this base is
+settled only for 64 KiB at `0x10000` (refused).
+
+### Native check of the change
+
+Slot c02, trial 2026.11.30.6225: `main` at `b74e50a7` with this change, `OSVGPU_INTERNAL_GPUMMU=1`, no probe code. One
+cold boot after the install. (Trial 6224, the same change on `7f98272d`, gave the same counts the same day.)
+
+| After boot | Value |
+| --- | --- |
+| `GpuVaSpaceStatusTrace` / `GpuVaSpaceCountTrace` | 0 / 1 |
+| `GpuVaStatusTrace` (first failure of any space) | 0 |
+| `GpuVaMapCountTrace` / `GpuVaUnmapCountTrace` | 518 / 517 |
+| first mapping: address, first entry's flags and page | `0x10000`, 1 (valid), `0x25fd3d` |
+| `GpuVaRefusedFunctionTrace` / `GpuVaHostResultTrace` | 0 / 0 |
+
+- A D3D10 clear and readback (`osvgpu-d3d10-clear-test.exe`) passed, and **changed none of these values**: that
+  process was given no host space, so as far as the traces show VidMm mapped nothing for it.
+- `test_wddm_virtual_native --map-only` then mapped its two buffers at `0x10000` and `0x11000`, made them resident,
+  destroyed them and exited, with no context and no submission. After it: 2 spaces, 521 maps, 520 unmaps,
+  `GpuVaStatusTrace` 0 and **`GpuVaDestroyStatusTrace` 0**, which had been deleted before the process ran.
+- No bugcheck, minidump, display event, application error or hang, and no host Xid (`journalctl -k` over each run's
+  window: checked after the boot, polled while the processes ran, and checked after the shutdown). Clean shutdown.
+- **The console was still black** (the `virsh screenshot` is zero everywhere), as in cards #150 and #167 (card #208).
+
+**Not shown.** The traces do not read host page tables or prove that a mapping holds the frames VidMm named: no GPU
+work has read or written through any of them. No virtual context was made and nothing was submitted on one: the
+program's three submission cases, the host-placed pages of a virtual channel in such a space (they could now land low,
+where VidMm maps), and card #175's desktop check remain. Not measured: what the extra host calls cost, and how the
+layer behaves near its handle budget.
+
+### Offline
+
+`make test-wddm-gpuva-host` (VidMm's first page, one object per space and its order of release, a refused object, a
+refused free, a misplaced map, device stop), `make test-wddm-virtual` (its stand-in host refuses a map below a space's
+base or over a reservation, and a free of the object while it has maps), and `test_wire` for the two encoders.

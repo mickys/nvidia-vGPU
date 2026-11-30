@@ -620,6 +620,8 @@ static void virtual_submission(void)
      * then the channel's own pages and its address space. */
     const ULONG a_vas = a->virtual_channel.vas_handle;
     const ULONG a_channel = a->virtual_channel.channel_handle;
+    const ULONG a_range = a->gpuva_virtual;
+    CHECK(host_objects[host_expect(a_range, HOST_RANGE)].vas == a_vas);
     CHECK(osvgpu_wddm_destroy_context(context_a) == STATUS_SUCCESS);
     CHECK(osvgpu_wddm_destroy_context(ordinary_a) == STATUS_SUCCESS);
     osvgpu_wddm_release_process(device_a->process); /* DestroyDevice */
@@ -633,6 +635,16 @@ static void virtual_submission(void)
           host_log[start + 1].handle < 0xc1d40000u);
     CHECK(host_log[host_calls - 1].function == OSVGPU_FN_FREE &&
           host_log[host_calls - 1].handle == a_vas);
+    /* The virtual memory object goes after the last map made through it. */
+    ULONG range_freed = 0, last_unmap = 0;
+    for (ULONG i = start; i < host_calls; ++i) {
+        if (host_log[i].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+            host_log[i].handle >= 0xc1d30000u && host_log[i].handle < 0xc1d40000u)
+            last_unmap = i;
+        if (host_log[i].function == OSVGPU_FN_FREE && host_log[i].handle == a_range)
+            range_freed = i;
+    }
+    CHECK(last_unmap && range_freed > last_unmap && range_freed < host_calls - 1);
     CHECK(host_find(a_vas) == HOST_OBJECTS && !host_maps_in(a_vas) &&
           traced_value(L"GpuVaDestroyStatusTrace") == 0);
 

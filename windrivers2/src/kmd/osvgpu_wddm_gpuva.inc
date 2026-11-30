@@ -11,9 +11,10 @@
  * an address. So a mapping is a run of valid pages that never crosses a 64 KiB
  * boundary. Each run has one host memory object over its pages, in order. An
  * update leaves alone every run whose pages it does not change; any other run
- * is unmapped, and its pages that stay valid are mapped again. Host
- * reservations cover 2 MiB, one leaf table's span, from a run's first need to
- * the last one's end.
+ * is unmapped, and its pages that stay valid are mapped again. Each 2 MiB, one
+ * leaf table's span, has a "reservation" handle from its first run to the end
+ * of its last: whatever the owner needs to map there (the miniport gives every
+ * one the space's virtual memory object).
  *
  * Only 4 KiB entries are handled. A read-only entry is mapped like any other,
  * and an entry that asks for a zero page is left unmapped.
@@ -27,7 +28,8 @@
     (OSVGPU_GPUVA_REGION_PAGES * OSVGPU_GPUVA_PAGE_BYTES)
 /* The width the miniport reports in DXGK_GPUMMUCAPS. */
 #define OSVGPU_GPUVA_LIMIT (1ull << 40)
-/* Nothing is mapped below this: the host takes no reservation at address 0. */
+/* Nothing is mapped below this: it is the base of the miniport's host spaces
+ * (OSVGPU_VAS_BASE_64K), and VidMm's first mapping is there. */
 #define OSVGPU_GPUVA_FLOOR 0x10000ull
 #define OSVGPU_GPUVA_BUCKETS 64u
 
@@ -35,7 +37,8 @@ typedef struct osvgpu_gpuva_ops {
     /* The physical frame of the 4 KiB page an entry names. */
     NTSTATUS (*resolve)(void *context, UINT segment, ULONGLONG page,
                         ULONGLONG *frame);
-    /* Reserves [address, address + bytes) in the host address space. */
+    /* Makes [address, address + bytes) of the host address space mappable and
+     * gives the handle that maps there; release() gives it back. */
     NTSTATUS (*reserve)(void *context, ULONGLONG address, ULONGLONG bytes,
                         ULONG *reservation);
     /* A host memory object over `count` frames, in this order. */

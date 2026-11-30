@@ -14,8 +14,11 @@
 // Needs a miniport built with OSVGPU_INTERNAL_GPUMMU=1. The adapter reset and
 // host Xid checks belong to the session that runs this, not to the program.
 //
-// Usage: test_wddm_virtual_native [--no-unmapped]
-// Exit 0: every case that ran passed. 1: a case failed. 2: a setup step failed.
+// Usage: test_wddm_virtual_native [--no-unmapped | --map-only]
+// --map-only maps the two buffers, makes them resident, frees everything and
+// exits: no context and no submission, so no work reaches the GPU (card #182:
+// what the miniport does with VidMm's mappings, and with the process's exit).
+// Exit 0: every case that ran passed (--map-only: every setup step). 1: a case failed. 2: a setup step failed.
 // 3: Windows did not make the virtual context.
 #define WIN32_NO_STATUS
 #include <dxgi1_4.h>
@@ -296,8 +299,9 @@ int run(session &s, bool unmapped_case)
 
 int main(int argc, char **argv)
 {
+    const bool map_only = argc == 2 && !std::strcmp(argv[1], "--map-only");
     const bool unmapped_case = !(argc == 2 && !std::strcmp(argv[1], "--no-unmapped"));
-    if (argc > 2 || (argc == 2 && unmapped_case))
+    if (argc > 2 || (argc == 2 && unmapped_case && !map_only))
         return 2;
     IDXGIFactory1 *factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))))
@@ -319,9 +323,10 @@ int main(int argc, char **argv)
         return 2;
     }
     session s;
-    const int code = open_session(s, luid) ? run(s, unmapped_case) : 2;
+    const int code = open_session(s, luid) ? map_only ? 0 : run(s, unmapped_case) : 2;
     close_session(s);
-    std::printf("VIRTUAL_NATIVE=%s exit=%d\n", code == 0 ? "PASS" : code == 3 ? "NO_CONTEXT" :
+    std::printf("VIRTUAL_NATIVE=%s exit=%d\n", code == 0 ? map_only ? "MAPPED_ONLY" : "PASS" :
+        code == 3 ? "NO_CONTEXT" :
         code == 1 ? "FAIL" : "SETUP_FAILED", code);
     return code;
 }

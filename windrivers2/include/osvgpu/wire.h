@@ -169,6 +169,14 @@
 #define OSVGPU_FERMI_VASPACE_A 0x90f1u
 #define OSVGPU_VAS_H_OBJECT 0xc1d60001u
 #define OSVGPU_VAS_PARAM_LEN 0x20u
+/* The base of the GPU-MMU mapping layer's spaces: VidMm's first mapping is at
+ * 64 KiB, and in a space with the host's default base nothing maps below 1 MiB
+ * (card #182). The only nonzero base the encoder takes. */
+#define OSVGPU_VAS_BASE_64K 0x10000u
+/* An NV01_MEMORY_VIRTUAL object over a whole address space. The parameters are
+ * NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS {offset, limit, hVASpace}, padded to 8. */
+#define OSVGPU_NV01_MEMORY_VIRTUAL 0x70u
+#define OSVGPU_MEMORY_VIRTUAL_PARAM_LEN 0x18u
 #define OSVGPU_ALLOC_OBJECT_PAYLOAD 0x50u
 #define OSVGPU_ALLOC_OBJECT_MESSAGE (OSVGPU_RPC_HEADER_BYTES + OSVGPU_ALLOC_OBJECT_PAYLOAD)
 
@@ -3398,6 +3406,12 @@ typedef struct osvgpu_alloc_vas {
 
 int osvgpu_encode_alloc_vas(uint8_t *dst, size_t dst_bytes,
                             const osvgpu_alloc_vas *vas, uint32_t sequence);
+/* A fixed map through this object places memory at the asked address of
+ * `h_vaspace`, with no reservation first. The space and the object are both
+ * per-process handles; offset and limit are sent as 0, the whole space. */
+int osvgpu_encode_alloc_memory_virtual(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_client, uint32_t h_parent, uint32_t h_object, uint32_t h_vaspace,
+    uint32_t sequence);
 
 typedef struct osvgpu_alloc_virtmem {
     uint32_t h_client;

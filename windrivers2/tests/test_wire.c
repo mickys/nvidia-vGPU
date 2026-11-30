@@ -769,6 +769,51 @@ static void test_alloc_vas(void)
     vas.h_object = 0xff0001u;
     expect_int("vas reserved", osvgpu_encode_alloc_vas(msg, sizeof msg, &vas, 12),
                OSVGPU_ERR_ARGUMENT);
+    vas.h_object = OSVGPU_VAS_H_OBJECT;
+    /* The mapping layer's spaces start at 64 KiB; no other base is taken. */
+    vas.va_base = OSVGPU_VAS_BASE_64K;
+    expect_int("vas base 64K", osvgpu_encode_alloc_vas(msg, sizeof msg, &vas, 13),
+               OSVGPU_OK);
+    expect_u32("vas base 64K lo", *(uint32_t *)(msg + 32 + 0x30), 0x10000u);
+    expect_u32("vas base 64K hi", *(uint32_t *)(msg + 32 + 0x34), 0);
+    expect_u32("vas base 64K big page", *(uint32_t *)(msg + 32 + 0x28), 0);
+    vas.va_base = 0x100000u;
+    expect_int("vas other base", osvgpu_encode_alloc_vas(msg, sizeof msg, &vas, 13),
+               OSVGPU_ERR_RANGE);
+
+    const uint32_t space = OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 3u;
+    const uint32_t object = OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 4u;
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("encode memory virtual", osvgpu_encode_alloc_memory_virtual(msg,
+        sizeof msg, 0xc1d00001u, 0xc1d10001u, object, space, 14), OSVGPU_OK);
+    expect_int("read memory virtual", osvgpu_header_read(msg, sizeof msg, &header),
+               OSVGPU_OK);
+    expect_u32("memory virtual length", header.length, OSVGPU_ALLOC_OBJECT_MESSAGE);
+    expect_u32("memory virtual fn", header.function, OSVGPU_FN_ALLOC_OBJECT);
+    expect_u32("memory virtual seq", header.sequence, 14u);
+    expect_u32("memory virtual client", *(uint32_t *)(msg + 32), 0xc1d00001u);
+    expect_u32("memory virtual parent", *(uint32_t *)(msg + 32 + 4), 0xc1d10001u);
+    expect_u32("memory virtual object", *(uint32_t *)(msg + 32 + 8), object);
+    expect_u32("memory virtual class", *(uint32_t *)(msg + 32 + 0x0c), 0x70u);
+    expect_u32("memory virtual param_len", *(uint32_t *)(msg + 32 + 0x10), 0x18u);
+    for (uint32_t at = 0x18; at < 0x28; at += 4)
+        expect_u32("memory virtual offset and limit", *(uint32_t *)(msg + 32 + at), 0);
+    expect_u32("memory virtual space", *(uint32_t *)(msg + 32 + 0x28), space);
+    expect_u32("memory virtual tail", *(uint32_t *)(msg + 32 + 0x2c), 0);
+    expect_int("memory virtual shared space", osvgpu_encode_alloc_memory_virtual(
+        msg, sizeof msg, 0xc1d00001u, 0xc1d10001u, object, OSVGPU_VAS_H_OBJECT, 14),
+        OSVGPU_ERR_ARGUMENT);
+    expect_int("memory virtual foreign object", osvgpu_encode_alloc_memory_virtual(
+        msg, sizeof msg, 0xc1d00001u, 0xc1d10001u, 0xc1d90005u, space, 14),
+        OSVGPU_ERR_ARGUMENT);
+    expect_int("memory virtual same handles", osvgpu_encode_alloc_memory_virtual(
+        msg, sizeof msg, 0xc1d00001u, 0xc1d10001u, space, space, 14),
+        OSVGPU_ERR_ARGUMENT);
+    expect_int("memory virtual no client", osvgpu_encode_alloc_memory_virtual(
+        msg, sizeof msg, 0, 0xc1d10001u, object, space, 14), OSVGPU_ERR_ARGUMENT);
+    expect_int("memory virtual short", osvgpu_encode_alloc_memory_virtual(
+        msg, sizeof msg - 1, 0xc1d00001u, 0xc1d10001u, object, space, 14),
+        OSVGPU_ERR_RANGE);
 }
 
 static void test_alloc_virtmem(void)

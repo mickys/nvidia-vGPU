@@ -3,11 +3,13 @@
  * OSVGPU_INTERNAL_GPUMMU). It keeps the objects and address-space mappings that
  * the driver's real RPC messages make, and it holds the driver to the host's
  * rules: a reservation lies in an address space, a mapping lies in a
- * reservation and overlaps no other, unmap takes a mapping's start, and
+ * reservation, or at or above the space's base through its virtual memory
+ * object (and then in no reservation), and overlaps no other; unmap takes a
+ * mapping's start, and
  * nothing is freed while something else uses it (a page's own alias aside). test_wddm_virtual_cases.inc
  * runs a stand-in GPU on it. */
 
-enum { HOST_NONE, HOST_VAS, HOST_VIRTUAL, HOST_MEMORY, HOST_TSG, HOST_SHARE,
+enum { HOST_NONE, HOST_VAS, HOST_RANGE, HOST_VIRTUAL, HOST_MEMORY, HOST_TSG, HOST_SHARE,
        HOST_CHANNEL, HOST_CLASS };
 #define HOST_OBJECTS 96u
 #define HOST_MAPS 64u
@@ -24,9 +26,9 @@ static BOOLEAN host_page_used[HOST_PAGES];
 static DECLSPEC_ALIGN(4096) UCHAR host_ram[HOST_RAM_PAGES][PAGE_SIZE];
 static struct {
     ULONG kind, handle, parent;
-    ULONG vas;                    /* VIRTUAL, TSG, SHARE */
+    ULONG vas;                    /* RANGE, VIRTUAL, TSG, SHARE */
     ULONG hclass;                 /* CLASS */
-    ULONGLONG base, bytes;        /* VIRTUAL */
+    ULONGLONG base, bytes;        /* VIRTUAL; base: VAS, RANGE */
     ULONGLONG frame[16];          /* MEMORY */
     ULONGLONG gpfifo_va;          /* CHANNEL */
     ULONG userd, token;           /* CHANNEL */
@@ -78,12 +80,22 @@ static ULONG host_count(ULONG kind)
     return n;
 }
 
+/* The object a mapping is made through: a reservation, or a space's virtual
+ * memory object. */
+static ULONG host_dma(ULONG handle)
+{
+    const ULONG i = host_find(handle);
+    CHECK(i < HOST_OBJECTS && (host_objects[i].kind == HOST_VIRTUAL ||
+                               host_objects[i].kind == HOST_RANGE));
+    return i;
+}
+
 static ULONG host_maps_in(ULONG vas)
 {
     ULONG n = 0;
     for (ULONG i = 0; i < HOST_MAPS; ++i)
         if (host_maps[i].live &&
-            host_objects[host_expect(host_maps[i].dma, HOST_VIRTUAL)].vas == vas)
+            host_objects[host_dma(host_maps[i].dma)].vas == vas)
             ++n;
     return n;
 }
@@ -110,7 +122,7 @@ static PUCHAR host_translate(ULONG vas, ULONGLONG va)
         if (!host_maps[i].live || va < host_maps[i].at ||
             va - host_maps[i].at >= host_maps[i].bytes)
             continue;
-        if (host_objects[host_expect(host_maps[i].dma, HOST_VIRTUAL)].vas != vas)
+        if (host_objects[host_dma(host_maps[i].dma)].vas != vas)
             continue;
         const ULONG memory = host_expect(host_maps[i].memory, HOST_MEMORY);
         const ULONGLONG offset = va - host_maps[i].at;
@@ -187,7 +199,16 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         const ULONG parent = host_u32(p + 4), handle = host_u32(p + 8);
         const ULONG hclass = host_u32(p + 12);
         if (hclass == OSVGPU_FERMI_VASPACE_A) {
-            (void)host_add(HOST_VAS, handle, 0);
+            const ULONG i = host_add(HOST_VAS, handle, 0);
+            host_objects[i].base = host_u64(p + 0x30);
+        } else if (hclass == OSVGPU_NV01_MEMORY_VIRTUAL) {
+            const ULONG vas = host_u32(p + 0x28);
+            const ULONG space = host_expect(vas, HOST_VAS);
+            CHECK(host_u32(p + 0x10) == OSVGPU_MEMORY_VIRTUAL_PARAM_LEN &&
+                  !host_u64(p + 0x18) && !host_u64(p + 0x20));
+            const ULONG i = host_add(HOST_RANGE, handle, 0);
+            host_objects[i].vas = vas;
+            host_objects[i].base = host_objects[space].base;
         } else if (hclass == OSVGPU_KEPLER_CHANNEL_GROUP_A) {
             const ULONG i = host_add(HOST_TSG, handle, 0);
             host_objects[i].vas = host_u32(p + 0x1c);
@@ -235,6 +256,12 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
             host_next_va += PAGE_SIZE;
             memcpy(p + 0x40, &base, sizeof(base));
         }
+        for (ULONG m = 0; m < HOST_MAPS; ++m)
+            if (host_maps[m].live &&
+                host_objects[host_dma(host_maps[m].dma)].kind == HOST_RANGE &&
+                host_objects[host_dma(host_maps[m].dma)].vas == vas)
+                CHECK(base >= host_maps[m].at + host_maps[m].bytes ||
+                      host_maps[m].at >= base + bytes);
         for (ULONG o = 0; o < HOST_OBJECTS; ++o)
             CHECK(o == i || host_objects[o].kind != HOST_VIRTUAL ||
                   host_objects[o].vas != vas ||
@@ -248,10 +275,18 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
     case OSVGPU_FN_MAP_MEMORY_DMA: {
         const ULONG dma = host_u32(p + 8), memory = host_u32(p + 0x0c);
         const ULONGLONG bytes = host_u64(p + 0x18), at = host_u64(p + 0x28);
-        const ULONG r = host_expect(dma, HOST_VIRTUAL);
+        const ULONG r = host_dma(dma);
         (void)host_expect(memory, HOST_MEMORY);
-        CHECK(at >= host_objects[r].base &&
-              at + bytes <= host_objects[r].base + host_objects[r].bytes);
+        CHECK(at >= host_objects[r].base);
+        if (host_objects[r].kind == HOST_VIRTUAL) {
+            CHECK(at + bytes <= host_objects[r].base + host_objects[r].bytes);
+        } else {
+            for (ULONG o = 0; o < HOST_OBJECTS; ++o)
+                CHECK(host_objects[o].kind != HOST_VIRTUAL ||
+                      host_objects[o].vas != host_objects[r].vas ||
+                      at >= host_objects[o].base + host_objects[o].bytes ||
+                      host_objects[o].base >= at + bytes);
+        }
         for (ULONG b = 0; b < bytes; b += PAGE_SIZE)
             CHECK(host_translate(host_objects[r].vas, at + b) == NULL);
         ULONG i = 0;

@@ -42,6 +42,7 @@ typedef struct osvgpu_wddm_process {
     BOOLEAN gpuva_listed, gpuva_refused;
     osvgpu_gpuva_space gpuva;
     osvgpu_wddm_compute_channel virtual_channel;
+    ULONG gpuva_virtual;
 } osvgpu_wddm_process;
 
 static osvgpu_wddm_adapter adapter;
@@ -143,7 +144,8 @@ static struct {
 } sent[64];
 static ULONG sent_count;
 static ULONG refuse_function; /* the host refuses this one, once */
-static BOOLEAN wrong_address; /* the host places a reservation elsewhere */
+static BOOLEAN wrong_address; /* the host places a mapping elsewhere */
+static ULONG refuse_class;    /* the host refuses an object of this class, once */
 
 static ULONG word(ULONG at)
 {
@@ -171,23 +173,31 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         sent[sent_count].parent = word(0x04);
         sent[sent_count].object = word(0x08);
         sent[sent_count].other = word(0x0c); /* class */
+        if (word(0x0c) == OSVGPU_FERMI_VASPACE_A)
+            sent[sent_count].address = quad(0x30); /* the space's base */
+        else
+            sent[sent_count].frame = word(0x28); /* the space it covers */
+        if (refuse_class == word(0x0c)) {
+            refuse_class = 0;
+            refuse_function = OSVGPU_FN_ALLOC_OBJECT;
+        }
     } else if (function == OSVGPU_FN_ALLOC_VIRTMEM) {
         sent[sent_count].parent = word(0x08); /* address space */
         sent[sent_count].object = word(0x0c);
         sent[sent_count].bytes = quad(0x30);
         sent[sent_count].address = quad(0x40);
-        if (wrong_address)
-            *(ULONGLONG *)(message + OSVGPU_RPC_HEADER_BYTES + 0x40) += 0x10000;
     } else if (function == OSVGPU_FN_ALLOC_MEMORY) {
         sent[sent_count].object = word(0x08);
         sent[sent_count].bytes = quad(0x20);
         sent[sent_count].frame =
             *(const ULONGLONG *)(message + OSVGPU_ALLOC_MEMORY_MESSAGE);
     } else if (function == OSVGPU_FN_MAP_MEMORY_DMA) {
-        sent[sent_count].parent = word(0x08); /* the reservation */
+        sent[sent_count].parent = word(0x08); /* what it is mapped through */
         sent[sent_count].object = word(0x0c);
         sent[sent_count].bytes = quad(0x18);
         sent[sent_count].address = quad(0x28);
+        if (wrong_address)
+            *(ULONGLONG *)(message + OSVGPU_RPC_HEADER_BYTES + 0x28) += 0x10000;
     } else {
         CHECK(function == OSVGPU_FN_UNMAP_MEMORY_DMA);
         sent[sent_count].parent = word(0x08);
@@ -339,21 +349,23 @@ static void check_routing(void)
     send(&update);
     CHECK(!sent_count && !trace_count && !first.virtual_channel.object_stage);
 
-    /* The first mapping: an address space, a reservation in it, an object over
-     * the frames and one map. Every trace is written after the mutex. */
+    /* The first mapping: an address space whose base is 64 KiB, its virtual
+     * memory object, an object over the frames and one map through the former.
+     * Every trace is written after the mutex. */
     map(&first, 0x201000, 0x1234, 4);
     CHECK(sent_count == 4);
     const ULONG vas = sent[0].object;
     CHECK(sent[0].function == OSVGPU_FN_ALLOC_OBJECT &&
           sent[0].other == OSVGPU_FERMI_VASPACE_A &&
+          sent[0].address == OSVGPU_VAS_BASE_64K &&
           (vas & 0xffff0000u) == OSVGPU_COMPUTE_PROCESS_HANDLE_BASE);
     /* It is the first object of the process's virtual channel. */
     CHECK(first.virtual_channel.vas_handle == vas &&
           first.virtual_channel.object_stage == 1);
-    CHECK(sent[1].function == OSVGPU_FN_ALLOC_VIRTMEM &&
-          sent[1].parent == vas && sent[1].address == 0x200000 &&
-          sent[1].bytes == 0x200000 &&
-          (sent[1].object & 0xffff0000u) == 0xc1d90000u);
+    CHECK(sent[1].function == OSVGPU_FN_ALLOC_OBJECT &&
+          sent[1].other == OSVGPU_NV01_MEMORY_VIRTUAL && sent[1].frame == vas &&
+          sent[1].object == first.gpuva_virtual &&
+          (sent[1].object & 0xffff0000u) == OSVGPU_COMPUTE_PROCESS_HANDLE_BASE);
     CHECK(sent[2].function == OSVGPU_FN_ALLOC_MEMORY &&
           (sent[2].object & 0xffff0000u) == 0xc1d30000u &&
           sent[2].bytes == 0x4000 && sent[2].frame == 0x1234);
@@ -373,14 +385,15 @@ static void check_routing(void)
     /* A new space clears what an earlier boot may have left behind. */
     CHECK(traced(L"GpuVaRefusedFunctionTrace", 0) &&
           traced(L"GpuVaHostResultTrace", 0));
-    CHECK(held_suffixes() == 2 && pool_live == 1 && adapter.gpuva_handles == 2);
+    CHECK(held_suffixes() == 1 && pool_live == 1 && adapter.gpuva_handles == 1);
 
     /* A second process gets a space of its own, with the same address free in
      * it, also when VidMm names it by its DxgKrnl handle. */
     map(&second, 0x201000, 0x5678, 4);
     CHECK(sent_count == 4 && sent[0].other == OSVGPU_FERMI_VASPACE_A &&
-          sent[0].object != vas && sent[1].parent == sent[0].object &&
-          sent[1].address == 0x200000 && sent[2].frame == 0x5678);
+          sent[0].object != vas && sent[1].other == OSVGPU_NV01_MEMORY_VIRTUAL &&
+          sent[1].frame == sent[0].object &&
+          sent[1].object != first.gpuva_virtual && sent[2].frame == 0x5678);
     CHECK(second.virtual_channel.vas_handle == sent[0].object &&
           adapter.gpuva_spaces == 2 && traced(L"GpuVaMapCountTrace", 2) &&
           absent(L"GpuVaAddressTrace"));
@@ -414,12 +427,62 @@ static void check_routing(void)
     CHECK(close_space(&first) == STATUS_SUCCESS);
     CHECK(sent_count == 5 && sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
           sent[0].address == 0x201000);
-    CHECK(held_suffixes() == held - 3 && pool_live == 1 &&
-          second.gpuva.runs == 2 && adapter.gpuva_handles == 3);
+    CHECK(held_suffixes() == held - 2 && pool_live == 1 &&
+          second.gpuva.runs == 2 && adapter.gpuva_handles == 2);
     CHECK(close_space(&second) == STATUS_SUCCESS && !held_suffixes() &&
           !pool_live && !adapter.gpuva_handles &&
           adapter.gpuva_unmaps == adapter.gpuva_maps);
     CHECK(close_space(&third) == STATUS_SUCCESS && !sent_count);
+}
+
+/* VidMm's first mapping is at 64 KiB. Every span of a space is mapped through
+ * its one virtual memory object, which only the space's close frees. */
+static void check_low_pages(void)
+{
+    fresh();
+    map(&first, 0x10000, 0x100, 2);
+    CHECK(sent_count == 4 && sent[3].function == OSVGPU_FN_MAP_MEMORY_DMA &&
+          sent[3].address == 0x10000 && sent[3].parent == first.gpuva_virtual &&
+          traced(L"GpuVaStatusTrace", 0) && traced(L"GpuVaMapCountTrace", 1) &&
+          traced(L"GpuVaAddressTrace", 0x10000));
+    map(&first, 0x400000, 0x200, 1);
+    CHECK(sent_count == 2 && sent[1].parent == first.gpuva_virtual);
+    /* The last page of a span goes: its object is freed, the virtual memory
+     * object stays for the next. */
+    RtlZeroMemory(entries, sizeof(entries));
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE gone =
+        leaf((HANDLE)&first, 0x400000, 1);
+    send(&gone);
+    CHECK(sent_count == 2 && sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+          sent[0].parent == first.gpuva_virtual &&
+          sent[1].function == OSVGPU_FN_FREE &&
+          sent[1].object != first.gpuva_virtual && first.gpuva_virtual);
+    const ULONG range = first.gpuva_virtual;
+    CHECK(close_space(&first) == STATUS_SUCCESS && sent_count == 3 &&
+          sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+          sent[2].function == OSVGPU_FN_FREE && sent[2].object == range &&
+          !first.gpuva_virtual && !held_suffixes() && !pool_live);
+
+    /* A host that refuses the virtual memory object fails the space. */
+    fresh();
+    refuse_class = OSVGPU_NV01_MEMORY_VIRTUAL;
+    map(&first, 0x10000, 0x100, 1);
+    CHECK(sent_count == 2 && first.gpuva.failure == STATUS_UNSUCCESSFUL &&
+          !first.gpuva_virtual && !held_suffixes() && !pool_live &&
+          traced(L"GpuVaStatusTrace", (ULONG)STATUS_UNSUCCESSFUL) &&
+          traced(L"GpuVaRefusedFunctionTrace", OSVGPU_FN_ALLOC_OBJECT));
+    CHECK(close_space(&first) == STATUS_SUCCESS && !sent_count);
+
+    /* A refused free of the object keeps it, and the close says so. */
+    fresh();
+    map(&first, 0x10000, 0x100, 1);
+    RtlZeroMemory(entries, sizeof(entries));
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE empty =
+        leaf((HANDLE)&first, 0x10000, 1);
+    send(&empty);
+    refuse_function = OSVGPU_FN_FREE;
+    CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && sent_count == 1 &&
+          first.gpuva_virtual);
 }
 
 /* A space the host no longer follows drops everything it holds: VidMm may give
@@ -431,17 +494,17 @@ static void check_failures(void)
     map(&second, 0x200000, 0x200, 4);
     refuse_function = OSVGPU_FN_MAP_MEMORY_DMA;
     map(&second, 0x400000, 0x300, 1);
-    /* Reserve, register, the refused map, the object freed again; then the new
-     * span's reservation and the earlier mapping with its own are dropped. */
-    CHECK(sent[2].function == OSVGPU_FN_MAP_MEMORY_DMA &&
-          sent[3].function == OSVGPU_FN_FREE && sent_count == 8);
+    /* Register, the refused map, the object freed again; then the earlier
+     * mapping is dropped. The new span needs no call of its own. */
+    CHECK(sent[1].function == OSVGPU_FN_MAP_MEMORY_DMA &&
+          sent[2].function == OSVGPU_FN_FREE && sent_count == 5);
     ULONG unmapped = 0;
-    for (ULONG i = 4; i < sent_count; ++i)
+    for (ULONG i = 3; i < sent_count; ++i)
         if (sent[i].function == OSVGPU_FN_UNMAP_MEMORY_DMA) {
             CHECK(sent[i].address == 0x200000);
             ++unmapped;
         }
-    CHECK(unmapped == 1 && held_suffixes() == 2 && pool_live == 1);
+    CHECK(unmapped == 1 && held_suffixes() == 1 && pool_live == 1);
     CHECK(second.gpuva.failure == STATUS_UNSUCCESSFUL &&
           !second.gpuva.regions &&
           !osvgpu_gpuva_is_mapped(&second.gpuva, 0x200000, 0x1000));
@@ -475,14 +538,16 @@ static void check_failures(void)
     map(&third, 0x400000, 0x200, 1);
     CHECK(!sent_count && !trace_count && adapter.compute_sequence == handles);
 
-    /* A reservation placed elsewhere is freed and refused. */
+    /* A mapping the host places elsewhere is refused, and its memory object
+     * freed, which takes the mapping with it. */
     fresh();
     wrong_address = TRUE;
     map(&first, 0x200000, 0x100, 1);
     wrong_address = FALSE;
-    CHECK(sent_count == 3 && sent[2].function == OSVGPU_FN_FREE &&
-          sent[2].object == sent[1].object);
-    CHECK(traced(L"GpuVaStatusTrace", (ULONG)STATUS_CONFLICTING_ADDRESSES) &&
+    CHECK(sent_count == 5 && sent[3].function == OSVGPU_FN_MAP_MEMORY_DMA &&
+          sent[4].function == OSVGPU_FN_FREE &&
+          sent[4].object == sent[2].object);
+    CHECK(traced(L"GpuVaStatusTrace", (ULONG)STATUS_DEVICE_PROTOCOL_ERROR) &&
           !held_suffixes() && !pool_live && !adapter.gpuva_handles);
 
     /* An aperture page outside the segment is refused before any mapping. */
@@ -506,7 +571,7 @@ static void check_failures(void)
     update = leaf((HANDLE)&first, 0x210000, 1);
     update.Flags.Use64KBPages = 1;
     send(&update);
-    CHECK(first.gpuva.failure == STATUS_NOT_SUPPORTED && sent_count == 3 &&
+    CHECK(first.gpuva.failure == STATUS_NOT_SUPPORTED && sent_count == 2 &&
           sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
           !held_suffixes() && !pool_live);
 
@@ -515,18 +580,20 @@ static void check_failures(void)
     fresh();
     for (ULONG i = 0; i < 6; ++i)
         map(&first, 0x200000 + i * 0x10000, 0x100 + i * 16, 1);
-    CHECK(NT_SUCCESS(first.gpuva.failure) && adapter.gpuva_handles == 7);
+    map(&first, 0x260000, 0x200, 1);
+    map(&first, 0x270000, 0x300, 1);
+    CHECK(NT_SUCCESS(first.gpuva.failure) && adapter.gpuva_handles == 8);
+    /* The space and its virtual memory object are asked for; the memory object
+     * for the pages is over the budget. */
     map(&second, 0x200000, 0x900, 1);
     CHECK(second.gpuva.failure == STATUS_INSUFFICIENT_RESOURCES &&
-          sent_count == 3 && adapter.gpuva_handles == 7 &&
-          held_suffixes() == 7);
-    map(&first, 0x260000, 0x200, 1);
-    CHECK(adapter.gpuva_handles == 8);
-    map(&first, 0x270000, 0x300, 1);
+          sent_count == 2 && adapter.gpuva_handles == 8 &&
+          held_suffixes() == 8);
+    map(&first, 0x280000, 0x400, 1);
     CHECK(first.gpuva.failure == STATUS_INSUFFICIENT_RESOURCES &&
           !adapter.gpuva_handles && !held_suffixes() && !pool_live);
     map(&third, 0x200000, 0xa00, 1);
-    CHECK(NT_SUCCESS(third.gpuva.failure) && adapter.gpuva_handles == 2);
+    CHECK(NT_SUCCESS(third.gpuva.failure) && adapter.gpuva_handles == 1);
 }
 
 static void check_refused_frees(void)
@@ -542,7 +609,7 @@ static void check_refused_frees(void)
     send(&update);
     /* The unmap and the refused free; the rest of the space is then dropped. */
     CHECK(sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
-          sent[1].function == OSVGPU_FN_FREE && sent_count == 3 &&
+          sent[1].function == OSVGPU_FN_FREE && sent_count == 2 &&
           !refuse_function);
     CHECK(traced(L"GpuVaStatusTrace", (ULONG)STATUS_UNSUCCESSFUL) &&
           traced(L"GpuVaRefusedFunctionTrace", OSVGPU_FN_FREE) &&
@@ -572,6 +639,7 @@ static void check_lost_channel(void)
     sent_count = 0;
     osvgpu_wddm_gpuva_forget(&adapter);
     CHECK(!sent_count && !pool_live && !adapter.gpuva_handles &&
+          !first.gpuva_virtual && !second.gpuva_virtual &&
           !NT_SUCCESS(first.gpuva.failure) &&
           !osvgpu_gpuva_is_mapped(&second.gpuva, 0x200000, 0x1000));
     map(&first, 0x400000, 0x300, 1);
@@ -626,6 +694,7 @@ static void check_lost_channel(void)
 void mainCRTStartup(void)
 {
     check_routing();
+    check_low_pages();
     check_failures();
     check_refused_frees();
     check_lost_channel();
