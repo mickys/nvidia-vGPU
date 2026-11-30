@@ -2,7 +2,9 @@
 
 Status: **design only, nothing implemented.** It follows
 `d3d-draw-split-20261130.md` (card #51) and the completion-path changes in
-`d3d-draw-completion-cpu-20261130.md`.
+`d3d-draw-completion-cpu-20261130.md`. The first measurement (card #78,
+`d3d-draw-batching-measurement-20261130.md`) did not meet the stop criterion
+below, but found little to gain in shell use.
 
 ## What is paid once per draw today
 
