@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // D3D9 surface operations that need no draws, on video-memory offscreen plain
 // surfaces and 2D textures with and without mips: UpdateSurface, UpdateTexture, StretchRect
-// (copies and point stretches),
+// (copies and point stretches), locks of dynamic textures,
 // ColorFill, LockRect for reading and writing, and GetRenderTargetData. Every
 // step compares every pixel.
 //
@@ -389,6 +389,65 @@ static void run_stretch(IDirect3DDevice9 *device, D3DFORMAT format, const char *
     source->Release();
 }
 
+// A dynamic default-pool texture: written through a discard lock, copied to a
+// render target, rewritten through another discard lock once that copy has used
+// it, and read through a lock. Then a dynamic chain, one level at a time.
+static void run_dynamic(IDirect3DDevice9 *device, D3DFORMAT format, const char *name)
+{
+    const DWORD mask = format == D3DFMT_X8R8G8B8 ? 0x00ffffffu : 0xffffffffu;
+    printf("=== dynamic %s\n", name);
+    D3DCAPS9 caps = {};
+    if (call("GetDeviceCaps", device->GetDeviceCaps(&caps)))
+        printf("D3DCAPS2_DYNAMICTEXTURES=%u\n",
+               (caps.Caps2 & D3DCAPS2_DYNAMICTEXTURES) != 0);
+    IDirect3DTexture9 *texture = nullptr, *chain = nullptr;
+    IDirect3DSurface9 *level = nullptr, *target = nullptr, *readback = nullptr;
+    if (!call("CreateTexture(default, dynamic)", device->CreateTexture(extent, extent, 1,
+            D3DUSAGE_DYNAMIC, format, D3DPOOL_DEFAULT, &texture, nullptr)) ||
+        !call("GetSurfaceLevel", texture->GetSurfaceLevel(0, &level)) ||
+        !call("CreateRenderTarget", device->CreateRenderTarget(extent, extent, format,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr)) ||
+        !call("CreateOffscreenPlainSurface(system)", device->CreateOffscreenPlainSurface(
+            extent, extent, format, D3DPOOL_SYSTEMMEM, &readback, nullptr)))
+        return;
+    D3DLOCKED_RECT lock = {};
+    for (UINT round = 0; round < 3; ++round) {
+        const image expected = level_pattern(0, 61u * round + 5u);
+        char label[64];
+        if (!call("LockRect(dynamic, discard)",
+                texture->LockRect(0, &lock, nullptr, D3DLOCK_DISCARD))) return;
+        write_rows(lock, expected, extent);
+        call("UnlockRect(dynamic)", texture->UnlockRect(0));
+        snprintf(label, sizeof(label), "discard lock %u, through the render target", round);
+        if (call("StretchRect(dynamic -> render target)",
+                device->StretchRect(level, nullptr, target, nullptr, D3DTEXF_NONE)) &&
+            call("GetRenderTargetData", device->GetRenderTargetData(target, readback)))
+            compare(label, readback, expected, mask);
+        snprintf(label, sizeof(label), "discard lock %u, read lock", round);
+        compare(label, level, expected, mask);
+    }
+    level->Release();
+    level = nullptr;
+    texture->Release();
+
+    if (call("CreateTexture(default, dynamic, all levels)", device->CreateTexture(extent,
+            extent, 0, D3DUSAGE_DYNAMIC, format, D3DPOOL_DEFAULT, &chain, nullptr))) {
+        std::vector<image> expected;
+        for (UINT i = 0; i < chain->GetLevelCount(); ++i) {
+            expected.push_back(level_pattern(i, 150));
+            if (!call("LockRect(dynamic level)", chain->LockRect(i, &lock, nullptr, 0)))
+                return;
+            write_rows(lock, expected[i], extent >> i);
+            call("UnlockRect(dynamic level)", chain->UnlockRect(i));
+        }
+        for (UINT i = 0; i < chain->GetLevelCount(); ++i)
+            read_level(device, chain, i, format, "dynamic chain", expected[i], mask);
+        chain->Release();
+    }
+    readback->Release();
+    target->Release();
+}
+
 int main(int argc, char **argv)
 {
     const bool reference = argc == 2 && !strcmp(argv[1], "--warp-reference");
@@ -431,6 +490,8 @@ int main(int argc, char **argv)
     run_mips(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     run_stretch(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
     run_stretch(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+    run_dynamic(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+    run_dynamic(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     d3d->Release();

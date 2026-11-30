@@ -440,7 +440,8 @@ static HRESULT APIENTRY lock_video(HANDLE device, D3DDDICB_LOCK *args)
 {
     ++video_locks;
     video_write_locks += !args->Flags.ReadOnly;
-    if (device != &runtime_device || args->hAllocation != 2 || !args->Flags.LockEntire)
+    if (device != &runtime_device || args->hAllocation != 2 || !args->Flags.LockEntire ||
+        args->Flags.Discard) /* the driver keeps the contents */
         return E_UNEXPECTED;
     args->pData = (void *)target_backing;
     return S_OK;
@@ -493,6 +494,18 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     video.Flags.RenderTarget = 1;
     CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
     video.Flags.RenderTarget = 0;
+    /* Every level of a dynamic chain can be locked, at its own offset. */
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .Dynamic = 1};
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+    D3DDDIARG_LOCK level_lock = {.hResource = video.hResource, .SubResourceIndex = 2};
+    const D3DDDIARG_UNLOCK level_unlock = {.hResource = video.hResource,
+        .SubResourceIndex = 2};
+    CHECK(funcs->pfnLock(device, &level_lock) == S_OK && level_lock.pSurfData ==
+          (BYTE *)target_backing + chain_offset[2] && level_lock.Pitch == chain_pitch(2));
+    CHECK(funcs->pfnUnlock(device, &level_unlock) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
     CHECK(create_resource(funcs, device, &video) == S_OK);
 
     D3DDDIARG_CREATERESOURCE cpu = {.hResource = &system, .Pool = D3DDDIPOOL_SYSTEMMEM,
@@ -689,6 +702,25 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     D3DDDIARG_LOCK denied = {.hResource = video.hResource};
     const unsigned locks = video_locks;
     CHECK(funcs->pfnLock(args->hDevice, &denied) == D3DERR_NOTAVAILABLE && video_locks == locks);
+    /* Only a dynamic texture takes a discard. */
+    denied.Flags.Discard = 1;
+    CHECK(funcs->pfnLock(args->hDevice, &denied) == E_INVALIDARG && video_locks == locks);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    /* A dynamic default-pool texture is locked for writing, discard or not. */
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.Dynamic = 1};
+    CHECK(create_resource(funcs, args->hDevice, &video) == D3DERR_NOTAVAILABLE);
+    video.Flags.Texture = 1;
+    CHECK(create_resource(funcs, args->hDevice, &video) == S_OK);
+    D3DDDIARG_LOCK discard = {.hResource = video.hResource, .Flags = {.Discard = 1}};
+    const D3DDDIARG_UNLOCK discarded = {.hResource = video.hResource};
+    const unsigned writes = video_write_locks;
+    CHECK(funcs->pfnLock(args->hDevice, &discard) == S_OK && video_locks == locks + 1 &&
+          video_write_locks == writes + 1 && discard.pSurfData == target_backing &&
+          discard.Pitch == 512);
+    CHECK(funcs->pfnUnlock(args->hDevice, &discarded) == S_OK);
+    discard.Flags = (D3DDDI_LOCKFLAGS){.NoOverwrite = 1};
+    CHECK(funcs->pfnLock(args->hDevice, &discard) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
     CHECK(check_mip_chain(args->hDevice, funcs) == 0);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);

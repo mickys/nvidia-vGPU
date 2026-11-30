@@ -51,6 +51,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     const D3DCAPS9 implemented = {
         .DeviceType = D3DDEVTYPE_HAL,
         .Caps = 0x00000040, /* DDCAPS_BLT: notes/d3d9-windowed-present.md */
+        .Caps2 = D3DCAPS2_DYNAMICTEXTURES,
         .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
         .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
         .StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT,

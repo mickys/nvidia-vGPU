@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // D3D9 fixed-function draws of pre-transformed vertices with one texture: the
 // stage 0 operations, point and linear filters, the wrap, mirror and clamp
-// address modes, X8R8G8B8 alpha, blending, depth, a second upload and a managed
-// texture. Each case reads the whole 64x64 target back and compares every pixel
+// address modes, X8R8G8B8 alpha, blending, depth, a second upload, a managed
+// texture and a dynamic one. Each case reads the whole 64x64 target back and compares every pixel
 // with a value computed here.
 //
 // Usage: test_d3d9_textured_draw [--warp-reference]
@@ -376,6 +376,28 @@ static void run()
         finish("managed texture", [](UINT x, UINT y) { return texel(x, y, 41); });
     }
 
+    // A dynamic texture rewritten through a discard lock after a draw sampled it.
+    IDirect3DTexture9 *dynamic = nullptr;
+    if (CALL(device->CreateTexture(extent, extent, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8,
+            D3DPOOL_DEFAULT, &dynamic, nullptr))) {
+        for (UINT round = 0; round < 2; ++round) {
+            const UINT salt = 13u + 71u * round;
+            D3DLOCKED_RECT lock = {};
+            if (!CALL(dynamic->LockRect(0, &lock, nullptr, D3DLOCK_DISCARD))) break;
+            for (UINT y = 0; y < extent; ++y) {
+                DWORD *row = reinterpret_cast<DWORD *>(
+                    static_cast<BYTE *>(lock.pBits) + y * lock.Pitch);
+                for (UINT x = 0; x < extent; ++x) row[x] = texel(x, y, salt);
+            }
+            CALL(dynamic->UnlockRect(0));
+            begin(dynamic);
+            quad(0, 0, 1, 1, 0xffffffffu);
+            char name[64];
+            snprintf(name, sizeof(name), "dynamic texture, discard lock %u", round);
+            finish(name, [=](UINT x, UINT y) { return texel(x, y, salt); });
+        }
+    }
+
     // Without a texture the default stage still draws the diffuse colour.
     default_stage();
     begin(nullptr);
@@ -383,6 +405,7 @@ static void run()
     finish("no texture afterwards", [=](UINT, UINT) { return tint; });
 
     CALL(device->SetTexture(0, nullptr));
+    if (dynamic) dynamic->Release();
     if (managed) managed->Release();
     little->Release();
     xrgb->Release();

@@ -99,9 +99,33 @@ passed on adapter 0 of the same guest. None of the three ratios puts a pixel
 centre on a texel edge, so how a tie rounds (2:1 reduction, for one) is not
 checked. Stretches into offscreen plain surfaces were not tried.
 
+## Dynamic textures (card #94, one piece)
+
+2D textures in the default pool with `D3DUSAGE_DYNAMIC`, A8R8G8B8 and X8R8G8B8,
+with or without mips. Before, the driver refused the `Dynamic` creation flag and
+did not report `D3DCAPS2_DYNAMICTEXTURES`; it now does both the other way. (A
+run with the flag accepted but the bit left out was not made.) Every level can be
+locked, and
+`D3DLOCK_DISCARD` is accepted. The driver does not rename the allocation: it
+keeps the contents and the lock waits for submitted work, which a discard
+permits. So a game that discards each frame gets correct pixels, with a wait the
+hint is meant to avoid. Speed was not measured.
+
+Run once natively: signed trial 2026.11.29.5509 (main `230b1454` and this change,
+switch on), slot c04. `test_d3d9_surface_ops` locks a 64x64 dynamic texture with
+discard three times, the last two after a copy had used it, and after each
+compares all 4096 pixels through `StretchRect` to a render target and again
+through a read lock. It also writes the seven levels of a dynamic chain through
+locks and reads each back through a render target. Both formats passed on our
+adapter, and the same program passed on adapter 0 of the same guest. That check
+does not sample the textures. `test_d3d9_textured_draw` does (card #20's draw):
+two more cases write a 64x64 dynamic texture through a discard lock, draw with
+it, and do both again; they ran once natively with this change on top of #20.
+
 ## Not done
 
 Cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
 render targets with other formats or with mips, linear or format-converting
-`StretchRect` on video surfaces, discard and no-overwrite locks, automatic mips
-and resolve. Nothing samples a texture.
+`StretchRect` on video surfaces, renaming on a discard lock, no-wait locks,
+automatic mips and resolve. A draw samples level 0 only
+(`d3d9-textured-draw-20261130.md`).

@@ -48,6 +48,7 @@ typedef struct osvgpu_d3d9_resource {
 #if OSVGPU_INTERNAL_D3D9_HAL
     BOOL opened; /* The runtime's surface: only the destination of a present. */
     BOOL depth_surface; /* D24S8, for SetDepthStencil only. */
+    BOOL dynamic; /* A lockable default-pool texture. */
 #endif
 #if OSVGPU_D3D9_RESIDENCY
     /* The block-linear copy a render target is drawn into beside a depth buffer. */
@@ -308,12 +309,14 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
 
 #if OSVGPU_INTERNAL_D3D9_HAL
 /* d3d9.dll asks for an offscreen plain surface with no flags, and for a
- * default-pool texture with Texture and NotLockable. */
+ * default-pool texture with Texture and NotLockable, or with Dynamic for one the
+ * application locks. */
 static BOOL plain_surface_flags(D3DDDI_RESOURCEFLAGS flags)
 {
     if (flags.Texture) {
         flags.Texture = 0;
         flags.NotLockable = 0;
+        flags.Dynamic = 0;
     }
     return !flags.Value;
 }
@@ -504,6 +507,9 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     resource->bytes_per_element = 4;
     resource->format = args->Format;
     resource->video = plain && !args->Flags.NotLockable;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    resource->dynamic = resource->video && args->Flags.Dynamic;
+#endif
     resource->wddm_format = desc.format;
     resource->levels = levels;
     for (UINT i = 1, offset = resource->slice_pitch; i < levels; ++i) {
@@ -514,6 +520,10 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
             .depth = 1, .bytes_per_element = 4, .format = args->Format,
             .wddm_format = desc.format,
         };
+#if OSVGPU_INTERNAL_D3D9_HAL
+        /* Every level of a dynamic texture can be locked. */
+        level->video = level->dynamic = resource->dynamic;
+#endif
         level->pitch = row_pitch(level->width);
         level->slice_pitch = level->pitch * level->height;
         offset += level->slice_pitch;
@@ -750,6 +760,10 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
         requested.NoOverwrite = 0;
         requested.MightDrawFromLocked = 0;
     }
+    /* Discard lets the driver give up the old contents. Keeping them, and
+     * waiting in the lock for the work that reads them, is allowed too. */
+    if (resource && resource->dynamic)
+        requested.Discard = 0;
 #endif
     if (resource == NULL || resource->locked || (requested.Value & ~supported.Value) ||
         (args->Flags.ReadOnly && args->Flags.WriteOnly) ||

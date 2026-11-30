@@ -53,6 +53,8 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
      * mode) d3d9.dll makes no driver surface for a windowed swap chain's front
      * buffer, and Present crashes locking it (notes/d3d9-windowed-present.md). */
     .Caps = 0x00000040,
+    /* Default-pool textures the application may lock, with D3DUSAGE_DYNAMIC. */
+    .Caps2 = D3DCAPS2_DYNAMICTEXTURES,
     .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
     /* StretchRect reads textures, and a draw samples one of them. */
     .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
