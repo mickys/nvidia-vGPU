@@ -412,7 +412,8 @@ BGRA8 it does not: creation stores their sRGB and typeless forms as UNORM of the
 same channel order (`osvgpu_rgba8_storage_format`), and the ring goes by that
 storage format. `test_umd_upload_ring` now checks the four formats, with their
 bytes unchanged and no lock, and that the ring refuses BGRX8, so that one still
-locks. Offline only.
+locks. Offline only. (Card #179 has since taken single-level BGRX8 through the
+ring: see the end.)
 
 Of what those cards listed, these still lock: arrays (mip chains without layers
 no longer do where the miniport copies into a level, card #147 above); every format
@@ -575,3 +576,32 @@ then reset to the base and shut off. No memory pressure was run.
 
 **Still open:** a resolve Blt into an opened surface (it needs the 4x qualification), and `OpenedWrite` lines for
 `Map`, mip generation, resolve, unordered access clears, draws, clears and Present destinations (none is added here).
+
+## Single-level BGRX8 uploads take the ring (card #179, one case, 2026-11-30)
+
+**Before.** An update of a `B8G8R8X8` texture (UNORM or sRGB) the GPU had been given took the lock, which waits for
+the context's queued work: the ring admits RGBA8 and BGRA8 storage only, and the miniport's 2D copy took BGRX8 as a
+Present source only. The creation rules make a single-level BGRX8 shader resource pitch-linear; a UNORM chain of two
+or more levels is block-linear.
+
+**Change** (miniport and user-mode driver; in default builds).
+
+- The miniport reports `OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY`. With it, `COPY_COLOR` from a pitch-linear
+  `B8G8R8A8_UNORM` surface may also write a pitch-linear BGRX8 texture without a layout flag that is neither a primary
+  nor a standard allocation. The two address ranges may not overlap, as for any two linear surfaces. The engine writes
+  the four bytes of each texel as they are, as the lock path's copy did; a sample of the texture reads the fourth byte
+  as one.
+- The driver, where the bit is reported (and the two-linear-surfaces copy), takes such a texture through the ring,
+  staged in a `B8G8R8A8_UNORM` surface. BGRX8 chains keep the lock: the miniport copies into no level of them. So
+  does a miniport without the bit.
+
+**Offline.** `test_umd_upload_ring`: both formats go through the ring with their bytes unchanged, no lock, from a
+BGRA8 surface; they keep the lock without either feature bit, for another subresource, with a block-linear flag, and as
+a three-level chain laid out as creation does. The miniport replay (`test-wddm-c6-callbacks`) accepts both formats
+with the same push words as a BGRA8 destination, and refuses an RGBA8, BGRX8 or block-linear source, a destination
+with a layout flag, a standard or primary one, an overlapping one, and BGRX8 as the source of a copy into BGRA8. The
+adapter record check expects the new bit. Seven changes to the two rules each fail one of the two tests.
+
+**Not shown.** Nothing ran on a GPU: that the 2D engine writes the BGRX8 texture's bytes unchanged from an
+`A8R8G8B8` source into the same layout rests on the copy being between two surfaces of the same engine format, and no
+guest has compared it with the lock path or WARP. How often applications update BGRX8 textures was not measured.

@@ -5309,7 +5309,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET;
         info->features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
-                           OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+                           OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
+                           OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -11050,6 +11051,29 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     return osvgpu_wddm_twod_surface(allocation, surface, FALSE);
 }
 
+/* A copy from a linear BGRA8 surface may also write a pitch-linear BGRX8
+ * texture (OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY). The engine writes the bytes as
+ * they are, as a write under a lock would; a sample reads the fourth byte as
+ * one. */
+static BOOLEAN osvgpu_wddm_bgrx_destination(
+    const osvgpu_wddm_allocation *allocation, osvgpu_twod_surface *surface)
+{
+    if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        !allocation->backing_mdl || !allocation->gpu_virtual_address ||
+        !allocation->desc.allocation_bytes ||
+        !osvgpu_bgrx8_format(allocation->desc.format) || allocation->desc.flags ||
+        allocation->is_standard || allocation->is_primary)
+        return FALSE;
+    surface->gpu_va = allocation->gpu_virtual_address;
+    surface->pitch = allocation->desc.pitch;
+    surface->width = allocation->desc.width;
+    surface->height = allocation->desc.height;
+    surface->rgba_order = 0; /* B8G8R8A8's */
+    surface->tiled = 0;
+    surface->backing_bytes = allocation->desc.allocation_bytes;
+    return TRUE;
+}
+
 /* One level of a block-linear RGBA8 or BGRA8 mip chain without array layers.
  * Its layout uses blocks of one GOB at every level, so a level is a tiled
  * surface of its own at the level's offset. */
@@ -11390,7 +11414,9 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
             command.size != sizeof(command) || command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR ||
             !osvgpu_wddm_copy_surface(source, &color_src) ||
-            !osvgpu_wddm_copy_surface(destination, &color_dst) ||
+            (!osvgpu_wddm_copy_surface(destination, &color_dst) &&
+             (color_src.tiled ||
+              !osvgpu_wddm_bgrx_destination(destination, &color_dst))) ||
             color_src.rgba_order != color_dst.rgba_order ||
             /* Never two tiled surfaces; two linear ones only on pages of
              * their own, each pitch times height long

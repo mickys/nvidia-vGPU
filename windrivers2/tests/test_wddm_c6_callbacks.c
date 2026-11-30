@@ -2108,6 +2108,65 @@ static void color_copy_primaries(void)
     printf("Colour copy offline: separate linear pairs and tiled/linear accepted; "
            "overlapping, same and tiled pairs refused\n");
 
+    /* A linear BGRX8 texture is written from a linear BGRA8 surface only, with
+     * the same words as a BGRA8 destination (card #179). */
+    surfaces[0].desc.flags = surfaces[1].desc.flags = 0;
+    surfaces[0].is_primary = surfaces[1].is_primary = FALSE;
+    surfaces[0].is_standard = surfaces[1].is_standard = FALSE;
+    surfaces[1].gpu_virtual_address = apart;
+    list[1].hDeviceSpecificAllocation = &surfaces[1];
+    static const ULONG no_alpha[] = {OSVGPU_DXGI_FORMAT_BGRX8_UNORM,
+                                     OSVGPU_DXGI_FORMAT_BGRX8_SRGB};
+    for (UINT i = 0; i < RTL_NUMBER_OF(no_alpha); ++i) {
+        surfaces[1].desc.format = no_alpha[i];
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0xa5, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+        const osvgpu_twod_surface source = {surfaces[0].gpu_virtual_address, 5120, 1280, 800,
+            0, 0, 4096000};
+        const osvgpu_twod_surface destination = {surfaces[1].gpu_virtual_address, 5120, 1280,
+            800, 0, 0, 4096000};
+        size_t words = 0;
+        CHECK(osvgpu_encode_twod_rect(&source, &destination, 3, 7, 1, 8, 33, 3, 0,
+            p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+        CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+            !memcmp(p->dma, p->expected, p->private.dma_bytes) && p->dma[words] == 0xa5a5a5a5);
+    }
+    surfaces[1].desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    for (UINT refusal = 0; refusal < 7; ++refusal) {
+        surfaces[0].desc.format = refusal == 0 ? OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM :
+            refusal == 1 ? OSVGPU_DXGI_FORMAT_BGRX8_UNORM :
+            OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        surfaces[0].desc.flags = refusal == 2 ? tiled : 0;
+        surfaces[1].desc.flags = refusal == 3 ? tiled : 0;
+        surfaces[1].is_standard = refusal == 4;
+        surfaces[1].is_primary = refusal == 5;
+        /* Overlapping the source by a page. */
+        surfaces[1].gpu_virtual_address = refusal == 6 ?
+            surfaces[0].gpu_virtual_address + 4096000 - 4096 : apart;
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0x6b, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    }
+    /* BGRX8 is not a source of a copy into BGRA8 either. */
+    surfaces[0].desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    surfaces[1].desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    surfaces[0].desc.flags = surfaces[1].desc.flags = 0;
+    surfaces[1].is_standard = surfaces[1].is_primary = FALSE;
+    surfaces[1].gpu_virtual_address = apart;
+    memset(p, 0, sizeof(*p));
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    surfaces[0].desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    surfaces[0].is_standard = surfaces[1].is_standard = TRUE;
+    memset(p, 0, sizeof(*p));
+    printf("BGRX8 copy offline: from linear BGRA8 only, into a linear texture only\n");
+
     /* The level copy: linear surface 0 into one level of the mip chain in
      * surface 1, 1280x800 with five levels (the last is 80x50). */
     struct osvgpu_mip_layout chain;
@@ -3660,6 +3719,7 @@ void mainCRTStartup(void)
                              (OSVGPU_INTERNAL_D3D9_HAL ?
                               OSVGPU_UMD_FEATURE3_COUNTED_DRAW : 0u) |
                              OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
+                             OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY |
                              (OSVGPU_TIMESTAMP_PACKET_ENABLED ?
                               OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET : 0u)));
     /* Both forms of the record, through the same query. The buffer is larger

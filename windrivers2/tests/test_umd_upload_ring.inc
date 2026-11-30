@@ -365,12 +365,68 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
                same_bytes[i].storage);
         discard_gpu_run(discard_submitted);
     }
-    /* BGRX8 is not one of them: its storage format stays BGRX, which the ring
-     * refuses, as the miniport's copy takes it as a Present source only. */
+    /* BGRX8 keeps BGRX storage (card #179). A pitch-linear one takes the ring
+     * where the miniport writes BGRX8 from a linear BGRA8 surface; its bytes
+     * go through a surface of that format. */
     BOOL named_level;
     assert(osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
-    texture.desc.format = osvgpu_rgba8_storage_format(DXGI_FORMAT_B8G8R8X8_UNORM);
+    static const DXGI_FORMAT without_alpha[] = {
+        DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB};
+    const UINT features3_before = device->adapter->adapter_info.features3;
+    const osvgpu_umd_resource_desc block_linear = texture.desc;
+    texture.desc.flags = 0;
+    texture.desc.pitch = 640 * 4;
+    texture.desc.allocation_bytes = 640 * 4 * 320;
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    for (UINT i = 0; i < ARRAYSIZE(without_alpha); ++i) {
+        texture.format = without_alpha[i];
+        texture.desc.format = osvgpu_rgba8_storage_format(without_alpha[i]);
+        assert(osvgpu_bgrx8_format(texture.desc.format));
+        device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY;
+        assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
+        device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY;
+        assert(osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level) &&
+               !named_level);
+        assert(!osvgpu_upload_eligible(device, &texture, 1, 1, 1, 8, 8, &named_level));
+        /* It still needs the copy between two linear surfaces. */
+        device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+        assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
+        device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+        upload_copy_count = 0;
+        const UINT first = 0x1100000u + (i << 16);
+        upload_fill(texels, 8, 8, first);
+        update(handle, target, 0, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == 1 && discard_locks == locks_before_formats);
+        upload_expect(&upload_copies[0], 602, 1, 1, 8, 8, first);
+        assert(upload_surface_format[upload_copies[0].source - 700] ==
+               OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+        discard_gpu_run(discard_submitted);
+    }
+    /* A BGRX8 mip chain is block-linear, and the miniport copies into no level
+     * of it, even with the level copy. */
+    texture.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    texture.desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    texture.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
+    /* The chain as creation lays it out, which the ring would name levels of
+     * for any other format. */
+    struct osvgpu_mip_layout bgrx_chain;
+    assert(!osvgpu_color_mip_layout_make(OSVGPU_DXGI_FORMAT_BGRX8_UNORM, 640, 320, 3,
+                                         &bgrx_chain));
+    texture.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (3u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    texture.desc.pitch = bgrx_chain.levels[0].row_bytes;
+    texture.desc.allocation_bytes = (bgrx_chain.bytes + 4095u) & ~4095u;
+    struct osvgpu_mip_layout seen;
+    assert(osvgpu_upload_chain_target(device, &texture, &seen) && seen.count == 3);
+    for (UINT level = 0; level < 3; ++level)
+        assert(!osvgpu_upload_eligible(device, &texture, level, 1, 1, 8, 8,
+                                       &named_level));
+    texture.desc = block_linear;
+    device->adapter->adapter_info.features3 = features3_before;
     texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
     texture.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
 

@@ -16,8 +16,10 @@
  * of any size (one larger than a surface is copied as several pieces of at
  * most one surface each, card #118): block-linear ones, and pitch-linear ones where
  * the miniport copies between two linear surfaces
- * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY). Everything else takes the runtime's
- * lock as before. */
+ * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY), and, where it also writes BGRX8 that
+ * way (OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY), single-level pitch-linear BGRX8
+ * textures, from a BGRA8 surface (card #179). Everything else takes the
+ * runtime's lock as before. */
 
 #define OSVGPU_UPLOAD_PITCH (OSVGPU_UPLOAD_WIDTH * 4u)
 #define OSVGPU_UPLOAD_BYTES (OSVGPU_UPLOAD_PITCH * OSVGPU_UPLOAD_HEIGHT)
@@ -116,20 +118,25 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
         /* A texture the GPU was never given is written directly. */
         dst->gpu_referenced && dst->usage == D3D10_DDI_USAGE_DEFAULT &&
         !dst->scanout_primary && !(dst->misc_flags & ~OSVGPU_LOCAL_MISC_FLAGS) &&
-        !(dst->bind_flags & D3D10_DDI_BIND_PRESENT) &&
-        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format) && width && height))
+        !(dst->bind_flags & D3D10_DDI_BIND_PRESENT) && width && height))
+        return FALSE;
+    const BOOL bgrx = osvgpu_bgrx8_format(dst->desc.format);
+    if (bgrx ? !(device->adapter && (device->adapter->adapter_info.features3 &
+                     OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY)) :
+               !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format))
         return FALSE;
     UINT level_width = dst->desc.width, level_height = dst->desc.height;
     struct osvgpu_mip_layout layout;
-    *chain = osvgpu_upload_chain_target(device, dst, &layout);
+    /* The miniport copies into no level of a BGRX8 chain. */
+    *chain = !bgrx && osvgpu_upload_chain_target(device, dst, &layout);
     if (*chain) {
         if (subresource >= layout.count) return FALSE;
         level_width = layout.levels[subresource].width;
         level_height = layout.levels[subresource].height;
     } else if (subresource ||
-        (dst->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
-                             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) &&
-         !osvgpu_upload_linear_target(device, dst))) {
+        (!osvgpu_upload_linear_target(device, dst) &&
+         (bgrx || dst->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                                      (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT))))) {
         return FALSE;
     }
     return x < level_width && width <= level_width - x &&
@@ -142,8 +149,11 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
     BOOL chain, UINT level, UINT x, UINT y, UINT width, UINT height, const BYTE *rows,
     SIZE_T row_pitch)
 {
+    /* BGRX8's bytes go through a BGRA8 surface. */
+    const UINT format = osvgpu_bgrx8_format(dst->desc.format) ?
+        OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM : dst->desc.format;
     osvgpu_umd_upload_ring *ring = &device->upload_rings[
-        dst->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM];
+        format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM];
     osvgpu_umd_upload_slot *slot = &ring->slot[ring->next];
     if (slot->waiting) {
         osvgpu_umd_backing backing = {.retired = slot->retired, .waiting = TRUE};
@@ -152,7 +162,7 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
         slot->waiting = FALSE;
     }
     if (!slot->surface &&
-        FAILED(osvgpu_upload_surface(device, dst->desc.format, &slot->surface)))
+        FAILED(osvgpu_upload_surface(device, format, &slot->surface)))
         return S_FALSE;
     for (UINT row = 0; row < height; ++row)
         memcpy((BYTE *)slot->surface->pixels + (SIZE_T)row * OSVGPU_UPLOAD_PITCH,
