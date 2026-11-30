@@ -2,7 +2,10 @@
 // test_d3d11_default_sampler.cpp through the Direct3D 10 runtime: a shader that
 // samples through an empty sampler slot must get Direct3D's default state.
 //
-// Usage: test_d3d10_default_sampler [--warp]
+// Usage: test_d3d10_default_sampler [--empty-slot] [--warp]
+// --empty-slot draws with nothing bound to the sampled Texture2D slot, once
+// sampling and once asking for its size, and prints what each drew; it judges
+// nothing. Run it on the vGPU and with --warp and compare the lines.
 // Exit 0: all pixels as expected. Exit 1: wrong pixels. Exit 2: setup failure.
 #include <windows.h>
 #include <d3d10.h>
@@ -27,6 +30,12 @@ Vertex vs(float2 p : POSITION, float2 uv : TEXCOORD0)
     return v;
 }
 float4 ps(Vertex v) : SV_Target { return image.Sample(state, v.uv); }
+float4 ps_size(Vertex v) : SV_Target
+{
+    uint w, h, m;
+    image.GetDimensions(0, w, h, m);
+    return float4(0, w / 255.0, h / 255.0, m / 255.0);
+}
 )";
 
 static const UINT EXTENT = 64, TEXELS = 4, MIP_EXTENT = 64, MIP_LEVELS = 7;
@@ -137,8 +146,10 @@ static void expect(bool condition, const char *what)
 
 int main(int argc, char **argv)
 {
-    const bool warp = argc == 2 && !std::strcmp(argv[1], "--warp");
-    if (argc != 1 && !warp) return 2;
+    const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slot");
+    const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
+        (empties && argc == 3 && !std::strcmp(argv[2], "--warp"));
+    if (argc != 1 && !warp && !(empties && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     IDXGIFactory *factory = nullptr;
@@ -209,6 +220,35 @@ int main(int argc, char **argv)
     ID3D10SamplerState *point_wrap =
         sampler(D3D10_FILTER_MIN_MAG_MIP_POINT, D3D10_TEXTURE_ADDRESS_WRAP);
     ID3D10ShaderResourceView *colors = texture(TEXELS, 1, false);
+
+    if (empties) {
+        ID3DBlob *size_code = nullptr;
+        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps_size",
+            "ps_4_0", 0, 0, &size_code, nullptr), "CompileSizePS");
+        ID3D10PixelShader *size;
+        check(device->CreatePixelShader(size_code->GetBufferPointer(),
+            size_code->GetBufferSize(), &size), "CreateSizePixelShader");
+        const struct { const char *name; ID3D10PixelShader *ps; } reads[] = {
+            {"Texture2D sample", ps}, {"Texture2D size", size}};
+        for (const auto &r : reads) {
+            device->PSSetShader(r.ps);
+            const auto with = draw(canvas, vertices, colors, explicit_default, EXTENT, 0.0f, 1.0f);
+            const auto empty = draw(canvas, vertices, nullptr, explicit_default, EXTENT, 0.0f, 1.0f);
+            for (const auto *p : {&with, &empty}) {
+                UINT cleared = 0, nonzero = 0;
+                for (UINT value : *p) { cleared += value == 0xffff00ffu; nonzero += value != 0; }
+                if (cleared == p->size())
+                    std::printf("case D3D10 %s [%s]: draw dropped\n", r.name,
+                        p == &with ? "bound" : "empty");
+                else
+                    std::printf("case D3D10 %s [%s]: drawn picture=%016llx nonzero=%u first=%08x\n",
+                        r.name, p == &with ? "bound" : "empty", hash(*p), nonzero, (*p)[0]);
+            }
+        }
+        std::printf("case D3D10 device removed reason: 0x%08lx\n",
+            static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+        return 0;
+    }
 
     // Magnified, with coordinates well outside 0..1 on every side. The first
     // draw is made before this device has ever set a sampler.

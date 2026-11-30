@@ -7,7 +7,13 @@
 // Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp] |
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
 //                                    --border [--warp] | --border-compare |
-//                                    --empty-slots [--warp]]
+//                                    --empty-slots [--warp] | --empty-rest [--warp]]
+// --empty-rest covers what --empty-slots leaves out: empty raw and structured
+// buffer slots, multisampled textures, the vertex and compute stages, and a null
+// slot under a custom BORDER colour. Each case runs on its own device, once with a
+// view bound (a control, where one can be made) and once with the slot empty, and
+// prints one line: what was drawn or computed, or why nothing was. It judges
+// nothing: run it on the vGPU and with --warp and compare the lines.
 // --empty-slots draws with nothing bound to t0 declared as each shape, once reading
 // it and once asking for its size, each case on its own device (a shader the vGPU
 // cannot compile removes the device): every pixel of every drawn case must read
@@ -289,9 +295,9 @@ struct BorderPicture {
 };
 
 // A new device with the quad's vertex shader, layout and a 64x64 target.
-static void open_scene(IDXGIAdapter *adapter, bool warp, Canvas &canvas, ID3D11Buffer *&vertices)
+static void open_scene(IDXGIAdapter *adapter, bool warp, Canvas &canvas, ID3D11Buffer *&vertices,
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0)
 {
-    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
     D3D_FEATURE_LEVEL selected;
     check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
         0, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context), "D3D11CreateDevice");
@@ -486,6 +492,312 @@ static int empty_slots(IDXGIAdapter *adapter, bool warp)
     return failures ? 1 : 0;
 }
 
+// What --empty-slots leaves out. A case's shaders share one source, chosen by CASE.
+static const char rest_shader[] = R"(
+SamplerState state : register(s0);
+struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+struct Colored { float4 position : SV_Position; float4 color : COLOR0; };
+float4 flag(bool set) { return float4(set ? 1 : 0, 0, 0, 0); }
+#if CASE == 0
+ByteAddressBuffer image : register(t0);
+float4 read(Vertex v) : SV_Target { return flag(any(image.Load4(int(v.uv.x * 4) * 16) != 0)); }
+#elif CASE == 1
+StructuredBuffer<float4> image : register(t0);
+float4 read(Vertex v) : SV_Target { return flag(any(image[int(v.uv.x * 4)] != 0)); }
+#elif CASE == 2
+Texture2DMS<float4, 4> image : register(t0);
+float4 read(Vertex v) : SV_Target { return flag(any(image.Load(int2(1, 1), 0) != 0)); }
+#elif CASE == 3
+Texture2DMS<float4> image : register(t0);
+float4 read(Vertex v) : SV_Target { return flag(any(image.Load(int2(1, 1), 0) != 0)); }
+float4 size(Vertex v) : SV_Target
+{
+    uint w, h, s;
+    image.GetDimensions(w, h, s);
+    return float4(0, w / 255.0, h / 255.0, s / 255.0);
+}
+#elif CASE == 4
+Texture2D image : register(t0);
+float4 read(Vertex v) : SV_Target { return image.Sample(state, v.uv); }
+#elif CASE == 5
+Texture2D image : register(t0);
+Colored vsread(float2 p : POSITION, float2 uv : TEXCOORD0)
+{
+    Colored o;
+    o.position = float4(p, 0, 1);
+    uint w, h, m;
+    image.GetDimensions(0, w, h, m);
+    o.color = float4(any(image.Load(int3(1, 1, 0)) != 0) ? 1 : 0, w / 255.0, h / 255.0, m / 255.0);
+    return o;
+}
+float4 read(Colored o) : SV_Target { return o.color; }
+#elif CASE == 6
+Buffer<float4> image : register(t0);
+Colored vsread(float2 p : POSITION, float2 uv : TEXCOORD0)
+{
+    Colored o;
+    o.position = float4(p, 0, 1);
+    o.color = flag(any(image.Load(1) != 0));
+    return o;
+}
+float4 read(Colored o) : SV_Target { return o.color; }
+#elif CASE == 7
+Texture2D image : register(t0);
+RWStructuredBuffer<uint> result : register(u0);
+[numthreads(1, 1, 1)] void cs(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h, m;
+    image.GetDimensions(0, w, h, m);
+    result[0] = any(image.Load(int3(1, 1, 0)) != 0) ? 1 : 0;
+    result[1] = any(image.SampleLevel(state, float2(0.5, 0.5), 0) != 0) ? 1 : 0;
+    result[2] = w * 65536 + h;
+    result[3] = 0x600d0000 + m;
+}
+#else
+Buffer<float4> values : register(t0);
+ByteAddressBuffer raw : register(t1);
+StructuredBuffer<float4> records : register(t2);
+RWStructuredBuffer<uint> result : register(u0);
+[numthreads(1, 1, 1)] void cs(uint3 id : SV_DispatchThreadID)
+{
+    result[0] = any(values.Load(1) != 0) ? 1 : 0;
+    result[1] = any(raw.Load4(16) != 0) ? 1 : 0;
+    result[2] = any(records[1] != 0) ? 1 : 0;
+    result[3] = 0x600d0000;
+}
+#endif
+)";
+
+enum RestView { VIEW_TEXTURE, VIEW_TYPED_BUFFER, VIEW_RAW_BUFFER, VIEW_STRUCTURED_BUFFER, VIEW_NONE };
+
+// A bound view of nonzero data, for the control. Null with the failing HRESULT
+// when the adapter does not make it.
+static ID3D11ShaderResourceView *rest_view(RestView kind, HRESULT *refused)
+{
+    *refused = S_OK;
+    if (kind == VIEW_TEXTURE)
+        return texture(TEXELS, 1, false);
+    const float ones[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    D3D11_BUFFER_DESC desc = {sizeof(ones), D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0, 0};
+    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+    if (kind == VIEW_RAW_BUFFER) {
+        desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+        view_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        view_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        view_desc.BufferEx.NumElements = 16;
+        view_desc.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+    } else {
+        if (kind == VIEW_STRUCTURED_BUFFER) {
+            desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            desc.StructureByteStride = 16;
+        }
+        view_desc.Format = kind == VIEW_STRUCTURED_BUFFER ? DXGI_FORMAT_UNKNOWN :
+            DXGI_FORMAT_R32G32B32A32_FLOAT;
+        view_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        view_desc.Buffer.NumElements = 4;
+    }
+    const D3D11_SUBRESOURCE_DATA initial = {ones, 0, 0};
+    ID3D11Buffer *buffer = nullptr;
+    *refused = device->CreateBuffer(&desc, &initial, &buffer);
+    if (FAILED(*refused)) return nullptr;
+    ID3D11ShaderResourceView *view = nullptr;
+    *refused = device->CreateShaderResourceView(buffer, &view_desc, &view);
+    buffer->Release();
+    return view;
+}
+
+struct RestCase {
+    const char *name;
+    int number;
+    const char *entry, *profile;
+    D3D_FEATURE_LEVEL level;
+    RestView view;
+    int sampling; // 0 linear clamp, 1 point custom border, 2 linear custom border
+};
+
+static const RestCase rest_cases[] = {
+    {"raw buffer, pixel", 0, "read", "ps_5_0", D3D_FEATURE_LEVEL_11_0, VIEW_RAW_BUFFER, 0},
+    {"structured buffer, pixel", 1, "read", "ps_5_0", D3D_FEATURE_LEVEL_11_0, VIEW_STRUCTURED_BUFFER, 0},
+    {"Texture2DMS<4> load, ps_4_0", 2, "read", "ps_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_NONE, 0},
+    {"Texture2DMS<4> load, ps_4_1", 2, "read", "ps_4_1", D3D_FEATURE_LEVEL_10_1, VIEW_NONE, 0},
+    {"Texture2DMS load, ps_5_0", 3, "read", "ps_5_0", D3D_FEATURE_LEVEL_11_0, VIEW_NONE, 0},
+    {"Texture2DMS size, ps_5_0", 3, "size", "ps_5_0", D3D_FEATURE_LEVEL_11_0, VIEW_NONE, 0},
+    {"custom border, point", 4, "read", "ps_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_TEXTURE, 1},
+    {"custom border, linear", 4, "read", "ps_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_TEXTURE, 2},
+    {"vertex Texture2D load and size", 5, "read", "ps_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_TEXTURE, 0},
+    {"vertex Buffer load", 6, "read", "ps_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_TYPED_BUFFER, 0},
+    {"compute Texture2D", 7, "cs", "cs_5_0", D3D_FEATURE_LEVEL_11_0, VIEW_TEXTURE, 0},
+    {"compute Buffer, raw, structured", 8, "cs", "cs_5_0", D3D_FEATURE_LEVEL_11_0, VIEW_NONE, 0},
+    // The same through shader model 4, which Direct3D allows on a feature level
+    // 10 device that reports raw and structured buffers there.
+    {"raw buffer, pixel, ps_4_0", 0, "read", "ps_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_RAW_BUFFER, 0},
+    {"structured buffer, pixel, ps_4_0", 1, "read", "ps_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_STRUCTURED_BUFFER, 0},
+    {"compute Texture2D, cs_4_0", 7, "cs", "cs_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_TEXTURE, 0},
+    {"compute Buffer, raw, structured, cs_4_0", 8, "cs", "cs_4_0", D3D_FEATURE_LEVEL_10_0, VIEW_NONE, 0},
+};
+
+static HRESULT rest_compile(const RestCase &c, const char *entry, const char *profile, ID3DBlob **code)
+{
+    const char digit[2] = {static_cast<char>('0' + c.number), 0};
+    const D3D_SHADER_MACRO macros[] = {{"CASE", digit}, {nullptr, nullptr}};
+    ID3DBlob *errors = nullptr;
+    const HRESULT hr = D3DCompile(rest_shader, sizeof(rest_shader) - 1, nullptr, macros, nullptr,
+        entry, profile, 0, 0, code, &errors);
+    if (errors) {
+        if (FAILED(hr))
+            std::printf("  compiler: %.200s\n", static_cast<const char *>(errors->GetBufferPointer()));
+        errors->Release();
+    }
+    return hr;
+}
+
+static void rest_line(const RestCase &c, bool bound, const char *what, unsigned long detail)
+{
+    std::printf("case %s [%s]: %s 0x%08lx\n", c.name, bound ? "bound" : "empty", what, detail);
+}
+
+// One case on a new device, with the control's view bound or the slot empty.
+static void rest_run(IDXGIAdapter *adapter, bool warp, const RestCase &c, bool bound)
+{
+    ID3D11Device *probe = nullptr;
+    D3D_FEATURE_LEVEL selected;
+    HRESULT hr = D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr, 0, &c.level, 1, D3D11_SDK_VERSION, &probe, &selected, nullptr);
+    if (FAILED(hr)) {
+        rest_line(c, bound, "no device at the feature level", hr);
+        return;
+    }
+    probe->Release();
+    Canvas canvas;
+    ID3D11Buffer *vertices;
+    open_scene(adapter, warp, canvas, vertices, c.level);
+    const bool compute = c.profile[0] == 'c';
+    const bool vertex = c.number == 5 || c.number == 6;
+    ID3DBlob *code = nullptr, *vs_code = nullptr;
+    ID3D11PixelShader *pixel = nullptr;
+    ID3D11VertexShader *reader = nullptr;
+    ID3D11ComputeShader *kernel = nullptr;
+    hr = rest_compile(c, c.entry, c.profile, &code);
+    if (SUCCEEDED(hr) && vertex)
+        hr = rest_compile(c, "vsread", "vs_4_0", &vs_code);
+    if (FAILED(hr)) {
+        rest_line(c, bound, "HLSL not compiled", hr);
+    } else {
+        if (compute)
+            hr = device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
+                nullptr, &kernel);
+        else
+            hr = device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
+                nullptr, &pixel);
+        if (SUCCEEDED(hr) && vertex)
+            hr = device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(),
+                nullptr, &reader);
+        HRESULT refused = S_OK;
+        ID3D11ShaderResourceView *view = bound && SUCCEEDED(hr) ? rest_view(c.view, &refused) : nullptr;
+        if (FAILED(hr)) {
+            rest_line(c, bound, "shader rejected", hr);
+        } else if (FAILED(refused)) {
+            rest_line(c, bound, "control view not made", refused);
+        } else {
+            static const float custom[4] = {1, 0.25f, 0, 0.5f};
+            ID3D11SamplerState *sampling = c.sampling ?
+                sampler(c.sampling == 2 ? D3D11_FILTER_MIN_MAG_MIP_LINEAR :
+                    D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_BORDER, custom) :
+                sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP);
+            if (compute) {
+                D3D11_BUFFER_DESC desc = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                    D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+                const UINT sentinel[4] = {0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef};
+                const D3D11_SUBRESOURCE_DATA initial = {sentinel, 0, 0};
+                ID3D11Buffer *output = nullptr, *copy = nullptr;
+                ID3D11UnorderedAccessView *uav = nullptr;
+                hr = device->CreateBuffer(&desc, &initial, &output);
+                if (SUCCEEDED(hr)) hr = device->CreateUnorderedAccessView(output, nullptr, &uav);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (SUCCEEDED(hr)) hr = device->CreateBuffer(&desc, nullptr, &copy);
+                if (FAILED(hr)) {
+                    rest_line(c, bound, "compute output not made", hr);
+                } else {
+                    context->CSSetShader(kernel, nullptr, 0);
+                    context->CSSetShaderResources(0, 1, &view);
+                    context->CSSetSamplers(0, 1, &sampling);
+                    context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+                    context->Dispatch(1, 1, 1);
+                    context->CopyResource(copy, output);
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+                    hr = context->Map(copy, 0, D3D11_MAP_READ, 0, &mapped);
+                    if (FAILED(hr)) {
+                        rest_line(c, bound, "compute result not mapped", hr);
+                    } else {
+                        const UINT *v = static_cast<const UINT *>(mapped.pData);
+                        std::printf("case %s [%s]: computed %08x %08x %08x %08x\n", c.name,
+                            bound ? "bound" : "empty", v[0], v[1], v[2], v[3]);
+                        context->Unmap(copy, 0);
+                    }
+                }
+                if (uav) uav->Release();
+                if (output) output->Release();
+                if (copy) copy->Release();
+            } else {
+                context->PSSetShader(pixel, nullptr, 0);
+                if (vertex) {
+                    context->VSSetShader(reader, nullptr, 0);
+                    context->VSSetShaderResources(0, 1, &view);
+                }
+                const float low = c.sampling ? -0.5f : 0.0f, high = c.sampling ? 1.5f : 1.0f;
+                const auto pixels = draw(canvas, vertices, vertex ? nullptr : view, sampling,
+                    EXTENT, low, high);
+                UINT cleared = 0, nonzero = 0;
+                for (UINT value : pixels) { cleared += value == 0xffff00ffu; nonzero += value != 0; }
+                if (cleared == pixels.size())
+                    std::printf("case %s [%s]: draw dropped\n", c.name, bound ? "bound" : "empty");
+                else
+                    std::printf("case %s [%s]: drawn picture=%016llx nonzero=%u first=%08x\n",
+                        c.name, bound ? "bound" : "empty", hash(pixels), nonzero, pixels[0]);
+            }
+            sampling->Release();
+        }
+        if (view) view->Release();
+    }
+    if (device->GetDeviceRemovedReason() != S_OK)
+        rest_line(c, bound, "device removed", device->GetDeviceRemovedReason());
+    if (pixel) pixel->Release();
+    if (reader) reader->Release();
+    if (kernel) kernel->Release();
+    if (code) code->Release();
+    if (vs_code) vs_code->Release();
+    context->ClearState();
+    context->Release();
+    device->Release();
+}
+
+static int empty_rest(IDXGIAdapter *adapter, bool warp)
+{
+    const D3D_FEATURE_LEVEL ten = D3D_FEATURE_LEVEL_10_0;
+    D3D_FEATURE_LEVEL selected;
+    ID3D11Device *probe = nullptr;
+    if (SUCCEEDED(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP :
+            D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &ten, 1, D3D11_SDK_VERSION, &probe, &selected,
+            nullptr))) {
+        D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS options = {};
+        const HRESULT hr = probe->CheckFeatureSupport(D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,
+            &options, sizeof(options));
+        std::printf("feature level 10_0: ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x=%d "
+            "(0x%08lx)\n", options.ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x,
+            static_cast<unsigned long>(hr));
+        probe->Release();
+    }
+    for (const RestCase &c : rest_cases) {
+        if (c.view != VIEW_NONE) rest_run(adapter, warp, c, true);
+        rest_run(adapter, warp, c, false);
+    }
+    puts("empty rest: done");
+    return 0;
+}
+
 static int compare_borders(IDXGIAdapter *adapter)
 {
     const auto vgpu = border_pictures(adapter, false);
@@ -566,7 +878,8 @@ int main(int argc, char **argv)
     const bool bordered = argc >= 2 && !std::strcmp(argv[1], "--border");
     const bool compared = argc == 2 && !std::strcmp(argv[1], "--border-compare");
     const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
-    const bool with_mode = mirrored || unbound || unbound_buffer || bordered || empties;
+    const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
+    const bool with_mode = mirrored || unbound || unbound_buffer || bordered || empties || rest;
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
@@ -589,6 +902,7 @@ int main(int argc, char **argv)
     }
     if (compared) return compare_borders(adapter);
     if (empties) return empty_slots(adapter, warp);
+    if (rest) return empty_rest(adapter, warp);
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
     D3D_FEATURE_LEVEL selected;
     check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,

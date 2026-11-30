@@ -207,9 +207,37 @@ On 6106 a `Texture2D.GetDimensions` read 4x4, one level, with a view bound and 0
 default, `--unbound-texture` and `--unbound-buffer` modes passed on 6106; `--border` passed, and `--border-compare`
 gave 34 matches and the 2 sRGB linear differences that card #149 recorded. No bugcheck, adapter code 0, no host Xid.
 
-The last two rows are not about empty slots and are on card #171. **Not run:** raw and structured buffer slots (not
-tried), multisampled slots (the probe's `ps_4_1` shader was rejected
-by WARP too), empty vertex-shader slots on the GPU (offline only), compute, the Direct3D 10 runtime path, and a null
-slot sampled with a custom border colour.
+The last two rows are not about empty slots and are on card #171. The cases this run left out (raw and structured
+buffers, multisampled slots, the vertex and compute stages, the Direct3D 10 runtime, a custom border colour) are in
+the next table.
+
+**The remaining cases (card #177).** `test_d3d11_default_sampler --empty-rest` runs each on its own device with the
+slot empty and, where the case has one, first with a view of non-zero data bound (the control), and prints one line
+for each; the multisampled cases and the compute-buffers case have no control. `test_d3d10_default_sampler
+--empty-slot` draws a bound and an empty picture through `D3D10CreateDevice`. Signed trial 2026.11.30.6402
+(`main` at `6ad97a38`, default switches), slot c04, vGPU as only display, WARP in the same session.
+
+| Case, empty slot | vGPU | WARP |
+| --- | --- | --- |
+| `Texture2D` load and size, vertex shader | zero, same picture as WARP | zero |
+| typed `Buffer` load, vertex shader | zero, same picture | zero |
+| `Texture2D` sample, null slot, custom `BORDER` (1, 0.25, 0, 0.5), point and linear, outside 0..1 | zero, same picture | zero |
+| Direct3D 10 runtime: `Texture2D` sample and size | zero, same pictures | zero |
+| `Texture2DMS<float4,4>` load, `ps_4_0` (10_0) and `ps_4_1` (10_1) | **shader refused, device removed** `0x887a0005` (card #188) | zero |
+| `Texture2DMS`, `ps_5_0` | not run: no feature level 11_0 device | zero |
+| raw and structured buffer, `ps_5_0` | not run: no 11_0 device | zero |
+| raw and structured buffer, `ps_4_0` | not run: shader refused at creation, `0x80070057` (the adapter reports no SM4 raw/structured support) | zero |
+| compute `Texture2D` and buffers, `cs_5_0` and `cs_4_0` | not run: `cs_5_0` has no 11_0 device; both `cs_4_0` shaders refused at creation, `0x80070057` | zero |
+
+A shader is created before the test makes the control's view. So for a refused shader no view was made and nothing was
+drawn or dispatched: its `[bound]` and `[empty]` lines repeat the same create call on new devices, and no control ran
+for those cases. Every control that ran read its data; on the vGPU those were the custom border and the two
+vertex-stage cases. The vertex-stage controls drew the same pictures as WARP. The custom border's bound pictures differ
+from WARP's, point and linear (different hashes). Only their first pixel was printed: red, green and blue are equal
+(`ff`, `40`, `00`) and **alpha** is `0x7f` on the vGPU against `0x80` on WARP, for the border's alpha of 0.5. The
+other pixels of those pictures were not compared in this run (card #149 measured RGBA8 border colours within one level
+on another trial, 2026.11.30.6205). The Direct3D 10 bound sample's picture also differs from WARP's somewhere (same
+first pixel; the pictures were not kept). The compute and raw/structured gaps are card #189. The existing
+`--empty-slots` mode passed again (6 drawn, 7 not drawn). No bugcheck, display reset, application error or host Xid.
 
 Other applications, games and browsers were not traced.
