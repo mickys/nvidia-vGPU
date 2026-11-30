@@ -141,29 +141,14 @@ static VOID osvgpu_wddm_post_black(const osvgpu_wddm_post_display *post)
     KeMemoryBarrier();
 }
 
-/* Two 8-bit-per-channel BGRX pixels, weight 0..256 towards the second. */
-static __forceinline ULONG osvgpu_wddm_post_mix(ULONG first, ULONG second,
-                                                ULONG weight)
-{
-    const ULONG outer = ((first & 0x00ff00ffu) * (256u - weight) +
-                         (second & 0x00ff00ffu) * weight) >> 8;
-    const ULONG green = ((first & 0x0000ff00u) * (256u - weight) +
-                         (second & 0x0000ff00u) * weight) >> 8;
-    return (outer & 0x00ff00ffu) | (green & 0x0000ff00u);
-}
-
-/* The source position, 16.16, of an output pixel's centre. */
-static __forceinline ULONG osvgpu_wddm_post_position(ULONG output,
-                                                     ULONG step, ULONG source)
-{
-    LONG64 position = (LONG64)step * output + step / 2u - 0x8000;
-    const LONG64 last = (LONG64)(source - 1u) << 16;
-    if (position < 0)
-        position = 0;
-    if (position > last)
-        position = last;
-    return (ULONG)position;
-}
+/* osvgpu_wddm_stretch.c, built with optimisation. */
+unsigned int osvgpu_wddm_stretch_position(unsigned int output,
+    unsigned int step, unsigned int source);
+void osvgpu_wddm_stretch_row(unsigned int *line, const unsigned int *top,
+    const unsigned int *bottom, unsigned int out_width, unsigned int width,
+    unsigned int step_x, unsigned int weight_y);
+int osvgpu_wddm_rows_differ(const unsigned int *first,
+    const unsigned int *second, unsigned int count);
 
 /* One source row into cached memory. A primary's pages are not cached for the
  * processor: natively, a copy that loaded them one pixel at a time took over
@@ -206,13 +191,11 @@ static __forceinline BOOLEAN osvgpu_wddm_post_put_row(
     BOOLEAN compare)
 {
     PUCHAR target = post->view + (SIZE_T)row * post->info.Pitch;
-    ULONG differs = 0, column;
-    if (compare)
-        for (column = 0; column < post->info.Width; ++column)
-            differs |= (((const ULONG *)target)[column] ^ pixels[column]) &
-                0x00ffffffu;
+    const BOOLEAN differs = compare &&
+        osvgpu_wddm_rows_differ((const unsigned int *)target,
+            (const unsigned int *)pixels, post->info.Width);
     RtlCopyMemory(target, pixels, (SIZE_T)post->info.Width * 4u);
-    return differs != 0;
+    return differs;
 }
 
 /* A 32-bit BGRX picture, stretched over the whole framebuffer: a pointer
@@ -246,7 +229,7 @@ static BOOLEAN osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
     const ULONG step_x = (ULONG)(((ULONGLONG)width << 16) / out_width);
     const ULONG step_y = (ULONG)(((ULONGLONG)height << 16) / out_height);
     for (row = 0; row < out_height; ++row) {
-        const ULONG y = osvgpu_wddm_post_position(row, step_y, height);
+        const ULONG y = osvgpu_wddm_stretch_position(row, step_y, height);
         const ULONG weight_y = (y >> 8) & 0xffu;
         const ULONG wanted[2] = {y >> 16,
             (y >> 16) + 1u < height ? (y >> 16) + 1u : y >> 16};
@@ -260,18 +243,10 @@ static BOOLEAN osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
                 held[slot] = wanted[column];
             }
         }
-        const ULONG *top = rows[wanted[0] & 1u];
-        const ULONG *bottom = rows[wanted[1] & 1u];
-        for (column = 0; column < out_width; ++column) {
-            const ULONG x = osvgpu_wddm_post_position(column, step_x, width);
-            const ULONG left = x >> 16;
-            const ULONG right = left + 1u < width ? left + 1u : left;
-            const ULONG weight_x = (x >> 8) & 0xffu;
-            post->line[column] = osvgpu_wddm_post_mix(
-                osvgpu_wddm_post_mix(top[left], top[right], weight_x),
-                osvgpu_wddm_post_mix(bottom[left], bottom[right], weight_x),
-                weight_y);
-        }
+        osvgpu_wddm_stretch_row((unsigned int *)post->line,
+            (const unsigned int *)rows[wanted[0] & 1u],
+            (const unsigned int *)rows[wanted[1] & 1u],
+            out_width, width, step_x, weight_y);
         altered |= osvgpu_wddm_post_put_row(post, row, post->line, compare);
     }
     KeMemoryBarrier();

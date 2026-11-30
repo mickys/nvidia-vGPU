@@ -7,6 +7,7 @@
 #define ExAcquireFastMutex(mutex) ((void)(mutex))
 #define ExReleaseFastMutex(mutex) ((void)(mutex))
 #include "../src/kmd/osvgpu_wddm_post.inc"
+#include "../src/kmd/osvgpu_wddm_stretch.c"
 #include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"

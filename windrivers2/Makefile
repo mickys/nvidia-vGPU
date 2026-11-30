@@ -45,6 +45,9 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
 	CC="$(CC)" python3 tests/test_wddm_resource_handles.py
 	CC="$(CC)" python3 tests/test_wddm_rpc_failure.py
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
+	  -fno-sanitize-recover=undefined tests/test_wddm_stretch.c -o $(BUILD)/test_wddm_stretch
+	$(BUILD)/test_wddm_stretch
 	CC="$(CC)" python3 tests/test_sampler_lod.py
 	python3 tests/test_firefox_gpu_activity.py
 	python3 tests/test_wddm_release.py
@@ -413,7 +416,7 @@ $(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c src/
 	mkdir -p $(BUILD)
 	python3 tests/extract_stop_callbacks.py src/kmd/wddm.c > $@
 
-$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c src/osvgpu_rgba8_4x_resolve.h src/kmd/osvgpu_wddm_post.inc src/kmd/osvgpu_wddm_ramfb.inc $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h
+$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c src/kmd/osvgpu_wddm_stretch.c src/osvgpu_rgba8_4x_resolve.h src/kmd/osvgpu_wddm_post.inc src/kmd/osvgpu_wddm_ramfb.inc $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -Werror=incompatible-function-pointer-types -c -o $(BUILD)/test_wddm_stop.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_stop.obj $(WIN_KERNEL32_IMPORT) \
@@ -423,7 +426,7 @@ $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/osvgpu_wddm_post.inc $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/osvgpu_wddm_stretch.c src/kmd/osvgpu_wddm_post.inc $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
@@ -492,12 +495,12 @@ $(BUILD)/wgl-version.rc: src/kmd/osvgpu-wgl.inf tools/gen_windows_version.py
 $(BUILD)/%-version.obj: $(BUILD)/%-version.rc
 	$(WINRC) -O coff -i $< -o $@
 
-$(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj Makefile
+$(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/stretch-wddm.obj $(BUILD)/kmd-version.obj Makefile
 	test -n "$(SDK_SHARED)" -a -n "$(WDK_SHARED)" -a -n "$(WDK_KM)" -a -n "$(WDK_KM_LIB)"
 	test -f "$(WDK_KM_LIB)/displib.lib" -a -f "$(WDK_KM_LIB)/ntoskrnl.lib" -a -f "$(WDK_KM_LIB)/hal.lib" -a -f "$(WDK_KM_LIB)/BufferOverflowK.lib"
 	$(LLD_LINK) /dll /driver /entry:DriverEntry /subsystem:native /nodefaultlib /out:$(BUILD)/osvgpu-wddm.sys $(WDDM_DEBUG_LINK) \
 	  /section:.retplne,R \
-	  $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj \
+	  $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/stretch-wddm.obj $(BUILD)/kmd-version.obj \
 	  "$(WDK_KM_LIB)/displib.lib" "$(WDK_KM_LIB)/ntoskrnl.lib" \
 	  "$(WDK_KM_LIB)/hal.lib" "$(WDK_KM_LIB)/BufferOverflowK.lib"
 
@@ -515,6 +518,12 @@ $(BUILD)/wddm.obj: include/osvgpu/rpc_poll.h
 
 $(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
+
+# The framebuffer copy's per-pixel loops, the one part of the miniport built with
+# optimisation (card #161).
+$(BUILD)/stretch-wddm.obj: src/kmd/osvgpu_wddm_stretch.c Makefile
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -O2 -c -o $@ $<
 
 $(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<

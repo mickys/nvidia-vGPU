@@ -563,3 +563,50 @@ and fill Presents and of flips; where the tearing arises, and whether it was the
 before #120; and the coordinator's suggestion on this card (read the primary on
 the next look after a write that is not a qualifying Present), which is a
 miniport change and was not made or measured here.
+
+## Stretched copies: the per-pixel loops are now built with optimisation (card #161, first piece, 2026-11-30)
+
+**Cause of most of the cost.** The miniport is compiled with `-g` and no `-O`, so the bilinear loop ran unoptimised.
+Every offline replay builds the same source with `-O2`, so none of them could show it.
+
+**Change.** The stretched row, the position of an output row or column, and the idle looks' changed-pixel comparison
+moved to `src/kmd/osvgpu_wddm_stretch.c`, which the Makefile builds with `-O2`. The arithmetic is the same. The rest
+of the miniport is built as before.
+
+**Offline.** `tests/test_wddm_stretch.c` (in `make test`, with AddressSanitizer) compares rows of many sizes with a
+per-channel reference. On the build host, not a guest, the old copy function built without optimisation took about
+19 ms for 1024x768 or 1920x1080 into 1280x800; with the new file it took about 6 ms, and the whole output pictures had
+the same checksums as the old code's.
+
+**Native.** `c01`, base `b0004`, trial 2026.11.30.6114 from `cbf09187` plus this change, default switches, one boot,
+each mode once, with #128's counter script and animation window. The "before" figures are #128's (trials from
+`490ab80c`; `osvgpu_wddm_post.inc` and `osvgpu_wddm_ramfb.inc` did not change in between, the rest of the driver did).
+
+| Animating | One copy, before → now | Copies a second | Share of one vCPU | Presents a second |
+| --- | --- | --- | --- | --- |
+| 1024x768 | 29.6 → **11.0 ms** | 15.6 → 20.8 | 46 → 23 % | 28.3 → 28.3 |
+| 1920x1080 | 27.0 → **10.9 ms** | 16.0 → 16.7 | 43 → 18 % | 28.3 → 21.8 |
+| 1280x800 (not stretched) | 0.68 → 0.81 ms | 28.1 → 27.8 | 1.9 → 2.3 % | 28.3 → 28.3 |
+
+- At 1920x1080 the window gave fewer Presents this time, for a reason not examined, so the two copy rates there do not
+  compare. The cost of one copy does.
+- 1280x800 does not use the changed loops while animating; its small difference was not examined.
+- Idle, nearly all reads from the primary, mean of all copies (reads from the primary alone): 1280x800 33.8 → 26.3 ms
+  (30.0), 1024x768 54.7 → 30.1 ms (33.0), 1920x1080 83.7 → 61.3 ms (63.9). The first 1024x768 idle window overlapped
+  the previous mode's animation and is not used; it was measured again after that window had closed. The read of
+  uncached pages is still most of an idle copy.
+- **The pictures.** With each mode set, a VNC picture, the guest's own screen capture and a second VNC picture were
+  taken, and the capture was put through the new loops on the host. 1920x1080: **0 of 1,024,000 pixels differ**, in
+  both VNC pictures. 1024x768: the 1280x800 step's animation window was still open and moving; the second VNC picture
+  differs in 544 pixels, all within x 581..635, y 572..590, where that window's running clock is, and the first in
+  17,575 (the box that holds its moving square and clock). 1280x800, copied 1:1: 25 pixels differ by up to 13 in both,
+  not examined. The comparison uses the same loops, so it shows that what ramfb held is what they make of the guest's
+  desktop; their arithmetic is checked by the offline test.
+- Still short of every Present: at 1024x768, 20.8 copies for 28.3 Presents. The likely reason, from the code and not
+  measured, is that the copy thread waits 30 ms after a copy and the wait ends on a 15.6 ms clock tick, so an 11 ms copy
+  and its wait take three ticks. Pacing by deadline would be a separate change.
+- In the 1920x1080 animating window 1 of 31 idle checks (counted since the boot) differed from the primary.
+- No problem code, minidump, bugcheck event, application error or display/TDR event. Host `journalctl -k` over the
+  session: no Xid.
+- Not measured here: tearing, writes that reach the primary without a Present, a full-screen application, and partial,
+  fill and flip presents (the rest of #161).

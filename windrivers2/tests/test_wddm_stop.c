@@ -34,6 +34,7 @@ static void post_unlock(PFAST_MUTEX mutex);
 #define ExAcquireFastMutex(mutex) post_lock(mutex)
 #define ExReleaseFastMutex(mutex) post_unlock(mutex)
 #include "../src/kmd/osvgpu_wddm_post.inc"
+#include "../src/kmd/osvgpu_wddm_stretch.c"
 #include "../src/osvgpu_rgba8_4x_resolve.h"
 #include "osvgpu/rpc_poll.h"
 #include "osvgpu/draw.h"
