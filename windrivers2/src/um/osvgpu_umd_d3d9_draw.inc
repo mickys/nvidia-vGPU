@@ -642,8 +642,11 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         return D3DERR_NOTAVAILABLE;
     const DWORD minify = state[D3DDDITSS_MINFILTER], magnify = state[D3DDDITSS_MAGFILTER];
     const DWORD u = state[D3DDDITSS_ADDRESSU], v = state[D3DDDITSS_ADDRESSV];
-    /* Only level 0 is sampled, so a chain may not be filtered between levels. */
-    if ((texture->levels > 1 && state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE) ||
+    /* Only level 0 is sampled, so a chain may not be filtered between levels,
+     * nor ask for a smaller level as the largest one used. A texture of one
+     * level has no smaller one to ask for. */
+    if ((texture->levels > 1 && (state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE ||
+                                 state[D3DDDITSS_MAXMIPLEVEL])) ||
         (minify != D3DTEXF_POINT && minify != D3DTEXF_LINEAR) ||
         (magnify != D3DTEXF_POINT && magnify != D3DTEXF_LINEAR) ||
         u < D3DTADDRESS_WRAP || u > D3DTADDRESS_CLAMP ||

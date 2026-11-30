@@ -1879,6 +1879,45 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
         CHECK(funcs->pfnSetTextureStageState(device, &state) == S_OK);
     }
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    /* Only level 0 is sampled. A texture of one level has nothing else to ask
+     * for; a chain may neither filter between its levels nor name a smaller one
+     * as the largest used. */
+    D3DDDIARG_TEXTURESTAGESTATE largest = {0, D3DDDITSS_MAXMIPLEVEL, 3};
+    CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    const D3DDDI_SURFACEINFO chain_surfaces[3] = {
+        {.Width = 65, .Height = 9}, {.Width = 32, .Height = 4}, {.Width = 16, .Height = 2}};
+    CHECK(funcs->pfnDestroyResource(device, texture.hResource) == S_OK);
+    D3DDDIARG_CREATERESOURCE chained = texture;
+    chained.hResource = &runtime_texture;
+    chained.pSurfList = chain_surfaces;
+    chained.SurfCount = chained.MipLevels = 3;
+    CHECK(create_resource(funcs, device, &chained) == S_OK);
+    CHECK(funcs->pfnSetTexture(device, 0, chained.hResource) == S_OK);
+    for (UINT level = 0; level <= 3; ++level) {
+        largest.Value = level;
+        CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) ==
+              (level ? D3DERR_NOTAVAILABLE : S_OK));
+    }
+    /* A stage that samples nothing does not care. */
+    D3DDDIARG_TEXTURESTAGESTATE unsampled = {0, D3DDDITSS_COLOROP, D3DTOP_DISABLE};
+    CHECK(funcs->pfnSetTextureStageState(device, &unsampled) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    unsampled.Value = D3DTOP_MODULATE;
+    CHECK(funcs->pfnSetTextureStageState(device, &unsampled) == S_OK);
+    largest.Value = 0;
+    CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK);
+    D3DDDIARG_TEXTURESTAGESTATE between = {0, D3DDDITSS_MIPFILTER, D3DTEXF_POINT};
+    CHECK(funcs->pfnSetTextureStageState(device, &between) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    between.Value = D3DTEXF_NONE;
+    CHECK(funcs->pfnSetTextureStageState(device, &between) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, chained.hResource) == S_OK);
+    texture.hResource = &runtime_texture;
+    CHECK(create_resource(funcs, device, &texture) == S_OK);
+    CHECK(funcs->pfnSetTexture(device, 0, texture.hResource) == S_OK);
     /* A combiner that reads no texture samples none, so the sampler states do
      * not matter to it. */
     D3DDDIARG_TEXTURESTAGESTATE only_factor[] = {

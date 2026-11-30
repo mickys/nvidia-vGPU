@@ -22,7 +22,8 @@ or without a diffuse colour, sampling one texture at stage 0:
 Refused (`D3DERR_NOTAVAILABLE`): other operations or argument modifiers, an
 enabled stage 1, another coordinate set or a texture transform, anisotropic
 filtering, border and mirror-once addressing, an sRGB read, a mip filter on a
-chain, a system-memory texture and sampling the render target.
+chain (and, since card #217, `D3DSAMP_MAXMIPLEVEL` above 0 on a chain), a
+system-memory texture and sampling the render target.
 
 The draw is the miniport's existing textured packet with the linear texture
 bound to pixel-shader slot 0; the miniport is unchanged. One pair of Shader
@@ -85,3 +86,24 @@ ones, linear minification, perspective correction (every vertex has `rhw` 1),
 drawing from a vertex buffer with a texture, sampling a render target that was
 drawn into, a textured window that is presented, an application other than the
 tests, and speed.
+
+## `D3DSAMP_MAXMIPLEVEL` on a chain is refused (card #217, 2026-11-30)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL=1`, offline only. On a guest, a draw from a
+mip chain with no mip filter and `D3DSAMP_MAXMIPLEVEL` 1 to 6 returned `S_OK`
+and showed level 0 (`d3d9-surface-ops-20261130.md`): the HAL binds level 0 and
+did not read the state. Such a draw is now refused (`D3DERR_NOTAVAILABLE`), as
+a mip filter on a chain already was. A texture of one level takes any value, a
+chain with `MAXMIPLEVEL` 0 draws as before, and a stage that samples nothing is
+not affected.
+
+`tests/test_umd_d3d9_context.c` (HAL build) checks a three-level chain with
+`MAXMIPLEVEL` 0 to 3, the same stage disabled, a point mip filter (that refusal
+had no offline check before) and a one-level texture with `MAXMIPLEVEL` 3.
+
+**Not shown:** that `d3d9.dll` hands the state to the driver as
+`D3DDDITSS_MAXMIPLEVEL` has not been seen on a guest with this change, nor what
+the application then gets (the mip filter refusal reached it as `E_FAIL`). A
+managed texture's `SetLOD` was not looked at. **Lower levels still cannot be
+sampled:** the levels of a chain share one allocation, each at its own offset,
+and the textured draw packet cannot name an offset.

@@ -315,7 +315,8 @@ that cuts blocks failed with `D3DERR_INVALIDCALL` and never reached the driver.
 Locks of a managed texture are the runtime's own (the driver saw `NotifyOnly`
 lock calls for system memory); its changes arrived as `TexBlt1`.
 
-**Lower levels cannot be drawn.** The HAL binds level 0 only. With
+**Lower levels cannot be drawn.** (Card #217 has since made the HAL refuse a chain with `D3DSAMP_MAXMIPLEVEL` above
+0; that change is offline only.) The HAL binds level 0 only. With
 `D3DSAMP_MAXMIPLEVEL` 1 to 6 (mip filter none) all 36 draws succeeded and showed
 level 0, no pixel off by more than 1 (card #217), and `d3d9.dll` refused a `StretchRect` from level 1
 (`D3DERR_INVALIDCALL`). So no application call showed the video texels of a lower
