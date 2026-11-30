@@ -1494,11 +1494,17 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     } states[] = {
         {0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1, D3DTOP_MODULATE, S_OK},
         {0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG2, D3DTOP_MODULATE, S_OK},
-        {0, D3DDDITSS_COLOROP, D3DTOP_ADD, D3DTOP_MODULATE, D3DERR_NOTAVAILABLE},
-        {0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE | D3DTA_COMPLEMENT, D3DTA_TEXTURE,
-         D3DERR_NOTAVAILABLE},
-        {0, D3DDDITSS_COLORARG2, D3DTA_TEXTURE, D3DTA_CURRENT, D3DERR_NOTAVAILABLE},
-        {0, D3DDDITSS_COLORARG2, D3DTA_TFACTOR, D3DTA_CURRENT, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLOROP, D3DTOP_ADD, D3DTOP_MODULATE, S_OK},
+        {0, D3DDDITSS_COLOROP, D3DTOP_DOTPRODUCT3, D3DTOP_MODULATE, S_OK},
+        {0, D3DDDITSS_COLOROP, D3DTOP_PREMODULATE, D3DTOP_MODULATE, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLOROP, D3DTOP_BUMPENVMAP, D3DTOP_MODULATE, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_ALPHAOP, D3DTOP_DOTPRODUCT3, D3DTOP_SELECTARG1, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE | D3DTA_COMPLEMENT, D3DTA_TEXTURE, S_OK},
+        {0, D3DDDITSS_COLORARG2, D3DTA_TEXTURE, D3DTA_CURRENT, S_OK},
+        {0, D3DDDITSS_COLORARG2, D3DTA_TFACTOR, D3DTA_CURRENT, S_OK},
+        {0, D3DDDITSS_COLORARG2, D3DTA_SPECULAR, D3DTA_CURRENT, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLORARG2, D3DTA_TEMP, D3DTA_CURRENT, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLORARG2, D3DTA_CONSTANT, D3DTA_CURRENT, D3DERR_NOTAVAILABLE},
         {0, D3DDDITSS_ALPHAOP, D3DTOP_MODULATE, D3DTOP_SELECTARG1, S_OK},
         {0, D3DDDITSS_ALPHAOP, D3DTOP_DISABLE, D3DTOP_SELECTARG1, S_OK},
         {0, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR, D3DTEXF_POINT, S_OK},
@@ -1520,6 +1526,27 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
         state.Value = states[i].restored;
         CHECK(funcs->pfnSetTextureStageState(device, &state) == S_OK);
     }
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    /* A combiner that reads no texture samples none, so the sampler states do
+     * not matter to it. */
+    D3DDDIARG_TEXTURESTAGESTATE only_factor[] = {
+        {0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1},
+        {0, D3DDDITSS_COLORARG1, D3DTA_TFACTOR},
+        {0, D3DDDITSS_ALPHAARG1, D3DTA_DIFFUSE},
+        {0, D3DDDITSS_MAGFILTER, D3DTEXF_ANISOTROPIC},
+    };
+    for (UINT i = 0; i < sizeof(only_factor) / sizeof(only_factor[0]); ++i)
+        CHECK(funcs->pfnSetTextureStageState(device, &only_factor[i]) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    only_factor[2].Value = D3DTA_TEXTURE; /* its alpha is sampled again */
+    CHECK(funcs->pfnSetTextureStageState(device, &only_factor[2]) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    only_factor[0].Value = D3DTOP_MODULATE;
+    only_factor[1].Value = D3DTA_TEXTURE;
+    only_factor[2].Value = D3DTA_TEXTURE;
+    only_factor[3].Value = D3DTEXF_POINT;
+    for (UINT i = 0; i < sizeof(only_factor) / sizeof(only_factor[0]); ++i)
+        CHECK(funcs->pfnSetTextureStageState(device, &only_factor[i]) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
     /* A textured line is refused. */
     const D3DDDIARG_DRAWPRIMITIVE2 line = {.PrimitiveType = D3DPT_LINELIST,

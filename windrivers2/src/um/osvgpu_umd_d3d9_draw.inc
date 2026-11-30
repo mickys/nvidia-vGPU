@@ -18,7 +18,8 @@
  * target, culling, the viewport, the scissor test, the
  * colour write mask, alpha blending, the depth and stencil tests on a D24S8
  * surface, and one fixed-function texture stage: level 0 of a video-memory
- * A8R8G8B8 or X8R8G8B8 texture, sampled with TEXCOORD0.
+ * texture, sampled with TEXCOORD0, combined with the diffuse colour and the
+ * texture factor by the operations of osvgpu_d3d9_combiner.h.
  *
  * The hardware takes no linear colour target beside its block-linear depth
  * buffer. A draw that tests either goes to a block-linear copy of the render
@@ -96,25 +97,22 @@ static const uint32_t osvgpu_d3d9_textured_ps[] = {
     0x0100003eu,
 };
 
-/* The alpha test, on r0 with the flat input vN: x is the reference, 0 to 255,
- * and y, z and w say whether a smaller, an equal and a greater alpha pass. The
- * alpha is compared as the 8-bit value it would be stored as.
- *   mul r1.x, r0.w, l(255); round_ne r1.x, r1.x
- *   lt r1.y, r1.x, vN.x; eq r1.z, r1.x, vN.x; lt r1.w, vN.x, r1.x
- *   and r1.y, r1.y, vN.y; and r1.z, r1.z, vN.z; and r1.w, r1.w, vN.w
- *   or r1.y, r1.y, r1.z; or r1.y, r1.y, r1.w; discard_z r1.y */
-#define OSVGPU_D3D9_ALPHA_TEST(N) \
-    0x07000038u, 0x00100012u, 1u, 0x0010003au, 0u, 0x00004001u, 0x437f0000u, \
-    0x05000040u, 0x00100012u, 1u, 0x0010000au, 1u, \
-    0x07000031u, 0x00100022u, 1u, 0x0010000au, 1u, 0x0010100au, (N), \
-    0x07000018u, 0x00100042u, 1u, 0x0010000au, 1u, 0x0010100au, (N), \
-    0x07000031u, 0x00100082u, 1u, 0x0010100au, (N), 0x0010000au, 1u, \
-    0x07000001u, 0x00100022u, 1u, 0x0010001au, 1u, 0x0010101au, (N), \
-    0x07000001u, 0x00100042u, 1u, 0x0010002au, 1u, 0x0010102au, (N), \
-    0x07000001u, 0x00100082u, 1u, 0x0010003au, 1u, 0x0010103au, (N), \
-    0x0700003cu, 0x00100022u, 1u, 0x0010001au, 1u, 0x0010002au, 1u, \
-    0x0700003cu, 0x00100022u, 1u, 0x0010001au, 1u, 0x0010003au, 1u, \
-    0x0300000du, 0x0010001au, 1u
+/* A combiner that is not a plain product: the diffuse colour is passed as it
+ * is, with the texture factor beside it. */
+typedef struct osvgpu_d3d9_combiner_vertex {
+    float position[4], color[4];
+    float coord[4]; /* u, v */
+    float factor[4];
+} osvgpu_d3d9_combiner_vertex;
+
+_Static_assert(OSVGPU_D3D9_TOP_DISABLE == D3DTOP_DISABLE &&
+    OSVGPU_D3D9_TOP_BLENDCURRENTALPHA == D3DTOP_BLENDCURRENTALPHA &&
+    OSVGPU_D3D9_TOP_MODULATEALPHA_ADDCOLOR == D3DTOP_MODULATEALPHA_ADDCOLOR &&
+    OSVGPU_D3D9_TOP_DOTPRODUCT3 == D3DTOP_DOTPRODUCT3 &&
+    OSVGPU_D3D9_TOP_LERP == D3DTOP_LERP && OSVGPU_D3D9_TA_TFACTOR == D3DTA_TFACTOR &&
+    OSVGPU_D3D9_TA_TEXTURE == D3DTA_TEXTURE && OSVGPU_D3D9_TA_CURRENT == D3DTA_CURRENT &&
+    OSVGPU_D3D9_TA_COMPLEMENT == D3DTA_COMPLEMENT &&
+    OSVGPU_D3D9_TA_ALPHAREPLICATE == D3DTA_ALPHAREPLICATE, "D3D9 combiner values");
 
 /* ps_4_0: the untextured draw's colour in v1, tested with v2. The vertex
  * shader is the textured draw's, which passes three attributes through. */
@@ -469,9 +467,11 @@ static HRESULT build_program(osvgpu_d3d9_device *device, UINT stage,
         return result == OSVGPU_COMPILE_NOMEM ? E_OUTOFMEMORY : E_FAIL;
     HRESULT status = E_FAIL;
     size_t bytes = 0, used = 0;
+    /* A combiner may name the texel and not depend on it (the alpha of an
+     * X8R8G8B8 one, say); the compiler then drops the sample. */
     if (compiled.code && compiled.gprs && compiled.gprs <= 255 && !compiled.local_bytes &&
-        !compiled.cb_mask && compiled.sampler_mask == samplers &&
-        compiled.srv_mask[0] == samplers && !compiled.srv_mask[1] &&
+        !compiled.cb_mask && !(compiled.sampler_mask & ~samplers) &&
+        !(compiled.srv_mask[0] & ~samplers) && !compiled.srv_mask[1] &&
         !compiled.srv_mask[2] && !compiled.srv_mask[3] &&
         !osvgpu_shader_image_size(compiled.code_bytes, OSVGPU_D3D9_VERTEX_BYTES, &bytes)) {
         program->buffer.pages = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT,
@@ -502,6 +502,10 @@ static void release_pipeline(osvgpu_d3d9_device *device)
     release_internal(device, &device->alpha_ps.buffer);
     release_internal(device, &device->alpha_textured_vs.buffer);
     release_internal(device, &device->alpha_textured_ps.buffer);
+    for (UINT i = 0; i < ARRAYSIZE(device->combiner_vs); ++i)
+        release_internal(device, &device->combiner_vs[i].buffer);
+    for (UINT i = 0; i < ARRAYSIZE(device->combiners); ++i)
+        release_internal(device, &device->combiners[i].ps.buffer);
     release_internal(device, &device->vertices);
 }
 
@@ -577,11 +581,14 @@ static BOOL combiner(DWORD operation, DWORD first, DWORD second, BOOL *texture,
     return TRUE;
 }
 
-/* What the pixel is made of. texture is NULL for a draw that samples nothing;
- * then the pixel is the diffuse colour, as before textures. */
+/* What the pixel is made of. texture is NULL for a draw that samples nothing.
+ * Without general, the pixel is a product of the texel and the diffuse colour,
+ * each taken as the four flags say; with it, combiner says what it is. */
 typedef struct osvgpu_d3d9_stage {
     osvgpu_d3d9_resource *texture;
     BOOL color_texture, color_diffuse, alpha_texture, alpha_diffuse;
+    BOOL general;
+    osvgpu_d3d9_combiner combiner;
     struct osvgpu_texture_sampler sampler;
 } osvgpu_d3d9_stage;
 
@@ -589,21 +596,43 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
 {
     const DWORD *state = device->stage;
     *stage = (osvgpu_d3d9_stage){.color_diffuse = TRUE, .alpha_diffuse = TRUE};
-    if (!device->texture || state[D3DDDITSS_COLOROP] == D3DTOP_DISABLE)
-        return S_OK;
+    if (state[D3DDDITSS_COLOROP] == D3DTOP_DISABLE) return S_OK;
+    BOOL color_texture = FALSE, color_diffuse = TRUE;
+    BOOL alpha_texture = FALSE, alpha_diffuse = TRUE;
+    const BOOL product =
+        combiner(state[D3DDDITSS_COLOROP], state[D3DDDITSS_COLORARG1],
+                 state[D3DDDITSS_COLORARG2], &color_texture, &color_diffuse) &&
+        /* A disabled alpha operation keeps the diffuse alpha. */
+        (state[D3DDDITSS_ALPHAOP] == D3DTOP_DISABLE ||
+         combiner(state[D3DDDITSS_ALPHAOP], state[D3DDDITSS_ALPHAARG1],
+                  state[D3DDDITSS_ALPHAARG2], &alpha_texture, &alpha_diffuse));
+    const uint32_t color_arguments[3] = {state[D3DDDITSS_COLORARG0],
+        state[D3DDDITSS_COLORARG1], state[D3DDDITSS_COLORARG2]};
+    const uint32_t alpha_arguments[3] = {state[D3DDDITSS_ALPHAARG0],
+        state[D3DDDITSS_ALPHAARG1], state[D3DDDITSS_ALPHAARG2]};
+    osvgpu_d3d9_combiner key;
+    const BOOL covered = osvgpu_d3d9_combiner_make(state[D3DDDITSS_COLOROP],
+        color_arguments, state[D3DDDITSS_ALPHAOP], alpha_arguments, &key);
+    if (!device->texture) {
+        /* With no texture bound, a stage that reads one is left out and the
+         * pixel is the diffuse colour. So is one that is not covered, which
+         * was never refused without a texture. */
+        if (product || !covered ||
+            osvgpu_d3d9_combiner_reads(&key, OSVGPU_D3D9_TA_TEXTURE))
+            return S_OK;
+    }
+    if (!product && !covered) return D3DERR_NOTAVAILABLE;
     if (device->second_stage_operation != D3DTOP_DISABLE)
         return D3DERR_NOTAVAILABLE;
-    BOOL color_texture, color_diffuse, alpha_texture = FALSE, alpha_diffuse = TRUE;
-    if (!combiner(state[D3DDDITSS_COLOROP], state[D3DDDITSS_COLORARG1],
-                  state[D3DDDITSS_COLORARG2], &color_texture, &color_diffuse) ||
-        /* A disabled alpha operation keeps the diffuse alpha. */
-        (state[D3DDDITSS_ALPHAOP] != D3DTOP_DISABLE &&
-         !combiner(state[D3DDDITSS_ALPHAOP], state[D3DDDITSS_ALPHAARG1],
-                   state[D3DDDITSS_ALPHAARG2], &alpha_texture, &alpha_diffuse)))
-        return D3DERR_NOTAVAILABLE;
-    stage->color_diffuse = color_diffuse;
-    stage->alpha_diffuse = alpha_diffuse;
-    if (!color_texture && !alpha_texture) return S_OK;
+    if (product) {
+        stage->color_diffuse = color_diffuse;
+        stage->alpha_diffuse = alpha_diffuse;
+        if (!color_texture && !alpha_texture) return S_OK;
+    } else {
+        stage->general = TRUE;
+        stage->combiner = key;
+        if (!osvgpu_d3d9_combiner_reads(&key, OSVGPU_D3D9_TA_TEXTURE)) return S_OK;
+    }
 
     osvgpu_d3d9_resource *texture = find_resource((HANDLE)device, device->texture);
     if (!texture || !texture->allocation || texture->buffer || texture->volume ||
@@ -660,6 +689,49 @@ static HRESULT prepare_alpha_pipeline(osvgpu_d3d9_device *device, BOOL textured)
             ARRAYSIZE(osvgpu_d3d9_alpha_textured_ps), ps_in, 3, ps_out, 1, 1,
             &device->alpha_textured_ps);
     return status;
+}
+
+/* Built on the first draw that uses a combiner, after prepare_pipeline. */
+static HRESULT prepare_combiner_pipeline(osvgpu_d3d9_device *device,
+    const osvgpu_d3d9_combiner *key, BOOL texture_alpha_one, BOOL alpha_test,
+    osvgpu_d3d9_program **vs, osvgpu_d3d9_program **ps)
+{
+    static const struct osvgpu_compiler_signature
+        vs_in[] = {{0, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        vs_out[] = {{1, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        ps_out[] = {{0, 0, 0xf}};
+    uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
+    const UINT attributes = alpha_test ? 5u : 4u;
+    *vs = &device->combiner_vs[alpha_test ? 1 : 0];
+    if (!(*vs)->buffer.allocation) {
+        const UINT dwords = osvgpu_d3d9_passthrough_vs(attributes, code);
+        const HRESULT status = build_program(device, OSVGPU_SHADER_VERTEX, code, dwords,
+            vs_in, attributes, vs_out, attributes, 0, *vs);
+        if (FAILED(status)) return status;
+    }
+    for (UINT i = 0; i < ARRAYSIZE(device->combiners); ++i) {
+        osvgpu_d3d9_combiner_program *entry = &device->combiners[i];
+        if (entry->ps.buffer.allocation && !memcmp(&entry->key, key, sizeof(*key)) &&
+            entry->texture_alpha_one == (BYTE)texture_alpha_one &&
+            entry->alpha_test == (BYTE)alpha_test) {
+            *ps = &entry->ps;
+            return S_OK;
+        }
+    }
+    static const uint32_t test[] = {OSVGPU_D3D9_ALPHA_TEST(4u)};
+    const UINT dwords = osvgpu_d3d9_combiner_ps(key, texture_alpha_one,
+        alpha_test ? test : NULL, alpha_test ? ARRAYSIZE(test) : 0, code);
+    osvgpu_d3d9_combiner_program *entry = &device->combiners[device->next_combiner];
+    device->next_combiner = (device->next_combiner + 1u) % ARRAYSIZE(device->combiners);
+    release_internal(device, &entry->ps.buffer);
+    entry->key = *key;
+    entry->texture_alpha_one = (BYTE)texture_alpha_one;
+    entry->alpha_test = (BYTE)alpha_test;
+    *ps = &entry->ps;
+    return build_program(device, OSVGPU_SHADER_PIXEL, code, dwords, ps_in,
+        attributes - 1u, ps_out, 1,
+        osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_TEXTURE), &entry->ps);
 }
 
 /* The packet takes the Direct3D 10 values, which Direct3D 9's factors 1..11,
@@ -918,17 +990,19 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     const HRESULT staged = texture_stage(device, &stage);
     if (FAILED(staged)) return staged;
     const BOOL textured = stage.texture != NULL;
+    const BOOL general = stage.general;
     /* The textured packet has only been checked with triangles. */
     if (textured && (points || lines)) return D3DERR_NOTAVAILABLE;
     UINT position_offset = 0, color_offset = UINT_MAX, coord_offset = UINT_MAX;
     if (!vertex_elements(device->decl, state[D3DDDIRS_SPECULARENABLE] != 0,
                          &position_offset, &color_offset, &coord_offset) ||
-        /* Without a texture the colour comes from the vertex. */
-        (textured ? coord_offset == UINT_MAX : color_offset == UINT_MAX))
+        /* Without a texture the colour comes from the vertex. A combiner may
+         * not read it, and one that does takes white where there is none. */
+        (textured ? coord_offset == UINT_MAX : !general && color_offset == UINT_MAX))
         return D3DERR_NOTAVAILABLE;
     /* An alpha test adds one four-float attribute behind the others. */
-    const UINT plain_bytes = textured ? sizeof(osvgpu_d3d9_textured_vertex) :
-        sizeof(osvgpu_d3d9_clip_vertex);
+    const UINT plain_bytes = general ? sizeof(osvgpu_d3d9_combiner_vertex) :
+        textured ? sizeof(osvgpu_d3d9_textured_vertex) : sizeof(osvgpu_d3d9_clip_vertex);
     const UINT vertex_bytes = plain_bytes + (alpha_test ? 4u * sizeof(float) : 0u);
     if (count > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) return D3DERR_NOTAVAILABLE;
     const BYTE *vertex_data = device->user_stream;
@@ -995,10 +1069,16 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (left >= right || top >= bottom) return S_OK;
 
     HRESULT status = prepare_pipeline(device);
+    osvgpu_d3d9_program *combiner_vs = NULL, *combiner_ps = NULL;
+    if (SUCCEEDED(status) && general)
+        status = prepare_combiner_pipeline(device, &stage.combiner,
+            /* Only an X8R8G8B8 texture has bytes that are not its alpha. */
+            textured && stage.texture->format == D3DDDIFMT_X8R8G8B8, alpha_test,
+            &combiner_vs, &combiner_ps);
     /* The untextured alpha test shares the textured draw's vertex shader. */
-    if (SUCCEEDED(status) && (textured || alpha_test))
+    if (SUCCEEDED(status) && !general && (textured || alpha_test))
         status = prepare_textured_pipeline(device);
-    if (SUCCEEDED(status) && alpha_test)
+    if (SUCCEEDED(status) && !general && alpha_test)
         status = prepare_alpha_pipeline(device, textured);
     if (FAILED(status)) return status;
     /* A counted draw has a header and one more allocation. */
@@ -1058,7 +1138,20 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
             };
             BYTE *to = out + (size_t)i * vertex_bytes;
             memcpy(to, &vertex, sizeof(vertex));
-            if (textured) {
+            if (general) {
+                float coord[4] = {0};
+                if (textured) memcpy(coord, in + coord_offset, 2 * sizeof(float));
+                memcpy(to + offsetof(osvgpu_d3d9_combiner_vertex, coord), coord,
+                       sizeof(coord));
+                const D3DCOLOR constant = state[D3DDDIRS_TEXTUREFACTOR];
+                const float factor[4] = {
+                    ((constant >> 16) & 0xffu) / 255.0f,
+                    ((constant >> 8) & 0xffu) / 255.0f,
+                    (constant & 0xffu) / 255.0f, ((constant >> 24) & 0xffu) / 255.0f,
+                };
+                memcpy(to + offsetof(osvgpu_d3d9_combiner_vertex, factor), factor,
+                       sizeof(factor));
+            } else if (textured) {
                 float coord[4];
                 memcpy(coord, in + coord_offset, 2 * sizeof(float));
                 coord[2] = stage.color_texture ? 1.0f : 0.0f;
@@ -1091,7 +1184,11 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         vs = textured ? &device->alpha_textured_vs : &device->textured_vs;
         ps = textured ? &device->alpha_textured_ps : &device->alpha_ps;
     }
-    const UINT attributes = textured ? 3u : 2u;
+    if (general) {
+        vs = combiner_vs;
+        ps = combiner_ps;
+    }
+    const UINT attributes = general ? 4u : textured ? 3u : 2u;
     struct osvgpu_wddm_draw command = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_DRAW,
@@ -1112,9 +1209,9 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         .blend = blend,
     };
     /* Entries past attribute_count have to stay zero. */
-    if (textured)
-        command.attributes[2] = (struct osvgpu_draw_attribute){
-            .reg = 2, .offset = 32, .format = DXGI_FORMAT_R32G32B32A32_FLOAT};
+    for (UINT i = 2; i < attributes; ++i)
+        command.attributes[i] = (struct osvgpu_draw_attribute){
+            .reg = i, .offset = 16u * i, .format = DXGI_FORMAT_R32G32B32A32_FLOAT};
     if (alpha_test)
         command.attributes[attributes] = (struct osvgpu_draw_attribute){
             .reg = attributes, .offset = plain_bytes,

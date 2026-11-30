@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: MIT
+// The Shader Model 4 tokens of the Direct3D 9 stage 0 combiner
+// (src/um/osvgpu_d3d9_combiner.h). Each shader is run by a small interpreter of
+// the few instructions it uses and compared with the operations' published
+// formulas, written out again here: every operation, every covered argument and
+// modifier in each place, with random colours.
+//
+// On Windows, with the shader compiler DLL named on the command line, every
+// pixel shader of that walk and the pass-through vertex shaders are compiled
+// too.
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "../src/um/osvgpu_d3d9_combiner.h"
+#ifdef _WIN32
+#include <windows.h>
+#include "osvgpu/compiler.h"
+#include "osvgpu/shader.h"
+#endif
+
+typedef struct vec4 {
+    float c[4];
+} vec4;
+
+struct inputs {
+    vec4 diffuse, coord, factor, texel;
+};
+
+static unsigned failures;
+
+/* ---- the interpreter ---- */
+
+static vec4 read_operand(const uint32_t **at, const vec4 *temps, const vec4 *input)
+{
+    const uint32_t token = *(*at)++;
+    vec4 out;
+    if (token == OSVGPU_D3D9_IMMEDIATE) {
+        memcpy(out.c, *at, sizeof(out.c));
+        *at += 4;
+        return out;
+    }
+    const uint32_t index = *(*at)++;
+    const unsigned type = (token >> 12) & 0xffu, mode = (token >> 2) & 3u;
+    const vec4 *from = type == 0 ? temps + index : input + index;
+    if (mode != 1 || (type != 0 && type != 1)) {
+        printf("unexpected source operand %08x\n", token);
+        exit(1);
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        out.c[i] = from->c[(token >> (4 + 2 * i)) & 3u];
+    return out;
+}
+
+static vec4 run_shader(const uint32_t *code, unsigned dwords, const struct inputs *in)
+{
+    vec4 temps[8], input[5], output = {{-1, -1, -1, -1}};
+    memset(temps, 0x7f, sizeof(temps)); /* a read before a write shows up */
+    memset(input, 0, sizeof(input));
+    input[1] = in->diffuse;
+    input[2] = in->coord;
+    input[3] = in->factor;
+    if (dwords < 2 || code[1] != dwords || code[0] != 0x40u) {
+        printf("bad header\n");
+        exit(1);
+    }
+    unsigned at = 2;
+    while (at < dwords) {
+        const uint32_t token = code[at];
+        const unsigned opcode = token & 0x7ffu, length = (token >> 24) & 0x7fu;
+        const int saturate = (token & OSVGPU_D3D9_SATURATE) != 0;
+        if (!length || at + length > dwords) {
+            printf("bad instruction length at %u\n", at);
+            exit(1);
+        }
+        const uint32_t *operand = code + at + 1, *end = code + at + length;
+        at += length;
+        if (opcode == 0x3e) break; /* ret */
+        if (opcode == 0x5a || opcode == 0x58 || opcode == 0x62 || opcode == 0x65 ||
+            opcode == 0x68)
+            continue; /* declarations */
+        const uint32_t dest = *operand++, dest_index = *operand++;
+        const unsigned dest_type = (dest >> 12) & 0xffu, mask = (dest >> 4) & 0xfu;
+        vec4 result;
+        if (opcode == 0x45) { /* sample */
+            result = in->texel;
+        } else {
+            const vec4 a = read_operand(&operand, temps, input);
+            vec4 b = {{0}}, c = {{0}};
+            if (opcode != OSVGPU_D3D9_OP_MOV)
+                b = read_operand(&operand, temps, input);
+            if (opcode == OSVGPU_D3D9_OP_MAD)
+                c = read_operand(&operand, temps, input);
+            if (operand != end) {
+                printf("operands do not fill the instruction, opcode %x\n", opcode);
+                exit(1);
+            }
+            for (unsigned i = 0; i < 4; ++i) {
+                if (opcode == OSVGPU_D3D9_OP_MOV) result.c[i] = a.c[i];
+                else if (opcode == OSVGPU_D3D9_OP_ADD) result.c[i] = a.c[i] + b.c[i];
+                else if (opcode == OSVGPU_D3D9_OP_MUL) result.c[i] = a.c[i] * b.c[i];
+                else if (opcode == OSVGPU_D3D9_OP_MAD)
+                    result.c[i] = a.c[i] * b.c[i] + c.c[i];
+                else if (opcode == OSVGPU_D3D9_OP_DP3)
+                    result.c[i] = a.c[0] * b.c[0] + a.c[1] * b.c[1] + a.c[2] * b.c[2];
+                else {
+                    printf("unexpected opcode %x\n", opcode);
+                    exit(1);
+                }
+            }
+        }
+        vec4 *to = dest_type == 0 ? temps + dest_index : &output;
+        for (unsigned i = 0; i < 4; ++i)
+            if (mask & (1u << i)) {
+                float value = result.c[i];
+                if (saturate) value = value < 0 ? 0 : value > 1 ? 1 : value;
+                to->c[i] = value;
+            }
+    }
+    return output;
+}
+
+/* ---- the formulas, again ---- */
+
+static vec4 argument(uint8_t arg, const struct inputs *in, int alpha_one)
+{
+    vec4 value;
+    switch (arg & 0xf) {
+    case 2:
+        value = in->texel;
+        if (alpha_one) value.c[3] = 1;
+        break;
+    case 3: value = in->factor; break;
+    default: value = in->diffuse; break; /* diffuse, and current at stage 0 */
+    }
+    if (arg & 0x20) { /* alpha replicate */
+        const float a = value.c[3];
+        for (unsigned i = 0; i < 4; ++i) value.c[i] = a;
+    }
+    if (arg & 0x10) /* complement */
+        for (unsigned i = 0; i < 4; ++i) value.c[i] = 1 - value.c[i];
+    return value;
+}
+
+static float operation(unsigned op, unsigned i, vec4 a0, vec4 a1, vec4 a2,
+                       const struct inputs *in, int alpha_one)
+{
+    const float x = a1.c[i], y = a2.c[i], z = a0.c[i];
+    const float diffuse = in->diffuse.c[3], factor = in->factor.c[3];
+    const float texture = alpha_one ? 1 : in->texel.c[3];
+    switch (op) {
+    case 2: return x;
+    case 3: return y;
+    case 4: return x * y;
+    case 5: return 2 * x * y;
+    case 6: return 4 * x * y;
+    case 7: return x + y;
+    case 8: return x + y - 0.5f;
+    case 9: return 2 * (x + y - 0.5f);
+    case 10: return x - y;
+    case 11: return x + y - x * y;
+    case 12: return x * diffuse + y * (1 - diffuse);
+    case 13: return x * texture + y * (1 - texture);
+    case 14: return x * factor + y * (1 - factor);
+    case 15: return x + y * (1 - texture);
+    case 16: return x * diffuse + y * (1 - diffuse); /* current */
+    case 18: return x + a1.c[3] * y;
+    case 19: return x * y + a1.c[3];
+    case 20: return (1 - a1.c[3]) * y + x;
+    case 21: return (1 - x) * y + a1.c[3];
+    case 24:
+        return 4 * ((a1.c[0] - 0.5f) * (a2.c[0] - 0.5f) +
+                    (a1.c[1] - 0.5f) * (a2.c[1] - 0.5f) +
+                    (a1.c[2] - 0.5f) * (a2.c[2] - 0.5f));
+    case 25: return z + x * y;
+    case 26: return z * x + (1 - z) * y;
+    default:
+        printf("no formula for %u\n", op);
+        exit(1);
+    }
+}
+
+static vec4 expected(const osvgpu_d3d9_combiner *key, const struct inputs *in, int alpha_one)
+{
+    vec4 out;
+    const vec4 c0 = argument(key->color_arg[0], in, alpha_one);
+    const vec4 c1 = argument(key->color_arg[1], in, alpha_one);
+    const vec4 c2 = argument(key->color_arg[2], in, alpha_one);
+    for (unsigned i = 0; i < 3; ++i)
+        out.c[i] = operation(key->color_op, i, c0, c1, c2, in, alpha_one);
+    if (key->color_op == 24) {
+        out.c[3] = out.c[0];
+    } else if (key->alpha_op == 1) {
+        out.c[3] = in->diffuse.c[3];
+    } else {
+        out.c[3] = operation(key->alpha_op, 3, argument(key->alpha_arg[0], in, alpha_one),
+            argument(key->alpha_arg[1], in, alpha_one),
+            argument(key->alpha_arg[2], in, alpha_one), in, alpha_one);
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        out.c[i] = out.c[i] < 0 ? 0 : out.c[i] > 1 ? 1 : out.c[i];
+    return out;
+}
+
+/* ---- the walk ---- */
+
+static float random_unit(void)
+{
+    static uint32_t state = 12345;
+    state = state * 1103515245u + 12345u;
+    return ((state >> 8) & 255u) / 255.0f;
+}
+static vec4 random_color(void)
+{
+    vec4 v;
+    for (unsigned i = 0; i < 4; ++i) v.c[i] = random_unit();
+    return v;
+}
+
+#ifdef _WIN32
+static osvgpu_compiler_compile_fn compile;
+static osvgpu_compiler_free_fn free_program;
+static unsigned compiled_count, dropped_samples;
+
+static void compile_shader(UINT stage, const uint32_t *code, unsigned dwords,
+                           UINT inputs, UINT outputs, UINT samplers)
+{
+    static const struct osvgpu_compiler_signature
+        attributes[] = {{0, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        vs_out[] = {{1, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        ps_out[] = {{0, 0, 0xf}};
+    const int vertex = stage == OSVGPU_SHADER_VERTEX;
+    const struct osvgpu_compile_request request = {
+        .size = sizeof(request), .abi = OSVGPU_COMPILER_ABI, .stage = stage, .sm = 89,
+        .dwords = dwords, .code = code,
+        .inputs = vertex ? attributes : ps_in, .input_count = inputs,
+        .outputs = vertex ? vs_out : ps_out, .output_count = outputs,
+        .flags = OSVGPU_COMPILE_BOUND_CBUFS | OSVGPU_COMPILE_BOUND_TEXTURES |
+            OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID | OSVGPU_COMPILE_BUFFER_LOADS,
+    };
+    struct osvgpu_compiled_program program = {
+        .size = sizeof(program), .abi = OSVGPU_COMPILER_ABI};
+    char error[256] = {0};
+    const int result = compile(&request, &program, error, sizeof(error));
+    /* What the driver accepts: the sample is dropped where the result does not
+     * depend on the texel, and nothing else may be bound. */
+    if (result || !program.code || !program.gprs || program.gprs > 255 ||
+        program.local_bytes || program.cb_mask || (program.sampler_mask & ~samplers) ||
+        (program.srv_mask[0] & ~samplers) || program.srv_mask[1] ||
+        program.srv_mask[2] || program.srv_mask[3]) {
+        printf("compile failed: %d %s (samplers %u, mask %u %u)\n", result, error,
+               samplers, program.sampler_mask, program.srv_mask[0]);
+        ++failures;
+    } else {
+        ++compiled_count;
+        if (program.sampler_mask != samplers) ++dropped_samples;
+    }
+    free_program(&program);
+}
+#endif
+
+static unsigned checked;
+
+static void check(const osvgpu_d3d9_combiner *key)
+{
+    for (int alpha_one = 0; alpha_one < 2; ++alpha_one) {
+        uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS + 1];
+        code[OSVGPU_D3D9_COMBINER_TOKENS] = 0xfeedfaceu;
+        const unsigned dwords =
+            osvgpu_d3d9_combiner_ps(key, alpha_one, NULL, 0, code);
+        if (dwords > OSVGPU_D3D9_COMBINER_TOKENS ||
+            code[OSVGPU_D3D9_COMBINER_TOKENS] != 0xfeedfaceu) {
+            printf("shader too long\n");
+            exit(1);
+        }
+        for (unsigned round = 0; round < 8; ++round) {
+            const struct inputs in = {random_color(), random_color(), random_color(),
+                                      random_color()};
+            const vec4 got = run_shader(code, dwords, &in);
+            const vec4 want = expected(key, &in, alpha_one);
+            for (unsigned i = 0; i < 4; ++i)
+                if (!(fabsf(got.c[i] - want.c[i]) < 1.0f / 1024)) {
+                    printf("op %u/%u args %02x %02x %02x / %02x %02x %02x one %d "
+                           "channel %u got %f want %f\n", key->color_op, key->alpha_op,
+                           key->color_arg[0], key->color_arg[1], key->color_arg[2],
+                           key->alpha_arg[0], key->alpha_arg[1], key->alpha_arg[2],
+                           alpha_one, i, got.c[i], want.c[i]);
+                    ++failures;
+                    return;
+                }
+        }
+        ++checked;
+#ifdef _WIN32
+        if (compile) {
+            static const uint32_t test[] = {OSVGPU_D3D9_ALPHA_TEST(4u)};
+            const UINT samplers = osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_TEXTURE);
+            compile_shader(OSVGPU_SHADER_PIXEL, code, dwords, 3, 1, samplers);
+            /* And as the driver builds it for a draw with the alpha test. */
+            const unsigned tested = osvgpu_d3d9_combiner_ps(key, alpha_one, test,
+                sizeof(test) / sizeof(test[0]), code);
+            compile_shader(OSVGPU_SHADER_PIXEL, code, tested, 4, 1, samplers);
+        }
+#endif
+        if (!osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_TEXTURE)) break;
+    }
+}
+
+#define EXPECT(condition) do { if (!(condition)) { \
+    printf("line %d: %s\n", __LINE__, #condition); ++failures; } } while (0)
+
+static void check_make(void)
+{
+    const uint32_t plain[3] = {1, 2, 0}, specular[3] = {1, 4, 0}, temp[3] = {1, 5, 0};
+    const uint32_t constant[3] = {1, 6, 0}, high[3] = {1, 0x40, 0};
+    const uint32_t unread_specular[3] = {4, 2, 4};
+    osvgpu_d3d9_combiner key, other;
+    EXPECT(osvgpu_d3d9_combiner_make(7, plain, 4, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(1, plain, 4, plain, &key)); /* disabled */
+    EXPECT(!osvgpu_d3d9_combiner_make(17, plain, 4, plain, &key)); /* premodulate */
+    EXPECT(!osvgpu_d3d9_combiner_make(22, plain, 4, plain, &key)); /* bump */
+    EXPECT(!osvgpu_d3d9_combiner_make(23, plain, 4, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(27, plain, 4, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, plain, 24, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, plain, 18, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, plain, 0, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, specular, 4, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, temp, 4, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, constant, 4, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, high, 4, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make(7, plain, 4, specular, &key));
+    /* What no operation reads does not matter, and does not split the key. */
+    EXPECT(osvgpu_d3d9_combiner_make(2, unread_specular, 1, specular, &key));
+    const uint32_t only_first[3] = {0, 2, 0};
+    EXPECT(osvgpu_d3d9_combiner_make(2, only_first, 1, plain, &other));
+    EXPECT(!memcmp(&key, &other, sizeof(key)));
+    EXPECT(key.color_arg[0] == 0 && key.color_arg[1] == 2 && key.color_arg[2] == 0 &&
+           key.alpha_op == 1 && key.alpha_arg[1] == 0);
+    /* DOTPRODUCT3 writes alpha: the alpha operation is not read. */
+    EXPECT(osvgpu_d3d9_combiner_make(24, plain, 24, specular, &key));
+    EXPECT(key.alpha_op == 1);
+    /* What a stage reads. */
+    const uint32_t factor[3] = {1, 3, 3};
+    EXPECT(osvgpu_d3d9_combiner_make(4, factor, 1, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_reads(&key, 2) && osvgpu_d3d9_combiner_reads(&key, 3));
+    EXPECT(osvgpu_d3d9_combiner_make(13, factor, 1, plain, &key));
+    EXPECT(osvgpu_d3d9_combiner_reads(&key, 2));
+    EXPECT(osvgpu_d3d9_combiner_make(4, factor, 15, factor, &key));
+    EXPECT(osvgpu_d3d9_combiner_reads(&key, 2));
+    EXPECT(osvgpu_d3d9_combiner_make(4, factor, 1, plain, &key));
+    EXPECT(!osvgpu_d3d9_combiner_reads(&key, 2));
+}
+
+int main(int argc, char **argv)
+{
+#ifdef _WIN32
+    if (argc == 2) {
+        HMODULE module = LoadLibraryA(argv[1]);
+        if (!module) {
+            printf("cannot load %s: %lu\n", argv[1], GetLastError());
+            return 2;
+        }
+        FARPROC a = GetProcAddress(module, "osvgpu_compiler_compile");
+        FARPROC b = GetProcAddress(module, "osvgpu_compiler_free");
+        if (!a || !b) return 2;
+        memcpy(&compile, &a, sizeof(compile));
+        memcpy(&free_program, &b, sizeof(free_program));
+        for (UINT attributes = 4; attributes <= 5; ++attributes) {
+            uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
+            const unsigned dwords = osvgpu_d3d9_passthrough_vs(attributes, code);
+            compile_shader(OSVGPU_SHADER_VERTEX, code, dwords, attributes, attributes, 0);
+        }
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    check_make();
+    /* The arguments: four sources, alone, complemented, alpha-replicated, both. */
+    uint8_t arguments[16];
+    for (unsigned i = 0; i < 16; ++i)
+        arguments[i] = (uint8_t)((i & 3u) | ((i >> 2) << 4));
+    for (unsigned op = 2; op <= 26; ++op) {
+        if (!osvgpu_d3d9_op_covered(op, 0)) continue;
+        const unsigned read = osvgpu_d3d9_op_arguments(op);
+        for (unsigned place = 0; place < 3; ++place) {
+            if (!(read & (1u << place))) continue;
+            for (unsigned i = 0; i < 16; ++i) {
+                uint32_t color[3] = {1, 2, 0};
+                const uint32_t alpha[3] = {3, 2, 1};
+                color[place] = arguments[i];
+                osvgpu_d3d9_combiner key;
+                EXPECT(osvgpu_d3d9_combiner_make(op, color, 4, alpha, &key));
+                check(&key);
+            }
+        }
+        /* As an alpha operation, and with the alpha operation disabled. */
+        const uint32_t color[3] = {0, 2, 3};
+        osvgpu_d3d9_combiner key;
+        EXPECT(osvgpu_d3d9_combiner_make(op, color, 1, color, &key));
+        check(&key);
+        if (!osvgpu_d3d9_op_covered(op, 1)) continue;
+        for (unsigned place = 0; place < 3; ++place) {
+            if (!(read & (1u << place))) continue;
+            for (unsigned i = 0; i < 16; ++i) {
+                uint32_t alpha[3] = {3, 2, 0};
+                alpha[place] = arguments[i];
+                EXPECT(osvgpu_d3d9_combiner_make(7, color, op, alpha, &key));
+                check(&key);
+            }
+        }
+    }
+    printf("test_d3d9_combiner: %u shaders run", checked);
+#ifdef _WIN32
+    if (compile)
+        printf(", %u compiled (%u without their sample)", compiled_count, dropped_samples);
+#endif
+    printf(", %u failures\n", failures);
+    return failures != 0;
+}

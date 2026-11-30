@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // D3D9 fixed-function draws of pre-transformed vertices with one texture: the
-// stage 0 operations, point and linear filters, the wrap, mirror and clamp
+// stage 0 operations with TFACTOR and the argument modifiers, point and linear filters, the wrap, mirror and clamp
 // address modes, X8R8G8B8 alpha, blending, depth, a second upload, a managed
 // texture, a dynamic one and textures that are drawn into. Each case reads the whole 64x64 target back and compares every pixel
 // with a value computed here.
@@ -538,6 +538,187 @@ static void render_to_texture(IDirect3DBaseTexture9 *pattern_texture, D3DFORMAT 
     texture->Release();
 }
 
+// One stage 0 operation of a draw: its arguments in the order D3DTSS_COLORARG0,
+// 1 and 2.
+struct combiner_stage {
+    D3DTEXTUREOP op;
+    DWORD arg0, arg1, arg2;
+};
+
+// What the operation gives, from the published formulas, in 0..1.
+struct combiner_sources {
+    float diffuse[4], texture[4], factor[4];
+};
+static void combiner_argument(const combiner_sources &s, DWORD arg, float out[4])
+{
+    const DWORD select = arg & D3DTA_SELECTMASK;
+    const float *from = select == D3DTA_TEXTURE ? s.texture :
+        select == D3DTA_TFACTOR ? s.factor : s.diffuse;
+    for (UINT c = 0; c < 4; ++c) {
+        out[c] = arg & D3DTA_ALPHAREPLICATE ? from[3] : from[c];
+        if (arg & D3DTA_COMPLEMENT) out[c] = 1.0f - out[c];
+    }
+}
+static void combiner_operation(const combiner_sources &s, const combiner_stage &stage_of,
+                               float out[4])
+{
+    float z[4], x[4], y[4];
+    combiner_argument(s, stage_of.arg0, z);
+    combiner_argument(s, stage_of.arg1, x);
+    combiner_argument(s, stage_of.arg2, y);
+    const float dot = 4.0f * ((x[0] - 0.5f) * (y[0] - 0.5f) +
+        (x[1] - 0.5f) * (y[1] - 0.5f) + (x[2] - 0.5f) * (y[2] - 0.5f));
+    for (UINT c = 0; c < 4; ++c) {
+        float v = 0;
+        switch (stage_of.op) {
+        case D3DTOP_SELECTARG1: v = x[c]; break;
+        case D3DTOP_SELECTARG2: v = y[c]; break;
+        case D3DTOP_MODULATE: v = x[c] * y[c]; break;
+        case D3DTOP_MODULATE2X: v = 2 * x[c] * y[c]; break;
+        case D3DTOP_MODULATE4X: v = 4 * x[c] * y[c]; break;
+        case D3DTOP_ADD: v = x[c] + y[c]; break;
+        case D3DTOP_ADDSIGNED: v = x[c] + y[c] - 0.5f; break;
+        case D3DTOP_ADDSIGNED2X: v = 2 * (x[c] + y[c] - 0.5f); break;
+        case D3DTOP_SUBTRACT: v = x[c] - y[c]; break;
+        case D3DTOP_ADDSMOOTH: v = x[c] + y[c] - x[c] * y[c]; break;
+        case D3DTOP_BLENDDIFFUSEALPHA:
+        case D3DTOP_BLENDCURRENTALPHA:
+            v = x[c] * s.diffuse[3] + y[c] * (1 - s.diffuse[3]); break;
+        case D3DTOP_BLENDTEXTUREALPHA:
+            v = x[c] * s.texture[3] + y[c] * (1 - s.texture[3]); break;
+        case D3DTOP_BLENDFACTORALPHA:
+            v = x[c] * s.factor[3] + y[c] * (1 - s.factor[3]); break;
+        case D3DTOP_BLENDTEXTUREALPHAPM: v = x[c] + y[c] * (1 - s.texture[3]); break;
+        case D3DTOP_MODULATEALPHA_ADDCOLOR: v = x[c] + x[3] * y[c]; break;
+        case D3DTOP_MODULATECOLOR_ADDALPHA: v = x[c] * y[c] + x[3]; break;
+        case D3DTOP_MODULATEINVALPHA_ADDCOLOR: v = (1 - x[3]) * y[c] + x[c]; break;
+        case D3DTOP_MODULATEINVCOLOR_ADDALPHA: v = (1 - x[c]) * y[c] + x[3]; break;
+        case D3DTOP_DOTPRODUCT3: v = dot; break;
+        case D3DTOP_MULTIPLYADD: v = z[c] + x[c] * y[c]; break;
+        case D3DTOP_LERP: v = z[c] * x[c] + (1 - z[c]) * y[c]; break;
+        default: break;
+        }
+        out[c] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+}
+// D3DCOLOR to red, green, blue, alpha in 0..1, and back.
+static void unpack(DWORD colour, float out[4])
+{
+    out[0] = channel(colour, 2) / 255.0f;
+    out[1] = channel(colour, 1) / 255.0f;
+    out[2] = channel(colour, 0) / 255.0f;
+    out[3] = channel(colour, 3) / 255.0f;
+}
+static DWORD pack(const float v[4])
+{
+    const auto byte = [](float f) { return static_cast<DWORD>(f * 255.0f + 0.5f); };
+    return byte(v[3]) << 24 | byte(v[0]) << 16 | byte(v[1]) << 8 | byte(v[2]);
+}
+
+// Every operation that is not a plain product of the texel and the diffuse
+// colour, with TFACTOR and the argument modifiers. The texture is drawn one texel
+// to a pixel.
+static void combiners(IDirect3DTexture9 *argb, IDirect3DTexture9 *xrgb)
+{
+    const DWORD diffuse = 0xa0c06030u, factor = 0x5a30d090u;
+    const DWORD t = D3DTA_TEXTURE, d = D3DTA_DIFFUSE, f = D3DTA_TFACTOR;
+    const combiner_stage keep = {D3DTOP_SELECTARG1, D3DTA_CURRENT, t, D3DTA_CURRENT};
+    const combiner_stage keep_diffuse = {D3DTOP_SELECTARG1, D3DTA_CURRENT, d, d};
+    const struct {
+        const char *name;
+        combiner_stage colour, alpha;
+    } cases[] = {
+        {"select factor", {D3DTOP_SELECTARG1, d, f, d}, {D3DTOP_SELECTARG1, d, f, d}},
+        {"select complement texture", {D3DTOP_SELECTARG1, d, t | D3DTA_COMPLEMENT, d}, keep},
+        {"select alpha replicate", {D3DTOP_SELECTARG1, d, t | D3DTA_ALPHAREPLICATE, d}, keep},
+        {"complement of alpha replicate",
+         {D3DTOP_SELECTARG2, d, t, f | D3DTA_ALPHAREPLICATE | D3DTA_COMPLEMENT}, keep_diffuse},
+        {"modulate texture factor", {D3DTOP_MODULATE, d, t, f}, {D3DTOP_MODULATE, d, t, f}},
+        {"modulate2x", {D3DTOP_MODULATE2X, d, t, d}, keep},
+        {"modulate4x", {D3DTOP_MODULATE4X, d, t, d}, keep_diffuse},
+        {"add", {D3DTOP_ADD, d, t, d}, {D3DTOP_ADD, d, t, d}},
+        {"add signed", {D3DTOP_ADDSIGNED, d, t, f}, keep},
+        {"add signed 2x", {D3DTOP_ADDSIGNED2X, d, t, f}, {D3DTOP_ADDSIGNED, d, t, f}},
+        {"subtract", {D3DTOP_SUBTRACT, d, t, f}, {D3DTOP_SUBTRACT, d, t, d}},
+        {"add smooth", {D3DTOP_ADDSMOOTH, d, t, d}, keep},
+        {"blend diffuse alpha", {D3DTOP_BLENDDIFFUSEALPHA, d, t, f}, keep},
+        {"blend texture alpha", {D3DTOP_BLENDTEXTUREALPHA, d, t, d},
+         {D3DTOP_BLENDTEXTUREALPHA, d, f, d}},
+        {"blend factor alpha", {D3DTOP_BLENDFACTORALPHA, d, t, d}, keep},
+        {"blend texture alpha premultiplied", {D3DTOP_BLENDTEXTUREALPHAPM, d, t, d}, keep},
+        {"blend current alpha", {D3DTOP_BLENDCURRENTALPHA, d, t, f}, keep},
+        {"modulate alpha add colour", {D3DTOP_MODULATEALPHA_ADDCOLOR, d, t, d}, keep},
+        {"modulate colour add alpha", {D3DTOP_MODULATECOLOR_ADDALPHA, d, t, d}, keep},
+        {"modulate inverse alpha add colour",
+         {D3DTOP_MODULATEINVALPHA_ADDCOLOR, d, t, f}, keep},
+        {"modulate inverse colour add alpha",
+         {D3DTOP_MODULATEINVCOLOR_ADDALPHA, d, t, f}, keep},
+        {"dot product", {D3DTOP_DOTPRODUCT3, d, t, f}, keep},
+        {"multiply add", {D3DTOP_MULTIPLYADD, f, t, d}, {D3DTOP_MULTIPLYADD, f, t, d}},
+        {"lerp", {D3DTOP_LERP, f, t, d}, {D3DTOP_LERP, f, t, d}},
+    };
+    filter(D3DTEXF_POINT);
+    CALL(device->SetRenderState(D3DRS_TEXTUREFACTOR, factor));
+    const auto apply = [](const combiner_stage &colour, const combiner_stage &alpha) {
+        CALL(device->SetTextureStageState(0, D3DTSS_COLORARG0, colour.arg0));
+        CALL(device->SetTextureStageState(0, D3DTSS_ALPHAARG0, alpha.arg0));
+        stage(colour.op, colour.arg1, colour.arg2, alpha.op, alpha.arg1, alpha.arg2);
+    };
+    for (UINT format = 0; format < 2; ++format) {
+        for (const auto &it : cases) {
+            apply(it.colour, it.alpha);
+            begin(format ? xrgb : argb);
+            quad(0, 0, 1, 1, diffuse);
+            char name[96];
+            snprintf(name, sizeof(name), "combiner %s, %s", it.name,
+                     format ? "X8R8G8B8" : "A8R8G8B8");
+            finish(name, [&](UINT x, UINT y) {
+                combiner_sources s;
+                unpack(diffuse, s.diffuse);
+                unpack(factor, s.factor);
+                unpack(texel(x, y, 0) | (format ? 0xff000000u : 0u), s.texture);
+                float colour[4], alpha[4], out[4];
+                combiner_operation(s, it.colour, colour);
+                combiner_operation(s, it.alpha, alpha);
+                memcpy(out, colour, sizeof(out));
+                if (it.colour.op != D3DTOP_DOTPRODUCT3) out[3] = alpha[3];
+                return pack(out);
+            }, 0xffffffffu, 2);
+        }
+    }
+    // With no texture bound, a combiner that reads none still runs.
+    apply({D3DTOP_ADD, d, f, d}, {D3DTOP_SELECTARG1, d, f, d});
+    begin(nullptr);
+    quad(0, 0, 1, 1, diffuse);
+    finish("combiner without a texture", [&](UINT, UINT) {
+        float a[4], b[4], out[4];
+        unpack(diffuse, a);
+        unpack(factor, b);
+        for (UINT c = 0; c < 3; ++c) out[c] = a[c] + b[c] > 1 ? 1 : a[c] + b[c];
+        out[3] = b[3];
+        return pack(out);
+    }, 0xffffffffu, 2);
+    // The alpha test reads the combiner's alpha. The factor's alpha is 90.
+    apply({D3DTOP_SELECTARG1, d, t, d}, {D3DTOP_SELECTARG1, d, f, d});
+    CALL(device->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE));
+    CALL(device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_EQUAL));
+    for (UINT pass = 0; pass < 2; ++pass) {
+        CALL(device->SetRenderState(D3DRS_ALPHAREF, pass ? 90u : 91u));
+        begin(argb);
+        quad(0, 0, 1, 1, diffuse);
+        finish(pass ? "combiner alpha test passes" : "combiner alpha test discards",
+            [&](UINT x, UINT y) {
+                return pass ? (texel(x, y, 0) & 0x00ffffffu) | (factor & 0xff000000u) :
+                    background;
+            }, 0xffffffffu, 2);
+    }
+    CALL(device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE));
+    CALL(device->SetTextureStageState(0, D3DTSS_COLORARG0, D3DTA_CURRENT));
+    CALL(device->SetTextureStageState(0, D3DTSS_ALPHAARG0, D3DTA_CURRENT));
+    CALL(device->SetRenderState(D3DRS_TEXTUREFACTOR, 0xffffffffu));
+    default_stage();
+}
+
 static void run()
 {
     IDirect3DTexture9 *system = nullptr;
@@ -712,6 +893,8 @@ static void run()
 
     packed_formats();
     compressed_formats();
+
+    combiners(argb, xrgb);
 
     render_to_texture(argb, D3DFMT_A8R8G8B8, "A8R8G8B8");
     render_to_texture(argb, D3DFMT_X8R8G8B8, "X8R8G8B8");

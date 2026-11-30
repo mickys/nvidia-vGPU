@@ -27,7 +27,7 @@ DRAW_INTERNAL_HEADERS := include/osvgpu/draw_batch.h src/osvgpu_rgba8_4x_resolve
 
 FORCE:
 
-test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_wddm_program_callbacks
+test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
 	$(BUILD)/test_video_layout
 	$(BUILD)/test_mip_layout
 	$(BUILD)/test_texture
@@ -38,6 +38,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	$(BUILD)/test_draw
 	$(BUILD)/test_draw_batch
 	$(BUILD)/test_wddm_program_callbacks
+	$(BUILD)/test_d3d9_combiner
 	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
 	CC="$(CC)" python3 tests/test_wddm_resource_handles.py
@@ -101,6 +102,10 @@ $(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osv
 	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
 
 # The batch validator is compiled in for its test whatever the switch says.
+$(BUILD)/test_d3d9_combiner: tests/test_d3d9_combiner.c src/um/osvgpu_d3d9_combiner.h
+	mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $< -lm
+
 $(BUILD)/test_draw_batch: src/draw.c src/wire.c tests/test_draw_batch.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DOSVGPU_INTERNAL_DRAW_BATCH=1 -o $@ src/draw.c src/wire.c tests/test_draw_batch.c
@@ -651,7 +656,7 @@ $(BUILD)/umd-trace.config: FORCE
 
 UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c
 UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
-  src/um/osvgpu_umd_d3d9_draw.inc \
+  src/um/osvgpu_umd_d3d9_draw.inc src/um/osvgpu_d3d9_combiner.h \
 	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
 	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_upload_trace.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \
 	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h \

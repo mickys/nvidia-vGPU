@@ -76,6 +76,18 @@ typedef struct osvgpu_d3d9_program {
     osvgpu_d3d9_internal buffer;
     UINT code_bytes, gprs;
 } osvgpu_d3d9_program;
+
+#if OSVGPU_INTERNAL_D3D9_HAL
+#include "osvgpu_d3d9_combiner.h"
+/* The pixel shaders built for stage 0 combiners that are not a plain product.
+ * When all are taken, the oldest makes room. */
+#define OSVGPU_D3D9_COMBINER_PROGRAMS 32u
+typedef struct osvgpu_d3d9_combiner_program {
+    osvgpu_d3d9_combiner key;
+    BYTE texture_alpha_one, alpha_test;
+    osvgpu_d3d9_program ps;
+} osvgpu_d3d9_combiner_program;
+#endif
 #endif
 
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -144,6 +156,11 @@ typedef struct osvgpu_d3d9_device {
     osvgpu_compiler_free_fn free_program;
     osvgpu_d3d9_program vs, ps, textured_vs, textured_ps;
     osvgpu_d3d9_program alpha_ps, alpha_textured_vs, alpha_textured_ps;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    osvgpu_d3d9_program combiner_vs[2]; /* without and with the alpha test */
+    osvgpu_d3d9_combiner_program combiners[OSVGPU_D3D9_COMBINER_PROGRAMS];
+    UINT next_combiner;
+#endif
     osvgpu_d3d9_internal vertices;
     /* While any occlusion query is counting, each draw writes the samples that
      * passed to the next report of this ring. Draws are numbered from zero; the
@@ -2254,6 +2271,8 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
     device->stage[D3DDDITSS_ALPHAOP] = D3DTOP_SELECTARG1;
     device->stage[D3DDDITSS_COLORARG1] = device->stage[D3DDDITSS_ALPHAARG1] = D3DTA_TEXTURE;
     device->stage[D3DDDITSS_COLORARG2] = device->stage[D3DDDITSS_ALPHAARG2] = D3DTA_CURRENT;
+    device->stage[D3DDDITSS_COLORARG0] = device->stage[D3DDDITSS_ALPHAARG0] = D3DTA_CURRENT;
+    device->states[D3DDDIRS_TEXTUREFACTOR] = 0xffffffffu;
     device->stage[D3DDDITSS_ADDRESSU] = device->stage[D3DDDITSS_ADDRESSV] = D3DTADDRESS_WRAP;
     device->stage[D3DDDITSS_MINFILTER] = device->stage[D3DDDITSS_MAGFILTER] = D3DTEXF_POINT;
     device->second_stage_operation = D3DTOP_DISABLE;
