@@ -80,16 +80,43 @@ reads every pixel back exactly (card #18). What that took:
   the driver saw no create call; `DdLockLH` reads through a null DirectDraw
   surface pointer. The UMD is not called. `pfnPresent1` only refuses.
   Presentation is card #22.
-- **No draws.** The draw, stream, shader and fixed-function state slots are
-  null, so an application that draws on this HAL calls a null pointer. The caps
-  bits `D3DDEVCAPS_HWRASTERIZATION`, `D3DPTEXTURECAPS_PERSPECTIVE`, `FVFCaps`
-  and `FORMATOP_3DACCELERATION` are there only because the runtime requires them
-  of a HAL. Keep the switch off until drawing and texturing back them.
+- **Draws are partial** (see below). Texture, texture-stage, shader and most
+  other state slots are still null, so an application that sets a texture or
+  creates a shader calls a null pointer. `D3DPTEXTURECAPS_PERSPECTIVE` has
+  nothing behind it yet. Keep the switch off until texturing works.
 - `Clear` takes the whole target only, and refuses a narrower scissor rectangle
   while the scissor test is on. Depth buffers are refused.
 
 The default (0) leaves the caps, the formats and the device table as in release
 357.
+
+## Draws (card #19, first step)
+
+`osvgpu-api-probe d3d9-draw` draws one triangle of `XYZRHW | DIFFUSE` vertices
+with `DrawPrimitiveUP`: all 1176 pixels that Direct3D 9's rule covers are red
+and every other pixel of the 64x64 target is untouched.
+
+- With software vertex processing the runtime transforms vertices itself and
+  copies them into a system-memory vertex buffer of its own, also for
+  `DrawPrimitiveUP`. The driver then gets `pfnCreateVertexShaderDecl` and
+  `pfnSetVertexShaderDecl`, `pfnLock` with `Discard`, `NotifyOnly` and
+  `MightDrawFromLocked`, `pfnSetStreamSource` and `pfnDrawPrimitive2`. It may
+  draw while the buffer is locked.
+- With every slot filled (the stub method above) it used `pfnLockAsync`
+  instead. Without `pfnRename` it uses `pfnLock`.
+- `pfnCreateVertexShaderDecl` must return a handle; without one the draw fails
+  with `E_INVALIDARG`.
+- The miniport draws to `B8G8R8A8`, not `B8G8R8X8`, so under the switch an
+  `X8R8G8B8` target is allocated as `B8G8R8A8`.
+- The driver converts the screen-space vertices to clip space (adding Direct3D
+  9's half pixel) and draws them with two pass-through shaders built from
+  Shader Model 4 tokens by the packaged compiler.
+
+Covered: triangle lists and strips with `POSITIONT` and `COLOR0`, culling, the
+viewport, the scissor test and the colour write mask. Refused: other primitive
+types and vertex layouts, blending, alpha test, fog, sRGB write, flat shading
+and non-solid fill. Not there yet: indices, depth, textures, vertex or pixel
+shaders (cards #19 to #21). Only the one triangle was checked natively.
 
 ## Looking at the runtime again
 

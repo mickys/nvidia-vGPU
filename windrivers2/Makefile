@@ -587,6 +587,7 @@ $(BUILD)/umd-trace.config: FORCE
 
 UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c
 UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
+  src/um/osvgpu_umd_d3d9_draw.inc \
 	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
 	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_upload_trace.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \
 	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h \
@@ -760,8 +761,8 @@ $(BUILD)/osvgpu-nvenc-test.exe: include/osvgpu/video_layout.h src/um/osvgpu_nven
 	  $(addprefix "$(OSVGPU_NVENC_REFERENCE)/src/",$(OSVGPU_NVENC_REFERENCE_SOURCES)) \
 	  -static -lm -lmfplat -lmfuuid -lole32 -luuid
 
-# One API per invocation on the OSVGPU adapter: d3d9, d3d9-readback, d3d9-colorfill, d3d10, d3d11,
-# d3d12, opengl.
+# One API per invocation on the OSVGPU adapter: d3d9, d3d9-readback, d3d9-draw, d3d9-colorfill,
+# d3d10, d3d11, d3d12, opengl.
 $(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp src/um/osvgpu_d3d9_colorfill_pixels.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \

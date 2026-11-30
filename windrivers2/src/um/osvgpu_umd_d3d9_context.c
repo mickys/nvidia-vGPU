@@ -7,6 +7,10 @@
 #include "osvgpu_umd_d3d9_context.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
+#include <dxgiformat.h>
+#include "osvgpu/compiler.h"
+#include "osvgpu/draw.h"
+#include "osvgpu/shader.h"
 
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
@@ -24,10 +28,24 @@ typedef struct osvgpu_d3d9_resource {
     UINT width, height, depth;
     UINT pitch, slice_pitch, bytes_per_element;
     D3DDDIFORMAT format;
+    UINT wddm_format; /* Of a render target's allocation. */
     BOOL buffer, volume, locked;
     BOOL video; /* A lockable video-memory surface: the CPU reaches it by LockCb. */
     BOOL submitted; /* A submission has named the allocation. */
 } osvgpu_d3d9_resource;
+
+#if OSVGPU_D3D9_RESIDENCY
+typedef struct osvgpu_d3d9_internal {
+    void *pages;
+    D3DKMT_HANDLE allocation;
+    BOOL submitted;
+} osvgpu_d3d9_internal;
+
+typedef struct osvgpu_d3d9_program {
+    osvgpu_d3d9_internal buffer;
+    UINT code_bytes, gprs;
+} osvgpu_d3d9_program;
+#endif
 
 typedef struct osvgpu_d3d9_device {
     HANDLE runtime_device;
@@ -50,6 +68,11 @@ typedef struct osvgpu_d3d9_device {
 #if OSVGPU_INTERNAL_D3D9_HAL
     BOOL scissor_test;
     RECT scissor;
+    struct osvgpu_d3d9_decl *decls, *decl;
+    DWORD states[256]; /* D3DDDIRENDERSTATETYPE */
+    D3DDDIARG_VIEWPORTINFO viewport;
+    HANDLE stream;
+    UINT stream_offset, stream_stride;
 #endif
 #if OSVGPU_D3D9_RESIDENCY
     D3DKMT_HANDLE paging_queue, paging_sync_object;
@@ -57,8 +80,20 @@ typedef struct osvgpu_d3d9_device {
     PFND3DDDI_DESTROYPAGINGQUEUECB destroy_paging_queue;
     PFND3DDDI_MAKERESIDENTCB make_resident;
     PFND3DDDI_WAITFORSYNCHRONIZATIONOBJECTFROMCPUCB wait_cpu;
+    osvgpu_compiler_compile_fn compile;
+    osvgpu_compiler_free_fn free_program;
+    osvgpu_d3d9_program vs, ps;
+    osvgpu_d3d9_internal vertices;
 #endif
 } osvgpu_d3d9_device;
+
+#if OSVGPU_INTERNAL_D3D9_HAL
+typedef struct osvgpu_d3d9_decl {
+    struct osvgpu_d3d9_decl *next;
+    UINT count;
+    D3DDDIVERTEXELEMENT elements[];
+} osvgpu_d3d9_decl;
+#endif
 
 static osvgpu_d3d9_resource **resource_slot(osvgpu_d3d9_device *device, HANDLE handle)
 {
@@ -154,6 +189,10 @@ static HRESULT create_paging_queue(osvgpu_d3d9_device *device,
 }
 #endif
 
+#if OSVGPU_D3D9_RESIDENCY
+static void release_pipeline(osvgpu_d3d9_device *device); /* osvgpu_umd_d3d9_draw.inc */
+#endif
+
 static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
 {
     osvgpu_d3d9_device *device = handle;
@@ -188,7 +227,15 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
         HeapFree(GetProcessHeap(), 0, resource);
     }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+    while (device->decls) {
+        osvgpu_d3d9_decl *decl = device->decls;
+        device->decls = decl->next;
+        HeapFree(GetProcessHeap(), 0, decl);
+    }
+#endif
 #if OSVGPU_D3D9_RESIDENCY
+    release_pipeline(device);
     D3DDDI_DESTROYPAGINGQUEUE queue = {.hPagingQueue = device->paging_queue};
     HRESULT queue_status = device->destroy_paging_queue(device->runtime_device, &queue);
     if (SUCCEEDED(status) && FAILED(queue_status))
@@ -252,6 +299,10 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
         .allocation_bytes = bytes,
         .user_address = (UINT64)(ULONG_PTR)resource->backing,
     };
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The miniport draws to B8G8R8A8; the X byte of an X8 target is unused. */
+    desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+#endif
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN7
     D3DDDI_ALLOCATIONINFO2 info = {0};
     D3DDDICB_ALLOCATE allocate = {
@@ -299,6 +350,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     resource->bytes_per_element = 4;
     resource->format = args->Format;
     resource->video = plain;
+    resource->wddm_format = desc.format;
     resource->next = device->resources;
     device->resources = resource;
     args->hResource = resource;
@@ -494,7 +546,17 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
         .ReadOnly = 1, .WriteOnly = 1, .RangeValid = 1, .AreaValid = 1,
         .BoxValid = 1, .NotifyOnly = 1, .DoNotWait = 1,
     };
-    if (resource == NULL || resource->locked || (args->Flags.Value & ~supported.Value) ||
+    D3DDDI_LOCKFLAGS requested = args->Flags;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* Hints for a buffer in system memory: a draw reads it during the call, so
+     * handing out the same memory satisfies them. */
+    if (resource && resource->buffer && !resource->allocation) {
+        requested.Discard = 0;
+        requested.NoOverwrite = 0;
+        requested.MightDrawFromLocked = 0;
+    }
+#endif
+    if (resource == NULL || resource->locked || (requested.Value & ~supported.Value) ||
         (args->Flags.ReadOnly && args->Flags.WriteOnly) ||
         args->Flags.RangeValid + args->Flags.AreaValid + args->Flags.BoxValid > 1)
         return E_INVALIDARG;
@@ -779,8 +841,7 @@ static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_CLEAR_TARGET,
         .width = target->width, .height = target->height, .pitch = target->pitch,
-        .format = target->format == D3DDDIFMT_A8R8G8B8 ?
-            OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM : OSVGPU_DXGI_FORMAT_BGRX8_UNORM,
+        .format = target->wddm_format,
     };
     if (!device->render || !device->command_buffer ||
         device->command_buffer_size < sizeof(command) ||
@@ -908,6 +969,8 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
 {
     osvgpu_d3d9_device *device = handle;
     if (!device || !args) return E_INVALIDARG;
+    if ((UINT)args->State < ARRAYSIZE(device->states))
+        device->states[args->State] = args->Value;
     if (args->State == D3DDDIRS_SCISSORTESTENABLE)
         device->scissor_test = args->Value != 0;
     return S_OK;
@@ -921,9 +984,61 @@ static HRESULT APIENTRY set_scissor_rect(HANDLE handle, const RECT *rect)
     return S_OK;
 }
 
-static HRESULT APIENTRY set_viewport(HANDLE device, const D3DDDIARG_VIEWPORTINFO *args)
+static HRESULT APIENTRY create_vertex_decl(HANDLE handle, D3DDDIARG_CREATEVERTEXSHADERDECL *args,
+                                           const D3DDDIVERTEXELEMENT *elements)
 {
-    return device && args ? S_OK : E_INVALIDARG;
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args || !elements || !args->NumVertexElements ||
+        args->NumVertexElements > MAXD3DDECLLENGTH)
+        return E_INVALIDARG;
+    const SIZE_T bytes = args->NumVertexElements * sizeof(*elements);
+    osvgpu_d3d9_decl *decl = HeapAlloc(GetProcessHeap(), 0, sizeof(*decl) + bytes);
+    if (!decl) return E_OUTOFMEMORY;
+    decl->count = args->NumVertexElements;
+    memcpy(decl->elements, elements, bytes);
+    decl->next = device->decls;
+    device->decls = decl;
+    args->ShaderHandle = decl;
+    return S_OK;
+}
+
+static osvgpu_d3d9_decl **decl_slot(osvgpu_d3d9_device *device, HANDLE handle)
+{
+    for (osvgpu_d3d9_decl **slot = &device->decls; *slot; slot = &(*slot)->next)
+        if (*slot == handle) return slot;
+    return NULL;
+}
+
+static HRESULT APIENTRY set_vertex_decl(HANDLE handle, HANDLE decl)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device) return E_INVALIDARG;
+    if (!decl) { device->decl = NULL; return S_OK; }
+    osvgpu_d3d9_decl **slot = decl_slot(device, decl);
+    if (!slot) return E_INVALIDARG;
+    device->decl = *slot;
+    return S_OK;
+}
+
+static HRESULT APIENTRY delete_vertex_decl(HANDLE handle, HANDLE decl)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device) return E_INVALIDARG;
+    osvgpu_d3d9_decl **slot = decl_slot(device, decl);
+    if (!slot) return E_INVALIDARG;
+    osvgpu_d3d9_decl *gone = *slot;
+    *slot = gone->next;
+    if (device->decl == gone) device->decl = NULL;
+    HeapFree(GetProcessHeap(), 0, gone);
+    return S_OK;
+}
+
+static HRESULT APIENTRY set_viewport(HANDLE handle, const D3DDDIARG_VIEWPORTINFO *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args) return E_INVALIDARG;
+    device->viewport = *args;
+    return S_OK;
 }
 
 static HRESULT APIENTRY update_w_info(HANDLE device, const D3DDDIARG_WINFO *args)
@@ -940,6 +1055,8 @@ static HRESULT APIENTRY set_depth_stencil(HANDLE device,
 #endif
 
 #if OSVGPU_D3D9_RESIDENCY
+#include "osvgpu_umd_d3d9_draw.inc"
+
 /* The WDDM 1.3 slots. d3d9.dll flushes through pfnFlush1 only when the device
  * fills this group: with any of CheckCounterInfo, CheckCounter,
  * UpdateSubresourceUP, SetMarker or SetMarkerMode null (varied one at a time),
@@ -1008,6 +1125,9 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
         .pfnSetRenderState = set_render_state, .pfnUpdateWInfo = update_w_info,
         .pfnSetViewport = set_viewport, .pfnSetScissorRect = set_scissor_rect,
         .pfnSetDepthStencil = set_depth_stencil,
+        .pfnCreateVertexShaderDecl = create_vertex_decl,
+        .pfnSetVertexShaderDecl = set_vertex_decl,
+        .pfnDeleteVertexShaderDecl = delete_vertex_decl,
 #endif
 #if OSVGPU_D3D9_RESIDENCY
         /* Beside pfnFlush1 the runtime requires pfnFlush to be null. */
@@ -1015,6 +1135,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
         .pfnCheckCounterInfo = check_counter_info, .pfnCheckCounter = check_counter,
         .pfnUpdateSubresourceUP = update_subresource_up,
         .pfnSetMarker = set_marker, .pfnSetMarkerMode = set_marker_mode,
+        .pfnSetStreamSource = set_stream_source, .pfnDrawPrimitive2 = draw_primitive2,
 #else
         .pfnFlush = flush,
 #endif
@@ -1040,6 +1161,13 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
         return E_OUTOFMEMORY;
 
     device->runtime_device = args->hDevice;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The runtime sets every state; these hold until it does. */
+    device->states[D3DDDIRS_FILLMODE] = D3DFILL_SOLID;
+    device->states[D3DDDIRS_SHADEMODE] = D3DSHADE_GOURAUD;
+    device->states[D3DDDIRS_CULLMODE] = D3DCULL_CCW;
+    device->states[D3DDDIRS_COLORWRITEENABLE] = 0xf;
+#endif
     device->allocate = args->pCallbacks->pfnAllocateCb;
     device->deallocate = args->pCallbacks->pfnDeallocateCb;
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0

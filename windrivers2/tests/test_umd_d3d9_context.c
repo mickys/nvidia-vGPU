@@ -11,8 +11,10 @@
 #endif
 #if OSVGPU_INTERNAL_D3D9_HAL
 #define HAL_SWITCH "on"
+#define X8_TARGET_FORMAT OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM
 #else
 #define HAL_SWITCH "off"
+#define X8_TARGET_FORMAT OSVGPU_DXGI_FORMAT_BGRX8_UNORM
 #endif
 
 #define CHECK(test) do { \
@@ -96,7 +98,7 @@ static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
          (command->size != sizeof(*command) || command->operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
           command->allocation_index || command->reserved || command->width != 65 ||
           command->height != 9 || command->pitch != 512 ||
-          command->format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM ||
+          command->format != X8_TARGET_FORMAT ||
           memcmp(command->rgba, expected, sizeof(expected)))) ||
         list->hAllocation != 2 || list->Value != 1) {
         unexpected_callback = TRUE;
@@ -209,7 +211,7 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
         desc->size != sizeof(*desc) || desc->flags || desc->width != 65 || desc->height != 9 ||
         desc->pitch != 512 || desc->allocation_bytes != 8192 ||
         desc->format != (alpha_mode ? OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM :
-                         OSVGPU_DXGI_FORMAT_BGRX8_UNORM) ||
+                         X8_TARGET_FORMAT) ||
         desc->user_address != (UINT64)(ULONG_PTR)target_backing || !backing_committed())
         return E_UNEXPECTED;
     if (FAILED(allocate_status))
@@ -790,6 +792,69 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     CHECK(funcs->pfnSetMarker(device) == S_OK && funcs->pfnSetMarker(NULL) == E_INVALIDARG);
     CHECK(funcs->pfnSetMarkerMode(device, (D3DDDI_MARKERTYPE)0, 0) == S_OK);
 
+    /* Draws: what is refused, and what is clipped away, before anything is
+     * compiled or submitted. The native probe checks the pixels. */
+    CHECK(funcs->pfnDrawPrimitive2 && funcs->pfnSetStreamSource);
+    const D3DDDIVERTEXELEMENT elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL declaration = {.NumVertexElements = 2};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &declaration, elements) == S_OK &&
+          declaration.ShaderHandle);
+    BYTE vertices[60] = {0};
+    D3DDDI_SURFACEINFO stream_memory = {
+        .Width = sizeof(vertices), .Height = 1, .pSysMem = vertices,
+        .SysMemPitch = sizeof(vertices),
+    };
+    D3DDDIARG_CREATERESOURCE stream = {
+        .hResource = &stream_memory, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_VERTEXDATA, .pSurfList = &stream_memory, .SurfCount = 1,
+        .Flags = {.VertexBuffer = 1},
+    };
+    CHECK(create_resource(funcs, device, &stream) == S_OK);
+    /* The runtime's lock of that buffer carries hints. */
+    D3DDDIARG_LOCK hinted = {
+        .hResource = stream.hResource,
+        .Flags = {.Discard = 1, .RangeValid = 1, .NotifyOnly = 1, .MightDrawFromLocked = 1},
+    };
+    hinted.Range.Size = sizeof(vertices);
+    const D3DDDIARG_UNLOCK unhinted = {.hResource = stream.hResource};
+    CHECK(funcs->pfnLock(device, &hinted) == S_OK && hinted.pSurfData == vertices);
+    CHECK(funcs->pfnUnlock(device, &unhinted) == S_OK);
+    D3DDDIARG_SETSTREAMSOURCE source = {.hVertexBuffer = stream.hResource, .Stride = 20};
+    source.Stream = 1;
+    CHECK(funcs->pfnSetStreamSource(device, &source) == D3DERR_NOTAVAILABLE);
+    source.Stream = 0;
+    source.hVertexBuffer = &runtime_target;
+    CHECK(funcs->pfnSetStreamSource(device, &source) == E_INVALIDARG);
+    source.hVertexBuffer = stream.hResource;
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST, .PrimitiveCount = 1};
+    submitted = renders;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE); /* no declaration */
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+    draw.PrimitiveType = D3DPT_LINELIST;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    draw.PrimitiveType = D3DPT_TRIANGLELIST;
+    D3DDDIARG_RENDERSTATE blending = {.State = D3DDDIRS_ALPHABLENDENABLE, .Value = 1};
+    CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    blending.Value = 0;
+    CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+    draw.PrimitiveCount = 2; /* six vertices do not fit three */
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_INVALIDARG);
+    draw.PrimitiveCount = 1;
+    const D3DDDIARG_VIEWPORTINFO outside = {.X = 65, .Width = 8, .Height = 8};
+    CHECK(funcs->pfnSetViewport(device, &outside) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+    draw.PrimitiveCount = 0;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(renders == submitted);
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == E_INVALIDARG);
+    CHECK(funcs->pfnDestroyResource(device, stream.hResource) == S_OK);
+
     /* Presentation is not implemented. */
     D3DDDIARG_PRESENT1 present = {0};
     CHECK(funcs->pfnPresent1(device, &present) == D3DERR_NOTAVAILABLE);
@@ -1142,11 +1207,12 @@ int main(void)
           funcs.pfnLock && funcs.pfnUnlock && funcs.pfnBlt);
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* What the runtime requires of a WDDM 2.0 device, and the calls it makes
-     * while creating one. No draw is offered. */
+     * while creating one and while drawing pre-transformed vertices. Without
+     * pfnRename it locks its vertex buffer with pfnLock. */
     CHECK(!funcs.pfnCreateResource && !funcs.pfnFlush && !funcs.pfnPresent &&
           funcs.pfnFlush1 && funcs.pfnPresent1 && funcs.pfnSetRenderState &&
           funcs.pfnUpdateWInfo && funcs.pfnSetViewport && funcs.pfnSetScissorRect &&
-          funcs.pfnSetDepthStencil && !funcs.pfnDrawPrimitive &&
+          funcs.pfnSetDepthStencil && funcs.pfnDrawPrimitive2 && !funcs.pfnDrawPrimitive &&
           !funcs.pfnDrawIndexedPrimitive && !funcs.pfnAcquireResource &&
           !funcs.pfnReleaseResource);
 #else

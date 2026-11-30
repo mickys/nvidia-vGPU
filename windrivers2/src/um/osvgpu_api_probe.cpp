@@ -194,13 +194,81 @@ bool d3d9_readback(IDirect3DDevice9 *device, char (&detail)[256])
     if (target != nullptr) target->Release();
     return SUCCEEDED(status) && exact == _countof(colors);
 }
+
+/* Draws one red triangle of pre-transformed vertices on black and compares
+ * every pixel with Direct3D 9's rule: a pixel is covered when its integer
+ * coordinate is inside, with the top and left edges included. */
+bool d3d9_draw(IDirect3DDevice9 *device, char (&detail)[256])
+{
+    struct vertex { float x, y, z, rhw; D3DCOLOR color; };
+    const vertex triangle[] = {
+        {8.0f, 8.0f, 0.5f, 1.0f, 0xffff0000u},
+        {56.0f, 8.0f, 0.5f, 1.0f, 0xffff0000u},
+        {8.0f, 56.0f, 0.5f, 1.0f, 0xffff0000u},
+    };
+    const auto step = [](const char *name, HRESULT result) {
+        printf("D3D9Step %s=0x%08lx\n", name, static_cast<unsigned long>(result));
+        fflush(stdout);
+        return result;
+    };
+    IDirect3DSurface9 *target = nullptr, *copy = nullptr;
+    HRESULT status = step("GetRenderTarget", device->GetRenderTarget(0, &target));
+    if (SUCCEEDED(status))
+        status = step("CreateOffscreenPlainSurface",
+            device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_X8R8G8B8,
+                D3DPOOL_SYSTEMMEM, &copy, nullptr));
+    if (SUCCEEDED(status))
+        status = step("Clear",
+            device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0));
+    if (SUCCEEDED(status))
+        status = step("SetRenderState lighting",
+            device->SetRenderState(D3DRS_LIGHTING, FALSE));
+    if (SUCCEEDED(status))
+        status = step("SetRenderState cull",
+            device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+    if (SUCCEEDED(status))
+        status = step("SetRenderState z", device->SetRenderState(D3DRS_ZENABLE, FALSE));
+    if (SUCCEEDED(status))
+        status = step("SetFVF", device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
+    if (SUCCEEDED(status))
+        status = step("BeginScene", device->BeginScene());
+    if (SUCCEEDED(status))
+        status = step("DrawPrimitiveUP",
+            device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle, sizeof(vertex)));
+    if (SUCCEEDED(status))
+        status = step("EndScene", device->EndScene());
+    if (SUCCEEDED(status))
+        status = step("GetRenderTargetData", device->GetRenderTargetData(target, copy));
+    D3DLOCKED_RECT lock = {};
+    if (SUCCEEDED(status))
+        status = step("LockRect", copy->LockRect(&lock, nullptr, D3DLOCK_READONLY));
+    UINT red = 0, bad = extent * extent;
+    if (SUCCEEDED(status)) {
+        bad = 0;
+        for (UINT y = 0; y < extent; ++y) {
+            const DWORD *row = reinterpret_cast<const DWORD *>(
+                static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+            for (UINT x = 0; x < extent; ++x) {
+                const DWORD want = x >= 8 && y >= 8 && x + y < 64 ? 0x00ff0000u : 0u;
+                bad += (row[x] & 0x00ffffffu) != want;
+                red += (row[x] & 0x00ffffffu) == 0x00ff0000u;
+            }
+        }
+        copy->UnlockRect();
+    }
+    snprintf(detail, sizeof(detail), "status=0x%08lx red pixels=%u/1176 wrong pixels=%u",
+             static_cast<unsigned long>(status), red, bad);
+    if (copy != nullptr) copy->Release();
+    if (target != nullptr) target->Release();
+    return SUCCEEDED(status) && bad == 0;
+}
 #endif
 
 int probe_d3d9(const RECT &desktop, const wchar_t *output
 #ifdef OSVGPU_WOW64_PROBE
                , const LUID &luid, const osvgpu_module_identity &umd
 #else
-               , bool present = true
+               , int mode = 0 /* 0 present, 1 readback, 2 draw */
 #endif
 )
 {
@@ -284,18 +352,20 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "CreateDevice(HAL, %s VP)=0x%08lx",
                  hardware_vertices ? "hardware" : "software", static_cast<unsigned long>(status));
-        const int result = verdict(present ? "d3d9" : "d3d9-readback", false, detail);
+        const char *name = mode == 2 ? "d3d9-draw" : mode ? "d3d9-readback" : "d3d9";
+        const int result = verdict(name, false, detail);
         DestroyWindow(window);
         d3d->Release();
         return result;
     }
-    if (!present) {
-        const bool exact = d3d9_readback(device, detail);
+    if (mode) {
+        const bool exact = mode == 2 ? d3d9_draw(device, detail) : d3d9_readback(device, detail);
         const ULONG left = device->Release();
         printf("D3D9DeviceRelease=%lu\n", left);
         const bool native = GetModuleHandleW(L"osvgpu-wddm-umd.dll") != nullptr &&
             GetModuleHandleW(L"d3d9on12.dll") == nullptr;
-        const int result = verdict("d3d9-readback", native && exact && left == 0, detail);
+        const int result = verdict(mode == 2 ? "d3d9-draw" : "d3d9-readback",
+                                   native && exact && left == 0, detail);
         DestroyWindow(window);
         d3d->Release();
         return result;
@@ -1059,7 +1129,7 @@ int wmain(int argc, wchar_t **argv)
         !staging_extent(argv[2], width) || !staging_extent(argv[3], height) ||
         (argc == 5 && wcscmp(argv[4], L"map-only") != 0)) : argc != 2) {
         fprintf(stderr, "Usage: osvgpu-api-probe d3d11-staging WIDTH HEIGHT [map-only]\n");
-        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
     IDXGIAdapter *adapter = nullptr;
@@ -1071,7 +1141,8 @@ int wmain(int argc, wchar_t **argv)
     }
     if (staging_mode) return probe_d3d11_staging(adapter, width, height, argc == 5);
     if (wcscmp(argv[1], L"d3d9") == 0) return probe_d3d9(desktop, output);
-    if (wcscmp(argv[1], L"d3d9-readback") == 0) return probe_d3d9(desktop, output, false);
+    if (wcscmp(argv[1], L"d3d9-readback") == 0) return probe_d3d9(desktop, output, 1);
+    if (wcscmp(argv[1], L"d3d9-draw") == 0) return probe_d3d9(desktop, output, 2);
     if (wcscmp(argv[1], L"d3d9-colorfill") == 0) return probe_d3d9_colorfill(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);
