@@ -5,7 +5,10 @@
 // that the bytes arrive and that GPU work queued before an upload still sees the
 // old texels.
 //
-// Usage: test_d3d11_upload_cost [--rounds N] [--require-no-wait] [--warp]
+// Usage: test_d3d11_upload_cost [--rounds N] [--require-no-wait] [--warp] [--opened]
+// --opened makes the sampled atlas a shared texture that a second device creates
+// and this one opens. After each "sampled" probe the creating device reads it
+// back too. A driver may make these probes wait.
 //
 // "write" probes only hand data to the GPU; a driver need not wait in them.
 // "gpu-order" probes must either wait or keep the old bytes visible to earlier
@@ -127,6 +130,63 @@ static unsigned compare_staging(ID3D11Texture2D *staging, UINT seed, const char 
     return wrong;
 }
 
+// With --opened: the device that created the shared atlas.
+static ID3D11Device *creator;
+static ID3D11DeviceContext *creator_context;
+static ID3D11Texture2D *created, *creator_readback;
+
+// A second device creates the atlas as a shared texture and this device opens it.
+static ID3D11Texture2D *open_shared_atlas(IDXGIAdapter *adapter, D3D_DRIVER_TYPE type)
+{
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+    D3D_FEATURE_LEVEL selected;
+    check(D3D11CreateDevice(adapter, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1,
+        D3D11_SDK_VERSION, &creator, &selected, &creator_context), "CreateCreatorDevice");
+    D3D11_TEXTURE2D_DESC desc = {ATLAS, ATLAS, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED};
+    check(creator->CreateTexture2D(&desc, nullptr, &created), "CreateSharedTexture");
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    check(creator->CreateTexture2D(&desc, nullptr, &creator_readback), "CreateCreatorReadback");
+    IDXGIResource *shared = nullptr;
+    check(created->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&shared)),
+        "QueryIDXGIResource");
+    HANDLE handle = nullptr;
+    check(shared->GetSharedHandle(&handle), "GetSharedHandle");
+    shared->Release();
+    creator_context->Flush();
+    ID3D11Texture2D *opened = nullptr;
+    check(device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
+        reinterpret_cast<void **>(&opened)), "OpenSharedResource");
+    return opened;
+}
+
+// The same PATCH as the creating device sees it. The caller has waited for this
+// device's work.
+static unsigned compare_creator(UINT seed, const char *what)
+{
+    creator_context->CopyResource(creator_readback, created);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    check(creator_context->Map(creator_readback, 0, D3D11_MAP_READ, 0, &mapped), "MapCreator");
+    unsigned wrong = 0;
+    for (UINT y = 0; y < PATCH; ++y)
+        for (UINT x = 0; x < PATCH; ++x) {
+            UINT32 actual;
+            std::memcpy(&actual, static_cast<char *>(mapped.pData) + y * mapped.RowPitch + x * 4, 4);
+            if (actual != texel(seed, x, y)) {
+                if (!wrong)
+                    std::printf("first_wrong what=creator-view %s x=%u y=%u got=%08x want=%08x\n",
+                        what, x, y, actual, texel(seed, x, y));
+                ++wrong;
+            }
+        }
+    creator_context->Unmap(creator_readback, 0);
+    std::printf("creator_view what=%s wrong=%u of %u\n", what, wrong, PATCH * PATCH);
+    return wrong;
+}
+
 // The top-left PATCH of a texture, copied back and compared.
 static unsigned compare_texture(ID3D11Texture2D *source, UINT seed, const char *what)
 {
@@ -194,10 +254,11 @@ static const struct { const char *name; Kind kind; } probes[PROBES] = {
 int main(int argc, char **argv)
 {
     UINT rounds = 3;
-    bool require_no_wait = false, warp = false;
+    bool require_no_wait = false, warp = false, use_opened = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--require-no-wait")) require_no_wait = true;
         else if (!std::strcmp(argv[i], "--warp")) warp = true;
+        else if (!std::strcmp(argv[i], "--opened")) use_opened = true;
         else if (!std::strcmp(argv[i], "--rounds") && i + 1 < argc) rounds = std::atoi(argv[++i]);
         else return 2;
     }
@@ -251,7 +312,10 @@ int main(int argc, char **argv)
     ID3D11Buffer *vertices;
     check(device->CreateBuffer(&vertex_desc, &vertex_data, &vertices), "CreateBuffer");
 
-    ID3D11Texture2D *atlas = texture(ATLAS, ATLAS, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    ID3D11Texture2D *atlas = use_opened ?
+        open_shared_atlas(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN) :
+        texture(ATLAS, ATLAS, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    std::printf("atlas=%s\n", use_opened ? "opened-shared" : "local");
     ID3D11Texture2D *unused = texture(ATLAS, ATLAS, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
     ID3D11Texture2D *load_target = texture(LOAD_SIZE, LOAD_SIZE, D3D11_USAGE_DEFAULT,
         D3D11_BIND_RENDER_TARGET, 0);
@@ -392,6 +456,7 @@ int main(int argc, char **argv)
                 wrong += compare_pixel(witness_before, old_seed, "draw-before-upload");
                 wrong += compare_pixel(witness_after, new_seed, "draw-after-upload");
                 wrong += compare_texture(atlas, new_seed, probes[probe].name);
+                if (use_opened) wrong += compare_creator(new_seed, probes[probe].name);
             } else if (probe == COPY_TO_IDLE || probe == UPDATE_IDLE) {
                 wrong += compare_texture(unused, new_seed, probes[probe].name);
             } else if (probe == MAP_STAGING_IDLE ||

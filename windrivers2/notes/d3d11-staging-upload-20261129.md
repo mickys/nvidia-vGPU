@@ -205,7 +205,31 @@ builds. No wrong picture or fault from the old behaviour was seen: the CPU wrote
 only the ring surface and the copy was queued like a draw.
 `test_umd_upload_ring` opens one texture of each origin and requires the lock,
 with a control that the same texture takes the ring when only its origin is
-changed. Not run natively.
+changed.
+
+Native (card #157): signed trial 2026.11.30.6304 (`main` at `9f8fb687`, default
+switches), slot c03, `test_d3d11_upload_cost --rounds 5`, then the same with
+`--opened`, where the atlas is a legacy shared texture that a second device in
+the process creates (no keyed mutex) and the probing device opens. Both atlases
+are pitch-linear. Medians in ms, with the load still running:
+
+| Probe | Local atlas | Opened atlas |
+|---|---|---|
+| copy-upload-sampled | 0.129, no wait | 95.8, waited |
+| update-texture-sampled | 0.123, no wait | 81.2, waited |
+
+The ring does not wait for queued draws, so the opened atlas was locked. The
+driver's upload events (`tools/upload_trace_report.ps1`, session started live)
+show it. A copy event is named `copy-gpu` when the call queued a GPU copy: the
+5 copies into the local atlas after the GPU had used it were `copy-gpu` (at most
+0.9 ms), the 5 into the opened atlas `copy` (82 to 97 ms), so no ring copy was
+queued for them. An `update` event does not name its path: all 5 timed updates
+of the opened atlas took over 80 ms, none of the local one over 8 ms.
+No byte was wrong in either run: draws queued before and after each upload, the
+atlas read back, and, with `--opened`, the creating device's view. Windows WARP
+in the same guest passed `--opened` too. An opened primary or standard surface
+was not run, nor one opened from another process, nor an NT-handle or
+keyed-mutex share. No control run of a driver without the change was made.
 
 **Miniport change.** A shader-only single-mip texture is pitch-linear, and
 `COPY_COLOR` took two linear surfaces only as two different flip primaries. It
