@@ -110,6 +110,47 @@ Not run: the opt-in 4x profile; Direct2D or Edge drawing into A8 targets (DWM
 and the shell ran, without anything that is known to use one); mips, arrays,
 typeless, MSAA, shared, mapped and presented textures, which are still refused.
 
+## With a second target, and Direct2D (card #211, first piece, 2026-11-30)
+
+`test_d3d11_byte_targets --mrt-d2d` (our adapter and WARP in one process). Signed trial 2026.11.30.6125 (built in
+the lane at `7707881f` with this test, no driver change, default switches; **no automatic record shows this source**:
+the source line in the queued package log was added by hand), slot c01, round r0009, one cold boot after the
+install. **`FAIL checks=114 failures=4`**; all four are a clear. In the same session the program's default mode
+(card #206's cases) passed: `PASS checks=220 failures=0`.
+
+**Two render targets.** RGBA8 with R8 and with A8, in both slot orders, at 100x20 and 513x257: each target cleared,
+then both bound for a patterned draw (WARP's result checked against expected values in all 16 targets: every byte of
+the 8 one-byte targets, but only red and alpha of the 8 RGBA8 targets, whose green and blue are only compared between
+the two adapters), an additive blend on both, and a draw with the write mask open for slot 0 only and for slot 1
+only, each after a fresh patterned draw.
+
+- All 64 comparisons after draws, and 12 of the 16 after the clears, are **byte-identical to WARP**. The device
+  stayed.
+- The 4 that differ are the clears of an RGBA8 texture in slot 1, behind R8 or A8, with the colour
+  (37/255, 0.9, 0.1, 211/255): half of all bytes differ, each by 1. Texel (0,0), green: vGPU 229, WARP 230; the test
+  prints only the first differing byte. Each clear is a single-target call made before the targets are bound
+  together. Card #238.
+
+**Direct2D** (`CreateDxgiSurfaceRenderTarget` on a texture of our device). Every scene drew with no refused call and
+no device removal, on both.
+
+| Scene, 128x64 | Largest difference from WARP | Pixels differing by more than the limit |
+| --- | --- | --- |
+| A8 surface: pixel-aligned rectangles, alpha 1, 0.5 and 0.25 | 1 | 0 over 1; both pictures within 1 of the alpha the test works out |
+| A8 surface: antialiased ellipse, line and rounded rectangle | 30 | 339 over 2, none away from an edge |
+| A8 surface: grayscale DirectWrite text | 0 | 0 |
+| A8 compatible bitmap target (rectangles and an antialiased ellipse) as the opacity mask of a red fill on BGRA8 | 22 | 46 over 2, none away from an edge |
+
+For the antialiased scenes the test applies **only half** of the Direct2D scene test's rule: nothing above 2 away from
+an edge of WARP's picture, and nothing above 48. That test also replays every vGPU draw on a WARP Direct3D device and
+requires each to match within 2 (`osvgpu_d2d_scene_test.cpp`); this one does not. **So it is not shown whether the
+differences in the antialiased shapes (up to 30) and in the mask scene (up to 22) are Direct2D's or the driver's.**
+Those pictures are not equal, and their texels were not saved (card #243).
+
+Code 0 before and after, no minidump, bugcheck 1001, application error or display or TDR event; `journalctl -k` on
+the host (38 kernel lines, watched during the run) had no `NVRM: Xid`. **Not run:** DWM or Edge creating an A8
+target, and the opt-in 4x profile (card #239).
+
 ## Not covered
 
 Edge was not run: its GPU path needs the 4x sample counts that this build does

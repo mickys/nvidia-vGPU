@@ -17,11 +17,26 @@
 // are compared are made with the feature level list 11_0, 10_1, 10_0 (a failure
 // to make one ends the test), never with the runtime's default list.
 //
-// Usage: test_d3d11_byte_targets
+// --mrt-d2d runs only the cases card #206 left out (card #211):
+//   a two-target draw with an R8 or A8 target beside an RGBA8 one, in both slot
+//   orders: clears, a draw, an additive blend and per-target write masks;
+//   Direct2D into an A8 DXGI surface (pixel-aligned rectangles whose alpha the
+//   test works out, antialiased shapes, text) and into an A8 compatible bitmap
+//   target that then serves as an opacity mask.
+// Antialiased Direct2D scenes allow a difference above 2 only where WARP's own
+// picture has an edge, and never above 48. That is only half of the Direct2D
+// scene test's rule: it also replays each vGPU draw on a WARP Direct3D device,
+// and this test does not, so a pass of these scenes does not show whose the
+// differences are (card #243).
+//
+// Usage: test_d3d11_byte_targets [--mrt-d2d]
 // Exit 0: every check passed. 1: a check failed. 2: setup failure.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
 #include <dxgi.h>
 #include <cstdio>
 #include <cstdlib>
@@ -106,7 +121,7 @@ struct constant_data {
     float colour[4];
 };
 
-gpu create_gpu(bool warp)
+gpu create_gpu(bool warp, UINT flags = 0)
 {
     gpu g;
     IDXGIAdapter *adapter = warp ? nullptr : our_adapter();
@@ -114,7 +129,7 @@ gpu create_gpu(bool warp)
         D3D_FEATURE_LEVEL_10_0};
     D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_10_0;
     need(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, 0, levels, 3, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
+        nullptr, flags, levels, 3, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
         "D3D11CreateDevice");
     if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
     printf("%s feature level 0x%x from the list 11_0/10_1/10_0\n", warp ? "warp" : "ours",
@@ -160,7 +175,8 @@ std::vector<BYTE> read_back(gpu &g, ID3D11Texture2D *texture)
 {
     D3D11_TEXTURE2D_DESC desc;
     texture->GetDesc(&desc);
-    const UINT texel = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? 4u : 1u;
+    const UINT texel = desc.Format == DXGI_FORMAT_R8_UNORM ||
+        desc.Format == DXGI_FORMAT_A8_UNORM ? 1u : 4u;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -486,11 +502,405 @@ void support_agrees(gpu &g, const char *name, DXGI_FORMAT format)
     if (texture) texture->Release();
 }
 
+const char mrt_shader[] = R"(
+cbuffer constants : register(b0) { uint4 salt; float4 colour; };
+struct two { float4 first : SV_Target0; float4 second : SV_Target1; };
+two ps_mrt_pattern(float4 position : SV_Position)
+{
+    uint x = (uint)position.x, y = (uint)position.y;
+    two o;
+    o.first = float4((x * 3 + y * 5 + salt.x) & 255, (x * 11 + y) & 255,
+        (x + y * 7) & 255, (x * 5 + y * 13 + salt.y) & 255) / 255.0;
+    o.second = float4((x * 7 + y * 31 + salt.x) & 255, 128, 64,
+        (x * 13 + y * 5 + salt.y) & 255) / 255.0;
+    return o;
+}
+two ps_mrt_constant(float4 position : SV_Position)
+{
+    two o;
+    o.first = colour;
+    o.second = colour.gbar;
+    return o;
+}
+)";
+
+struct mrt_shaders {
+    ID3D11PixelShader *pattern = nullptr, *constant = nullptr;
+};
+
+mrt_shaders create_mrt_shaders(gpu &g)
+{
+    mrt_shaders m;
+    const char *const entries[] = {"ps_mrt_pattern", "ps_mrt_constant"};
+    ID3D11PixelShader **const out[] = {&m.pattern, &m.constant};
+    for (UINT i = 0; i < 2; ++i) {
+        ID3DBlob *code = nullptr;
+        need(D3DCompile(mrt_shader, sizeof(mrt_shader) - 1, nullptr, nullptr, nullptr,
+            entries[i], "ps_4_0", 0, 0, &code, nullptr), "D3DCompile mrt");
+        need(g.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
+            nullptr, out[i]), "CreatePixelShader mrt");
+        code->Release();
+    }
+    return m;
+}
+
+// One snapshot of each target after each step; labels name the slot.
+void run_mrt(gpu &g, const mrt_shaders &m, const DXGI_FORMAT (&formats)[2], UINT width,
+             UINT height, std::vector<snapshot> (&out)[2])
+{
+    ID3D11Texture2D *texture[2] = {};
+    ID3D11RenderTargetView *view[2] = {};
+    for (UINT i = 0; i < 2; ++i) {
+        const D3D11_TEXTURE2D_DESC desc = {width, height, 1, 1, formats[i], {1, 0},
+            D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+        need(g.device->CreateTexture2D(&desc, nullptr, &texture[i]), "CreateMrtTarget");
+        need(g.device->CreateRenderTargetView(texture[i], nullptr, &view[i]), "CreateMrtRTV");
+    }
+    const auto take = [&](const char *label) {
+        for (UINT i = 0; i < 2; ++i) out[i].push_back({label, read_back(g, texture[i]), 0});
+    };
+    const float first[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+    const float second[4] = {37 / 255.f, 0.9f, 0.1f, 211 / 255.f};
+    g.context->ClearRenderTargetView(view[0], first);
+    g.context->ClearRenderTargetView(view[1], second);
+    take("clears");
+    const auto draw = [&](ID3D11PixelShader *pixel, const constant_data &data,
+                          ID3D11BlendState *blend) {
+        ID3D11DeviceContext *context = g.context;
+        context->UpdateSubresource(g.constants, 0, nullptr, &data, 0, 0);
+        const D3D11_VIEWPORT viewport = {0, 0, float(width), float(height), 0, 1};
+        context->OMSetRenderTargets(2, view, nullptr);
+        context->OMSetBlendState(blend, nullptr, 0xffffffffu);
+        context->RSSetViewports(1, &viewport);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(g.vertex, nullptr, 0);
+        context->PSSetShader(pixel, nullptr, 0);
+        context->PSSetConstantBuffers(0, 1, &g.constants);
+        context->Draw(3, 0);
+        ID3D11RenderTargetView *none[2] = {};
+        context->OMSetRenderTargets(2, none, nullptr);
+        context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+    };
+    draw(m.pattern, {{3, 94, 0, 0}, {0, 0, 0, 0}}, nullptr);
+    take("pattern draw");
+    const constant_data colour = {{0, 0, 0, 0}, {64 / 255.f, 32 / 255.f, 16 / 255.f, 80 / 255.f}};
+    const auto state = [&](BOOL independent, BOOL blend, UINT8 mask0, UINT8 mask1) {
+        D3D11_BLEND_DESC desc = {};
+        desc.IndependentBlendEnable = independent;
+        for (UINT i = 0; i < 2; ++i)
+            desc.RenderTarget[i] = {blend, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, i ? mask1 : mask0};
+        ID3D11BlendState *made = nullptr;
+        need(g.device->CreateBlendState(&desc, &made), "CreateMrtBlend");
+        return made;
+    };
+    const struct { const char *name; BOOL independent, blend; UINT8 mask0, mask1; } steps[] = {
+        {"additive blend on both", FALSE, TRUE, D3D11_COLOR_WRITE_ENABLE_ALL,
+            D3D11_COLOR_WRITE_ENABLE_ALL},
+        {"write mask: slot 0 only", TRUE, FALSE, D3D11_COLOR_WRITE_ENABLE_ALL, 0},
+        {"write mask: slot 1 only", TRUE, FALSE, 0, D3D11_COLOR_WRITE_ENABLE_ALL}};
+    for (const auto &step : steps) {
+        draw(m.pattern, {{41, 7, 0, 0}, {0, 0, 0, 0}}, nullptr);
+        ID3D11BlendState *made = state(step.independent, step.blend, step.mask0, step.mask1);
+        draw(m.constant, colour, made);
+        made->Release();
+        take(step.name);
+    }
+    for (UINT i = 0; i < 2; ++i) {
+        view[i]->Release();
+        texture[i]->Release();
+    }
+}
+
+// WARP's patterned targets must hold the expected values, so that two blank
+// pictures cannot agree. Every byte of a one-byte target is checked; of an
+// RGBA8 target only red and alpha.
+void reference_mrt_pattern(const char *name, UINT slot, DXGI_FORMAT format, UINT width,
+                           UINT height, const std::vector<snapshot> &reference)
+{
+    for (const snapshot &s : reference) {
+        if (s.label != "pattern draw") continue;
+        size_t wrong = 0;
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x) {
+                const UINT red = slot ? (x * 7 + y * 31 + 3) & 255 : (x * 3 + y * 5 + 3) & 255;
+                const UINT alpha = slot ? (x * 13 + y * 5 + 94) & 255 :
+                    (x * 5 + y * 13 + 94) & 255;
+                const size_t at = size_t(y) * width + x;
+                if (format == DXGI_FORMAT_R8_UNORM) wrong += s.bytes[at] != red;
+                else if (format == DXGI_FORMAT_A8_UNORM) wrong += s.bytes[at] != alpha;
+                else wrong += s.bytes[at * 4] != red || s.bytes[at * 4 + 3] != alpha;
+            }
+        char label[160];
+        snprintf(label, sizeof(label), "%s slot %u %ux%u WARP's pattern is the expected one, "
+            "wrong=%zu", name, slot, width, height, wrong);
+        judge(label, !wrong);
+    }
+}
+
+void mrt_cases(gpu &ours, gpu &warp)
+{
+    const mrt_shaders a = create_mrt_shaders(ours), b = create_mrt_shaders(warp);
+    const struct { const char *name; DXGI_FORMAT formats[2]; } pairs[] = {
+        {"RGBA8+R8", {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM}},
+        {"RGBA8+A8", {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_A8_UNORM}},
+        {"R8+RGBA8", {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM}},
+        {"A8+RGBA8", {DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM}}};
+    const struct { UINT width, height; } sizes[] = {{100, 20}, {513, 257}};
+    for (const auto &p : pairs)
+        for (const auto &size : sizes) {
+            printf("=== MRT %s %ux%u\n", p.name, size.width, size.height);
+            std::vector<snapshot> x[2], y[2];
+            run_mrt(ours, a, p.formats, size.width, size.height, x);
+            run_mrt(warp, b, p.formats, size.width, size.height, y);
+            for (UINT slot = 0; slot < 2; ++slot) {
+                reference_mrt_pattern(p.name, slot, p.formats[slot], size.width, size.height,
+                    y[slot]);
+                char name[64];
+                snprintf(name, sizeof(name), "MRT %s slot %u", p.name, slot);
+                compare(name, size.width, size.height, x[slot], y[slot]);
+            }
+            char label[96];
+            snprintf(label, sizeof(label), "MRT %s %ux%u device still there", p.name,
+                size.width, size.height);
+            judge(label, ours.device->GetDeviceRemovedReason() == S_OK);
+        }
+}
+
+constexpr UINT D2D_WIDTH = 128, D2D_HEIGHT = 64;
+
+enum d2d_scene { D2D_ALIASED, D2D_ANTIALIASED, D2D_TEXT, D2D_MASK };
+
+// The alpha the aliased rectangles must leave: source over, premultiplied.
+int aliased_alpha(UINT x, UINT y)
+{
+    const bool one = x >= 4 && x < 40 && y >= 4 && y < 28;
+    const bool half = x >= 20 && x < 60 && y >= 12 && y < 36;
+    const bool quarter = x >= 70 && x < 90 && y >= 6 && y < 30;
+    if (one) return 255;
+    if (half) return 128;
+    return quarter ? 64 : 0;
+}
+
+void aliased_rectangles(ID2D1RenderTarget *target, ID2D1SolidColorBrush *brush)
+{
+    target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    const struct { D2D1_RECT_F rect; float alpha; } rectangles[] = {
+        {D2D1::RectF(4, 4, 40, 28), 1.0f}, {D2D1::RectF(20, 12, 60, 36), 0.5f},
+        {D2D1::RectF(70, 6, 90, 30), 0.25f}};
+    for (const auto &r : rectangles) {
+        brush->SetColor(D2D1::ColorF(1, 1, 1, r.alpha));
+        target->FillRectangle(r.rect, brush);
+    }
+}
+
+// One scene on one device. The picture is the A8 surface, or for D2D_MASK the
+// BGRA8 surface the A8 compatible target was used on. False if Direct2D or
+// Direct3D refused a step.
+bool run_d2d(gpu &g, d2d_scene scene, std::vector<BYTE> &picture)
+{
+    const DXGI_FORMAT format = scene == D2D_MASK ? DXGI_FORMAT_B8G8R8A8_UNORM :
+        DXGI_FORMAT_A8_UNORM;
+    const D3D11_TEXTURE2D_DESC desc = {D2D_WIDTH, D2D_HEIGHT, 1, 1, format, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+    ID3D11Texture2D *texture = nullptr;
+    IDXGISurface *surface = nullptr;
+    ID2D1Factory *factory = nullptr;
+    ID2D1RenderTarget *target = nullptr;
+    ID2D1BitmapRenderTarget *mask = nullptr;
+    ID2D1Bitmap *bitmap = nullptr;
+    ID2D1SolidColorBrush *brush = nullptr, *mask_brush = nullptr;
+    IDWriteFactory *write = nullptr;
+    IDWriteTextFormat *text = nullptr;
+    HRESULT status = g.device->CreateTexture2D(&desc, nullptr, &texture);
+    const auto step = [&](const char *what) {
+        if (SUCCEEDED(status)) return true;
+        printf("  %s hr=0x%08lx\n", what, static_cast<unsigned long>(status));
+        return false;
+    };
+    bool good = step("CreateTexture2D");
+    if (good) {
+        status = texture->QueryInterface(__uuidof(IDXGISurface),
+            reinterpret_cast<void **>(&surface));
+        good = step("IDXGISurface");
+    }
+    if (good) {
+        status = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &factory);
+        good = step("D2D1CreateFactory");
+    }
+    if (good) {
+        status = factory->CreateDxgiSurfaceRenderTarget(surface, D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(format, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f), &target);
+        good = step("CreateDxgiSurfaceRenderTarget");
+    }
+    if (good) {
+        status = target->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush);
+        good = step("CreateSolidColorBrush");
+    }
+    if (good && scene == D2D_MASK) {
+        status = target->CreateCompatibleRenderTarget(D2D1::SizeF(D2D_WIDTH, D2D_HEIGHT),
+            D2D1::SizeU(D2D_WIDTH, D2D_HEIGHT),
+            D2D1::PixelFormat(DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &mask);
+        good = step("CreateCompatibleRenderTarget A8");
+        if (good) {
+            status = mask->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &mask_brush);
+            good = step("mask brush");
+        }
+        if (good) {
+            mask->BeginDraw();
+            mask->Clear(D2D1::ColorF(0, 0, 0, 0));
+            aliased_rectangles(mask, mask_brush);
+            mask->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            mask_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.75f));
+            mask->FillEllipse(D2D1::Ellipse(D2D1::Point2F(108, 44), 16, 14), mask_brush);
+            status = mask->EndDraw();
+            good = step("mask EndDraw");
+        }
+        if (good) {
+            status = mask->GetBitmap(&bitmap);
+            good = step("GetBitmap");
+        }
+    }
+    if (good && scene == D2D_TEXT) {
+        status = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown **>(&write));
+        if (SUCCEEDED(status))
+            status = write->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 26.0f, L"en-us", &text);
+        good = step("DirectWrite");
+    }
+    if (good) {
+        target->BeginDraw();
+        target->Clear(scene == D2D_MASK ? D2D1::ColorF(0, 0, 0, 1) : D2D1::ColorF(0, 0, 0, 0));
+        if (scene == D2D_ALIASED) {
+            aliased_rectangles(target, brush);
+        } else if (scene == D2D_ANTIALIASED) {
+            target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            brush->SetColor(D2D1::ColorF(1, 1, 1, 0.8f));
+            target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(40.3f, 31.6f), 28, 22), brush);
+            brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
+            target->DrawLine(D2D1::Point2F(4, 60), D2D1::Point2F(120, 8), brush, 3.0f);
+            brush->SetColor(D2D1::ColorF(1, 1, 1, 0.6f));
+            target->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(76.5f, 30.5f, 122.5f,
+                58.5f), 9, 9), brush);
+        } else if (scene == D2D_TEXT) {
+            target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            const WCHAR words[] = L"Ag 211 wq";
+            target->DrawText(words, UINT32(wcslen(words)), text, D2D1::RectF(3, 8, 126, 60),
+                brush);
+        } else {
+            target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            brush->SetColor(D2D1::ColorF(1, 0, 0, 1));
+            const D2D1_RECT_F whole = D2D1::RectF(0, 0, D2D_WIDTH, D2D_HEIGHT);
+            target->FillOpacityMask(bitmap, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &whole,
+                &whole);
+        }
+        status = target->EndDraw();
+        good = step("EndDraw");
+    }
+    if (good) picture = read_back(g, texture);
+    if (text) text->Release();
+    if (write) write->Release();
+    if (bitmap) bitmap->Release();
+    if (mask_brush) mask_brush->Release();
+    if (mask) mask->Release();
+    if (brush) brush->Release();
+    if (target) target->Release();
+    if (factory) factory->Release();
+    if (surface) surface->Release();
+    if (texture) texture->Release();
+    return good;
+}
+
+void d2d_cases(gpu &ours, gpu &warp)
+{
+    const struct { d2d_scene scene; const char *name; bool exact; } scenes[] = {
+        {D2D_ALIASED, "A8 surface, aliased rectangles", true},
+        {D2D_ANTIALIASED, "A8 surface, antialiased shapes", false},
+        {D2D_TEXT, "A8 surface, grayscale text", false},
+        {D2D_MASK, "A8 compatible target as opacity mask on BGRA8", false}};
+    for (const auto &c : scenes) {
+        printf("=== D2D %s\n", c.name);
+        std::vector<BYTE> a, b;
+        const bool drawn = run_d2d(ours, c.scene, a);
+        const bool referenced = run_d2d(warp, c.scene, b);
+        char label[240];
+        snprintf(label, sizeof(label), "D2D %s: drawn without a refused call ours=%u warp=%u, "
+            "device removed reason 0x%08lx", c.name, drawn, referenced,
+            static_cast<unsigned long>(ours.device->GetDeviceRemovedReason()));
+        judge(label, drawn && referenced && ours.device->GetDeviceRemovedReason() == S_OK);
+        if (!drawn || !referenced || a.size() != b.size()) continue;
+        const UINT texel = UINT(a.size() / (D2D_WIDTH * D2D_HEIGHT));
+        const auto value = [&](const std::vector<BYTE> &p, int x, int y, UINT k) {
+            return int(p[(size_t(y) * D2D_WIDTH + x) * texel + k]);
+        };
+        unsigned over = 0, off_edge = 0, largest = 0, ink = 0, ink_ours = 0;
+        for (int y = 0; y < int(D2D_HEIGHT); ++y)
+            for (int x = 0; x < int(D2D_WIDTH); ++x) {
+                unsigned difference = 0;
+                bool inked = false, inked_ours = false;
+                for (UINT k = 0; k < texel; ++k) {
+                    const unsigned d = unsigned(std::abs(value(a, x, y, k) - value(b, x, y, k)));
+                    if (d > difference) difference = d;
+                    // The clear colour: 0, and opaque black under the mask.
+                    if (!(texel == 4 && k == 3)) {
+                        inked |= value(b, x, y, k) != 0;
+                        inked_ours |= value(a, x, y, k) != 0;
+                    }
+                }
+                ink += inked;
+                ink_ours += inked_ours;
+                if (difference > largest) largest = difference;
+                if (difference <= (c.exact ? 1u : 2u)) continue;
+                ++over;
+                bool edge = false;
+                for (int v = -1; v <= 1; ++v)
+                    for (int u = -1; u <= 1; ++u) {
+                        const int p = x + u, q = y + v;
+                        if (p < 0 || q < 0 || p >= int(D2D_WIDTH) || q >= int(D2D_HEIGHT))
+                            continue;
+                        for (UINT k = 0; k < texel; ++k)
+                            edge |= std::abs(value(b, p, q, k) - value(b, x, y, k)) > 8;
+                    }
+                off_edge += !edge;
+            }
+        snprintf(label, sizeof(label), "D2D %s against WARP: ink ours=%u warp=%u, largest=%u, "
+            "pixels over %u=%u, of them away from an edge=%u", c.name, ink_ours, ink, largest,
+            c.exact ? 1u : 2u, over, off_edge);
+        judge(label, ink > 100 && ink_ours > 100 &&
+            (c.exact ? !over : !off_edge && largest <= 48u));
+        if (c.scene == D2D_ALIASED)
+            for (const std::vector<BYTE> *p : {&a, &b}) {
+                unsigned wrong = 0;
+                for (UINT y = 0; y < D2D_HEIGHT; ++y)
+                    for (UINT x = 0; x < D2D_WIDTH; ++x)
+                        wrong += std::abs(int((*p)[y * D2D_WIDTH + x]) - aliased_alpha(x, y)) > 1;
+                snprintf(label, sizeof(label), "D2D %s: %s against the alpha the test works "
+                    "out, wrong=%u", c.name, p == &a ? "ours" : "WARP", wrong);
+                judge(label, !wrong);
+            }
+    }
+}
+
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && !strcmp(argv[1], "--mrt-d2d")) {
+        gpu ours = create_gpu(false, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+            warp = create_gpu(true, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+        mrt_cases(ours, warp);
+        d2d_cases(ours, warp);
+        printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc != 1) {
+        printf("usage: %s [--mrt-d2d]\n", argv[0]);
+        return 2;
+    }
     feature_levels();
     gpu ours = create_gpu(false), warp = create_gpu(true);
     const struct { DXGI_FORMAT format; const char *name; } formats[] = {
