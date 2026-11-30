@@ -294,6 +294,138 @@ static void packed_formats()
     }
 }
 
+// The first colour of the block at (bx, by); never 0.
+static UINT block_colour(UINT bx, UINT by)
+{
+    return (((bx * 2u) & 31u) << 11) | (((by * 4u) & 63u) << 5) | ((bx + by + 1u) & 31u);
+}
+static UINT widened565(UINT w)
+{
+    return (((w >> 11) * 255u + 15u) / 31u << 16) | ((((w >> 5) & 63u) * 255u + 31u) / 63u << 8) |
+        (((w & 31u) * 255u + 15u) / 31u);
+}
+// `weight` thirds of a colour, each channel rounded.
+static UINT thirds(UINT colour, UINT weight)
+{
+    UINT out = 0;
+    for (UINT shift = 0; shift < 24; shift += 8)
+        out |= (((colour >> shift) & 255u) * weight + 1u) / 3u << shift;
+    return out;
+}
+
+// A 64x64 compressed texture filled block by block, in the default pool through
+// a system-memory one, or managed. levels 0 asks for the whole chain.
+static IDirect3DTexture9 *compressed_texture(D3DFORMAT format, D3DPOOL pool, UINT levels,
+    const std::function<void(UINT, UINT, BYTE *)> &make_block)
+{
+    IDirect3DTexture9 *written = nullptr, *video = nullptr;
+    if (!CALL(device->CreateTexture(extent, extent, levels, 0, format,
+            pool == D3DPOOL_MANAGED ? D3DPOOL_MANAGED : D3DPOOL_SYSTEMMEM, &written, nullptr)))
+        return nullptr;
+    const UINT size = format == D3DFMT_DXT1 ? 8u : 16u;
+    for (UINT level = 0; level < written->GetLevelCount(); ++level) {
+        const UINT side = extent >> level ? extent >> level : 1u;
+        const UINT count = (side + 3u) / 4u;
+        D3DLOCKED_RECT lock = {};
+        if (!CALL(written->LockRect(level, &lock, nullptr, 0))) break;
+        for (UINT by = 0; by < count; ++by)
+            for (UINT bx = 0; bx < count; ++bx) {
+                BYTE block[16] = {};
+                make_block(bx, by, block);
+                memcpy(static_cast<BYTE *>(lock.pBits) + by * lock.Pitch + bx * size, block,
+                       size);
+            }
+        CALL(written->UnlockRect(level));
+    }
+    if (pool == D3DPOOL_MANAGED) return written;
+    if (!CALL(device->CreateTexture(extent, extent, levels, 0, format, D3DPOOL_DEFAULT, &video,
+            nullptr)) || !CALL(device->UpdateTexture(written, video))) {
+        written->Release();
+        return nullptr;
+    }
+    written->Release();
+    return video;
+}
+
+// DXT1, DXT3 and DXT5, drawn one texel to a pixel with the texture alone. In
+// every block, columns 0 to 3 use colour indices 0 to 3. Interpolated colours
+// and alphas are allowed to differ a little: implementations round them
+// differently.
+static void compressed_formats()
+{
+    const auto colour_block = [](BYTE *at, UINT first, UINT second) {
+        at[0] = static_cast<BYTE>(first);
+        at[1] = static_cast<BYTE>(first >> 8);
+        at[2] = static_cast<BYTE>(second);
+        at[3] = static_cast<BYTE>(second >> 8);
+        memset(at + 4, 0xe4, 4);
+    };
+    const auto four = [](UINT x, UINT y) {
+        const UINT c = widened565(block_colour(x / 4u, y / 4u));
+        const UINT column = x & 3u;
+        return column == 0 ? c : column == 1 ? 0u : thirds(c, column == 2 ? 2u : 1u);
+    };
+    const auto at_index = [](UINT x, UINT y) { return 4u * (y & 3u) + (x & 3u); };
+    texture_only();
+    const struct {
+        const char *name; D3DFORMAT format; D3DPOOL pool; UINT levels;
+        std::function<void(UINT, UINT, BYTE *)> block; expectation expected; UINT tolerance;
+    } cases[] = {
+        {"DXT1 four colours", D3DFMT_DXT1, D3DPOOL_DEFAULT, 1,
+         [=](UINT bx, UINT by, BYTE *b) { colour_block(b, block_colour(bx, by), 0); },
+         [=](UINT x, UINT y) { return 0xff000000u | four(x, y); }, 3},
+        {"DXT1 three colours and transparent", D3DFMT_DXT1, D3DPOOL_DEFAULT, 1,
+         [=](UINT bx, UINT by, BYTE *b) { colour_block(b, 0, block_colour(bx, by)); },
+         [=](UINT x, UINT y) {
+             const UINT c = widened565(block_colour(x / 4u, y / 4u));
+             const UINT column = x & 3u;
+             return column == 3 ? 0u : 0xff000000u |
+                 (column == 0 ? 0u : column == 1 ? c : (c >> 1) & 0x7f7f7fu);
+         }, 3},
+        {"DXT3", D3DFMT_DXT3, D3DPOOL_DEFAULT, 1,
+         [=](UINT bx, UINT by, BYTE *b) {
+             for (UINT i = 0; i < 8; ++i) b[i] = static_cast<BYTE>((2u * i) | (2u * i + 1u) << 4);
+             colour_block(b + 8, block_colour(bx, by), 0);
+         },
+         [=](UINT x, UINT y) { return (at_index(x, y) * 17u) << 24 | four(x, y); }, 3},
+        {"DXT5", D3DFMT_DXT5, D3DPOOL_DEFAULT, 1,
+         [=](UINT bx, UINT by, BYTE *b) {
+             unsigned long long bits = 0;
+             for (UINT i = 0; i < 16; ++i) bits |= static_cast<unsigned long long>(i & 7u)
+                 << (3u * i);
+             b[0] = 255;
+             b[1] = 0;
+             for (UINT i = 0; i < 6; ++i) b[2 + i] = static_cast<BYTE>(bits >> (8u * i));
+             colour_block(b + 8, block_colour(bx, by), 0);
+         },
+         [=](UINT x, UINT y) {
+             static const UINT ramp[8] = {255, 0, 219, 182, 146, 109, 73, 36};
+             return ramp[at_index(x, y) & 7u] << 24 | four(x, y);
+         }, 3},
+        {"DXT1 mip chain, level 0", D3DFMT_DXT1, D3DPOOL_DEFAULT, 0,
+         [=](UINT bx, UINT by, BYTE *b) { colour_block(b, block_colour(bx, by), 0); },
+         [=](UINT x, UINT y) { return 0xff000000u | four(x, y); }, 3},
+        {"managed DXT5 mip chain, level 0", D3DFMT_DXT5, D3DPOOL_MANAGED, 0,
+         [=](UINT bx, UINT by, BYTE *b) {
+             b[0] = 200;
+             b[1] = 200;
+             colour_block(b + 8, block_colour(bx, by), 0);
+         },
+         [=](UINT x, UINT y) { return 200u << 24 | four(x, y); }, 3},
+    };
+    for (const auto &c : cases) {
+        printf("=== %s\n", c.name);
+        IDirect3DTexture9 *texture = compressed_texture(c.format, c.pool, c.levels, c.block);
+        if (!texture) continue;
+        CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
+        begin(texture);
+        quad(0, 0, 1, 1, 0xffffffffu);
+        finish(c.name, c.expected, 0xffffffffu, c.tolerance);
+        CALL(device->SetTexture(0, nullptr));
+        texture->Release();
+    }
+}
+
 static void run()
 {
     IDirect3DTexture9 *system = nullptr;
@@ -467,6 +599,7 @@ static void run()
     }
 
     packed_formats();
+    compressed_formats();
 
     // Without a texture the default stage still draws the diffuse colour.
     default_stage();

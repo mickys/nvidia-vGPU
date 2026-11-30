@@ -473,9 +473,104 @@ static void widen_row(D3DDDIFORMAT format, BYTE *to, const BYTE *from, UINT widt
     }
 }
 
+/* DXT1, DXT3 and DXT5 are textures in the same way: 4x4 blocks in system
+ * memory, decoded to B8G8R8A8 by the copy into video memory. Returns the bytes
+ * of one block, or 0. A system surface of these has bytes_per_element 0, as no
+ * texel has an address of its own. */
+static UINT block_bytes(D3DDDIFORMAT format)
+{
+#if OSVGPU_INTERNAL_D3D9_HAL
+    switch (format) {
+    case D3DDDIFMT_DXT1:
+        return 8;
+    case D3DDDIFMT_DXT3:
+    case D3DDDIFMT_DXT5:
+        return 16;
+    default:
+        return 0;
+    }
+#else
+    (void)format;
+    return 0;
+#endif
+}
+
+/* The 16 texels of one block, row by row, as B8G8R8A8. */
+static void decode_block(D3DDDIFORMAT format, const BYTE *block, UINT texels[16])
+{
+    const BYTE *colour = block + (format == D3DDDIFMT_DXT1 ? 0 : 8);
+    const UINT first = colour[0] | (UINT)colour[1] << 8;
+    const UINT second = colour[2] | (UINT)colour[3] << 8;
+    UINT end[2][3], palette[4];
+    for (UINT i = 0; i < 2; ++i) {
+        const UINT packed = i ? second : first;
+        end[i][0] = ((packed >> 11) * 255u + 15u) / 31u;
+        end[i][1] = (((packed >> 5) & 63u) * 255u + 31u) / 63u;
+        end[i][2] = ((packed & 31u) * 255u + 15u) / 31u;
+    }
+    /* Only DXT1 has the three-colour mode, whose fourth entry is transparent. */
+    const BOOL three = format == D3DDDIFMT_DXT1 && first <= second;
+    for (UINT entry = 0; entry < 4; ++entry) {
+        UINT texel = 0xff000000u;
+        for (UINT channel = 0; channel < 3; ++channel) {
+            const UINT a = end[0][channel], b = end[1][channel];
+            const UINT value = entry == 0 ? a : entry == 1 ? b :
+                three ? (a + b) / 2u :
+                entry == 2 ? (2u * a + b + 1u) / 3u : (a + 2u * b + 1u) / 3u;
+            texel |= value << (16u - 8u * channel);
+        }
+        palette[entry] = three && entry == 3 ? 0 : texel;
+    }
+    const UINT indices = colour[4] | (UINT)colour[5] << 8 | (UINT)colour[6] << 16 |
+        (UINT)colour[7] << 24;
+    for (UINT i = 0; i < 16; ++i)
+        texels[i] = palette[(indices >> (2u * i)) & 3u];
+
+    if (format == D3DDDIFMT_DXT3) {
+        /* Four bits of alpha for each texel. */
+        for (UINT i = 0; i < 16; ++i)
+            texels[i] = (texels[i] & 0x00ffffffu) |
+                (UINT)((block[i / 2u] >> (4u * (i & 1u))) & 15u) * 17u << 24;
+    } else if (format == D3DDDIFMT_DXT5) {
+        const UINT a = block[0], b = block[1];
+        UINT alpha[8] = {a, b};
+        for (UINT entry = 2; entry < 8; ++entry)
+            alpha[entry] = a > b ?
+                ((8u - entry) * a + (entry - 1u) * b + 3u) / 7u :
+                entry < 6 ? ((6u - entry) * a + (entry - 1u) * b + 2u) / 5u :
+                entry == 6 ? 0u : 255u;
+        UINT64 bits = 0;
+        for (UINT i = 0; i < 6; ++i)
+            bits |= (UINT64)block[2 + i] << (8u * i);
+        for (UINT i = 0; i < 16; ++i)
+            texels[i] = (texels[i] & 0x00ffffffu) | alpha[(bits >> (3u * i)) & 7u] << 24;
+    }
+}
+
+/* Texels [left, left + width) of row y of a block-compressed system surface. */
+static void decode_row(D3DDDIFORMAT format, BYTE *to, const BYTE *blocks, UINT pitch,
+                       UINT left, UINT y, UINT width)
+{
+    UINT texels[16], decoded = UINT_MAX;
+    for (UINT x = left; x < left + width; ++x) {
+        if (x / 4u != decoded) {
+            decoded = x / 4u;
+            decode_block(format, blocks + (size_t)(y / 4u) * pitch +
+                         (size_t)decoded * block_bytes(format), texels);
+        }
+        memcpy(to + 4u * (x - left), &texels[4u * (y & 3u) + (x & 3u)], sizeof(UINT));
+    }
+}
+
 static UINT mip_extent(UINT extent, UINT level)
 {
     return extent >> level ? extent >> level : 1;
+}
+
+/* The bytes one row of a system surface needs: of texels, or of 4x4 blocks. */
+static UINT64 row_bytes_of(UINT width, UINT element, UINT block)
+{
+    return block ? (UINT64)(width / 4u + !!(width % 4u)) * block : (UINT64)width * element;
 }
 
 static UINT row_pitch(UINT width)
@@ -542,8 +637,9 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
 #endif
     /* A widened format is only a texture whose texels the application never
      * locks in video memory. */
-    const BOOL widened = widened_texel_bytes(args->Format) && args->Flags.Texture &&
-        !args->Flags.RenderTarget && !args->Flags.Dynamic;
+    const BOOL widened =
+        (widened_texel_bytes(args->Format) || block_bytes(args->Format)) &&
+        args->Flags.Texture && !args->Flags.RenderTarget && !args->Flags.Dynamic;
     if (!video_pool || (depth ? args->Format != D3DDDIFMT_D24S8 :
         args->Format != D3DDDIFMT_X8R8G8B8 && args->Format != D3DDDIFMT_A8R8G8B8 &&
         !widened) ||
@@ -752,26 +848,29 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
             return D3DERR_NOTAVAILABLE;
     } else if (args->Format != D3DDDIFMT_A8R8G8B8 &&
                args->Format != D3DDDIFMT_X8R8G8B8 &&
-               (!widened_texel_bytes(args->Format) || volume)) {
+               ((!widened_texel_bytes(args->Format) && !block_bytes(args->Format)) || volume)) {
         return D3DERR_NOTAVAILABLE;
     }
 
     const UINT narrow = widened_texel_bytes(args->Format);
-    const UINT element = buffer ? 1 : narrow ? narrow : 4;
+    const UINT block = buffer ? 0 : block_bytes(args->Format);
+    const UINT element = buffer ? 1 : block ? 0 : narrow ? narrow : 4;
     const UINT height = buffer ? 1 : surface->Height;
     const UINT depth = volume ? surface->Depth : 1;
     const UINT pitch = buffer ? surface->Width : surface->SysMemPitch;
+    const UINT rows = block ? height / 4u + !!(height % 4u) : height;
     if (!surface->pSysMem || !surface->Width || !height || !depth ||
-        (UINT64)surface->Width * element > pitch || height > UINT_MAX / pitch)
+        row_bytes_of(surface->Width, element, block) > pitch || rows > UINT_MAX / pitch)
         return E_INVALIDARG;
-    const UINT slice = volume ? surface->SysMemSlicePitch : height * pitch;
-    if (slice < height * pitch || depth > UINT_MAX / slice ||
+    const UINT slice = volume ? surface->SysMemSlicePitch : rows * pitch;
+    if (slice < rows * pitch || depth > UINT_MAX / slice ||
         (UINT_PTR)surface->pSysMem > UINTPTR_MAX - (UINT64)slice * depth)
         return E_INVALIDARG;
 
     for (UINT i = 1; i < args->SurfCount; ++i) {
         const D3DDDI_SURFACEINFO *level = &surface[i];
-        if (!level->pSysMem || (UINT64)level->Width * element > level->SysMemPitch ||
+        if (!level->pSysMem ||
+            row_bytes_of(level->Width, element, block) > level->SysMemPitch ||
             level->Height > UINT_MAX / level->SysMemPitch ||
             (UINT_PTR)level->pSysMem >
                 UINTPTR_MAX - (UINT64)level->SysMemPitch * level->Height)
@@ -800,7 +899,8 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
                 .pixels = (BYTE *)surface[i].pSysMem,
                 .width = surface[i].Width, .height = surface[i].Height, .depth = 1,
                 .pitch = surface[i].SysMemPitch,
-                .slice_pitch = surface[i].SysMemPitch * surface[i].Height,
+                .slice_pitch = surface[i].SysMemPitch *
+                    (block ? (surface[i].Height + 3u) / 4u : surface[i].Height),
                 .bytes_per_element = element, .format = args->Format,
             };
     }
@@ -930,6 +1030,8 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
 
     if (!resource->pixels && !resource->video)
         return D3DERR_NOTAVAILABLE;
+    if (resource->pixels && block_bytes(resource->format) && args->Flags.AreaValid)
+        return D3DERR_NOTAVAILABLE;
     UINT offset_x = 0, offset_y = 0, offset_z = 0;
     if (args->Flags.RangeValid) {
         if (!resource->buffer || !region_fits(args->Range.Offset, args->Range.Size, resource->width))
@@ -1047,8 +1149,10 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
     /* Texel sizes differ only between an application's narrow texels and their
      * widened video copy, and only that direction is made. */
     const BOOL widen = src->bytes_per_element != dst->bytes_per_element;
+    const BOOL blocks = !!block_bytes(src->format) && widen;
     if (!copy_destination(dst) || !copy_source(src, dst) ||
-        (widen && (!src->pixels || !dst->allocation)))
+        (widen && (!src->pixels || !dst->allocation)) ||
+        (!widen && !src->bytes_per_element))
         return D3DERR_NOTAVAILABLE;
 
     BYTE *src_base, *dst_base;
@@ -1064,7 +1168,8 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
     /* Aliased pitches can differ. Snapshot the source before any destination write. */
     BYTE *snapshot = NULL;
     const SIZE_T slice_bytes = (SIZE_T)row_bytes * height;
-    if ((UINT_PTR)first_src < (UINT_PTR)end_dst && (UINT_PTR)first_dst < (UINT_PTR)end_src) {
+    if (!blocks &&
+        (UINT_PTR)first_src < (UINT_PTR)end_dst && (UINT_PTR)first_dst < (UINT_PTR)end_src) {
         if (slice_bytes <= (SIZE_T)-1 / depth)
             snapshot = HeapAlloc(GetProcessHeap(), 0, slice_bytes * depth);
         if (!snapshot) {
@@ -1082,7 +1187,10 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
         for (UINT row = 0; row < height; ++row) {
             const BYTE *input = snapshot ? snapshot + slice * slice_bytes + (SIZE_T)row * row_bytes
                 : byte_at(src_base, src, box->Left, box->Top + row, box->Front + slice);
-            if (widen)
+            if (blocks)
+                decode_row(src->format, byte_at(dst_base, dst, x, y + row, z + slice),
+                           src_base, src->pitch, box->Left, box->Top + row, width);
+            else if (widen)
                 widen_row(src->format, byte_at(dst_base, dst, x, y + row, z + slice), input,
                           width);
             else
@@ -1139,7 +1247,7 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
     const BOOL video = !src->pixels || !target->pixels;
 #if OSVGPU_INTERNAL_D3D9_HAL
     if ((video && (!copy_destination(target) || !copy_source(src, target))) ||
-        src->bytes_per_element != target->bytes_per_element)
+        src->bytes_per_element != target->bytes_per_element || !src->bytes_per_element)
         return D3DERR_NOTAVAILABLE;
 #else
     if (video)

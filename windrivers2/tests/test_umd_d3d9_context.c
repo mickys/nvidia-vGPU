@@ -732,6 +732,146 @@ static int check_widened_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
     return 0;
 }
 
+/* A 5 or 6 bit channel as the nearest of 255ths, worked out without a division. */
+static UINT five(UINT v) { return (v * 527u + 23u) >> 6; }
+static UINT six(UINT v) { return (v * 259u + 33u) >> 6; }
+static UINT opaque565(UINT packed)
+{
+    return 0xff000000u | five(packed >> 11) << 16 | six((packed >> 5) & 63u) << 8 |
+        five(packed & 31u);
+}
+
+enum { dxt_columns = 17, dxt_rows = 3 }; /* blocks of a 65x9 surface */
+
+/* DXT1, DXT3 and DXT5: 4x4 blocks in system memory, decoded into video memory. */
+static int check_block_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    static const D3DDDIFORMAT formats[] = {D3DDDIFMT_DXT1, D3DDDIFMT_DXT3, D3DDDIFMT_DXT5};
+    /* The two alpha ramps of DXT5, worked out by hand. */
+    static const BYTE falling[8] = {255, 0, 219, 182, 146, 109, 73, 36};
+    static const BYTE rising[8] = {10, 210, 50, 90, 130, 170, 0, 255};
+    static BYTE blocks[dxt_rows][dxt_columns * 16];
+    for (UINT n = 0; n < ARRAYSIZE(formats); ++n) {
+        const D3DDDIFORMAT format = formats[n];
+        const UINT size = format == D3DDDIFMT_DXT1 ? 8u : 16u;
+        memset(blocks, 0, sizeof(blocks));
+        for (UINT by = 0; by < dxt_rows; ++by)
+            for (UINT bx = 0; bx < dxt_columns; ++bx) {
+                BYTE *block = blocks[by] + bx * size;
+                /* Each block's first colour names it; the second is black, so
+                 * DXT1 takes four colours. Columns 0 to 3 take indices 0 to 3. */
+                const UINT first = ((bx + 1u) << 11) | ((by * 20u + 1u) << 5) | (bx & 31u);
+                BYTE *colour = block + size - 8u;
+                colour[0] = (BYTE)first;
+                colour[1] = (BYTE)(first >> 8);
+                memset(colour + 4, 0xe4, 4);
+                if (format == D3DDDIFMT_DXT3)
+                    for (UINT i = 0; i < 8; ++i)
+                        block[i] = (BYTE)((2u * i) | (2u * i + 1u) << 4);
+                if (format == D3DDDIFMT_DXT5) {
+                    UINT64 bits = 0;
+                    for (UINT i = 0; i < 16; ++i)
+                        bits |= (UINT64)(i & 7u) << (3u * i);
+                    block[0] = bx & 1u ? 10 : 255;
+                    block[1] = bx & 1u ? 210 : 0;
+                    for (UINT i = 0; i < 6; ++i)
+                        block[2 + i] = (BYTE)(bits >> (8u * i));
+                }
+            }
+        D3DDDI_SURFACEINFO system = {.Width = 65, .Height = 9, .pSysMem = blocks,
+            .SysMemPitch = sizeof(blocks[0])};
+        D3DDDIARG_CREATERESOURCE cpu = {.hResource = &system, .Pool = D3DDDIPOOL_SYSTEMMEM,
+            .Format = format, .pSurfList = &system, .SurfCount = 1, .Flags = {.Texture = 1}};
+        system.SysMemPitch = dxt_columns * size - 1u;
+        CHECK(create_resource(funcs, device, &cpu) == E_INVALIDARG);
+        system.SysMemPitch = sizeof(blocks[0]);
+        CHECK(create_resource(funcs, device, &cpu) == S_OK);
+        D3DDDIARG_LOCK area = {.hResource = cpu.hResource, .Area = {4, 4, 8, 8},
+            .Flags = {.AreaValid = 1}};
+        CHECK(funcs->pfnLock(device, &area) == D3DERR_NOTAVAILABLE);
+
+        D3DDDI_SURFACEINFO local = {.Width = 65, .Height = 9};
+        D3DDDIARG_CREATERESOURCE video = {.hResource = &runtime_target,
+            .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = &local,
+            .SurfCount = 1, .Flags = {.Texture = 1, .Dynamic = 1}};
+        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+        video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
+        CHECK(create_resource(funcs, device, &video) == S_OK);
+
+        /* The whole surface, then a rectangle that starts inside a block. */
+        for (UINT pass = 0; pass < 2; ++pass) {
+            const RECT rect = pass ? (RECT){3, 1, 62, 8} : (RECT){0, 0, 65, 9};
+            for (UINT y = 0; y < 9; ++y)
+                memset((BYTE *)target_backing + y * 512, 0x5a, 65 * 4);
+            D3DDDIARG_TEXBLT1 upload = {.hDstResource = video.hResource,
+                .hSrcResource = cpu.hResource, .SrcRect = rect,
+                .DstPoint = {rect.left, rect.top}};
+            CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+            for (UINT y = 0; y < 9; ++y)
+                for (UINT x = 0; x < 65; ++x) {
+                    const UINT bx = x / 4u, at = 4u * (y & 3u) + (x & 3u);
+                    const UINT first = ((bx + 1u) << 11) | (((y / 4u) * 20u + 1u) << 5) |
+                        (bx & 31u);
+                    const UINT full = opaque565(first);
+                    UINT expected = full;
+                    if ((x & 3u) == 1u) expected = 0xff000000u;
+                    if ((x & 3u) >= 2u) {
+                        const UINT weight = (x & 3u) == 2u ? 2u : 1u;
+                        expected = 0xff000000u;
+                        for (UINT shift = 0; shift < 24; shift += 8)
+                            expected |= (((full >> shift) & 255u) * weight + 1u) / 3u << shift;
+                    }
+                    if (format == D3DDDIFMT_DXT3)
+                        expected = (expected & 0x00ffffffu) | (at * 17u) << 24;
+                    if (format == D3DDDIFMT_DXT5)
+                        expected = (expected & 0x00ffffffu) |
+                            (UINT)(bx & 1u ? rising : falling)[at & 7u] << 24;
+                    if (x < (UINT)rect.left || x >= (UINT)rect.right ||
+                        y < (UINT)rect.top || y >= (UINT)rect.bottom)
+                        expected = 0x5a5a5a5au;
+                    UINT stored;
+                    memcpy(&stored, (const BYTE *)target_backing + y * 512 + x * 4, 4);
+                    CHECK(stored == expected);
+                }
+        }
+
+        /* DXT1 with the first colour not above the second: three colours, and
+         * the fourth entry transparent. DXT3 and DXT5 keep four. */
+        BYTE *colour = blocks[0] + size - 8u;
+        colour[0] = 0x1f; colour[1] = 0x00; /* blue */
+        colour[2] = 0x00; colour[3] = 0xf8; /* red */
+        D3DDDIARG_TEXBLT1 one = {.hDstResource = video.hResource,
+            .hSrcResource = cpu.hResource, .SrcRect = {0, 0, 4, 1}};
+        CHECK(funcs->pfnTexBlt1(device, &one) == S_OK);
+        const UINT *row = target_backing;
+        if (format == D3DDDIFMT_DXT1)
+            CHECK(row[0] == 0xff0000ffu && row[1] == 0xffff0000u && row[2] == 0xff7f007fu &&
+                  row[3] == 0);
+        else
+            CHECK((row[0] & 0xffffffu) == 0x0000ffu && (row[1] & 0xffffffu) == 0xff0000u &&
+                  (row[2] & 0xffffffu) == 0x5500aau && (row[3] & 0xffffffu) == 0xaa0055u);
+
+        /* No copy that would keep the blocks. */
+        D3DDDI_SURFACEINFO other = system;
+        static BYTE copy[sizeof(blocks)];
+        other.pSysMem = copy;
+        D3DDDIARG_CREATERESOURCE second = cpu;
+        second.hResource = &other;
+        second.pSurfList = &other;
+        CHECK(create_resource(funcs, device, &second) == S_OK);
+        D3DDDIARG_BLT blt = {.hSrcResource = cpu.hResource, .hDstResource = second.hResource,
+            .SrcRect = {0, 0, 8, 8}, .DstRect = {0, 0, 8, 8}};
+        CHECK(funcs->pfnBlt(device, &blt) == D3DERR_NOTAVAILABLE);
+        blt.DstRect = (RECT){0, 0, 16, 8};
+        CHECK(funcs->pfnBlt(device, &blt) == D3DERR_NOTAVAILABLE);
+
+        CHECK(funcs->pfnDestroyResource(device, second.hResource) == S_OK);
+        CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
+        CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+    }
+    return 0;
+}
+
 /* An offscreen plain surface in video memory: Lock, UpdateSurface into it,
  * a copy inside it, and a copy back to system memory. */
 static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
@@ -867,6 +1007,7 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
     CHECK(check_mip_chain(args->hDevice, funcs) == 0);
     CHECK(check_widened_textures(args->hDevice, funcs) == 0);
+    CHECK(check_block_textures(args->hDevice, funcs) == 0);
     CHECK(check_queries(args->hDevice, funcs) == 0);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
     alpha_mode = FALSE;

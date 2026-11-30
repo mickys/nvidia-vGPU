@@ -400,7 +400,7 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
     if (!texture || !texture->allocation || texture->buffer || texture->volume ||
         texture->opened || texture->depth_surface ||
         (texture->format != D3DDDIFMT_A8R8G8B8 && texture->format != D3DDDIFMT_X8R8G8B8 &&
-         !widened_texel_bytes(texture->format)))
+         !widened_texel_bytes(texture->format) && !block_bytes(texture->format)))
         return D3DERR_NOTAVAILABLE;
     const DWORD minify = state[D3DDDITSS_MINFILTER], magnify = state[D3DDDITSS_MAGFILTER];
     const DWORD u = state[D3DDDITSS_ADDRESSU], v = state[D3DDDITSS_ADDRESSV];
@@ -803,7 +803,8 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                 /* The alpha of an X8R8G8B8 texel reads as one. */
                 coord[3] = stage.alpha_texture &&
                     (stage.texture->format == D3DDDIFMT_A8R8G8B8 ||
-                     stage.texture->format == D3DDDIFMT_A8) ? 1.0f : 0.0f;
+                     stage.texture->format == D3DDDIFMT_A8 ||
+                     block_bytes(stage.texture->format)) ? 1.0f : 0.0f;
                 memcpy(to + offsetof(osvgpu_d3d9_textured_vertex, coord), coord,
                        sizeof(coord));
             }

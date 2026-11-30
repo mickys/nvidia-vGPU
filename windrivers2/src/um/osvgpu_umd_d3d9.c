@@ -33,6 +33,9 @@ static const FORMATOP osvgpu_d3d9_formats[] = {
     {.Format = D3DDDIFMT_L8, .Operations = FORMATOP_TEXTURE},
     {.Format = D3DDDIFMT_A8, .Operations = FORMATOP_TEXTURE},
     {.Format = D3DDDIFMT_R5G6B5, .Operations = FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_DXT1, .Operations = FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_DXT3, .Operations = FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_DXT5, .Operations = FORMATOP_TEXTURE},
 #else
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif

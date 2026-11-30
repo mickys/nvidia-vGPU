@@ -155,3 +155,29 @@ every pixel exactly, R5G6B5 within a tolerance of 1 (largest difference seen:
 boot. Both programs passed on adapter 0. Only `SELECTARG1` of the texture was
 drawn with the new formats, with point filtering, at that one size, with no mip
 chain.
+
+## DXT1, DXT3 and DXT5 textures (card #110, first piece)
+
+Handled like the formats above. System memory holds the application's 4x4
+blocks, with the pitch counting one row of blocks. A video texture stores the
+decoded texels as B8G8R8A8, and the copy from system to video memory decodes
+them on the CPU, so the miniport is unchanged. The cost is video memory: eight
+times the compressed size for DXT1, four times for DXT3 and DXT5. The miniport's
+block-compressed sampling, which D3D11 uses, was not tried here.
+
+DXT1 whose first colour is not above the second has three colours and a
+transparent fourth entry. DXT3 and DXT5 always take four. Interpolated entries
+are rounded to the nearest value of the two widened end colours; three-colour
+DXT1's middle entry is their mean, rounded down.
+
+Refused, besides what the formats above refuse: a rectangle lock of a
+compressed system surface, and every copy that would keep the blocks.
+
+Run once natively: signed trial 2026.11.29.5225 (main `874a7f3f` with #104 and
+this change, switch on), slot c02. `test_d3d9_textured_draw` draws 64x64
+textures one texel to a pixel: DXT1 in both modes, DXT3, DXT5, a DXT1 mip chain
+and a managed DXT5 chain (level 0 only). With a tolerance of 3, every pixel
+matched: our adapter's largest difference was 0, adapter 0's was 1. The test's
+earlier cases passed. The offline test covers a copy rectangle that starts
+inside a block, and DXT5's second alpha ramp, which the native cases do not
+draw.
