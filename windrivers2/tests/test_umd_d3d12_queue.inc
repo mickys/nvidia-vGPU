@@ -1,0 +1,930 @@
+/* D3D12 queues, command lists and submission against a mock runtime and a
+ * stand-in GPU (included by test_umd_d3d12_device.c).
+ *
+ * The stand-in GPU reaches memory only through the GPU addresses the mock's
+ * MapGpuVirtualAddress handed out. It reads a submission when it executes it,
+ * not when it is made, so a command buffer written over too early shows. It
+ * runs host semaphore releases that wait for idle and faults on anything
+ * else. */
+
+#define MOCK_BUFFERS 40
+#define MOCK_SUBMISSIONS 2048
+#define MOCK_TARGET_ADDRESS 0x7000000000ull
+#define MOCK_TARGET_DWORDS 2048
+
+enum mock_fail {
+    MOCK_OK, MOCK_FAIL_CONTEXT, MOCK_FAIL_PAGING_QUEUE, MOCK_FAIL_ALLOCATE, MOCK_FAIL_MAP,
+    MOCK_FAIL_ADDRESS_ZERO, MOCK_FAIL_ADDRESS_HIGH, MOCK_FAIL_MAP_FENCE,
+    MOCK_FAIL_RESIDENT, MOCK_FAIL_RESIDENT_FENCE, MOCK_FAIL_STEPS
+};
+
+enum mock_gpu { MOCK_GPU_AT_ONCE, MOCK_GPU_HELD, MOCK_GPU_THREAD };
+
+struct mock_buffer { /* one command buffer allocation and its mapping */
+    BYTE *memory;
+    UINT bytes;
+    D3DGPU_VIRTUAL_ADDRESS address;
+    int allocated, mapped;
+};
+
+static struct {
+    enum mock_fail fail;
+    enum mock_gpu gpu;
+    int paging_pending, fail_submit_at; /* 1 is the first submission */
+    struct mock_buffer buffers[MOCK_BUFFERS];
+    int contexts, paging_queues, allocations, mappings;
+    int context_calls, submit_calls, deallocate_calls, unmap_calls;
+    volatile UINT64 paging_fence;
+    UINT64 paging_wanted;
+    struct { D3DGPU_VIRTUAL_ADDRESS address; UINT bytes; HANDLE context; }
+        submissions[MOCK_SUBMISSIONS];
+    volatile LONG submitted, executed, stop;
+    volatile LONG fault, overwrite, bad_call, released_busy;
+    int errors, list_errors;
+    HRESULT error, list_error;
+    HANDLE error_device, error_list;
+    BYTE *leaked;
+    UINT32 target[MOCK_TARGET_DWORDS];
+} mock;
+
+#define MOCK_RT_DEVICE ((HANDLE)0x1111)
+#define MOCK_RT_QUEUE ((HANDLE)0x2222)
+#define MOCK_RT_LIST ((HANDLE)0x3333)
+
+static BYTE *mock_translate(D3DGPU_VIRTUAL_ADDRESS address, UINT bytes)
+{
+    if (address >= MOCK_TARGET_ADDRESS &&
+        address + bytes <= MOCK_TARGET_ADDRESS + sizeof(mock.target))
+        return (BYTE *)mock.target + (address - MOCK_TARGET_ADDRESS);
+    for (int i = 0; i < MOCK_BUFFERS; ++i) {
+        const struct mock_buffer *buffer = &mock.buffers[i];
+        if (buffer->mapped && address >= buffer->address &&
+            address + bytes <= buffer->address + buffer->bytes)
+            return buffer->memory + (address - buffer->address);
+    }
+    return NULL;
+}
+
+static void mock_execute_next(void)
+{
+    const LONG index = mock.executed;
+    const UINT bytes = mock.submissions[index].bytes;
+    const UINT32 *words =
+        (const UINT32 *)mock_translate(mock.submissions[index].address, bytes);
+    if (!words || bytes % 20u) {
+        InterlockedExchange(&mock.fault, 1);
+        InterlockedIncrement(&mock.executed);
+        return;
+    }
+    for (UINT at = 0; at < bytes / 4u; at += 5) {
+        UINT32 command[5];
+        memcpy(command, words + at, sizeof(command));
+        BYTE *to = command[0] == 0x20040004u && command[4] == 0x01000002u ?
+            mock_translate(((UINT64)command[1] << 32) | command[2], 4) : NULL;
+        /* Counted before the last release lets the driver reuse the slot. */
+        if (at + 5 >= bytes / 4u)
+            InterlockedIncrement(&mock.executed);
+        if (!to) {
+            InterlockedExchange(&mock.fault, 1);
+            continue;
+        }
+        MemoryBarrier();
+        *(volatile UINT32 *)to = command[3];
+    }
+}
+
+static DWORD WINAPI mock_gpu_thread(void *unused)
+{
+    (void)unused;
+    while (!mock.stop) {
+        Sleep(2);
+        if (mock.executed < mock.submitted)
+            mock_execute_next();
+    }
+    return 0;
+}
+
+static DWORD WINAPI mock_paging_thread(void *unused)
+{
+    (void)unused;
+    Sleep(30);
+    mock.paging_fence = mock.paging_wanted;
+    return 0;
+}
+
+/* The paging fence value of an operation that is not done yet. */
+static UINT64 mock_pend(int never)
+{
+    mock.paging_wanted = mock.paging_fence + 1;
+    if (!never)
+        CloseHandle(CreateThread(NULL, 0, mock_paging_thread, NULL, 0, NULL));
+    return mock.paging_wanted;
+}
+
+static HRESULT APIENTRY mock_create_context(D3D12DDI_HRTCOMMANDQUEUE queue,
+    D3DDDICB_CREATECONTEXTVIRTUAL *args)
+{
+    ++mock.context_calls;
+    if (queue.handle != MOCK_RT_QUEUE || args->NodeOrdinal || args->PrivateDriverDataSize)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    if (mock.fail == MOCK_FAIL_CONTEXT)
+        return E_OUTOFMEMORY;
+    args->hContext = (HANDLE)(ULONG_PTR)(0x5000 + mock.context_calls);
+    ++mock.contexts;
+    return S_OK;
+}
+
+static HRESULT APIENTRY mock_destroy_context(D3D12DDI_HRTCOMMANDQUEUE queue,
+    const D3DDDICB_DESTROYCONTEXT *args)
+{
+    if (queue.handle != MOCK_RT_QUEUE || !args->hContext)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    --mock.contexts;
+    return S_OK;
+}
+
+static HRESULT APIENTRY mock_create_paging_queue(D3D12DDI_HRTCOMMANDQUEUE queue,
+    D3DDDICB_CREATEPAGINGQUEUE *args)
+{
+    if (queue.handle != MOCK_RT_QUEUE)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    if (mock.fail == MOCK_FAIL_PAGING_QUEUE)
+        return E_OUTOFMEMORY;
+    args->hPagingQueue = 0x6000;
+    args->hSyncObject = 0x6001;
+    args->FenceValueCPUVirtualAddress = (void *)&mock.paging_fence;
+    ++mock.paging_queues;
+    return S_OK;
+}
+
+static HRESULT APIENTRY mock_destroy_paging_queue(D3D12DDI_HRTCOMMANDQUEUE queue,
+    const D3DDDI_DESTROYPAGINGQUEUE *args)
+{
+    if (queue.handle != MOCK_RT_QUEUE || args->hPagingQueue != 0x6000)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    --mock.paging_queues;
+    return S_OK;
+}
+
+/* Allocation handles are 0x7000 + the slot in mock.buffers. The description has
+ * to pass the miniport's CreateAllocation: a page aligned linear buffer over
+ * the caller's own pages. */
+static HRESULT APIENTRY mock_allocate(D3D12DDI_HRTDEVICE device,
+    D3D12DDICB_ALLOCATE_0022 *args)
+{
+    const D3D12DDI_ALLOCATION_INFO_0022 *info = args->pAllocationInfo;
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    if (device.handle != MOCK_RT_DEVICE || args->NumAllocations != 1 || args->hResource ||
+        info->PrivateDriverDataSize != sizeof(*desc) ||
+        desc->magic != OSVGPU_UMD_RESOURCE_MAGIC ||
+        desc->version != OSVGPU_UMD_RESOURCE_VERSION || desc->size != sizeof(*desc) ||
+        desc->flags != OSVGPU_UMD_RESOURCE_BUFFER || desc->format || desc->height != 1 ||
+        !desc->width || desc->pitch != desc->width ||
+        desc->allocation_bytes != desc->width || desc->allocation_bytes % 4096u ||
+        desc->gpu_virtual_address || desc->shared_format ||
+        !desc->user_address || desc->user_address % 4096u ||
+        info->pSystemMem != (void *)(ULONG_PTR)desc->user_address)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    mock.leaked = (BYTE *)(ULONG_PTR)desc->user_address;
+    if (mock.fail == MOCK_FAIL_ALLOCATE)
+        return E_OUTOFMEMORY;
+    int slot = 0;
+    while (slot < MOCK_BUFFERS && mock.buffers[slot].allocated)
+        ++slot;
+    if (slot == MOCK_BUFFERS)
+        return E_OUTOFMEMORY;
+    mock.buffers[slot] = (struct mock_buffer){
+        .memory = (BYTE *)(ULONG_PTR)desc->user_address,
+        .bytes = desc->allocation_bytes, .allocated = 1,
+    };
+    args->pAllocationInfo->hAllocation = 0x7000 + slot;
+    ++mock.allocations;
+    return S_OK;
+}
+
+static HRESULT APIENTRY mock_deallocate(D3D12DDI_HRTDEVICE device,
+    const D3D12DDICB_DEALLOCATE_0022 *args)
+{
+    ++mock.deallocate_calls;
+    const UINT slot = args->NumAllocations == 1 ? args->HandleList[0] - 0x7000u : ~0u;
+    if (device.handle != MOCK_RT_DEVICE || args->hResource || slot >= MOCK_BUFFERS ||
+        !mock.buffers[slot].allocated || mock.buffers[slot].mapped) {
+        InterlockedExchange(&mock.bad_call, __LINE__);
+        return E_INVALIDARG;
+    }
+    mock.buffers[slot].allocated = 0;
+    --mock.allocations;
+    return S_OK;
+}
+
+static HRESULT APIENTRY mock_map(HANDLE device, D3DDDI_MAPGPUVIRTUALADDRESS *args)
+{
+    const UINT slot = args->hAllocation - 0x7000u;
+    if (device != MOCK_RT_DEVICE || args->hPagingQueue != 0x6000 || slot >= MOCK_BUFFERS ||
+        !mock.buffers[slot].allocated || args->SizeInPages != mock.buffers[slot].bytes / 4096u ||
+        args->BaseAddress || args->OffsetInPages || !args->Protection.Write) {
+        InterlockedExchange(&mock.bad_call, __LINE__);
+        return E_INVALIDARG;
+    }
+    if (mock.fail == MOCK_FAIL_MAP)
+        return E_OUTOFMEMORY;
+    /* VidMm hands out low addresses, as on the guest. */
+    mock.buffers[slot].address = 0x10000u + 0x100000u * slot;
+    if (mock.fail == MOCK_FAIL_ADDRESS_ZERO)
+        mock.buffers[slot].address = 0;
+    if (mock.fail == MOCK_FAIL_ADDRESS_HIGH)
+        mock.buffers[slot].address = 0x10000000000ull;
+    mock.buffers[slot].mapped = 1;
+    ++mock.mappings;
+    args->VirtualAddress = mock.buffers[slot].address;
+    if (mock.fail == MOCK_FAIL_ADDRESS_ZERO) {
+        /* No address, so there is nothing for the driver to free. */
+        mock.buffers[slot].mapped = 0;
+        --mock.mappings;
+    }
+    if (mock.fail == MOCK_FAIL_MAP_FENCE || mock.paging_pending) {
+        args->PagingFenceValue = mock_pend(mock.fail == MOCK_FAIL_MAP_FENCE);
+        return E_PENDING;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY mock_unmap(HANDLE device, const D3DDDICB_FREEGPUVIRTUALADDRESS *args)
+{
+    ++mock.unmap_calls;
+    /* Work still to run reaches its own slot, and the first buffer, which its
+     * release writes to. */
+    for (LONG k = mock.executed; k < mock.submitted && !mock.errors; ++k)
+        if (args->BaseAddress == mock.buffers[0].address ||
+            (mock.submissions[k].address >= args->BaseAddress &&
+             mock.submissions[k].address < args->BaseAddress + args->Size))
+            InterlockedExchange(&mock.released_busy, 1);
+    for (int i = 0; i < MOCK_BUFFERS; ++i)
+        if (device == MOCK_RT_DEVICE && mock.buffers[i].mapped &&
+            mock.buffers[i].address == args->BaseAddress &&
+            mock.buffers[i].bytes == args->Size) {
+            mock.buffers[i].mapped = 0;
+            --mock.mappings;
+            return S_OK;
+        }
+    InterlockedExchange(&mock.bad_call, __LINE__);
+    return E_INVALIDARG;
+}
+
+static HRESULT APIENTRY mock_make_resident(HANDLE device, D3DDDI_MAKERESIDENT *args)
+{
+    if (device != MOCK_RT_DEVICE || args->hPagingQueue != 0x6000 || args->NumAllocations != 1 ||
+        args->AllocationList[0] - 0x7000u >= MOCK_BUFFERS)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    if (mock.fail == MOCK_FAIL_RESIDENT)
+        return E_OUTOFMEMORY;
+    if (mock.fail == MOCK_FAIL_RESIDENT_FENCE || mock.paging_pending) {
+        args->PagingFenceValue = mock_pend(mock.fail == MOCK_FAIL_RESIDENT_FENCE);
+        return E_PENDING;
+    }
+    return S_OK;
+}
+
+/* What the miniport's SubmitCommandVirtual accepts: an aligned range, mapped,
+ * of at most 0xfffff dwords. */
+static HRESULT APIENTRY mock_submit(HANDLE device, const D3DDDICB_SUBMITCOMMAND *args)
+{
+    ++mock.submit_calls;
+    if (device != MOCK_RT_DEVICE || args->BroadcastContextCount != 1 ||
+        !args->BroadcastContext[0] || args->Flags.Value || args->PrivateDriverDataSize ||
+        args->NumPrimaries || args->NumHistoryBuffers || !args->CommandLength ||
+        args->CommandLength % 4u || args->CommandLength / 4u > 0xfffffu ||
+        args->Commands % 4u || !mock_translate(args->Commands, args->CommandLength))
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    if (mock.fail_submit_at == mock.submit_calls || mock.submitted == MOCK_SUBMISSIONS)
+        return E_INVALIDARG;
+    for (LONG i = mock.executed; i < mock.submitted; ++i)
+        if (mock.submissions[i].address < args->Commands + args->CommandLength &&
+            args->Commands < mock.submissions[i].address + mock.submissions[i].bytes)
+            InterlockedExchange(&mock.overwrite, 1);
+    mock.submissions[mock.submitted].address = args->Commands;
+    mock.submissions[mock.submitted].bytes = args->CommandLength;
+    mock.submissions[mock.submitted].context = args->BroadcastContext[0];
+    InterlockedIncrement(&mock.submitted);
+    if (mock.gpu == MOCK_GPU_AT_ONCE)
+        mock_execute_next();
+    return S_OK;
+}
+
+static void APIENTRY mock_set_error(D3D10DDI_HRTDEVICE device, HRESULT status)
+{
+    ++mock.errors;
+    mock.error = status;
+    mock.error_device = device.handle;
+}
+
+static void APIENTRY mock_set_list_error(D3D12DDI_HRTCOMMANDLIST list, HRESULT status)
+{
+    ++mock.list_errors;
+    mock.list_error = status;
+    mock.error_list = list.handle;
+}
+
+static const D3DDDI_DEVICECALLBACKS mock_kernel = {
+    .pfnMapGpuVirtualAddressCb = mock_map,
+    .pfnFreeGpuVirtualAddressCb = mock_unmap,
+    .pfnMakeResidentCb = mock_make_resident,
+    .pfnSubmitCommandCb = mock_submit,
+};
+
+static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 mock_core = {
+    .pfnSetErrorCb = mock_set_error,
+    .pfnSetCommandListErrorCb = mock_set_list_error,
+    .pfnCreateContextVirtualCb = mock_create_context,
+    .pfnDestroyContextCb = mock_destroy_context,
+    .pfnCreatePagingQueueCb = mock_create_paging_queue,
+    .pfnDestroyPagingQueueCb = mock_destroy_paging_queue,
+    .pfnAllocateCb = mock_allocate,
+    .pfnDeallocateCb = mock_deallocate,
+};
+
+static D3D12DDI_DEVICE_FUNCS_CORE_0062 device_funcs;
+static D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 list_funcs;
+static D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue_funcs;
+static D3D12DDI_HDEVICE test_device;
+static D3D12DDI_HCOMMANDRECORDER_0040 test_recorder;
+
+#define DIRECT_FLAGS ((D3D12DDI_COMMAND_QUEUE_FLAGS)(D3D12DDI_COMMAND_QUEUE_FLAG_3D | \
+    D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY))
+
+static void mock_reset(enum mock_gpu gpu)
+{
+    memset(&mock, 0, sizeof(mock));
+    mock.gpu = gpu;
+    osvgpu_d3d12_wait_ms = 10000;
+}
+
+/* A new device, as the runtime makes one: its own tables, a pool and a
+ * recorder that targets it. */
+static int open_test_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter,
+    int with_callbacks)
+{
+    const D3D12DDIARG_CALCPRIVATEDEVICESIZE size_args = {0};
+    void *storage = calloc(1, funcs->pfnCalcPrivateDeviceSize(adapter, &size_args));
+    CHECK(storage);
+    const D3D12DDIARG_CREATEDEVICE_0003 create = {
+        .hRTDevice = {MOCK_RT_DEVICE},
+        .Interface = (UINT)(D3D12DDI_SUPPORTED_0062 >> 32),
+        .Version = 0x00020000,
+        .pKTCallbacks = with_callbacks ? &mock_kernel : NULL,
+        .hDrvDevice = {storage},
+        .p12UMCallbacks_0062 = with_callbacks ? &mock_core : NULL,
+    };
+    CHECK(funcs->pfnCreateDevice(adapter, &create) == S_OK);
+    test_device = create.hDrvDevice;
+    const D3D12DDI_HRTTABLE rt = {0};
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_DEVICE_CORE, &device_funcs,
+        sizeof(device_funcs), 0, rt) == S_OK);
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, &list_funcs,
+        sizeof(list_funcs), 0, rt) == S_OK);
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D, &queue_funcs,
+        sizeof(queue_funcs), 0, rt) == S_OK);
+
+    const D3D12DDIARG_CREATE_COMMAND_POOL_0040 pool_args = {0};
+    const D3D12DDIARG_CREATE_COMMAND_RECORDER_0040 recorder_args = {
+        .QueueFlags = DIRECT_FLAGS,
+    };
+    const D3D12DDI_HCOMMANDPOOL_0040 pool = {calloc(1,
+        device_funcs.pfnCalcPrivateCommandPoolSize(test_device, &pool_args))};
+    test_recorder.pDrvPrivate = calloc(1,
+        device_funcs.pfnCalcPrivateCommandRecorderSize(test_device, &recorder_args));
+    CHECK(pool.pDrvPrivate && test_recorder.pDrvPrivate);
+    CHECK(device_funcs.pfnCreateCommandPool(test_device, &pool_args, pool) == S_OK);
+    CHECK(device_funcs.pfnCreateCommandRecorder(test_device, &recorder_args,
+        test_recorder) == S_OK);
+    device_funcs.pfnCommandRecorderSetCommandPoolAsTarget(test_device, test_recorder, pool);
+    device_funcs.pfnResetCommandPool(test_device, pool);
+    device_funcs.pfnDestroyCommandRecorder(test_device, test_recorder);
+    device_funcs.pfnDestroyCommandPool(test_device, pool);
+    free(pool.pDrvPrivate);
+    return 0;
+}
+
+static HRESULT make_queue_with(const D3D12DDIARG_CREATECOMMANDQUEUE_0050 *args,
+    D3D12DDI_HCOMMANDQUEUE *queue)
+{
+    const SIZE_T size = device_funcs.pfnCalcPrivateCommandQueueSize(test_device, args);
+    queue->pDrvPrivate = malloc(size);
+    memset(queue->pDrvPrivate, 0xa5, size);
+    return device_funcs.pfnCreateCommandQueue(test_device, args, *queue,
+        (D3D12DDI_HRTCOMMANDQUEUE){MOCK_RT_QUEUE});
+}
+
+static HRESULT make_queue(D3D12DDI_HCOMMANDQUEUE *queue)
+{
+    const D3D12DDIARG_CREATECOMMANDQUEUE_0050 args = {.QueueFlags = DIRECT_FLAGS};
+    return make_queue_with(&args, queue);
+}
+
+static void drop_queue(D3D12DDI_HCOMMANDQUEUE queue)
+{
+    device_funcs.pfnDestroyCommandQueue(test_device, queue);
+    free(queue.pDrvPrivate);
+}
+
+static HRESULT make_list_with(const D3D12DDIARG_CREATE_COMMAND_LIST_0040 *args,
+    D3D12DDI_HCOMMANDLIST *list)
+{
+    const SIZE_T size = device_funcs.pfnCalcPrivateCommandListSize(test_device, args);
+    list->pDrvPrivate = malloc(size);
+    memset(list->pDrvPrivate, 0xa5, size);
+    return device_funcs.pfnCreateCommandList(test_device, args, *list,
+        (D3D12DDI_HRTCOMMANDLIST){MOCK_RT_LIST});
+}
+
+static HRESULT make_list(D3D12DDI_HCOMMANDLIST *list)
+{
+    const D3D12DDIARG_CREATE_COMMAND_LIST_0040 args = {
+        .Type = D3D12DDI_COMMAND_LIST_TYPE_DIRECT, .QueueFlags = DIRECT_FLAGS,
+    };
+    return make_list_with(&args, list);
+}
+
+static void reset_list(D3D12DDI_HCOMMANDLIST list)
+{
+    const D3D12DDIARG_RESETCOMMANDLIST_0040 args = {.hDrvCommandRecorder = test_recorder};
+    list_funcs.pfnResetCommandList(list, &args);
+}
+
+static void write_word(D3D12DDI_HCOMMANDLIST list, UINT index, UINT32 value)
+{
+    const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 param = {
+        MOCK_TARGET_ADDRESS + index * 4ull, value,
+    };
+    list_funcs.pfnWriteBufferImmediate(list, 1, &param, NULL);
+}
+
+static void execute_one(D3D12DDI_HCOMMANDQUEUE queue, D3D12DDI_HCOMMANDLIST list)
+{
+    queue_funcs.pfnExecuteCommandLists(queue, 1, &list);
+}
+
+static int nothing_left(void)
+{
+    return !mock.contexts && !mock.paging_queues && !mock.allocations && !mock.mappings;
+}
+
+static int memory_is_free(const void *memory)
+{
+    MEMORY_BASIC_INFORMATION info;
+    return VirtualQuery(memory, &info, sizeof(info)) && info.State == MEM_FREE;
+}
+
+static int check_queue_creation(const D3D12DDI_ADAPTERFUNCS *funcs,
+    D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_HCOMMANDQUEUE queue, copy;
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, 0));
+    CHECK(make_queue(&queue) == E_OUTOFMEMORY && !mock.context_calls);
+
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK);
+    CHECK(mock.contexts == 1 && mock.paging_queues == 1 && mock.allocations == 1 &&
+          mock.mappings == 1 && !mock.submit_calls && !mock.bad_call);
+    D3D12DDIARG_CREATECOMMANDQUEUE_0050 args = {.QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_COPY};
+    CHECK(make_queue_with(&args, &copy) == S_OK && mock.contexts == 2);
+    const BYTE *memory = mock.buffers[0].memory;
+    drop_queue(copy);
+    drop_queue(queue);
+    CHECK(nothing_left() && memory_is_free(memory) && !mock.errors && !mock.bad_call);
+
+    args.QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_3D;
+    CHECK(make_queue_with(&args, &queue) == S_OK);
+    drop_queue(queue);
+
+    /* Compute, paging and video queues, other nodes, priority and hardware
+     * scheduling are refused before anything is asked of the kernel. */
+    const int asked = mock.context_calls;
+    const UINT refused[] = {0, D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE,
+        D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
+        D3D12DDI_COMMAND_QUEUE_FLAG_3D | D3D12DDI_COMMAND_QUEUE_FLAG_PAGING,
+        D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_DECODE};
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(*refused); ++i) {
+        args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){
+            .QueueFlags = (D3D12DDI_COMMAND_QUEUE_FLAGS)refused[i]};
+        CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+        drop_queue(queue);
+    }
+    args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){.QueueFlags = DIRECT_FLAGS, .NodeMask = 2};
+    CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+    args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){.QueueFlags = DIRECT_FLAGS,
+        .QueueCreationFlags = D3D12DDI_COMMAND_QUEUE_CREATION_FLAG_GLOBAL_REALTIME_PRIORITY};
+    CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+    args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){.QueueFlags = DIRECT_FLAGS,
+        .SchedulingGroup = {&args}};
+    CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+    CHECK(mock.context_calls == asked && nothing_left() && !mock.errors);
+
+    /* A failure at any step leaves nothing behind and does not remove the
+     * device. A paging operation that never ends is given up. */
+    for (int step = MOCK_FAIL_CONTEXT; step < MOCK_FAIL_STEPS; ++step) {
+        mock_reset(MOCK_GPU_AT_ONCE);
+        mock.fail = (enum mock_fail)step;
+        osvgpu_d3d12_wait_ms = 100;
+        const ULONGLONG start = GetTickCount64();
+        CHECK(make_queue(&queue) == E_OUTOFMEMORY);
+        CHECK(GetTickCount64() - start < 5000);
+        CHECK(nothing_left() && !mock.errors && !mock.bad_call);
+        CHECK(step <= MOCK_FAIL_PAGING_QUEUE || memory_is_free(mock.leaked));
+        drop_queue(queue); /* destroying a refused queue does nothing */
+        CHECK(nothing_left() && !mock.bad_call);
+    }
+
+    /* Mapping and residency that are pending are waited for. */
+    mock_reset(MOCK_GPU_AT_ONCE);
+    mock.paging_pending = 1;
+    CHECK(make_queue(&queue) == S_OK);
+    CHECK(mock.paging_wanted == 2 && mock.paging_fence == 2);
+    drop_queue(queue);
+    CHECK(nothing_left() && !mock.bad_call);
+    return 0;
+}
+
+static int check_submission(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_HCOMMANDQUEUE queue, second;
+    D3D12DDI_HCOMMANDLIST lists[3];
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK && make_queue(&second) == S_OK);
+    for (int i = 0; i < 3; ++i)
+        CHECK(make_list(&lists[i]) == S_OK);
+
+    /* Three lists in one call, the middle one empty; the last overwrites a
+     * word of the first, so the order shows. */
+    reset_list(lists[0]);
+    const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 two[2] = {
+        {MOCK_TARGET_ADDRESS, 1}, {MOCK_TARGET_ADDRESS + 4, 2},
+    };
+    const D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 modes[2] = {
+        D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN,
+        D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+    };
+    list_funcs.pfnWriteBufferImmediate(lists[0], 2, two, modes);
+    list_funcs.pfnSetMarker(lists[0], 1);
+    list_funcs.pfnCloseCommandList(lists[0]);
+    reset_list(lists[1]);
+    list_funcs.pfnCloseCommandList(lists[1]);
+    reset_list(lists[2]);
+    write_word(lists[2], 0, 3);
+    list_funcs.pfnCloseCommandList(lists[2]);
+    CHECK(!mock.submit_calls && !mock.target[0]); /* recording submits nothing */
+    queue_funcs.pfnExecuteCommandLists(queue, 3, lists);
+    CHECK(mock.submitted == 3 && !mock.fault && !mock.bad_call && !mock.errors &&
+          !mock.list_errors);
+    CHECK(mock.target[0] == 3 && mock.target[1] == 2);
+    CHECK(mock.submissions[0].bytes == 60 && mock.submissions[1].bytes == 20 &&
+          mock.submissions[2].bytes == 40);
+    CHECK(mock.submissions[0].address != mock.submissions[1].address &&
+          mock.submissions[1].address != mock.submissions[2].address);
+    /* The last submission's number is in the buffer's last page. */
+    const UINT32 *progress = (const UINT32 *)(mock.buffers[0].memory +
+        mock.buffers[0].bytes - 4096);
+    CHECK(*progress == 3);
+
+    /* A list is recorded again from the start, and may be executed twice. */
+    reset_list(lists[0]);
+    write_word(lists[0], 2, 7);
+    list_funcs.pfnCloseCommandList(lists[0]);
+    execute_one(queue, lists[0]);
+    CHECK(mock.submissions[3].bytes == 40 && mock.target[0] == 3 && mock.target[2] == 7);
+    mock.target[2] = 0;
+    execute_one(second, lists[0]);
+    CHECK(mock.target[2] == 7 && mock.submitted == 5 && *progress == 4);
+    CHECK(mock.submissions[4].context != mock.submissions[3].context &&
+          mock.submissions[3].context == mock.submissions[0].context);
+    queue_funcs.pfnExecuteCommandLists(queue, 0, NULL);
+    CHECK(mock.submitted == 5 && !mock.errors);
+
+    D3D12DDIARG_FENCE_OPERATION fence = {.Value = 5};
+    queue_funcs.pfnSignalFence(queue, &fence);
+    CHECK(fence.PhysicalAdapterMask == 1 && fence.Value == 5);
+    fence.PhysicalAdapterMask = 0;
+    queue_funcs.pfnWaitForFence(queue, &fence);
+    CHECK(fence.PhysicalAdapterMask == 1 && fence.Value == 5);
+
+    for (int i = 0; i < 3; ++i) {
+        device_funcs.pfnDestroyCommandList(test_device, lists[i]);
+        free(lists[i].pDrvPrivate);
+    }
+    drop_queue(second);
+    drop_queue(queue);
+    CHECK(nothing_left() && !mock.fault && !mock.bad_call && !mock.released_busy);
+    return 0;
+}
+
+/* A GPU that has not started, as behind a queue's Wait for a fence that is
+ * signalled later: submissions do not wait for it. The queue takes further
+ * buffers, and reuses them once the GPU has run. */
+static int check_submissions_ahead(const D3D12DDI_ADAPTERFUNCS *funcs,
+    D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_HCOMMANDQUEUE queue;
+    D3D12DDI_HCOMMANDLIST list;
+    mock_reset(MOCK_GPU_HELD);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK && make_list(&list) == S_OK);
+    osvgpu_d3d12_wait_ms = 5000;
+    const ULONGLONG start = GetTickCount64();
+    for (UINT i = 0; i < 20; ++i) {
+        reset_list(list);
+        write_word(list, i, 200 + i);
+        list_funcs.pfnCloseCommandList(list);
+        execute_one(queue, list);
+    }
+    CHECK(GetTickCount64() - start < 2000);
+    CHECK(mock.submitted == 20 && !mock.errors && !mock.overwrite &&
+          mock.allocations == 3 && mock.mappings == 3 && !mock.target[0]);
+    while (mock.executed < mock.submitted)
+        mock_execute_next();
+    for (UINT i = 0; i < 20; ++i)
+        CHECK(mock.target[i] == 200 + i);
+    mock.gpu = MOCK_GPU_AT_ONCE;
+    for (UINT i = 0; i < 100; ++i)
+        execute_one(queue, list);
+    CHECK(mock.submitted == 120 && mock.allocations == 3 && !mock.fault &&
+          !mock.errors && !mock.overwrite);
+    BYTE *memory[3];
+    for (int i = 0; i < 3; ++i)
+        memory[i] = mock.buffers[i].memory;
+    drop_queue(queue);
+    CHECK(nothing_left() && !mock.bad_call && !mock.released_busy);
+    for (int i = 0; i < 3; ++i)
+        CHECK(memory_is_free(memory[i]));
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    free(list.pDrvPrivate);
+    return 0;
+}
+
+/* A GPU that runs behind a queue that can get no further buffer: a slot is not
+ * written again before its release, and destroying the queue waits for the
+ * GPU. */
+static int check_slow_gpu(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_HCOMMANDQUEUE queue;
+    D3D12DDI_HCOMMANDLIST list;
+    mock_reset(MOCK_GPU_THREAD);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK && make_list(&list) == S_OK);
+    mock.fail = MOCK_FAIL_RESIDENT; /* every further buffer */
+    HANDLE gpu = CreateThread(NULL, 0, mock_gpu_thread, NULL, 0, NULL);
+    CHECK(gpu);
+    for (UINT i = 0; i < 40; ++i) {
+        reset_list(list);
+        write_word(list, i, 100 + i);
+        list_funcs.pfnCloseCommandList(list);
+        execute_one(queue, list);
+    }
+    CHECK(mock.submit_calls == 40);
+    /* The buffers that failed to be made were given back. */
+    CHECK(mock.allocations == 1 && mock.mappings == 1 && mock.deallocate_calls > 0);
+    drop_queue(queue); /* with submissions still to run */
+    const LONG executed_at_return = mock.executed;
+    InterlockedExchange(&mock.stop, 1);
+    CHECK(WaitForSingleObject(gpu, 5000) == WAIT_OBJECT_0);
+    CloseHandle(gpu);
+    CHECK(!mock.overwrite);        /* no slot the GPU had not finished */
+    CHECK(executed_at_return == 40 && !mock.released_busy);
+    CHECK(!mock.fault && !mock.bad_call && !mock.errors && nothing_left());
+    for (UINT i = 0; i < 40; ++i)
+        CHECK(mock.target[i] == 100 + i);
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    free(list.pDrvPrivate);
+    return 0;
+}
+
+/* A GPU that stops, and a refused submission: the device is reported removed
+ * once, nothing more is submitted, no call hangs, and memory the GPU may still
+ * read is not given back. */
+static int check_device_removed(const D3D12DDI_ADAPTERFUNCS *funcs,
+    D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_HCOMMANDQUEUE queue;
+    D3D12DDI_HCOMMANDLIST list, lists[3];
+    mock_reset(MOCK_GPU_HELD);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK && make_list(&list) == S_OK);
+    reset_list(list);
+    list_funcs.pfnCloseCommandList(list);
+    osvgpu_d3d12_wait_ms = 150;
+    for (int i = 0; i < 256; ++i)
+        execute_one(queue, list);
+    CHECK(mock.submit_calls == 256 && !mock.errors && !mock.overwrite &&
+          mock.allocations == 32);
+    ULONGLONG start = GetTickCount64();
+    execute_one(queue, list); /* no slot is free and no buffer may be added */
+    ULONGLONG waited = GetTickCount64() - start;
+    CHECK(mock.submit_calls == 256 && mock.errors == 1 && waited >= 100 && waited < 5000 &&
+          mock.allocations == 32);
+    CHECK(mock.error == D3DDDIERR_DEVICEREMOVED && mock.error_device == MOCK_RT_DEVICE);
+    execute_one(queue, list);
+    CHECK(mock.submit_calls == 256 && mock.errors == 1);
+    BYTE *held[32];
+    for (int i = 0; i < 32; ++i)
+        held[i] = mock.buffers[i].memory;
+    drop_queue(queue);
+    CHECK(!mock.contexts && !mock.paging_queues && mock.allocations == 32 &&
+          mock.mappings == 32 && !mock.unmap_calls && !mock.deallocate_calls &&
+          !mock.bad_call);
+    for (int i = 0; i < 32; ++i) {
+        CHECK(!memory_is_free(held[i]));
+        VirtualFree(held[i], 0, MEM_RELEASE);
+    }
+    const BYTE *memory;
+
+    /* Destroying a queue whose GPU stopped waits, then reports it. */
+    mock_reset(MOCK_GPU_HELD);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK);
+    osvgpu_d3d12_wait_ms = 150;
+    execute_one(queue, list); /* a list of the old device records nothing of it */
+    CHECK(mock.submit_calls == 1 && !mock.errors);
+    memory = mock.buffers[0].memory;
+    start = GetTickCount64();
+    drop_queue(queue);
+    waited = GetTickCount64() - start;
+    CHECK(waited >= 100 && waited < 5000 && mock.errors == 1 &&
+          mock.error == D3DDDIERR_DEVICEREMOVED && !mock.deallocate_calls &&
+          !mock.unmap_calls && !mock.contexts && !memory_is_free(memory));
+    VirtualFree((void *)memory, 0, MEM_RELEASE);
+
+    /* The second of three submissions is refused: the third is not made. */
+    mock_reset(MOCK_GPU_AT_ONCE);
+    mock.fail_submit_at = 2;
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(make_list(&lists[i]) == S_OK);
+        reset_list(lists[i]);
+        write_word(lists[i], i, 50 + i);
+        list_funcs.pfnCloseCommandList(lists[i]);
+    }
+    queue_funcs.pfnExecuteCommandLists(queue, 3, lists);
+    CHECK(mock.submit_calls == 2 && mock.errors == 1 &&
+          mock.error == D3DDDIERR_DEVICEREMOVED);
+    CHECK(mock.target[0] == 50 && !mock.target[1] && !mock.target[2]);
+    start = GetTickCount64();
+    drop_queue(queue); /* what was accepted had completed */
+    CHECK(GetTickCount64() - start < 5000 && nothing_left() && !mock.bad_call &&
+          mock.errors == 1);
+    for (int i = 0; i < 3; ++i)
+        free(lists[i].pDrvPrivate);
+    free(list.pDrvPrivate);
+    return 0;
+}
+
+/* Runs `list`, which must not reach the GPU, on a fresh device's queue. */
+static int check_list_is_not_run(const D3D12DDI_ADAPTERFUNCS *funcs,
+    D3D12DDI_HADAPTER adapter, D3D12DDI_HCOMMANDLIST list)
+{
+    D3D12DDI_HCOMMANDQUEUE queue;
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK);
+    const int errors = mock.errors, submits = mock.submit_calls;
+    execute_one(queue, list);
+    CHECK(mock.submit_calls == submits && mock.errors == errors + 1 &&
+          mock.error == D3DDDIERR_DEVICEREMOVED);
+    drop_queue(queue);
+    CHECK(nothing_left() && !mock.bad_call);
+    return 0;
+}
+
+static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_HCOMMANDLIST list;
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, 1));
+
+    D3D12DDIARG_CREATE_COMMAND_LIST_0040 args = {
+        .Type = D3D12DDI_COMMAND_LIST_TYPE_BUNDLE, .QueueFlags = DIRECT_FLAGS};
+    CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
+    free(list.pDrvPrivate);
+    args = (D3D12DDIARG_CREATE_COMMAND_LIST_0040){
+        .QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE};
+    CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
+    free(list.pDrvPrivate);
+    args = (D3D12DDIARG_CREATE_COMMAND_LIST_0040){.QueueFlags = DIRECT_FLAGS, .NodeMask = 2};
+    CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
+    free(list.pDrvPrivate);
+    CHECK(make_list(&list) == S_OK);
+
+    /* Made closed and never recorded: not executable. */
+    CHECK(!check_list_is_not_run(funcs, adapter, list));
+    /* Still recording. */
+    reset_list(list);
+    CHECK(!check_list_is_not_run(funcs, adapter, list));
+
+    /* Commands that are left out fail the list, once, and it is not run. */
+    reset_list(list);
+    write_word(list, 0, 1);
+    mock.list_errors = 0;
+    list_funcs.pfnDrawInstanced(list, 3, 1, 0, 0);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY &&
+          mock.error_list == MOCK_RT_LIST);
+    list_funcs.pfnDispatch(list, 1, 1, 1);
+    list_funcs.pfnResourceBarrier(list, 0, NULL);
+    list_funcs.pfnCloseCommandList(list);
+    CHECK(mock.list_errors == 1);
+    CHECK(!check_list_is_not_run(funcs, adapter, list));
+    CHECK(!mock.target[0]);
+
+    /* Every slot but these four is the one that fails the list. */
+    const void *const *slots = (const void *const *)&list_funcs;
+    const void *unsupported;
+    memcpy(&unsupported, &list_funcs.pfnDrawInstanced, sizeof(unsupported));
+    unsigned others = 0;
+    for (size_t i = 0; i < sizeof(list_funcs) / sizeof(void *); ++i)
+        others += slots[i] != unsupported;
+    CHECK(others == 4);
+
+    /* Reset clears the failure. */
+    reset_list(list);
+    list_funcs.pfnCloseCommandList(list);
+    D3D12DDI_HCOMMANDQUEUE queue;
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_queue(&queue) == S_OK);
+    free(list.pDrvPrivate);
+    CHECK(make_list(&list) == S_OK);
+    reset_list(list);
+    list_funcs.pfnDrawInstanced(list, 3, 1, 0, 0);
+    list_funcs.pfnCloseCommandList(list);
+    reset_list(list);
+    write_word(list, 4, 9);
+    list_funcs.pfnCloseCommandList(list);
+    execute_one(queue, list);
+    CHECK(mock.list_errors == 1 && !mock.errors && mock.target[4] == 9);
+
+    /* Parameters no host method can carry. */
+    const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 bad[] = {
+        {MOCK_TARGET_ADDRESS + 2, 1}, {0, 1}, {0x10000000000ull, 1},
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        mock.list_errors = 0;
+        reset_list(list);
+        list_funcs.pfnWriteBufferImmediate(list, 1, &bad[i], NULL);
+        CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+    }
+    const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 good = {MOCK_TARGET_ADDRESS, 1};
+    const D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 mode =
+        (D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032)3;
+    mock.list_errors = 0;
+    reset_list(list);
+    list_funcs.pfnWriteBufferImmediate(list, 1, &good, &mode);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+    mock.list_errors = 0;
+    reset_list(list);
+    list_funcs.pfnWriteBufferImmediate(list, 1, NULL, NULL);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+
+    /* On a closed list, and a second Close. */
+    reset_list(list);
+    list_funcs.pfnCloseCommandList(list);
+    mock.list_errors = 0;
+    write_word(list, 0, 1);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+    reset_list(list);
+    list_funcs.pfnCloseCommandList(list);
+    mock.list_errors = 0;
+    list_funcs.pfnCloseCommandList(list);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+
+    /* 818 writes of five words and the release fill a 16 KiB slot. */
+    static D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 many[818];
+    for (unsigned i = 0; i < 818; ++i)
+        many[i] = (D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032){
+            MOCK_TARGET_ADDRESS + i * 4ull, 1000 + i};
+    mock.list_errors = 0;
+    reset_list(list);
+    list_funcs.pfnWriteBufferImmediate(list, 818, many, NULL);
+    list_funcs.pfnCloseCommandList(list);
+    const LONG at = mock.submitted;
+    execute_one(queue, list);
+    CHECK(!mock.list_errors && !mock.errors && mock.submissions[at].bytes == 16380 &&
+          mock.target[0] == 1000 && mock.target[817] == 1817 && !mock.fault);
+    reset_list(list);
+    list_funcs.pfnWriteBufferImmediate(list, 818, many, NULL);
+    CHECK(!mock.list_errors);
+    list_funcs.pfnWriteBufferImmediate(list, 1, many, NULL);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY);
+    mock.list_errors = 0;
+    reset_list(list);
+    list_funcs.pfnWriteBufferImmediate(list, 0xffffffffu, many, NULL);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY);
+
+    /* A destroyed list and a handle that never held one are not executed. */
+    reset_list(list);
+    list_funcs.pfnCloseCommandList(list);
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    drop_queue(queue);
+    CHECK(nothing_left() && !mock.bad_call);
+    CHECK(!check_list_is_not_run(funcs, adapter, list));
+    free(list.pDrvPrivate);
+    return 0;
+}

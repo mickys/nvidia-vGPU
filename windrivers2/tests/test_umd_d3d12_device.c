@@ -1,12 +1,16 @@
-/* The D3D12 adapter and device built with OSVGPU_INTERNAL_D3D12, called the way
- * the runtime calls them. The sources are included, so the shipped DLL keeps the
- * switch off. */
+/* The D3D12 adapter, device, queues and command lists built with
+ * OSVGPU_INTERNAL_D3D12, called the way the runtime calls them. The sources are
+ * included, so the shipped DLL keeps the switch off. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winternl.h>
 #include <d3d12umddi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include "osvgpu/umd_protocol.h"
+#include "osvgpu/wire.h"
 
 #define OSVGPU_INTERNAL_D3D12 1
 #include "../src/um/osvgpu_umd_d3d12.inc"
@@ -101,11 +105,12 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
 {
     const D3D12DDIARG_CALCPRIVATEDEVICESIZE size_args = {0};
     CHECK(funcs->pfnCalcPrivateDeviceSize(adapter, &size_args));
-    void *storage[1];
+    CHECK(funcs->pfnCalcPrivateDeviceSize(adapter, &size_args) <= 256);
+    static union { UINT64 align; unsigned char bytes[256]; } storage;
     D3D12DDIARG_CREATEDEVICE_0003 create = {
         .Interface = (UINT)(D3D12DDI_SUPPORTED_0062 >> 32),
         .Version = 0x00020000, /* what D3D12Core 10.0.26100.9818 passes for 0062 */
-        .hDrvDevice = {storage},
+        .hDrvDevice = {&storage},
     };
     CHECK(funcs->pfnCreateDevice(adapter, &create) == S_OK);
     create.Version += 0x10000;
@@ -121,7 +126,7 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
         sizeof(core), 0, rt) == E_NOTIMPL);
     CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_DEVICE_CORE, &core,
         sizeof(core), 0, rt) == S_OK && every_slot_set(&core, sizeof(core)));
-    const D3D12DDI_HDEVICE device = {storage};
+    const D3D12DDI_HDEVICE device = {&storage};
 
     /* What the runtime needs while creating a device succeeds... */
     CHECK(core.pfnCreateRootSignature(device, NULL, (D3D12DDI_HROOTSIGNATURE){0}) == S_OK);
@@ -130,7 +135,8 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     CHECK(core.pfnCalcPrivateShaderSize(device, NULL) == sizeof(void *));
     CHECK(core.pfnCalcPrivateRootSignatureSize(device, NULL) == sizeof(void *));
     CHECK(core.pfnGetDescriptorSizeInBytes(device, D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV) == 32);
-    /* ...and nothing that could record or submit work does. */
+    /* ...a queue or list asked for with no arguments is refused, as is what is
+     * not made yet. */
     CHECK(core.pfnCreateCommandQueue(device, NULL, (D3D12DDI_HCOMMANDQUEUE){0},
         (D3D12DDI_HRTCOMMANDQUEUE){0}) == E_OUTOFMEMORY);
     CHECK(core.pfnCreateCommandList(device, NULL, (D3D12DDI_HCOMMANDLIST){0},
@@ -169,6 +175,8 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     return 0;
 }
 
+#include "test_umd_d3d12_queue.inc"
+
 int main(void)
 {
     D3DDDI_ADAPTERCALLBACKS callbacks = {0};
@@ -192,9 +200,15 @@ int main(void)
     CHECK(funcs.pfnGetSupportedVersions(args.hAdapter, &entries, versions) == S_OK &&
           entries == 1 && versions[0] == D3D12DDI_SUPPORTED_0062 && versions[1] == 2);
 
-    if (check_caps(&funcs, args.hAdapter) || check_device(&funcs, args.hAdapter))
+    if (check_caps(&funcs, args.hAdapter) || check_device(&funcs, args.hAdapter) ||
+        check_queue_creation(&funcs, args.hAdapter) ||
+        check_submission(&funcs, args.hAdapter) ||
+        check_submissions_ahead(&funcs, args.hAdapter) ||
+        check_slow_gpu(&funcs, args.hAdapter) ||
+        check_device_removed(&funcs, args.hAdapter) || check_lists(&funcs, args.hAdapter))
         return 1;
     CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
     puts("D3D12 switched-on adapter, caps and device tables passed");
+    puts("D3D12 queues, command lists, submission and device removal passed");
     return 0;
 }

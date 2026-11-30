@@ -1,5 +1,9 @@
 # D3D12 adapter and device creation (goal 5, card #27), 2026-11-30
 
+Since this note, card #28's first piece added command queues, pools and lists
+([queues and submission](d3d12-queues-submission-20261130.md), offline only). What
+is below describes the tree and the trials of this card.
+
 ## What works, and only with `OSVGPU_INTERNAL_D3D12=1` (default 0)
 
 `D3D12CreateDevice` at feature level 11_0 succeeds on the vGPU and releasing the device works. **D3D12 is not

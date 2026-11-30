@@ -1,16 +1,34 @@
 /* D3D12 capability answers, device creation and the DDI tables, compiled with
  * OSVGPU_INTERNAL_D3D12.
  *
- * Creating a feature level 11_0 device and releasing it is all that works. While
- * it creates a device the runtime builds a root signature, shaders, fixed state
- * and pipeline states of its own, makes them resident and creates a command
- * pool: those calls, and the notice of a fence, succeed and make nothing. Other
- * create calls refuse and every other function answers E_NOTIMPL (functions
- * without a result do nothing), so there is no command queue or command list and
- * no GPU work can be recorded or submitted. */
+ * A feature level 11_0 device can be created and released, and it has command
+ * queues, pools, recorders and lists (osvgpu_umd_d3d12_queue.inc). While it
+ * creates a device the runtime builds a root signature, shaders, fixed state and
+ * pipeline states of its own, makes them resident and creates a command pool:
+ * those calls, and the notice of a fence, succeed and make nothing. Other create
+ * calls refuse and every other function answers E_NOTIMPL (functions without a
+ * result do nothing). There are no heaps, resources, descriptors, copies,
+ * clears, barriers, draws or dispatches. */
 #include <stddef.h>
 
 #define OSVGPU_D3D12_VERSION D3D12DDI_SUPPORTED_0062
+#define OSVGPU_D3D12_DEVICE_MAGIC 0x44323144u
+
+struct osvgpu_d3d12_device {
+    UINT magic;
+    HANDLE runtime_device;
+    const D3DDDI_DEVICECALLBACKS *kernel;
+    const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *core;
+    volatile LONG removed; /* reported to the runtime once */
+};
+
+static struct osvgpu_d3d12_device *osvgpu_d3d12_device_from(D3D12DDI_HDEVICE handle)
+{
+    struct osvgpu_d3d12_device *device = handle.pDrvPrivate;
+    return device && device->magic == OSVGPU_D3D12_DEVICE_MAGIC ? device : NULL;
+}
+
+#include "osvgpu_umd_d3d12_queue.inc"
 
 /* The caps types here are those the runtime asked for during device creation.
  * A member not set below says "not supported". The values that are set are ones
@@ -80,7 +98,7 @@ static SIZE_T APIENTRY osvgpu_d3d12_calc_private_device_size(D3D12DDI_HADAPTER a
 {
     (void)adapter;
     (void)args;
-    return sizeof(void *);
+    return sizeof(struct osvgpu_d3d12_device);
 }
 
 static HRESULT APIENTRY osvgpu_d3d12_create_device(D3D12DDI_HADAPTER adapter,
@@ -93,12 +111,23 @@ static HRESULT APIENTRY osvgpu_d3d12_create_device(D3D12DDI_HADAPTER adapter,
         args->Interface != (UINT)(OSVGPU_D3D12_VERSION >> 32) ||
         (args->Version & 0xffff0000u) != (UINT)OSVGPU_D3D12_VERSION)
         return E_INVALIDARG;
+    /* The callbacks are checked where they are needed, by queue and list
+     * creation: the device itself calls none. */
+    struct osvgpu_d3d12_device *device = args->hDrvDevice.pDrvPrivate;
+    *device = (struct osvgpu_d3d12_device){
+        .magic = OSVGPU_D3D12_DEVICE_MAGIC,
+        .runtime_device = args->hRTDevice.handle,
+        .kernel = args->pKTCallbacks,
+        .core = args->p12UMCallbacks_0062,
+    };
     return S_OK;
 }
 
-static void APIENTRY osvgpu_d3d12_destroy_device(D3D12DDI_HDEVICE device)
+static void APIENTRY osvgpu_d3d12_destroy_device(D3D12DDI_HDEVICE handle)
 {
-    (void)device;
+    struct osvgpu_d3d12_device *device = osvgpu_d3d12_device_from(handle);
+    if (device)
+        device->magic = 0;
 }
 
 static HRESULT APIENTRY osvgpu_d3d12_get_optional_tables(D3D12DDI_HADAPTER adapter,
@@ -217,10 +246,7 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_SIZE(pfnCalcPrivateShaderSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateGeometryShaderWithStreamOutput);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateTessellationShaderSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateCommandQueueSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateCommandPoolSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivatePipelineStateSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateCommandListSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateFenceSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateDescriptorHeapSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateRootSignatureSize);
@@ -228,20 +254,16 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_SIZE(pfnCalcPrivateCommandSignatureSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivatePipelineLibrarySize);
     OSVGPU_D3D12_SIZE(pfnCalcSerializedLibrarySize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateCommandRecorderSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateSchedulingGroupSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateMetaCommandSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateStateObjectSize);
 #define OSVGPU_D3D12_REFUSE(member) OSVGPU_D3D12_SLOT(member, osvgpu_d3d12_cannot_create)
-    OSVGPU_D3D12_REFUSE(pfnCreateCommandQueue);
-    OSVGPU_D3D12_REFUSE(pfnCreateCommandList);
     OSVGPU_D3D12_REFUSE(pfnCreateDescriptorHeap);
     OSVGPU_D3D12_REFUSE(pfnCreateHeapAndResource);
     OSVGPU_D3D12_REFUSE(pfnOpenHeapAndResource);
     OSVGPU_D3D12_REFUSE(pfnCreateQueryHeap);
     OSVGPU_D3D12_REFUSE(pfnCreateCommandSignature);
     OSVGPU_D3D12_REFUSE(pfnCreatePipelineLibrary);
-    OSVGPU_D3D12_REFUSE(pfnCreateCommandRecorder);
     OSVGPU_D3D12_REFUSE(pfnCreateSchedulingGroup);
     OSVGPU_D3D12_REFUSE(pfnCreateMetaCommand);
     OSVGPU_D3D12_REFUSE(pfnCreateStateObject);
@@ -252,7 +274,6 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
      * is told of it, and the runtime removes the device if it refuses. */
     OSVGPU_D3D12_SLOT(pfnCreateFence, osvgpu_d3d12_placeholder);
     OSVGPU_D3D12_SLOT(pfnMakeResident, osvgpu_d3d12_placeholder);
-    OSVGPU_D3D12_SLOT(pfnCreateCommandPool, osvgpu_d3d12_placeholder);
     OSVGPU_D3D12_SLOT(pfnGetDescriptorSizeInBytes, osvgpu_d3d12_descriptor_size);
 #undef OSVGPU_D3D12_SIZE
 #undef OSVGPU_D3D12_SLOT
@@ -261,6 +282,7 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     core->pfnQueryNodeMap = osvgpu_d3d12_query_node_map;
     core->pfnCalcPrivateHeapAndResourceSizes = osvgpu_d3d12_heap_sizes;
     core->pfnCalcPrivateOpenedHeapAndResourceSizes = osvgpu_d3d12_opened_heap_sizes;
+    osvgpu_d3d12_fill_queue_slots(core);
 }
 
 static HRESULT APIENTRY osvgpu_d3d12_fill_table(D3D12DDI_HADAPTER adapter,
@@ -288,6 +310,10 @@ static HRESULT APIENTRY osvgpu_d3d12_fill_table(D3D12DDI_HADAPTER adapter,
         memcpy((char *)table + offset, &stub, sizeof(stub));
     if (type == D3D12DDI_TABLE_TYPE_DEVICE_CORE)
         osvgpu_d3d12_fill_core(table);
+    else if (type == D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D)
+        osvgpu_d3d12_fill_list_table(table, size);
+    else if (type == D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D)
+        osvgpu_d3d12_fill_queue_table(table, size);
     else if (type == D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES)
         ((D3D12DDI_EXTENDED_FEATURES_FUNCS_0020 *)table)->pfnGetSupportedExtendedFeatures =
             osvgpu_d3d12_extended_features;

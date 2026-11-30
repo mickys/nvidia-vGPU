@@ -709,7 +709,7 @@ define link_wddm_umd
 	  -shared -Wl,--disable-auto-image-base $(2) -o $@ $(UMD_SOURCES) $(3) -ladvapi32
 endef
 
-$(BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc $(BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
+$(BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc src/um/osvgpu_umd_d3d12_queue.inc $(BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
 	test -f "$(WDK_UM)/d3d12umddi.h"
 	$(call link_wddm_umd,$(WINCC),,$(BUILD)/umd-version.obj)
 
@@ -960,9 +960,9 @@ $(BUILD)/test_umd_d3d12_adapter.exe: tests/test_umd_d3d12_adapter.c $(BUILD)/osv
 	  -o $@ $<
 
 # The same adapter with OSVGPU_INTERNAL_D3D12 on, compiled into the test.
-$(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc Makefile
+$(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c tests/test_umd_d3d12_queue.inc src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc src/um/osvgpu_umd_d3d12_queue.inc include/osvgpu/umd_protocol.h include/osvgpu/wire.h Makefile
 	mkdir -p $(BUILD)
-	$(WINCC) -std=c11 -Wall -Wextra -Werror \
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
