@@ -405,3 +405,41 @@ natively, that the firmware's framebuffer is outside the ranges (if it is not,
 the driver moves to a new buffer and the stop does not black the old one); and
 sleep or hibernation after such a start. A start on the kept mapping does not
 describe the buffer to ramfb again on a return to D0.
+
+## Native pass for #122 (card #144, 2026-11-30)
+
+Trial 2026.11.30.6302, built from `21066ca1`, on `c03` (base `b0004`, no
+emulated VGA, `ramfb`). Installed on a fresh child, then one cold boot. Two
+sessions were run; the numbers here are from the second one.
+
+**The cold boot.** The adapter reported Code 0, so the driver loads with the
+`MmGetPhysicalMemoryRanges` import. Windows handed over 800x600 at `0x7b826000`
+(`PostDisplayStatusTrace` 0) and `PostDisplayRamTrace` was **0**: on this boot
+the firmware's framebuffer was outside Windows' RAM ranges, and the list could
+be read. ramfb took the 1280x800 buffer (`PostDisplayShownSizeTrace`), the copy
+thread started, and `virsh screenshot` showed the desktop at 1280x800.
+
+**Disable and enable in the same boot do not reach the new path.** The
+`PostDisplay*` values and `StopReleasePostDisplayTrace` were deleted before each
+step, so that a value read afterwards was new.
+
+- Disable: `StopReleasePostDisplayTrace` status 0 and `PostDisplayRestoreTrace`
+  1, so **ramfb accepted the hand-back**. VNC went to the desktop at 800x600; the
+  first three screenshots, over about 6 s, were all black and the fourth was not.
+- Enable: Code 43. `StartTrace` was stage 10 with `0xc0000182` and
+  `RingInheritedDescriptorTrace` 1: both ring descriptors were still valid, the
+  failure described in `g01-warm-restart-20261119.md`. No `PostDisplay*` value
+  was written, so this start did not get as far as the display. VNC showed the
+  800x600 desktop.
+- `StartAttemptIdTrace`, a count kept in the driver image, was written again and
+  was 1: the image had been loaded anew, so a record of a kept buffer would have
+  been lost in any case.
+
+Registry values outlast a driver start. In the first session they were not
+deleted, and the `PostDisplayRamTrace` 0 read after enable was the boot's value.
+
+**Still not shown natively:** a refused hand-back, that Windows hands that
+buffer's description to a later start, the kept mapping, and the move to a new
+buffer. A refusal is fw_cfg failing the DMA write or not finishing it; neither
+session had a way to cause that from inside the guest with this driver, and
+nothing on the host was changed. These paths have run in `test-wddm-stop` only.
