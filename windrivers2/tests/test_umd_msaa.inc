@@ -669,6 +669,7 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
     const struct osvgpu_wddm_draw *draw = &msaa_command;
     assert(handle == (HANDLE)2 && args->hContext == (HANDLE)3);
     const BOOL with_depth = draw->depth_control != 0;
+    const BOOL with_stencil = (draw->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) != 0;
     assert(args->CommandLength == sizeof(*draw) && args->NumAllocations == (with_depth ? 4u : 3u));
     assert(draw->target == 0 && draw->vs == 1 && draw->ps == 2 && draw->count == 3 &&
         draw->width == 9 && draw->height == 5 && draw->format ==
@@ -677,9 +678,8 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
         msaa_refs[0].hAllocation == (srgb_target_fixture ? SRGB_TARGET_ALLOCATION : 501));
     if (with_depth) {
         assert(msaa_refs[3].hAllocation == live_depth_allocation &&
-            (draw->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK) == 4 &&
-            !(draw->depth_control & OSVGPU_DRAW_STENCIL_ENABLE));
-        assert(msaa_refs[3].WriteOperation == !!(draw->depth_control & OSVGPU_DRAW_DEPTH_WRITE));
+            (draw->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK) == 4);
+        assert(msaa_refs[3].WriteOperation == !!osvgpu_draw_writes_depth(draw));
     } else assert(srgb_target_fixture);
     const struct osvgpu_draw_allocation alloc[] = {
         {0x100000, 4096, OSVGPU_UMD_RESOURCE_RGBA8_4X, 9, 5, 128, DXGI_FORMAT_R8G8B8A8_UNORM},
@@ -724,11 +724,20 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
         msaa_method(push, before_draw, 0x122c) == 10 &&
         msaa_method(push, before_draw, 0x1230) == 1 &&
         msaa_method(push, before_draw, 0x1538) == 1 &&
-        msaa_method(push, before_draw, 0x1380) == 0 &&
-        msaa_method(push, before_draw, 0x12cc) == 1 &&
-        msaa_method(push, before_draw, 0x130c) == 0x201);
+        msaa_method(push, before_draw, 0x1380) == (UINT)with_stencil &&
+        msaa_method(push, before_draw, 0x12cc) == !with_stencil &&
+        msaa_method(push, before_draw, 0x130c) == (with_stencil ? 0x207u : 0x201u));
+    if (with_stencil) {
+        /* Front face operations and masks, and uncompressed stencil storage. */
+        assert(msaa_method(push, before_draw, 0x111c) == 0 &&
+            msaa_method(push, before_draw, 0x138c) == draw->stencil.front.pass &&
+            msaa_method(push, before_draw, 0x1390) == draw->stencil.front.compare &&
+            msaa_method(push, before_draw, 0x1394) == draw->stencil.reference &&
+            msaa_method(push, before_draw, 0x1398) == draw->stencil.read_mask &&
+            msaa_method(push, before_draw, 0x139c) == draw->stencil.write_mask);
+    }
     const unsigned writes = msaa_method(push, before_draw, 0x12e8);
-    assert(writes == (with_depth && !!msaa_refs[3].WriteOperation));
+    assert(writes == (with_depth && !!(draw->depth_control & OSVGPU_DRAW_DEPTH_WRITE)));
     const unsigned mask = msaa_method(push, before_draw, 0x0fbc);
     for (unsigned parity = 0; parity < 4; ++parity) {
         assert(msaa_method(push, before_draw, 0x0fbc + 4 * parity) == mask);
@@ -742,7 +751,21 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
             for (unsigned sample = 0; sample < 4; ++sample) {
                 if (!(mask & (1u << sample)) || (x == 4 && (sample & 1))) continue;
                 uint32_t *depth = &depth_samples[(2 * y + sample / 2) * 32 + 2 * x + sample % 2];
-                if (with_depth && !(*depth & 0xffffffu)) continue;
+                if (with_stencil) {
+                    /* ALWAYS or EQUAL; KEEP or REPLACE; the depth test is off. */
+                    const uint8_t stored = (uint8_t)(*depth >> 24);
+                    const uint8_t read = draw->stencil.read_mask;
+                    assert(draw->stencil.front.compare == 8 || draw->stencil.front.compare == 3);
+                    assert(draw->stencil.front.pass == 1 || draw->stencil.front.pass == 3);
+                    if (draw->stencil.front.compare == 3 &&
+                        (draw->stencil.reference & read) != (stored & read)) continue;
+                    if (draw->stencil.front.pass == 3) {
+                        const uint8_t mask_bits = draw->stencil.write_mask;
+                        const uint8_t value = (uint8_t)((stored & ~mask_bits) |
+                            (draw->stencil.reference & mask_bits));
+                        *depth = (*depth & 0xffffffu) | ((uint32_t)value << 24);
+                    }
+                } else if (with_depth && !(*depth & 0xffffffu)) continue;
                 if (srgb_target_fixture) {
                     static const double shader_color[] = {0.25, 0.5, 0.75, 0.25};
                     for (unsigned channel = 0; channel < 4; ++channel) {
@@ -1389,6 +1412,47 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     assert(depth_draws == 7 && !depth_draw_hits);
     for (UINT i = 0; i < depth_desc.allocation_bytes / 4; ++i)
         assert(depth_samples[i] >> 24 == 0x53);
+    /* Card #227, the probe's stencil case: REPLACE 1 on samples 0 and 1, then
+     * EQUAL 0 takes only the other two. Depth values stay as cleared. */
+    D3D10_DDI_DEPTH_STENCIL_DESC stencil = {
+        .DepthEnable = FALSE, .DepthFunc = D3D10_DDI_COMPARISON_ALWAYS,
+        .StencilEnable = TRUE, .StencilReadMask = 0xff, .StencilWriteMask = 0xff,
+        .FrontFace = {D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP,
+            D3D10_DDI_STENCIL_OP_REPLACE, D3D10_DDI_COMPARISON_ALWAYS},
+    };
+    stencil.BackFace = stencil.FrontFace;
+    osvgpu_umd_depth write_state, equal_state;
+    const D3D10DDI_HDEPTHSTENCILSTATE write_handle = {&write_state};
+    const D3D10DDI_HDEPTHSTENCILSTATE equal_handle = {&equal_state};
+    funcs->pfnCreateDepthStencilState(handle, &stencil, write_handle,
+        (D3D10DDI_HRTDEPTHSTENCILSTATE){0});
+    stencil.FrontFace.StencilPassOp = D3D10_DDI_STENCIL_OP_KEEP;
+    stencil.FrontFace.StencilFunc = D3D10_DDI_COMPARISON_EQUAL;
+    stencil.BackFace = stencil.FrontFace;
+    funcs->pfnCreateDepthStencilState(handle, &stencil, equal_handle,
+        (D3D10DDI_HRTDEPTHSTENCILSTATE){0});
+    funcs->pfnClearDepthStencilView(handle, dsv,
+        D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL, 1.0f, 0);
+    funcs->pfnSetDepthStencilState(handle, write_handle, 1);
+    funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, 0x3);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(depth_draws == 8 && depth_draw_hits == 45 && device->last_error == S_OK);
+    funcs->pfnSetDepthStencilState(handle, equal_handle, 0);
+    funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, UINT_MAX);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(depth_draws == 9 && depth_draw_hits == 45 && device->last_error == S_OK);
+    for (UINT y = 0; y < 5; ++y)
+        for (UINT x = 0; x < 9; ++x)
+            for (UINT sample = 0; sample < 4; ++sample) {
+                const uint32_t value =
+                    depth_samples[(2 * y + sample / 2) * 32 + 2 * x + sample % 2];
+                const BOOL covered = x < 4 || (x == 4 && !(sample & 1));
+                assert(value >> 24 == (covered && sample < 2 ? 1u : 0u));
+                assert((value & 0xffffffu) == 0xffffffu);
+            }
+    funcs->pfnSetDepthStencilState(handle, (D3D10DDI_HDEPTHSTENCILSTATE){0}, 0);
+    funcs->pfnDestroyDepthStencilState(handle, write_handle);
+    funcs->pfnDestroyDepthStencilState(handle, equal_handle);
     free(depth_samples);
     depth_samples = NULL;
 
@@ -1402,7 +1466,7 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
         stock_depth_allocations == stock_depth_deallocations);
     depth_draw_fixture = FALSE;
     funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
-    puts("RGBA8 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, sample masks, depth writes and 1x recovery passed");
+    puts("RGBA8 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, sample masks, depth writes, stencil per sample and 1x recovery passed");
 }
 
 static void test_typed_srgb_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,

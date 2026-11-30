@@ -629,7 +629,7 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         (!zs || !zs->allocated || zs->device != device ||
          zs->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X ||
          zs->desc.format != DXGI_FORMAT_D24_UNORM_S8_UINT ||
-         zs->desc.width != width || zs->desc.height != height || stencil_enabled))
+         zs->desc.width != width || zs->desc.height != height))
         return OSVGPU_DRAW_REJECTION();
     if(zs && (depth->DepthEnable || stencil_enabled)){
         if(!zs->allocated || zs->device!=device ||

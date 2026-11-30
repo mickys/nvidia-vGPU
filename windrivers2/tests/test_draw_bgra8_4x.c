@@ -5,6 +5,7 @@
  * format different. Packets are compared on the CPU; nothing runs on a GPU. */
 #include "osvgpu/draw.h"
 #include "osvgpu/mip_layout.h"
+#include "osvgpu/texture.h"
 #include "osvgpu/wire.h"
 #include <assert.h>
 #include <stdio.h>
@@ -169,12 +170,134 @@ static void test_clear(void)
         bgra, OSVGPU_NV9097_CLEAR_DWORDS, &bgra_words) == OSVGPU_ERR_RANGE && !bgra_words);
 }
 
+/* Card #227: stencil on a 4x D24S8. The packet turns the stencil test on and
+ * keeps stencil storage uncompressed; other depth storage is refused. */
+static unsigned methods_of(const uint32_t *push, size_t words, unsigned method, uint32_t *value)
+{
+    unsigned found = 0;
+    for (size_t cursor = 0; cursor < words;) {
+        const uint32_t header = push[cursor++];
+        const unsigned opcode = header >> 29, address = (header & 0x1fff) * 4;
+        const unsigned count = (header >> 16) & 0x1fff;
+        if (opcode == 4) {
+            if (address == method) { *value = count; ++found; }
+            continue;
+        }
+        assert(count <= words - cursor);
+        for (unsigned i = 0; i < count; ++i)
+            if (address + 4 * (opcode == 1 ? i : opcode == 5 && i != 0) == method) {
+                *value = push[cursor + i];
+                ++found;
+            }
+        cursor += count;
+    }
+    return found;
+}
+
+static void test_stencil(void)
+{
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000, 8192, OSVGPU_UMD_RESOURCE_RGBA8_4X, 32, 16, 256,
+            OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x110000, 4096, 1, 240, 1, 240, 0},
+        {0x120000, 4096, 1, 384, 1, 384, 0},
+        {0x130000, 4096, 1, 96, 1, 96, 0},
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 256,
+            OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+    };
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS], value = ~0u;
+    size_t depth_words, words;
+    struct osvgpu_wddm_draw d = fixture(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM);
+    d.depth_control = 5u | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) | OSVGPU_DRAW_DEPTH_WRITE;
+    assert(!osvgpu_encode_c997_draw(&d, a, 5, push, OSVGPU_C997_DRAW_MAX_DWORDS, &depth_words));
+    assert(!methods_of(push, depth_words, 0x111c, &value)); /* depth only: unchanged */
+
+    d.depth_control = 5u | OSVGPU_DRAW_STENCIL_ENABLE;
+    d.stencil = (struct osvgpu_stencil_state){
+        {1, 1, 3, 8}, {1, 1, 3, 8}, 1, 0xff, 0xff, 0};
+    assert(!osvgpu_draw_validate(&d, a, 5, NULL));
+    assert(osvgpu_draw_writes_depth(&d));
+    assert(!osvgpu_encode_c997_draw(&d, a, 5, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words));
+    assert(words == depth_words + OSVGPU_C997_STENCIL_STATE_DWORDS - 1 + 2);
+    assert(methods_of(push, words, 0x111c, &value) == 1 && value == 0);
+    assert(methods_of(push, words, 0x1380, &value) && value == 1);
+    assert(methods_of(push, words, 0x138c, &value) && value == 3);
+    assert(methods_of(push, words, 0x1394, &value) && value == 1);
+
+    /* Only the 4x D24S8 backing: not a D32 one, not single-sample depth. */
+    a[4].format = OSVGPU_DXGI_FORMAT_D32_FLOAT;
+    assert(osvgpu_draw_validate(&d, a, 5, NULL) == OSVGPU_DRAW_INVALID);
+    a[4].format = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    a[4].flags = OSVGPU_UMD_RESOURCE_DEPTH;
+    assert(osvgpu_draw_validate(&d, a, 5, NULL) == OSVGPU_DRAW_INVALID);
+}
+
+/* The encoder counts the words after its fixed state before it writes them, and
+ * the miniport's buffer is exactly OSVGPU_C997_DRAW_MAX_DWORDS long. An indexed
+ * 4x stencil draw with blend, depth bias, a sample mask and a scissor fits with
+ * 22 declared constant buffers and not with 23. A count that misses the two
+ * stencil compression words writes past the buffer in the second case. */
+static void test_stencil_size(void)
+{
+    const struct osvgpu_draw_allocation a[] = {
+        {0x100000, 8192, OSVGPU_UMD_RESOURCE_RGBA8_4X, 32, 16, 256,
+            OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x110000, 4096, 1, 240, 1, 240, 0},
+        {0x120000, 4096, 1, 384, 1, 384, 0},
+        {0x130000, 4096, 1, 96, 1, 96, 0},
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 256,
+            OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x150000, 4096, 1, 256, 1, 256, 0}, /* constant buffer */
+        {0x160000, 4096, 1, 64, 1, 64, 0},   /* index buffer */
+    };
+    enum { GUARD = 64 };
+    for (unsigned buffers = 22; buffers <= 23; ++buffers) {
+        static struct osvgpu_wddm_indexed_draw packet;
+        static struct osvgpu_texture_pools pools;
+        static uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS + GUARD];
+        memset(&packet, 0, sizeof(packet));
+        struct osvgpu_wddm_draw *d = &packet.draw;
+        *d = fixture(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM);
+        d->operation = OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
+        d->size = sizeof(packet);
+        for (unsigned i = 0; i < buffers; ++i) {
+            const unsigned stage = i / 14, slot = i % 14;
+            d->cb_mask[stage] |= 1u << slot;
+            d->cbufs[stage][slot] = (struct osvgpu_draw_cbuf){5, 0, 256};
+        }
+        d->blend = (struct osvgpu_draw_blend){1, 15, 2, 1, 1, 2, 1, 1, {0, 0, 0, 0}};
+        d->depth_bias = d->slope_scaled_depth_bias = d->depth_bias_clamp = 0x3f800000;
+        d->flags = OSVGPU_DRAW_SCISSOR | (0x5u << OSVGPU_DRAW_SAMPLE_MASK_SHIFT);
+        d->scissor[2] = 31;
+        d->scissor[3] = 15;
+        d->depth_control = 5u | OSVGPU_DRAW_STENCIL_ENABLE;
+        d->stencil = (struct osvgpu_stencil_state){
+            {1, 1, 3, 8}, {1, 1, 3, 8}, 1, 0xff, 0xff, 0};
+        packet.index_allocation = 6;
+        packet.index_format = 57; /* R16_UINT */
+        for (unsigned i = 0; i < OSVGPU_C997_DRAW_MAX_DWORDS + GUARD; ++i)
+            push[i] = 0xa5a5a5a5u;
+        size_t words = 1;
+        const int status = osvgpu_indexed_draw_prepare(&packet, sizeof(packet), a, 7,
+            0xa00000, &pools, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words, NULL);
+        for (unsigned i = 0; i < GUARD; ++i)
+            assert(push[OSVGPU_C997_DRAW_MAX_DWORDS + i] == 0xa5a5a5a5u);
+        if (buffers == 22)
+            assert(!status && words == 766);
+        else
+            assert(status == OSVGPU_DRAW_UNSUPPORTED && !words);
+    }
+}
+
 int main(void)
 {
     _Static_assert(OSVGPU_INTERNAL_RGBA8_4X, "built with the 4x switch");
     test_draw();
     test_draw_depth();
     test_clear();
+    test_stencil();
+    test_stencil_size();
+    puts("4x D24S8 stencil draw: accepted, packet, refusals and size limit checked PASS");
     puts("BGRA8 4x draw, draw with 4x D24S8 and clear packets: only the render target format differs PASS");
     return 0;
 }

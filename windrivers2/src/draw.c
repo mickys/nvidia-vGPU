@@ -171,9 +171,10 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
         (msaa || depth_only || no_ps || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(d->format) ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) || (d->topology != 4 && d->topology != 5)))
         return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
+    /* 4x stencil: a D3D draw (card #227), or the Vulkan depth packet with D24S8. */
     if (msaa &&
         (((d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) &&
-          (!OSVGPU_INTERNAL_D24S8 || !depth_packet)) ||
+          depth_packet && !OSVGPU_INTERNAL_D24S8) ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) ||
          (d->topology != 4 && d->topology != 5)))
         return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
@@ -1106,7 +1107,9 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     tail+=points?5u:0u;
     const uint32_t sample_mask =
         (d->flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
+    const int msaa_stencil = msaa && (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE);
     if (msaa) tail += 15u;
+    if (msaa_stencil) tail += 2u;
     if (sample_mask) tail += 5u;
     const uint32_t full_mask[4] = {0xffffu, 0xffffu, 0xffffu, 0xffffu};
     for(uint32_t stage=0;stage<OSVGPU_DRAW_CBUF_STAGES;stage++){
@@ -1206,6 +1209,11 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         const uint32_t mask[4] = {sample_mask, sample_mask, sample_mask, sample_mask};
         vertex_method(push, &n, 0x11e0, positions, 4);
         vertex_method(push, &n, 0x0fbc, sample_mask ? mask : full_mask, 4);
+        if (msaa_stencil) {
+            /* The storage is uncompressed, as the 4x clear says too. */
+            const uint32_t uncompressed = 0;
+            vertex_method(push, &n, 0x111c, &uncompressed, 1);
+        }
     }
     if (alpha_coverage) {
         /* The target enables AA rasterization in 1x mode. Qualify coverage

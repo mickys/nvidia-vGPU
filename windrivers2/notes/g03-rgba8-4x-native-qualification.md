@@ -257,3 +257,73 @@ else in the driver changed, and no new format or sample count is reported. Befor
 **Not shown:** no test here draws through the driver's draw entry point with a BGRA8 4x target and depth (the compiled
 route that pairs depth runs RGBA8 only), and **nothing ran on a GPU**: the 4x depth cases that equal WARP natively
 (#196) used RGBA8. 4x stencil is card #227. The rest of #228 is not done.
+
+## 4x stencil: no longer refused (card #227, 2026-11-30, offline only)
+
+The failing stencil case of the #196 section met a refusal of the driver's own, and
+a second one stood behind it (that section names only the first):
+`osvgpu_prepare_draw` refused any 4x draw with stencil enabled, and the shared
+validator (`draw_validate` in `src/draw.c`, also built into the miniport) took 4x
+stencil only from the Vulkan depth packet with `OSVGPU_INTERNAL_D24S8`.
+
+- Both now admit a D3D 4x draw with stencil on a 4x `D24S8`. The Vulkan packet's
+  rule is unchanged, and so is the backing rule: only 4x `D24S8` here.
+- A 4x draw with stencil enabled also sends `SET_STENCIL_COMPRESSION` (0x111c)
+  as 0, as the 4x depth clear already does; the storage is uncompressed. NVK sets
+  this method to whether the image is compressed. Whether the GPU needs it in
+  this packet was not measured. Draws without 4x stencil are encoded as before.
+- Stencil clears at 4x were already encoded and admitted.
+- Offline: the UMD callback fixture (`tests/test_umd_msaa.inc`) runs the probe's
+  two draws and models stencil per sample (45 samples written with 1, the second
+  draw takes the other 45, depth untouched). With the old UMD the new assertion
+  fails. `test_draw_bgra8_4x` checks the validator and the packet, that a 4x
+  `D32` or a single-sample depth backing is still refused, and the size limit
+  below with guard words after the buffer. The model is a CPU model of the
+  packet's settings, not GPU execution.
+
+The default user-mode driver makes no 4x resource, so nothing changes for it. The
+miniport admits 4x allocations in every build, so a default miniport now accepts
+such a draw from any caller that builds the command, and would send this state,
+never run on a GPU, to the GPU.
+
+### Size limit of one draw's command
+
+The miniport encodes a draw into 768 words. The encoder counts what it will write
+and refuses a draw that does not fit, without writing past the buffer. What counts
+is the draw form, the state, and the constant buffers the bound shaders declare
+(`cb_mask`, 28 slots for the two stages). Vertex buffers and attributes add no
+command words; by reading the code, bound textures add none either.
+
+First refused count of declared constant buffers for a **4x stencil** draw. The
+review of card #227 measured these; a CPU program run for the second hand-in got
+the same numbers with 1 and with 32 vertex buffers. Scissor changes none of them.
+The textured form was measured with no texture bound:
+
+| Draw form | blend | blend + bias | blend + sample mask | blend + bias + mask |
+| --- | --- | --- | --- | --- |
+| plain, not indexed | all fit | all fit | all fit | all fit |
+| textured | 28 | 26 | 27 | 25 |
+| indexed | 26 | 24 | 25 | 23 |
+
+Also, in both: indexed with depth bias and no blend is refused from 28, or 27 with
+a sample mask. 4x depth **without** stencil was already refused in some cases
+before this change (indexed with blend, bias and mask, from 27). 1x depth and 1x
+stencil with blend and bias fit in all three forms. That does not cover multiple
+render targets, which exist only at 1x: they can exceed the limit too, before and
+after this change. For example, a plain draw with 8 blended targets and a depth
+buffer needs 805 words with no constant buffer. `test_draw_bgra8_4x` pins the indexed case with
+blend, bias, mask and scissor: 22 buffers give 766 words, 23 are refused with
+nothing written past the buffer. Without the two words that the stencil
+compression method adds to the encoder's count, the 23 case writes past it.
+
+The user-mode driver does not check this limit, so it sends such a draw and the
+miniport refuses it. That is worse than before this change, when the driver
+dropped every 4x stencil draw and the device stayed usable. By reading the code,
+after a failed 4x submit the driver reports the device removed unless `RenderCb`
+returns exactly `DXGI_ERROR_UNSUPPORTED`; which result a refused draw gives was
+not observed. It needs the opt-in build (`OSVGPU_INTERNAL_RGBA8_4X=1`) and a
+process that sets `OSVGPU_RGBA8_4X_QUALIFY=1`. **The user-mode driver should drop
+these draws before 4x leaves opt-in.** That is not done here.
+
+**Not run on a guest.** The native pass is the probe's `--depth` case on a build
+with `OSVGPU_INTERNAL_RGBA8_4X=1`.
