@@ -205,3 +205,34 @@ with `OSVGPU_INTERNAL_RGBA8_4X=1`, slot c02, base b0004. The probe gained
 
 No bugcheck or minidump, Code 0 on every boot, and `journalctl -k` on the host
 showed no Xid in the run's window.
+
+## 4x D24S8 on the GPU (card #196, first piece, 2026-11-30)
+
+The probe gained `--depth`: 4x `R8G8B8A8_UNORM` with a 4x `D24S8` buffer bound, six cases whose result is known
+sample by sample, each resolved and read back (`expected` below is the sum over the four samples). The shader's
+vertex stage takes `DEPTH_Z`, 0 by default, so the other cases and the compiled offline fixtures are unchanged.
+
+Slot c02, round r0009, base b0004, trial 2026.11.30.6228 (`main` at `a353d8a0` with `OSVGPU_INTERNAL_RGBA8_4X=1`),
+one cold boot. WARP passed all six, exit 0. The vGPU (`--qualify-nvidia`):
+
+| Case | What it shows | vGPU |
+| --- | --- | --- |
+| red at z 0.5 on samples 0 and 2, then green at 0.7 | depth is stored and tested per sample | equals WARP |
+| the same, then green at 0.3 | a nearer draw takes every sample | equals WARP |
+| red at 0.5 up to a vertical edge through the middle column, then green at 0.7 | per-sample depth along an edge | equals WARP |
+| red with depth writes off, then green at 0.7 | no depth is written | equals WARP |
+| clear to 0.25, then red at 0.5 | the clear reaches every sample's depth | equals WARP |
+| stencil REPLACE 1 by red on samples 0 and 1, then green with stencil EQUAL 0 | stencil per sample | **fails: every pixel stays the clear colour** |
+
+- For the five depth cases the middle row of the vGPU's readbacks is byte-identical to WARP's, and all 45 pixels of
+  every case passed the probe's own check.
+- **Stencil does not work at 4x:** neither draw of the case reached the target. The user-mode driver refuses a 4x
+  draw whose depth state enables stencil on the bound `D24S8` (`osvgpu_prepare_draw`) and drops it; the device stays
+  usable and the application gets no error. So the profile's 4x `D24S8` is not usable for stencil (card #227). The
+  depth cases' second run, which also printed the failing row, gave the same results, and `--depth` exits 1.
+- The full probe without `--depth` passed on the same boot.
+- No bugcheck, minidump, display event or application error, and no host Xid (`journalctl -k` over the run, watched
+  while the cases ran). This was the first time a GPU used the driver's 4x depth path.
+
+Not covered: BGRA8 with 4x `D24S8` (not bound by the driver), 4x `D32` formats, depth bias, depth-only draws, and
+sizes other than 9x5.

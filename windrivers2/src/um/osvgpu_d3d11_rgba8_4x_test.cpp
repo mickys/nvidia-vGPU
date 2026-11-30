@@ -40,12 +40,19 @@ struct Sweep {
     bool covered;
 };
 
+/* A result that differs by column around the centre column: left of it, in it
+ * and right of it, each a sum over `divisor` samples. */
+struct Columns {
+    Color left, centre, right;
+    UINT divisor;
+};
+
 static constexpr Color one_red_sample = {{255, 0, 765, 1020}};
 
 static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     ID3D11Texture2D *source, ID3D11Texture2D *resolved, ID3D11Texture2D *staging,
     const char *label, Color expected, UINT samples = 1, bool edge = false, Sweep *sweep = nullptr,
-    bool *oracle_mismatch = nullptr)
+    bool *oracle_mismatch = nullptr, const Columns *columns = nullptr)
 {
     if (resolved) {
         ctx->ResolveSubresource(resolved, 0, source, 0, format);
@@ -77,6 +84,11 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
                     divisor = 2;
                 }
             }
+            if (columns) {
+                value = x < width / 2 ? columns->left :
+                    x == width / 2 ? columns->centre : columns->right;
+                divisor = columns->divisor;
+            }
             if (sweep) {
                 const UINT coordinate = sweep->axis ? y : x;
                 const UINT midpoint = (sweep->axis ? height : width) / 2;
@@ -99,7 +111,7 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
             if (!ok) break;
         }
     }
-    if (ok) {
+    if (map.pData && map.RowPitch >= width * 4) {
         /* The bytes as they came back, to compare one adapter's run with
          * another's: the middle row, which crosses the half-covered column. */
         printf("%s row:", label);
@@ -228,8 +240,143 @@ static bool refusals(ID3D11Device *device)
     return ok;
 }
 
+/* --depth: 4x colour with 4x D24S8. Every case has one expected result per
+ * sample, so a depth or stencil value shared between samples, or one that the
+ * clear missed, changes the resolved pixels. `colour` is the bound 4x texture's
+ * description. */
+static bool depth_cases(ID3D11Device *device, ID3D11DeviceContext *ctx,
+    ID3D11RenderTargetView *rtv, ID3D11Texture2D *source, ID3D11Texture2D *resolved,
+    ID3D11Texture2D *staging, const D3D11_TEXTURE2D_DESC &colour)
+{
+    UINT levels = 0;
+    if (!check("D24S8 4x quality levels",
+            device->CheckMultisampleQualityLevels(DXGI_FORMAT_D24_UNORM_S8_UINT, 4, &levels)))
+        return false;
+    printf("D24S8 4x levels=%u\n", levels);
+    D3D11_TEXTURE2D_DESC desc = colour;
+    desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    ComPtr<ID3D11Texture2D> buffer;
+    ComPtr<ID3D11DepthStencilView> view;
+    D3D11_DEPTH_STENCIL_VIEW_DESC view_desc = {};
+    view_desc.Format = desc.Format;
+    view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    if (!check("Create 4x D24S8", device->CreateTexture2D(&desc, nullptr, &buffer)) ||
+        !check("Create 4x DSV", device->CreateDepthStencilView(buffer.Get(), &view_desc, &view)))
+        return false;
+
+    struct Program { ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; };
+    const auto vertex_shader = [&](const char *z, const char *edge,
+                                   ComPtr<ID3D11VertexShader> &out) {
+        const D3D_SHADER_MACRO macros[] = {{"RIGHT_EDGE", edge}, {"DEPTH_Z", z},
+            {nullptr, nullptr}};
+        ComPtr<ID3DBlob> code;
+        return check("Compile depth vs", compile_shader("vs", "vs_4_0", macros, &code)) &&
+            check("Create depth vs", device->CreateVertexShader(code->GetBufferPointer(),
+                code->GetBufferSize(), nullptr, &out));
+    };
+    const auto pixel_shader = [&](const char *rgba, ComPtr<ID3D11PixelShader> &out) {
+        const D3D_SHADER_MACRO macros[] = {{"DRAW_COLOR", rgba}, {nullptr, nullptr}};
+        ComPtr<ID3DBlob> code;
+        return check("Compile depth ps", compile_shader("ps", "ps_4_0", macros, &code)) &&
+            check("Create depth ps", device->CreatePixelShader(code->GetBufferPointer(),
+                code->GetBufferSize(), nullptr, &out));
+    };
+    ComPtr<ID3D11VertexShader> middle, farther, nearer, middle_left;
+    ComPtr<ID3D11PixelShader> red_ps, green_ps;
+    if (!vertex_shader("0.5", "2", middle) || !vertex_shader("0.7", "2", farther) ||
+        !vertex_shader("0.3", "2", nearer) || !vertex_shader("0.5", "0", middle_left) ||
+        !pixel_shader("float4(1,0,0,1)", red_ps) || !pixel_shader("float4(0,1,0,1)", green_ps))
+        return false;
+
+    const auto state = [&](bool depth, bool write, bool stencil, D3D11_COMPARISON_FUNC func,
+                           D3D11_STENCIL_OP pass, ComPtr<ID3D11DepthStencilState> &out) {
+        D3D11_DEPTH_STENCIL_DESC d = {};
+        d.DepthEnable = depth;
+        d.DepthWriteMask = write ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+        d.DepthFunc = D3D11_COMPARISON_LESS;
+        d.StencilEnable = stencil;
+        d.StencilReadMask = d.StencilWriteMask = 0xff;
+        d.FrontFace.StencilFailOp = d.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+        d.FrontFace.StencilPassOp = pass;
+        d.FrontFace.StencilFunc = func;
+        d.BackFace = d.FrontFace;
+        return check("Create depth state", device->CreateDepthStencilState(&d, &out));
+    };
+    ComPtr<ID3D11DepthStencilState> less, less_no_write, stencil_write, stencil_equal;
+    if (!state(true, true, false, D3D11_COMPARISON_ALWAYS, D3D11_STENCIL_OP_KEEP, less) ||
+        !state(true, false, false, D3D11_COMPARISON_ALWAYS, D3D11_STENCIL_OP_KEEP,
+            less_no_write) ||
+        !state(false, false, true, D3D11_COMPARISON_ALWAYS, D3D11_STENCIL_OP_REPLACE,
+            stencil_write) ||
+        !state(false, false, true, D3D11_COMPARISON_EQUAL, D3D11_STENCIL_OP_KEEP,
+            stencil_equal))
+        return false;
+
+    const auto draw = [&](ID3D11VertexShader *vs, ID3D11PixelShader *ps, UINT mask,
+                          ID3D11DepthStencilState *depth_state, UINT reference) {
+        ctx->OMSetRenderTargets(1, &rtv, view.Get());
+        ctx->OMSetDepthStencilState(depth_state, reference);
+        ctx->OMSetBlendState(nullptr, nullptr, mask);
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->Draw(3, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    };
+    const auto clear = [&](float depth) {
+        ctx->ClearRenderTargetView(rtv, clear_blue);
+        ctx->ClearDepthStencilView(view.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, depth, 0);
+    };
+    /* Sums over four samples, in R, G, B, A order. */
+    static constexpr Color two_red_two_green = {{510, 510, 0, 1020}};
+    static constexpr Color all_green = {{0, 1020, 0, 1020}};
+    static constexpr Color all_red = {{1020, 0, 0, 1020}};
+    static constexpr Color all_blue = {{0, 0, 1020, 1020}};
+    bool all = true;
+    const auto expect = [&](const char *label, Color sum, const Columns *columns = nullptr) {
+        const bool ok = readback(device, ctx, source, resolved, staging, label, sum, 4, false,
+            nullptr, nullptr, columns);
+        printf("depth case %s=%s\n", label, ok ? "pass" : "fail");
+        all &= ok;
+    };
+
+    clear(1.0f);
+    draw(middle.Get(), red_ps.Get(), 0x5, less.Get(), 0);
+    draw(farther.Get(), green_ps.Get(), 0xf, less.Get(), 0);
+    expect("4x depth: farther draw takes the untouched samples", two_red_two_green);
+
+    clear(1.0f);
+    draw(middle.Get(), red_ps.Get(), 0x5, less.Get(), 0);
+    draw(nearer.Get(), green_ps.Get(), 0xf, less.Get(), 0);
+    expect("4x depth: nearer draw takes every sample", all_green);
+
+    /* The edge puts samples 0 and 2 of the centre pixel inside the first draw. */
+    static constexpr Columns split = {all_red, two_red_two_green, all_green, 4};
+    clear(1.0f);
+    draw(middle_left.Get(), red_ps.Get(), 0xf, less.Get(), 0);
+    draw(farther.Get(), green_ps.Get(), 0xf, less.Get(), 0);
+    expect("4x depth: edge kept per sample", two_red_two_green, &split);
+
+    clear(1.0f);
+    draw(middle.Get(), red_ps.Get(), 0x3, stencil_write.Get(), 1);
+    draw(middle.Get(), green_ps.Get(), 0xf, stencil_equal.Get(), 0);
+    expect("4x stencil: equal passes the unwritten samples", two_red_two_green);
+
+    clear(1.0f);
+    draw(middle.Get(), red_ps.Get(), 0xf, less_no_write.Get(), 0);
+    draw(farther.Get(), green_ps.Get(), 0xf, less.Get(), 0);
+    expect("4x depth: no depth write", all_green);
+
+    clear(0.25f);
+    draw(middle.Get(), red_ps.Get(), 0xf, less.Get(), 0);
+    expect("4x depth: cleared to 0.25 on every sample", all_blue);
+
+    ctx->OMSetDepthStencilState(nullptr, 0);
+    return all;
+}
+
 static int run(bool warp, bool qualify, bool wine_software, bool matrix, bool levels_only,
-    bool refusals_only)
+    bool refusals_only, bool depth_only)
 {
     ComPtr<IDXGIFactory1> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -457,6 +604,14 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix, bool le
         return 1;
     CHECK(device->CreateRenderTargetView(source.Get(), nullptr, &rtv));
 
+    if (depth_only) {
+        const bool passed = depth_cases(device.Get(), ctx.Get(), rtv.Get(), source.Get(),
+            resolved.Get(), staging.Get(), desc);
+        const bool after = single_control();
+        printf("depth cases all passed=%u device usable after=%u\n", passed, after);
+        return passed && after ? 0 : 1;
+    }
+
     ctx->ClearRenderTargetView(rtv.Get(), clear_blue);
     if (!readback(device.Get(), ctx.Get(), source.Get(), resolved.Get(), staging.Get(),
             "4x clear resolve", blue))
@@ -575,11 +730,12 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix, bool le
 
 int main(int argc, char **argv)
 {
-    bool levels_only = false, refusals_only = false;
+    bool levels_only = false, refusals_only = false, depth_only = false;
     while (argc > 2) {
         if (!strcmp(argv[argc - 1], "--dump-all")) dump_all = true;
         else if (!strcmp(argv[argc - 1], "--device-levels")) levels_only = true;
         else if (!strcmp(argv[argc - 1], "--refusals")) refusals_only = true;
+        else if (!strcmp(argv[argc - 1], "--depth")) depth_only = true;
         else break;
         --argc;
     }
@@ -594,7 +750,7 @@ int main(int argc, char **argv)
     if ((argc != 2 && !matrix) || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia") &&
         strcmp(argv[1], "--qualify-nvidia") && strcmp(argv[1], "--wine-software"))) {
         fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia|--wine-software "
-            "[--matrix] [--bgra8] [--dump-all|--device-levels|--refusals]\n", argv[0]);
+            "[--matrix] [--bgra8] [--dump-all|--device-levels|--refusals|--depth]\n", argv[0]);
         return 1;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -610,5 +766,5 @@ int main(int argc, char **argv)
         return 1;
     }
     return run(!strcmp(argv[1], "--warp"), qualify, wine_software, matrix, levels_only,
-        refusals_only);
+        refusals_only, depth_only);
 }
