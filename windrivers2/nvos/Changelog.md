@@ -1255,16 +1255,6 @@ Private fixture evidence only. Host-transfer feature exposure remains gated, hos
 
 Evidence: `./evidence.html#vulkan-host-copy-capability-619ada93`; qualification: `../tmp/runs/merger/sprint-host-copy-capability-publish-02/`.
 
-## Vulkan · private host-copy capability fixture
-
-Code commit: `619ada93dcdce4de5f269f265176b6d2e7281995` · 2026-11-26T20:00:00+02:00. Approved patch SHA-256: `6e9b80bdcfc6debf293c53434ce6a932a9ab48c8dbd314dba2b61f36bc59a377`. Independent review `vulkan-review-host-copy-capability-6e9b80bd` approved the exact patch.
-
-Strict production ICD, WDDM fixture, direct fixture and compiler-backed pipeline builds passed with `-Wall -Wextra -Werror`; direct, WDDM and compiler-backed private Wine fixture replays exited zero. The verified tests exercise host-image-copy property chains, GENERAL and transfer-specific layouts, HOST_TRANSFER usage validation, and typed/image-to-image copied data. Compiler DLL, dependencies and SPIR-V specimen matched their sealed hashes.
-
-Private fixture evidence only. Host-transfer feature exposure remains gated, host-copy entry points and extension remain unadvertised, and production device discovery stays zero. The three capability-query catalog rows remain Unassessed. No native WDDM, GPU or guest qualification is claimed.
-
-Evidence: `./evidence.html#vulkan-host-copy-capability-619ada93`; qualification: `../tmp/runs/merger/sprint-host-copy-capability-publish-02/`.
-
 ## Vulkan · private compute pipeline lifetime fixture
 
 Code commit: `80a3039f32b7b4ce03201b192c444fb73f2a4843` · 2026-11-26T20:29:09+02:00. Approved patch SHA-256: `771a6cdd53a68938d88187ab1b37bf650d9c77319d8b3ba13f1f31120687b764`. Independent review `vulkan-review-compute-lifetime-771a6cdd` approved the exact replacement.
