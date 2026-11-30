@@ -345,7 +345,8 @@ changed the 16 blocks of level 0 only.
 **Chains that start at different sizes** (128x128 into 64x64, DXT1): one
 `TexBlt1` with the source's level 0 rectangle (0,0,128,128) and `DstPoint`
 (0,0). The driver returns `D3DERR_NOTAVAILABLE`, the application got `E_FAIL`,
-no block changed, and the device stayed usable.
+no block changed, and the device stayed usable. Card #204 handles this case
+since (below); that change has not run on a guest.
 
 No bugcheck, minidump, display event, application error or hang in the guest, and
 no host Xid (`journalctl -k` over the run window, watched during the test).
@@ -353,6 +354,30 @@ no host Xid (`journalctl -k` over the run window, watched during the test).
 Not run: the failing `LockCb` in `Unlock` (offline only, by design), a cube or a
 non-square or non-power-of-two chain, linear filtering, and any comparison with
 another Direct3D 9 implementation.
+
+## UpdateTexture from a chain that starts larger (card #204, one piece)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL`. When the source of a `TexBlt1` is a chain
+whose level 0 is larger than the destination's, and one of its lower levels has
+exactly the destination's size, the destination takes that level and the ones
+below it (`copy_larger_chain`). The source must have at least as many levels
+from there as the destination has.
+
+**Only a whole update is taken**, as `d3d9.dll` was seen to pass it in card #213's
+run (a 128x128 DXT1 system chain into a 64x64 dynamic one): the source's whole
+level 0 rectangle, with a destination point of (0,0). How it passes a partial
+dirty rectangle across such chains has not been seen, so a part, or any other
+destination point, is still refused with `D3DERR_NOTAVAILABLE`, as are sizes no
+source level has.
+
+Offline only (`test_umd_d3d9_context`): the 65x9 A8R8G8B8 chain into a 32x4
+video chain, every texel of all six levels; a 32x4, 16x2 dynamic DXT chain from
+the 65x9 three-level one, video texels and the blocks a later lock reads, for
+DXT1, DXT3 and DXT5; and the refusals of a part, of another rectangle origin, of
+a destination point and of a size no level has. The cases fail if the copy is
+left out, takes the level above, accepts a destination point or any rectangle,
+or skips block formats. **Not run natively:** whether `d3d9.dll`'s call then
+succeeds and what a draw shows afterwards.
 
 ## Not done
 

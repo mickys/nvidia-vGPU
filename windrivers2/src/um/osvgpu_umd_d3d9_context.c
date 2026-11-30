@@ -1750,6 +1750,35 @@ static BOOL supported_copy_flags(UINT flags)
     return flags == 0 || flags == D3DDDI_COPY_NO_OVERWRITE || flags == D3DDDI_COPY_DISCARD;
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* UpdateTexture from a chain that starts larger than the destination: the
+ * destination takes the source level of its own size and those below it (card
+ * #204). Only the whole source is handled, as d3d9.dll was seen to pass it (card
+ * #213): level 0's whole rectangle and the origin. How it would pass a part is
+ * not known, so a part stays refused. */
+static HRESULT copy_larger_chain(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *dst,
+                                 osvgpu_d3d9_resource *src, const D3DDDIARG_TEXBLT1 *args)
+{
+    const UINT count = dst->levels ? dst->levels : 1;
+    UINT skip = 1;
+    while (skip < src->levels && (mip_extent(src->width, skip) != dst->width ||
+                                  mip_extent(src->height, skip) != dst->height))
+        ++skip;
+    if (skip >= src->levels || count > src->levels - skip ||
+        args->DstPoint.x || args->DstPoint.y ||
+        args->SrcRect.left || args->SrcRect.top ||
+        args->SrcRect.right != (LONG)src->width || args->SrcRect.bottom != (LONG)src->height)
+        return D3DERR_NOTAVAILABLE;
+    HRESULT status = S_OK;
+    for (UINT i = 0; i < count && SUCCEEDED(status); ++i) {
+        const osvgpu_d3d9_resource *from = level_of(src, skip + i);
+        const D3DDDIBOX whole = {.Right = from->width, .Bottom = from->height, .Back = 1};
+        status = copy_box(device, level_of(dst, i), from, 0, 0, 0, &whole, FALSE);
+    }
+    return status;
+}
+#endif
+
 static HRESULT APIENTRY tex_blt1(HANDLE device, const D3DDDIARG_TEXBLT1 *args)
 {
     if (!args || args->CubeMapFace)
@@ -1762,8 +1791,13 @@ static HRESULT APIENTRY tex_blt1(HANDLE device, const D3DDDIARG_TEXBLT1 *args)
     if (!dst || !src || (dst->levels <= 1 && src->levels <= 1))
         return copy_box(device, dst, src, args->DstPoint.x, args->DstPoint.y, 0, &box, FALSE);
     /* The rectangle is level 0's; each lower level covers the same area at half
-     * the size, rounded outwards. Chains that start at different sizes, and a
-     * destination with more levels than the source, are not handled. */
+     * the size, rounded outwards. Chains that start at different sizes are
+     * handled only as copy_larger_chain does, and a destination with more levels
+     * than the source not at all. */
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (dst->width != src->width || dst->height != src->height)
+        return copy_larger_chain(device, dst, src, args);
+#endif
     if (dst->width != src->width || dst->height != src->height || dst->levels > src->levels)
         return D3DERR_NOTAVAILABLE;
     if (!box_fits(src, &box) || args->DstPoint.x < 0 || args->DstPoint.y < 0)

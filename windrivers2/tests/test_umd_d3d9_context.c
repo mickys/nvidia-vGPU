@@ -252,6 +252,10 @@ static BOOL backing_committed(void)
     return address_committed(target_backing);
 }
 
+/* The target is 65x9, or, for a chain that starts a level down (card #204),
+ * 32x4 with rows of 256 bytes. */
+static BOOL half_target;
+
 static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
 {
     ++allocations;
@@ -296,8 +300,10 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
     target_backing = info->pSystemMem;
     if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC || desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
-        desc->size != sizeof(*desc) || desc->flags || desc->width != 65 || desc->height != 9 ||
-        desc->pitch != 512 || desc->allocation_bytes != 8192 ||
+        desc->size != sizeof(*desc) || desc->flags ||
+        desc->width != (half_target ? 32u : 65u) || desc->height != (half_target ? 4u : 9u) ||
+        desc->pitch != (half_target ? 256u : 512u) ||
+        desc->allocation_bytes != (half_target ? 4096u : 8192u) ||
         desc->format != (alpha_mode ? OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM :
                          X8_TARGET_FORMAT) ||
         desc->user_address != (UINT64)(ULONG_PTR)target_backing || !backing_committed())
@@ -525,6 +531,10 @@ static UINT video_texel(UINT level, UINT x, UINT y)
                            y * chain_pitch(level) + x * 4);
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+static UINT stored_texel(UINT offset, UINT pitch, UINT x, UINT y);
+#endif
+
 /* A mipmapped texture: one video allocation holds the levels one after another.
  * Runs on the device and with the lock mocks of check_video_surface. */
 static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
@@ -642,9 +652,60 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
 
     const unsigned released = deallocations;
     CHECK(funcs->pfnDestroyResource(device, readback.hResource) == S_OK);
-    CHECK(funcs->pfnDestroyResource(device, from) == S_OK);
     CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK &&
         deallocations == released + 1);
+
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* A source chain that starts larger (card #204): a destination of its second
+     * level's size takes that level and those below, from the source's whole
+     * level 0 and the origin, as d3d9.dll passes it. */
+    D3DDDI_SURFACEINFO smaller[chain - 1];
+    for (UINT i = 0; i < chain - 1; ++i)
+        smaller[i] = (D3DDDI_SURFACEINFO){.Width = chain_width(i + 1),
+            .Height = chain_height(i + 1)};
+    D3DDDIARG_CREATERESOURCE half = {.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = smaller,
+        .SurfCount = chain - 1, .MipLevels = chain - 1,
+        .Flags = {.Texture = 1, .NotLockable = 1}};
+    half_target = TRUE;
+    CHECK(create_resource(funcs, device, &half) == S_OK);
+    half_target = FALSE;
+    memset((void *)target_backing, 0x5a, 4096);
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = half.hResource, .hSrcResource = from,
+        .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK);
+    UINT at = 0; /* every level of the 32x4 chain has rows of 256 bytes */
+    for (UINT i = 0; i < chain - 1; ++i) {
+        for (UINT y = 0; y < chain_height(i + 1); ++y)
+            for (UINT x = 0; x < chain_width(i + 1); ++x)
+                CHECK(stored_texel(at, 256, x, y) == texels[i + 1][y][x]);
+        at += 256u * chain_height(i + 1);
+    }
+    /* A part of the source, or a destination point, stays refused. */
+    memset((void *)target_backing, 0x5a, 4096);
+    tex.SrcRect = (RECT){0, 0, 32, 4};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    tex.SrcRect = (RECT){2, 0, 65, 9};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    tex.SrcRect = (RECT){0, 0, 65, 9};
+    tex.DstPoint = (POINT){1, 0};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    CHECK(stored_texel(0, 256, 0, 0) == 0x5a5a5a5au);
+    CHECK(funcs->pfnDestroyResource(device, half.hResource) == S_OK);
+
+    /* A destination whose size is none of the source's levels is refused. */
+    static UINT other[4][30];
+    D3DDDI_SURFACEINFO odd_size = {.Width = 30, .Height = 4, .pSysMem = other,
+        .SysMemPitch = sizeof(other[0])};
+    D3DDDIARG_CREATERESOURCE odd = {.hResource = &odd_size, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &odd_size, .SurfCount = 1};
+    CHECK(create_resource(funcs, device, &odd) == S_OK);
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = odd.hResource, .hSrcResource = from,
+        .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnDestroyResource(device, odd.hResource) == S_OK);
+#endif
+    CHECK(funcs->pfnDestroyResource(device, from) == S_OK);
     return 0;
 }
 
@@ -1219,6 +1280,31 @@ static int check_dynamic_blocks(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     lock = (D3DDDIARG_LOCK){.hResource = video.hResource};
     CHECK(funcs->pfnLock(device, &lock) == S_OK);
     CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK); /* While locked. */
+
+    /* The same chain into a dynamic one that starts a level down (card #204):
+     * video texels and the blocks a later lock reads. */
+    video = (D3DDDIARG_CREATERESOURCE){.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = &chain[1],
+        .SurfCount = 2, .MipLevels = 2, .Flags = {.Texture = 1, .Dynamic = 1}};
+    half_target = TRUE;
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+    half_target = FALSE;
+    upload = (D3DDDIARG_TEXBLT1){.hDstResource = video.hResource,
+        .hSrcResource = cpu.hResource, .SrcRect = {0, 0, 65, 9}};
+    memset((void *)target_backing, 0x5a, 6 * 256);
+    CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+    CHECK(video_shows(format, 0, 256, 32, 4, (RECT){0, 0, 32, 4}, level_ids[1]));
+    CHECK(video_shows(format, 4 * 256, 256, 16, 2, (RECT){0, 0, 16, 2}, level_ids[2]));
+    for (UINT i = 0; i < 2; ++i) {
+        lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .SubResourceIndex = i,
+            .Flags = {.ReadOnly = 1}};
+        const D3DDDIARG_UNLOCK done = {.hResource = video.hResource, .SubResourceIndex = i};
+        CHECK(funcs->pfnLock(device, &lock) == S_OK);
+        CHECK(blocks_are(format, lock.pSurfData, lock.Pitch, columns[i + 1], rows[i + 1],
+                         level_ids[i + 1]));
+        CHECK(funcs->pfnUnlock(device, &done) == S_OK);
+    }
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
     CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
     return 0;
 }
