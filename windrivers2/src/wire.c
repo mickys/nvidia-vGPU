@@ -1260,6 +1260,24 @@ int osvgpu_encode_alloc_virtmem_fixed(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_alloc_virtmem_fixed_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_virtmem *mem, uint64_t address, uint32_t sequence)
+{
+    if (mem == NULL || !compute_process_handle(mem->h_vaspace) ||
+        mem->h_memory == mem->h_vaspace)
+        return OSVGPU_ERR_ARGUMENT;
+    /* Everything but the address space is a fixed reservation in the shared
+     * one. */
+    osvgpu_alloc_virtmem shared = *mem;
+    shared.h_vaspace = OSVGPU_VAS_H_OBJECT;
+    const int status = osvgpu_encode_alloc_virtmem_fixed(dst, dst_bytes,
+        &shared, address, sequence);
+    if (status != OSVGPU_OK)
+        return status;
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 0x08, mem->h_vaspace);
+    return OSVGPU_OK;
+}
+
 int osvgpu_encode_unmap_dma(uint8_t *dst, size_t dst_bytes,
     const struct osvgpu_unmap_dma *unmap, uint32_t sequence)
 {

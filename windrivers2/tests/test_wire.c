@@ -9042,6 +9042,28 @@ static void test_va_remap_encoders(void)
         osvgpu_encode_alloc_virtmem_fixed(msg, sizeof msg, &bad_mem, va, 7), OSVGPU_ERR_ARGUMENT);
     expect_int("refusals leave the message", !memcmp(before, msg, sizeof msg), 1);
 
+    /* Card #99: the same reservation in a separate address space. */
+    osvgpu_alloc_virtmem apart = mem;
+    apart.h_vaspace = OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 5u;
+    apart.h_memory = 0xc1d90123u;
+    apart.size = 0x200000;
+    expect_int("isolated fixed reservation",
+        osvgpu_encode_alloc_virtmem_fixed_isolated(msg, sizeof msg, &apart, va, 8), OSVGPU_OK);
+    expect_int("isolated fixed reservation fields",
+        msg[12] == OSVGPU_FN_ALLOC_VIRTMEM && va_read32(p + 8) == apart.h_vaspace &&
+        va_read32(p + 0xc) == apart.h_memory && va_read32(p + 0x14) == 0x88010u &&
+        va_read32(p + 0x30) == 0x200000u && va_read32(p + 0x40) == 0 &&
+        va_read32(p + 0x44) == 7, 1);
+    memcpy(before, msg, sizeof msg);
+    expect_int("isolated reservation refuses the shared space",
+        osvgpu_encode_alloc_virtmem_fixed_isolated(msg, sizeof msg, &mem, va, 8), OSVGPU_ERR_ARGUMENT);
+    bad_mem = apart; bad_mem.h_memory = apart.h_vaspace;
+    expect_int("isolated reservation object is not its space",
+        osvgpu_encode_alloc_virtmem_fixed_isolated(msg, sizeof msg, &bad_mem, va, 8), OSVGPU_ERR_ARGUMENT);
+    expect_int("isolated reservation needs an address",
+        osvgpu_encode_alloc_virtmem_fixed_isolated(msg, sizeof msg, &apart, 0, 8), OSVGPU_ERR_RANGE);
+    expect_int("isolated refusals leave the message", !memcmp(before, msg, sizeof msg), 1);
+
     const struct osvgpu_unmap_dma unmap = {
         .h_client = 0xc1d00001u, .h_device = 0xc1d10001u, .h_dma = 0xc1df0003u,
         .h_memory = 0xc1df0001u, .dma_offset = 0x700003000ull,

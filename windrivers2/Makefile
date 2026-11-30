@@ -347,6 +347,30 @@ $(BUILD)/test_wddm_gpummu.exe: tests/test_wddm_gpummu.c src/kmd/osvgpu_wddm_gpum
 	  $(BUILD)/test_wddm_gpummu.obj $(WIN_KERNEL32_IMPORT) \
 	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# The GPU virtual-address mapping layer against a fake host.
+.PHONY: test-wddm-gpuva
+test-wddm-gpuva: $(BUILD)/test_wddm_gpuva.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+$(BUILD)/test_wddm_gpuva.exe: tests/test_wddm_gpuva.c src/kmd/osvgpu_wddm_gpuva.inc
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_gpuva.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/test_wddm_gpuva.obj $(WIN_KERNEL32_IMPORT) \
+	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# The miniport's side of that layer, with the real wire encoders.
+.PHONY: test-wddm-gpuva-host
+test-wddm-gpuva-host: $(BUILD)/test_wddm_gpuva_host.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+$(BUILD)/test_wddm_gpuva_host.exe: tests/test_wddm_gpuva_host.c src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc $(BUILD)/wire-wddm.obj include/osvgpu/wire.h
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_gpuva_host.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/test_wddm_gpuva_host.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
+	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Exercise the stop DDIs with WDK declarations and mocked kernel services.
 .PHONY: test-wddm-stop
 test-wddm-stop: $(BUILD)/test_wddm_stop.exe
@@ -436,7 +460,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

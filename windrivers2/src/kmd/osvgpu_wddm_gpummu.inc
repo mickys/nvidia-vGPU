@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* What the miniport answers when it claims GPU-MMU (OSVGPU_INTERNAL_GPUMMU,
  * D3D12 step 1, card #26). VidMm keeps its page tables in system memory and no
- * hardware reads them: the mapping layer chosen in
- * notes/d3d12-gpuva-host-interface-20261129.md is not built yet, so an update
- * only records the entries. */
+ * hardware reads them: an update records the entries here, and
+ * osvgpu_wddm_gpuva.inc turns the leaf updates into host mappings (the model
+ * chosen in notes/d3d12-gpuva-host-interface-20261129.md). */
 #define OSVGPU_GPUMMU_LEVELS 3u
 
 /* 40-bit addresses of 4 KiB pages: leaf, middle and root index widths. */

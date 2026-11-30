@@ -76,6 +76,7 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #endif
 #if OSVGPU_INTERNAL_GPUMMU
 #include "osvgpu_wddm_gpummu.inc"
+#include "osvgpu_wddm_gpuva.inc"
 #endif
 #define OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES 0x220u
 
@@ -501,7 +502,18 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG aperture_map_calls;
     volatile LONG aperture_unmap_calls;
     osvgpu_wddm_post_display post;
+#if OSVGPU_INTERNAL_GPUMMU
+    /* The mapping layer, for one process: escape_mutex. */
+    osvgpu_gpuva_space gpuva;
+    HANDLE gpuva_owner;     /* the hProcess of its updates, or NULL */
+    HANDLE gpuva_system[2]; /* the paging process, both of its handles */
+    ULONG gpuva_vas;        /* the host address space, or 0 */
+#endif
 } osvgpu_wddm_adapter;
+
+#if OSVGPU_INTERNAL_GPUMMU
+static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter);
+#endif
 
 /* Interlocked operations supply the release/acquire barriers. A contended
  * reservation is lost immediately, including at DIRQL. Published slots are
@@ -4857,6 +4869,9 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
     osvgpu_wddm_wait_graphics_snapshot_workers(adapter);
+#if OSVGPU_INTERNAL_GPUMMU
+    osvgpu_wddm_gpuva_forget(adapter);
+#endif
     export_status = osvgpu_wddm_preempt_export(adapter,
         L"StopDevicePreemptTelemetryV1");
     osvgpu_wddm_record_qword(L"StopDevicePreemptTelemetryStatus",
@@ -4891,6 +4906,9 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
     osvgpu_wddm_wait_graphics_snapshot_workers(adapter);
+#if OSVGPU_INTERNAL_GPUMMU
+    osvgpu_wddm_gpuva_forget(adapter);
+#endif
     export_status = osvgpu_wddm_preempt_export(adapter,
         L"RemoveDevicePreemptTelemetryV1");
     osvgpu_wddm_record_qword(L"RemoveDevicePreemptTelemetryStatus",
@@ -13117,6 +13135,10 @@ static NTSTATUS osvgpu_wddm_bind_primary_pages(osvgpu_wddm_adapter *adapter,
     return status;
 }
 
+#if OSVGPU_INTERNAL_GPUMMU
+#include "osvgpu_wddm_gpuva_host.inc"
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
     HANDLE adapter_handle, IN_PDXGKARG_BUILDPAGINGBUFFER args)
 {
@@ -13168,9 +13190,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
         return osvgpu_wddm_mode_result(4, STATUS_SUCCESS);
     }
 #if OSVGPU_INTERNAL_GPUMMU
-    if (args->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE)
-        return osvgpu_wddm_mode_result(4,
-            osvgpu_gpummu_update(&args->UpdatePageTable));
+    if (args->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE) {
+        const NTSTATUS status = osvgpu_gpummu_update(&args->UpdatePageTable);
+        /* Nothing executes at these addresses yet (virtual submission is card
+         * #100), so a mapping the host refuses is recorded and VidMm's update
+         * still succeeds. */
+        if (NT_SUCCESS(status) && args->UpdatePageTable.PageTableLevel == 0)
+            osvgpu_wddm_gpuva_leaf(adapter, &args->UpdatePageTable);
+        return osvgpu_wddm_mode_result(4, status);
+    }
     /* Nothing caches a translation yet, so there is nothing to flush. */
     if (args->Operation == DXGK_OPERATION_FLUSH_TLB)
         return osvgpu_wddm_mode_result(4, STATUS_SUCCESS);
@@ -13947,6 +13975,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_process(
     process->references = 1;
     InitializeListHead(&process->compute_aliases);
     args->hKmdProcess = process;
+#if OSVGPU_INTERNAL_GPUMMU
+    if (args->Flags.SystemProcess)
+        osvgpu_wddm_gpuva_system(process->adapter, process);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -13957,6 +13989,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_process(
     if (process == NULL || process->magic != OSVGPU_WDDM_PROCESS_MAGIC ||
         process->adapter != adapter_handle)
         return STATUS_INVALID_PARAMETER;
+#if OSVGPU_INTERNAL_GPUMMU
+    osvgpu_wddm_gpuva_process_gone(process->adapter, process);
+#endif
     osvgpu_wddm_release_process(process);
     return STATUS_SUCCESS;
 }

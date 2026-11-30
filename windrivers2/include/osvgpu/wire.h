@@ -3529,6 +3529,10 @@ int osvgpu_encode_alloc_virtmem(uint8_t *dst, size_t dst_bytes,
                                 const osvgpu_alloc_virtmem *mem, uint32_t sequence);
 int osvgpu_encode_alloc_virtmem_fixed(uint8_t *dst, size_t dst_bytes,
     const osvgpu_alloc_virtmem *mem, uint64_t address, uint32_t sequence);
+/* The same in a separate address space: h_vaspace is a per-process handle
+ * (OSVGPU_COMPUTE_PROCESS_HANDLE_BASE), not the shared space. */
+int osvgpu_encode_alloc_virtmem_fixed_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_virtmem *mem, uint64_t address, uint32_t sequence);
 #define OSVGPU_COMPUTE_PROCESS_HANDLE_BASE 0xc1e00000u
 
 int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,

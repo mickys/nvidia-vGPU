@@ -150,3 +150,70 @@ device stays an expectation until there is a D3D12 device DDI to try.
 3. Unmap and remap while other work runs on the same VA space.
 4. 64 KiB pages: whether VidMm can be kept to them, and whether the host maps
    them.
+
+## The mapping layer (card #99, 2026-11-30)
+
+Built behind `OSVGPU_INTERNAL_GPUMMU` (default 0). **Tested offline only; no
+VidMm update has reached the host through it yet.**
+
+`src/kmd/osvgpu_wddm_gpuva.inc` is the bookkeeping, on its own: leaf entries to
+host calls through a table of operations.
+
+- A mapping is a run of valid pages inside one 64 KiB unit, with a host memory
+  object of its own over those pages (function 4). So a run's pages need not be
+  contiguous in memory, and no allocation's host object is borrowed or kept
+  alive by a mapping.
+- An update unmaps only the runs whose pages it changes. A changed run's
+  surviving pages are unmapped for a moment.
+- Reservations (function 52, fixed address) cover 2 MiB and live while the span
+  has a run. Nothing is mapped below 64 KiB.
+- The first host refusal marks the space failed: the host no longer matches
+  VidMm's tables, so later updates make no host call.
+- 4 KiB entries only. Read-only is not enforced; a zero-page entry is left
+  unmapped.
+
+The miniport (`wddm.c`) calls it from `DXGK_OPERATION_UPDATE_PAGE_TABLE` for
+**one process**: the first, apart from the paging process, whose leaf update maps
+something. That process gets a host address space of its own
+(`FERMI_VASPACE_A`), which the new
+`osvgpu_encode_alloc_virtmem_fixed_isolated` reserves in. Its record is torn
+down in `DestroyProcess` and forgotten at device stop. A host refusal does not
+fail `BuildPagingBuffer`, because nothing executes at these addresses until card
+#100.
+
+For the native check (switch on), the registry values say what happened:
+`GpuVaSpaceStatusTrace`, `GpuVaMapCountTrace`, `GpuVaUnmapCountTrace`,
+`GpuVaStatusTrace` (first failure), and for the first mapping or a failing
+update `GpuVaAddressTrace`, `GpuVaStartIndexTrace`, `GpuVaEntriesTrace`,
+`GpuVaFirstPteFlagsTrace` and `GpuVaFirstPtePageTrace`. The miniport takes these
+values under `escape_mutex` and writes them after it: the mutex raises the IRQL
+to APC_LEVEL, where `osvgpu_wddm_record_value` writes nothing.
+
+The host calls and these paths are in `src/kmd/osvgpu_wddm_gpuva_host.inc`.
+`make test-wddm-gpuva-host` runs them with the real wire encoders against a
+stand-in adapter and host.
+
+A system-memory entry's `PageAddress` goes to the host unchanged, as a frame
+number. VidMm is its source, as it is for the pages of any allocation.
+
+### Assumptions the native check has to settle
+
+1. An aperture entry's `PageAddress` is the page's number counted from the start
+   of the segment, and a system-memory entry's is the frame number. The WDK
+   header calls it the high 52 bits of a physical address. A page outside the
+   aperture is refused, so a wrong guess shows as a failure, not as a wrong
+   mapping, unless the value happens to fall inside the aperture.
+2. `FirstPteVirtualAddress` is the address of the first entry in
+   `pPageTableEntries`.
+3. The host takes a fixed 2 MiB reservation, and a function 14 range map, in a
+   second address space. The #25 probe showed 64 KiB in the shared one.
+4. The host takes a second memory object over pages that an allocation has
+   already registered.
+
+### Limits
+
+- Each run uses one resource handle suffix, and each reservation one, out of the
+  65,503 the allocations also draw from. At 64 KiB a run that is under 4 GiB
+  mapped.
+- One host call per register, map, unmap and free: a fully mapped, new 64 KiB
+  unit is two calls (and one reservation per 2 MiB).
