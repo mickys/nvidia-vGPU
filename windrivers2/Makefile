@@ -528,7 +528,7 @@ $(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/textur
 
 # The framebuffer copy's per-pixel loops, the one part of the miniport built with
 # optimisation (card #161).
-$(BUILD)/stretch-wddm.obj: src/kmd/osvgpu_wddm_stretch.c Makefile
+$(BUILD)/stretch-wddm.obj: src/kmd/osvgpu_wddm_stretch.c Makefile $(BUILD)/kmd-symbols.config
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -O2 -c -o $@ $<
 

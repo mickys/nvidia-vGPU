@@ -567,7 +567,8 @@ miniport change and was not made or measured here.
 
 ## Stretched copies: the per-pixel loops are now built with optimisation (card #161, first piece, 2026-11-30)
 
-**Cause of most of the cost.** The miniport is compiled with `-g` and no `-O`, so the bilinear loop ran unoptimised.
+**Cause of most of the cost.** The miniport is compiled with no `-O` (debug information, `-g -gcodeview`, only with
+`OSVGPU_KMD_SYMBOLS=1`; the Makefile default is 0), so the bilinear loop ran unoptimised.
 Every offline replay builds the same source with `-O2`, so none of them could show it.
 
 **Change.** The stretched row, the position of an output row or column, and the idle looks' changed-pixel comparison
@@ -610,7 +611,7 @@ each mode once, with #128's counter script and animation window. The "before" fi
 - No problem code, minidump, bugcheck event, application error or display/TDR event. Host `journalctl -k` over the
   session: no Xid.
 - Not measured here: tearing, writes that reach the primary without a Present, a full-screen application, and partial,
-  fill and flip presents (the rest of #161).
+  fill and flip presents (the rest of #161, taken to card #205; what is left after #205's first piece is on #237).
 
 ## Copy pacing: the wait after a cached copy is what the copy left of 30 ms (card #205, one piece, 2026-11-30)
 
