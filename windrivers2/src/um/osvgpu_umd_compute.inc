@@ -100,6 +100,11 @@ static void APIENTRY osvgpu_cs_dispatch_11(D3D10DDI_HDEVICE handle,
     packet.element_count = view->element_count;
     packet.format = view->format;
     packet.group_count[0] = x; packet.group_count[1] = y; packet.group_count[2] = z;
+    /* As for every submission: resident, and marked as the GPU's, so that the
+     * CPU takes a lock before it touches either again (osvgpu_cpu_owned). */
+    status = osvgpu_make_resource_resident(code);
+    if (SUCCEEDED(status)) status = osvgpu_make_resource_resident(storage);
+    if (FAILED(status)) { osvgpu_shader_error_at(device, status, __FILE__, __LINE__); return; }
     memset(device->allocation_list, 0, 2 * sizeof(device->allocation_list[0]));
     device->allocation_list[0].hAllocation = code->allocation;
     device->allocation_list[1].hAllocation = storage->allocation;

@@ -2885,8 +2885,19 @@ static void test_tutorial07_draw(void)
     osvgpu_create_sampler(h, &sampler_desc, sampler_handle, (D3D10DDI_HRTSAMPLER){0});
     osvgpu_set_samplers(h, 0, 1, &sampler_handle);
     assert(device.last_error == S_OK);
+    /* Until the draw the sampled texture is the CPU's: no lock is needed. The
+     * draw itself, not the test, has to end that. */
+    static BYTE texture_pages[16];
+    device.direct_upload = TRUE;
+    resources[CUBE_TEXTURE].pixels = texture_pages;
+    assert(!resources[CUBE_TEXTURE].gpu_referenced &&
+        osvgpu_cpu_owned(&resources[CUBE_TEXTURE]));
     osvgpu_draw_indexed(h, 36, 0, 0);
     assert(device.last_error == S_OK && color->gpu_copy_written && !device.render_pending);
+    assert(resources[CUBE_TEXTURE].gpu_referenced &&
+        !osvgpu_cpu_owned(&resources[CUBE_TEXTURE]));
+    assert(resources[CUBE_VERTICES].gpu_referenced && resources[CUBE_INDICES].gpu_referenced &&
+        resources[CUBE_VIEW].gpu_referenced && resources[CUBE_DEPTH].gpu_referenced);
 
     /* Missing t0 must reject the same draw before it reaches RenderCb. */
     memset(&packet, 0, sizeof(packet));
@@ -3059,9 +3070,15 @@ static void test_d3d11_compute_prepare_callbacks(void)
     assert(device.cs_uav == NULL);
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, NULL);
     assert(device.cs_uav == &view);
+    /* A dispatch hands both allocations to the GPU, so the CPU may no longer
+     * write the storage buffer without a lock. */
+    device.direct_upload = TRUE;
+    code.resident = storage.resident = TRUE;
+    assert(osvgpu_cpu_owned(&storage));
     table.pfnDispatch(handle, 1, 1, 1);
     assert(fixture.submits == 1 && !device.render_pending &&
         !device.pending_command_bytes && !device.pending_allocations);
+    assert(code.gpu_referenced && storage.gpu_referenced && !osvgpu_cpu_owned(&storage));
     for (UINT i = 0; i < sizeof(mapped); ++i) assert(mapped[i] == 0xa5);
     UINT first_count = 0, later_count = 7;
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, &first_count);

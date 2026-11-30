@@ -173,6 +173,16 @@ visual check. The shell records of this note were not repeated, so what the
 change saves in shell use was not measured; before it, the write-only waits
 there were 0.5 to 0.7 s a boot.
 
+**Compute dispatch (card #97).** The review found that the compute-prepare
+dispatch was the one submission that did not call
+`osvgpu_make_resource_resident`, so its storage buffer stayed "never used" and a
+later CPU write would have skipped the lock while the GPU might still write. It
+now calls it for both allocations. The path runs only under the test switch
+`qualify_compute_prepare`, so no shipped build was affected. The offline replay
+now fails without the call, and also checks that a real draw, not the test, ends
+the CPU's ownership of the texture it samples. No native run: the path cannot
+run in the guest.
+
 **Still waiting (item 3):** an upload into a texture the GPU has used, such as a
 glyph atlas that earlier frames still sample. It needs a queued GPU copy or a
 renamed backing. A texture the GPU has finished with also still locks, because
