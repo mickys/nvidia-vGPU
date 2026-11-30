@@ -859,6 +859,37 @@ static void osvgpu_cancel_render_for_allocation(osvgpu_umd_device *device,
     }
 }
 
+/* The miniport resolves addresses while it builds the command, so it refuses a
+ * command that names a shared surface VidMm has taken out of the aperture. Ask
+ * for the command's allocations again and wait until they are paged in. */
+static HRESULT osvgpu_reassert_residency(osvgpu_umd_device *device)
+{
+    D3DKMT_HANDLE handles[OSVGPU_DRAW_MAX_ALLOCATIONS + 1];
+    const UINT count = device->pending_allocations;
+    if (!device->paging_queue_created || count > ARRAYSIZE(handles) ||
+        !device->callbacks->pfnMakeResidentCb || !device->paging_sync_object ||
+        !device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb)
+        return DXGI_ERROR_UNSUPPORTED;
+    for (UINT i = 0; i < count; ++i)
+        handles[i] = device->allocation_list[i].hAllocation;
+    D3DDDI_MAKERESIDENT resident = {0};
+    resident.hPagingQueue = device->paging_queue;
+    resident.NumAllocations = count;
+    resident.AllocationList = handles;
+    HRESULT status = device->callbacks->pfnMakeResidentCb(
+        device->runtime_device.handle, &resident);
+    if ((FAILED(status) && status != E_PENDING) || resident.NumAllocations != count)
+        return FAILED(status) ? status : E_OUTOFMEMORY;
+    if (!resident.PagingFenceValue)
+        return S_OK;
+    D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {0};
+    wait.ObjectCount = 1;
+    wait.ObjectHandleArray = &device->paging_sync_object;
+    wait.FenceValueArray = &resident.PagingFenceValue;
+    return device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb(
+        device->runtime_device.handle, &wait);
+}
+
 static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
 {
     D3DDDICB_RENDER render;
@@ -886,6 +917,14 @@ static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
     ++device->submitted_serial; /* Counted even if refused. */
     status = device->callbacks->pfnRenderCb(
         device->runtime_device.handle, &render);
+    if (status == E_INVALIDARG && SUCCEEDED(osvgpu_reassert_residency(device))) {
+        memset(&render, 0, sizeof(render));
+        render.CommandLength = device->pending_command_bytes;
+        render.NumAllocations = device->pending_allocations;
+        render.hContext = device->context;
+        status = device->callbacks->pfnRenderCb(
+            device->runtime_device.handle, &render);
+    }
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("RenderCb", status);
     osvgpu_trace_status("RenderQueuedBufferCount",

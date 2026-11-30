@@ -249,6 +249,87 @@ static void test_empty_texture_slot(void)
     puts("UMD empty Texture2D slot reads a zero texture; other declarations are refused");
 }
 
+/* RenderCb refuses with the scripted statuses in turn; MakeResidentCb records
+ * what a retry asks for. */
+static HRESULT retry_statuses[3], retry_residency_status;
+static unsigned retry_renders, retry_residency_calls, retry_waits;
+static D3DKMT_HANDLE retry_handles[4];
+static UINT64 retry_fence, retry_waited;
+static HRESULT APIENTRY retry_render(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    (void)handle;
+    assert(retry_renders < 3 && render->CommandLength == 64 && render->NumAllocations == 3);
+    return retry_statuses[retry_renders++];
+}
+static HRESULT APIENTRY retry_resident(HANDLE handle, D3DDDI_MAKERESIDENT *args)
+{
+    (void)handle;
+    assert(args->hPagingQueue == 77 && args->NumAllocations == 3);
+    memcpy(retry_handles, args->AllocationList, 3 * sizeof(*retry_handles));
+    args->PagingFenceValue = retry_fence;
+    ++retry_residency_calls;
+    return retry_residency_status;
+}
+static HRESULT APIENTRY retry_wait(HANDLE handle,
+    const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *wait)
+{
+    (void)handle;
+    assert(wait->ObjectCount == 1 && wait->ObjectHandleArray[0] == 78);
+    assert(retry_renders == 1); /* before the second submission */
+    retry_waited = wait->FenceValueArray[0];
+    ++retry_waits;
+    return S_OK;
+}
+
+/* A command the miniport refuses as invalid is submitted once more after its
+ * allocations have been requested again; nothing else is retried. */
+static void test_refused_render_residency_retry(void)
+{
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = retry_render,
+        .pfnMakeResidentCb = retry_resident,
+        .pfnWaitForSynchronizationObjectFromCpuCb = retry_wait};
+    static osvgpu_umd_device device;
+    static BYTE buffer[256];
+    static D3DDDI_ALLOCATIONLIST list[4];
+    static const struct {
+        HRESULT first, second, residency;
+        UINT64 fence;
+        BOOL paging_queue;
+        HRESULT result;
+        unsigned renders, requests, waits;
+    } cases[] = {
+        {S_OK, S_OK, S_OK, 0, TRUE, S_OK, 1, 0, 0},
+        {E_INVALIDARG, S_OK, E_PENDING, 9, TRUE, S_OK, 2, 1, 1},
+        {E_INVALIDARG, S_OK, S_OK, 0, TRUE, S_OK, 2, 1, 0},
+        {E_INVALIDARG, E_INVALIDARG, S_OK, 0, TRUE, E_INVALIDARG, 2, 1, 0},
+        {E_INVALIDARG, S_OK, E_OUTOFMEMORY, 0, TRUE, E_INVALIDARG, 1, 1, 0},
+        {E_INVALIDARG, S_OK, S_OK, 0, FALSE, E_INVALIDARG, 1, 0, 0},
+        {E_FAIL, S_OK, S_OK, 0, TRUE, E_FAIL, 1, 0, 0},
+    };
+    for (unsigned i = 0; i < ARRAYSIZE(cases); ++i) {
+        device = (osvgpu_umd_device){.callbacks = &callbacks, .context_created = TRUE,
+            .context = &device, .command_buffer = buffer,
+            .command_buffer_size = sizeof(buffer), .allocation_list = list,
+            .allocation_list_size = ARRAYSIZE(list), .render_pending = TRUE,
+            .pending_command_bytes = 64, .pending_allocations = 3,
+            .paging_queue_created = cases[i].paging_queue, .paging_queue = 77,
+            .paging_sync_object = 78};
+        for (UINT a = 0; a < 3; ++a) list[a].hAllocation = 500 + a;
+        retry_statuses[0] = cases[i].first; retry_statuses[1] = cases[i].second;
+        retry_residency_status = cases[i].residency; retry_fence = cases[i].fence;
+        retry_renders = retry_residency_calls = retry_waits = 0; retry_waited = 0;
+        assert(osvgpu_submit_pending_render(&device) == cases[i].result);
+        assert(retry_renders == cases[i].renders &&
+            retry_residency_calls == cases[i].requests && retry_waits == cases[i].waits);
+        assert(!retry_waits || retry_waited == cases[i].fence);
+        assert(!retry_residency_calls || (retry_handles[0] == 500 &&
+            retry_handles[1] == 501 && retry_handles[2] == 502));
+        assert(device.render_pending == (cases[i].result != S_OK));
+        assert(device.submitted_serial == 1);
+    }
+    puts("UMD refused render: one retry after requesting residency again");
+}
+
 static unsigned failed_zero_attempts;
 static void *failed_zero_backing;
 static HRESULT APIENTRY fail_zero_allocation(HANDLE handle,D3DDDICB_ALLOCATE *args)
@@ -4741,6 +4822,7 @@ int main(int argc, char **argv)
     test_upload_event();
     test_typeless_depth_buffer();
     test_empty_texture_slot();
+    test_refused_render_residency_retry();
     if (argc == 3 && !strcmp(argv[1], "--d3d11-uav-clear")) {
         HMODULE umd = LoadLibraryExA(argv[2], NULL,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
