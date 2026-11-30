@@ -12,6 +12,7 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/shader.h"
+#include "osvgpu/texture.h"
 
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
@@ -94,7 +95,11 @@ typedef struct osvgpu_d3d9_device {
     struct osvgpu_d3d9_decl *decls, *decl;
     DWORD states[256]; /* D3DDDIRENDERSTATETYPE */
     D3DDDIARG_VIEWPORTINFO viewport;
+    HANDLE texture; /* stage 0 */
+    DWORD stage[D3DDDITSS_TEXTURECOLORKEYVAL + 1]; /* stage 0's states */
+    DWORD second_stage_operation; /* stage 1's colour operation */
     HANDLE stream;
+    const BYTE *user_stream; /* or stream 0 in application memory */
     UINT stream_offset, stream_stride;
 #endif
 #if OSVGPU_D3D9_RESIDENCY
@@ -105,7 +110,7 @@ typedef struct osvgpu_d3d9_device {
     PFND3DDDI_WAITFORSYNCHRONIZATIONOBJECTFROMCPUCB wait_cpu;
     osvgpu_compiler_compile_fn compile;
     osvgpu_compiler_free_fn free_program;
-    osvgpu_d3d9_program vs, ps;
+    osvgpu_d3d9_program vs, ps, textured_vs, textured_ps;
     osvgpu_d3d9_internal vertices;
 #endif
 } osvgpu_d3d9_device;
@@ -252,6 +257,10 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
 #endif
     if (device->render_target == resource)
         device->render_target = NULL;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (device->texture == resource)
+        device->texture = NULL;
+#endif
     *slot = resource->next;
     free_resource(resource);
     return S_OK;
@@ -1254,6 +1263,29 @@ static HRESULT APIENTRY trim_residency_set(HANDLE device, D3DDDIARG_TRIMRESIDENC
 #if OSVGPU_INTERNAL_D3D9_HAL
 /* The calls d3d9.dll makes while it creates a HAL device. This device offers no
  * draws, so the state has no effect, except the scissor test on Clear. */
+static HRESULT APIENTRY set_texture(HANDLE handle, UINT stage, HANDLE texture)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device) return E_INVALIDARG;
+    /* Only stage 0 is sampled; a draw refuses an enabled stage 1. */
+    if (stage) return S_OK;
+    if (texture && !find_resource(handle, texture)) return E_INVALIDARG;
+    device->texture = texture;
+    return S_OK;
+}
+
+static HRESULT APIENTRY set_texture_stage_state(HANDLE handle,
+                                                const D3DDDIARG_TEXTURESTAGESTATE *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args) return E_INVALIDARG;
+    if (!args->Stage && (UINT)args->State < ARRAYSIZE(device->stage))
+        device->stage[args->State] = args->Value;
+    if (args->Stage == 1 && args->State == D3DDDITSS_COLOROP)
+        device->second_stage_operation = args->Value;
+    return S_OK;
+}
+
 static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERSTATE *args)
 {
     osvgpu_d3d9_device *device = handle;
@@ -1517,6 +1549,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
 #if OSVGPU_INTERNAL_D3D9_HAL
         .pfnSetRenderState = set_render_state, .pfnUpdateWInfo = update_w_info,
         .pfnSetViewport = set_viewport, .pfnSetScissorRect = set_scissor_rect,
+        .pfnSetTexture = set_texture, .pfnSetTextureStageState = set_texture_stage_state,
         .pfnSetDepthStencil = set_depth_stencil, .pfnOpenResource = open_resource,
         .pfnCreateVertexShaderDecl = create_vertex_decl,
         .pfnSetVertexShaderDecl = set_vertex_decl,
@@ -1529,6 +1562,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
         .pfnUpdateSubresourceUP = update_subresource_up,
         .pfnSetMarker = set_marker, .pfnSetMarkerMode = set_marker_mode,
         .pfnSetStreamSource = set_stream_source, .pfnDrawPrimitive2 = draw_primitive2,
+        .pfnSetStreamSourceUm = set_stream_source_um, .pfnDrawPrimitive = draw_primitive,
         .pfnDrawIndexedPrimitive2 = draw_indexed_primitive2,
 #else
         .pfnFlush = flush,
@@ -1570,6 +1604,13 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->states[D3DDDIRS_BLENDFACTOR] = 0xffffffffu;
     device->states[D3DDDIRS_ZWRITEENABLE] = TRUE;
     device->states[D3DDDIRS_ZFUNC] = D3DCMP_LESSEQUAL;
+    device->stage[D3DDDITSS_COLOROP] = D3DTOP_MODULATE;
+    device->stage[D3DDDITSS_ALPHAOP] = D3DTOP_SELECTARG1;
+    device->stage[D3DDDITSS_COLORARG1] = device->stage[D3DDDITSS_ALPHAARG1] = D3DTA_TEXTURE;
+    device->stage[D3DDDITSS_COLORARG2] = device->stage[D3DDDITSS_ALPHAARG2] = D3DTA_CURRENT;
+    device->stage[D3DDDITSS_ADDRESSU] = device->stage[D3DDDITSS_ADDRESSV] = D3DTADDRESS_WRAP;
+    device->stage[D3DDDITSS_MINFILTER] = device->stage[D3DDDITSS_MAGFILTER] = D3DTEXF_POINT;
+    device->second_stage_operation = D3DTOP_DISABLE;
 #endif
     device->allocate = args->pCallbacks->pfnAllocateCb;
     device->deallocate = args->pCallbacks->pfnDeallocateCb;

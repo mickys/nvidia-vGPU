@@ -1,0 +1,86 @@
+# D3D9: one fixed-function texture stage (card #20, first slice, 2026-11-30)
+
+All of this is behind `OSVGPU_INTERNAL_D3D9_HAL=1`. With the switch off (the
+default) the driver behaves as before. This is the first piece of the
+fixed-function pipeline; there are still no shader model 2/3 shaders, no
+transforms and no lighting.
+
+## What draws now
+
+Pre-transformed vertices (`XYZRHW`) with one `FLOAT2` texture coordinate, with
+or without a diffuse colour, sampling one texture at stage 0:
+
+- level 0 of a video-memory A8R8G8B8 or X8R8G8B8 texture. The X byte is not
+  read: the alpha of an X8R8G8B8 texel is one;
+- `MODULATE`, `SELECTARG1` and `SELECTARG2` for colour and alpha, with the
+  texture, diffuse and current arguments, each at most once; a disabled alpha
+  operation keeps the diffuse alpha;
+- point and linear minification and magnification;
+- wrap, mirror and clamp addressing;
+- with the blending and depth test the untextured draws have.
+
+Refused (`D3DERR_NOTAVAILABLE`): other operations or argument modifiers, an
+enabled stage 1, another coordinate set or a texture transform, anisotropic
+filtering, border and mirror-once addressing, an sRGB read, a mip filter on a
+chain, a system-memory texture and sampling the render target.
+
+The draw is the miniport's existing textured packet with the linear texture
+bound to pixel-shader slot 0; the miniport is unchanged. One pair of Shader
+Model 4 shaders covers every supported combiner: each channel takes the texel or
+one, times the vertex colour, which the driver sets to white where the diffuse
+colour is left out. A textured vertex is 48 bytes in the driver's buffer, so one
+draw takes at most 1365 of them.
+
+The caps add one blend stage, one simultaneous texture, those four operations,
+those filters and address modes. `d3d9.dll` still gave a HAL device.
+
+## Three gaps the native run found
+
+None of them is about textures:
+
+- **`pfnSetStreamSourceUm` was null.** `DrawPrimitiveUP` called address 0 in
+  `d3d9.dll` (access violation, slot `+0x38` of the device table, read in cdb).
+- **`pfnDrawPrimitive` was null too** (slot `+0x50`). The runtime used it after
+  `pfnSetStreamSourceUm`.
+- **Triangle fans were refused.** The test draws two-triangle strips; the driver
+  was given fans of one and of three triangles, and the application got
+  `E_FAIL`. I take the fans to be the runtime clipping a quad that reaches half a
+  pixel past the target; that is not shown. Fans are now submitted as lists.
+
+The device table on `main` before this change set neither of those two slots, so
+`DrawPrimitiveUP` would call address 0 there too; `main` itself was not run.
+`pfnSetIndicesUm` and the older `pfnDrawIndexedPrimitive` are **still null**.
+`DrawIndexedPrimitiveUP` was not tried and may crash the same way.
+
+## Check
+
+`tests/test_d3d9_textured_draw.cpp` (`make d3d9-textured-draw-test`) reads the
+whole 64x64 target back after each of 17 cases and compares every pixel: the
+texture alone, the stage operations, X8R8G8B8 alpha, point wrap, mirror and
+clamp, linear magnification, a vertex without a diffuse colour, alpha blending,
+two textured quads with a depth test, a second `UpdateTexture`, a managed
+texture, and a draw with the texture removed. All draws use `DrawPrimitiveUP`.
+Point cases that only copy or select are compared exactly; the products and the
+blend allow 1 per channel and the linear case 2 (largest seen: 1).
+
+`--warp-reference` runs the same cases on adapter 0, to check the expected
+values against another implementation.
+
+Run natively on slot c04 on the miniport of signed trial 2026.11.29.5508 with
+the final user-mode driver swapped into its driver store: 17/17 on our adapter,
+and 17/17 on adapter 0. In the same session `test_d3d9_surface_ops` passed, and
+`osvgpu-api-probe` `d3d9-draw`, `d3d9-indexed`, `d3d9-blend` and `d3d9-depth`
+passed, which draw from vertex buffers.
+
+Offline, `test_umd_d3d9_context` covers which stage states sample or are
+refused, the user-memory stream, the older draw entry and the bounds of a fan,
+all with draws that are clipped away. It has no shader compiler, so it does not
+check the textured packet.
+
+## Not shown
+
+Textures of other sizes than 64x64 and 8x8, non-square or non-power-of-two
+ones, linear minification, perspective correction (every vertex has `rhw` 1),
+drawing from a vertex buffer with a texture, sampling a render target that was
+drawn into, a textured window that is presented, an application other than the
+tests, and speed.

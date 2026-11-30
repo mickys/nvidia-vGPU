@@ -56,6 +56,13 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT,
         .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_MIPMAP,
         .MaxTextureWidth = 8192, .MaxTextureHeight = 8192, .MaxTextureAspectRatio = 8192,
+        .MaxTextureBlendStages = 1, .MaxSimultaneousTextures = 1,
+        .TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 |
+            D3DTEXOPCAPS_SELECTARG2 | D3DTEXOPCAPS_MODULATE,
+        .TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+            D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR,
+        .TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR |
+            D3DPTADDRESSCAPS_CLAMP,
         .ZCmpCaps = 0xff, /* all eight comparisons */
         .SrcBlendCaps = blends,
         .DestBlendCaps = blends,

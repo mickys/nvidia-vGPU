@@ -54,7 +54,7 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
      * buffer, and Present crashes locking it (notes/d3d9-windowed-present.md). */
     .Caps = 0x00000040,
     .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
-    /* Textures hold data that StretchRect can read; nothing samples them yet. */
+    /* StretchRect reads textures, and a draw samples one of them. */
     .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
     /* StretchRect stretches by point sampling, on the CPU. */
     .StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT,
@@ -62,6 +62,15 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
     .MaxTextureWidth = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureHeight = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureAspectRatio = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
+    /* One fixed-function texture stage. */
+    .MaxTextureBlendStages = 1,
+    .MaxSimultaneousTextures = 1,
+    .TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 |
+        D3DTEXOPCAPS_SELECTARG2 | D3DTEXOPCAPS_MODULATE,
+    .TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+        D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR,
+    .TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR |
+        D3DPTADDRESSCAPS_CLAMP,
     /* The depth test of those draws. */
     .ZCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL |
         D3DPCMPCAPS_LESSEQUAL | D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL |

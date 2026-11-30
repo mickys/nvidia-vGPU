@@ -48,6 +48,7 @@ static BOOL zero_next_command, zero_next_list;
 static BOOL alpha_mode;
 /* The depth surface: its own runtime handle and allocation 3. */
 static int runtime_depth;
+static int runtime_texture;
 static unsigned depth_clears, depth_frees;
 static osvgpu_wddm_command last_depth_clear;
 
@@ -188,7 +189,7 @@ static HRESULT APIENTRY make_resident(HANDLE device, D3DDDI_MAKERESIDENT *args)
     ++residencies;
     if (device != &runtime_device || args->hPagingQueue != 7 || args->NumAllocations != 1 ||
         !args->AllocationList || (args->AllocationList[0] != 2 && args->AllocationList[0] != 3 /* depth */ &&
-         args->AllocationList[0] != 9))
+         args->AllocationList[0] != 4 /* texture */ && args->AllocationList[0] != 9))
         return E_UNEXPECTED;
     args->PagingFenceValue = resident_fence;
     return resident_status;
@@ -237,6 +238,10 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
         info->hAllocation = 3;
         return S_OK;
     }
+    if (args->hResource == &runtime_texture && info) {
+        info->hAllocation = 4;
+        return S_OK;
+    }
     if (device != &runtime_device || args->hResource != &runtime_target ||
         args->NumAllocations != 1 || !info || !info->pSystemMem ||
         !info->pPrivateDriverData || info->PrivateDriverDataSize != sizeof(osvgpu_umd_resource_desc))
@@ -264,6 +269,8 @@ static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCA
         ++depth_frees;
         return S_OK;
     }
+    if (args->hResource == &runtime_texture)
+        return S_OK;
     ++deallocations;
     if (device != &runtime_device || args->hResource != &runtime_target || args->NumAllocations ||
         args->HandleList || !backing_committed())
@@ -686,6 +693,140 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     CHECK(check_mip_chain(args->hDevice, funcs) == 0);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
     alpha_mode = FALSE;
+    return 0;
+}
+#endif
+
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* One texture stage: which draws sample, and what is refused. Everything is
+ * clipped away, so nothing is compiled or submitted. The caller has set a
+ * viewport outside the target. */
+static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
+                               HANDLE target, HANDLE plain_decl, HANDLE plain_stream)
+{
+    CHECK(funcs->pfnSetTexture && funcs->pfnSetTextureStageState);
+    const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE texture = {
+        .hResource = &runtime_texture, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+        .Flags = {.Texture = 1, .NotLockable = 1},
+    };
+    CHECK(create_resource(funcs, device, &texture) == S_OK);
+
+    const D3DDDIVERTEXELEMENT elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 20, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL declaration = {.NumVertexElements = 3};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &declaration, elements) == S_OK);
+    BYTE vertices[84] = {0};
+    D3DDDI_SURFACEINFO memory = {
+        .Width = sizeof(vertices), .Height = 1, .pSysMem = vertices,
+        .SysMemPitch = sizeof(vertices),
+    };
+    D3DDDIARG_CREATERESOURCE stream = {
+        .hResource = &memory, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_VERTEXDATA, .pSurfList = &memory, .SurfCount = 1,
+        .Flags = {.VertexBuffer = 1},
+    };
+    CHECK(create_resource(funcs, device, &stream) == S_OK);
+    D3DDDIARG_SETSTREAMSOURCE source = {.hVertexBuffer = stream.hResource, .Stride = 28};
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+
+    const D3DDDIARG_DRAWPRIMITIVE2 draw = {
+        .PrimitiveType = D3DPT_TRIANGLELIST, .PrimitiveCount = 1};
+    CHECK(funcs->pfnSetTexture(device, 0, &runtime_context) == E_INVALIDARG);
+    CHECK(funcs->pfnSetTexture(device, 0, texture.hResource) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* the default stage */
+    const struct {
+        UINT stage;
+        D3DDDITEXTURESTAGESTATETYPE state;
+        DWORD value, restored;
+        HRESULT result;
+    } states[] = {
+        {0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1, D3DTOP_MODULATE, S_OK},
+        {0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG2, D3DTOP_MODULATE, S_OK},
+        {0, D3DDDITSS_COLOROP, D3DTOP_ADD, D3DTOP_MODULATE, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE | D3DTA_COMPLEMENT, D3DTA_TEXTURE,
+         D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLORARG2, D3DTA_TEXTURE, D3DTA_CURRENT, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_COLORARG2, D3DTA_TFACTOR, D3DTA_CURRENT, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_ALPHAOP, D3DTOP_MODULATE, D3DTOP_SELECTARG1, S_OK},
+        {0, D3DDDITSS_ALPHAOP, D3DTOP_DISABLE, D3DTOP_SELECTARG1, S_OK},
+        {0, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR, D3DTEXF_POINT, S_OK},
+        {0, D3DDDITSS_MAGFILTER, D3DTEXF_ANISOTROPIC, D3DTEXF_POINT, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_ADDRESSU, D3DTADDRESS_MIRROR, D3DTADDRESS_WRAP, S_OK},
+        {0, D3DDDITSS_ADDRESSV, D3DTADDRESS_BORDER, D3DTADDRESS_WRAP, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_TEXCOORDINDEX, 1, 0, D3DERR_NOTAVAILABLE},
+        {0, D3DDDITSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2, 0, D3DERR_NOTAVAILABLE},
+        {1, D3DDDITSS_COLOROP, D3DTOP_MODULATE, D3DTOP_DISABLE, D3DERR_NOTAVAILABLE},
+    };
+    for (UINT i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+        D3DDDIARG_TEXTURESTAGESTATE state = {states[i].stage, states[i].state,
+                                             states[i].value};
+        CHECK(funcs->pfnSetTextureStageState(device, &state) == S_OK);
+        if (funcs->pfnDrawPrimitive2(device, &draw) != states[i].result) {
+            fprintf(stderr, "texture stage case %u\n", i);
+            return 1;
+        }
+        state.Value = states[i].restored;
+        CHECK(funcs->pfnSetTextureStageState(device, &state) == S_OK);
+    }
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    /* Sampling the surface that is drawn into is refused. */
+    CHECK(funcs->pfnSetTexture(device, 0, target) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnSetTexture(device, 0, texture.hResource) == S_OK);
+
+    /* Without a texture coordinate only a stage that samples nothing draws. */
+    source = (D3DDDIARG_SETSTREAMSOURCE){.hVertexBuffer = plain_stream, .Stride = 20};
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, plain_decl) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    D3DDDIARG_TEXTURESTAGESTATE disabled = {0, D3DDDITSS_COLOROP, D3DTOP_DISABLE};
+    CHECK(funcs->pfnSetTextureStageState(device, &disabled) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    disabled.Value = D3DTOP_MODULATE;
+    CHECK(funcs->pfnSetTextureStageState(device, &disabled) == S_OK);
+    /* Destroying the bound texture unbinds it. */
+    CHECK(funcs->pfnDestroyResource(device, texture.hResource) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+
+    /* DrawPrimitiveUP's vertices stay in application memory. */
+    CHECK(funcs->pfnSetStreamSourceUm);
+    const D3DDDIARG_SETSTREAMSOURCEUM second = {.Stream = 1, .Stride = 28};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &second, vertices) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnSetStreamSourceUm(device, &second, NULL) == S_OK);
+    const D3DDDIARG_SETSTREAMSOURCEUM user = {.Stride = 28};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &user, vertices) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    const D3DDDIARG_DRAWPRIMITIVE numbered = {.PrimitiveType = D3DPT_TRIANGLELIST,
+        .PrimitiveCount = 1};
+    CHECK(funcs->pfnDrawPrimitive && funcs->pfnDrawPrimitive(device, &numbered, NULL) == S_OK);
+    /* A fan of one triangle names three vertices; of two, a fourth. */
+    D3DDDIARG_DRAWPRIMITIVE2 fan = {.PrimitiveType = D3DPT_TRIANGLEFAN, .PrimitiveCount = 1};
+    source = (D3DDDIARG_SETSTREAMSOURCE){.hVertexBuffer = stream.hResource, .Stride = 28};
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &fan) == S_OK);
+    fan.PrimitiveCount = 2;
+    CHECK(funcs->pfnDrawPrimitive2(device, &fan) == E_INVALIDARG);
+    CHECK(funcs->pfnSetStreamSourceUm(device, &user, vertices) == S_OK);
+    /* In a vertex buffer of three, a first vertex of one runs past the end. */
+    source = (D3DDDIARG_SETSTREAMSOURCE){.hVertexBuffer = stream.hResource, .Stride = 28};
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive(device, &numbered, NULL) == S_OK);
+    const D3DDDIARG_DRAWPRIMITIVE past = {.PrimitiveType = D3DPT_TRIANGLELIST,
+        .VStart = 1, .PrimitiveCount = 1};
+    CHECK(funcs->pfnDrawPrimitive(device, &past, NULL) == E_INVALIDARG);
+    CHECK(funcs->pfnSetStreamSourceUm(device, &user, vertices) == S_OK);
+    CHECK(funcs->pfnSetStreamSourceUm(device, &user, NULL) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_INVALIDARG); /* no stream left */
+
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, stream.hResource) == S_OK);
     return 0;
 }
 #endif
@@ -1207,6 +1348,10 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     const D3DDDIARG_VIEWPORTINFO outside = {.X = 65, .Width = 8, .Height = 8};
     CHECK(funcs->pfnSetViewport(device, &outside) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+    CHECK(check_texture_stage(device, funcs, target.hResource, declaration.ShaderHandle,
+                              stream.hResource) == 0);
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
     /* Blending: what the packet takes, and what is refused. */
     const struct {
         D3DDDIRENDERSTATETYPE state;
@@ -1656,7 +1801,7 @@ int main(void)
     CHECK(!funcs.pfnCreateResource && !funcs.pfnFlush && !funcs.pfnPresent &&
           funcs.pfnFlush1 && funcs.pfnPresent1 && funcs.pfnSetRenderState &&
           funcs.pfnUpdateWInfo && funcs.pfnSetViewport && funcs.pfnSetScissorRect &&
-          funcs.pfnSetDepthStencil && funcs.pfnDrawPrimitive2 && !funcs.pfnDrawPrimitive &&
+          funcs.pfnSetDepthStencil && funcs.pfnDrawPrimitive2 && funcs.pfnDrawPrimitive &&
           funcs.pfnDrawIndexedPrimitive2 &&
           !funcs.pfnDrawIndexedPrimitive && !funcs.pfnAcquireResource &&
           !funcs.pfnReleaseResource);
