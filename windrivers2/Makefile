@@ -27,7 +27,7 @@ DRAW_INTERNAL_HEADERS := include/osvgpu/draw_batch.h src/osvgpu_rgba8_4x_resolve
 
 FORCE:
 
-test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_draw_bgra8_4x $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
+test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_draw_bgra8_4x $(BUILD)/test_capture_program $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
 	$(BUILD)/test_video_layout
 	$(BUILD)/test_mip_layout
 	$(BUILD)/test_texture
@@ -38,6 +38,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	$(BUILD)/test_draw
 	$(BUILD)/test_draw_batch
 	$(BUILD)/test_draw_bgra8_4x
+	$(BUILD)/test_capture_program
 	$(BUILD)/test_wddm_program_callbacks
 	$(BUILD)/test_d3d9_combiner
 	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
@@ -53,6 +54,12 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	python3 tests/run_umd_sweep.py --check-list
 	CC="$(CC)" python3 tests/test_wddm_fence_notification.py
 	CC="$(CC)" python3 tests/test_wddm_debug_snapshot.py
+
+# The screen stream's colour pass, interpreted and compared with the NVENC
+# client's CPU conversion.
+$(BUILD)/test_capture_program: tests/test_capture_program.c src/capture_program.c include/osvgpu/capture_program.h src/um/nvenc/osvgpu_nvenc_blocklinear.c tests/compat/blocklinear.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Itests/compat -o $@ tests/test_capture_program.c src/capture_program.c src/um/nvenc/osvgpu_nvenc_blocklinear.c
 
 $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/kmd/osvgpu_wddm_program.inc src/shader.c include/osvgpu/program_upload.h include/osvgpu/shader.h
 	mkdir -p $(BUILD)

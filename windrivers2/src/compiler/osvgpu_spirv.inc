@@ -1165,7 +1165,7 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         }
         case SpvOpBitwiseAnd:
-            if (!sampled) return OSVGPU_COMPILE_UNSUPPORTED;
+            if (!sampled && !general) return OSVGPU_COMPILE_UNSUPPORTED;
             REQUIRE(n == 5 && in_block && !returned && w[1] && w[1] < bound &&
                 spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]));
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
@@ -1242,14 +1242,14 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             continue;
         }
         case SpvOpShiftRightLogical:
-            /* Integer sampling takes any integer value; the subgroup compute
-             * path keeps its constant shift count. */
+            /* Integer sampling takes any integer value; the subgroup and general
+             * compute paths keep their constant shift count. */
             if (sampled) {
                 REQUIRE(n == 5 && in_block && !returned && w[1] && w[1] < bound &&
                     spv_integer_value(&ids[w[1]]) && VALUE(w[3], w[1]) && VALUE(w[4], w[1]));
             } else {
-                REQUIRE(subgroup && n == 5 && in_block && !returned && IS(w[1], SPV_INT) &&
-                    VALUE(w[3], w[1]) && spv_index(ids, bound, w[4], 32));
+                REQUIRE((subgroup || general) && n == 5 && in_block && !returned &&
+                    IS(w[1], SPV_INT) && VALUE(w[3], w[1]) && spv_index(ids, bound, w[4], 32));
             }
             kind = SPV_VALUE; result = w[2]; type = w[1]; break;
         case SpvOpIAdd:

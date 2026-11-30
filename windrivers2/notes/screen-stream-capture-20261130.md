@@ -2,8 +2,9 @@
 
 The goal is an H.264 stream of the guest's screen in which the CPU copies out
 only the bitstream. This note settles the first two questions from the code at
-`80f2e2d4`. **Nothing here was built or run.** No pass, escape or switch exists
-yet.
+`80f2e2d4`. Of what follows, only the colour pass's program exists, checked
+offline ("The colour pass program" below, card #133). **Nothing has run on a
+GPU**, and no capture channel, escape or switch exists yet.
 
 ## Can the encoder address the primary where it is?
 
@@ -78,6 +79,43 @@ directory under `tmp/runs/G04` holds a `spirv-as`, which is not part of the
 shared toolchain). Nothing offline executes the compiled program either, so its
 output has to be compared with `nvenc_in_tile_bgra` on a guest: write the same
 BGRA input both ways and compare the two NV12 buffers.
+
+## The colour pass program (card #133, first piece)
+
+`src/capture_program.c` assembles two SPIR-V modules
+(`include/osvgpu/capture_program.h`): one writes the luma plane and one the
+chroma plane. An invocation writes one 32-bit word (four luma bytes, or two U,V
+pairs); a workgroup is 4x1x1 invocations. The interface of both is three storage
+buffers: binding 0 the source pixels, binding 1 the picture, binding 2 three
+words of parameters (source pitch in words, NVENC pitch in bytes, the chroma
+plane's first word).
+
+- **Parameters are a storage buffer.** Push constants compile into constant
+  buffer 1, and the general profile admits constant buffer 0 alone (it holds the
+  buffers' addresses). The first build with push constants was refused for that.
+- **The compiler's slot order is the order of first use**, not the binding
+  number: slot 0 is binding 2, slot 1 binding 0, slot 2 binding 1. A launch has
+  to fill constant buffer 0 from `storage[]` of the compile result.
+- **The general profile now also takes `OpShiftRightLogical` by a constant and
+  `OpBitwiseAnd`** (they were admitted only for sampling and subgroup shaders).
+  Without them no byte can be taken out of a pixel.
+- **Sizes:** the width must be a multiple of 16 and the row count even, and the
+  luma dispatch must fit 262144 workgroups. 1280x800 and 1920x1080 fit;
+  1366x768 and 3840x2160 are refused. 4K needs a larger workgroup. With four
+  invocations to a workgroup most of each warp is idle; speed is not measured.
+- **Compiled** by the tree's compiler for SM89: luma 1520 bytes of code, chroma
+  1952, 24 registers each, within the general launch's 2048 bytes. Chroma has 96
+  bytes to spare.
+
+Checks: `test_capture_program` (in `make test`) runs the exact modules in a small
+interpreter, every invocation of the dispatch, and compares the whole picture
+buffer with `nvenc_in_tile_bgra` for eight sizes from 16x2 to 1920x1080 with an
+odd source pitch; it also refuses out-of-bounds accesses and two writes to one
+word. `test_capture_program_compile` (`make capture-program-compile-test`, under
+Wine with the compiler DLL) compiles both through the general profile and checks
+code size and bindings. The interpreter runs the SPIR-V, not the SM89 code the
+compiler makes from it: **the native comparison of the GPU's output with
+`nvenc_in_tile_bgra` is still the first step on a guest.**
 
 ## The client side
 
