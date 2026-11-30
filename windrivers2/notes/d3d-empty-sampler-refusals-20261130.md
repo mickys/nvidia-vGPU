@@ -135,7 +135,7 @@ looked right was not checked.
 The code still refuses these legal states. None occurred in this run, so they
 were not changed:
 
-- a shader resource slot the shader declares with nothing bound;
+- a shader resource slot with nothing bound, **unless the shader declares it a `Texture2D`** (see below);
 - `BORDER` addressing with a colour other than transparent black (the draw packet
   carries no colour).
 
@@ -144,5 +144,11 @@ selector 5 (mirror once, clamp to edge); selector 4 is OpenGL's clamp. `test_d3d
 samples from -2 to 2 with point filtering: on trial 2026.11.29.5318 (`c86d5e09` + this change, c03, one run) the vGPU
 picture matched the formula in all 4096 pixels and had the same hash as WARP. The Direct3D 10 runtime path, linear
 filtering and the SPIR-V sampler path were not run with it. `--dropped-draw` now uses a coloured `BORDER`.
+
+**An empty `Texture2D` slot draws since card #83** (2026-11-30). The user-mode driver binds its own 1x1 `R8G8B8A8`
+texture of zeros when the shader's `dcl_resource` declares the slot a non-array `Texture2D`, so samples and loads
+return zero. `GetDimensions` on such a slot reports 1x1 where Direct3D defines 0 (not run). Empty slots declared as
+anything else (arrays, cubes, 3D, 1D, multisampled, buffers) still drop the draw. Compute dispatches and the Direct3D
+10 runtime path were not run. `test_d3d11_default_sampler --unbound-texture` checks it natively.
 
 Other applications, games and browsers were not traced.

@@ -74,6 +74,17 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
             *active=TRUE;
             osvgpu_umd_srv *v=device->shader_resources[stage][slot];
+            /* An empty slot is legal and reads zero. Only a Texture2D can be
+             * stood in for; other dimensions are still refused below. */
+            osvgpu_umd_srv empty;
+            if(!v && osvgpu_declares_texture_2d(shader,slot)){
+                osvgpu_umd_resource *zero=NULL;
+                const HRESULT made=osvgpu_get_zero_texture(device,&zero);
+                if(FAILED(made))return made;
+                empty=(osvgpu_umd_srv){.device=device,.resource=zero,
+                    .format=DXGI_FORMAT_R8G8B8A8_UNORM,.mip_count=1,.layer_count=1};
+                v=&empty;
+            }
             osvgpu_umd_resource *r=v?v->resource:NULL;
             /* Current TIC encoders have no Texture1D sampling contract. */
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device || r->texture_1d)

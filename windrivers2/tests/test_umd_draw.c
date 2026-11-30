@@ -179,6 +179,76 @@ static HRESULT APIENTRY free_zero(HANDLE handle,CONST D3DDDICB_DEALLOCATE *args)
     zero_evicted++; /* residency ended by destruction */
     zero_freed++;return S_OK;
 }
+static unsigned zero_textures;
+static HRESULT APIENTRY allocate_zero_texture(HANDLE handle,D3DDDICB_ALLOCATE *args)
+{
+    (void)handle;assert(!args->hResource && args->NumAllocations==1);
+    D3DDDI_ALLOCATIONINFO2 *info=args->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *d=info->pPrivateDriverData;
+    assert(d->flags==(OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)));
+    assert(d->format==OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM && d->width==1 && d->height==1);
+    assert(d->allocation_bytes && d->user_address==(UINT64)(ULONG_PTR)info->pSystemMem);
+    for(unsigned i=0;i<d->allocation_bytes;i++)
+        assert(((const unsigned char *)info->pSystemMem)[i]==0);
+    info->hAllocation=106;zero_textures++;return S_OK;
+}
+static HRESULT APIENTRY resident_zero_texture(HANDLE handle,D3DDDI_MAKERESIDENT *args)
+{
+    (void)handle;assert(args->NumAllocations==1 && args->AllocationList[0]==106);
+    return S_OK;
+}
+static HRESULT APIENTRY free_zero_texture(HANDLE handle,CONST D3DDDICB_DEALLOCATE *args)
+{
+    (void)handle;assert(args->NumAllocations==1 && args->HandleList[0]==106);
+    return S_OK;
+}
+
+/* An empty slot the shader declares as Texture2D reads a 1x1 texture of zeros;
+ * any other declaration, or none, still refuses the draw. */
+static void test_empty_texture_slot(void)
+{
+    enum { DCL_GLOBAL_FLAGS = 0x6a, DCL_RESOURCE = 0x58, TEXTURE2D = 3, CUBE = 6 };
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = allocate_zero_texture,
+        .pfnDeallocateCb = free_zero_texture, .pfnMakeResidentCb = resident_zero_texture};
+    static osvgpu_umd_device device;
+    device = (osvgpu_umd_device){.callbacks = &callbacks, .paging_queue_created = TRUE,
+        .paging_queue = 77};
+    osvgpu_umd_shader *ps = calloc(1, sizeof(*ps) + 7 * sizeof(UINT));
+    assert(ps);
+    ps->device = &device; ps->stage = OSVGPU_SHADER_PIXEL; ps->dwords = 7;
+    ps->program.srv_mask[0] = 8;
+    const UINT code[7] = {0x50, 7, DCL_GLOBAL_FLAGS | (1u << 24),
+        DCL_RESOURCE | (CUBE << 11) | (4u << 24), 0x00107000, 3, 0x5555};
+    memcpy(ps->code, code, sizeof(code));
+    device.shaders[0] = ps;
+    osvgpu_umd_resource target = {.device = &device, .allocated = TRUE, .allocation = 1};
+    osvgpu_umd_resource *resources[OSVGPU_DRAW_MAX_ALLOCATIONS] = {&target};
+    static struct osvgpu_draw_textures textures;
+    UINT references = 1;
+    BOOL active = FALSE;
+#define GATHER() (memset(&textures, 0, sizeof(textures)), references = 1, \
+    osvgpu_draw_textures(&device, &textures, resources, &references, &target, 0, &active))
+    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !zero_textures); /* declared a cube */
+    ps->code[3] = DCL_RESOURCE | (TEXTURE2D << 11) | (4u << 24);
+    ps->code[5] = 4;                                        /* t4, not the t3 read */
+    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !zero_textures);
+    ps->code[5] = 3;
+    ps->dwords = 5;                                         /* truncated declaration */
+    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !zero_textures);
+    ps->dwords = 7;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        assert(GATHER() == S_OK && zero_textures == 1 && active && references == 2);
+        assert(textures.allocations[1][3] == 1 && resources[1] == device.zero_texture &&
+            resources[1]->allocation == 106);
+        assert(textures.views[1][3].first == 0 && textures.views[1][3].count == 1);
+    }
+#undef GATHER
+    osvgpu_release_internal_buffer(device.zero_texture);
+    HeapFree(GetProcessHeap(), 0, device.zero_texture);
+    free(ps);
+    puts("UMD empty Texture2D slot reads a zero texture; other declarations are refused");
+}
+
 static unsigned failed_zero_attempts;
 static void *failed_zero_backing;
 static HRESULT APIENTRY fail_zero_allocation(HANDLE handle,D3DDDICB_ALLOCATE *args)
@@ -4670,6 +4740,7 @@ int main(int argc, char **argv)
     /* First: it registers the provider, whose handle later tests replace. */
     test_upload_event();
     test_typeless_depth_buffer();
+    test_empty_texture_slot();
     if (argc == 3 && !strcmp(argv[1], "--d3d11-uav-clear")) {
         HMODULE umd = LoadLibraryExA(argv[2], NULL,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);

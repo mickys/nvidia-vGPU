@@ -4,7 +4,10 @@
 // picture drawn with the slot empty is compared byte for byte with one drawn
 // with that state bound explicitly, and checked against the texels.
 //
-// Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp]]
+// Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp] |
+//                                    --unbound-texture [--warp]]
+// --unbound-texture draws with nothing bound to the sampled Texture2D slot, after
+// a draw with a texture bound: every pixel must read (0, 0, 0, 0).
 // --mirror-once instead samples from -2 to 2 with point filtering and MIRROR_ONCE
 // addressing and checks every pixel: the coordinate is mirrored about zero once,
 // then clamped to the edge. It prints a hash to compare between adapters.
@@ -147,10 +150,11 @@ static void expect(bool condition, const char *what)
 int main(int argc, char **argv)
 {
     const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
+    const bool unbound = argc >= 2 && !std::strcmp(argv[1], "--unbound-texture");
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
-        (mirrored && argc == 3 && !std::strcmp(argv[2], "--warp"));
+        ((mirrored || unbound) && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
-    if (argc != 1 && !warp && !dropped && !(mirrored && argc == 2)) return 2;
+    if (argc != 1 && !warp && !dropped && !((mirrored || unbound) && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     IDXGIFactory *factory = nullptr;
@@ -223,6 +227,23 @@ int main(int argc, char **argv)
     ID3D11SamplerState *point_wrap =
         sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_WRAP);
     ID3D11ShaderResourceView *colors = texture(TEXELS, 1, false);
+
+    if (unbound) {
+        ID3D11SamplerState *linear =
+            sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP);
+        const auto bound = draw(canvas, vertices, colors, linear, EXTENT, -0.5f, 1.5f);
+        const auto empty = draw(canvas, vertices, nullptr, linear, EXTENT, -0.5f, 1.5f);
+        const auto again = draw(canvas, vertices, colors, linear, EXTENT, -0.5f, 1.5f);
+        UINT wrong = 0;
+        for (UINT value : empty) wrong += value != 0;
+        std::printf("unbound picture=%016llx wrong=%u of %u first=%08x\n", hash(empty), wrong,
+            EXTENT * EXTENT, empty[0]);
+        expect(wrong == 0, "an empty texture slot reads zero in every channel");
+        expect(bound != empty && again == bound, "the bound texture draws before and after");
+        expect(device->GetDeviceRemovedReason() == S_OK, "the device is still present");
+        std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
 
     if (mirrored) {
         ID3D11SamplerState *mirror_once =
