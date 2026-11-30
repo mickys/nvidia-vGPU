@@ -2163,6 +2163,144 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     return 0;
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL && D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
+/* The flip chain's back buffer (card #210), with callbacks of its own. */
+static int runtime_flip;
+static unsigned flip_allocations, flip_frees, flip_waited_frees;
+static HRESULT flip_allocate_status;
+static BOOL flip_omit_allocation;
+
+static HRESULT APIENTRY flip_allocate(HANDLE device, D3DDDICB_ALLOCATE *args)
+{
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN7
+    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
+#else
+    D3DDDI_ALLOCATIONINFO *info = args->pAllocationInfo;
+#endif
+    ++flip_allocations;
+    if (device != &runtime_device || args->hResource != &runtime_flip ||
+        args->NumAllocations != 1 || !info || info->pSystemMem || !info->pPrivateDriverData ||
+        info->PrivateDriverDataSize != sizeof(osvgpu_umd_resource_desc))
+        return E_UNEXPECTED;
+    /* What the miniport needs to back it with VidMm's pages, and an opener to
+     * read it: the plain linear description with no address. */
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC ||
+        desc->version != OSVGPU_UMD_RESOURCE_VERSION || desc->size != sizeof(*desc) ||
+        desc->flags || desc->format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        desc->width != 65 || desc->height != 9 || desc->pitch != 512 ||
+        desc->allocation_bytes != 8192 || desc->user_address || desc->gpu_virtual_address ||
+        desc->shared_format)
+        return E_UNEXPECTED;
+    if (FAILED(flip_allocate_status))
+        return flip_allocate_status;
+    args->hKMResource = 1;
+    if (!flip_omit_allocation)
+        info->hAllocation = 2;
+    return S_OK;
+}
+
+static HRESULT APIENTRY flip_deallocate(HANDLE device, const D3DDDICB_DEALLOCATE *args)
+{
+    if (device != &runtime_device || args->hResource != &runtime_flip || args->NumAllocations ||
+        args->HandleList)
+        return E_UNEXPECTED;
+    ++flip_frees;
+    return S_OK;
+}
+
+static HRESULT APIENTRY flip_deallocate2(HANDLE device, const D3DDDICB_DEALLOCATE2 *args)
+{
+    if (device != &runtime_device || args->hResource != &runtime_flip || args->NumAllocations ||
+        args->HandleList || !args->Flags.SynchronousDestroy)
+        return E_UNEXPECTED;
+    ++flip_waited_frees;
+    return S_OK;
+}
+
+static int check_flip_back_buffer(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
+    D3DDDIARG_CREATEDEVICE *args, D3DDDI_DEVICECALLBACKS *callbacks, D3DDDI_DEVICEFUNCS *funcs)
+{
+    const D3DDDI_SURFACEINFO surfaces[2] = {{.Width = 65, .Height = 9},
+                                            {.Width = 32, .Height = 4}};
+    const D3DDDIARG_CLEAR clear = {.Flags = D3DCLEAR_TARGET, .FillColor = 0x341278e4};
+    const D3DDDIARG_CREATERESOURCE2 seen = {
+        .Format = D3DDDIFMT_X8R8G8B8, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .pSurfList = surfaces, .SurfCount = 1, .hResource = &runtime_flip,
+        .Flags = {.RenderTarget = 1, .NotLockable = 1, .SharedResource = 1, .Texture = 1},
+        .Flags2 = {.Value = 0x8},
+    };
+    /* The words card #169 read on a guest. */
+    CHECK(seen.Flags.Value == 0x00010881u);
+    const D3DDDI_DEVICECALLBACKS kept = *callbacks;
+    callbacks->pfnAllocateCb = flip_allocate;
+    callbacks->pfnDeallocateCb = flip_deallocate;
+    callbacks->pfnDeallocate2Cb = flip_deallocate2;
+    render_status = allocate_status = deallocate_status = S_OK;
+    omit_allocation = alpha_mode = FALSE;
+    initial_command_size = sizeof(commands[0]);
+    initial_list_size = 1;
+    omit_command_buffer = omit_allocation_list = zero_next_command = zero_next_list = FALSE;
+    short_replacement = FALSE;
+    buffer_index = 0;
+    args->hDevice = &runtime_device;
+    CHECK(adapter->pfnCreateDevice(adapter_handle, args) == S_OK);
+
+    /* Anything but the seen request stays refused, before an allocation. */
+    for (unsigned i = 0; i < 8; ++i) {
+        D3DDDIARG_CREATERESOURCE2 other = seen;
+        if (i == 0) other.Flags2.Value = 0x4;
+        if (i == 1) other.Flags2.Value = 0xc;
+        if (i == 2) other.Flags2.Value = 0; /* Shared without displayable. */
+        if (i == 3) other.Flags.SharedResource = 0;
+        if (i == 4) other.Flags.Dynamic = 1;
+        if (i == 5) other.SurfCount = 2;
+        if (i == 6) other.MultisampleType = D3DDDIMULTISAMPLE_4_SAMPLES;
+        if (i == 7) other.Format = D3DDDIFMT_R5G6B5;
+        CHECK(funcs->pfnCreateResource2(args->hDevice, &other) == D3DERR_NOTAVAILABLE);
+        CHECK(other.hResource == &runtime_flip && !flip_allocations);
+    }
+
+    /* A failed allocation leaves nothing; one without a handle is given back,
+     * although the driver has no pages for it. */
+    D3DDDIARG_CREATERESOURCE2 buffer = seen;
+    flip_allocate_status = E_OUTOFMEMORY;
+    CHECK(funcs->pfnCreateResource2(args->hDevice, &buffer) == E_OUTOFMEMORY);
+    CHECK(flip_allocations == 1 && !flip_frees && !flip_waited_frees);
+    flip_allocate_status = S_OK;
+    flip_omit_allocation = TRUE;
+    CHECK(funcs->pfnCreateResource2(args->hDevice, &buffer) == E_FAIL);
+    CHECK(flip_allocations == 2 && flip_frees == 1 && !flip_waited_frees);
+    flip_omit_allocation = FALSE;
+
+    /* Never submitted: a plain deallocation, once. */
+    CHECK(funcs->pfnCreateResource2(args->hDevice, &buffer) == S_OK &&
+          buffer.hResource != &runtime_flip);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, buffer.hResource) == S_OK);
+    CHECK(flip_frees == 2 && !flip_waited_frees);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, buffer.hResource) == E_INVALIDARG);
+
+    /* Drawn into: destroyed synchronously. */
+    buffer = seen;
+    CHECK(funcs->pfnCreateResource2(args->hDevice, &buffer) == S_OK);
+    D3DDDIARG_SETRENDERTARGET bind = {.hRenderTarget = buffer.hResource};
+    CHECK(funcs->pfnSetRenderTarget(args->hDevice, &bind) == S_OK);
+    const unsigned before = renders;
+    CHECK(funcs->pfnClear(args->hDevice, &clear, 0, NULL) == S_OK && renders == before + 1);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, buffer.hResource) == S_OK);
+    CHECK(flip_frees == 2 && flip_waited_frees == 1);
+
+    /* Left to DestroyDevice. */
+    buffer = seen;
+    buffer.Format = D3DDDIFMT_A8R8G8B8;
+    CHECK(funcs->pfnCreateResource2(args->hDevice, &buffer) == S_OK);
+    CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
+    CHECK(flip_allocations == 5 && flip_frees == 3 && flip_waited_frees == 1);
+    *callbacks = kept;
+    return 0;
+}
+#endif
+
 /* What happens to the pages of a render target, by whether a submission named it
  * and whether the runtime offers the synchronous destroy. */
 static int check_destroy_after_submission(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
@@ -3581,6 +3719,10 @@ int main(void)
     CHECK(check_destroy_after_submission(&adapter_funcs, adapter.hAdapter, &args, &callbacks,
                                          &funcs) == 0);
 #if OSVGPU_INTERNAL_D3D9_HAL
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
+    CHECK(check_flip_back_buffer(&adapter_funcs, adapter.hAdapter, &args, &callbacks,
+                                 &funcs) == 0);
+#endif
     CHECK(check_video_surface(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_hal_device(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_occlusion(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);

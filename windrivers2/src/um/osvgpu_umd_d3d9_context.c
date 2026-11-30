@@ -49,6 +49,9 @@ typedef struct osvgpu_d3d9_resource {
     BOOL video; /* A lockable video-memory surface: the CPU reaches it by LockCb. */
     BOOL submitted; /* A submission has named the allocation. */
 #if OSVGPU_INTERNAL_D3D9_HAL
+    /* A flip chain's shared back buffer (card #210): it has an allocation and no
+     * pages of the driver's, as the miniport backs it with VidMm's. */
+    BOOL section_backed;
     BOOL opened; /* The runtime's surface: only the destination of a present. */
     BOOL depth_surface; /* D24S8, for SetDepthStencil only. */
     BOOL dynamic; /* A lockable default-pool texture. */
@@ -225,7 +228,11 @@ static void free_resource(osvgpu_d3d9_resource *resource)
  * freed: a leak, not a use after free. On failure the pages are kept. */
 static HRESULT release_backing(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *resource)
 {
-    if (resource->backing == NULL)
+    BOOL owned = resource->backing != NULL;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    owned = owned || resource->section_backed;
+#endif
+    if (!owned)
         return S_OK;
     HRESULT status;
     BOOL finished = !resource->submitted;
@@ -242,9 +249,12 @@ static HRESULT release_backing(osvgpu_d3d9_device *device, osvgpu_d3d9_resource 
         status = device->deallocate(device->runtime_device, &deallocate);
     }
     if (SUCCEEDED(status)) {
-        if (finished)
+        if (finished && resource->backing)
             VirtualFree(resource->backing, 0, MEM_RELEASE);
         resource->backing = NULL;
+#if OSVGPU_INTERNAL_D3D9_HAL
+        resource->section_backed = FALSE;
+#endif
     }
     return status;
 }
@@ -883,7 +893,9 @@ static BOOL allocate_shadow(osvgpu_d3d9_resource *resource)
 }
 #endif
 
-static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATERESOURCE *args)
+/* shared: the flip chain's back buffer, the one shared surface accepted. */
+static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATERESOURCE *args,
+                                    BOOL shared)
 {
     const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
     const D3DDDI_SURFACEINFO *surface = args->pSurfList;
@@ -900,6 +912,8 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
         flags.Texture = 0;
         flags.NotLockable = 1;
     }
+    if (shared)
+        flags.SharedResource = 0;
 #endif
     BOOL plain = FALSE, depth = FALSE;
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -957,16 +971,22 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     osvgpu_d3d9_resource *resource = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*resource));
     if (!resource)
         return E_OUTOFMEMORY;
-    resource->backing = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!resource->backing) {
-        HeapFree(GetProcessHeap(), 0, resource);
-        return E_OUTOFMEMORY;
+    /* A shared surface is opened by other processes, which cannot reach this
+     * one's pages: no system memory and no address in the description, as the
+     * D3D10/11 driver passes for its shared surfaces. */
+    if (!shared) {
+        resource->backing = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!resource->backing) {
+            HeapFree(GetProcessHeap(), 0, resource);
+            return E_OUTOFMEMORY;
+        }
     }
     if (levels > 1) {
         resource->mips = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                    (levels - 1) * sizeof(*resource));
         if (!resource->mips) {
-            VirtualFree(resource->backing, 0, MEM_RELEASE);
+            if (resource->backing)
+                VirtualFree(resource->backing, 0, MEM_RELEASE);
             free_resource(resource);
             return E_OUTOFMEMORY;
         }
@@ -1006,10 +1026,15 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     info.PrivateDriverDataSize = sizeof(desc);
     HRESULT status = device->allocate(device->runtime_device, &allocate);
     if (FAILED(status)) {
-        VirtualFree(resource->backing, 0, MEM_RELEASE);
+        if (resource->backing)
+            VirtualFree(resource->backing, 0, MEM_RELEASE);
         free_resource(resource);
         return status;
     }
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* From here a rollback has an allocation to release, with or without pages. */
+    resource->section_backed = shared;
+#endif
     if (!info.hAllocation) {
         /*
          * Roll back while the runtime resource token is valid. If rollback
@@ -1080,7 +1105,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     return S_OK;
 }
 
-static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE *args)
+static HRESULT create_resource_as(HANDLE handle, D3DDDIARG_CREATERESOURCE *args, BOOL shared)
 {
     osvgpu_d3d9_device *device = handle;
     const D3DDDI_RESOURCEFLAGS supported = {
@@ -1097,15 +1122,15 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
         return D3DERR_NOTAVAILABLE;
 
     if (args->Flags.RenderTarget)
-        return create_render_target(device, args);
+        return create_render_target(device, args, shared);
 #if OSVGPU_D3D9_RESIDENCY
     if (args->Flags.ZBuffer)
-        return create_render_target(device, args);
+        return create_render_target(device, args, FALSE);
 #endif
 #if OSVGPU_INTERNAL_D3D9_HAL
     if (plain_surface_flags(args->Flags) && (args->Pool == D3DDDIPOOL_VIDEOMEMORY ||
                                              args->Pool == D3DDDIPOOL_LOCALVIDMEM))
-        return create_render_target(device, args);
+        return create_render_target(device, args, FALSE);
 #endif
     D3DDDI_RESOURCEFLAGS requested = args->Flags;
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -1194,7 +1219,31 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
     return S_OK;
 }
 
+#if !OSVGPU_INTERNAL_D3D9_HAL
+static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE *args)
+{
+    return create_resource_as(handle, args, FALSE);
+}
+#endif
+
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* D3DDDI_RESOURCEFLAGS2.IsDisplayable, by value: the headers name the bit only
+ * from the WDDM 2.0 interface on. */
+#define OSVGPU_D3D9_FLAGS2_DISPLAYABLE 0x8u
+
+/* The flip-model back buffer as d3d9.dll was seen to ask for it (card #169): a
+ * displayable, shared render target that is also a texture, one surface. Any
+ * other request with a second flag word stays refused. */
+static BOOL flip_buffer_request(const D3DDDIARG_CREATERESOURCE2 *args)
+{
+    const D3DDDI_RESOURCEFLAGS seen = {
+        .RenderTarget = 1, .NotLockable = 1, .SharedResource = 1, .Texture = 1};
+    return args->Flags2.Value == OSVGPU_D3D9_FLAGS2_DISPLAYABLE &&
+        args->Flags.Value == seen.Value && args->SurfCount == 1;
+}
+#endif
+
 static HRESULT APIENTRY create_resource2(HANDLE device, D3DDDIARG_CREATERESOURCE2 *args)
 {
     if (args == NULL)
@@ -1202,9 +1251,18 @@ static HRESULT APIENTRY create_resource2(HANDLE device, D3DDDIARG_CREATERESOURCE
     /* Before the refusals, so that a trace shows every call. */
     OSVGPU_D3D9_TRACE("D3D9CreateResource2 entry format flags flags2 surfaces",
         args->Format, args->Flags.Value, args->Flags2.Value, args->SurfCount);
+    /* Labels are cut at 32 characters. */
+    OSVGPU_D3D9_TRACE("D3D9CR2 w h pool ms rotation",
+        args->pSurfList && args->SurfCount ? args->pSurfList->Width : 0,
+        args->pSurfList && args->SurfCount ? args->pSurfList->Height : 0,
+        args->Pool, args->MultisampleType, args->Rotation);
     if (args->Flags.CaptureBuffer)
         return E_INVALIDARG;
-    if (args->Flags2.Value)
+    BOOL shared = FALSE;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    shared = flip_buffer_request(args);
+#endif
+    if (args->Flags2.Value && !shared)
         return D3DERR_NOTAVAILABLE;
     D3DDDIARG_CREATERESOURCE legacy = {
         .Format = args->Format, .Pool = args->Pool,
@@ -1214,7 +1272,7 @@ static HRESULT APIENTRY create_resource2(HANDLE device, D3DDDIARG_CREATERESOURCE
         .RefreshRate = args->RefreshRate, .hResource = args->hResource,
         .Flags = args->Flags, .Rotation = args->Rotation,
     };
-    HRESULT status = create_resource(device, &legacy);
+    HRESULT status = create_resource_as(device, &legacy, shared);
     OSVGPU_D3D9_TRACE("D3D9CreateResource2 format pool flags surfaces",
         args->Format, args->Pool, args->Flags.Value, args->SurfCount);
     if (args->pSurfList && args->SurfCount)

@@ -293,3 +293,44 @@ end showed Code 0 and no minidump, `MEMORY.DMP`, bugcheck 1001, display 4101 or
 application fault. The host's kernel journal for the whole session (18:47:23 to
 18:52:11, 50 kernel lines) had no `NVRM: Xid` line; the same search over 16:25
 to 16:26 finds that day's Xid 31.
+
+## FLIPEX: the back buffer is accepted, the present is refused (card #210, first piece, 2026-11-30)
+
+**Change.** Behind `OSVGPU_INTERNAL_D3D9_HAL`, `create_resource2` accepts the one request card #169 saw: `Flags2`
+exactly `IsDisplayable` (`0x8`), `Flags` `0x00010881`, one surface. `create_render_target` makes it a shared surface:
+no system memory, `user_address` 0 and the plain linear BGRA8 description as the allocation's private data, which
+the miniport backs with VidMm's section pages; the D3D10/11 driver passes the same for its shared surfaces.
+`release_backing` gives such an allocation back although the driver has no pages for it. Any other request with a
+second flag word stays refused. **Not behind that switch:** a second entry trace line, `D3D9CR2 w h pool ms rotation`,
+logs what #169's did not. Like the first, it is gated by `OSVGPU_DDI_TRACE` only (off by default).
+
+**Offline.** `test_umd_d3d9_context` (`check_flip_back_buffer`): eight other requests refused before an allocation, a
+failed allocation, an allocation without a handle (the rollback gives it back), a plain destroy, a synchronous destroy
+after a clear, and `DestroyDevice` with the buffer alive. It fails when the rollback forgets that there are no pages,
+and when any `Flags` are accepted.
+
+**Guest.** Signed trial 2026.11.30.6126 (`main` at `1d51f0bf` with this change, `OSVGPU_INTERNAL_D3D9_HAL=1`,
+`OSVGPU_DDI_TRACE=1`), slot c01, round r0009, one traced cold boot: `test_d3d9_window_ops ex`, then `flipex`.
+
+- `ex` (control): `PASS ex failures=0`.
+- `flipex`: **`CreateDeviceEx` now returns `S_OK`** (it returned `0x8876086a`). The runtime made three back-buffer
+  calls with the words above, `X8R8G8B8`, 320x240, pool 3 (local video memory), no multisampling, rotation 1
+  (identity), and each succeeded; after `ResetEx`, three more.
+- **Then every `PresentEx` returned `0x8876086a`** (6 of 6), and the window never showed the colour: `FAIL flipex
+  failures=8` (the 6 calls and 2 picture checks). The driver's `Present1` had one source and `Flags` `0x1` (`Blt`),
+  interval 0, and the process's trace (103 lines) shows **no successful open**: none of its lines names an open.
+  `open_resource` writes `D3D9OpenResource` only after it accepts an open, and its refusals return without a line, so
+  **a call that it refused is not ruled out.** Without a successful open no destination is an opened one. So, by the
+  code, `present_copy` answers `D3DERR_NOTAVAILABLE` to such a call only with a null source array, **no destination**
+  or a non-zero subresource index (a destination it does not accept would be `E_INVALIDARG`). **Which of these was not
+  traced.** That is the next missing requirement (card #241, which also has to trace entry to `open_resource`, before
+  any refusal).
+- **Whether DWM can open a buffer made this way is still unknown:** nothing was presented, and `dwm.exe`'s trace shows
+  no successful open of another driver's 320x240 surface (its two 320x240 opens are standard surfaces) and no
+  rejected-open line.
+- `ResetEx` returned `S_OK` and the device was released with no references left. No other process's trace has a
+  flip-buffer request.
+
+Code 0 before and after, no minidump, bugcheck 1001, application error or display or TDR event. `journalctl -k` on
+the host (27 kernel lines, watched during the run) had no `NVRM: Xid`. No memory pressure. No taskbar is visible in
+the screenshots after logon, including the one taken after `ex`, before `flipex` ran; that was not investigated.
