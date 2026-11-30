@@ -154,8 +154,9 @@ the miniport to convert into it, and sets `extInput`.
 `osvgpu_nvenc_backend.c`. Its `shadows_download` read back every buffer that has
 a CPU copy, on each look while it waited, including the encoder's own unused input
 buffers. Since card #181's first piece it reads only the semaphore while waiting
-(below). It still reads every other buffer with a CPU copy once the semaphore
-changes, not only the status and the bitstream.
+(below), and since card #220's first piece the test client has it read only the
+status and the bitstream once the semaphore changes (further below). Without that
+list it still reads every other buffer with a CPU copy.
 
 ### The wait reads the semaphore alone (card #181, first piece, 2026-11-30)
 
@@ -165,9 +166,9 @@ then is the caller shown the value seen first, so whatever it reads after the se
 that lands during those reads is found by the next poll. Without a named semaphore (or with one over 64 KiB) every
 poll reads everything, as before.
 
-The comment that the semaphore is the newest buffer does not hold for every configuration: in the reference's
-`enc.c`, the two-pass and AV1 buffers are allocated after it, so reading newest first could read those before the
-semaphore. With a named semaphore this no longer matters.
+Reading newest first does not read the semaphore first in every configuration: in the reference's `enc.c`, the
+two-pass and AV1 buffers are allocated after it. With a named semaphore this does not matter. The comment in
+`shadows_download` that said the semaphore is allocated last is corrected (card #220).
 
 **Offline:** `make nvenc-backend-wait-test` (not in `make test`: it needs the reference encoder's headers; run under
 Wine) runs the real backend against a fake miniport and engine. It fails when the backend reads everything on every
@@ -181,10 +182,57 @@ buffer with a CPU copy is 4.45 and 7.64 MB. So the run read little more than one
 old backend did one at every poll (by its code; it was not run for comparison, and no speed claim is made). No
 minidump, bugcheck, display 4101 or application fault, and no host Xid. An earlier session failed before reaching
 the encoder: on its one boot the device was at Code 43 with the release driver ("adapter not found"). Its start
-traces were not read, and the cause is unknown; the same first boot after a reset gave Code 0 in the run above.
+traces were not read, and the cause is unknown; the same kind of boot, after a different reset, gave Code 0 in the run
+above (#221).
 
 Not covered: AV1, HEVC, two-pass and more than one frame in flight natively; `Enc.extInput` and everything of the
 miniport's capture channel and escape, which still do not exist.
+
+### Only the status and the bitstream are read back (card #220, first piece, 2026-11-30)
+
+`osvgpu_nvenc_read_results` names the buffers that are read once the named semaphore changes, in order, each either
+whole or from its start to a length that is asked for after the entries before it have been read. `osvgpu-nvenc-test`
+names each frame slot's status buffer and then its bitstream buffer, up to `bitstream_start_pos +
+total_bit_count / 8` from that status. With the list in place the caller must read nothing else the engine writes, and
+nothing past the length asked for: those CPU copies are stale. It must also not write a buffer the engine writes unless
+that buffer is named whole, because writes go up in 64 KiB pieces of the CPU copy. The list is empty after `rm_open`.
+Everything is read, as before, when the list is empty, has more than 16 entries or names a buffer without a CPU copy.
+`-a` makes the test client name no list.
+
+The list is right for the H.264 path of this test client only. By the reference's `enc.c`, the CPU there reads the
+status and that many bitstream bytes after `enc_wait`; it writes the input and the picture setup, which the engine does
+not write, and clears the status before each frame, which is named whole. HEVC with AQ also writes `rcdata`, and AV1
+reads tile statistics from the status and tiles from the bitstream, so neither is covered by this list.
+
+**Offline:** `make nvenc-backend-wait-test` now also checks which buffers are read, in what order and how far; a length
+past the end of the buffer and a length of zero; that the list is copied; and the fallbacks. Seven changes to the
+backend each make it fail: ignoring the list, not limiting the length to the buffer, skipping an unknown entry instead
+of reading everything, asking every length before the first read, accepting 17 entries, reading the semaphore again
+when it is listed, and keeping the caller's pointer instead of a copy.
+
+**Native, one session:** c02, base b0004 with its release driver 2026.11.30.6000 (no trial: only the client changed),
+reset and then started; the first start's domain went off during boot and the second start reached Code 0. As the
+signed-in user, at each size in this order: the old client (a clean copy of `65c89e37`), the new client, and the new
+client with `-a`; 60 frames each, `-v`, H.264, QP 28, one run each. All six exited 0 with `NVENC=PASS` and
+`DECODE=PASS` for 60 of 60 frames, worst luma PSNR 46.33 dB at 1280x800 and 46.32 dB at 1920x1080. At each size the
+three streams are the same file by SHA-256 (1,228,930 bytes at 1280x800, 2,454,450 at 1920x1080). The client's frames
+are a generated pattern, not the desktop.
+
+| | bytes read, 60 frames, 1280x800 | 1920x1080 | mean ms a frame, 1280x800 | 1920x1080 |
+|---|---|---|---|---|
+| old client | 276,664,320 | 476,434,432 | 6.79 | 15.21 |
+| new client | 15,200,356 | 22,934,419 | 4.22 | 6.46 |
+| new client, `-a` | 278,564,864 | 476,725,248 | 7.11 | 13.02 |
+
+Bytes written did not change (67,551,232 and 130,990,080). The times are the reference's own `fr.ms`, from just before
+its submit to the end of its wait, so they include the backend's upload and read-back. They are single runs in one
+fixed order: `-a` and the old client read about the same amount and differed by up to 2.2 ms, and no speed figure
+should be taken from them. A 64 KiB status a frame and the stream make up about 5.2 MB and 6.4 MB of the new client's
+reads. Reads were not counted by buffer; by the code, the rest is the 4 KiB semaphore, read on each poll. Afterwards: Code 0, no minidump, `MEMORY.DMP`, bugcheck, display 4101 or application fault, a clean shutdown, and
+no `NVRM: Xid` in the host journal for the window.
+
+Not covered: AV1, HEVC, two-pass and more than one frame in flight natively; desktop pictures; `Enc.extInput` and the
+miniport's capture channel and escape, which still do not exist. The raw input still goes from the CPU to the engine.
 
 ## Access
 

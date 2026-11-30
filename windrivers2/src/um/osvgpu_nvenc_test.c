@@ -1,11 +1,14 @@
 /* Encode H.264 frames of a moving synthetic NV12 picture on the vGPU's
  * NVENC engine through the OSVGPU miniport, using the mickys/nvenc encoder
  * sources on the Windows backend.
- *   osvgpu-nvenc-test [-v] W H QP FRAMES out.h264
+ *   osvgpu-nvenc-test [-v] [-a] W H QP FRAMES out.h264
+ * -a reads every buffer back after each frame, instead of its status and
+ * bitstream alone (card #220).
  * Writes an Annex B stream: SPS + PPS, then the slice NALs of each frame,
  * then decodes it with the Windows H.264 decoder and reports the luma PSNR
  * of every frame against its source. */
 #include "enc.h"
+#include "nvenc_drv.h"
 #include "nvenc/osvgpu_nvenc_backend.h"
 #include "osvgpu/video_layout.h"
 #include "nvenc/osvgpu_h264_verify.h"
@@ -28,13 +31,22 @@ static void pattern(uint8_t *y, uint8_t *uv, int W, int H, int t)
         }
 }
 
+/* How far into a frame's bitstream buffer enc_wait reads: to the end of what
+ * its H.264 status names. `context` is that frame's status buffer. */
+static uint64_t bitstream_bytes(void *context)
+{
+    const nvenc_pic_stat_s *status = ((const RmMem *)context)->cpu;
+    return (uint64_t)status->bitstream_start_pos + status->total_bit_count / 8;
+}
+
 int main(int argc, char **argv)
 {
     int ai = 1;
-    bool verbose = false;
-    if (argc > 1 && !strcmp(argv[1], "-v")) { verbose = true; ai++; }
+    bool verbose = false, everything = false;
+    if (argc > ai && !strcmp(argv[ai], "-v")) { verbose = true; ai++; }
+    if (argc > ai && !strcmp(argv[ai], "-a")) { everything = true; ai++; }
     if (argc - ai < 5) {
-        fprintf(stderr, "usage: osvgpu-nvenc-test [-v] W H QP FRAMES out.h264\n");
+        fprintf(stderr, "usage: osvgpu-nvenc-test [-v] [-a] W H QP FRAMES out.h264\n");
         return 2;
     }
     const int W = atoi(argv[ai]), H = atoi(argv[ai + 1]), QP = atoi(argv[ai + 2]);
@@ -67,8 +79,20 @@ int main(int argc, char **argv)
         printf("NVENC=FAIL enc_open\n");
         return 1;
     }
-    /* enc_wait looks at the semaphore and nothing else until it is released. */
+    /* enc_wait looks at the semaphore and nothing else until it is released,
+     * and after it at the frame's status and the bytes of its bitstream the
+     * status names. With -a every buffer is read back then, as before. */
     osvgpu_nvenc_wait_on(&e.sem);
+    if (!everything) {
+        osvgpu_nvenc_result results[2 * ENC_MAX_DEPTH];
+        unsigned named = 0;
+        for (int d = 0; d < e.cfg.depth; d++) {
+            results[named++] = (osvgpu_nvenc_result){ .buffer = &e.status[d] };
+            results[named++] = (osvgpu_nvenc_result){ .buffer = &e.bs[d],
+                .bytes = bitstream_bytes, .context = &e.status[d] };
+        }
+        osvgpu_nvenc_read_results(results, named);
+    }
     f = fopen(argv[ai + 4], "wb");
     if (f == NULL) {
         free(surface);
