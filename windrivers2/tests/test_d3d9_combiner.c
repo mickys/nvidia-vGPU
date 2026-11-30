@@ -23,7 +23,7 @@ typedef struct vec4 {
 } vec4;
 
 struct inputs {
-    vec4 diffuse, coord, factor, texel;
+    vec4 diffuse, coord, factor, texel, specular;
 };
 
 static unsigned failures;
@@ -53,12 +53,13 @@ static vec4 read_operand(const uint32_t **at, const vec4 *temps, const vec4 *inp
 
 static vec4 run_shader(const uint32_t *code, unsigned dwords, const struct inputs *in)
 {
-    vec4 temps[8], input[5], output = {{-1, -1, -1, -1}};
+    vec4 temps[8], input[6], output = {{-1, -1, -1, -1}};
     memset(temps, 0x7f, sizeof(temps)); /* a read before a write shows up */
     memset(input, 0, sizeof(input));
     input[1] = in->diffuse;
     input[2] = in->coord;
     input[3] = in->factor;
+    input[4] = in->specular;
     if (dwords < 2 || code[1] != dwords || code[0] != 0x40u) {
         printf("bad header\n");
         exit(1);
@@ -201,6 +202,53 @@ static vec4 expected(const osvgpu_d3d9_combiner *key, const struct inputs *in, i
     return out;
 }
 
+/* ---- the inputs ---- */
+
+/* The diffuse colour, the coordinate and the specular colour are interpolated;
+ * the texture factor and the alpha test's values are flat. The alpha test reads
+ * the last declared input. */
+static void check_inputs(const osvgpu_d3d9_combiner *key)
+{
+    uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
+    unsigned test_dwords;
+    const uint32_t *test = osvgpu_d3d9_combiner_alpha_test(key, &test_dwords);
+    for (unsigned tested = 0; tested < 2; ++tested) {
+        const unsigned dwords = osvgpu_d3d9_combiner_ps(key, 0,
+            tested ? test : NULL, tested ? test_dwords : 0, code);
+        unsigned declared = 0;
+        for (unsigned at = 2; at < dwords; at += (code[at] >> 24) & 0x7fu) {
+            if ((code[at] & 0x7ffu) != 0x62u) continue;
+            const unsigned reg = code[at + 2], mode = (code[at] >> 11) & 0xfu;
+            const unsigned linear = reg < 3u || (reg == 4u && key->specular);
+            if (reg != ++declared || mode != (linear ? 2u : 1u)) {
+                printf("input %u declared %u with mode %u (specular %u)\n", reg,
+                       declared, mode, key->specular);
+                ++failures;
+            }
+        }
+        const unsigned want = 3u + key->specular + tested;
+        if (declared != want) {
+            printf("%u inputs declared, want %u\n", declared, want);
+            ++failures;
+        }
+    }
+    unsigned reads = 0;
+    for (unsigned i = 0; i + 1 < test_dwords; ++i) {
+        /* An input as source, one component selected. */
+        if ((test[i] & 0xffffffcfu) != 0x0010100au) continue;
+        ++reads;
+        if (test[i + 1] != 4u + key->specular) {
+            printf("the alpha test reads v%u (specular %u)\n", test[i + 1],
+                   key->specular);
+            ++failures;
+        }
+    }
+    if (reads < 4) {
+        printf("the alpha test's inputs were not found\n");
+        ++failures;
+    }
+}
+
 /* ---- the walk ---- */
 
 static float random_unit(void)
@@ -225,9 +273,11 @@ static void compile_shader(UINT stage, const uint32_t *code, unsigned dwords,
                            UINT inputs, UINT outputs, UINT samplers)
 {
     static const struct osvgpu_compiler_signature
-        attributes[] = {{0, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
-        vs_out[] = {{1, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
-        ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        attributes[] = {{0, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf},
+                        {0, 5, 0xf}},
+        vs_out[] = {{1, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf},
+                    {0, 5, 0xf}},
+        ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}, {0, 5, 0xf}},
         ps_out[] = {{0, 0, 0xf}};
     const int vertex = stage == OSVGPU_SHADER_VERTEX;
     const struct osvgpu_compile_request request = {
@@ -261,7 +311,7 @@ static void compile_shader(UINT stage, const uint32_t *code, unsigned dwords,
 
 static unsigned checked;
 
-static void check(const osvgpu_d3d9_combiner *key)
+static void check_one(const osvgpu_d3d9_combiner *key)
 {
     for (int alpha_one = 0; alpha_one < 2; ++alpha_one) {
         uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS + 1];
@@ -275,16 +325,20 @@ static void check(const osvgpu_d3d9_combiner *key)
         }
         for (unsigned round = 0; round < 8; ++round) {
             const struct inputs in = {random_color(), random_color(), random_color(),
-                                      random_color()};
+                                      random_color(), random_color()};
             const vec4 got = run_shader(code, dwords, &in);
-            const vec4 want = expected(key, &in, alpha_one);
+            vec4 want = expected(key, &in, alpha_one);
+            /* The specular colour is added to the stage's clamped colour. */
+            for (unsigned i = 0; key->specular && i < 3; ++i)
+                want.c[i] = fminf(want.c[i] + in.specular.c[i], 1.0f);
             for (unsigned i = 0; i < 4; ++i)
                 if (!(fabsf(got.c[i] - want.c[i]) < 1.0f / 1024)) {
                     printf("op %u/%u args %02x %02x %02x / %02x %02x %02x one %d "
-                           "channel %u got %f want %f\n", key->color_op, key->alpha_op,
-                           key->color_arg[0], key->color_arg[1], key->color_arg[2],
-                           key->alpha_arg[0], key->alpha_arg[1], key->alpha_arg[2],
-                           alpha_one, i, got.c[i], want.c[i]);
+                           "specular %u channel %u got %f want %f\n", key->color_op,
+                           key->alpha_op, key->color_arg[0], key->color_arg[1],
+                           key->color_arg[2], key->alpha_arg[0], key->alpha_arg[1],
+                           key->alpha_arg[2], alpha_one, key->specular, i, got.c[i],
+                           want.c[i]);
                     ++failures;
                     return;
                 }
@@ -292,17 +346,31 @@ static void check(const osvgpu_d3d9_combiner *key)
         ++checked;
 #ifdef _WIN32
         if (compile) {
-            static const uint32_t test[] = {OSVGPU_D3D9_ALPHA_TEST(4u)};
+            unsigned test_dwords;
+            const uint32_t *test = osvgpu_d3d9_combiner_alpha_test(key, &test_dwords);
             const UINT samplers = osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_TEXTURE);
-            compile_shader(OSVGPU_SHADER_PIXEL, code, dwords, 3, 1, samplers);
+            compile_shader(OSVGPU_SHADER_PIXEL, code, dwords, 3u + key->specular, 1,
+                           samplers);
             /* And as the driver builds it for a draw with the alpha test. */
             const unsigned tested = osvgpu_d3d9_combiner_ps(key, alpha_one, test,
-                sizeof(test) / sizeof(test[0]), code);
-            compile_shader(OSVGPU_SHADER_PIXEL, code, tested, 4, 1, samplers);
+                test_dwords, code);
+            compile_shader(OSVGPU_SHADER_PIXEL, code, tested, 4u + key->specular, 1,
+                           samplers);
         }
 #endif
         if (!osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_TEXTURE)) break;
     }
+}
+
+/* Every shader of the walk, without and with the specular colour. */
+static void check(const osvgpu_d3d9_combiner *key)
+{
+    check_one(key);
+    check_inputs(key);
+    osvgpu_d3d9_combiner added = *key;
+    added.specular = 1;
+    check_one(&added);
+    check_inputs(&added);
 }
 
 #define EXPECT(condition) do { if (!(condition)) { \
@@ -350,6 +418,94 @@ static void check_make(void)
     EXPECT(!osvgpu_d3d9_combiner_reads(&key, 2));
 }
 
+/* ---- the key of a draw that adds the specular colour ---- */
+
+static unsigned specular_choices;
+
+/* The shader of the key made for these states, against one pixel: the product
+ * of what taken names (bit 0 the diffuse, bit 1 the texel), colour and alpha
+ * each, with the specular colour added to the colour. */
+static void check_choice(int sampled, uint32_t color_op, const uint32_t color[3],
+    uint32_t alpha_op, const uint32_t alpha[3], unsigned color_taken,
+    unsigned alpha_taken)
+{
+    osvgpu_d3d9_combiner key;
+    memset(&key, 0x5a, sizeof(key)); /* a stage off the combiner path has none */
+    osvgpu_d3d9_specular_combiner(0, sampled, color_op, color, alpha_op, alpha, &key);
+    uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
+    const unsigned dwords = osvgpu_d3d9_combiner_ps(&key, 0, NULL, 0, code);
+    EXPECT(osvgpu_d3d9_combiner_reads(&key, OSVGPU_D3D9_TA_TEXTURE) == sampled);
+    for (unsigned round = 0; round < 8; ++round) {
+        const struct inputs in = {random_color(), random_color(), random_color(),
+                                  random_color(), random_color()};
+        const vec4 got = run_shader(code, dwords, &in);
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned taken = i < 3 ? color_taken : alpha_taken;
+            float want = ((taken & 1u) ? in.diffuse.c[i] : 1.0f) *
+                         ((taken & 2u) ? in.texel.c[i] : 1.0f);
+            if (i < 3) want = fminf(want + in.specular.c[i], 1.0f);
+            if (!(fabsf(got.c[i] - want) < 1.0f / 1024)) {
+                printf("specular on %u(%u %u)/%u(%u %u) sampled %d channel %u got %f "
+                       "want %f\n", color_op, color[1], color[2], alpha_op, alpha[1],
+                       alpha[2], sampled, i, got.c[i], want);
+                ++failures;
+                return;
+            }
+        }
+    }
+    ++specular_choices;
+}
+
+static void check_specular_choice(void)
+{
+    /* D3DTA_DIFFUSE, CURRENT and TEXTURE, and what each takes. */
+    static const unsigned takes[3] = {1, 1, 2};
+    struct product {
+        uint32_t op, arg[3];
+        unsigned taken;
+    } products[32];
+    unsigned count = 0;
+    for (uint32_t a = 0; a < 3; ++a) {
+        /* The argument that is not read holds another source. */
+        products[count++] = (struct product){2, {0, a, (a + 1) % 3}, takes[a]};
+        products[count++] = (struct product){3, {0, (a + 1) % 3, a}, takes[a]};
+        for (uint32_t b = 0; b < 3; ++b)
+            if (takes[a] != takes[b]) /* a square is not a product */
+                products[count++] = (struct product){4, {0, a, b},
+                                                     takes[a] | takes[b]};
+    }
+    for (unsigned c = 0; c < count; ++c) {
+        const struct product *color = &products[c];
+        /* With the alpha operation disabled the diffuse alpha stays. */
+        check_choice((color->taken & 2u) != 0, color->op, color->arg, 1,
+                     color->arg, color->taken, 1);
+        for (unsigned a = 0; a < count; ++a) {
+            const struct product *alpha = &products[a];
+            check_choice(((color->taken | alpha->taken) & 2u) != 0, color->op,
+                         color->arg, alpha->op, alpha->arg, color->taken,
+                         alpha->taken);
+        }
+    }
+    /* What samples nothing here though its states ask for more: a disabled
+     * stage, a product of a texture that is not bound, a covered combiner that
+     * reads one and a stage that is not covered. The diffuse colour is under
+     * the specular one. */
+    static const uint32_t texture[3] = {0, 2, 0}, factor[3] = {0, 3, 3},
+        specular[3] = {0, 4, 4};
+    check_choice(0, 1, texture, 1, texture, 1, 1);
+    check_choice(0, 1, factor, 4, factor, 1, 1);
+    check_choice(0, 4, texture, 4, texture, 1, 1);
+    check_choice(0, 7, texture, 2, factor, 1, 1);
+    check_choice(0, 2, specular, 2, specular, 1, 1);
+    /* A stage on the combiner path keeps its key, whatever the states say. */
+    osvgpu_d3d9_combiner made, key;
+    EXPECT(osvgpu_d3d9_combiner_make(7, factor, 1, factor, &made));
+    key = made;
+    osvgpu_d3d9_specular_combiner(1, 0, 4, texture, 4, texture, &key);
+    made.specular = 1;
+    EXPECT(!memcmp(&key, &made, sizeof(key)));
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -364,7 +520,7 @@ int main(int argc, char **argv)
         if (!a || !b) return 2;
         memcpy(&compile, &a, sizeof(compile));
         memcpy(&free_program, &b, sizeof(free_program));
-        for (UINT attributes = 4; attributes <= 5; ++attributes) {
+        for (UINT attributes = 4; attributes <= 6; ++attributes) {
             uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
             const unsigned dwords = osvgpu_d3d9_passthrough_vs(attributes, code);
             compile_shader(OSVGPU_SHADER_VERTEX, code, dwords, attributes, attributes, 0);
@@ -409,7 +565,9 @@ int main(int argc, char **argv)
             }
         }
     }
-    printf("test_d3d9_combiner: %u shaders run", checked);
+    check_specular_choice();
+    printf("test_d3d9_combiner: %u shaders run, %u specular choices", checked,
+           specular_choices);
 #ifdef _WIN32
     if (compile)
         printf(", %u compiled (%u without their sample)", compiled_count, dropped_samples);

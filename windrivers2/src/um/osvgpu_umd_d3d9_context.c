@@ -161,7 +161,7 @@ typedef struct osvgpu_d3d9_device {
     osvgpu_d3d9_program vs, ps, textured_vs, textured_ps;
     osvgpu_d3d9_program alpha_ps, alpha_textured_vs, alpha_textured_ps;
 #if OSVGPU_INTERNAL_D3D9_HAL
-    osvgpu_d3d9_program combiner_vs[2]; /* without and with the alpha test */
+    osvgpu_d3d9_program combiner_vs[3]; /* passing 4, 5 and 6 attributes */
     osvgpu_d3d9_combiner_program combiners[OSVGPU_D3D9_COMBINER_PROGRAMS];
     UINT next_combiner;
 #endif

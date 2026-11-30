@@ -98,7 +98,8 @@ static const uint32_t osvgpu_d3d9_textured_ps[] = {
 };
 
 /* A combiner that is not a plain product: the diffuse colour is passed as it
- * is, with the texture factor beside it. */
+ * is, with the texture factor beside it. A draw that adds the specular colour
+ * has that behind it, as four floats. */
 typedef struct osvgpu_d3d9_combiner_vertex {
     float position[4], color[4];
     float coord[4]; /* u, v */
@@ -588,6 +589,10 @@ typedef struct osvgpu_d3d9_stage {
     osvgpu_d3d9_resource *texture;
     BOOL color_texture, color_diffuse, alpha_texture, alpha_diffuse;
     BOOL general;
+    /* The diffuse colour stands for stages that were not looked at: stage 0 is
+     * not covered, or it samples nothing and stage 1 is on. A draw that adds
+     * the specular colour is then refused. */
+    BOOL unchecked;
     osvgpu_d3d9_combiner combiner;
     struct osvgpu_texture_sampler sampler;
 } osvgpu_d3d9_stage;
@@ -618,8 +623,13 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
          * pixel is the diffuse colour. So is one that is not covered, which
          * was never refused without a texture. */
         if (product || !covered ||
-            osvgpu_d3d9_combiner_reads(&key, OSVGPU_D3D9_TA_TEXTURE))
+            osvgpu_d3d9_combiner_reads(&key, OSVGPU_D3D9_TA_TEXTURE)) {
+            stage->unchecked = product ?
+                !color_texture && !alpha_texture &&
+                    device->second_stage_operation != D3DTOP_DISABLE :
+                !covered;
             return S_OK;
+        }
     }
     if (!product && !covered) return D3DERR_NOTAVAILABLE;
     if (device->second_stage_operation != D3DTOP_DISABLE)
@@ -694,19 +704,40 @@ static HRESULT prepare_alpha_pipeline(osvgpu_d3d9_device *device, BOOL textured)
     return status;
 }
 
+/* The specular colour is added by the combiner's shader, so a draw that adds one
+ * takes that path whatever stage 0 is. A product keeps its own states there,
+ * which read the diffuse colour as it is; a stage that samples nothing here
+ * leaves the diffuse colour. */
+static void add_specular(const DWORD *state, osvgpu_d3d9_stage *stage)
+{
+    const uint32_t color_arguments[3] = {state[D3DDDITSS_COLORARG0],
+        state[D3DDDITSS_COLORARG1], state[D3DDDITSS_COLORARG2]};
+    const uint32_t alpha_arguments[3] = {state[D3DDDITSS_ALPHAARG0],
+        state[D3DDDITSS_ALPHAARG1], state[D3DDDITSS_ALPHAARG2]};
+    osvgpu_d3d9_specular_combiner(stage->general, stage->texture != NULL,
+        state[D3DDDITSS_COLOROP], color_arguments, state[D3DDDITSS_ALPHAOP],
+        alpha_arguments, &stage->combiner);
+    if (!stage->general) {
+        stage->general = TRUE;
+        stage->color_diffuse = stage->alpha_diffuse = TRUE;
+    }
+}
+
 /* Built on the first draw that uses a combiner, after prepare_pipeline. */
 static HRESULT prepare_combiner_pipeline(osvgpu_d3d9_device *device,
     const osvgpu_d3d9_combiner *key, BOOL texture_alpha_one, BOOL alpha_test,
     osvgpu_d3d9_program **vs, osvgpu_d3d9_program **ps)
 {
     static const struct osvgpu_compiler_signature
-        vs_in[] = {{0, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
-        vs_out[] = {{1, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
-        ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}},
+        vs_in[] = {{0, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf},
+                   {0, 5, 0xf}},
+        vs_out[] = {{1, 0, 0xf}, {0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf},
+                    {0, 5, 0xf}},
+        ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}, {0, 5, 0xf}},
         ps_out[] = {{0, 0, 0xf}};
     uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
-    const UINT attributes = alpha_test ? 5u : 4u;
-    *vs = &device->combiner_vs[alpha_test ? 1 : 0];
+    const UINT attributes = 4u + (key->specular ? 1u : 0u) + (alpha_test ? 1u : 0u);
+    *vs = &device->combiner_vs[attributes - 4u];
     if (!(*vs)->buffer.allocation) {
         const UINT dwords = osvgpu_d3d9_passthrough_vs(attributes, code);
         const HRESULT status = build_program(device, OSVGPU_SHADER_VERTEX, code, dwords,
@@ -722,9 +753,10 @@ static HRESULT prepare_combiner_pipeline(osvgpu_d3d9_device *device,
             return S_OK;
         }
     }
-    static const uint32_t test[] = {OSVGPU_D3D9_ALPHA_TEST(4u)};
+    unsigned test_dwords;
+    const uint32_t *test = osvgpu_d3d9_combiner_alpha_test(key, &test_dwords);
     const UINT dwords = osvgpu_d3d9_combiner_ps(key, texture_alpha_one,
-        alpha_test ? test : NULL, alpha_test ? ARRAYSIZE(test) : 0, code);
+        alpha_test ? test : NULL, alpha_test ? test_dwords : 0, code);
     osvgpu_d3d9_combiner_program *entry = &device->combiners[device->next_combiner];
     device->next_combiner = (device->next_combiner + 1u) % ARRAYSIZE(device->combiners);
     release_internal(device, &entry->ps.buffer);
@@ -863,16 +895,18 @@ static HRESULT APIENTRY set_stream_source_um(HANDLE handle,
 }
 
 /* The declarations d3d9.dll builds for XYZRHW vertices, its own transformed ones
- * included: a position, perhaps a diffuse colour, perhaps coordinates. *color and
- * *coord (the first set, as two floats) are UINT_MAX when absent. What the draw
- * does not read is skipped: coordinates of other sets or types (the runtime adds
- * a one-float set to untextured vertices it transformed), and a second colour
- * while specular is off. */
+ * included: a position, perhaps a diffuse colour, perhaps coordinates, and with
+ * specular on perhaps a specular colour. *color, *second (the specular colour)
+ * and *coord (the first set, as two floats) are UINT_MAX when absent; a vertex
+ * without a specular colour adds nothing. What the draw does not read is skipped:
+ * coordinates of other sets or types (the runtime adds a one-float set to
+ * untextured vertices it transformed), and a second colour while specular is
+ * off. */
 static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
-                            UINT *color, UINT *coord)
+                            UINT *color, UINT *second, UINT *coord)
 {
     BOOL have_position = FALSE, have_color = FALSE, have_coord = FALSE;
-    *color = *coord = UINT_MAX;
+    *color = *second = *coord = UINT_MAX;
     if (!decl) return FALSE;
     for (UINT i = 0; i < decl->count; ++i) {
         const D3DDDIVERTEXELEMENT *e = &decl->elements[i];
@@ -880,8 +914,13 @@ static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *p
         if (e->Usage == D3DDECLUSAGE_TEXCOORD &&
             (e->UsageIndex || e->Type != D3DDECLTYPE_FLOAT2))
             continue;
-        if (e->Usage == D3DDECLUSAGE_COLOR && e->UsageIndex == 1 && !specular)
+        if (e->Usage == D3DDECLUSAGE_COLOR && e->UsageIndex == 1) {
+            if (!specular) continue;
+            if (e->Type != D3DDECLTYPE_D3DCOLOR || *second != UINT_MAX)
+                return FALSE;
+            *second = e->Offset;
             continue;
+        }
         if (e->UsageIndex) return FALSE;
         if (e->Usage == D3DDECLUSAGE_POSITIONT && e->Type == D3DDECLTYPE_FLOAT4 &&
             !have_position) {
@@ -993,18 +1032,26 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     const HRESULT staged = texture_stage(device, &stage);
     if (FAILED(staged)) return staged;
     const BOOL textured = stage.texture != NULL;
-    const BOOL general = stage.general;
     /* The textured packet has only been checked with triangles. */
     if (textured && (points || lines)) return D3DERR_NOTAVAILABLE;
     UINT position_offset = 0, color_offset = UINT_MAX, coord_offset = UINT_MAX;
+    UINT specular_offset = UINT_MAX;
     if (!vertex_elements(device->decl, state[D3DDDIRS_SPECULARENABLE] != 0,
-                         &position_offset, &color_offset, &coord_offset) ||
-        /* Without a texture the colour comes from the vertex. A combiner may
-         * not read it, and one that does takes white where there is none. */
-        (textured ? coord_offset == UINT_MAX : !general && color_offset == UINT_MAX))
+                         &position_offset, &color_offset, &specular_offset,
+                         &coord_offset))
         return D3DERR_NOTAVAILABLE;
-    /* An alpha test adds one four-float attribute behind the others. */
-    const UINT plain_bytes = general ? sizeof(osvgpu_d3d9_combiner_vertex) :
+    const BOOL specular = specular_offset != UINT_MAX;
+    if (specular && stage.unchecked) return D3DERR_NOTAVAILABLE;
+    if (specular) add_specular(device->stage, &stage);
+    const BOOL general = stage.general;
+    /* Without a texture the colour comes from the vertex. A combiner may not
+     * read it, and one that does takes white where there is none. */
+    if (textured ? coord_offset == UINT_MAX : !general && color_offset == UINT_MAX)
+        return D3DERR_NOTAVAILABLE;
+    /* The specular colour and then the alpha test each add one four-float
+     * attribute behind the others. */
+    const UINT plain_bytes = general ?
+        sizeof(osvgpu_d3d9_combiner_vertex) + (specular ? 4u * sizeof(float) : 0u) :
         textured ? sizeof(osvgpu_d3d9_textured_vertex) : sizeof(osvgpu_d3d9_clip_vertex);
     const UINT vertex_bytes = plain_bytes + (alpha_test ? 4u * sizeof(float) : 0u);
     if (count > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) return D3DERR_NOTAVAILABLE;
@@ -1019,6 +1066,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     const UINT stride = device->stream_stride;
     UINT used = position_offset + 16u;
     if (color_offset != UINT_MAX) used = max(used, color_offset + 4u);
+    if (specular) used = max(used, specular_offset + 4u);
     if (textured) used = max(used, coord_offset + 8u);
     if (!stride || stride < used) return E_INVALIDARG;
     const INT64 first = (INT64)device->stream_offset + vertex_zero;
@@ -1154,6 +1202,17 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                 };
                 memcpy(to + offsetof(osvgpu_d3d9_combiner_vertex, factor), factor,
                        sizeof(factor));
+                if (specular) {
+                    D3DCOLOR second;
+                    memcpy(&second, in + specular_offset, sizeof(second));
+                    const float added[4] = {
+                        ((second >> 16) & 0xffu) / 255.0f,
+                        ((second >> 8) & 0xffu) / 255.0f,
+                        (second & 0xffu) / 255.0f, ((second >> 24) & 0xffu) / 255.0f,
+                    };
+                    memcpy(to + sizeof(osvgpu_d3d9_combiner_vertex), added,
+                           sizeof(added));
+                }
             } else if (textured) {
                 float coord[4];
                 memcpy(coord, in + coord_offset, 2 * sizeof(float));
@@ -1191,7 +1250,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         vs = combiner_vs;
         ps = combiner_ps;
     }
-    const UINT attributes = general ? 4u : textured ? 3u : 2u;
+    const UINT attributes = general ? (specular ? 5u : 4u) : textured ? 3u : 2u;
     struct osvgpu_wddm_draw command = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_DRAW,

@@ -91,8 +91,10 @@ card #185.
 
 See the follow-up card: shader model 2/3 shaders and the shader DDIs, more
 texture stages (with `TEMP`, `SPECULAR`, `CONSTANT` and `RESULTARG`), fog,
-specular, sRGB, flat, wireframe and point fill, mip filtering, anisotropy,
-border addressing, texture transforms and more coordinate sets.
+sRGB, flat, wireframe and point fill, mip filtering, anisotropy,
+border addressing, texture transforms and more coordinate sets. The specular
+add of `D3DRS_SPECULARENABLE` has since come with card #172: see "Specular
+add" at the end.
 
 ## Comparison with an independent implementation (card #185, 2026-11-30)
 
@@ -132,3 +134,60 @@ is with the card's evidence.
 
 The WARP comparison that #178 asked for has still not been made, and these
 guests cannot make it.
+
+## Specular add (card #172, one piece, 2026-11-30)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL=1`, offline only: **no pixel of it has been
+drawn by a GPU or compared with a reference.**
+
+With `D3DRS_SPECULARENABLE` set, a vertex's second colour (`COLOR` index 1 as
+`D3DCOLOR`) was refused before. Now the pixel shader adds its red, green and
+blue to the stage's colour, after the stage's result is clamped, and clamps the
+sum. Alpha is left alone, and the alpha test comes after. The colour is
+interpolated like the diffuse one. A second colour of another type, or two of
+them, are still refused while specular is on. With specular off the second
+colour is skipped, and a vertex without one adds nothing, both as before.
+
+`D3DTA_SPECULAR` as a stage argument is not covered. With a texture bound such a
+stage is refused. With none bound, the driver has always left out a stage that
+is not covered and drawn the diffuse colour, and it still does for a draw that
+adds no specular colour. A draw that adds one is refused instead: where stage 0
+is not covered (this argument, `TEMP`, the stage constant, an operation outside
+the list), and also where stage 0 is a product that samples nothing while stage
+1 is enabled, because stage 1 is not looked at on that way. Otherwise the draw
+would be one that was refused before and now gets a colour its states did not
+ask for.
+
+Such a draw always takes the built-shader path: where stage 0 is a plain
+product of the bound texture, its own operations are handed to the builder,
+which reads the diffuse colour as it is (the product path puts white in a
+channel that leaves it out); where stage 0 samples nothing on this path (it is
+disabled, a product without the texture, or reads a texture that is not bound),
+the colour under the specular one is the diffuse colour. That choice is
+`osvgpu_d3d9_specular_combiner` in the header. The vertex is
+80 bytes, 96 with the alpha test, so one such draw takes at most 819 vertices
+(682 with the test), fewer than the product path takes. The specular colour is
+the shader's fifth input, `v4`, and moves the alpha test's values to `v5`.
+
+**Checks.** `tests/test_d3d9_combiner.c` now runs every shader of its walk with
+and without the specular colour (5054 shaders), and checks each shader's
+declared inputs, which of them are flat, and that the alpha test reads the last
+one. It also compares the pixel of the key chosen for each plain product (ten
+colour products, each with the alpha operation disabled and with each of the ten
+as alpha) and for five stages that sample nothing (115 cases). Under Wine all of
+the walk's shaders compile with the shader compiler DLL, each also with the
+alpha test, and the three pass-through vertex shaders (10111 programs, 0
+failures). `tests/test_umd_d3d9_context.c` (HAL build) checks the submitted
+packet and vertex bytes: off and on, with the alpha test, on a stage already on
+the built path, on a textured product, without a diffuse colour, a short stride,
+the refused declarations and a vertex without a specular colour. For a stage
+left out, the alpha test, an `ADD` stage, two textured products and a disabled
+stage it also compiles the expected key with the compiler DLL the driver loaded
+and compares the bytes of the submitted pixel shader's image, and it runs a
+table of stages with no texture bound, drawn or refused. Seventeen changes to
+the header or the draw code each fail a check. The validator of the draw packet
+(`src/draw.c`) is not run on this packet by either test.
+
+**Not covered:** a guest run; the sum and its place in the pipeline against
+Direct3D 9 or an independent implementation; points and lines with a specular
+colour; an `X8R8G8B8` texture together with it.
