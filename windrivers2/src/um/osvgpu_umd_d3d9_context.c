@@ -10,6 +10,7 @@
 #include <dxgiformat.h>
 #include "osvgpu/compiler.h"
 #include "osvgpu/draw.h"
+#include "osvgpu/mip_layout.h"
 #include "osvgpu/shader.h"
 
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
@@ -20,6 +21,15 @@
 /* Reporting a WDDM 2.0 interface makes residency the driver's job. */
 #define OSVGPU_D3D9_RESIDENCY (OSVGPU_INTERNAL_D3D9_HAL && \
     D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0)
+
+#if OSVGPU_D3D9_RESIDENCY
+/* A driver allocation with no runtime resource. */
+typedef struct osvgpu_d3d9_internal {
+    void *pages;
+    D3DKMT_HANDLE allocation;
+    BOOL submitted;
+} osvgpu_d3d9_internal;
+#endif
 
 typedef struct osvgpu_d3d9_resource {
     struct osvgpu_d3d9_resource *next;
@@ -36,6 +46,12 @@ typedef struct osvgpu_d3d9_resource {
     BOOL submitted; /* A submission has named the allocation. */
 #if OSVGPU_INTERNAL_D3D9_HAL
     BOOL opened; /* The runtime's surface: only the destination of a present. */
+    BOOL depth_surface; /* D24S8, for SetDepthStencil only. */
+#endif
+#if OSVGPU_D3D9_RESIDENCY
+    /* The block-linear copy a render target is drawn into beside a depth buffer. */
+    osvgpu_d3d9_internal tiled;
+    UINT tiled_pitch;
 #endif
     /* A mip chain: this is level 0, and levels 1 and up are views in mips[].
      * A view shares the allocation, `offset` bytes in, and owns nothing. */
@@ -44,12 +60,6 @@ typedef struct osvgpu_d3d9_resource {
 } osvgpu_d3d9_resource;
 
 #if OSVGPU_D3D9_RESIDENCY
-typedef struct osvgpu_d3d9_internal {
-    void *pages;
-    D3DKMT_HANDLE allocation;
-    BOOL submitted;
-} osvgpu_d3d9_internal;
-
 typedef struct osvgpu_d3d9_program {
     osvgpu_d3d9_internal buffer;
     UINT code_bytes, gprs;
@@ -80,6 +90,7 @@ typedef struct osvgpu_d3d9_device {
 #if OSVGPU_INTERNAL_D3D9_HAL
     BOOL scissor_test;
     RECT scissor;
+    osvgpu_d3d9_resource *depth_stencil;
     struct osvgpu_d3d9_decl *decls, *decl;
     DWORD states[256]; /* D3DDDIRENDERSTATETYPE */
     D3DDDIARG_VIEWPORTINFO viewport;
@@ -217,7 +228,9 @@ static HRESULT create_paging_queue(osvgpu_d3d9_device *device,
 #endif
 
 #if OSVGPU_D3D9_RESIDENCY
-static void release_pipeline(osvgpu_d3d9_device *device); /* osvgpu_umd_d3d9_draw.inc */
+/* In osvgpu_umd_d3d9_draw.inc. */
+static void release_pipeline(osvgpu_d3d9_device *device);
+static void release_internal(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *buffer);
 #endif
 
 static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
@@ -230,6 +243,13 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
     HRESULT status = release_backing(device, resource);
     if (FAILED(status))
         return status;
+#if OSVGPU_D3D9_RESIDENCY
+    release_internal(device, &resource->tiled);
+#endif
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (device->depth_stencil == resource)
+        device->depth_stencil = NULL;
+#endif
     if (device->render_target == resource)
         device->render_target = NULL;
     *slot = resource->next;
@@ -249,6 +269,9 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
         HRESULT result = release_backing(device, resource);
         if (SUCCEEDED(status) && FAILED(result))
             status = result;
+#if OSVGPU_D3D9_RESIDENCY
+        release_internal(device, &resource->tiled);
+#endif
         /* On terminal teardown, backing still owned by the kernel must stay pinned. */
         device->resources = resource->next;
         free_resource(resource);
@@ -321,6 +344,18 @@ static BOOL supported_surface_count(const D3DDDIARG_CREATERESOURCE *args)
 #endif
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* A depth surface nobody locks; the runtime may allow Present to discard it. */
+static BOOL depth_surface_flags(D3DDDI_RESOURCEFLAGS flags)
+{
+    if (!flags.ZBuffer) return FALSE;
+    flags.ZBuffer = 0;
+    flags.NotLockable = 0;
+    flags.DiscardRenderTarget = 0;
+    return !flags.Value;
+}
+#endif
+
 static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATERESOURCE *args)
 {
     const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
@@ -333,16 +368,20 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     video_pool = video_pool || args->Pool == D3DDDIPOOL_LOCALVIDMEM;
     flags.DiscardRenderTarget = 0;
 #endif
-    BOOL plain = FALSE;
+    BOOL plain = FALSE, depth = FALSE;
 #if OSVGPU_INTERNAL_D3D9_HAL
+#if OSVGPU_D3D9_RESIDENCY
+    depth = flags.ZBuffer;
+#endif
     /* An offscreen plain surface or a one-level texture in the default pool:
      * the same linear allocation without the render-target use. */
-    plain = !flags.RenderTarget;
+    plain = !flags.RenderTarget && !depth;
 #endif
-    if (!video_pool || (args->Format != D3DDDIFMT_X8R8G8B8 &&
-        args->Format != D3DDDIFMT_A8R8G8B8) ||
+    if (!video_pool || (depth ? args->Format != D3DDDIFMT_D24S8 :
+        args->Format != D3DDDIFMT_X8R8G8B8 && args->Format != D3DDDIFMT_A8R8G8B8) ||
 #if OSVGPU_INTERNAL_D3D9_HAL
-        (plain ? !plain_surface_flags(flags) : flags.Value != supported.Value) ||
+        (depth ? !depth_surface_flags(flags) :
+         plain ? !plain_surface_flags(flags) : flags.Value != supported.Value) ||
 #else
         flags.Value != supported.Value ||
 #endif
@@ -353,12 +392,22 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
         surface->Height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)
         return E_INVALIDARG;
 
-    const UINT pitch = row_pitch(surface->Width);
+    UINT pitch = row_pitch(surface->Width);
     const UINT levels = args->SurfCount;
     UINT64 used = (UINT64)pitch * surface->Height;
     for (UINT i = 1; i < levels; ++i)
         used += (UINT64)row_pitch(mip_extent(surface->Width, i)) *
             mip_extent(surface->Height, i);
+#if OSVGPU_D3D9_RESIDENCY
+    if (depth) {
+        struct osvgpu_mip_level level;
+        if (osvgpu_depth_layout_make(OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT,
+                surface->Width, surface->Height, &level))
+            return D3DERR_NOTAVAILABLE;
+        pitch = level.row_bytes;
+        used = level.bytes;
+    }
+#endif
     if (used > OSVGPU_RESOURCE_MAX_BYTES - OSVGPU_PAGE_BYTES)
         return E_OUTOFMEMORY;
     const UINT bytes = ((UINT)used + OSVGPU_PAGE_BYTES - 1u) & ~(OSVGPU_PAGE_BYTES - 1u);
@@ -392,6 +441,12 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The miniport draws to B8G8R8A8; the X byte of an X8 target is unused. */
     desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+#endif
+#if OSVGPU_D3D9_RESIDENCY
+    if (depth) {
+        desc.format = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
+    }
 #endif
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN7
     D3DDDI_ALLOCATIONINFO2 info = {0};
@@ -454,13 +509,16 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
         level->slice_pitch = level->pitch * level->height;
         offset += level->slice_pitch;
     }
+#if OSVGPU_INTERNAL_D3D9_HAL
+    resource->depth_surface = depth;
+#endif
     resource->next = device->resources;
     device->resources = resource;
     args->hResource = resource;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The runtime creates the swap chain's back buffer first and clears it
      * without calling SetRenderTarget. */
-    if (!plain && !device->render_target)
+    if (!plain && !depth && !device->render_target)
         device->render_target = resource;
 #endif
     return S_OK;
@@ -484,6 +542,10 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
 
     if (args->Flags.RenderTarget)
         return create_render_target(device, args);
+#if OSVGPU_D3D9_RESIDENCY
+    if (args->Flags.ZBuffer)
+        return create_render_target(device, args);
+#endif
 #if OSVGPU_INTERNAL_D3D9_HAL
     if (plain_surface_flags(args->Flags) && (args->Pool == D3DDDIPOOL_VIDEOMEMORY ||
                                              args->Pool == D3DDDIPOOL_LOCALVIDMEM))
@@ -1000,6 +1062,10 @@ static HRESULT APIENTRY set_render_target(HANDLE handle, const D3DDDIARG_SETREND
     if (args->hRenderTarget && (!target || !target->allocation))
         return E_INVALIDARG;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    if (target && target->depth_surface)
+        return E_INVALIDARG;
+#endif
+#if OSVGPU_INTERNAL_D3D9_HAL
     if (target && target->opened)
         return D3DERR_NOTAVAILABLE;
 #endif
@@ -1007,12 +1073,13 @@ static HRESULT APIENTRY set_render_target(HANDLE handle, const D3DDDIARG_SETREND
     return S_OK;
 }
 
-static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
-                                  osvgpu_d3d9_resource *target, D3DCOLOR color)
+static HRESULT submit_clear(osvgpu_d3d9_device *device,
+                            osvgpu_d3d9_resource *target, UINT operation,
+                            const FLOAT value[4])
 {
     osvgpu_wddm_command command = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
-        .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_CLEAR_TARGET,
+        .size = sizeof(command), .operation = operation,
         .width = target->width, .height = target->height, .pitch = target->pitch,
         .format = target->wddm_format,
     };
@@ -1020,14 +1087,7 @@ static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
         device->command_buffer_size < sizeof(command) ||
         !device->allocation_list || !device->allocation_list_size)
         return D3DERR_NOTAVAILABLE;
-
-    const FLOAT rgba[4] = {
-        ((color >> 16) & 0xffu) / 255.0f,
-        ((color >> 8) & 0xffu) / 255.0f,
-        (color & 0xffu) / 255.0f,
-        target->format == D3DDDIFMT_A8R8G8B8 ? ((color >> 24) & 0xffu) / 255.0f : 1.0f,
-    };
-    memcpy(command.rgba, rgba, sizeof(rgba));
+    memcpy(command.rgba, value, sizeof(command.rgba));
     const D3DDDI_ALLOCATIONLIST allocation = {
         .hAllocation = target->allocation, .WriteOperation = TRUE,
     };
@@ -1049,6 +1109,18 @@ static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
     return status;
 }
 
+static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
+                                  osvgpu_d3d9_resource *target, D3DCOLOR color)
+{
+    const FLOAT rgba[4] = {
+        ((color >> 16) & 0xffu) / 255.0f,
+        ((color >> 8) & 0xffu) / 255.0f,
+        (color & 0xffu) / 255.0f,
+        target->format == D3DDDIFMT_A8R8G8B8 ? ((color >> 24) & 0xffu) / 255.0f : 1.0f,
+    };
+    return submit_clear(device, target, OSVGPU_WDDM_COMMAND_CLEAR_TARGET, rgba);
+}
+
 static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
                                      UINT rect_count, const RECT *rects)
 {
@@ -1056,11 +1128,24 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
     if (!device || !args || (rect_count && !rects)) return E_INVALIDARG;
     osvgpu_d3d9_resource *target = device->render_target;
     if (!target) return E_INVALIDARG;
-    if (args->Flags != D3DCLEAR_TARGET || rect_count > 1 ||
+    UINT clearable = D3DCLEAR_TARGET;
+    osvgpu_d3d9_resource *depth = NULL;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    depth = device->depth_stencil;
+    if (depth) clearable |= D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL;
+#endif
+    const BOOL clear_depth = (args->Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) != 0;
+    if (!args->Flags || (args->Flags & ~clearable) || rect_count > 1 ||
         (rect_count && (rects[0].left || rects[0].top ||
                         rects[0].right != (LONG)target->width ||
-                        rects[0].bottom != (LONG)target->height)))
+                        rects[0].bottom != (LONG)target->height)) ||
+        /* A rectangle as large as the target does not cover a larger depth buffer. */
+        (clear_depth && rect_count &&
+         (depth->width != target->width || depth->height != target->height)))
         return D3DERR_NOTAVAILABLE;
+    if ((args->Flags & D3DCLEAR_ZBUFFER) &&
+        !(args->FillDepth >= 0.0f && args->FillDepth <= 1.0f))
+        return E_INVALIDARG;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The scissor test also limits Clear; only whole-target clears exist. */
     if (device->scissor_test &&
@@ -1069,7 +1154,23 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
          device->scissor.bottom < (LONG)target->height))
         return D3DERR_NOTAVAILABLE;
 #endif
-    return submit_color_clear(device, target, args->FillColor);
+    HRESULT status = S_OK;
+    if (args->Flags & D3DCLEAR_TARGET)
+        status = submit_color_clear(device, target, args->FillColor);
+    if (SUCCEEDED(status) && clear_depth) {
+        FLOAT value[4] = {0};
+        if (args->Flags & D3DCLEAR_ZBUFFER)
+            value[0] = args->FillDepth;
+        if (args->Flags & D3DCLEAR_STENCIL) {
+            const UINT stencil = args->FillStencil & 0xffu;
+            const UINT aspects = OSVGPU_CLEAR_STENCIL_ASPECT |
+                ((args->Flags & D3DCLEAR_ZBUFFER) ? OSVGPU_CLEAR_DEPTH_ASPECT : 0);
+            memcpy(&value[1], &stencil, sizeof(stencil));
+            memcpy(&value[2], &aspects, sizeof(aspects));
+        }
+        status = submit_clear(device, depth, OSVGPU_WDDM_COMMAND_CLEAR_DEPTH, value);
+    }
+    return status;
 }
 
 static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *args)
@@ -1282,11 +1383,17 @@ static HRESULT APIENTRY open_resource(HANDLE handle, D3DDDIARG_OPENRESOURCE *arg
     return S_OK;
 }
 
-static HRESULT APIENTRY set_depth_stencil(HANDLE device,
+static HRESULT APIENTRY set_depth_stencil(HANDLE handle,
                                           const D3DDDIARG_SETDEPTHSTENCIL *args)
 {
+    osvgpu_d3d9_device *device = handle;
     if (!device || !args) return E_INVALIDARG;
-    return args->hZBuffer ? D3DERR_NOTAVAILABLE : S_OK;
+    osvgpu_d3d9_resource *depth = args->hZBuffer ?
+        find_resource(device, args->hZBuffer) : NULL;
+    if (args->hZBuffer && (!depth || !depth->depth_surface))
+        return D3DERR_NOTAVAILABLE;
+    device->depth_stencil = depth;
+    return S_OK;
 }
 #endif
 
@@ -1449,6 +1556,8 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->states[D3DDDIRS_BLENDOP] = device->states[D3DDDIRS_BLENDOPALPHA] =
         D3DBLENDOP_ADD;
     device->states[D3DDDIRS_BLENDFACTOR] = 0xffffffffu;
+    device->states[D3DDDIRS_ZWRITEENABLE] = TRUE;
+    device->states[D3DDDIRS_ZFUNC] = D3DCMP_LESSEQUAL;
 #endif
     device->allocate = args->pCallbacks->pfnAllocateCb;
     device->deallocate = args->pCallbacks->pfnDeallocateCb;

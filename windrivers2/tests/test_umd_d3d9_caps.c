@@ -55,6 +55,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
         .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_MIPMAP,
         .MaxTextureWidth = 8192, .MaxTextureHeight = 8192, .MaxTextureAspectRatio = 8192,
+        .ZCmpCaps = 0xff, /* all eight comparisons */
         .SrcBlendCaps = blends,
         .DestBlendCaps = blends,
         .NumSimultaneousRTs = 1,
@@ -63,14 +64,15 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .VertexShaderVersion = D3DVS_VERSION(0, 0),
         .PixelShaderVersion = D3DPS_VERSION(0, 0),
     };
-    const UINT operations[2] = {
+    const UINT operations[] = {
         FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION |
             FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE,
         FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE,
+        FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH,
     };
 #else
     const D3DCAPS9 implemented = {.DeviceType = D3DDEVTYPE_HAL};
-    const UINT operations[2] = {
+    const UINT operations[] = {
         FORMATOP_OFFSCREEN_RENDERTARGET, FORMATOP_OFFSCREEN_RENDERTARGET,
     };
 #endif
@@ -90,7 +92,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     caps.DataSize = sizeof(UINT);
     CHECK(get_caps(adapter, &caps) == S_OK);
     memcpy(&count, output, sizeof(count));
-    CHECK(count == 2);
+    CHECK(count == sizeof(operations) / sizeof(operations[0]));
     CHECK(!memcmp(output + sizeof(count), expected + sizeof(count),
                   sizeof(output) - sizeof(count)));
 
@@ -104,10 +106,13 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     caps.pData = output;
     caps.DataSize = count * sizeof(FORMATOP);
     CHECK(get_caps(adapter, &caps) == S_OK);
-    FORMATOP formats[2];
+    FORMATOP formats[sizeof(operations) / sizeof(operations[0])];
     memcpy(formats, output, sizeof(formats));
     CHECK(formats[0].Format == D3DDDIFMT_X8R8G8B8 &&
           formats[1].Format == D3DDDIFMT_A8R8G8B8);
+#if OSVGPU_INTERNAL_D3D9_HAL
+    CHECK(formats[2].Format == D3DDDIFMT_D24S8);
+#endif
     for (UINT i = 0; i < count; ++i)
         CHECK(formats[i].Operations == operations[i] &&
               !formats[i].FlipMsTypes && !formats[i].BltMsTypes &&

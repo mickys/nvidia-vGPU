@@ -5,6 +5,7 @@
 #include <string.h>
 #include <d3dumddi.h>
 #include "osvgpu/umd_protocol.h"
+#include "osvgpu/mip_layout.h"
 
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
@@ -45,6 +46,10 @@ static UINT initial_command_size = sizeof(commands[0]), initial_list_size = 1;
 static BOOL omit_command_buffer, omit_allocation_list, short_replacement;
 static BOOL zero_next_command, zero_next_list;
 static BOOL alpha_mode;
+/* The depth surface: its own runtime handle and allocation 3. */
+static int runtime_depth;
+static unsigned depth_clears, depth_frees;
+static osvgpu_wddm_command last_depth_clear;
 
 static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
 {
@@ -53,6 +58,23 @@ static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
     const osvgpu_wddm_rect_fill *rect = (const osvgpu_wddm_rect_fill *)command;
     const D3DDDI_ALLOCATIONLIST *list = &lists[buffer_index];
     const FLOAT expected[] = {0x12 / 255.0f, 0x78 / 255.0f, 0xe4 / 255.0f, 1.0f};
+    if (command->operation == OSVGPU_WDDM_COMMAND_CLEAR_DEPTH) {
+        if (args->CommandLength != sizeof(*command) || args->NumAllocations != 1 ||
+            list->hAllocation != 3 || list->Value != 1 || command->width != 65 ||
+            command->height != 9 ||
+            command->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT) {
+            unexpected_callback = TRUE;
+            return E_UNEXPECTED;
+        }
+        ++depth_clears;
+        last_depth_clear = *command;
+        args->pNewCommandBuffer = &commands[1];
+        args->NewCommandBufferSize = sizeof(commands[1]);
+        args->pNewAllocationList = &lists[1];
+        args->NewAllocationListSize = 1;
+        buffer_index = 1;
+        return S_OK;
+    }
     if (alpha_mode) {
         const BOOL partial = rect->operation == OSVGPU_WDDM_COMMAND_FILL_RECT;
         const UINT color = partial ? 0x7bde2468u : 0x2913579bu;
@@ -165,7 +187,8 @@ static HRESULT APIENTRY make_resident(HANDLE device, D3DDDI_MAKERESIDENT *args)
 {
     ++residencies;
     if (device != &runtime_device || args->hPagingQueue != 7 || args->NumAllocations != 1 ||
-        !args->AllocationList || (args->AllocationList[0] != 2 && args->AllocationList[0] != 9))
+        !args->AllocationList || (args->AllocationList[0] != 2 && args->AllocationList[0] != 3 /* depth */ &&
+         args->AllocationList[0] != 9))
         return E_UNEXPECTED;
     args->PagingFenceValue = resident_fence;
     return resident_status;
@@ -201,6 +224,19 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
 #else
     D3DDDI_ALLOCATIONINFO *info = args->pAllocationInfo;
 #endif
+    if (args->hResource == &runtime_depth && info && info->pPrivateDriverData) {
+        const osvgpu_umd_resource_desc *z = info->pPrivateDriverData;
+        struct osvgpu_mip_level level;
+        if (z->flags != OSVGPU_UMD_RESOURCE_DEPTH ||
+            z->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            osvgpu_depth_layout_make(z->format, 65, 9, &level) ||
+            z->width != 65 || z->height != 9 || z->pitch != level.row_bytes ||
+            z->allocation_bytes < level.bytes || z->allocation_bytes % 4096u ||
+            z->user_address != (UINT64)(ULONG_PTR)info->pSystemMem)
+            return E_UNEXPECTED;
+        info->hAllocation = 3;
+        return S_OK;
+    }
     if (device != &runtime_device || args->hResource != &runtime_target ||
         args->NumAllocations != 1 || !info || !info->pSystemMem ||
         !info->pPrivateDriverData || info->PrivateDriverDataSize != sizeof(osvgpu_umd_resource_desc))
@@ -224,6 +260,10 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
 
 static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCATE *args)
 {
+    if (args->hResource == &runtime_depth) {
+        ++depth_frees;
+        return S_OK;
+    }
     ++deallocations;
     if (device != &runtime_device || args->hResource != &runtime_target || args->NumAllocations ||
         args->HandleList || !backing_committed())
@@ -235,6 +275,11 @@ static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCA
  * the call returns only after that work, so the pages are free to go then. */
 static HRESULT APIENTRY deallocate_synchronously(HANDLE device, const D3DDDICB_DEALLOCATE2 *args)
 {
+    if (args->hResource == &runtime_depth) {
+        if (!args->Flags.SynchronousDestroy) return E_UNEXPECTED;
+        ++depth_frees;
+        return S_OK;
+    }
     ++synchronous_deallocations;
     if (device != &runtime_device || args->hResource != &runtime_target || args->NumAllocations ||
         args->HandleList || !args->Flags.SynchronousDestroy || args->Flags.AssumeNotInUse ||
@@ -1036,6 +1081,47 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     buffer_index = 0;
     CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == ++submitted);
 
+    /* A D24S8 depth surface: for SetDepthStencil and Clear only. */
+    D3DDDIARG_CREATERESOURCE zbuffer = {
+        .hResource = &runtime_depth, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .Format = D3DDDIFMT_D16, .pSurfList = &surface, .SurfCount = 1,
+        .Flags = {.ZBuffer = 1},
+    };
+    CHECK(create_resource(funcs, device, &zbuffer) == D3DERR_NOTAVAILABLE);
+    zbuffer.Format = D3DDDIFMT_D24S8;
+    zbuffer.Flags.Texture = 1;
+    CHECK(create_resource(funcs, device, &zbuffer) == D3DERR_NOTAVAILABLE);
+    zbuffer.Flags.Texture = 0;
+    CHECK(create_resource(funcs, device, &zbuffer) == S_OK);
+    const D3DDDIARG_SETRENDERTARGET depth_as_colour = {.hRenderTarget = zbuffer.hResource};
+    CHECK(funcs->pfnSetRenderTarget(device, &depth_as_colour) == E_INVALIDARG);
+    D3DDDIARG_CLEAR zclear = {.Flags = D3DCLEAR_ZBUFFER, .FillDepth = 0.25f};
+    CHECK(funcs->pfnClear(device, &zclear, 0, NULL) == D3DERR_NOTAVAILABLE); /* not bound */
+    depth.hZBuffer = zbuffer.hResource;
+    CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+    CHECK(funcs->pfnClear(device, &zclear, 0, NULL) == S_OK && renders == ++submitted &&
+          depth_clears == 1);
+    UINT stencil_words[2];
+    memcpy(stencil_words, &last_depth_clear.rgba[1], sizeof(stencil_words));
+    float cleared_to; /* the packet carries the float's bits */
+    memcpy(&cleared_to, &last_depth_clear.rgba[0], sizeof(cleared_to));
+    CHECK(cleared_to == 0.25f && !stencil_words[0] && !stencil_words[1]);
+    zclear.Flags = D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL;
+    zclear.FillColor = clear.FillColor;
+    zclear.FillStencil = 0x1a5;
+    submitted += 2;
+    CHECK(funcs->pfnClear(device, &zclear, 0, NULL) == S_OK && renders == submitted &&
+          depth_clears == 2);
+    memcpy(stencil_words, &last_depth_clear.rgba[1], sizeof(stencil_words));
+    CHECK(stencil_words[0] == 0xa5u &&
+          stencil_words[1] == (OSVGPU_CLEAR_STENCIL_ASPECT | OSVGPU_CLEAR_DEPTH_ASPECT));
+    zclear.FillDepth = 2.0f;
+    CHECK(funcs->pfnClear(device, &zclear, 0, NULL) == E_INVALIDARG && renders == submitted);
+    zclear.Flags = 0;
+    CHECK(funcs->pfnClear(device, &zclear, 0, NULL) == D3DERR_NOTAVAILABLE);
+    depth.hZBuffer = NULL;
+    CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+
     D3DDDIARG_COUNTER_INFO counters;
     memset(&counters, 0xa5, sizeof(counters));
     funcs->pfnCheckCounterInfo(device, &counters);
@@ -1131,6 +1217,37 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     }
     blending = (D3DDDIARG_RENDERSTATE){.State = D3DDDIRS_ALPHABLENDENABLE, .Value = 0};
     CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+    /* Depth and stencil states count only with a depth buffer bound. */
+    const struct {
+        D3DDDIRENDERSTATETYPE state;
+        DWORD value, restored;
+    } depths[] = {
+        {D3DDDIRS_STENCILENABLE, 1, 0},
+        {D3DDDIRS_ZENABLE, D3DZB_USEW, D3DZB_TRUE},
+        {D3DDDIRS_ZFUNC, 0, D3DCMP_LESSEQUAL},
+        {D3DDDIRS_ZFUNC, D3DCMP_ALWAYS + 1, D3DCMP_LESSEQUAL},
+    };
+    D3DDDIARG_RENDERSTATE depth_state = {.State = D3DDDIRS_ZENABLE, .Value = D3DZB_TRUE};
+    CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+    for (UINT bound = 0; bound < 2; ++bound) {
+        depth.hZBuffer = bound ? zbuffer.hResource : NULL;
+        CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+        for (UINT i = 0; i < sizeof(depths) / sizeof(depths[0]); ++i) {
+            depth_state = (D3DDDIARG_RENDERSTATE){depths[i].state, depths[i].value};
+            CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+            CHECK(funcs->pfnDrawPrimitive2(device, &draw) ==
+                  (bound ? D3DERR_NOTAVAILABLE : S_OK));
+            depth_state.Value = depths[i].restored;
+            CHECK(funcs->pfnSetRenderState(device, &depth_state) == S_OK);
+        }
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+    }
+    /* Destroying the bound depth surface unbinds it. */
+    const unsigned zfreed = depth_frees;
+    CHECK(funcs->pfnDestroyResource(device, zbuffer.hResource) == S_OK &&
+          depth_frees == zfreed + 1);
+    D3DDDIARG_CLEAR gone = {.Flags = D3DCLEAR_ZBUFFER};
+    CHECK(funcs->pfnClear(device, &gone, 0, NULL) == D3DERR_NOTAVAILABLE);
     /* Indexed: every named vertex has to lie in the three the buffer holds. */
     CHECK(funcs->pfnDrawIndexedPrimitive2);
     const WORD words[] = {9, 9, 9, 0, 1, 2};

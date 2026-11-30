@@ -14,8 +14,13 @@
  * not indexed.
  *
  * Covered: triangle lists and strips of POSITIONT and COLOR0, one render
- * target, culling, the viewport, the scissor test, the colour write mask and
- * alpha blending.
+ * target, culling, the viewport, the scissor test, the colour write mask,
+ * alpha blending and the depth test on a D24S8 surface.
+ *
+ * The hardware takes no linear colour target beside its block-linear depth
+ * buffer. Such a draw goes to a block-linear copy of the render target: the
+ * driver copies the target into it first, and the miniport's batched packet
+ * copies the drawn rectangle back.
  * Everything else the packet could not express is refused. */
 
 #define OSVGPU_D3D9_VERTEX_BYTES 65536u
@@ -71,16 +76,10 @@ static void release_internal(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *b
     *buffer = (osvgpu_d3d9_internal){0};
 }
 
-/* The caller has allocated and filled buffer->pages. */
-static HRESULT publish_internal(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *buffer,
-                                UINT used, UINT bytes)
+/* The caller has allocated and filled buffer->pages, which desc names. */
+static HRESULT publish_allocation(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *buffer,
+                                  osvgpu_umd_resource_desc desc)
 {
-    osvgpu_umd_resource_desc desc = {
-        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
-        .size = sizeof(desc), .width = used, .height = 1, .pitch = used,
-        .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = bytes,
-        .user_address = (UINT64)(ULONG_PTR)buffer->pages,
-    };
     D3DDDI_ALLOCATIONINFO2 info = {
         .pSystemMem = buffer->pages, .pPrivateDriverData = &desc,
         .PrivateDriverDataSize = sizeof(desc),
@@ -97,6 +96,68 @@ static HRESULT publish_internal(osvgpu_d3d9_device *device, osvgpu_d3d9_internal
     if (FAILED(status))
         release_internal(device, buffer);
     return status;
+}
+
+static HRESULT publish_internal(osvgpu_d3d9_device *device, osvgpu_d3d9_internal *buffer,
+                                UINT used, UINT bytes)
+{
+    const osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc), .width = used, .height = 1, .pitch = used,
+        .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = bytes,
+        .user_address = (UINT64)(ULONG_PTR)buffer->pages,
+    };
+    return publish_allocation(device, buffer, desc);
+}
+
+/* Submits one packet with its allocation list. The caller marks the
+ * allocations as submitted first. */
+static HRESULT submit_packet(osvgpu_d3d9_device *device, const void *packet, UINT bytes,
+                             const D3DKMT_HANDLE *allocations, UINT writes, UINT count)
+{
+    if (!device->render || !device->command_buffer || device->command_buffer_size < bytes ||
+        !device->allocation_list || device->allocation_list_size < count)
+        return D3DERR_NOTAVAILABLE;
+    for (UINT i = 0; i < count; ++i)
+        device->allocation_list[i] = (D3DDDI_ALLOCATIONLIST){
+            .hAllocation = allocations[i], .WriteOperation = (writes >> i) & 1u,
+        };
+    memcpy(device->command_buffer, packet, bytes);
+    D3DDDICB_RENDER render = {
+        .CommandLength = bytes, .NumAllocations = count, .hContext = device->context,
+    };
+    HRESULT status = device->render(device->runtime_device, &render);
+    if (FAILED(status)) return status;
+    device->command_buffer = render.pNewCommandBuffer;
+    device->command_buffer_size = render.NewCommandBufferSize;
+    device->allocation_list = render.pNewAllocationList;
+    device->allocation_list_size = render.NewAllocationListSize;
+    return status;
+}
+
+static HRESULT prepare_tiled_target(osvgpu_d3d9_device *device,
+                                    osvgpu_d3d9_resource *target)
+{
+    if (target->tiled.allocation) return S_OK;
+    struct osvgpu_mip_layout layout;
+    if (osvgpu_color_mip_layout_make(target->wddm_format, target->width, target->height,
+                                     1, &layout))
+        return D3DERR_NOTAVAILABLE;
+    const UINT bytes = (layout.bytes + OSVGPU_PAGE_BYTES - 1u) & ~(OSVGPU_PAGE_BYTES - 1u);
+    target->tiled.pages = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT,
+                                       PAGE_READWRITE);
+    if (!target->tiled.pages) return E_OUTOFMEMORY;
+    const osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc), .width = layout.levels[0].width,
+        .height = layout.levels[0].height, .pitch = layout.levels[0].row_bytes,
+        .format = target->wddm_format,
+        .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+        .allocation_bytes = bytes,
+        .user_address = (UINT64)(ULONG_PTR)target->tiled.pages,
+    };
+    target->tiled_pitch = desc.pitch;
+    return publish_allocation(device, &target->tiled, desc);
 }
 
 /* The same packaged compiler the Direct3D 10/11 paths load, from the
@@ -364,6 +425,17 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (!target || !target->allocation) return E_INVALIDARG;
     struct osvgpu_draw_blend blend;
     if (!blend_state(state, target->format, &blend)) return D3DERR_NOTAVAILABLE;
+    /* Without a bound depth buffer the depth states have no effect. */
+    osvgpu_d3d9_resource *depth = NULL;
+    if (device->depth_stencil) {
+        if (state[D3DDDIRS_STENCILENABLE] || state[D3DDDIRS_ZENABLE] > D3DZB_TRUE)
+            return D3DERR_NOTAVAILABLE; /* stencil, or a w-buffer */
+        if (state[D3DDDIRS_ZENABLE]) depth = device->depth_stencil;
+    }
+    if (depth && (depth->width != target->width || depth->height != target->height ||
+                  state[D3DDDIRS_ZFUNC] < D3DCMP_NEVER ||
+                  state[D3DDDIRS_ZFUNC] > D3DCMP_ALWAYS))
+        return D3DERR_NOTAVAILABLE;
 
     /* Pre-transformed vertices are placed by the viewport only as a clip. */
     LONG left = 0, top = 0, right = target->width, bottom = target->height;
@@ -385,8 +457,12 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (FAILED(status)) return status;
     if (!device->render || !device->lock_allocation || !device->unlock_allocation ||
         !device->command_buffer || device->command_buffer_size < sizeof(struct osvgpu_wddm_draw) ||
-        !device->allocation_list || device->allocation_list_size < 4)
+        !device->allocation_list || device->allocation_list_size < (depth ? 6u : 4u))
         return D3DERR_NOTAVAILABLE;
+    if (depth) {
+        status = prepare_tiled_target(device, target);
+        if (FAILED(status)) return status;
+    }
 
     /* Locking waits for the draw that read the buffer last. */
     D3DDDICB_LOCK lock = {.hAllocation = device->vertices.allocation};
@@ -461,29 +537,44 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         command.scissor[3] = bottom;
     }
 
-    const D3DKMT_HANDLE allocations[4] = {
-        target->allocation, device->vs.buffer.allocation, device->ps.buffer.allocation,
-        device->vertices.allocation,
-    };
-    for (UINT i = 0; i < 4; ++i)
-        device->allocation_list[i] = (D3DDDI_ALLOCATIONLIST){
-            .hAllocation = allocations[i], .WriteOperation = i == 0,
+    if (!depth) {
+        const D3DKMT_HANDLE allocations[4] = {
+            target->allocation, device->vs.buffer.allocation,
+            device->ps.buffer.allocation, device->vertices.allocation,
         };
-    memcpy(device->command_buffer, &command, sizeof(command));
-    D3DDDICB_RENDER render = {
-        .CommandLength = sizeof(command), .NumAllocations = 4, .hContext = device->context,
+        /* Even if the call fails. */
+        target->submitted = TRUE;
+        device->vs.buffer.submitted = device->ps.buffer.submitted = TRUE;
+        device->vertices.submitted = TRUE;
+        return submit_packet(device, &command, sizeof(command), allocations, 1u, 4);
+    }
+
+    /* D3DCMPFUNC has the Direct3D 10 values the packet takes. The depth buffer
+     * is allocation 4, named one-based. */
+    command.depth_control = 5u |
+        (state[D3DDDIRS_ZFUNC] << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
+        (state[D3DDDIRS_ZWRITEENABLE] ? OSVGPU_DRAW_DEPTH_WRITE : 0u);
+    command.flags |= OSVGPU_DRAW_BATCHED_BACKING;
+    command.pitch = target->tiled_pitch;
+    const osvgpu_wddm_color_copy copy = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
+        OSVGPU_WDDM_COMMAND_COPY_COLOR, left, top, left, top, right - left, bottom - top,
     };
-    /* Even if the call fails. */
-    target->submitted = TRUE;
+    const D3DKMT_HANDLE copied[2] = {target->allocation, target->tiled.allocation};
+    target->submitted = target->tiled.submitted = TRUE;
+    status = submit_packet(device, &copy, sizeof(copy), copied, 2u, 2);
+    if (FAILED(status)) return status;
+    /* The linear target is last: the miniport copies the drawn rectangle to it. */
+    const D3DKMT_HANDLE allocations[6] = {
+        target->tiled.allocation, device->vs.buffer.allocation,
+        device->ps.buffer.allocation, device->vertices.allocation,
+        depth->allocation, target->allocation,
+    };
+    depth->submitted = TRUE;
     device->vs.buffer.submitted = device->ps.buffer.submitted = TRUE;
     device->vertices.submitted = TRUE;
-    status = device->render(device->runtime_device, &render);
-    if (FAILED(status)) return status;
-    device->command_buffer = render.pNewCommandBuffer;
-    device->command_buffer_size = render.NewCommandBufferSize;
-    device->allocation_list = render.pNewAllocationList;
-    device->allocation_list_size = render.NewAllocationListSize;
-    return status;
+    return submit_packet(device, &command, sizeof(command), allocations,
+        (1u << 0) | (1u << 5) | (state[D3DDDIRS_ZWRITEENABLE] ? 1u << 4 : 0u), 6);
 }
 
 static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMITIVE2 *args)

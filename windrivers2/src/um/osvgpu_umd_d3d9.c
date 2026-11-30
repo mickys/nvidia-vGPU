@@ -27,6 +27,8 @@ static const FORMATOP osvgpu_d3d9_formats[] = {
 #if OSVGPU_INTERNAL_D3D9_HAL
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
         FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_D24S8, .Operations = FORMATOP_ZSTENCIL |
+        FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH},
 #else
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif
@@ -58,6 +60,10 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
     .MaxTextureWidth = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureHeight = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureAspectRatio = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
+    /* The depth test of those draws. */
+    .ZCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL |
+        D3DPCMPCAPS_LESSEQUAL | D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL |
+        D3DPCMPCAPS_GREATEREQUAL | D3DPCMPCAPS_ALWAYS,
     /* Alpha blending of the draws that are covered. With the blend bits of
      * PrimitiveMiscCaps set too, the runtime reported no HAL. */
     .SrcBlendCaps = OSVGPU_D3D9_BLEND_CAPS,

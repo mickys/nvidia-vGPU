@@ -524,6 +524,124 @@ bool d3d9_draw_blended(IDirect3DDevice9 *device, char (&detail)[256])
     if (back != nullptr) back->Release();
     return SUCCEEDED(status) && passed == wanted;
 }
+
+/* A near red square and a far green one that overlap, drawn one after the other
+ * with different depth states, into a cleared colour and D24S8 depth buffer.
+ * Every pixel is compared. */
+bool d3d9_draw_depth(IDirect3DDevice9 *device, char (&detail)[256])
+{
+    struct vertex { float x, y, z, rhw; D3DCOLOR color; };
+    enum { nobody, red_wins, green_wins };
+    struct depth_case {
+        const char *name;
+        BOOL test, near_writes, near_first;
+        D3DCMPFUNC compare;
+        float clear;
+        int overlap; /* nobody: the depth clear rejects both squares */
+    };
+    static const depth_case cases[] = {
+        {"lessequal-near-first", TRUE, TRUE, TRUE, D3DCMP_LESSEQUAL, 1.0f, red_wins},
+        {"lessequal-far-first", TRUE, TRUE, FALSE, D3DCMP_LESSEQUAL, 1.0f, red_wins},
+        {"test-off", FALSE, TRUE, TRUE, D3DCMP_LESSEQUAL, 1.0f, green_wins},
+        {"near-writes-off", TRUE, FALSE, TRUE, D3DCMP_LESSEQUAL, 1.0f, green_wins},
+        {"greater-far-first", TRUE, TRUE, FALSE, D3DCMP_GREATER, 0.0f, green_wins},
+        {"clear-zero", TRUE, TRUE, TRUE, D3DCMP_LESSEQUAL, 0.0f, nobody},
+    };
+    const auto step = [](const char *name, HRESULT result) {
+        if (FAILED(result)) {
+            printf("D3D9Step %s=0x%08lx\n", name, static_cast<unsigned long>(result));
+            fflush(stdout);
+        }
+        return result;
+    };
+    IDirect3DSurface9 *back = nullptr, *depth = nullptr, *copy = nullptr;
+    HRESULT status = step("GetRenderTarget", device->GetRenderTarget(0, &back));
+    if (SUCCEEDED(status))
+        status = step("CreateDepthStencilSurface", device->CreateDepthStencilSurface(
+            extent, extent, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &depth, nullptr));
+    if (SUCCEEDED(status))
+        status = step("SetDepthStencilSurface", device->SetDepthStencilSurface(depth));
+    if (SUCCEEDED(status))
+        status = step("CreateOffscreenPlainSurface",
+            device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_X8R8G8B8,
+                D3DPOOL_SYSTEMMEM, &copy, nullptr));
+    if (SUCCEEDED(status)) {
+        device->SetRenderState(D3DRS_LIGHTING, FALSE);
+        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        status = step("SetFVF", device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
+    }
+    const auto square = [device](float from, float to, float z, D3DCOLOR color) {
+        const vertex corners[] = {
+            {from, from, z, 1.0f, color}, {to, from, z, 1.0f, color},
+            {from, to, z, 1.0f, color}, {to, to, z, 1.0f, color},
+        };
+        return device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, corners, sizeof(vertex));
+    };
+    UINT passed = 0, ran = 0;
+    for (const depth_case &test : cases) {
+        if (FAILED(status))
+            break;
+        ++ran;
+        status = step("Clear", device->Clear(0, nullptr,
+            D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0xff000000u,
+            test.clear, 0));
+        if (SUCCEEDED(status)) {
+            device->SetRenderState(D3DRS_ZENABLE, test.test ? D3DZB_TRUE : D3DZB_FALSE);
+            device->SetRenderState(D3DRS_ZFUNC, test.compare);
+            status = step("BeginScene", device->BeginScene());
+        }
+        for (UINT draw = 0; draw < 2 && SUCCEEDED(status); ++draw) {
+            const bool near_one = (draw == 0) == (test.near_first != FALSE);
+            device->SetRenderState(D3DRS_ZWRITEENABLE, near_one ? test.near_writes : TRUE);
+            status = step("DrawPrimitiveUP", near_one ?
+                square(8.0f, 40.0f, 0.3f, 0xffff0000u) :
+                square(24.0f, 56.0f, 0.6f, 0xff00ff00u));
+        }
+        if (SUCCEEDED(status))
+            status = step("EndScene", device->EndScene());
+        if (SUCCEEDED(status))
+            status = step("GetRenderTargetData", device->GetRenderTargetData(back, copy));
+        D3DLOCKED_RECT lock = {};
+        if (SUCCEEDED(status))
+            status = step("LockRect", copy->LockRect(&lock, nullptr, D3DLOCK_READONLY));
+        if (FAILED(status))
+            break;
+        UINT reds = 0, greens = 0, bad = 0;
+        for (UINT y = 0; y < extent; ++y) {
+            const DWORD *row = reinterpret_cast<const DWORD *>(
+                static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+            for (UINT x = 0; x < extent; ++x) {
+                const bool in_near = x >= 8 && y >= 8 && x < 40 && y < 40;
+                const bool in_far = x >= 24 && y >= 24 && x < 56 && y < 56;
+                DWORD want = 0;
+                if (test.overlap != nobody) {
+                    if (in_near && in_far)
+                        want = test.overlap == red_wins ? 0x00ff0000u : 0x0000ff00u;
+                    else if (in_near)
+                        want = 0x00ff0000u;
+                    else if (in_far)
+                        want = 0x0000ff00u;
+                }
+                const DWORD got = row[x] & 0x00ffffffu;
+                bad += got != want;
+                reds += got == 0x00ff0000u;
+                greens += got == 0x0000ff00u;
+            }
+        }
+        printf("D3D9Depth case=%s red=%u green=%u wrong=%u\n", test.name, reds, greens, bad);
+        fflush(stdout);
+        passed += bad == 0;
+        status = step("UnlockRect", copy->UnlockRect());
+    }
+    const UINT wanted = static_cast<UINT>(sizeof(cases) / sizeof(cases[0]));
+    snprintf(detail, sizeof(detail), "status=0x%08lx depth cases passed=%u/%u (ran %u)",
+             static_cast<unsigned long>(status), passed, wanted, ran);
+    device->SetDepthStencilSurface(nullptr);
+    if (copy != nullptr) copy->Release();
+    if (depth != nullptr) depth->Release();
+    if (back != nullptr) back->Release();
+    return SUCCEEDED(status) && passed == wanted;
+}
 #endif
 
 int probe_d3d9(const RECT &desktop, const wchar_t *output
@@ -531,7 +649,7 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
                , const LUID &luid, const osvgpu_module_identity &umd
 #else
                , int mode = 0 /* 0 present, 1 readback, 2 draw, 3 indexed draws,
-                                  4 blended draws */
+                                  4 blended draws, 5 depth tests */
 #endif
 )
 {
@@ -615,7 +733,8 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "CreateDevice(HAL, %s VP)=0x%08lx",
                  hardware_vertices ? "hardware" : "software", static_cast<unsigned long>(status));
-        const char *name = mode == 4 ? "d3d9-blend" : mode == 3 ? "d3d9-indexed" :
+        const char *name = mode == 5 ? "d3d9-depth" : mode == 4 ? "d3d9-blend" :
+            mode == 3 ? "d3d9-indexed" :
             mode == 2 ? "d3d9-draw" :
             mode ? "d3d9-readback" : "d3d9";
         const int result = verdict(name, false, detail);
@@ -624,14 +743,16 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
         return result;
     }
     if (mode) {
-        const bool exact = mode == 4 ? d3d9_draw_blended(device, detail) :
+        const bool exact = mode == 5 ? d3d9_draw_depth(device, detail) :
+            mode == 4 ? d3d9_draw_blended(device, detail) :
             mode == 3 ? d3d9_draw_indexed(device, detail) :
             mode == 2 ? d3d9_draw(device, detail) : d3d9_readback(device, detail);
         const ULONG left = device->Release();
         printf("D3D9DeviceRelease=%lu\n", left);
         const bool native = GetModuleHandleW(L"osvgpu-wddm-umd.dll") != nullptr &&
             GetModuleHandleW(L"d3d9on12.dll") == nullptr;
-        const int result = verdict(mode == 4 ? "d3d9-blend" : mode == 3 ? "d3d9-indexed" :
+        const int result = verdict(mode == 5 ? "d3d9-depth" : mode == 4 ? "d3d9-blend" :
+                                   mode == 3 ? "d3d9-indexed" :
                                    mode == 2 ? "d3d9-draw" : "d3d9-readback",
                                    native && exact && left == 0, detail);
         DestroyWindow(window);
@@ -1397,7 +1518,7 @@ int wmain(int argc, wchar_t **argv)
         !staging_extent(argv[2], width) || !staging_extent(argv[3], height) ||
         (argc == 5 && wcscmp(argv[4], L"map-only") != 0)) : argc != 2) {
         fprintf(stderr, "Usage: osvgpu-api-probe d3d11-staging WIDTH HEIGHT [map-only]\n");
-        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-indexed|d3d9-blend|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-indexed|d3d9-blend|d3d9-depth|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
     IDXGIAdapter *adapter = nullptr;
@@ -1413,6 +1534,7 @@ int wmain(int argc, wchar_t **argv)
     if (wcscmp(argv[1], L"d3d9-draw") == 0) return probe_d3d9(desktop, output, 2);
     if (wcscmp(argv[1], L"d3d9-indexed") == 0) return probe_d3d9(desktop, output, 3);
     if (wcscmp(argv[1], L"d3d9-blend") == 0) return probe_d3d9(desktop, output, 4);
+    if (wcscmp(argv[1], L"d3d9-depth") == 0) return probe_d3d9(desktop, output, 5);
     if (wcscmp(argv[1], L"d3d9-colorfill") == 0) return probe_d3d9_colorfill(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);

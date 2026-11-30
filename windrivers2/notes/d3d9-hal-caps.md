@@ -85,7 +85,7 @@ reads every pixel back exactly (card #18). What that took:
   creates a shader calls a null pointer. `D3DPTEXTURECAPS_PERSPECTIVE` has
   nothing behind it yet. Keep the switch off until texturing works.
 - `Clear` takes the whole target only, and refuses a narrower scissor rectangle
-  while the scissor test is on. Depth buffers are refused.
+  while the scissor test is on. (Depth buffers came with card #93, below.)
 
 The default (0) leaves the caps, the formats and the device table as in release
 357.
@@ -115,8 +115,8 @@ and every other pixel of the 64x64 target is untouched.
 Covered: triangle lists and strips with `POSITIONT` and `COLOR0`, culling, the
 viewport, the scissor test and the colour write mask. Refused: other primitive
 types and vertex layouts, alpha test, fog, sRGB write, flat shading
-and non-solid fill (blending came with card #88, below). Not there yet: depth,
-textures, vertex or pixel shaders.
+and non-solid fill (blending came with card #88 and depth with #93, below). Not
+there yet: textures, vertex or pixel shaders.
 This step checked only the one triangle natively.
 
 ## Indexed draws (card #85)
@@ -166,6 +166,35 @@ blending (the alpha byte of the two A8R8G8B8 cases is compared too).
   is reported although both work.
 - With `NumSimultaneousRTs` 0, `SetRenderTarget` returned
   `D3DERR_NOTAVAILABLE`, also for the back buffer. The caps now report 1.
+
+## Depth test (card #93)
+
+`osvgpu-api-probe d3d9-depth` draws a near red square and an overlapping far
+green one into a 64x64 target with a D24S8 depth surface, and compares every
+pixel in six cases, all exact: less-or-equal with either one drawn first, the
+depth test off, the near square's depth writes off, greater, and a depth clear
+to zero that rejects both. Each case clears colour, depth and stencil first.
+
+- The depth surface is a default-pool `D3DFMT_D24S8` surface with the layout of
+  the Direct3D 11 depth resources. It cannot be locked, sampled or bound as a
+  render target. `Clear` takes any mix of target, depth and stencil, whole
+  surfaces only.
+- `ZENABLE`, `ZWRITEENABLE` and `ZFUNC` go into the draw packet while a depth
+  surface is bound (`D3DCMPFUNC` has the Direct3D 10 values). With one bound, a
+  draw is refused with the stencil test on, with a w-buffer, or when the depth
+  surface's size differs from the render target's.
+- The hardware takes no linear colour target beside the block-linear depth
+  buffer. The driver keeps a block-linear copy of each render target that is
+  drawn with depth: before every such draw it copies the clipped rectangle into
+  the copy, and the miniport's batched packet (`OSVGPU_DRAW_BATCHED_BACKING`, as
+  Direct3D 11 uses) copies it back. So each depth draw is two submissions and
+  two surface copies. Its speed was not measured.
+- The caps add `ZCmpCaps` with all eight comparisons. `PrimitiveMiscCaps` still
+  has no `MASKZ` bit (see the blending section).
+
+Not there yet: stencil operations, other depth formats, lockable depth, depth
+textures, multisampling. The offline test drives the stencil clear; the native
+probe clears stencil but does not read it.
 
 ## Looking at the runtime again
 
