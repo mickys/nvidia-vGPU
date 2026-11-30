@@ -173,8 +173,9 @@ returns sample x 0.25 + 0.5) with point and linear filtering on eleven formats, 
   So the channel order of the BGRA, BGRX and A8 headers carries the border colour correctly.
 - **Two levels apart:** the orange with **linear** filtering on the sRGB views, in 28 pixels (R8G8B8A8) and 2
   (B8G8R8A8) of 4096. Every differing pixel blends the border into the picture. The pixels that read texels only agree,
-  and a linear `CLAMP` control without a border agrees within one level on all eight admitted formats. The cause is
-  not established; the header does carry the 8-bit sRGB copy of the colour that sRGB textures read.
+  and a linear `CLAMP` control without a border agrees within one level on all eight admitted formats. Card #154
+  found that the border is not the cause: ordinary texels with the same bytes differ from WARP in the same way
+  (`d3d11-srgb-border-filtering-20261130.md`).
 - **Not run:** the default build makes no R8_UNORM (card #141), BC1_UNORM or BC3_UNORM texture (`CreateTexture2D`
   returns `0x8007000e`).
 
