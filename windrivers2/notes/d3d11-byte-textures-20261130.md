@@ -204,3 +204,26 @@ the vGPU and on WARP in one session. `c01`, base `b0004`; trial 2026.11.30.6117 
   still needs its switches.
 - Both boots: adapter code 0, no minidump, bugcheck, application error or display/TDR event; the host's
   `journalctl -k` over each session has no `NVRM: Xid` line.
+
+## The other four creation sites on a guest (card #224, 2026-11-30)
+
+The one-row test now also makes A8 and R8 mip chains, a two-layer RGBA8 array and a `32x8` BC3 chain with no bind
+flags, runs a "short pitch" variant (the first level of two or more rows gets its row bytes minus 1) and takes
+`--d3d10`. Signed trial 2026.11.30.6128 (`main` at `1d51f0bf` with the new test, no driver change, default switches;
+source recorded by the trial script), slot c01, round r0009, one cold boot after the install; D3D11 and D3D10, each on
+our adapter and on WARP, one case per device.
+
+- **The four sites cannot be reached from either runtime with pitch 0.** Every 2D create with pitch 0 on its one-row
+  subresources returned `E_INVALIDARG`, 12 of 12 through D3D11 and 12 of 12 through D3D10, **on WARP as on our
+  adapter**: mip tails, the array and the BC3 chain among them. As far as these runtimes go, the five-site rule is
+  seen on a guest only on the 1D branch (#173). The other sites stay offline only.
+- **With ordinary pitches** the RGBA8 mip chains, the two-layer array and the no-bind BC3 chain are created and read
+  back equal to the data given, as on WARP. By the code the no-bind BC3 chain's creation upload goes into
+  block-linear storage on this miniport (its storage was not read in this run), so that route reads back right with
+  ordinary pitches. The **A8 and R8 mip chains are refused** (`0x8007000e`) where WARP creates them (card #248).
+- **Short pitch:** our adapter refuses all six (`0x8007000e`; for A8 and R8 the control is refused too). **WARP creates
+  all six**, and what it reads back differs from the data given. So the card's expectation that both refuse a short
+  pitch does not hold (card #249).
+- The 1D case is as in #173: created, not read back on our adapter (#218).
+- Code 0 before and after, no minidump, bugcheck 1001, application error or display or TDR event; `journalctl -k` on
+  the host (27 kernel lines, watched during the run) had no `NVRM: Xid`. No memory pressure.
