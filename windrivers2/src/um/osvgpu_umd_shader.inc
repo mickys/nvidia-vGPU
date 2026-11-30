@@ -74,6 +74,12 @@ static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
     memcpy(&device->compile_array, &proc, sizeof(device->compile_array));
     proc = GetProcAddress(device->compiler_module, "osvgpu_compiler_compile_cube");
     memcpy(&device->compile_cube, &proc, sizeof(device->compile_cube));
+    /* Every unload of the compiler leaks a thread-local storage slot, and a
+     * process that keeps creating devices runs out of them. Keep a usable
+     * compiler loaded; later devices get the same module. */
+    HMODULE pinned;
+    (void)GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCWSTR)(ULONG_PTR)device->compile_native, &pinned);
     status = S_OK;
 done:
     HeapFree(GetProcessHeap(), 0, path);

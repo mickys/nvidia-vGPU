@@ -1,0 +1,6 @@
+.PHONY: d3d11-device-cycle-test
+d3d11-device-cycle-test: $(BUILD)/test_d3d11_device_cycle.exe
+
+$(BUILD)/test_d3d11_device_cycle.exe: tests/test_d3d11_device_cycle.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp Makefile mk/tests/d3d11-device-cycle-test.mk
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -static -Wl,--no-insert-timestamp -o "$@" "$<" -ld3d11 -ldxgi -ld3dcompiler_47
