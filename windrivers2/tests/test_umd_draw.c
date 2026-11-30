@@ -5331,6 +5331,7 @@ int main(int argc, char **argv)
     test_present_copy_order();
     test_umd_blend();
     test_bgra8_4x_profile();
+    test_4x_depth_binding();
     test_umd_one_byte(DXGI_FORMAT_A8_UNORM);
     test_umd_one_byte(DXGI_FORMAT_R8_UNORM);
     test_umd_seen_resources();

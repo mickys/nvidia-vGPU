@@ -1886,6 +1886,65 @@ static void test_bgra8_4x_profile(void)
     puts("BGRA8 4x profile: admission, allocation request and CPU resolve bytes PASS");
 }
 
+/* 4x D24S8 with a 4x colour target of either channel order (card #228), through
+ * the driver's own pfnSetRenderTargets handler. Only the binding is exercised:
+ * no draw, and nothing runs on a GPU. */
+static void test_4x_depth_binding(void)
+{
+    static const struct { UINT storage; DXGI_FORMAT format; } colors[] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM},
+        {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB},
+        {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM},
+        {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
+    };
+    for (UINT c = 0; c < ARRAYSIZE(colors); ++c) {
+        osvgpu_umd_device device = {0};
+        device.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+        const D3D10DDI_HDEVICE dh = {&device};
+        osvgpu_umd_resource target = {
+            .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device, .allocated = TRUE,
+            .format = colors[c].format,
+            .desc = {.format = colors[c].storage, .width = 9, .height = 5,
+                .flags = OSVGPU_UMD_RESOURCE_RGBA8_4X},
+        };
+        osvgpu_umd_resource depth = {
+            .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device, .allocated = TRUE,
+            .format = DXGI_FORMAT_D24_UNORM_S8_UINT,
+            .desc = {.format = DXGI_FORMAT_D24_UNORM_S8_UINT, .width = 9, .height = 5,
+                .flags = OSVGPU_UMD_RESOURCE_D24S8_4X},
+        };
+        osvgpu_umd_rtv rtv = {.magic = OSVGPU_UMD_VIEW_HANDLE_MAGIC, .resource = &target,
+            .format = colors[c].format};
+        osvgpu_umd_dsv dsv = {.resource = &depth};
+        device.rtv_list = &rtv;
+        device.depth_views = &dsv;
+        const D3D10DDI_HRENDERTARGETVIEW color_handle = {&rtv};
+        const D3D10DDI_HDEPTHSTENCILVIEW depth_handle = {&dsv}, no_depth = {0};
+
+        osvgpu_set_render_targets(dh, &color_handle, 1, 0, depth_handle);
+        assert(device.depth_view == &dsv && device.render_targets[0] == &rtv &&
+            device.render_target_count == 1 && !device.depth_4x_bind_rejected);
+
+        /* Each of these is refused, and the earlier attachments stay unbound. */
+        for (UINT bad = 0; bad < 5; ++bad) {
+            osvgpu_set_render_targets(dh, NULL, 0, 1, no_depth);
+            const osvgpu_umd_resource kept_target = target, kept_depth = depth;
+            const osvgpu_umd_rtv kept_rtv = rtv;
+            if (bad == 0) depth.desc.width = 8;
+            if (bad == 1) depth.desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
+            if (bad == 2) target.desc.flags = 0;
+            if (bad == 3) target.desc.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            if (bad == 4) rtv.format = colors[c].format == (DXGI_FORMAT)colors[c].storage ?
+                colors[(c + 1) % ARRAYSIZE(colors)].format : (DXGI_FORMAT)colors[c].storage;
+            osvgpu_set_render_targets(dh, &color_handle, 1, 0, depth_handle);
+            assert(!device.depth_view && !device.render_targets[0]);
+            assert(device.depth_4x_bind_rejected);
+            target = kept_target; depth = kept_depth; rtv = kept_rtv;
+        }
+    }
+    puts("4x D24S8 binds with RGBA8 and BGRA8 4x targets, UNORM and sRGB; mismatches refused PASS");
+}
+
 static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled,
     BOOL staging_busy_only, BOOL subresources, BOOL use_10_1)
 {

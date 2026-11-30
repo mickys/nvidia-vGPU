@@ -93,8 +93,8 @@ and resolves them on the CPU in their own channel order. The miniport takes
 the allocation, its clear and its draws; the packets differ from RGBA8 only in
 the render target's hardware format (`test_draw_bgra8_4x`).
 
-Not covered: BGRA8 with 4x D24S8 (the UMD still binds depth only with
-`R8G8B8A8_UNORM`), the swap-chain discard form, `DXGI` Blt from a BGRA8 4x
+Not covered: BGRA8 with 4x D24S8 (at #140 the UMD bound depth only with
+`R8G8B8A8_UNORM`; card #228, at the end, changes that binding), the swap-chain discard form, `DXGI` Blt from a BGRA8 4x
 surface, typeless parents, and the Vulkan 4x paths and GPU resolve command,
 which stay RGBA8. Default builds are unchanged.
 
@@ -234,5 +234,26 @@ one cold boot. WARP passed all six, exit 0. The vGPU (`--qualify-nvidia`):
 - No bugcheck, minidump, display event or application error, and no host Xid (`journalctl -k` over the run, watched
   while the cases ran). This was the first time a GPU used the driver's 4x depth path.
 
-Not covered: BGRA8 with 4x `D24S8` (not bound by the driver), 4x `D32` formats, depth bias, depth-only draws, and
-sizes other than 9x5.
+Not covered: BGRA8 with 4x `D24S8` (not bound by the driver in that build; card #228, below), 4x `D32` formats, depth
+bias, depth-only draws, and sizes other than 9x5.
+
+## 4x D24S8 also binds with a BGRA8 4x target (card #228, one piece, offline only, 2026-11-30)
+
+A build with `OSVGPU_INTERNAL_RGBA8_4X=1` now binds 4x `D24S8` with every 4x colour storage format it creates, that is
+BGRA8 as well as RGBA8 (`osvgpu_bind_render_targets` asks `osvgpu_4x_color_format`; it compared with
+`R8G8B8A8_UNORM`). With the switch at its default of 0 the helper names RGBA8 only, as the old comparison did. Nothing
+else in the driver changed, and no new format or sample count is reported. Before this, such a bind was refused.
+
+**Offline.**
+- `test_4x_depth_binding` (in `test_umd_draw`) calls the driver's `pfnSetRenderTargets` handler with a 4x colour view
+  and a 4x `D24S8` view: RGBA8 and BGRA8 storage, UNORM and sRGB resources, each accepted. Refused each time: a depth
+  buffer of another width, a single-sample one, a single-sample colour target, a storage format that is not a 4x colour
+  format, and a view format that is not the resource's. It fails with the old comparison put back, and when any colour
+  format is let through.
+- `test_draw_bgra8_4x` encodes a draw with 4x `D24S8` (compare LESS, depth writes on) for both orders: both pass
+  validation, the two packets differ in the render target's hardware format word only, and a single-sample depth buffer
+  is refused. The validator and encoder already did this before the change.
+
+**Not shown:** no test here draws through the driver's draw entry point with a BGRA8 4x target and depth (the compiled
+route that pairs depth runs RGBA8 only), and **nothing ran on a GPU**: the 4x depth cases that equal WARP natively
+(#196) used RGBA8. 4x stencil is card #227. The rest of #228 is not done.

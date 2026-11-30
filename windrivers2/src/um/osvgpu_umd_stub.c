@@ -4153,7 +4153,7 @@ static void osvgpu_bind_render_targets(osvgpu_umd_device *device,
         const osvgpu_umd_resource_desc *color = &resolved[0]->resource->desc;
         const osvgpu_umd_resource *zs = depth_view->resource;
         if (!zs->allocated || zs->device != device ||
-            color->format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            !osvgpu_4x_color_format(color->format) ||
             resolved[0]->format != resolved[0]->resource->format ||
             zs->desc.format != DXGI_FORMAT_D24_UNORM_S8_UINT ||
             color->width != zs->desc.width || color->height != zs->desc.height)

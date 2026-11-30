@@ -96,6 +96,41 @@ static void test_draw(void)
     assert(osvgpu_draw_validate(&d, a, 4, NULL) != 0);
 }
 
+/* With a 4x D24S8 buffer (card #228) the two packets still differ only in the
+ * colour target's format; a single-sample depth buffer is refused. */
+static void test_draw_depth(void)
+{
+    const struct osvgpu_draw_allocation base[] = {
+        {0x100000, 8192, OSVGPU_UMD_RESOURCE_RGBA8_4X, 32, 16, 256,
+            OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x110000, 4096, 1, 240, 1, 240, 0},
+        {0x120000, 4096, 1, 384, 1, 384, 0},
+        {0x130000, 4096, 1, 96, 1, 96, 0},
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 256,
+            OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+    };
+    const uint32_t formats[] = {
+        OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM};
+    uint32_t push[2][OSVGPU_C997_DRAW_MAX_DWORDS];
+    size_t words[2];
+    struct osvgpu_draw_allocation a[5];
+    for (unsigned i = 0; i < 2; ++i) {
+        memcpy(a, base, sizeof(a));
+        a[0].format = formats[i];
+        struct osvgpu_wddm_draw d = fixture(formats[i]);
+        /* Entry 4, compare LESS, writes on. */
+        d.depth_control = 5u | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
+            OSVGPU_DRAW_DEPTH_WRITE;
+        assert(!osvgpu_draw_validate(&d, a, 5, NULL));
+        assert(!osvgpu_encode_c997_draw(&d, a, 5, push[i], OSVGPU_C997_DRAW_MAX_DWORDS,
+            &words[i]));
+        a[4].flags = OSVGPU_UMD_RESOURCE_DEPTH;
+        assert(osvgpu_draw_validate(&d, a, 5, NULL) == OSVGPU_DRAW_INVALID);
+    }
+    assert(words[0] == words[1]);
+    expect_only_format(push[0], push[1], words[0]);
+}
+
 static void test_clear(void)
 {
     const uint32_t color[4] = {0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u};
@@ -138,7 +173,8 @@ int main(void)
 {
     _Static_assert(OSVGPU_INTERNAL_RGBA8_4X, "built with the 4x switch");
     test_draw();
+    test_draw_depth();
     test_clear();
-    puts("BGRA8 4x draw and clear packets: only the render target format differs PASS");
+    puts("BGRA8 4x draw, draw with 4x D24S8 and clear packets: only the render target format differs PASS");
     return 0;
 }
