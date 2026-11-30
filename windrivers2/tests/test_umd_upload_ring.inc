@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: MIT */
+/* Uploads into a texture the GPU has been given (osvgpu_umd_upload_ring.inc),
+ * included by test_umd_draw.c after the discard model whose signals and GPU it
+ * shares: the GPU is a count of submissions, and a retire event is set once the
+ * submissions before it have completed. */
+struct upload_copy {
+    D3DKMT_HANDLE source, destination;
+    osvgpu_wddm_color_copy packet;
+};
+static struct upload_copy upload_copies[32];
+static UINT upload_copy_count;
+static osvgpu_umd_device *upload_device;
+
+static HRESULT APIENTRY allocate_upload(HANDLE device, D3DDDICB_ALLOCATE *allocate)
+{
+    D3DDDI_ALLOCATIONINFO2 *info = allocate->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    assert(device == (HANDLE)2 && !allocate->hResource && allocate->NumAllocations == 1);
+    assert(info->PrivateDriverDataSize == sizeof(*desc) && !desc->flags &&
+        desc->width == OSVGPU_UPLOAD_WIDTH && desc->height == OSVGPU_UPLOAD_HEIGHT &&
+        desc->pitch == OSVGPU_UPLOAD_WIDTH * 4u &&
+        desc->allocation_bytes == desc->pitch * desc->height &&
+        desc->user_address == (ULONG_PTR)info->pSystemMem);
+    if (FAILED(discard_internal_result)) return discard_internal_result;
+    info->hAllocation = 700 + discard_internal_allocs++;
+    struct discard_backing *backing = discard_slot(info->hAllocation);
+    assert(!backing->live);
+    *backing = (struct discard_backing){.memory = (void *)info->pSystemMem, .live = TRUE};
+    return S_OK;
+}
+
+static HRESULT APIENTRY render_upload(HANDLE device, D3DDDICB_RENDER *render)
+{
+    assert(device == (HANDLE)2 && render->hContext == (HANDLE)3);
+    assert(render->CommandLength == sizeof(osvgpu_wddm_color_copy) &&
+        render->NumAllocations == 2 && upload_copy_count < ARRAYSIZE(upload_copies));
+    struct upload_copy *copy = &upload_copies[upload_copy_count++];
+    memcpy(&copy->packet, upload_device->command_buffer, sizeof(copy->packet));
+    copy->source = upload_device->allocation_list[0].hAllocation;
+    copy->destination = upload_device->allocation_list[1].hAllocation;
+    assert(copy->packet.operation == OSVGPU_WDDM_COMMAND_COPY_COLOR &&
+        !upload_device->allocation_list[0].WriteOperation &&
+        upload_device->allocation_list[1].WriteOperation);
+    ++discard_submitted;
+    return S_OK;
+}
+
+/* The copy named by `copy` took these texels from the start of its surface. */
+static void upload_expect(const struct upload_copy *copy, D3DKMT_HANDLE destination,
+    UINT x, UINT y, UINT width, UINT height, UINT first)
+{
+    assert(copy->destination == destination && copy->source >= 700);
+    assert(!copy->packet.source_x && !copy->packet.source_y &&
+        copy->packet.destination_x == x && copy->packet.destination_y == y &&
+        copy->packet.width == width && copy->packet.height == height);
+    const BYTE *pages = discard_slot(copy->source)->memory;
+    for (UINT row = 0; row < height; ++row)
+        for (UINT column = 0; column < width; ++column) {
+            UINT texel;
+            memcpy(&texel, pages + row * OSVGPU_UPLOAD_WIDTH * 4u + column * 4u, 4);
+            assert(texel == first + row * 1000u + column);
+        }
+}
+
+static void upload_fill(UINT *texels, UINT width, UINT height, UINT first)
+{
+    for (UINT row = 0; row < height; ++row)
+        for (UINT column = 0; column < width; ++column)
+            texels[row * width + column] = first + row * 1000u + column;
+}
+
+static void test_upload_ring(D3D10DDI_HADAPTER adapter,
+    PFND3D10DDI_CREATEDEVICE create_device, D3D10DDIARG_CREATEDEVICE create, BOOL use_10_1)
+{
+    D3DDDI_DEVICECALLBACKS callbacks = *create.pKTCallbacks;
+    callbacks.pfnAllocateCb = allocate_upload;
+    callbacks.pfnDeallocateCb = free_discard;
+    callbacks.pfnMakeResidentCb = resident_discard;
+    callbacks.pfnEvictCb = evict_discard;
+    callbacks.pfnDeallocate2Cb = free2_discard;
+    callbacks.pfnRenderCb = render_upload;
+    callbacks.pfnSignalSynchronizationObject2Cb = signal_discard;
+    callbacks.pfnLockCb = lock_discard;
+    callbacks.pfnUnlockCb = unlock_discard;
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_discard};
+    create.pKTCallbacks = &callbacks;
+    create.DXGIBaseDDI = (DXGI_DDI_BASE_ARGS){0};
+    create.pUMCallbacks = &core;
+    create.hRTCoreLayer.handle = &discard_buffer;
+    discard_reset();
+    upload_copy_count = 0;
+    assert(create_device(adapter, &create) == S_OK);
+    D3D10DDI_HDEVICE handle = create.hDrvDevice;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    upload_device = device;
+    PFND3D10DDI_RESOURCEUPDATESUBRESOURCEUP update = use_10_1 ?
+        create.p10_1DeviceFuncs->pfnResourceUpdateSubresourceUP :
+        create.pDeviceFuncs->pfnResourceUpdateSubresourceUP;
+    PFND3D10DDI_RESOURCECOPYREGION copy_region = use_10_1 ?
+        create.p10_1DeviceFuncs->pfnResourceCopyRegion :
+        create.pDeviceFuncs->pfnResourceCopyRegion;
+    assert(device && device->direct_upload && device->gpu_color_copy && update && copy_region);
+    resource11_errors = 0;
+
+    /* A one-mip block-linear texture that a draw has already read. */
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_color_mip_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, 640, 320, 1,
+                                         &layout));
+    const UINT bytes = (layout.bytes + 4095u) & ~4095u;
+    static BYTE texture_pages[1024u * 1024u];
+    assert(bytes <= sizeof(texture_pages));
+    osvgpu_umd_resource texture = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
+        .resident = TRUE, .allocation = 602, .gpu_referenced = TRUE,
+        .usage = D3D10_DDI_USAGE_DEFAULT, .bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE,
+        .format = DXGI_FORMAT_R8G8B8A8_UNORM, .pixels = texture_pages,
+        .desc = {.width = 640, .height = 320, .pitch = layout.levels[0].row_bytes,
+                 .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+                 .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                     (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+                 .allocation_bytes = bytes},
+    };
+    discard_backings[0] = (struct discard_backing){
+        .memory = texture_pages, .live = TRUE, .resident = TRUE};
+    const D3D10DDI_HRESOURCE target = {&texture};
+    static UINT texels[320 * 640];
+
+    /* Eight uploads while the GPU completes nothing: no lock, no wait, one
+     * surface and one retire event each. */
+    for (UINT i = 0; i < OSVGPU_UPLOAD_SLOTS; ++i) {
+        upload_fill(texels, 64, 32, i << 20);
+        const D3D10_DDI_BOX box = {(LONG)i * 8, (LONG)i, 0,
+                                   (LONG)i * 8 + 64, (LONG)i + 32, 1};
+        update(handle, target, 0, &box, texels, 64 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors);
+        assert(upload_copy_count == i + 1 && discard_internal_allocs == i + 1 &&
+            discard_signals == i + 1 && !discard_locks);
+        upload_expect(&upload_copies[i], 602, i * 8, i, 64, 32, i << 20);
+    }
+    /* The ninth needs the first surface again: it waits for that copy alone,
+     * which another thread completes. */
+    HANDLE later = CreateThread(NULL, 0, discard_complete_later, (void *)(UINT_PTR)1, 0, NULL);
+    assert(later);
+    upload_fill(texels, 512, 256, 0x900000u);
+    const D3D10_DDI_BOX whole_surface = {128, 64, 0, 640, 320, 1};
+    update(handle, target, 0, &whole_surface, texels, 512 * 4, 0);
+    assert(device->last_error == S_OK && upload_copy_count == 9 && discard_completed == 1 &&
+        discard_internal_allocs == OSVGPU_UPLOAD_SLOTS && !discard_locks);
+    assert(upload_copies[8].source == upload_copies[0].source);
+    upload_expect(&upload_copies[8], 602, 128, 64, 512, 256, 0x900000u);
+    assert(WaitForSingleObject(later, 5000) == WAIT_OBJECT_0);
+    CloseHandle(later);
+    discard_gpu_run(discard_submitted);
+
+    /* A staging texture the GPU never had: its texels go the same way. */
+    static UINT staging_pages[64 * 16];
+    upload_fill(staging_pages, 64, 16, 0xa00000u);
+    osvgpu_umd_resource staging = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
+        .allocation = 603, .usage = D3D10_DDI_USAGE_STAGING,
+        .format = DXGI_FORMAT_R8G8B8A8_UNORM, .pixels = staging_pages,
+        .desc = {.width = 64, .height = 16, .pitch = 256,
+                 .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, .allocation_bytes = 4096},
+    };
+    const D3D10DDI_HRESOURCE source = {&staging};
+    const D3D10_DDI_BOX part = {0, 0, 0, 64, 16, 1};
+    copy_region(handle, target, 0, 100, 200, 0, source, 0, &part);
+    assert(device->last_error == S_OK && !resource11_errors && upload_copy_count == 10 &&
+        !discard_locks && !staging.gpu_referenced);
+    upload_expect(&upload_copies[9], 602, 100, 200, 64, 16, 0xa00000u);
+
+    /* Everything else locks as before. */
+    upload_fill(texels, 513, 4, 0);
+    const D3D10_DDI_BOX too_wide = {0, 0, 0, 513, 4, 1};
+    update(handle, target, 0, &too_wide, texels, 513 * 4, 0);
+    assert(device->last_error == S_OK && upload_copy_count == 10 && discard_locks == 1 &&
+        discard_unlocks == 1);
+    const D3D10_DDI_BOX small = {1, 1, 0, 9, 9, 1};
+    device->direct_upload = FALSE;
+    update(handle, target, 0, &small, texels, 513 * 4, 0);
+    assert(upload_copy_count == 10 && discard_locks == 2);
+    device->direct_upload = TRUE;
+    device->gpu_color_copy = FALSE;
+    update(handle, target, 0, &small, texels, 513 * 4, 0);
+    assert(upload_copy_count == 10 && discard_locks == 3);
+    device->gpu_color_copy = TRUE;
+    texture.misc_flags = D3D10_DDI_RESOURCE_MISC_SHARED;
+    update(handle, target, 0, &small, texels, 513 * 4, 0);
+    assert(upload_copy_count == 10 && discard_locks == 4);
+    texture.misc_flags = 0;
+    /* A texture the GPU was never given takes neither a copy nor a lock. */
+    texture.gpu_referenced = FALSE;
+    update(handle, target, 0, &small, texels, 513 * 4, 0);
+    assert(device->last_error == S_OK && upload_copy_count == 10 && discard_locks == 4);
+    texture.gpu_referenced = TRUE;
+
+    /* The other channel order has surfaces of its own. */
+    texture.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    texture.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    upload_fill(texels, 8, 8, 0xb00000u);
+    update(handle, target, 0, &small, texels, 8 * 4, 0);
+    assert(device->last_error == S_OK && upload_copy_count == 11 &&
+        discard_internal_allocs == OSVGPU_UPLOAD_SLOTS + 1 && discard_locks == 4);
+    upload_expect(&upload_copies[10], 602, 1, 1, 8, 8, 0xb00000u);
+
+    /* A pitch-linear texture, as a single-mip shader resource is: copied only
+     * where the miniport takes two linear surfaces. */
+    texture.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture.desc.flags = 0;
+    texture.desc.pitch = 640 * 4;
+    texture.desc.allocation_bytes = 640 * 4 * 320;
+    const UINT saved_features3 = device->adapter->adapter_info.features3;
+    device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    update(handle, target, 0, &small, texels, 8 * 4, 0);
+    assert(device->last_error == S_OK && upload_copy_count == 11 && discard_locks == 5);
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    upload_fill(texels, 8, 8, 0xc00000u);
+    update(handle, target, 0, &small, texels, 8 * 4, 0);
+    assert(device->last_error == S_OK && upload_copy_count == 12 && discard_locks == 5);
+    upload_expect(&upload_copies[11], 602, 1, 1, 8, 8, 0xc00000u);
+    upload_fill(staging_pages, 64, 16, 0xd00000u);
+    copy_region(handle, target, 0, 7, 9, 0, source, 0, &part);
+    assert(device->last_error == S_OK && upload_copy_count == 13 && discard_locks == 5);
+    upload_expect(&upload_copies[12], 602, 7, 9, 64, 16, 0xd00000u);
+    device->adapter->adapter_info.features3 = saved_features3;
+
+    /* Teardown frees every surface. */
+    discard_gpu_run(discard_submitted);
+    (use_10_1 ? create.p10_1DeviceFuncs->pfnDestroyDevice :
+                create.pDeviceFuncs->pfnDestroyDevice)(handle);
+    assert(discard_internal_frees == discard_internal_allocs);
+    puts("Upload ring: copies without a lock, waits only for its oldest copy, "
+         "falls back as before PASS");
+}

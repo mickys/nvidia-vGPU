@@ -326,6 +326,21 @@ typedef struct osvgpu_umd_srv osvgpu_umd_srv;
 typedef struct osvgpu_umd_uav osvgpu_umd_uav;
 typedef struct osvgpu_umd_compute_program osvgpu_umd_compute_program;
 
+/* The surfaces uploads into GPU-used textures pass through
+ * (osvgpu_umd_upload_ring.inc): one ring for each channel order. */
+#define OSVGPU_UPLOAD_SLOTS 8u
+#define OSVGPU_UPLOAD_WIDTH 512u
+#define OSVGPU_UPLOAD_HEIGHT 256u
+typedef struct osvgpu_umd_upload_slot {
+    osvgpu_umd_resource *surface;
+    HANDLE retired;
+    BOOL waiting; /* The event behind its last copy has not been seen. */
+} osvgpu_umd_upload_slot;
+typedef struct osvgpu_umd_upload_ring {
+    osvgpu_umd_upload_slot slot[OSVGPU_UPLOAD_SLOTS];
+    UINT next; /* The oldest copy: slots are used in turn. */
+} osvgpu_umd_upload_ring;
+
 typedef struct osvgpu_umd_device {
     ULONG magic;
     osvgpu_umd_adapter *adapter;
@@ -380,6 +395,7 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_resource *constant_buffers[3][OSVGPU_DRAW_CBUF_SLOTS];
     osvgpu_umd_resource *zero_cbuf;
     HRESULT zero_cbuf_status;
+    osvgpu_umd_upload_ring upload_rings[2];
     /* Stands in for an empty Texture2D slot that a shader reads. */
     osvgpu_umd_resource *zero_texture;
     HRESULT zero_texture_status;
@@ -4106,6 +4122,15 @@ static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
     funcs->pfnSetRenderTargets = osvgpu_set_render_targets_11;
 }
 
+/* Auto-generated mips, cube, indirect arguments, raw and structured buffers and
+ * the LOD clamp: none lets anyone outside the device reach the allocation. */
+#define OSVGPU_LOCAL_MISC_FLAGS (0x1u | 0x4u | 0x10u | 0x20u | 0x40u | 0x80u)
+
+/* In osvgpu_umd_upload_ring.inc. */
+static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
+    osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height,
+    const BYTE *rows, SIZE_T row_pitch);
+
 /* Whether the CPU may use the driver's own pointer to an allocation instead of
  * LockCb, which waits for all work the context has queued, whatever that work
  * uses. The pages must be the driver's, the GPU must never have been given the
@@ -4114,17 +4139,16 @@ static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
  * presentable or a flip primary. OSVGPU_DIRECT_UPLOAD=0 brings the lock back. */
 static BOOL osvgpu_cpu_owned(const osvgpu_umd_resource *resource)
 {
-    /* Auto-generated mips, cube, indirect arguments, raw and structured
-     * buffers and the LOD clamp: none lets anyone else reach the allocation. */
-    const UINT local_flags = 0x1u | 0x4u | 0x10u | 0x20u | 0x40u | 0x80u;
     return resource->device->direct_upload &&
         resource->allocated && resource->pixels && !resource->gpu_referenced &&
-        !resource->scanout_primary && !(resource->misc_flags & ~local_flags) &&
+        !resource->scanout_primary &&
+        !(resource->misc_flags & ~OSVGPU_LOCAL_MISC_FLAGS) &&
         !(resource->bind_flags & D3D10_DDI_BIND_PRESENT);
 }
 
 #include "osvgpu_umd_mip.inc"
 #include "osvgpu_umd_copy.inc"
+#include "osvgpu_umd_upload_ring.inc"
 
 /* CPU upload into the real runtime allocation, ordered against prior work. */
 static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
@@ -4196,6 +4220,11 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
                    copy_bytes);
         device->last_error = S_OK;
         return;
+    }
+    if (!renamable && !subresource && !view.compressed && view.bpp == 4u) {
+        status = osvgpu_upload_through_ring(device, resource, left, top,
+            right - left, bottom - top, data, source_pitch);
+        if (status != S_FALSE) goto failed;
     }
     memset(&lock, 0, sizeof(lock));
     lock.hAllocation = resource->allocation;
@@ -4790,6 +4819,7 @@ static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE device_handle)
             osvgpu_release_internal_buffer(device->zero_cbuf);
             HeapFree(GetProcessHeap(),0,device->zero_cbuf);device->zero_cbuf=NULL;
         }
+        osvgpu_upload_release(device);
         if(device->zero_texture){
             osvgpu_release_internal_buffer(device->zero_texture);
             HeapFree(GetProcessHeap(),0,device->zero_texture);device->zero_texture=NULL;

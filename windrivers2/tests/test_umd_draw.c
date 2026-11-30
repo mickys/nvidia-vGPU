@@ -3495,6 +3495,7 @@ static void discard_expect_released(void)
 }
 
 #include "test_umd_retire.inc"
+#include "test_umd_upload_ring.inc"
 
 static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     PFND3D10DDI_CREATEDEVICE create_device, D3D10DDIARG_CREATEDEVICE create, BOOL use_10_1)
@@ -4706,6 +4707,7 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
                     assert(!memcmp(&dxgi, dxgi_sentinel, sizeof(dxgi)));
                 }
                 test_dynamic_discard(open.hAdapter, adapter_funcs.pfnCreateDevice, create, use_10_1);
+                test_upload_ring(open.hAdapter, adapter_funcs.pfnCreateDevice, create, use_10_1);
                 memset(&dxgi, 0, sizeof(dxgi));
             }
             create.pUMCallbacks = &core;

@@ -194,6 +194,16 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         !src_sub && !dst_sub && sv.pitch == src->desc.pitch && dv.pitch == dst->desc.pitch &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
+    /* From linear texels the CPU can read without a lock into a texture the
+     * GPU has been given: queue the copy rather than wait for it. */
+    if (!linear_chain && !whole_chain && !depth && !stencil_stage && !same && !dst_sub &&
+        !sv.compressed && !dv.compressed && !sv.tiled && sv.bpp == 4u && dv.bpp == 4u &&
+        src->desc.format == dst->desc.format && osvgpu_cpu_owned(src)) {
+        status = osvgpu_upload_through_ring(device, dst, x, y, width, height,
+            (const BYTE *)src->pixels + sv.base + (SIZE_T)top * sv.pitch +
+                (SIZE_T)left * 4u, sv.pitch);
+        if (status != S_FALSE) return status;
+    }
     src_lock.hAllocation = src->allocation;
     src_lock.Flags.LockEntire = TRUE; src_lock.Flags.ReadOnly = !same;
     if (osvgpu_cpu_owned(src)) {

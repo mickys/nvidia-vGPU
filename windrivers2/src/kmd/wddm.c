@@ -4471,6 +4471,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features3 |= OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING;
         if (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET;
+        info->features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -10137,11 +10138,15 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
             !osvgpu_wddm_copy_surface(source, &color_src) ||
             !osvgpu_wddm_copy_surface(destination, &color_dst) ||
             color_src.rgba_order != color_dst.rgba_order ||
-            /* Two linear surfaces only as two different flip primaries, which
-             * DWM copies between; never two tiled ones. */
+            /* Never two tiled surfaces; two linear ones only on pages of
+             * their own, each pitch times height long
+             * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY). */
             (color_src.tiled == color_dst.tiled &&
              (color_src.tiled || source == destination ||
-              !source->is_primary || !destination->is_primary)))
+              (color_src.gpu_va < color_dst.gpu_va +
+                   (ULONGLONG)color_dst.pitch * color_dst.height &&
+               color_dst.gpu_va < color_src.gpu_va +
+                   (ULONGLONG)color_src.pitch * color_src.height))))
             return STATUS_INVALID_PARAMETER;
     }
     if (buffer_copy) {

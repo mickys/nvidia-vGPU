@@ -138,6 +138,11 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
         return E_INVALIDARG;
     HRESULT status=osvgpu_submit_pending_render(device);
     if (FAILED(status))return status;
+    if (!view.compressed && !subresource) {
+        status = osvgpu_upload_through_ring(device, resource, left, top,
+            right - left, bottom - top, data, row_pitch);
+        if (status != S_FALSE) return status;
+    }
     D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
     lock.Flags.LockEntire=TRUE;lock.Flags.WriteOnly=TRUE;
     const BOOL owned=osvgpu_cpu_owned(resource);

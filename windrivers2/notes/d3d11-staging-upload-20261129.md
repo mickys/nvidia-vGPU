@@ -183,9 +183,46 @@ now fails without the call, and also checks that a real draw, not the test, ends
 the CPU's ownership of the texture it samples. No native run: the path cannot
 run in the guest.
 
-**Still waiting (item 3):** an upload into a texture the GPU has used, such as a
-glyph atlas that earlier frames still sample. It needs a queued GPU copy or a
-renamed backing. A texture the GPU has finished with also still locks, because
+## Uploads into textures the GPU has used (card #109, first step, 2026-11-30)
+
+Item 3 above, as a queued GPU copy (`osvgpu_umd_upload_ring.inc`). For a
+single-mip RGBA8 or BGRA8 texture of default usage that the GPU has been given,
+`UpdateSubresource` and a copy from texels the CPU may read without a lock now
+write one of eight private 512x256 linear surfaces for that channel order and
+queue a `COPY_COLOR` into the texture. Draws queued earlier still see the old
+texels and later draws the new ones. A surface is written again only after an
+event queued behind its copy has signalled; with all eight outstanding the CPU
+waits for the oldest copy only. A larger rectangle, another format, a mip chain
+or array, a shared or presentable texture, or `OSVGPU_DIRECT_UPLOAD=0` takes the
+lock as before.
+
+**Miniport change.** A shader-only single-mip texture is pitch-linear, and
+`COPY_COLOR` took two linear surfaces only as two different flip primaries. It
+now takes any two whose address ranges (pitch times height) do not overlap, and
+says so with `OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY`. The user-mode driver
+copies into a linear texture only when it sees that bit, so with an older
+miniport such a texture is locked as before.
+
+Native, signed trial 2026.11.29.5146 (`e84cddb1` plus this change), slot c01,
+`test_d3d11_upload_cost --rounds 5`, no wrong bytes:
+
+| Probe | Default, ms | `OSVGPU_DIRECT_UPLOAD=0`, ms |
+|---|---|---|
+| copy-upload-sampled | 0.076, no wait | 96.2, waited |
+| update-texture-sampled | 0.098, no wait | 80.9, waited |
+
+All six write probes did not wait by default (the four others as under card #73),
+and both readback probes still waited. On the same boot
+`osvgpu-d2d-scene-test` passed 28 of 28 scenes against WARP, its three text
+scenes among them, a pass of shell use kept one `dwm.exe` with no application
+error or hang, and the host logged no new Xid. An earlier run on trial 5145,
+without the miniport change, left both sampled probes waiting. What the change
+saves in shell use was not measured.
+
+**Still waiting:** a texture the GPU has used that is block-linear with mips or
+layers, in another format, or updated in a rectangle larger than 512x256;
+`ResourceIsStagingBusy` and `GenerateMips` are unchanged. A texture the GPU has
+finished with also still locks outside this path, because
 `gpu_referenced` is never cleared for textures.
 
 ## State

@@ -1755,7 +1755,7 @@ static void rectangle_fill(void)
     CHECK(args.pDmaBuffer == (BYTE *)p->dma + p->private.dma_bytes);
 }
 
-/* The 2D colour copy: a tiled and a linear surface, or two flip primaries. */
+/* The 2D colour copy: a tiled and a linear surface, or two linear ones. */
 static void color_copy_primaries(void)
 {
     struct test_submission *p = &packets[published];
@@ -1787,11 +1787,13 @@ static void color_copy_primaries(void)
         .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
     };
     const ULONG tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
-    /* Both linear primaries, then one side tiled, primary or not. */
-    for (UINT tiled_side = 0; tiled_side < 3; ++tiled_side) {
+    /* Both linear primaries, then one side tiled, primary or not, then two
+     * linear surfaces that are not primaries. */
+    for (UINT pair = 0; pair < 4; ++pair) {
+        const UINT tiled_side = pair < 3 ? pair : 0;
         surfaces[0].desc.flags = tiled_side == 1 ? tiled : 0;
         surfaces[1].desc.flags = tiled_side == 2 ? tiled : 0;
-        surfaces[0].is_primary = surfaces[1].is_primary = tiled_side == 0;
+        surfaces[0].is_primary = surfaces[1].is_primary = pair == 0;
         memset(p, 0, sizeof(*p));
         memset(p->dma, 0xa5, sizeof(p->dma));
         args.pDmaBuffer = p->dma;
@@ -1807,12 +1809,15 @@ static void color_copy_primaries(void)
         CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
             !memcmp(p->dma, p->expected, p->private.dma_bytes) && p->dma[words] == 0xa5a5a5a5);
     }
-    /* Two linear surfaces need both to be primaries and to differ; two tiled
-     * ones are never copied. */
+    /* Two linear surfaces must differ and not overlap, by one page at either
+     * end; two tiled ones are never copied. */
+    const ULONGLONG apart = surfaces[1].gpu_virtual_address;
     for (UINT refusal = 0; refusal < 4; ++refusal) {
         surfaces[0].desc.flags = surfaces[1].desc.flags = refusal == 3 ? tiled : 0;
-        surfaces[0].is_primary = refusal != 0;
-        surfaces[1].is_primary = refusal != 1;
+        surfaces[0].is_primary = surfaces[1].is_primary = FALSE;
+        surfaces[1].gpu_virtual_address =
+            refusal == 0 ? surfaces[0].gpu_virtual_address + 4096000 - 4096 :
+            refusal == 1 ? surfaces[0].gpu_virtual_address - (4096000 - 4096) : apart;
         list[1].hDeviceSpecificAllocation = &surfaces[refusal == 2 ? 0 : 1];
         memset(p, 0, sizeof(*p));
         memset(p->dma, 0x6b, sizeof(p->dma));
@@ -1821,7 +1826,8 @@ static void color_copy_primaries(void)
         check_render_failure(&args, STATUS_INVALID_PARAMETER);
     }
     memset(p, 0, sizeof(*p));
-    printf("Colour copy offline: linear flip primaries and tiled/linear accepted, other pairs refused\n");
+    printf("Colour copy offline: separate linear pairs and tiled/linear accepted; "
+           "overlapping, same and tiled pairs refused\n");
 }
 
 static void vulkan_buffer_copy(void)
@@ -3217,7 +3223,8 @@ void mainCRTStartup(void)
             OSVGPU_UMD_FEATURE3_LARGE_IMAGE_BACKING : 0u) |
         (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED ?
             OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET : 0u);
-    CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large));
+    CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large |
+                             OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY));
     /* Both forms of the record, through the same query. The buffer is larger
      * than either, so bytes past the form returned must stay untouched. */
     static const struct { UINT asked, written; } forms[] = {

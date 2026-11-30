@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: MIT */
+/* Uploads into a texture the GPU has been given (card #109), included by
+ * osvgpu_umd_stub.c.
+ *
+ * A lock of such a texture waits for all work the context has queued. Instead
+ * the new texels go into one of a few private pitch-linear surfaces and the 2D
+ * engine copies them into the block-linear texture. The copy is queued on the
+ * same context, so draws made before the upload still see the old texels and
+ * draws made after it see the new ones. A surface is written again only after
+ * an event queued behind its copy has signalled; the CPU waits only when every
+ * surface of the ring still has a copy outstanding, and then for the oldest.
+ *
+ * Covered: single-mip RGBA8 and BGRA8 textures of default usage, in rectangles
+ * no larger than one surface: block-linear ones, and pitch-linear ones where
+ * the miniport copies between two linear surfaces
+ * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY). Everything else takes the runtime's
+ * lock as before. */
+
+#define OSVGPU_UPLOAD_PITCH (OSVGPU_UPLOAD_WIDTH * 4u)
+#define OSVGPU_UPLOAD_BYTES (OSVGPU_UPLOAD_PITCH * OSVGPU_UPLOAD_HEIGHT)
+
+static void osvgpu_upload_drop(osvgpu_umd_upload_slot *slot)
+{
+    if (slot->surface) {
+        /* Deallocation does not free pages the GPU may still read (#54). */
+        osvgpu_release_internal_buffer(slot->surface);
+        HeapFree(GetProcessHeap(), 0, slot->surface);
+    }
+    if (slot->retired) CloseHandle(slot->retired);
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void osvgpu_upload_release(osvgpu_umd_device *device)
+{
+    for (UINT ring = 0; ring < ARRAYSIZE(device->upload_rings); ++ring)
+        for (UINT i = 0; i < OSVGPU_UPLOAD_SLOTS; ++i)
+            osvgpu_upload_drop(&device->upload_rings[ring].slot[i]);
+}
+
+static HRESULT osvgpu_upload_surface(osvgpu_umd_device *device, UINT format,
+                                     osvgpu_umd_resource **out)
+{
+    if (!device->callbacks->pfnAllocateCb || !device->callbacks->pfnDeallocateCb)
+        return DXGI_ERROR_UNSUPPORTED;
+    osvgpu_umd_resource *surface =
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*surface));
+    if (!surface) return E_OUTOFMEMORY;
+    surface->pixels = VirtualAlloc(NULL, OSVGPU_UPLOAD_BYTES, MEM_RESERVE | MEM_COMMIT,
+                                   PAGE_READWRITE);
+    if (!surface->pixels) {
+        HeapFree(GetProcessHeap(), 0, surface);
+        return E_OUTOFMEMORY;
+    }
+    surface->magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    surface->device = device;
+    surface->usage = D3D10_DDI_USAGE_DEFAULT;
+    surface->desc = (osvgpu_umd_resource_desc){
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(surface->desc), .width = OSVGPU_UPLOAD_WIDTH,
+        .height = OSVGPU_UPLOAD_HEIGHT, .pitch = OSVGPU_UPLOAD_PITCH, .format = format,
+        .allocation_bytes = OSVGPU_UPLOAD_BYTES,
+        .user_address = (UINT64)(ULONG_PTR)surface->pixels,
+    };
+    const HRESULT status = osvgpu_allocate_internal_buffer(surface);
+    if (FAILED(status)) {
+        /* An allocation that failed to become resident still has an owner. */
+        if (surface->allocated) osvgpu_release_internal_buffer(surface);
+        HeapFree(GetProcessHeap(), 0, surface);
+        return status;
+    }
+    *out = surface;
+    return S_OK;
+}
+
+/* A texture without a layout flag is pitch-linear. */
+static BOOL osvgpu_upload_linear_target(const osvgpu_umd_device *device,
+    const osvgpu_umd_resource *dst)
+{
+    return !dst->desc.flags && !dst->linear_mip_count && !dst->texture_1d &&
+        !(dst->desc.pitch % OSVGPU_TWOD_PITCH_ALIGNMENT) && device->adapter &&
+        (device->adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY);
+}
+
+static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
+    const osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height)
+{
+    return device->direct_upload && device->gpu_color_copy && device->context_created &&
+        device->callbacks && device->callbacks->pfnSignalSynchronizationObject2Cb &&
+        dst->device == device && dst->allocated && !dst->mapped &&
+        /* A texture the GPU was never given is written directly. */
+        dst->gpu_referenced && dst->usage == D3D10_DDI_USAGE_DEFAULT &&
+        !dst->scanout_primary && !(dst->misc_flags & ~OSVGPU_LOCAL_MISC_FLAGS) &&
+        !(dst->bind_flags & D3D10_DDI_BIND_PRESENT) &&
+        (dst->desc.flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+         osvgpu_upload_linear_target(device, dst)) &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format) &&
+        width && height && width <= OSVGPU_UPLOAD_WIDTH &&
+        height <= OSVGPU_UPLOAD_HEIGHT &&
+        x < dst->desc.width && width <= dst->desc.width - x &&
+        y < dst->desc.height && height <= dst->desc.height - y;
+}
+
+/* Puts rows of texels in the texture's own format at (x, y). The caller has
+ * submitted pending work. S_FALSE: not for this path, nothing was done, and the
+ * caller locks the texture. */
+static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
+    osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height,
+    const BYTE *rows, SIZE_T row_pitch)
+{
+    if (!osvgpu_upload_eligible(device, dst, x, y, width, height)) return S_FALSE;
+    osvgpu_umd_upload_ring *ring = &device->upload_rings[
+        dst->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM];
+    osvgpu_umd_upload_slot *slot = &ring->slot[ring->next];
+    if (slot->waiting) {
+        osvgpu_umd_backing backing = {.retired = slot->retired, .waiting = TRUE};
+        const HRESULT status = osvgpu_backing_wait(&backing, OSVGPU_RENAME_WAIT_MS);
+        if (FAILED(status)) return status;
+        slot->waiting = FALSE;
+    }
+    if (!slot->surface &&
+        FAILED(osvgpu_upload_surface(device, dst->desc.format, &slot->surface)))
+        return S_FALSE;
+    for (UINT row = 0; row < height; ++row)
+        memcpy((BYTE *)slot->surface->pixels + (SIZE_T)row * OSVGPU_UPLOAD_PITCH,
+               rows + row * row_pitch, (SIZE_T)width * 4u);
+    HRESULT status = osvgpu_submit_color_copy(device, slot->surface, dst, 0, 0, x, y,
+                                              width, height);
+    if (FAILED(status)) {
+        osvgpu_upload_drop(slot);
+        return status;
+    }
+    osvgpu_umd_backing backing = {.retired = slot->retired};
+    status = osvgpu_backing_retire(device, &backing);
+    slot->retired = backing.retired;
+    slot->waiting = backing.waiting;
+    /* The copy is queued. Without its event the surface cannot be reused. */
+    if (FAILED(status)) osvgpu_upload_drop(slot);
+    ring->next = (ring->next + 1u) % OSVGPU_UPLOAD_SLOTS;
+    return S_OK;
+}

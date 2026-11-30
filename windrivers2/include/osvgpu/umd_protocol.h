@@ -387,6 +387,10 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 /* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS 0x00040000u
 #define OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION 0x00080000u
+/* In features3. COPY_COLOR takes any two pitch-linear surfaces whose GPU address
+ * ranges do not overlap. Without the bit it takes two only as two different
+ * flip primaries. */
+#define OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY 0x01000000u
 /* In features3. GPU timestamps for Vulkan: OSVGPU_WDDM_COMMAND_TIMESTAMP. */
 #define OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP 0x00000001u
 #ifndef OSVGPU_INTERNAL_VULKAN_TIMESTAMP
