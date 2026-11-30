@@ -6,6 +6,7 @@
  * then decodes it with the Windows H.264 decoder and reports the luma PSNR
  * of every frame against its source. */
 #include "enc.h"
+#include "nvenc/osvgpu_nvenc_backend.h"
 #include "osvgpu/video_layout.h"
 #include "nvenc/osvgpu_h264_verify.h"
 #include <stdio.h>
@@ -66,6 +67,8 @@ int main(int argc, char **argv)
         printf("NVENC=FAIL enc_open\n");
         return 1;
     }
+    /* enc_wait looks at the semaphore and nothing else until it is released. */
+    osvgpu_nvenc_wait_on(&e.sem);
     f = fopen(argv[ai + 4], "wb");
     if (f == NULL) {
         free(surface);

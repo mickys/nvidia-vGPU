@@ -151,10 +151,40 @@ allocates one encoder buffer of that size plus the slack its own input gets, ask
 the miniport to convert into it, and sets `extInput`.
 
 "Only the bitstream is copied out" also needs a change in
-`osvgpu_nvenc_backend.c`. Its `shadows_download` reads back every buffer that has
-a CPU copy, on each look while it waits, including the encoder's own unused input
-buffers. It has to read only the semaphore while waiting, then the status and
-the bitstream once.
+`osvgpu_nvenc_backend.c`. Its `shadows_download` read back every buffer that has
+a CPU copy, on each look while it waited, including the encoder's own unused input
+buffers. Since card #181's first piece it reads only the semaphore while waiting
+(below). It still reads every other buffer with a CPU copy once the semaphore
+changes, not only the status and the bitstream.
+
+### The wait reads the semaphore alone (card #181, first piece, 2026-11-30)
+
+The backend now has `osvgpu_nvenc_wait_on`, and `osvgpu-nvenc-test` names the encoder's semaphore after `enc_open`.
+While `enc_wait` polls, only that buffer is read. When it changes, every other buffer with a CPU copy is read and only
+then is the caller shown the value seen first, so whatever it reads after the semaphore was read after it; a release
+that lands during those reads is found by the next poll. Without a named semaphore (or with one over 64 KiB) every
+poll reads everything, as before.
+
+The comment that the semaphore is the newest buffer does not hold for every configuration: in the reference's
+`enc.c`, the two-pass and AV1 buffers are allocated after it, so reading newest first could read those before the
+semaphore. With a named semaphore this no longer matters.
+
+**Offline:** `make nvenc-backend-wait-test` (not in `make test`: it needs the reference encoder's headers; run under
+Wine) runs the real backend against a fake miniport and engine. It fails when the backend reads everything on every
+poll, reads the semaphore again during the full read-back, or shows the new value before the other reads.
+
+**Native, one run that counts:** c04, base b0004 with its release driver 2026.11.30.6000 (no trial: only the client
+changed), 60 frames at 1280x800 and at 1920x1080 with `-v`, H.264, QP 28, as the signed-in user. Both:
+`NVENC=PASS`, `DECODE=PASS` for 60 of 60 frames, worst luma PSNR 46.33 and 46.32 dB, mean wait per frame 5.98 and
+14.42 ms. The backend read 277,405,696 and 475,111,424 bytes, which is 4.62 and 7.92 MB a frame; one read of every
+buffer with a CPU copy is 4.45 and 7.64 MB. So the run read little more than one full read-back a frame, where the
+old backend did one at every poll (by its code; it was not run for comparison, and no speed claim is made). No
+minidump, bugcheck, display 4101 or application fault, and no host Xid. An earlier session failed before reaching
+the encoder: on its one boot the device was at Code 43 with the release driver ("adapter not found"). Its start
+traces were not read, and the cause is unknown; the same first boot after a reset gave Code 0 in the run above.
+
+Not covered: AV1, HEVC, two-pass and more than one frame in flight natively; `Enc.extInput` and everything of the
+miniport's capture channel and escape, which still do not exist.
 
 ## Access
 

@@ -3,7 +3,9 @@
  * The miniport owns the RM client, the NVENC0 channel and the GPU-mapped
  * buffers. Each buffer has a user-mode shadow here: changed ranges are
  * written to the miniport before a submit, and ranges the encoder may have
- * written are read back while waiting for it. */
+ * written are read back while waiting for it: all of them on every look, or,
+ * once the caller has named its semaphore (osvgpu_nvenc_wait_on), only that
+ * buffer until it changes. */
 #define WIN32_LEAN_AND_MEAN
 #define WIN32_NO_STATUS
 #include <windows.h>
@@ -18,7 +20,7 @@
 
 #include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
-#include "channel.h"
+#include "osvgpu_nvenc_backend.h"
 
 #define SHADOW_CHUNK 0x10000u
 #define PUSH_DWORDS OSVGPU_ESCAPE_NVENC_MAX_SUBMIT_DWORDS
@@ -44,6 +46,8 @@ static struct {
     D3DKMT_HANDLE adapter;
     Shadow shadows[OSVGPU_ESCAPE_NVENC_BUFFERS];
     unsigned count;
+    const RmMem *wait;     /* the caller's semaphore, or NULL */
+    uint8_t seen[SHADOW_CHUNK]; /* its contents, while the rest is read */
     uint8_t *io;           /* request header plus the largest payload */
     uint32_t push[PUSH_DWORDS];
     uint32_t notifier[16];
@@ -282,9 +286,21 @@ static bool shadows_upload(void)
     return true;
 }
 
-/* Read back what the encoder may have written. A chunk the caller changed
- * since the last exchange is left alone; it is uploaded on the next submit. */
-static bool shadows_download(void)
+/* Takes `n` bytes the engine had at `at` of the buffer. A chunk the caller
+ * changed since the last exchange is left alone; it is uploaded on the next
+ * submit. */
+static void shadow_take(Shadow *s, uint64_t at, const uint8_t *data, uint64_t n)
+{
+    for (uint64_t c = 0; c < n; c += SHADOW_CHUNK) {
+        const size_t m = (size_t)(n - c < SHADOW_CHUNK ? n - c : SHADOW_CHUNK);
+        if (memcmp(s->shadow + at + c, s->synced + at + c, m) == 0)
+            memcpy(s->shadow + at + c, data + c, m);
+        memcpy(s->synced + at + c, data + c, m);
+    }
+}
+
+/* Read back what the encoder may have written, in every buffer but `skip`. */
+static bool shadows_download(const Shadow *skip)
 {
     osvgpu_escape_nvenc *request = (osvgpu_escape_nvenc *)g.io;
     /* Newest buffer first: the encoder allocates its completion semaphore
@@ -292,7 +308,7 @@ static bool shadows_download(void)
      * bitstream afterwards, when the engine has already written them. */
     for (unsigned i = g.count; i-- > 0; ) {
         Shadow *s = &g.shadows[i];
-        if (s->shadow == NULL)
+        if (s->shadow == NULL || s == skip)
             continue;
         for (uint64_t at = 0; at < s->size; ) {
             const uint64_t n = s->size - at < OSVGPU_ESCAPE_NVENC_MAX_IO_BYTES ?
@@ -304,15 +320,42 @@ static bool shadows_download(void)
             if (nvenc_escape(OSVGPU_ESCAPE_NVENC_READ, request, (size_t)n) < 0)
                 return false;
             g.read += n;
-            for (uint64_t c = 0; c < n; c += SHADOW_CHUNK) {
-                const size_t m = (size_t)(n - c < SHADOW_CHUNK ? n - c : SHADOW_CHUNK);
-                if (memcmp(s->shadow + at + c, s->synced + at + c, m) == 0)
-                    memcpy(s->shadow + at + c, (uint8_t *)(request + 1) + c, m);
-                memcpy(s->synced + at + c, (uint8_t *)(request + 1) + c, m);
-            }
+            shadow_take(s, at, (const uint8_t *)(request + 1), n);
             at += n;
         }
     }
+    return true;
+}
+
+void osvgpu_nvenc_wait_on(const RmMem *semaphore) { g.wait = semaphore; }
+
+/* Reads the caller's semaphore alone. When it has changed, reads every other
+ * buffer and only then shows the caller the value seen first, so everything the
+ * caller reads after seeing it was read after it. A release that lands during
+ * those reads is found by the next look. Without a usable semaphore buffer,
+ * reads every buffer. */
+static bool wait_download(void)
+{
+    osvgpu_escape_nvenc *request = (osvgpu_escape_nvenc *)g.io;
+    Shadow *s = NULL;
+    for (unsigned i = 0; i < g.count && s == NULL; i++)
+        if (g.shadows[i].mem == g.wait && g.shadows[i].shadow != NULL)
+            s = &g.shadows[i];
+    if (s == NULL || s->size > sizeof g.seen)
+        return shadows_download(NULL);
+    memset(request, 0, sizeof *request);
+    request->buffer = s->buffer;
+    request->offset = s->skew;
+    request->count = (uint32_t)s->size;
+    if (nvenc_escape(OSVGPU_ESCAPE_NVENC_READ, request, (size_t)s->size) < 0)
+        return false;
+    g.read += s->size;
+    if (memcmp(request + 1, s->synced, (size_t)s->size) == 0)
+        return true;
+    memcpy(g.seen, request + 1, (size_t)s->size);
+    if (!shadows_download(s))
+        return false;
+    shadow_take(s, 0, g.seen, s->size);
     return true;
 }
 
@@ -381,7 +424,7 @@ NvU32 chan_error(Chan *c)
     (void)c;
     if (g.last_error)
         return g.last_error;
-    if (!shadows_download())
+    if (!(g.wait != NULL ? wait_download() : shadows_download(NULL)))
         g.last_error = 1;
     return g.last_error;
 }
