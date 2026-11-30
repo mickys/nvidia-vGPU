@@ -177,6 +177,11 @@ static NTSTATUS post_wait(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN,
     PLARGE_INTEGER);
 static NTSTATUS post_terminate(NTSTATUS);
 static POBJECT_TYPE post_thread_type;
+static PPHYSICAL_MEMORY_RANGE post_ram_ranges(void);
+static void post_free_ranges(PVOID);
+#define MmGetPhysicalMemoryRanges post_ram_ranges
+#undef ExFreePool
+#define ExFreePool post_free_ranges
 static BOOLEAN post_feature(ULONG feature);
 #undef ExIsProcessorFeaturePresent
 #define ExIsProcessorFeaturePresent post_feature
@@ -325,8 +330,14 @@ static volatile ULONG *post_drawing;
 #define SURFACE_BYTES ((SIZE_T)1280 * 800 * 4)
 #define SCRATCH_PHYSICAL 0x10000000ull
 #define SURFACE_PHYSICAL 0x20000000ull
+#define SECOND_PHYSICAL 0x30000000ull
 static DECLSPEC_ALIGN(4096) UCHAR ramfb_scratch[4096];
 static DECLSPEC_ALIGN(4096) ULONG ramfb_surface[1280 * 800];
+/* A second buffer and scratch page, for a start while the first are kept. */
+static DECLSPEC_ALIGN(4096) UCHAR ramfb_scratch2[4096];
+static DECLSPEC_ALIGN(4096) ULONG ramfb_surface2[1280 * 800];
+static unsigned scratch2_live, surface2_live;
+static BOOLEAN ramfb_second; /* what the next allocations hand out */
 static DECLSPEC_ALIGN(16) ULONG ramfb_primary[1280 * 800];
 static unsigned scratch_live, surface_live, ramfb_writes;
 static osvgpu_ramfb_config ramfb_shown; /* as last accepted, big endian */
@@ -374,45 +385,59 @@ static void fwcfg_out16(USHORT port, USHORT value)
 }
 static void fwcfg_out32(USHORT port, ULONG value)
 {
-    osvgpu_fwcfg_dma *dma = (osvgpu_fwcfg_dma *)ramfb_scratch;
+    UCHAR *const scratch = ramfb_second ? ramfb_scratch2 : ramfb_scratch;
+    const ULONGLONG scratch_at =
+        ramfb_second ? SCRATCH_PHYSICAL + PAGE_SIZE : SCRATCH_PHYSICAL;
+    osvgpu_fwcfg_dma *dma = (osvgpu_fwcfg_dma *)scratch;
     if (port == 0x514) {
         fwcfg_dma_high = RtlUlongByteSwap(value);
         return;
     }
-    CHECK(port == 0x518 && scratch_live);
-    CHECK((((ULONGLONG)fwcfg_dma_high << 32) | RtlUlongByteSwap(value)) == SCRATCH_PHYSICAL);
+    CHECK(port == 0x518 && (ramfb_second ? scratch2_live : scratch_live));
+    CHECK((((ULONGLONG)fwcfg_dma_high << 32) | RtlUlongByteSwap(value)) == scratch_at);
     /* select etc/ramfb (item 0x22) and write the 28-byte description */
     CHECK(RtlUlongByteSwap(dma->control) == ((0x22u << 16) | 0x18u));
     CHECK(RtlUlongByteSwap(dma->length) == 28);
-    CHECK(RtlUlonglongByteSwap(dma->address) == SCRATCH_PHYSICAL + 64);
+    CHECK(RtlUlonglongByteSwap(dma->address) == scratch_at + 64);
     if (fwcfg_mode == FWCFG_REFUSES) {
         dma->control = RtlUlongByteSwap(1);
         return;
     }
-    RtlCopyMemory(&ramfb_shown, ramfb_scratch + 64, sizeof(ramfb_shown));
+    RtlCopyMemory(&ramfb_shown, scratch + 64, sizeof(ramfb_shown));
     ++ramfb_writes;
     dma->control = 0;
 }
 static PVOID ramfb_allocate(SIZE_T bytes, MEMORY_CACHING_TYPE cache)
 {
+    unsigned *const scratch = ramfb_second ? &scratch2_live : &scratch_live;
+    unsigned *const surface = ramfb_second ? &surface2_live : &surface_live;
+    ULONG *const pixels = ramfb_second ? ramfb_surface2 : ramfb_surface;
     CHECK(cache == MmCached);
     if (bytes == PAGE_SIZE) {
-        CHECK(!scratch_live);
-        scratch_live = 1;
-        return ramfb_scratch;
+        CHECK(!*scratch);
+        *scratch = 1;
+        return ramfb_second ? ramfb_scratch2 : ramfb_scratch;
     }
-    CHECK(bytes == SURFACE_BYTES && !surface_live);
+    CHECK(bytes == SURFACE_BYTES && !*surface);
     if (fwcfg_mode == FWCFG_NO_SURFACE)
         return NULL;
-    surface_live = 1;
-    RtlFillMemory(ramfb_surface, SURFACE_BYTES, 0xee);
-    return ramfb_surface;
+    *surface = 1;
+    RtlFillMemory(pixels, SURFACE_BYTES, 0xee);
+    return pixels;
 }
 static PHYSICAL_ADDRESS ramfb_physical(PVOID address)
 {
     PHYSICAL_ADDRESS physical;
-    CHECK(address == ramfb_scratch || address == (PVOID)ramfb_surface);
-    physical.QuadPart = address == ramfb_scratch ? SCRATCH_PHYSICAL : SURFACE_PHYSICAL;
+    if (address == ramfb_scratch)
+        physical.QuadPart = SCRATCH_PHYSICAL;
+    else if (address == ramfb_scratch2)
+        physical.QuadPart = SCRATCH_PHYSICAL + PAGE_SIZE;
+    else if (address == (PVOID)ramfb_surface)
+        physical.QuadPart = SURFACE_PHYSICAL;
+    else {
+        CHECK(address == (PVOID)ramfb_surface2);
+        physical.QuadPart = SECOND_PHYSICAL;
+    }
     return physical;
 }
 static void check_ramfb_shows(ULONGLONG address, ULONG width, ULONG height, ULONG pitch)
@@ -456,6 +481,17 @@ static void free_page(PVOID address)
     if (address == ramfb_scratch) {
         CHECK(scratch_live);
         scratch_live = 0;
+        return;
+    }
+    if (address == ramfb_scratch2) {
+        CHECK(scratch2_live);
+        scratch2_live = 0;
+        return;
+    }
+    if (address == (PVOID)ramfb_surface2) {
+        CHECK(surface2_live && !post_mutex_depth && adapter.post.thread == NULL);
+        check_no_system_display();
+        surface2_live = 0;
         return;
     }
     if (address == (PVOID)ramfb_surface) {
@@ -1557,10 +1593,37 @@ static void post_unlock(PFAST_MUTEX mutex)
 }
 static PVOID post_map(PHYSICAL_ADDRESS address, SIZE_T bytes, ULONG protect)
 {
+    /* Only the firmware's framebuffer is ever mapped as I/O space: never a
+     * buffer of ours, which is RAM. */
     CHECK(address.QuadPart == 0x7b826000 && bytes == sizeof(post_framebuffer) &&
           protect == (PAGE_READWRITE | PAGE_WRITECOMBINE));
     ++post_maps;
     return post_framebuffer;
+}
+/* The memory Windows manages: our buffers lie in it, the firmware's
+ * framebuffer lies in a hole. */
+static BOOLEAN post_no_ranges;
+static unsigned post_ranges_live;
+static PPHYSICAL_MEMORY_RANGE post_ram_ranges(void)
+{
+    static PHYSICAL_MEMORY_RANGE ranges[4];
+    CHECK(!post_ranges_live && !post_mutex_depth && !lock_depth);
+    if (post_no_ranges)
+        return NULL;
+    RtlZeroMemory(ranges, sizeof(ranges));
+    ranges[0].BaseAddress.QuadPart = 0x1000;
+    ranges[0].NumberOfBytes.QuadPart = 0x9f000;
+    ranges[1].BaseAddress.QuadPart = 0x100000;
+    ranges[1].NumberOfBytes.QuadPart = 0x7b800000 - 0x100000;
+    ranges[2].BaseAddress.QuadPart = 0x100000000ll;
+    ranges[2].NumberOfBytes.QuadPart = 0x80000000ll;
+    post_ranges_live = 1;
+    return ranges;
+}
+static void post_free_ranges(PVOID ranges)
+{
+    CHECK(ranges != NULL && post_ranges_live);
+    post_ranges_live = 0;
 }
 static PVOID post_allocate(ULONG64 flags, SIZE_T bytes, ULONG tag)
 {
@@ -1712,6 +1775,7 @@ static void check_post_display(void)
     /* The vGPU is the only display. */
     post_answer_framebuffer();
     osvgpu_wddm_post_start(&adapter);
+    CHECK(!adapter.post.firmware_ram && !post_ranges_live);
     CHECK(post_maps == 1 && post_threads == 1 && adapter.post.view == (PUCHAR)post_framebuffer &&
           adapter.post.line == post_scratch && adapter.post.streaming &&
           adapter.post.thread == &post_thread_object &&
@@ -1969,6 +2033,176 @@ static void arm_stop_device(void)
     stop_exports_base = stop_exports;
 }
 
+static BOOLEAN post_in_ram(ULONGLONG address, ULONG pitch, ULONG height)
+{
+    DXGK_DISPLAY_INFORMATION info;
+    RtlZeroMemory(&info, sizeof(info));
+    info.Pitch = pitch;
+    info.Height = height;
+    info.PhysicAddress.QuadPart = (LONGLONG)address;
+    return osvgpu_wddm_post_in_ram(&info);
+}
+
+/* A start that got `handed`, our buffer after a refusal, as the boot
+ * framebuffer. */
+static void start_on(DXGK_DISPLAY_INFORMATION handed)
+{
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbAcquirePostDisplayOwnership = acquire_post;
+    post_answer = handed;
+    post_answer.TargetId = D3DDDI_ID_UNINITIALIZED;
+    osvgpu_wddm_post_start(&adapter);
+}
+
+/* After a refused hand-back Windows was given our buffer. A later start in the
+ * same boot gets it back as the boot framebuffer. It is ordinary RAM: it is
+ * never mapped as I/O space. */
+static void check_post_restart_after_refusal(DXGK_DISPLAY_INFORMATION handed)
+{
+    PDXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP release_post =
+        osvgpu_wddm_stop_and_release_post_display;
+    PDXGKDDI_SYSTEM_DISPLAY_ENABLE enable = osvgpu_wddm_system_display_enable;
+    static osvgpu_wddm_allocation primary;
+    DXGK_DISPLAY_INFORMATION info, other;
+    const unsigned maps = post_maps, unmapped = post_unmaps;
+    unsigned writes = ramfb_writes, threads;
+    UINT width, height, i, pixel;
+    D3DDDIFORMAT format;
+
+    /* The same driver image: the mapping the first start kept is used. */
+    CHECK(surface_live && scratch_live &&
+          osvgpu_wddm_post_kept.view == (PUCHAR)ramfb_surface &&
+          osvgpu_wddm_post_kept.physical.QuadPart == SURFACE_PHYSICAL &&
+          osvgpu_wddm_post_kept.bytes == SURFACE_BYTES);
+    for (int start = 0; start < 2; ++start) {
+        start_on(handed);
+        CHECK(post_maps == maps && adapter.post.firmware_ram &&
+              adapter.post.view_kept && adapter.post.view == (PUCHAR)ramfb_surface &&
+              !adapter.post.surface && adapter.post.info.Width == 1280 &&
+              adapter.post.thread && ramfb_writes == writes && !post_ranges_live);
+        CHECK(osvgpu_wddm_preferred_mode(&adapter) == &osvgpu_wddm_display_modes[2]);
+
+        for (i = 0; i < 1280 * 800; ++i)
+            ramfb_primary[i] = (i * 2246822519u + (ULONG)start) & 0x00ffffffu;
+        primary.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+        primary.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        primary.desc.width = 1280;
+        primary.desc.height = 800;
+        primary.desc.pitch = 5120;
+        primary.desc.allocation_bytes = SURFACE_BYTES;
+        primary.backing_system_address = ramfb_primary;
+        osvgpu_wddm_primary_publish(&adapter.primary_binding, &primary, 0x1000);
+        adapter.display_mode_active = 1;
+        adapter.display_source_visible = TRUE;
+        adapter.post.presents = 1;
+        (void)osvgpu_wddm_post_refresh(&adapter);
+        for (i = 0; i < 1280 * 800; ++i)
+            CHECK(ramfb_surface[i] == ramfb_primary[i]);
+        /* The kept view is cached: an unchanged picture is known. */
+        CHECK(osvgpu_wddm_post_refresh(&adapter) == FALSE);
+
+        if (start == 0) {
+            /* A second hand-back returns the same buffer, black. */
+            arm_stop_device();
+            RtlFillMemory(&info, sizeof(info), 0xa5);
+            CHECK(release_post(&adapter, 0, &info) == STATUS_SUCCESS);
+            CHECK(info.Width == 1280 && info.Height == 800 && info.Pitch == 5120 &&
+                  info.PhysicAddress.QuadPart == SURFACE_PHYSICAL && info.TargetId == 0);
+            for (i = 0; i < 1280 * 800; ++i)
+                CHECK(!ramfb_surface[i]);
+            check_no_system_display();
+        } else {
+            /* A bugcheck draws into it. */
+            CHECK(enable(&adapter, 0, NULL, &width, &height, &format) == STATUS_SUCCESS);
+            CHECK(width == 1280 && height == 800 && format == D3DDDIFMT_X8R8G8B8);
+            pixel = 0x00654321u;
+            osvgpu_wddm_system_display_write(&adapter, &pixel, 1, 1, 4, 1279, 799);
+            CHECK(ramfb_surface[1280 * 800 - 1] == 0x00654321u);
+            osvgpu_wddm_post_stop(&adapter);
+        }
+        /* The kept mapping is neither made again nor removed. */
+        CHECK(post_maps == maps && post_unmaps == unmapped && ramfb_writes == writes &&
+              surface_live && scratch_live && !adapter.post.view &&
+              !adapter.post.view_kept && !adapter.post.firmware_ram);
+    }
+
+    /* Only exactly the kept buffer gets the kept mapping. */
+    CHECK(osvgpu_wddm_post_kept_view(&handed) == (PUCHAR)ramfb_surface);
+    other = handed;
+    other.PhysicAddress.QuadPart += PAGE_SIZE;
+    CHECK(!osvgpu_wddm_post_kept_view(&other));
+    other = handed;
+    other.Height = 799;
+    CHECK(!osvgpu_wddm_post_kept_view(&other));
+    other = handed;
+    other.Pitch += 64;
+    CHECK(!osvgpu_wddm_post_kept_view(&other));
+
+    /* A newly loaded image has kept nothing. While ramfb still refuses, the
+     * buffer is mapped by no one: no picture, and it can be handed on. */
+    RtlZeroMemory(&osvgpu_wddm_post_kept, sizeof(osvgpu_wddm_post_kept));
+    ramfb_second = TRUE;
+    fwcfg_mode = FWCFG_REFUSES;
+    RtlFillMemory(ramfb_surface, SURFACE_BYTES, 0x5c);
+    threads = post_threads;
+    start_on(handed);
+    CHECK(adapter.post.firmware_ram && !adapter.post.view_kept && !adapter.post.view &&
+          !adapter.post.surface && !adapter.post.thread && post_threads == threads &&
+          !scratch2_live && !surface2_live && post_maps == maps);
+    check_no_system_display();
+    arm_stop_device();
+    RtlFillMemory(&info, sizeof(info), 0xa5);
+    CHECK(release_post(&adapter, 0, &info) == STATUS_SUCCESS);
+    CHECK(info.Width == 1280 && info.PhysicAddress.QuadPart == SURFACE_PHYSICAL);
+    CHECK(post_maps == maps && post_unmaps == unmapped && ramfb_writes == writes);
+
+    /* Once ramfb takes one, a start moves to a new buffer, although the one it
+     * was handed already has the size. The old one is never written; the stop
+     * names it to ramfb again and frees only the new one. */
+    fwcfg_mode = FWCFG_PRESENT;
+    start_on(handed);
+    CHECK(adapter.post.surface == (PUCHAR)ramfb_surface2 &&
+          adapter.post.view == adapter.post.surface && adapter.post.thread &&
+          adapter.post.info.PhysicAddress.QuadPart == SECOND_PHYSICAL &&
+          ramfb_writes == writes + 1);
+    check_ramfb_shows(SECOND_PHYSICAL, 1280, 800, 5120);
+    osvgpu_wddm_post_stop(&adapter);
+    CHECK(ramfb_writes == writes + 2 && !scratch2_live && !surface2_live &&
+          post_maps == maps && post_unmaps == unmapped);
+    check_ramfb_shows(SURFACE_PHYSICAL, 1280, 800, 5120);
+    for (i = 0; i < 1280 * 800; ++i)
+        CHECK(ramfb_surface[i] == 0x5c5c5c5cu);
+
+    /* If that stop is refused too, the new buffer is the one kept. */
+    start_on(handed);
+    CHECK(surface2_live);
+    fwcfg_mode = FWCFG_REFUSES;
+    osvgpu_wddm_post_stop(&adapter);
+    CHECK(surface2_live && scratch2_live && post_maps == maps &&
+          osvgpu_wddm_post_kept.view == (PUCHAR)ramfb_surface2 &&
+          osvgpu_wddm_post_kept.physical.QuadPart == SECOND_PHYSICAL);
+    surface2_live = scratch2_live = 0;
+    ramfb_second = FALSE;
+    fwcfg_mode = FWCFG_PRESENT;
+    RtlZeroMemory(&osvgpu_wddm_post_kept, sizeof(osvgpu_wddm_post_kept));
+
+    /* RAM is whatever touches one of Windows' ranges. */
+    CHECK(post_in_ram(0x100000, 5120, 800));
+    CHECK(post_in_ram(0x100000 - 4096, 5120, 800));
+    CHECK(post_in_ram(0x7b800000 - 4096, 5120, 800));
+    CHECK(!post_in_ram(0x7b800000, 5120, 800));
+    CHECK(!post_in_ram(0xa0000, 4096, 96)); /* exactly a hole */
+    CHECK(!post_in_ram(0x7b826000, 3200, 600));
+    CHECK(post_in_ram(0x140000000ull, 5120, 800));
+    CHECK(!post_in_ram(0x180000000ull, 5120, 800));
+    CHECK(!post_ranges_live);
+    post_no_ranges = TRUE; /* without the list nothing is mapped as I/O */
+    CHECK(post_in_ram(0x7b826000, 3200, 600));
+    post_no_ranges = FALSE;
+    puts("POST framebuffer: restart after a refused hand-back reuses only the exact kept mapping and maps no RAM as I/O space");
+}
+
 /* The vGPU's ramfb can be made larger than the firmware could. */
 static void check_post_resize(void)
 {
@@ -2154,6 +2388,7 @@ static void check_post_resize(void)
           !adapter.post.surface && !adapter.post.view && !adapter.post.info.Width &&
           !adapter.dxgk.DeviceHandle);
     check_no_system_display();
+    check_post_restart_after_refusal(info);
     surface_live = scratch_live = 0;
     fwcfg_mode = FWCFG_ABSENT;
     puts("POST framebuffer: 1280x800 ramfb, preferred mode and EDID, faults, D0, restore and release passed");

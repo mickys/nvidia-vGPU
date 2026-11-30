@@ -353,3 +353,55 @@ difference that is was not measured.
 - Not tried: pointer and keyboard through VNC, sleep or hibernation, an in-place
   driver update, a bugcheck with this build, an application presenting
   full-screen, a long run.
+
+## A start after a refused hand-back (card #122, 2026-11-30)
+
+After a refused hand-back Windows holds the description of our own buffer. A
+later driver start in the same boot gets it back as the boot framebuffer. It is
+ordinary RAM, and the start path mapped every such framebuffer with
+`MmMapIoSpaceEx`, write-combined.
+
+**Decision: reuse the mapping, and never map RAM as I/O space.**
+
+- A refused restore keeps the buffer allocated **and mapped**, and the driver
+  image records its physical address, size and pointer. A later start that is
+  handed exactly that address and size (`Pitch * Height`) uses the recorded
+  mapping. Stop does not unmap it. With this cached view a look at a still screen
+  also compares what it copies with what is shown, as with a buffer we allocate.
+- The record is lost when the image is unloaded (disable and enable, a driver
+  update). So every other framebuffer is checked against
+  `MmGetPhysicalMemoryRanges`: one that touches Windows' RAM is not mapped at
+  all (`PostDisplayRamTrace`, bit 0; bit 1 is the kept mapping). Instead the
+  start asks ramfb to take a new buffer of ours, even if the handed one already
+  has the target size. Without that there is **no VNC picture** from this start.
+  If the list cannot be read, the framebuffer counts as RAM.
+- The firmware's framebuffer is expected to lie outside those ranges; it is
+  mapped write-combined as before. After a move to a new buffer, the stop names
+  the old RAM buffer to ramfb again without writing to it.
+
+Keeping the pointer outside the image, so that it survived an unload, was not
+chosen: the driver would write 4 MB through a kernel address read back from
+somewhere another writer can reach.
+
+**A bugcheck after a refused restore** shows no stop screen from this miniport,
+and no cheap change is worth making. The restore withdraws the pointer the
+bugcheck path draws through, and `StopDevice`, which follows at once, forgets the
+framebuffer whether the hand-back worked or not. Keeping the pointer after a
+refusal would cover only the few instructions in between. Whether Windows asks a
+stopped miniport for the display at all was not established. A later start that
+has the kept mapping or a new buffer draws a bugcheck into it.
+
+**How it was tested:** `test-wddm-stop` only. fw_cfg has never refused natively,
+and no guest run reaches this path without fault injection. The replay's
+`MmMapIoSpaceEx` accepts the firmware's address and nothing else. It refuses the
+hand-back, then checks: two starts on the kept mapping (copy, still-screen
+compare, a second hand-back, bugcheck writes, no unmap); that another address or
+size does not get it; a start with the record cleared while ramfb still refuses
+(nothing mapped, no thread, the hand-back still works) and once it accepts (a new
+buffer, the old one untouched); and the range arithmetic.
+
+**Not shown:** that Windows really hands this description back at the next start;
+natively, that the firmware's framebuffer is outside the ranges (if it is not,
+the driver moves to a new buffer and the stop does not black the old one); and
+sleep or hibernation after such a start. A start on the kept mapping does not
+describe the buffer to ramfb again on a return to D0.

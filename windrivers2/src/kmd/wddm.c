@@ -3995,7 +3995,8 @@ static BOOLEAN osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
             cached->desc.width == primary->desc.width &&
             cached->desc.height == primary->desc.height)
             picture = cached;
-        const BOOLEAN compare = !presented && !flipped && post->surface != NULL;
+        const BOOLEAN compare = !presented && !flipped &&
+            (post->surface != NULL || post->view_kept);
         LARGE_INTEGER frequency, begin, end;
         begin = KeQueryPerformanceCounter(&frequency);
         const BOOLEAN differs = osvgpu_wddm_post_blit(post,
@@ -4126,9 +4127,55 @@ static PVOID osvgpu_wddm_post_contiguous(SIZE_T bytes)
                                                    boundary, MmCached);
 }
 
+/* Whether the framebuffer touches memory Windows manages. The firmware's is
+ * expected to be set aside from it. One in it is ordinary RAM, which is not to
+ * be mapped as I/O space: a buffer a driver start in this boot left on show
+ * when ramfb refused the hand-back. Without the list nothing shows that it is
+ * not RAM, so the answer is yes. PASSIVE_LEVEL. */
+static BOOLEAN osvgpu_wddm_post_in_ram(const DXGK_DISPLAY_INFORMATION *info)
+{
+    const ULONGLONG start = (ULONGLONG)info->PhysicAddress.QuadPart;
+    const ULONGLONG end = start + (ULONGLONG)info->Pitch * info->Height;
+    PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRanges();
+    BOOLEAN touches = FALSE;
+    ULONG i;
+
+    if (ranges == NULL)
+        return TRUE;
+    /* The list ends with an empty entry. */
+    for (i = 0; !touches && ranges[i].NumberOfBytes.QuadPart != 0; ++i) {
+        const ULONGLONG base = (ULONGLONG)ranges[i].BaseAddress.QuadPart;
+        touches = start < base + (ULONGLONG)ranges[i].NumberOfBytes.QuadPart &&
+            end > base;
+    }
+    ExFreePool(ranges);
+    return touches;
+}
+
+/* The kept mapping, only for exactly the buffer it maps. */
+static PUCHAR osvgpu_wddm_post_kept_view(const DXGK_DISPLAY_INFORMATION *info)
+{
+    return osvgpu_wddm_post_kept.view != NULL &&
+        info->PhysicAddress.QuadPart ==
+            osvgpu_wddm_post_kept.physical.QuadPart &&
+        (SIZE_T)info->Pitch * info->Height == osvgpu_wddm_post_kept.bytes ?
+        osvgpu_wddm_post_kept.view : NULL;
+}
+
+/* A mapping of the firmware's framebuffer. NULL for RAM. */
+static PVOID osvgpu_wddm_post_map_firmware(
+    const osvgpu_wddm_post_display *post)
+{
+    if (post->firmware_ram)
+        return NULL;
+    return MmMapIoSpaceEx(post->firmware.PhysicAddress,
+        (SIZE_T)post->firmware.Pitch * post->firmware.Height,
+        PAGE_READWRITE | PAGE_WRITECOMBINE);
+}
+
 /* Point ramfb at a framebuffer of our own, of the target size. FALSE, with the
- * firmware's description untouched, when the framebuffer already has that
- * size, there is no ramfb to ask, or any step fails. */
+ * firmware's description untouched, when a framebuffer we can map already has
+ * that size, there is no ramfb to ask, or any step fails. */
 static BOOLEAN osvgpu_wddm_post_resize(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_wddm_post_display *post = &adapter->post;
@@ -4139,7 +4186,8 @@ static BOOLEAN osvgpu_wddm_post_resize(osvgpu_wddm_adapter *adapter)
     ULONGLONG scratch_physical;
     USHORT item;
 
-    if (wanted.Width == OSVGPU_WDDM_POST_TARGET_WIDTH &&
+    if (!post->firmware_ram &&
+        wanted.Width == OSVGPU_WDDM_POST_TARGET_WIDTH &&
         wanted.Height == OSVGPU_WDDM_POST_TARGET_HEIGHT)
         return FALSE;
     item = osvgpu_ramfb_find();
@@ -4183,7 +4231,7 @@ static VOID osvgpu_wddm_post_withdraw_view(osvgpu_wddm_post_display *post)
 
 /* Give ramfb back the firmware's framebuffer, black, and free ours. The caller
  * has stopped the copy. If fw_cfg refuses, our buffer is still on show: it is
- * blacked and left allocated, and info goes on describing it. */
+ * blacked, left allocated and mapped, and info goes on describing it. */
 static VOID osvgpu_wddm_post_restore(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_wddm_post_display *post = &adapter->post;
@@ -4193,8 +4241,7 @@ static VOID osvgpu_wddm_post_restore(osvgpu_wddm_adapter *adapter)
 
     if (post->surface == NULL)
         return;
-    view = MmMapIoSpaceEx(post->firmware.PhysicAddress, bytes,
-                          PAGE_READWRITE | PAGE_WRITECOMBINE);
+    view = osvgpu_wddm_post_map_firmware(post);
     if (view != NULL) {
         RtlZeroMemory(view, bytes);
         KeMemoryBarrier();
@@ -4203,8 +4250,13 @@ static VOID osvgpu_wddm_post_restore(osvgpu_wddm_adapter *adapter)
     restored = osvgpu_ramfb_write(post->ramfb_item, post->scratch,
         post->scratch_physical, &post->firmware);
     osvgpu_wddm_record_qword(L"PostDisplayRestoreTrace", restored);
-    if (!restored)
+    if (!restored) {
         osvgpu_wddm_post_black(post);
+        osvgpu_wddm_post_kept.physical = post->info.PhysicAddress;
+        osvgpu_wddm_post_kept.view = post->surface;
+        osvgpu_wddm_post_kept.bytes =
+            (SIZE_T)post->info.Pitch * post->info.Height;
+    }
     osvgpu_wddm_post_withdraw_view(post);
     if (restored) {
         post->info = post->firmware;
@@ -4232,16 +4284,20 @@ static VOID osvgpu_wddm_post_stop(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_post_stop_copy(adapter);
     osvgpu_wddm_post_restore(adapter);
     if (post->view != NULL) {
-        /* After a restore only a mapping of the firmware's buffer is left. */
+        /* After a restore only a mapping of the firmware's buffer, or the kept
+         * one, is left. */
         PVOID view = post->view;
         osvgpu_wddm_post_withdraw_view(post);
-        MmUnmapIoSpace(view, (SIZE_T)post->info.Pitch * post->info.Height);
+        if (!post->view_kept)
+            MmUnmapIoSpace(view,
+                (SIZE_T)post->info.Pitch * post->info.Height);
     }
     if (post->line != NULL)
         ExFreePoolWithTag(post->line, OSVGPU_WDDM_TAG);
     post->line = NULL;
     RtlZeroMemory(&post->info, sizeof(post->info));
     RtlZeroMemory(&post->firmware, sizeof(post->firmware));
+    post->firmware_ram = post->view_kept = FALSE;
     post->bugcheck_owner = 0;
     post->drawn = FALSE;
     post->frames = post->last_us = post->max_us = 0;
@@ -4279,10 +4335,19 @@ static VOID osvgpu_wddm_post_start(osvgpu_wddm_adapter *adapter)
      * it back. */
     post->firmware = info;
     post->info = info;
-    if (!osvgpu_wddm_post_resize(adapter))
-        post->view = MmMapIoSpaceEx(info.PhysicAddress,
-            (SIZE_T)info.Pitch * info.Height,
-            PAGE_READWRITE | PAGE_WRITECOMBINE);
+    /* The buffer a refused hand-back left is used through the mapping it
+     * already has. Other RAM is never mapped; ramfb is asked to take a new
+     * buffer instead, and without that there is no picture. */
+    PUCHAR kept = osvgpu_wddm_post_kept_view(&info);
+    post->firmware_ram = kept != NULL || osvgpu_wddm_post_in_ram(&info);
+    osvgpu_wddm_record_qword(L"PostDisplayRamTrace",
+        (ULONG)post->firmware_ram | (kept != NULL ? 2u : 0u));
+    if (kept != NULL) {
+        post->view = kept;
+        post->view_kept = TRUE;
+    } else if (!osvgpu_wddm_post_resize(adapter)) {
+        post->view = osvgpu_wddm_post_map_firmware(post);
+    }
     osvgpu_wddm_record_qword(L"PostDisplayShownSizeTrace",
         ((ULONGLONG)post->info.Width << 32) | post->info.Height);
     post->line = ExAllocatePool2(POOL_FLAG_NON_PAGED,

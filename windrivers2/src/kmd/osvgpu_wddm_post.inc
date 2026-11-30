@@ -28,6 +28,11 @@ typedef struct osvgpu_wddm_post_display {
     /* What Windows handed over. info differs while ramfb shows our buffer. */
     DXGK_DISPLAY_INFORMATION firmware;
     PUCHAR view;      /* info's pixels; NULL if unmapped */
+    /* firmware lies in memory Windows manages (osvgpu_wddm_post_in_ram), so it
+     * is never mapped as I/O space. view_kept: view is the mapping an earlier
+     * start of this driver image made of it (osvgpu_wddm_post_kept), which
+     * stays. */
+    BOOLEAN firmware_ram, view_kept;
     PUCHAR surface;   /* our own larger framebuffer, cached, or NULL */
     PVOID scratch;    /* the fw_cfg DMA page, kept with surface */
     ULONGLONG scratch_physical;
@@ -58,6 +63,16 @@ typedef struct osvgpu_wddm_post_display {
     ULONG frames, source_width, source_height, last_us, max_us;
     ULONGLONG total_us;
 } osvgpu_wddm_post_display;
+
+/* A framebuffer of ours that ramfb would not give up: it stays allocated and
+ * mapped, and Windows hands it to a later start. Kept in the driver image, so
+ * it outlives the adapter but not an unload of the image. */
+typedef struct osvgpu_wddm_post_kept_buffer {
+    PHYSICAL_ADDRESS physical;
+    PUCHAR view;
+    SIZE_T bytes;
+} osvgpu_wddm_post_kept_buffer;
+static osvgpu_wddm_post_kept_buffer osvgpu_wddm_post_kept;
 
 #define OSVGPU_WDDM_POST_MAX_DIMENSION 8192u
 
@@ -184,8 +199,8 @@ static VOID osvgpu_wddm_post_read_row(BOOLEAN streaming, ULONG *row,
 
 /* One finished row into the framebuffer. With `compare`, says whether it
  * differs from what the framebuffer showed (the unused top byte does not
- * count). Only for our own framebuffer, which is cached: reading the
- * firmware's mapping back would be slow. */
+ * count). Only for a buffer of ours, which is cached: reading the firmware's
+ * write-combined mapping back would be slow. */
 static __forceinline BOOLEAN osvgpu_wddm_post_put_row(
     const osvgpu_wddm_post_display *post, ULONG row, const ULONG *pixels,
     BOOLEAN compare)
