@@ -1,8 +1,8 @@
 # D3D9: the stage 0 operations (card #117, first piece, 2026-11-30)
 
 All of this is behind `OSVGPU_INTERNAL_D3D9_HAL=1`. With the switch off (the
-default) the driver behaves as before. **Not run on a guest**: the checks below
-are offline.
+default) the driver behaves as before. The offline checks came first; the native
+run is at the end (card #178).
 
 ## What is new
 
@@ -56,10 +56,36 @@ that.
 `tests/test_d3d9_textured_draw.cpp` gained the cases for a guest: 24 stage
 settings on A8R8G8B8 and X8R8G8B8, one without a texture and two with the alpha
 test, compared per pixel with tolerance 2; `--warp-reference` runs them on
-adapter 0. **They have not been run anywhere**, so neither the driver's pixels
-nor the test's expected values are shown against the hardware or WARP. Whether
-`d3d9.dll` still gives a HAL device with the added `TextureOpCaps` is not shown
-either.
+adapter 0. Their first run on a guest is below.
+
+## Native run (card #178, 2026-11-30)
+
+Signed trial 2026.11.30.6207 (`main` at `1bb1a496`, `OSVGPU_INTERNAL_D3D9_HAL=1`),
+slot c02, base b0004. `d3d9.dll` still gave a HAL device
+(`TextureOpCaps=0x039effff`).
+
+The first run failed 23 checks: 22 of the 24 A8R8G8B8 combiner cases and the
+passing half of the alpha test (the two A8R8G8B8 cases that passed sample no
+texture). All 24 X8R8G8B8 cases passed. **The test was wrong, not
+the driver:** an earlier case writes new contents (`salt` 97) into the texture
+those cases then sampled, while their expected values were for the first
+contents. The combiner cases now create their own textures. With that, on the
+same boot, every check of `test_d3d9_textured_draw` passed (91 of 91, the 51
+combiner ones among them, largest difference 1 level). Those 51 draws need more
+programs than the 32 kept slots; by the reviewer's replay of the lookup (not by a
+counter on the guest) they build 48, hit the cache 3 times and evict 16. No
+evicted program is asked for again, so building one a second time did not run. `test_d3d9_alpha_test` and
+`test_d3d9_surface_ops` passed too. The guest had no bugcheck or minidump, kept
+Code 0, and the host logged no Xid.
+
+**No comparison with WARP was made.** The vGPU is these guests' only display, so
+adapter 0, which `--warp-reference` takes, is ours (the test now prints its
+name). `Direct3DCreate9On12` with a WARP Direct3D 12 device was tried as a
+reference and ignored: `d3d9.dll` loaded our driver and not `d3d9on12.dll`. The
+expected values are the operations' formulas as the test computes them. They
+were written apart from the shader generator, by the same author. This is a first
+piece of the native pass; the comparison with an independent implementation is
+card #185.
 
 ## Not done
 

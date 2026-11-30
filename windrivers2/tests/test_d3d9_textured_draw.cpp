@@ -9,7 +9,8 @@
 // --dynamic-narrow runs only the D3DUSAGE_DYNAMIC textures of the 8 and 16 bit
 // formats: whole and partial locks between draws.
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
-// itself against another implementation.
+// itself against another implementation. It prints that adapter's name: where
+// the vGPU is the only display, adapter 0 is ours and nothing is compared.
 // Exit 0: every call succeeded and every pixel was within the case's tolerance.
 // 1: a call failed or a pixel differed. 2: no device.
 #include <windows.h>
@@ -620,8 +621,14 @@ static DWORD pack(const float v[4])
 // Every operation that is not a plain product of the texel and the diffuse
 // colour, with TFACTOR and the argument modifiers. The texture is drawn one texel
 // to a pixel.
-static void combiners(IDirect3DTexture9 *argb, IDirect3DTexture9 *xrgb)
+static void combiners()
 {
+    // Textures of its own: earlier cases write new contents into theirs.
+    IDirect3DTexture9 *argb = make_texture(extent, D3DFMT_A8R8G8B8,
+        [](UINT x, UINT y) { return texel(x, y, 0); });
+    IDirect3DTexture9 *xrgb = make_texture(extent, D3DFMT_X8R8G8B8,
+        [](UINT x, UINT y) { return texel(x, y, 0); });
+    if (!argb || !xrgb) return;
     const DWORD diffuse = 0xa0c06030u, factor = 0x5a30d090u;
     const DWORD t = D3DTA_TEXTURE, d = D3DTA_DIFFUSE, f = D3DTA_TFACTOR;
     const combiner_stage keep = {D3DTOP_SELECTARG1, D3DTA_CURRENT, t, D3DTA_CURRENT};
@@ -719,6 +726,9 @@ static void combiners(IDirect3DTexture9 *argb, IDirect3DTexture9 *xrgb)
     CALL(device->SetTextureStageState(0, D3DTSS_ALPHAARG0, D3DTA_CURRENT));
     CALL(device->SetRenderState(D3DRS_TEXTUREFACTOR, 0xffffffffu));
     default_stage();
+    CALL(device->SetTexture(0, nullptr));
+    xrgb->Release();
+    argb->Release();
 }
 
 // D3DUSAGE_DYNAMIC textures of the 8 and 16 bit formats, written through
@@ -1027,7 +1037,7 @@ static void run()
     packed_formats();
     compressed_formats();
 
-    combiners(argb, xrgb);
+    combiners();
 
     render_to_texture(argb, D3DFMT_A8R8G8B8, "A8R8G8B8");
     render_to_texture(argb, D3DFMT_X8R8G8B8, "X8R8G8B8");
@@ -1091,6 +1101,13 @@ int main(int argc, char **argv)
         const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
         printf("osvgpu-wddm-umd.dll loaded=%u\n", ours);
         if (!ours) ++failures;
+    }
+    if (reference) {
+        D3DADAPTER_IDENTIFIER9 id = {};
+        if (SUCCEEDED(d3d->GetAdapterIdentifier(ordinal, 0, &id)))
+            printf("reference adapter \"%s\" driver %s, osvgpu-wddm-umd.dll loaded=%u\n",
+                   id.Description, id.Driver,
+                   GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr);
     }
     D3DCAPS9 caps = {};
     if (CALL(device->GetDeviceCaps(&caps)))
