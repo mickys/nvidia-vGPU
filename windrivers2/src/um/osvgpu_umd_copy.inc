@@ -25,7 +25,10 @@ static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
     osvgpu_trace_bgra_read(L"copy-packet", src, dst, src->allocation, 0, NULL, 0, 0);
 #endif
     status = osvgpu_submit_pending_render(device);
-    if (SUCCEEDED(status)) dst->gpu_copy_written = TRUE;
+    if (SUCCEEDED(status)) {
+        dst->gpu_copy_written = TRUE;
+        ++device->gpu_copies;
+    }
     return status;
 }
 
@@ -177,10 +180,17 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     if (FAILED(status)) return status;
     const UINT tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
-    /* The packet carries allocation handles and uses their top-level pitches. */
-    if (!linear_chain && !whole_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
+    /* The packet carries allocation handles and uses their top-level pitches.
+     * It copies between a tiled and a linear surface, or between two flip
+     * primaries, which are linear: DWM brings a back buffer up to date that
+     * way, and on the CPU the first lock waited for the frame. The miniport
+     * refuses other pairs, which would remove the device. */
+    const BOOL primaries = device->flip_copy && src->scanout_primary && dst->scanout_primary &&
+        !(src->desc.flags | dst->desc.flags) && !sv.tiled && !dv.tiled &&
+        !((sv.pitch | dv.pitch) % OSVGPU_TWOD_PITCH_ALIGNMENT);
+    if (!linear_chain && !whole_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created &&
+        (primaries || (sv.tiled != dv.tiled && (src->desc.flags | dst->desc.flags) == tiled)) &&
         !src_sub && !dst_sub && sv.pitch == src->desc.pitch && dv.pitch == dst->desc.pitch &&
-        (src->desc.flags | dst->desc.flags) == tiled &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
     src_lock.hAllocation = src->allocation;
@@ -249,10 +259,12 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
 {
     const LONGLONG begin = osvgpu_upload_begin();
     const BOOL dst_used = dst && dst->gpu_referenced, src_used = src && src->gpu_referenced;
+    const UINT64 gpu_copies = device ? device->gpu_copies : 0;
     const HRESULT status = osvgpu_copy_untimed(device, dst, dst_sub, x, y, z, src, src_sub,
         box, linear_chain, whole_chain);
     if (begin && dst && src)
-        osvgpu_upload_end(begin, "copy", dst, dst_used, src, src_used,
+        osvgpu_upload_end(begin, device && device->gpu_copies != gpu_copies ? "copy-gpu" : "copy",
+            dst, dst_used, src, src_used,
             box ? (UINT)(box->right - box->left) : src->desc.width,
             box ? (UINT)(box->bottom - box->top) : src->desc.height, status);
     return status;

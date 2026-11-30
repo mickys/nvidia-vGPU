@@ -10091,7 +10091,12 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
             command.size != sizeof(command) || command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR ||
             !osvgpu_wddm_copy_surface(source, &color_src) ||
             !osvgpu_wddm_copy_surface(destination, &color_dst) ||
-            color_src.rgba_order != color_dst.rgba_order || color_src.tiled == color_dst.tiled)
+            color_src.rgba_order != color_dst.rgba_order ||
+            /* Two linear surfaces only as two different flip primaries, which
+             * DWM copies between; never two tiled ones. */
+            (color_src.tiled == color_dst.tiled &&
+             (color_src.tiled || source == destination ||
+              !source->is_primary || !destination->is_primary)))
             return STATUS_INVALID_PARAMETER;
     }
     if (buffer_copy) {

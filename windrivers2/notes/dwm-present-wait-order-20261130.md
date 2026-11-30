@@ -1,5 +1,10 @@
 # Does a flip `Present` have to wait for the copy into its buffer? (cards #72, #77, 2026-11-30)
 
+**Update (card #72, later the same day).** The premise below was observed with
+DxgKrnl captures, and a flip of a primary no longer waits; every other `Present`
+still does. See `dwm-flip-copy-20261130.md`. What follows is the state before
+that change.
+
 **Answer.** The wait (`osvgpu_wait_present_copy`) stays; this change does not
 alter it. By path, for a flip (a `Present` with no destination):
 

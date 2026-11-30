@@ -10,9 +10,9 @@
  *  - order: every write to the presented surface was handed to RenderCb before
  *    PresentCb, on PresentCb's context. A flip is only safe without a CPU wait
  *    while this holds.
- *  - wait: no such write is still pending at PresentCb. This is what
- *    osvgpu_wait_present_copy does today. A change that drops the wait for
- *    flips must change this expectation on purpose and keep "order".
+ *  - wait: no such write is still pending at PresentCb. A flip of a primary
+ *    does not wait (card #72, after the DxgKrnl captures); a Present with a
+ *    destination, a flip of another surface, and OSVGPU_FLIP_WAIT=1 do.
  *
  * The test cannot show that Windows holds a flip until the earlier packets of
  * its context have completed, or that the fence the miniport reports covers the
@@ -148,39 +148,69 @@ static void test_present_copy_order(void)
     const REGHANDLE saved_provider = osvgpu_present_trace_handle;
     osvgpu_present_trace_handle = 1;
 
-    /* A flip, which names no destination, straight after a copy by the 2D
-     * engine (tiled to linear). With no session listening nothing is
-     * recorded; with one, the lock is. */
-    for (UINT listening = 0; listening < 2; ++listening) {
-        order_mock = (order_mock_state){.device = &device};
-        surfaces[0].desc.flags = tiled;
-        device.gpu_color_copy = TRUE;
-        upload_event_count = 0;
-        upload_provider_enabled = listening != 0;
-        osvgpu_copy_region(handle, primary, 0, 0, 0, 0, source, 0, NULL);
-        assert(device.last_error == S_OK && order_mock.queued == 1 &&
-            order_mock.queue[0].written == 1602 && !order_mock.locks[1] &&
-            surfaces[1].gpu_copy_written);
-        const unsigned after_copy = upload_event_count;
-        assert(after_copy == listening);
-        assert(osvgpu_dxgi_present_impl(&args, &runtime_called) == S_OK && runtime_called);
-        assert(order_mock.present_context == device.context);
-        assert(order_holds(1));
-        assert(order_waited() && order_mock.locks[1] == 1 && order_mock.unlocks == 1);
-        assert(upload_event_count == after_copy + listening);
-        if (listening)
-            assert(wcsstr(upload_event, L"op=present-wait ") &&
-                wcsstr(upload_event, L"w=64 h=64 ") && wcsstr(upload_event, L"src_usage=-1 ") &&
-                wcsstr(upload_event, L"dst_flags=0x0 ") && wcsstr(upload_event, L"dst_primary=1 "));
-        /* The next Present of an unwritten buffer neither waits nor records. */
-        order_mock.presents = 0;
-        assert(osvgpu_dxgi_present_impl(&args, &runtime_called) == S_OK);
-        assert(order_waited() && order_mock.locks[1] == 1 &&
-            upload_event_count == after_copy + listening);
-        upload_provider_enabled = FALSE;
+    /* Present straight after a copy by the 2D engine (tiled to linear). Only a
+     * flip (no destination) of a primary skips the wait. With no session
+     * listening nothing is recorded; with one, a taken lock is. */
+    static const struct { BOOL flip_wait, primary, blt, waits; } cases[] = {
+        {FALSE, TRUE, FALSE, FALSE},  /* flip of a primary */
+        {TRUE, TRUE, FALSE, TRUE},    /* the same, wait switched back on */
+        {FALSE, FALSE, FALSE, TRUE},  /* flip of a surface that is no primary */
+        {FALSE, TRUE, TRUE, TRUE},    /* Blt Present of a primary */
+    };
+    for (UINT n = 0; n < ARRAYSIZE(cases); ++n) {
+        for (UINT listening = 0; listening < 2; ++listening) {
+            order_mock = (order_mock_state){.device = &device};
+            surfaces[0].desc.flags = tiled;
+            surfaces[1].scanout_primary = cases[n].primary;
+            surfaces[1].gpu_copy_written = FALSE;
+            device.gpu_color_copy = TRUE;
+            device.flip_wait = cases[n].flip_wait;
+            args.hDstResource = cases[n].blt ? (DXGI_DDI_HRESOURCE)&surfaces[0] : 0;
+            upload_event_count = 0;
+            upload_provider_enabled = listening != 0;
+            osvgpu_copy_region(handle, primary, 0, 0, 0, 0, source, 0, NULL);
+            assert(device.last_error == S_OK && order_mock.queued == 1 &&
+                order_mock.queue[0].written == 1602 && !order_mock.locks[1] &&
+                surfaces[1].gpu_copy_written);
+            const unsigned after_copy = upload_event_count;
+            assert(after_copy == listening);
+            assert(osvgpu_dxgi_present_impl(&args, &runtime_called) == S_OK && runtime_called);
+            assert(order_mock.present_context == device.context);
+            assert(order_holds(1));
+            if (cases[n].waits) {
+                assert(order_waited() && order_mock.locks[1] == 1 && order_mock.unlocks == 1);
+                assert(!surfaces[1].gpu_copy_written && upload_event_count == after_copy + listening);
+                if (listening)
+                    assert(wcsstr(upload_event, L"op=present-wait ") &&
+                        wcsstr(upload_event, L"w=64 h=64 ") && wcsstr(upload_event, L"src_usage=-1 ") &&
+                        wcsstr(upload_event, L"dst_flags=0x0 ") &&
+                        wcsstr(upload_event, cases[n].primary ? L"dst_primary=1 " : L"dst_primary=0 "));
+                /* The next Present of an unwritten buffer neither waits nor records. */
+                order_mock.presents = 0;
+                assert(osvgpu_dxgi_present_impl(&args, &runtime_called) == S_OK);
+                assert(order_waited() && order_mock.locks[1] == 1 &&
+                    upload_event_count == after_copy + listening);
+            } else {
+                /* Still pending, in order: Windows holds the flip. The flag
+                 * stays, so a later Blt Present of this buffer still waits. */
+                assert(!order_waited() && order_mock.pending_writes == 1 &&
+                    !order_mock.locks[1] && surfaces[1].gpu_copy_written &&
+                    upload_event_count == after_copy);
+                order_mock.presents = order_mock.pending_writes = 0;
+                order_mock.submitted_writes = order_mock.foreign_writes = 0;
+                args.hDstResource = (DXGI_DDI_HRESOURCE)&surfaces[0];
+                assert(osvgpu_dxgi_present_impl(&args, &runtime_called) == S_OK);
+                assert(order_waited() && order_mock.locks[1] == 1);
+            }
+            upload_provider_enabled = FALSE;
+        }
     }
+    args.hDstResource = 0;
+    surfaces[1].scanout_primary = TRUE;
+    surfaces[1].gpu_copy_written = FALSE;
 
     /* A lock that fails stops the Present before the runtime sees it. */
+    device.flip_wait = TRUE;
     order_mock = (order_mock_state){.device = &device};
     osvgpu_copy_region(handle, primary, 0, 0, 0, 0, source, 0, NULL);
     order_mock.fail_lock = TRUE;
@@ -201,15 +231,16 @@ static void test_present_copy_order(void)
         !memcmp(order_pixels[1], order_pixels[0], 64 * 256));
     assert(osvgpu_dxgi_present_impl(&args, &runtime_called) == S_OK);
     assert(order_holds(0) && order_waited() && order_mock.locks[1] == 1);
+    device.flip_wait = FALSE;
 
-    /* Controls: the checks do see what they are for. Without the wait (the flag
-     * cleared by hand) the write is still pending, in order. */
+    /* Control: the checks do see what they are for. A flip that does not wait
+     * leaves the write pending, in order. */
     order_mock = (order_mock_state){.device = &device};
     surfaces[0].desc.flags = tiled;
     osvgpu_copy_region(handle, primary, 0, 0, 0, 0, source, 0, NULL);
-    surfaces[1].gpu_copy_written = FALSE;
     assert(osvgpu_dxgi_present_impl(&args, &runtime_called) == S_OK);
     assert(order_holds(1) && !order_waited() && order_mock.pending_writes == 1);
+    surfaces[1].gpu_copy_written = FALSE;
     /* A writer on another context breaks the order. */
     order_mock = (order_mock_state){.device = &device};
     device.context = (HANDLE)8;
@@ -220,6 +251,6 @@ static void test_present_copy_order(void)
     assert(!order_holds(1) && order_mock.foreign_writes == 1);
 
     osvgpu_present_trace_handle = saved_provider;
-    puts("UMD copy then flip Present: writer queued first on the Present's context, "
-        "and waited for; CPU copy complete without a Present lock");
+    puts("UMD copy then Present: writer queued first on the Present's context; a flip of a primary "
+        "does not wait, other presents do; CPU copy complete without a Present lock");
 }

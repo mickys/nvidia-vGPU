@@ -44,7 +44,7 @@ $rows | Where-Object { $_.dstGpu -eq '1' -and $_.op -in 'update', 'copy' } |
 $rows | Where-Object { $_.us -ge 1000 } | Group-Object exe | ForEach-Object {
     '{0}: waits={1} wait_ms={2:N1}' -f $_.Name, $_.Count, (($_.Group | Measure-Object us -Sum).Sum / 1000) } | Sort-Object
 '--- copies and Present locks by surface layout'
-$rows | Where-Object { $_.op -eq 'copy' -or $_.op -eq 'present-wait' } |
+$rows | Where-Object { $_.op -like 'copy*' -or $_.op -eq 'present-wait' } |
     Group-Object { "$($_.exe) $($_.op) $($_.layout)" } | Sort-Object Count -Descending |
     Select-Object -First 24 | ForEach-Object { "$($_.Name): $(Sum $_.Group)" }
 '--- failed operations'

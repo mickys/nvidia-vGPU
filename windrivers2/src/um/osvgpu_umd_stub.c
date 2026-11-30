@@ -350,6 +350,9 @@ typedef struct osvgpu_umd_device {
     BOOL render_pending;
     BOOL trace_present;
     BOOL gpu_color_copy;
+    BOOL flip_copy; /* Flip primaries are copied by the 2D engine. */
+    BOOL flip_wait; /* A flip of a primary waits for its 2D-engine writes here. */
+    UINT64 gpu_copies; /* 2D-engine copy packets submitted. */
     BOOL batched_color_copy;
     BOOL flip_primaries;
     UINT pending_command_bytes, pending_allocations;
@@ -1160,7 +1163,13 @@ static HRESULT osvgpu_dxgi_present_impl(DXGI_DDI_ARG_PRESENT *args, BOOL *runtim
         status = osvgpu_make_resource_resident(source);
     if (SUCCEEDED(status) && destination != NULL)
         status = osvgpu_make_resource_resident(destination);
-    if (SUCCEEDED(status))
+    /* A flip of a primary needs no wait here: its writers are queued before it
+     * on this context, and Windows programs a flip only after the earlier
+     * packets of its context have completed (measured with DxgKrnl captures,
+     * card #72; tools/check_flip_order.py). A Present with a destination, and a
+     * flip of any other surface, still waits. */
+    const BOOL flip_of_primary = destination == NULL && source->scanout_primary;
+    if (SUCCEEDED(status) && (device->flip_wait || !flip_of_primary))
         status = osvgpu_wait_present_copy(source);
     if (FAILED(status)) {
 #if OSVGPU_DDI_TRACE
@@ -2136,6 +2145,14 @@ static HRESULT APIENTRY osvgpu_create_device(
      * through runtime locks, which stalls on the GPU twice per draw. */
     device->gpu_color_copy = TRUE;
     device->batched_color_copy = TRUE;
+    /* Set to 0 to copy between flip primaries on the CPU again. */
+    WCHAR flip_copy[2];
+    device->flip_copy = !(GetEnvironmentVariableW(L"OSVGPU_FLIP_COPY",
+        flip_copy, ARRAYSIZE(flip_copy)) == 1 && flip_copy[0] == L'0');
+    /* Set to 1 to make a flip wait on the CPU again. */
+    WCHAR flip_wait[2];
+    device->flip_wait = GetEnvironmentVariableW(L"OSVGPU_FLIP_WAIT",
+        flip_wait, ARRAYSIZE(flip_wait)) == 1 && flip_wait[0] == L'1';
     /* Flipping to DXGI's optional primaries is off unless set to 1: with the
      * vGPU as the only display, one flip-on cold boot never logged on (card #45). */
     WCHAR flip_primaries[2];

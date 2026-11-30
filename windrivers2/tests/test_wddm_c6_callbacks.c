@@ -1755,6 +1755,75 @@ static void rectangle_fill(void)
     CHECK(args.pDmaBuffer == (BYTE *)p->dma + p->private.dma_bytes);
 }
 
+/* The 2D colour copy: a tiled and a linear surface, or two flip primaries. */
+static void color_copy_primaries(void)
+{
+    struct test_submission *p = &packets[published];
+    const osvgpu_wddm_color_copy copy = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
+        OSVGPU_WDDM_COMMAND_COPY_COLOR, 3, 7, 1, 8, 33, 3,
+    };
+    MDL pages[2] = {{.ByteCount = 4096000}, {.ByteCount = 4096000}};
+    osvgpu_wddm_allocation surfaces[2];
+    memset(surfaces, 0, sizeof(surfaces));
+    for (UINT i = 0; i < 2; ++i) {
+        surfaces[i].magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+        surfaces[i].backing_mdl = &pages[i];
+        surfaces[i].gpu_virtual_address = 0x3400000000ull + i * 0x100000000ull;
+        surfaces[i].is_primary = surfaces[i].is_standard = TRUE;
+        surfaces[i].desc.width = 1280;
+        surfaces[i].desc.height = 800;
+        surfaces[i].desc.pitch = 5120;
+        surfaces[i].desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        surfaces[i].desc.allocation_bytes = 4096000;
+    }
+    DXGK_ALLOCATIONLIST list[2] = {{.hDeviceSpecificAllocation = &surfaces[0]},
+        {.hDeviceSpecificAllocation = &surfaces[1], .WriteOperation = 1}};
+    DXGKARG_RENDER args = {
+        .pCommand = (VOID *)&copy, .CommandLength = sizeof(copy),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = list, .AllocationListSize = 2,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    const ULONG tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    /* Both linear primaries, then one side tiled, primary or not. */
+    for (UINT tiled_side = 0; tiled_side < 3; ++tiled_side) {
+        surfaces[0].desc.flags = tiled_side == 1 ? tiled : 0;
+        surfaces[1].desc.flags = tiled_side == 2 ? tiled : 0;
+        surfaces[0].is_primary = surfaces[1].is_primary = tiled_side == 0;
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0xa5, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+        const osvgpu_twod_surface source = {surfaces[0].gpu_virtual_address, 5120, 1280, 800,
+            0, tiled_side == 1, 4096000};
+        const osvgpu_twod_surface destination = {surfaces[1].gpu_virtual_address, 5120, 1280, 800,
+            0, tiled_side == 2, 4096000};
+        size_t words = 0;
+        CHECK(osvgpu_encode_twod_rect(&source, &destination, 3, 7, 1, 8, 33, 3, 0,
+            p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+        CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+            !memcmp(p->dma, p->expected, p->private.dma_bytes) && p->dma[words] == 0xa5a5a5a5);
+    }
+    /* Two linear surfaces need both to be primaries and to differ; two tiled
+     * ones are never copied. */
+    for (UINT refusal = 0; refusal < 4; ++refusal) {
+        surfaces[0].desc.flags = surfaces[1].desc.flags = refusal == 3 ? tiled : 0;
+        surfaces[0].is_primary = refusal != 0;
+        surfaces[1].is_primary = refusal != 1;
+        list[1].hDeviceSpecificAllocation = &surfaces[refusal == 2 ? 0 : 1];
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0x6b, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    }
+    memset(p, 0, sizeof(*p));
+    printf("Colour copy offline: linear flip primaries and tiled/linear accepted, other pairs refused\n");
+}
+
 static void vulkan_buffer_copy(void)
 {
     struct test_submission *p = &packets[published];
@@ -3105,6 +3174,7 @@ void mainCRTStartup(void)
     spirv_draw();
     timestamp_packet();
     rectangle_fill();
+    color_copy_primaries();
     vulkan_buffer_copy();
     vulkan_buffer_copy_legacy();
     compute_submission();
