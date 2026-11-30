@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: MIT
+// A8_UNORM and R8_UNORM render targets (card #170, native pass #206): the same
+// operations run on the Open Source vGPU adapter and on WARP, and every texel
+// read back is compared.
+//
+//   creation with initial data, ClearRenderTargetView, a draw of a pattern, a
+//   draw limited by a scissor, blends, write masks, UpdateSubresource of a
+//   rectangle followed by a blend over it, a copy into a second texture, and a
+//   draw that samples the target into an RGBA8 target
+//
+// Judged exactly, except the blends marked "rounded": their exact result is not
+// a multiple of 1/255, so they may differ from WARP by 1. The number of texels
+// that differ and the largest difference are printed for every comparison.
+// Also judged: a device is created at the default feature levels and at 10_1 and
+// 10_0 alone, and CheckFormatSupport reports a render target exactly when a
+// texture with render-target and shader-resource binds can be created.
+//
+// Usage: test_d3d11_byte_targets
+// Exit 0: every check passed. 1: a check failed. 2: setup failure.
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "../src/um/osvgpu_test_adapter.hpp"
+
+namespace {
+
+const char shader[] = R"(
+cbuffer constants : register(b0) { uint4 salt; float4 colour; };
+Texture2D source : register(t0);
+SamplerState point_sampler : register(s0);
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0, 1);
+}
+float4 ps_pattern(float4 position : SV_Position) : SV_Target
+{
+    uint x = (uint)position.x, y = (uint)position.y;
+    uint r = (x * 7 + y * 31 + salt.x) & 255;
+    uint a = (x * 13 + y * 5 + salt.y) & 255;
+    return float4(r / 255.0, 0.5, 0.25, a / 255.0);
+}
+float4 ps_constant(float4 position : SV_Position) : SV_Target
+{
+    return colour;
+}
+float4 ps_sample(float4 position : SV_Position) : SV_Target
+{
+    float2 extent = float2(salt.z, salt.w);
+    return source.Sample(point_sampler, position.xy / extent);
+}
+)";
+
+unsigned checks, failures;
+
+void judge(const char *what, bool good)
+{
+    ++checks;
+    if (!good) ++failures;
+    printf("check %s %s\n", what, good ? "PASS" : "FAIL");
+}
+
+void need(HRESULT status, const char *what)
+{
+    if (SUCCEEDED(status)) return;
+    printf("%s failed hr=0x%08lx\n", what, static_cast<unsigned long>(status));
+    std::exit(2);
+}
+
+IDXGIAdapter *our_adapter()
+{
+    IDXGIFactory *factory = nullptr;
+    need(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
+         "CreateDXGIFactory");
+    IDXGIAdapter *adapter = nullptr;
+    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC info = {};
+        adapter->GetDesc(&info);
+        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU"))
+            return adapter;
+        adapter->Release();
+    }
+    puts("Open Source vGPU adapter not found");
+    std::exit(2);
+}
+
+struct gpu {
+    ID3D11Device *device = nullptr;
+    ID3D11DeviceContext *context = nullptr;
+    ID3D11VertexShader *vertex = nullptr;
+    ID3D11PixelShader *pattern = nullptr, *constant = nullptr, *sample = nullptr;
+    ID3D11SamplerState *sampler = nullptr;
+    ID3D11Buffer *constants = nullptr;
+    ID3D11RasterizerState *scissored = nullptr;
+};
+
+struct constant_data {
+    UINT salt[4];
+    float colour[4];
+};
+
+gpu create_gpu(bool warp)
+{
+    gpu g;
+    IDXGIAdapter *adapter = warp ? nullptr : our_adapter();
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0};
+    D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_10_0;
+    need(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr, 0, levels, 3, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
+        "D3D11CreateDevice");
+    if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
+    printf("%s default feature level 0x%x\n", warp ? "warp" : "ours", selected);
+    const char *const entries[] = {"vs", "ps_pattern", "ps_constant", "ps_sample"};
+    ID3DBlob *code[4] = {};
+    for (UINT i = 0; i < 4; ++i)
+        need(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, entries[i],
+            i ? "ps_4_0" : "vs_4_0", 0, 0, &code[i], nullptr), "D3DCompile");
+    need(g.device->CreateVertexShader(code[0]->GetBufferPointer(), code[0]->GetBufferSize(),
+        nullptr, &g.vertex), "CreateVertexShader");
+    ID3D11PixelShader **const pixels[] = {&g.pattern, &g.constant, &g.sample};
+    for (UINT i = 0; i < 3; ++i)
+        need(g.device->CreatePixelShader(code[i + 1]->GetBufferPointer(),
+            code[i + 1]->GetBufferSize(), nullptr, pixels[i]), "CreatePixelShader");
+    D3D11_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    need(g.device->CreateSamplerState(&sampler, &g.sampler), "CreateSamplerState");
+    const D3D11_BUFFER_DESC constants = {sizeof(constant_data), D3D11_USAGE_DEFAULT,
+        D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    need(g.device->CreateBuffer(&constants, nullptr, &g.constants), "CreateBuffer");
+    D3D11_RASTERIZER_DESC raster = {};
+    raster.FillMode = D3D11_FILL_SOLID;
+    raster.CullMode = D3D11_CULL_NONE;
+    raster.DepthClipEnable = TRUE;
+    raster.ScissorEnable = TRUE;
+    need(g.device->CreateRasterizerState(&raster, &g.scissored), "CreateRasterizerState");
+    return g;
+}
+
+// One readback: the bytes of every texel, rows packed.
+struct snapshot {
+    std::string label;
+    std::vector<BYTE> bytes;
+    unsigned tolerance;
+};
+
+std::vector<BYTE> read_back(gpu &g, ID3D11Texture2D *texture)
+{
+    D3D11_TEXTURE2D_DESC desc;
+    texture->GetDesc(&desc);
+    const UINT texel = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? 4u : 1u;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D *staging = nullptr;
+    need(g.device->CreateTexture2D(&desc, nullptr, &staging), "CreateStaging");
+    g.context->CopyResource(staging, texture);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    need(g.context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped), "Map");
+    std::vector<BYTE> out(size_t(desc.Width) * desc.Height * texel);
+    for (UINT y = 0; y < desc.Height; ++y)
+        memcpy(&out[size_t(y) * desc.Width * texel],
+            static_cast<const BYTE *>(mapped.pData) + size_t(y) * mapped.RowPitch,
+            size_t(desc.Width) * texel);
+    g.context->Unmap(staging, 0);
+    staging->Release();
+    return out;
+}
+
+struct blend_case {
+    const char *name;
+    D3D11_BLEND source, destination;
+    D3D11_BLEND_OP op;
+    float colour[4];
+    unsigned tolerance;
+};
+
+// The colour and alpha equations are given the same factors: R8 stores the red
+// result of the first, A8 the result of the second. A colour factor has its
+// alpha counterpart in the alpha equation.
+D3D11_BLEND alpha_factor(D3D11_BLEND factor)
+{
+    if (factor == D3D11_BLEND_SRC_COLOR) return D3D11_BLEND_SRC_ALPHA;
+    if (factor == D3D11_BLEND_DEST_COLOR) return D3D11_BLEND_DEST_ALPHA;
+    return factor;
+}
+
+const blend_case blends[] = {
+    {"add one one", D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+        {64 / 255.f, 0.5f, 0.5f, 64 / 255.f}, 0},
+    {"reverse subtract one one", D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT,
+        {64 / 255.f, 0.5f, 0.5f, 64 / 255.f}, 0},
+    {"min", D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MIN,
+        {99 / 255.f, 0.5f, 0.5f, 99 / 255.f}, 0},
+    {"max", D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX,
+        {99 / 255.f, 0.5f, 0.5f, 99 / 255.f}, 0},
+    {"src alpha 0", D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
+        {200 / 255.f, 0, 0, 0}, 0},
+    {"src alpha 1", D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
+        {200 / 255.f, 0, 0, 1}, 0},
+    {"src alpha 100/255, rounded", D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA,
+        D3D11_BLEND_OP_ADD, {200 / 255.f, 0, 0, 100 / 255.f}, 1},
+    {"one, inverse src alpha, rounded", D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA,
+        D3D11_BLEND_OP_ADD, {40 / 255.f, 0, 0, 170 / 255.f}, 1},
+    {"destination times source, rounded", D3D11_BLEND_ZERO, D3D11_BLEND_SRC_COLOR,
+        D3D11_BLEND_OP_ADD, {180 / 255.f, 0, 0, 180 / 255.f}, 1},
+    {"destination alpha factor, rounded", D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO,
+        D3D11_BLEND_OP_ADD, {150 / 255.f, 0, 0, 150 / 255.f}, 1},
+};
+
+struct scene {
+    gpu *g;
+    DXGI_FORMAT format;
+    UINT width, height;
+    ID3D11Texture2D *texture = nullptr, *copy = nullptr, *colour = nullptr;
+    ID3D11RenderTargetView *view = nullptr, *colour_view = nullptr;
+    ID3D11ShaderResourceView *resource = nullptr, *copy_resource = nullptr;
+
+    void constants(const constant_data &data)
+    {
+        g->context->UpdateSubresource(g->constants, 0, nullptr, &data, 0, 0);
+    }
+
+    void draw(ID3D11RenderTargetView *target, ID3D11PixelShader *pixel,
+              ID3D11BlendState *blend = nullptr, const D3D11_RECT *scissor = nullptr)
+    {
+        ID3D11DeviceContext *context = g->context;
+        const D3D11_VIEWPORT viewport = {0, 0, float(width), float(height), 0, 1};
+        context->OMSetRenderTargets(1, &target, nullptr);
+        context->OMSetBlendState(blend, nullptr, 0xffffffffu);
+        context->RSSetViewports(1, &viewport);
+        context->RSSetState(scissor ? g->scissored : nullptr);
+        if (scissor) context->RSSetScissorRects(1, scissor);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetShader(g->vertex, nullptr, 0);
+        context->PSSetShader(pixel, nullptr, 0);
+        context->PSSetConstantBuffers(0, 1, &g->constants);
+        context->PSSetSamplers(0, 1, &g->sampler);
+        context->Draw(3, 0);
+        ID3D11RenderTargetView *none = nullptr;
+        context->OMSetRenderTargets(1, &none, nullptr);
+        context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+        context->RSSetState(nullptr);
+    }
+
+    void pattern(UINT salt)
+    {
+        constants({{salt, salt + 91u, width, height}, {0, 0, 0, 0}});
+        draw(view, g->pattern);
+    }
+};
+
+void run_scene(gpu &g, DXGI_FORMAT format, UINT width, UINT height, std::vector<snapshot> &out)
+{
+    scene s{&g, format, width, height};
+    const auto take = [&](const char *label, ID3D11Texture2D *texture, unsigned tolerance = 0) {
+        out.push_back({label, read_back(g, texture), tolerance});
+    };
+
+    std::vector<BYTE> initial(size_t(width + 24) * height, 0xcd);
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x)
+            initial[size_t(y) * (width + 24) + x] = static_cast<BYTE>(x * 3u + y * 11u + 5u);
+    D3D11_TEXTURE2D_DESC desc = {width, height, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data = {initial.data(), width + 24, 0};
+    need(g.device->CreateTexture2D(&desc, &data, &s.texture), "CreateTarget");
+    need(g.device->CreateRenderTargetView(s.texture, nullptr, &s.view), "CreateRTV");
+    need(g.device->CreateShaderResourceView(s.texture, nullptr, &s.resource), "CreateSRV");
+    take("initial data", s.texture);
+
+    const float clears[][4] = {{0, 0, 0, 0}, {1, 1, 1, 1},
+        {37 / 255.f, 0.9f, 0.1f, 211 / 255.f}, {0.25f, 0.5f, 0.75f, 0.4f}};
+    const char *const clear_names[] = {"clear 0", "clear 1", "clear 37 and 211",
+        "clear 0.25 and 0.4"};
+    for (UINT i = 0; i < 4; ++i) {
+        g.context->ClearRenderTargetView(s.view, clears[i]);
+        take(clear_names[i], s.texture);
+    }
+
+    s.pattern(3);
+    take("pattern draw", s.texture);
+
+    const D3D11_RECT scissor = {LONG(width / 4 + 1), LONG(height / 4 + 1),
+        LONG(width - width / 8), LONG(height - height / 8)};
+    s.constants({{0, 0, width, height}, {123 / 255.f, 0, 0, 231 / 255.f}});
+    s.draw(s.view, g.constant, nullptr, &scissor);
+    take("scissored constant draw", s.texture);
+
+    for (const blend_case &b : blends) {
+        s.pattern(57);
+        D3D11_BLEND_DESC blend = {};
+        D3D11_RENDER_TARGET_BLEND_DESC &rt = blend.RenderTarget[0];
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = b.source;
+        rt.DestBlend = b.destination;
+        rt.BlendOp = rt.BlendOpAlpha = b.op;
+        rt.SrcBlendAlpha = alpha_factor(b.source);
+        rt.DestBlendAlpha = alpha_factor(b.destination);
+        rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        ID3D11BlendState *state = nullptr;
+        need(g.device->CreateBlendState(&blend, &state), "CreateBlendState");
+        constant_data constant = {{0, 0, width, height}, {}};
+        memcpy(constant.colour, b.colour, sizeof(constant.colour));
+        s.constants(constant);
+        s.draw(s.view, g.constant, state);
+        state->Release();
+        take(b.name, s.texture, b.tolerance);
+    }
+
+    const struct { const char *name; UINT8 mask; } masks[] = {
+        {"write mask red only", D3D11_COLOR_WRITE_ENABLE_RED},
+        {"write mask alpha only", D3D11_COLOR_WRITE_ENABLE_ALPHA},
+        {"write mask green and blue", D3D11_COLOR_WRITE_ENABLE_GREEN |
+            D3D11_COLOR_WRITE_ENABLE_BLUE}};
+    for (const auto &m : masks) {
+        s.pattern(19);
+        D3D11_BLEND_DESC blend = {};
+        blend.RenderTarget[0].SrcBlend = blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blend.RenderTarget[0].DestBlend = blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        blend.RenderTarget[0].BlendOp = blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blend.RenderTarget[0].RenderTargetWriteMask = m.mask;
+        ID3D11BlendState *state = nullptr;
+        need(g.device->CreateBlendState(&blend, &state), "CreateBlendState");
+        s.constants({{0, 0, width, height}, {201 / 255.f, 1, 1, 77 / 255.f}});
+        s.draw(s.view, g.constant, state);
+        state->Release();
+        take(m.name, s.texture);
+    }
+
+    // A rectangle from the CPU into the block-linear target, then the GPU adds
+    // over all of it.
+    s.pattern(101);
+    const UINT left = width > 8 ? 5 : 0, top = height > 8 ? 3 : 0;
+    const UINT across = width - left - (width > 8 ? 2 : 0);
+    const UINT down = height - top - (height > 8 ? 1 : 0);
+    std::vector<BYTE> rows(size_t(across + 13) * down);
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<BYTE>(i * 5u + 1u);
+    const D3D11_BOX box = {left, top, 0, left + across, top + down, 1};
+    g.context->UpdateSubresource(s.texture, 0, &box, rows.data(), across + 13, 0);
+    take("rectangle update of a drawn target", s.texture);
+    {
+        D3D11_BLEND_DESC blend = {};
+        blend.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+            D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+        ID3D11BlendState *state = nullptr;
+        need(g.device->CreateBlendState(&blend, &state), "CreateBlendState");
+        s.constants({{0, 0, width, height}, {30 / 255.f, 0, 0, 30 / 255.f}});
+        s.draw(s.view, g.constant, state);
+        state->Release();
+    }
+    take("add over the update", s.texture);
+
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    need(g.device->CreateTexture2D(&desc, nullptr, &s.copy), "CreateCopy");
+    need(g.device->CreateShaderResourceView(s.copy, nullptr, &s.copy_resource), "CreateCopySRV");
+    s.pattern(163);
+    g.context->CopyResource(s.copy, s.texture);
+    take("copy of a drawn target into a sampled texture", s.copy);
+
+    D3D11_TEXTURE2D_DESC colour = {width, height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    need(g.device->CreateTexture2D(&colour, nullptr, &s.colour), "CreateColour");
+    need(g.device->CreateRenderTargetView(s.colour, nullptr, &s.colour_view), "CreateColourRTV");
+    const struct { const char *name; ID3D11ShaderResourceView *view; UINT salt; } sampled[] = {
+        {"target sampled after a draw", s.resource, 201},
+        {"copy sampled", s.copy_resource, 0}};
+    for (const auto &source : sampled) {
+        if (source.salt) s.pattern(source.salt);
+        const float blank[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+        g.context->ClearRenderTargetView(s.colour_view, blank);
+        s.constants({{0, 0, width, height}, {0, 0, 0, 0}});
+        g.context->PSSetShaderResources(0, 1, &source.view);
+        s.draw(s.colour_view, g.sample);
+        ID3D11ShaderResourceView *none = nullptr;
+        g.context->PSSetShaderResources(0, 1, &none);
+        take(source.name, s.colour);
+    }
+
+    s.colour_view->Release();
+    s.colour->Release();
+    s.copy_resource->Release();
+    s.copy->Release();
+    s.resource->Release();
+    s.view->Release();
+    s.texture->Release();
+}
+
+void compare(const char *name, UINT width, UINT height, const std::vector<snapshot> &ours,
+             const std::vector<snapshot> &reference)
+{
+    for (size_t i = 0; i < ours.size() && i < reference.size(); ++i) {
+        const snapshot &a = ours[i], &b = reference[i];
+        const size_t texel = a.bytes.size() / (size_t(width) * height);
+        size_t wrong = 0, first = 0;
+        unsigned largest = 0;
+        for (size_t k = 0; k < a.bytes.size(); ++k) {
+            const unsigned d = a.bytes[k] > b.bytes[k] ? a.bytes[k] - b.bytes[k] :
+                b.bytes[k] - a.bytes[k];
+            if (!d) continue;
+            if (!wrong) first = k;
+            ++wrong;
+            if (d > largest) largest = d;
+        }
+        char label[200];
+        snprintf(label, sizeof(label), "%s %ux%u %s: differing bytes=%zu of %zu, largest=%u, "
+            "allowed=%u", name, width, height, a.label.c_str(), wrong, a.bytes.size(), largest,
+            a.tolerance);
+        judge(label, a.bytes.size() == b.bytes.size() && largest <= a.tolerance);
+        if (wrong)
+            printf("  first difference x=%zu y=%zu byte=%zu ours=%u warp=%u\n",
+                (first / texel) % width, first / texel / width, first % texel,
+                a.bytes[first], b.bytes[first]);
+    }
+}
+
+// What the reference itself must have drawn, so that two blank images cannot
+// agree: the pattern's stored channel, texel for texel.
+void reference_pattern(const char *name, DXGI_FORMAT format, UINT width, UINT height,
+                       const std::vector<snapshot> &reference)
+{
+    for (const snapshot &s : reference) {
+        if (s.label != "pattern draw") continue;
+        size_t wrong = 0;
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x) {
+                const UINT want = format == DXGI_FORMAT_R8_UNORM ?
+                    (x * 7 + y * 31 + 3) & 255 : (x * 13 + y * 5 + 94) & 255;
+                wrong += s.bytes[size_t(y) * width + x] != want;
+            }
+        char label[128];
+        snprintf(label, sizeof(label), "%s %ux%u WARP's pattern is the expected one, wrong=%zu",
+            name, width, height, wrong);
+        judge(label, !wrong);
+    }
+}
+
+void feature_levels()
+{
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    for (D3D_FEATURE_LEVEL level : levels) {
+        IDXGIAdapter *adapter = our_adapter();
+        ID3D11Device *device = nullptr;
+        ID3D11DeviceContext *context = nullptr;
+        D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_9_1;
+        const HRESULT status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+            &level, 1, D3D11_SDK_VERSION, &device, &selected, &context);
+        char label[96];
+        snprintf(label, sizeof(label), "device at feature level 0x%x alone hr=0x%08lx got=0x%x",
+            level, static_cast<unsigned long>(status), selected);
+        judge(label, SUCCEEDED(status) && selected == level);
+        if (context) context->Release();
+        if (device) device->Release();
+        adapter->Release();
+    }
+}
+
+void support_agrees(gpu &g, const char *name, DXGI_FORMAT format)
+{
+    UINT support = 0;
+    const HRESULT status = g.device->CheckFormatSupport(format, &support);
+    const D3D11_TEXTURE2D_DESC desc = {64, 64, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+    ID3D11Texture2D *texture = nullptr;
+    const HRESULT created = g.device->CreateTexture2D(&desc, nullptr, &texture);
+    char label[200];
+    snprintf(label, sizeof(label), "%s CheckFormatSupport hr=0x%08lx support=0x%08x "
+        "render_target=%u blendable=%u, create SRV+RT hr=0x%08lx", name,
+        static_cast<unsigned long>(status), support,
+        !!(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET),
+        !!(support & D3D11_FORMAT_SUPPORT_BLENDABLE), static_cast<unsigned long>(created));
+    judge(label, SUCCEEDED(status) && (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) &&
+        (support & D3D11_FORMAT_SUPPORT_BLENDABLE) && SUCCEEDED(created));
+    if (texture) texture->Release();
+}
+
+} // namespace
+
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    feature_levels();
+    gpu ours = create_gpu(false), warp = create_gpu(true);
+    const struct { DXGI_FORMAT format; const char *name; } formats[] = {
+        {DXGI_FORMAT_R8_UNORM, "R8"}, {DXGI_FORMAT_A8_UNORM, "A8"}};
+    // Inside one 64x8 block, not a multiple of it, and a full screen.
+    const struct { UINT width, height; } sizes[] = {{16, 4}, {100, 20}, {513, 257}, {1280, 800}};
+    for (const auto &f : formats) {
+        support_agrees(ours, f.name, f.format);
+        for (const auto &size : sizes) {
+            std::vector<snapshot> a, b;
+            printf("=== %s %ux%u\n", f.name, size.width, size.height);
+            run_scene(ours, f.format, size.width, size.height, a);
+            run_scene(warp, f.format, size.width, size.height, b);
+            reference_pattern(f.name, f.format, size.width, size.height, b);
+            compare(f.name, size.width, size.height, a, b);
+            char label[96];
+            snprintf(label, sizeof(label), "%s %ux%u device still there", f.name, size.width,
+                size.height);
+            judge(label, ours.device->GetDeviceRemovedReason() == S_OK);
+        }
+    }
+    printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}
