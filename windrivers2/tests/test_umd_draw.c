@@ -4,6 +4,8 @@
 #include <evntprov.h>
 #include <wchar.h>
 
+static void WINAPI test_debug_line(LPCSTR);
+#define OutputDebugStringA test_debug_line
 static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE, UCHAR, ULONGLONG);
 static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
 #define EventProviderEnabled test_present_provider_enabled
@@ -15,6 +17,7 @@ static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
 #define OSVGPU_TEST_INLINE_GEOMETRY_PROGRAMS
 #endif
 #include "../src/um/osvgpu_umd_stub.c"
+#undef OutputDebugStringA
 #undef EventWriteString
 #undef EventProviderEnabled
 #include <assert.h>
@@ -23,6 +26,22 @@ static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
 #include <stdlib.h>
 static unsigned submitted;
 static BOOL expect_clear,expect_cbuf,expect_zero,expect_texture;
+static struct osvgpu_texture_sampler last_texture_sampler;
+/* The driver's reports of dropped work: debugger lines and ETW events. */
+static char report_line[16][200];
+static unsigned report_lines, report_events;
+static WCHAR report_event[200];
+static void WINAPI test_debug_line(LPCSTR text)
+{
+    if (report_lines < ARRAYSIZE(report_line))
+        lstrcpynA(report_line[report_lines], text, sizeof(report_line[0]));
+    ++report_lines;
+}
+static unsigned reported_site(const char *line)
+{
+    const char *at = strstr(line, "site=osvgpu_umd_draw.inc:");
+    return at ? (unsigned)strtoul(at + strlen("site=osvgpu_umd_draw.inc:"), NULL, 10) : 0;
+}
 static UINT expected_flags;
 static BOOL expect_indexed;
 static UINT indexed_submitted,expected_index_format;
@@ -79,6 +98,7 @@ static HRESULT APIENTRY capture_render(HANDLE handle,D3DDDICB_RENDER *render)
         assert(packet->draw.size==sizeof(*packet) && packet->draw.operation==OSVGPU_WDDM_COMMAND_TEXTURED_DRAW);
         assert(packet->textures.srv_mask[1][0]==8 && packet->textures.allocations[1][3]==4);
         assert(packet->textures.sampler_mask[1]==32 && packet->textures.samplers[1][5].min_linear==1);
+        last_texture_sampler = packet->textures.samplers[1][5];
         assert(test_device->allocation_list[4].hAllocation==110 && !test_device->allocation_list[4].WriteOperation);
         submitted++;return S_OK;
     }
@@ -2244,6 +2264,12 @@ static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE handle, UCHAR leve
 static ULONG WINAPI test_present_event(REGHANDLE handle, UCHAR level,
                                        ULONGLONG keyword, PCWSTR message)
 {
+    if (level == 3) { /* a report of dropped work */
+        assert(handle && keyword == 0 && wcslen(message) < ARRAYSIZE(report_event));
+        wcscpy(report_event, message);
+        ++report_events;
+        return ERROR_SUCCESS;
+    }
     assert(handle == 1 && level == 4 && keyword == 0);
     assert(present_provider_enabled && wcslen(message) < ARRAYSIZE(present_event));
     wcscpy(present_event, message);
@@ -5027,8 +5053,23 @@ int main(int argc, char **argv)
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
     sampled_gpu.allocation=110;bound_sampler.packet_supported=FALSE;
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
-    /* A transparent-black border sampler reaches the draw packet unchanged. */
+    /* An empty sampler slot is legal and means the default state: linear
+     * filtering, clamp addressing, every mip level. */
     bound_sampler.packet_supported=TRUE;
+    device.samplers[1][5]=NULL;
+    memset(&last_texture_sampler,0xff,sizeof(last_texture_sampler));
+    submitted=1;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==2);
+    const struct osvgpu_texture_sampler trilinear_clamp={
+        .min_linear=1,.mag_linear=1,.address_u=3,.address_v=3,.address_w=3,
+        .mip_filter=2,.min_lod=0,.max_lod=4095,.lod_bias=0};
+    assert(!memcmp(&last_texture_sampler,&trilinear_clamp,sizeof(trilinear_clamp)));
+    /* The constant matches what creating that state would produce. */
+    struct osvgpu_texture_sampler converted;
+    assert(osvgpu_sampler_packet(&osvgpu_default_sampler.desc,&converted));
+    assert(!memcmp(&converted,&trilinear_clamp,sizeof(converted)));
+    device.samplers[1][5]=&bound_sampler;
+    /* A transparent-black border sampler reaches the draw packet unchanged. */
     bound_sampler.packet.address_u=bound_sampler.packet.address_v=4;
     submitted=1;
     assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==2);
@@ -5042,12 +5083,10 @@ int main(int argc, char **argv)
     device.core_callbacks = &draw_core;
     const UINT refused_before = device.refused_draws;
     const UINT64 submissions_before = device.submitted_serial;
-    bound_sampler.packet_supported = TRUE;
-    device.samplers[1][5] = NULL; /* legal in D3D: the default sampler state */
     device.last_error = S_OK;
     osvgpu_draw(h, 3, 2);
     assert(!draw_error_calls && submitted == 2 && device.last_error == DXGI_ERROR_UNSUPPORTED);
-    device.samplers[1][5] = &bound_sampler;
+    bound_sampler.packet_supported = TRUE;
     device.shader_resources[1][3] = NULL;
     osvgpu_draw_instanced(h, 3, 1, 2, 0);
     osvgpu_draw_indexed(h, 3, 2, 0);
@@ -5074,6 +5113,58 @@ int main(int argc, char **argv)
         device.refused_draws == refused_before + 3);
     callbacks.pfnRenderCb = working_render;
     device.render_pending = FALSE; device.pending_allocations = 0;
+    device.last_error = S_OK;
+    /* Every build reports a dropped draw with the check that refused it, at the
+     * 1st, 2nd, 4th... drop of that check: to the debugger and as an event. */
+    memset((void *)osvgpu_report_sites, 0, sizeof(osvgpu_report_sites));
+    report_lines = report_events = 0; submitted = 2; draw_error_calls = 0;
+    bound_sampler.packet_supported = FALSE;
+    for (unsigned i = 0; i < 5; ++i) osvgpu_draw(h, 3, 2);
+    assert(report_lines == 3 && report_events == 3 && submitted == 2 && !draw_error_calls);
+    const unsigned sampler_site = reported_site(report_line[0]);
+    assert(sampler_site && reported_site(report_line[1]) == sampler_site &&
+        reported_site(report_line[2]) == sampler_site);
+    assert(strstr(report_line[0], " count=1\n") && strstr(report_line[1], " count=2\n") &&
+        strstr(report_line[2], " count=4\n"));
+    assert(strstr(report_line[0], "dropped draw ") && strstr(report_line[0], "status=0x887a0004") &&
+        !strstr(report_line[0], "reason="));
+    WCHAR expected_event[200];
+    assert(MultiByteToWideChar(CP_UTF8, 0, report_line[2], -1, expected_event, 200));
+    assert(!wcscmp(report_event, expected_event));
+    /* Another check is another site, with its own count. */
+    bound_sampler.packet_supported = TRUE;
+    device.shader_resources[1][3] = NULL;
+    osvgpu_draw_indexed(h, 3, 2, 0);
+    assert(report_lines == 4 && reported_site(report_line[3]) &&
+        reported_site(report_line[3]) != sampler_site && strstr(report_line[3], " count=1\n"));
+    device.shader_resources[1][3] = &bound_view;
+    /* A draw that is submitted reports nothing. */
+    osvgpu_draw(h, 3, 2);
+    assert(report_lines == 4 && submitted == 3);
+    /* A shader that did not compile, or has no program, is named as such. */
+    const HRESULT compiled = ps.native_status;
+    ps.native_status = E_FAIL;
+    osvgpu_draw(h, 3, 2);
+    assert(report_lines == 5 && strstr(report_line[4], " reason=a bound shader did not compile\n"));
+    ps.native_status = compiled;
+    const BOOL uploaded = ps.program_resource.allocated;
+    ps.program_resource.allocated = FALSE;
+    osvgpu_draw(h, 3, 2);
+    assert(uploaded && report_lines == 6 &&
+        strstr(report_line[5], " reason=a bound shader has no uploaded program\n"));
+    ps.program_resource.allocated = uploaded;
+    assert(!draw_error_calls && submitted == 3);
+    /* A failed submission removes the device; nothing was dropped silently. */
+    callbacks.pfnRenderCb = fail_draw_render;
+    osvgpu_draw(h, 3, 2);
+    assert(draw_error_calls == 1 && report_lines == 6);
+    callbacks.pfnRenderCb = working_render;
+    device.render_pending = FALSE; device.pending_allocations = 0;
+    /* A full site table stops reporting new sites; it does not misattribute. */
+    memset((void *)osvgpu_report_sites, 0, sizeof(osvgpu_report_sites));
+    for (LONG i = 1; i <= (LONG)OSVGPU_REPORT_SITES; ++i) assert(osvgpu_report_count(i) == 1);
+    assert(!osvgpu_report_count(OSVGPU_REPORT_SITES + 1) && osvgpu_report_count(7) == 2);
+    memset((void *)osvgpu_report_sites, 0, sizeof(osvgpu_report_sites));
     device.core_callbacks = previous_core; device.last_error = S_OK;
     submitted = 2;
     bound_sampler.packet_supported = FALSE;

@@ -636,6 +636,11 @@ int main(int argc, char **argv)
     fail_compile = TRUE;
     create_image(&funcs, handle, OSVGPU_SHADER_VERTEX, E_OUTOFMEMORY);
     assert(!device.shader_list && !allocates && !make_residents && !frees);
+    /* The runtime only hears "out of memory"; the driver's report is counted
+     * under the stage and cause: one so far, and this call is the second. */
+    const LONG failed_vertex = OSVGPU_REPORT_SHADER | (LONG)(OSVGPU_SHADER_VERTEX << 20) |
+        (LONG)((ULONG)E_OUTOFMEMORY & 0xfffffu);
+    assert(osvgpu_report_count(failed_vertex) == 2);
     fail_compile = FALSE;
     fail_allocate = TRUE;
     create_image(&funcs, handle, OSVGPU_SHADER_VERTEX, E_OUTOFMEMORY);

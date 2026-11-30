@@ -458,6 +458,8 @@ static void osvgpu_create_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
     osvgpu_compile_owned_shader(shader);
     if (FAILED(shader->native_status)) {
         const HRESULT cause = shader->native_status;
+        /* The DDI can only say out of memory or device removed. */
+        osvgpu_report_failed_shader(stage, cause);
         /* The runtime can discard its private storage after a failed create
          * without calling DestroyShader. Clean up before reporting the error. */
         const HRESULT cleanup = osvgpu_release_shader_allocation(shader);

@@ -18,9 +18,7 @@
 #include <d3d12umddi.h>
 #endif
 #include <string.h>
-#if OSVGPU_DDI_TRACE
 #include <stdio.h>
-#endif
 #include <math.h>
 
 #include "osvgpu/escape.h"
@@ -56,6 +54,80 @@ static BOOL CALLBACK osvgpu_register_present_trace(PINIT_ONCE once, PVOID arg, P
     (void)context;
     (void)EventRegister(&osvgpu_present_provider, NULL, NULL, &osvgpu_present_trace_handle);
     return TRUE;
+}
+
+/* What the driver drops or fails without being able to tell the application why:
+ * a draw it cannot express, and a shader it cannot compile. In every build, each
+ * such site writes one line to the debugger and one event from this provider
+ * when its count in the process is 1, 2, 4, 8 and so on. The provider is
+ * registered by the first report. */
+static const GUID osvgpu_report_provider =
+    {0xbf351d43, 0x6f0d, 0x405a, {0x93, 0x55, 0xfa, 0x1f, 0x39, 0x0d, 0xd3, 0xc9}};
+static INIT_ONCE osvgpu_report_once = INIT_ONCE_STATIC_INIT;
+static REGHANDLE osvgpu_report_handle;
+
+static BOOL CALLBACK osvgpu_register_report(PINIT_ONCE once, PVOID arg, PVOID *context)
+{
+    (void)once;
+    (void)arg;
+    (void)context;
+    (void)EventRegister(&osvgpu_report_provider, NULL, NULL, &osvgpu_report_handle);
+    return TRUE;
+}
+
+#define OSVGPU_REPORT_SITES 128u
+#define OSVGPU_REPORT_DRAW 0x10000000
+#define OSVGPU_REPORT_SHADER 0x20000000
+static struct { volatile LONG key, count; } osvgpu_report_sites[OSVGPU_REPORT_SITES];
+
+/* How often this site has been hit, or 0 if the table has no room for it. */
+static LONG osvgpu_report_count(LONG key)
+{
+    for (UINT i = 0; i < OSVGPU_REPORT_SITES; ++i) {
+        const UINT slot = ((UINT)key + i) % OSVGPU_REPORT_SITES;
+        const LONG found = InterlockedCompareExchange(&osvgpu_report_sites[slot].key, key, 0);
+        if (!found || found == key)
+            return InterlockedIncrement(&osvgpu_report_sites[slot].count);
+    }
+    return 0;
+}
+
+static void osvgpu_report_line(const char *line)
+{
+    WCHAR wide[256];
+    OutputDebugStringA(line);
+    InitOnceExecuteOnce(&osvgpu_report_once, osvgpu_register_report, NULL, NULL);
+    if (osvgpu_report_handle &&
+        MultiByteToWideChar(CP_UTF8, 0, line, -1, wide, ARRAYSIZE(wide)))
+        (void)EventWriteString(osvgpu_report_handle, 3, 0, wide);
+}
+
+/* source_line is the check in osvgpu_umd_draw.inc that refused the draw, or 0
+ * when the refusal came from somewhere without one. */
+static void osvgpu_report_dropped_draw(unsigned source_line, const char *reason, HRESULT status)
+{
+    const LONG count = osvgpu_report_count(OSVGPU_REPORT_DRAW | (LONG)source_line);
+    char line[200];
+    if (!count || (count & (count - 1))) return;
+    _snprintf(line, sizeof(line) - 1,
+        "osvgpu: dropped draw site=osvgpu_umd_draw.inc:%u status=0x%08lx count=%ld%s%s\n",
+        source_line, (unsigned long)status, (long)count,
+        reason ? " reason=" : "", reason ? reason : "");
+    line[sizeof(line) - 1] = '\0';
+    osvgpu_report_line(line);
+}
+
+static void osvgpu_report_failed_shader(unsigned stage, HRESULT cause)
+{
+    const LONG count = osvgpu_report_count(
+        OSVGPU_REPORT_SHADER | (LONG)((stage & 0xfu) << 20) | (LONG)((ULONG)cause & 0xfffffu));
+    char line[200];
+    if (!count || (count & (count - 1))) return;
+    _snprintf(line, sizeof(line) - 1,
+        "osvgpu: shader not created stage=%u status=0x%08lx count=%ld\n",
+        stage, (unsigned long)cause, (long)count);
+    line[sizeof(line) - 1] = '\0';
+    osvgpu_report_line(line);
 }
 
 #if OSVGPU_DDI_TRACE
@@ -198,6 +270,8 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
         if (osvgpu_present_trace_handle != 0)
             (void)EventUnregister(osvgpu_present_trace_handle);
+        if (osvgpu_report_handle != 0)
+            (void)EventUnregister(osvgpu_report_handle);
 #if OSVGPU_DDI_TRACE
         if (osvgpu_ddi_trace_handle != 0)
             (void)EventUnregister(osvgpu_ddi_trace_handle);
@@ -292,6 +366,9 @@ typedef struct osvgpu_umd_device {
     BOOL depth_4x_bind_rejected;
     /* Draws dropped because the driver cannot express them. */
     UINT refused_draws;
+    /* The check that refused the draw being built, for its report. */
+    unsigned refusal_line;
+    const char *refusal_reason;
     /* Submissions made, and how many of them are known to have retired. */
     UINT64 submitted_serial, retired_serial;
     /* Backing pages of destroyed allocations, waiting for that work. */

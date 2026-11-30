@@ -1,0 +1,143 @@
+# Empty sampler slots, and which draws are still refused (2026-11-30)
+
+Card #46, follow-up of #15: a draw with state the user-mode driver cannot express
+is dropped, so a refusal of legal Direct3D state shows as missing content.
+
+## What is reported now
+
+A dropped draw used to leave one debugger line per device, without the reason.
+Now, in every build, each site that refuses a draw writes a line to the debugger
+and an event from the ETW provider `{bf351d43-6f0d-405a-9355-fa1f390dd3c9}` when
+its count in the process reaches 1, 2, 4, 8 and so on:
+
+    osvgpu: dropped draw site=osvgpu_umd_draw.inc:252 status=0x887a0004 count=1
+
+The line number is the check in that build's source. A shader that did not
+compile or has no uploaded program adds `reason=`. Shader creation that fails
+reports `osvgpu: shader not created stage=N status=...`: the DDI lets the driver
+tell the runtime only "out of memory" or "device removed", so the compiler's
+status was lost. To record the events:
+
+    logman start osvgpu -p {bf351d43-6f0d-405a-9355-fa1f390dd3c9} 0xffffffffffffffff 0xff -o report.etl -ets
+    logman stop osvgpu -ets
+    tracerpt report.etl -of CSV -o report.csv
+
+The event header carries the process ID. A session started late sees only later
+counts of a site. A process tracks at most 128 sites; further ones are not
+reported. The plain, indexed, instanced and indirect draws are covered. Not
+covered: refused views, resources and states (the application gets an error),
+compute dispatches, `DrawAuto`, the internal SPIR-V path and D3D9.
+
+Offline: `test_umd_draw` checks the counts at which a site reports, the debugger
+and ETW text, separate sites, both shader reasons, that a failed submission is
+not reported as a drop, and a full table. `test_umd_shader_ownership` checks that
+failed shader creation is counted under its stage and status. Reporting every
+drop, or not reporting failed creation, makes these fail.
+
+## Empty sampler slot
+
+`osvgpu_draw_textures` refused a draw when a slot the shader samples through held
+no sampler. The DDI allows a NULL sampler handle there. Such a slot now draws
+with Direct3D's default state: linear filtering, clamp addressing, every mip
+level. `test_umd_draw` asserted the refusal; it now checks the packet.
+
+**This cannot be exercised natively on this Windows build: neither the Direct3D
+10 nor the Direct3D 11 runtime gives the driver a NULL sampler.** A logging trial
+(2026.11.29.5472, not in the tree) recorded what the driver received from both
+readback tests, with the same result for each runtime:
+
+- At device creation the runtime creates its own sampler (filter
+  `MIN_MAG_MIP_LINEAR`, clamp on all three axes, comparison `NEVER`, LOD
+  -FLT_MAX to FLT_MAX) and sets all 16 slots of each of the three stages (the
+  log shows the handle of slot 0).
+- Where the application calls `PSSetSamplers` with NULL, the driver receives that
+  sampler's handle.
+- The test's explicitly created default sampler caused no second
+  `CreateSampler`. "Bound explicitly" and "empty" are therefore the same driver
+  object, and comparing those two pictures cannot tell them apart; the checks
+  against the texels are what verify the picture.
+
+Unpatched `main` (trial 5471, `947b6a92`) agrees: it drops any draw that reaches
+it with an empty slot, and it passes every case of both tests. So the change
+covers the driver interface only; no application on these runtimes saw the old
+refusal. The offline test is its only coverage.
+
+`tests/test_d3d11_default_sampler.cpp` and `tests/test_d3d10_default_sampler.cpp`
+draw with a slot never set, set to NULL after another sampler, and after
+`ClearState`, and check clamped corners, blended pixels between texel centres,
+mip level 3 for a minified draw, and that a point/wrap sampler changes the
+picture.
+
+| trial | source | tests | vGPU runs |
+|---|---|---|---|
+| 2026.11.29.5471 | `947b6a92`, unpatched | D3D10 and D3D11, all cases | 3 of 3 pass each |
+| 2026.11.29.5470 | `947b6a92` + this change | D3D10 and D3D11, all cases | 3 of 3 pass each |
+
+Both also pass with `--warp`. c04, child reset before each install and cold
+booted, desktop flip at its default (on). After each run: adapter code 0, no
+Display or bugcheck events, no `dwm` fault; no NVRM Xid on the host.
+
+Earlier runs of the first test versions (trials 5463, 5464 and 5467 on older
+`main`) agree.
+
+## The report on a normal build
+
+`test_d3d11_default_sampler --dropped-draw` draws five times with `MIRROR_ONCE`,
+which the driver refuses. On 5470 the recorded provider holds exactly three
+events from the test's process, `count=1`, `2` and `4`, all naming
+`osvgpu_umd_draw.inc:252`, the unsupported-sampler check. The target keeps its
+clear colour and the device stays. The same probe on unpatched 5471 records no
+event.
+
+On 5470 the same shell script as below ran again with the provider recorded,
+from about 100 s after a cold boot: **no event**, so no dropped draw and no failed
+shader creation in that time. The first logon is not covered by this recording.
+
+## Refusals during shell use
+
+Trial 5468 (`1946c48d` + fix, plus a temporary counter that is not in the tree)
+logged, per process, a running draw count, every refused draw with the
+validation line, rejected samplers with their description, unbound shader
+resources, empty sampler slots, and every dropped draw. A counter was used
+instead of an `OSVGPU_DDI_TRACE` build, which logs every call. After a cold boot
+and logon, a script in the signed-in session did two rounds of: Start menu and a
+search, an Explorer window and its context menu, task view, quick settings,
+notifications, Settings, the desktop context menu, Paint (with strokes),
+Calculator, Notepad and Task Manager.
+
+21 process instances of 15 programs drew through the driver. Counts are logged at
+1 to 4, powers of two and multiples of 1000, so these are lower bounds:
+
+| program | draws at least | | program | draws at least |
+|---|---|---|---|---|
+| dwm | 9000 | | StartMenuExperienceHost | 32 |
+| Explorer | 1024 | | Taskmgr | 32 |
+| mspaint (2) | 1024 | | SearchHost | 16 |
+| CalculatorApp (2) | 256 | | ShellExperienceHost | 16 |
+| Notepad (2) | 256 | | TextInputHost | 16 |
+| SystemSettings (2) | 130 | | LogonUI (3) | 12 |
+| ShellHost | 64 | | CrossDeviceResume, PhoneExperienceHost | 2 each |
+
+**No draw was refused in any of them**: no refusal line, rejected sampler,
+unbound shader resource, empty sampler slot or dropped draw. Two earlier runs
+with the counter but without the draw count (trial 5466) also logged nothing; the
+first of them ran only the start of the script and is not evidence. In 5468 the
+readback test's own process logged its draws, which shows the log works.
+
+`LogonUI` still faulted once (`Windows.UI.Xaml.dll`, `c000027b`). That is a
+refused buffer view at creation, not a draw (card #57's finding; the fix is card
+#2), and this counter does not see view or state creation. Compute dispatches
+were not counted either. The script drives the shell blind: that the windows
+looked right was not checked.
+
+## Still refused, not seen here
+
+The code still refuses these legal states. None occurred in this run, so they
+were not changed:
+
+- a shader resource slot the shader declares with nothing bound;
+- `BORDER` addressing with a colour other than transparent black (the draw packet
+  carries no colour);
+- `MIRROR_ONCE`.
+
+Other applications, games and browsers were not traced.

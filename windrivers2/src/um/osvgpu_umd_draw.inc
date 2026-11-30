@@ -17,13 +17,43 @@ static BOOL osvgpu_rg32_horizontal_blur_sampler(const D3D10_DDI_SAMPLER_DESC *d)
         !d->BorderColor[0] && !d->BorderColor[1] && !d->BorderColor[2] && !d->BorderColor[3];
 }
 
+/* Direct3D's state for a sampler slot with nothing bound: linear filtering,
+ * clamp addressing and every mip level. */
+static const osvgpu_umd_sampler osvgpu_default_sampler = {
+    .desc = {
+        .Filter = D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR,
+        .AddressU = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .AddressV = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .AddressW = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .MaxAnisotropy = 1,
+        .ComparisonFunc = D3D10_DDI_COMPARISON_NEVER,
+        .BorderColor = {1.0f, 1.0f, 1.0f, 1.0f},
+        .MinLOD = -3.402823466e38f,
+        .MaxLOD = 3.402823466e38f,
+    },
+    .packet = {
+        .min_linear = 1, .mag_linear = 1,
+        .address_u = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .address_v = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .address_w = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .mip_filter = 2, .max_lod = 4095,
+    },
+    .packet_supported = TRUE,
+};
+
+/* Every refusal records the check that made it, without changing the returned
+ * HRESULT, so that a dropped draw can name it (osvgpu_draw_result). */
+static void osvgpu_note_refusal(osvgpu_umd_device *device, unsigned line, const char *reason)
+{
+    device->refusal_line = line;
+    device->refusal_reason = reason;
 #if OSVGPU_DDI_TRACE
-/* Record the validation branch without changing the returned HRESULT. */
-#define OSVGPU_DRAW_REJECTION() \
-    (osvgpu_trace_status("Draw validation source line", __LINE__), DXGI_ERROR_UNSUPPORTED)
-#else
-#define OSVGPU_DRAW_REJECTION() DXGI_ERROR_UNSUPPORTED
+    osvgpu_trace_status("Draw validation source line", (HRESULT)line);
 #endif
+}
+#define OSVGPU_DRAW_REJECTION_BECAUSE(reason) \
+    (osvgpu_note_refusal(device, __LINE__, reason), DXGI_ERROR_UNSUPPORTED)
+#define OSVGPU_DRAW_REJECTION() OSVGPU_DRAW_REJECTION_BECAUSE(NULL)
 static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
     struct osvgpu_draw_textures *textures,osvgpu_umd_resource **resources,
     UINT *references,osvgpu_umd_resource *target,UINT target_mip,BOOL *active)
@@ -207,7 +237,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         for(UINT slot=0;slot<16;slot++){
             if(!(p->sampler_mask&(1u<<slot)))continue;
             *active=TRUE;
-            osvgpu_umd_sampler *sampler=device->samplers[stage][slot];
+            const osvgpu_umd_sampler *sampler=device->samplers[stage][slot];
             if (rg32_blur) {
                 if (!sampler || sampler->device != device ||
                     !osvgpu_rg32_horizontal_blur_sampler(&sampler->desc))
@@ -218,8 +248,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 };
                 continue;
             }
-            if (!sampler || sampler->device != device || !sampler->packet_supported)
+            if (sampler && (sampler->device != device || !sampler->packet_supported))
                 return OSVGPU_DRAW_REJECTION();
+            if (!sampler) sampler = &osvgpu_default_sampler;
             struct osvgpu_texture_sampler packet = sampler->packet;
             if (clamp_active) {
                 if (packet.mip_filter != 1 && packet.mip_filter != 2)
@@ -397,6 +428,8 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     BOOL indexed,INT base_vertex,UINT instances,UINT first_instance,
     osvgpu_encode_prepared_draw_fn encode, void *opaque)
 {
+    device->refusal_line = 0;
+    device->refusal_reason = NULL;
     if (device->depth_4x_bind_rejected) return OSVGPU_DRAW_REJECTION();
     const osvgpu_umd_rtv *view = device->render_targets[0];
     const BOOL msaa = device->render_target_count && view && view->resource &&
@@ -465,16 +498,13 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
 #endif
     }
     if(FAILED(vs->native_status) || (ps && FAILED(ps->native_status)))
-        return OSVGPU_DRAW_REJECTION();
+        return OSVGPU_DRAW_REJECTION_BECAUSE("a bound shader did not compile");
     if(vs->program.local_bytes || (ps && ps->program.local_bytes))
         return OSVGPU_DRAW_REJECTION();
     if(!vs->program_resource.allocated || (ps && !ps->program_resource.allocated))
-        return OSVGPU_DRAW_REJECTION();
+        return OSVGPU_DRAW_REJECTION_BECAUSE("a bound shader has no uploaded program");
     if (ps && (ps->cube_mask[0] | ps->cube_mask[1] | ps->cube_mask[2] | ps->cube_mask[3])) {
-#if OSVGPU_DDI_TRACE
-        osvgpu_trace_status("Draw requires cube texture bindings", DXGI_ERROR_UNSUPPORTED);
-#endif
-        return DXGI_ERROR_UNSUPPORTED;
+        return OSVGPU_DRAW_REJECTION_BECAUSE("the pixel shader samples a cube texture");
     }
     target=depth_only?device->depth_view->resource:device->render_targets[0]->resource;
     if(!target || !target->allocated || target->device!=device ||
@@ -908,6 +938,7 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     return status;
 }
 #undef OSVGPU_DRAW_REJECTION
+#undef OSVGPU_DRAW_REJECTION_BECAUSE
 static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,UINT first,
     BOOL indexed,INT base_vertex,UINT instances,UINT first_instance)
 {
@@ -922,7 +953,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
  * D3DDDIERR_DEVICEREMOVED from it and treats any other code as a fatal driver
  * error. Reporting removal for state this driver cannot express made DWM
  * rebuild its device and reach the same draw again. Such a refusal reaches no
- * render target, so drop the draw and keep the device. A retained submission
+ * render target, so drop the draw, report it and keep the device. A retained submission
  * that cannot be sent also returns DXGI_ERROR_UNSUPPORTED; that one, like every
  * other failure, still removes the device. */
 static void osvgpu_draw_result(osvgpu_umd_device *device, HRESULT status)
@@ -933,8 +964,8 @@ static void osvgpu_draw_result(osvgpu_umd_device *device, HRESULT status)
         return;
     }
     device->last_error = status;
-    if (!device->refused_draws++)
-        OutputDebugStringA("osvgpu: dropped a draw with state this driver cannot express\n");
+    ++device->refused_draws;
+    osvgpu_report_dropped_draw(device->refusal_line, device->refusal_reason, status);
 }
 static HRESULT osvgpu_build_draw(osvgpu_umd_device *device,UINT count,UINT first)
 {return osvgpu_build_draw_internal(device,count,first,FALSE,0,1,0);}
