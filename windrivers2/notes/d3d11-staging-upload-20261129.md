@@ -282,6 +282,54 @@ and checks 13 refusals. **No guest has run it**: that the 2D engine writes a
 level at an offset inside an allocation, and that a draw after it reads the new
 texels, are not shown.
 
+**Native run of the levels (card #187, 2026-11-30).** Signed trial
+2026.11.30.6403 (`main` at `6a00406d`, default switches), slot c04, vGPU as only
+display, `test_d3d11_mip_upload` (vGPU and WARP in one process), 1280x800 chains
+of `R8G8B8A8_UNORM` and `B8G8R8A8_UNORM` down to 1x1. **The test reported `FAIL`
+(38 failures) with the checks it was written with**; the run does not show
+everything the card asked for.
+
+- **Bytes:** after `UpdateSubresource` into every level, a box of level 1 and a
+  staging copy into level 2, all 11 levels of both formats read back and drawn
+  with `SampleLevel` had 0 wrong texels against the CPU model and 0 differing
+  from WARP. In every upload of a whole level (the staging copy too), a draw
+  queued before it saw the old texel (0,0) of the level and a draw queued after it
+  the new one. The box does not cover (0,0), so its witnesses only show that the
+  texel stayed.
+- **No wait:** the 24 judged uploads on the vGPU (levels 1 to 10, the box, the
+  staging copy, both formats) returned in 0.09 to 0.66 ms while the queued load
+  they ran under took 27.8 to 49.9 ms. A shared texture, which the ring does not
+  take, waited: 30.33 ms of a 31.3 ms load and 46.79 of 47.4 ms. All 24 are
+  counted as failures ("load too short to tell") because the test asks for a load
+  of at least 50 ms; that part of the verdict is the test's fault (card #192).
+- **Level 0** needs more pieces (12) than the ring has surfaces (8). Its upload
+  waited (94.68 of 101.0 ms, 140.81 of 143.2 ms), so the timing cannot show which
+  path it took.
+- **`GenerateMips` does not match WARP** (the other 14 failures, card #193).
+  Levels 1 to 3 are within 1. Both formats gave the same counts:
+
+  | Level | Size | Texels differing | Largest | Bytes off by more than 1 |
+  | --- | --- | --- | --- | --- |
+  | 4 | 80x50 | 3955 of 4000 | 2 | 960 |
+  | 5 | 40x25 | 1000 of 1000 | 2 | 820 |
+  | 6 | 20x12 | 240 of 240 | 12 | 364 |
+  | 7 | 10x6 | 60 of 60 | 11 | 120 |
+  | 8 | 5x3 | 15 of 15 | 10 | 30 |
+  | 9 | 2x1 | 2 of 2 | 48 | 4 |
+  | 10 | 1x1 | 1 of 1 | 48 | 2 |
+
+  The large steps begin at the first level made from a source with an odd side
+  (40x25), but level 4 already differs by 2; the cause is not established.
+- A further run of the same install added one comparison: `GenerateMips` after
+  the upload to level 0 against the same chain given level 0 at creation, on the
+  same adapter: 0 differing texels over 11 levels, both formats. So the vGPU's
+  mips did not depend on how level 0 arrived. That build also had the load floor
+  lowered and the WARP `GenerateMips` check switched off, changed after the
+  failures were seen; its `PASS` line is **not** a result. Both checks are
+  restored in the committed test.
+- No bugcheck, display reset or application error, and no `NVRM: Xid` line in the
+  host's kernel journal over the runs.
+
 **Still waiting:** a texture the GPU has used that has array layers, or is in
 another format (a block-linear one-level or mip-chain RGBA8 or BGRA8 texture no
 longer is); `ResourceIsStagingBusy` and `GenerateMips` are

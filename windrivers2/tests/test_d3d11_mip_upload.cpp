@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT
+// Uploads into every level of an RGBA8 and a BGRA8 mip chain (card #187, the
+// native check of #147's COPY_COLOR_LEVEL). On the vGPU and then on WARP in one
+// process, a 1280x800 chain down to 1x1 is sampled once, then every level is
+// written with UpdateSubresource while queued GPU work still samples the
+// texture, with a witness draw before and after; one box of level 1 is written
+// the same way, and level 2 from a staging texture. Every level is then read back
+// and drawn with SampleLevel, and both are compared with a CPU model and with
+// WARP, byte for byte. GenerateMips after an upload to level 0 is compared with
+// WARP, and, as a further check, must give the same bytes as GenerateMips on a
+// chain whose level 0 was given at creation, on the same adapter. Each upload
+// call is timed: an upload that does not wait for the queued
+// work returns long before it finishes. A shared texture, which the upload ring
+// does not take, is the control that has to wait.
+//
+// Usage: test_d3d11_mip_upload
+// Level 0 is larger than the driver's ring (8 surfaces of 512x256), so its
+// upload may wait; its time is printed and not judged.
+// Exit 0: every byte equal to the model and to WARP, GenerateMips within one
+// level of WARP and equal to GenerateMips from creation data, no judged upload on
+// the vGPU waited and the control did.
+// Exit 1: any of that not so. Exit 2: setup failure.
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include "../src/um/osvgpu_test_adapter.hpp"
+
+static const UINT WIDTH = 1280, HEIGHT = 800, LOAD_SIZE = 2048;
+// An upload call shorter than this did not wait for the queued load, which is
+// sized to run at least ten times as long.
+static const double NO_WAIT_MS = 10.0;
+
+static const char shader[] = R"(
+Texture2D image : register(t0);
+SamplerState point_sampler : register(s0);
+cbuffer Constants : register(b0) { uint level, width, height, unused; };
+float4 vs(float2 p : POSITION) : SV_Position { return float4(p, 0, 1); }
+// Reads the texture at every pixel; adds next to nothing.
+float4 load(float4 p : SV_Position) : SV_Target
+{
+    return image.SampleLevel(point_sampler, float2(0.001, 0.001), 0) / 4096.0;
+}
+float4 witness(float4 p : SV_Position) : SV_Target { return image.Load(int3(0, 0, level)); }
+float4 draw_level(float4 p : SV_Position) : SV_Target
+{
+    return image.SampleLevel(point_sampler, p.xy / float2(width, height), level);
+}
+)";
+
+typedef std::vector<UINT> Pixels;
+
+static unsigned failures;
+
+static void check(HRESULT hr, const char *operation)
+{
+    if (FAILED(hr)) {
+        std::printf("%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
+        std::exit(2);
+    }
+}
+
+static double now_ms()
+{
+    static LARGE_INTEGER frequency;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    LARGE_INTEGER value;
+    QueryPerformanceCounter(&value);
+    return value.QuadPart * 1e3 / frequency.QuadPart;
+}
+
+static UINT levels_of(UINT width, UINT height)
+{
+    UINT count = 1;
+    while (width > 1 || height > 1) {
+        width = width > 1 ? width / 2 : 1;
+        height = height > 1 ? height / 2 : 1;
+        ++count;
+    }
+    return count;
+}
+static UINT side(UINT size, UINT level) { return size >> level ? size >> level : 1; }
+
+// Texels that differ between neighbours, levels and seeds, alpha included.
+static UINT texel(UINT seed, UINT level, UINT x, UINT y)
+{
+    const UINT r = (seed * 29u + x + level * 13u) & 255u;
+    const UINT g = (seed * 7u + y * 3u + level * 31u) & 255u;
+    const UINT b = (seed * 3u + x * 5u + y + level * 101u) & 255u;
+    const UINT a = (seed * 11u + x + y + level) & 255u;
+    return r | g << 8 | b << 16 | a << 24;
+}
+
+static Pixels filled(UINT seed, UINT level, UINT width, UINT height)
+{
+    Pixels out(width * height);
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) out[y * width + x] = texel(seed, level, x, y);
+    return out;
+}
+
+// What a shader's output into an RGBA8 target holds for these texel bytes.
+static UINT sampled(DXGI_FORMAT format, UINT value)
+{
+    return format == DXGI_FORMAT_B8G8R8A8_UNORM ?
+        (value & 0xff00ff00u) | ((value & 0x00ff0000u) >> 16) | ((value & 0x000000ffu) << 16) :
+        value;
+}
+
+struct Gpu {
+    ID3D11Device *device = nullptr;
+    ID3D11DeviceContext *context = nullptr;
+    ID3D11VertexShader *vs = nullptr;
+    ID3D11PixelShader *load = nullptr, *witness = nullptr, *draw_level = nullptr;
+    ID3D11Buffer *constants = nullptr;
+    ID3D11Query *idle = nullptr;
+    ID3D11BlendState *additive = nullptr;
+    ID3D11RenderTargetView *load_view = nullptr;
+    ID3D11Texture2D *pixel_before = nullptr, *pixel_after = nullptr, *pixel_read = nullptr;
+    ID3D11RenderTargetView *before_view = nullptr, *after_view = nullptr;
+    UINT instances = 64;
+    bool warp = false;
+};
+
+static ID3D11Texture2D *texture(Gpu &gpu, UINT width, UINT height, UINT levels, UINT slices,
+    DXGI_FORMAT format, D3D11_USAGE usage, UINT bind, UINT access, UINT misc,
+    const D3D11_SUBRESOURCE_DATA *initial = nullptr)
+{
+    const D3D11_TEXTURE2D_DESC desc = {width, height, levels, slices, format, {1, 0}, usage,
+        bind, access, misc};
+    ID3D11Texture2D *result = nullptr;
+    check(gpu.device->CreateTexture2D(&desc, initial, &result), "CreateTexture2D");
+    return result;
+}
+
+static void wait_idle(Gpu &gpu)
+{
+    gpu.context->End(gpu.idle);
+    gpu.context->Flush();
+    BOOL done = FALSE;
+    HRESULT hr;
+    while ((hr = gpu.context->GetData(gpu.idle, &done, sizeof(done), 0)) == S_FALSE) Sleep(0);
+    check(hr, "GetData");
+}
+
+static void draw(Gpu &gpu, ID3D11RenderTargetView *target, UINT width, UINT height,
+    ID3D11PixelShader *pixel, ID3D11ShaderResourceView *view, UINT level, UINT instances,
+    ID3D11BlendState *blend)
+{
+    const UINT values[4] = {level, width, height, 0};
+    gpu.context->UpdateSubresource(gpu.constants, 0, nullptr, values, 0, 0);
+    const D3D11_VIEWPORT viewport = {0, 0, static_cast<float>(width),
+        static_cast<float>(height), 0, 1};
+    gpu.context->OMSetRenderTargets(1, &target, nullptr);
+    gpu.context->OMSetBlendState(blend, nullptr, ~0u);
+    gpu.context->RSSetViewports(1, &viewport);
+    gpu.context->PSSetShader(pixel, nullptr, 0);
+    gpu.context->PSSetShaderResources(0, 1, &view);
+    gpu.context->DrawInstanced(3, instances, 0, 0);
+    ID3D11ShaderResourceView *none = nullptr;
+    gpu.context->PSSetShaderResources(0, 1, &none);
+}
+
+// A whole subresource, tightly packed.
+static Pixels read_level(Gpu &gpu, ID3D11Texture2D *source, UINT subresource, UINT width,
+    UINT height, DXGI_FORMAT format)
+{
+    ID3D11Texture2D *staging = texture(gpu, width, height, 1, 1, format, D3D11_USAGE_STAGING, 0,
+        D3D11_CPU_ACCESS_READ, 0);
+    gpu.context->CopySubresourceRegion(staging, 0, 0, 0, 0, source, subresource, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    check(gpu.context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped), "MapReadback");
+    Pixels out(width * height);
+    for (UINT y = 0; y < height; ++y)
+        std::memcpy(&out[y * width], static_cast<const char *>(mapped.pData) + y * mapped.RowPitch,
+            width * 4);
+    gpu.context->Unmap(staging, 0);
+    staging->Release();
+    return out;
+}
+
+static UINT read_pixel(Gpu &gpu, ID3D11Texture2D *source)
+{
+    return read_level(gpu, source, 0, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)[0];
+}
+
+static bool open_gpu(Gpu &gpu, IDXGIAdapter *adapter, bool warp)
+{
+    gpu.warp = warp;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+    D3D_FEATURE_LEVEL selected;
+    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &gpu.device,
+        &selected, &gpu.context), "D3D11CreateDevice");
+    if (!warp && !osvgpu_test_adapter_identity(gpu.device, adapter)) return false;
+    const char *const entries[] = {"vs", "load", "witness", "draw_level"};
+    ID3D11PixelShader **pixels[] = {nullptr, &gpu.load, &gpu.witness, &gpu.draw_level};
+    ID3DBlob *vs_code = nullptr;
+    for (UINT i = 0; i < 4; ++i) {
+        ID3DBlob *code = nullptr;
+        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, entries[i],
+            i ? "ps_4_0" : "vs_4_0", 0, 0, &code, nullptr), entries[i]);
+        if (i) {
+            check(gpu.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
+                nullptr, pixels[i]), entries[i]);
+            code->Release();
+        } else {
+            vs_code = code;
+            check(gpu.device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(),
+                nullptr, &gpu.vs), "CreateVertexShader");
+        }
+    }
+    const D3D11_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0,
+        D3D11_INPUT_PER_VERTEX_DATA, 0};
+    ID3D11InputLayout *layout;
+    check(gpu.device->CreateInputLayout(&element, 1, vs_code->GetBufferPointer(),
+        vs_code->GetBufferSize(), &layout), "CreateInputLayout");
+    const float triangle[] = {-1, -1, -1, 3, 3, -1};
+    const D3D11_BUFFER_DESC vertex_desc = {sizeof(triangle), D3D11_USAGE_IMMUTABLE,
+        D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA vertex_data = {triangle, 0, 0};
+    ID3D11Buffer *vertices;
+    check(gpu.device->CreateBuffer(&vertex_desc, &vertex_data, &vertices), "CreateVertices");
+    const D3D11_BUFFER_DESC constant_desc = {16, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    check(gpu.device->CreateBuffer(&constant_desc, nullptr, &gpu.constants), "CreateConstants");
+    const D3D11_SAMPLER_DESC sampler_desc = {D3D11_FILTER_MIN_MAG_MIP_POINT,
+        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
+        0, 1, D3D11_COMPARISON_NEVER, {0, 0, 0, 0}, 0, D3D11_FLOAT32_MAX};
+    ID3D11SamplerState *sampler;
+    check(gpu.device->CreateSamplerState(&sampler_desc, &sampler), "CreateSamplerState");
+    D3D11_BLEND_DESC blend_desc = {};
+    blend_desc.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+        D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    check(gpu.device->CreateBlendState(&blend_desc, &gpu.additive), "CreateBlendState");
+    const D3D11_RASTERIZER_DESC raster_desc = {D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, 0, 0,
+        0, TRUE, FALSE, FALSE, FALSE};
+    ID3D11RasterizerState *raster;
+    check(gpu.device->CreateRasterizerState(&raster_desc, &raster), "CreateRasterizerState");
+    const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+    check(gpu.device->CreateQuery(&query_desc, &gpu.idle), "CreateQuery");
+    ID3D11Texture2D *load_target = texture(gpu, LOAD_SIZE, LOAD_SIZE, 1, 1,
+        DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0);
+    gpu.pixel_before = texture(gpu, 1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_RENDER_TARGET, 0, 0);
+    gpu.pixel_after = texture(gpu, 1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_RENDER_TARGET, 0, 0);
+    check(gpu.device->CreateRenderTargetView(load_target, nullptr, &gpu.load_view), "LoadRTV");
+    check(gpu.device->CreateRenderTargetView(gpu.pixel_before, nullptr, &gpu.before_view), "RTV");
+    check(gpu.device->CreateRenderTargetView(gpu.pixel_after, nullptr, &gpu.after_view), "RTV");
+    const UINT stride = 8, zero = 0;
+    gpu.context->IASetInputLayout(layout);
+    gpu.context->IASetVertexBuffers(0, 1, &vertices, &stride, &zero);
+    gpu.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    gpu.context->VSSetShader(gpu.vs, nullptr, 0);
+    gpu.context->PSSetSamplers(0, 1, &sampler);
+    gpu.context->PSSetConstantBuffers(0, 1, &gpu.constants);
+    gpu.context->RSSetState(raster);
+    return true;
+}
+
+// Sizes the load to about 300 ms from one measurement with `view` sampled, taken
+// after a warm-up run that brings the GPU's clocks up.
+static void calibrate(Gpu &gpu, ID3D11ShaderResourceView *view)
+{
+    if (gpu.warp) { gpu.instances = 8; return; }
+    draw(gpu, gpu.load_view, LOAD_SIZE, LOAD_SIZE, gpu.load, view, 0, 1024, gpu.additive);
+    wait_idle(gpu);
+    const double start = now_ms();
+    draw(gpu, gpu.load_view, LOAD_SIZE, LOAD_SIZE, gpu.load, view, 0, 1024, gpu.additive);
+    wait_idle(gpu);
+    const double each = std::max(now_ms() - start, 0.5) / 1024.0;
+    gpu.instances = static_cast<UINT>(std::min(32768.0, std::max(64.0, 300.0 / each)));
+    std::printf("load instances=%u (1024 took %.1f ms)\n", gpu.instances, each * 1024.0);
+}
+
+struct Timing { double call_ms, load_ms; bool before_right, after_right; };
+
+// Queues the load and a draw of the level's first texel, times `upload`, draws
+// that texel again and waits.
+template <typename Upload>
+static Timing under_load(Gpu &gpu, ID3D11ShaderResourceView *view, UINT level,
+    UINT want_before, UINT want_after, const Upload &upload)
+{
+    wait_idle(gpu);
+    const double start = now_ms();
+    draw(gpu, gpu.load_view, LOAD_SIZE, LOAD_SIZE, gpu.load, view, 0, gpu.instances,
+        gpu.additive);
+    draw(gpu, gpu.before_view, 1, 1, gpu.witness, view, level, 1, nullptr);
+    gpu.context->Flush();
+    const double called = now_ms();
+    upload();
+    Timing t;
+    t.call_ms = now_ms() - called;
+    draw(gpu, gpu.after_view, 1, 1, gpu.witness, view, level, 1, nullptr);
+    wait_idle(gpu);
+    t.load_ms = now_ms() - start;
+    t.before_right = read_pixel(gpu, gpu.pixel_before) == want_before;
+    t.after_right = read_pixel(gpu, gpu.pixel_after) == want_after;
+    return t;
+}
+
+struct Result {
+    std::vector<Pixels> read, drawn, generated;
+};
+
+static void report(Gpu &gpu, const char *what, const Timing &t, bool judged)
+{
+    const char *where = gpu.warp ? "warp" : "vgpu";
+    const bool waited = t.call_ms >= NO_WAIT_MS;
+    std::printf("%s %s: call=%.2f ms load=%.1f ms %s before=%s after=%s\n", where, what,
+        t.call_ms, t.load_ms, waited ? "waited" : "no-wait",
+        t.before_right ? "old" : "WRONG", t.after_right ? "new" : "WRONG");
+    if (!t.before_right || !t.after_right) ++failures;
+    if (!gpu.warp && judged && (waited || t.load_ms < 5 * NO_WAIT_MS)) {
+        std::printf("FAIL %s %s\n", what, waited ? "waited" : "load too short to tell");
+        ++failures;
+    }
+}
+
+static unsigned differing(const Pixels &a, const Pixels &b)
+{
+    unsigned wrong = 0;
+    for (size_t i = 0; i < a.size(); ++i) wrong += a[i] != b[i];
+    return wrong;
+}
+
+static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
+{
+    Result result;
+    const UINT count = levels_of(WIDTH, HEIGHT);
+    std::vector<Pixels> model(count);
+    std::vector<D3D11_SUBRESOURCE_DATA> initial(count);
+    for (UINT level = 0; level < count; ++level) {
+        model[level] = filled(1, level, side(WIDTH, level), side(HEIGHT, level));
+        initial[level] = {model[level].data(), side(WIDTH, level) * 4, 0};
+    }
+    ID3D11Texture2D *chain = texture(gpu, WIDTH, HEIGHT, 0, 1, format, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, 0, 0, initial.data());
+    ID3D11ShaderResourceView *view;
+    check(gpu.device->CreateShaderResourceView(chain, nullptr, &view), "CreateSRV");
+    calibrate(gpu, view);
+    draw(gpu, gpu.before_view, 1, 1, gpu.witness, view, 0, 1, nullptr);
+    wait_idle(gpu);
+
+    char what[96];
+    for (UINT level = 0; level < count; ++level) {
+        const UINT width = side(WIDTH, level), height = side(HEIGHT, level);
+        const Pixels next = filled(2, level, width, height);
+        const Timing t = under_load(gpu, view, level, sampled(format, model[level][0]),
+            sampled(format, next[0]), [&] {
+                gpu.context->UpdateSubresource(chain, level, nullptr, next.data(), width * 4, 0);
+            });
+        model[level] = next;
+        std::snprintf(what, sizeof(what), "%s update level %u %ux%u", name, level, width, height);
+        report(gpu, what, t, level != 0);
+    }
+    {   // A box of level 1 that covers no whole tile.
+        const D3D11_BOX box = {3, 5, 0, 77, 41, 1};
+        const Pixels part = filled(3, 1, box.right - box.left, box.bottom - box.top);
+        const Timing t = under_load(gpu, view, 1, sampled(format, model[1][0]),
+            sampled(format, model[1][0]), [&] {
+                gpu.context->UpdateSubresource(chain, 1, &box, part.data(),
+                    (box.right - box.left) * 4, 0);
+            });
+        for (UINT y = box.top; y < box.bottom; ++y)
+            std::memcpy(&model[1][y * side(WIDTH, 1) + box.left],
+                &part[(y - box.top) * (box.right - box.left)], (box.right - box.left) * 4);
+        std::snprintf(what, sizeof(what), "%s update level 1 box (3,5)-(77,41)", name);
+        report(gpu, what, t, true);
+    }
+    {   // Level 2 from a staging texture.
+        const UINT width = side(WIDTH, 2), height = side(HEIGHT, 2);
+        const Pixels next = filled(4, 2, width, height);
+        ID3D11Texture2D *staging = texture(gpu, width, height, 1, 1, format, D3D11_USAGE_STAGING,
+            0, D3D11_CPU_ACCESS_WRITE, 0);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        check(gpu.context->Map(staging, 0, D3D11_MAP_WRITE, 0, &mapped), "MapStaging");
+        for (UINT y = 0; y < height; ++y)
+            std::memcpy(static_cast<char *>(mapped.pData) + y * mapped.RowPitch,
+                &next[y * width], width * 4);
+        gpu.context->Unmap(staging, 0);
+        const Timing t = under_load(gpu, view, 2, sampled(format, model[2][0]),
+            sampled(format, next[0]), [&] {
+                gpu.context->CopySubresourceRegion(chain, 2, 0, 0, 0, staging, 0, nullptr);
+            });
+        model[2] = next;
+        std::snprintf(what, sizeof(what), "%s staging copy into level 2", name);
+        report(gpu, what, t, true);
+        staging->Release();
+    }
+
+    for (UINT level = 0; level < count; ++level) {
+        const UINT width = side(WIDTH, level), height = side(HEIGHT, level);
+        result.read.push_back(read_level(gpu, chain, level, width, height, format));
+        ID3D11Texture2D *target = texture(gpu, width, height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0);
+        ID3D11RenderTargetView *target_view;
+        check(gpu.device->CreateRenderTargetView(target, nullptr, &target_view), "LevelRTV");
+        draw(gpu, target_view, width, height, gpu.draw_level, view, level, 1, nullptr);
+        result.drawn.push_back(read_level(gpu, target, 0, width, height,
+            DXGI_FORMAT_R8G8B8A8_UNORM));
+        target_view->Release();
+        target->Release();
+        Pixels expected = model[level];
+        for (UINT &value : expected) value = sampled(format, value);
+        const unsigned read_wrong = differing(result.read[level], model[level]);
+        const unsigned draw_wrong = differing(result.drawn[level], expected);
+        std::printf("%s %s level %u %ux%u: read-back wrong=%u draw wrong=%u of %u\n",
+            gpu.warp ? "warp" : "vgpu", name, level, width, height, read_wrong, draw_wrong,
+            width * height);
+        failures += read_wrong != 0;
+        failures += draw_wrong != 0;
+    }
+    view->Release();
+    chain->Release();
+
+    {   // The control: a shared texture, which the upload ring does not take. (It
+        // has one level: CreateTexture2D refused a shared mip chain with
+        // 0x8007000e.)
+        const Pixels first = filled(5, 0, 640, 400), next = filled(6, 0, 640, 400);
+        const D3D11_SUBRESOURCE_DATA data = {first.data(), 640 * 4, 0};
+        ID3D11Texture2D *shared = texture(gpu, 640, 400, 1, 1, format, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED, &data);
+        ID3D11ShaderResourceView *shared_view;
+        check(gpu.device->CreateShaderResourceView(shared, nullptr, &shared_view), "SharedSRV");
+        draw(gpu, gpu.before_view, 1, 1, gpu.witness, shared_view, 0, 1, nullptr);
+        const Timing t = under_load(gpu, shared_view, 0, sampled(format, first[0]),
+            sampled(format, next[0]), [&] {
+                gpu.context->UpdateSubresource(shared, 0, nullptr, next.data(), 640 * 4, 0);
+            });
+        std::snprintf(what, sizeof(what), "%s control: shared texture", name);
+        report(gpu, what, t, false);
+        if (!gpu.warp && t.call_ms < NO_WAIT_MS) {
+            std::printf("FAIL %s the control did not wait: the timing proves nothing\n", name);
+            ++failures;
+        }
+        shared_view->Release();
+        shared->Release();
+    }
+
+    {   // GenerateMips after an upload into level 0 through the same path.
+        std::vector<Pixels> zero(count);
+        std::vector<D3D11_SUBRESOURCE_DATA> blank(count);
+        for (UINT level = 0; level < count; ++level) {
+            zero[level].assign(side(WIDTH, level) * side(HEIGHT, level), 0);
+            blank[level] = {zero[level].data(), side(WIDTH, level) * 4, 0};
+        }
+        ID3D11Texture2D *mips = texture(gpu, WIDTH, HEIGHT, 0, 1, format, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0,
+            D3D11_RESOURCE_MISC_GENERATE_MIPS, blank.data());
+        ID3D11ShaderResourceView *mips_view;
+        check(gpu.device->CreateShaderResourceView(mips, nullptr, &mips_view), "MipsSRV");
+        draw(gpu, gpu.before_view, 1, 1, gpu.witness, mips_view, 0, 1, nullptr);
+        // Smooth gradients with 32-pixel blocks, so that every level has
+        // structure and small filter differences stay small.
+        Pixels base(WIDTH * HEIGHT);
+        for (UINT y = 0; y < HEIGHT; ++y)
+            for (UINT x = 0; x < WIDTH; ++x)
+                base[y * WIDTH + x] = (x * 255u / WIDTH) | (y * 255u / HEIGHT) << 8 |
+                    (((x / 32u + y / 32u) & 1u) ? 200u : 40u) << 16 | 0xff000000u;
+        const Timing t = under_load(gpu, mips_view, 0, 0, sampled(format, base[0]), [&] {
+            gpu.context->UpdateSubresource(mips, 0, nullptr, base.data(), WIDTH * 4, 0);
+        });
+        std::snprintf(what, sizeof(what), "%s update level 0 before GenerateMips", name);
+        report(gpu, what, t, false);
+        gpu.context->GenerateMips(mips_view);
+        for (UINT level = 0; level < count; ++level)
+            result.generated.push_back(read_level(gpu, mips, level, side(WIDTH, level),
+                side(HEIGHT, level), format));
+        const unsigned base_wrong = differing(result.generated[0], base);
+        std::printf("%s %s GenerateMips level 0: wrong=%u\n", gpu.warp ? "warp" : "vgpu", name,
+            base_wrong);
+        failures += base_wrong != 0;
+        mips_view->Release();
+        mips->Release();
+
+        // The same chain with level 0 given at creation: no upload involved.
+        blank[0] = {base.data(), WIDTH * 4, 0};
+        ID3D11Texture2D *given = texture(gpu, WIDTH, HEIGHT, 0, 1, format, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0,
+            D3D11_RESOURCE_MISC_GENERATE_MIPS, blank.data());
+        ID3D11ShaderResourceView *given_view;
+        check(gpu.device->CreateShaderResourceView(given, nullptr, &given_view), "GivenSRV");
+        gpu.context->GenerateMips(given_view);
+        unsigned apart = 0;
+        for (UINT level = 0; level < count; ++level)
+            apart += differing(result.generated[level], read_level(gpu, given, level,
+                side(WIDTH, level), side(HEIGHT, level), format));
+        std::printf("%s %s GenerateMips after the upload against level 0 given at creation: "
+            "differ=%u texels over %u levels\n", gpu.warp ? "warp" : "vgpu", name, apart, count);
+        failures += apart != 0;
+        given_view->Release();
+        given->Release();
+    }
+    const HRESULT removed = gpu.device->GetDeviceRemovedReason();
+    if (removed != S_OK) {
+        std::printf("%s %s device removed 0x%08lx\n", gpu.warp ? "warp" : "vgpu", name,
+            static_cast<unsigned long>(removed));
+        ++failures;
+    }
+    return result;
+}
+
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    IDXGIFactory *factory = nullptr;
+    IDXGIAdapter *adapter = nullptr;
+    check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
+        "CreateDXGIFactory");
+    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC info = {};
+        adapter->GetDesc(&info);
+        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
+        adapter->Release();
+        adapter = nullptr;
+    }
+    if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
+    Gpu vgpu, warp;
+    if (!open_gpu(vgpu, adapter, false) || !open_gpu(warp, nullptr, true)) return 2;
+
+    const struct { DXGI_FORMAT format; const char *name; } formats[] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8"}};
+    for (const auto &f : formats) {
+        const Result ours = run_format(vgpu, f.format, f.name);
+        const Result theirs = run_format(warp, f.format, f.name);
+        for (size_t level = 0; level < ours.read.size(); ++level) {
+            const unsigned read = differing(ours.read[level], theirs.read[level]);
+            const unsigned drawn = differing(ours.drawn[level], theirs.drawn[level]);
+            unsigned largest = 0, past_one = 0;
+            for (size_t i = 0; i < ours.generated[level].size(); ++i)
+                for (UINT shift = 0; shift < 32; shift += 8) {
+                    const int d = std::abs(
+                        static_cast<int>((ours.generated[level][i] >> shift) & 255u) -
+                        static_cast<int>((theirs.generated[level][i] >> shift) & 255u));
+                    if (static_cast<unsigned>(d) > largest) largest = d;
+                    past_one += d > 1;
+                }
+            const unsigned gen = differing(ours.generated[level], theirs.generated[level]);
+            std::printf("%s level %zu vs warp: read-back differ=%u draw differ=%u "
+                "GenerateMips differ=%u largest=%u channels-past-1=%u of %zu texels\n", f.name,
+                level, read, drawn, gen, largest, past_one, ours.read[level].size());
+            failures += read != 0;
+            failures += drawn != 0;
+            failures += past_one != 0;
+        }
+    }
+    std::printf("%s mip upload: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
