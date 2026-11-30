@@ -181,6 +181,33 @@ returns sample x 0.25 + 0.5) with point and linear filtering on eleven formats, 
 
 No new host Xid, no bugcheck or display reset.
 
+**Border colours on R8 and BC formats (card #156, 2026-11-30).** Slot c03, base b0004, one run each of
+`--border-compare`.
+
+- **R8_UNORM, default switches** (trial 2026.11.30.6308 from `3c67ab2b`, #154's run; the R8 lines are identical on the
+  diagnostic trial below, which had the two BC switches on):
+  orange and out-of-range, point and linear, all match WARP within one level (orange point exactly), as does the linear
+  `CLAMP` control.
+- **BC1_UNORM and BC3_UNORM** are not created by default builds (`0x8007000e`). A diagnostic trial 2026.11.30.6309
+  from `df88f512`, built with `OSVGPU_INTERNAL_BC3_SAMPLE=1 OSVGPU_INTERNAL_BC1_SRGB_SAMPLE=1` (both off by default;
+  no earlier native run of them is on record in these notes), creates both. Totals: 36 match, 4 differ, 4 dropped, 0
+  not admitted of 44.
+
+| Case (4096 pixels) | BC3_UNORM | BC1_UNORM |
+| --- | --- | --- |
+| orange, point | 256 differ, largest 2 (144 read texels only) | draw dropped |
+| orange, linear | 136 differ, largest 2 (82 read texels only) | draw dropped |
+| out-of-range, point and linear | match within 1 | draws dropped |
+| control: linear `CLAMP`, no border | 862 differ, largest 3 | draw dropped |
+
+So the BC border cases do **not** pass. The `BC1_UNORM` draws are dropped without any border too (all five pictures
+are the clear colour). The `BC3_UNORM` control without a border differs more than the border cases, and many differing
+orange pixels read texels only, so these differences cannot be put down to the border colour; whether they come from
+BC3 decoding was not examined. Two of the 4 differing cases in the totals are the BC3 ones above; the other two are
+the sRGB orange linear cases of card #154. Both BC problems are on card #195. Code 0, no minidump or `MEMORY.DMP`, no bugcheck 1001, display
+4101 or application fault. The host's kernel journal for the run (17:49:40 to 17:52:40, 32 kernel lines) had no
+`NVRM: Xid` line; the same search over 16:25 to 16:26 finds that day's Xid 31.
+
 **Every empty shader-resource slot, since card #145** (2026-11-30). An empty slot leaves the draw packet's SRV mask,
 whatever shape the shader declares. The miniport zeroes the whole texture pool and writes headers only for slots in
 the mask, so the slot holds an all-zero header: the hardware's null descriptor (Mesa NIL, `Descriptor::null`: "On
