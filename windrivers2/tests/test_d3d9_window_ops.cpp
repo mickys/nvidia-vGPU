@@ -469,6 +469,15 @@ static bool query_value(IDirect3DQuery9 *query, const char *name, void *data, DW
     return status == S_OK;
 }
 
+// The CPU's performance counter, in seconds.
+static double cpu_seconds()
+{
+    LARGE_INTEGER hertz, now;
+    QueryPerformanceFrequency(&hertz);
+    QueryPerformanceCounter(&now);
+    return double(now.QuadPart) / double(hertz.QuadPart);
+}
+
 // The timestamp queries. Two times around some work come in order; a third,
 // 200 ms of sleep later, is about 0.2 s after the second at the reported
 // frequency, which a wrong frequency would not give.
@@ -491,13 +500,26 @@ static void step_timestamp(IDirect3D9 *d3d)
             unsigned long long time[3] = {}, hertz = 0;
             BOOL broken = TRUE;
             call("Issue(disjoint begin)", disjoint->Issue(D3DISSUE_BEGIN));
+            /* CPU times around the same span (card #143). The GPU writes the
+             * first stamp after the first reading here and the second before
+             * the last, so their distance cannot honestly exceed it. */
+            const double began = cpu_seconds();
             stamp[0]->Issue(D3DISSUE_END);
-            for (int work = 0; work < 64; ++work)
+            double longest_clear = 0;
+            for (int work = 0; work < 64; ++work) {
+                const double before = cpu_seconds();
                 device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u + work * 3, 1.0f, 0);
+                const double took = cpu_seconds() - before;
+                if (took > longest_clear) longest_clear = took;
+            }
             stamp[1]->Issue(D3DISSUE_END);
-            if (!query_value(stamp[0], "time 0", &time[0], sizeof(time[0])) ||
-                !query_value(stamp[1], "time 1", &time[1], sizeof(time[1])))
+            const double issued = cpu_seconds();
+            if (!query_value(stamp[0], "time 0", &time[0], sizeof(time[0])))
                 break;
+            const double first_read = cpu_seconds();
+            if (!query_value(stamp[1], "time 1", &time[1], sizeof(time[1])))
+                break;
+            const double second_read = cpu_seconds();
             Sleep(200);
             stamp[2]->Issue(D3DISSUE_END);
             call("Issue(disjoint end)", disjoint->Issue(D3DISSUE_END));
@@ -512,6 +534,11 @@ static void step_timestamp(IDirect3D9 *d3d)
                 work_seconds < 5 && sleep_seconds >= 0.18 && sleep_seconds < 2;
             printf("check timestamps round %d disjoint=%d hz=%llu work=%.6fs sleep=%.3fs %s\n",
                    round, broken, hertz, work_seconds, sleep_seconds, good ? "ok" : "wrong");
+            printf("cpu round %d: issued in %.6fs (longest Clear %.6fs), first stamp read at "
+                   "%.6fs, second at %.6fs; gpu span within cpu span: %s\n", round,
+                   issued - began, longest_clear, first_read - began, second_read - began,
+                   work_seconds <= second_read - began ? "yes" : "no");
+            fflush(stdout);
             if (!good) ++failures;
         }
     }

@@ -143,6 +143,20 @@ The host logged no new Xid and the guest no bugcheck or display reset. So the
   (`--warp-reference`) was a second run on our driver.
 - The time between the first two stamps (64 clears) was 0.327, 0.108, 4.177 and
   0.032 s. The 4.18 s round was not examined; nothing logged a reset.
+- **It did not show again in eight rounds (card #143, 2026-11-30).** The step now
+  also prints CPU times around the same span. One boot on c01 (base b0004, signed
+  trial 2026.11.30.6113 from `bd02b556` plus this test change,
+  `OSVGPU_INTERNAL_D3D9_HAL=1`; the driver has changed since the run above), the
+  step run in four processes: GPU span 0.104 to 0.190 s. In every round it fitted
+  in the CPU time from just before the first stamp's `Issue` to the second
+  stamp's data, which was 0.4 to 9.0 ms longer, so in these rounds the stamps
+  agreed with the CPU clock. Issuing the 64 clears took 20 to 77 ms (longest
+  single `Clear` call 0.8 to 18.6 ms); the first stamp's data came as soon as
+  they were issued, and the rest was the wait for the second. **The 4.18 s round
+  stays unexplained:** whether it was wall time, and where it went, is not known.
+  If it comes back, the new lines say whether it was wall time and whether it
+  went into issuing or into waiting. No bugcheck, display event or host Xid
+  (`journalctl -k` over the run).
 
 ## Occlusion queries (card #135, 2026-11-30)
 
