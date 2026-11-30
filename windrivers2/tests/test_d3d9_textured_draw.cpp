@@ -5,7 +5,9 @@
 // texture, a dynamic one and textures that are drawn into. Each case reads the whole 64x64 target back and compares every pixel
 // with a value computed here.
 //
-// Usage: test_d3d9_textured_draw [--warp-reference]
+// Usage: test_d3d9_textured_draw [--dynamic-narrow] [--warp-reference]
+// --dynamic-narrow runs only the D3DUSAGE_DYNAMIC textures of the 8 and 16 bit
+// formats: whole and partial locks between draws.
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call succeeded and every pixel was within the case's tolerance.
@@ -719,8 +721,139 @@ static void combiners(IDirect3DTexture9 *argb, IDirect3DTexture9 *xrgb)
     default_stage();
 }
 
+// D3DUSAGE_DYNAMIC textures of the 8 and 16 bit formats, written through
+// locks between draws. After each draw every pixel is compared. A rectangle
+// written after a draw must leave that draw's result alone and show in the
+// next one.
+static void dynamic_narrow()
+{
+    const auto five_bits = [](UINT w) {
+        return ((((w >> 10) & 31u) * 255u + 15u) / 31u << 16) |
+            ((((w >> 5) & 31u) * 255u + 15u) / 31u << 8) | ((w & 31u) * 255u + 15u) / 31u;
+    };
+    const struct {
+        const char *name; D3DFORMAT format; UINT bytes; UINT tolerance;
+        std::function<DWORD(UINT)> sampled;
+    } cases[] = {
+        {"L8", D3DFMT_L8, 1, 0, [](UINT w) { return 0xff000000u | w * 0x010101u; }},
+        {"A8", D3DFMT_A8, 1, 0, [](UINT w) { return w << 24; }},
+        {"R5G6B5", D3DFMT_R5G6B5, 2, 1, [](UINT w) {
+             return 0xff000000u | ((((w >> 11) * 255u + 15u) / 31u) << 16) |
+                 (((((w >> 5) & 63u) * 255u + 31u) / 63u) << 8) |
+                 (((w & 31u) * 255u + 15u) / 31u);
+         }},
+        {"A1R5G5B5", D3DFMT_A1R5G5B5, 2, 1, [=](UINT w) {
+             return (w & 0x8000u ? 0xff000000u : 0u) | five_bits(w);
+         }},
+        {"X1R5G5B5", D3DFMT_X1R5G5B5, 2, 1,
+         [=](UINT w) { return 0xff000000u | five_bits(w); }},
+        {"A4R4G4B4", D3DFMT_A4R4G4B4, 2, 0, [](UINT w) {
+             return ((w >> 12) * 17u << 24) | (((w >> 8) & 15u) * 17u << 16) |
+                 (((w >> 4) & 15u) * 17u << 8) | (w & 15u) * 17u;
+         }},
+        {"A8L8", D3DFMT_A8L8, 2, 0,
+         [](UINT w) { return (w >> 8) << 24 | (w & 255u) * 0x010101u; }},
+    };
+    texture_only();
+    for (const auto &c : cases) {
+        printf("=== dynamic %s\n", c.name);
+        const UINT mask = c.bytes == 1 ? 0xffu : 0xffffu;
+        const auto word = [&](UINT x, UINT y, UINT salt) {
+            return c.bytes == 1 ? (x * 3u + y * 5u + 7u + salt * 89u) & mask :
+                (x * 1031u + y * 523u + 77u + salt * 4099u) & mask;
+        };
+        // What the application has written to each texel.
+        std::vector<UINT> texels(extent * extent, 0);
+        IDirect3DTexture9 *texture = nullptr;
+        if (!CALL(device->CreateTexture(extent, extent, 1, D3DUSAGE_DYNAMIC, c.format,
+                D3DPOOL_DEFAULT, &texture, nullptr)))
+            continue;
+        D3DSURFACE_DESC desc = {};
+        if (CALL(texture->GetLevelDesc(0, &desc)))
+            printf("created format=%u usage=0x%lx pool=%u\n", desc.Format,
+                   static_cast<unsigned long>(desc.Usage), desc.Pool);
+        const auto write = [&](const RECT *rect, DWORD flags, UINT salt) {
+            const RECT whole = {0, 0, static_cast<LONG>(extent), static_cast<LONG>(extent)};
+            const RECT &area = rect ? *rect : whole;
+            D3DLOCKED_RECT lock = {};
+            if (!CALL(texture->LockRect(0, &lock, rect, flags))) return false;
+            printf("lock rect=%ld,%ld,%ld,%ld flags=0x%lx pitch=%d\n", area.left, area.top,
+                   area.right, area.bottom, static_cast<unsigned long>(flags), lock.Pitch);
+            for (LONG y = area.top; y < area.bottom; ++y)
+                for (LONG x = area.left; x < area.right; ++x) {
+                    const UINT value = word(x, y, salt);
+                    texels[y * extent + x] = value;
+                    memcpy(static_cast<BYTE *>(lock.pBits) + (y - area.top) * lock.Pitch +
+                               (x - area.left) * c.bytes, &value, c.bytes);
+                }
+            return CALL(texture->UnlockRect(0));
+        };
+        const auto draw = [&]() {
+            begin(texture);
+            quad(0, 0, 1, 1, 0xffffffffu);
+            CALL(device->EndScene());
+        };
+        const auto check = [&](const char *what, const std::vector<UINT> &want) {
+            char name[96];
+            snprintf(name, sizeof(name), "%s %s", c.name, what);
+            compare(name, [&](UINT x, UINT y) { return c.sampled(want[y * extent + x]); },
+                    0xffffffffu, c.tolerance);
+        };
+        const RECT first = {8, 4, 40, 28};
+        // An odd start and width: rows of one-byte texels are not 4-byte units.
+        const RECT second = {1, 33, 4, 64};
+
+        if (write(nullptr, D3DLOCK_DISCARD, 0)) {
+            draw();
+            check("whole lock, draw", texels);
+            // The draw, then a partial write, and only then the read of the
+            // draw's result: it must not show the new texels.
+            draw();
+            const std::vector<UINT> drawn = texels;
+            if (write(&first, 0, 1)) {
+                check("earlier draw after a partial lock", drawn);
+                draw();
+                check("partial lock, draw", texels);
+            }
+            D3DLOCKED_RECT lock = {};
+            if (CALL(texture->LockRect(0, &lock, nullptr, D3DLOCK_READONLY))) {
+                unsigned wrong = 0;
+                for (UINT y = 0; y < extent; ++y)
+                    for (UINT x = 0; x < extent; ++x) {
+                        UINT value = 0;
+                        memcpy(&value, static_cast<BYTE *>(lock.pBits) + y * lock.Pitch +
+                                           x * c.bytes, c.bytes);
+                        wrong += value != texels[y * extent + x];
+                    }
+                CALL(texture->UnlockRect(0));
+                printf("check %s read-only lock wrong=%u of %u\n", c.name, wrong,
+                       extent * extent);
+                if (wrong) ++failures;
+            }
+            draw();
+            check("draw after the read-only lock", texels);
+            if (write(&second, 0, 2)) {
+                draw();
+                check("odd rectangle, draw", texels);
+            }
+            if (write(nullptr, D3DLOCK_DISCARD, 3)) {
+                draw();
+                check("second whole discard lock, draw", texels);
+            }
+        }
+        CALL(device->SetTexture(0, nullptr));
+        texture->Release();
+    }
+}
+
+static bool narrow_only;
+
 static void run()
 {
+    if (narrow_only) {
+        dynamic_narrow();
+        return;
+    }
     IDirect3DTexture9 *system = nullptr;
     IDirect3DTexture9 *argb = make_texture(extent, D3DFMT_A8R8G8B8,
         [](UINT x, UINT y) { return texel(x, y, 0); }, &system);
@@ -917,7 +1050,15 @@ static void run()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0); /* keep what came before a crash */
-    const bool reference = argc == 2 && !strcmp(argv[1], "--warp-reference");
+    bool reference = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--warp-reference"))
+            reference = true;
+        else if (!strcmp(argv[i], "--dynamic-narrow"))
+            narrow_only = true;
+        else
+            return 2;
+    }
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
     if (!d3d) return 2;
     UINT ordinal = reference ? 0 : D3DADAPTER_DEFAULT;

@@ -193,8 +193,37 @@ and pitch of a rectangle, no video lock for a read-only lock, the shadow after
 `UpdateTexture` and a part `UpdateSurface`, the second level of a two-level
 chain, and destruction while locked. The test fails when copies leave the shadow
 alone, when an unlock widens the whole level, and when a read-only unlock writes.
-**Not run natively**: whether `d3d9.dll` creates and locks these textures this
-way, and whether a draw samples them correctly after a lock, needs a guest.
+The native run is below.
+
+### Native run of the narrow formats (card #166)
+
+`test_d3d9_textured_draw --dynamic-narrow`: for each of the seven formats a
+64x64 `D3DUSAGE_DYNAMIC` default-pool texture, drawn one texel to a pixel after
+each step, with all 4096 pixels compared (tolerance 1 for the three formats with
+5-bit channels, 0 otherwise). The steps are a whole discard lock; a rectangle
+(8,4)-(40,28) written after a draw and before that draw's result is read, which
+must still show the old texels; the same rectangle in the next draw; a read-only
+lock, which must return the application's texels; a rectangle with an odd start
+and width, (1,33)-(4,64); and a second whole discard lock. Signed trial
+2026.11.30.6401 (`main` at `88a56830`, `OSVGPU_INTERNAL_D3D9_HAL=1`,
+`OSVGPU_DDI_TRACE=1`, and two trace lines in `lock_resource` and
+`unlock_resource` that are not in the repository), slot c04, one cold boot after
+the install, the vGPU as only display.
+
+- All 49 checks passed, 0 wrong pixels, largest channel difference 0 in every
+  one. The whole `test_d3d9_textured_draw` passed on the same boot.
+- `d3d9.dll` creates each texture in video memory with the flags `Dynamic` and
+  `Texture` (`0x00010004`). Every `LockRect` reached the driver's `Lock` on the
+  shadow: `Discard` for the whole locks, `AreaValid` with the application's
+  rectangle for the partial ones, `ReadOnly` for the read lock. The unlock after
+  the read-only lock wrote nothing; the four others wrote.
+- No bugcheck, display reset or application error in the guest, and no host Xid.
+
+Not run: the levels of a mip chain, a lockable texture without
+`D3DUSAGE_DYNAMIC`, `UpdateSurface` into a part of a shadow before a lock, a
+failing `LockCb`, and `Dynamic` with `NotLockable`. The expected pixels were not
+checked against another implementation in this run; they use the conversions of
+the test's older narrow-format cases.
 
 ## Not done
 
