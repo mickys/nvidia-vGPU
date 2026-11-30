@@ -370,8 +370,12 @@ int main(void)
  assert(!osvgpu_sampler_header(&sampler,h));
  assert((h[0]&7)==3 && ((h[0]>>3)&7)==3 && ((h[0]>>6)&7)==2);
  assert(!h[4] && !h[5] && !h[6] && !h[7]);
- sampler.address_v=2;
- uint32_t before[8];memcpy(before,h,sizeof(h));sampler.address_u=5;
+ /* Mirror once (D3D 5) is selector 5, not 4, which is OpenGL's clamp. */
+ sampler.address_u=sampler.address_v=sampler.address_w=5;
+ assert(!osvgpu_sampler_header(&sampler,h));
+ assert((h[0]&7)==5 && ((h[0]>>3)&7)==5 && ((h[0]>>6)&7)==5);
+ sampler.address_v=2;sampler.address_w=3;
+ uint32_t before[8];memcpy(before,h,sizeof(h));sampler.address_u=6;
  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
  sampler.address_u=1;sampler.min_linear=2;
  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));

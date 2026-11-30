@@ -397,6 +397,13 @@ struct osvgpu_texture_sampler {
     uint32_t mip_filter, min_lod, max_lod; /* none 0, point 1, linear 2, anisotropic modes above */
     int32_t lod_bias;
 };
+/* The hardware's address selector for a D3D address mode: one less, except for
+ * mirror once. Selector 4 is OpenGL's clamp; 5 mirrors once, then clamps to the
+ * edge. */
+static inline uint32_t osvgpu_address_selector(uint32_t mode)
+{
+    return mode == 5u ? 5u : mode - 1u;
+}
 static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
                                       uint32_t output[8])
 {
@@ -424,12 +431,12 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
         memcpy(output, words, sizeof(words));
         return 0;
     }
-    /* Address modes follow D3D: wrap, mirror, clamp, border. Selector 3 reads
-     * the border colour in words 4-7, which stay zero (transparent black)
-     * because the packet carries no colour. */
+    /* Address modes follow D3D: wrap, mirror, clamp, border, mirror once.
+     * Selector 3 reads the border colour in words 4-7, which stay zero
+     * (transparent black) because the packet carries no colour. */
     if(!s || !output || s->min_linear>1 || s->mag_linear>1 ||
-       s->address_u<1 || s->address_u>4 || s->address_v<1 || s->address_v>4 ||
-       s->address_w<1 || s->address_w>4 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
+       s->address_u<1 || s->address_u>5 || s->address_v<1 || s->address_v>5 ||
+       s->address_w<1 || s->address_w>5 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
        (s->mip_filter>=OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
         (!s->min_linear || !s->mag_linear)) ||
        s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||
@@ -441,7 +448,9 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
     const uint32_t ratio = extended ? s->mip_filter - OSVGPU_SAMPLER_ANISO_BASE :
         aniso ? 7u : 0u;
     /* Enable conversion when the bound image descriptor requests it. */
-    words[0]=(s->address_u-1)|((s->address_v-1)<<3)|((s->address_w-1)<<6)|(1u<<13);
+    words[0]=osvgpu_address_selector(s->address_u)|
+        (osvgpu_address_selector(s->address_v)<<3)|
+        (osvgpu_address_selector(s->address_w)<<6)|(1u<<13);
     /* C997 uses separate selectors for the ratio and minification mode. */
     words[0] |= ratio << 20;
     words[1]=(s->mag_linear?2u:1u)|((ratio?3u:s->min_linear?2u:1u)<<4)|

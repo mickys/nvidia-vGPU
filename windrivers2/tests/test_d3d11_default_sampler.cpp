@@ -4,8 +4,11 @@
 // picture drawn with the slot empty is compared byte for byte with one drawn
 // with that state bound explicitly, and checked against the texels.
 //
-// Usage: test_d3d11_default_sampler [--warp | --dropped-draw]
-// --dropped-draw instead draws five times with MIRROR_ONCE addressing, which this
+// Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp]]
+// --mirror-once instead samples from -2 to 2 with point filtering and MIRROR_ONCE
+// addressing and checks every pixel: the coordinate is mirrored about zero once,
+// then clamped to the edge. It prints a hash to compare between adapters.
+// --dropped-draw instead draws five times with a coloured BORDER, which this
 // driver refuses: each draw must be dropped (the target keeps its clear colour)
 // and the device kept. The driver reports the drops at counts 1, 2 and 4: capture
 // its ETW provider {bf351d43-6f0d-405a-9355-fa1f390dd3c9} while this runs.
@@ -143,9 +146,11 @@ static void expect(bool condition, const char *what)
 
 int main(int argc, char **argv)
 {
-    const bool warp = argc == 2 && !std::strcmp(argv[1], "--warp");
+    const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
+    const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
+        (mirrored && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
-    if (argc != 1 && !warp && !dropped) return 2;
+    if (argc != 1 && !warp && !dropped && !(mirrored && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     IDXGIFactory *factory = nullptr;
@@ -219,12 +224,35 @@ int main(int argc, char **argv)
         sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_WRAP);
     ID3D11ShaderResourceView *colors = texture(TEXELS, 1, false);
 
-    if (dropped) {
+    if (mirrored) {
         ID3D11SamplerState *mirror_once =
-            sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_MIRROR_ONCE);
+            sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_MIRROR_ONCE);
+        const auto pixels = draw(canvas, vertices, colors, mirror_once, EXTENT, -2.0f, 2.0f);
+        // Pixel centres are 1/32 of a texel from every texel boundary or more.
+        auto expected = [](UINT pixel) {
+            float u = -2.0f + 4.0f * (pixel + 0.5f) / EXTENT;
+            if (u < 0) u = -u;
+            const UINT index = static_cast<UINT>(u * TEXELS);
+            return index >= TEXELS ? TEXELS - 1 : index;
+        };
+        UINT wrong = 0;
+        for (UINT y = 0; y < EXTENT; ++y)
+            for (UINT x = 0; x < EXTENT; ++x)
+                wrong += !close_to(pixels[y * EXTENT + x], texel(expected(x), expected(y)));
+        std::printf("mirror_once picture=%016llx wrong=%u of %u\n", hash(pixels), wrong,
+            EXTENT * EXTENT);
+        expect(wrong == 0, "every pixel mirrors once about zero, then clamps to the edge");
+        expect(device->GetDeviceRemovedReason() == S_OK, "the device is still present");
+        std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
+
+    if (dropped) {
+        ID3D11SamplerState *coloured_border =
+            sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_BORDER);
         bool cleared_only = true;
         for (UINT i = 0; i < 5; ++i)
-            for (UINT value : draw(canvas, vertices, colors, mirror_once, EXTENT, -0.5f, 1.5f))
+            for (UINT value : draw(canvas, vertices, colors, coloured_border, EXTENT, -0.5f, 1.5f))
                 cleared_only &= value == rgba(255, 0, 255);
         expect(cleared_only, "five refused draws leave the clear colour");
         expect(device->GetDeviceRemovedReason() == S_OK, "the device is still present");

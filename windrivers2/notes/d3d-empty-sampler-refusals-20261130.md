@@ -137,7 +137,12 @@ were not changed:
 
 - a shader resource slot the shader declares with nothing bound;
 - `BORDER` addressing with a colour other than transparent black (the draw packet
-  carries no colour);
-- `MIRROR_ONCE`.
+  carries no colour).
+
+**`MIRROR_ONCE` draws since card #68** (2026-11-30). The sampler header takes address mode 5 and writes hardware
+selector 5 (mirror once, clamp to edge); selector 4 is OpenGL's clamp. `test_d3d11_default_sampler --mirror-once`
+samples from -2 to 2 with point filtering: on trial 2026.11.29.5318 (`c86d5e09` + this change, c03, one run) the vGPU
+picture matched the formula in all 4096 pixels and had the same hash as WARP. The Direct3D 10 runtime path, linear
+filtering and the SPIR-V sampler path were not run with it. `--dropped-draw` now uses a coloured `BORDER`.
 
 Other applications, games and browsers were not traced.

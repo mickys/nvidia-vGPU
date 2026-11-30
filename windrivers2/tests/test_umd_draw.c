@@ -4999,6 +4999,10 @@ int main(int argc, char **argv)
     }
     D3D10_DDI_SAMPLER_DESC mirror_once=d2d_border;
     mirror_once.AddressU=D3D10_DDI_TEXTURE_ADDRESS_MIRRORONCE;
+    assert(osvgpu_sampler_packet(&mirror_once,&sampler_packet));
+    assert(sampler_packet.address_u==5 && sampler_packet.address_v==4 &&
+        sampler_packet.address_w==3);
+    mirror_once.BorderColor[0]=1.0f; /* still a coloured border on V */
     assert(!osvgpu_sampler_packet(&mirror_once,&sampler_packet));
     {
         osvgpu_umd_sampler created;
