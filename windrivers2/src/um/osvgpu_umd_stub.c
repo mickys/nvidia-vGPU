@@ -2404,7 +2404,7 @@ static DXGI_FORMAT osvgpu_depth_storage_format(DXGI_FORMAT format)
     return format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_D32_FLOAT : format;
 }
 
-static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
+static SIZE_T osvgpu_resource_admission(
     D3D10DDI_HDEVICE device_handle,
     CONST D3D10DDIARG_CREATERESOURCE *args)
 {
@@ -2776,6 +2776,29 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                      sizeof("ResourceCalc accepted\r\n") - 1);
 #endif
     return sizeof(osvgpu_umd_resource);
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
+    D3D10DDI_HDEVICE device_handle,
+    CONST D3D10DDIARG_CREATERESOURCE *args)
+{
+    const SIZE_T size = osvgpu_resource_admission(device_handle, args);
+#if OSVGPU_DDI_TRACE
+    /* dimension, format, width, height, mip levels, array size, samples,
+     * usage, bind, map, misc, primary flags (or ffffffff), initial data,
+     * accepted. Asked again by CreateResource when accepted. */
+    if (args) {
+        const D3D10DDI_MIPINFO *mip = args->pMipInfoList;
+        const UINT words[] = {args->ResourceDimension, args->Format,
+            mip ? mip->TexelWidth : 0, mip ? mip->TexelHeight : 0,
+            args->MipLevels, args->ArraySize, args->SampleDesc.Count,
+            args->Usage, args->BindFlags, args->MapFlags, args->MiscFlags,
+            args->pPrimaryDesc ? args->pPrimaryDesc->Flags : 0xffffffffu,
+            args->pInitialDataUP != NULL, size != (SIZE_T)-1};
+        osvgpu_trace_words("ResAsk", words, ARRAYSIZE(words));
+    }
+#endif
+    return size;
 }
 
 static int osvgpu_upload_tiled_bc(const struct osvgpu_mip_layout *layout, UINT block_bytes,
@@ -3203,6 +3226,14 @@ static void APIENTRY osvgpu_create_resource(D3D10DDI_HDEVICE device_handle,
     }
     HRESULT status = osvgpu_prepare_or_create_resource(device, args,
         resource_handle.pDrvPrivate, runtime_resource, FALSE);
+#if OSVGPU_DDI_TRACE
+    if (FAILED(status) && args->pMipInfoList) {
+        /* format, width, height, status */
+        const UINT words[] = {args->Format, args->pMipInfoList[0].TexelWidth,
+            args->pMipInfoList[0].TexelHeight, (UINT)status};
+        osvgpu_trace_words("ResFailed", words, ARRAYSIZE(words));
+    }
+#endif
     if (FAILED(status))
         osvgpu_report_resource_error(device, status);
 }
@@ -3457,6 +3488,12 @@ static void APIENTRY osvgpu_open_resource(
     resource->allocated = TRUE;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("OpenResource allocation", (HRESULT)resource->allocation);
+    {
+        /* typed format, storage format, width, height, pitch */
+        const UINT words[] = {resource->format, desc.format, desc.width,
+            desc.height, desc.pitch};
+        osvgpu_trace_words("Opened", words, ARRAYSIZE(words));
+    }
 #endif
     return;
 invalid:
@@ -3544,7 +3581,7 @@ static void APIENTRY osvgpu_destroy_resource(
     memset(resource, 0, sizeof(*resource));
 }
 
-static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
+static SIZE_T osvgpu_rtv_admission(
     D3D10DDI_HDEVICE device_handle,
     CONST D3D10DDIARG_CREATERENDERTARGETVIEW *args)
 {
@@ -3572,6 +3609,24 @@ static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
         args->Tex2D.ArraySize != 1 || !osvgpu_color_view_compatible(resource, args->Format, TRUE))
         return OSVGPU_REFUSED_SIZE;
     return sizeof(osvgpu_umd_rtv);
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
+    D3D10DDI_HDEVICE device_handle,
+    CONST D3D10DDIARG_CREATERENDERTARGETVIEW *args)
+{
+    const SIZE_T size = osvgpu_rtv_admission(device_handle, args);
+#if OSVGPU_DDI_TRACE
+    /* resource format, view format, dimension, mip, accepted */
+    if (args) {
+        const osvgpu_umd_resource *resource =
+            osvgpu_resource_from_handle(args->hDrvResource);
+        const UINT words[] = {resource ? resource->format : 0, args->Format,
+            args->ResourceDimension, args->Tex2D.MipSlice, size != (SIZE_T)-1};
+        osvgpu_trace_words("RtvAsk", words, ARRAYSIZE(words));
+    }
+#endif
+    return size;
 }
 
 static void APIENTRY osvgpu_create_rtv(

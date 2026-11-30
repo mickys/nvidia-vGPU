@@ -1069,6 +1069,7 @@ static void test_index_binding(void)
 #include "test_umd_copy.inc"
 #include "test_umd_mip.inc"
 #include "test_umd_blend.inc"
+#include "test_umd_dwm_resources.inc"
 #include "test_umd_hazard.inc"
 #include "test_umd_uav_clear.inc"
 static HRESULT APIENTRY capture_window_clear(HANDLE handle, D3DDDICB_RENDER *render)
@@ -4600,6 +4601,7 @@ int main(int argc, char **argv)
     test_mip_copies();
     test_umd_blend();
     test_umd_a8();
+    test_umd_seen_resources();
     test_umd_hazards();
     test_texture_updates();
     test_rotate_present_resources();

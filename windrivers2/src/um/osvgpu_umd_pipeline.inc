@@ -378,6 +378,15 @@ static SIZE_T APIENTRY osvgpu_calc_srv(D3D10DDI_HDEVICE h,
 {
     SIZE_T size=osvgpu_calc_srv_impl(h,a,FALSE);
 #if OSVGPU_DDI_TRACE
+    /* resource format, view format, dimension, first mip, mip count (2D
+     * only), accepted */
+    if(a){
+        const osvgpu_umd_resource *seen=osvgpu_resource_from_handle(a->hDrvResource);
+        const BOOL flat=a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D;
+        const UINT words[]={seen?seen->format:0,a->Format,a->ResourceDimension,
+            flat?a->Tex2D.MostDetailedMip:0,flat?a->Tex2D.MipLevels:0,size!=(SIZE_T)-1};
+        osvgpu_trace_words("SrvAsk",words,ARRAYSIZE(words));
+    }
     if(size==(SIZE_T)-1 && a){
         osvgpu_trace_status("Rejected SRV dimension",a->ResourceDimension);
         osvgpu_trace_status("Rejected SRV format",a->Format);
