@@ -32,6 +32,11 @@
 /* Require only PS Texture2D.Sample t0/s0 and Texture2DArray.SampleGrad t5/s5.
  * Use the array entry point. Success attests to the pairs before codegen. */
 #define OSVGPU_COMPILE_SCENE_PAIRS 64u
+/* No device can bind a multisampled resource as a shader resource, so every
+ * Texture2DMS slot is empty (card #188). Its loads and its size and
+ * sample-count queries read zero, as Direct3D defines for an empty slot, and
+ * it claims no slot in srv_mask. Without this flag such a shader is refused. */
+#define OSVGPU_COMPILE_NULL_MULTISAMPLE 128u
 #define OSVGPU_COMPILE_INVALID (-1)
 #define OSVGPU_COMPILE_UNSUPPORTED (-2)
 #define OSVGPU_COMPILE_FAILED (-3)

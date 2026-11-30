@@ -264,6 +264,12 @@ static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
     request.stage = shader->stage; request.sm = 89;
     request.flags = OSVGPU_COMPILE_BOUND_CBUFS | OSVGPU_COMPILE_BOUND_TEXTURES |
         OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID | OSVGPU_COMPILE_BUFFER_LOADS;
+    /* No device can bind a multisampled resource as a shader resource, so
+     * every Texture2DMS slot is empty (card #188): the 4x colour path admits
+     * exactly RENDER_TARGET, or RENDER_TARGET|PRESENT for the discard primary,
+     * and the 4x D24S8 path takes DEPTH_STENCIL only. Whoever adds a
+     * multisampled shader resource must revisit this flag. */
+    request.flags |= OSVGPU_COMPILE_NULL_MULTISAMPLE;
     request.code = shader->code; request.dwords = shader->dwords;
     request.input_count = shader->signatures.NumInputSignatureEntries;
     request.output_count = shader->signatures.NumOutputSignatureEntries;

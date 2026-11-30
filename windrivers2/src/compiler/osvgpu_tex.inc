@@ -7,6 +7,7 @@ struct osvgpu_texture_usage {
     struct osvgpu_spirv_sampled_resources *sampled;
     unsigned image_count, sampler_count;
     bool invalid, allow_buffers, allow_array_sample, allow_cube_sample, require_scene_pairs;
+    bool null_multisample; /* OSVGPU_COMPILE_NULL_MULTISAMPLE */
 };
 
 static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex,
@@ -118,6 +119,17 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     struct osvgpu_texture_usage *usage=data;
     if(instr->type!=nir_instr_type_tex)return false;
     nir_tex_instr *tex=nir_instr_as_tex(instr);
+    /* A multisampled slot that is always empty: zero, and no slot. */
+    if (usage->null_multisample && !usage->sampled &&
+        tex->sampler_dim == GLSL_SAMPLER_DIM_MS &&
+        (tex->op == nir_texop_txf_ms || tex->op == nir_texop_txs ||
+         tex->op == nir_texop_texture_samples)) {
+        b->cursor = nir_before_instr(instr);
+        nir_def_rewrite_uses(&tex->def,
+            nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
+        nir_instr_remove(instr);
+        return true;
+    }
     bool input_attachment = false;
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
     input_attachment = usage->sampled && tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS &&
@@ -294,6 +306,7 @@ static bool osvgpu_lower_textures(nir_shader *nir, struct osvgpu_texture_usage *
     usage->allow_array_sample=(flags&OSVGPU_COMPILE_ARRAY_SAMPLE)!=0;
     usage->allow_cube_sample = (flags & OSVGPU_COMPILE_CUBE_SAMPLE) != 0;
     usage->require_scene_pairs = (flags & OSVGPU_COMPILE_SCENE_PAIRS) != 0;
+    usage->null_multisample = (flags & OSVGPU_COMPILE_NULL_MULTISAMPLE) != 0;
     nir_shader_instructions_pass(nir,osvgpu_lower_texture,nir_metadata_control_flow,usage);
     return !usage->invalid && (!usage->require_scene_pairs ||
         (usage->resources[0] == 0x21u && usage->arrays[0] == 0x20u));

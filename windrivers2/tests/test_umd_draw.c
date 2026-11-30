@@ -366,7 +366,7 @@ static unsigned cb_program_freed;
 static int compile_requiring_cb(const struct osvgpu_compile_request *request,
     struct osvgpu_compiled_program *out,char *error,uint32_t error_bytes)
 {
-    (void)error;(void)error_bytes;assert(request->flags==(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS));
+    (void)error;(void)error_bytes;assert(request->flags==(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_NULL_MULTISAMPLE));
     out->size=sizeof(*out);out->abi=OSVGPU_COMPILER_ABI;out->sm=89;
     out->stage=request->stage;out->gprs=24;out->code_bytes=16;
     out->cb_mask=1u<<14;out->code=calloc(1,16);assert(out->code);return 0;
@@ -6055,14 +6055,20 @@ int main(int argc, char **argv)
     osvgpu_set_depth_state(h,dh,0);
     assert(device.depth_state==NULL && FAILED(device.last_error));
     assert(osvgpu_calc_private_blend_state_size(h,NULL)==(SIZE_T)-1);
-    /* Default UMD must reject/free a compiler result needing unbound CBs. */
+    /* Default UMD must reject/free a compiler result needing unbound CBs. The
+     * null-multisample flag is set on every device (card #188): the compile
+     * runs with the 4x qualification off and on, and the mock asserts the
+     * flag's exact set both ways. */
     osvgpu_umd_shader *requiring=calloc(1,sizeof(*requiring)+12);assert(requiring);
     requiring->device=&device;requiring->stage=1;requiring->dwords=3;
-    device.compiler_attempted=TRUE;device.compiler_status=S_OK;
     device.compile_native=compile_requiring_cb;device.free_native=release_cb_program;
-    osvgpu_compile_owned_shader(requiring);
-    assert(requiring->native_status==DXGI_ERROR_UNSUPPORTED && !requiring->program.code);
-    assert(!requiring->program_resource.allocated && cb_program_freed==1);free(requiring);
+    for(UINT q=0;q<2;q++){
+        device.compiler_attempted=TRUE;device.compiler_status=S_OK;device.qualify_rgba8_4x=q;
+        osvgpu_compile_owned_shader(requiring);
+        assert(requiring->native_status==DXGI_ERROR_UNSUPPORTED && !requiring->program.code);
+        assert(!requiring->program_resource.allocated && cb_program_freed==q+1);
+    }
+    free(requiring);device.qualify_rgba8_4x=FALSE;
     /* Unknown allocation ownership is cached, never retried or freed early. */
     osvgpu_umd_device failed_device={0};D3DDDI_DEVICECALLBACKS failed_callbacks={0};
     failed_callbacks.pfnAllocateCb=fail_zero_allocation;failed_callbacks.pfnDeallocateCb=free_zero;

@@ -1,0 +1,206 @@
+/* SPDX-License-Identifier: MIT */
+/* Shaders that declare a multisampled texture (card #188): devices can create
+ * multisampled resources, but none can bind one as a shader resource, so every
+ * Texture2DMS slot is empty. OSVGPU_COMPILE_NULL_MULTISAMPLE through a
+ * compiler DLL built from the tree. The shaders are compiled by d3dcompiler_47
+ * and handed to the compiler as the D3D10 DDI hands them over: the token
+ * stream and the signatures.
+ *
+ *   make compiler-null-multisample-test, then
+ *   test_compiler_null_multisample.exe <osvgpu-shader-compiler.dll>
+ *
+ * Checked: without the flag each multisampled shader is refused as
+ * unsupported; with it, it compiles, claims no multisampled slot, and a shader
+ * whose result comes only from such a slot gives the same SM89 bytes as one that
+ * returns zero. A shader without a multisampled texture gives the same bytes
+ * with and without the flag. The SM89 code is not run. */
+#include <stdbool.h>
+#include <windows.h>
+#include <d3dcompiler.h>
+#include <d3d11shader.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "osvgpu/compiler.h"
+#include "osvgpu/shader.h"
+
+#define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+
+static osvgpu_compiler_compile_fn compile;
+static osvgpu_compiler_free_fn release;
+
+struct result {
+    int status;
+    struct osvgpu_compiled_program program;
+    unsigned char code[4096];
+};
+
+static struct result run(const char *name, const char *source, const char *profile,
+                         uint32_t extra_flags)
+{
+    ID3DBlob *blob = NULL, *messages = NULL;
+    const HRESULT hr = D3DCompile(source, strlen(source), name, NULL, NULL, "main",
+        profile, 0, 0, &blob, &messages);
+    if (FAILED(hr)) {
+        printf("%s: D3DCompile 0x%08lx %s\n", name, (unsigned long)hr,
+            messages ? (const char *)messages->lpVtbl->GetBufferPointer(messages) : "");
+        exit(2);
+    }
+    const unsigned char *bytes = blob->lpVtbl->GetBufferPointer(blob);
+    const uint32_t *header = (const uint32_t *)bytes;
+    const uint32_t *tokens = NULL;
+    uint32_t dwords = 0;
+    CHECK(!memcmp(bytes, "DXBC", 4));
+    for (uint32_t i = 0; i < header[7]; ++i) {
+        const unsigned char *chunk = bytes + header[8 + i];
+        if (!memcmp(chunk, "SHDR", 4) || !memcmp(chunk, "SHEX", 4)) {
+            tokens = (const uint32_t *)(chunk + 8);
+            dwords = ((const uint32_t *)chunk)[1] / 4u;
+        }
+    }
+    CHECK(tokens != NULL);
+
+    ID3D11ShaderReflection *reflection = NULL;
+    CHECK(SUCCEEDED(D3DReflect(bytes, blob->lpVtbl->GetBufferSize(blob),
+        &IID_ID3D11ShaderReflection, (void **)&reflection)));
+    D3D11_SHADER_DESC desc;
+    CHECK(SUCCEEDED(reflection->lpVtbl->GetDesc(reflection, &desc)));
+    struct osvgpu_compiler_signature inputs[16], outputs[16];
+    CHECK(desc.InputParameters <= 16 && desc.OutputParameters <= 16);
+    for (UINT i = 0; i < desc.InputParameters; ++i) {
+        D3D11_SIGNATURE_PARAMETER_DESC p;
+        CHECK(SUCCEEDED(reflection->lpVtbl->GetInputParameterDesc(reflection, i, &p)));
+        inputs[i] = (struct osvgpu_compiler_signature){p.SystemValueType, p.Register, p.Mask};
+    }
+    for (UINT i = 0; i < desc.OutputParameters; ++i) {
+        D3D11_SIGNATURE_PARAMETER_DESC p;
+        CHECK(SUCCEEDED(reflection->lpVtbl->GetOutputParameterDesc(reflection, i, &p)));
+        /* The DDI gives SV_Target no system value. */
+        outputs[i] = (struct osvgpu_compiler_signature){
+            p.SystemValueType == D3D_NAME_TARGET ? 0 : p.SystemValueType, p.Register, p.Mask};
+    }
+    reflection->lpVtbl->Release(reflection);
+
+    struct osvgpu_compile_request request = {
+        .size = sizeof(request), .abi = OSVGPU_COMPILER_ABI,
+        .stage = OSVGPU_SHADER_PIXEL, .sm = 89, .dwords = dwords,
+        .flags = OSVGPU_COMPILE_BOUND_CBUFS | OSVGPU_COMPILE_BOUND_TEXTURES |
+            OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID | OSVGPU_COMPILE_BUFFER_LOADS | extra_flags,
+        .code = tokens, .inputs = inputs, .outputs = outputs,
+        .input_count = desc.InputParameters, .output_count = desc.OutputParameters,
+    };
+    struct result r = {0};
+    r.program.size = sizeof(r.program);
+    r.program.abi = OSVGPU_COMPILER_ABI;
+    char error[512] = {0};
+    r.status = compile(&request, &r.program, error, sizeof(error));
+    printf("%s %s flags=0x%x status=%d code=%u srv=%08x samplers=%08x %s\n", name, profile,
+        request.flags, r.status, r.status ? 0 : r.program.code_bytes,
+        r.status ? 0 : r.program.srv_mask[0], r.status ? 0 : r.program.sampler_mask, error);
+    if (!r.status) {
+        CHECK(r.program.code_bytes && r.program.code_bytes <= sizeof(r.code));
+        memcpy(r.code, r.program.code, r.program.code_bytes);
+        /* The free entry clears the structure it is given. */
+        const struct osvgpu_compiled_program kept = r.program;
+        release(&r.program);
+        r.program = kept;
+        r.program.code = NULL;
+    }
+    blob->lpVtbl->Release(blob);
+    return r;
+}
+
+static bool same_code(const struct result *a, const struct result *b)
+{
+    return !a->status && !b->status && a->program.code_bytes &&
+        a->program.code_bytes == b->program.code_bytes &&
+        !memcmp(a->code, b->code, a->program.code_bytes) &&
+        a->program.gprs == b->program.gprs &&
+        !memcmp(a->program.sph, b->program.sph, sizeof(a->program.sph));
+}
+
+static const char zero_shader[] =
+    "float4 main(float4 p : SV_Position) : SV_Target { return float4(0, 0, 0, 0); }";
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 2);
+    HMODULE dll = LoadLibraryA(argv[1]);
+    CHECK(dll != NULL);
+    compile = (osvgpu_compiler_compile_fn)(void *)GetProcAddress(dll, "osvgpu_compiler_compile");
+    release = (osvgpu_compiler_free_fn)(void *)GetProcAddress(dll, "osvgpu_compiler_free");
+    CHECK(compile && release);
+
+    /* The two cases of the card, then the other shapes. Each returns only what
+     * the empty slot gives. */
+    const struct { const char *name, *profile, *source; } empty_only[] = {
+        {"load-4.0", "ps_4_0",
+         "Texture2DMS<float4, 4> t : register(t0);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target { return t.Load(int2(p.xy), 0); }"},
+        {"load-4.1", "ps_4_1",
+         "Texture2DMS<float4, 4> t : register(t0);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target { return t.Load(int2(p.xy), 3); }"},
+        {"load-array", "ps_4_1",
+         "Texture2DMSArray<float4, 4> t : register(t2);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target { return t.Load(int3(p.xy, 1), 2); }"},
+        {"load-uint", "ps_4_0",
+         "Texture2DMS<uint4, 4> t : register(t5);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target { return float4(t.Load(int2(p.xy), 1)); }"},
+        /* No declared sample count: FXC asks with sampleinfo. */
+        {"dimensions", "ps_4_1",
+         "Texture2DMS<float4> t : register(t0);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  uint w, h, s; t.GetDimensions(w, h, s); return float4(w, h, s, 0); }"},
+    };
+    const struct result zero40 = run("zero", zero_shader, "ps_4_0",
+        OSVGPU_COMPILE_NULL_MULTISAMPLE);
+    const struct result zero41 = run("zero", zero_shader, "ps_4_1",
+        OSVGPU_COMPILE_NULL_MULTISAMPLE);
+    CHECK(!zero40.status && !zero41.status);
+    for (unsigned i = 0; i < sizeof(empty_only) / sizeof(empty_only[0]); ++i) {
+        const struct result without = run(empty_only[i].name, empty_only[i].source,
+            empty_only[i].profile, 0);
+        CHECK(without.status == OSVGPU_COMPILE_UNSUPPORTED);
+        const struct result with = run(empty_only[i].name, empty_only[i].source,
+            empty_only[i].profile, OSVGPU_COMPILE_NULL_MULTISAMPLE);
+        CHECK(!with.status && !with.program.srv_mask[0] && !with.program.srv_mask[1] &&
+              !with.program.sampler_mask);
+        CHECK(same_code(&with, strcmp(empty_only[i].profile, "ps_4_0") ? &zero41 : &zero40));
+    }
+
+    /* With a declared count, FXC writes the count into the bytecode itself
+     * ("mov o0.zw, l(0,0,4.000000,0)"), so only the size is read from the slot. */
+    static const char declared[] =
+        "Texture2DMS<float4, 4> t : register(t0);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  uint w, h, s; t.GetDimensions(w, h, s); return float4(w, h, s, 0); }";
+    const struct result four = run("four",
+        "float4 main(float4 p : SV_Position) : SV_Target { return float4(0, 0, 4, 0); }",
+        "ps_4_1", OSVGPU_COMPILE_NULL_MULTISAMPLE);
+    CHECK(run("dimensions-declared", declared, "ps_4_1", 0).status ==
+          OSVGPU_COMPILE_UNSUPPORTED);
+    const struct result sized = run("dimensions-declared", declared, "ps_4_1",
+        OSVGPU_COMPILE_NULL_MULTISAMPLE);
+    CHECK(!sized.status && !sized.program.srv_mask[0] && same_code(&sized, &four));
+    CHECK(!same_code(&four, &zero41)); /* the comparison can tell them apart */
+
+    /* A sampled single-sample texture beside the empty slot keeps its slot. */
+    static const char mixed[] =
+        "Texture2DMS<float4, 4> m : register(t0);\n"
+        "Texture2D a : register(t1); SamplerState s : register(s0);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  return a.Sample(s, p.xy / 64) + m.Load(int2(p.xy), 0); }";
+    CHECK(run("mixed", mixed, "ps_4_0", 0).status == OSVGPU_COMPILE_UNSUPPORTED);
+    const struct result both = run("mixed", mixed, "ps_4_0", OSVGPU_COMPILE_NULL_MULTISAMPLE);
+    CHECK(!both.status && both.program.srv_mask[0] == 2u && both.program.sampler_mask == 1u);
+
+    /* No multisampled texture: the flag changes nothing. */
+    static const char plain[] =
+        "Texture2D a : register(t1); SamplerState s : register(s0);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target { return a.Sample(s, p.xy / 64); }";
+    const struct result before = run("plain", plain, "ps_4_0", 0);
+    const struct result after = run("plain", plain, "ps_4_0", OSVGPU_COMPILE_NULL_MULTISAMPLE);
+    CHECK(!before.status && before.program.srv_mask[0] == 2u && same_code(&before, &after));
+    puts("COMPILER_NULL_MULTISAMPLE=PASS");
+    return 0;
+}
