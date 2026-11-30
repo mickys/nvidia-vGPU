@@ -203,11 +203,13 @@ static HRESULT APIENTRY free_zero_texture(HANDLE handle,CONST D3DDDICB_DEALLOCAT
     return S_OK;
 }
 
-/* An empty slot the shader declares as Texture2D reads a 1x1 texture of zeros;
- * any other declaration, or none, still refuses the draw. */
+/* An empty slot the shader declares as Texture2D reads a 1x1 texture of zeros,
+ * one declared as a typed buffer a one-element view of the zero buffer; any other
+ * declaration, or none, still refuses the draw. */
 static void test_empty_texture_slot(void)
 {
-    enum { DCL_GLOBAL_FLAGS = 0x6a, DCL_RESOURCE = 0x58, TEXTURE2D = 3, CUBE = 6 };
+    enum { DCL_GLOBAL_FLAGS = 0x6a, DCL_RESOURCE = 0x58, BUFFER = 1, TEXTURE2D = 3,
+        CUBE = 6 };
     D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = allocate_zero_texture,
         .pfnDeallocateCb = free_zero_texture, .pfnMakeResidentCb = resident_zero_texture};
     static osvgpu_umd_device device;
@@ -242,11 +244,25 @@ static void test_empty_texture_slot(void)
             resources[1]->allocation == 106);
         assert(textures.views[1][3].first == 0 && textures.views[1][3].count == 1);
     }
+    /* A buffer declaration stands in only when the compiler also treats the slot
+     * as a typed buffer. */
+    ps->code[3] = DCL_RESOURCE | (BUFFER << 11) | (4u << 24);
+    assert(GATHER() == DXGI_ERROR_UNSUPPORTED && !device.zero_cbuf);
+    ps->program.buffer_mask[0] = 8;
+    osvgpu_umd_resource zero_buffer = {.device = &device, .allocated = TRUE, .allocation = 107,
+        .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .width = 65536,
+            .allocation_bytes = 65536}};
+    device.zero_cbuf = &zero_buffer;
+    assert(GATHER() == S_OK && references == 2 && resources[1] == &zero_buffer);
+    assert(textures.allocations[1][3] == 1 &&
+        textures.views[1][3].format == DXGI_FORMAT_R32G32B32A32_FLOAT &&
+        textures.views[1][3].first == 0 && textures.views[1][3].count == 1);
+    device.zero_cbuf = NULL;
 #undef GATHER
     osvgpu_release_internal_buffer(device.zero_texture);
     HeapFree(GetProcessHeap(), 0, device.zero_texture);
     free(ps);
-    puts("UMD empty Texture2D slot reads a zero texture; other declarations are refused");
+    puts("UMD empty Texture2D and typed buffer slots read zeros; other declarations are refused");
 }
 
 /* RenderCb refuses with the scripted statuses in turn; MakeResidentCb records
@@ -5142,13 +5158,26 @@ int main(int argc, char **argv)
     assert(sampler_packet.address_u==4 && sampler_packet.address_v==4 &&
         sampler_packet.address_w==3 && sampler_packet.min_linear==1 &&
         sampler_packet.mag_linear==1 && sampler_packet.mip_filter==1);
-    /* The draw packet has no border colour, so only transparent black fits. */
-    for(UINT component=0;component<4;++component){
+    /* The draw packet has no border colour: besides transparent black, only
+     * opaque black and opaque white have an address mode of their own. */
+    for(UINT bits=1;bits<16;++bits){
         D3D10_DDI_SAMPLER_DESC coloured=d2d_border;
-        coloured.BorderColor[component]=1.0f;
-        assert(!osvgpu_sampler_packet(&coloured,&sampler_packet));
+        for(UINT component=0;component<4;++component)
+            coloured.BorderColor[component]=(bits>>component)&1u?1.0f:0.0f;
+        const UINT mode=bits==8?6:bits==15?7:0;
+        assert(!!osvgpu_sampler_packet(&coloured,&sampler_packet)==!!mode);
+        if(mode)
+            assert(sampler_packet.address_u==mode && sampler_packet.address_v==mode &&
+                sampler_packet.address_w==3);
         coloured.AddressU=coloured.AddressV=D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
         assert(osvgpu_sampler_packet(&coloured,&sampler_packet)); /* colour unused */
+        assert(sampler_packet.address_u==3 && sampler_packet.address_v==3);
+    }
+    {
+        D3D10_DDI_SAMPLER_DESC grey=d2d_border;
+        grey.BorderColor[0]=grey.BorderColor[1]=grey.BorderColor[2]=0.5f;
+        grey.BorderColor[3]=1.0f;
+        assert(!osvgpu_sampler_packet(&grey,&sampler_packet));
     }
     D3D10_DDI_SAMPLER_DESC mirror_once=d2d_border;
     mirror_once.AddressU=D3D10_DDI_TEXTURE_ADDRESS_MIRRORONCE;

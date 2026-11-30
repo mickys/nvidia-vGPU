@@ -364,8 +364,8 @@ int main(void)
  sampler.min_linear=1;sampler.mag_linear=1;
  assert(!osvgpu_sampler_header(&sampler,h));
  assert((h[1]&7)==2 && ((h[1]>>4)&3)==2);
- /* Border addressing is selector 3 with the border colour words 4-7 zeroed
-  * (transparent black): the packet carries no colour. */
+ /* Border addressing is selector 3 with the border colour in words 4-7: zero
+  * (transparent black) for mode 4. */
  memset(h,0xa5,sizeof(h));sampler.address_u=4;sampler.address_v=4;
  assert(!osvgpu_sampler_header(&sampler,h));
  assert((h[0]&7)==3 && ((h[0]>>3)&7)==3 && ((h[0]>>6)&7)==2);
@@ -375,8 +375,27 @@ int main(void)
  assert(!osvgpu_sampler_header(&sampler,h));
  assert((h[0]&7)==5 && ((h[0]>>3)&7)==5 && ((h[0]>>6)&7)==5);
  sampler.address_v=2;sampler.address_w=3;
- uint32_t before[8];memcpy(before,h,sizeof(h));sampler.address_u=6;
+ /* Modes 6 and 7 are the same selector with opaque black and opaque white. */
+ for(unsigned mode=6;mode<=7;++mode){
+  const uint32_t rgb=mode==7?UINT32_C(0x3f800000):0;
+  memset(h,0xa5,sizeof(h));sampler.address_u=sampler.address_w=mode;sampler.address_v=3;
+  assert(!osvgpu_sampler_header(&sampler,h));
+  assert((h[0]&7)==3 && ((h[0]>>3)&7)==2 && ((h[0]>>6)&7)==3);
+  assert(h[4]==rgb && h[5]==rgb && h[6]==rgb && h[7]==UINT32_C(0x3f800000));
+  /* The sRGB copy of the colour. */
+  assert((h[2]>>24)==(mode==7?0xffu:0u));
+  assert(h[3]==(mode==7?UINT32_C(0x0ffff000):0u));
+ }
+ sampler.address_u=sampler.address_v=2;sampler.address_w=3;
+ uint32_t before[8];memcpy(before,h,sizeof(h));sampler.address_u=8;
  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
+ /* One border colour per sampler: its border axes must agree. */
+ static const uint32_t mixed[][3]={{4,6,3},{6,7,3},{7,1,4}};
+ for(unsigned i=0;i<3;++i){
+  sampler.address_u=mixed[i][0];sampler.address_v=mixed[i][1];sampler.address_w=mixed[i][2];
+  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
+ }
+ sampler.address_v=2;sampler.address_w=3;
  sampler.address_u=1;sampler.min_linear=2;
  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
  sampler=(struct osvgpu_texture_sampler){1,0,3,3,3,2,384,2432,-320};

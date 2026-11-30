@@ -397,12 +397,24 @@ struct osvgpu_texture_sampler {
     uint32_t mip_filter, min_lod, max_lod; /* none 0, point 1, linear 2, anisotropic modes above */
     int32_t lod_bias;
 };
-/* The hardware's address selector for a D3D address mode: one less, except for
- * mirror once. Selector 4 is OpenGL's clamp; 5 mirrors once, then clamps to the
- * edge. */
+/* Sampler packet address modes are D3D's: wrap 1, mirror 2, clamp 3, border 4,
+ * mirror once 5. The packet carries no border colour, so BORDER with opaque
+ * black or opaque white has a mode of its own. */
+#define OSVGPU_ADDRESS_BORDER 4u
+#define OSVGPU_ADDRESS_BORDER_OPAQUE_BLACK 6u
+#define OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE 7u
+static inline int osvgpu_address_is_border(uint32_t mode)
+{
+    return mode == OSVGPU_ADDRESS_BORDER ||
+        mode == OSVGPU_ADDRESS_BORDER_OPAQUE_BLACK ||
+        mode == OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE;
+}
+/* The hardware's address selector for a packet address mode: one less, except
+ * for mirror once and the border colours. Selector 3 reads the border colour;
+ * 4 is OpenGL's clamp; 5 mirrors once, then clamps to the edge. */
 static inline uint32_t osvgpu_address_selector(uint32_t mode)
 {
-    return mode == 5u ? 5u : mode - 1u;
+    return osvgpu_address_is_border(mode) ? 3u : mode == 5u ? 5u : mode - 1u;
 }
 static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
                                       uint32_t output[8])
@@ -431,12 +443,9 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
         memcpy(output, words, sizeof(words));
         return 0;
     }
-    /* Address modes follow D3D: wrap, mirror, clamp, border, mirror once.
-     * Selector 3 reads the border colour in words 4-7, which stay zero
-     * (transparent black) because the packet carries no colour. */
     if(!s || !output || s->min_linear>1 || s->mag_linear>1 ||
-       s->address_u<1 || s->address_u>5 || s->address_v<1 || s->address_v>5 ||
-       s->address_w<1 || s->address_w>5 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
+       s->address_u<1 || s->address_u>7 || s->address_v<1 || s->address_v>7 ||
+       s->address_w<1 || s->address_w>7 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
        (s->mip_filter>=OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
         (!s->min_linear || !s->mag_linear)) ||
        s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||
@@ -456,6 +465,26 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
     words[1]=(s->mag_linear?2u:1u)|((ratio?3u:s->min_linear?2u:1u)<<4)|
         ((aniso ? 3u : s->mip_filter+1u)<<6)|(((uint32_t)s->lod_bias&0x1fffu)<<12);
     words[2]=s->min_lod|(s->max_lod<<12);
+    /* One sampler has one border colour: its border axes must agree. Words 4-7
+     * are the colour as floats. An sRGB texture reads the 8-bit sRGB copy in
+     * word 2 bits 24-31 and word 3 bits 12-27 instead. Both stay zero for
+     * transparent black. */
+    const uint32_t address[3]={s->address_u,s->address_v,s->address_w};
+    uint32_t border=0;
+    for(unsigned i=0;i<3;++i){
+        if(!osvgpu_address_is_border(address[i]))continue;
+        if(border && border!=address[i])return -1;
+        border=address[i];
+    }
+    if(border==OSVGPU_ADDRESS_BORDER_OPAQUE_BLACK || border==OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE){
+        const uint32_t one=UINT32_C(0x3f800000);
+        words[4]=words[5]=words[6]=border==OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE?one:0;
+        words[7]=one;
+        if(border==OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE){
+            words[2]|=UINT32_C(0xff)<<24;
+            words[3]|=(UINT32_C(0xff)<<12)|(UINT32_C(0xff)<<20);
+        }
+    }
     memcpy(output,words,sizeof(words));return 0;
 }
 #define OSVGPU_TEXTURE_STAGES 2u

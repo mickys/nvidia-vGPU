@@ -4665,13 +4665,22 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
        (mode >= OSVGPU_SAMPLER_ANISO_BASE && !osvgpu_aniso_unrestricted_lod(d)) ||
        !(d->MipLODBias>=-16.0f && d->MipLODBias<=15.99609375f) ||
        !(d->MinLOD<=d->MaxLOD))return FALSE;
-    /* The draw packet carries no border colour: only transparent black, which
-     * Direct2D uses, can be sampled. */
-    if((d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
-        d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
-        d->AddressW == D3D10_DDI_TEXTURE_ADDRESS_BORDER) &&
-       !(d->BorderColor[0] == 0 && d->BorderColor[1] == 0 &&
-         d->BorderColor[2] == 0 && d->BorderColor[3] == 0))return FALSE;
+    /* The draw packet carries no border colour: transparent black (Direct2D),
+     * opaque black and opaque white can be sampled, other colours cannot. */
+    uint32_t border = OSVGPU_ADDRESS_BORDER;
+    if(d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
+       d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
+       d->AddressW == D3D10_DDI_TEXTURE_ADDRESS_BORDER) {
+        const FLOAT *c = d->BorderColor;
+        if(c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0)
+            border = OSVGPU_ADDRESS_BORDER;
+        else if(c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 1)
+            border = OSVGPU_ADDRESS_BORDER_OPAQUE_BLACK;
+        else if(c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1)
+            border = OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE;
+        else
+            return FALSE;
+    }
     FLOAT min_lod=d->MinLOD<0.0f?0.0f:d->MinLOD>15.99609375f?15.99609375f:d->MinLOD;
     FLOAT max_lod=d->MaxLOD<0.0f?0.0f:d->MaxLOD>15.99609375f?15.99609375f:d->MaxLOD;
     /* Preserve binary32 neighbors of the first half-step through rounding. */
@@ -4682,8 +4691,9 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
         (((UINT)d->Filter & 1u) ? 2u : 1u);
     candidate.min_linear=((UINT)d->Filter>>4)&1u;
     candidate.mag_linear=((UINT)d->Filter>>2)&1u;
-    candidate.address_u=d->AddressU;candidate.address_v=d->AddressV;
-    candidate.address_w=d->AddressW;
+    candidate.address_u=d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_BORDER ? border : (UINT)d->AddressU;
+    candidate.address_v=d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_BORDER ? border : (UINT)d->AddressV;
+    candidate.address_w=d->AddressW == D3D10_DDI_TEXTURE_ADDRESS_BORDER ? border : (UINT)d->AddressW;
     if (mode == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
         d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_CLAMP &&
         d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_CLAMP &&

@@ -282,23 +282,26 @@ static HRESULT osvgpu_get_zero_texture(osvgpu_umd_device *device,osvgpu_umd_reso
     return device->zero_texture_status;
 }
 
-/* Whether the shader's tokens declare t<slot> as a non-array Texture2D. */
-static BOOL osvgpu_declares_texture_2d(const osvgpu_umd_shader *shader,UINT slot)
+/* The dimension of the typed resource the shader's tokens declare as t<slot>:
+ * OSVGPU_DIMENSION_BUFFER, OSVGPU_DIMENSION_TEXTURE2D, another token value, or
+ * 0 when there is no such declaration. */
+enum { OSVGPU_DIMENSION_BUFFER = 1, OSVGPU_DIMENSION_TEXTURE2D = 3 };
+static UINT osvgpu_declared_dimension(const osvgpu_umd_shader *shader,UINT slot)
 {
-    enum { CUSTOMDATA = 0x35, DCL_RESOURCE = 0x58, DIMENSION_TEXTURE2D = 3 };
+    enum { CUSTOMDATA = 0x35, DCL_RESOURCE = 0x58 };
     /* Token 0 is the version and token 1 the length; instructions follow. */
     for(UINT at=2;at<shader->dwords;){
         const UINT token=shader->code[at];
         const BOOL custom=(token&0x7ffu)==CUSTOMDATA;
         const UINT length=custom ? (at+1<shader->dwords ? shader->code[at+1] : 0) :
             (token>>24)&0x7fu;
-        if(!length || length>shader->dwords-at)return FALSE;
+        if(!length || length>shader->dwords-at)return 0;
         /* Opcode, operand, register number, return types. */
         if((token&0x7ffu)==DCL_RESOURCE && length>=4 && shader->code[at+2]==slot)
-            return ((token>>11)&0x1fu)==DIMENSION_TEXTURE2D;
+            return (token>>11)&0x1fu;
         at+=length;
     }
-    return FALSE;
+    return 0;
 }
 
 static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)

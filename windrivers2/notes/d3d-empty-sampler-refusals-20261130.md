@@ -135,20 +135,31 @@ looked right was not checked.
 The code still refuses these legal states. None occurred in this run, so they
 were not changed:
 
-- a shader resource slot with nothing bound, **unless the shader declares it a `Texture2D`** (see below);
-- `BORDER` addressing with a colour other than transparent black (the draw packet
-  carries no colour).
+- a shader resource slot with nothing bound, **unless the shader declares it a `Texture2D` or a typed `Buffer`**
+  (see below);
+- `BORDER` addressing with a colour other than transparent black, opaque black or opaque white (the draw packet
+  carries no colour; see below).
 
 **`MIRROR_ONCE` draws since card #68** (2026-11-30). The sampler header takes address mode 5 and writes hardware
 selector 5 (mirror once, clamp to edge); selector 4 is OpenGL's clamp. `test_d3d11_default_sampler --mirror-once`
 samples from -2 to 2 with point filtering: on trial 2026.11.29.5318 (`c86d5e09` + this change, c03, one run) the vGPU
 picture matched the formula in all 4096 pixels and had the same hash as WARP. The Direct3D 10 runtime path, linear
-filtering and the SPIR-V sampler path were not run with it. `--dropped-draw` now uses a coloured `BORDER`.
+filtering and the SPIR-V sampler path were not run with it. `--dropped-draw` now uses a grey `BORDER`.
+
+**Opaque black and opaque white `BORDER` draw since card #86** (2026-11-30). The packet still has no colour field:
+address modes 6 and 7 mean `BORDER` with (0,0,0,1) and (1,1,1,1), and the sampler header writes selector 3 with that
+colour as floats in words 4-7 and, for white, as 8-bit sRGB in words 2 and 3, which sRGB textures read (field layout
+as in Mesa's NVK). The border axes of one sampler share the mode; a packet that mixes two is refused. Any other
+colour still drops the draw: it needs the colour in the draw packet, an ABI change. A driver whose miniport predates
+modes 6 and 7 refuses such a packet.
+
+**An empty typed `Buffer` slot draws since card #86.** When the shader declares the slot a typed buffer, the driver
+binds one `R32G32B32A32_FLOAT` element of its zero buffer, so every load returns zero.
 
 **An empty `Texture2D` slot draws since card #83** (2026-11-30). The user-mode driver binds its own 1x1 `R8G8B8A8`
 texture of zeros when the shader's `dcl_resource` declares the slot a non-array `Texture2D`, so samples and loads
 return zero. `GetDimensions` on such a slot reports 1x1 where Direct3D defines 0 (not run). Empty slots declared as
-anything else (arrays, cubes, 3D, 1D, multisampled, buffers) still drop the draw. Compute dispatches and the Direct3D
+anything else (arrays, cubes, 3D, 1D, multisampled, raw and structured buffers) still drop the draw. Compute dispatches and the Direct3D
 10 runtime path were not run. `test_d3d11_default_sampler --unbound-texture` checks it natively.
 
 Other applications, games and browsers were not traced.

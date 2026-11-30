@@ -5,13 +5,19 @@
 // with that state bound explicitly, and checked against the texels.
 //
 // Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp] |
-//                                    --unbound-texture [--warp]]
+//                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
+//                                    --border [--warp]]
+// --unbound-buffer is the same as --unbound-texture for an empty Buffer<float4> slot.
+// --border samples from -0.5 to 1.5 with point filtering and BORDER addressing, once
+// each with a transparent black, opaque black and opaque white border colour: pixels
+// outside 0..1 must read that colour, the others their texel. The same three are
+// then drawn from an sRGB texture, checking only the pixels outside 0..1.
 // --unbound-texture draws with nothing bound to the sampled Texture2D slot, after
 // a draw with a texture bound: every pixel must read (0, 0, 0, 0).
 // --mirror-once instead samples from -2 to 2 with point filtering and MIRROR_ONCE
 // addressing and checks every pixel: the coordinate is mirrored about zero once,
 // then clamped to the edge. It prints a hash to compare between adapters.
-// --dropped-draw instead draws five times with a coloured BORDER, which this
+// --dropped-draw instead draws five times with a grey BORDER, which this
 // driver refuses: each draw must be dropped (the target keeps its clear colour)
 // and the device kept. The driver reports the drops at counts 1, 2 and 4: capture
 // its ETW provider {bf351d43-6f0d-405a-9355-fa1f390dd3c9} while this runs.
@@ -39,6 +45,8 @@ Vertex vs(float2 p : POSITION, float2 uv : TEXCOORD0)
     return v;
 }
 float4 ps(Vertex v) : SV_Target { return image.Sample(state, v.uv); }
+Buffer<float4> values : register(t1);
+float4 ps_buffer(Vertex v) : SV_Target { return values.Load(int(v.uv.x * 4)); }
 )";
 
 static const UINT EXTENT = 64, TEXELS = 4, MIP_EXTENT = 64, MIP_LEVELS = 7;
@@ -58,7 +66,8 @@ static UINT rgba(UINT r, UINT g, UINT b) { return r | (g << 8) | (b << 16) | 0xf
 static UINT texel(UINT x, UINT y) { return rgba(20 + x * 70, 20 + y * 70, 40 + (x ^ y) * 50); }
 static UINT level_color(UINT level) { return rgba(10 + level * 35, 250 - level * 35, 90 + level * 20); }
 
-static ID3D11ShaderResourceView *texture(UINT extent, UINT levels, bool by_level)
+static ID3D11ShaderResourceView *texture(UINT extent, UINT levels, bool by_level,
+    DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM)
 {
     std::vector<std::vector<UINT>> pixels(levels);
     std::vector<D3D11_SUBRESOURCE_DATA> initial(levels);
@@ -69,7 +78,7 @@ static ID3D11ShaderResourceView *texture(UINT extent, UINT levels, bool by_level
                 pixels[level].push_back(by_level ? level_color(level) : texel(x, y));
         initial[level] = {pixels[level].data(), size * 4, 0};
     }
-    D3D11_TEXTURE2D_DESC desc = {extent, extent, levels, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+    D3D11_TEXTURE2D_DESC desc = {extent, extent, levels, 1, format, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
     ID3D11Texture2D *resource = nullptr;
     check(device->CreateTexture2D(&desc, initial.data(), &resource), "CreateTexture");
@@ -79,10 +88,11 @@ static ID3D11ShaderResourceView *texture(UINT extent, UINT levels, bool by_level
     return view;
 }
 
-static ID3D11SamplerState *sampler(D3D11_FILTER filter, D3D11_TEXTURE_ADDRESS_MODE address)
+static ID3D11SamplerState *sampler(D3D11_FILTER filter, D3D11_TEXTURE_ADDRESS_MODE address,
+    float border_rgb = 1, float border_alpha = 1)
 {
     D3D11_SAMPLER_DESC desc = {filter, address, address, address, 0, 1, D3D11_COMPARISON_NEVER,
-        {1, 1, 1, 1}, -FLT_MAX, FLT_MAX};
+        {border_rgb, border_rgb, border_rgb, border_alpha}, -FLT_MAX, FLT_MAX};
     ID3D11SamplerState *result = nullptr;
     check(device->CreateSamplerState(&desc, &result), "CreateSamplerState");
     return result;
@@ -151,10 +161,13 @@ int main(int argc, char **argv)
 {
     const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
     const bool unbound = argc >= 2 && !std::strcmp(argv[1], "--unbound-texture");
+    const bool unbound_buffer = argc >= 2 && !std::strcmp(argv[1], "--unbound-buffer");
+    const bool bordered = argc >= 2 && !std::strcmp(argv[1], "--border");
+    const bool with_mode = mirrored || unbound || unbound_buffer || bordered;
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
-        ((mirrored || unbound) && argc == 3 && !std::strcmp(argv[2], "--warp"));
+        (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
-    if (argc != 1 && !warp && !dropped && !((mirrored || unbound) && argc == 2)) return 2;
+    if (argc != 1 && !warp && !dropped && !(with_mode && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     IDXGIFactory *factory = nullptr;
@@ -245,6 +258,97 @@ int main(int argc, char **argv)
         return failures ? 1 : 0;
     }
 
+    if (unbound_buffer) {
+        ID3DBlob *code = nullptr;
+        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps_buffer",
+            "ps_4_0", 0, 0, &code, nullptr), "CompileBufferPS");
+        ID3D11PixelShader *buffer_ps;
+        check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+            &buffer_ps), "CreateBufferPS");
+        const float elements_data[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 0, 1}};
+        D3D11_BUFFER_DESC buffer_desc = {sizeof(elements_data), D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE, 0, 0, 0};
+        const D3D11_SUBRESOURCE_DATA initial = {elements_data, 0, 0};
+        ID3D11Buffer *buffer;
+        check(device->CreateBuffer(&buffer_desc, &initial, &buffer), "CreateTypedBuffer");
+        D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+        view_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        view_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        view_desc.Buffer.NumElements = 4;
+        ID3D11ShaderResourceView *values;
+        check(device->CreateShaderResourceView(buffer, &view_desc, &values), "CreateBufferSRV");
+        context->PSSetShader(buffer_ps, nullptr, 0);
+        // draw() only sets t0, so t1 holds whatever is set here.
+        auto with = [&](ID3D11ShaderResourceView *view) {
+            context->PSSetShaderResources(1, 1, &view);
+            return draw(canvas, vertices, nullptr, nullptr, EXTENT, 0.0f, 1.0f);
+        };
+        const auto full = with(values);
+        const auto empty = with(nullptr);
+        const auto refilled = with(values);
+        UINT wrong = 0;
+        for (UINT value : empty) wrong += value != 0;
+        std::printf("unbound_buffer picture=%016llx wrong=%u of %u first=%08x bound_first=%08x\n",
+            hash(empty), wrong, EXTENT * EXTENT, empty[0], full[0]);
+        expect(wrong == 0, "an empty typed buffer slot reads zero in every channel");
+        expect(full != empty && refilled == full && full[0] == rgba(255, 0, 0),
+            "the bound buffer draws before and after");
+        expect(device->GetDeviceRemovedReason() == S_OK, "the device is still present");
+        std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
+
+    if (bordered) {
+        static const struct { float rgb, alpha; UINT pixel; const char *name; } colours[] = {
+            {0, 0, 0x00000000u, "transparent black"},
+            {0, 1, 0xff000000u, "opaque black"},
+            {1, 1, 0xffffffffu, "opaque white"},
+        };
+        for (const auto &colour : colours) {
+            ID3D11SamplerState *border = sampler(D3D11_FILTER_MIN_MAG_MIP_POINT,
+                D3D11_TEXTURE_ADDRESS_BORDER, colour.rgb, colour.alpha);
+            const auto pixels = draw(canvas, vertices, colors, border, EXTENT, -0.5f, 1.5f);
+            UINT wrong = 0, outside = 0;
+            for (UINT y = 0; y < EXTENT; ++y)
+                for (UINT x = 0; x < EXTENT; ++x) {
+                    const float u = -0.5f + 2.0f * (x + 0.5f) / EXTENT;
+                    const float v = -0.5f + 2.0f * (y + 0.5f) / EXTENT;
+                    const bool out = u < 0 || u >= 1 || v < 0 || v >= 1;
+                    const UINT want = out ? colour.pixel :
+                        texel(static_cast<UINT>(u * TEXELS), static_cast<UINT>(v * TEXELS));
+                    outside += out;
+                    wrong += !close_to(pixels[y * EXTENT + x], want);
+                }
+            std::printf("border %s picture=%016llx wrong=%u of %u outside=%u first=%08x\n",
+                colour.name, hash(pixels), wrong, EXTENT * EXTENT, outside, pixels[0]);
+            expect(wrong == 0, colour.name);
+            border->Release();
+        }
+        ID3D11ShaderResourceView *srgb =
+            texture(TEXELS, 1, false, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        for (const auto &colour : colours) {
+            ID3D11SamplerState *border = sampler(D3D11_FILTER_MIN_MAG_MIP_POINT,
+                D3D11_TEXTURE_ADDRESS_BORDER, colour.rgb, colour.alpha);
+            const auto pixels = draw(canvas, vertices, srgb, border, EXTENT, -0.5f, 1.5f);
+            UINT wrong = 0, outside = 0;
+            for (UINT y = 0; y < EXTENT; ++y)
+                for (UINT x = 0; x < EXTENT; ++x) {
+                    const float u = -0.5f + 2.0f * (x + 0.5f) / EXTENT;
+                    const float v = -0.5f + 2.0f * (y + 0.5f) / EXTENT;
+                    if (u >= 0 && u < 1 && v >= 0 && v < 1) continue;
+                    ++outside;
+                    wrong += pixels[y * EXTENT + x] != colour.pixel;
+                }
+            std::printf("srgb border %s picture=%016llx wrong=%u of %u inside_centre=%08x\n",
+                colour.name, hash(pixels), wrong, outside, pixels[EXTENT * EXTENT / 2 + EXTENT / 2]);
+            expect(wrong == 0, colour.name);
+            border->Release();
+        }
+        expect(device->GetDeviceRemovedReason() == S_OK, "the device is still present");
+        std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
+
     if (mirrored) {
         ID3D11SamplerState *mirror_once =
             sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_MIRROR_ONCE);
@@ -270,7 +374,7 @@ int main(int argc, char **argv)
 
     if (dropped) {
         ID3D11SamplerState *coloured_border =
-            sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_BORDER);
+            sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_BORDER, 0.5f);
         bool cleared_only = true;
         for (UINT i = 0; i < 5; ++i)
             for (UINT value : draw(canvas, vertices, colors, coloured_border, EXTENT, -0.5f, 1.5f))
