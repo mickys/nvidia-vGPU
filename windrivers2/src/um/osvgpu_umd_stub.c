@@ -1138,6 +1138,32 @@ static BOOL osvgpu_4x_color_dxgi_format(DXGI_FORMAT format)
         format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 }
 
+/* RGBA8_UINT, SNORM and SINT. The driver renders none of them. */
+static BOOL osvgpu_4x_family_only_format(DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_R8G8B8A8_UINT ||
+        format == DXGI_FORMAT_R8G8B8A8_SNORM ||
+        format == DXGI_FORMAT_R8G8B8A8_SINT;
+}
+
+/* The formats that answer one 4x quality level in the qualification profile:
+ * the colour formats above, D24S8, their typeless parents, and the rest of the
+ * RGBA8 family. The runtime checks these while it creates a device and fails it
+ * with DXGI_ERROR_DRIVER_INTERNAL_ERROR unless a parent answers like its typed
+ * formats and every RGBA8 member says it is a 4x render target (cards #75,
+ * #184, #155). An answer here does not make a resource creatable: 4x resources
+ * of the typeless, UINT, SNORM and SINT formats are still refused. WARP answers
+ * 4x for all of these, and 0 for the D24S8 family's two view formats. */
+static BOOL osvgpu_4x_answered_format(DXGI_FORMAT format)
+{
+    return osvgpu_4x_color_dxgi_format(format) ||
+        osvgpu_4x_family_only_format(format) ||
+        format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+        format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+        format == DXGI_FORMAT_R24G8_TYPELESS ||
+        format == DXGI_FORMAT_D24_UNORM_S8_UINT;
+}
+
 /* DXGI presentation operations take single-sample allocations.
  * Even a private optional discard primary is only render/resolve storage. */
 static osvgpu_umd_resource *osvgpu_dxgi_resource(DXGI_DDI_HRESOURCE handle,
@@ -4619,8 +4645,15 @@ static void APIENTRY osvgpu_check_format_support(
     if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
         osvgpu_bc1_srgb_sample_capable(device))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
-    if (device && device->qualify_rgba8_4x && osvgpu_4x_color_dxgi_format(format))
+    /* D24S8 has to say it too, or the runtime fails the device (card #155). */
+    if (device && device->qualify_rgba8_4x &&
+        (osvgpu_4x_color_dxgi_format(format) ||
+         format == DXGI_FORMAT_D24_UNORM_S8_UINT))
         *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+    /* Said only so that the runtime creates a qualification device. */
+    if (device && device->qualify_rgba8_4x && osvgpu_4x_family_only_format(format))
+        *support |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+                    D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("CheckFormatSupport answer", (HRESULT)*support);
 #endif
@@ -4646,8 +4679,7 @@ static void APIENTRY osvgpu_check_multisample(
      * it creates a device: 4x for D24S8 alone, without a 4x colour format,
      * fails every D3D hardware device with DXGI_ERROR_DRIVER_INTERNAL_ERROR. */
     if (sample_count == 4 && device->qualify_rgba8_4x &&
-        (format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-         osvgpu_4x_color_dxgi_format(format)))
+        osvgpu_4x_answered_format(format))
         *quality_levels = 1;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("CheckMultisample format", (HRESULT)format);

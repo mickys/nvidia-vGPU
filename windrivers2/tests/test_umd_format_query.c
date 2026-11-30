@@ -26,7 +26,9 @@ int main(void){
   BOOL rgba=formats[f]==28||formats[f]==29;BOOL color=formats[f]==10||formats[f]==24||rgba||formats[f]==87||formats[f]==91||(formats[f]==16&&rg32);
   UINT expected=color?(D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE|D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE):0;
   if(formats[f]==DXGI_FORMAT_A8_UNORM||formats[f]==DXGI_FORMAT_R8_UNORM)expected=D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE; /* sampled and staged only */
-  if((rgba||formats[f]==87||formats[f]==91)&&gate)expected|=D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET; /* RGBA8 and BGRA8 (card #140) */
+  if((rgba||formats[f]==87||formats[f]==91||formats[f]==DXGI_FORMAT_D24_UNORM_S8_UINT)&&gate)expected|=D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+  /* RGBA8 UINT, SNORM, SINT: said only so that the runtime creates a 4x qualification device (card #155). */
+  if((formats[f]==DXGI_FORMAT_R8G8B8A8_UINT||formats[f]==DXGI_FORMAT_R8G8B8A8_SNORM||formats[f]==DXGI_FORMAT_R8G8B8A8_SINT)&&gate)expected|=D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET; /* RGBA8 and BGRA8 (card #140) */
   check(out[0]==expected,"existing profile capability bits preserved");check(out[1]==0x12345678,"format output guard");check(calls==prior,"known formats do not report capability error after loss");
  }
  const UINT invalid[]={0,116,129,133,188,192,0x80000000u,0xffffffffu};

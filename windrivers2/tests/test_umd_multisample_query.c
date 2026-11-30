@@ -25,7 +25,10 @@ int main(void){
   device.qualify_rgba8_4x=gate;device.last_error=removed?D3DDDIERR_DEVICEREMOVED:S_OK;unsigned prior=calls;UINT out[]={97,0xa5a5a5a5};query[table](handle,(DXGI_FORMAT)formats[f],counts[c],out);
   BOOL rgba=formats[f]==DXGI_FORMAT_R8G8B8A8_UNORM||formats[f]==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
   BOOL bgra=formats[f]==DXGI_FORMAT_B8G8R8A8_UNORM||formats[f]==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; /* card #140 */
-  UINT expected=counts[c]==1?1:counts[c]==4&&gate&&(rgba||bgra||formats[f]==DXGI_FORMAT_D24_UNORM_S8_UINT)?1:0;
+  BOOL parents=formats[f]==DXGI_FORMAT_R8G8B8A8_TYPELESS||formats[f]==DXGI_FORMAT_B8G8R8A8_TYPELESS||
+    formats[f]==DXGI_FORMAT_R24G8_TYPELESS||formats[f]==DXGI_FORMAT_R8G8B8A8_UINT||
+    formats[f]==DXGI_FORMAT_R8G8B8A8_SNORM||formats[f]==DXGI_FORMAT_R8G8B8A8_SINT; /* card #155 */
+  UINT expected=counts[c]==1?1:counts[c]==4&&gate&&(rgba||bgra||parents||formats[f]==DXGI_FORMAT_D24_UNORM_S8_UINT)?1:0;
   check(out[0]==expected,"SDK-known format quality result");check(out[1]==0xa5a5a5a5,"one output guard");check(calls==prior,"capability success independent of removal");
  }
  const UINT invalid[]={0,116,129,133,188,192,0x80000000u,0xffffffffu};

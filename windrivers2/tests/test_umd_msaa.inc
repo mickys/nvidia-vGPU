@@ -1795,7 +1795,9 @@ static void test_bgra8_4x_profile(void)
         for (UINT i = 0; i < ARRAYSIZE(refused); ++i) {
             args.Format = refused[i];
             osvgpu_check_multisample(dh, refused[i], 4, &quality);
-            assert(!quality);
+            /* The typeless parent answers like its typed formats, which the
+             * runtime requires (card #155); it is still not creatable. */
+            assert(quality == (refused[i] == DXGI_FORMAT_B8G8R8A8_TYPELESS ? qualify : 0u));
             assert(osvgpu_calc_private_resource_size(dh, &args) == (SIZE_T)-1);
         }
     }

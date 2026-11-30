@@ -112,3 +112,36 @@ the runtime failing device creation when a typed format answered 4x and its
 typeless parent did not. `B8G8R8A8_TYPELESS`, like `R8G8B8A8_TYPELESS`,
 answers 0 at 4x in this profile, so typeless parents may have to answer first.
 I found no record in `notes/` of a native NVIDIA run of this profile.
+
+## The qualification device is now created (card #155, first piece, 2026-11-30)
+
+The runtime fails `D3D11CreateDevice` on an opted-in device with `0x887a0020`
+unless its 4x answers are consistent. A DDI trace showed the query where it
+stops. Two things were needed, both now in the profile (opt-in only; default
+builds answer as before):
+
+- the typeless parents `R8G8B8A8_TYPELESS`, `B8G8R8A8_TYPELESS` and
+  `R24G8_TYPELESS` answer one level at 4x, as their typed formats do, and
+  `D24_UNORM_S8_UINT` also reports `MULTISAMPLE_RENDERTARGET`;
+- the rest of the RGBA8 family, `R8G8B8A8_UINT`, `SNORM` and `SINT`, reports
+  `RENDERTARGET`, `MULTISAMPLE_RENDERTARGET` and one level at 4x. **The driver
+  renders none of the three:** the answers are there only so that the runtime
+  creates the device, and creating a resource of them at 4x is still refused (as
+  is every typeless 4x resource). A program that trusts these answers on a
+  qualification device fails at creation.
+
+With throwaway diagnostic builds (not in the tree): the typeless parents alone
+still failed at the `UINT` query; parents plus the D24S8 bit still failed there;
+the BGRA8 and D24S8 families alone, with the D24S8 bit, did create a device (no
+RGBA8 4x then). The two view formats of the D24S8 family answer 0, as on WARP.
+
+Native, signed trial 2026.11.30.6214 (this change on `main` `bf504c44`,
+`OSVGPU_INTERNAL_RGBA8_4X=1`), slot c02, the probe of card #184 with `--bgra8`:
+`--qualify-nvidia` exits 0 for RGBA8 and BGRA8, including the clear, edge, all
+16 sample masks, accumulation and the standard-sample-position sweep with its 23
+rejected permutations; `--warp` exits 0 too, and all 85 printed readback rows of
+each format are byte-identical between WARP and the vGPU. `--nvidia` without the
+opt-in still reports 0 levels (exit 2). No bugcheck or minidump, Code 0, and
+`journalctl -k` on the host showed no Xid in the session. The probe resolves on
+the CPU and uses no depth buffer: 4x D24S8 on the GPU, multisample loads and the
+other formats feature level 10_1 requires are not shown.
