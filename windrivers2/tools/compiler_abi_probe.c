@@ -44,10 +44,14 @@ int main(int argc,char **argv)
         expected_srv=1u<<3;expected_sampler=1u<<5;bound_cb=1;
         array_sample=1;
     }else if(argc==6 && (!strcmp(argv[5],"--array-query") ||
-                         !strcmp(argv[5],"--array-query-sample"))){
-        /* A size query of the 2D array at t3, alone or with a sample through s5. */
+                         !strcmp(argv[5],"--array-query-sample") ||
+                         !strcmp(argv[5],"--array-load") ||
+                         !strcmp(argv[5],"--array-level"))){
+        /* An array instruction on t3 that needs no sampler (a size query, a
+         * Load) or the one at s5 (a query with a sample, SampleLevel). */
         array_query=1;expected_srv=1u<<3;
-        expected_sampler=strcmp(argv[5],"--array-query") ? 1u<<5 : 0;
+        expected_sampler=!strcmp(argv[5],"--array-query-sample") ||
+            !strcmp(argv[5],"--array-level") ? 1u<<5 : 0;
     }else if(argc==6 && !strcmp(argv[5],"--array-unsupported")){
         array_sample=1;array_reject=1;
     }else if(argc==6 && !strcmp(argv[5],"--array-disabled")){
@@ -140,7 +144,7 @@ int main(int argc,char **argv)
            out.buffer_mask[0] || out.sampler_mask!=expected_sampler)return 1;
         if(save(argv[3],out.code,out.code_bytes) || save(argv[4],out.sph,sizeof(out.sph)))return 1;
         release(&out);free(blob);FreeLibrary(module);
-        puts("PASS: array size query compiles, with the array mask");return 0;
+        puts("PASS: compiles with the opt-in only, with the array mask");return 0;
     }
     int status=compile(&req,&out,error,sizeof(error));
     printf("CompileStatus=%d Error=%s\n",status,error);

@@ -63,6 +63,39 @@ static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex
            tex->src[coord].src.ssa->bit_size == 32;
 }
 
+/* Direct3D SampleLevel and Load on a 2D array: a level named by the shader,
+ * three coordinates, a float result and no texel offset. Load's coordinates
+ * are integers and it has no sampler. */
+static bool osvgpu_array_level_supported(const nir_tex_instr *tex)
+{
+    const bool load = tex->op == nir_texop_txf;
+    if ((tex->op != nir_texop_txl && !load) || tex->coord_components != 3 ||
+        nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+        return false;
+    bool coordinate = false, level = false;
+    for (unsigned i = 0; i < tex->num_srcs; i++) {
+        switch (tex->src[i].src_type) {
+        case nir_tex_src_coord:
+            coordinate = tex->src[i].src.ssa->num_components == 3 &&
+                tex->src[i].src.ssa->bit_size == 32;
+            break;
+        case nir_tex_src_lod:
+            level = tex->src[i].src.ssa->num_components == 1 &&
+                tex->src[i].src.ssa->bit_size == 32;
+            break;
+        case nir_tex_src_texture_deref:
+            break;
+        case nir_tex_src_sampler_deref:
+            if (load)
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return coordinate && level;
+}
+
 static unsigned osvgpu_texture_slot(const nir_variable *var,
     struct osvgpu_spirv_descriptor *slots, unsigned *count, unsigned capacity)
 {
@@ -113,6 +146,10 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
         b->shader->info.stage == MESA_SHADER_FRAGMENT &&
         (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels);
+    const bool array_level = tex->is_array && !usage->sampled &&
+        tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+        b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+        osvgpu_array_level_supported(tex);
     if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube && !volume) ||
        (cube && !usage->sampled && (!usage->allow_cube_sample || tex->is_array ||
         !osvgpu_sample_xyz_supported(b, tex, false))) ||
@@ -121,7 +158,8 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint &&
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_int))) ||
        (tex->is_array && (buffer || !usage->allow_array_sample ||
-        (!array_query && !osvgpu_sample_xyz_supported(b, tex, true)))) ||
+        (!array_query && !array_level &&
+         !osvgpu_sample_xyz_supported(b, tex, true)))) ||
        tex->is_shadow){
         usage->invalid=true;return false;
     }
@@ -221,7 +259,8 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     if (tex->is_array) usage->arrays[word] |= bit;
     if(sv)usage->samplers|=1u<<s;
     b->cursor=nir_before_instr(instr);
-    if (tex->is_array && !array_query) {
+    /* Load's layer is already an integer. */
+    if (tex->is_array && !array_query && tex->op != nir_texop_txf) {
         int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
         nir_def *xyz = tex->src[coord].src.ssa;
         /* DXBC uses round-to-nearest-even for the array coordinate. Give

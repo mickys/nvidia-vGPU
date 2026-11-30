@@ -317,3 +317,33 @@ the first likewise. Neither run puts the aperture under pressure.
 **Still refused, the rest of #171:** `Texture3D` and `Texture1D` (sample and size), `TextureCube.GetDimensions`, and
 every draw that samples a cube. Not tried: `ps_5_0`, deferred contexts, the Direct3D 10 runtime, sRGB or BGRA arrays.
 `SampleLevel` and `Load` on arrays are card #194.
+
+## `SampleLevel` and `Load` on a 2D array (card #194, offline only, 2026-11-30)
+
+Card #187's test had two `ps_4_0` reads of a `Texture2DArray`, and one of them removed the device at
+`CreatePixelShader`; which one was not known. The compiler refused **both**. With the compiler before this change,
+`ps_level` and `ps_load` (`tests/shaders/array-sample.hlsl`) and the card's two shaders (constant coordinates with
+level 0, and a mip level from a constant buffer) fail with "Could not map texture and sampler slots". With this
+change all four compile. As for #171, the refusal was the array rule, which admitted only a sample with a
+three-part coordinate.
+
+The rule (`src/compiler/osvgpu_tex.inc`) now also admits, for a 2D array in a Direct3D pixel shader under the array
+opt-in, with a float result and no texel offset:
+
+- `SampleLevel`: the layer is rounded to nearest even and clamped, as for `Sample`;
+- `Load`: no sampler; the coordinates are integers, so the float layer rounding is skipped.
+
+The six array programs of the fixtures that compiled before (`ps_sample`, `ps_2d`, `ps_even_tie`, `ps_grad`,
+`ps_array_size`, `ps_array_size_sample`) come out byte for byte the same. `ps_offset` and `ps_bias` are still
+refused. The UMD sweep now compiles `ps_level` and `ps_load` on every run and checks that each is refused without
+the opt-in, that the array mask is t3, and that the sampler mask is s5 for `SampleLevel` and empty for `Load`. The
+user-mode driver is unchanged: the draw rules take a sample's bindings as before, and a `Load` alone has the
+bindings of a size query (an array view and no sampler, accepted since #171).
+
+**Not shown.** Nothing here ran on a GPU, so neither read has been compared with WARP. In particular, Direct3D
+returns zero for a `Load` whose layer, mip level or texel is out of range. NAK passes an array `Load`'s layer to
+the hardware as `umin(layer, 65535)`, taken as unsigned, so a negative layer becomes 65535
+(`nak_nir_lower_tex.c`). What the hardware returns for a layer outside the view has not been measured, and the
+driver adds no check of its own. The native run has to compare in-range reads, and a `Load` with a layer below zero,
+a layer past the last one, and a mip level past the last one. By this rule `SampleLevel` and `Load` with a texel
+offset, and array reads in other stages, are still refused, and a refused shader still removes the device.

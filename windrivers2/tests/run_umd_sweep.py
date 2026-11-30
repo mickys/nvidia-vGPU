@@ -46,10 +46,13 @@ TESSELLATION_HLSL = {name: ("tessellation-triangle.hlsl", name, f"{profile}_5_0"
 ARRAY_MODES = ("--array-sample-10.0", "--array-sample-10.1")
 ARRAY_FEATURES = {"OSVGPU_TEST_TILED_ARRAY": "1", "OSVGPU_TEST_ARRAY_SAMPLE": "1"}
 ARRAY_RAN = b"array sample=1 "
-# 2D array size queries (card #171): fixture name to the probe's mode, which
-# also checks the array mask. A failure stops the sweep.
-ARRAY_QUERIES = {"ps_array_size": "--array-query",
-                 "ps_array_size_sample": "--array-query-sample"}
+# 2D array size queries (card #171) and level reads (card #194): fixture name to
+# its source and the probe's mode, which also checks the array mask. A failure
+# stops the sweep.
+ARRAY_PROGRAMS = {"ps_array_size": ("array-query.hlsl", "--array-query"),
+                  "ps_array_size_sample": ("array-query.hlsl", "--array-query-sample"),
+                  "ps_level": ("array-sample.hlsl", "--array-level"),
+                  "ps_load": ("array-sample.hlsl", "--array-load")}
 FIXTURE_TOOLS = ("hlsl_to_dxbc.exe", "compiler-abi-probe.exe", "tessellation_fixtures.exe")
 PLAIN = ("test_umd_draw", "test_umd_d3d12_adapter", "test_umd_d3d12_device",
          "test_umd_d3d9_caps", "test_umd_probe_record",
@@ -106,7 +109,7 @@ def build_fixtures(build: Path, work: Path, compiler: Path, tess: Path, d3dcompi
     shutil.copyfile(d3dcompiler, scratch / "d3dcompiler_47.dll")
     shutil.copyfile(tess, scratch / "tessellation-compiler.dll")
     for source in (*(s for s, _, _ in (*GEOMETRY_HLSL.values(), *TESSELLATION_HLSL.values())),
-                   "array-query.hlsl"):
+                   *(s for s, _ in ARRAY_PROGRAMS.values())):
         shutil.copyfile(ROOT / "tests/shaders" / source, scratch / source)
     # Wine would otherwise answer with its own HLSL compiler.
     environment = dict(os.environ)
@@ -132,8 +135,8 @@ def build_fixtures(build: Path, work: Path, compiler: Path, tess: Path, d3dcompi
         tool("compiler-abi-probe.exe", COMPILER, f"{name}.dxbc", f"{name}.code", f"{name}.sph")
         for kind in ("code", "sph"):
             shutil.copyfile(scratch / f"{name}.{kind}", geometry / f"{name}.{kind}")
-    for name, mode in ARRAY_QUERIES.items():
-        tool("hlsl_to_dxbc.exe", "d3dcompiler_47.dll", "array-query.hlsl", name, "ps_4_0",
+    for name, (source, mode) in ARRAY_PROGRAMS.items():
+        tool("hlsl_to_dxbc.exe", "d3dcompiler_47.dll", source, name, "ps_4_0",
              f"{name}.dxbc")
         tool("compiler-abi-probe.exe", COMPILER, f"{name}.dxbc", f"{name}.code", f"{name}.sph",
              mode)
