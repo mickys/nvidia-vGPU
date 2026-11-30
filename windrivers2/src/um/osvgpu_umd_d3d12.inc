@@ -8,6 +8,13 @@ static SRWLOCK adapter_lock = SRWLOCK_INIT;
 static struct adapter12 *adapters;
 static UINT_PTR last_adapter_id;
 
+#ifndef OSVGPU_INTERNAL_D3D12
+#define OSVGPU_INTERNAL_D3D12 0
+#endif
+#if OSVGPU_INTERNAL_D3D12
+#include "osvgpu_umd_d3d12_device.inc"
+#endif
+
 static HRESULT APIENTRY osvgpu_d3d12_close_adapter(D3D12DDI_HADAPTER handle)
 {
     AcquireSRWLockExclusive(&adapter_lock);
@@ -30,6 +37,9 @@ static HRESULT APIENTRY osvgpu_d3d12_get_supported_versions(
 {
     if (!entries)
         return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D12
+    const UINT32 room = *entries;
+#endif
     *entries = 0;
     (void)versions;
 
@@ -40,8 +50,17 @@ static HRESULT APIENTRY osvgpu_d3d12_get_supported_versions(
     const HRESULT result = adapter ? S_OK : E_INVALIDARG;
     ReleaseSRWLockShared(&adapter_lock);
 
-    /* A WDK version token describes a device DDI. The adapter alone
-     * cannot satisfy one, so both count and fill calls return zero. */
+#if OSVGPU_INTERNAL_D3D12
+    if (result == S_OK) {
+        if (versions && !room)
+            return E_INVALIDARG;
+        if (versions)
+            versions[0] = OSVGPU_D3D12_VERSION;
+        *entries = 1;
+    }
+#endif
+    /* A WDK version token describes a device DDI. Without the switch there is
+     * none, so both count and fill calls return zero. */
     return result;
 }
 
@@ -50,6 +69,14 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
     static const D3D12DDI_ADAPTERFUNCS funcs = {
         .pfnCloseAdapter = osvgpu_d3d12_close_adapter,
         .pfnGetSupportedVersions = osvgpu_d3d12_get_supported_versions,
+#if OSVGPU_INTERNAL_D3D12
+        .pfnCalcPrivateDeviceSize = osvgpu_d3d12_calc_private_device_size,
+        .pfnCreateDevice = osvgpu_d3d12_create_device,
+        .pfnGetCaps = osvgpu_d3d12_get_caps,
+        .pfnGetOptionalDDITables = osvgpu_d3d12_get_optional_tables,
+        .pfnFillDDITable = osvgpu_d3d12_fill_table,
+        .pfnDestroyDevice = osvgpu_d3d12_destroy_device,
+#endif
     };
 
     if (!args)

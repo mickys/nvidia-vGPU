@@ -1,0 +1,6 @@
+# Native check of the D3D12 device built with OSVGPU_INTERNAL_D3D12 (card #27).
+.PHONY: d3d12-device-test
+d3d12-device-test: $(BUILD)/test_d3d12_device.exe
+$(BUILD)/test_d3d12_device.exe: tests/test_d3d12_device.cpp Makefile mk/tests/d3d12-device-test.mk
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -static -Wl,--no-insert-timestamp -o "$@" "$<" -ld3d12 -ldxgi

@@ -142,6 +142,8 @@ OSVGPU_ENABLE_D3D10_CLEAR ?= 1
 OSVGPU_INTERNAL_RGBA8_4X ?= 0
 # D3D9 HAL (card #18): off, the D3D9 adapter reports no HAL, as release 357 does.
 OSVGPU_INTERNAL_D3D9_HAL ?= 0
+# D3D12 user-mode device (card #27): off, the D3D12 adapter offers no DDI version.
+OSVGPU_INTERNAL_D3D12 ?= 0
 OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ?= 0
 OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR ?= 0
 OSVGPU_INTERNAL_RG32_VERTICAL_BLUR ?= 0
@@ -284,6 +286,7 @@ override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV OSVGPU_DDI_TRACE \
 	OSVGPU_EXPERIMENTAL_D3D10_1
 override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
+override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D12
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
 
@@ -617,7 +620,7 @@ define link_wddm_umd
 	  -shared -Wl,--disable-auto-image-base $(2) -o $@ $(UMD_SOURCES) $(3) -ladvapi32
 endef
 
-$(BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) src/um/osvgpu_umd_d3d12.inc $(BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
+$(BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc $(BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
 	test -f "$(WDK_UM)/d3d12umddi.h"
 	$(call link_wddm_umd,$(WINCC),,$(BUILD)/umd-version.obj)
 
@@ -861,6 +864,15 @@ $(BUILD)/test_umd_tessellation.exe: tests/test_umd_tessellation.c $(SHADER_OWNER
 
 # Test the WDK adapter ABI through the production DLL export.
 $(BUILD)/test_umd_d3d12_adapter.exe: tests/test_umd_d3d12_adapter.c $(BUILD)/osvgpu-wddm-umd.dll
+	$(WINCC) -std=c11 -Wall -Wextra -Werror \
+	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o $@ $<
+
+# The same adapter with OSVGPU_INTERNAL_D3D12 on, compiled into the test.
+$(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc Makefile
+	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \

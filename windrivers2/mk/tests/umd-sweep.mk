@@ -16,7 +16,7 @@ UMD_SWEEP_COMPILER ?=
 UMD_SWEEP_TESS_COMPILER ?=
 UMD_SWEEP_D3DCOMPILER ?=
 UMD_SWEEP_TESTS := draw shader_ownership shader_ownership_geometry tessellation spirv \
-    d3d12_adapter d3d9_caps d3d9_context probe_record adapter_record \
+    d3d12_adapter d3d12_device d3d9_caps d3d9_context probe_record adapter_record \
     counters format_query multisample_query compiler_reload
 
 $(BUILD)/test_umd_compiler_reload.exe: tests/test_umd_compiler_reload.c $(UMD_SOURCES) $(UMD_HEADERS) $(DRAW_INTERNAL_HEADERS) Makefile mk/tests/umd-sweep.mk

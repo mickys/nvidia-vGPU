@@ -1,0 +1,200 @@
+/* The D3D12 adapter and device built with OSVGPU_INTERNAL_D3D12, called the way
+ * the runtime calls them. The sources are included, so the shipped DLL keeps the
+ * switch off. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winternl.h>
+#include <d3d12umddi.h>
+#include <stdio.h>
+#include <string.h>
+
+#define OSVGPU_INTERNAL_D3D12 1
+#include "../src/um/osvgpu_umd_d3d12.inc"
+
+#define CHECK(expr) do { \
+    if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } \
+} while (0)
+
+static HRESULT caps(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter,
+    D3D12DDICAPS_TYPE type, void *data, UINT size)
+{
+    const D3D12DDIARG_GETCAPS args = {.Type = type, .pData = data, .DataSize = size};
+    return funcs->pfnGetCaps(adapter, &args);
+}
+
+static int within(UINT value, UINT limit)
+{
+    return value && !(value & (value - 1)) && value <= limit;
+}
+
+static int every_slot_set(const void *table, size_t size)
+{
+    for (size_t offset = 0; offset < size; offset += sizeof(void *)) {
+        const void *pointer;
+        memcpy(&pointer, (const char *)table + offset, sizeof(pointer));
+        if (!pointer)
+            return 0;
+    }
+    return 1;
+}
+
+static int check_caps(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_3DPIPELINELEVEL level = 0;
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_3DPIPELINESUPPORT, &level, sizeof(level)) == S_OK);
+    CHECK(level == D3D12DDI_3DPIPELINELEVEL_11_0);
+    D3D12DDI_3DPIPELINESUPPORT1_DATA_0081 support = {D3D12DDI_3DPIPELINELEVEL_12_2, 0};
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_0081_3DPIPELINESUPPORT1, &support,
+        sizeof(support)) == S_OK);
+    CHECK(support.HighestRuntimeSupportedFeatureLevel == D3D12DDI_3DPIPELINELEVEL_12_2 &&
+          support.MaximumDriverSupportedFeatureLevel == D3D12DDI_3DPIPELINELEVEL_11_0);
+
+    UINT count = 0;
+    D3D12DDI_SHADER_MODEL model = 0;
+    D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 models = {&count, NULL};
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_0011_SHADER_MODELS, &models,
+        sizeof(models)) == S_OK && count == 1);
+    models.pShaderModelsSupported = &model;
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_0011_SHADER_MODELS, &models,
+        sizeof(models)) == S_OK && model == D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011);
+
+    D3D12DDI_D3D12_OPTIONS_DATA_0052 options;
+    memset(&options, 0xa5, sizeof(options));
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_D3D12_OPTIONS, &options,
+        sizeof(options)) == S_OK);
+    CHECK(options.ResourceBindingTier == D3D12DDI_RESOURCE_BINDING_TIER_1 &&
+          options.ResourceHeapTier == D3D12DDI_RESOURCE_HEAP_TIER_1 &&
+          !options.TiledResourcesTier && !options.OutputMergerLogicOp);
+
+    D3D12DDI_SHADER_CAPS_0042 shader;
+    memset(&shader, 0xa5, sizeof(shader));
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_SHADER, &shader, sizeof(shader)) == S_OK);
+    CHECK(shader.WaveLaneCountMin == 32 && shader.WaveLaneCountMax == 32 &&
+          shader.TotalLaneCount == 4096 && !shader.WaveOps && !shader.DoubleOps);
+
+    D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041 memory;
+    memset(&memory, 0xa5, sizeof(memory));
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_MEMORY_ARCHITECTURE, &memory,
+        sizeof(memory)) == S_OK);
+    CHECK(memory.IOCoherent && !memory.UMA && !memory.CacheCoherent);
+
+    D3D12DDI_ROW_MAJOR_LAYOUT_CAPS layout;
+    memset(&layout, 0, sizeof(layout));
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS, &layout,
+        sizeof(layout)) == S_OK && layout.SubCaps[0].MaxElementSize && !layout.Flags);
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(within(layout.SubCaps[i].BaseOffsetAlignment, 512) &&
+              within(layout.SubCaps[i].PitchAlignment, 256) &&
+              within(layout.SubCaps[i].DepthPitchAlignment, 256));
+
+    D3D12DDI_GPUVA_CAPS_0004 address = {0};
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_GPUVA_CAPS, &address,
+        sizeof(address)) == S_OK && address.MaxGPUVirtualAddressBitsPerResource == 40);
+    UINT unknown[4] = {1, 2, 3, 4};
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_0022_CPU_PAGE_TABLE_FALSE_POSITIVES,
+        unknown, sizeof(unknown)) == S_OK && !unknown[0] && !unknown[3]);
+    CHECK(caps(funcs, adapter, D3D12DDICAPS_TYPE_SHADER, NULL, 4) == E_INVALIDARG);
+    return 0;
+}
+
+static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
+{
+    const D3D12DDIARG_CALCPRIVATEDEVICESIZE size_args = {0};
+    CHECK(funcs->pfnCalcPrivateDeviceSize(adapter, &size_args));
+    void *storage[1];
+    D3D12DDIARG_CREATEDEVICE_0003 create = {
+        .Interface = (UINT)(D3D12DDI_SUPPORTED_0062 >> 32),
+        .Version = 0x00020000, /* what D3D12Core 10.0.26100.9818 passes for 0062 */
+        .hDrvDevice = {storage},
+    };
+    CHECK(funcs->pfnCreateDevice(adapter, &create) == S_OK);
+    create.Version += 0x10000;
+    CHECK(funcs->pfnCreateDevice(adapter, &create) == E_INVALIDARG);
+    UINT32 optional = 7;
+    CHECK(funcs->pfnGetOptionalDDITables(adapter, &optional, NULL) == S_OK && !optional);
+
+    static D3D12DDI_DEVICE_FUNCS_CORE_0062 core;
+    const D3D12DDI_HRTTABLE rt = {0};
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_DEVICE_CORE, &core,
+        sizeof(core) - sizeof(void *), 0, rt) == E_INVALIDARG);
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_0020_DEVICE_VIDEO, &core,
+        sizeof(core), 0, rt) == E_NOTIMPL);
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_DEVICE_CORE, &core,
+        sizeof(core), 0, rt) == S_OK && every_slot_set(&core, sizeof(core)));
+    const D3D12DDI_HDEVICE device = {storage};
+
+    /* What the runtime needs while creating a device succeeds... */
+    CHECK(core.pfnCreateRootSignature(device, NULL, (D3D12DDI_HROOTSIGNATURE){0}) == S_OK);
+    CHECK(core.pfnCreateCommandPool(device, NULL, (D3D12DDI_HCOMMANDPOOL_0040){0}) == S_OK);
+    CHECK(core.pfnCreateFence(device, (D3D12DDI_HFENCE){0}, NULL) == S_OK);
+    CHECK(core.pfnCalcPrivateShaderSize(device, NULL) == sizeof(void *));
+    CHECK(core.pfnCalcPrivateRootSignatureSize(device, NULL) == sizeof(void *));
+    CHECK(core.pfnGetDescriptorSizeInBytes(device, D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV) == 32);
+    /* ...and nothing that could record or submit work does. */
+    CHECK(core.pfnCreateCommandQueue(device, NULL, (D3D12DDI_HCOMMANDQUEUE){0},
+        (D3D12DDI_HRTCOMMANDQUEUE){0}) == E_OUTOFMEMORY);
+    CHECK(core.pfnCreateCommandList(device, NULL, (D3D12DDI_HCOMMANDLIST){0},
+        (D3D12DDI_HRTCOMMANDLIST){0}) == E_OUTOFMEMORY);
+    CHECK(core.pfnCreateDescriptorHeap(device, NULL, (D3D12DDI_HDESCRIPTORHEAP){0}) == E_OUTOFMEMORY);
+    CHECK(core.pfnCreateHeapAndResource(device, NULL, (D3D12DDI_HHEAP){0},
+        (D3D12DDI_HRTRESOURCE){0}, NULL, NULL, (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){0},
+        (D3D12DDI_HRESOURCE){0}) == E_OUTOFMEMORY);
+    CHECK(core.pfnMapHeap(device, (D3D12DDI_HHEAP){0}, NULL) == E_NOTIMPL);
+    const D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes = core.pfnCalcPrivateHeapAndResourceSizes(
+        device, NULL, NULL, (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){0});
+    CHECK(!sizes.Heap && !sizes.Resource);
+
+    UINT support = 123, levels = 123, nodes[2] = {7, 7};
+    core.pfnCheckFormatSupport(device, DXGI_FORMAT_R8G8B8A8_UNORM, &support);
+    CHECK(!support);
+    core.pfnCheckMultisampleQualityLevels(device, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0, &levels);
+    CHECK(levels == 1);
+    core.pfnCheckMultisampleQualityLevels(device, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0, &levels);
+    CHECK(!levels);
+    core.pfnQueryNodeMap(device, 2, nodes);
+    CHECK(nodes[0] == 0 && nodes[1] == 1);
+
+    static D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 list;
+    static D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue;
+    D3D12DDI_EXTENDED_FEATURES_FUNCS_0020 extended;
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, &list,
+        sizeof(list), 0, rt) == S_OK && every_slot_set(&list, sizeof(list)));
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D, &queue,
+        sizeof(queue), 0, rt) == S_OK && every_slot_set(&queue, sizeof(queue)));
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES, &extended,
+        sizeof(extended), 0, rt) == S_OK && every_slot_set(&extended, sizeof(extended)));
+    UINT32 features = 5;
+    CHECK(extended.pfnGetSupportedExtendedFeatures(device, &features, NULL) == S_OK && !features);
+    funcs->pfnDestroyDevice(device);
+    return 0;
+}
+
+int main(void)
+{
+    D3DDDI_ADAPTERCALLBACKS callbacks = {0};
+    D3D12DDI_ADAPTERFUNCS funcs;
+    D3D12DDIARG_OPENADAPTER args = {
+        .hRTAdapter = {(HANDLE)1},
+        .pAdapterCallbacks = &callbacks,
+        .pAdapterFuncs = &funcs,
+    };
+    CHECK(OpenAdapter12(&args) == S_OK);
+    CHECK(funcs.pfnCalcPrivateDeviceSize && funcs.pfnCreateDevice && funcs.pfnGetCaps &&
+          funcs.pfnGetOptionalDDITables && funcs.pfnFillDDITable && funcs.pfnDestroyDevice);
+
+    UINT32 entries = 0;
+    UINT64 versions[2] = {1, 2};
+    CHECK(funcs.pfnGetSupportedVersions(args.hAdapter, &entries, NULL) == S_OK && entries == 1);
+    entries = 0;
+    CHECK(funcs.pfnGetSupportedVersions(args.hAdapter, &entries, versions) == E_INVALIDARG &&
+          versions[0] == 1);
+    entries = 2;
+    CHECK(funcs.pfnGetSupportedVersions(args.hAdapter, &entries, versions) == S_OK &&
+          entries == 1 && versions[0] == D3D12DDI_SUPPORTED_0062 && versions[1] == 2);
+
+    if (check_caps(&funcs, args.hAdapter) || check_device(&funcs, args.hAdapter))
+        return 1;
+    CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
+    puts("D3D12 switched-on adapter, caps and device tables passed");
+    return 0;
+}
