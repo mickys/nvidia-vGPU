@@ -8535,6 +8535,14 @@ static VOID osvgpu_wddm_track_dma(osvgpu_wddm_adapter *adapter,
 
 #define OSVGPU_VA_DRAIN_BOUND_100NS 20000000ull /* 2 s, under TdrDdiDelay's 5 */
 
+#if OSVGPU_INTERNAL_GPUMMU
+/* The DMA number of a queued virtual packet that was held back (card #174): its
+ * start failed before anything of it was shown to the host, and a packet at the
+ * head is not started again. It reads no address, so a free need not wait for
+ * it (card #215). No buffer is ever given this number. */
+#define OSVGPU_WDDM_DMA_EPOCH_NEVER_STARTED (~0ull)
+#endif
+
 /* Whether a queued packet may have listed an allocation last used by DMA
  * buffer `last_use`. Holds graphics_submit_lock. */
 static BOOLEAN osvgpu_wddm_dma_may_be_queued(const osvgpu_wddm_adapter *adapter,
@@ -13636,6 +13644,11 @@ static VOID osvgpu_wddm_reconcile_graphics_completion(osvgpu_wddm_adapter *adapt
             &adapter->graphics_queue[adapter->graphics_queue_head];
         const NTSTATUS start = osvgpu_wddm_start_graphics_packet(adapter, next);
         if (!NT_SUCCESS(start)) {
+#if OSVGPU_INTERNAL_GPUMMU
+            if (next->diagnostic_kind == OSVGPU_WDDM_VIRTUAL_KIND)
+                adapter->graphics_queue[adapter->graphics_queue_head].dma_epoch =
+                    OSVGPU_WDDM_DMA_EPOCH_NEVER_STARTED;
+#endif
             adapter->graphics_queued_fault_fence = (LONG)next->fence_id;
             adapter->graphics_queued_fault_status = start;
         }

@@ -268,6 +268,9 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 201) == STATUS_SUCCESS);
     CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 202) == STATUS_SUCCESS);
     CHECK(adapter.graphics_queue_count == 2);
+    /* A virtual packet lists no allocation, so a free of any used address waits
+     * for both while they may still run. */
+    CHECK(osvgpu_wddm_dma_may_be_queued(&adapter, 1));
 
     if (lost_reply) {
         adapter.rpc_poisoned = TRUE;
@@ -287,6 +290,14 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
           adapter.graphics_queue_count == 1);
     CHECK(adapter.graphics_queued_fault_fence == 202 &&
           adapter.graphics_queued_fault_status == STATUS_DEVICE_NOT_READY);
+    /* Held back, never shown to the host: no free waits for it (card #215). */
+    CHECK(!osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+    if (!lost_reply) {
+        /* A packet accepted behind it has not been held back: it counts. */
+        CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 203) == STATUS_SUCCESS);
+        CHECK(adapter.graphics_queue_count == 2 &&
+              osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+    }
 
     /* It takes the queued-fault path once its time is up. */
     now += OSVGPU_HEAD_TIMEOUT_100NS;

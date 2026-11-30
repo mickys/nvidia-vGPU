@@ -170,7 +170,7 @@ packet has a number at or below the allocation's newest one. A packet with a new
   still queued behind the allocation's last user (another context's, say) is waited for although it may not name it.
 - A packet without a number (a virtual submission with GPU-MMU, or a private record nothing tagged) may name
   anything, so it is waited for. The private data is zeroed before each Render and Present, so a record cannot carry
-  a stale number.
+  a stale number. One exception since card #215: a virtual packet held back at its turn (below).
 - The wait is outside `escape_mutex`, which an engine reset takes, sleeps 1 ms at a time and gives up after 2 s, under
   the 5 s DxgKrnl gives a driver to leave a callback before a TDR bugcheck. It also gives up at once when the queue
   is terminal or in reset. **Then the free goes ahead as before.**
@@ -228,3 +228,27 @@ workload besides the desktop was `test_d3d11_byte_targets`: `PASS checks=220 fai
 
 **Not shown:** the wait has not been seen to run on a guest, and nothing here shows that it prevents a fault. This was
 no pressure step. The memory-pressure ban stands until the coordinator lifts it.
+
+## Third piece (card #215, first piece, 2026-11-30): a held virtual packet is not waited for
+
+With `OSVGPU_INTERNAL_GPUMMU=1` only (off by default). Card #174 holds back a queued virtual packet whose address
+space has failed, or whose RPC reply was lost, when its turn comes. It stays at the head until its fault report,
+when the head's time is up, about 5 s later. It had no DMA number, so in that time a free of any address a DMA buffer
+had used slept up to 2 s, gave up, freed anyway and raised `VaDrainGaveUpCountTrace` (found in the #174 review; that
+wait was not run).
+
+When a queued virtual packet's start fails at its turn, it now gets the DMA number `~0`, which the predicate never
+matches. **Why it cannot read the address:** every failure of the virtual start returns before a GPFIFO entry is
+written, and publishing has no failure path. By the call sites, a packet is started only when it is submitted (and is
+removed if that fails) and when the one ahead of it retires; a held head does not retire, so it is not started again.
+That is read from the code.
+
+**Unchanged:** packets queued behind a held head still count, as does a running virtual packet; once the fault makes
+the queue terminal, a free gives up at once, and counts, while any of those remain. A packet of the other kinds whose
+queued start fails is waited for as before.
+
+**Offline.** `make test-wddm-virtual` (not part of `make test`), `virtual_queued_recheck`, for a failed space and for
+a lost reply, with the real submission, completion path and predicate: a free would wait while both packets are
+queued, not once the second is held back, and again once a packet is accepted behind it (failed space). It fails when
+the held packet is not marked, and when virtual packets are ignored altogether. The wait function itself was not run
+on a held head, and nothing ran on a guest. The memory-pressure ban stands.

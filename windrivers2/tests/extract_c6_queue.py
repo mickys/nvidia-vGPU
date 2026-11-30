@@ -7,6 +7,12 @@ s=Path(sys.argv[1]).read_text()
 def emit(name):
     print(re.search(rf'^(?:static )?[^\n]+\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}',s,re.M|re.S)[0])
 
+# What a free of a GPU address asks before it waits (cards #201 and #215); the
+# completion path below writes the number a held virtual packet gets.
+print('#if OSVGPU_INTERNAL_GPUMMU')
+print(re.search(r'^#define OSVGPU_WDDM_DMA_EPOCH_NEVER_STARTED [^\n]+$', s, re.M)[0])
+emit('dma_may_be_queued')
+print('#endif')
 print("#if OSVGPU_SPIRV_RENDER_PASS_ENABLED")
 for name in ("release_resolve_images", "discard_resolves", "pin_resolve_images", "upload_resolve"):
     emit(name)
