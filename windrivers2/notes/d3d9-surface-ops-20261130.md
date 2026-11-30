@@ -185,7 +185,8 @@ The shadow costs process memory: the texture's size in its own format. DXT
 textures stay as they were (not lockable in video memory). A narrow video texture
 that is lockable without being dynamic gets a shadow too (before, its lock would
 have handed out the widened texels), and a DXT texture now has to be
-`NotLockable`. Neither combination is one `d3d9.dll` was seen to send.
+`NotLockable`. Neither combination is one `d3d9.dll` was seen to send. (Card
+#164 has since made DXT lockable; see below.)
 
 Offline only (`test_umd_d3d9_context`, each of the seven formats): whole and
 partial writes with every texel of the 65x9 video surface compared, the pointer
@@ -225,9 +226,61 @@ failing `LockCb`, and `Dynamic` with `NotLockable`. The expected pixels were not
 checked against another implementation in this run; they use the conversions of
 the test's older narrow-format cases.
 
+## Dynamic and lockable DXT textures (card #164, one piece)
+
+`D3DUSAGE_DYNAMIC` DXT1, DXT3 and DXT5 textures, with or without mips, behind
+the same switch; a lockable one without the usage is taken the same way.
+Creation used to be refused. A DXT texture that is both `Dynamic` and
+`NotLockable` is still refused. Video memory still holds the unpacked B8G8R8A8,
+and each lockable level has a shadow of the application's own blocks:
+
+- `Lock` returns a pointer into the shadow, with the pitch of one row of blocks,
+  and takes no runtime lock. A rectangle must start on a block and end on one or
+  at the surface's edge; any other is refused with `E_INVALIDARG`.
+- `Unlock` of a writing lock unpacks the locked rectangle into video memory
+  under the runtime's lock, so, as for the narrow formats, the wait for queued
+  work is in `Unlock`.
+- `UpdateTexture` and `UpdateSurface` into such a texture move **whole blocks**,
+  into the shadow and, unpacked, into video memory. A rectangle that cuts blocks
+  is widened to their edges, which `UpdateTexture`'s lower levels need. A copy
+  whose source and destination lie differently within their blocks, or that
+  would leave part of a block inside the destination, is refused. Copies into a
+  `NotLockable` DXT texture (without `Dynamic`) are as before (they may start
+  inside a block).
+
+The shadow costs the texture's compressed size in process memory, on top of the
+unpacked video copy.
+
+Offline only (`test_umd_d3d9_context`, each of the three formats, single-colour
+blocks whose texels the test works out itself): a whole write with every texel
+of the 65x9 video surface compared, a rectangle ending at the lower edge, four
+rectangles that cut a block, a read-only lock, the shadow after `UpdateTexture`,
+after `UpdateSurface` of two blocks and after a rectangle that cuts blocks, a
+refused copy out of phase, refused copies that would end partway through a block
+inside the destination (from a 6x6 source, across and down), the refused
+`Dynamic` with `NotLockable` creation, a lock of the third level of a 65x9
+chain, an `UpdateTexture` rectangle across the three levels, and destruction
+while locked.
+The test fails when an unlock does not unpack, when a copy leaves the shadow
+alone, when copies are not widened to whole blocks, and when a cutting lock is
+accepted. **Not run natively:** it is not known how `d3d9.dll` creates and locks
+such textures, or what it passes for the lower levels of a partial
+`UpdateTexture`.
+
+Limits found by reading the code, neither run:
+
+- If the runtime's lock fails inside `Unlock`, the error is returned and the
+  shadow keeps the new blocks while video memory keeps the old texels, as for the
+  narrow formats. A later read-only lock then returns blocks a draw does not
+  sample, and a later partial write repairs only its own rectangle.
+- If `UpdateTexture`'s destination point on a mip chain differs from the source
+  origin by 4 texels, level 0 is copied and level 1 is then refused as out of
+  phase, which leaves a partial update. It is not known whether `d3d9.dll` ever
+  sends this.
+
 ## Not done
 
-Dynamic or lockable DXT textures, cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
+Cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
 render targets with other formats or with mips, format-converting
 `StretchRect` between other formats, renaming on a discard lock, no-wait locks,
 automatic mips and resolve. A draw samples level 0 only

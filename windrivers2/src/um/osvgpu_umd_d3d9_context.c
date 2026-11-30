@@ -52,8 +52,9 @@ typedef struct osvgpu_d3d9_resource {
     BOOL opened; /* The runtime's surface: only the destination of a present. */
     BOOL depth_surface; /* D24S8, for SetDepthStencil only. */
     BOOL dynamic; /* A lockable default-pool texture. */
-    /* A lockable video texture of a widened format: the application's own
-     * texels. A lock hands these out and a writing unlock widens the locked
+    /* A lockable video texture of a widened or block-compressed format: the
+     * application's own texels or blocks. A lock hands these out and a writing
+     * unlock widens or unpacks the locked
      * area into video memory. Level 0 owns the memory of every level. */
     BYTE *shadow;
     UINT shadow_pitch;
@@ -804,9 +805,55 @@ static BOOL depth_surface_flags(D3DDDI_RESOURCEFLAGS flags)
 #endif
 
 #if OSVGPU_INTERNAL_D3D9_HAL
+/* A shadow row holds texels of the application's format, or a row of blocks. */
 static UINT shadow_row_pitch(D3DDDIFORMAT format, UINT width)
 {
+    if (block_bytes(format))
+        return (width + 3u) / 4u * block_bytes(format);
     return (width * widened_texel_bytes(format) + 3u) & ~3u;
+}
+
+static UINT shadow_rows(D3DDDIFORMAT format, UINT height)
+{
+    return block_bytes(format) ? (height + 3u) / 4u : height;
+}
+
+/* A rectangle of a block-compressed surface: it starts on a block and ends on
+ * one or at the surface's edge. */
+static BOOL block_aligned(const D3DDDIBOX *box, UINT width, UINT height)
+{
+    return !(box->Left & 3u) && !(box->Top & 3u) &&
+        (!(box->Right & 3u) || box->Right == width) &&
+        (!(box->Bottom & 3u) || box->Bottom == height);
+}
+
+/* A copy into a lockable block-compressed texture moves whole blocks, so that
+ * its shadow and its video texels stay the same picture: the rectangle is
+ * widened to block edges (UpdateTexture's lower levels cut through blocks).
+ * Refused where source and destination lie differently within their blocks, or
+ * where the copy would leave part of a block inside the destination. */
+static BOOL whole_blocks(const osvgpu_d3d9_resource *dst, const osvgpu_d3d9_resource *src,
+                         UINT *x, UINT *y, D3DDDIBOX *box)
+{
+    if ((*x & 3u) != (box->Left & 3u) || (*y & 3u) != (box->Top & 3u))
+        return FALSE;
+    *x -= box->Left & 3u;
+    *y -= box->Top & 3u;
+    box->Left &= ~3u;
+    box->Top &= ~3u;
+    box->Right = (box->Right + 3u) & ~3u;
+    box->Bottom = (box->Bottom + 3u) & ~3u;
+    if (box->Right > src->width)
+        box->Right = src->width;
+    if (box->Bottom > src->height)
+        box->Bottom = src->height;
+    if (box->Right - box->Left > dst->width - *x)
+        box->Right = box->Left + (dst->width - *x);
+    if (box->Bottom - box->Top > dst->height - *y)
+        box->Bottom = box->Top + (dst->height - *y);
+    const UINT width = box->Right - box->Left, height = box->Bottom - box->Top;
+    return (!(width & 3u) || *x + width == dst->width) &&
+        (!(height & 3u) || *y + height == dst->height);
 }
 
 /* Zeroed shadow texels for level 0 and for every level that can be locked. The
@@ -818,7 +865,8 @@ static BOOL allocate_shadow(osvgpu_d3d9_resource *resource)
     for (UINT i = 0; i < levels; ++i) {
         const osvgpu_d3d9_resource *level = level_of(resource, i);
         if (level->video)
-            bytes += (SIZE_T)shadow_row_pitch(level->format, level->width) * level->height;
+            bytes += (SIZE_T)shadow_row_pitch(level->format, level->width) *
+                shadow_rows(level->format, level->height);
     }
     BYTE *next = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
     if (!next)
@@ -829,7 +877,7 @@ static BOOL allocate_shadow(osvgpu_d3d9_resource *resource)
             continue;
         level->shadow = next;
         level->shadow_pitch = shadow_row_pitch(level->format, level->width);
-        next += (SIZE_T)level->shadow_pitch * level->height;
+        next += (SIZE_T)level->shadow_pitch * shadow_rows(level->format, level->height);
     }
     return TRUE;
 }
@@ -862,12 +910,13 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
      * the same linear allocation without the render-target use. */
     plain = !flags.RenderTarget && !depth;
 #endif
-    /* A widened format is only a texture. One of the narrow formats may be
-     * locked, through a copy of the application's texels; compressed blocks
-     * may not. */
+    /* A widened or block-compressed format is only a texture. It may be locked,
+     * through a copy of the application's texels or blocks. A compressed one
+     * that is both dynamic and not lockable stays refused. */
     const BOOL widened =
         (widened_texel_bytes(args->Format) ||
-         (block_bytes(args->Format) && args->Flags.NotLockable && !args->Flags.Dynamic)) &&
+         (block_bytes(args->Format) &&
+          !(args->Flags.Dynamic && args->Flags.NotLockable))) &&
         args->Flags.Texture && !args->Flags.RenderTarget;
     if (!video_pool || (depth ? args->Format != D3DDDIFMT_D24S8 :
         args->Format != D3DDDIFMT_X8R8G8B8 && args->Format != D3DDDIFMT_A8R8G8B8 &&
@@ -1011,7 +1060,8 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     }
 #if OSVGPU_INTERNAL_D3D9_HAL
     resource->depth_surface = depth;
-    if (resource->video && widened_texel_bytes(args->Format) &&
+    if (resource->video &&
+        (widened_texel_bytes(args->Format) || block_bytes(args->Format)) &&
         !allocate_shadow(resource)) {
         release_backing(device, resource);
         free_resource(resource);
@@ -1284,14 +1334,21 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
 #if OSVGPU_INTERNAL_D3D9_HAL
     if (resource->shadow) {
         /* Nothing to wait for until the unlock writes video memory. */
-        resource->shadow_area = args->Flags.AreaValid ? rect_box(&args->Area) :
+        const D3DDDIBOX area = args->Flags.AreaValid ? rect_box(&args->Area) :
             (D3DDDIBOX){.Right = resource->width, .Bottom = resource->height, .Back = 1};
+        const UINT block = block_bytes(resource->format);
+        if (block && !block_aligned(&area, resource->width, resource->height))
+            return E_INVALIDARG;
+        resource->shadow_area = area;
         resource->shadow_write = !args->Flags.ReadOnly;
         resource->locked = TRUE;
-        args->pSurfData = resource->shadow + (SIZE_T)offset_y * resource->shadow_pitch +
-            (SIZE_T)offset_x * widened_texel_bytes(resource->format);
+        args->pSurfData = resource->shadow +
+            (SIZE_T)(block ? offset_y / 4u : offset_y) * resource->shadow_pitch +
+            (block ? (SIZE_T)(offset_x / 4u) * block :
+             (SIZE_T)offset_x * widened_texel_bytes(resource->format));
         args->Pitch = resource->shadow_pitch;
-        args->SlicePitch = resource->shadow_pitch * resource->height;
+        args->SlicePitch = resource->shadow_pitch *
+            shadow_rows(resource->format, resource->height);
         return S_OK;
     }
 #endif
@@ -1307,8 +1364,8 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
 }
 
 #if OSVGPU_INTERNAL_D3D9_HAL
-/* The locked area of the shadow, widened into video memory. The runtime's lock
- * waits for submitted work that samples the old texels. */
+/* The locked area of the shadow, widened or unpacked into video memory. The
+ * runtime's lock waits for submitted work that samples the old texels. */
 static HRESULT widen_shadow(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *resource)
 {
     BYTE *base;
@@ -1318,10 +1375,15 @@ static HRESULT widen_shadow(osvgpu_d3d9_device *device, const osvgpu_d3d9_resour
     const D3DDDIBOX *area = &resource->shadow_area;
     const UINT narrow = widened_texel_bytes(resource->format);
     for (UINT y = area->Top; y < area->Bottom; ++y)
-        widen_row(resource->format, byte_at(base, resource, area->Left, y, 0),
-                  resource->shadow + (SIZE_T)y * resource->shadow_pitch +
-                      (SIZE_T)area->Left * narrow,
-                  area->Right - area->Left);
+        if (block_bytes(resource->format))
+            decode_row(resource->format, byte_at(base, resource, area->Left, y, 0),
+                       resource->shadow, resource->shadow_pitch, area->Left, y,
+                       area->Right - area->Left);
+        else
+            widen_row(resource->format, byte_at(base, resource, area->Left, y, 0),
+                      resource->shadow + (SIZE_T)y * resource->shadow_pitch +
+                          (SIZE_T)area->Left * narrow,
+                      area->Right - area->Left);
     return unmap_surface(device, resource);
 }
 #endif
@@ -1411,14 +1473,24 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
                         const osvgpu_d3d9_resource *src,
                         UINT x, UINT y, UINT z, const D3DDDIBOX *box, BOOL volume)
 {
-    const UINT width = box->Right - box->Left;
-    const UINT height = box->Bottom - box->Top;
+    UINT width = box->Right - box->Left;
+    UINT height = box->Bottom - box->Top;
     const UINT depth = box->Back - box->Front;
     if (!dst || !src || dst->locked || src->locked || dst->buffer || src->buffer ||
         dst->volume != volume || src->volume != volume || dst->format != src->format ||
         !box_fits(src, box) || !region_fits(x, width, dst->width) ||
         !region_fits(y, height, dst->height) || !region_fits(z, depth, dst->depth))
         return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    D3DDDIBOX grown = *box;
+    if (dst->shadow && block_bytes(dst->format)) {
+        if (!whole_blocks(dst, src, &x, &y, &grown))
+            return E_INVALIDARG;
+        box = &grown;
+        width = box->Right - box->Left;
+        height = box->Bottom - box->Top;
+    }
+#endif
     /* Texel sizes differ only between an application's narrow texels and their
      * widened video copy, and only that direction is made. */
     const BOOL widen = src->bytes_per_element != dst->bytes_per_element;
@@ -1479,6 +1551,16 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
     }
     if (snapshot)
         HeapFree(GetProcessHeap(), 0, snapshot);
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The blocks themselves, for a later lock. */
+    if (blocks && dst->shadow)
+        for (UINT row = 0; row < (height + 3u) / 4u; ++row)
+            memcpy(dst->shadow + (SIZE_T)(y / 4u + row) * dst->shadow_pitch +
+                       (SIZE_T)(x / 4u) * block_bytes(src->format),
+                   src_base + (SIZE_T)(box->Top / 4u + row) * src->pitch +
+                       (SIZE_T)(box->Left / 4u) * block_bytes(src->format),
+                   (SIZE_T)((width + 3u) / 4u) * block_bytes(src->format));
+#endif
     return unmap_pair(device, src, dst);
 }
 

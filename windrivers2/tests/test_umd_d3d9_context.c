@@ -954,6 +954,275 @@ static UINT opaque565(UINT packed)
 
 enum { dxt_columns = 17, dxt_rows = 3 }; /* blocks of a 65x9 surface */
 
+/* A block of one colour: the first end point, which every index names, above the
+ * second, so that DXT1 has four colours. The alpha is seventeen times a nibble,
+ * which DXT3 and DXT5 both hold exactly. Returns the texel it unpacks to. */
+static UINT solid_block(D3DDDIFORMAT format, BYTE *block, UINT id)
+{
+    const UINT size = format == D3DDDIFMT_DXT1 ? 8u : 16u;
+    const UINT colour = (0x0841u + id * 0x0123u) & 0xffffu, nibble = (id * 7u + 3u) & 15u;
+    BYTE *const ends = block + size - 8u;
+    memset(block, 0, size);
+    ends[0] = (BYTE)colour;
+    ends[1] = (BYTE)(colour >> 8);
+    if (format == D3DDDIFMT_DXT3)
+        memset(block, (int)(nibble * 17u), 8);
+    if (format == D3DDDIFMT_DXT5)
+        block[0] = (BYTE)(nibble * 17u); /* Above the second alpha, 0. */
+    const UINT full = opaque565(colour);
+    return format == D3DDDIFMT_DXT1 ? full : (full & 0x00ffffffu) | (nibble * 17u) << 24;
+}
+
+/* Whether the video level at `offset` shows block `ids[row][column]` inside the
+ * rectangle and the sentinel everywhere else of its width x height. */
+static int video_shows(D3DDDIFORMAT format, UINT offset, UINT pitch, UINT width, UINT height,
+                       RECT inside, UINT ids[3][17])
+{
+    BYTE block[16];
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            const BOOL in = (LONG)x >= inside.left && (LONG)x < inside.right &&
+                (LONG)y >= inside.top && (LONG)y < inside.bottom;
+            const UINT expected = in ? solid_block(format, block, ids[y / 4u][x / 4u]) :
+                0x5a5a5a5au;
+            if (stored_texel(offset, pitch, x, y) != expected) {
+                fprintf(stderr, "video texel %u,%u is %08x, expected %08x\n", x, y,
+                        stored_texel(offset, pitch, x, y), expected);
+                return 0;
+            }
+        }
+    return 1;
+}
+
+/* Whether the application's blocks are the ones named. */
+static int blocks_are(D3DDDIFORMAT format, const BYTE *base, UINT pitch, UINT columns,
+                      UINT rows, UINT ids[3][17])
+{
+    const UINT size = format == D3DDDIFMT_DXT1 ? 8u : 16u;
+    BYTE block[16];
+    for (UINT by = 0; by < rows; ++by)
+        for (UINT bx = 0; bx < columns; ++bx) {
+            solid_block(format, block, ids[by][bx]);
+            if (memcmp(base + by * pitch + bx * size, block, size)) {
+                fprintf(stderr, "block %u,%u is not block %u\n", bx, by, ids[by][bx]);
+                return 0;
+            }
+        }
+    return 1;
+}
+
+/* Dynamic and lockable DXT textures (card #164): a lock hands out the
+ * application's blocks, a writing unlock unpacks the locked rectangle into video
+ * memory, and copies keep both. */
+static int check_dynamic_blocks(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
+                                D3DDDIFORMAT format)
+{
+    const UINT size = format == D3DDDIFMT_DXT1 ? 8u : 16u;
+    const UINT pitch = dxt_columns * size;
+    static BYTE source[dxt_rows * dxt_columns * 16];
+    UINT ids[3][17], source_ids[3][17];
+    D3DDDI_SURFACEINFO local = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE video = {.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = &local, .SurfCount = 1,
+        .Flags = {.Texture = 1, .RenderTarget = 1}};
+    CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .Dynamic = 1, .NotLockable = 1};
+    CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1}; /* Lockable, not dynamic. */
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .Dynamic = 1};
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+
+    /* The whole surface: 17 by 3 blocks, the last column and row cut off. */
+    D3DDDIARG_LOCK lock = {.hResource = video.hResource, .Flags = {.Discard = 1}};
+    const D3DDDIARG_UNLOCK unlock = {.hResource = video.hResource};
+    unsigned locks = video_locks, writes = video_write_locks;
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.Pitch == pitch &&
+          lock.SlicePitch == pitch * dxt_rows && lock.pSurfData && video_locks == locks);
+    BYTE *const base = lock.pSurfData;
+    CHECK(base < (BYTE *)target_backing || base >= (BYTE *)target_backing + 9 * 512);
+    for (UINT by = 0; by < dxt_rows; ++by)
+        for (UINT bx = 0; bx < dxt_columns; ++bx) {
+            ids[by][bx] = by * dxt_columns + bx;
+            solid_block(format, base + by * pitch + bx * size, ids[by][bx]);
+        }
+    memset((void *)target_backing, 0x5a, 9 * 512);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK && video_locks == locks + 1 &&
+          video_write_locks == writes + 1 && video_unlocks == video_locks);
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){0, 0, 65, 9}, ids));
+
+    /* A rectangle on block edges, ending at the surface's lower edge. */
+    memset((void *)target_backing, 0x5a, 9 * 512);
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Area = {4, 4, 12, 9},
+        .Flags = {.AreaValid = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.Pitch == pitch &&
+          lock.pSurfData == base + pitch + size);
+    for (UINT by = 1; by < 3; ++by)
+        for (UINT bx = 1; bx < 3; ++bx) {
+            ids[by][bx] = 100u + by * 2u + bx;
+            solid_block(format, base + by * pitch + bx * size, ids[by][bx]);
+        }
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){4, 4, 12, 9}, ids));
+
+    /* Rectangles that cut a block are refused and leave nothing locked. */
+    static const RECT cut[] = {{3, 0, 8, 4}, {0, 2, 8, 8}, {0, 0, 6, 4}, {0, 0, 8, 6}};
+    for (UINT i = 0; i < ARRAYSIZE(cut); ++i) {
+        lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Area = cut[i],
+            .Flags = {.AreaValid = 1}};
+        CHECK(funcs->pfnLock(device, &lock) == E_INVALIDARG);
+    }
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.ReadOnly = 1}};
+    locks = video_locks;
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.pSurfData == base);
+    CHECK(blocks_are(format, base, pitch, dxt_columns, dxt_rows, ids));
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK && video_locks == locks);
+
+    /* UpdateTexture from system blocks fills video memory and the later lock. */
+    for (UINT by = 0; by < dxt_rows; ++by)
+        for (UINT bx = 0; bx < dxt_columns; ++bx) {
+            source_ids[by][bx] = 200u + by * dxt_columns + bx;
+            solid_block(format, source + by * pitch + bx * size, source_ids[by][bx]);
+        }
+    D3DDDI_SURFACEINFO system = {.Width = 65, .Height = 9, .pSysMem = source,
+        .SysMemPitch = pitch};
+    D3DDDIARG_CREATERESOURCE cpu = {.hResource = &system, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = format, .pSurfList = &system, .SurfCount = 1, .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &cpu) == S_OK);
+    D3DDDIARG_TEXBLT1 upload = {.hDstResource = video.hResource,
+        .hSrcResource = cpu.hResource, .SrcRect = {0, 0, 65, 9}};
+    memset((void *)target_backing, 0x5a, 9 * 512);
+    CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+    memcpy(ids, source_ids, sizeof(ids));
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){0, 0, 65, 9}, ids));
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.ReadOnly = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK);
+    CHECK(blocks_are(format, base, pitch, dxt_columns, dxt_rows, ids));
+    CHECK(funcs->pfnTexBlt1(device, &upload) == E_INVALIDARG); /* While locked. */
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+
+    /* UpdateSurface of two blocks to another place. */
+    D3DDDIARG_BLT part = {.hSrcResource = cpu.hResource, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 8, 4}, .DstRect = {16, 4, 24, 8}};
+    memset((void *)target_backing, 0x5a, 9 * 512);
+    CHECK(funcs->pfnBlt(device, &part) == S_OK);
+    ids[1][4] = source_ids[0][0];
+    ids[1][5] = source_ids[0][1];
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){16, 4, 24, 8}, ids));
+
+    /* A rectangle that cuts blocks moves the whole blocks it touches. */
+    upload.SrcRect = (RECT){3, 1, 10, 6};
+    upload.DstPoint = (POINT){3, 1};
+    memset((void *)target_backing, 0x5a, 9 * 512);
+    CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+    for (UINT by = 0; by < 2; ++by)
+        for (UINT bx = 0; bx < 3; ++bx)
+            ids[by][bx] = source_ids[by][bx];
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){0, 0, 12, 8}, ids));
+    /* Not where source and destination lie differently within their blocks. */
+    part = (D3DDDIARG_BLT){.hSrcResource = cpu.hResource, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 8, 4}, .DstRect = {2, 0, 10, 4}};
+    memset((void *)target_backing, 0x5a, 9 * 512);
+    CHECK(funcs->pfnBlt(device, &part) == E_INVALIDARG);
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){0, 0, 0, 0}, ids));
+    /* Nor where it would leave part of a block inside the destination: a source
+     * of 6x6 texels ends partway through its last blocks, across and down. */
+    static BYTE small_blocks[2 * 2 * 16];
+    for (UINT by = 0; by < 2; ++by)
+        for (UINT bx = 0; bx < 2; ++bx)
+            solid_block(format, small_blocks + by * 2u * size + bx * size, 400u + by * 2u + bx);
+    D3DDDI_SURFACEINFO small = {.Width = 6, .Height = 6, .pSysMem = small_blocks,
+        .SysMemPitch = 2 * size};
+    D3DDDIARG_CREATERESOURCE odd = {.hResource = &small, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = format, .pSurfList = &small, .SurfCount = 1, .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &odd) == S_OK);
+    static const RECT partly[] = {{0, 0, 6, 4}, {0, 0, 4, 6}}; /* across, down */
+    for (UINT i = 0; i < ARRAYSIZE(partly); ++i) {
+        part = (D3DDDIARG_BLT){.hSrcResource = odd.hResource,
+            .hDstResource = video.hResource, .SrcRect = partly[i], .DstRect = partly[i]};
+        CHECK(funcs->pfnBlt(device, &part) == E_INVALIDARG);
+        CHECK(video_shows(format, 0, 512, 65, 9, (RECT){0, 0, 0, 0}, ids));
+    }
+    CHECK(funcs->pfnDestroyResource(device, odd.hResource) == S_OK);
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.ReadOnly = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK);
+    CHECK(blocks_are(format, base, pitch, dxt_columns, dxt_rows, ids));
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+
+    /* A chain of 65x9, 32x4 and 16x2 texels: a level of its own, and an
+     * UpdateTexture of one rectangle, which cuts the lower levels' blocks. */
+    D3DDDI_SURFACEINFO chain[3] = {{.Width = 65, .Height = 9}, {.Width = 32, .Height = 4},
+        {.Width = 16, .Height = 2}};
+    static const UINT offsets[3] = {0, 9 * 512, 9 * 512 + 4 * 256};
+    static const UINT columns[3] = {17, 8, 4}, rows[3] = {3, 1, 1};
+    video = (D3DDDIARG_CREATERESOURCE){.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = chain, .SurfCount = 3,
+        .MipLevels = 3, .Flags = {.Texture = 1, .Dynamic = 1}};
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+    static BYTE levels[3][3 * 17 * 16];
+    UINT level_ids[3][3][17] = {{{0}}};
+    D3DDDI_SURFACEINFO system_chain[3];
+    for (UINT i = 0; i < 3; ++i) {
+        for (UINT by = 0; by < rows[i]; ++by)
+            for (UINT bx = 0; bx < columns[i]; ++bx) {
+                level_ids[i][by][bx] = 300u + i * 60u + by * 17u + bx;
+                solid_block(format, levels[i] + by * columns[i] * size + bx * size,
+                            level_ids[i][by][bx]);
+            }
+        system_chain[i] = (D3DDDI_SURFACEINFO){.Width = chain[i].Width,
+            .Height = chain[i].Height, .pSysMem = levels[i], .SysMemPitch = columns[i] * size};
+    }
+    cpu = (D3DDDIARG_CREATERESOURCE){.hResource = system_chain, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = format, .pSurfList = system_chain, .SurfCount = 3, .MipLevels = 3,
+        .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &cpu) == S_OK);
+
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .SubResourceIndex = 2};
+    const D3DDDIARG_UNLOCK third = {.hResource = video.hResource, .SubResourceIndex = 2};
+    memset((void *)target_backing, 0x5a, 9 * 512 + 6 * 256);
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.Pitch == 4 * size &&
+          lock.SlicePitch == 4 * size);
+    UINT last[3][17] = {{70, 71, 72, 73}};
+    for (UINT bx = 0; bx < 4; ++bx)
+        solid_block(format, (BYTE *)lock.pSurfData + bx * size, last[0][bx]);
+    CHECK(funcs->pfnUnlock(device, &third) == S_OK);
+    CHECK(video_shows(format, offsets[2], 256, 16, 2, (RECT){0, 0, 16, 2}, last));
+    CHECK(stored_texel(offsets[1], 256, 0, 0) == 0x5a5a5a5au);
+    CHECK(stored_texel(0, 512, 0, 0) == 0x5a5a5a5au);
+
+    /* Level 0 takes two blocks. Level 1's rectangle, texels 4,2 to 8,4, and
+     * level 2's, texels 2,1 to 4,2, each cut one block, which moves whole. */
+    upload = (D3DDDIARG_TEXBLT1){.hDstResource = video.hResource,
+        .hSrcResource = cpu.hResource, .SrcRect = {8, 4, 16, 8}, .DstPoint = {8, 4}};
+    memset((void *)target_backing, 0x5a, 9 * 512 + 6 * 256);
+    CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){8, 4, 16, 8}, level_ids[0]));
+    CHECK(video_shows(format, offsets[1], 256, 32, 4, (RECT){4, 0, 8, 4}, level_ids[1]));
+    CHECK(video_shows(format, offsets[2], 256, 16, 2, (RECT){0, 0, 4, 2}, level_ids[2]));
+    static const UINT moved[3] = {0, 1, 0};
+    for (UINT i = 1; i < 3; ++i) {
+        lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .SubResourceIndex = i,
+            .Flags = {.ReadOnly = 1}};
+        const D3DDDIARG_UNLOCK done = {.hResource = video.hResource, .SubResourceIndex = i};
+        CHECK(funcs->pfnLock(device, &lock) == S_OK);
+        UINT got[3][17] = {{level_ids[i][0][moved[i]]}};
+        CHECK(blocks_are(format, (const BYTE *)lock.pSurfData + moved[i] * size, lock.Pitch,
+                         1, 1, got));
+        CHECK(funcs->pfnUnlock(device, &done) == S_OK);
+    }
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK); /* While locked. */
+    CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
+    return 0;
+}
+
 /* DXT1, DXT3 and DXT5: 4x4 blocks in system memory, decoded into video memory. */
 static int check_block_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
 {
@@ -1001,14 +1270,11 @@ static int check_block_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
             .Flags = {.AreaValid = 1}};
         CHECK(funcs->pfnLock(device, &area) == D3DERR_NOTAVAILABLE);
 
+        CHECK(!check_dynamic_blocks(device, funcs, format));
         D3DDDI_SURFACEINFO local = {.Width = 65, .Height = 9};
         D3DDDIARG_CREATERESOURCE video = {.hResource = &runtime_target,
             .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = &local,
-            .SurfCount = 1, .Flags = {.Texture = 1, .Dynamic = 1}};
-        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
-        video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1}; /* Lockable, not dynamic. */
-        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
-        video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
+            .SurfCount = 1, .Flags = {.Texture = 1, .NotLockable = 1}};
         CHECK(create_resource(funcs, device, &video) == S_OK);
 
         /* The whole surface, then a rectangle that starts inside a block. */
