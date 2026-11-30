@@ -166,8 +166,8 @@ draw at a time, inside that draw's own push buffer.
   its `Begin` and `End`, so queries may overlap. `GetData`, once the context has
   passed the query's `End`, adds those reports. When all 4096 reports are taken,
   the next counted draw first waits for the context and moves every report into
-  the queries that own it; a program that counts more draws than that in one
-  frame waits for the GPU once per 4096 of them.
+  the queries that own it. `GetData` does not free reports, so a program waits
+  for the GPU once per 4096 counted draws, across frames, inside a draw call.
 - The driver writes a value no draw can reach into a report before submitting.
   A report that still holds it after the context has passed makes the query
   fail with `E_FAIL`: never a wrong count.
@@ -178,13 +178,23 @@ draw at a time, inside that draw's own push buffer.
 Offline: the miniport replay (`counted_draw` in `test_wddm_c6_callbacks.c`)
 compares the DMA words and the refusals; `check_occlusion` in
 `test_umd_d3d9_context.c` submits real draws, shaders compiled by the compiler
-under test, to a stand-in for the GPU. The counter methods have not run on
-hardware. `test_d3d9_window_ops occlusion` compares counts that the
-rasterization rules fix; it has not run on a guest.
+under test, to a stand-in for the GPU. `test_d3d9_window_ops occlusion`
+compares counts that the rasterization rules fix.
+
+**On hardware (card #176, 2026-11-30).** Slot c01, base b0004, signed trial
+2026.11.30.6110 from `6ad97a38` with `OSVGPU_INTERNAL_D3D9_HAL=1` for the
+miniport and the user-mode driver, cold boot, one run of each step. `occlusion`
+passed, every count exact: 0 for a `Clear` alone, 8000, 400 (a rectangle half
+outside the target), 11600 and 1700 for two overlapping queries, 4000 with the
+alpha test, 8000, 0 and 4000 with the depth test, and 80000 and 1600 for a query
+around 5000 draws, which goes past the 4096 report slots, and one around its
+first 100. `query` passed (event, occlusion around a `Clear`: 0, timestamp). The
+device stayed, with no bugcheck, no display event and no host Xid. These draws
+are untextured: a counted `TEXTURED_DRAW` has still only run offline.
 
 ## Not done
 
-A native run of the occlusion queries,
+A native run of occlusion queries around textured draws,
 flip-model and full-screen presents, the flip and discard swap effects as flips,
 whether present intervals are honoured, dirty rectangles, lost-device handling,
 shared resources, and the vGPU as the only display.
