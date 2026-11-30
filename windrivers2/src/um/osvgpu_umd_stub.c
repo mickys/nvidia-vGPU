@@ -560,6 +560,20 @@ static double osvgpu_linear_to_srgb(double value)
     return value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
 }
 
+/* A sampler's BORDER colour as the draw packet carries it. */
+static struct osvgpu_border_color osvgpu_sampler_border(
+    const D3D10_DDI_SAMPLER_DESC *d)
+{
+    struct osvgpu_border_color color = {{0}, 0};
+    if (d) {
+        memcpy(color.rgba, d->BorderColor, sizeof(color.rgba));
+        for (UINT i = 0; i < 3; ++i)
+            color.srgb |= (UINT)(osvgpu_linear_to_srgb(d->BorderColor[i]) *
+                                 255.0 + 0.5) << (8 * i);
+    }
+    return color;
+}
+
 static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE,
     D3D10DDI_HRESOURCE, UINT, D3D10DDI_HRESOURCE, UINT, DXGI_FORMAT);
 
@@ -4694,8 +4708,9 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
        (mode >= OSVGPU_SAMPLER_ANISO_BASE && !osvgpu_aniso_unrestricted_lod(d)) ||
        !(d->MipLODBias>=-16.0f && d->MipLODBias<=15.99609375f) ||
        !(d->MinLOD<=d->MaxLOD))return FALSE;
-    /* The draw packet carries no border colour: transparent black (Direct2D),
-     * opaque black and opaque white can be sampled, other colours cannot. */
+    /* Transparent black (Direct2D), opaque black and opaque white have address
+     * modes of their own. Any other colour goes into the draw's table: the
+     * packet names it as entry 0 here, and the draw gives it its entry. */
     uint32_t border = OSVGPU_ADDRESS_BORDER;
     if(d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
        d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_BORDER ||
@@ -4708,7 +4723,7 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
         else if(c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1)
             border = OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE;
         else
-            return FALSE;
+            border = OSVGPU_ADDRESS_BORDER_CUSTOM;
     }
     FLOAT min_lod=d->MinLOD<0.0f?0.0f:d->MinLOD>15.99609375f?15.99609375f:d->MinLOD;
     FLOAT max_lod=d->MaxLOD<0.0f?0.0f:d->MaxLOD>15.99609375f?15.99609375f:d->MaxLOD;
@@ -4732,7 +4747,9 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
         d->BorderColor[0] == 0 && d->BorderColor[1] == 0 &&
         d->BorderColor[2] == 0 && d->BorderColor[3] == 0)
         candidate.mip_filter = OSVGPU_SAMPLER_SCENE_SHADOW;
-    if(osvgpu_sampler_header(&candidate,header))return FALSE;
+    const struct osvgpu_border_color colors[OSVGPU_BORDER_COLORS] = {
+        osvgpu_sampler_border(d)};
+    if(osvgpu_sampler_header_borders(&candidate,colors,header))return FALSE;
     *out=candidate;return TRUE;
 }
 

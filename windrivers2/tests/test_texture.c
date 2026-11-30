@@ -395,6 +395,34 @@ int main(void)
   sampler.address_u=mixed[i][0];sampler.address_v=mixed[i][1];sampler.address_w=mixed[i][2];
   assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
  }
+ /* Modes 8 to 11 take the colour from the draw's table (card #103): the floats
+  * in words 4-7 and the 8-bit sRGB copy in word 2 bits 24-31 and word 3 bits
+  * 12-27. Without a table, or with the sRGB word's top byte set, nothing is
+  * written. */
+ struct osvgpu_border_color table[OSVGPU_BORDER_COLORS]={{{0},0}};
+ for(unsigned entry=0;entry<OSVGPU_BORDER_COLORS;++entry){
+  for(unsigned c=0;c<4;++c)table[entry].rgba[c]=UINT32_C(0x3e000000)+entry*16u+c;
+  table[entry].srgb=UINT32_C(0x00c08040)+entry;
+  memset(h,0xa5,sizeof(h));
+  sampler.address_u=sampler.address_v=OSVGPU_ADDRESS_BORDER_CUSTOM+entry;
+  sampler.address_w=3;
+  assert(!osvgpu_sampler_header_borders(&sampler,table,h));
+  assert((h[0]&7)==3 && ((h[0]>>3)&7)==3 && ((h[0]>>6)&7)==2);
+  assert(!memcmp(&h[4],table[entry].rgba,16));
+  assert((h[2]>>24)==0x40u+entry);
+  assert(h[3]==((UINT32_C(0x80)<<12)|(UINT32_C(0xc0)<<20)));
+ }
+ memcpy(before,h,sizeof(h));
+ assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
+ sampler.address_v=OSVGPU_ADDRESS_BORDER_CUSTOM; /* two colours in one sampler */
+ assert(osvgpu_sampler_header_borders(&sampler,table,h)==-1 && !memcmp(before,h,sizeof(h)));
+ sampler.address_v=OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE;
+ assert(osvgpu_sampler_header_borders(&sampler,table,h)==-1 && !memcmp(before,h,sizeof(h)));
+ sampler.address_u=sampler.address_v=OSVGPU_ADDRESS_BORDER_CUSTOM+OSVGPU_BORDER_COLORS;
+ assert(osvgpu_sampler_header_borders(&sampler,table,h)==-1 && !memcmp(before,h,sizeof(h)));
+ sampler.address_u=sampler.address_v=OSVGPU_ADDRESS_BORDER_CUSTOM;
+ table[0].srgb=UINT32_C(0x01000000);
+ assert(osvgpu_sampler_header_borders(&sampler,table,h)==-1 && !memcmp(before,h,sizeof(h)));
  sampler.address_v=2;sampler.address_w=3;
  sampler.address_u=1;sampler.min_linear=2;
  assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
@@ -431,6 +459,32 @@ int main(void)
  assert(pools.textures[3][0]==0 && pools.samplers[5][0]==0);
  assert(!osvgpu_sampler_header(&textures.samplers[1][5],expected));
  assert(!memcmp(pools.samplers[21],expected,sizeof(expected)));
+ /* A draw's table: an entry a bound sampler names reaches its header in the
+  * pool. One nobody names must be all zero, and so must the top sRGB byte. */
+ {
+  struct osvgpu_draw_textures colored=textures;
+  struct osvgpu_texture_pools built;
+  colored.samplers[1][5].address_u=OSVGPU_ADDRESS_BORDER_CUSTOM+2;
+  assert(!osvgpu_textures_validate(&colored,allocations,2,0)); /* a zero colour */
+  colored.borders[2]=(struct osvgpu_border_color){{1,2,3,4},UINT32_C(0x00030201)};
+  assert(!osvgpu_textures_validate(&colored,allocations,2,0));
+  assert(!osvgpu_texture_pools_build(&colored,allocations,2,0,&built));
+  assert(built.samplers[21][4]==1 && built.samplers[21][7]==4 &&
+         (built.samplers[21][2]>>24)==1 &&
+         built.samplers[21][3]==((UINT32_C(2)<<12)|(UINT32_C(3)<<20)));
+  colored.borders[2].srgb=UINT32_C(0x01030201);
+  assert(osvgpu_textures_validate(&colored,allocations,2,0));
+  colored.borders[2].srgb=UINT32_C(0x00030201);
+  for(unsigned word=0;word<5;++word){
+   struct osvgpu_draw_textures stray=colored;
+   if(word<4)stray.borders[1].rgba[word]=1;else stray.borders[1].srgb=1;
+   assert(osvgpu_textures_validate(&stray,allocations,2,0));
+  }
+  /* An unbound slot's sampler names nothing. */
+  colored.samplers[1][6].address_u=OSVGPU_ADDRESS_BORDER_CUSTOM+1;
+  colored.borders[1].rgba[0]=1;
+  assert(osvgpu_textures_validate(&colored,allocations,2,0));
+ }
  snapshot=pools;textures.allocations[1][3]=2;
  assert(osvgpu_texture_pools_build(&textures,allocations,2,0,&pools)==-1);
  assert(!memcmp(&snapshot,&pools,sizeof(pools)));

@@ -398,16 +398,32 @@ struct osvgpu_texture_sampler {
     int32_t lod_bias;
 };
 /* Sampler packet address modes are D3D's: wrap 1, mirror 2, clamp 3, border 4,
- * mirror once 5. The packet carries no border colour, so BORDER with opaque
- * black or opaque white has a mode of its own. */
+ * mirror once 5. A sampler has no colour of its own: BORDER with transparent
+ * black (4), opaque black or opaque white has a mode for it, and BORDER with
+ * any other colour names one of the draw's border colours, mode
+ * OSVGPU_ADDRESS_BORDER_CUSTOM plus its index (card #103). */
 #define OSVGPU_ADDRESS_BORDER 4u
 #define OSVGPU_ADDRESS_BORDER_OPAQUE_BLACK 6u
 #define OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE 7u
+#define OSVGPU_ADDRESS_BORDER_CUSTOM 8u
+#define OSVGPU_BORDER_COLORS 4u
+struct osvgpu_border_color {
+    uint32_t rgba[4]; /* IEEE binary32, as the sampler state has them */
+    /* Red, green and blue as 8-bit sRGB, in bits 0-7, 8-15 and 16-23. An sRGB
+     * texture reads these in place of the floats. */
+    uint32_t srgb;
+};
+static inline int osvgpu_address_is_custom_border(uint32_t mode)
+{
+    return mode >= OSVGPU_ADDRESS_BORDER_CUSTOM &&
+        mode - OSVGPU_ADDRESS_BORDER_CUSTOM < OSVGPU_BORDER_COLORS;
+}
 static inline int osvgpu_address_is_border(uint32_t mode)
 {
     return mode == OSVGPU_ADDRESS_BORDER ||
         mode == OSVGPU_ADDRESS_BORDER_OPAQUE_BLACK ||
-        mode == OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE;
+        mode == OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE ||
+        osvgpu_address_is_custom_border(mode);
 }
 /* The hardware's address selector for a packet address mode: one less, except
  * for mirror once and the border colours. Selector 3 reads the border colour;
@@ -416,8 +432,11 @@ static inline uint32_t osvgpu_address_selector(uint32_t mode)
 {
     return osvgpu_address_is_border(mode) ? 3u : mode == 5u ? 5u : mode - 1u;
 }
-static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
-                                      uint32_t output[8])
+/* `borders` is the draw's table of OSVGPU_BORDER_COLORS colours, or NULL for a
+ * sampler that may not name one. */
+static inline int osvgpu_sampler_header_borders(
+    const struct osvgpu_texture_sampler *s,
+    const struct osvgpu_border_color *borders, uint32_t output[8])
 {
     uint32_t words[8]={0};
     if (s && output && s->mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW) {
@@ -443,9 +462,14 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
         memcpy(output, words, sizeof(words));
         return 0;
     }
+    const uint32_t last_mode = borders ?
+        OSVGPU_ADDRESS_BORDER_CUSTOM + OSVGPU_BORDER_COLORS - 1u :
+        OSVGPU_ADDRESS_BORDER_OPAQUE_WHITE;
     if(!s || !output || s->min_linear>1 || s->mag_linear>1 ||
-       s->address_u<1 || s->address_u>7 || s->address_v<1 || s->address_v>7 ||
-       s->address_w<1 || s->address_w>7 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
+       s->address_u<1 || s->address_u>last_mode ||
+       s->address_v<1 || s->address_v>last_mode ||
+       s->address_w<1 || s->address_w>last_mode ||
+       s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
        (s->mip_filter>=OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
         (!s->min_linear || !s->mag_linear)) ||
        s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||
@@ -485,7 +509,20 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
             words[3]|=(UINT32_C(0xff)<<12)|(UINT32_C(0xff)<<20);
         }
     }
+    if(osvgpu_address_is_custom_border(border)){
+        const struct osvgpu_border_color *color=
+            &borders[border-OSVGPU_ADDRESS_BORDER_CUSTOM];
+        if(color->srgb>>24)return -1;
+        memcpy(&words[4],color->rgba,sizeof(color->rgba));
+        words[2]|=(color->srgb&0xffu)<<24;
+        words[3]|=(((color->srgb>>8)&0xffu)<<12)|(((color->srgb>>16)&0xffu)<<20);
+    }
     memcpy(output,words,sizeof(words));return 0;
+}
+static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
+                                      uint32_t output[8])
+{
+    return osvgpu_sampler_header_borders(s, 0, output);
 }
 #define OSVGPU_TEXTURE_STAGES 2u
 #define OSVGPU_TEXTURE_SLOTS 128u
@@ -599,6 +636,8 @@ struct osvgpu_draw_textures {
      * explicit BC3_UNORM. Buffers use a typed format. */
     struct osvgpu_buffer_view views[2][128];
     struct osvgpu_texture_sampler samplers[2][16];
+    /* The colours bound samplers name. An entry none names is all zero. */
+    struct osvgpu_border_color borders[OSVGPU_BORDER_COLORS];
 };
 /* Require the complete PS binding set. The UMD separately proves texture
  * instruction pairing in the compiler. KMD validates the packet shape. */
@@ -666,9 +705,9 @@ struct osvgpu_wddm_textured_draw {
     struct osvgpu_draw_textures textures;
 };
 #if defined(__cplusplus)
-static_assert(sizeof(osvgpu_wddm_textured_draw)==7128,"textured draw ABI");
+static_assert(sizeof(osvgpu_wddm_textured_draw)==7208,"textured draw ABI");
 #else
-_Static_assert(sizeof(struct osvgpu_wddm_textured_draw)==7128,"textured draw ABI");
+_Static_assert(sizeof(struct osvgpu_wddm_textured_draw)==7208,"textured draw ABI");
 #endif
 struct osvgpu_texture_pools;
 #define OSVGPU_WDDM_COMMAND_INDEXED_DRAW 10u
@@ -680,9 +719,9 @@ struct osvgpu_wddm_indexed_draw {
     int32_t base_vertex;
 };
 #if defined(__cplusplus)
-static_assert(sizeof(osvgpu_wddm_indexed_draw)==7144,"indexed draw ABI");
+static_assert(sizeof(osvgpu_wddm_indexed_draw)==7224,"indexed draw ABI");
 #else
-_Static_assert(sizeof(struct osvgpu_wddm_indexed_draw)==7144,"indexed draw ABI");
+_Static_assert(sizeof(struct osvgpu_wddm_indexed_draw)==7224,"indexed draw ABI");
 #endif
 #define OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW 15u
 /* A zero index format selects Draw and requires a zero index record. */
@@ -691,9 +730,9 @@ struct osvgpu_wddm_textured_mrt_draw {
     struct osvgpu_draw_textures textures;
 };
 #if defined(__cplusplus)
-static_assert(sizeof(osvgpu_wddm_textured_mrt_draw)==7512,"textured MRT draw ABI");
+static_assert(sizeof(osvgpu_wddm_textured_mrt_draw)==7592,"textured MRT draw ABI");
 #else
-_Static_assert(sizeof(struct osvgpu_wddm_textured_mrt_draw)==7512,"textured MRT draw ABI");
+_Static_assert(sizeof(struct osvgpu_wddm_textured_mrt_draw)==7592,"textured MRT draw ABI");
 #endif
 int osvgpu_textured_mrt_draw_validate(const struct osvgpu_wddm_textured_mrt_draw *,
     size_t,const struct osvgpu_draw_allocation *,size_t,uint32_t *);
@@ -795,6 +834,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
     const struct osvgpu_draw_allocation *allocations,size_t count,const uint32_t *targets,size_t target_count)
 {
     uint32_t header[8];
+    uint32_t named_borders = 0;
     if(!t || !allocations || !count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)return -1;
     for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
@@ -874,7 +914,12 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
         for (unsigned slot = 0; slot < 16; slot++) {
             if (!(t->sampler_mask[stage] & (1u << slot))) continue;
             const struct osvgpu_texture_sampler *s = &t->samplers[stage][slot];
-            if (osvgpu_sampler_header(s, header)) return -1;
+            if (osvgpu_sampler_header_borders(s, t->borders, header)) return -1;
+            const uint32_t address[3] = {s->address_u, s->address_v, s->address_w};
+            for (unsigned axis = 0; axis < 3; ++axis)
+                if (osvgpu_address_is_custom_border(address[axis]))
+                    named_borders |= 1u <<
+                        (address[axis] - OSVGPU_ADDRESS_BORDER_CUSTOM);
             if (s->mip_filter == OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR) {
                 if (stage != 1 || slot != OSVGPU_RG32_HORIZONTAL_BLUR_SLOT ||
                     !osvgpu_rg32_horizontal_blur_bindings(t))
@@ -896,6 +941,15 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                  (stage != 1 || views != 1 || pitch_rgba8_views + mip_rgba8_views != 1)) ||
                 (array_sample && !osvgpu_array_sampler_supported(s))) return -1;
         }
+    }
+    for (unsigned entry = 0; entry < OSVGPU_BORDER_COLORS; entry++) {
+        const struct osvgpu_border_color *color = &t->borders[entry];
+        if (color->srgb >> 24)
+            return -1;
+        if (!(named_borders & (1u << entry)) &&
+            (color->srgb || color->rgba[0] || color->rgba[1] ||
+             color->rgba[2] || color->rgba[3]))
+            return -1;
     }
     return 0;
 }
@@ -923,7 +977,8 @@ static inline int osvgpu_texture_pools_build(const struct osvgpu_draw_textures *
                                       &t->views[stage][slot],pools->textures[stage*128+slot]);
         for(unsigned slot=0;slot<16;slot++)
             if(t->sampler_mask[stage]&(1u<<slot))
-                osvgpu_sampler_header(&t->samplers[stage][slot],pools->samplers[stage*16+slot]);
+                osvgpu_sampler_header_borders(&t->samplers[stage][slot],t->borders,
+                                              pools->samplers[stage*16+slot]);
     }
     return 0;
 }

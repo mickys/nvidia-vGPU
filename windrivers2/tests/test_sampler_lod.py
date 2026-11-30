@@ -18,7 +18,9 @@ def main():
 
     source = args.source.read_text()
     functions = []
-    for signature in ("static UINT osvgpu_aniso_packet_mode(",
+    for signature in ("static double osvgpu_linear_to_srgb(",
+                      "static struct osvgpu_border_color osvgpu_sampler_border(",
+                      "static UINT osvgpu_aniso_packet_mode(",
                       "static BOOL osvgpu_aniso_unrestricted_lod(",
                       "static BOOL osvgpu_sampler_packet("):
         start = source.index(signature)

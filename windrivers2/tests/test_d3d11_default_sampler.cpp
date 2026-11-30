@@ -8,17 +8,19 @@
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
 //                                    --border [--warp]]
 // --unbound-buffer is the same as --unbound-texture for an empty Buffer<float4> slot.
-// --border samples from -0.5 to 1.5 with point filtering and BORDER addressing, once
-// each with a transparent black, opaque black and opaque white border colour: pixels
-// outside 0..1 must read that colour, the others their texel. The same three are
-// then drawn from an sRGB texture, checking only the pixels outside 0..1.
+// --border samples from -0.5 to 1.5 with point filtering and BORDER addressing, with a
+// transparent black, opaque black and opaque white border colour and two others
+// (grey, and a half-transparent orange): pixels outside 0..1 must read that colour,
+// the others their texel. The same are then drawn from an sRGB texture, checking
+// only the pixels outside 0..1.
 // --unbound-texture draws with nothing bound to the sampled Texture2D slot, after
 // a draw with a texture bound: every pixel must read (0, 0, 0, 0).
 // --mirror-once instead samples from -2 to 2 with point filtering and MIRROR_ONCE
 // addressing and checks every pixel: the coordinate is mirrored about zero once,
 // then clamped to the edge. It prints a hash to compare between adapters.
-// --dropped-draw instead draws five times with a grey BORDER, which this
-// driver refuses: each draw must be dropped (the target keeps its clear colour)
+// --dropped-draw instead draws five times with 4x anisotropic filtering and a
+// minimum LOD, which this driver refuses: each draw must be dropped (the target
+// keeps its clear colour)
 // and the device kept. The driver reports the drops at counts 1, 2 and 4: capture
 // its ETW provider {bf351d43-6f0d-405a-9355-fa1f390dd3c9} while this runs.
 // Exit 0: all pixels as expected. Exit 1: wrong pixels. Exit 2: setup failure.
@@ -89,10 +91,13 @@ static ID3D11ShaderResourceView *texture(UINT extent, UINT levels, bool by_level
 }
 
 static ID3D11SamplerState *sampler(D3D11_FILTER filter, D3D11_TEXTURE_ADDRESS_MODE address,
-    float border_rgb = 1, float border_alpha = 1)
+    const float *border = nullptr, UINT anisotropy = 1, float minimum_lod = -FLT_MAX)
 {
-    D3D11_SAMPLER_DESC desc = {filter, address, address, address, 0, 1, D3D11_COMPARISON_NEVER,
-        {border_rgb, border_rgb, border_rgb, border_alpha}, -FLT_MAX, FLT_MAX};
+    static const float white[4] = {1, 1, 1, 1};
+    const float *colour = border ? border : white;
+    D3D11_SAMPLER_DESC desc = {filter, address, address, address, 0, anisotropy,
+        D3D11_COMPARISON_NEVER, {colour[0], colour[1], colour[2], colour[3]},
+        minimum_lod, FLT_MAX};
     ID3D11SamplerState *result = nullptr;
     check(device->CreateSamplerState(&desc, &result), "CreateSamplerState");
     return result;
@@ -299,14 +304,17 @@ int main(int argc, char **argv)
     }
 
     if (bordered) {
-        static const struct { float rgb, alpha; UINT pixel; const char *name; } colours[] = {
-            {0, 0, 0x00000000u, "transparent black"},
-            {0, 1, 0xff000000u, "opaque black"},
-            {1, 1, 0xffffffffu, "opaque white"},
+        static const struct { float rgba[4]; UINT pixel; const char *name; } colours[] = {
+            {{0, 0, 0, 0}, 0x00000000u, "transparent black"},
+            {{0, 0, 0, 1}, 0xff000000u, "opaque black"},
+            {{1, 1, 1, 1}, 0xffffffffu, "opaque white"},
+            // The target stores R, G, B, A from the low byte.
+            {{0.5f, 0.5f, 0.5f, 1}, 0xff808080u, "grey"},
+            {{1, 0.25f, 0, 0.5f}, 0x800040ffu, "half-transparent orange"},
         };
         for (const auto &colour : colours) {
             ID3D11SamplerState *border = sampler(D3D11_FILTER_MIN_MAG_MIP_POINT,
-                D3D11_TEXTURE_ADDRESS_BORDER, colour.rgb, colour.alpha);
+                D3D11_TEXTURE_ADDRESS_BORDER, colour.rgba);
             const auto pixels = draw(canvas, vertices, colors, border, EXTENT, -0.5f, 1.5f);
             UINT wrong = 0, outside = 0;
             for (UINT y = 0; y < EXTENT; ++y)
@@ -328,7 +336,7 @@ int main(int argc, char **argv)
             texture(TEXELS, 1, false, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
         for (const auto &colour : colours) {
             ID3D11SamplerState *border = sampler(D3D11_FILTER_MIN_MAG_MIP_POINT,
-                D3D11_TEXTURE_ADDRESS_BORDER, colour.rgb, colour.alpha);
+                D3D11_TEXTURE_ADDRESS_BORDER, colour.rgba);
             const auto pixels = draw(canvas, vertices, srgb, border, EXTENT, -0.5f, 1.5f);
             UINT wrong = 0, outside = 0;
             for (UINT y = 0; y < EXTENT; ++y)
@@ -337,7 +345,7 @@ int main(int argc, char **argv)
                     const float v = -0.5f + 2.0f * (y + 0.5f) / EXTENT;
                     if (u >= 0 && u < 1 && v >= 0 && v < 1) continue;
                     ++outside;
-                    wrong += pixels[y * EXTENT + x] != colour.pixel;
+                    wrong += !close_to(pixels[y * EXTENT + x], colour.pixel);
                 }
             std::printf("srgb border %s picture=%016llx wrong=%u of %u inside_centre=%08x\n",
                 colour.name, hash(pixels), wrong, outside, pixels[EXTENT * EXTENT / 2 + EXTENT / 2]);
@@ -373,11 +381,11 @@ int main(int argc, char **argv)
     }
 
     if (dropped) {
-        ID3D11SamplerState *coloured_border =
-            sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_BORDER, 0.5f);
+        ID3D11SamplerState *refused =
+            sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_CLAMP, nullptr, 4, 1.0f);
         bool cleared_only = true;
         for (UINT i = 0; i < 5; ++i)
-            for (UINT value : draw(canvas, vertices, colors, coloured_border, EXTENT, -0.5f, 1.5f))
+            for (UINT value : draw(canvas, vertices, colors, refused, EXTENT, -0.5f, 1.5f))
                 cleared_only &= value == rgba(255, 0, 255);
         expect(cleared_only, "five refused draws leave the clear colour");
         expect(device->GetDeviceRemovedReason() == S_OK, "the device is still present");

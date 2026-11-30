@@ -1173,6 +1173,96 @@ static void test_present_resource(void)
 
 
 }
+/* Custom BORDER colours (card #103): each bound sampler's colour reaches the
+ * draw's table, equal colours share an entry across both stages, the packet
+ * passes the miniport's validation, and a fifth colour drops the draw. */
+static void test_draw_border_colors(void)
+{
+    static osvgpu_umd_device d;
+    static osvgpu_umd_shader vs, ps;
+    static osvgpu_umd_sampler samplers[8];
+    static struct osvgpu_draw_textures t;
+    static const FLOAT colours[8][4] = {
+        {0.5f, 0.5f, 0.5f, 1.0f},  /* grey */
+        {1.0f, 0.0f, 0.0f, 1.0f},  /* red */
+        {0.5f, 0.5f, 0.5f, 1.0f},  /* grey again */
+        {1.0f, 0.0f, 0.0f, 1.0f},  /* unused: this sampler clamps */
+        {0.0f, 0.0f, 1.0f, 0.5f},  /* blue, half transparent */
+        {-1.0f, 2.0f, 0.0f, 3.0f}, /* outside 0..1 */
+        {0.25f, 0.0f, 0.0f, 1.0f}, /* the fifth colour */
+        {0.5f, 0.5f, 0.5f, 1.0f},
+    };
+    osvgpu_umd_resource target = {0};
+    osvgpu_umd_resource *refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    UINT count = 0;
+    BOOL active = FALSE;
+
+    memset(&d, 0, sizeof(d));
+    memset(&vs, 0, sizeof(vs));
+    memset(&ps, 0, sizeof(ps));
+    for (UINT i = 0; i < ARRAYSIZE(samplers); ++i) {
+        D3D10_DDI_SAMPLER_DESC desc = {0};
+        desc.Filter = D3D10_DDI_FILTER_MIN_MAG_MIP_POINT;
+        desc.AddressU = desc.AddressV = D3D10_DDI_TEXTURE_ADDRESS_BORDER;
+        desc.AddressW = D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
+        if (i == 3)
+            desc.AddressU = desc.AddressV = D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
+        if (i == 4)
+            desc.AddressV = D3D10_DDI_TEXTURE_ADDRESS_WRAP;
+        desc.MaxLOD = 3.402823466e38f;
+        memcpy(desc.BorderColor, colours[i], sizeof(desc.BorderColor));
+        samplers[i] = (osvgpu_umd_sampler){.device = &d, .desc = desc,
+            .packet_supported = TRUE};
+        assert(osvgpu_sampler_packet(&desc, &samplers[i].packet));
+    }
+    d.shaders[1] = &vs;
+    d.shaders[0] = &ps;
+    vs.program.sampler_mask = 1;
+    ps.program.sampler_mask = 0x3f;
+    d.samplers[0][0] = &samplers[7];
+    for (UINT slot = 0; slot < 6; ++slot)
+        d.samplers[1][slot] = &samplers[slot];
+    assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) ==
+           S_OK && active);
+    assert(t.samplers[0][0].address_u == OSVGPU_ADDRESS_BORDER_CUSTOM);
+    const UINT entry[6] = {0, 1, 0, 0, 2, 3};
+    for (UINT slot = 0; slot < 6; ++slot) {
+        const struct osvgpu_texture_sampler *s = &t.samplers[1][slot];
+        assert(s->address_w == 3);
+        if (slot == 3) {
+            assert(s->address_u == 3 && s->address_v == 3);
+            continue;
+        }
+        assert(s->address_u == OSVGPU_ADDRESS_BORDER_CUSTOM + entry[slot]);
+        assert(s->address_v == (slot == 4 ? 1 : s->address_u));
+        assert(!memcmp(t.borders[entry[slot]].rgba, colours[slot], 16));
+    }
+    /* The 8-bit sRGB copy: red, green and blue encoded and clamped to 0..1. */
+    assert(t.borders[0].srgb == 0x00bcbcbcu);
+    assert(t.borders[1].srgb == 0x000000ffu);
+    assert(t.borders[2].srgb == 0x00ff0000u);
+    assert(t.borders[3].srgb == 0x0000ff00u);
+    const struct osvgpu_draw_allocation only = {
+        UINT64_C(0x1000000000), 64 * 64 * 4, 0, 64, 64, 256,
+        OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM};
+    assert(!osvgpu_textures_validate(&t, &only, 1, 0));
+
+    ps.program.sampler_mask = 0x7f;
+    d.samplers[1][6] = &samplers[6];
+    count = 0;
+    assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) ==
+           DXGI_ERROR_UNSUPPORTED);
+    /* A table starts empty for the next draw. */
+    ps.program.sampler_mask = 0x40;
+    vs.program.sampler_mask = 0;
+    count = 0;
+    assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) ==
+           S_OK);
+    assert(t.samplers[1][6].address_u == OSVGPU_ADDRESS_BORDER_CUSTOM &&
+           !memcmp(t.borders[0].rgba, colours[6], 16) && !t.borders[1].srgb &&
+           !t.borders[1].rgba[0]);
+}
+
 static void test_buffer_srv(void)
 {
  osvgpu_umd_device d={0};d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
@@ -5177,34 +5267,30 @@ int main(int argc, char **argv)
     assert(sampler_packet.address_u==4 && sampler_packet.address_v==4 &&
         sampler_packet.address_w==3 && sampler_packet.min_linear==1 &&
         sampler_packet.mag_linear==1 && sampler_packet.mip_filter==1);
-    /* The draw packet has no border colour: besides transparent black, only
-     * opaque black and opaque white have an address mode of their own. */
+    /* Opaque black and opaque white have address modes of their own, like
+     * transparent black. Every other colour is named in the draw's table. */
     for(UINT bits=1;bits<16;++bits){
         D3D10_DDI_SAMPLER_DESC coloured=d2d_border;
         for(UINT component=0;component<4;++component)
             coloured.BorderColor[component]=(bits>>component)&1u?1.0f:0.0f;
-        const UINT mode=bits==8?6:bits==15?7:0;
-        assert(!!osvgpu_sampler_packet(&coloured,&sampler_packet)==!!mode);
-        if(mode)
-            assert(sampler_packet.address_u==mode && sampler_packet.address_v==mode &&
-                sampler_packet.address_w==3);
+        const UINT mode=bits==8?6:bits==15?7:OSVGPU_ADDRESS_BORDER_CUSTOM;
+        assert(osvgpu_sampler_packet(&coloured,&sampler_packet));
+        assert(sampler_packet.address_u==mode && sampler_packet.address_v==mode &&
+            sampler_packet.address_w==3);
         coloured.AddressU=coloured.AddressV=D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
         assert(osvgpu_sampler_packet(&coloured,&sampler_packet)); /* colour unused */
         assert(sampler_packet.address_u==3 && sampler_packet.address_v==3);
     }
-    {
-        D3D10_DDI_SAMPLER_DESC grey=d2d_border;
-        grey.BorderColor[0]=grey.BorderColor[1]=grey.BorderColor[2]=0.5f;
-        grey.BorderColor[3]=1.0f;
-        assert(!osvgpu_sampler_packet(&grey,&sampler_packet));
-    }
+    test_draw_border_colors();
     D3D10_DDI_SAMPLER_DESC mirror_once=d2d_border;
     mirror_once.AddressU=D3D10_DDI_TEXTURE_ADDRESS_MIRRORONCE;
     assert(osvgpu_sampler_packet(&mirror_once,&sampler_packet));
     assert(sampler_packet.address_u==5 && sampler_packet.address_v==4 &&
         sampler_packet.address_w==3);
     mirror_once.BorderColor[0]=1.0f; /* still a coloured border on V */
-    assert(!osvgpu_sampler_packet(&mirror_once,&sampler_packet));
+    assert(osvgpu_sampler_packet(&mirror_once,&sampler_packet));
+    assert(sampler_packet.address_u==5 &&
+        sampler_packet.address_v==OSVGPU_ADDRESS_BORDER_CUSTOM);
     {
         osvgpu_umd_sampler created;
         osvgpu_create_sampler(h,&d2d_border,(D3D10DDI_HSAMPLER){&created},(D3D10DDI_HRTSAMPLER){0});

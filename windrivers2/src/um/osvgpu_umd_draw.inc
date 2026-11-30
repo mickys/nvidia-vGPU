@@ -54,11 +54,42 @@ static void osvgpu_note_refusal(osvgpu_umd_device *device, unsigned line, const 
 #define OSVGPU_DRAW_REJECTION_BECAUSE(reason) \
     (osvgpu_note_refusal(device, __LINE__, reason), DXGI_ERROR_UNSUPPORTED)
 #define OSVGPU_DRAW_REJECTION() OSVGPU_DRAW_REJECTION_BECAUSE(NULL)
+/* Gives a sampler's custom BORDER colour an entry in the draw's table, the one
+ * an equal colour already has, and points the packet's border axes at it.
+ * FALSE: the draw names more colours than the table holds. */
+static BOOL osvgpu_draw_border(struct osvgpu_draw_textures *textures,
+    UINT *used, const D3D10_DDI_SAMPLER_DESC *desc,
+    struct osvgpu_texture_sampler *packet)
+{
+    uint32_t *const axes[3] = {&packet->address_u, &packet->address_v,
+        &packet->address_w};
+    if (!osvgpu_address_is_custom_border(*axes[0]) &&
+        !osvgpu_address_is_custom_border(*axes[1]) &&
+        !osvgpu_address_is_custom_border(*axes[2]))
+        return TRUE;
+    const struct osvgpu_border_color color = osvgpu_sampler_border(desc);
+    UINT entry = 0;
+    while (entry < *used &&
+           memcmp(&textures->borders[entry], &color, sizeof(color)))
+        ++entry;
+    if (entry == *used) {
+        if (entry == OSVGPU_BORDER_COLORS)
+            return FALSE;
+        textures->borders[entry] = color;
+        ++*used;
+    }
+    for (UINT axis = 0; axis < 3; ++axis)
+        if (osvgpu_address_is_custom_border(*axes[axis]))
+            *axes[axis] = OSVGPU_ADDRESS_BORDER_CUSTOM + entry;
+    return TRUE;
+}
+
 static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
     struct osvgpu_draw_textures *textures,osvgpu_umd_resource **resources,
     UINT *references,osvgpu_umd_resource *target,UINT target_mip,BOOL *active)
 {
     memset(textures,0,sizeof(*textures));*active=FALSE;
+    UINT border_colors = 0;
     for(UINT stage=0;stage<2;stage++){
         const osvgpu_umd_shader *shader=device->shaders[stage==0?1:0];
         if(!shader)continue;
@@ -276,6 +307,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return OSVGPU_DRAW_REJECTION();
             if (!sampler) sampler = &osvgpu_default_sampler;
             struct osvgpu_texture_sampler packet = sampler->packet;
+            if (!osvgpu_draw_border(textures, &border_colors, &sampler->desc,
+                                    &packet))
+                return OSVGPU_DRAW_REJECTION();
             if (clamp_active) {
                 if (packet.mip_filter != 1 && packet.mip_filter != 2)
                     return OSVGPU_DRAW_REJECTION();

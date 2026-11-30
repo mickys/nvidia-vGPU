@@ -137,21 +137,32 @@ were not changed:
 
 - a shader resource slot with nothing bound, **unless the shader declares it a `Texture2D` or a typed `Buffer`**
   (see below);
-- `BORDER` addressing with a colour other than transparent black, opaque black or opaque white (the draw packet
-  carries no colour; see below).
+- a draw whose bound samplers name more than four `BORDER` colours other than transparent black, opaque black and
+  opaque white (see below).
 
 **`MIRROR_ONCE` draws since card #68** (2026-11-30). The sampler header takes address mode 5 and writes hardware
 selector 5 (mirror once, clamp to edge); selector 4 is OpenGL's clamp. `test_d3d11_default_sampler --mirror-once`
 samples from -2 to 2 with point filtering: on trial 2026.11.29.5318 (`c86d5e09` + this change, c03, one run) the vGPU
 picture matched the formula in all 4096 pixels and had the same hash as WARP. The Direct3D 10 runtime path, linear
-filtering and the SPIR-V sampler path were not run with it. `--dropped-draw` now uses a grey `BORDER`.
+filtering and the SPIR-V sampler path were not run with it. `--dropped-draw` used a grey `BORDER` until card #103;
+it now uses 4x anisotropic filtering with a minimum LOD.
 
 **Opaque black and opaque white `BORDER` draw since card #86** (2026-11-30). The packet still has no colour field:
 address modes 6 and 7 mean `BORDER` with (0,0,0,1) and (1,1,1,1), and the sampler header writes selector 3 with that
 colour as floats in words 4-7 and, for white, as 8-bit sRGB in words 2 and 3, which sRGB textures read (field layout
-as in Mesa's NVK). The border axes of one sampler share the mode; a packet that mixes two is refused. Any other
-colour still drops the draw: it needs the colour in the draw packet, an ABI change. A driver whose miniport predates
+as in Mesa's NVK). The border axes of one sampler share the mode; a packet that mixes two is refused. Until card
+#103 any other colour dropped the draw (the colour needed a draw-packet ABI change; see the next paragraph). A driver whose miniport predates
 modes 6 and 7 refuses such a packet.
+
+**Any other `BORDER` colour, since card #103** (2026-11-30, offline only). The draw packet ends with a table of four
+colours (`struct osvgpu_border_color`: the four floats as the sampler state has them, and red, green and blue as 8-bit
+sRGB for sRGB textures). Address modes 8 to 11 name an entry. The user-mode driver fills the table while it builds a
+draw: equal colours share an entry across both stages, and a draw that would need a fifth is dropped. The miniport
+validates that an entry no bound sampler names is all zero and that the sRGB word's top byte is zero; the floats are
+not restricted. Each textured draw packet is 80 bytes longer (7208, 7224 and 7592 bytes), so the user-mode driver and
+the miniport must come from the same package. The SPIR-V (Vulkan) sampler path and Direct3D 9 are unchanged.
+How the hardware treats a colour outside 0..1 on a UNORM or sRGB view was not checked against Direct3D; compare it
+with WARP natively. `test_d3d11_default_sampler --border` now includes grey and a half-transparent orange.
 
 **An empty typed `Buffer` slot draws since card #86.** When the shader declares the slot a typed buffer, the driver
 binds one `R32G32B32A32_FLOAT` element of its zero buffer, so every load returns zero.
