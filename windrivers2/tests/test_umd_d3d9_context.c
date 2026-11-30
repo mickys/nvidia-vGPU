@@ -165,7 +165,7 @@ static HRESULT APIENTRY make_resident(HANDLE device, D3DDDI_MAKERESIDENT *args)
 {
     ++residencies;
     if (device != &runtime_device || args->hPagingQueue != 7 || args->NumAllocations != 1 ||
-        !args->AllocationList || args->AllocationList[0] != 2)
+        !args->AllocationList || (args->AllocationList[0] != 2 && args->AllocationList[0] != 9))
         return E_UNEXPECTED;
     args->PagingFenceValue = resident_fence;
     return resident_status;
@@ -690,6 +690,122 @@ static int check_destroy_after_submission(D3DDDI_ADAPTERFUNCS *adapter, HANDLE a
 }
 
 #if OSVGPU_INTERNAL_D3D9_HAL
+static unsigned presents;
+static D3DKMT_HANDLE presented_source, presented_destination;
+static HRESULT present_status;
+
+static HRESULT APIENTRY present_surface(HANDLE device, D3DDDICB_PRESENT *args)
+{
+    ++presents;
+    if (device != &runtime_device || args->hContext != &runtime_context ||
+        args->BroadcastContextCount)
+        unexpected_callback = TRUE;
+    presented_source = args->hSrcAllocation;
+    presented_destination = args->hDstAllocation;
+    return present_status;
+}
+
+/* A windowed Present: the runtime opens DWM's redirection surface (the
+ * miniport's standard allocation) and presents the back buffer to it. */
+static int check_window_present(HANDLE device, D3DDDI_DEVICEFUNCS *funcs, HANDLE back_buffer)
+{
+    const osvgpu_umd_standard_desc good = {
+        .magic = OSVGPU_WDDM_STANDARD_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION,
+        .size = sizeof(good), .width = 65, .height = 9, .pitch = 512,
+        .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = 8192,
+    };
+    osvgpu_umd_standard_desc desc = good;
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    D3DDDI_OPENALLOCATIONINFO2 info = {
+#else
+    D3DDDI_OPENALLOCATIONINFO info = {
+#endif
+        .hAllocation = 9, .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc),
+    };
+    int runtime_surface;
+    D3DDDIARG_OPENRESOURCE open = {.NumAllocations = 1, .hResource = &runtime_surface};
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    open.pOpenAllocationInfo2 = &info;
+#else
+    open.pOpenAllocationInfo = &info;
+#endif
+    CHECK(funcs->pfnOpenResource(device, NULL) == E_INVALIDARG);
+    open.NumAllocations = 2;
+    CHECK(funcs->pfnOpenResource(device, &open) == D3DERR_NOTAVAILABLE);
+    open.NumAllocations = 1;
+    for (unsigned i = 0; i < 6; ++i) {
+        desc = good;
+        info.PrivateDriverDataSize = i == 0 ? sizeof(osvgpu_umd_resource_desc) : sizeof(desc);
+        if (i == 1) desc.magic = OSVGPU_WDDM_PRIMARY_MAGIC;
+        if (i == 2) desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+        if (i == 3) desc.pitch = 256;
+        if (i == 4) desc.allocation_bytes = 4096;
+        if (i == 5) desc.width = 0;
+        CHECK(funcs->pfnOpenResource(device, &open) == D3DERR_NOTAVAILABLE);
+        CHECK(open.hResource == &runtime_surface);
+    }
+    desc = good;
+    info.PrivateDriverDataSize = sizeof(desc);
+    resident_status = E_OUTOFMEMORY;
+    CHECK(funcs->pfnOpenResource(device, &open) == E_OUTOFMEMORY);
+    CHECK(open.hResource == &runtime_surface);
+    resident_status = S_OK;
+    resident_fence = 0;
+    const unsigned requests = residencies;
+    CHECK(funcs->pfnOpenResource(device, &open) == S_OK);
+    CHECK(open.hResource != &runtime_surface && residencies == requests + 1);
+
+    /* The opened surface is only the destination of a present. */
+    D3DDDIARG_SETRENDERTARGET bind = {.hRenderTarget = open.hResource};
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == D3DERR_NOTAVAILABLE);
+    const D3DDDIARG_COLORFILL fill = {.hResource = open.hResource, .DstRect = {0, 0, 65, 9}};
+    const unsigned rendered = renders;
+    CHECK(funcs->pfnColorFill(device, &fill) == D3DERR_NOTAVAILABLE && renders == rendered);
+    const D3DDDIARG_BLT onto = {
+        .hSrcResource = open.hResource, .hDstResource = open.hResource,
+        .SrcRect = {0, 0, 1, 1}, .DstRect = {0, 0, 1, 1},
+    };
+    CHECK(funcs->pfnBlt(device, &onto) == D3DERR_NOTAVAILABLE);
+
+    D3DDDIARG_PRESENTSURFACE source = {.hResource = back_buffer};
+    D3DDDIARG_PRESENT1 present = {
+        .phSrcResources = &source, .SrcResources = 1, .hDstResource = open.hResource,
+        .Flags.Blt = 1,
+    };
+    present_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnPresent1(device, &present) == E_ACCESSDENIED && presents == 1);
+    present_status = S_OK;
+    CHECK(funcs->pfnPresent1(device, &present) == S_OK && presents == 2);
+    CHECK(presented_source == 2 && presented_destination == 9);
+
+    D3DDDIARG_PRESENT1 refused = present;
+    refused.Flags.Value = 0;
+    refused.Flags.Flip = 1;
+    CHECK(funcs->pfnPresent1(device, &refused) == D3DERR_NOTAVAILABLE);
+    refused = present;
+    refused.hDstResource = NULL;
+    CHECK(funcs->pfnPresent1(device, &refused) == D3DERR_NOTAVAILABLE);
+    refused = present;
+    refused.SrcResources = 2;
+    CHECK(funcs->pfnPresent1(device, &refused) == D3DERR_NOTAVAILABLE);
+    refused = present;
+    refused.DstSubResourceIndex = 1;
+    CHECK(funcs->pfnPresent1(device, &refused) == D3DERR_NOTAVAILABLE);
+    refused = present;
+    refused.hDstResource = back_buffer; /* not an opened surface */
+    CHECK(funcs->pfnPresent1(device, &refused) == E_INVALIDARG);
+    source.hResource = open.hResource;
+    CHECK(funcs->pfnPresent1(device, &present) == E_INVALIDARG);
+    CHECK(presents == 2);
+
+    /* The allocation is the runtime's: nothing to free. */
+    const unsigned freed = deallocations, synchronous = synchronous_deallocations;
+    CHECK(funcs->pfnDestroyResource(device, open.hResource) == S_OK);
+    CHECK(deallocations == freed && synchronous_deallocations == synchronous);
+    CHECK(funcs->pfnDestroyResource(device, open.hResource) == E_INVALIDARG);
+    return 0;
+}
+
 static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     D3DDDIARG_CREATEDEVICE *args, D3DDDI_DEVICECALLBACKS *callbacks, D3DDDI_DEVICEFUNCS *funcs)
 {
@@ -701,6 +817,7 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     short_replacement = FALSE;
     buffer_index = 0;
     callbacks->pfnDeallocate2Cb = deallocate_synchronously;
+    callbacks->pfnPresentCb = present_surface;
 
     /* Without a paging queue there is no device, and the context goes again. */
     const unsigned contexts = destroys;
@@ -863,10 +980,18 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     CHECK(funcs->pfnFlush1(NULL, 0) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == S_OK);
 
-    /* The next render target becomes the default again. */
+    /* A present names the back buffer, so its destroy has to wait. */
     target.hResource = &runtime_target;
     resident_status = S_OK;
     resident_fence = 0;
+    CHECK(create_resource(funcs, device, &target) == S_OK);
+    CHECK(check_window_present(device, funcs, target.hResource) == 0);
+    const unsigned waited = synchronous_deallocations;
+    CHECK(funcs->pfnDestroyResource(device, target.hResource) == S_OK);
+    CHECK(synchronous_deallocations == waited + 1);
+
+    /* The next render target becomes the default again. */
+    target.hResource = &runtime_target;
     const unsigned no_wait = paging_waits;
     CHECK(create_resource(funcs, device, &target) == S_OK && paging_waits == no_wait);
     buffer_index = 0;
@@ -1217,6 +1342,7 @@ int main(void)
           !funcs.pfnReleaseResource);
 #else
     CHECK(funcs.pfnCreateResource && funcs.pfnFlush && !funcs.pfnSetRenderState &&
+          !funcs.pfnOpenResource &&
           !funcs.pfnSetViewport && !funcs.pfnSetScissorRect && !funcs.pfnSetDepthStencil);
 #endif
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8

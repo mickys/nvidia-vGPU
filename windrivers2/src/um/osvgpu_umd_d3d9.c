@@ -39,6 +39,10 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
      * 0, shader versions 0.0, no hardware T&L). DevCaps must not be zero, or
      * the runtime drops the first format when there is no 16 bpp mode. The
      * other values are required by its checks, not features of this driver. */
+    /* The DirectDraw bit DDCAPS_BLT. Without it (and with no 16 bpp display
+     * mode) d3d9.dll makes no driver surface for a windowed swap chain's front
+     * buffer, and Present crashes locking it (notes/d3d9-windowed-present.md). */
+    .Caps = 0x00000040,
     .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
     .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
     .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,

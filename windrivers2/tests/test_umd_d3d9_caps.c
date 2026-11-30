@@ -46,6 +46,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
      * (notes/d3d9-hal-caps.md). */
     const D3DCAPS9 implemented = {
         .DeviceType = D3DDEVTYPE_HAL,
+        .Caps = 0x00000040, /* DDCAPS_BLT: notes/d3d9-windowed-present.md */
         .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
         .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
         .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,

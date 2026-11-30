@@ -32,6 +32,9 @@ typedef struct osvgpu_d3d9_resource {
     BOOL buffer, volume, locked;
     BOOL video; /* A lockable video-memory surface: the CPU reaches it by LockCb. */
     BOOL submitted; /* A submission has named the allocation. */
+#if OSVGPU_INTERNAL_D3D9_HAL
+    BOOL opened; /* The runtime's surface: only the destination of a present. */
+#endif
 } osvgpu_d3d9_resource;
 
 #if OSVGPU_D3D9_RESIDENCY
@@ -55,6 +58,9 @@ typedef struct osvgpu_d3d9_device {
     D3DDDI_ALLOCATIONLIST *allocation_list;
     UINT allocation_list_size;
     PFND3DDDI_RENDERCB render;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    PFND3DDDI_PRESENTCB present;
+#endif
     PFND3DDDI_LOCKCB lock_allocation;
     PFND3DDDI_UNLOCKCB unlock_allocation;
     PFND3DDDI_ALLOCATECB allocate;
@@ -604,7 +610,7 @@ static HRESULT APIENTRY unlock_resource(HANDLE device, const D3DDDIARG_UNLOCK *a
 static BOOL copy_destination(const osvgpu_d3d9_resource *resource)
 {
 #if OSVGPU_INTERNAL_D3D9_HAL
-    return resource->pixels || resource->allocation;
+    return !resource->opened && (resource->pixels || resource->allocation);
 #else
     return resource->pixels && !resource->allocation;
 #endif
@@ -614,6 +620,10 @@ static BOOL copy_source(const osvgpu_d3d9_resource *src, const osvgpu_d3d9_resou
 {
     if (src->pixels)
         return TRUE;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (src->opened)
+        return FALSE;
+#endif
     if (!src->allocation || src->volume || (src->format != D3DDDIFMT_X8R8G8B8 &&
                                             src->format != D3DDDIFMT_A8R8G8B8))
         return FALSE;
@@ -830,6 +840,10 @@ static HRESULT APIENTRY set_render_target(HANDLE handle, const D3DDDIARG_SETREND
     osvgpu_d3d9_resource *target = find_resource(device, args->hRenderTarget);
     if (args->hRenderTarget && (!target || !target->allocation))
         return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (target && target->opened)
+        return D3DERR_NOTAVAILABLE;
+#endif
     device->render_target = target;
     return S_OK;
 }
@@ -905,6 +919,9 @@ static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *arg
     if (!device || !args || !args->hResource) return E_INVALIDARG;
     osvgpu_d3d9_resource *target = find_resource(device, args->hResource);
     if (!target || !target->allocation) return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (target->opened) return D3DERR_NOTAVAILABLE;
+#endif
     if (args->SubResourceIndex || args->Flags.Value ||
         (target->format != D3DDDIFMT_X8R8G8B8 &&
          target->format != D3DDDIFMT_A8R8G8B8)) return D3DERR_NOTAVAILABLE;
@@ -1046,6 +1063,66 @@ static HRESULT APIENTRY update_w_info(HANDLE device, const D3DDDIARG_WINFO *args
     return device && args ? S_OK : E_INVALIDARG;
 }
 
+/* For a windowed Present the runtime opens the redirection surface DWM composes
+ * the window from. Only the miniport's standard-allocation surface is accepted.
+ * The allocation is the runtime's: DestroyResource drops the driver's record. */
+static HRESULT APIENTRY open_resource(HANDLE handle, D3DDDIARG_OPENRESOURCE *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args || !args->hResource || !args->pOpenAllocationInfo)
+        return E_INVALIDARG;
+    if (args->NumAllocations != 1)
+        return D3DERR_NOTAVAILABLE;
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    const D3DDDI_OPENALLOCATIONINFO2 *info = args->pOpenAllocationInfo2;
+#else
+    const D3DDDI_OPENALLOCATIONINFO *info = args->pOpenAllocationInfo;
+#endif
+    osvgpu_umd_standard_desc desc;
+    if (!info->hAllocation || !info->pPrivateDriverData ||
+        info->PrivateDriverDataSize != sizeof(desc))
+        return D3DERR_NOTAVAILABLE;
+    memcpy(&desc, info->pPrivateDriverData, sizeof(desc));
+    if (desc.magic != OSVGPU_WDDM_STANDARD_MAGIC ||
+        desc.version != OSVGPU_WDDM_PRIMARY_VERSION || desc.size != sizeof(desc) ||
+        (desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+         desc.format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM) ||
+        !desc.width || !desc.height ||
+        desc.width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        desc.height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        (UINT64)desc.width * 4u > desc.pitch ||
+        (UINT64)desc.pitch * desc.height > desc.allocation_bytes)
+        return D3DERR_NOTAVAILABLE;
+
+    osvgpu_d3d9_resource *resource = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*resource));
+    if (!resource)
+        return E_OUTOFMEMORY;
+#if OSVGPU_D3D9_RESIDENCY
+    HRESULT status = make_allocation_resident(device, info->hAllocation);
+    if (FAILED(status)) {
+        HeapFree(GetProcessHeap(), 0, resource);
+        return status;
+    }
+#endif
+    resource->opened = TRUE;
+    resource->runtime_resource = args->hResource;
+    resource->allocation = info->hAllocation;
+    resource->width = desc.width;
+    resource->height = desc.height;
+    resource->depth = 1;
+    resource->pitch = desc.pitch;
+    resource->slice_pitch = desc.pitch * desc.height;
+    resource->bytes_per_element = 4;
+    resource->format = desc.format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM ?
+        D3DDDIFMT_X8R8G8B8 : D3DDDIFMT_A8R8G8B8;
+    resource->next = device->resources;
+    device->resources = resource;
+    args->hResource = resource;
+    OSVGPU_D3D9_TRACE("D3D9OpenResource width height pitch format",
+        desc.width, desc.height, desc.pitch, desc.format);
+    return S_OK;
+}
+
 static HRESULT APIENTRY set_depth_stencil(HANDLE device,
                                           const D3DDDIARG_SETDEPTHSTENCIL *args)
 {
@@ -1102,10 +1179,48 @@ static HRESULT APIENTRY set_marker_mode(HANDLE device, D3DDDI_MARKERTYPE type, U
     return set_marker(device);
 }
 
-/* A WDDM 2.0 device must fill this slot. Presentation is not implemented. */
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* A windowed copy present: the kernel blits the back buffer into the opened
+ * redirection surface, after the work already queued on this context. The
+ * miniport refuses a stretch. The flip interval is not honoured. Flips and
+ * presents without a destination (full screen) are not implemented. */
+static HRESULT present_copy(osvgpu_d3d9_device *device, const D3DDDIARG_PRESENT1 *args)
+{
+    const D3DDDI_PRESENTFLAGS blt_only = {.Blt = 1};
+    if (!args->phSrcResources || args->SrcResources != 1 ||
+        args->Flags.Value != blt_only.Value || !args->hDstResource ||
+        args->phSrcResources[0].SubResourceIndex || args->DstSubResourceIndex)
+        return D3DERR_NOTAVAILABLE;
+    osvgpu_d3d9_resource *source = find_resource(device, args->phSrcResources[0].hResource);
+    const osvgpu_d3d9_resource *destination = find_resource(device, args->hDstResource);
+    if (!source || !destination || !destination->opened ||
+        source->opened || !source->allocation)
+        return E_INVALIDARG;
+    if (!device->present)
+        return D3DERR_NOTAVAILABLE;
+    D3DDDICB_PRESENT present = {
+        .hSrcAllocation = source->allocation,
+        .hDstAllocation = destination->allocation,
+        .hContext = device->context,
+    };
+    source->submitted = TRUE; /* Even if the call fails. */
+    return device->present(device->runtime_device, &present);
+}
+#endif
+
+/* A WDDM 2.0 device must fill this slot. Without the HAL switch it refuses. */
 static HRESULT APIENTRY present1(HANDLE device, D3DDDIARG_PRESENT1 *args)
 {
-    return device && args ? D3DERR_NOTAVAILABLE : E_INVALIDARG;
+    if (!device || !args)
+        return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    const HRESULT status = present_copy(device, args);
+    OSVGPU_D3D9_TRACE("D3D9Present1 sources flags interval status",
+        args->SrcResources, args->Flags.Value, (UINT)args->FlipInterval, (UINT)status);
+    return status;
+#else
+    return D3DERR_NOTAVAILABLE;
+#endif
 }
 #endif
 
@@ -1124,7 +1239,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
 #if OSVGPU_INTERNAL_D3D9_HAL
         .pfnSetRenderState = set_render_state, .pfnUpdateWInfo = update_w_info,
         .pfnSetViewport = set_viewport, .pfnSetScissorRect = set_scissor_rect,
-        .pfnSetDepthStencil = set_depth_stencil,
+        .pfnSetDepthStencil = set_depth_stencil, .pfnOpenResource = open_resource,
         .pfnCreateVertexShaderDecl = create_vertex_decl,
         .pfnSetVertexShaderDecl = set_vertex_decl,
         .pfnDeleteVertexShaderDecl = delete_vertex_decl,
@@ -1183,6 +1298,9 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
 
     device->context = create.hContext;
     device->render = args->pCallbacks->pfnRenderCb;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    device->present = args->pCallbacks->pfnPresentCb;
+#endif
     device->lock_allocation = args->pCallbacks->pfnLockCb;
     device->unlock_allocation = args->pCallbacks->pfnUnlockCb;
 #if OSVGPU_D3D9_RESIDENCY
