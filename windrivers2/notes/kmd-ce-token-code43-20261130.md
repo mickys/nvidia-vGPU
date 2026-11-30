@@ -35,25 +35,37 @@ free, so these writes are removed instead.
 
 ## What is recorded now
 
-- `RpcFailureTrace` (binary, 96 bytes), for the exchange that poisons the
-  channel: version 1, the step (1 no ring descriptor, 2 previous request not
+- `RpcFailureTrace` (binary, 112 bytes since card #203, which appended the last
+  fields), for the exchange that poisons the
+  channel: version 2, the step (1 no ring descriptor, 2 previous request not
   consumed, 3 send ring not at rest, 4 doorbell stores, 5 no reply, 6 reply
   header mismatch, 7 acknowledge failed), function, sequence, length, send put
-  and get, microseconds waited for the reply, and the first 16 words of the
-  message page. It is written after the mutex is released, so it reaches the
+  and get, microseconds waited for the reply, the first 16 words of the
+  message page, then (from byte 96) the start attempt, a zero word and the system
+  time. It is written after the mutex is released, so it reaches the
   registry when the caller runs at `PASSIVE_LEVEL`, as StartDevice does. A
   failure under a caller that already holds a fast mutex is still not recorded.
-- `CeTokenRefusalTrace` (binary, 64 bytes): the reply's header and first eight
-  payload words, when the copy channel's token is refused.
+- `CeTokenRefusalTrace` (binary, 80 bytes since card #203): the reply's header and
+  first eight payload words, when the copy channel's token is refused, then (from
+  byte 64) a version (2), the start attempt and the system time.
 
 A reply that the host refuses (a non-zero result) does not poison the channel and
-writes neither value. Both are only written on a failure, so a value in the key
-may be from an earlier boot: compare it with that boot's `StartTrace`.
+writes neither value. Both are only written on a failure and neither is cleared,
+so that a later start does not erase them; a value in the key may be from an
+earlier start or boot. **A record is this start's if its start attempt equals
+`StartAttemptIdTrace` and its time is not before `StartAttemptTime100ns`** (both
+are system time in 100 ns units). The attempt id counts starts since the driver
+was loaded, so it repeats after a reboot, and the time tells those apart. A
+`RpcFailureTrace` written after Start, by a later exchange, carries the last
+start's attempt and a later time.
 
 `tests/test_wddm_rpc_failure.py` (in `make test`) runs the real exchange against
 a mock host: success and a refused result write nothing, each of the seven steps
 writes one record after the mutex is released, and a poisoned channel writes no
-second one.
+second one. Since card #203 it also runs StartDevice's token step on that
+exchange: a token of 0 or above 255 writes `CeTokenRefusalTrace` without
+poisoning the channel, a usable one writes none, and both records carry the
+attempt and time they were written with.
 
 ## Native check
 

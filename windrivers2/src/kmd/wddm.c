@@ -1955,7 +1955,45 @@ enum {
 typedef struct osvgpu_wddm_rpc_failure {
     ULONG version, step, function, sequence, length, send_put, send_get, waited_us;
     ULONG reply[16]; /* The message page then: 8 header words, 8 payload words. */
+    /* Since version 2 (card #203): see osvgpu_wddm_failure_stamp. */
+    ULONG start_attempt, reserved;
+    ULONGLONG time_100ns;
 } osvgpu_wddm_rpc_failure;
+_Static_assert(sizeof(osvgpu_wddm_rpc_failure) == 112, "RpcFailureTrace layout");
+
+/* CeTokenRefusalTrace (cards #159 and #203): the refused reply's first 64
+ * bytes, then a version and which start wrote them. */
+typedef struct osvgpu_wddm_ce_token_refusal {
+    ULONG reply[16];
+    ULONG version, start_attempt;
+    ULONGLONG time_100ns;
+} osvgpu_wddm_ce_token_refusal;
+_Static_assert(sizeof(osvgpu_wddm_ce_token_refusal) == 80, "CeTokenRefusalTrace layout");
+
+/* Which start a failure record belongs to. Both records stay in the registry
+ * until the next failure, across starts and boots. The attempt id counts the
+ * starts since the driver was loaded, so it repeats after a reboot; the system
+ * time tells those apart. A record is this start's if its attempt equals
+ * StartAttemptIdTrace and its time is not before StartAttemptTime100ns. */
+static void osvgpu_wddm_failure_stamp(ULONG *start_attempt, ULONGLONG *time_100ns)
+{
+    LARGE_INTEGER now;
+
+    KeQuerySystemTimePrecise(&now);
+    *start_attempt = (ULONG)InterlockedCompareExchange(
+        &osvgpu_wddm_start_attempt_id, 0, 0);
+    *time_100ns = (ULONGLONG)now.QuadPart;
+}
+
+static void osvgpu_wddm_record_ce_token_refusal(const void *message)
+{
+    osvgpu_wddm_ce_token_refusal refusal = {0};
+
+    RtlCopyMemory(refusal.reply, message, sizeof(refusal.reply));
+    refusal.version = 2;
+    osvgpu_wddm_failure_stamp(&refusal.start_attempt, &refusal.time_100ns);
+    osvgpu_wddm_record_binary(L"CeTokenRefusalTrace", &refusal, sizeof(refusal));
+}
 
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
@@ -2060,7 +2098,8 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
 
 fail:
     adapter->rpc_poisoned = TRUE;
-    failure.version = 1;
+    failure.version = 2;
+    osvgpu_wddm_failure_stamp(&failure.start_attempt, &failure.time_100ns);
     failure.step = step;
     failure.function = function;
     failure.sequence = sequence;
@@ -3663,8 +3702,7 @@ static NTSTATUS osvgpu_wddm_setup_ce_channel(osvgpu_wddm_adapter *adapter)
                 /* Seen once with a token of 0 after a successful exchange
                  * (card #159): keep the reply's header and first payload
                  * words. StartDevice still owns the message page here. */
-                osvgpu_wddm_record_binary(L"CeTokenRefusalTrace",
-                                          adapter->message_page, 64);
+                osvgpu_wddm_record_ce_token_refusal(adapter->message_page);
                 return STATUS_DEVICE_PROTOCOL_ERROR;
             }
             adapter->ce_work_token = work_token;
