@@ -8,7 +8,23 @@ struct osvgpu_texture_usage {
     unsigned image_count, sampler_count;
     bool invalid, allow_buffers, allow_array_sample, allow_cube_sample, require_scene_pairs;
     bool null_multisample; /* OSVGPU_COMPILE_NULL_MULTISAMPLE */
+    bool null_volume;      /* OSVGPU_COMPILE_NULL_VOLUME */
 };
+
+/* Whether an instruction reads a slot that is always empty. */
+static bool osvgpu_empty_slot_read(const struct osvgpu_texture_usage *usage,
+                                   const nir_tex_instr *tex)
+{
+    if (usage->null_multisample && tex->sampler_dim == GLSL_SAMPLER_DIM_MS)
+        return tex->op == nir_texop_txf_ms || tex->op == nir_texop_txs ||
+            tex->op == nir_texop_texture_samples;
+    if (usage->null_volume && tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
+        return tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+            tex->op == nir_texop_txl || tex->op == nir_texop_txd ||
+            tex->op == nir_texop_txf || tex->op == nir_texop_txs ||
+            tex->op == nir_texop_query_levels;
+    return false;
+}
 
 static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex,
                                         bool allow_gradients)
@@ -119,11 +135,8 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     struct osvgpu_texture_usage *usage=data;
     if(instr->type!=nir_instr_type_tex)return false;
     nir_tex_instr *tex=nir_instr_as_tex(instr);
-    /* A multisampled slot that is always empty: zero, and no slot. */
-    if (usage->null_multisample && !usage->sampled &&
-        tex->sampler_dim == GLSL_SAMPLER_DIM_MS &&
-        (tex->op == nir_texop_txf_ms || tex->op == nir_texop_txs ||
-         tex->op == nir_texop_texture_samples)) {
+    /* A slot that is always empty: zero, and no slot. */
+    if (!usage->sampled && osvgpu_empty_slot_read(usage, tex)) {
         b->cursor = nir_before_instr(instr);
         nir_def_rewrite_uses(&tex->def,
             nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
@@ -307,6 +320,7 @@ static bool osvgpu_lower_textures(nir_shader *nir, struct osvgpu_texture_usage *
     usage->allow_cube_sample = (flags & OSVGPU_COMPILE_CUBE_SAMPLE) != 0;
     usage->require_scene_pairs = (flags & OSVGPU_COMPILE_SCENE_PAIRS) != 0;
     usage->null_multisample = (flags & OSVGPU_COMPILE_NULL_MULTISAMPLE) != 0;
+    usage->null_volume = (flags & OSVGPU_COMPILE_NULL_VOLUME) != 0;
     nir_shader_instructions_pass(nir,osvgpu_lower_texture,nir_metadata_control_flow,usage);
     return !usage->invalid && (!usage->require_scene_pairs ||
         (usage->resources[0] == 0x21u && usage->arrays[0] == 0x20u));

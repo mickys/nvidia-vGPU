@@ -37,6 +37,11 @@
  * sample-count queries read zero, as Direct3D defines for an empty slot, and
  * it claims no slot in srv_mask. Without this flag such a shader is refused. */
 #define OSVGPU_COMPILE_NULL_MULTISAMPLE 128u
+/* No device can create a Texture3D, so every Texture3D slot is empty (card
+ * #216). Its samples, loads and size and mip count queries read zero, and it
+ * claims no slot in srv_mask and no sampler. CalculateLevelOfDetail on it is
+ * still refused, as every Texture3D instruction is without this flag. */
+#define OSVGPU_COMPILE_NULL_VOLUME 256u
 #define OSVGPU_COMPILE_INVALID (-1)
 #define OSVGPU_COMPILE_UNSUPPORTED (-2)
 #define OSVGPU_COMPILE_FAILED (-3)

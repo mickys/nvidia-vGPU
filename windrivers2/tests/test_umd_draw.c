@@ -366,7 +366,7 @@ static unsigned cb_program_freed;
 static int compile_requiring_cb(const struct osvgpu_compile_request *request,
     struct osvgpu_compiled_program *out,char *error,uint32_t error_bytes)
 {
-    (void)error;(void)error_bytes;assert(request->flags==(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_NULL_MULTISAMPLE));
+    (void)error;(void)error_bytes;assert(request->flags==(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_NULL_MULTISAMPLE|OSVGPU_COMPILE_NULL_VOLUME));
     out->size=sizeof(*out);out->abi=OSVGPU_COMPILER_ABI;out->sm=89;
     out->stage=request->stage;out->gprs=24;out->code_bytes=16;
     out->cb_mask=1u<<14;out->code=calloc(1,16);assert(out->code);return 0;

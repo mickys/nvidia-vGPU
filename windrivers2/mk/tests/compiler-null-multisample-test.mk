@@ -1,6 +1,7 @@
-# Shaders that declare a multisampled texture, through a compiler DLL built from
-# the tree (card #188). Run the .exe under Wine or on Windows with the DLL's
-# path, beside d3dcompiler_47.dll.
+# Shaders that declare a multisampled or a volume texture, whose slot is always
+# empty, through a compiler DLL built from the tree (cards #188 and #216). Run
+# the .exe under Wine or on Windows with the DLL's path, beside
+# d3dcompiler_47.dll.
 .PHONY: compiler-null-multisample-test
 compiler-null-multisample-test: $(BUILD)/test_compiler_null_multisample.exe
 

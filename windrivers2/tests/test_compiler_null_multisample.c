@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
-/* Shaders that declare a multisampled texture (card #188): devices can create
- * multisampled resources, but none can bind one as a shader resource, so every
- * Texture2DMS slot is empty. OSVGPU_COMPILE_NULL_MULTISAMPLE through a
+/* Shaders that declare a texture whose slot is always empty: a multisampled one
+ * (card #188: devices can create multisampled resources, but none can bind one
+ * as a shader resource) and a Texture3D (card #216: no device can create one).
+ * OSVGPU_COMPILE_NULL_MULTISAMPLE and OSVGPU_COMPILE_NULL_VOLUME through a
  * compiler DLL built from the tree. The shaders are compiled by d3dcompiler_47
  * and handed to the compiler as the D3D10 DDI hands them over: the token
  * stream and the signatures.
@@ -9,11 +10,11 @@
  *   make compiler-null-multisample-test, then
  *   test_compiler_null_multisample.exe <osvgpu-shader-compiler.dll>
  *
- * Checked: without the flag each multisampled shader is refused as
- * unsupported; with it, it compiles, claims no multisampled slot, and a shader
- * whose result comes only from such a slot gives the same SM89 bytes as one that
- * returns zero. A shader without a multisampled texture gives the same bytes
- * with and without the flag. The SM89 code is not run. */
+ * Checked, for each of the two: without its flag each shader is refused as
+ * unsupported; with it, it compiles, claims no such slot, and a shader whose
+ * result comes only from such a slot gives the same SM89 bytes as one that
+ * returns zero. A shader without such a texture gives the same bytes with and
+ * without the flags. The SM89 code is not run. */
 #include <stdbool.h>
 #include <windows.h>
 #include <d3dcompiler.h>
@@ -202,5 +203,54 @@ int main(int argc, char **argv)
     const struct result after = run("plain", plain, "ps_4_0", OSVGPU_COMPILE_NULL_MULTISAMPLE);
     CHECK(!before.status && before.program.srv_mask[0] == 2u && same_code(&before, &after));
     puts("COMPILER_NULL_MULTISAMPLE=PASS");
+
+    /* Texture3D: every kind of read and query Direct3D has on it but
+     * CalculateLevelOfDetail. The other flag does not admit them. */
+#define VOLUME "Texture3D<float4> t : register(t0); SamplerState s : register(s3);\n" \
+    "float4 main(float4 p : SV_Position) : SV_Target { float3 c = p.xyz / 64; "
+    const struct { const char *name, *profile, *source; } volumes[] = {
+        {"volume-sample", "ps_4_0", VOLUME "return t.Sample(s, c); }"},
+        {"volume-sample-offset", "ps_4_0",
+         VOLUME "return t.Sample(s, c, int3(1, -1, 1)); }"},
+        {"volume-bias", "ps_4_0", VOLUME "return t.SampleBias(s, c, p.x / 64); }"},
+        {"volume-level", "ps_4_0", VOLUME "return t.SampleLevel(s, c, p.x / 64); }"},
+        {"volume-grad", "ps_4_0", VOLUME "return t.SampleGrad(s, c, c.yzx, c.zxy); }"},
+        {"volume-load", "ps_4_0", VOLUME "return t.Load(int4(p.xyz, p.w)); }"},
+        {"volume-load-uint", "ps_4_0",
+         "Texture3D<uint4> t : register(t7);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  return float4(t.Load(int4(p.xy, 1, 0))); }"},
+        {"volume-size", "ps_4_0",
+         VOLUME "uint w, h, d, m; t.GetDimensions((uint)p.x, w, h, d, m);\n"
+         "  return float4(w, h, d, m) + 0 * c.x; }"},
+    };
+    for (unsigned i = 0; i < sizeof(volumes) / sizeof(volumes[0]); ++i) {
+        CHECK(run(volumes[i].name, volumes[i].source, volumes[i].profile,
+                  OSVGPU_COMPILE_NULL_MULTISAMPLE).status == OSVGPU_COMPILE_UNSUPPORTED);
+        const struct result with = run(volumes[i].name, volumes[i].source,
+            volumes[i].profile, OSVGPU_COMPILE_NULL_VOLUME);
+        CHECK(!with.status && !with.program.srv_mask[0] && !with.program.srv_mask[1] &&
+              !with.program.sampler_mask);
+        CHECK(same_code(&with, &zero40));
+    }
+    /* The multisampled flag's cases are refused with only the volume one. */
+    CHECK(run(empty_only[0].name, empty_only[0].source, empty_only[0].profile,
+              OSVGPU_COMPILE_NULL_VOLUME).status == OSVGPU_COMPILE_UNSUPPORTED);
+    /* CalculateLevelOfDetail is not admitted. */
+    CHECK(run("volume-lod", VOLUME "return t.CalculateLevelOfDetail(s, c); }", "ps_4_1",
+              OSVGPU_COMPILE_NULL_VOLUME).status == OSVGPU_COMPILE_UNSUPPORTED);
+    /* A 2D sample beside the empty volume keeps its slot and its sampler. */
+    static const char beside[] =
+        "Texture3D v : register(t0);\n"
+        "Texture2D a : register(t1); SamplerState s : register(s0);\n"
+        "SamplerState other : register(s1);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  return a.Sample(s, p.xy / 64) + v.Sample(other, p.xyz / 64); }";
+    CHECK(run("beside", beside, "ps_4_0", 0).status == OSVGPU_COMPILE_UNSUPPORTED);
+    const struct result kept = run("beside", beside, "ps_4_0", OSVGPU_COMPILE_NULL_VOLUME);
+    CHECK(!kept.status && kept.program.srv_mask[0] == 2u && kept.program.sampler_mask == 1u);
+    const struct result untouched = run("plain", plain, "ps_4_0", OSVGPU_COMPILE_NULL_VOLUME);
+    CHECK(same_code(&before, &untouched));
+    puts("COMPILER_NULL_VOLUME=PASS");
     return 0;
 }

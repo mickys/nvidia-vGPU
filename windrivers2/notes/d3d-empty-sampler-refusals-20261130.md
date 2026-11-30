@@ -347,3 +347,43 @@ the hardware as `umin(layer, 65535)`, taken as unsigned, so a negative layer bec
 driver adds no check of its own. The native run has to compare in-range reads, and a `Load` with a layer below zero,
 a layer past the last one, and a mip level past the last one. By this rule `SampleLevel` and `Load` with a texel
 offset, and array reads in other stages, are still refused, and a refused shader still removes the device.
+
+## A `Texture3D` slot reads zero (card #216, one piece, 2026-11-30)
+
+On trial 6116, with nothing bound, a `ps_4_0` shader that samples a `Texture3D` or asks for its size removed the
+device at `CreatePixelShader`: the compiler admits a 3D instruction only on the SPIR-V path.
+
+**Why such a slot is always empty.** No device can create a `Texture3D`: the resource size query and resource creation
+refuse the dimension, and none of the driver's shader-resource-view rules or translations takes it. So the question of
+what header a 3D slot gets does not arise: the shader claims none.
+
+**Change.** A new compile flag, `OSVGPU_COMPILE_NULL_VOLUME`, which the user-mode driver sets on the compile request
+beside card #188's `OSVGPU_COMPILE_NULL_MULTISAMPLE` (`src/um/osvgpu_umd_shader.inc`; it is active in default
+builds). Outside the SPIR-V path, `Sample`, `SampleBias`, `SampleLevel`, `SampleGrad`, `Load` and `GetDimensions` on a
+`Texture3D` compile to zero; the shader claims no slot in `srv_mask` and, for such reads, no sampler, so whatever is
+bound to that slot is not read. `CalculateLevelOfDetail` on a `Texture3D` is still refused, which still removes the
+device. Whoever adds volume textures must take the flag out.
+
+**Offline.** `test_compiler_null_multisample` (`make compiler-null-multisample-test`, run under Wine with the tree's
+compiler DLL; not part of `make test` or the sweep) has eight volume shaders: sample, sample with an offset, bias,
+level, gradients, `Load` of floats and of unsigned integers, and the size with the mip count. With only the
+multisample flag each is unsupported; with the new one each gives the same SM89 bytes as a shader that returns zero,
+and claims no slot and no sampler. `CalculateLevelOfDetail` stays refused, a 2D sample beside an empty volume keeps
+its slot and sampler, and a shader without a volume comes out the same with the flag. A compiler built with `Load`
+left out of the rule fails the test at `volume-load`. The sweep's draw test checks the driver's exact flags.
+
+**Not shown.** Nothing of this ran on a GPU, so no `Texture3D` case has been compared with WARP;
+`test_d3d11_default_sampler --empty-slots` already has a `Texture3D` read and size case for that. Only pixel shaders
+were compiled here; other stages, `ps_5_0` and deferred contexts were not tried.
+
+**Still refused, the rest of #171 and #216:** `Texture1D` (the driver does create `R32G32B32A32_FLOAT` ones, so a
+bound slot cannot be taken to be empty), `TextureCube.GetDimensions`, and every draw that samples a cube.
+
+**Two limits of #171's array size query, from its review, read in the code and unchanged:**
+
+- A bound 2D-array view in the pixel stage counts as array sampling even when the shader only asks for its size. Every
+  sampler bound to that stage then has to meet the array limits (a linear or point mip filter, no LOD bias, `MinLOD`
+  not above 0 and no clamped `MaxLOD`; the sRGB BGRA array's own 16x form is the exception), or the draw is dropped,
+  even when the sampler belongs to another 2D texture.
+- Without a sampler only the ordinary RGBA8 array path is open. The `R32G32_FLOAT` and sRGB BGRA array paths still ask
+  for their particular sampler bindings, so a size-only shader with one of those views bound is not drawn.

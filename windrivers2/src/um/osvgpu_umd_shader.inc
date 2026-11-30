@@ -270,6 +270,11 @@ static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
      * and the 4x D24S8 path takes DEPTH_STENCIL only. Whoever adds a
      * multisampled shader resource must revisit this flag. */
     request.flags |= OSVGPU_COMPILE_NULL_MULTISAMPLE;
+    /* No Texture3D can be created: both the size query and the creation of a
+     * resource refuse the dimension, and no shader resource view takes it, so
+     * every Texture3D slot is empty (card #216). Whoever adds volume textures
+     * must revisit this flag. */
+    request.flags |= OSVGPU_COMPILE_NULL_VOLUME;
     request.code = shader->code; request.dwords = shader->dwords;
     request.input_count = shader->signatures.NumInputSignatureEntries;
     request.output_count = shader->signatures.NumOutputSignatureEntries;
