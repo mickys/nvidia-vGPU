@@ -2856,12 +2856,17 @@ static SIZE_T osvgpu_resource_admission(
         const D3D10DDI_MIPINFO *mip = args->pMipInfoList;
         const D3D10_DDIARG_SUBRESOURCE_UP *initial = args->pInitialDataUP;
         UINT pitch, bytes;
-        if (args->Usage != D3D10_DDI_USAGE_DEFAULT ||
-            args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
-            args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
+        /* A 1D texture is read back through a staging one, which may come
+         * without creation data (card #218). The sampled one needs it. */
+        const BOOL staging_1d = texture_1d && args->Usage == D3D10_DDI_USAGE_STAGING &&
+            !args->BindFlags && args->MapFlags &&
+            !(args->MapFlags & ~(D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE));
+        const BOOL sampled_default = args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+            args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE && !args->MapFlags && initial;
+        if ((!staging_1d && !sampled_default) || args->MiscFlags || args->pPrimaryDesc ||
             args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
             args->MipLevels != 1 || args->ArraySize != 1 || !mip || mip->TexelDepth != 1 ||
-            (texture_1d && mip->TexelHeight != 1) || !initial || !initial->pSysMem ||
+            (texture_1d && mip->TexelHeight != 1) || (initial && !initial->pSysMem) ||
             osvgpu_rgba32_float_pitch_layout(mip->TexelWidth, mip->TexelHeight, &pitch, &bytes))
             return OSVGPU_REFUSED_SIZE;
         const UINT row_bytes = mip->TexelWidth * OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
@@ -3295,7 +3300,7 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
         pitch = level.row_bytes;
         allocation_bytes = (level.bytes + 4095u) & ~(SIZE_T)4095u;
     } else if (resource->texture_1d && OSVGPU_INTERNAL_TILED_RGBA32_1D &&
-               device->adapter &&
+               args->Usage == D3D10_DDI_USAGE_DEFAULT && device->adapter &&
                (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_RGBA32_1D)) {
         if (osvgpu_rgba32_1d_layout_make(resource->desc.width, &mip_layout)) {
             status = E_INVALIDARG;

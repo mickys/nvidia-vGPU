@@ -5347,6 +5347,7 @@ int main(int argc, char **argv)
     test_one_row_mip_updates();
     test_one_row_creation_data();
     test_one_row_creation_routes();
+    test_staging_1d();
     test_one_row_bc_mip_updates();
     test_rotate_present_resources();
     test_rotate_bound_rtv(DXGI_FORMAT_B8G8R8A8_UNORM);
