@@ -5207,8 +5207,10 @@ int main(int argc, char **argv)
             test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, open_adapter, TRUE);
         } else if (flip_table)
             test_dxgi_flip_table(open_adapter);
-        else
+        else {
             test_internal_rgba8_4x(open_adapter, enabled, staging_busy_10_1, subresources, use_10_1);
+            if (!strcmp(argv[1], "--rgba8-4x-on")) test_bgra8_4x_callbacks(open_adapter);
+        }
         assert(FreeLibrary(umd));
         return 0;
     }
@@ -5247,11 +5249,13 @@ int main(int argc, char **argv)
     test_rgba8_sample_contract();
     assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", L"1"));
     test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X, FALSE, FALSE, FALSE);
+    test_bgra8_4x_callbacks(OpenAdapter10);
     test_depth_resource_admission();
     test_srgb_window_views();
     test_mip_copies();
     test_present_copy_order();
     test_umd_blend();
+    test_bgra8_4x_profile();
     test_umd_one_byte(DXGI_FORMAT_A8_UNORM);
     test_umd_one_byte(DXGI_FORMAT_R8_UNORM);
     test_umd_seen_resources();

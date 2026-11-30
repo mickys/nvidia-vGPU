@@ -27,7 +27,7 @@ DRAW_INTERNAL_HEADERS := include/osvgpu/draw_batch.h src/osvgpu_rgba8_4x_resolve
 
 FORCE:
 
-test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
+test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_draw_bgra8_4x $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
 	$(BUILD)/test_video_layout
 	$(BUILD)/test_mip_layout
 	$(BUILD)/test_texture
@@ -37,6 +37,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	$(BUILD)/test_shader
 	$(BUILD)/test_draw
 	$(BUILD)/test_draw_batch
+	$(BUILD)/test_draw_bgra8_4x
 	$(BUILD)/test_wddm_program_callbacks
 	$(BUILD)/test_d3d9_combiner
 	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
@@ -109,6 +110,11 @@ $(BUILD)/test_d3d9_combiner: tests/test_d3d9_combiner.c src/um/osvgpu_d3d9_combi
 $(BUILD)/test_draw_batch: src/draw.c src/wire.c tests/test_draw_batch.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -DOSVGPU_INTERNAL_DRAW_BATCH=1 -o $@ src/draw.c src/wire.c tests/test_draw_batch.c
+
+# BGRA8 4x colour targets exist only with the 4x qualification switch.
+$(BUILD)/test_draw_bgra8_4x: src/draw.c src/wire.c tests/test_draw_bgra8_4x.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DOSVGPU_INTERNAL_RGBA8_4X=1 -o $@ src/draw.c src/wire.c tests/test_draw_bgra8_4x.c
 
 $(BUILD)/test_shader: src/shader.c tests/test_shader.c include/osvgpu/shader.h
 	mkdir -p $(BUILD)
@@ -309,6 +315,9 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_POINT_LIST
 # user-mode driver do not use it; the switch builds the batch validator only.
 OSVGPU_INTERNAL_DRAW_BATCH ?= 0
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_DRAW_BATCH
+# The D3D10/11 4x qualification profile: the miniport takes BGRA8 4x colour
+# targets only with it (card #140). RGBA8 4x does not depend on it.
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_RGBA8_4X
 
 VULKAN_ICD_POINT_FLAGS += -DOSVGPU_INTERNAL_POINT_LIST=$(OSVGPU_INTERNAL_POINT_LIST)
 

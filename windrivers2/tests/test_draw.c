@@ -53,6 +53,12 @@ static void test_rgba8_4x_draw(void)
     a[0].bytes = 4096;
     check(d, a, OSVGPU_DRAW_INVALID, 3);
     a[0].bytes = 8192;
+    if (!OSVGPU_INTERNAL_RGBA8_4X) {
+        /* BGRA8 4x needs the 4x qualification switch (card #140). */
+        a[0].format = d.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        check(d, a, OSVGPU_DRAW_INVALID, 3);
+        a[0].format = d.format = 28;
+    }
     d.flags = OSVGPU_DRAW_WIREFRAME;
     check(d, a, OSVGPU_DRAW_UNSUPPORTED, 3);
     d.flags = 0;

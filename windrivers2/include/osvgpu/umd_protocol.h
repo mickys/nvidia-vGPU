@@ -145,6 +145,14 @@
 #ifndef OSVGPU_INTERNAL_RGBA8_4X
 #define OSVGPU_INTERNAL_RGBA8_4X 0
 #endif
+/* The colour formats a 4x render target may have: RGBA8, and BGRA8 in a build
+ * with the 4x qualification switch (card #140). The Vulkan 4x paths and the
+ * GPU resolve command keep their own RGBA8 checks. */
+static inline int osvgpu_4x_color_format(uint32_t format)
+{
+    return format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        (OSVGPU_INTERNAL_RGBA8_4X && format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+}
 #define OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT 20u
 #define OSVGPU_DXGI_FORMAT_D32_FLOAT 40u
 #define OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT 45u

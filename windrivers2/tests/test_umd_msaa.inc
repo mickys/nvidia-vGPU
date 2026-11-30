@@ -3,6 +3,9 @@
 #include "../src/um/osvgpu_rgba8_4x_shader.h"
 
 static BOOL msaa_compiled, msaa_release, array_sampling;
+/* The colour format of the callback fixture's targets. It runs once as RGBA8
+ * and once as BGRA8 (card #140); the other routes stay RGBA8. */
+static DXGI_FORMAT msaa_format = DXGI_FORMAT_R8G8B8A8_UNORM;
 static struct osvgpu_wddm_textured_draw array_command;
 static D3DDDI_ALLOCATIONLIST array_refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
 static unsigned msaa_expected_mask = 15;
@@ -182,6 +185,16 @@ static void write_msaa_sample(unsigned x, unsigned y, unsigned sample, const uin
     memcpy(msaa_mappings[0] + offset, color, 4);
 }
 static BOOL msaa_fail_write;
+
+/* A logical RGBA colour as the bytes of a texel of the fixture's format. */
+static void msaa_texel(const uint8_t rgba[4], uint8_t texel[4])
+{
+    const BOOL bgra = msaa_format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    texel[0] = rgba[bgra ? 2 : 0];
+    texel[1] = rgba[1];
+    texel[2] = rgba[bgra ? 0 : 2];
+    texel[3] = rgba[3];
+}
 
 static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
 {
@@ -375,7 +388,8 @@ static void check_msaa_target(const uint32_t *push, size_t words)
     assert(msaa_method(push, words, 0x0804) == 0x100000);
     assert(msaa_method(push, words, 0x0808) == 32);
     assert(msaa_method(push, words, 0x080c) == 10);
-    assert(msaa_method(push, words, 0x0810) == 0xd5);
+    assert(msaa_method(push, words, 0x0810) ==
+        (msaa_format == DXGI_FORMAT_B8G8R8A8_UNORM ? 0xcfu : 0xd5u));
     assert(msaa_method(push, words, 0x0814) == 0);
     assert(msaa_method(push, words, 0x081c) == 512);
     assert(msaa_method(push, words, 0x15d0) == 2);
@@ -388,23 +402,25 @@ static HRESULT APIENTRY clear_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     assert(args->CommandLength == sizeof(*command) && args->NumAllocations == 1);
     assert(command->operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET &&
         command->allocation_index == 0 && command->width == 9 &&
-        command->height == 5 && command->pitch == 128 && command->format == 28);
+        command->height == 5 && command->pitch == 128 && command->format == msaa_format);
     assert(msaa_refs[0].hAllocation == 501 &&
         msaa_refs[0].WriteOperation);
     uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
     size_t words;
-    assert(!osvgpu_encode_c997_rgba8_4x_clear(0x100000, command->pitch,
-        command->width, command->height, msaa_descs[0].allocation_bytes, command->rgba,
-        push, ARRAYSIZE(push), &words) && words);
+    assert(!osvgpu_encode_c997_4x_color_clear(0x100000, command->pitch,
+        command->width, command->height, msaa_descs[0].allocation_bytes, command->format,
+        command->rgba, push, ARRAYSIZE(push), &words) && words);
     check_msaa_target(push, words);
+    /* Red, or blue on the compiled route: red and blue always differ. */
     const uint32_t expected[] = {msaa_compiled ? 0 : 0x3f800000,
-        0, 0x3f800000, 0x3f800000};
+        0, msaa_compiled ? 0x3f800000 : 0, 0x3f800000};
     assert(!memcmp(command->rgba, expected, sizeof(expected)));
     ++msaa_clears;
     if (msaa_compiled) return S_OK;
-    uint8_t color[4];
+    uint8_t logical[4], color[4];
     for (unsigned channel = 0; channel < 4; ++channel)
-        color[channel] = command->rgba[channel] ? 255 : 0;
+        logical[channel] = command->rgba[channel] ? 255 : 0;
+    msaa_texel(logical, color);
     for (unsigned y = 0; y < command->height; ++y)
         for (unsigned x = 0; x < command->width; ++x)
             for (unsigned sample = 0; sample < 4; ++sample)
@@ -421,6 +437,7 @@ static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     assert(draw->operation == OSVGPU_WDDM_COMMAND_DRAW && draw->target == 0 &&
         draw->width == 9 && draw->height == 5 &&
         draw->pitch == (single_sample ? 64 : 128));
+    assert(msaa_compiled || msaa_release || draw->format == msaa_format);
     assert(msaa_refs[0].hAllocation == (single_sample && msaa_compiled ? 505 : 501) &&
         msaa_refs[0].WriteOperation);
     const osvgpu_umd_resource_desc *target = &msaa_descs[single_sample && msaa_compiled ? 2 : 0];
@@ -516,7 +533,8 @@ static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     }
     /* Model the fixture triangle's vertical edge at x=4.5. At x=4 the
      * programmed sample positions select samples 0 and 2. */
-    const uint8_t color[] = {0, 255, 0, 255};
+    uint8_t color[4];
+    msaa_texel((const uint8_t[]){0, 255, 64, 255}, color);
     for (unsigned y = 0; y < draw->height; ++y)
         for (unsigned x = 0; x <= 4; ++x)
             for (unsigned sample = 0; sample < 4; ++sample)
@@ -816,9 +834,10 @@ static HRESULT APIENTRY unlock_msaa(HANDLE handle, const D3DDDICB_UNLOCK *args)
 
 static void check_msaa_resolve(BOOL drawn)
 {
-    const uint8_t clear[] = {255, 0, 255, 255};
-    const uint8_t mixed[] = {128, 128, 128, 255};
-    const uint8_t draw[] = {0, 255, 0, 255};
+    uint8_t clear[4], mixed[4], draw[4];
+    msaa_texel((const uint8_t[]){255, 0, 0, 255}, clear);
+    msaa_texel((const uint8_t[]){128, 128, 32, 255}, mixed);
+    msaa_texel((const uint8_t[]){0, 255, 64, 255}, draw);
     for (unsigned i = 0; i < sizeof(msaa_mappings[1]); ++i) {
         unsigned y = i / OSVGPU_UMD_ROW_ALIGNMENT;
         unsigned x = (i % OSVGPU_UMD_ROW_ALIGNMENT) / 4;
@@ -1707,6 +1726,164 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
 #include "test_umd_staging_subresources.inc"
 #include "test_umd_array_sample.inc"
 
+/* BGRA8 4x in the qualification profile (card #140), on the driver's own
+ * functions: what is admitted, the allocation a creation asks for, and the CPU
+ * resolve over mapped bytes. No draw, clear or GPU work happens here. */
+static osvgpu_umd_resource_desc bgra_4x_desc;
+static uint8_t bgra_4x_maps[2][4096];
+static unsigned bgra_4x_locks;
+
+static HRESULT APIENTRY allocate_bgra_4x(HANDLE handle, D3DDDICB_ALLOCATE *args)
+{
+    (void)handle;
+    assert(args->NumAllocations == 1 &&
+        args->pAllocationInfo2->PrivateDriverDataSize == sizeof(bgra_4x_desc));
+    memcpy(&bgra_4x_desc, args->pAllocationInfo2->pPrivateDriverData, sizeof(bgra_4x_desc));
+    args->pAllocationInfo2->hAllocation = 901;
+    return S_OK;
+}
+
+static HRESULT APIENTRY lock_bgra_4x(HANDLE handle, D3DDDICB_LOCK *args)
+{
+    (void)handle;
+    assert(args->hAllocation == 901 || args->hAllocation == 902);
+    args->pData = bgra_4x_maps[args->hAllocation - 901];
+    ++bgra_4x_locks;
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_bgra_4x(HANDLE handle, const D3DDDICB_UNLOCK *args)
+{
+    (void)handle;
+    assert(args->NumAllocations == 2);
+    return S_OK;
+}
+
+static void test_bgra8_4x_profile(void)
+{
+    osvgpu_umd_device d = {0};
+    d.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    d.runtime_device.handle = &d;
+    const D3D10DDI_HDEVICE dh = {&d};
+    const D3D10DDI_MIPINFO mip = {.TexelWidth = 9, .TexelHeight = 5, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
+        .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .MipLevels = 1, .ArraySize = 1,
+        .SampleDesc = {4, 0},
+    };
+    const DXGI_FORMAT admitted[] = {
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    };
+    const DXGI_FORMAT refused[] = {
+        DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+    };
+    UINT quality, support;
+    for (UINT qualify = 0; qualify < 2; ++qualify) {
+        d.qualify_rgba8_4x = qualify;
+        for (UINT i = 0; i < ARRAYSIZE(admitted); ++i) {
+            args.Format = admitted[i];
+            osvgpu_check_multisample(dh, admitted[i], 4, &quality);
+            assert(quality == qualify);
+            osvgpu_check_format_support(dh, admitted[i], &support);
+            assert(!!(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) ==
+                !!qualify);
+            assert(osvgpu_calc_private_resource_size(dh, &args) ==
+                (qualify ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1));
+        }
+        for (UINT i = 0; i < ARRAYSIZE(refused); ++i) {
+            args.Format = refused[i];
+            osvgpu_check_multisample(dh, refused[i], 4, &quality);
+            assert(!quality);
+            assert(osvgpu_calc_private_resource_size(dh, &args) == (SIZE_T)-1);
+        }
+    }
+    /* The swap-chain discard form stays RGBA8 only. */
+    args.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT;
+    assert(osvgpu_calc_private_resource_size(dh, &args) == (SIZE_T)-1);
+    args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+
+    D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnAllocateCb = allocate_bgra_4x, .pfnLockCb = lock_bgra_4x,
+        .pfnUnlockCb = unlock_bgra_4x,
+    };
+    d.callbacks = &callbacks;
+    for (UINT i = 0; i < ARRAYSIZE(admitted); ++i) {
+        const BOOL srgb = admitted[i] == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        osvgpu_umd_resource source = {0};
+        args.Format = admitted[i];
+        memset(&bgra_4x_desc, 0, sizeof(bgra_4x_desc));
+        d.last_error = S_OK;
+        osvgpu_create_resource(dh, &args, (D3D10DDI_HRESOURCE){&source},
+            (D3D10DDI_HRTRESOURCE){(HANDLE)31});
+        assert(d.last_error == S_OK && source.allocated && source.allocation == 901);
+        assert(bgra_4x_desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+            bgra_4x_desc.format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            bgra_4x_desc.width == 9 && bgra_4x_desc.height == 5 &&
+            bgra_4x_desc.pitch == 128 && bgra_4x_desc.allocation_bytes == 4096);
+
+        /* A 1x linear destination in the same order. */
+        osvgpu_umd_resource destination = {
+            .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &d,
+            .allocated = TRUE, .allocation = 902, .usage = D3D10_DDI_USAGE_DEFAULT,
+            .format = admitted[i], .pixels = bgra_4x_maps[1],
+            .desc = {.format = DXGI_FORMAT_B8G8R8A8_UNORM, .width = 9, .height = 5,
+                .pitch = 64, .allocation_bytes = 4096},
+        };
+        /* Four samples per byte lane, different in every lane: stored bytes
+         * 0 and 2 (blue and red here) must not change places. */
+        struct osvgpu_mip_layout samples;
+        assert(!osvgpu_rgba8_4x_layout_make(9, 5, &samples));
+        static const uint8_t lanes[4][4] = {
+            {0, 0, 255, 255}, /* byte 0 */
+            {10, 20, 30, 40}, /* byte 1 */
+            {200, 200, 200, 200}, /* byte 2 */
+            {0, 100, 100, 200}, /* alpha */
+        };
+        memset(bgra_4x_maps, 0xcd, sizeof(bgra_4x_maps));
+        for (UINT y = 0; y < 5; ++y)
+            for (UINT x = 0; x < 9; ++x)
+                for (UINT sample = 0; sample < 4; ++sample) {
+                    UINT offset;
+                    assert(!osvgpu_rgba8_4x_sample_offset(&samples, x, y, sample, &offset));
+                    for (UINT lane = 0; lane < 4; ++lane)
+                        bgra_4x_maps[0][offset + lane] = lanes[lane][sample];
+                }
+        /* UNORM averages the stored values; sRGB averages colour in linear
+         * light (two black and two white give 188) and alpha as stored. */
+        const uint8_t expected_unorm[4] = {128, 25, 200, 100};
+        const uint8_t expected_srgb[4] = {188, 27, 200, 100};
+        const uint8_t *expected = srgb ? expected_srgb : expected_unorm;
+        bgra_4x_locks = 0;
+        d.last_error = E_FAIL;
+        osvgpu_resolve_subresource(dh, (D3D10DDI_HRESOURCE){&destination}, 0,
+            (D3D10DDI_HRESOURCE){&source}, 0, admitted[i]);
+        assert(d.last_error == S_OK && bgra_4x_locks == 2);
+        for (UINT y = 0; y < 5; ++y) {
+            for (UINT x = 0; x < 9; ++x)
+                assert(!memcmp(bgra_4x_maps[1] + y * 64 + x * 4, expected, 4));
+            for (UINT x = 36; x < 64; ++x)
+                assert(bgra_4x_maps[1][y * 64 + x] == 0xcd);
+        }
+        /* The other channel order is not a resolve format for this pair. */
+        d.last_error = S_OK;
+        bgra_4x_locks = 0;
+        osvgpu_resolve_subresource(dh, (D3D10DDI_HRESOURCE){&destination}, 0,
+            (D3D10DDI_HRESOURCE){&source}, 0,
+            srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert(FAILED(d.last_error) && !bgra_4x_locks);
+        destination.desc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.last_error = S_OK;
+        osvgpu_resolve_subresource(dh, (D3D10DDI_HRESOURCE){&destination}, 0,
+            (D3D10DDI_HRESOURCE){&source}, 0, admitted[i]);
+        assert(FAILED(d.last_error) && !bgra_4x_locks);
+        VirtualFree(source.pixels, 0, MEM_RELEASE);
+    }
+    puts("BGRA8 4x profile: admission, allocation request and CPU resolve bytes PASS");
+}
+
 static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled,
     BOOL staging_busy_only, BOOL subresources, BOOL use_10_1)
 {
@@ -1798,13 +1975,13 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     funcs.pfnCheckMultisampleQualityLevels(handle, DXGI_FORMAT_R8G8B8A8_UNORM, 2, &quality);
     assert(!quality);
     funcs.pfnCheckMultisampleQualityLevels(handle, DXGI_FORMAT_B8G8R8A8_UNORM, 4, &quality);
-    assert(!quality);
+    assert(quality == (UINT)enabled);
     const D3D10DDI_HRESOURCE src = {&msaa_source}, dst = {&msaa_destination};
     D3D10DDI_MIPINFO mip = {.TexelWidth = 9, .TexelHeight = 5, .TexelDepth = 1};
     D3D10DDIARG_CREATERESOURCE args = {
         .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
         .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .MipLevels = 1, .ArraySize = 1,
+        .Format = msaa_format, .MipLevels = 1, .ArraySize = 1,
         .SampleDesc = {4, 0},
     };
     UINT support = UINT_MAX;
@@ -1813,8 +1990,8 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
         (enabled ? D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET : 0)));
     funcs.pfnCheckFormatSupport(handle, DXGI_FORMAT_B8G8R8A8_UNORM, &support);
-    assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
-        D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
+    assert(!!(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == !!enabled &&
+        !(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD));
     if (msaa_release || msaa_compiled)
         test_private_srgb_resolve(&funcs, handle, (const DXGI_DDI_BASE_FUNCTIONS *)&dxgi, enabled);
     if (msaa_release) {
@@ -1891,7 +2068,8 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     assert(osvgpu_copy_region_now(&device, &msaa_destination, 0, 0, 0, 0,
         &msaa_source, 0, NULL) == E_INVALIDARG);
 
-    funcs.pfnClearRenderTargetView(handle, views[0], (FLOAT[]){msaa_compiled ? 0 : 1, 0, 1, 1});
+    funcs.pfnClearRenderTargetView(handle, views[0],
+        (FLOAT[]){msaa_compiled ? 0 : 1, 0, msaa_compiled ? 1 : 0, 1});
     assert(msaa_clears == 1 && device.last_error == S_OK);
     funcs.pfnResourceResolveSubresource(handle, dst, 0, src, 0, args.Format);
     assert(device.last_error == S_OK && msaa_locks == 2 && msaa_unlocks == 1);
@@ -2017,5 +2195,23 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     if (msaa_compiled)
         puts("RGBA8 4x compiled route: all 16 masks with and without upper bits, alternating 4x/1x draw state, clear and resolve lock sequence PASS");
     else
-        puts("RGBA8 4x callback fixture: clear and draw each matched 45 pixels and padding; failed lock preserved clear");
+        printf("%s 4x callback fixture: clear and draw each matched 45 pixels and padding; failed lock preserved clear\n",
+            msaa_format == DXGI_FORMAT_B8G8R8A8_UNORM ? "BGRA8" : "RGBA8");
+}
+
+/* The callback fixture again on a BGRA8 target, after the RGBA8 run: create,
+ * bind, clear, draw and resolve through the driver's own callbacks, with a
+ * software model standing in for the GPU's clear and draw. */
+static void test_bgra8_4x_callbacks(PFND3D10DDI_OPENADAPTER open_adapter)
+{
+    msaa_allocations = msaa_deallocations = msaa_clears = msaa_draws = 0;
+    msaa_locks = msaa_unlocks = msaa_resident = msaa_locked = 0;
+    msaa_source = msaa_destination = (osvgpu_umd_resource){0};
+    memset(msaa_resources, 0, sizeof(msaa_resources));
+    memset(msaa_descs, 0, sizeof(msaa_descs));
+    memset(&msaa_command, 0, sizeof(msaa_command));
+    memset(msaa_refs, 0, sizeof(msaa_refs));
+    msaa_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    test_internal_rgba8_4x(open_adapter, TRUE, FALSE, FALSE, FALSE);
+    msaa_format = DXGI_FORMAT_R8G8B8A8_UNORM;
 }

@@ -648,6 +648,14 @@ static void test_allocation_formats(void)
     resource.version = OSVGPU_UMD_RESOURCE_VERSION;
     resource.flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
     assert(classify(&resource, sizeof(resource)) == user_pages);
+    /* BGRA8 4x needs the 4x qualification switch (card #140); no other
+     * format has 4x colour storage. */
+    resource.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    assert(classify(&resource, sizeof(resource)) ==
+        (OSVGPU_INTERNAL_RGBA8_4X ? user_pages : rejected));
+    resource.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.format = rgba;
     resource.flags = OSVGPU_UMD_RESOURCE_DEPTH;
     resource.format = OSVGPU_DXGI_FORMAT_D32_FLOAT;
     assert(classify(&resource, sizeof(resource)) == user_pages);
@@ -876,6 +884,7 @@ static int public_geometry_gate(const struct draw_device *device)
                              f"-DOSVGPU_INTERNAL_BC1_SRGB_SAMPLE={opt}",
                              f"-DOSVGPU_INTERNAL_BC1_SRGB_MIP_SAMPLE={opt}",
                              f"-DOSVGPU_INTERNAL_BGRA_SRGB_ARRAY={opt}",
+                             f"-DOSVGPU_INTERNAL_RGBA8_4X={opt}",
                              "-std=c11", "-Wall", "-Wextra", "-Werror",
                              "-I", str(ROOT / "include"), str(source),
                              str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)

@@ -75,7 +75,7 @@ static int color_target(const struct osvgpu_draw_allocation *a)
         a->height > 65535 || !texel_bytes)
         return 0;
     if (a->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X)
-        return a->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+        return osvgpu_4x_color_format(a->format) &&
             a->bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
             osvgpu_rgba8_4x_backing_matches(a->width, a->height, a->pitch, (uint32_t)a->bytes);
     if (a->flags == tiled) {

@@ -8965,7 +8965,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                             desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D)) &&
            !owns_backing_pages && desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
-           !owns_backing_pages && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+           !owns_backing_pages && osvgpu_4x_color_format(desc->format) &&
            osvgpu_rgba8_4x_backing_matches(desc->width, desc->height, desc->pitch,
                                           desc->allocation_bytes)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X && !owns_backing_pages &&
@@ -9968,7 +9968,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
     }
     BOOLEAN msaa = !depth && allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     if (msaa && (allocation->is_standard ||
-        command.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        !osvgpu_4x_color_format(command.format) ||
         !osvgpu_rgba8_4x_backing_matches(command.width, command.height, command.pitch,
                                        allocation->desc.allocation_bytes)))
         return STATUS_INVALID_PARAMETER;
@@ -9988,9 +9988,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
             command.width, command.height, command.pitch, allocation->desc.allocation_bytes,
             command.format, command.rgba[0], command.rgba[1], command.rgba[2],
             push, RTL_NUMBER_OF(push), &clear_dwords) :
-         msaa ? osvgpu_encode_c997_rgba8_4x_clear(allocation->gpu_virtual_address,
+         msaa ? osvgpu_encode_c997_4x_color_clear(allocation->gpu_virtual_address,
             command.pitch, command.width, command.height, allocation->desc.allocation_bytes,
-            command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
+            command.format, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
          tiled ? osvgpu_encode_c997_tiled_color_clear(target_address,
             command.pitch, command.width, command.height, target_bytes,
             command.format, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :

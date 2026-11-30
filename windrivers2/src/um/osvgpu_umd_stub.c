@@ -1128,6 +1128,16 @@ static osvgpu_umd_device *osvgpu_dxgi_device(DXGI_DDI_HDEVICE handle)
     return osvgpu_device_from_handle(typed);
 }
 
+/* The DXGI formats of a 4x colour render target in the qualification profile:
+ * RGBA8 and BGRA8, each UNORM or sRGB. */
+static BOOL osvgpu_4x_color_dxgi_format(DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+        format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+        format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+        format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
 /* DXGI presentation operations take single-sample allocations.
  * Even a private optional discard primary is only render/resolve storage. */
 static osvgpu_umd_resource *osvgpu_dxgi_resource(DXGI_DDI_HRESOURCE handle,
@@ -2725,8 +2735,7 @@ static SIZE_T osvgpu_resource_admission(
             !args->pPrimaryDesc;
         const UINT allowed_misc = discard ? D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT : 0u;
         if (!device->qualify_rgba8_4x || args->SampleDesc.Quality ||
-            (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-             args->Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+            !osvgpu_4x_color_dxgi_format(args->Format) ||
             args->Usage != D3D10_DDI_USAGE_DEFAULT ||
             (!offscreen && !discard) || args->MapFlags || (args->MiscFlags & ~allowed_misc) ||
             args->pInitialDataUP || args->MipLevels != 1 || args->ArraySize != 1 ||
@@ -4610,9 +4619,7 @@ static void APIENTRY osvgpu_check_format_support(
     if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
         osvgpu_bc1_srgb_sample_capable(device))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
-    if (device && device->qualify_rgba8_4x &&
-        (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-         format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
+    if (device && device->qualify_rgba8_4x && osvgpu_4x_color_dxgi_format(format))
         *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("CheckFormatSupport answer", (HRESULT)*support);
@@ -4640,8 +4647,7 @@ static void APIENTRY osvgpu_check_multisample(
      * fails every D3D hardware device with DXGI_ERROR_DRIVER_INTERNAL_ERROR. */
     if (sample_count == 4 && device->qualify_rgba8_4x &&
         (format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-         format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-         format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
+         osvgpu_4x_color_dxgi_format(format)))
         *quality_levels = 1;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("CheckMultisample format", (HRESULT)format);

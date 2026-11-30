@@ -81,3 +81,34 @@ for the FL10.1 production control with the diagnostic environment request
 set. `--rgba8-production-10.0` runs the same control on the 10.0 table. This loads the stock DLL and checks the UNORM and sRGB quality levels
 and resource admission for counts 0 through 32, the single-sample target
 and mask state in an encoded draw, and the absent resolve callback.
+
+## BGRA8 in the same profile (card #140, 2026-11-30)
+
+A build with `OSVGPU_INTERNAL_RGBA8_4X=1` now also takes BGRA8 4x colour
+targets. The switch now reaches the miniport too, so build the UMD and the
+miniport together with it. On a device that has opted in, the UMD reports one
+4x quality level and `MULTISAMPLE_RENDERTARGET` for `B8G8R8A8_UNORM` and
+`B8G8R8A8_UNORM_SRGB`, creates them offscreen with the RGBA8 sample storage,
+and resolves them on the CPU in their own channel order. The miniport takes
+the allocation, its clear and its draws; the packets differ from RGBA8 only in
+the render target's hardware format (`test_draw_bgra8_4x`).
+
+Not covered: BGRA8 with 4x D24S8 (the UMD still binds depth only with
+`R8G8B8A8_UNORM`), the swap-chain discard form, `DXGI` Blt from a BGRA8 4x
+surface, typeless parents, and the Vulkan 4x paths and GPU resolve command,
+which stay RGBA8. Default builds are unchanged.
+
+Offline, the callback fixture creates, binds, clears, draws and resolves a
+BGRA8 4x target through the driver's callbacks after its RGBA8 run, in plain
+`test_umd_draw` and in `--rgba8-4x-on`. A software model writes the samples in
+place of the GPU's clear and draw, so this checks the driver's packets,
+bookkeeping and CPU resolve, not rendering. The two compiled modes stay RGBA8,
+because they also bind 4x D24S8.
+
+Nothing here has run on a GPU, and the probe
+`osvgpu-d3d11-rgba8-4x-test.exe` is still RGBA8 only. A native run may fail
+already at device creation: `edge-skia-msaa-20261130.md` (card #75) records
+the runtime failing device creation when a typed format answered 4x and its
+typeless parent did not. `B8G8R8A8_TYPELESS`, like `R8G8B8A8_TYPELESS`,
+answers 0 at 4x in this profile, so typeless parents may have to answer first.
+I found no record in `notes/` of a native NVIDIA run of this profile.

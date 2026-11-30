@@ -475,7 +475,10 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *src = osvgpu_resource_from_handle(src_h);
     osvgpu_umd_resource *dst = osvgpu_resource_from_handle(dst_h);
     HRESULT status = DXGI_ERROR_UNSUPPORTED;
-    const BOOL srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    const BOOL srgb = osvgpu_rgba8_is_srgb(format);
+    /* The 4x and 1x allocations hold the same channel order, and both
+     * reductions work on bytes in place, so none of them swaps channels. */
+    const UINT storage = osvgpu_rgba8_storage_format(format);
     const BOOL discard_source = srgb && src && src->presentable;
     const UINT allowed_src_misc = discard_source ? D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT : 0u;
     const UINT tiled_one_mip = OSVGPU_UMD_RESOURCE_TILED_MIPS |
@@ -487,10 +490,9 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
         src->usage != D3D10_DDI_USAGE_DEFAULT || (src->presentable && !discard_source) ||
         (src->misc_flags & ~allowed_src_misc) ||
         dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable || dst->misc_flags ||
-        src_sub || dst_sub || (!srgb && format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        src_sub || dst_sub || !osvgpu_4x_color_dxgi_format(format) ||
         src->format != format || dst->format != format ||
-        src->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM ||
-        dst->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        src->desc.format != storage || dst->desc.format != storage ||
         src->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
         (dst->desc.flags && !(srgb && dst->desc.flags == tiled_one_mip)) ||
         (srgb && (dst->linear_mip_count || dst->linear_array_size)) ||
