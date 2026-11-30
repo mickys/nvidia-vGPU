@@ -965,6 +965,26 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     const D3DDDIARG_VIEWPORTINFO outside = {.X = 65, .Width = 8, .Height = 8};
     CHECK(funcs->pfnSetViewport(device, &outside) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+    /* Indexed: every named vertex has to lie in the three the buffer holds. */
+    CHECK(funcs->pfnDrawIndexedPrimitive2);
+    const WORD words[] = {9, 9, 9, 0, 1, 2};
+    const UINT longs[] = {1, 2, 3};
+    D3DDDIARG_DRAWINDEXEDPRIMITIVE2 indexed = {
+        .PrimitiveType = D3DPT_TRIANGLELIST, .NumVertices = 3, .PrimitiveCount = 1,
+        .StartIndexOffset = 3 * sizeof(WORD),
+    };
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &indexed, 2, words, NULL) == S_OK);
+    indexed.StartIndexOffset = 2 * sizeof(WORD); /* 9, 0, 1 */
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &indexed, 2, words, NULL) == E_INVALIDARG);
+    indexed.StartIndexOffset = 0;
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &indexed, 4, longs, NULL) == E_INVALIDARG);
+    indexed.BaseVertexOffset = -20; /* index 1 is the first vertex */
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &indexed, 4, longs, NULL) == S_OK);
+    indexed.BaseVertexOffset = -40; /* index 1 is before the buffer */
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &indexed, 4, longs, NULL) == E_INVALIDARG);
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &indexed, 3, longs, NULL) == E_INVALIDARG);
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &indexed, 4, NULL, NULL) == E_INVALIDARG);
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, NULL, 4, longs, NULL) == E_INVALIDARG);
     draw.PrimitiveCount = 0;
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
     CHECK(renders == submitted);
@@ -1338,6 +1358,7 @@ int main(void)
           funcs.pfnFlush1 && funcs.pfnPresent1 && funcs.pfnSetRenderState &&
           funcs.pfnUpdateWInfo && funcs.pfnSetViewport && funcs.pfnSetScissorRect &&
           funcs.pfnSetDepthStencil && funcs.pfnDrawPrimitive2 && !funcs.pfnDrawPrimitive &&
+          funcs.pfnDrawIndexedPrimitive2 &&
           !funcs.pfnDrawIndexedPrimitive && !funcs.pfnAcquireResource &&
           !funcs.pfnReleaseResource);
 #else

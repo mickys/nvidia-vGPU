@@ -1251,6 +1251,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
         .pfnUpdateSubresourceUP = update_subresource_up,
         .pfnSetMarker = set_marker, .pfnSetMarkerMode = set_marker_mode,
         .pfnSetStreamSource = set_stream_source, .pfnDrawPrimitive2 = draw_primitive2,
+        .pfnDrawIndexedPrimitive2 = draw_indexed_primitive2,
 #else
         .pfnFlush = flush,
 #endif

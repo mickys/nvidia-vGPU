@@ -9,6 +9,10 @@
  * into a vertex buffer it owns and draws with two pass-through shaders through
  * the miniport's ordinary draw packet.
  *
+ * Indexed draws arrive as DrawIndexedPrimitive2, with the indices behind a CPU
+ * pointer. The driver reads them while it converts, so the packet it submits is
+ * not indexed.
+ *
  * Covered: triangle lists and strips of POSITIONT and COLOR0, one render
  * target, culling, the viewport, the scissor test and the colour write mask.
  * Everything else the packet could not express is refused. */
@@ -245,17 +249,32 @@ static BOOL position_and_color(const osvgpu_d3d9_decl *decl, UINT *position, UIN
     return have_position && have_color;
 }
 
-static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMITIVE2 *args)
+/* The vertex the draw's i-th corner uses. */
+static UINT vertex_index(const BYTE *indices, UINT index_size, UINT i)
 {
-    osvgpu_d3d9_device *device = handle;
-    if (!device || !args) return E_INVALIDARG;
-    if (!args->PrimitiveCount) return S_OK;
-    if ((args->PrimitiveType != D3DPT_TRIANGLELIST &&
-         args->PrimitiveType != D3DPT_TRIANGLESTRIP) ||
-        args->PrimitiveCount > OSVGPU_D3D9_MAX_VERTICES)
+    if (!indices) return i;
+    if (index_size == sizeof(WORD)) {
+        WORD index;
+        memcpy(&index, indices + (size_t)i * sizeof(index), sizeof(index));
+        return index;
+    }
+    UINT index;
+    memcpy(&index, indices + (size_t)i * sizeof(index), sizeof(index));
+    return index;
+}
+
+/* vertex_zero is the byte offset in stream 0 of the vertex that index 0, or the
+ * first vertex of a draw without indices, names. It may be negative when there
+ * are indices. indices points at the draw's first index and is NULL without. */
+static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
+                             UINT primitives, INT64 vertex_zero,
+                             const BYTE *indices, UINT index_size)
+{
+    if (!primitives) return S_OK;
+    if ((type != D3DPT_TRIANGLELIST && type != D3DPT_TRIANGLESTRIP) ||
+        primitives > OSVGPU_D3D9_MAX_VERTICES)
         return D3DERR_NOTAVAILABLE;
-    const UINT count = args->PrimitiveType == D3DPT_TRIANGLELIST ?
-        args->PrimitiveCount * 3u : args->PrimitiveCount + 2u;
+    const UINT count = type == D3DPT_TRIANGLELIST ? primitives * 3u : primitives + 2u;
     if (count > OSVGPU_D3D9_MAX_VERTICES) return D3DERR_NOTAVAILABLE;
 
     const DWORD *state = device->states;
@@ -273,10 +292,15 @@ static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMI
     if (!stream || !stream->buffer || !stream->pixels || !stride ||
         stride < position_offset + 16u || stride < color_offset + 4u)
         return E_INVALIDARG;
-    const UINT64 first = (UINT64)device->stream_offset + args->FirstVertexOffset;
-    if (first + (UINT64)(count - 1u) * stride +
-            max(position_offset + 16u, color_offset + 4u) > stream->width)
-        return E_INVALIDARG;
+    const UINT used = max(position_offset + 16u, color_offset + 4u);
+    const INT64 first = (INT64)device->stream_offset + vertex_zero;
+    /* Every vertex is checked before anything is written or submitted. */
+    for (UINT i = 0; i < count; ++i) {
+        const INT64 at = first +
+            (INT64)((UINT64)vertex_index(indices, index_size, i) * stride);
+        if (at < 0 || (UINT64)at + used > stream->width)
+            return E_INVALIDARG;
+    }
     osvgpu_d3d9_resource *target = device->render_target;
     if (!target || !target->allocation) return E_INVALIDARG;
 
@@ -316,7 +340,8 @@ static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMI
         const float half_width = target->width * 0.5f, half_height = target->height * 0.5f;
         osvgpu_d3d9_clip_vertex *out = lock.pData;
         for (UINT i = 0; i < count; ++i) {
-            const BYTE *in = stream->pixels + first + (UINT64)i * stride;
+            const BYTE *in = stream->pixels + (first +
+                (INT64)((UINT64)vertex_index(indices, index_size, i) * stride));
             float xyzrhw[4];
             D3DCOLOR color;
             memcpy(xyzrhw, in + position_offset, sizeof(xyzrhw));
@@ -349,7 +374,7 @@ static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMI
         .width = target->width, .height = target->height, .pitch = target->pitch,
         .format = target->wddm_format,
         /* D3DPT_TRIANGLELIST and STRIP have the Direct3D 10 values. */
-        .topology = args->PrimitiveType, .count = count, .instances = 1,
+        .topology = type, .count = count, .instances = 1,
         .buffer_count = 1, .attribute_count = 2,
         .buffers = {{.allocation = 3, .stride = sizeof(osvgpu_d3d9_clip_vertex)}},
         .attributes = {
@@ -398,4 +423,28 @@ static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMI
     device->allocation_list = render.pNewAllocationList;
     device->allocation_list_size = render.NewAllocationListSize;
     return status;
+}
+
+static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMITIVE2 *args)
+{
+    if (!handle || !args) return E_INVALIDARG;
+    return draw_vertices(handle, args->PrimitiveType, args->PrimitiveCount,
+                         args->FirstVertexOffset, NULL, 0);
+}
+
+static HRESULT APIENTRY draw_indexed_primitive2(
+    HANDLE handle, const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 *args, UINT index_size,
+    const void *indices, const UINT *edge_flags)
+{
+    (void)edge_flags; /* They only matter to wireframe, which is refused. */
+    if (!handle || !args || !indices ||
+        (index_size != sizeof(WORD) && index_size != sizeof(UINT)))
+        return E_INVALIDARG;
+    OSVGPU_D3D9_TRACE("D3D9DrawIndexed2 type base min num", (UINT)args->PrimitiveType,
+        (UINT)args->BaseVertexOffset, args->MinIndex, args->NumVertices);
+    OSVGPU_D3D9_TRACE("D3D9DrawIndexed2 start prims size", args->StartIndexOffset,
+        args->PrimitiveCount, index_size);
+    return draw_vertices(handle, args->PrimitiveType, args->PrimitiveCount,
+                         args->BaseVertexOffset,
+                         (const BYTE *)indices + args->StartIndexOffset, index_size);
 }

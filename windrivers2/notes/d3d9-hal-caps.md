@@ -115,8 +115,31 @@ and every other pixel of the 64x64 target is untouched.
 Covered: triangle lists and strips with `POSITIONT` and `COLOR0`, culling, the
 viewport, the scissor test and the colour write mask. Refused: other primitive
 types and vertex layouts, blending, alpha test, fog, sRGB write, flat shading
-and non-solid fill. Not there yet: indices, depth, textures, vertex or pixel
-shaders (cards #19 to #21). Only the one triangle was checked natively.
+and non-solid fill. Not there yet: depth, textures, vertex or pixel shaders.
+This step checked only the one triangle natively.
+
+## Indexed draws (card #85)
+
+`osvgpu-api-probe d3d9-indexed` fills a 48x48 square with two draws of two
+indexed triangles each, red above the diagonal and green on and below it. Both
+are exact (1176 red and 1128 green pixels, every other pixel untouched):
+
+- `DrawIndexedPrimitive` with the application's vertex and 16-bit index
+  buffers, `BaseVertexIndex` 2 and `StartIndex` 3;
+- `DrawIndexedPrimitiveUP` with 32-bit indices and `MinVertexIndex` 2.
+
+With software vertex processing both arrive as `pfnDrawIndexedPrimitive2`, with
+the index size and a CPU pointer to the indices; neither `pfnSetIndices` nor
+`pfnDrawIndexedPrimitive` was called under the stubs. `BaseVertexOffset` is a
+byte offset in stream 0: 40 in the first draw and -40 in the second.
+`StartIndexOffset` was 0 in both, also with `StartIndex` 3; the driver adds it
+to the pointer in bytes, as `d3dumddi.h` describes it, and only the offline
+test drives a non-zero value.
+
+The driver reads the indices while it converts the vertices, so it submits a
+draw without indices, one converted vertex per corner. It checks every named
+vertex against the vertex buffer first. A draw of more than 2048 corners is
+still refused, indexed or not. Triangle fans, lines and points are refused.
 
 ## Looking at the runtime again
 

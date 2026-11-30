@@ -262,13 +262,132 @@ bool d3d9_draw(IDirect3DDevice9 *device, char (&detail)[256])
     if (target != nullptr) target->Release();
     return SUCCEEDED(status) && bad == 0;
 }
+
+/* Two indexed draws that together fill a square split along its diagonal: red
+ * above it, green on and below it (Direct3D 9's top-left rule). The first uses
+ * a vertex buffer and a 16-bit index buffer with a base vertex and a start
+ * index; the second DrawIndexedPrimitiveUP with 32-bit indices. Unused
+ * vertices and indices are wrong on purpose. */
+bool d3d9_draw_indexed(IDirect3DDevice9 *device, char (&detail)[256])
+{
+    struct vertex { float x, y, z, rhw; D3DCOLOR color; };
+    const D3DCOLOR red = 0xffff0000u, green = 0xff00ff00u, blue = 0xff0000ffu;
+    const vertex stray = {0.0f, 0.0f, 0.5f, 1.0f, blue};
+    /* Corners of the two triangles, behind two vertices the base skips. */
+    const vertex corners[] = {
+        stray, stray,
+        {8.0f, 8.0f, 0.5f, 1.0f, red}, {56.0f, 8.0f, 0.5f, 1.0f, red},
+        {8.0f, 56.0f, 0.5f, 1.0f, red}, stray,
+        {56.0f, 8.0f, 0.5f, 1.0f, green}, {56.0f, 56.0f, 0.5f, 1.0f, green},
+        {8.0f, 56.0f, 0.5f, 1.0f, green},
+    };
+    /* Relative to base vertex 2; the first three are skipped by StartIndex. */
+    const WORD indices16[] = {3, 3, 3, 0, 1, 2, 4, 5, 6};
+    const DWORD indices32[] = {2, 3, 4, 6, 7, 8};
+    const auto step = [](const char *name, HRESULT result) {
+        printf("D3D9Step %s=0x%08lx\n", name, static_cast<unsigned long>(result));
+        fflush(stdout);
+        return result;
+    };
+    IDirect3DSurface9 *target = nullptr, *copy = nullptr;
+    IDirect3DVertexBuffer9 *vertices = nullptr;
+    IDirect3DIndexBuffer9 *indices = nullptr;
+    HRESULT status = step("GetRenderTarget", device->GetRenderTarget(0, &target));
+    if (SUCCEEDED(status))
+        status = step("CreateOffscreenPlainSurface",
+            device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_X8R8G8B8,
+                D3DPOOL_SYSTEMMEM, &copy, nullptr));
+    if (SUCCEEDED(status))
+        status = step("CreateVertexBuffer", device->CreateVertexBuffer(sizeof(corners),
+            D3DUSAGE_WRITEONLY, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_DEFAULT, &vertices,
+            nullptr));
+    if (SUCCEEDED(status))
+        status = step("CreateIndexBuffer", device->CreateIndexBuffer(sizeof(indices16),
+            D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &indices, nullptr));
+    void *data = nullptr;
+    if (SUCCEEDED(status) && SUCCEEDED(status = step("LockVertices",
+            vertices->Lock(0, 0, &data, 0)))) {
+        memcpy(data, corners, sizeof(corners));
+        status = step("UnlockVertices", vertices->Unlock());
+    }
+    if (SUCCEEDED(status) && SUCCEEDED(status = step("LockIndices",
+            indices->Lock(0, 0, &data, 0)))) {
+        memcpy(data, indices16, sizeof(indices16));
+        status = step("UnlockIndices", indices->Unlock());
+    }
+    if (SUCCEEDED(status))
+        status = step("SetRenderState lighting",
+            device->SetRenderState(D3DRS_LIGHTING, FALSE));
+    if (SUCCEEDED(status))
+        status = step("SetRenderState cull",
+            device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+    if (SUCCEEDED(status))
+        status = step("SetRenderState z", device->SetRenderState(D3DRS_ZENABLE, FALSE));
+    if (SUCCEEDED(status))
+        status = step("SetFVF", device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
+    UINT passed = 0;
+    for (UINT pass = 0; pass < 2 && SUCCEEDED(status); ++pass) {
+        status = step("Clear",
+            device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0));
+        if (SUCCEEDED(status))
+            status = step("BeginScene", device->BeginScene());
+        if (pass == 0) {
+            if (SUCCEEDED(status))
+                status = step("SetStreamSource",
+                    device->SetStreamSource(0, vertices, 0, sizeof(vertex)));
+            if (SUCCEEDED(status))
+                status = step("SetIndices", device->SetIndices(indices));
+            if (SUCCEEDED(status))
+                status = step("DrawIndexedPrimitive", device->DrawIndexedPrimitive(
+                    D3DPT_TRIANGLELIST, 2, 0, 7, 3, 2));
+        } else if (SUCCEEDED(status)) {
+            status = step("DrawIndexedPrimitiveUP", device->DrawIndexedPrimitiveUP(
+                D3DPT_TRIANGLELIST, 2, 7, 2, indices32, D3DFMT_INDEX32, corners,
+                sizeof(vertex)));
+        }
+        if (SUCCEEDED(status))
+            status = step("EndScene", device->EndScene());
+        if (SUCCEEDED(status))
+            status = step("GetRenderTargetData", device->GetRenderTargetData(target, copy));
+        D3DLOCKED_RECT lock = {};
+        if (SUCCEEDED(status))
+            status = step("LockRect", copy->LockRect(&lock, nullptr, D3DLOCK_READONLY));
+        if (FAILED(status))
+            break;
+        UINT reds = 0, greens = 0, bad = 0;
+        for (UINT y = 0; y < extent; ++y) {
+            const DWORD *row = reinterpret_cast<const DWORD *>(
+                static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+            for (UINT x = 0; x < extent; ++x) {
+                const bool inside = x >= 8 && y >= 8 && x < 56 && y < 56;
+                const DWORD want = !inside ? 0u : x + y < 64 ? 0x00ff0000u : 0x0000ff00u;
+                const DWORD got = row[x] & 0x00ffffffu;
+                bad += got != want;
+                reds += got == 0x00ff0000u;
+                greens += got == 0x0000ff00u;
+            }
+        }
+        printf("D3D9Indexed pass=%s red=%u/1176 green=%u/1128 wrong=%u\n",
+               pass ? "UP32" : "buffers16", reds, greens, bad);
+        fflush(stdout);
+        passed += bad == 0;
+        status = step("UnlockRect", copy->UnlockRect());
+    }
+    snprintf(detail, sizeof(detail), "status=0x%08lx exact indexed draws=%u/2",
+             static_cast<unsigned long>(status), passed);
+    if (indices != nullptr) indices->Release();
+    if (vertices != nullptr) vertices->Release();
+    if (copy != nullptr) copy->Release();
+    if (target != nullptr) target->Release();
+    return SUCCEEDED(status) && passed == 2;
+}
 #endif
 
 int probe_d3d9(const RECT &desktop, const wchar_t *output
 #ifdef OSVGPU_WOW64_PROBE
                , const LUID &luid, const osvgpu_module_identity &umd
 #else
-               , int mode = 0 /* 0 present, 1 readback, 2 draw */
+               , int mode = 0 /* 0 present, 1 readback, 2 draw, 3 indexed draws */
 #endif
 )
 {
@@ -352,19 +471,22 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "CreateDevice(HAL, %s VP)=0x%08lx",
                  hardware_vertices ? "hardware" : "software", static_cast<unsigned long>(status));
-        const char *name = mode == 2 ? "d3d9-draw" : mode ? "d3d9-readback" : "d3d9";
+        const char *name = mode == 3 ? "d3d9-indexed" : mode == 2 ? "d3d9-draw" :
+            mode ? "d3d9-readback" : "d3d9";
         const int result = verdict(name, false, detail);
         DestroyWindow(window);
         d3d->Release();
         return result;
     }
     if (mode) {
-        const bool exact = mode == 2 ? d3d9_draw(device, detail) : d3d9_readback(device, detail);
+        const bool exact = mode == 3 ? d3d9_draw_indexed(device, detail) :
+            mode == 2 ? d3d9_draw(device, detail) : d3d9_readback(device, detail);
         const ULONG left = device->Release();
         printf("D3D9DeviceRelease=%lu\n", left);
         const bool native = GetModuleHandleW(L"osvgpu-wddm-umd.dll") != nullptr &&
             GetModuleHandleW(L"d3d9on12.dll") == nullptr;
-        const int result = verdict(mode == 2 ? "d3d9-draw" : "d3d9-readback",
+        const int result = verdict(mode == 3 ? "d3d9-indexed" :
+                                   mode == 2 ? "d3d9-draw" : "d3d9-readback",
                                    native && exact && left == 0, detail);
         DestroyWindow(window);
         d3d->Release();
@@ -1129,7 +1251,7 @@ int wmain(int argc, wchar_t **argv)
         !staging_extent(argv[2], width) || !staging_extent(argv[3], height) ||
         (argc == 5 && wcscmp(argv[4], L"map-only") != 0)) : argc != 2) {
         fprintf(stderr, "Usage: osvgpu-api-probe d3d11-staging WIDTH HEIGHT [map-only]\n");
-        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-indexed|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
     IDXGIAdapter *adapter = nullptr;
@@ -1143,6 +1265,7 @@ int wmain(int argc, wchar_t **argv)
     if (wcscmp(argv[1], L"d3d9") == 0) return probe_d3d9(desktop, output);
     if (wcscmp(argv[1], L"d3d9-readback") == 0) return probe_d3d9(desktop, output, 1);
     if (wcscmp(argv[1], L"d3d9-draw") == 0) return probe_d3d9(desktop, output, 2);
+    if (wcscmp(argv[1], L"d3d9-indexed") == 0) return probe_d3d9(desktop, output, 3);
     if (wcscmp(argv[1], L"d3d9-colorfill") == 0) return probe_d3d9_colorfill(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);
