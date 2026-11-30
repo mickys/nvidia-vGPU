@@ -127,9 +127,26 @@ accepted. The steps `stretch`, `draw`, `reset`, `swapchain`, `backbuffers`,
 The filter that other drivers use for a stretched Present was not compared; this
 one never blends neighbouring pixels.
 
+## Timestamp queries on hardware (card #137, 2026-11-30)
+
+The timestamp, disjoint and frequency queries of card #114 (merge `abc2182d`)
+ran natively once: trial 2026.11.30.6201 from `d6df4d37` with
+`OSVGPU_INTERNAL_D3D9_HAL=1` (miniport and user-mode driver), slot c02, base
+b0004, vGPU as the only display. `test_d3d9_window_ops timestamp` passed in two
+processes, two rounds each: frequency 1,000,000,000, disjoint `FALSE`, three
+times in order, and the 200 ms sleep measured 0.209, 0.214, 0.213 and 0.213 s.
+The host logged no new Xid and the guest no bugcheck or display reset. So the
+`NV9097` report semaphore with the timer works on this hardware.
+
+- There is no outside reference any more. With no emulated VGA the only D3D9
+  adapter is the vGPU, so the card's run on "adapter 0"
+  (`--warp-reference`) was a second run on our driver.
+- The time between the first two stamps (64 clears) was 0.327, 0.108, 4.177 and
+  0.032 s. The 4.18 s round was not examined; nothing logged a reset.
+
 ## Not done
 
-Occlusion and timestamp queries,
+Occlusion queries (#135),
 flip-model and full-screen presents, the flip and discard swap effects as flips,
 whether present intervals are honoured, dirty rectangles, lost-device handling,
 shared resources, and the vGPU as the only display.
