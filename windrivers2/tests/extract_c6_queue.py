@@ -15,4 +15,24 @@ for name in ('reserve_resource_handle','release_resource_handle','preempt_event'
              'report_graphics_fault','release_d16_head','sample_graphics_completion','graphics_report_overdue','graphics_head_overdue','reconcile_graphics_completion','graphics_completion_timer','completion_kick_dpc','query_fence',
              'query_engine_status','setup_twod_locked','quiesce_scheduled_channel','reset_scheduled_queue',
              'restart_from_timeout','reset_from_timeout','reset_engine'):
+    if name == 'start_graphics_packet':
+        # As in wddm.c, virtual submission comes ahead of the packet start.
+        print('#if OSVGPU_INTERNAL_GPUMMU')
+        print('#include "osvgpu_wddm_virtual.inc"')
+        print('#endif')
     emit(name)
+
+# The process, context and channel lifecycle that virtual submission needs.
+print('#if OSVGPU_INTERNAL_GPUMMU')
+for name in ('PATCH_LIST_SIZE', 'ALLOCATION_LIST_SIZE'):
+    print(f'#ifndef OSVGPU_WDDM_{name}')
+    print(re.search(rf'^#define OSVGPU_WDDM_{name} [^\n]+$', s, re.M)[0])
+    print('#endif')
+print('static NTSTATUS osvgpu_wddm_destroy_virtual_channel(osvgpu_wddm_process *process);')
+print('static NTSTATUS osvgpu_wddm_destroy_process_compute(osvgpu_wddm_process *process);')
+for name in ('destroy_channel', 'destroy_process_compute', 'destroy_virtual_channel',
+             'release_process', 'open_virtual_context', 'create_context',
+             'destroy_context', 'create_process', 'destroy_process'):
+    # The definition, not a forward declaration.
+    print(re.search(rf'^static [^;{{}}]*?\bosvgpu_wddm_{name}\([^;{{]*\)\n\{{.*?^\}}', s, re.M | re.S)[0])
+print('#endif')

@@ -16,6 +16,9 @@ __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 int __cdecl printf(const char *, ...);
 int __cdecl puts(const char *);
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); ExitProcess(1); } } while (0)
+#if OSVGPU_INTERNAL_GPUMMU
+#include "../src/kmd/osvgpu_wddm_gpuva.inc"
+#endif
 #include "c6-types.inc"
 
 static UINT locks, allocations, frees, doorbells, deletions, notifications, rearms;
@@ -41,8 +44,10 @@ static void *allocate_pool(SIZE_T bytes)
 #define ExFreePoolWithTag(p,tag) do { CHECK(p && !locks); ++frees; } while (0)
 #undef ExAcquireFastMutex
 #undef ExReleaseFastMutex
-#define ExAcquireFastMutex(lock) ((void)(lock))
-#define ExReleaseFastMutex(lock) ((void)(lock))
+static UINT mutex_depth;
+#define ExAcquireFastMutex(lock) ((void)(lock), (void)++mutex_depth)
+#define ExReleaseFastMutex(lock) \
+    do { (void)(lock); CHECK(mutex_depth-- != 0); } while (0)
 #undef KeAcquireSpinLock
 #undef KeReleaseSpinLock
 #define KeAcquireSpinLock(lock,old) do { CHECK(lock && !locks); *(old)=0; ++locks; } while (0)
@@ -134,8 +139,30 @@ static ULONGLONG query_interrupt_time(PULONGLONG qpc)
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql() (locks ? DISPATCH_LEVEL : PASSIVE_LEVEL)
 
+#if OSVGPU_INTERNAL_GPUMMU
+#include "c6_virtual_host.inc"
+/* The registry traces of the virtual submission cases, as last written. */
+static struct { PCWSTR name; ULONGLONG value; } host_traces[128];
+static ULONG host_trace_count;
+#endif
 static void osvgpu_wddm_record_qword(PCWSTR name,ULONGLONG value)
-{ UNREFERENCED_PARAMETER(name); UNREFERENCED_PARAMETER(value); }
+{
+#if OSVGPU_INTERNAL_GPUMMU
+    if (virtual_host) {
+        /* The miniport's writer drops a value above PASSIVE_LEVEL, which a
+         * fast mutex and a spin lock both are. */
+        CHECK(!mutex_depth && !locks);
+        ULONG i = 0;
+        while (i < host_trace_count && wcscmp(host_traces[i].name, name))
+            ++i;
+        CHECK(i < RTL_NUMBER_OF(host_traces));
+        host_traces[i].name = name;
+        host_traces[i].value = value;
+        host_trace_count += i == host_trace_count;
+    }
+#endif
+    UNREFERENCED_PARAMETER(name); UNREFERENCED_PARAMETER(value);
+}
 static void osvgpu_wddm_queue_graphics_snapshot(osvgpu_wddm_adapter *adapter)
 { UNREFERENCED_PARAMETER(adapter); }
 static void osvgpu_wddm_queue_graphics_timeout_snapshot(osvgpu_wddm_adapter *adapter,
@@ -230,6 +257,10 @@ static BOOLEAN compute_mock_enabled;
 
 static PVOID osvgpu_wddm_alloc_page(void)
 {
+#if OSVGPU_INTERNAL_GPUMMU
+    if (virtual_host)
+        return host_alloc_page();
+#endif
     CHECK(compute_mock_page_count < RTL_NUMBER_OF(compute_mock_pages));
     PVOID page = compute_mock_pages[compute_mock_page_count++];
     memset(page, 0, PAGE_SIZE);
@@ -238,6 +269,11 @@ static PVOID osvgpu_wddm_alloc_page(void)
 
 static PHYSICAL_ADDRESS compute_mock_physical_address(PVOID address)
 {
+#if OSVGPU_INTERNAL_GPUMMU
+    if (virtual_host)
+        return (PHYSICAL_ADDRESS){.QuadPart = (LONGLONG)(HOST_PAGE_FRAME +
+            ((PUCHAR)address - host_pages[0]) / PAGE_SIZE) * PAGE_SIZE};
+#endif
     UNREFERENCED_PARAMETER(address);
     return (PHYSICAL_ADDRESS){.QuadPart = 0x12345000u +
         (ULONGLONG)compute_mock_page_count * PAGE_SIZE};
@@ -285,6 +321,10 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         OSVGPU_COMPUTE_GPFIFO_H_MEMORY : 0xc1d30021u;
     const ULONG push_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
         OSVGPU_COMPUTE_PUSH_H_MEMORY : 0xc1d30022u;
+#if OSVGPU_INTERNAL_GPUMMU
+    if (virtual_host)
+        return host_exchange(a, function, length, sequence);
+#endif
     if (scheduler_matrix) {
         const UCHAR *payload = (const UCHAR *)a->message_page + OSVGPU_RPC_HEADER_BYTES;
         CHECK(!locks && compute_mock_u32((const UCHAR *)a->message_page + 24) == sequence);
@@ -500,8 +540,26 @@ static UINT binding_references;
 #undef ObReferenceObject
 #define ObReferenceObject(process) do { CHECK((process) == binding_caller); ++binding_references; } while (0)
 #endif
+#if OSVGPU_INTERNAL_GPUMMU
+static ULONG osvgpu_wddm_reserve_resource_handle(
+    osvgpu_wddm_resource_handles *handles);
+static VOID osvgpu_wddm_release_resource_handle(
+    osvgpu_wddm_resource_handles *handles, ULONG suffix);
+#endif
 #include "c6-render.inc"
 static KDEFERRED_ROUTINE osvgpu_wddm_completion_kick_dpc;
+#if OSVGPU_INTERNAL_GPUMMU
+#define MmFreeContiguousMemory host_free_page
+/* No process here was bound to a caller. */
+#undef ObDereferenceObject
+#define ObDereferenceObject(object) CHECK(!(object))
+/* A virtual channel has no compute aliases. */
+static NTSTATUS osvgpu_wddm_drop_compute_alias(osvgpu_wddm_adapter *a,
+    osvgpu_wddm_allocation *allocation)
+{ (void)a; (void)allocation; CHECK(FALSE); return STATUS_UNSUCCESSFUL; }
+static void osvgpu_wddm_detach_compute_owner(osvgpu_wddm_allocation *allocation)
+{ (void)allocation; CHECK(FALSE); }
+#endif
 #include "c6-queue.inc"
 
 static osvgpu_wddm_adapter adapter;
@@ -540,8 +598,18 @@ static struct test_submission resolve_packets[2];
 static UINT resolve_doorbells, resolve_expected[3] = {0, 1, 0};
 #endif
 static UINT published;
+#if OSVGPU_INTERNAL_GPUMMU
+static ULONG rung_token;
+#endif
 static void doorbell(ULONG token)
 {
+#if OSVGPU_INTERNAL_GPUMMU
+    if (virtual_host) {
+        rung_token = token;
+        ++doorbells;
+        return;
+    }
+#endif
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
     if (adapter.graphics_queue[adapter.graphics_queue_head].diagnostic_kind ==
         OSVGPU_WDDM_RESOLVE_KIND) {
@@ -3172,6 +3240,10 @@ static void check_present_frame_retires(void)
     puts("PRESENT_FRAME_RETIRES=PASS");
 }
 
+#if OSVGPU_INTERNAL_GPUMMU
+#include "test_wddm_virtual_cases.inc"
+#endif
+
 void mainCRTStartup(void)
 {
     if (getenv("OSVGPU_C6_D16") || getenv("OSVGPU_C6_D16_READBACK")) {
@@ -3310,5 +3382,8 @@ void mainCRTStartup(void)
     completion_kick();
     if (!scheduler_compute)
         check_present_frame_retires();
+#if OSVGPU_INTERNAL_GPUMMU
+    virtual_submission();
+#endif
     ExitProcess(0);
 }

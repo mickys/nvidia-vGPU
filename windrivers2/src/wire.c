@@ -2434,6 +2434,38 @@ int osvgpu_encode_alloc_gr(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_alloc_gr_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_gr *gr, uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || gr == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (gr->h_client != 0xc1d00001u ||
+        !compute_process_handle(gr->h_parent) ||
+        !compute_process_handle(gr->h_object) ||
+        gr->h_parent == gr->h_object || gr->h_class != OSVGPU_ADA_A ||
+        gr->version != OSVGPU_GR_VERSION || gr->flags != 0 ||
+        gr->size != OSVGPU_GR_PARAM_SIZE || gr->caps != 0)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_OBJECT,
+        OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, gr->h_client);
+    put_u32(payload + 0x04, gr->h_parent);
+    put_u32(payload + 0x08, gr->h_object);
+    put_u32(payload + 0x0c, gr->h_class);
+    put_u32(payload + 0x10, OSVGPU_GR_PARAM_LEN);
+    put_u32(payload + 0x18, gr->version);
+    put_u32(payload + 0x1c, gr->flags);
+    put_u32(payload + 0x20, gr->size);
+    put_u32(payload + 0x24, gr->caps);
+    return OSVGPU_OK;
+}
+
 static int encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
     uint32_t h_client, uint32_t h_parent, uint32_t h_object,
     uint32_t sequence, int isolated)

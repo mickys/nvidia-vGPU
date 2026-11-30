@@ -51,6 +51,7 @@ typedef struct osvgpu_gpuva_ops {
     NTSTATUS (*release)(void *context, ULONG handle);
     /* Zeroed memory for the record, or NULL. */
     void *(*allocate)(void *context, SIZE_T bytes);
+    /* Called once the record no longer links to `memory`. */
     void (*deallocate)(void *context, void *memory);
 } osvgpu_gpuva_ops;
 
@@ -303,6 +304,36 @@ static NTSTATUS osvgpu_gpuva_update(osvgpu_gpuva_space *space,
 failed:
     space->failure = status;
     return status;
+}
+
+/* Whether every page that [address, address + bytes) touches is mapped. It
+ * makes no host call and changes nothing, so a caller that cannot take the
+ * space's lock may use it, if a region is not freed under it (see
+ * ops->deallocate). A failed space has nothing mapped. */
+static BOOLEAN osvgpu_gpuva_is_mapped(const osvgpu_gpuva_space *space,
+    ULONGLONG address, ULONGLONG bytes)
+{
+    ULONGLONG at, end;
+
+    if (space->ops == NULL || !NT_SUCCESS(space->failure) || bytes == 0 ||
+        address >= OSVGPU_GPUVA_LIMIT || bytes > OSVGPU_GPUVA_LIMIT - address)
+        return FALSE;
+    at = address & ~(OSVGPU_GPUVA_PAGE_BYTES - 1);
+    end = address + bytes;
+    while (at < end) {
+        const ULONGLONG base = at & ~(OSVGPU_GPUVA_REGION_BYTES - 1);
+        const osvgpu_gpuva_region *region = space->bucket[
+            (base / OSVGPU_GPUVA_REGION_BYTES) % OSVGPU_GPUVA_BUCKETS];
+        while (region != NULL && region->base != base)
+            region = region->next;
+        if (region == NULL)
+            return FALSE;
+        for (; at < end && at - base < OSVGPU_GPUVA_REGION_BYTES;
+             at += OSVGPU_GPUVA_PAGE_BYTES)
+            if (region->frame[(at - base) / OSVGPU_GPUVA_PAGE_BYTES] == 0)
+                return FALSE;
+    }
+    return TRUE;
 }
 
 /* Forgets the record without a host call, for a device that is going away. */

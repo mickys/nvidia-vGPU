@@ -1,0 +1,339 @@
+/* SPDX-License-Identifier: MIT */
+/* A stand-in host for the virtual submission cases of the C6 replay (built with
+ * OSVGPU_INTERNAL_GPUMMU). It keeps the objects and address-space mappings that
+ * the driver's real RPC messages make, and it holds the driver to the host's
+ * rules: a reservation lies in an address space, a mapping lies in a
+ * reservation and overlaps no other, unmap takes a mapping's start, and
+ * nothing is freed while something else uses it (a page's own alias aside). test_wddm_virtual_cases.inc
+ * runs a stand-in GPU on it. */
+
+enum { HOST_NONE, HOST_VAS, HOST_VIRTUAL, HOST_MEMORY, HOST_TSG, HOST_SHARE,
+       HOST_CHANNEL, HOST_CLASS };
+#define HOST_OBJECTS 96u
+#define HOST_MAPS 64u
+#define HOST_PAGES 12u
+#define HOST_RAM_PAGES 16u
+/* Frames of the driver's own pages, and of the pages VidMm names. */
+#define HOST_PAGE_FRAME 0x700u
+#define HOST_RAM_FRAME 0x500u
+
+static BOOLEAN virtual_host;
+static DECLSPEC_ALIGN(4096) UCHAR host_message[PAGE_SIZE];
+static DECLSPEC_ALIGN(4096) UCHAR host_pages[HOST_PAGES][PAGE_SIZE];
+static BOOLEAN host_page_used[HOST_PAGES];
+static DECLSPEC_ALIGN(4096) UCHAR host_ram[HOST_RAM_PAGES][PAGE_SIZE];
+static struct {
+    ULONG kind, handle, parent;
+    ULONG vas;                    /* VIRTUAL, TSG, SHARE */
+    ULONG hclass;                 /* CLASS */
+    ULONGLONG base, bytes;        /* VIRTUAL */
+    ULONGLONG frame[16];          /* MEMORY */
+    ULONGLONG gpfifo_va;          /* CHANNEL */
+    ULONG userd, token;           /* CHANNEL */
+    ULONG channel;                /* CLASS */
+} host_objects[HOST_OBJECTS];
+static struct { ULONG live, dma, memory; ULONGLONG at, bytes; }
+    host_maps[HOST_MAPS];
+static ULONGLONG host_next_va;
+static ULONG host_next_token, host_calls, host_refuse_function;
+/* Every message in order, for checking the order of a teardown. */
+static struct { ULONG function, handle; } host_log[512];
+
+static ULONG host_find(ULONG handle)
+{
+    for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+        if (host_objects[i].kind != HOST_NONE &&
+            host_objects[i].handle == handle)
+            return i;
+    return HOST_OBJECTS;
+}
+
+static ULONG host_expect(ULONG handle, ULONG kind)
+{
+    const ULONG i = host_find(handle);
+    CHECK(i < HOST_OBJECTS && host_objects[i].kind == kind);
+    return i;
+}
+
+static ULONG host_add(ULONG kind, ULONG handle, ULONG parent)
+{
+    CHECK(handle != 0 && host_find(handle) == HOST_OBJECTS);
+    for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+        if (host_objects[i].kind == HOST_NONE) {
+            memset(&host_objects[i], 0, sizeof(host_objects[i]));
+            host_objects[i].kind = kind;
+            host_objects[i].handle = handle;
+            host_objects[i].parent = parent;
+            return i;
+        }
+    CHECK(FALSE);
+    return 0;
+}
+
+static ULONG host_count(ULONG kind)
+{
+    ULONG n = 0;
+    for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+        n += host_objects[i].kind == kind;
+    return n;
+}
+
+static ULONG host_maps_in(ULONG vas)
+{
+    ULONG n = 0;
+    for (ULONG i = 0; i < HOST_MAPS; ++i)
+        if (host_maps[i].live &&
+            host_objects[host_expect(host_maps[i].dma, HOST_VIRTUAL)].vas == vas)
+            ++n;
+    return n;
+}
+
+static BOOLEAN host_in_use(ULONG handle)
+{
+    for (ULONG i = 0; i < HOST_MAPS; ++i)
+        if (host_maps[i].live &&
+            (host_maps[i].dma == handle || host_maps[i].memory == handle))
+            return TRUE;
+    for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+        if (host_objects[i].kind != HOST_NONE &&
+            (host_objects[i].parent == handle ||
+             host_objects[i].vas == handle))
+            return TRUE;
+    return FALSE;
+}
+
+/* The CPU address of a byte at `va` in address space `vas`, or NULL where
+ * the GPU would fault. */
+static PUCHAR host_translate(ULONG vas, ULONGLONG va)
+{
+    for (ULONG i = 0; i < HOST_MAPS; ++i) {
+        if (!host_maps[i].live || va < host_maps[i].at ||
+            va - host_maps[i].at >= host_maps[i].bytes)
+            continue;
+        if (host_objects[host_expect(host_maps[i].dma, HOST_VIRTUAL)].vas != vas)
+            continue;
+        const ULONG memory = host_expect(host_maps[i].memory, HOST_MEMORY);
+        const ULONGLONG offset = va - host_maps[i].at;
+        const ULONGLONG frame = host_objects[memory].frame[offset / PAGE_SIZE];
+        if (frame >= HOST_PAGE_FRAME && frame - HOST_PAGE_FRAME < HOST_PAGES)
+            return host_pages[frame - HOST_PAGE_FRAME] + offset % PAGE_SIZE;
+        CHECK(frame >= HOST_RAM_FRAME &&
+              frame - HOST_RAM_FRAME < HOST_RAM_PAGES);
+        return host_ram[frame - HOST_RAM_FRAME] + offset % PAGE_SIZE;
+    }
+    return NULL;
+}
+
+static PVOID host_alloc_page(void)
+{
+    for (ULONG i = 0; i < HOST_PAGES; ++i)
+        if (!host_page_used[i]) {
+            host_page_used[i] = TRUE;
+            memset(host_pages[i], 0, PAGE_SIZE);
+            return host_pages[i];
+        }
+    return NULL;
+}
+
+static void host_free_page(PVOID page)
+{
+    const ULONG i = (ULONG)(((PUCHAR)page - host_pages[0]) / PAGE_SIZE);
+    CHECK(i < HOST_PAGES && page == host_pages[i] && host_page_used[i]);
+    /* The host released its object over the page first. */
+    for (ULONG o = 0; o < HOST_OBJECTS; ++o)
+        CHECK(host_objects[o].kind != HOST_MEMORY ||
+              host_objects[o].frame[0] != HOST_PAGE_FRAME + i);
+    host_page_used[i] = FALSE;
+}
+
+static ULONG host_u32(const UCHAR *p)
+{
+    ULONG value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static ULONGLONG host_u64(const UCHAR *p)
+{
+    ULONGLONG value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
+    ULONG length, ULONG sequence)
+{
+    UCHAR *message = a->message_page;
+    UCHAR *p = message + OSVGPU_RPC_HEADER_BYTES;
+
+    CHECK(message == host_message && !locks && length &&
+          host_u32(message + 24) == sequence &&
+          host_u32(message + 12) == function);
+    if (a->rpc_poisoned)
+        return STATUS_DEVICE_NOT_READY;
+    CHECK(host_calls < RTL_NUMBER_OF(host_log));
+    host_log[host_calls].function = function;
+    host_log[host_calls].handle = host_u32(p + (function ==
+        OSVGPU_FN_ALLOC_VIRTMEM ? 0x0c : function ==
+        OSVGPU_FN_MAP_MEMORY_DMA || function == OSVGPU_FN_UNMAP_MEMORY_DMA ?
+        0x0c : 0x08));
+    ++host_calls;
+    if (host_refuse_function == function) {
+        host_refuse_function = 0;
+        return STATUS_UNSUCCESSFUL;
+    }
+    switch (function) {
+    case OSVGPU_FN_ALLOC_OBJECT: {
+        const ULONG parent = host_u32(p + 4), handle = host_u32(p + 8);
+        const ULONG hclass = host_u32(p + 12);
+        if (hclass == OSVGPU_FERMI_VASPACE_A) {
+            (void)host_add(HOST_VAS, handle, 0);
+        } else if (hclass == OSVGPU_KEPLER_CHANNEL_GROUP_A) {
+            const ULONG i = host_add(HOST_TSG, handle, 0);
+            host_objects[i].vas = host_u32(p + 0x1c);
+            (void)host_expect(host_objects[i].vas, HOST_VAS);
+        } else if (hclass == OSVGPU_FERMI_CONTEXT_SHARE_A) {
+            const ULONG tsg = host_expect(parent, HOST_TSG);
+            const ULONG i = host_add(HOST_SHARE, handle, parent);
+            host_objects[i].vas = host_u32(p + 0x18);
+            CHECK(host_objects[i].vas == host_objects[tsg].vas);
+        } else {
+            (void)host_expect(parent, HOST_CHANNEL);
+            const ULONG i = host_add(HOST_CLASS, handle, 0);
+            host_objects[i].hclass = hclass;
+            /* A channel's classes go with it. */
+            host_objects[i].channel = parent;
+        }
+        break;
+    }
+    case OSVGPU_FN_ALLOC_MEMORY: {
+        const ULONG handle = host_u32(p + 8);
+        const ULONGLONG bytes = host_u64(p + 0x20);
+        const ULONG i = host_add(HOST_MEMORY, handle, 0);
+        CHECK(bytes && bytes % PAGE_SIZE == 0 && bytes / PAGE_SIZE <= 16);
+        /* The mapping layer's objects list their frames after the message;
+         * a channel's page names its one frame in it. */
+        if ((handle & 0xffff0000u) == 0xc1d30000u) {
+            for (ULONG f = 0; f < bytes / PAGE_SIZE; ++f)
+                host_objects[i].frame[f] = host_u64(message +
+                    OSVGPU_ALLOC_MEMORY_MESSAGE + f * sizeof(ULONGLONG));
+        } else {
+            CHECK(bytes == PAGE_SIZE);
+            host_objects[i].frame[0] = host_u64(p + 0x38);
+        }
+        break;
+    }
+    case OSVGPU_FN_ALLOC_VIRTMEM: {
+        const ULONG vas = host_u32(p + 8), handle = host_u32(p + 0x0c);
+        const ULONGLONG bytes = host_u64(p + 0x30);
+        ULONGLONG base = host_u64(p + 0x40);
+        (void)host_expect(vas, HOST_VAS);
+        const ULONG i = host_add(HOST_VIRTUAL, handle, 0);
+        if (base == 0) {
+            /* The host's own choice. */
+            base = host_next_va;
+            host_next_va += PAGE_SIZE;
+            memcpy(p + 0x40, &base, sizeof(base));
+        }
+        for (ULONG o = 0; o < HOST_OBJECTS; ++o)
+            CHECK(o == i || host_objects[o].kind != HOST_VIRTUAL ||
+                  host_objects[o].vas != vas ||
+                  base >= host_objects[o].base + host_objects[o].bytes ||
+                  host_objects[o].base >= base + bytes);
+        host_objects[i].vas = vas;
+        host_objects[i].base = base;
+        host_objects[i].bytes = bytes;
+        break;
+    }
+    case OSVGPU_FN_MAP_MEMORY_DMA: {
+        const ULONG dma = host_u32(p + 8), memory = host_u32(p + 0x0c);
+        const ULONGLONG bytes = host_u64(p + 0x18), at = host_u64(p + 0x28);
+        const ULONG r = host_expect(dma, HOST_VIRTUAL);
+        (void)host_expect(memory, HOST_MEMORY);
+        CHECK(at >= host_objects[r].base &&
+              at + bytes <= host_objects[r].base + host_objects[r].bytes);
+        for (ULONG b = 0; b < bytes; b += PAGE_SIZE)
+            CHECK(host_translate(host_objects[r].vas, at + b) == NULL);
+        ULONG i = 0;
+        while (i < HOST_MAPS && host_maps[i].live)
+            ++i;
+        CHECK(i < HOST_MAPS);
+        host_maps[i].live = 1;
+        host_maps[i].dma = dma;
+        host_maps[i].memory = memory;
+        host_maps[i].at = at;
+        host_maps[i].bytes = bytes;
+        break;
+    }
+    case OSVGPU_FN_UNMAP_MEMORY_DMA: {
+        const ULONG dma = host_u32(p + 8), memory = host_u32(p + 0x0c);
+        const ULONGLONG at = host_u64(p + 0x18);
+        ULONG i = 0;
+        while (i < HOST_MAPS && !(host_maps[i].live && host_maps[i].dma == dma &&
+               host_maps[i].memory == memory && host_maps[i].at == at))
+            ++i;
+        CHECK(i < HOST_MAPS);
+        host_maps[i].live = 0;
+        break;
+    }
+    case OSVGPU_FN_ALLOC_CHANNEL_DMA: {
+        const ULONG tsg = host_u32(p + 4), handle = host_u32(p + 8);
+        const ULONG t = host_expect(tsg, HOST_TSG);
+        const ULONG i = host_add(HOST_CHANNEL, handle, tsg);
+        host_objects[i].gpfifo_va = host_u64(p + 0x20);
+        host_objects[i].userd = host_u32(p + 0x38);
+        (void)host_expect(host_objects[i].userd, HOST_MEMORY);
+        CHECK(host_translate(host_objects[t].vas, host_objects[i].gpfifo_va));
+        break;
+    }
+    case OSVGPU_FN_CTRL_GPFIFO_SCHEDULE:
+        (void)host_expect(host_u32(p + 4), HOST_CHANNEL);
+        break;
+    case OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN: {
+        const ULONG i = host_expect(host_u32(p + 4), HOST_CHANNEL);
+        const ULONG token = ++host_next_token;
+        host_objects[i].token = token;
+        memcpy(message + 0x28, &token, sizeof(token));
+        break;
+    }
+    case OSVGPU_FN_FREE: {
+        const ULONG handle = host_u32(p + 8);
+        const ULONG i = host_find(handle);
+        CHECK(i < HOST_OBJECTS);
+        host_log[host_calls - 1].handle = handle;
+        if (host_objects[i].kind == HOST_CHANNEL) {
+            for (ULONG c = 0; c < HOST_OBJECTS; ++c)
+                if (host_objects[c].kind == HOST_CLASS &&
+                    host_objects[c].channel == handle)
+                    host_objects[c].kind = HOST_NONE;
+        } else {
+            /* The alias of a channel's own page takes its mapping with it,
+             * as the compute channel's teardown relies on. A reservation of
+             * the mapping layer must be empty. */
+            if (host_objects[i].kind == HOST_VIRTUAL &&
+                (handle & 0xffff0000u) != 0xc1d90000u)
+                for (ULONG m = 0; m < HOST_MAPS; ++m)
+                    if (host_maps[m].live && host_maps[m].dma == handle)
+                        host_maps[m].live = 0;
+            CHECK(!host_in_use(handle));
+        }
+        host_objects[i].kind = HOST_NONE;
+        break;
+    }
+    default:
+        CHECK(FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+static void host_reset(void)
+{
+    memset(host_objects, 0, sizeof(host_objects));
+    memset(host_maps, 0, sizeof(host_maps));
+    memset(host_page_used, 0, sizeof(host_page_used));
+    memset(host_ram, 0, sizeof(host_ram));
+    host_next_va = 0x2200000000ull;
+    host_next_token = 0x30u;
+    host_calls = 0;
+    host_refuse_function = 0;
+}

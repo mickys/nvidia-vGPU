@@ -295,6 +295,16 @@ static void check_stream(void)
     expect_register(1, 2, 4, four);
     EXPECT(2, OP_MAP, 2, 0x200000, 0x4000);
     CHECK(space.regions == 1 && space.runs == 1);
+    CHECK(osvgpu_gpuva_is_mapped(&space, 0x200000, 0x4000));
+    CHECK(osvgpu_gpuva_is_mapped(&space, 0x200ffc, 0x2000));
+    CHECK(!osvgpu_gpuva_is_mapped(&space, 0x200000, 0));
+    CHECK(!osvgpu_gpuva_is_mapped(&space, 0x1ff000, 0x2000));
+    CHECK(!osvgpu_gpuva_is_mapped(&space, 0x203000, 0x1001));
+    {
+        osvgpu_gpuva_space other;
+        osvgpu_gpuva_init(&other, &fake_ops, objects);
+        CHECK(!osvgpu_gpuva_is_mapped(&other, 0x200000, 0x4000));
+    }
 
     /* The same update again changes nothing. */
     CHECK(update(0x200000, four, 4) == STATUS_SUCCESS && call_count == 0);
@@ -320,6 +330,10 @@ static void check_stream(void)
     expect_register(4, 5, 1, moved + 3);
     EXPECT(5, OP_MAP, 5, 0x203000, 0x1000);
     CHECK(space.runs == 2);
+    CHECK(osvgpu_gpuva_is_mapped(&space, 0x200000, 0x2000));
+    CHECK(osvgpu_gpuva_is_mapped(&space, 0x203000, 0x1000));
+    CHECK(!osvgpu_gpuva_is_mapped(&space, 0x202000, 0x1000));
+    CHECK(!osvgpu_gpuva_is_mapped(&space, 0x200000, 0x4000));
 
     /* A run in another 64 KiB unit disturbs nothing. */
     CHECK(update(0x220000, four, 4) == STATUS_SUCCESS);

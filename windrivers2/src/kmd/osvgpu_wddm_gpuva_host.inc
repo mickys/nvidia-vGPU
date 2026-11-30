@@ -1,16 +1,35 @@
 /* SPDX-License-Identifier: MIT */
-/* The miniport's side of the mapping layer (card #99): the host calls behind
- * osvgpu_wddm_gpuva.inc's operations, and the paths that reach them. It uses
- * the adapter, the RPC channel and the handle allocators of wddm.c, which
- * includes it where GPU-MMU is claimed; tests/test_wddm_gpuva_host.c supplies
- * stand-ins for them. */
-/* The mapping layer's host calls (osvgpu_wddm_gpuva.inc). Handles are resource
- * suffixes, as every allocation's are: 0xc1d3 for a memory object, 0xc1d9 for
- * a reservation. All of this runs under escape_mutex. */
-/* Keeps the first host call of a space that failed. For STATUS_UNSUCCESSFUL
- * the host's reply is in the message page, and its fifth header word is the
- * host's result. Later calls reuse the page, and the exchange's own traces are
- * overwritten by every RPC. */
+/* The miniport's side of the mapping layer (cards #99 and #100): the host
+ * calls behind osvgpu_wddm_gpuva.inc's operations, and the paths that reach
+ * them. Each process but the paging one has a record and a host address space
+ * of its own; the space is the one its virtual channel is bound to
+ * (process->virtual_channel). It uses the adapter, the process, the RPC channel
+ * and the handle allocators of wddm.c, which includes it where GPU-MMU is
+ * claimed; tests/test_wddm_gpuva_host.c supplies stand-ins for them. */
+
+/* The most resource handle suffixes all spaces may hold together: half of
+ * what is left for allocations, which draw from the same allocator. A space
+ * that needs more fails. */
+#ifndef OSVGPU_WDDM_GPUVA_HANDLE_BUDGET
+#define OSVGPU_WDDM_GPUVA_HANDLE_BUDGET 32768u
+#endif
+
+/* The mapping layer's host calls (osvgpu_wddm_gpuva.inc). Their context is the
+ * process. Handles are resource suffixes, as every allocation's are: 0xc1d3
+ * for a memory object, 0xc1d9 for a reservation. All of this runs under
+ * escape_mutex. */
+
+/* After a lost reply, or once the device is gone, no message may be written:
+ * the host may still be reading the page. */
+static BOOLEAN osvgpu_wddm_gpuva_can_call(const osvgpu_wddm_adapter *adapter)
+{
+    return !adapter->rpc_poisoned && adapter->message_page != NULL;
+}
+
+/* Keeps the first host call of the layer that failed, in any space. For
+ * STATUS_UNSUCCESSFUL the host's reply is in the message page, and its fifth
+ * header word is the host's result. Later calls reuse the page, and the
+ * exchange's own traces are overwritten by every RPC. */
 static void osvgpu_wddm_gpuva_note(osvgpu_wddm_adapter *adapter,
     ULONG function, NTSTATUS status)
 {
@@ -49,7 +68,7 @@ static NTSTATUS osvgpu_wddm_gpuva_rpc(osvgpu_wddm_adapter *adapter,
 static NTSTATUS osvgpu_wddm_gpuva_resolve(void *context, UINT segment,
     ULONGLONG page, ULONGLONG *frame)
 {
-    osvgpu_wddm_adapter *adapter = context;
+    osvgpu_wddm_adapter *adapter = ((osvgpu_wddm_process *)context)->adapter;
     KIRQL old_irql;
 
     if (segment == 0) {
@@ -68,14 +87,20 @@ static NTSTATUS osvgpu_wddm_gpuva_resolve(void *context, UINT segment,
 static NTSTATUS osvgpu_wddm_gpuva_reserve(void *context, ULONGLONG address,
     ULONGLONG bytes, ULONG *reservation)
 {
-    osvgpu_wddm_adapter *adapter = context;
+    const osvgpu_wddm_process *process = context;
+    osvgpu_wddm_adapter *adapter = process->adapter;
+    if (!osvgpu_wddm_gpuva_can_call(adapter))
+        return STATUS_DEVICE_NOT_READY;
+    if (adapter->gpuva_handles >= OSVGPU_WDDM_GPUVA_HANDLE_BUDGET)
+        return STATUS_INSUFFICIENT_RESOURCES;
     const ULONG suffix =
         osvgpu_wddm_reserve_resource_handle(&adapter->resource_handles);
     if (suffix == 0)
         return STATUS_INSUFFICIENT_RESOURCES;
     const osvgpu_alloc_virtmem memory = {
         .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
-        .h_vaspace = adapter->gpuva_vas, .h_memory = 0xc1d90000u | suffix,
+        .h_vaspace = process->virtual_channel.vas_handle,
+        .h_memory = 0xc1d90000u | suffix,
         .flags = OSVGPU_VIRT_FLAGS | OSVGPU_VIRT_FIXED_ADDRESS,
         .attr = OSVGPU_VIRT_ATTR, .size = bytes,
     };
@@ -100,6 +125,7 @@ static NTSTATUS osvgpu_wddm_gpuva_reserve(void *context, ULONGLONG address,
                                                 suffix);
         return status;
     }
+    ++adapter->gpuva_handles;
     *reservation = memory.h_memory;
     return STATUS_SUCCESS;
 }
@@ -107,12 +133,16 @@ static NTSTATUS osvgpu_wddm_gpuva_reserve(void *context, ULONGLONG address,
 static NTSTATUS osvgpu_wddm_gpuva_register(void *context,
     const ULONGLONG *frames, ULONG count, ULONG *memory)
 {
-    osvgpu_wddm_adapter *adapter = context;
+    osvgpu_wddm_adapter *adapter = ((osvgpu_wddm_process *)context)->adapter;
     uint64_t pfns[OSVGPU_GPUVA_UNIT_PAGES];
     ULONG i;
 
     if (count == 0 || count > OSVGPU_GPUVA_UNIT_PAGES)
         return STATUS_INVALID_PARAMETER;
+    if (!osvgpu_wddm_gpuva_can_call(adapter))
+        return STATUS_DEVICE_NOT_READY;
+    if (adapter->gpuva_handles >= OSVGPU_WDDM_GPUVA_HANDLE_BUDGET)
+        return STATUS_INSUFFICIENT_RESOURCES;
     const ULONG suffix =
         osvgpu_wddm_reserve_resource_handle(&adapter->resource_handles);
     if (suffix == 0)
@@ -136,6 +166,7 @@ static NTSTATUS osvgpu_wddm_gpuva_register(void *context,
                                                 suffix);
         return status;
     }
+    ++adapter->gpuva_handles;
     *memory = object.h_memory;
     return STATUS_SUCCESS;
 }
@@ -143,7 +174,9 @@ static NTSTATUS osvgpu_wddm_gpuva_register(void *context,
 static NTSTATUS osvgpu_wddm_gpuva_map(void *context, ULONG reservation,
     ULONG memory, ULONGLONG address, ULONGLONG bytes)
 {
-    osvgpu_wddm_adapter *adapter = context;
+    osvgpu_wddm_adapter *adapter = ((osvgpu_wddm_process *)context)->adapter;
+    if (!osvgpu_wddm_gpuva_can_call(adapter))
+        return STATUS_DEVICE_NOT_READY;
     const osvgpu_map_dma map = {
         .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
         .h_dma = reservation, .h_memory = memory,
@@ -164,7 +197,9 @@ static NTSTATUS osvgpu_wddm_gpuva_map(void *context, ULONG reservation,
 static NTSTATUS osvgpu_wddm_gpuva_unmap(void *context, ULONG reservation,
     ULONG memory, ULONGLONG address)
 {
-    osvgpu_wddm_adapter *adapter = context;
+    osvgpu_wddm_adapter *adapter = ((osvgpu_wddm_process *)context)->adapter;
+    if (!osvgpu_wddm_gpuva_can_call(adapter))
+        return STATUS_DEVICE_NOT_READY;
     const struct osvgpu_unmap_dma unmap = {
         .h_client = 0xc1d00001u, .h_device = 0xc1d10001u,
         .h_dma = reservation, .h_memory = memory, .dma_offset = address,
@@ -178,11 +213,14 @@ static NTSTATUS osvgpu_wddm_gpuva_unmap(void *context, ULONG reservation,
 
 static NTSTATUS osvgpu_wddm_gpuva_release(void *context, ULONG handle)
 {
-    osvgpu_wddm_adapter *adapter = context;
+    osvgpu_wddm_adapter *adapter = ((osvgpu_wddm_process *)context)->adapter;
     const NTSTATUS status = osvgpu_wddm_gpuva_free(adapter, handle);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         osvgpu_wddm_release_resource_handle(&adapter->resource_handles,
                                             handle & 0xffffu);
+        if (adapter->gpuva_handles != 0)
+            --adapter->gpuva_handles;
+    }
     return status;
 }
 
@@ -192,9 +230,16 @@ static void *osvgpu_wddm_gpuva_allocate(void *context, SIZE_T bytes)
     return ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, OSVGPU_WDDM_TAG);
 }
 
+/* SubmitCommandVirtual reads a record under graphics_submit_lock. The record
+ * no longer links to the region, so once the lock has been taken here no
+ * reader can still hold it. */
 static void osvgpu_wddm_gpuva_deallocate(void *context, void *memory)
 {
-    UNREFERENCED_PARAMETER(context);
+    osvgpu_wddm_adapter *adapter = ((osvgpu_wddm_process *)context)->adapter;
+    KIRQL old_irql;
+
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     ExFreePoolWithTag(memory, OSVGPU_WDDM_TAG);
 }
 
@@ -219,24 +264,95 @@ static BOOLEAN osvgpu_wddm_gpuva_has_valid(
     return FALSE;
 }
 
-/* The paging process, whose updates the layer leaves alone. */
-static void osvgpu_wddm_gpuva_system(osvgpu_wddm_adapter *adapter,
-    const osvgpu_wddm_process *process)
+/* A new process whose updates the layer follows. CreateProcess lists every
+ * one but the paging process. PASSIVE_LEVEL. */
+static void osvgpu_wddm_gpuva_list(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_process *process)
 {
     ExAcquireFastMutex(&adapter->escape_mutex);
-    adapter->gpuva_system[0] = (HANDLE)process;
-    adapter->gpuva_system[1] = process->dxgk_process;
+    InsertTailList(&adapter->gpuva_processes, &process->gpuva_link);
+    process->gpuva_listed = TRUE;
     ExReleaseFastMutex(&adapter->escape_mutex);
+}
+
+/* No later update is this process's. Its space stays until the process is
+ * released. Holds escape_mutex. */
+static void osvgpu_wddm_gpuva_unlist(osvgpu_wddm_process *process)
+{
+    if (process->gpuva_listed) {
+        RemoveEntryList(&process->gpuva_link);
+        process->gpuva_listed = FALSE;
+    }
+}
+
+/* The listed process that an update's hProcess names, or NULL. The handle is
+ * compared, never followed. */
+static osvgpu_wddm_process *osvgpu_wddm_gpuva_find_process(
+    osvgpu_wddm_adapter *adapter, HANDLE handle)
+{
+    PLIST_ENTRY entry;
+
+    if (handle == NULL)
+        return NULL;
+    for (entry = adapter->gpuva_processes.Flink;
+         entry != &adapter->gpuva_processes; entry = entry->Flink) {
+        osvgpu_wddm_process *process =
+            CONTAINING_RECORD(entry, osvgpu_wddm_process, gpuva_link);
+        if ((HANDLE)process == handle || process->dxgk_process == handle)
+            return process;
+    }
+    return NULL;
+}
+
+/* The process's host address space, made on first need: for its first update
+ * that maps something, or its first virtual context. It is the first object of
+ * the process's virtual channel. The host is asked once; a process it refused
+ * stays without a space. `asked`, if the host was, takes the answer. Holds
+ * escape_mutex. */
+static NTSTATUS osvgpu_wddm_gpuva_open(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_process *process, BOOLEAN *asked)
+{
+    osvgpu_wddm_compute_channel *channel = &process->virtual_channel;
+
+    *asked = FALSE;
+    if (channel->object_stage != 0)
+        return STATUS_SUCCESS;
+    if (process->gpuva_refused)
+        return STATUS_UNSUCCESSFUL;
+    if (!osvgpu_wddm_gpuva_can_call(adapter))
+        return STATUS_DEVICE_NOT_READY;
+    const ULONG handle = osvgpu_wddm_compute_handle(adapter);
+    if (handle == 0)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    const osvgpu_alloc_vas vas = {
+        .h_client = 0xc1d00001u, .h_parent = 0xc1d10001u,
+        .h_object = handle, .h_class = OSVGPU_FERMI_VASPACE_A,
+    };
+    const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+    const NTSTATUS status = osvgpu_wddm_gpuva_rpc(adapter,
+        osvgpu_encode_alloc_vas(adapter->message_page, PAGE_SIZE, &vas,
+                                sequence),
+        OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    *asked = TRUE;
+    if (!NT_SUCCESS(status)) {
+        process->gpuva_refused = TRUE;
+        return status;
+    }
+    channel->vas_handle = handle;
+    channel->object_stage = 1;
+    osvgpu_gpuva_init(&process->gpuva, &osvgpu_wddm_gpuva_ops, process);
+    ++adapter->gpuva_spaces;
+    return STATUS_SUCCESS;
 }
 
 /* What a leaf update leaves to be recorded. escape_mutex raises the IRQL to
  * APC_LEVEL, where the registry traces are dropped, so the values are taken
  * under the mutex and written after it. */
 typedef struct osvgpu_wddm_gpuva_trace {
-    BOOLEAN space;   /* the address space was asked for */
-    BOOLEAN applied; /* the update reached the layer */
-    BOOLEAN detail;  /* the first mapping, or a failure */
-    ULONG space_status, status;
+    BOOLEAN space;   /* an address space was asked for */
+    BOOLEAN applied; /* the update reached a record */
+    BOOLEAN detail;  /* the first mapping, or the first failure */
+    ULONG space_status, spaces, status;
     ULONG refused_function, refused_result;
     ULONGLONG maps, unmaps;
     ULONGLONG address, start, entries, flags, page;
@@ -246,55 +362,58 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
     osvgpu_wddm_gpuva_trace *trace)
 {
-    if (adapter->rpc_poisoned || adapter->message_page == NULL ||
-        update->hProcess == NULL ||
-        update->hProcess == adapter->gpuva_system[0] ||
-        update->hProcess == adapter->gpuva_system[1])
+    /* With the channel lost, SubmitCommandVirtual refuses every space. */
+    if (!osvgpu_wddm_gpuva_can_call(adapter))
         return;
-    if (adapter->gpuva_owner == NULL) {
+    osvgpu_wddm_process *process =
+        osvgpu_wddm_gpuva_find_process(adapter, update->hProcess);
+    if (process == NULL)
+        return;
+    osvgpu_gpuva_space *space = &process->gpuva;
+    if (space->ops == NULL) {
         if (!osvgpu_wddm_gpuva_has_valid(update))
             return;
-        const ULONG handle = osvgpu_wddm_compute_handle(adapter);
-        if (handle == 0)
+        BOOLEAN asked;
+        const NTSTATUS opened =
+            osvgpu_wddm_gpuva_open(adapter, process, &asked);
+        trace->space = asked;
+        trace->space_status = (ULONG)opened;
+        trace->spaces = adapter->gpuva_spaces;
+        if (!NT_SUCCESS(opened))
             return;
-        adapter->gpuva_refused_function = 0;
-        adapter->gpuva_refused_result = 0;
-        const osvgpu_alloc_vas vas = {
-            .h_client = 0xc1d00001u, .h_parent = 0xc1d10001u,
-            .h_object = handle, .h_class = OSVGPU_FERMI_VASPACE_A,
-        };
-        const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
-        const NTSTATUS status = osvgpu_wddm_gpuva_rpc(adapter,
-            osvgpu_encode_alloc_vas(adapter->message_page, PAGE_SIZE, &vas,
-                                    sequence),
-            OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
-        trace->space = TRUE;
-        trace->space_status = (ULONG)status;
-        if (!NT_SUCCESS(status)) {
-            trace->refused_function = adapter->gpuva_refused_function;
-            trace->refused_result = adapter->gpuva_refused_result;
-            return;
-        }
-        adapter->gpuva_vas = handle;
-        adapter->gpuva_owner = update->hProcess;
-        osvgpu_gpuva_init(&adapter->gpuva, &osvgpu_wddm_gpuva_ops, adapter);
     }
-    if (update->hProcess != adapter->gpuva_owner ||
-        !NT_SUCCESS(adapter->gpuva.failure))
+    if (!NT_SUCCESS(space->failure))
         return;
-    const BOOLEAN first = adapter->gpuva.maps == 0;
-    const NTSTATUS status = osvgpu_gpuva_update(&adapter->gpuva,
-        update->FirstPteVirtualAddress, update->pPageTableEntries,
-        update->NumPageTableEntries, update->Flags.Repeat != 0);
-    trace->applied = TRUE;
-    trace->maps = adapter->gpuva.maps;
-    trace->unmaps = adapter->gpuva.unmaps;
-    trace->status = (ULONG)adapter->gpuva.failure;
-    if (!NT_SUCCESS(status)) {
-        trace->refused_function = adapter->gpuva_refused_function;
-        trace->refused_result = adapter->gpuva_refused_result;
+    const BOOLEAN first_map = adapter->gpuva_maps == 0;
+    const ULONGLONG maps = space->maps, unmaps = space->unmaps;
+    NTSTATUS status;
+    if (update->Flags.Use64KBPages) {
+        /* The caps claim 4 KiB pages only. */
+        status = space->failure = STATUS_NOT_SUPPORTED;
+    } else {
+        status = osvgpu_gpuva_update(space, update->FirstPteVirtualAddress,
+            update->pPageTableEntries, update->NumPageTableEntries,
+            update->Flags.Repeat != 0);
     }
-    if ((first && adapter->gpuva.maps != 0) || !NT_SUCCESS(status)) {
+    const BOOLEAN first_failure =
+        !NT_SUCCESS(status) && NT_SUCCESS(adapter->gpuva_failure);
+    if (first_failure)
+        adapter->gpuva_failure = status;
+    adapter->gpuva_maps += space->maps - maps;
+    adapter->gpuva_unmaps += space->unmaps - unmaps;
+    if (!NT_SUCCESS(status)) {
+        /* The host no longer follows VidMm, which may give the pages behind a
+         * mapping to someone else: drop all the space holds. It stays failed,
+         * and nothing is submitted on it. */
+        const ULONGLONG before = space->unmaps;
+        (void)osvgpu_gpuva_destroy(space);
+        adapter->gpuva_unmaps += space->unmaps - before;
+    }
+    trace->applied = TRUE;
+    trace->maps = adapter->gpuva_maps;
+    trace->unmaps = adapter->gpuva_unmaps;
+    trace->status = (ULONG)adapter->gpuva_failure;
+    if ((first_map && adapter->gpuva_maps != 0) || first_failure) {
         trace->detail = TRUE;
         trace->address = update->FirstPteVirtualAddress;
         trace->start = update->StartIndex;
@@ -306,9 +425,7 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
     }
 }
 
-/* A leaf update that VidMm's table now holds. The layer follows one process:
- * the first, apart from the paging process, whose update maps something.
- * PASSIVE_LEVEL. */
+/* A leaf update that VidMm's table now holds. PASSIVE_LEVEL. */
 static void osvgpu_wddm_gpuva_leaf(osvgpu_wddm_adapter *adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update)
 {
@@ -316,11 +433,18 @@ static void osvgpu_wddm_gpuva_leaf(osvgpu_wddm_adapter *adapter,
 
     ExAcquireFastMutex(&adapter->escape_mutex);
     osvgpu_wddm_gpuva_leaf_locked(adapter, update, &trace);
+    trace.refused_function = adapter->gpuva_refused_function;
+    trace.refused_result = adapter->gpuva_refused_result;
+    if (!trace.space && !trace.applied)
+        trace.refused_function = 0; /* nothing of this update's to record */
     ExReleaseFastMutex(&adapter->escape_mutex);
 
-    if (trace.space)
+    if (trace.space) {
         osvgpu_wddm_record_qword(L"GpuVaSpaceStatusTrace", trace.space_status);
-    /* A new space writes zeros too: the registry keeps an earlier boot's. */
+        osvgpu_wddm_record_qword(L"GpuVaSpaceCountTrace", trace.spaces);
+    }
+    /* A new space writes zeros too, until a call has failed: the registry
+     * keeps an earlier boot's values. */
     if (trace.space || trace.refused_function) {
         osvgpu_wddm_record_qword(L"GpuVaRefusedFunctionTrace",
                                  trace.refused_function);
@@ -328,7 +452,7 @@ static void osvgpu_wddm_gpuva_leaf(osvgpu_wddm_adapter *adapter,
                                  trace.refused_result);
     }
     if (trace.detail) {
-        /* What the first mapping, or the failing update, was given. */
+        /* What the first mapping, or the first failing update, was given. */
         osvgpu_wddm_record_qword(L"GpuVaAddressTrace", trace.address);
         osvgpu_wddm_record_qword(L"GpuVaStartIndexTrace", trace.start);
         osvgpu_wddm_record_qword(L"GpuVaEntriesTrace", trace.entries);
@@ -342,42 +466,35 @@ static void osvgpu_wddm_gpuva_leaf(osvgpu_wddm_adapter *adapter,
     }
 }
 
-/* The followed process is going: unmap what it had and free its space. */
-static void osvgpu_wddm_gpuva_process_gone(osvgpu_wddm_adapter *adapter,
-    const osvgpu_wddm_process *process)
+/* Unmaps and releases all a process's space holds, ahead of the space itself.
+ * No work of the process may be queued. Holds escape_mutex. */
+static NTSTATUS osvgpu_wddm_gpuva_close(osvgpu_wddm_process *process)
 {
-    BOOLEAN gone = FALSE;
-    NTSTATUS status = STATUS_SUCCESS;
-    ULONG refused_function = 0, refused_result = 0;
-
-    ExAcquireFastMutex(&adapter->escape_mutex);
-    if (adapter->gpuva_owner != NULL &&
-        (adapter->gpuva_owner == (HANDLE)process ||
-         adapter->gpuva_owner == process->dxgk_process)) {
-        gone = TRUE;
-        status = osvgpu_gpuva_destroy(&adapter->gpuva);
-        if (NT_SUCCESS(status))
-            status = osvgpu_wddm_gpuva_free(adapter, adapter->gpuva_vas);
-        refused_function = adapter->gpuva_refused_function;
-        refused_result = adapter->gpuva_refused_result;
-        adapter->gpuva_vas = 0;
-        adapter->gpuva_owner = NULL;
-    }
-    ExReleaseFastMutex(&adapter->escape_mutex);
-    if (gone) {
-        osvgpu_wddm_record_qword(L"GpuVaDestroyStatusTrace", (ULONG)status);
-        osvgpu_wddm_record_qword(L"GpuVaRefusedFunctionTrace",
-                                 refused_function);
-        osvgpu_wddm_record_qword(L"GpuVaHostResultTrace", refused_result);
-    }
+    if (process->gpuva.ops == NULL)
+        return STATUS_SUCCESS;
+    const ULONGLONG before = process->gpuva.unmaps;
+    const NTSTATUS status = osvgpu_gpuva_destroy(&process->gpuva);
+    process->adapter->gpuva_unmaps += process->gpuva.unmaps - before;
+    return status;
 }
 
-/* The device is going: forget the record. The host channel's teardown, not a
- * call from here, ends what it holds. */
+/* The device is going: forget every record. The host channel's teardown, not
+ * a call from here, ends what the host holds. */
 static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
 {
-    if (adapter->gpuva.ops != NULL)
-        osvgpu_gpuva_discard(&adapter->gpuva);
-    adapter->gpuva_owner = NULL;
-    adapter->gpuva_vas = 0;
+    PLIST_ENTRY entry;
+
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    for (entry = adapter->gpuva_processes.Flink;
+         entry != &adapter->gpuva_processes; entry = entry->Flink) {
+        osvgpu_wddm_process *process =
+            CONTAINING_RECORD(entry, osvgpu_wddm_process, gpuva_link);
+        if (process->gpuva.ops != NULL) {
+            if (NT_SUCCESS(process->gpuva.failure))
+                process->gpuva.failure = STATUS_DEVICE_NOT_READY;
+            osvgpu_gpuva_discard(&process->gpuva);
+        }
+    }
+    adapter->gpuva_handles = 0;
+    ExReleaseFastMutex(&adapter->escape_mutex);
 }

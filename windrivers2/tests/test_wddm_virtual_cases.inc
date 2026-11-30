@@ -1,0 +1,648 @@
+/* SPDX-License-Identifier: MIT */
+/* Virtual submission (card #100), part of the C6 replay when it is built with
+ * OSVGPU_INTERNAL_GPUMMU: make test-wddm-virtual.
+ *
+ * The driver's own CreateProcess, mapping layer, CreateContext, channel setup,
+ * SubmitCommandVirtual, graphics queue, completion timer, reset and teardown
+ * run here against the stand-in host (c6_virtual_host.inc). A stand-in GPU
+ * reads a channel's GPFIFO and translates every address, the ring's, the
+ * command buffer's and the fence's, through that channel's own address space
+ * as the host was told to build it. So a command runs only if the address
+ * VidMm gave it reaches the host mapping of the pages VidMm named. No GPU,
+ * host or Windows kernel is used: this does not show what the real host or
+ * Windows does. */
+
+#define VIRTUAL_VA 0x200000ull
+
+static struct { UINT count; ULONG dword[64]; } executed;
+static osvgpu_wddm_device virtual_devices[8];
+static UINT virtual_device_count;
+
+/* What a channel was given, GPGET to GPPUT. */
+static void gpu_run(const osvgpu_wddm_compute_channel *state)
+{
+    const ULONG channel =
+        host_expect(state->channel_handle, HOST_CHANNEL);
+    const ULONG vas = host_objects[host_expect(host_objects[channel].parent,
+        HOST_TSG)].vas;
+    const ULONG memory =
+        host_expect(host_objects[channel].userd, HOST_MEMORY);
+    PUCHAR control =
+        host_pages[host_objects[memory].frame[0] - HOST_PAGE_FRAME];
+    ULONG get = *(ULONG *)(control + OSVGPU_USERD_GPGET_OFF);
+    const ULONG put = *(ULONG *)(control + OSVGPU_USERD_GPPUT_OFF);
+
+    executed.count = 0;
+    CHECK(get != put);
+    while (get != put) {
+        const ULONG *entry = (const ULONG *)host_translate(vas,
+            host_objects[channel].gpfifo_va + get * sizeof(ULONGLONG));
+        CHECK(entry != NULL);
+        const ULONGLONG at = entry[0] | ((ULONGLONG)(entry[1] & 0xffu) << 32);
+        const ULONG dwords = entry[1] >> OSVGPU_GPFIFO_LENGTH_SHIFT;
+        const ULONG *first = (const ULONG *)host_translate(vas, at);
+        CHECK(first != NULL && dwords != 0);
+        if (dwords == OSVGPU_HOST_SEMA_DWORDS &&
+            *first == OSVGPU_HOST_SEMA_HDR) {
+            ULONG sema[OSVGPU_HOST_SEMA_DWORDS];
+            for (ULONG i = 0; i < OSVGPU_HOST_SEMA_DWORDS; ++i) {
+                const ULONG *word =
+                    (const ULONG *)host_translate(vas, at + i * 4u);
+                CHECK(word != NULL);
+                sema[i] = *word;
+            }
+            /* Released only once the engine is idle. */
+            CHECK(!(sema[4] & (1u << 20)));
+            ULONG *target = (ULONG *)host_translate(vas,
+                ((ULONGLONG)(sema[1] & 0xffu) << 32) | sema[2]);
+            CHECK(target != NULL);
+            *target = sema[3];
+        } else {
+            for (ULONG i = 0; i < dwords; ++i) {
+                const ULONG *word =
+                    (const ULONG *)host_translate(vas, at + i * 4u);
+                CHECK(word != NULL &&
+                      executed.count < RTL_NUMBER_OF(executed.dword));
+                executed.dword[executed.count++] = *word;
+            }
+        }
+        get = (get + 1u) % OSVGPU_CHANNEL_ENTRIES;
+    }
+    *(ULONG *)(control + OSVGPU_USERD_GPGET_OFF) = put;
+}
+
+static ULONG gp_put_of(const osvgpu_wddm_compute_channel *state)
+{
+    return *(const ULONG *)((PUCHAR)state->userd_page + OSVGPU_USERD_GPPUT_OFF);
+}
+
+static void tick(void)
+{
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(!locks && !mutex_depth);
+}
+
+static ULONG query_current_fence(void)
+{
+    DXGKARG_QUERYCURRENTFENCE query = {0};
+    CHECK(osvgpu_wddm_query_fence(&adapter, &query) == STATUS_SUCCESS);
+    return query.CurrentFence;
+}
+
+static ULONGLONG traced_value(PCWSTR name)
+{
+    for (ULONG i = 0; i < host_trace_count; ++i)
+        if (!wcscmp(host_traces[i].name, name))
+            return host_traces[i].value;
+    return ~0ull;
+}
+
+static void fences_are(ULONG completed, ULONG reported)
+{
+    CHECK(adapter.graphics_completed_fence_id == completed &&
+          adapter.graphics_last_reported_fence_id == reported);
+}
+
+static void virtual_adapter(void)
+{
+    host_reset();
+    virtual_host = TRUE;
+    scheduler_matrix = FALSE;
+    allocations = 0;
+    host_trace_count = 0;
+    memset(&adapter, 0, sizeof(adapter));
+    adapter.graphics_completion_timer = timer;
+    adapter.graphics_accepting_submissions = TRUE;
+    adapter.graphics_push_page = push;
+    adapter.graphics_userd_page = userd;
+    adapter.graphics_gpfifo_page = fifo;
+    adapter.graphics_push_gpu_va = 0x3200000000ULL;
+    adapter.graphics_work_token = 1;
+    adapter.graphics_stage = 12;
+    adapter.message_page = host_message;
+    adapter.memory_stage = 3;
+    adapter.bar0 = (PVOID)1;
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+    InitializeListHead(&adapter.allocations);
+    InitializeListHead(&adapter.compute_processes);
+    InitializeListHead(&adapter.gpuva_processes);
+    memset(push, 0, sizeof(push));
+    memset(userd, 0, sizeof(userd));
+    now = 1;
+    fail_notify = fail_fault = FALSE;
+}
+
+static osvgpu_wddm_process *new_process(ULONG_PTR dxgk, BOOLEAN system)
+{
+    DXGKARG_CREATEPROCESS args;
+    memset(&args, 0, sizeof(args));
+    args.hDxgkProcess = (HANDLE)dxgk;
+    args.Flags.SystemProcess = system;
+    CHECK(osvgpu_wddm_create_process(&adapter, &args) == STATUS_SUCCESS);
+    return args.hKmdProcess;
+}
+
+/* As CreateDevice leaves it: the device holds a reference. */
+static osvgpu_wddm_device *new_device(osvgpu_wddm_process *process)
+{
+    CHECK(virtual_device_count < RTL_NUMBER_OF(virtual_devices));
+    osvgpu_wddm_device *d = &virtual_devices[virtual_device_count++];
+    memset(d, 0, sizeof(*d));
+    d->magic = OSVGPU_WDDM_DEVICE_MAGIC;
+    d->adapter = &adapter;
+    d->process = process;
+    InterlockedIncrement(&process->references);
+    return d;
+}
+
+static NTSTATUS open_context(osvgpu_wddm_device *d, BOOLEAN virtual_addressing,
+    osvgpu_wddm_context **result)
+{
+    DXGKARG_CREATECONTEXT args;
+    memset(&args, 0, sizeof(args));
+    args.Flags.VirtualAddressing = virtual_addressing;
+    const NTSTATUS status = osvgpu_wddm_create_context(d, &args);
+    *result = NT_SUCCESS(status) ? args.hContext : NULL;
+    CHECK(!mutex_depth);
+    return status;
+}
+
+/* VidMm's leaf update: `count` pages of system memory at `va`. */
+static void vidmm_maps(osvgpu_wddm_process *process, ULONGLONG va,
+    ULONG ram_page, ULONG count, BOOLEAN large)
+{
+    DXGK_PTE entry[4];
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE update;
+    CHECK(count <= RTL_NUMBER_OF(entry));
+    memset(entry, 0, sizeof(entry));
+    memset(&update, 0, sizeof(update));
+    for (ULONG i = 0; i < count; ++i) {
+        entry[i].Valid = 1;
+        entry[i].PageAddress = HOST_RAM_FRAME + ram_page + i;
+    }
+    update.hProcess = process;
+    update.FirstPteVirtualAddress = va;
+    update.pPageTableEntries = entry;
+    update.NumPageTableEntries = count;
+    update.Flags.Use64KBPages = large;
+    osvgpu_wddm_gpuva_leaf(&adapter, &update);
+}
+
+/* Words the user-mode driver would write at `offset` of a RAM page. */
+static void write_commands(ULONG offset, ULONG count, ULONG value)
+{
+    for (ULONG i = 0; i < count; ++i)
+        ((ULONG *)(host_ram[0] + offset))[i] = value + i;
+}
+
+static void ran(ULONG count, ULONG value)
+{
+    CHECK(executed.count == count);
+    for (ULONG i = 0; i < count; ++i)
+        CHECK(executed.dword[i] == value + i);
+}
+
+static DXGKARG_SUBMITCOMMANDVIRTUAL virtual_args(osvgpu_wddm_context *c,
+    ULONGLONG va, UINT bytes, UINT fence)
+{
+    DXGKARG_SUBMITCOMMANDVIRTUAL args;
+    memset(&args, 0, sizeof(args));
+    args.hContext = c;
+    args.DmaBufferVirtualAddress = va;
+    args.DmaBufferSize = bytes;
+    args.SubmissionFenceId = fence;
+    return args;
+}
+
+static NTSTATUS submit_args(const DXGKARG_SUBMITCOMMANDVIRTUAL *args)
+{
+    const NTSTATUS status = osvgpu_wddm_submit_command_virtual(&adapter, args);
+    CHECK(!locks && !mutex_depth);
+    return status;
+}
+
+static NTSTATUS submit(osvgpu_wddm_context *c, ULONGLONG va, UINT bytes,
+    UINT fence)
+{
+    const DXGKARG_SUBMITCOMMANDVIRTUAL args = virtual_args(c, va, bytes, fence);
+    return submit_args(&args);
+}
+
+/* A refusal on an idle queue: the one error Windows accepts, the reason, no
+ * doorbell and no interrupt, and the fence completed at once. */
+static void refused(DXGKARG_SUBMITCOMMANDVIRTUAL args, ULONG reason,
+    UINT fence)
+{
+    const UINT rung = doorbells, notified = notifications;
+    args.SubmissionFenceId = fence;
+    CHECK(submit_args(&args) == STATUS_INVALID_PARAMETER);
+    CHECK(adapter.gpuva_virtual_refusal == reason);
+    CHECK(doorbells == rung && !adapter.graphics_queue_count);
+    fences_are(fence, fence);
+    CHECK(query_current_fence() == fence && notifications == notified &&
+          adapter.graphics_last_submitted_fence == fence);
+}
+
+static void virtual_submission(void)
+{
+    osvgpu_wddm_context *context_a, *context_b, *ordinary_a, *context_s, *other;
+
+    virtual_adapter();
+    osvgpu_wddm_process *paging = new_process(0x500, TRUE);
+    osvgpu_wddm_process *a = new_process(0x600, FALSE);
+    osvgpu_wddm_process *b = new_process(0x700, FALSE);
+    CHECK(!paging->gpuva_listed && a->gpuva_listed && b->gpuva_listed);
+
+    /* VidMm maps the same address in two processes, to different pages. */
+    vidmm_maps(paging, VIRTUAL_VA, 8, 1, FALSE);
+    CHECK(!host_calls);
+    vidmm_maps(a, VIRTUAL_VA, 0, 2, FALSE);
+    vidmm_maps(b, VIRTUAL_VA, 2, 1, FALSE);
+    CHECK(host_count(HOST_VAS) == 2 && a->virtual_channel.vas_handle &&
+          a->virtual_channel.vas_handle != b->virtual_channel.vas_handle);
+
+    /* An ordinary context, and a virtual one of the paging process, get no
+     * channel and make no host call. */
+    osvgpu_wddm_device *device_a = new_device(a);
+    osvgpu_wddm_device *device_b = new_device(b);
+    osvgpu_wddm_device *device_s = new_device(paging);
+    const ULONG calls = host_calls;
+    CHECK(open_context(device_a, FALSE, &ordinary_a) == STATUS_SUCCESS &&
+          !ordinary_a->virtual_process);
+    CHECK(open_context(device_s, TRUE, &context_s) == STATUS_SUCCESS &&
+          !context_s->virtual_process);
+    CHECK(host_calls == calls && !a->virtual_channel.stage);
+
+    /* A virtual context: a channel group in the space VidMm's mappings are
+     * in, with a compute and a 3D object. */
+    CHECK(open_context(device_a, TRUE, &context_a) == STATUS_SUCCESS &&
+          context_a->virtual_process == a);
+    CHECK(a->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE);
+    CHECK(host_objects[host_expect(a->virtual_channel.tsg_handle,
+              HOST_TSG)].vas == a->virtual_channel.vas_handle);
+    CHECK(host_objects[host_expect(a->virtual_channel.class_handle,
+              HOST_CLASS)].hclass == OSVGPU_ADA_COMPUTE_A);
+    CHECK(host_objects[host_expect(a->virtual_channel.graphics_handle,
+              HOST_CLASS)].hclass == OSVGPU_ADA_A);
+    CHECK(traced_value(L"GpuVaVirtualContextStatusTrace") == 0 &&
+          traced_value(L"GpuVaVirtualChannelStageTrace") == 10);
+    const ULONG made = host_calls;
+    CHECK(open_context(device_a, TRUE, &other) == STATUS_SUCCESS &&
+          host_calls == made);
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS);
+    CHECK(open_context(device_b, TRUE, &context_b) == STATUS_SUCCESS);
+    CHECK(b->virtual_channel.work_token != a->virtual_channel.work_token);
+
+    /* The commands at a VidMm address reach the GPU: the pages VidMm named,
+     * through the process's own space, across a page boundary. */
+    write_commands(0x10, 8, 0xc0de0100u);
+    write_commands(2u * PAGE_SIZE + 0x10, 8, 0xc0de0200u);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 101) == STATUS_SUCCESS);
+    CHECK(rung_token == a->virtual_channel.work_token &&
+          gp_put_of(&a->virtual_channel) == 2 &&
+          adapter.graphics_queue[adapter.graphics_queue_head].compute_channel ==
+              &a->virtual_channel);
+    /* Nothing completes before the GPU has released the fence. */
+    UINT notified = notifications;
+    tick();
+    CHECK(adapter.graphics_queue_count == 1 && notifications == notified);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0100u);
+    tick();
+    CHECK(!adapter.graphics_queue_count && notifications == notified + 1 &&
+          notified_fence == 101);
+    fences_are(101, 101);
+
+    write_commands(PAGE_SIZE - 16, 8, 0xc0de0300u);
+    CHECK(submit(context_a, VIRTUAL_VA + PAGE_SIZE - 16, 32, 102) ==
+          STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0300u);
+    tick();
+    fences_are(102, 102);
+
+    /* The same address in the other process is the other process's page. */
+    CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 103) == STATUS_SUCCESS);
+    CHECK(rung_token == b->virtual_channel.work_token);
+    gpu_run(&b->virtual_channel);
+    ran(8, 0xc0de0200u);
+    tick();
+    fences_are(103, 103);
+
+    /* One packet runs at a time. A refusal behind queued work completes its
+     * fence only when the work ahead of it has. */
+    notified = notifications;
+    UINT rung = doorbells;
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 104) == STATUS_SUCCESS);
+    CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 105) == STATUS_SUCCESS);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10000, 32, 106) ==
+          STATUS_INVALID_PARAMETER);
+    CHECK(adapter.gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_UNMAPPED &&
+          adapter.graphics_queue_count == 2 && doorbells == rung + 1);
+    CHECK(query_current_fence() == 103);
+    gpu_run(&a->virtual_channel);
+    tick();
+    fences_are(104, 104);
+    CHECK(doorbells == rung + 2 && notifications == notified + 1);
+    gpu_run(&b->virtual_channel);
+    tick();
+    fences_are(106, 106);
+    CHECK(!adapter.graphics_queue_count && notifications == notified + 2 &&
+          notified_fence == 105);
+    CHECK(query_current_fence() == 106 && notifications == notified + 2);
+
+    /* A completion not yet reported is not dropped by a later refusal: the
+     * next notification carries the refused fence, which covers it. */
+    adapter.graphics_completed_fence_id = 108;
+    notified = notifications;
+    CHECK(submit(ordinary_a, VIRTUAL_VA, 32, 109) == STATUS_INVALID_PARAMETER);
+    fences_are(109, 106);
+    CHECK(query_current_fence() == 109 && notifications == notified + 1 &&
+          notified_fence == 109);
+    fences_are(109, 109);
+
+    /* Every other refusal. None rings a doorbell or stops the adapter. */
+    const DXGKARG_SUBMITCOMMANDVIRTUAL good =
+        virtual_args(context_a, VIRTUAL_VA + 0x10, 32, 0);
+    DXGKARG_SUBMITCOMMANDVIRTUAL bad = good;
+    bad.hContext = ordinary_a;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_CONTEXT, 110);
+    bad.hContext = context_s;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_CONTEXT, 111);
+    bad.hContext = NULL;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_CONTEXT, 112);
+    bad = good;
+    bad.NodeOrdinal = 1;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_CONTEXT, 113);
+    bad = good;
+    bad.Flags.Paging = 1;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_FLAGS, 114);
+    bad = good;
+    bad.Flags.Present = 1;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_FLAGS, 115);
+    bad = good;
+    bad.DmaBufferVirtualAddress += 2;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 116);
+    bad = good;
+    bad.DmaBufferSize = 30;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 117);
+    bad = good;
+    bad.DmaBufferVirtualAddress = OSVGPU_GPUVA_LIMIT - 16;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 118);
+    bad = good;
+    bad.DmaBufferSize = (OSVGPU_GPFIFO_MAX_DWORDS + 1u) * 4u;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 119);
+    bad = good; /* it starts in a mapped page and runs past the last one */
+    bad.DmaBufferVirtualAddress = VIRTUAL_VA + 2u * PAGE_SIZE - 16;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_UNMAPPED, 120);
+    adapter.graphics_accepting_submissions = FALSE;
+    refused(good, OSVGPU_VIRTUAL_REFUSE_CLOSED, 121);
+    adapter.graphics_accepting_submissions = TRUE;
+    adapter.rpc_poisoned = TRUE;
+    refused(good, OSVGPU_VIRTUAL_REFUSE_SPACE, 122);
+    adapter.rpc_poisoned = FALSE;
+    /* A channel with no room for two entries. */
+    ULONG *a_get = (ULONG *)((PUCHAR)a->virtual_channel.userd_page +
+        OSVGPU_USERD_GPGET_OFF);
+    const ULONG kept_get = *a_get;
+    *a_get = (gp_put_of(&a->virtual_channel) + 1u) % OSVGPU_CHANNEL_ENTRIES;
+    const UINT faults = fault_notifications, engine_timeouts = timeouts;
+    refused(good, OSVGPU_VIRTUAL_REFUSE_START, 123);
+    *a_get = kept_get;
+    CHECK(!adapter.graphics_submit_active);
+    /* A full queue: the refused fence goes to the last queued packet. */
+    adapter.graphics_queue_count = OSVGPU_WDDM_SUBMIT_QUEUE_SIZE;
+    adapter.graphics_queue_head = 3;
+    bad = good;
+    bad.SubmissionFenceId = 124;
+    CHECK(submit_args(&bad) == STATUS_INVALID_PARAMETER &&
+          adapter.gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_FULL &&
+          adapter.graphics_queue[2].skipped_fence == 124);
+    fences_are(123, 123);
+    adapter.graphics_queue[2].skipped_fence = 0;
+    adapter.graphics_queue_head = adapter.graphics_queue_count = 0;
+
+    /* No commands: the fence alone, also for NullRendering. */
+    ULONG put = gp_put_of(&a->virtual_channel);
+    CHECK(submit(context_a, 0, 0, 130) == STATUS_SUCCESS);
+    CHECK(gp_put_of(&a->virtual_channel) == (put + 1) %
+          OSVGPU_CHANNEL_ENTRIES);
+    gpu_run(&a->virtual_channel);
+    ran(0, 0);
+    tick();
+    fences_are(130, 130);
+    bad = good;
+    bad.Flags.NullRendering = 1;
+    bad.SubmissionFenceId = 131;
+    CHECK(submit_args(&bad) == STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    ran(0, 0);
+    tick();
+    fences_are(131, 131);
+
+    /* The two entries wrap around the end of the ring. */
+    *a_get = *(ULONG *)((PUCHAR)a->virtual_channel.userd_page +
+        OSVGPU_USERD_GPPUT_OFF) = OSVGPU_CHANNEL_ENTRIES - 1u;
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 132) == STATUS_SUCCESS &&
+          gp_put_of(&a->virtual_channel) == 1);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0100u);
+    tick();
+    fences_are(132, 132);
+
+    /* An ordinary packet takes its turn in the same queue, on the graphics
+     * channel, and a refused fence waits behind it. A slot's old refused
+     * fence is not carried over. */
+    for (ULONG i = 0; i < OSVGPU_WDDM_SUBMIT_QUEUE_SIZE; ++i)
+        adapter.graphics_queue[i].skipped_fence = 999;
+    adapter.graphics_queue_head = 0;
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 140) == STATUS_SUCCESS);
+    static osvgpu_wddm_dma_private dma;
+    memset(&dma, 0, sizeof(dma));
+    dma.magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+    dma.size = sizeof(dma);
+    dma.dma_bytes = 2 * sizeof(ULONG);
+    dma.dma_buffer = dma.buffer_copy_dma;
+    DXGKARG_SUBMITCOMMAND legacy = {
+        .hContext = &context, .DmaBufferSize = 8,
+        .DmaBufferSubmissionEndOffset = 8, .pDmaBufferPrivateData = &dma,
+        .DmaBufferPrivateDataSize = sizeof(dma),
+        .DmaBufferPrivateDataSubmissionEndOffset = sizeof(dma),
+        .SubmissionFenceId = 141,
+    };
+    CHECK(osvgpu_wddm_submit_command(&adapter, &legacy) == STATUS_SUCCESS);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 142) == STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0100u);
+    rung = doorbells;
+    tick();
+    fences_are(140, 140);
+    CHECK(doorbells == rung + 1 && rung_token == 1);
+    sema = (ULONG *)((PUCHAR)push + OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20);
+    *sema = OSVGPU_HOST_SEMA_C;
+    *gpget = *gpput;
+    tick();
+    fences_are(141, 141);
+    CHECK(rung_token == a->virtual_channel.work_token);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0100u);
+    tick();
+    fences_are(142, 142);
+    CHECK(!adapter.graphics_queue_count && fault_notifications == faults &&
+          timeouts == engine_timeouts);
+
+    /* An engine reset takes the hung packet's channel. Its process is refused
+     * until a new context has the channel made again. */
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 150) == STATUS_SUCCESS);
+    const ULONG old_channel = a->virtual_channel.channel_handle;
+    DXGKARG_RESETENGINE reset = {0};
+    CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS);
+    CHECK(reset.LastAbortedFenceId == 150 &&
+          host_find(old_channel) == HOST_OBJECTS &&
+          a->virtual_channel.stage == 5 &&
+          b->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE &&
+          !adapter.graphics_queue_count);
+    CHECK(host_maps_in(a->virtual_channel.vas_handle) == 3);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 151) ==
+              STATUS_INVALID_PARAMETER &&
+          adapter.gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_CHANNEL);
+    CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 152) == STATUS_SUCCESS);
+    gpu_run(&b->virtual_channel);
+    ran(8, 0xc0de0200u);
+    tick();
+    fences_are(152, 152);
+    CHECK(open_context(device_a, TRUE, &other) == STATUS_SUCCESS &&
+          a->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 153) == STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0100u);
+    tick();
+    fences_are(153, 153);
+
+    /* B's space fails: what it held is dropped, nothing more is accepted from
+     * it, and it gets no new context. A goes on. */
+    vidmm_maps(b, VIRTUAL_VA + 0x10000, 4, 1, TRUE);
+    CHECK(b->gpuva.failure == STATUS_NOT_SUPPORTED);
+    bad = good;
+    bad.hContext = context_b;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_SPACE, 160);
+    bad.DmaBufferSize = 0;
+    refused(bad, OSVGPU_VIRTUAL_REFUSE_SPACE, 161);
+    CHECK(open_context(device_b, TRUE, &context_s) == STATUS_NO_MEMORY);
+    CHECK(traced_value(L"GpuVaVirtualContextStatusTrace") ==
+          (ULONG)STATUS_NOT_SUPPORTED);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 162) == STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    tick();
+    fences_are(162, 162);
+
+    /* A refused address space fails CreateContext, and is asked for once. */
+    osvgpu_wddm_process *c = new_process(0x800, FALSE);
+    osvgpu_wddm_device *device_c = new_device(c);
+    host_refuse_function = OSVGPU_FN_ALLOC_OBJECT;
+    osvgpu_wddm_context *none;
+    CHECK(open_context(device_c, TRUE, &none) == STATUS_NO_MEMORY);
+    const ULONG asked = host_calls;
+    CHECK(open_context(device_c, TRUE, &none) == STATUS_NO_MEMORY &&
+          host_calls == asked);
+
+    /* The counts reach the registry when a virtual context goes. */
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS);
+    CHECK(traced_value(L"GpuVaVirtualSubmitTrace") ==
+              adapter.gpuva_virtual_submits &&
+          traced_value(L"GpuVaVirtualRefusedTrace") ==
+              adapter.gpuva_virtual_refusals &&
+          traced_value(L"GpuVaVirtualRefusalTrace") ==
+              OSVGPU_VIRTUAL_REFUSE_SPACE &&
+          adapter.gpuva_virtual_submits == 14 &&
+          adapter.gpuva_virtual_refusals == 20);
+
+    /* A channel with queued work is not torn down. */
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 170) == STATUS_SUCCESS);
+    const ULONG before_busy = host_calls;
+    ExAcquireFastMutex(&adapter.escape_mutex);
+    CHECK(osvgpu_wddm_destroy_virtual_channel(a) == STATUS_DEVICE_BUSY);
+    ExReleaseFastMutex(&adapter.escape_mutex);
+    CHECK(host_calls == before_busy);
+    gpu_run(&a->virtual_channel);
+    tick();
+    fences_are(170, 170);
+
+    /* The last reference takes the channel first, then what VidMm had mapped,
+     * then the channel's own pages and its address space. */
+    const ULONG a_vas = a->virtual_channel.vas_handle;
+    const ULONG a_channel = a->virtual_channel.channel_handle;
+    CHECK(osvgpu_wddm_destroy_context(context_a) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(ordinary_a) == STATUS_SUCCESS);
+    osvgpu_wddm_release_process(device_a->process); /* DestroyDevice */
+    const ULONG start = host_calls;
+    CHECK(host_maps_in(a_vas) == 3);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, a) == STATUS_SUCCESS);
+    CHECK(host_log[start].function == OSVGPU_FN_FREE &&
+          host_log[start].handle == a_channel);
+    CHECK(host_log[start + 1].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+          host_log[start + 1].handle >= 0xc1d30000u &&
+          host_log[start + 1].handle < 0xc1d40000u);
+    CHECK(host_log[host_calls - 1].function == OSVGPU_FN_FREE &&
+          host_log[host_calls - 1].handle == a_vas);
+    CHECK(host_find(a_vas) == HOST_OBJECTS && !host_maps_in(a_vas) &&
+          traced_value(L"GpuVaDestroyStatusTrace") == 0);
+
+    CHECK(traced_value(L"GpuVaRefusedFunctionTrace") == OSVGPU_FN_ALLOC_OBJECT);
+
+    /* A host that refuses to free a channel keeps its pages: the process
+     * record stays, and the teardown says which call failed. */
+    adapter.gpuva_refused_function = 0;
+    osvgpu_wddm_process *e = new_process(0xa00, FALSE);
+    osvgpu_wddm_device *device_e = new_device(e);
+    osvgpu_wddm_context *context_e;
+    CHECK(open_context(device_e, TRUE, &context_e) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(context_e) == STATUS_SUCCESS);
+    osvgpu_wddm_release_process(device_e->process);
+    const UINT freed = frees;
+    host_refuse_function = OSVGPU_FN_FREE;
+    CHECK(osvgpu_wddm_destroy_process(&adapter, e) == STATUS_SUCCESS);
+    CHECK(frees == freed && !e->gpuva_listed &&
+          e->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE &&
+          traced_value(L"GpuVaDestroyStatusTrace") ==
+              (ULONG)STATUS_UNSUCCESSFUL &&
+          traced_value(L"GpuVaRefusedFunctionTrace") == OSVGPU_FN_FREE);
+    /* The record is released once the host agrees, for the checks below. */
+    e->references = 1;
+    osvgpu_wddm_release_process(e);
+    CHECK(frees == freed + 1 &&
+          traced_value(L"GpuVaDestroyStatusTrace") == 0);
+
+    /* A process with a space and no context. */
+    osvgpu_wddm_process *d = new_process(0x900, FALSE);
+    vidmm_maps(d, VIRTUAL_VA, 5, 1, FALSE);
+    const ULONG d_vas = d->virtual_channel.vas_handle;
+    CHECK(host_maps_in(d_vas) == 1);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, d) == STATUS_SUCCESS &&
+          host_find(d_vas) == HOST_OBJECTS);
+
+    /* DestroyProcess ahead of the last device: no later update is taken, and
+     * the space goes with the device. */
+    CHECK(osvgpu_wddm_destroy_context(context_b) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, b) == STATUS_SUCCESS &&
+          !b->gpuva_listed && b->virtual_channel.object_stage);
+    const ULONG quiet = host_calls;
+    vidmm_maps(b, VIRTUAL_VA + 0x20000, 6, 1, FALSE);
+    CHECK(host_calls == quiet);
+    osvgpu_wddm_release_process(device_b->process);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, c) == STATUS_SUCCESS);
+    osvgpu_wddm_release_process(device_c->process);
+
+    /* Nothing is left at the host, and no page or handle is held. */
+    for (ULONG kind = HOST_VAS; kind <= HOST_CLASS; ++kind)
+        CHECK(!host_count(kind));
+    for (ULONG i = 0; i < HOST_PAGES; ++i)
+        CHECK(!host_page_used[i]);
+    CHECK(!adapter.gpuva_handles && !mutex_depth && !locks);
+    virtual_host = FALSE;
+    puts("WDDM virtual submission: VidMm addresses reach each process's own "
+         "channel and pages, one queue, refusals that complete their fence, "
+         "reset, and teardown order passed");
+}

@@ -16,13 +16,32 @@ for name in (
     "osvgpu_wddm_map_compute_alias",
     "osvgpu_wddm_setup_compute_state",
     "osvgpu_wddm_setup_compute_channel",
+    "osvgpu_wddm_setup_isolated_channel",
     "osvgpu_wddm_setup_process_compute",
     "osvgpu_wddm_get_compute_alias",
 ):
     match = re.search(r"^static [^\n]*\b" + name + r"\([^;]+?\n\{", source, re.M)
     if not match:
         raise SystemExit(f"missing production callback {name}")
+    if name == "osvgpu_wddm_setup_compute_state":
+        # As in wddm.c, the mapping layer's host side comes ahead of the
+        # channel setup.
+        print("#if OSVGPU_INTERNAL_GPUMMU")
+        print("#ifndef OSVGPU_APERTURE_SEGMENT_ID")
+        print(re.search(r"^#define OSVGPU_APERTURE_SEGMENT_ID [^\n]+$",
+                        source, re.M)[0])
+        print("#endif")
+        print('#include "osvgpu_wddm_gpuva_host.inc"')
+        print("#endif")
     print(source[match.start():source.index("\n}", match.end()) + 2])
+
+match = re.search(r"^static NTSTATUS osvgpu_wddm_setup_virtual_channel\([^;]+?\n\{",
+                  source, re.M)
+if not match:
+    raise SystemExit("missing production callback osvgpu_wddm_setup_virtual_channel")
+print("#if OSVGPU_INTERNAL_GPUMMU")
+print(source[match.start():source.index("\n}", match.end()) + 2])
+print("#endif")
 for name in (
     "osvgpu_wddm_twod_surface", "osvgpu_wddm_copy_surface", "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
     "osvgpu_wddm_render_clear_only", "osvgpu_wddm_emit_draw",

@@ -8657,6 +8657,28 @@ static void test_alloc_gr(void)
     gr.h_class = OSVGPU_KEPLER_INLINE_TO_MEMORY_B;
     expect_int("gr class i2m", osvgpu_encode_alloc_gr(msg, sizeof msg, &gr, 37),
                OSVGPU_ERR_FORMAT);
+
+    gr.h_class = OSVGPU_ADA_A;
+    gr.h_parent = OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 7u;
+    gr.h_object = OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 8u;
+    expect_int("encode isolated gr", osvgpu_encode_alloc_gr_isolated(msg,
+        sizeof msg, &gr, 38), OSVGPU_OK);
+    expect_int("read isolated gr", osvgpu_header_read(msg, sizeof msg, &header),
+               OSVGPU_OK);
+    expect_u32("isolated gr sequence", header.sequence, 38u);
+    expect_u32("isolated gr parent", *(uint32_t *)(msg + 36), gr.h_parent);
+    expect_u32("isolated gr object", *(uint32_t *)(msg + 40), gr.h_object);
+    expect_u32("isolated gr class", *(uint32_t *)(msg + 44), OSVGPU_ADA_A);
+    expect_int("fixed gr rejects process handles",
+        osvgpu_encode_alloc_gr(msg, sizeof msg, &gr, 38), OSVGPU_ERR_FORMAT);
+    gr.h_parent = OSVGPU_CHANNEL_H_OBJECT;
+    expect_int("isolated gr rejects fixed parent",
+        osvgpu_encode_alloc_gr_isolated(msg, sizeof msg, &gr, 38),
+        OSVGPU_ERR_FORMAT);
+    gr.h_parent = gr.h_object;
+    expect_int("isolated gr rejects parent alias",
+        osvgpu_encode_alloc_gr_isolated(msg, sizeof msg, &gr, 38),
+        OSVGPU_ERR_FORMAT);
 }
 
 static void test_host_gr_copy(void)

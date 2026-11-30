@@ -16,6 +16,14 @@ static VOID osvgpu_gpummu_caps(DXGK_GPUMMUCAPS *caps)
     caps->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
     caps->VirtualAddressBitCount = 40;
     caps->PageTableLevelCount = OSVGPU_GPUMMU_LEVELS;
+    /* The mapping layer cannot change an entry in place: the host's unmap
+     * takes a whole mapping, so pages that stay valid are unmapped for a
+     * moment. VidMm suspends the space's contexts around its updates. */
+    caps->PageTableUpdateRequireAddressSpaceIdle = 1;
+    /* The layer keeps its own record of the entries, so VidMm must make each
+     * one invalid before it frees a table; by default it may free a table
+     * that still has valid entries. */
+    caps->ExplicitPageTableInvalidation = 1;
 }
 
 static NTSTATUS osvgpu_gpummu_level(UINT level, UINT segment,

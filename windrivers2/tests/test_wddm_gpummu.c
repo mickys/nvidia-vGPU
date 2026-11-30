@@ -22,6 +22,13 @@ void mainCRTStartup(void)
     DXGK_GPUMMUCAPS caps;
     RtlFillMemory(&caps, sizeof(caps), 0xa5);
     osvgpu_gpummu_caps(&caps);
+    /* Exactly the two bits the mapping layer needs (card #100): the space is
+     * idle while its entries change, and entries are made invalid before their
+     * table is freed. */
+    CHECK(caps.PageTableUpdateRequireAddressSpaceIdle == 1);
+    CHECK(caps.ExplicitPageTableInvalidation == 1);
+    caps.PageTableUpdateRequireAddressSpaceIdle = 0;
+    caps.ExplicitPageTableInvalidation = 0;
     CHECK(caps.Value == 0 && caps.PageTableUpdateMode == DXGK_PAGETABLEUPDATE_CPU_VIRTUAL);
     CHECK(caps.PageTableLevelCount == 3 && caps.VirtualAddressBitCount == 40 &&
           caps.LeafPageTableSizeFor64KPagesInBytes == 0);

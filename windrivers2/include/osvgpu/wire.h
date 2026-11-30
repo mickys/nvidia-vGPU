@@ -3735,6 +3735,9 @@ typedef struct osvgpu_alloc_gr {
 
 int osvgpu_encode_alloc_gr(uint8_t *dst, size_t dst_bytes,
                            const osvgpu_alloc_gr *gr, uint32_t sequence);
+/* The 3D object on a process's own channel: both handles are process handles. */
+int osvgpu_encode_alloc_gr_isolated(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_gr *gr, uint32_t sequence);
 
 int osvgpu_encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
     uint32_t h_client, uint32_t h_parent, uint32_t h_object,

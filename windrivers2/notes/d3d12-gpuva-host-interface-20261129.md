@@ -172,19 +172,19 @@ host calls through a table of operations.
 - 4 KiB entries only. Read-only is not enforced; a zero-page entry is left
   unmapped.
 
-The miniport (`wddm.c`) calls it from `DXGK_OPERATION_UPDATE_PAGE_TABLE` for
-**one process**: the first, apart from the paging process, whose leaf update maps
-something. That process gets a host address space of its own
-(`FERMI_VASPACE_A`), which the new
-`osvgpu_encode_alloc_virtmem_fixed_isolated` reserves in. Its record is torn
-down in `DestroyProcess` and forgotten at device stop. A host refusal does not
-fail `BuildPagingBuffer`, because nothing executes at these addresses until card
-#100.
+The miniport (`wddm.c`) calls it from `DXGK_OPERATION_UPDATE_PAGE_TABLE`. As
+card #99 built it, it followed one process, and #148 below ran that build; card
+#100 gave every process a space of its own (last section). Each space is a
+`FERMI_VASPACE_A`, which `osvgpu_encode_alloc_virtmem_fixed_isolated` reserves
+in. A host refusal does not fail `BuildPagingBuffer`: it fails that process's
+space, and nothing is submitted on a failed space.
 
-For the native check (switch on), the registry values say what happened:
-`GpuVaSpaceStatusTrace`, `GpuVaMapCountTrace`, `GpuVaUnmapCountTrace`,
-`GpuVaStatusTrace` (first failure), and for the first mapping or a failing
-update `GpuVaAddressTrace`, `GpuVaStartIndexTrace`, `GpuVaEntriesTrace`,
+For a native check (switch on), the registry values say what happened:
+`GpuVaSpaceStatusTrace` (the last space asked for) and `GpuVaSpaceCountTrace`;
+over all spaces `GpuVaMapCountTrace`, `GpuVaUnmapCountTrace`,
+`GpuVaStatusTrace` (the first failure of any space),
+`GpuVaRefusedFunctionTrace` and `GpuVaHostResultTrace` (the first refused host
+call); and for the first mapping or the first failing update `GpuVaAddressTrace`, `GpuVaStartIndexTrace`, `GpuVaEntriesTrace`,
 `GpuVaFirstPteFlagsTrace` and `GpuVaFirstPtePageTrace`. The miniport takes these
 values under `escape_mutex` and writes them after it: the mutex raises the IRQL
 to APC_LEVEL, where `osvgpu_wddm_record_value` writes nothing.
@@ -273,3 +273,139 @@ path's process match has not been seen to work natively.
   mapped.
 - One host call per register, map, unmap and free: a fully mapped, new 64 KiB
   unit is two calls (and one reservation per 2 MiB).
+
+## Per-process spaces and virtual submission (card #100, 2026-11-30)
+
+Built behind `OSVGPU_INTERNAL_GPUMMU` (default 0). **Tested offline only, on a
+stand-in host and GPU. No channel of this kind has been made on the real host,
+and Windows has not made a virtual context or called
+`DxgkDdiSubmitCommandVirtual`.**
+
+### Address spaces
+
+- `CreateProcess` lists every process but the paging one
+  (`Flags.SystemProcess`) until `DestroyProcess`. A leaf update finds its
+  process in that list by `hProcess`, which Microsoft documents as the handle
+  `CreateProcess` returned. The handle is compared, never followed.
+- The host space is made for the first update that maps something, or the first
+  virtual context. The host is asked once per process.
+- The space is the first object of the process's virtual channel, so the channel
+  group is bound to it when it is made.
+- The last reference to the process frees the channel first, then what VidMm had
+  mapped, then the channel's pages, share, group and space. A channel the host
+  will not release keeps its process record, as process compute does.
+- All spaces together hold at most 32,768 of the 65,503 resource handle
+  suffixes, so that mirroring cannot use up what allocations need. A space that
+  asks for more fails.
+
+### The gaps the #99 review named
+
+| gap | now |
+| --- | --- |
+| a changed run's unchanged pages are unmapped for a moment | the caps set `PageTableUpdateRequireAddressSpaceIdle`: VidMm suspends the space's contexts while its entries change. The bookkeeping is unchanged |
+| a failed space ignores later invalidations | at its first failure the space unmaps and frees all it holds. It stays failed: no submission and no new virtual context. After a lost reply no call can be made, and every virtual submission is refused |
+| only leaf updates are followed | the caps set `ExplicitPageTableInvalidation`: VidMm makes every entry invalid through `UpdatePageTable` before it frees a table, which it otherwise may not. Directory updates are still not followed |
+| a process exit after a lost reply writes an unmap into the message page | every call of the layer checks the channel before it writes |
+| a refused address space is asked for again at every update | asked once per process |
+| `Flags.Use64KBPages` was not checked | it fails the space |
+
+Both caps are used as
+[`DXGK_GPUMMUCAPS`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_gpummucaps)
+documents them. What they cost, and that the Direct3D 10 and 11 desktop still
+runs with them, has not been seen.
+
+### Contexts and submission
+
+- `CreateContext` with `Flags.VirtualAddressing` (not a system or GDI context)
+  makes the process's channel: its own channel group and context share, USERD,
+  GPFIFO and push pages, a compute object and an `ADA_A` 3D object, on channel
+  flags `0x40` (delayed scheduling; the privileged-channel bit is clear). A
+  failure returns `STATUS_NO_MEMORY`. Other contexts are as before.
+- The Direct3D 10 and 11 and OpenGL driver asks for contexts with
+  `pfnCreateContextCb` and the Vulkan driver with `D3DKMTCreateContext`; neither
+  asks for virtual addressing. Step 1 saw Direct3D 10 and 11 work with GPU-MMU
+  claimed, so this card changes nothing in their submission.
+- `DxgkDdiSetRootPageTable` takes no part in the binding. A context's space is
+  its process's, and no hardware reads VidMm's root table.
+- `DxgkDdiSubmitCommandVirtual` puts one GPFIFO entry for
+  `DmaBufferVirtualAddress` and `DmaBufferSize` on the process's channel,
+  followed by the driver's fence (a host semaphore release that waits for idle,
+  into the channel's push page). A size of 0, or `NullRendering`, sends the fence
+  alone. The commands are neither read nor copied.
+- The packet takes the one graphics queue, so a virtual packet and any other
+  run one at a time, and completion, preemption, timeout and reset are shared.
+  An engine reset that takes a hung virtual packet frees that process's channel;
+  its next virtual context makes it again.
+
+A process's commands run on a channel whose address space is that process's. The
+channel's GPFIFO and push pages are mapped in the same space, so a process's own
+commands can write its fence early. That this confines a process to its space
+rests on the host treating the channel as unprivileged; it has not been tested.
+
+### Refusals
+
+The only error `DxgkDdiSubmitCommandVirtual` may return is
+`STATUS_INVALID_PARAMETER`; any other is a bugcheck
+([the callback's page](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_submitcommandvirtual)).
+Windows then puts the calling device in error and takes the fence as completed
+once the earlier packets are, and the driver's last completed fence has to
+follow. So the miniport completes a refused fence at once if its queue is empty,
+or else when the last queued packet retires, without an interrupt of its own. No
+refusal resets the adapter. `GpuVaVirtualRefusalTrace` holds the last reason:
+
+| value | reason |
+| --- | --- |
+| 1 | not a context with a virtual channel, or a wrong node or engine |
+| 2 | a paging, present or flip submission |
+| 3 | the queue is closed: stopping, in reset or terminal |
+| 4 | a reset took the channel |
+| 5 | the space failed, or a reply was lost |
+| 6 | a command range that is misaligned, too long or outside 40 bits |
+| 7 | commands that are not all mapped on the host |
+| 8 | the queue is full |
+| 9 | the channel could not take the packet |
+
+Reason 7 keeps a bad pointer from faulting the channel. It checks the command
+buffer only: what the commands then touch is not checked, and a fault there ends
+as a timeout and reset. `GpuVaVirtualSubmitTrace` and
+`GpuVaVirtualRefusedTrace` count both outcomes; all three are written when a
+virtual context is destroyed, since the submission can run above
+`PASSIVE_LEVEL`. `GpuVaVirtualContextStatusTrace` and
+`GpuVaVirtualChannelStageTrace` (10 is complete) are written at each virtual
+`CreateContext`.
+
+### Offline tests
+
+- `make test-wddm-virtual` is the C6 replay built with the switch on, followed
+  by `tests/test_wddm_virtual_cases.inc`. The driver's own process, context,
+  channel, submission, queue, timer, reset and teardown code runs against
+  `tests/c6_virtual_host.inc`, which builds address spaces from the real RPC
+  messages. A stand-in GPU translates the ring, the command buffer and the fence
+  through the channel's own space, so a command runs only if the address VidMm
+  gave it reaches the mapping of the pages VidMm named.
+- `make test-wddm-gpuva-host`, `make test-wddm-gpuva` and `test_wddm_gpummu`
+  cover the per-process paths, the mapped-range check and the two caps.
+
+### For a native check
+
+1. Card #150 first: the host refuses the layer's first reservation (above), so
+   a space that maps at `0x10000` fails.
+2. No user-mode driver here makes a virtual context yet (the D3D12 queues are
+   card #28). A test needs `D3DKMTCreateContextVirtual`,
+   `D3DKMTMapGpuVirtualAddress` and `D3DKMTSubmitCommand`, and commands whose
+   effect it can read back.
+3. Open, beside the assumptions above: whether the host takes a channel group, a
+   channel and both objects in the layer's space (process compute used a space of
+   its own with the compute object only); whether the addresses the host picks
+   for the channel's two pages there stay clear of VidMm's, since a reservation
+   over one would be refused and fail the space; whether the channel fetches
+   commands from a range the layer mapped; and whether Windows accepts the
+   context information unchanged for a virtual context.
+
+### Limits
+
+One engine and one queue for everything. No presentation from a virtual context
+(such submissions are refused), no hardware queues, 4 KiB entries only,
+read-only access not enforced. Each virtual process uses 11 of the 65,535
+process handles, which are not reused before a restart, and each process that
+only maps uses one.
