@@ -6,7 +6,8 @@
 // logged-on user.
 //
 // Usage: test_d3d9_window_ops <step> [--warp-reference]
-// Steps: draw reset swapchain backbuffers interval stretch query event ex flipex
+// Steps: draw reset swapchain backbuffers interval stretch stretchmap query
+// event ex flipex
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
@@ -271,6 +272,118 @@ static void step_stretch(IDirect3D9 *d3d)
     release_device(device);
 }
 
+/* The pattern of step stretchmap: one-pixel lines and blocks that move or grow
+ * visibly if a sample is taken from the wrong source pixel. */
+static DWORD pattern_at(UINT x, UINT y, UINT width, UINT height)
+{
+    if (x == 37 || y == 71) return 0xffffff;
+    if (x == width - 1 || y == height - 1) return 0xff0000;
+    if (x == 0 || y == 0) return 0x00ff00;
+    if (x >= 96 && x < 128 && y >= 8 && y < 40) return 0x0000ff;
+    if (x >= 50 && x < 51 && y >= 20 && y < 60) return 0xffff00;
+    return 0x203040;
+}
+
+/* A back buffer of one size shown in a client area of another: every window
+ * pixel must be the back buffer pixel nearest its centre. Where a centre falls
+ * exactly between two, either is taken. */
+static void stretch_map(IDirect3D9 *d3d, int window_width, int window_height,
+                        UINT width, UINT height)
+{
+    HWND window = make_window(40, 40, window_width, window_height);
+    D3DPRESENT_PARAMETERS pp = windowed(window, width, height);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    IDirect3DSurface9 *back = nullptr;
+    if (!call("GetBackBuffer", device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back))) {
+        release_device(device);
+        return;
+    }
+    for (int frame = 0; frame < 3; ++frame) {
+        HRESULT filled = S_OK;
+        /* One ColorFill for each horizontal run of one colour. */
+        for (UINT y = 0; y < height && SUCCEEDED(filled); ++y)
+            for (UINT x = 0; x < width && SUCCEEDED(filled);) {
+                const DWORD rgb = pattern_at(x, y, width, height);
+                UINT end = x + 1;
+                while (end < width && pattern_at(end, y, width, height) == rgb) ++end;
+                const RECT run = {static_cast<LONG>(x), static_cast<LONG>(y),
+                                  static_cast<LONG>(end), static_cast<LONG>(y + 1)};
+                filled = device->ColorFill(back, &run, 0xff000000u | rgb);
+                x = end;
+            }
+        const HRESULT presented = device->Present(nullptr, nullptr, nullptr, nullptr);
+        if (!frame || FAILED(filled) || FAILED(presented)) {
+            call("ColorFill", filled);
+            call("Present", presented);
+        }
+        pump(60);
+    }
+    pump(700);
+
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = window_width;
+    info.bmiHeader.biHeight = -window_height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *bits = nullptr;
+    HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    POINT origin = {0, 0};
+    ClientToScreen(window, &origin);
+    unsigned wrong = window_width * window_height, ties = 0;
+    if (bitmap) {
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        if (BitBlt(memory, 0, 0, window_width, window_height, screen, origin.x, origin.y,
+                   SRCCOPY | CAPTUREBLT)) {
+            GdiFlush();
+            const DWORD *pixels = static_cast<const DWORD *>(bits);
+            wrong = 0;
+            for (int y = 0; y < window_height; ++y) {
+                for (int x = 0; x < window_width; ++x) {
+                    const UINT64 sx2 = (2 * x + 1) * static_cast<UINT64>(width);
+                    const UINT64 sy2 = (2 * y + 1) * static_cast<UINT64>(height);
+                    const UINT sx = static_cast<UINT>(sx2 / (2 * window_width));
+                    const UINT sy = static_cast<UINT>(sy2 / (2 * window_height));
+                    const UINT back_x = sx2 % (2 * window_width) == 0 && sx ? 1 : 0;
+                    const UINT back_y = sy2 % (2 * window_height) == 0 && sy ? 1 : 0;
+                    const DWORD got = pixels[y * window_width + x] & 0xffffffu;
+                    bool good = false;
+                    for (UINT i = 0; i <= back_x; ++i)
+                        for (UINT j = 0; j <= back_y; ++j)
+                            good = good || got == pattern_at(sx - i, sy - j, width, height);
+                    if (!good && wrong < 5)
+                        printf("  window (%d,%d) got %06lx want %06lx\n", x, y,
+                               static_cast<unsigned long>(got),
+                               static_cast<unsigned long>(pattern_at(sx, sy, width, height)));
+                    wrong += !good;
+                    ties += back_x || back_y;
+                }
+            }
+        }
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    printf("check stretchmap %ux%u in %dx%d wrong=%u of %d (ties %u)\n", width, height,
+           window_width, window_height, wrong, window_width * window_height, ties);
+    fflush(stdout);
+    if (wrong) ++failures;
+    back->Release();
+    release_device(device);
+    DestroyWindow(window);
+    pump(300);
+}
+
+static void step_stretch_map(IDirect3D9 *d3d)
+{
+    stretch_map(d3d, 320, 240, 160, 120); /* enlarged twice */
+    stretch_map(d3d, 280, 200, 160, 120); /* enlarged by 7/4 and 5/3 */
+    stretch_map(d3d, 200, 150, 320, 240); /* reduced by 8/5 */
+}
+
 static void run_query(IDirect3DDevice9 *device, D3DQUERYTYPE type, const char *name)
 {
     printf("--- query %s\n", name);
@@ -405,6 +518,7 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "backbuffers")) step_backbuffers(d3d);
     else if (!strcmp(step, "interval")) step_interval(d3d);
     else if (!strcmp(step, "stretch")) step_stretch(d3d);
+    else if (!strcmp(step, "stretchmap")) step_stretch_map(d3d);
     else if (!strcmp(step, "query")) step_query(d3d);
     else if (!strcmp(step, "event")) step_event_query(d3d);
     else if (!strcmp(step, "ex")) step_ex(false);

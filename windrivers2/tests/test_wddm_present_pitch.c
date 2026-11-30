@@ -667,6 +667,56 @@ static void check_partial_present(osvgpu_wddm_context *context)
             CHECK(destination_pixels[y * 64 + x] == expected);
         }
 
+    /* Rectangles of different sizes are stretched: the launch's steps and
+     * source start (DMA words 41..48), for a dirty part. A stretch the encoder
+     * does not take is refused as before. */
+    {
+        const RECT source_rect = args.SrcRect, destination_rect = args.DstRect;
+        const struct {
+            RECT from, to, part;
+            ULONG du, du_whole, x0, x0_whole, y0, y0_whole;
+        } stretches[] = {
+            /* 10x4 shown 20x8. */
+            {{2, 3, 12, 7}, {2, 0, 22, 8}, {5, 1, 9, 3},
+             0x80000000u, 0, 0xc0000000u, 3, 0xc0000000u, 3},
+            /* 16x8 shown 8x4. */
+            {{0, 0, 16, 8}, {8, 4, 16, 8}, {9, 5, 11, 7},
+             0, 2, 0, 3, 0, 3},
+        };
+        for (ULONG i = 0; i < RTL_NUMBER_OF(stretches); ++i) {
+            args.SrcRect = stretches[i].from;
+            args.DstRect = stretches[i].to;
+            regions[0] = stretches[i].part;
+            args.SubRectCnt = 1;
+            args.MultipassOffset = 0;
+            args.pDmaBuffer = dma;
+            args.pPatchLocationListOut = patches;
+            CHECK(osvgpu_wddm_present(context, &args) == STATUS_SUCCESS);
+            CHECK(args.pDmaBuffer == dma + 49 && private_data.dma_bytes == 49 * sizeof(ULONG));
+            CHECK(dma[37] == (ULONG)regions[0].left && dma[38] == (ULONG)regions[0].top &&
+                  dma[39] == (ULONG)(regions[0].right - regions[0].left) &&
+                  dma[40] == (ULONG)(regions[0].bottom - regions[0].top));
+            CHECK(dma[41] == stretches[i].du && dma[42] == stretches[i].du_whole &&
+                  dma[43] == stretches[i].du && dma[44] == stretches[i].du_whole);
+            CHECK(dma[45] == stretches[i].x0 && dma[46] == stretches[i].x0_whole &&
+                  dma[47] == stretches[i].y0 && dma[48] == stretches[i].y0_whole);
+            CHECK(dma[11] == 0 && dma[12] == 0x200000 && dma[30] == 0 && dma[31] == 0x100000);
+        }
+        /* Seventeen columns into one shrinks past the limit. */
+        args.SrcRect = (RECT){0, 0, 17, 2};
+        args.DstRect = (RECT){0, 0, 1, 2};
+        regions[0] = args.DstRect;
+        args.MultipassOffset = 0;
+        args.pDmaBuffer = dma;
+        args.pPatchLocationListOut = patches;
+        CHECK(osvgpu_wddm_present(context, &args) == STATUS_NOT_SUPPORTED);
+        CHECK(!args.MultipassOffset && args.pDmaBuffer == dma &&
+              args.pPatchLocationListOut == patches);
+        args.SrcRect = source_rect;
+        args.DstRect = destination_rect;
+        puts("Present stretch: enlarged and reduced parts program their steps; 17x refused");
+    }
+
     args.SubRectCnt = 1;
     args.MultipassOffset = 0;
     args.pDmaBuffer = dma;

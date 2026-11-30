@@ -73,7 +73,7 @@ all nine steps, and the host logged no Xid. On our adapter:
 | `backbuffers` | two back buffers, five colours | pass |
 | `interval` | `D3DPRESENT_INTERVAL_ONE`; only the picture is checked, not the timing | pass |
 | `ex` | `CreateDeviceEx`, `PresentEx` | pass; `CheckDeviceState` and `ResetEx` were called without error |
-| `stretch` | a 160x120 back buffer in a 320x240 window | **fail**: the window stays black and no call fails |
+| `stretch` | a 160x120 back buffer in a 320x240 window | **fail**: the window stays black and no call fails (fixed by card #108, below) |
 | `query` | event, occlusion and timestamp queries | **fail**: `CreateQuery` returns `NOTAVAILABLE` |
 | `flipex` | `D3DSWAPEFFECT_FLIPEX` | **fail**: `CreateDeviceEx` returns `NOTAVAILABLE` |
 
@@ -101,10 +101,35 @@ the offline test checks only that the driver waits for it.
 Occlusion and timestamp queries are still refused: they need reports from the
 GPU that the driver does not have. So the `query` step still fails.
 
+## Stretched Present (card #108)
+
+The miniport refused a `Blt` Present whose source and destination rectangles
+differ in size, so a window larger or smaller than the back buffer stayed black
+while every call succeeded. It now stretches such a blit with the 2D engine,
+point sampled: destination pixel `i` takes source pixel
+`floor((i + 1/2) * source / destination)` on each axis. The blit packet already
+carried a 32.32 step and source start; only those values differ from a 1:1
+copy, and the packet keeps its size and address positions. Each dirty rectangle
+starts at its own place in the source. A scale that shrinks an axis more than
+16 times or grows it more than 64 times, and a stretch onto its own pages, are
+refused as before. This is a miniport change, so it applies to any `Blt`
+Present with unequal rectangles, not only Direct3D 9's.
+
+Native, signed trial 2026.11.29.5144 (`3a0d3965` plus this change), slot c01,
+one boot, D3D9 switch on: the new window-test step `stretchmap` fills the back
+buffer with one-pixel lines and blocks and compares every window pixel with that
+rule, for 160x120 shown at 320x240 and at 280x200, and 320x240 shown at
+200x150. No pixel was wrong. Where a pixel's centre falls exactly between two
+source pixels (8000 and 10800 pixels of the last two sizes) either neighbour is
+accepted. The steps `stretch`, `draw`, `reset`, `swapchain`, `backbuffers`,
+`interval` and `event` passed on the same boot, a pass of shell use kept one
+`dwm.exe` with no application error or hang, and the host logged no new Xid.
+The filter that other drivers use for a stretched Present was not compared; this
+one never blends neighbouring pixels.
+
 ## Not done
 
-A stretch (the miniport refuses it, and the application is not told), occlusion
-and timestamp queries,
+Occlusion and timestamp queries,
 flip-model and full-screen presents, the flip and discard swap effects as flips,
 whether present intervals are honoured, dirty rectangles, lost-device handling,
 shared resources, and the vGPU as the only display.

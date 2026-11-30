@@ -8704,6 +8704,93 @@ static void test_alloc_ce_tsg(void)
                osvgpu_encode_alloc_ce_tsg(msg, sizeof msg, &tsg, 38), OSVGPU_ERR_FORMAT);
 }
 
+/* The launch method's twelve values end the packet: destination rectangle,
+ * the two steps and the source start, the last four in 32.32 fixed point. */
+static uint64_t twod_fixed(const uint32_t *push, unsigned value)
+{
+    const uint32_t *words = push + OSVGPU_TWOD_COPY_DWORDS - 12u;
+    return words[value] | (uint64_t)words[value + 1] << 32;
+}
+
+static void test_twod_stretch(void)
+{
+    osvgpu_twod_surface src = {0x100002000ull, 1280, 300, 300, 1, 0, 1280u * 300u};
+    osvgpu_twod_surface dst = {0x100080000ull, 3200, 800, 600, 0, 0, 0};
+    uint32_t push[OSVGPU_TWOD_RECT_DWORDS + 1];
+    size_t n = 0;
+    memset(push, 0xcd, sizeof(push));
+    /* Twice as wide, three times as high; part of the destination only. */
+    const osvgpu_twod_stretch up = {4, 5, 64, 32, 100, 120, 128, 96};
+    expect_int("2D stretch", osvgpu_encode_twod_stretch(&src, &dst, &up, 110, 123, 7, 5,
+        push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    expect_u32("2D stretch size", (uint32_t)n, OSVGPU_TWOD_COPY_DWORDS);
+    expect_u32("2D stretch dest x", push[OSVGPU_TWOD_COPY_DWORDS - 12u], 110);
+    expect_u32("2D stretch dest width", push[OSVGPU_TWOD_COPY_DWORDS - 10u], 7);
+    expect_int("2D stretch du", twod_fixed(push, 4) == 0x80000000ull, 1);
+    expect_int("2D stretch dv", twod_fixed(push, 6) == 0x55555555ull, 1);
+    /* 4 + 1/4 + 10 halves; 5 + 3.5 thirds, each rounded down. */
+    expect_int("2D stretch x0", twod_fixed(push, 8) == 0x940000000ull, 1);
+    expect_int("2D stretch y0", twod_fixed(push, 10) == 0x62aaaaaa9ull, 1);
+    expect_u32("2D stretch destination patch",
+        push[OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD + 1], 0x80000);
+    expect_u32("2D stretch source patch",
+        push[OSVGPU_TWOD_RECT_SRC_ADDRESS_DWORD + 1], 0x2000);
+    expect_u32("2D stretch no overflow", push[OSVGPU_TWOD_RECT_DWORDS], 0xcdcdcdcd);
+    /* Over many size pairs the first sample is the one nearest the first
+     * destination centre and no sample leaves the source rectangle. */
+    unsigned outside = 0, off_centre = 0;
+    for (uint32_t from = 1; from <= 96; ++from)
+        for (uint32_t to = 1; to <= 96; ++to) {
+            const osvgpu_twod_stretch s = {3, 7, from, from, 11, 13, to, to};
+            if (!osvgpu_twod_stretch_valid(&s)) continue;
+            if (osvgpu_encode_twod_stretch(&src, &dst, &s, 11, 13, to, to, push,
+                    OSVGPU_TWOD_RECT_DWORDS, &n) != OSVGPU_OK) {
+                ++outside;
+                continue;
+            }
+            const uint64_t du = twod_fixed(push, 4), x0 = twod_fixed(push, 8);
+            outside += x0 >> 32 < 3 || (x0 + (to - 1) * du) >> 32 >= 3 + from;
+            off_centre += x0 >> 32 != 3 + from / (2 * to);
+        }
+    expect_u32("2D stretch samples inside the source", outside, 0);
+    expect_u32("2D stretch first sample", off_centre, 0);
+    osvgpu_twod_stretch bad = up;
+    bad.source_width = 17 * 8; bad.destination_width = 8;
+    expect_int("2D stretch shrinks too far", osvgpu_twod_stretch_valid(&bad), 0);
+    bad = up;
+    bad.source_height = 1; bad.destination_height = 65;
+    expect_int("2D stretch grows too far", osvgpu_twod_stretch_valid(&bad), 0);
+    bad = up;
+    bad.source_width = 0;
+    expect_int("2D stretch empty source", osvgpu_twod_stretch_valid(&bad), 0);
+    const struct {
+        const char *what;
+        uint32_t x, y, width, height;
+    } parts[] = {
+        {"2D stretch part left", 99, 120, 1, 1}, {"2D stretch part above", 100, 119, 1, 1},
+        {"2D stretch part right", 200, 120, 29, 1},
+        {"2D stretch part below", 100, 200, 1, 17}, {"2D stretch part empty", 100, 120, 0, 1},
+    };
+    for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i)
+        expect_int(parts[i].what, osvgpu_encode_twod_stretch(&src, &dst, &up, parts[i].x,
+            parts[i].y, parts[i].width, parts[i].height, push, OSVGPU_TWOD_RECT_DWORDS, &n),
+            OSVGPU_ERR_RANGE);
+    bad = up;
+    bad.source_x = 237; /* 237 + 64 passes the 300 columns */
+    expect_int("2D stretch source outside", osvgpu_encode_twod_stretch(&src, &dst, &bad,
+        100, 120, 1, 1, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    bad = up;
+    bad.destination_x = 700;
+    expect_int("2D stretch destination outside", osvgpu_encode_twod_stretch(&src, &dst,
+        &bad, 700, 120, 1, 1, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    osvgpu_twod_surface same = dst;
+    same.gpu_va = src.gpu_va;
+    expect_int("2D stretch onto itself", osvgpu_encode_twod_stretch(&src, &same, &up,
+        100, 120, 1, 1, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    expect_int("2D stretch capacity", osvgpu_encode_twod_stretch(&src, &dst, &up,
+        100, 120, 1, 1, push, OSVGPU_TWOD_COPY_DWORDS - 1, &n), OSVGPU_ERR_RANGE);
+}
+
 static void test_twod_present(void)
 {
     /* A 300-pixel row occupies 1200 bytes before the UMD's 256-byte alignment. */
@@ -9248,6 +9335,7 @@ int main(void)
     test_ce_d16_batch();
     test_ce_d16_readback_batch();
     test_twod_present();
+    test_twod_stretch();
     test_alloc_gr();
     test_host_gr_copy();
     test_alloc_ce_tsg();

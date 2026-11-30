@@ -4049,6 +4049,23 @@ typedef struct osvgpu_twod_surface {
     uint32_t rgba_order; /* 0=A8R8G8B8; 1=A8B8G8R8; 2=X8R8G8B8, source only */
     uint32_t tiled, backing_bytes; /* tiled surfaces require a backing bound */
 } osvgpu_twod_surface;
+/* One source rectangle stretched onto one destination rectangle, point
+ * sampled: destination column i takes source column
+ * floor((i + 1/2) * source_width / destination_width), and rows likewise. */
+typedef struct osvgpu_twod_stretch {
+    uint32_t source_x, source_y, source_width, source_height;
+    uint32_t destination_x, destination_y, destination_width, destination_height;
+} osvgpu_twod_stretch;
+/* No axis shrinks by more than the first or grows by more than the second. */
+#define OSVGPU_TWOD_STRETCH_MAX_SHRINK 16u
+#define OSVGPU_TWOD_STRETCH_MAX_GROWTH 64u
+int osvgpu_twod_stretch_valid(const osvgpu_twod_stretch *stretch);
+/* Copies the part (x, y, width, height) of the destination rectangle. The
+ * packet has osvgpu_encode_twod_rect's size and address positions. */
+int osvgpu_encode_twod_stretch(const osvgpu_twod_surface *source,
+    const osvgpu_twod_surface *destination, const osvgpu_twod_stretch *stretch,
+    uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t *push,
+    size_t capacity, size_t *written);
 int osvgpu_encode_alloc_twod(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
 int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,

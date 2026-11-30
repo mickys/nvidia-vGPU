@@ -7081,11 +7081,18 @@ static int osvgpu_twod_surface_valid(const osvgpu_twod_surface *s, uint32_t pixe
         ((!s->tiled && !s->backing_bytes) || bytes <= s->backing_bytes);
 }
 
+/* The blit's source steps and start, in 32.32 fixed point. */
+typedef struct osvgpu_twod_sampling {
+    uint64_t du, dv, x0, y0;
+} osvgpu_twod_sampling;
+
+/* With sampling, the caller has checked the source rectangle, and source_x and
+ * source_y are not used. Without, the copy is 1:1. */
 static int osvgpu_encode_twod_rect_format(const osvgpu_twod_surface *source,
     const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,
     uint32_t destination_x, uint32_t destination_y, uint32_t width,
     uint32_t height, uint32_t argb_fill, uint32_t *push, size_t capacity,
-    size_t *written, uint32_t pixel_bytes)
+    size_t *written, uint32_t pixel_bytes, const osvgpu_twod_sampling *sampling)
 {
     size_t n = 0;
     uint32_t values[12];
@@ -7097,8 +7104,9 @@ static int osvgpu_encode_twod_rect_format(const osvgpu_twod_surface *source,
         destination_y > destination->height || height > destination->height - destination_y)
         return OSVGPU_ERR_RANGE;
     if (source != NULL && (!osvgpu_twod_surface_valid(source, pixel_bytes) ||
-        source_x > source->width || width > source->width - source_x ||
-        source_y > source->height || height > source->height - source_y))
+        (!sampling &&
+         (source_x > source->width || width > source->width - source_x ||
+          source_y > source->height || height > source->height - source_y))))
         return OSVGPU_ERR_RANGE;
     if (capacity < (source ? OSVGPU_TWOD_COPY_DWORDS : OSVGPU_TWOD_FILL_DWORDS))
         return OSVGPU_ERR_RANGE;
@@ -7127,8 +7135,13 @@ static int osvgpu_encode_twod_rect_format(const osvgpu_twod_surface *source,
         TWOD(0x88cu, 1u); /* corner origin, point filter */
         values[0] = destination_x; values[1] = destination_y;
         values[2] = width; values[3] = height;
-        values[4] = 0; values[5] = 1; values[6] = 0; values[7] = 1;
-        values[8] = 0; values[9] = source_x; values[10] = 0; values[11] = source_y;
+        const osvgpu_twod_sampling exact = {1ull << 32, 1ull << 32,
+            (uint64_t)source_x << 32, (uint64_t)source_y << 32};
+        const osvgpu_twod_sampling *s = sampling ? sampling : &exact;
+        values[4] = (uint32_t)s->du; values[5] = (uint32_t)(s->du >> 32);
+        values[6] = (uint32_t)s->dv; values[7] = (uint32_t)(s->dv >> 32);
+        values[8] = (uint32_t)s->x0; values[9] = (uint32_t)(s->x0 >> 32);
+        values[10] = (uint32_t)s->y0; values[11] = (uint32_t)(s->y0 >> 32);
         TWOD(0x8b0u, 12u); /* final SRC_Y method launches the transfer */
     } else {
         values[0] = argb_fill; TWOD(0x540u, 1u);
@@ -7150,7 +7163,57 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
 {
     return osvgpu_encode_twod_rect_format(source, destination, source_x, source_y,
         destination_x, destination_y, width, height, argb_fill, push, capacity,
-        written, 4u);
+        written, 4u, NULL);
+}
+
+static int osvgpu_twod_stretch_axis_valid(uint32_t source, uint32_t destination)
+{
+    return source && destination && source <= 65535u && destination <= 65535u &&
+        source <= (uint64_t)destination * OSVGPU_TWOD_STRETCH_MAX_SHRINK &&
+        destination <= (uint64_t)source * OSVGPU_TWOD_STRETCH_MAX_GROWTH;
+}
+
+int osvgpu_twod_stretch_valid(const osvgpu_twod_stretch *stretch)
+{
+    return stretch &&
+        osvgpu_twod_stretch_axis_valid(stretch->source_width,
+                                       stretch->destination_width) &&
+        osvgpu_twod_stretch_axis_valid(stretch->source_height,
+                                       stretch->destination_height);
+}
+
+int osvgpu_encode_twod_stretch(const osvgpu_twod_surface *source,
+    const osvgpu_twod_surface *destination, const osvgpu_twod_stretch *stretch,
+    uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t *push,
+    size_t capacity, size_t *written)
+{
+    if (written == NULL) return OSVGPU_ERR_ARGUMENT;
+    *written = 0;
+    if (!source || !destination || !stretch) return OSVGPU_ERR_ARGUMENT;
+    const osvgpu_twod_stretch s = *stretch;
+    /* Both rectangles lie in their surfaces, and the part in the destination
+     * rectangle: every sample then lies in the source rectangle. A stretch
+     * onto its own pages is not defined. */
+    if (!osvgpu_twod_stretch_valid(&s) || source->gpu_va == destination->gpu_va ||
+        s.source_x > source->width || s.source_width > source->width - s.source_x ||
+        s.source_y > source->height || s.source_height > source->height - s.source_y ||
+        s.destination_x > destination->width ||
+        s.destination_width > destination->width - s.destination_x ||
+        s.destination_y > destination->height ||
+        s.destination_height > destination->height - s.destination_y ||
+        x < s.destination_x || x - s.destination_x > s.destination_width ||
+        width > s.destination_width - (x - s.destination_x) ||
+        y < s.destination_y || y - s.destination_y > s.destination_height ||
+        height > s.destination_height - (y - s.destination_y))
+        return OSVGPU_ERR_RANGE;
+    /* The step is rounded down, so no sample passes the exact position. */
+    const uint64_t du = ((uint64_t)s.source_width << 32) / s.destination_width;
+    const uint64_t dv = ((uint64_t)s.source_height << 32) / s.destination_height;
+    const osvgpu_twod_sampling sampling = {du, dv,
+        ((uint64_t)s.source_x << 32) + du / 2 + (x - s.destination_x) * du,
+        ((uint64_t)s.source_y << 32) + dv / 2 + (y - s.destination_y) * dv};
+    return osvgpu_encode_twod_rect_format(source, destination, 0, 0, x, y, width,
+        height, 0, push, capacity, written, 4u, &sampling);
 }
 
 static int osvgpu_twod_buffer_valid(const osvgpu_twod_buffer *buffer)
@@ -7222,7 +7285,7 @@ int osvgpu_encode_twod_bytes(const osvgpu_twod_buffer *source,
         size_t emitted = 0;
         const int result = osvgpu_encode_twod_rect_format(&src_view, &dst_view,
             sx, 0, dx, 0, count, 1, 0, words + total,
-            OSVGPU_TWOD_BYTE_COPY_DWORDS - total, &emitted, 1u);
+            OSVGPU_TWOD_BYTE_COPY_DWORDS - total, &emitted, 1u, NULL);
         if (result != OSVGPU_OK) return result;
         total += emitted;
         done += count;

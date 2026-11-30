@@ -11199,10 +11199,29 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         goto done;
     }
     if (!args->Flags.ColorFill &&
-        (!osvgpu_wddm_present_rect_valid(&args->SrcRect, source) ||
-         args->SrcRect.right - args->SrcRect.left != args->DstRect.right - args->DstRect.left ||
-         args->SrcRect.bottom - args->SrcRect.top != args->DstRect.bottom - args->DstRect.top)) {
+        !osvgpu_wddm_present_rect_valid(&args->SrcRect, source)) {
         status = STATUS_NOT_SUPPORTED; goto done;
+    }
+    /* A Blt whose rectangles differ in size, as a windowed application's back
+     * buffer and client area may, is stretched by the 2D engine, point
+     * sampled. */
+    osvgpu_twod_stretch stretch = {0};
+    BOOLEAN stretched = FALSE;
+    if (!args->Flags.ColorFill) {
+        stretch = (osvgpu_twod_stretch){
+            args->SrcRect.left, args->SrcRect.top,
+            args->SrcRect.right - args->SrcRect.left,
+            args->SrcRect.bottom - args->SrcRect.top,
+            args->DstRect.left, args->DstRect.top,
+            args->DstRect.right - args->DstRect.left,
+            args->DstRect.bottom - args->DstRect.top,
+        };
+        stretched = stretch.source_width != stretch.destination_width ||
+            stretch.source_height != stretch.destination_height;
+        if (stretched &&
+            (!osvgpu_twod_stretch_valid(&stretch) || src.gpu_va == dst.gpu_va)) {
+            status = STATUS_NOT_SUPPORTED; goto done;
+        }
     }
     /* Opened and shared-primary allocations can have a fixed stride.
      * Reject an incompatible layout before DMA sizing or 2D setup can
@@ -11255,9 +11274,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
             sx = args->SrcRect.left + r->left - args->DstRect.left;
             sy = args->SrcRect.top + r->top - args->DstRect.top;
         }
-        encoder_result = osvgpu_encode_twod_rect(args->Flags.ColorFill ? NULL : &src, &dst,
-            sx, sy, r->left, r->top, r->right - r->left, r->bottom - r->top,
-            args->Color, (uint32_t *)args->pDmaBuffer + used, capacity - used, &written);
+        encoder_result = stretched ?
+            osvgpu_encode_twod_stretch(&src, &dst, &stretch, r->left, r->top,
+                r->right - r->left, r->bottom - r->top,
+                (uint32_t *)args->pDmaBuffer + used, capacity - used, &written) :
+            osvgpu_encode_twod_rect(args->Flags.ColorFill ? NULL : &src, &dst,
+                sx, sy, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                args->Color, (uint32_t *)args->pDmaBuffer + used, capacity - used,
+                &written);
         if (encoder_result != OSVGPU_OK) {
             reason = OSVGPU_PRESENT_REJECT_ENCODER;
             bad_rect = r;
