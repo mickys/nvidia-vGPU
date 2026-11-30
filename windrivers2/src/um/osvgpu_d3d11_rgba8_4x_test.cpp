@@ -17,6 +17,8 @@ static constexpr UINT width = 9, height = 5;
 static DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
 static const char *format_name = "RGBA8";
 static UINT channel_byte[4] = {0, 1, 2, 3};
+/* --dump-all prints every row of every readback, not only the middle one. */
+static bool dump_all = false;
 
 static bool check(const char *step, HRESULT hr)
 {
@@ -105,6 +107,12 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
             height / 2 * map.RowPitch;
         for (UINT x = 0; x < width * 4; ++x) printf("%s%02x", x % 4 ? "" : " ", middle[x]);
         printf("\n");
+        for (UINT y = 0; dump_all && y < height; ++y) {
+            const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
+            printf("%s all y=%u:", label, y);
+            for (UINT x = 0; x < width * 4; ++x) printf("%s%02x", x % 4 ? "" : " ", row[x]);
+            printf("\n");
+        }
     }
     ctx->Unmap(staging, 0);
     const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
@@ -156,7 +164,72 @@ static bool report_module(const wchar_t *name)
     return true;
 }
 
-static int run(bool warp, bool qualify, bool wine_software, bool matrix)
+/* --device-levels: what D3D11CreateDevice answers for each request, on the
+ * chosen adapter. */
+static int device_levels(IDXGIAdapter *adapter)
+{
+    static const D3D_FEATURE_LEVEL all[] = {D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    static const struct { const char *name; UINT first, count; } requests[] = {
+        {"11_0 only", 0, 1}, {"11_0,10_1,10_0", 0, 3}, {"10_1 only", 1, 1},
+        {"10_0 only", 2, 1},
+    };
+    for (const auto &request : requests) {
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> ctx;
+        D3D_FEATURE_LEVEL actual = {};
+        const HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+            all + request.first, request.count, D3D11_SDK_VERSION, &device, &actual, &ctx);
+        UINT rgba = 0, typeless = 0, uint4 = 0;
+        if (SUCCEEDED(hr)) {
+            device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &rgba);
+            device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_TYPELESS, 4, &typeless);
+            device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UINT, 4, &uint4);
+        }
+        printf("device request=%s hr=0x%08lx level=0x%x 4x unorm=%u typeless=%u uint=%u\n",
+            request.name, static_cast<unsigned long>(hr),
+            SUCCEEDED(hr) ? static_cast<UINT>(actual) : 0, rgba, typeless, uint4);
+    }
+    return 0;
+}
+
+/* --refusals: 4x resources of formats that answer 4x only for the runtime's
+ * sake. Each creation must fail and leave the device usable. */
+static bool refusals(ID3D11Device *device)
+{
+    static const struct { DXGI_FORMAT format; const char *name; UINT bind; } cases[] = {
+        {DXGI_FORMAT_R8G8B8A8_UINT, "R8G8B8A8_UINT", D3D11_BIND_RENDER_TARGET},
+        {DXGI_FORMAT_R8G8B8A8_SNORM, "R8G8B8A8_SNORM", D3D11_BIND_RENDER_TARGET},
+        {DXGI_FORMAT_R8G8B8A8_SINT, "R8G8B8A8_SINT", D3D11_BIND_RENDER_TARGET},
+        {DXGI_FORMAT_R8G8B8A8_TYPELESS, "R8G8B8A8_TYPELESS", D3D11_BIND_RENDER_TARGET},
+        {DXGI_FORMAT_B8G8R8A8_TYPELESS, "B8G8R8A8_TYPELESS", D3D11_BIND_RENDER_TARGET},
+        {DXGI_FORMAT_R24G8_TYPELESS, "R24G8_TYPELESS", D3D11_BIND_DEPTH_STENCIL},
+    };
+    bool ok = true;
+    for (const auto &it : cases) {
+        UINT levels = 0, support = 0;
+        device->CheckMultisampleQualityLevels(it.format, 4, &levels);
+        device->CheckFormatSupport(it.format, &support);
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = it.format;
+        desc.SampleDesc.Count = 4;
+        desc.BindFlags = it.bind;
+        ComPtr<ID3D11Texture2D> texture;
+        const HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
+        const HRESULT removed = device->GetDeviceRemovedReason();
+        printf("refusal %s levels=%u support=0x%x CreateTexture2D=0x%08lx removed=0x%08lx\n",
+            it.name, levels, support, static_cast<unsigned long>(hr),
+            static_cast<unsigned long>(removed));
+        ok &= FAILED(hr) && !texture && removed == S_OK;
+    }
+    return ok;
+}
+
+static int run(bool warp, bool qualify, bool wine_software, bool matrix, bool levels_only,
+    bool refusals_only)
 {
     ComPtr<IDXGIFactory1> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -180,6 +253,8 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix)
         return 1;
     }
 
+    if (levels_only)
+        return device_levels(adapter.Get());
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     const D3D_FEATURE_LEVEL requested = D3D_FEATURE_LEVEL_10_1;
@@ -261,6 +336,12 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix)
     };
     if (!single_control())
         return 1;
+    if (refusals_only) {
+        const bool refused = refusals(device.Get());
+        const bool after = single_control();
+        printf("refusals all failed cleanly=%u device usable after=%u\n", refused, after);
+        return refused && after ? 0 : 1;
+    }
     if (matrix) {
         static constexpr const char *colors[] = {
             "float4(1,0,0,1)", "float4(0,1,0,1)",
@@ -494,6 +575,14 @@ static int run(bool warp, bool qualify, bool wine_software, bool matrix)
 
 int main(int argc, char **argv)
 {
+    bool levels_only = false, refusals_only = false;
+    while (argc > 2) {
+        if (!strcmp(argv[argc - 1], "--dump-all")) dump_all = true;
+        else if (!strcmp(argv[argc - 1], "--device-levels")) levels_only = true;
+        else if (!strcmp(argv[argc - 1], "--refusals")) refusals_only = true;
+        else break;
+        --argc;
+    }
     if (argc > 2 && !strcmp(argv[argc - 1], "--bgra8")) {
         format = DXGI_FORMAT_B8G8R8A8_UNORM;
         format_name = "BGRA8";
@@ -505,7 +594,7 @@ int main(int argc, char **argv)
     if ((argc != 2 && !matrix) || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia") &&
         strcmp(argv[1], "--qualify-nvidia") && strcmp(argv[1], "--wine-software"))) {
         fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia|--wine-software "
-            "[--matrix] [--bgra8]\n", argv[0]);
+            "[--matrix] [--bgra8] [--dump-all|--device-levels|--refusals]\n", argv[0]);
         return 1;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -520,5 +609,6 @@ int main(int argc, char **argv)
         fputs("Use --wine-software in an isolated software Wine session.\n", stderr);
         return 1;
     }
-    return run(!strcmp(argv[1], "--warp"), qualify, wine_software, matrix);
+    return run(!strcmp(argv[1], "--warp"), qualify, wine_software, matrix, levels_only,
+        refusals_only);
 }

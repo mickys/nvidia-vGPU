@@ -173,3 +173,35 @@ opt-in still reports 0 levels (exit 2). No bugcheck or minidump, Code 0, and
 `journalctl -k` on the host showed no Xid in the session. The probe resolves on
 the CPU and uses no depth buffer: 4x D24S8 on the GPU, multisample loads and the
 other formats feature level 10_1 requires are not shown.
+
+## Default build, whole readbacks and refused creations (card #198, 2026-11-30)
+
+Signed trials from `main` `ceca6098`: **6216** with default switches and **6217**
+with `OSVGPU_INTERNAL_RGBA8_4X=1`, slot c02, base b0004. The probe gained
+`--dump-all` (every row of every readback), `--device-levels` (what
+`D3D11CreateDevice` answers for 11_0 alone, the list 11_0/10_1/10_0, 10_1 and
+10_0, with the 4x levels of RGBA8 UNORM, TYPELESS and UINT) and `--refusals`.
+
+- **Default build (6216):** 10_1 and 10_0 devices are created; every format of
+  `d3d11_caps_dump` reports 0 levels at 2x, 4x and 8x at both levels, and its 230
+  lines are identical to release 2026.11.30.6000's. With the opt-in set the
+  answers are the same (4x probe exit 2). A screenshot taken on 6216 shows the
+  desktop with its icons and taskbar.
+- **FL 11_0:** a request for 11_0 alone fails with `0x887a0004`
+  (`DXGI_ERROR_UNSUPPORTED`) on release 6000 (run with the opt-in off only) and
+  on 6216 and 6217 both with and without the opt-in: this driver offers no
+  feature level 11_0 (card #189), so no 11_0 device can be created. With the
+  list 11_0/10_1/10_0 the opted-in device is created **at 10_1**, with 4x
+  (1/1/1).
+- **Whole readbacks (6217, opted in):** all 85 readbacks of each format, all 5
+  rows of 9 texels (3825 texels per format), are byte-identical to WARP's, for
+  RGBA8 and BGRA8.
+- **Refused creations (6217, opted in):** `CreateTexture2D` at 4x of
+  `R8G8B8A8_UINT`, `SNORM`, `SINT`, `R8G8B8A8_TYPELESS`, `B8G8R8A8_TYPELESS` (as
+  render targets) and `R24G8_TYPELESS` (as depth), each answering 4x levels 1,
+  returns `0x8007000e` (`E_OUTOFMEMORY`); the device is not removed, and the 1x
+  draw and readback afterwards passes. The error code is not the one an
+  application would expect for an unsupported format.
+
+No bugcheck or minidump, Code 0 on every boot, and `journalctl -k` on the host
+showed no Xid in the run's window.
