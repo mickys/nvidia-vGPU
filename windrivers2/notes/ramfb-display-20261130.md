@@ -306,7 +306,8 @@ surface.
   that starts on a still screen without a Present can take that long to show;
   before, about 0.4 s.
 - The wait between looks is 30 ms after a cached copy (two ticks of the 15.6 ms
-  clock) and 33.3 ms, as before, otherwise.
+  clock) and 33.3 ms, as before, otherwise. Card #205 has since shortened the
+  wait that directly follows a cached copy: see "Copy pacing" at the end.
 
 No GPU work, allocation or mapping was added. The stop, restore and bugcheck
 paths are unchanged.
@@ -610,3 +611,52 @@ each mode once, with #128's counter script and animation window. The "before" fi
   session: no Xid.
 - Not measured here: tearing, writes that reach the primary without a Present, a full-screen application, and partial,
   fill and flip presents (the rest of #161).
+
+## Copy pacing: the wait after a cached copy is what the copy left of 30 ms (card #205, one piece, 2026-11-30)
+
+**Before.** After a copy from a cached surface the thread waited 30 ms, counted from the end of the copy. With an 11 ms
+copy the wait ended later than the second 15.6 ms clock tick.
+
+**Change** (miniport only, `osvgpu_wddm_post_thread`; it is in default builds). The wait that directly follows such a
+copy is 30 ms minus that copy's time (`last_us`, the time of the copy itself), and at least 10 ms. A look that copies
+nothing waits the whole 30 ms again, and the 33.3 ms period for other copies is unchanged. A copy longer than 20 ms
+is followed by 10 ms.
+
+**Offline.** In `tests/test_wddm_stop.c` the fixture's clock now advances by a set step, and the real thread is run
+with cached copies of 0, 0.7, 11, 19.999, 20, 25, 31 and 1000 ms: the wait after the copy is 30, 29.3, 19, 10.001,
+10, 10, 10 and 10 ms, and the wait after the following look, which copies nothing, is 30 ms. The replay fails when the
+wait is left at 30 ms, when the 10 ms floor is replaced by 0, and when the shortened wait is not reset for the next
+look.
+
+**Native.** `c02`, base `b0004`, round r0009, default switches, one session: trial 2026.11.30.6229 (`c1702418`,
+before) installed and cold booted, then trial 2026.11.30.6230 (the same source plus this change; the miniport, its
+test and the test's extraction script differ) installed over it and cold booted. In each boot, each mode once, with
+#128's animation window (its title changed, closing after 60 s instead of 90) and #161's counter script, here run as
+the logged-on user, over windows of 26.5 to 28.9 s. The host is shared; other guests' load during the two boots was not recorded.
+
+| Animating | Copies a second, before → after | Presents a second, before → after | One copy | Share of one vCPU |
+| --- | --- | --- | --- | --- |
+| 1024x768 | 20.9 → **28.1** | 28.3 → 28.3 | 10.6 → 11.8 ms | 22.1 → 33.1 % |
+| 1920x1080 | 20.7 → **28.1** | 28.3 → 28.3 | 11.3 → 12.2 ms | 23.5 → 34.4 % |
+| 1280x800 (not stretched) | 27.4 → 28.3 | 27.6 → 28.4 | 0.67 → 0.58 ms | 1.8 → 1.7 % |
+
+- All copies in these windows came from the cached back buffer (600 per window before at the stretched modes and 750 at
+  1280x800, 750 after).
+- The result is what #161's explanation (copy plus a 30 ms wait took three ticks) predicts. The thread's waits and the
+  guest's clock period were not measured.
+- **The cost is CPU time**: in the stretched modes the thread now copies about 35 % more often and takes about 11 more
+  percentage points of one vCPU.
+- 28.1 copies for 28.3 Presents: the difference was not examined. The window shows copies against Presents, not what a
+  VNC client received.
+- The counter "idle checks since start, of them differing from the primary" ended at 9 to 15 checks and 0 differing in
+  every window of both boots.
+- Both boots: no problem code, minidump, bugcheck event, application error (event 1000) or display/TDR event in the
+  searches made at the end of each. VNC pictures taken while animating and after the window closed show the desktop;
+  they were looked at only for that (no pixel comparison, no tearing check). Host `journalctl -k` over the whole
+  session: 152 kernel lines, no `NVRM: Xid`. The guest was shut down cleanly.
+- From the code, not measured: a copy over about 21 ms and its 10 ms wait end after the second tick; the first look
+  after the last cached copy now comes about one tick earlier, so the first read of the primary on a screen that has
+  become still does too; and under a finer clock the period after a cached copy is about 30 ms rather than 30 ms plus
+  the copy.
+- Not taken here: tearing, writes that reach the primary without a Present, a full-screen application, partial, fill
+  and flip presents, the cost of idle copies and the rest of the card.

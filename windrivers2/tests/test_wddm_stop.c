@@ -155,12 +155,14 @@ static void check_lock_acquire(void)
 #define KeQuerySystemTimePrecise mock_system_time
 static volatile LONG osvgpu_wddm_informational_etw_enabled;
 
+/* 100 ns units; every reading advances the clock by the step. */
+static LONGLONG source_clock_step = 1;
 static LARGE_INTEGER source_address_clock(PLARGE_INTEGER frequency)
 {
     static LONGLONG tick;
     if (frequency != NULL)
         frequency->QuadPart = 10000000;
-    return (LARGE_INTEGER){.QuadPart = ++tick};
+    return (LARGE_INTEGER){.QuadPart = tick += source_clock_step};
 }
 
 static PVOID post_map(PHYSICAL_ADDRESS address, SIZE_T bytes, ULONG protect);
@@ -326,7 +328,7 @@ static char post_thread_object;
 static unsigned post_maps, post_unmaps, post_line_frees, post_threads;
 static unsigned post_stop_sets, post_joins, post_dereferences;
 static unsigned post_timeouts_left, post_terminations;
-static LONGLONG post_last_period;
+static LONGLONG post_last_period, post_previous_period;
 static volatile ULONG *post_drawing;
 
 #define SURFACE_BYTES ((SIZE_T)1280 * 800 * 4)
@@ -1693,7 +1695,9 @@ static NTSTATUS post_wait(PVOID object, KWAIT_REASON reason, KPROCESSOR_MODE mod
     }
     CHECK(object == &adapter.post.stop && timeout &&
           (timeout->QuadPart == -OSVGPU_WDDM_POST_PERIOD_100NS ||
-           timeout->QuadPart == -OSVGPU_WDDM_POST_CACHED_PERIOD_100NS));
+           (timeout->QuadPart >= -OSVGPU_WDDM_POST_CACHED_PERIOD_100NS &&
+            timeout->QuadPart <= -OSVGPU_WDDM_POST_MIN_WAIT_100NS)));
+    post_previous_period = post_last_period;
     post_last_period = -timeout->QuadPart;
     if (post_timeouts_left) {
         --post_timeouts_left;
@@ -2580,14 +2584,30 @@ static void check_post_cached(void)
     osvgpu_wddm_post_thread(&adapter);
     post_drawing = NULL;
     CHECK(adapter.post.frames == frames + 4);
-    /* A finished Present is copied at the next tick, from its source, and the
-     * thread then waits the shorter period. */
-    frames = adapter.post.cached_frames;
-    osvgpu_wddm_post_retired(&adapter.post, &whole);
-    post_timeouts_left = 2;
-    osvgpu_wddm_post_thread(&adapter);
-    CHECK(adapter.post.cached_frames == frames + 1 &&
-          post_last_period == OSVGPU_WDDM_POST_CACHED_PERIOD_100NS);
+    /* A finished Present is copied at the next tick, from its source. The
+     * wait after that copy is what the copy left of the shorter period, never
+     * less than the shortest wait; a look that copies nothing waits the whole
+     * shorter period again. The clock advances once during a copy. */
+    static const struct { ULONG copy_us; LONGLONG wait; } paces[] = {
+        {0, 300000}, {700, 293000}, {11000, 190000}, {19999, 100010},
+        {20000, 100000}, {25000, 100000}, {31000, 100000},
+        {1000000, 100000},
+    };
+    for (i = 0; i < RTL_NUMBER_OF(paces); ++i) {
+        /* A new thread has seen no change. */
+        adapter.post.presents = adapter.post.copied_presents = 0;
+        frames = adapter.post.cached_frames;
+        osvgpu_wddm_post_retired(&adapter.post, &whole);
+        source_clock_step = paces[i].copy_us ?
+            (LONGLONG)paces[i].copy_us * 10 : 1;
+        post_timeouts_left = 2;
+        osvgpu_wddm_post_thread(&adapter);
+        source_clock_step = 1;
+        CHECK(adapter.post.cached_frames == frames + 1 &&
+              adapter.post.last_us == paces[i].copy_us &&
+              post_previous_period == paces[i].wait &&
+              post_last_period == OSVGPU_WDDM_POST_CACHED_PERIOD_100NS);
+    }
 
     osvgpu_wddm_post_stop(&adapter);
     CHECK(!surface_live && !scratch_live);

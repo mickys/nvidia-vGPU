@@ -4176,9 +4176,13 @@ static ULONGLONG osvgpu_wddm_edid_pixel_rate(
  * every eighth look, for drawing that reaches it some other way, and, once
  * such a read finds the picture unchanged, at every thirtieth. */
 #define OSVGPU_WDDM_POST_PERIOD_100NS 333333ll
-/* While the copy is cheap. With Windows' 15.6 ms clock this wait ends after
- * two ticks, the longer one after three. */
+/* While copies come from a cached surface. A wait counts from where it begins,
+ * so after such a copy the thread waits only what the copy left of this period,
+ * and never less than the second figure: with Windows' 15.6 ms clock a copy of
+ * up to about 20 ms and its wait then end on the second tick. This period ends
+ * there too, the longer one on the third. */
 #define OSVGPU_WDDM_POST_CACHED_PERIOD_100NS 300000ll
+#define OSVGPU_WDDM_POST_MIN_WAIT_100NS 100000ll
 #define OSVGPU_WDDM_POST_IDLE_TICKS 8u
 #define OSVGPU_WDDM_POST_STATIC_TICKS 30u
 
@@ -4317,13 +4321,15 @@ static VOID osvgpu_wddm_post_thread(PVOID context)
 {
     osvgpu_wddm_adapter *adapter = context;
     LARGE_INTEGER period;
+    LONGLONG pace = OSVGPU_WDDM_POST_PERIOD_100NS;
     ULONG recorded = 0, idle = 0, unrecorded_looks = 0;
     ULONG quiet = OSVGPU_WDDM_POST_IDLE_TICKS;
     LONG seen = 0;
 
-    period.QuadPart = -OSVGPU_WDDM_POST_PERIOD_100NS;
+    period.QuadPart = -pace;
     while (KeWaitForSingleObject(&adapter->post.stop, Executive, KernelMode,
                                  FALSE, &period) == STATUS_TIMEOUT) {
+        period.QuadPart = -pace;
         /* An armed flip shows its address at the next vblank: count both. */
         const LONG changes = (LONG)((ULONG)adapter->post.presents +
             (ULONG)adapter->flip_arm_count + (ULONG)adapter->flip_latch_count);
@@ -4333,12 +4339,19 @@ static VOID osvgpu_wddm_post_thread(PVOID context)
             continue;
         seen = changes;
         idle = 0;
+        const ULONG frames = adapter->post.frames;
         const BOOLEAN altered = osvgpu_wddm_post_refresh(adapter);
         quiet = changed || altered ?
             OSVGPU_WDDM_POST_IDLE_TICKS : OSVGPU_WDDM_POST_STATIC_TICKS;
-        period.QuadPart = adapter->post.copied_cached ?
-            -OSVGPU_WDDM_POST_CACHED_PERIOD_100NS :
-            -OSVGPU_WDDM_POST_PERIOD_100NS;
+        pace = adapter->post.copied_cached ?
+            OSVGPU_WDDM_POST_CACHED_PERIOD_100NS :
+            OSVGPU_WDDM_POST_PERIOD_100NS;
+        period.QuadPart = -pace;
+        if (adapter->post.copied_cached && adapter->post.frames != frames) {
+            const LONGLONG left = pace - (LONGLONG)adapter->post.last_us * 10;
+            period.QuadPart = left > OSVGPU_WDDM_POST_MIN_WAIT_100NS ?
+                -left : -OSVGPU_WDDM_POST_MIN_WAIT_100NS;
+        }
         /* Every 150 copies, or about every ten seconds. */
         if (adapter->post.frames != recorded &&
             (recorded == 0 || adapter->post.frames - recorded >= 150u ||
