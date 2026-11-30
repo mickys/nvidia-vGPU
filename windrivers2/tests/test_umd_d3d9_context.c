@@ -708,6 +708,168 @@ static int check_queries(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     return 0;
 }
 
+/* The B8G8R8A8 texel a narrow texel widens to, worked out apart from the driver. */
+static UINT widened_reference(D3DDDIFORMAT format, const BYTE *narrow)
+{
+    if (format == D3DDDIFMT_L8)
+        return 0xff000000u | narrow[0] * 0x010101u;
+    if (format == D3DDDIFMT_A8)
+        return (UINT)narrow[0] << 24;
+    const UINT packed = narrow[0] | (UINT)narrow[1] << 8;
+    if (format == D3DDDIFMT_R5G6B5)
+        return 0xff000000u | ((((packed >> 11) * 527u + 23u) >> 6) << 16) |
+            (((((packed >> 5) & 63u) * 259u + 33u) >> 6) << 8) |
+            (((packed & 31u) * 527u + 23u) >> 6);
+    if (format == D3DDDIFMT_A4R4G4B4) {
+        UINT expected = 0;
+        for (UINT n = 0; n < 4; ++n) {
+            const UINT nibble = (packed >> (4u * n)) & 15u;
+            expected |= (nibble << 4 | nibble) << (8u * n);
+        }
+        return expected;
+    }
+    if (format == D3DDDIFMT_A8L8) {
+        const UINT l = narrow[0];
+        return (UINT)narrow[1] << 24 | l << 16 | l << 8 | l;
+    }
+    const BOOL clear = format == D3DDDIFMT_A1R5G5B5 && !(narrow[1] & 0x80u);
+    return (clear ? 0 : 0xff000000u) |
+        (((((packed >> 10) & 31u) * 527u + 23u) >> 6) << 16) |
+        (((((packed >> 5) & 31u) * 527u + 23u) >> 6) << 8) |
+        (((packed & 31u) * 527u + 23u) >> 6);
+}
+
+static UINT stored_texel(UINT offset, UINT pitch, UINT x, UINT y)
+{
+    UINT stored;
+    memcpy(&stored, (const BYTE *)target_backing + offset + y * pitch + x * 4, 4);
+    return stored;
+}
+
+/* A byte pattern that differs between neighbours, rows and writes. */
+static BYTE narrow_byte(UINT x, UINT y, UINT salt)
+{
+    return (BYTE)(x * 11u + y * 37u + salt);
+}
+
+/* A lockable narrow texture: locks hand out the application's texels, and a
+ * writing unlock widens the locked area into video memory. */
+static int check_dynamic_widened(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
+                                 D3DDDIFORMAT format, UINT bytes, HANDLE system_texture,
+                                 const BYTE *system_rows, UINT system_pitch)
+{
+    enum { sentinel = 0x5a };
+    const UINT pitch = (65u * bytes + 3u) & ~3u;
+    D3DDDI_SURFACEINFO local = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE video = {.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = &local, .SurfCount = 1,
+        .Flags = {.Texture = 1, .Dynamic = 1}};
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+
+    D3DDDIARG_LOCK lock = {.hResource = video.hResource, .Flags = {.Discard = 1}};
+    const D3DDDIARG_UNLOCK unlock = {.hResource = video.hResource};
+    unsigned locks = video_locks, writes = video_write_locks;
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.Pitch == pitch && lock.pSurfData &&
+          video_locks == locks);
+    BYTE *const base = lock.pSurfData;
+    CHECK(base < (BYTE *)target_backing || base >= (BYTE *)target_backing + 9 * 512);
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65u * bytes; ++x)
+            base[y * pitch + x] = narrow_byte(x, y, 1);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK && video_locks == locks + 1 &&
+          video_write_locks == writes + 1 && video_unlocks == video_locks);
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65; ++x)
+            CHECK(stored_texel(0, 512, x, y) ==
+                  widened_reference(format, base + y * pitch + x * bytes));
+
+    /* A rectangle: the pointer is its first texel and only it reaches video. */
+    memset((void *)target_backing, sentinel, 9 * 512);
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Area = {3, 2, 8, 5},
+        .Flags = {.AreaValid = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.Pitch == pitch &&
+          lock.pSurfData == base + 2 * pitch + 3 * bytes);
+    CHECK(funcs->pfnLock(device, &lock) == E_INVALIDARG);
+    for (UINT y = 0; y < 3; ++y)
+        for (UINT x = 0; x < 5u * bytes; ++x)
+            ((BYTE *)lock.pSurfData)[y * pitch + x] = narrow_byte(x, y, 90);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65; ++x)
+            CHECK(stored_texel(0, 512, x, y) ==
+                  (x >= 3 && x < 8 && y >= 2 && y < 5 ?
+                   widened_reference(format, base + y * pitch + x * bytes) :
+                   sentinel * 0x01010101u));
+    lock.Area = (RECT){3, 2, 66, 5};
+    CHECK(funcs->pfnLock(device, &lock) == E_INVALIDARG);
+
+    /* A read-only lock writes nothing, and reads what was written before. */
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.ReadOnly = 1}};
+    locks = video_locks;
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.pSurfData == base);
+    for (UINT x = 0; x < 5u * bytes; ++x)
+        CHECK(base[2 * pitch + 3 * bytes + x] == narrow_byte(x, 0, 90));
+    CHECK(base[0] == narrow_byte(0, 0, 1));
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK && video_locks == locks);
+
+    /* UpdateTexture fills video memory and what a later lock reads. */
+    D3DDDIARG_TEXBLT1 upload = {.hDstResource = video.hResource,
+        .hSrcResource = system_texture, .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.ReadOnly = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK);
+    for (UINT y = 0; y < 9; ++y) {
+        CHECK(!memcmp(base + y * pitch, system_rows + y * system_pitch, 65u * bytes));
+        for (UINT x = 0; x < 65; ++x)
+            CHECK(stored_texel(0, 512, x, y) ==
+                  widened_reference(format, base + y * pitch + x * bytes));
+    }
+    /* No copy into a locked texture. */
+    CHECK(funcs->pfnTexBlt1(device, &upload) == E_INVALIDARG);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+
+    /* UpdateSurface of a part, to another place. */
+    D3DDDIARG_BLT part = {.hSrcResource = system_texture, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 4, 2}, .DstRect = {20, 6, 24, 8}};
+    CHECK(funcs->pfnBlt(device, &part) == S_OK);
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.ReadOnly = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK);
+    for (UINT y = 0; y < 2; ++y)
+        CHECK(!memcmp(base + (6 + y) * pitch + 20 * bytes, system_rows + y * system_pitch,
+                      4u * bytes));
+    CHECK(!memcmp(base + 5 * pitch, system_rows + 5 * system_pitch, 65u * bytes));
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+
+    /* A level of a dynamic chain, at its own place; destroyed while locked. */
+    D3DDDI_SURFACEINFO chain[2] = {{.Width = 65, .Height = 9}, {.Width = 32, .Height = 4}};
+    video = (D3DDDIARG_CREATERESOURCE){.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = chain, .SurfCount = 2,
+        .MipLevels = 2, .Flags = {.Texture = 1, .Dynamic = 1}};
+    CHECK(create_resource(funcs, device, &video) == S_OK);
+    const UINT second_pitch = (32u * bytes + 3u) & ~3u;
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .SubResourceIndex = 1};
+    const D3DDDIARG_UNLOCK second_unlock = {.hResource = video.hResource,
+        .SubResourceIndex = 1};
+    memset((void *)target_backing, sentinel, 10 * 512 + 4 * 256);
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.Pitch == second_pitch);
+    BYTE *const second = lock.pSurfData;
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 32u * bytes; ++x)
+            second[y * second_pitch + x] = narrow_byte(x, y, 200);
+    CHECK(funcs->pfnUnlock(device, &second_unlock) == S_OK);
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 32; ++x)
+            CHECK(stored_texel(9 * 512, 256, x, y) ==
+                  widened_reference(format, second + y * second_pitch + x * bytes));
+    CHECK(stored_texel(0, 512, 0, 0) == sentinel * 0x01010101u);
+    lock.SubResourceIndex = 0;
+    CHECK(funcs->pfnLock(device, &lock) == S_OK &&
+          lock.Pitch == ((65u * bytes + 3u) & ~3u));
+    CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+    return 0;
+}
+
 /* Textures of 8 and 16 bit texels: narrow in system memory, B8G8R8A8 in video
  * memory, widened by the copy. Runs on the device of check_video_surface. */
 static int check_widened_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
@@ -736,8 +898,9 @@ static int check_widened_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
         CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
         video.Flags = (D3DDDI_RESOURCEFLAGS){.RenderTarget = 1, .NotLockable = 1};
         CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
-        video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .Dynamic = 1};
-        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+        CHECK(!check_dynamic_widened(device, funcs, cases[i].format, cases[i].bytes,
+                                     cpu.hResource, &texels[0][0], sizeof(texels[0])));
+        video.hResource = &runtime_target;
         video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
         CHECK(create_resource(funcs, device, &video) == S_OK);
 
@@ -748,37 +911,7 @@ static int check_widened_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
             for (UINT x = 0; x < 65; ++x) {
                 UINT stored;
                 memcpy(&stored, (const BYTE *)target_backing + y * 512 + x * 4, 4);
-                UINT expected;
-                if (cases[i].format == D3DDDIFMT_L8) {
-                    expected = 0xff000000u | texels[y][x] * 0x010101u;
-                } else if (cases[i].format == D3DDDIFMT_A8) {
-                    expected = (UINT)texels[y][x] << 24;
-                } else {
-                    const UINT packed = texels[y][2 * x] | (UINT)texels[y][2 * x + 1] << 8;
-                    if (cases[i].format == D3DDDIFMT_R5G6B5) {
-                        expected = 0xff000000u |
-                            ((((packed >> 11) * 527u + 23u) >> 6) << 16) |
-                            (((((packed >> 5) & 63u) * 259u + 33u) >> 6) << 8) |
-                            (((packed & 31u) * 527u + 23u) >> 6);
-                    } else if (cases[i].format == D3DDDIFMT_A4R4G4B4) {
-                        expected = 0;
-                        for (UINT n = 0; n < 4; ++n) {
-                            const UINT nibble = (packed >> (4u * n)) & 15u;
-                            expected |= (nibble << 4 | nibble) << (8u * n);
-                        }
-                    } else if (cases[i].format == D3DDDIFMT_A8L8) {
-                        const UINT l = texels[y][2 * x];
-                        expected = (UINT)texels[y][2 * x + 1] << 24 | l << 16 | l << 8 | l;
-                    } else {
-                        const BOOL clear = cases[i].format == D3DDDIFMT_A1R5G5B5 &&
-                            !(texels[y][2 * x + 1] & 0x80u);
-                        expected = (clear ? 0 : 0xff000000u) |
-                            (((((packed >> 10) & 31u) * 527u + 23u) >> 6) << 16) |
-                            (((((packed >> 5) & 31u) * 527u + 23u) >> 6) << 8) |
-                            (((packed & 31u) * 527u + 23u) >> 6);
-                    }
-                }
-                CHECK(stored == expected);
+                CHECK(stored == widened_reference(cases[i].format, &texels[y][x * cases[i].bytes]));
             }
 
         /* No copy back into narrow texels, and no stretch across the two sizes. */
@@ -870,6 +1003,8 @@ static int check_block_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
         D3DDDIARG_CREATERESOURCE video = {.hResource = &runtime_target,
             .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = format, .pSurfList = &local,
             .SurfCount = 1, .Flags = {.Texture = 1, .Dynamic = 1}};
+        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+        video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1}; /* Lockable, not dynamic. */
         CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
         video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
         CHECK(create_resource(funcs, device, &video) == S_OK);

@@ -165,9 +165,40 @@ checked.
 Not run: other sources (a texture level), a whole-surface equal-size rectangle, a source
 rectangle at the surface's edge, and a build without the trace.
 
+## Dynamic textures of the narrow formats (card #138, one piece)
+
+`D3DUSAGE_DYNAMIC` textures in L8, A8, R5G6B5, A1R5G5B5, X1R5G5B5, A4R4G4B4 and
+A8L8, with or without mips, behind the same switch. Creation used to be refused.
+Video memory still holds B8G8R8A8, so a lock cannot hand it out. The driver keeps
+a shadow of each lockable level in the application's own format:
+
+- `Lock` returns a pointer into the shadow, with the shadow's row pitch (rows
+  padded to 4 bytes), and takes no runtime lock, so it does not wait.
+- `Unlock` of a writing lock widens the locked rectangle, or the whole level,
+  into video memory under the runtime's lock. That lock waits for submitted
+  work, so **the wait moves from `Lock` to `Unlock`**; a `D3DLOCK_DISCARD` does
+  not avoid it. A read-only lock writes nothing.
+- `UpdateTexture` and `UpdateSurface` into such a texture write the shadow too,
+  so a later lock reads what was copied.
+
+The shadow costs process memory: the texture's size in its own format. DXT
+textures stay as they were (not lockable in video memory). A narrow video texture
+that is lockable without being dynamic gets a shadow too (before, its lock would
+have handed out the widened texels), and a DXT texture now has to be
+`NotLockable`. Neither combination is one `d3d9.dll` was seen to send.
+
+Offline only (`test_umd_d3d9_context`, each of the seven formats): whole and
+partial writes with every texel of the 65x9 video surface compared, the pointer
+and pitch of a rectangle, no video lock for a read-only lock, the shadow after
+`UpdateTexture` and a part `UpdateSurface`, the second level of a two-level
+chain, and destruction while locked. The test fails when copies leave the shadow
+alone, when an unlock widens the whole level, and when a read-only unlock writes.
+**Not run natively**: whether `d3d9.dll` creates and locks these textures this
+way, and whether a draw samples them correctly after a lock, needs a guest.
+
 ## Not done
 
-Cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
+Dynamic or lockable DXT textures, cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
 render targets with other formats or with mips, format-converting
 `StretchRect` between other formats, renaming on a discard lock, no-wait locks,
 automatic mips and resolve. A draw samples level 0 only
@@ -185,8 +216,8 @@ texture's upload) widens the texels:
 - A8 reads as (0, 0, 0, A);
 - R5G6B5 reads with alpha one, each channel rounded to the nearest 1/255.
 
-Refused for these formats: a dynamic texture (the application would lock narrow
-texels), a render target, a video offscreen plain surface, a copy from video
+Refused for these formats (dynamic textures of the narrow ones were added by
+card #138, below): a render target, a video offscreen plain surface, a copy from video
 back to system memory, and a stretch between the two texel sizes. A copy between
 two video textures of one of these formats is refused too.
 
