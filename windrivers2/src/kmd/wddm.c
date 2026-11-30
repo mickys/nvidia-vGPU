@@ -8788,7 +8788,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         !((desc->flags == 0 && osvgpu_color_texel_bytes(desc->format) &&
            (!owns_backing_pages || (!osvgpu_color_is_offscreen_float(desc->format) &&
                                    !osvgpu_bgrx8_format(desc->format) &&
-                                   desc->format != OSVGPU_ESCAPE_FORMAT_A8_UNORM))) ||
+                                   !osvgpu_sample_only_byte_format(desc->format)))) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
            (osvgpu_color_texel_bytes(desc->format) ||
             (OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED && osvgpu_rgba8_is_srgb(desc->format) &&
@@ -9705,7 +9705,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         command.size != sizeof(command) ||
         (!depth && command.operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET) ||
         (osvgpu_bgrx8_format(command.format) && (!bgrx || command.reserved)) ||
-        command.format == OSVGPU_ESCAPE_FORMAT_A8_UNORM ||
+        osvgpu_sample_only_byte_format(command.format) ||
         command.allocation_index != 0 || (depth && command.reserved) ||
         command.width == 0 || command.height == 0 ||
         command.width > 0xffffu || command.height > 0xffffu ||

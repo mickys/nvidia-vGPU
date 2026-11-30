@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* A8, which Direct2D uses for masks: one level, to sample or to stage. */
-static void test_umd_a8(void)
+/* A8, which Direct2D uses for masks, and R8, which Skia uses for its atlas
+ * (card #141): one level, to sample or to stage. */
+static void test_umd_one_byte(DXGI_FORMAT format)
 {
     osvgpu_umd_device d={0};d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
     D3D10DDI_HDEVICE dh={&d};
@@ -8,7 +9,7 @@ static void test_umd_a8(void)
     D3D10DDIARG_CREATERESOURCE desc={
         .pMipInfoList=mip,.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D,
         .Usage=D3D10_DDI_USAGE_DEFAULT,.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,
-        .Format=DXGI_FORMAT_A8_UNORM,.SampleDesc.Count=1,.MipLevels=1,.ArraySize=1,
+        .Format=format,.SampleDesc.Count=1,.MipLevels=1,.ArraySize=1,
     };
     const SIZE_T admitted=sizeof(osvgpu_umd_resource);
     assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
@@ -28,11 +29,15 @@ static void test_umd_a8(void)
     desc.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED;
     assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
     desc.MiscFlags=0;
+    const D3D10DDI_MIPINFO atlas={2048,2048,1,2048,2048,1};
+    desc.pMipInfoList=&atlas;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
+    desc.pMipInfoList=mip;
     desc.Usage=D3D10_DDI_USAGE_STAGING;desc.BindFlags=0;
     desc.MapFlags=D3D10_DDI_CPU_ACCESS_READ;
     assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
     UINT support=0;
-    osvgpu_check_format_support(dh,DXGI_FORMAT_A8_UNORM,&support);
+    osvgpu_check_format_support(dh,format,&support);
     assert(support==D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
 }
 

@@ -2814,15 +2814,16 @@ static SIZE_T osvgpu_resource_admission(
 #endif
         return OSVGPU_REFUSED_SIZE;
     }
-    /* A8 is a single-level texture to sample or to stage: no render target. */
-    if (args->Format == DXGI_FORMAT_A8_UNORM &&
+    /* A8 and R8 are single-level textures to sample or to stage: no render
+     * target. */
+    if (osvgpu_sample_only_byte_format(args->Format) &&
         (args->MipLevels != 1 || args->ArraySize != 1 || args->MiscFlags || args->pPrimaryDesc ||
          (args->Usage != D3D10_DDI_USAGE_STAGING &&
           args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE) ||
          (args->Usage != D3D10_DDI_USAGE_STAGING && args->MapFlags))) {
 #if OSVGPU_DDI_TRACE
-        osvgpu_trace_ddi("ResourceCalc rejected A8 use\r\n",
-                         sizeof("ResourceCalc rejected A8 use\r\n") - 1);
+        osvgpu_trace_ddi("ResourceCalc rejected one-byte use\r\n",
+                         sizeof("ResourceCalc rejected one-byte use\r\n") - 1);
 #endif
         return (SIZE_T)-1;
     }
@@ -4212,7 +4213,9 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
         bottom = osvgpu_bc3_blocks(bottom);
     }
     copy_bytes = (right - left) * view.bpp;
-    source_pitch = view.bpp == 1 ? copy_bytes : row_pitch;
+    /* Only a buffer ignores the pitch. A8 and R8 textures are one byte per
+     * texel too, and their rows are row_pitch apart. */
+    source_pitch = resource->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ? copy_bytes : row_pitch;
     if (source_pitch < copy_bytes) goto failed;
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status)) goto failed;
@@ -4603,7 +4606,7 @@ static void APIENTRY osvgpu_check_format_support(
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
-    if (format == DXGI_FORMAT_A8_UNORM)
+    if (osvgpu_sample_only_byte_format(format))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
     if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
         osvgpu_bc1_srgb_sample_capable(device))

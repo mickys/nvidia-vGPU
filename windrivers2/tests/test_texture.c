@@ -59,6 +59,22 @@ static void a8_texture(void)
  bad=a;bad.bytes=256*15;rejected(bad);
  bad=a;bad.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS;rejected(bad);
 }
+/* Card #141: R8 is sampled as (R, 0, 0, 1) from one byte per texel, at the size
+ * of Skia's atlas too, and is no render target. */
+static void r8_texture(void)
+{
+ const struct osvgpu_draw_allocation a={.gpu_va=0x100000,.bytes=2048u*2048u,.width=2048,
+  .height=2048,.pitch=2048,.format=OSVGPU_ESCAPE_FORMAT_R8_UNORM};
+ uint32_t h[8];
+ assert(osvgpu_color_texel_bytes(61)==1 && !osvgpu_color_target_format(61));
+ assert(!osvgpu_texture_header(&a,h));
+ assert((h[0]&127)==0x1d && ((h[0]>>7)&7)==2 && ((h[0]>>16)&7)==2);
+ /* X reads the stored component, Y and Z zero, W float one. */
+ assert(((h[0]>>19)&7)==2 && ((h[0]>>22)&7)==0 && ((h[0]>>25)&7)==0 && ((h[0]>>28)&7)==7);
+ assert(h[1]==0x100000 && h[3]==2048>>5 && (h[4]&0xffff)==2047 && (h[5]&0xffff)==2047);
+ struct osvgpu_draw_allocation bad=a;bad.pitch=2048+8;rejected(bad);
+ bad=a;bad.bytes=2048u*2047u;rejected(bad);
+}
 /* R16_SINT: DWM views a 512 KiB shader-resource buffer as 262144 signed
  * 16-bit elements; refusing it removed DWM's device. */
 static void buffer_views_r16_sint(void)
@@ -328,7 +344,7 @@ int main(void)
  mip_views();
  srgb_views();
  rgb10a2_views();
- a8_texture();buffer_views();buffer_views_r16_sint();buffer_views_rg16_uint();buffer_views_format_table();
+ a8_texture();r8_texture();buffer_views();buffer_views_r16_sint();buffer_views_rg16_uint();buffer_views_format_table();
  buffer_view_transport();
  struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,
  .width=64,.height=32,.pitch=256,.format=28},bad;

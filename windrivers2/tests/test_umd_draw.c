@@ -1078,6 +1078,65 @@ static void test_flippable_optional_primary(osvgpu_umd_device *device,D3D10DDI_H
     expect_section_backed_present=FALSE;device->flip_primaries=FALSE;
     *args=saved;primary->Flags=0;primary->DriverFlags=0;
 }
+/* A8 and R8 are pitch-linear textures at one byte per texel (card #141): the
+ * creation upload, UpdateSubresource and a staging copy must each follow the
+ * caller's row pitch, which is not the width of the rows. */
+static void test_one_byte_bytes(DXGI_FORMAT format)
+{
+    osvgpu_umd_device device={0};device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE h={&device};D3DDDI_DEVICECALLBACKS callbacks={0};
+    callbacks.pfnAllocateCb=allocate_present_test;device.callbacks=&callbacks;
+    D3D10DDI_MIPINFO mip={0};mip.TexelWidth=mip.PhysicalWidth=16;
+    mip.TexelHeight=mip.PhysicalHeight=4;mip.TexelDepth=mip.PhysicalDepth=1;
+    BYTE source[4*40];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i+1);
+    const D3D10_DDIARG_SUBRESOURCE_UP initial={source,40,sizeof(source)};
+    D3D10DDIARG_CREATERESOURCE args={0};args.pMipInfoList=&mip;
+    args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;args.Format=format;
+    args.SampleDesc.Count=1;args.MipLevels=args.ArraySize=1;args.pInitialDataUP=&initial;
+    osvgpu_umd_resource created={0};D3D10DDI_HRESOURCE created_handle={&created};
+    D3D10DDI_HRTRESOURCE runtime={0};
+    osvgpu_create_resource(h,&args,created_handle,runtime);
+    assert(created.allocated && created.pixels && created.desc.pitch>=16);
+    for(unsigned y=0;y<4;y++)for(unsigned x=0;x<16;x++)
+        assert(((const BYTE *)created.pixels)[y*created.desc.pitch+x]==source[y*40+x]);
+    assert(VirtualFree(created.pixels,0,MEM_RELEASE));
+
+    update_locks=update_unlocks=0;
+    callbacks.pfnLockCb=update_lock;callbacks.pfnUnlockCb=update_unlock;
+    osvgpu_umd_resource r={0};D3D10DDI_HRESOURCE rh={&r};
+    r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;r.device=&device;r.allocated=TRUE;r.allocation=777;
+    r.usage=D3D10_DDI_USAGE_DEFAULT;r.desc.width=4;r.desc.height=3;r.desc.pitch=32;
+    r.desc.allocation_bytes=96;r.desc.format=format;
+    memset(update_memory,0xa5,sizeof(update_memory));
+    osvgpu_update_buffer(h,rh,0,NULL,source,20,0);
+    assert(device.last_error==S_OK && update_locks==1 && update_unlocks==1);
+    for(unsigned i=0;i<sizeof(update_memory);i++)
+        assert(update_memory[i]==(i<96 && i%32<4?source[(i/32)*20+i%32]:0xa5));
+    memset(update_memory,0xa5,sizeof(update_memory));
+    D3D10_DDI_BOX box={1,1,0,3,3,1};
+    osvgpu_update_buffer(h,rh,0,&box,source,12,0);
+    assert(device.last_error==S_OK && update_locks==2 && update_unlocks==2);
+    for(unsigned i=0;i<sizeof(update_memory);i++){
+        const unsigned row=i/32,col=i%32;
+        assert(update_memory[i]==(row>=1 && row<3 && col>=1 && col<3?source[(row-1)*12+col-1]:0xa5));
+    }
+    BYTE before[128];memcpy(before,update_memory,sizeof(before));
+    osvgpu_update_buffer(h,rh,0,&box,source,1,0);
+    assert(FAILED(device.last_error) && update_locks==2 && !memcmp(before,update_memory,sizeof(before)));
+
+    /* The default-to-staging copy between two different pitches. */
+    osvgpu_umd_resource staging=r;staging.usage=D3D10_DDI_USAGE_STAGING;
+    staging.desc.pitch=16;staging.desc.allocation_bytes=48;
+    struct osvgpu_copy_view from,to;
+    assert(osvgpu_copy_view_make(&r,0,&from) && osvgpu_copy_view_make(&staging,0,&to));
+    assert(from.bpp==1 && to.bpp==1);
+    BYTE gpu[96],cpu[48];for(unsigned i=0;i<sizeof(gpu);i++)gpu[i]=(BYTE)(200-i);
+    memset(cpu,0xa5,sizeof(cpu));
+    assert(osvgpu_copy_rectangle(&from,&to,gpu,cpu,0,0,0,0,4,3)==S_OK);
+    for(unsigned i=0;i<sizeof(cpu);i++)
+        assert(cpu[i]==(i%16<4?gpu[(i/16)*32+i%16]:0xa5));
+}
 static void test_present_resource(void)
 {
     osvgpu_umd_device device={0};device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
@@ -5077,10 +5136,13 @@ int main(int argc, char **argv)
     test_mip_copies();
     test_present_copy_order();
     test_umd_blend();
-    test_umd_a8();
+    test_umd_one_byte(DXGI_FORMAT_A8_UNORM);
+    test_umd_one_byte(DXGI_FORMAT_R8_UNORM);
     test_umd_seen_resources();
     test_umd_hazards();
     test_texture_updates();
+    test_one_byte_bytes(DXGI_FORMAT_A8_UNORM);
+    test_one_byte_bytes(DXGI_FORMAT_R8_UNORM);
     test_rotate_present_resources();
     test_rotate_bound_rtv(DXGI_FORMAT_B8G8R8A8_UNORM);
     test_rotate_bound_rtv(DXGI_FORMAT_R16G16B16A16_FLOAT);

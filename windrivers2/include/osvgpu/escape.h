@@ -82,11 +82,19 @@ static inline int osvgpu_color_is_offscreen_float(uint32_t format)
         format == OSVGPU_DXGI_FORMAT_RG32_FLOAT;
 }
 
+/* One byte a texel, in a texture that is only sampled or staged: A8, and R8
+ * (card #141). */
+static inline int osvgpu_sample_only_byte_format(uint32_t format)
+{
+    return format == OSVGPU_ESCAPE_FORMAT_A8_UNORM ||
+        format == OSVGPU_ESCAPE_FORMAT_R8_UNORM;
+}
+
 /* Native offscreen storage formats. The escape and present paths remain RGBA8. */
 static inline uint32_t osvgpu_color_texel_bytes(uint32_t format)
 {
     if (osvgpu_color_is_offscreen_float(format)) return 8u;
-    if (format == OSVGPU_ESCAPE_FORMAT_A8_UNORM) return 1u;
+    if (osvgpu_sample_only_byte_format(format)) return 1u;
     return (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
         format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
         osvgpu_bgrx8_format(format)) ? 4u : 0u;
