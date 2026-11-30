@@ -1,0 +1,132 @@
+# sRGB linear filtering precision: first piece — the measured quantization (card #191, reworked 2026-11-30)
+
+Rest of #154 (note `d3d11-srgb-border-filtering-20261130.md`). #154 showed the
+vGPU loses a dark texel's share next to a bright one and left open at what
+precision the GPU filters sRGB, whether a texture-header or sampler field
+changes it, what NVIDIA's own driver returns, and whether Direct3D allows it.
+This note is the first piece: the measured precision. The rest — the vendor
+comparison or a coordinator decision on it, the unread spec parts, a
+sampler-field test and a real point-filter pass — is filed as card #225.
+
+Every number below is recomputed from the run's 17,408 readings
+(`evidence/native/guest-run.txt`; one reading = one case, code and weight).
+
+## Run
+
+Slot c03, base b0004, signed trial 2026.11.30.6314 (`main` at `d86e7567`,
+default switches), one run as the signed-in user. The test
+`tests/test_d3d11_srgb_precision.cpp` (`make d3d11-srgb-precision-test`) draws
+a 512x1 texture of 256 pairs — texel 2i is an anchor code, texel 2i+1 is code i
+(red, alpha 255) — into an R16G16B16A16_FLOAT target (the vGPU again refused
+R32G32B32A32_FLOAT with `0x8007000e`), on the vGPU and on WARP in one process,
+with one `D3D11_FILTER_MIN_MAG_MIP_LINEAR` sampler. Four rows: sRGB anchor 255,
+sRGB anchor 128, and the same two on a UNORM texture as the control. Column
+i*17+k samples between the pair's centres at nominal weight k/16 on code i (k=0..16);
+all coordinates are exact binary fractions, so the nominal weights are exact.
+k=0 and k=16 are linear-filter samples at the texel centres;
+**no point filter was run.**
+
+## Measured
+
+- **sRGB blend error, UNORM control.** The sRGB rows differ from exact math by
+  up to **1.82 levels** (anchor 255) and **1.24 levels** (anchor 128); WARP
+  stays at 0.124. On UNORM the vGPU is within one fp16 step of WARP at every
+  reading: 91 of 8,704 readings differ by exactly one fp16 step (44 below, 47
+  above, at most 0.1245 levels), and of the 328 UNORM readings whose exact
+  answer fp16 stores exactly, the vGPU misses 30 and WARP misses none (for
+  example code 0, k=1: exact and WARP 0.9375, the vGPU 0.93701172). So the
+  blend and weights are *not* shown to be exact; what is shown is that on
+  UNORM the vGPU stays within one fp16 step of WARP, far smaller than the
+  sRGB error.
+- **The fitted decode values lie on a 2^(e-7) grid of the brighter exact
+  texel.** Fitting `value = (1-w)*Da + w*Db` per pair over k=1..15 gives
+  endpoints that, without an exception in either anchor row, are within 0.048
+  of a grid step of integer multiples of `2^(e-7)`, where `e` is the exponent
+  of the pair's brighter *exact* decoded texel (anchor 255: the offset is
+  0.000). The least-squares fit is not exact everywhere: the per-reading
+  residual, measured in fp16 steps of the reading's value, reaches **1.400
+  fp16 steps** (anchor 128, code 7) and 7 of 256 pairs exceed one step; with
+  anchor 255 it is 0.000. With the endpoints snapped to the grid, the worst
+  per-reading residual is **0.500 fp16 steps** (anchor 128) and 0.000
+  (anchor 255). Next to white (e=0) every fitted
+  share is a multiple of 1/128. In the anchor-128 rows the anchor filters as
+  **221/1024** next to codes 0-135, **55/256** next to codes 136-247 and
+  **27/128** next to codes 248-255 (with code 255 the brighter exact texel is
+  1.0, e=0, grid 1/128). The quantization is not a plain floor or round of the
+  exact decode: code 110 quantizes up (19.96/128 → 20), codes 60 and 61 down
+  (5.78/128 → 5, 5.97/128 → 5). Per-code fitted decode error next to white runs
+  from -0.0076 linear (code 61) to +0.0031 (code 252): 228 codes negative, 26
+  positive; next to code 128 it runs from -0.0037 (code 251) to +0.0031, with
+  156 negative and 98 positive.
+- **A dark texel's share is lost from about one grid step down.** Next to
+  white, codes 0-21 (exact decode below 0.0075 ≈ the 1/128 grid step)
+  contribute nothing: the blend returns exactly `(1-w)`, which is #154's
+  example pixel (red 20 at weight 9/16 returns exactly 7/16). Code 22 (decode
+  0.008023) is the first with a share, at 1/128. Next to code 128 (grid step
+  2^(e-7) = 1/1024), codes 0-3 contribute nothing; codes 4 and 5 — whose exact
+  decodes 0.00121 and 0.00152 are below 0.0017 — **do** contribute, at 1/1024.
+- **Blended error in sRGB codes.** Worst over both anchors and all weights:
+  **3.85 sRGB codes**, at code 21, weight 15/16, anchor 255 (also the worst
+  within codes 0-21). With anchor 128 the worst is 1.19 codes.
+- **Linear texel-centre samples (k=0, k=16), sRGB anchor-255 row.** These stay
+  within **0.430 sRGB codes** of exact — but they are not fp16-exact: 202 of
+  256 codes are more
+  than one fp16 step from exact (WARP: 0), the worst code 251 at 0.96093750
+  against exact 0.96468625 (7.7 fp16 steps, 0.956 levels), and every code
+  1-255 lies on the `2^(e-7)` grid of its own exponent even at the texel
+  centre. So the quantization is not confined to blended samples either.
+  #154 reported its own point-filter result separately; this test ran no
+  point filter.
+
+## Texture header and sampler fields
+
+What was compared (source only; **no setting was tested on the guest**):
+
+- Texture header: this driver writes the sRGB field as one boolean, bit 150
+  (`SRGB_CONVERSION`, `include/osvgpu/texture.h` word 4 bit 22). Mesa NIL's
+  `descriptor.rs` writes the same boolean
+  (`TEXHEADV2_S_R_G_B_CONVERSION = is_srgb()`, and
+  `TEXHEAD_BL_S_R_G_B_CONVERSION` likewise). The bit matches.
+- Sampler: the ordinary sampler path sets bit 13, `SRGB_CONVERSION`
+  (`texture.h:484-486`); NVK sets the same bit (`nvk_sampler.c:166`). NVK also
+  sets other sampler fields — `FONT_FILTER_WIDTH`/`FONT_FILTER_HEIGHT`
+  (`SIZE_2`) and `TRILIN_OPT` (`nvk_sampler.c:167-168, 244`) — which were not
+  compared against `texture.h`.
+
+Whether any texture-header or sampler field changes the measured quantization
+is untested: no field was varied on the guest.
+
+## NVIDIA's own driver
+
+**Not run.** No Windows installation with NVIDIA's proprietary driver exists
+in this setup (the GPU is passed through to the guests; the host runs Linux).
+Nothing here is evidence about the vendor driver's results; see #225.
+
+## Direct3D
+
+Only #154's quotes were read; **19.1 and the other parts question 4 of the
+card names are still unread** (filed under #225). From the quoted parts of the
+Direct3D 11.3 functional specification:
+
+- 3.2.3.7 (sRGB conversion within 0.5 ULP on the sRGB side): next to white,
+  the blended readings of code 21 are low by 0.120 levels at k=1, 0.956 at
+  k=8 and at most 1.793 at k=15 (1.912 levels is the texel's own decoded
+  value, and its fitted share is zero), against a 0.134-level sRGB step at
+  that code; at code 61 the decode error of 0.0076 linear is about five sRGB
+  steps. Whether this clause's 0.5-ULP allowance applies to blended results
+  is not established from the quoted text.
+- 7.18.16.2 ("Texture filtering operations performed on fixed point formats
+  must be done with at least as much precision as the format"): the measured
+  decode precision is a 7-bit-mantissa shared-exponent grid on an 8-bit
+  format.
+
+Position recorded: the difference is **not shown to be within tolerance**.
+
+## Run health
+
+Code 0 before and after, 0 minidumps, no `MEMORY.DMP`, no bugcheck 1001, no
+display 4101, no application fault. Host kernel journal for the run window
+(19:31:15-19:34:25 host clock, 40 kernel lines) had no `NVRM: Xid`; the same
+search over 16:25:00-16:26:00 finds the day's Xid 31 (one line, 3016 kernel
+lines in that window). c03 was reset to base b0004 (reset 30) and is shut off
+(the reset output was not saved; `session.log` ends at "shut off").
