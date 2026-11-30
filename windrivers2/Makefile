@@ -760,7 +760,8 @@ $(BUILD)/osvgpu-nvenc-test.exe: include/osvgpu/video_layout.h src/um/osvgpu_nven
 	  $(addprefix "$(OSVGPU_NVENC_REFERENCE)/src/",$(OSVGPU_NVENC_REFERENCE_SOURCES)) \
 	  -static -lm -lmfplat -lmfuuid -lole32 -luuid
 
-# One API per invocation on the OSVGPU adapter: d3d9, d3d9-colorfill, d3d10, d3d11, d3d12, opengl.
+# One API per invocation on the OSVGPU adapter: d3d9, d3d9-readback, d3d9-colorfill, d3d10, d3d11,
+# d3d12, opengl.
 $(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp src/um/osvgpu_d3d9_colorfill_pixels.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
@@ -880,6 +881,7 @@ $(BUILD)/test_umd_adapter_record.exe: tests/test_umd_adapter_record.c include/os
 
 $(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu/umd_protocol.h $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DOSVGPU_INTERNAL_D3D9_HAL=$(strip $(OSVGPU_INTERNAL_D3D9_HAL)) \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \

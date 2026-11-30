@@ -55,7 +55,8 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .PixelShaderVersion = D3DPS_VERSION(0, 0),
     };
     const UINT operations[2] = {
-        FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION,
+        FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION |
+            FORMATOP_OFFSCREENPLAIN,
         FORMATOP_OFFSCREEN_RENDERTARGET,
     };
 #else
@@ -176,7 +177,11 @@ int main(void)
 
     CHECK(open(&args) == S_OK && queries == 4);
     CHECK(args.hAdapter && args.hAdapter != runtime_handle);
+#if OSVGPU_INTERNAL_D3D9_HAL
+    CHECK(args.DriverVersion == D3D_UMD_INTERFACE_VERSION_WDDM2_0);
+#else
     CHECK(args.DriverVersion == D3D_UMD_INTERFACE_VERSION);
+#endif
     CHECK(funcs.pfnGetCaps && funcs.pfnCreateDevice && funcs.pfnCloseAdapter);
 
     CHECK(check_caps(args.hAdapter, funcs.pfnGetCaps) == 0);

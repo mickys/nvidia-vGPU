@@ -16,8 +16,10 @@
  * runtime reports no HAL without one (notes/d3d9-hal-caps.md). */
 static const FORMATOP osvgpu_d3d9_formats[] = {
 #if OSVGPU_INTERNAL_D3D9_HAL
+    /* OFFSCREENPLAIN lets the application create the system-memory surface it
+     * reads the back buffer into. */
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
-        FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION},
+        FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION | FORMATOP_OFFSCREENPLAIN},
 #else
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif
@@ -143,7 +145,13 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *args)
         return E_OUTOFMEMORY;
     *adapter = info;
     args->hAdapter = adapter;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* WDDM 2.0: from 2.1 the runtime requires pfnAcquireResource and
+     * pfnReleaseResource of a device, which this one does not have. */
+    args->DriverVersion = D3D_UMD_INTERFACE_VERSION_WDDM2_0;
+#else
     args->DriverVersion = D3D_UMD_INTERFACE_VERSION;
+#endif
     *args->pAdapterFuncs = funcs;
     return S_OK;
 }

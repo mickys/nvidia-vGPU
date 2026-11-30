@@ -39,13 +39,57 @@ Not needed (varied natively): answers to `GETD3DQUERYCOUNT` and `GETGAMMARAMPCAP
 
 `GetDeviceCaps(HAL)` returns `S_OK`. These caps claim no hardware transform and
 lighting, so the runtime itself refuses `CreateDevice` with hardware or mixed
-vertex processing (`D3DERR_INVALIDCALL`), including `osvgpu-api-probe d3d9`.
-With software vertex processing the UMD's `pfnCreateDevice` runs and returns
-`S_OK`; the runtime then returns `D3DERR_NOTAVAILABLE`, logging that the device
-table has no `pfnCreateResource2`/`pfnCreateResource` and no WDDM 2.1
-`pfnAcquireResource`/`pfnReleaseResource`. That is card #18's work.
+vertex processing (`D3DERR_INVALIDCALL`). `osvgpu-api-probe` therefore asks for
+software vertex processing when the caps claim no hardware T&L.
 
-The default (0) leaves the caps and formats as in release 357.
+With software vertex processing `CreateDevice(HAL)` succeeds, and
+`osvgpu-api-probe d3d9-readback` clears the back buffer to three colours and
+reads every pixel back exactly (card #18). What that took:
+
+- The adapter reports the WDDM 2.0 interface. From 2.1 the runtime requires
+  `pfnAcquireResource` and `pfnReleaseResource`.
+- A WDDM 2.0 device makes its own allocations resident (paging queue and
+  `MakeResidentCb`, then a CPU wait on the paging fence). Without it
+  `D3DKMTRender` returned `0xc0000001` for the clear.
+- `pfnCreateResource` must be null beside `pfnCreateResource2`. The WDDM 1.3
+  slots `pfnFlush1`, `pfnPresent1`, `pfnBufBlt1`, `pfnTexBlt1` and
+  `pfnVolBlt1` need their older twins null.
+- The runtime flushes through `pfnFlush1` only with the whole WDDM 1.3 group
+  filled. With any one of `pfnCheckCounterInfo`, `pfnCheckCounter`,
+  `pfnUpdateSubresourceUP`, `pfnSetMarker` or `pfnSetMarkerMode` null,
+  `CreateDevice` jumps to address 0 from `d3d9!Flush`, with no message. Found by
+  filling every empty slot with a traced stub (none of these five was called)
+  and then emptying one at a time. `pfnCheckPresentDurationSupport`,
+  `pfnAcquireResource` and `pfnReleaseResource` may stay null.
+- While creating the device the runtime also calls `pfnSetRenderState`,
+  `pfnUpdateWInfo`, `pfnSetViewport`, `pfnSetScissorRect` and
+  `pfnSetDepthStencil`.
+- It asks for the swap chain's back buffer in `D3DDDIPOOL_LOCALVIDMEM` with
+  `DiscardRenderTarget`, and for its own system-memory vertex and index buffers
+  with `Dynamic`, `WriteOnly` and `MightDrawFromLocked`.
+- It clears the back buffer without calling `pfnSetRenderTarget`, so the first
+  render target created is bound by default.
+- `CreateOffscreenPlainSurface` for the readback needs
+  `FORMATOP_OFFSCREENPLAIN`; without it the runtime returns
+  `D3DERR_INVALIDCALL` before the driver.
+
+### What does not work
+
+- **`Present` crashes inside `d3d9.dll`.** `CSwapChain::PresentMain` locks a
+  surface of the swap chain that has the desktop's size (800x600) and for which
+  the driver saw no create call; `DdLockLH` reads through a null DirectDraw
+  surface pointer. The UMD is not called. `pfnPresent1` only refuses.
+  Presentation is card #22.
+- **No draws.** The draw, stream, shader and fixed-function state slots are
+  null, so an application that draws on this HAL calls a null pointer. The caps
+  bits `D3DDEVCAPS_HWRASTERIZATION`, `D3DPTEXTURECAPS_PERSPECTIVE`, `FVFCaps`
+  and `FORMATOP_3DACCELERATION` are there only because the runtime requires them
+  of a HAL. Keep the switch off until drawing and texturing back them.
+- `Clear` takes the whole target only, and refuses a narrower scissor rectangle
+  while the scissor test is on. Depth buffers are refused.
+
+The default (0) leaves the caps, the formats and the device table as in release
+357.
 
 ## Looking at the runtime again
 

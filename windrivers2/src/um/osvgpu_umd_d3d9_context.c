@@ -8,6 +8,13 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
 
+#ifndef OSVGPU_INTERNAL_D3D9_HAL
+#define OSVGPU_INTERNAL_D3D9_HAL 0
+#endif
+/* Reporting a WDDM 2.0 interface makes residency the driver's job. */
+#define OSVGPU_D3D9_RESIDENCY (OSVGPU_INTERNAL_D3D9_HAL && \
+    D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0)
+
 typedef struct osvgpu_d3d9_resource {
     struct osvgpu_d3d9_resource *next;
     BYTE *pixels;
@@ -39,6 +46,17 @@ typedef struct osvgpu_d3d9_device {
     PFND3DDDI_DESTROYCONTEXTCB destroy_context;
     osvgpu_d3d9_resource *resources;
     osvgpu_d3d9_resource *render_target;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    BOOL scissor_test;
+    RECT scissor;
+#endif
+#if OSVGPU_D3D9_RESIDENCY
+    D3DKMT_HANDLE paging_queue, paging_sync_object;
+    PFND3DDDI_CREATEPAGINGQUEUECB create_paging_queue;
+    PFND3DDDI_DESTROYPAGINGQUEUECB destroy_paging_queue;
+    PFND3DDDI_MAKERESIDENTCB make_resident;
+    PFND3DDDI_WAITFORSYNCHRONIZATIONOBJECTFROMCPUCB wait_cpu;
+#endif
 } osvgpu_d3d9_device;
 
 static osvgpu_d3d9_resource **resource_slot(osvgpu_d3d9_device *device, HANDLE handle)
@@ -91,6 +109,50 @@ static HRESULT release_backing(osvgpu_d3d9_device *device, osvgpu_d3d9_resource 
     return status;
 }
 
+#if OSVGPU_D3D9_RESIDENCY
+/* Resident until the allocation is destroyed. */
+static HRESULT make_allocation_resident(osvgpu_d3d9_device *device, D3DKMT_HANDLE allocation)
+{
+    D3DDDI_MAKERESIDENT resident = {
+        .hPagingQueue = device->paging_queue, .NumAllocations = 1,
+        .AllocationList = &allocation,
+    };
+    HRESULT status = device->make_resident(device->runtime_device, &resident);
+    if (FAILED(status) && status != E_PENDING)
+        return status;
+    if (resident.NumAllocations != 1)
+        return E_OUTOFMEMORY;
+    if (!resident.PagingFenceValue)
+        return status == E_PENDING ? E_FAIL : S_OK;
+    D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
+        .ObjectCount = 1, .ObjectHandleArray = &device->paging_sync_object,
+        .FenceValueArray = &resident.PagingFenceValue,
+    };
+    return device->wait_cpu(device->runtime_device, &wait);
+}
+
+static HRESULT create_paging_queue(osvgpu_d3d9_device *device,
+                                   const D3DDDI_DEVICECALLBACKS *callbacks)
+{
+    device->create_paging_queue = callbacks->pfnCreatePagingQueueCb;
+    device->destroy_paging_queue = callbacks->pfnDestroyPagingQueueCb;
+    device->make_resident = callbacks->pfnMakeResidentCb;
+    device->wait_cpu = callbacks->pfnWaitForSynchronizationObjectFromCpuCb;
+    if (!device->create_paging_queue || !device->destroy_paging_queue ||
+        !device->make_resident || !device->wait_cpu)
+        return E_INVALIDARG;
+    D3DDDICB_CREATEPAGINGQUEUE create = {.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL};
+    HRESULT status = device->create_paging_queue(device->runtime_device, &create);
+    if (FAILED(status))
+        return status;
+    if (!create.hPagingQueue || !create.hSyncObject)
+        return E_FAIL;
+    device->paging_queue = create.hPagingQueue;
+    device->paging_sync_object = create.hSyncObject;
+    return S_OK;
+}
+#endif
+
 static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
 {
     osvgpu_d3d9_device *device = handle;
@@ -125,6 +187,12 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
         HeapFree(GetProcessHeap(), 0, resource);
     }
 
+#if OSVGPU_D3D9_RESIDENCY
+    D3DDDI_DESTROYPAGINGQUEUE queue = {.hPagingQueue = device->paging_queue};
+    HRESULT queue_status = device->destroy_paging_queue(device->runtime_device, &queue);
+    if (SUCCEEDED(status) && FAILED(queue_status))
+        status = queue_status;
+#endif
     D3DDDICB_DESTROYCONTEXT destroy = {.hContext = device->context};
     HRESULT result = device->destroy_context(device->runtime_device, &destroy);
     HeapFree(GetProcessHeap(), 0, device);
@@ -135,9 +203,17 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
 {
     const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
     const D3DDDI_SURFACEINFO *surface = args->pSurfList;
-    if (args->Pool != D3DDDIPOOL_VIDEOMEMORY || (args->Format != D3DDDIFMT_X8R8G8B8 &&
+    D3DDDI_RESOURCEFLAGS flags = args->Flags;
+    BOOL video_pool = args->Pool == D3DDDIPOOL_VIDEOMEMORY;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The runtime's swap chain asks for local video memory and a target whose
+     * contents Present may discard, which keeping them satisfies. */
+    video_pool = video_pool || args->Pool == D3DDDIPOOL_LOCALVIDMEM;
+    flags.DiscardRenderTarget = 0;
+#endif
+    if (!video_pool || (args->Format != D3DDDIFMT_X8R8G8B8 &&
         args->Format != D3DDDIFMT_A8R8G8B8) ||
-        args->Flags.Value != supported.Value || !device->allocate || !device->deallocate)
+        flags.Value != supported.Value || !device->allocate || !device->deallocate)
         return D3DERR_NOTAVAILABLE;
     if (surface->pSysMem || surface->Depth > 1 || !surface->Width || !surface->Height ||
         surface->Width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
@@ -198,6 +274,14 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
         return E_FAIL;
     }
 
+#if OSVGPU_D3D9_RESIDENCY
+    status = make_allocation_resident(device, info.hAllocation);
+    if (FAILED(status)) {
+        release_backing(device, resource);
+        HeapFree(GetProcessHeap(), 0, resource);
+        return status;
+    }
+#endif
     resource->allocation = info.hAllocation;
     resource->width = desc.width;
     resource->height = desc.height;
@@ -209,6 +293,12 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     resource->next = device->resources;
     device->resources = resource;
     args->hResource = resource;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The runtime creates the swap chain's back buffer first and clears it
+     * without calling SetRenderTarget. */
+    if (!device->render_target)
+        device->render_target = resource;
+#endif
     return S_OK;
 }
 
@@ -230,7 +320,17 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
 
     if (args->Flags.RenderTarget)
         return create_render_target(device, args);
-    if (args->Pool != D3DDDIPOOL_SYSTEMMEM || (args->Flags.Value & ~supported.Value))
+    D3DDDI_RESOURCEFLAGS requested = args->Flags;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The runtime's own buffers for software vertex processing. Hints about
+     * how the application writes and the runtime reads system memory. */
+    if (requested.VertexBuffer || requested.IndexBuffer) {
+        requested.Dynamic = 0;
+        requested.WriteOnly = 0;
+        requested.MightDrawFromLocked = 0;
+    }
+#endif
+    if (args->Pool != D3DDDIPOOL_SYSTEMMEM || (requested.Value & ~supported.Value))
         return D3DERR_NOTAVAILABLE;
 
     const BOOL buffer = args->Flags.VertexBuffer || args->Flags.IndexBuffer;
@@ -291,6 +391,12 @@ static HRESULT APIENTRY create_resource2(HANDLE device, D3DDDIARG_CREATERESOURCE
         .Flags = args->Flags, .Rotation = args->Rotation,
     };
     HRESULT status = create_resource(device, &legacy);
+    OSVGPU_D3D9_TRACE("D3D9CreateResource2 format pool flags surfaces",
+        args->Format, args->Pool, args->Flags.Value, args->SurfCount);
+    if (args->pSurfList && args->SurfCount)
+        OSVGPU_D3D9_TRACE("D3D9CreateResource2 width height mips ms status",
+            args->pSurfList->Width, args->pSurfList->Height, args->MipLevels,
+            args->MultisampleType, (UINT)status);
     if (SUCCEEDED(status))
         args->hResource = legacy.hResource;
     return status;
@@ -612,6 +718,14 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
                         rects[0].right != (LONG)target->width ||
                         rects[0].bottom != (LONG)target->height)))
         return D3DERR_NOTAVAILABLE;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The scissor test also limits Clear; only whole-target clears exist. */
+    if (device->scissor_test &&
+        (device->scissor.left > 0 || device->scissor.top > 0 ||
+         device->scissor.right < (LONG)target->width ||
+         device->scissor.bottom < (LONG)target->height))
+        return D3DERR_NOTAVAILABLE;
+#endif
     return submit_color_clear(device, target, args->FillColor);
 }
 
@@ -678,14 +792,123 @@ static HRESULT APIENTRY trim_residency_set(HANDLE device, D3DDDIARG_TRIMRESIDENC
 }
 #endif
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* The calls d3d9.dll makes while it creates a HAL device. This device offers no
+ * draws, so the state has no effect, except the scissor test on Clear. */
+static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERSTATE *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args) return E_INVALIDARG;
+    if (args->State == D3DDDIRS_SCISSORTESTENABLE)
+        device->scissor_test = args->Value != 0;
+    return S_OK;
+}
+
+static HRESULT APIENTRY set_scissor_rect(HANDLE handle, const RECT *rect)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !rect) return E_INVALIDARG;
+    device->scissor = *rect;
+    return S_OK;
+}
+
+static HRESULT APIENTRY set_viewport(HANDLE device, const D3DDDIARG_VIEWPORTINFO *args)
+{
+    return device && args ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY update_w_info(HANDLE device, const D3DDDIARG_WINFO *args)
+{
+    return device && args ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY set_depth_stencil(HANDLE device,
+                                          const D3DDDIARG_SETDEPTHSTENCIL *args)
+{
+    if (!device || !args) return E_INVALIDARG;
+    return args->hZBuffer ? D3DERR_NOTAVAILABLE : S_OK;
+}
+#endif
+
+#if OSVGPU_D3D9_RESIDENCY
+/* The WDDM 1.3 slots. d3d9.dll flushes through pfnFlush1 only when the device
+ * fills this group: with any of CheckCounterInfo, CheckCounter,
+ * UpdateSubresourceUP, SetMarker or SetMarkerMode null (varied one at a time),
+ * CreateDevice calls a null pointer. */
+static HRESULT APIENTRY flush1(HANDLE device, UINT flags)
+{
+    (void)flags;
+    return flush(device);
+}
+
+/* There are no device counters. */
+static VOID APIENTRY check_counter_info(HANDLE device, D3DDDIARG_COUNTER_INFO *info)
+{
+    (void)device;
+    if (info)
+        *info = (D3DDDIARG_COUNTER_INFO){0};
+}
+
+static HRESULT APIENTRY check_counter(HANDLE device, D3DDDIQUERYTYPE query,
+    D3DDDI_COUNTER_TYPE *type, UINT *active, LPSTR name, UINT *name_length,
+    LPSTR units, UINT *units_length, LPSTR description, UINT *description_length)
+{
+    (void)device; (void)query; (void)type; (void)active; (void)name; (void)name_length;
+    (void)units; (void)units_length; (void)description; (void)description_length;
+    return E_INVALIDARG; /* There is no counter to describe. */
+}
+
+static HRESULT APIENTRY update_subresource_up(HANDLE device,
+                                              const D3DDDIARG_UPDATESUBRESOURCEUP *args)
+{
+    return device && args ? D3DERR_NOTAVAILABLE : E_INVALIDARG;
+}
+
+/* Markers only annotate a capture; nothing records them. */
+static HRESULT APIENTRY set_marker(HANDLE device)
+{
+    return device ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY set_marker_mode(HANDLE device, D3DDDI_MARKERTYPE type, UINT flags)
+{
+    (void)type; (void)flags;
+    return set_marker(device);
+}
+
+/* A WDDM 2.0 device must fill this slot. Presentation is not implemented. */
+static HRESULT APIENTRY present1(HANDLE device, D3DDDIARG_PRESENT1 *args)
+{
+    return device && args ? D3DERR_NOTAVAILABLE : E_INVALIDARG;
+}
+#endif
+
 HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
 {
     static const D3DDDI_DEVICEFUNCS funcs = {
         .pfnDestroyDevice = destroy_device,
         .pfnSetRenderTarget = set_render_target, .pfnClear = clear_target,
         .pfnColorFill = color_fill,
-        .pfnCreateResource = create_resource, .pfnDestroyResource = destroy_resource,
-        .pfnLock = lock_resource, .pfnUnlock = unlock_resource, .pfnBlt = blt, .pfnFlush = flush,
+#if !OSVGPU_INTERNAL_D3D9_HAL
+        /* As a HAL it must be null: the runtime takes pfnCreateResource2 only. */
+        .pfnCreateResource = create_resource,
+#endif
+        .pfnDestroyResource = destroy_resource,
+        .pfnLock = lock_resource, .pfnUnlock = unlock_resource, .pfnBlt = blt,
+#if OSVGPU_INTERNAL_D3D9_HAL
+        .pfnSetRenderState = set_render_state, .pfnUpdateWInfo = update_w_info,
+        .pfnSetViewport = set_viewport, .pfnSetScissorRect = set_scissor_rect,
+        .pfnSetDepthStencil = set_depth_stencil,
+#endif
+#if OSVGPU_D3D9_RESIDENCY
+        /* Beside pfnFlush1 the runtime requires pfnFlush to be null. */
+        .pfnFlush1 = flush1, .pfnPresent1 = present1,
+        .pfnCheckCounterInfo = check_counter_info, .pfnCheckCounter = check_counter,
+        .pfnUpdateSubresourceUP = update_subresource_up,
+        .pfnSetMarker = set_marker, .pfnSetMarkerMode = set_marker_mode,
+#else
+        .pfnFlush = flush,
+#endif
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
         .pfnCreateResource2 = create_resource2,
         .pfnTexBlt1 = tex_blt1, .pfnVolBlt1 = vol_blt1, .pfnBufBlt1 = buf_blt1,
@@ -725,6 +948,17 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->render = args->pCallbacks->pfnRenderCb;
     device->lock_allocation = args->pCallbacks->pfnLockCb;
     device->unlock_allocation = args->pCallbacks->pfnUnlockCb;
+#if OSVGPU_D3D9_RESIDENCY
+    status = create_paging_queue(device, args->pCallbacks);
+    if (FAILED(status)) {
+        D3DDDICB_DESTROYCONTEXT destroy = {.hContext = create.hContext};
+        /* The queue's error is the one to report. */
+        if (FAILED(args->pCallbacks->pfnDestroyContextCb(device->runtime_device, &destroy)))
+            OSVGPU_D3D9_TRACE("D3D9CreateDevice context left behind", status);
+        HeapFree(GetProcessHeap(), 0, device);
+        return status;
+    }
+#endif
     device->command_buffer = create.pCommandBuffer;
     device->command_buffer_size = create.CommandBufferSize;
     device->allocation_list = create.pAllocationList;
