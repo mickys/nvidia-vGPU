@@ -7,6 +7,10 @@
 // jumps through the runtime's live one, and each hook calls what the live table
 // holds at that moment. x64 only, single threaded.
 //
+// It also keeps account of depth and stencil: the states the library creates, and
+// at each of its draws the state bound and whether a depth view is. Without a
+// depth view neither test runs, so a state alone cannot change a pixel.
+//
 // With mirroring on, each draw is repeated alone on a WARP device: the same
 // shaders, state, buffer and texture bytes (as read back from the first device)
 // and the target as it was before the draw. The two targets are compared after
@@ -30,6 +34,76 @@ static unsigned draw_number = 0; // draws seen since the caller cleared it
 static bool printing = false;    // a line for every replayed draw
 static bool mirroring = false;
 static bool creating_mirror = false; // objects made for the mirror are not kept
+// The account of depth and stencil, over every watched draw of the scenes whose
+// names do not start with "d3d-" (those draw with Direct3D themselves).
+struct depth_record {
+    D3D11_DEPTH_STENCIL_DESC desc;
+    bool created;
+    unsigned long long bound_at_draws;
+};
+static depth_record depth_states[32];
+static unsigned depth_state_count = 0;
+static bool depth_states_overflowed = false;
+static unsigned long long depth_draws = 0, depth_view_draws = 0, depth_unset_draws = 0;
+static unsigned long long depth_views_created = 0;
+
+static bool library_scene() { return strncmp(scene_name, "d3d-", 4) != 0; }
+
+static depth_record *depth_entry(const D3D11_DEPTH_STENCIL_DESC &desc)
+{
+    for (unsigned i = 0; i < depth_state_count; ++i)
+        if (!memcmp(&depth_states[i].desc, &desc, sizeof(desc)))
+            return &depth_states[i];
+    if (depth_state_count == sizeof(depth_states) / sizeof(depth_states[0])) {
+        depth_states_overflowed = true;
+        return nullptr;
+    }
+    depth_states[depth_state_count].desc = desc;
+    return &depth_states[depth_state_count++];
+}
+
+static void account_depth(ID3D11DeviceContext *context)
+{
+    if (!library_scene())
+        return;
+    ++depth_draws;
+    ComPtr<ID3D11DepthStencilView> view;
+    context->OMGetRenderTargets(0, nullptr, &view);
+    depth_view_draws += view != nullptr;
+    ComPtr<ID3D11DepthStencilState> state;
+    UINT reference = 0;
+    context->OMGetDepthStencilState(&state, &reference);
+    if (!state) {
+        ++depth_unset_draws;
+        return;
+    }
+    D3D11_DEPTH_STENCIL_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    state->GetDesc(&desc);
+    if (depth_record *entry = depth_entry(desc))
+        ++entry->bound_at_draws;
+}
+
+// Prints the account. False if one of the library's draws had a depth view bound:
+// its depth state then matters and needs a pixel test of its own.
+static bool report_depth()
+{
+    for (unsigned i = 0; i < depth_state_count; ++i) {
+        const depth_record &r = depth_states[i];
+        const D3D11_DEPTH_STENCIL_DESC &d = r.desc;
+        printf("depth-state %u depth=%d write=%d func=%d stencil=%d read_mask=%u write_mask=%u "
+            "front=%d,%d,%d,%d back=%d,%d,%d,%d created=%d bound_at_draws=%llu\n", i, d.DepthEnable,
+            d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask, d.StencilWriteMask,
+            d.FrontFace.StencilFailOp, d.FrontFace.StencilDepthFailOp, d.FrontFace.StencilPassOp,
+            d.FrontFace.StencilFunc, d.BackFace.StencilFailOp, d.BackFace.StencilDepthFailOp,
+            d.BackFace.StencilPassOp, d.BackFace.StencilFunc, r.created, r.bound_at_draws);
+    }
+    printf("depth library_draws=%llu with_depth_view=%llu with_no_state_set=%llu "
+        "depth_views_created=%llu states=%u%s\n",
+        depth_draws, depth_view_draws, depth_unset_draws, depth_views_created, depth_state_count,
+        depth_states_overflowed ? " (more states than the table holds)" : "");
+    return !depth_view_draws && !depth_states_overflowed;
+}
 // Draws replayed and compared, draws that differed or could not be replayed, and
 // the largest channel difference of any replayed draw. The caller clears them.
 static unsigned replay_draws = 0, replay_failed = 0;
@@ -104,7 +178,7 @@ static unsigned texel_bytes(DXGI_FORMAT format)
 // One set of original methods per device method table that was patched.
 struct table {
     void **methods;
-    void *original[16];
+    void *original[24]; // indexed by method number
 };
 static table tables[4];
 static unsigned table_count = 0;
@@ -553,7 +627,7 @@ static void replay_and_compare(ID3D11DeviceContext *context, const draw_call &ca
 enum { DRAW_INDEXED = 12, DRAW = 13, DRAW_INDEXED_INSTANCED = 20, DRAW_INSTANCED = 21 };
 // ID3D11Device method numbers.
 enum { CREATE_INPUT_LAYOUT = 11, CREATE_VERTEX_SHADER = 12, CREATE_GEOMETRY_SHADER = 13,
-    CREATE_PIXEL_SHADER = 15 };
+    CREATE_PIXEL_SHADER = 15, CREATE_DEPTH_STENCIL_VIEW = 10, CREATE_DEPTH_STENCIL_STATE = 21 };
 
 typedef void (STDMETHODCALLTYPE *draw_t)(ID3D11DeviceContext *, UINT, UINT);
 typedef void (STDMETHODCALLTYPE *draw_indexed_t)(ID3D11DeviceContext *, UINT, UINT, INT);
@@ -564,6 +638,7 @@ typedef void (STDMETHODCALLTYPE *draw_indexed_instanced_t)(ID3D11DeviceContext *
 static void before_draw(ID3D11DeviceContext *context, pixels &before)
 {
     ++draw_number;
+    account_depth(context);
     before.count = 0;
     if (!mirroring)
         return;
@@ -676,6 +751,34 @@ static HRESULT STDMETHODCALLTYPE create_layout(ID3D11Device *d,
     return hr;
 }
 
+typedef HRESULT (STDMETHODCALLTYPE *create_depth_view_t)(ID3D11Device *, ID3D11Resource *,
+    const D3D11_DEPTH_STENCIL_VIEW_DESC *, ID3D11DepthStencilView **);
+static HRESULT STDMETHODCALLTYPE create_depth_view(ID3D11Device *d, ID3D11Resource *resource,
+    const D3D11_DEPTH_STENCIL_VIEW_DESC *desc, ID3D11DepthStencilView **view)
+{
+    if (view && !creating_mirror && library_scene())
+        ++depth_views_created;
+    return REPLAY_ORIGINAL(d, CREATE_DEPTH_STENCIL_VIEW, create_depth_view_t)(d, resource, desc,
+        view);
+}
+
+typedef HRESULT (STDMETHODCALLTYPE *create_depth_state_t)(ID3D11Device *,
+    const D3D11_DEPTH_STENCIL_DESC *, ID3D11DepthStencilState **);
+static HRESULT STDMETHODCALLTYPE create_depth_state(ID3D11Device *d,
+    const D3D11_DEPTH_STENCIL_DESC *desc, ID3D11DepthStencilState **state)
+{
+    const HRESULT hr = REPLAY_ORIGINAL(d, CREATE_DEPTH_STENCIL_STATE, create_depth_state_t)(d,
+        desc, state);
+    if (hr == S_OK && state && *state && !creating_mirror && library_scene()) {
+        D3D11_DEPTH_STENCIL_DESC kept;
+        memset(&kept, 0, sizeof(kept));
+        (*state)->GetDesc(&kept);
+        if (depth_record *entry = depth_entry(kept))
+            entry->created = true;
+    }
+    return hr;
+}
+
 // Call once for each new device, before the library under study uses it.
 static bool attach(ID3D11Device *device, ID3D11DeviceContext *context)
 {
@@ -687,6 +790,10 @@ static bool attach(ID3D11Device *device, ID3D11DeviceContext *context)
         replace(device, CREATE_VERTEX_SHADER, reinterpret_cast<void *>(create_vs)) &&
         replace(device, CREATE_GEOMETRY_SHADER, reinterpret_cast<void *>(create_gs)) &&
         replace(device, CREATE_PIXEL_SHADER, reinterpret_cast<void *>(create_ps)) &&
+        replace(device, CREATE_DEPTH_STENCIL_VIEW,
+            reinterpret_cast<void *>(create_depth_view)) &&
+        replace(device, CREATE_DEPTH_STENCIL_STATE,
+            reinterpret_cast<void *>(create_depth_state)) &&
         redirect(context, slots, hooks, 4);
 }
 

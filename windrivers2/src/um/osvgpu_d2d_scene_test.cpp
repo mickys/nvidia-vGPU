@@ -11,6 +11,11 @@
 //   --mirror                         replay every scene's draws on WARP (see below), print
 //                                    each one and the context methods each side called
 //
+// Every draw that is watched (all scenes with --mirror, else the antialiased
+// ones) also enters an account of depth and stencil for the Direct2D scenes,
+// printed at the end: the states Direct2D created, how many draws had each
+// bound, and how many had a depth view. The run fails if any had one.
+//
 // A scene fails when a call fails, when either device is removed, or when a
 // pixel differs by more than TOLERANCE in any channel. "ink" is the number of
 // reference pixels that differ from the clear colour; a scene with no ink proves
@@ -1015,6 +1020,11 @@ int main(int argc, char **argv)
             dump(dump_directory, test.name, "reference", reference);
             dump(dump_directory, test.name, "actual", actual);
         }
+    }
+    // Direct2D's depth states can change a pixel only on a draw with a depth view.
+    if (!warp_only && draw_replay::depth_draws && !draw_replay::report_depth()) {
+        printf("depth FAIL a Direct2D draw had a depth view bound: its depth state needs a scene\n");
+        ++failed;
     }
     printf("d2d scenes=%u failed=%u reference=WARP target=%s tolerance=%d\n", run, failed,
         warp_only ? "WARP" : "10de:26b1", TOLERANCE);
