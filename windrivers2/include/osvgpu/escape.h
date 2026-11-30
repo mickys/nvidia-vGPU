@@ -82,9 +82,9 @@ static inline int osvgpu_color_is_offscreen_float(uint32_t format)
         format == OSVGPU_DXGI_FORMAT_RG32_FLOAT;
 }
 
-/* One byte a texel, in a texture that is only sampled or staged: A8, and R8
- * (card #141). */
-static inline int osvgpu_sample_only_byte_format(uint32_t format)
+/* One byte a texel: A8 and R8. Sampled and staged textures have linear rows
+ * (card #141); a render target has block-linear backing (card #170). */
+static inline int osvgpu_byte_color_format(uint32_t format)
 {
     return format == OSVGPU_ESCAPE_FORMAT_A8_UNORM ||
         format == OSVGPU_ESCAPE_FORMAT_R8_UNORM;
@@ -94,7 +94,7 @@ static inline int osvgpu_sample_only_byte_format(uint32_t format)
 static inline uint32_t osvgpu_color_texel_bytes(uint32_t format)
 {
     if (osvgpu_color_is_offscreen_float(format)) return 8u;
-    if (osvgpu_sample_only_byte_format(format)) return 1u;
+    if (osvgpu_byte_color_format(format)) return 1u;
     return (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
         format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
         osvgpu_bgrx8_format(format)) ? 4u : 0u;
@@ -202,6 +202,8 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
     case OSVGPU_DXGI_FORMAT_RGBA8_SRGB: return 0xd6u;
     case OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM: return 0xcfu;
     case OSVGPU_DXGI_FORMAT_BGRA8_SRGB: return 0xd0u;
+    case OSVGPU_ESCAPE_FORMAT_R8_UNORM: return 0xf3u; /* R8 */
+    case OSVGPU_ESCAPE_FORMAT_A8_UNORM: return 0xf7u; /* A8 */
     default: return 0;
     }
 }

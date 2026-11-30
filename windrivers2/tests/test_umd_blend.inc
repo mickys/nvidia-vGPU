@@ -20,8 +20,25 @@ static void test_umd_one_byte(DXGI_FORMAT format)
     initial.SysMemPitch=15;
     assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
     desc.pInitialDataUP=NULL;
-    desc.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;
-    assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    /* A render target, with or without sampling (card #170): one level of one
+     * 2D texture in default usage, not shared and not mapped. */
+    desc.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
+    desc.BindFlags|=D3D10_DDI_BIND_SHADER_RESOURCE;
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
+    const D3D10DDIARG_CREATERESOURCE target=desc;
+    for(unsigned refused=0;refused<7;refused++){
+        desc=target;
+        if(refused==0)desc.MipLevels=2;
+        else if(refused==1)desc.ArraySize=2;
+        else if(refused==2)desc.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED;
+        else if(refused==3)desc.MapFlags=D3D10_DDI_CPU_ACCESS_READ;
+        else if(refused==4)desc.ResourceDimension=D3D10DDIRESOURCE_TEXTURE1D;
+        else if(refused==5)desc.Usage=D3D10_DDI_USAGE_IMMUTABLE;
+        else desc.BindFlags|=D3D10_DDI_BIND_PRESENT;
+        assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    }
+    desc=target;
     desc.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
     desc.MipLevels=2;
     assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
@@ -38,7 +55,8 @@ static void test_umd_one_byte(DXGI_FORMAT format)
     assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
     UINT support=0;
     osvgpu_check_format_support(dh,format,&support);
-    assert(support==D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
+    assert(support==(D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE|
+        D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE));
 }
 
 static void test_umd_blend(void)

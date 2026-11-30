@@ -2847,12 +2847,17 @@ static SIZE_T osvgpu_resource_admission(
 #endif
         return OSVGPU_REFUSED_SIZE;
     }
-    /* A8 and R8 are single-level textures to sample or to stage: no render
-     * target. */
-    if (osvgpu_sample_only_byte_format(args->Format) &&
+    /* A8 and R8 are single-level textures to sample or to stage, or a 2D
+     * render target, which is also what feature level 10_1 tells the
+     * application they can be (card #170). */
+    const BOOL byte_target = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+        (args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
+        !(args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE));
+    if (osvgpu_byte_color_format(args->Format) &&
         (args->MipLevels != 1 || args->ArraySize != 1 || args->MiscFlags || args->pPrimaryDesc ||
          (args->Usage != D3D10_DDI_USAGE_STAGING &&
-          args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE) ||
+          args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE && !byte_target) ||
          (args->Usage != D3D10_DDI_USAGE_STAGING && args->MapFlags))) {
 #if OSVGPU_DDI_TRACE
         osvgpu_trace_ddi("ResourceCalc rejected one-byte use\r\n",
@@ -4640,8 +4645,6 @@ static void APIENTRY osvgpu_check_format_support(
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
-    if (osvgpu_sample_only_byte_format(format))
-        *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
     if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
         osvgpu_bc1_srgb_sample_capable(device))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;

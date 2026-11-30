@@ -1146,6 +1146,81 @@ static void test_one_byte_bytes(DXGI_FORMAT format)
     for(unsigned i=0;i<sizeof(cpu);i++)
         assert(cpu[i]==(i%16<4?gpu[(i/16)*32+i%16]:0xa5));
 }
+/* An A8 or R8 render target has block-linear backing (card #170). Its creation
+ * upload, a copy to and from linear staging rows and UpdateSubresource must put
+ * every texel where the block-linear layout says. What the GPU writes into one
+ * is not run here. */
+static void test_one_byte_target_bytes(DXGI_FORMAT format)
+{
+    osvgpu_umd_device device={0};device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE h={&device};D3DDDI_DEVICECALLBACKS callbacks={0};
+    callbacks.pfnAllocateCb=allocate_present_test;device.callbacks=&callbacks;
+    D3D10DDI_MIPINFO mip={0};mip.TexelWidth=mip.PhysicalWidth=100;
+    mip.TexelHeight=mip.PhysicalHeight=20;mip.TexelDepth=mip.PhysicalDepth=1;
+    static BYTE source[20*120];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i*7+i/251);
+    const D3D10_DDIARG_SUBRESOURCE_UP initial={source,120,sizeof(source)};
+    D3D10DDIARG_CREATERESOURCE args={0};args.pMipInfoList=&mip;
+    args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE|D3D10_DDI_BIND_RENDER_TARGET;args.Format=format;
+    args.SampleDesc.Count=1;args.MipLevels=args.ArraySize=1;args.pInitialDataUP=&initial;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(osvgpu_umd_resource));
+    osvgpu_umd_resource created={0};D3D10DDI_HRESOURCE created_handle={&created};
+    D3D10DDI_HRTRESOURCE runtime={0};
+    osvgpu_create_resource(h,&args,created_handle,runtime);
+    assert(created.allocated && created.pixels);
+    assert(created.desc.flags==(OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)));
+    assert(created.desc.pitch==128 && created.desc.allocation_bytes==4096 &&
+           created.desc.format==(UINT)format);
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_color_mip_layout_make(format,100,20,1,&layout));
+    unsigned moved=0;
+    for(unsigned y=0;y<20;y++)for(unsigned x=0;x<100;x++){
+        UINT offset;
+        assert(!osvgpu_mip_texel_offset(&layout,0,x,y,&offset));
+        assert(((const BYTE *)created.pixels)[offset]==source[y*120+x]);
+        moved+=offset!=y*128+x;
+    }
+    assert(moved);
+
+    osvgpu_umd_resource staging={0};staging.usage=D3D10_DDI_USAGE_STAGING;
+    staging.desc.width=100;staging.desc.height=20;staging.desc.pitch=128;
+    staging.desc.allocation_bytes=4096;staging.desc.format=format;
+    struct osvgpu_copy_view from,to;
+    assert(osvgpu_copy_view_make(&created,0,&from) && osvgpu_copy_view_make(&staging,0,&to));
+    assert(from.tiled && !to.tiled && from.bpp==1 && to.bpp==1);
+    static BYTE rows[4096],back[4096];
+    memset(rows,0xa5,sizeof(rows));
+    assert(osvgpu_copy_rectangle(&from,&to,created.pixels,rows,0,0,0,0,100,20)==S_OK);
+    for(unsigned i=0;i<sizeof(rows);i++)
+        assert(rows[i]==(i/128<20 && i%128<100?source[(i/128)*120+i%128]:0xa5));
+    memset(back,0,sizeof(back));
+    assert(osvgpu_copy_rectangle(&to,&from,rows,back,0,0,0,0,100,20)==S_OK);
+    for(unsigned y=0;y<20;y++)for(unsigned x=0;x<100;x++){
+        UINT offset;
+        assert(!osvgpu_mip_texel_offset(&layout,0,x,y,&offset));
+        assert(back[offset]==source[y*120+x]);
+    }
+    assert(VirtualFree(created.pixels,0,MEM_RELEASE));
+
+    update_locks=update_unlocks=0;
+    callbacks.pfnLockCb=update_lock;callbacks.pfnUnlockCb=update_unlock;
+    osvgpu_umd_resource r={0};D3D10DDI_HRESOURCE rh={&r};
+    r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;r.device=&device;r.allocated=TRUE;r.allocation=777;
+    r.usage=D3D10_DDI_USAGE_DEFAULT;r.desc=created.desc;
+    r.desc.height=8;r.desc.allocation_bytes=sizeof(update_memory);
+    assert(!osvgpu_color_mip_layout_make(format,100,8,1,&layout) && layout.bytes==sizeof(update_memory));
+    memset(update_memory,0xa5,sizeof(update_memory));
+    const D3D10_DDI_BOX box={3,2,0,70,7,1};
+    osvgpu_update_buffer(h,rh,0,&box,source,80,0);
+    assert(device.last_error==S_OK && update_locks==1 && update_unlocks==1);
+    static BYTE expected[sizeof(update_memory)];memset(expected,0xa5,sizeof(expected));
+    for(unsigned y=2;y<7;y++)for(unsigned x=3;x<70;x++){
+        UINT offset;
+        assert(!osvgpu_mip_texel_offset(&layout,0,x,y,&offset));
+        expected[offset]=source[(y-2)*80+(x-3)];
+    }
+    assert(!memcmp(update_memory,expected,sizeof(expected)));
+}
 /* A caller may pass any pitch, 0 included, with an update of one row or one row
  * of blocks, because no second row is ever addressed (card #165). With two rows
  * a pitch shorter than a row is still refused before anything is locked. */
@@ -5263,6 +5338,8 @@ int main(int argc, char **argv)
     test_texture_updates();
     test_one_byte_bytes(DXGI_FORMAT_A8_UNORM);
     test_one_byte_bytes(DXGI_FORMAT_R8_UNORM);
+    test_one_byte_target_bytes(DXGI_FORMAT_A8_UNORM);
+    test_one_byte_target_bytes(DXGI_FORMAT_R8_UNORM);
     test_one_row_linear_updates(DXGI_FORMAT_A8_UNORM, 1);
     test_one_row_linear_updates(DXGI_FORMAT_R8_UNORM, 1);
     test_one_row_linear_updates(DXGI_FORMAT_R8G8B8A8_UNORM, 4);

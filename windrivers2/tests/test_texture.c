@@ -49,7 +49,7 @@ static void a8_texture(void)
  const struct osvgpu_draw_allocation a={.gpu_va=0x100000,.bytes=4096,.width=16,.height=16,
   .pitch=256,.format=OSVGPU_ESCAPE_FORMAT_A8_UNORM};
  uint32_t h[8];
- assert(osvgpu_color_texel_bytes(65)==1 && !osvgpu_color_target_format(65));
+ assert(osvgpu_color_texel_bytes(65)==1 && osvgpu_color_target_format(65)==0xf7);
  assert(!osvgpu_texture_header(&a,h));
  assert((h[0]&127)==0x1d && ((h[0]>>7)&7)==2 && ((h[0]>>16)&7)==2);
  /* X, Y, Z read zero; W reads the stored component. */
@@ -60,13 +60,14 @@ static void a8_texture(void)
  bad=a;bad.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS;rejected(bad);
 }
 /* Card #141: R8 is sampled as (R, 0, 0, 1) from one byte per texel, at the size
- * of Skia's atlas too, and is no render target. */
+ * of Skia's atlas too. Pitch-linear rows are for sampling; a render target is
+ * block-linear (card #170). */
 static void r8_texture(void)
 {
  const struct osvgpu_draw_allocation a={.gpu_va=0x100000,.bytes=2048u*2048u,.width=2048,
   .height=2048,.pitch=2048,.format=OSVGPU_ESCAPE_FORMAT_R8_UNORM};
  uint32_t h[8];
- assert(osvgpu_color_texel_bytes(61)==1 && !osvgpu_color_target_format(61));
+ assert(osvgpu_color_texel_bytes(61)==1 && osvgpu_color_target_format(61)==0xf3);
  assert(!osvgpu_texture_header(&a,h));
  assert((h[0]&127)==0x1d && ((h[0]>>7)&7)==2 && ((h[0]>>16)&7)==2);
  /* X reads the stored component, Y and Z zero, W float one. */

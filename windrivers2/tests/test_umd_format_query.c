@@ -23,9 +23,9 @@ int main(void){
  for(unsigned table=0;table<3;++table){check(query[table]!=NULL,"typed callback");
  for(unsigned f=0;f<121;++f)for(unsigned rg32=0;rg32<2;++rg32)for(unsigned gate=0;gate<2;++gate)for(unsigned lost=0;lost<2;++lost){
   adapter.adapter_info.features=rg32?OSVGPU_UMD_FEATURE_RG32_FLOAT:0;device.qualify_rgba8_4x=gate;device.last_error=lost?D3DDDIERR_DEVICEREMOVED:S_OK;const unsigned prior=calls;UINT out[]={0xa5a5a5a5,0x12345678};query[table](handle,(DXGI_FORMAT)formats[f],out);
-  BOOL rgba=formats[f]==28||formats[f]==29;BOOL color=formats[f]==10||formats[f]==24||rgba||formats[f]==87||formats[f]==91||(formats[f]==16&&rg32);
+  BOOL rgba=formats[f]==28||formats[f]==29;BOOL color=formats[f]==10||formats[f]==24||rgba||formats[f]==87||formats[f]==91||(formats[f]==16&&rg32)||
+    formats[f]==DXGI_FORMAT_R8_UNORM||formats[f]==DXGI_FORMAT_A8_UNORM; /* card #170 */
   UINT expected=color?(D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE|D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_BLENDABLE):0;
-  if(formats[f]==DXGI_FORMAT_A8_UNORM||formats[f]==DXGI_FORMAT_R8_UNORM)expected=D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE; /* sampled and staged only */
   if((rgba||formats[f]==87||formats[f]==91||formats[f]==DXGI_FORMAT_D24_UNORM_S8_UINT)&&gate)expected|=D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
   /* RGBA8 UINT, SNORM, SINT: said only so that the runtime creates a 4x qualification device (card #155). */
   if((formats[f]==DXGI_FORMAT_R8G8B8A8_UINT||formats[f]==DXGI_FORMAT_R8G8B8A8_SNORM||formats[f]==DXGI_FORMAT_R8G8B8A8_SINT)&&gate)expected|=D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET|D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET; /* RGBA8 and BGRA8 (card #140) */

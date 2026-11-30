@@ -288,6 +288,52 @@ static void test_depth_state(void)
         rgba,color,OSVGPU_NV9097_CLEAR_DWORDS,&words)==OSVGPU_ERR_RANGE && !words);
 }
 
+/* R8 and A8 render targets have block-linear backing at one byte a texel
+ * (card #170). C997 colour target codes: R8 0xf3, A8 0xf7. */
+static void test_byte_target(uint32_t format, uint32_t target_format)
+{
+    const uint32_t rgba[4] = {0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u};
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    size_t words;
+    assert(osvgpu_encode_c997_tiled_color_clear(0x100000, 128, 100, 20, 4096, format,
+        rgba, push, OSVGPU_NV9097_CLEAR_DWORDS, &words) == OSVGPU_OK);
+    unsigned found = 0;
+    for (size_t i = 0; i + 4 < words; ++i) {
+        if (push[i] == 0x20020202u && push[i+1] == 128 && push[i+2] == 20)
+            found |= 1;
+        if (push[i] == 0x20020204u && push[i+1] == target_format && push[i+2] == 0)
+            found |= 2;
+        if (push[i] == 0x20040360u && !memcmp(&push[i+1], rgba, sizeof(rgba)))
+            found |= 4;
+    }
+    assert(found == 7);
+    assert(osvgpu_encode_c997_tiled_color_clear(0x100000, 64, 100, 20, 4096, format,
+        rgba, push, OSVGPU_NV9097_CLEAR_DWORDS, &words) == OSVGPU_ERR_RANGE && !words);
+    assert(osvgpu_encode_c997_linear_color_clear(0x100000, 128, 100, 20, format,
+        rgba, push, OSVGPU_NV9097_CLEAR_DWORDS, &words) == OSVGPU_ERR_RANGE && !words);
+
+    struct osvgpu_wddm_draw d = fixture();
+    d.format = format;
+    d.pitch = 64;
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000,4096,OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            32,16,64,format},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,240,1,240,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,384,1,384,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+    };
+    assert(!osvgpu_draw_validate(&d,a,4,NULL));
+    assert(!osvgpu_encode_c997_target_state(&d,a,4,push,OSVGPU_NV9097_CLEAR_DWORDS,&words));
+    /* A tiled surface's width is its pitch in texels; the clip is the draw's. */
+    assert(push[6] == 64 && push[7] == 16 && push[9] == target_format);
+    d.pitch = a[0].pitch = 128;
+    assert(osvgpu_draw_validate(&d,a,4,NULL) == OSVGPU_DRAW_INVALID);
+    /* Pitch-linear one-byte textures are still no render target. */
+    d.pitch = a[0].pitch = 128;
+    a[0].flags = 0;
+    assert(osvgpu_draw_validate(&d,a,4,NULL) == OSVGPU_DRAW_INVALID);
+}
+
 static void test_float_target(uint32_t format, uint32_t target_format)
 {
     const uint32_t rgba[] = {0xc0000000u,0x3f000000u,0x40800000u,0x3e800000u};
@@ -1488,6 +1534,8 @@ int main(void)
     test_target_blend_equation();
     test_window_srgb_blend();
     test_color_attachments();
+    test_byte_target(OSVGPU_ESCAPE_FORMAT_R8_UNORM, 0xf3u);
+    test_byte_target(OSVGPU_ESCAPE_FORMAT_A8_UNORM, 0xf7u);
     test_float_target(OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, 0xcau);
     test_float_target(OSVGPU_DXGI_FORMAT_RG32_FLOAT, 0xcbu);
     test_squidroom_packed_vertex();

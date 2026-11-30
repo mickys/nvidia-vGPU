@@ -59,6 +59,21 @@ feature level requires). Creating a 64x64 texture of either with shader-resource
 and render-target binds fails with `0x8007000e`; the device stays. WARP creates
 both.
 
+**Card #170, offline:** the cause of `0x8007000e` is in the code: the driver
+refused the render-target bind when the resource was sized, and a refused size
+reaches the application as `E_OUTOFMEMORY`. Since #170 a one-level 2D A8 or R8
+texture in default usage can be a render target (with or without sampling, not
+shared and not presented), and the driver reports sample, render-target and
+blend support for both. Such a target has the block-linear backing other
+offscreen targets have, at one byte a texel, with C997 colour target codes
+`0xf3` (R8) and `0xf7` (A8); the miniport's clear no longer refuses the two
+formats (its linear path still takes only four-byte texels). Offline: the clear
+and draw encoding, and exact texels through the creation upload, a copy to and
+from linear staging rows and `UpdateSubresource`. **No GPU has rendered into
+one yet**: what a clear, a draw or a blend writes needs a guest, and so does
+Direct2D, which may now take A8 targets. `_TYPELESS` parents, mip chains and
+arrays of these formats are still refused.
+
 ## Not covered
 
 Edge was not run: its GPU path needs the 4x sample counts that this build does
