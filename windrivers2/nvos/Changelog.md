@@ -1,3 +1,13 @@
+## UMD, DWM · a flip Present's wait for the copy into its buffer is kept; an offline ordering test and a `present-wait` trace record added, and a written answer for #72 (card #77)
+
+Merge commit `6f4a3dbf` on main (not pushed). Patch SHA-256 a0a118d8d8b62310f880a59293f114261d1a668e69566e589438af6c47f072ce (card #77, fixer-4, reviewer accepted, merger merged). Tooling, a test and a written answer: NO behaviour change, nothing is made faster, and the Present wait stays in the driver. NATIVELY UNTESTED: all four guests were busy at hand-in.
+
+Merged: a `present-wait` ETW timing record and surface-layout fields (`dst_flags`, `src_flags`, `dst_primary`, `src_primary`) in the upload records. They are silent with no trace session listening. Also merged: the offline ordering test `test_umd_present_order`, which does a 2D-engine copy into a flip primary and then a flip Present at once, and fails if the wait is skipped for flips. With that mutation the UMD sweep drops to 32 of 33. The note is `dwm-present-wait-order-20261130.md`.
+
+The answer on record, for card #72's next owner: after a CPU copy a flip Present needs no wait, because the copy is complete when the call returns. After a 2D-engine copy or a batched draw it is not needed IF Windows holds a flip until earlier packets on its context have completed. That rule is NOT proven: the Microsoft pages read do not state it. Blt and cross-process presents are not settled.
+
+Offline: UMD sweep 33 of 33 and `make test` exit 0 on tree `cb2f60a1` (lane) and again on the merged tree `d867c5d2` (merger). Limits: the test cannot show that Windows delays the flip, that the GPU's completion signal covers the 2D engine's writes, or what is on screen. It does not run a batched draw before a Present. The PowerShell report script was not run (no pwsh on the build machine); only its pattern was matched against a sample record. Card #72 (DWM's flip-buffer copies) stays open. Desktop flipping is off by default since #45.
+
 ## DWM · desktop flipping is off by default again; `OSVGPU_FLIP_PRIMARIES=1` turns it on, with the soak for shell use, mode changes and the vGPU as the only display (card #45)
 
 Desktop flipping is now OFF by default. This reverses the default that card #41 (`9d973509`) published: DWM copies a full 800x600 surface each frame again. Only the exact value `OSVGPU_FLIP_PRIMARIES=1` turns flipping on; unset, `0`, `2` and `10` leave it off. Merge commit `5f80cb0d` on main (not pushed). Patch SHA-256 27189dd81e268ea65bc98aef9d67cca755b6f9df1c4621a398fb20c6a28e023d (card #45, lane-3, reviewer accepted, merger merged).
