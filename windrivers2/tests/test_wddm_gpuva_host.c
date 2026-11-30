@@ -27,7 +27,7 @@ typedef struct osvgpu_wddm_adapter {
     PFN_NUMBER aperture_pfns[OSVGPU_APERTURE_PAGE_COUNT];
     stand_in_handles resource_handles;
     FAST_MUTEX escape_mutex;
-    LIST_ENTRY gpuva_processes;
+    LIST_ENTRY gpuva_processes, gpuva_records;
     ULONG gpuva_handles, gpuva_spaces;
     ULONGLONG gpuva_maps, gpuva_unmaps;
     NTSTATUS gpuva_failure;
@@ -38,7 +38,7 @@ typedef struct { ULONG vas_handle, object_stage; } osvgpu_wddm_compute_channel;
 typedef struct osvgpu_wddm_process {
     HANDLE dxgk_process;
     osvgpu_wddm_adapter *adapter;
-    LIST_ENTRY gpuva_link;
+    LIST_ENTRY gpuva_link, gpuva_record_link;
     BOOLEAN gpuva_listed, gpuva_refused;
     osvgpu_gpuva_space gpuva;
     osvgpu_wddm_compute_channel virtual_channel;
@@ -307,6 +307,7 @@ static void fresh(void)
     pool_live = 0;
     adapter.message_page = message;
     InitializeListHead(&adapter.gpuva_processes);
+    InitializeListHead(&adapter.gpuva_records);
     for (ULONG i = 0; i < OSVGPU_APERTURE_PAGE_COUNT; ++i)
         adapter.aperture_pfns[i] = 0x7000 + i;
     new_process(&paging, 0x51);
@@ -575,6 +576,34 @@ static void check_lost_channel(void)
           !osvgpu_gpuva_is_mapped(&second.gpuva, 0x200000, 0x1000));
     map(&first, 0x400000, 0x300, 1);
     CHECK(!sent_count);
+
+    /* A process that has had DestroyProcess while a device still holds it is
+     * not followed, and Stop forgets its record too: its teardown, which comes
+     * after, calls the host for nothing the record held. */
+    fresh();
+    map(&first, 0x200000, 0x100, 4);
+    map(&second, 0x200000, 0x200, 4);
+    take_mutex(&adapter.escape_mutex);
+    osvgpu_wddm_gpuva_unlist(&second);
+    drop_mutex(&adapter.escape_mutex);
+    sent_count = 0;
+    osvgpu_wddm_gpuva_forget(&adapter);
+    CHECK(!sent_count && !pool_live &&
+          !NT_SUCCESS(second.gpuva.failure) &&
+          !osvgpu_gpuva_is_mapped(&second.gpuva, 0x200000, 0x1000));
+    CHECK(close_space(&second) == STATUS_SUCCESS && !sent_count);
+
+    /* A closed record is no longer among them, so its process may be freed.
+     * A retried teardown closes it again. */
+    fresh();
+    map(&first, 0x200000, 0x100, 4);
+    map(&second, 0x200000, 0x200, 4);
+    CHECK(close_space(&first) == STATUS_SUCCESS && sent_count);
+    CHECK(close_space(&first) == STATUS_SUCCESS && !sent_count);
+    CHECK(adapter.gpuva_records.Flink == &second.gpuva_record_link &&
+          adapter.gpuva_records.Blink == &second.gpuva_record_link);
+    CHECK(close_space(&second) == STATUS_SUCCESS && !pool_live);
+    CHECK(IsListEmpty(&adapter.gpuva_records));
 
     /* After a lost reply nothing is written into the message page, which the
      * host may still read: not by an update, and not by a process's exit. */

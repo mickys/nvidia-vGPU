@@ -3,7 +3,8 @@
 """Run the miniport's RPC exchange against a mock host and check the failure
 record (card #159): one record for the exchange that poisons the channel, with
 the step it failed at, written only once rpc_mutex is released; none for a reply
-that succeeds or that the host refuses."""
+that succeeds or that the host refuses. With the BAR unmapped it writes
+nothing (card #174)."""
 import os
 import re
 import shlex
@@ -52,6 +53,7 @@ typedef struct { int64_t QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xc0000001u)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000du)
 #define STATUS_DEVICE_PROTOCOL_ERROR ((NTSTATUS)0xc0000186u)
+#define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xc00000a3u)
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 
 typedef struct osvgpu_wddm_adapter {
@@ -173,6 +175,12 @@ int main(void)
 
     reset(); reply_result = 0x1a;
     assert(exchange() == STATUS_UNSUCCESSFUL && !records && !adapter.rpc_poisoned);
+
+    /* After Stop the BAR is unmapped: nothing is written, and no failure. */
+    reset(); adapter.bar0 = NULL; adapter.bar0_length = 0;
+    assert(exchange() == STATUS_DEVICE_NOT_READY && !records && !adapter.rpc_poisoned);
+    for (size_t i = 0; i < RTL_NUMBER_OF(send_ring); ++i)
+        assert(!send_ring[i]);
 
     reset(); page_address.QuadPart = -1;
     poisoned_once(OSVGPU_RPC_FAILED_DESCRIPTOR);

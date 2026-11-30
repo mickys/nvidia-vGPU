@@ -538,6 +538,7 @@ typedef struct osvgpu_wddm_adapter {
 #if OSVGPU_INTERNAL_GPUMMU
     /* The mapping layer, under escape_mutex. */
     LIST_ENTRY gpuva_processes; /* whose updates it follows */
+    LIST_ENTRY gpuva_records; /* every process with a mapping record */
     ULONG gpuva_handles;        /* resource handles the spaces hold */
     ULONG gpuva_spaces;         /* host address spaces made */
     ULONGLONG gpuva_maps, gpuva_unmaps;
@@ -618,6 +619,7 @@ typedef struct osvgpu_wddm_process {
     LIST_ENTRY compute_aliases;
 #if OSVGPU_INTERNAL_GPUMMU
     LIST_ENTRY gpuva_link;  /* adapter->gpuva_processes, to DestroyProcess */
+    LIST_ENTRY gpuva_record_link; /* adapter->gpuva_records, while it has one */
     BOOLEAN gpuva_listed;
     BOOLEAN gpuva_refused;  /* the host refused it an address space */
     osvgpu_gpuva_space gpuva;
@@ -1975,6 +1977,12 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     if (adapter->rpc_poisoned) {
         ExReleaseFastMutex(&adapter->rpc_mutex);
         return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    /* Stop unmaps the BAR, and a process that a device still holds may be torn
+     * down after it. With a length of 0 the store check below would pass. */
+    if (adapter->bar0 == NULL) {
+        ExReleaseFastMutex(&adapter->rpc_mutex);
+        return STATUS_DEVICE_NOT_READY;
     }
 
     step = OSVGPU_RPC_FAILED_DESCRIPTOR;
@@ -4667,6 +4675,7 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     InitializeListHead(&adapter->compute_processes);
 #if OSVGPU_INTERNAL_GPUMMU
     InitializeListHead(&adapter->gpuva_processes);
+    InitializeListHead(&adapter->gpuva_records);
 #endif
     osvgpu_wddm_init_completion_kick(adapter);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE

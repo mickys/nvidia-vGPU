@@ -56,6 +56,16 @@ static BOOLEAN osvgpu_wddm_virtual_channel_ready(
         state->gpfifo_page != NULL && state->push_page != NULL;
 }
 
+/* Whether the host's space can still be taken to match VidMm's. A failed
+ * space does not, and after a lost reply the layer makes no more host calls, so
+ * an invalidation since then has not reached the host. */
+static BOOLEAN osvgpu_wddm_virtual_space_follows(
+    const osvgpu_wddm_adapter *adapter, const osvgpu_wddm_process *process)
+{
+    return !adapter->rpc_poisoned && process->gpuva.ops != NULL &&
+        NT_SUCCESS(process->gpuva.failure);
+}
+
 /* A virtual packet's part of osvgpu_wddm_start_graphics_packet: its GPFIFO
  * entries and fence. The caller publishes `next_put`. Holds
  * graphics_submit_lock. */
@@ -70,6 +80,13 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
     uint32_t next_put;
 
     if (state == NULL || !osvgpu_wddm_virtual_channel_ready(state))
+        return STATUS_DEVICE_NOT_READY;
+    /* A queued packet was checked when it was accepted, and the space may have
+     * stopped following VidMm since. It must not run then. SubmitCommandVirtual
+     * has returned for it, so this takes the queued-fault path, not the
+     * refusal's. */
+    if (!osvgpu_wddm_virtual_space_follows(adapter,
+            CONTAINING_RECORD(state, osvgpu_wddm_process, virtual_channel)))
         return STATUS_DEVICE_NOT_READY;
     RtlCopyMemory(&command, packet->dma, sizeof(command));
     const ULONGLONG value_va =
@@ -169,10 +186,7 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_process *process = context->virtual_process;
     if (!osvgpu_wddm_virtual_channel_ready(&process->virtual_channel))
         return OSVGPU_VIRTUAL_REFUSE_CHANNEL;
-    /* After a lost reply the layer makes no more host calls, so an
-     * invalidation since then has not reached the host. */
-    if (adapter->rpc_poisoned || process->gpuva.ops == NULL ||
-        !NT_SUCCESS(process->gpuva.failure))
+    if (!osvgpu_wddm_virtual_space_follows(adapter, process))
         return OSVGPU_VIRTUAL_REFUSE_SPACE;
     const osvgpu_wddm_virtual_command command = {
         .address = args->DmaBufferVirtualAddress,

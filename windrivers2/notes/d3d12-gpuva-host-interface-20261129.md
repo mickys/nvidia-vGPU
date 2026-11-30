@@ -378,6 +378,19 @@ and Windows has not made a virtual context or called
 - All spaces together hold at most 32,768 of the 65,503 resource handle
   suffixes, so that mirroring cannot use up what allocations need. A space that
   asks for more fails.
+- `StopDevice` and `RemoveDevice` forget every record without a host call. Since
+  card #174 that includes the record of a process that has had `DestroyProcess`
+  and that a device still holds, which the list above no longer has: the adapter
+  lists records separately, from the making of a space until the teardown has
+  closed it.
+- Also since card #174, in default builds too, the RPC exchange returns
+  `STATUS_DEVICE_NOT_READY` once the BAR is unmapped, before it touches the send
+  ring or a register, and records no RPC failure. A teardown after Stop, of a
+  virtual channel or of process compute's, therefore fails and keeps its process
+  record, as any failed teardown does. It has encoded its message into the
+  message page by then. By the code, the exchange would otherwise have passed
+  its bounds check (the BAR length is 0) and written a register through a null
+  pointer. Whether Windows tears a process down after Stop has not been seen.
 
 ### The gaps the #99 review named
 
@@ -417,6 +430,14 @@ runs with them, has not been seen.
   run one at a time, and completion, preemption, timeout and reset are shared.
   An engine reset that takes a hung virtual packet frees that process's channel;
   its next virtual context makes it again.
+- A packet that waited in the queue is checked again when its turn comes (card
+  #174). If its space has failed or a reply has been lost, nothing is given to
+  the channel. `SubmitCommandVirtual` has returned success by then, so this is
+  no refusal: like any queued packet that cannot start, it is reported with
+  `DXGK_INTERRUPT_DMA_FAULTED` when its time is up (5 s). The offline test
+  checks the report; what Windows does next has not been seen. The check is
+  made once, at the start: a space that fails while its packet is running does
+  not stop it.
 
 A process's commands run on a channel whose address space is that process's. The
 channel's GPFIFO and push pages are mapped in the same space, so a process's own
@@ -463,7 +484,10 @@ virtual context is destroyed, since the submission can run above
   `tests/c6_virtual_host.inc`, which builds address spaces from the real RPC
   messages. A stand-in GPU translates the ring, the command buffer and the fence
   through the channel's own space, so a command runs only if the address VidMm
-  gave it reaches the mapping of the pages VidMm named.
+  gave it reaches the mapping of the pages VidMm named. It also fails a queued
+  packet's space, or loses a reply, before the packet's turn. The record that
+  outlives `DestroyProcess` is a case of `make test-wddm-gpuva-host`, and the
+  unmapped BAR one of `tests/test_wddm_rpc_failure.py`, which `make test` runs.
 - `make test-wddm-gpuva-host`, `make test-wddm-gpuva` and `test_wddm_gpummu`
   cover the per-process paths, the mapped-range check and the two caps.
 

@@ -341,6 +341,7 @@ static NTSTATUS osvgpu_wddm_gpuva_open(osvgpu_wddm_adapter *adapter,
     channel->vas_handle = handle;
     channel->object_stage = 1;
     osvgpu_gpuva_init(&process->gpuva, &osvgpu_wddm_gpuva_ops, process);
+    InsertTailList(&adapter->gpuva_records, &process->gpuva_record_link);
     ++adapter->gpuva_spaces;
     return STATUS_SUCCESS;
 }
@@ -475,25 +476,28 @@ static NTSTATUS osvgpu_wddm_gpuva_close(osvgpu_wddm_process *process)
     const ULONGLONG before = process->gpuva.unmaps;
     const NTSTATUS status = osvgpu_gpuva_destroy(&process->gpuva);
     process->adapter->gpuva_unmaps += process->gpuva.unmaps - before;
+    /* The record is empty either way, and the process may be freed next. A
+     * retried teardown comes here again, so the entry is left removable. */
+    RemoveEntryList(&process->gpuva_record_link);
+    InitializeListHead(&process->gpuva_record_link);
     return status;
 }
 
-/* The device is going: forget every record. The host channel's teardown, not
- * a call from here, ends what the host holds. */
+/* The device is going: forget every record, also that of a process which has
+ * had DestroyProcess and which a device still holds. The host channel's
+ * teardown, not a call from here, ends what the host holds. */
 static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
 {
     PLIST_ENTRY entry;
 
     ExAcquireFastMutex(&adapter->escape_mutex);
-    for (entry = adapter->gpuva_processes.Flink;
-         entry != &adapter->gpuva_processes; entry = entry->Flink) {
+    for (entry = adapter->gpuva_records.Flink;
+         entry != &adapter->gpuva_records; entry = entry->Flink) {
         osvgpu_wddm_process *process =
-            CONTAINING_RECORD(entry, osvgpu_wddm_process, gpuva_link);
-        if (process->gpuva.ops != NULL) {
-            if (NT_SUCCESS(process->gpuva.failure))
-                process->gpuva.failure = STATUS_DEVICE_NOT_READY;
-            osvgpu_gpuva_discard(&process->gpuva);
-        }
+            CONTAINING_RECORD(entry, osvgpu_wddm_process, gpuva_record_link);
+        if (NT_SUCCESS(process->gpuva.failure))
+            process->gpuva.failure = STATUS_DEVICE_NOT_READY;
+        osvgpu_gpuva_discard(&process->gpuva);
     }
     adapter->gpuva_handles = 0;
     ExReleaseFastMutex(&adapter->escape_mutex);

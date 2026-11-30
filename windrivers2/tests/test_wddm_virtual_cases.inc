@@ -128,6 +128,7 @@ static void virtual_adapter(void)
     InitializeListHead(&adapter.allocations);
     InitializeListHead(&adapter.compute_processes);
     InitializeListHead(&adapter.gpuva_processes);
+    InitializeListHead(&adapter.gpuva_records);
     memset(push, 0, sizeof(push));
     memset(userd, 0, sizeof(userd));
     now = 1;
@@ -243,6 +244,51 @@ static void refused(DXGKARG_SUBMITCOMMANDVIRTUAL args, ULONG reason,
     fences_are(fence, fence);
     CHECK(query_current_fence() == fence && notifications == notified &&
           adapter.graphics_last_submitted_fence == fence);
+}
+
+/* A packet waiting behind another one was accepted while its space followed
+ * VidMm. If that ends before its turn, it is not given to the channel. */
+static void virtual_queued_recheck(BOOLEAN lost_reply)
+{
+    osvgpu_wddm_context *context_a, *context_b;
+
+    virtual_adapter();
+    virtual_device_count = 0;
+    osvgpu_wddm_process *a = new_process(0x600, FALSE);
+    osvgpu_wddm_process *b = new_process(0x700, FALSE);
+    vidmm_maps(a, VIRTUAL_VA, 0, 1, FALSE);
+    vidmm_maps(b, VIRTUAL_VA, 2, 1, FALSE);
+    CHECK(open_context(new_device(a), TRUE, &context_a) == STATUS_SUCCESS);
+    CHECK(open_context(new_device(b), TRUE, &context_b) == STATUS_SUCCESS);
+    write_commands(0x10, 8, 0xc0de0100u);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 201) == STATUS_SUCCESS);
+    CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 202) == STATUS_SUCCESS);
+    CHECK(adapter.graphics_queue_count == 2);
+
+    if (lost_reply) {
+        adapter.rpc_poisoned = TRUE;
+    } else {
+        vidmm_maps(b, VIRTUAL_VA + 0x10000, 4, 1, TRUE);
+        CHECK(!NT_SUCCESS(b->gpuva.failure));
+    }
+
+    /* The packet ahead completes; B's turn gives its channel nothing. */
+    const UINT rung = doorbells, faults = fault_notifications;
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0100u);
+    tick();
+    fences_are(201, 201);
+    CHECK(doorbells == rung && !gp_put_of(&b->virtual_channel) &&
+          !adapter.graphics_submit_active &&
+          adapter.graphics_queue_count == 1);
+    CHECK(adapter.graphics_queued_fault_fence == 202 &&
+          adapter.graphics_queued_fault_status == STATUS_DEVICE_NOT_READY);
+
+    /* It takes the queued-fault path once its time is up. */
+    now += OSVGPU_HEAD_TIMEOUT_100NS;
+    tick();
+    CHECK(fault_notifications == faults + 1 && faulted_fence == 202);
+    fences_are(201, 201);
 }
 
 static void virtual_submission(void)
@@ -641,8 +687,13 @@ static void virtual_submission(void)
     for (ULONG i = 0; i < HOST_PAGES; ++i)
         CHECK(!host_page_used[i]);
     CHECK(!adapter.gpuva_handles && !mutex_depth && !locks);
-    virtual_host = FALSE;
     puts("WDDM virtual submission: VidMm addresses reach each process's own "
          "channel and pages, one queue, refusals that complete their fence, "
          "reset, and teardown order passed");
+
+    virtual_queued_recheck(FALSE);
+    virtual_queued_recheck(TRUE);
+    virtual_host = FALSE;
+    puts("WDDM virtual submission: a queued packet does not start once its "
+         "space has failed or a reply is lost; it is reported faulted");
 }
