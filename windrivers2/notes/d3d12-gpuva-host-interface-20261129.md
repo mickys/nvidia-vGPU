@@ -392,6 +392,34 @@ and Windows has not made a virtual context or called
   its bounds check (the BAR length is 0) and written a register through a null
   pointer. Whether Windows tears a process down after Stop has not been seen.
 
+**The default build on a guest (card #222, 2026-11-30).** c01, base `b0004`, signed trial 2026.11.30.6120 from
+`073f5eb4` (`main` as it was; it holds #174 and #201), default switches, one session under a live `journalctl -k -f`
+watch on edi with a hard stop at the first Xid; no memory pressure and no provoked fault. The driver's trace values
+(they persist across boots) were read 24 s into the trial's first boot and removed before the test, then read after
+the test, with the adapter disabled and after it was enabled again.
+
+- Boot: device code 0. `test_d3d11_array_sample`: 0 mismatches in 855 pixels; the desktop screenshot after it is
+  normal.
+- Disabling the adapter ran Stop: `StopDeviceStatusTrace` 0 with a new `StopDeviceTime100nsTrace`. The console capture
+  then was black (800x600). Enabling it again gave problem `CM_PROB_FAILED_POST_START` (Code 43), and the console
+  showed the desktop at 800x600. That is the same problem code as card #152's restart limit; this run did not read the
+  start traces #152 records, so it does not show the same cause. A clean shutdown followed.
+- No `RpcFailureTrace` at any read, no `WddmAsyncTerminalTimeoutTrace`, no `VaHistoryTrace`, and no minidump,
+  bugcheck, application error or display/TDR event in what was read. **The last read in the guest was before the final
+  shutdown;** nothing was read after it (the shutdown itself was confirmed clean). The watch captured 28 kernel lines
+  with no `NVRM: Xid`, and `journalctl -k` over the run window (28 lines) has none; the 16:25 control shows that day's
+  Xid 31.
+- **This does not show that the new guard ever ran.** It returns an error and records nothing, so a missing
+  `RpcFailureTrace` says only that no RPC failure was recorded. Whether anything asked for an RPC after the BAR was
+  unmapped is not known.
+- The first read, before anything was removed, had `VaFreeWhileQueuedCountTrace` 16 (card #209 saw 16 too).
+  `VaDrainWaitCountTrace` and `VaDrainGaveUpCountTrace` were absent at all four reads, and after the removal the two
+  `VaFree*` values did not come back. This is not card #219's run.
+- **The `OSVGPU_INTERNAL_GPUMMU=1` half was not reachable and not run:** the only guest program that makes a virtual
+  context failed at `D3DKMTCreateContextVirtual` in its one run, while card #182 was open (card #167, below; not
+  retried here), so no packet could be queued to a healthy space. The start recheck and the record list have still
+  only run offline.
+
 ### The gaps the #99 review named
 
 | gap | now |
