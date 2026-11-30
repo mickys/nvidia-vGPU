@@ -327,6 +327,8 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None,
   <on_poweroff>destroy</on_poweroff>
   <on_reboot>destroy</on_reboot>
   <on_crash>destroy</on_crash>
+  <!-- The WDDM driver does not survive guest sleep (card #160): ACPI offers no S3 or S4. -->
+  <pm><suspend-to-mem enabled='no'/><suspend-to-disk enabled='no'/></pm>
   <devices>
     <emulator>{cfg['emulator']}</emulator>
     <disk type='file' device='disk'>

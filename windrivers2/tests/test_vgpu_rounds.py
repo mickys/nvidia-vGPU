@@ -615,6 +615,17 @@ class RoundsTest(unittest.TestCase):
         self.host.run = record
         return defined
 
+    def test_slot_xml_offers_no_guest_sleep_in_either_display(self):
+        from xml.etree import ElementTree
+
+        for display in vr.DISPLAYS:
+            text = vr.domain_xml(self.t.cfg, "n", self.root / "slots/c01", "u", "m", 1,
+                                 display=display)
+            pm = ElementTree.fromstring(text).findall("pm")
+            self.assertEqual(len(pm), 1, display)
+            self.assertEqual({child.tag: child.get("enabled") for child in pm[0]},
+                             {"suspend-to-mem": "no", "suspend-to-disk": "no"}, display)
+
     def test_slot_display_redefines_only_that_slot(self):
         seed_base(self.t, self.root)
         defined = self.defined_xml()

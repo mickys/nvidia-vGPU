@@ -523,6 +523,17 @@ hangs and the reset fails is the likely reading; it was not shown, and `+0x7480`
 was not matched to a function. **Sleep does not work with this driver** (card
 #160).
 
+**Card #160, first step:** `tools/vgpu_rounds.py` now writes `<pm>` with
+`suspend-to-mem` and `suspend-to-disk` disabled into every slot and base-builder
+domain, so the guest should be offered neither S3 nor S4. On `edi`'s libvirt, converting c04's definition
+with and without the element to a QEMU command line (`virsh domxml-to-native`,
+which defines and starts nothing) differs only by `-global
+ICH9-LPC.disable_s3=1` and `-global ICH9-LPC.disable_s4=1`; the XML also passes
+the host's `domain.rng`. **No guest has run with it.** A slot gets it only when
+it is redefined with this tool (`slot display <slot> ramfb` for the vGPU-only
+display), and the tool installed on `edi` does not have it. The driver itself
+still does not survive a D3 and D0.
+
 ### Updating the running driver: Code 43, and VNC comes back at 800x600
 
 `pnputil /add-driver ... /install` of 6104 on the running 6103 (the repository's
