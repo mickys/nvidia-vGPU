@@ -19,13 +19,14 @@ static const FORMATOP osvgpu_d3d9_formats[] = {
     /* OFFSCREENPLAIN lets the application create the system-memory surface it
      * reads the back buffer into. */
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
-        FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION | FORMATOP_OFFSCREENPLAIN},
+        FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION | FORMATOP_OFFSCREENPLAIN |
+        FORMATOP_TEXTURE},
 #else
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif
 #if OSVGPU_INTERNAL_D3D9_HAL
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
-        FORMATOP_OFFSCREENPLAIN},
+        FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE},
 #else
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif
@@ -44,8 +45,12 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
      * buffer, and Present crashes locking it (notes/d3d9-windowed-present.md). */
     .Caps = 0x00000040,
     .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
-    .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
+    /* Textures hold data that StretchRect can read; nothing samples them yet. */
+    .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
     .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,
+    .MaxTextureWidth = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
+    .MaxTextureHeight = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
+    .MaxTextureAspectRatio = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .FVFCaps = 1,
     .MaxVertexIndex = 0xffff,
     .VertexShaderVersion = D3DVS_VERSION(0, 0),

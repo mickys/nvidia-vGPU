@@ -48,8 +48,9 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .DeviceType = D3DDEVTYPE_HAL,
         .Caps = 0x00000040, /* DDCAPS_BLT: notes/d3d9-windowed-present.md */
         .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
-        .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
+        .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
         .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,
+        .MaxTextureWidth = 8192, .MaxTextureHeight = 8192, .MaxTextureAspectRatio = 8192,
         .FVFCaps = 1,
         .MaxVertexIndex = 0xffff,
         .VertexShaderVersion = D3DVS_VERSION(0, 0),
@@ -57,8 +58,8 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     };
     const UINT operations[2] = {
         FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION |
-            FORMATOP_OFFSCREENPLAIN,
-        FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_OFFSCREENPLAIN,
+            FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE,
+        FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE,
     };
 #else
     const D3DCAPS9 implemented = {.DeviceType = D3DDEVTYPE_HAL};

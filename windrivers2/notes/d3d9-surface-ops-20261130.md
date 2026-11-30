@@ -39,9 +39,23 @@ Offline, `test_umd_d3d9_context` covers the new paths with the switch on (lock
 flags, one lock for a copy within one surface, refusals), and keeps the old
 refusals with it off.
 
+## One-level textures (card #84, first part)
+
+`CreateTexture` in `D3DPOOL_DEFAULT` with one level, A8R8G8B8 and X8R8G8B8, and
+`UpdateTexture` from a system-memory texture. `d3d9.dll` sends the video texture
+to the driver in the video-memory pool with the flags `Texture` and
+`NotLockable` (read from a trace build), so the surface refuses `Lock`. What the
+caps needed: `MaxTextureWidth`, `MaxTextureHeight`, `MaxTextureAspectRatio`,
+`FORMATOP_TEXTURE` on both formats and
+`D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES`, so that the test can read a texture
+level back with `StretchRect`. They were added together; none was removed one at
+a time. **Nothing samples a texture yet.**
+
+The test's two texture cases compare all 4096 pixels after `UpdateTexture`.
+
 ## Not done
 
-Textures (`CreateTexture`, `UpdateTexture`), mip chains, cube and volume
+Mip chains, cube and volume
 textures, other formats (R5G6B5, A8, L8, DXT, float, depth), render targets with
 other formats, scaled or format-converting `StretchRect` on video surfaces,
 discard and no-overwrite locks, automatic mips and resolve. Sampling needs the

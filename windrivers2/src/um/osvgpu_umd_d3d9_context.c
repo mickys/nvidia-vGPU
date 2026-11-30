@@ -253,6 +253,19 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
     return FAILED(status) ? status : result;
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* d3d9.dll asks for an offscreen plain surface with no flags, and for a
+ * default-pool texture with Texture and NotLockable. */
+static BOOL plain_surface_flags(D3DDDI_RESOURCEFLAGS flags)
+{
+    if (flags.Texture) {
+        flags.Texture = 0;
+        flags.NotLockable = 0;
+    }
+    return !flags.Value;
+}
+#endif
+
 static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATERESOURCE *args)
 {
     const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
@@ -267,13 +280,17 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
 #endif
     BOOL plain = FALSE;
 #if OSVGPU_INTERNAL_D3D9_HAL
-    /* An offscreen plain surface in the default pool: the same linear
-     * allocation without the render-target use, and lockable. */
+    /* An offscreen plain surface or a one-level texture in the default pool:
+     * the same linear allocation without the render-target use. */
     plain = !flags.RenderTarget;
 #endif
     if (!video_pool || (args->Format != D3DDDIFMT_X8R8G8B8 &&
         args->Format != D3DDDIFMT_A8R8G8B8) ||
-        (plain ? flags.Value != 0 : flags.Value != supported.Value) ||
+#if OSVGPU_INTERNAL_D3D9_HAL
+        (plain ? !plain_surface_flags(flags) : flags.Value != supported.Value) ||
+#else
+        flags.Value != supported.Value ||
+#endif
         !device->allocate || !device->deallocate)
         return D3DERR_NOTAVAILABLE;
     if (surface->pSysMem || surface->Depth > 1 || !surface->Width || !surface->Height ||
@@ -355,7 +372,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     resource->slice_pitch = pitch * surface->Height;
     resource->bytes_per_element = 4;
     resource->format = args->Format;
-    resource->video = plain;
+    resource->video = plain && !args->Flags.NotLockable;
     resource->wddm_format = desc.format;
     resource->next = device->resources;
     device->resources = resource;
@@ -388,8 +405,8 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
     if (args->Flags.RenderTarget)
         return create_render_target(device, args);
 #if OSVGPU_INTERNAL_D3D9_HAL
-    if (!args->Flags.Value && (args->Pool == D3DDDIPOOL_VIDEOMEMORY ||
-                               args->Pool == D3DDDIPOOL_LOCALVIDMEM))
+    if (plain_surface_flags(args->Flags) && (args->Pool == D3DDDIPOOL_VIDEOMEMORY ||
+                                             args->Pool == D3DDDIPOOL_LOCALVIDMEM))
         return create_render_target(device, args);
 #endif
     D3DDDI_RESOURCEFLAGS requested = args->Flags;

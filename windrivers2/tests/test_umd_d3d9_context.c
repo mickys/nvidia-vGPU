@@ -419,6 +419,10 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     video.Format = D3DDDIFMT_R5G6B5;
     CHECK(create_resource(funcs, args->hDevice, &video) == D3DERR_NOTAVAILABLE);
     video.Format = D3DDDIFMT_A8R8G8B8;
+    video.Flags.CpuOptimized = 1;
+    CHECK(create_resource(funcs, args->hDevice, &video) == D3DERR_NOTAVAILABLE);
+    video.Flags.CpuOptimized = 0;
+    video.Flags.Texture = 1; /* A one-level texture is the same surface. */
     CHECK(create_resource(funcs, args->hDevice, &video) == S_OK);
     static UINT source[9][65], result[9][65];
     for (UINT y = 0; y < 9; ++y)
@@ -482,6 +486,17 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     CHECK(((const UINT *)((const BYTE *)target_backing + 2 * 512))[1] == 0x7bde2468u);
     CHECK(funcs->pfnDestroyResource(args->hDevice, from_handle) == S_OK);
     CHECK(funcs->pfnDestroyResource(args->hDevice, to_handle) == S_OK);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    /* What d3d9.dll sends for a default-pool texture. NotLockable without
+     * Texture is not a surface it asks for. */
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.NotLockable = 1};
+    CHECK(create_resource(funcs, args->hDevice, &video) == D3DERR_NOTAVAILABLE);
+    video.Flags.Texture = 1;
+    CHECK(create_resource(funcs, args->hDevice, &video) == S_OK);
+    D3DDDIARG_LOCK denied = {.hResource = video.hResource};
+    const unsigned locks = video_locks;
+    CHECK(funcs->pfnLock(args->hDevice, &denied) == D3DERR_NOTAVAILABLE && video_locks == locks);
     CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
     alpha_mode = FALSE;

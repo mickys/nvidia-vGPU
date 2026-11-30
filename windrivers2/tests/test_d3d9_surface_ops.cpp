@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // D3D9 surface operations that need no draws, on video-memory offscreen plain
-// surfaces: UpdateSurface, StretchRect, ColorFill, LockRect for reading and
-// writing, and GetRenderTargetData. Every step compares every pixel.
+// surfaces and one-level textures: UpdateSurface, UpdateTexture, StretchRect,
+// ColorFill, LockRect for reading and writing, and GetRenderTargetData. Every
+// step compares every pixel.
 //
 // Usage: test_d3d9_surface_ops [--warp-reference]
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
@@ -151,6 +152,43 @@ static void run(IDirect3DDevice9 *device, D3DFORMAT format, const char *name)
     source->Release();
 }
 
+// A one-level texture in video memory, filled by UpdateTexture and read back
+// through StretchRect into a render target. Nothing is sampled.
+static void run_texture(IDirect3DDevice9 *device, D3DFORMAT format, const char *name)
+{
+    const DWORD mask = format == D3DFMT_X8R8G8B8 ? 0x00ffffffu : 0xffffffffu;
+    printf("=== texture %s\n", name);
+    IDirect3DTexture9 *system = nullptr, *video = nullptr;
+    IDirect3DSurface9 *level = nullptr, *target = nullptr, *readback = nullptr;
+    if (!call("CreateTexture(system)", device->CreateTexture(extent, extent, 1, 0, format,
+            D3DPOOL_SYSTEMMEM, &system, nullptr)) ||
+        !call("CreateTexture(default)", device->CreateTexture(extent, extent, 1, 0, format,
+            D3DPOOL_DEFAULT, &video, nullptr)) ||
+        !call("CreateRenderTarget", device->CreateRenderTarget(extent, extent, format,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr)) ||
+        !call("CreateOffscreenPlainSurface(system)", device->CreateOffscreenPlainSurface(
+            extent, extent, format, D3DPOOL_SYSTEMMEM, &readback, nullptr)))
+        return;
+    const image expected = pattern();
+    D3DLOCKED_RECT lock = {};
+    if (!call("LockRect(system texture)", system->LockRect(0, &lock, nullptr, 0))) return;
+    for (UINT y = 0; y < extent; ++y)
+        memcpy(static_cast<BYTE *>(lock.pBits) + y * lock.Pitch, &expected[y * extent],
+               extent * 4);
+    call("UnlockRect(system texture)", system->UnlockRect(0));
+    if (call("UpdateTexture", device->UpdateTexture(system, video)) &&
+        call("GetSurfaceLevel", video->GetSurfaceLevel(0, &level)) &&
+        call("StretchRect(texture -> render target)",
+            device->StretchRect(level, nullptr, target, nullptr, D3DTEXF_NONE)) &&
+        call("GetRenderTargetData", device->GetRenderTargetData(target, readback)))
+        compare("UpdateTexture", readback, expected, mask);
+    if (level) level->Release();
+    if (readback) readback->Release();
+    if (target) target->Release();
+    video->Release();
+    system->Release();
+}
+
 int main(int argc, char **argv)
 {
     const bool reference = argc == 2 && !strcmp(argv[1], "--warp-reference");
@@ -187,6 +225,8 @@ int main(int argc, char **argv)
     }
     run(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
     run(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+    run_texture(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+    run_texture(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     d3d->Release();
