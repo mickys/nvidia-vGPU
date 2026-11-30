@@ -339,6 +339,12 @@ typedef struct {
 
 #include "osvgpu_wddm_va_history.inc"
 
+#ifndef OSVGPU_INTERNAL_SHARED_MAP_TRACE
+#define OSVGPU_INTERNAL_SHARED_MAP_TRACE 0
+#endif
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+#include "osvgpu_wddm_shared_trace.inc"
+#endif
 typedef struct osvgpu_wddm_adapter {
     osvgpu_preempt_capture preempt_capture;
     PDEVICE_OBJECT physical_device;
@@ -517,6 +523,9 @@ typedef struct osvgpu_wddm_adapter {
     PFN_NUMBER aperture_pfns[OSVGPU_APERTURE_PAGE_COUNT];
     volatile LONG aperture_map_calls;
     volatile LONG aperture_unmap_calls;
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+    osvgpu_wddm_shared_trace shared_trace;
+#endif
     osvgpu_wddm_post_display post;
 #if OSVGPU_INTERNAL_GPUMMU
     /* The mapping layer, under escape_mutex. */
@@ -750,6 +759,10 @@ typedef struct osvgpu_wddm_allocation {
     BOOLEAN is_primary;
     BOOLEAN is_standard;
     ULONGLONG gpu_virtual_address;
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+    ULONGLONG trace_last_address;
+    volatile LONG trace_patched_fence;
+#endif
 } osvgpu_wddm_allocation;
 
 /* Private payload for a WDDM shared primary. Initial placeholder backing is
@@ -12051,6 +12064,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     return osvgpu_wddm_render_clear_only(context_handle, args);
 }
 
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+#include "osvgpu_wddm_shared_trace.inc"
+#endif
+
 static BOOLEAN osvgpu_wddm_present_rect_valid(
     const RECT *rect, const osvgpu_wddm_allocation *allocation)
 {
@@ -12469,6 +12486,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
 
     if (adapter == NULL || args == NULL)
         return STATUS_INVALID_PARAMETER;
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+    osvgpu_shared_trace_patch(adapter, args);
+#endif
     osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
     const BOOLEAN d16 = (OSVGPU_INTERNAL_D16_UPLOAD || OSVGPU_INTERNAL_D16_READBACK) &&
         data && args->DmaBufferPrivateDataSize >= sizeof(*data) &&
@@ -12956,6 +12976,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         return osvgpu_wddm_submit_rejected(adapter, args, 1);
     }
     InterlockedIncrement(&adapter->graphics_submit_count);
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+    InterlockedIncrement(&adapter->shared_trace.submit_calls);
+#endif
     context = (osvgpu_wddm_context *)args->hContext;
     if (context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         context->device == NULL ||
@@ -13661,6 +13684,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
                     mdl, args->MapApertureSegment.MdlOffset, count);
                 if (!NT_SUCCESS(status))
                     return osvgpu_wddm_mode_result(4, status);
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+                osvgpu_shared_trace_map(adapter, allocation);
+#endif
             }
         }
         KeAcquireSpinLock(&adapter->aperture_lock, &old_irql);
@@ -13707,6 +13733,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
                 NTSTATUS status;
                 if (count != allocation->page_count)
                     return osvgpu_wddm_mode_result(4, STATUS_INVALID_PARAMETER);
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+                osvgpu_shared_trace_unmap(adapter, allocation);
+#endif
                 ExAcquireFastMutex(&adapter->escape_mutex);
                 status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
                 if (NT_SUCCESS(status)) {
@@ -14589,7 +14618,11 @@ NTSTATUS NTAPI DriverEntry(
     initialization.DxgkDdiCloseAllocation = osvgpu_wddm_close_allocation;
     initialization.DxgkDdiCreateContext = osvgpu_wddm_create_context;
     initialization.DxgkDdiDestroyContext = osvgpu_wddm_destroy_context;
+#if OSVGPU_INTERNAL_SHARED_MAP_TRACE
+    initialization.DxgkDdiRender = osvgpu_wddm_render_traced;
+#else
     initialization.DxgkDdiRender = osvgpu_wddm_render_clear;
+#endif
     initialization.DxgkDdiPresent = osvgpu_wddm_present;
     initialization.DxgkDdiIsSupportedVidPn = osvgpu_wddm_is_supported_vidpn;
     initialization.DxgkDdiRecommendFunctionalVidPn =

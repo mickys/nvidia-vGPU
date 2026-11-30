@@ -2178,6 +2178,37 @@ static void color_copy_primaries(void)
     memset(p, 0, sizeof(*p));
     printf("Level copy offline: all five levels accepted at their offsets; "
            "12 bad requests and a COPY_COLOR into the chain refused\n");
+
+    /* A command that names a shared surface VidMm has taken out of the
+     * aperture (no backing pages, no GPU address) is refused while Render
+     * builds it (card #96), as source and as destination. */
+    surfaces[0] = linear_source;
+    surfaces[1] = linear_source;
+    surfaces[1].gpu_virtual_address = apart;
+    surfaces[0].desc.flags = tiled;
+    for (UINT side = 0; side < 2; ++side) {
+        const osvgpu_wddm_allocation saved = surfaces[side];
+        surfaces[side].section_backed = TRUE;
+        surfaces[side].is_primary = surfaces[side].is_standard = FALSE;
+        args.pCommand = (VOID *)&copy;
+        args.CommandLength = sizeof(copy);
+        memset(p, 0, sizeof(*p));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        list[1].hDeviceSpecificAllocation = &surfaces[1];
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+        surfaces[side].backing_mdl = NULL;
+        surfaces[side].gpu_virtual_address = 0;
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0x6b, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+        surfaces[side] = saved;
+    }
+    memset(p, 0, sizeof(*p));
+    printf("Unmapped shared surface offline: a copy naming it is refused, "
+           "as source and as destination\n");
 }
 
 static void vulkan_buffer_copy(void)
