@@ -508,6 +508,9 @@ typedef struct osvgpu_wddm_adapter {
     HANDLE gpuva_owner;     /* the hProcess of its updates, or NULL */
     HANDLE gpuva_system[2]; /* the paging process, both of its handles */
     ULONG gpuva_vas;        /* the host address space, or 0 */
+    /* The first host call of this space that failed, frees included, and the
+     * host's result code for it (0 if the host gave none). */
+    ULONG gpuva_refused_function, gpuva_refused_result;
 #endif
 } osvgpu_wddm_adapter;
 

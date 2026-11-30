@@ -196,6 +196,62 @@ stand-in adapter and host.
 A system-memory entry's `PageAddress` goes to the host unchanged, as a frame
 number. VidMm is its source, as it is for the pages of any allocation.
 
+### Native check (card #148, 2026-11-30): the host refuses the first reservation
+
+Slot c02, base b0004, vGPU only, signed trials built with
+`OSVGPU_INTERNAL_GPUMMU=1` from `ef932e1c` (2026.11.30.6202, and 6203 with the
+two traces below) and from `df47321f` plus this change (6206, see below). The
+adapter starts with Code 0; on 6203 `osvgpu-d3d10-clear-test` and
+`osvgpu-graphics-clear-test` pass. No new host Xid, no bugcheck. **No address
+was mapped.**
+
+- The second address space is accepted (`GpuVaSpaceStatusTrace` 0).
+- The first update maps 2 entries at VA `0x10000`. The first entry is `Valid`
+  with segment 0 (system memory); its page differed per boot (`0x2771cd`,
+  `0x2697e0`, `0x26349f`, `0x103e00`).
+- `GpuVaStatusTrace` `0xc0000001`: the host refused function 52, the
+  reservation, with `0x1a` (`NV_ERR_INSUFFICIENT_RESOURCES`). For this first
+  2 MiB region the layer asks for **`0x1F0000` bytes at `0x10000`**, because it
+  maps nothing below 64 KiB.
+- Two new traces say which call and answer: `GpuVaRefusedFunctionTrace` and
+  `GpuVaHostResultTrace` record the first host call of a space that failed,
+  frees included. A new space writes zeros, so an earlier boot's values do not
+  pass as current.
+
+**Which fixed reservations the host takes in that space** (6206, with a
+throwaway probe that is not in the tree; each accepted one was then freed and
+the free succeeded):
+
+| bytes | address | address aligned to | answer |
+| --- | --- | --- | --- |
+| `0x1F0000` (the layer's) | `0x10000` | 64 KiB | refused `0x1a` |
+| `0x1F0000` | `0x700010000` | 64 KiB | refused `0x1a` |
+| 64 KiB | `0x10000` | 64 KiB | refused `0x1a` |
+| 64 KiB | `0x700010000` | 64 KiB | refused `0x1a` |
+| 2 MiB | `0x700010000` | 64 KiB | refused `0x1a` |
+| 64 KiB | `0x100000` | 1 MiB | accepted |
+| 64 KiB | `0x200000` | 2 MiB | accepted |
+| 64 KiB | `0x700000000` | 4 GiB | accepted |
+| 2 MiB | `0x200000` | 2 MiB | accepted |
+
+So in these runs **every refused reservation started at an address aligned to
+64 KiB only, and every accepted one at an address aligned to 1 MiB or more**.
+It is not a floor on low addresses (`0x700010000` is refused, `0x100000` taken)
+and not the size (64 KiB is taken at an aligned address, 2 MiB refused at an
+unaligned one). The smallest accepted alignment (between 128 KiB and 1 MiB) was
+not measured, nor why the host wants it; the 128 KiB big page of the
+`FERMI_VASPACE_A` class is a guess, not tested. (An earlier build, 6204, took
+2 MiB reservations at `0x200000`, `0x4000000`, `0x100000000` and
+`0x700000000` and refused 64 KiB at `0x10000`; its probe changed address and
+size together and did not settle this.)
+
+Not reached: memory registration and mapping in that space, so assumption 1
+(what `PageAddress` counts from) and the range map of assumption 3 are still
+open. No aperture entry was seen in the first update.
+`GpuVaDestroyStatusTrace` stayed absent, also after `dwm.exe` was restarted on
+6203. From that I infer the followed process is not `dwm.exe`; the destroy
+path's process match has not been seen to work natively.
+
 ### Assumptions the native check has to settle
 
 1. An aperture entry's `PageAddress` is the page's number counted from the start

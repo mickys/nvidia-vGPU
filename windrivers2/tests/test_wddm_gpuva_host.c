@@ -30,6 +30,7 @@ typedef struct osvgpu_wddm_adapter {
     HANDLE gpuva_owner;
     HANDLE gpuva_system[2];
     ULONG gpuva_vas;
+    ULONG gpuva_refused_function, gpuva_refused_result;
     ULONG compute_sequence;
 } osvgpu_wddm_adapter;
 
@@ -178,6 +179,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     ++sent_count;
     if (refuse_function == function) {
         refuse_function = 0;
+        ((ULONG *)message)[4] = 0x56; /* the reply header's result */
         return STATUS_UNSUCCESSFUL;
     }
     return STATUS_SUCCESS;
@@ -190,6 +192,11 @@ static NTSTATUS osvgpu_wddm_free_rm_object(osvgpu_wddm_adapter *a,
           sent_count < RTL_NUMBER_OF(sent));
     sent[sent_count].function = OSVGPU_FN_FREE;
     sent[sent_count++].object = handle;
+    if (refuse_function == OSVGPU_FN_FREE) {
+        refuse_function = 0;
+        ((ULONG *)message)[4] = 0x57;
+        return STATUS_UNSUCCESSFUL;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -316,6 +323,9 @@ void mainCRTStartup(void)
           traced(L"GpuVaEntriesTrace", 4) &&
           traced(L"GpuVaFirstPteFlagsTrace", entries[0].Flags) &&
           traced(L"GpuVaFirstPtePageTrace", 0x1234));
+    /* A new space clears what an earlier one may have left behind. */
+    CHECK(traced(L"GpuVaRefusedFunctionTrace", 0) &&
+          traced(L"GpuVaHostResultTrace", 0));
     CHECK(held_suffixes() == 2 && pool_live == 1);
 
     /* Another process is not followed. */
@@ -357,6 +367,8 @@ void mainCRTStartup(void)
     CHECK(sent_count == 1 && !adapter.gpuva_owner &&
           traced(L"GpuVaSpaceStatusTrace", (ULONG)STATUS_UNSUCCESSFUL) &&
           absent(L"GpuVaStatusTrace"));
+    CHECK(traced(L"GpuVaRefusedFunctionTrace", OSVGPU_FN_ALLOC_OBJECT) &&
+          traced(L"GpuVaHostResultTrace", 0x56));
 
     /* A refused map is recorded with what the update was given. */
     fresh();
@@ -366,6 +378,9 @@ void mainCRTStartup(void)
     CHECK(traced(L"GpuVaStatusTrace", (ULONG)STATUS_UNSUCCESSFUL) &&
           traced(L"GpuVaAddressTrace", 0x200000) &&
           traced(L"GpuVaMapCountTrace", 0) && held_suffixes() == 1);
+    /* Which call the host refused, and what it answered. */
+    CHECK(traced(L"GpuVaRefusedFunctionTrace", OSVGPU_FN_MAP_MEMORY_DMA) &&
+          traced(L"GpuVaHostResultTrace", 0x56));
     send(&update); /* the failed space asks for nothing more */
     CHECK(!sent_count);
     osvgpu_wddm_gpuva_process_gone(&adapter, &second);
@@ -392,6 +407,36 @@ void mainCRTStartup(void)
           traced(L"GpuVaFirstPtePageTrace", OSVGPU_APERTURE_PAGE_COUNT));
     osvgpu_wddm_gpuva_process_gone(&adapter, &second);
     CHECK(!pool_live && !held_suffixes());
+
+    /* A free the host refuses during an update is recorded as one. */
+    fresh();
+    pages(0, 0x1234, 4);
+    update = leaf((HANDLE)&first, 0x200000, 4);
+    send(&update);
+    CHECK(sent_count == 4 && traced(L"GpuVaStatusTrace", 0));
+    RtlZeroMemory(entries, sizeof(entries));
+    refuse_function = OSVGPU_FN_FREE; /* the invalidated run's memory object */
+    send(&update);
+    CHECK(sent_count == 2 && sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+          sent[1].function == OSVGPU_FN_FREE && !refuse_function);
+    CHECK(traced(L"GpuVaStatusTrace", (ULONG)STATUS_UNSUCCESSFUL) &&
+          traced(L"GpuVaRefusedFunctionTrace", OSVGPU_FN_FREE) &&
+          traced(L"GpuVaHostResultTrace", 0x57));
+    osvgpu_wddm_gpuva_process_gone(&adapter, &first);
+
+    /* And one refused while the space is destroyed. */
+    fresh();
+    pages(0, 0x1234, 4);
+    send(&update);
+    sent_count = trace_count = 0;
+    refuse_function = OSVGPU_FN_FREE;
+    osvgpu_wddm_gpuva_process_gone(&adapter, &first);
+    CHECK(!refuse_function &&
+          traced(L"GpuVaDestroyStatusTrace", (ULONG)STATUS_UNSUCCESSFUL) &&
+          traced(L"GpuVaRefusedFunctionTrace", OSVGPU_FN_FREE) &&
+          traced(L"GpuVaHostResultTrace", 0x57));
+    pool_live = 0;
+    RtlZeroMemory(pool_used, sizeof(pool_used));
 
     /* A stopping device forgets the record without a host call. */
     fresh();

@@ -7,13 +7,40 @@
 /* The mapping layer's host calls (osvgpu_wddm_gpuva.inc). Handles are resource
  * suffixes, as every allocation's are: 0xc1d3 for a memory object, 0xc1d9 for
  * a reservation. All of this runs under escape_mutex. */
+/* Keeps the first host call of a space that failed. For STATUS_UNSUCCESSFUL
+ * the host's reply is in the message page, and its fifth header word is the
+ * host's result. Later calls reuse the page, and the exchange's own traces are
+ * overwritten by every RPC. */
+static void osvgpu_wddm_gpuva_note(osvgpu_wddm_adapter *adapter,
+    ULONG function, NTSTATUS status)
+{
+    if (NT_SUCCESS(status) || adapter->gpuva_refused_function != 0)
+        return;
+    adapter->gpuva_refused_function = function;
+    adapter->gpuva_refused_result = status == STATUS_UNSUCCESSFUL ?
+        ((volatile ULONG *)adapter->message_page)[4] : 0;
+}
+
+/* The layer's frees go through wddm.c's, which sends them itself. */
+static NTSTATUS osvgpu_wddm_gpuva_free(osvgpu_wddm_adapter *adapter,
+    ULONG handle)
+{
+    const NTSTATUS status =
+        osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u, handle);
+    osvgpu_wddm_gpuva_note(adapter, OSVGPU_FN_FREE, status);
+    return status;
+}
+
 static NTSTATUS osvgpu_wddm_gpuva_rpc(osvgpu_wddm_adapter *adapter,
     int encoded, ULONG function, ULONG length, ULONG sequence)
 {
     if (encoded != OSVGPU_OK)
         return STATUS_DATA_ERROR;
     KeMemoryBarrier();
-    return osvgpu_wddm_rpc_exchange(adapter, function, length, sequence);
+    const NTSTATUS status =
+        osvgpu_wddm_rpc_exchange(adapter, function, length, sequence);
+    osvgpu_wddm_gpuva_note(adapter, function, status);
+    return status;
 }
 
 /* A system-memory entry names a frame. An aperture entry is taken to name a
@@ -61,8 +88,7 @@ static NTSTATUS osvgpu_wddm_gpuva_reserve(void *context, ULONGLONG address,
             ((PUCHAR)adapter->message_page + OSVGPU_RPC_HEADER_BYTES + 0x40) !=
             address) {
         status = STATUS_CONFLICTING_ADDRESSES;
-        if (NT_SUCCESS(osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u,
-                                                  memory.h_memory)))
+        if (NT_SUCCESS(osvgpu_wddm_gpuva_free(adapter, memory.h_memory)))
             osvgpu_wddm_release_resource_handle(&adapter->resource_handles,
                                                 suffix);
         return status;
@@ -153,8 +179,7 @@ static NTSTATUS osvgpu_wddm_gpuva_unmap(void *context, ULONG reservation,
 static NTSTATUS osvgpu_wddm_gpuva_release(void *context, ULONG handle)
 {
     osvgpu_wddm_adapter *adapter = context;
-    const NTSTATUS status =
-        osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u, handle);
+    const NTSTATUS status = osvgpu_wddm_gpuva_free(adapter, handle);
     if (NT_SUCCESS(status))
         osvgpu_wddm_release_resource_handle(&adapter->resource_handles,
                                             handle & 0xffffu);
@@ -212,6 +237,7 @@ typedef struct osvgpu_wddm_gpuva_trace {
     BOOLEAN applied; /* the update reached the layer */
     BOOLEAN detail;  /* the first mapping, or a failure */
     ULONG space_status, status;
+    ULONG refused_function, refused_result;
     ULONGLONG maps, unmaps;
     ULONGLONG address, start, entries, flags, page;
 } osvgpu_wddm_gpuva_trace;
@@ -231,6 +257,8 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
         const ULONG handle = osvgpu_wddm_compute_handle(adapter);
         if (handle == 0)
             return;
+        adapter->gpuva_refused_function = 0;
+        adapter->gpuva_refused_result = 0;
         const osvgpu_alloc_vas vas = {
             .h_client = 0xc1d00001u, .h_parent = 0xc1d10001u,
             .h_object = handle, .h_class = OSVGPU_FERMI_VASPACE_A,
@@ -242,8 +270,11 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
             OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
         trace->space = TRUE;
         trace->space_status = (ULONG)status;
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            trace->refused_function = adapter->gpuva_refused_function;
+            trace->refused_result = adapter->gpuva_refused_result;
             return;
+        }
         adapter->gpuva_vas = handle;
         adapter->gpuva_owner = update->hProcess;
         osvgpu_gpuva_init(&adapter->gpuva, &osvgpu_wddm_gpuva_ops, adapter);
@@ -259,6 +290,10 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
     trace->maps = adapter->gpuva.maps;
     trace->unmaps = adapter->gpuva.unmaps;
     trace->status = (ULONG)adapter->gpuva.failure;
+    if (!NT_SUCCESS(status)) {
+        trace->refused_function = adapter->gpuva_refused_function;
+        trace->refused_result = adapter->gpuva_refused_result;
+    }
     if ((first && adapter->gpuva.maps != 0) || !NT_SUCCESS(status)) {
         trace->detail = TRUE;
         trace->address = update->FirstPteVirtualAddress;
@@ -285,6 +320,13 @@ static void osvgpu_wddm_gpuva_leaf(osvgpu_wddm_adapter *adapter,
 
     if (trace.space)
         osvgpu_wddm_record_qword(L"GpuVaSpaceStatusTrace", trace.space_status);
+    /* A new space writes zeros too: the registry keeps an earlier boot's. */
+    if (trace.space || trace.refused_function) {
+        osvgpu_wddm_record_qword(L"GpuVaRefusedFunctionTrace",
+                                 trace.refused_function);
+        osvgpu_wddm_record_qword(L"GpuVaHostResultTrace",
+                                 trace.refused_result);
+    }
     if (trace.detail) {
         /* What the first mapping, or the failing update, was given. */
         osvgpu_wddm_record_qword(L"GpuVaAddressTrace", trace.address);
@@ -306,6 +348,7 @@ static void osvgpu_wddm_gpuva_process_gone(osvgpu_wddm_adapter *adapter,
 {
     BOOLEAN gone = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
+    ULONG refused_function = 0, refused_result = 0;
 
     ExAcquireFastMutex(&adapter->escape_mutex);
     if (adapter->gpuva_owner != NULL &&
@@ -314,14 +357,19 @@ static void osvgpu_wddm_gpuva_process_gone(osvgpu_wddm_adapter *adapter,
         gone = TRUE;
         status = osvgpu_gpuva_destroy(&adapter->gpuva);
         if (NT_SUCCESS(status))
-            status = osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u,
-                                                adapter->gpuva_vas);
+            status = osvgpu_wddm_gpuva_free(adapter, adapter->gpuva_vas);
+        refused_function = adapter->gpuva_refused_function;
+        refused_result = adapter->gpuva_refused_result;
         adapter->gpuva_vas = 0;
         adapter->gpuva_owner = NULL;
     }
     ExReleaseFastMutex(&adapter->escape_mutex);
-    if (gone)
+    if (gone) {
         osvgpu_wddm_record_qword(L"GpuVaDestroyStatusTrace", (ULONG)status);
+        osvgpu_wddm_record_qword(L"GpuVaRefusedFunctionTrace",
+                                 refused_function);
+        osvgpu_wddm_record_qword(L"GpuVaHostResultTrace", refused_result);
+    }
 }
 
 /* The device is going: forget the record. The host channel's teardown, not a
