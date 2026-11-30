@@ -6,9 +6,13 @@
 // texture, with a witness draw before and after; one box of level 1 is written
 // the same way, and level 2 from a staging texture. Every level is then read back
 // and drawn with SampleLevel, and both are compared with a CPU model and with
-// WARP, byte for byte. GenerateMips after an upload to level 0 is compared with
-// WARP, and, as a further check, must give the same bytes as GenerateMips on a
-// chain whose level 0 was given at creation, on the same adapter. Each upload
+// WARP, byte for byte. GenerateMips after an upload to level 0 must give, on the
+// vGPU, exactly the driver's own rule (reduce_linear), and the same bytes as
+// GenerateMips on a chain whose level 0 was given at creation. The same two
+// checks of the rule run on a 1024x512 chain, whose sides are powers of two.
+// Direct3D does not define GenerateMips' filter (card #193), so WARP's result
+// is not the reference: the differences from it are printed, along with whether
+// WARP matches the rule it was found to use (reduce_box). Each upload
 // call is timed: an upload that does not wait for the queued
 // work returns long before it finishes. A shared texture, which the upload ring
 // does not take, is the control that has to wait.
@@ -18,8 +22,8 @@
 // upload may wait; its time is printed and not judged.
 // A judged upload whose load came out too short to tell is repeated with a longer
 // one (under_long_load).
-// Exit 0: every byte equal to the model and to WARP, GenerateMips within one
-// level of WARP and equal to GenerateMips from creation data, no judged upload on
+// Exit 0: every byte equal to the model and to WARP, the vGPU's GenerateMips equal
+// to reduce_linear and to GenerateMips from creation data, no judged upload on
 // the vGPU waited and the control did.
 // Exit 1: any of that not so. Exit 2: setup failure.
 #include <windows.h>
@@ -342,6 +346,116 @@ static Timing under_long_load(Gpu &gpu, ID3D11ShaderResourceView *view, UINT lev
     }
 }
 
+// The two GenerateMips rules of card #193 for 8-bit UNORM channels. Both make
+// each level from the previous 8-bit level.
+//
+// The driver's (osvgpu_mip_axis): on each axis two taps weighted linearly around
+// the destination texel's centre; the weighted sum of the four is rounded once,
+// ties up.
+static Pixels reduce_linear(const Pixels &from, UINT from_width, UINT from_height,
+    UINT width, UINT height)
+{
+    const auto axis = [](UINT d, UINT source, UINT size, UINT at[2], UINT weight[2]) {
+        const UINT denominator = 2 * size, numerator = (2 * d + 1) * source - size;
+        at[0] = numerator / denominator;
+        at[1] = std::min(at[0] + 1, source - 1);
+        weight[1] = numerator % denominator;
+        weight[0] = denominator - weight[1];
+    };
+    Pixels out(width * height);
+    const unsigned long long total = 4ull * width * height;
+    for (UINT y = 0; y < height; ++y) {
+        UINT sy[2], wy[2];
+        axis(y, from_height, height, sy, wy);
+        for (UINT x = 0; x < width; ++x) {
+            UINT sx[2], wx[2], value = 0;
+            axis(x, from_width, width, sx, wx);
+            for (UINT shift = 0; shift < 32; shift += 8) {
+                unsigned long long sum = 0;
+                for (UINT row = 0; row < 2; ++row)
+                    for (UINT column = 0; column < 2; ++column)
+                        sum += static_cast<unsigned long long>(wy[row]) * wx[column] *
+                            ((from[sy[row] * from_width + sx[column]] >> shift) & 255u);
+                value |= static_cast<UINT>((sum + total / 2) / total) << shift;
+            }
+            out[y * width + x] = value;
+        }
+    }
+    return out;
+}
+
+// WARP's, as card #187's counts suggested: the mean of texels 2d and 2d+1 on each
+// axis longer than one, ties to even. The last texel of an odd axis is not read.
+static Pixels reduce_box(const Pixels &from, UINT from_width, UINT from_height,
+    UINT width, UINT height)
+{
+    Pixels out(width * height);
+    const UINT across = from_width > 1 ? 2u : 1u, down = from_height > 1 ? 2u : 1u;
+    const UINT count = across * down;
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            UINT value = 0;
+            for (UINT shift = 0; shift < 32; shift += 8) {
+                UINT sum = 0;
+                for (UINT row = 0; row < down; ++row)
+                    for (UINT column = 0; column < across; ++column)
+                        sum += (from[(down * y + row) * from_width + across * x + column] >>
+                            shift) & 255u;
+                UINT mean = sum / count;
+                const UINT twice = 2 * (sum % count);
+                if (twice > count || (twice == count && (mean & 1u))) ++mean;
+                value |= mean << shift;
+            }
+            out[y * width + x] = value;
+        }
+    return out;
+}
+
+typedef Pixels (*Reduce)(const Pixels &, UINT, UINT, UINT, UINT);
+
+// Every level a rule makes from `base`.
+static std::vector<Pixels> chain_of(Reduce reduce, const Pixels &base, UINT width, UINT height)
+{
+    std::vector<Pixels> chain(1, base);
+    for (UINT level = 1; level < levels_of(width, height); ++level)
+        chain.push_back(reduce(chain.back(), side(width, level - 1), side(height, level - 1),
+            side(width, level), side(height, level)));
+    return chain;
+}
+
+static unsigned differing(const Pixels &a, const Pixels &b);
+
+// The vGPU's generated levels against its rule, which is judged, or WARP's
+// against the rule it was found to use, which is only reported.
+static void judge_rule(const Gpu &gpu, const char *what, const std::vector<Pixels> &generated,
+    const Pixels &base, UINT width, UINT height)
+{
+    const std::vector<Pixels> want =
+        chain_of(gpu.warp ? reduce_box : reduce_linear, base, width, height);
+    unsigned apart = 0, levels_apart = 0;
+    for (size_t level = 0; level < want.size(); ++level) {
+        const unsigned here = differing(generated[level], want[level]);
+        apart += here;
+        levels_apart += here != 0;
+    }
+    std::printf("%s %s GenerateMips against %s: differ=%u texels on %u of %zu levels%s\n",
+        gpu.warp ? "warp" : "vgpu", what, gpu.warp ? "reduce_box" : "reduce_linear", apart,
+        levels_apart, want.size(), gpu.warp ? " (not judged)" : "");
+    if (!gpu.warp) failures += apart != 0;
+}
+
+// Smooth gradients with 32-pixel blocks, so that every level has structure and
+// small filter differences stay small.
+static Pixels mip_base(UINT width, UINT height)
+{
+    Pixels base(width * height);
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x)
+            base[y * width + x] = (x * 255u / width) | (y * 255u / height) << 8 |
+                (((x / 32u + y / 32u) & 1u) ? 200u : 40u) << 16 | 0xff000000u;
+    return base;
+}
+
 static void report(Gpu &gpu, const char *what, const Timing &t, bool judged)
 {
     const char *where = gpu.warp ? "warp" : "vgpu";
@@ -503,13 +617,7 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
         ID3D11ShaderResourceView *mips_view;
         check(gpu.device->CreateShaderResourceView(mips, nullptr, &mips_view), "MipsSRV");
         draw(gpu, gpu.before_view, 1, 1, gpu.witness, mips_view, 0, 1, nullptr);
-        // Smooth gradients with 32-pixel blocks, so that every level has
-        // structure and small filter differences stay small.
-        Pixels base(WIDTH * HEIGHT);
-        for (UINT y = 0; y < HEIGHT; ++y)
-            for (UINT x = 0; x < WIDTH; ++x)
-                base[y * WIDTH + x] = (x * 255u / WIDTH) | (y * 255u / HEIGHT) << 8 |
-                    (((x / 32u + y / 32u) & 1u) ? 200u : 40u) << 16 | 0xff000000u;
+        const Pixels base = mip_base(WIDTH, HEIGHT);
         const Timing t = under_load(gpu, mips_view, 0, 0, sampled(format, base[0]), [&] {
             gpu.context->UpdateSubresource(mips, 0, nullptr, base.data(), WIDTH * 4, 0);
         });
@@ -523,6 +631,8 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
         std::printf("%s %s GenerateMips level 0: wrong=%u\n", gpu.warp ? "warp" : "vgpu", name,
             base_wrong);
         failures += base_wrong != 0;
+        std::snprintf(what, sizeof(what), "%s %ux%u", name, WIDTH, HEIGHT);
+        judge_rule(gpu, what, result.generated, base, WIDTH, HEIGHT);
         mips_view->Release();
         mips->Release();
 
@@ -553,6 +663,57 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
     return result;
 }
 
+// GenerateMips on a chain whose sides are powers of two, level 0 given at
+// creation: no source level has an odd side but the one-texel ones.
+static std::vector<Pixels> run_power_of_two(Gpu &gpu, DXGI_FORMAT format, const char *name)
+{
+    const UINT width = 1024, height = 512, count = levels_of(width, height);
+    const Pixels base = mip_base(width, height);
+    std::vector<Pixels> zero(count);
+    std::vector<D3D11_SUBRESOURCE_DATA> initial(count);
+    for (UINT level = 0; level < count; ++level) {
+        zero[level].assign(side(width, level) * side(height, level), 0);
+        initial[level] = {zero[level].data(), side(width, level) * 4, 0};
+    }
+    initial[0] = {base.data(), width * 4, 0};
+    ID3D11Texture2D *chain = texture(gpu, width, height, 0, 1, format, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0,
+        D3D11_RESOURCE_MISC_GENERATE_MIPS, initial.data());
+    ID3D11ShaderResourceView *view;
+    check(gpu.device->CreateShaderResourceView(chain, nullptr, &view), "PowerOfTwoSRV");
+    gpu.context->GenerateMips(view);
+    std::vector<Pixels> generated;
+    for (UINT level = 0; level < count; ++level)
+        generated.push_back(read_level(gpu, chain, level, side(width, level),
+            side(height, level), format));
+    char what[64];
+    std::snprintf(what, sizeof(what), "%s %ux%u", name, width, height);
+    judge_rule(gpu, what, generated, base, width, height);
+    view->Release();
+    chain->Release();
+    return generated;
+}
+
+// One line for each level of two GenerateMips results: texels that differ, the
+// largest channel difference and the channels off by more than one.
+static void compare_generated(const char *name, const std::vector<Pixels> &ours,
+    const std::vector<Pixels> &theirs)
+{
+    for (size_t level = 0; level < ours.size(); ++level) {
+        unsigned largest = 0, past_one = 0;
+        for (size_t i = 0; i < ours[level].size(); ++i)
+            for (UINT shift = 0; shift < 32; shift += 8) {
+                const int d = std::abs(static_cast<int>((ours[level][i] >> shift) & 255u) -
+                    static_cast<int>((theirs[level][i] >> shift) & 255u));
+                if (static_cast<unsigned>(d) > largest) largest = d;
+                past_one += d > 1;
+            }
+        std::printf("%s level %zu vs warp: GenerateMips differ=%u largest=%u "
+            "channels-past-1=%u of %zu texels\n", name, level,
+            differing(ours[level], theirs[level]), largest, past_one, ours[level].size());
+    }
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -579,23 +740,18 @@ int main()
         for (size_t level = 0; level < ours.read.size(); ++level) {
             const unsigned read = differing(ours.read[level], theirs.read[level]);
             const unsigned drawn = differing(ours.drawn[level], theirs.drawn[level]);
-            unsigned largest = 0, past_one = 0;
-            for (size_t i = 0; i < ours.generated[level].size(); ++i)
-                for (UINT shift = 0; shift < 32; shift += 8) {
-                    const int d = std::abs(
-                        static_cast<int>((ours.generated[level][i] >> shift) & 255u) -
-                        static_cast<int>((theirs.generated[level][i] >> shift) & 255u));
-                    if (static_cast<unsigned>(d) > largest) largest = d;
-                    past_one += d > 1;
-                }
-            const unsigned gen = differing(ours.generated[level], theirs.generated[level]);
             std::printf("%s level %zu vs warp: read-back differ=%u draw differ=%u "
-                "GenerateMips differ=%u largest=%u channels-past-1=%u of %zu texels\n", f.name,
-                level, read, drawn, gen, largest, past_one, ours.read[level].size());
+                "of %zu texels\n", f.name, level, read, drawn, ours.read[level].size());
             failures += read != 0;
             failures += drawn != 0;
-            failures += past_one != 0;
         }
+        char name[48];
+        std::snprintf(name, sizeof(name), "%s %ux%u", f.name, WIDTH, HEIGHT);
+        compare_generated(name, ours.generated, theirs.generated);
+        const std::vector<Pixels> ours_two = run_power_of_two(vgpu, f.format, f.name);
+        const std::vector<Pixels> theirs_two = run_power_of_two(warp, f.format, f.name);
+        std::snprintf(name, sizeof(name), "%s 1024x512", f.name);
+        compare_generated(name, ours_two, theirs_two);
     }
     std::printf("%s mip upload: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

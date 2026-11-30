@@ -344,7 +344,9 @@ everything the card asked for.
 - **Level 0** needs more pieces (12) than the ring has surfaces (8). Its upload
   waited (94.68 of 101.0 ms, 140.81 of 143.2 ms), so the timing cannot show which
   path it took.
-- **`GenerateMips` does not match WARP** (the other 14 failures, card #193).
+- **`GenerateMips` does not match WARP** (the other 14 failures, card #193; the
+  two filters and what the test judges now are in
+  `d3d11-generate-mips-20261130.md`).
   Levels 1 to 3 are within 1. Both formats gave the same counts:
 
   | Level | Size | Texels differing | Largest | Bytes off by more than 1 |
