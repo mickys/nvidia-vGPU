@@ -426,6 +426,8 @@ static void unmap_bar(PVOID address, SIZE_T size)
 {
     if (address == post_framebuffer) {
         CHECK(size == sizeof(post_framebuffer) && !post_mutex_depth);
+        /* A bugcheck now must not draw through the mapping that is going. */
+        CHECK(adapter.post.view != (PUCHAR)address);
         CHECK(adapter.post.thread == NULL);
         ++post_unmaps;
         return;
@@ -433,6 +435,18 @@ static void unmap_bar(PVOID address, SIZE_T size)
     CHECK(address == &bar && size == 1 && !unmaps && waits == 2);
     CHECK(adapter.dxgk.DeviceHandle == &adapter);
     ++unmaps;
+}
+
+/* What a bugcheck does first: Windows asks the miniport for the display, and
+ * draws into it if it gets it. */
+static void check_no_system_display(void)
+{
+    PDXGKDDI_SYSTEM_DISPLAY_ENABLE enable = osvgpu_wddm_system_display_enable;
+    UINT width, height;
+    D3DDDIFORMAT format;
+
+    CHECK(enable(&adapter, 0, NULL, &width, &height, &format) ==
+          STATUS_NOT_SUPPORTED);
 }
 
 static void free_page(PVOID address)
@@ -444,6 +458,8 @@ static void free_page(PVOID address)
     }
     if (address == (PVOID)ramfb_surface) {
         CHECK(surface_live && !post_mutex_depth && adapter.post.thread == NULL);
+        /* A bugcheck at this instant must not be offered the buffer. */
+        check_no_system_display();
         surface_live = 0;
         return;
     }
@@ -1921,6 +1937,32 @@ static void check_post_release(void)
     puts("POST framebuffer: release hands it back black and stops the device passed");
 }
 
+/* The state stop_device expects to tear down. */
+static void arm_stop_device(void)
+{
+    timers = flushes = waits = unmaps = pages = items = contexts = 0;
+    adapter.vsync_timer = (PEX_TIMER)&vsync;
+    adapter.graphics_completion_timer = (PEX_TIMER)&completion;
+    adapter.graphics_submit_active = 1;
+    adapter.preempt_pending = TRUE;
+    adapter.preempt_fence_id = 91;
+    adapter.preempt_report_inflight = 1;
+    adapter.preempt_report_fence_id = 90;
+    adapter.graphics_publication = (osvgpu_wddm_publication){
+        .attempt = 17, .state = OSVGPU_PUBLICATION_POSTED, .fence = 7,
+        .expected_gpget = 8, .semaphore = 0, .gpget = 6, .sampled = TRUE,
+    };
+    adapter.graphics_queue[0].fence_id = 7;
+    adapter.graphics_queue[1].fence_id = 8;
+    adapter.graphics_queue_head = 0;
+    adapter.graphics_queue_count = 2;
+    adapter.graphics_snapshot_work_queued = 1;
+    adapter.graphics_timeout_work_pending = 1;
+    adapter.bar0 = &bar;
+    adapter.bar0_length = 1;
+    stop_exports_base = stop_exports;
+}
+
 /* The vGPU's ramfb can be made larger than the firmware could. */
 static void check_post_resize(void)
 {
@@ -2064,31 +2106,11 @@ static void check_post_resize(void)
     surface_live = scratch_live = 0;
 
     /* Handing back returns what Windows gave us, not our larger buffer. */
-    adapter.vsync_timer = (PEX_TIMER)&vsync;
     fwcfg_mode = FWCFG_PRESENT;
     post_answer_framebuffer();
     osvgpu_wddm_post_start(&adapter);
     CHECK(surface_live);
-    timers = flushes = waits = unmaps = pages = items = contexts = 0;
-    adapter.graphics_completion_timer = (PEX_TIMER)&completion;
-    adapter.graphics_submit_active = 1;
-    adapter.preempt_pending = TRUE;
-    adapter.preempt_fence_id = 91;
-    adapter.preempt_report_inflight = 1;
-    adapter.preempt_report_fence_id = 90;
-    adapter.graphics_publication = (osvgpu_wddm_publication){
-        .attempt = 17, .state = OSVGPU_PUBLICATION_POSTED, .fence = 7,
-        .expected_gpget = 8, .semaphore = 0, .gpget = 6, .sampled = TRUE,
-    };
-    adapter.graphics_queue[0].fence_id = 7;
-    adapter.graphics_queue[1].fence_id = 8;
-    adapter.graphics_queue_head = 0;
-    adapter.graphics_queue_count = 2;
-    adapter.graphics_snapshot_work_queued = 1;
-    adapter.graphics_timeout_work_pending = 1;
-    adapter.bar0 = &bar;
-    adapter.bar0_length = 1;
-    stop_exports_base = stop_exports;
+    arm_stop_device();
     ++maps;
     writes = ramfb_writes;
     CHECK(release_post(&adapter, 0, &info) == STATUS_SUCCESS);
@@ -2097,8 +2119,39 @@ static void check_post_resize(void)
     CHECK(post_maps == maps && post_unmaps == ++unmapped && ramfb_writes == writes + 1 &&
           !surface_live && !scratch_live && !adapter.post.view);
     check_ramfb_shows(0x7b826000, POST_WIDTH, POST_HEIGHT, POST_STRIDE * 4);
+
+    /* If ramfb will not take the firmware's framebuffer back, the one handed
+     * back is the one it goes on showing: ours, black and still allocated. */
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbAcquirePostDisplayOwnership = acquire_post;
+    post_answer_framebuffer();
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(surface_live);
+    check_ramfb_shows(SURFACE_PHYSICAL, 1280, 800, 5120);
+    RtlFillMemory(ramfb_surface, SURFACE_BYTES, 0xee);
+    arm_stop_device();
+    fwcfg_mode = FWCFG_REFUSES;
+    ++maps;
+    writes = ramfb_writes;
+    RtlFillMemory(&info, sizeof(info), 0xa5);
+    CHECK(release_post(&adapter, 0, &info) == STATUS_SUCCESS);
+    CHECK(info.Width == 1280 && info.Height == 800 && info.Pitch == 5120 &&
+          info.ColorFormat == D3DDDIFMT_X8R8G8B8 &&
+          info.PhysicAddress.QuadPart == SURFACE_PHYSICAL && info.TargetId == 0 &&
+          info.AcpiId == 0);
+    CHECK(ramfb_writes == writes); /* so ramfb still shows our buffer */
+    check_ramfb_shows(SURFACE_PHYSICAL, 1280, 800, 5120);
+    for (i = 0; i < 1280 * 800; ++i)
+        CHECK(!ramfb_surface[i]);
+    CHECK(post_maps == maps && post_unmaps == ++unmapped && surface_live && scratch_live &&
+          !adapter.post.surface && !adapter.post.view && !adapter.post.info.Width &&
+          !adapter.dxgk.DeviceHandle);
+    check_no_system_display();
+    surface_live = scratch_live = 0;
     fwcfg_mode = FWCFG_ABSENT;
     puts("POST framebuffer: 1280x800 ramfb, preferred mode and EDID, faults, D0, restore and release passed");
+    puts("POST framebuffer: view withdrawn before unmap and free; a refused hand-back describes the buffer on show passed");
 }
 
 static void check_system_display_enable(void)

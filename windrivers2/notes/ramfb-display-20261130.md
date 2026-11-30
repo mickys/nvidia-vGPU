@@ -208,3 +208,64 @@ and keeps its disks. `child start` now gives up as soon as the domain is shut of
 installed on `edi` was not replaced**: it has no `slot display` or `--hard` and
 still waits out its agent timeout; the repository's tool was piped into the
 host's Python.
+
+## Three review findings (card #121, 2026-11-30)
+
+### The bugcheck pointer
+
+The bugcheck path draws through `post.view` without a lock. It is now cleared
+before what it points at goes: before the restore frees our buffer, and before
+StopDevice unmaps a mapping of the firmware's framebuffer, which had the same
+order.
+
+### A hand-back that fw_cfg refuses
+
+If ramfb will not take the firmware's description back, QEMU goes on showing our
+buffer. `StopDeviceAndReleasePostDisplayOwnership` now succeeds with **that**
+buffer's description (1280x800, black, left allocated for good). Failing the call
+instead would leave the next display driver without a description of what VNC
+shows. This path is covered by the replay only; fw_cfg has not refused natively.
+
+### Sharing the fw_cfg ports
+
+The miniport uses I/O ports `0x510`, `0x511` and `0x514` without owning them, and
+nothing serialises it with another driver. In base `b0003` there is no other
+driver (read in a fresh child of `c02`, and again with the trial installed):
+
+- `ACPI\QEMU0002` (QEMU's fw_cfg) is present with problem 28, no service and no
+  INF. Windows records ports `0x510`-`0x51B` against it.
+- None of the 1747 INF files searched in `C:\Windows\INF` and the driver store
+  names `QEMU0002`. There is no `fwcfg.sys`, no `FwCfg` service key, and no
+  loaded module matching `fwcfg` (230 modules listed on release 357, 164 with
+  the trial).
+- `System32\fwcfg.dll` is Microsoft's Windows Defender Firewall netsh helper.
+
+The virtio-win 0.1.302 ISO does carry such a driver: `fwcfg/<os>/<arch>/fwcfg.inf`
+installs `fwcfg.sys` (service `FwCfg`) on `ACPI\QEMU0002`. `vgpu-rounds base
+build --support` installs only `balloon.inf`. The ISO's other package for the
+same ID, `qemufwcfg/<os>/qemufwcfg.inf`, names no service and ships no binary.
+What the ISO's guest-tools installers add was not checked.
+
+**Do not add `fwcfg.sys` to a base used without the emulated VGA** while the
+miniport works as it does. (To name the unknown device, `qemufwcfg.inf` loads no
+code.) fw_cfg has one selector and one DMA address register. Looking for
+`etc/ramfb` is a selector write followed by many byte reads, which another
+driver's access would move; the DMA address is written as two 32-bit halves, which
+another driver's DMA could split. When `fwcfg.sys` touches the ports was not
+examined. A lock only the miniport takes would stop nothing. If the driver is
+ever needed, one of these has to come first:
+
+1. `fwcfg.sys` and the miniport take the same lock (a change to both).
+2. The miniport does not touch fw_cfg when the `FwCfg` service is installed. It
+   then keeps the firmware's framebuffer (800x600, stretched), which needs no
+   port access. This must be decided before its first access.
+
+### Native run
+
+Trial 2026.11.29.5291 on `c02`, vGPU-only definition, one run. VNC showed the
+1280x800 desktop before and after a window was opened. A deliberate
+`CRITICAL_PROCESS_DIED` showed on VNC at 1280x800, 0% and 100%; this time the
+guest restarted by itself after the dump, which ends the domain. Started without
+reset, the one dump had no stack address in the driver. Disabling the device
+called the release DDI (status 0, restore 1), and a window opened afterwards
+showed on VNC at 800x600.

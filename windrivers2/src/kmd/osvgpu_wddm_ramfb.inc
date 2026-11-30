@@ -6,7 +6,12 @@
  * etc/ramfb names, at any size. The firmware sets its modes that way, but
  * OVMF's ramfb driver offers only 640x480, 800x600 and 1024x768, and the vGPU
  * has no EDID region for QEMU's xres and yres. So a larger framebuffer has to
- * be asked for from here. */
+ * be asked for from here.
+ *
+ * Nothing serialises these accesses with another driver. Windows has no driver
+ * for fw_cfg's ACPI device unless virtio-win's fwcfg.sys is added, which must
+ * not be done to a guest that runs this path: it shares the selector and the DMA
+ * address register (notes/ramfb-display-20261130.md, card #121). */
 /* The x86 I/O ports. The WDK's port functions need compiler intrinsics that
  * this toolchain does not provide. */
 #ifndef OSVGPU_FWCFG_IN8

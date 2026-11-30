@@ -4082,9 +4082,17 @@ static BOOLEAN osvgpu_wddm_post_resize(osvgpu_wddm_adapter *adapter)
     return TRUE;
 }
 
+/* The bugcheck path draws through view, without a lock: it is withdrawn before
+ * whatever is behind it is unmapped or freed. */
+static VOID osvgpu_wddm_post_withdraw_view(osvgpu_wddm_post_display *post)
+{
+    post->view = NULL;
+    KeMemoryBarrier();
+}
+
 /* Give ramfb back the firmware's framebuffer, black, and free ours. The caller
- * has stopped the copy. If fw_cfg refuses, our buffer is still on show and is
- * left allocated rather than handed to someone else. */
+ * has stopped the copy. If fw_cfg refuses, our buffer is still on show: it is
+ * blacked and left allocated, and info goes on describing it. */
 static VOID osvgpu_wddm_post_restore(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_wddm_post_display *post = &adapter->post;
@@ -4104,14 +4112,16 @@ static VOID osvgpu_wddm_post_restore(osvgpu_wddm_adapter *adapter)
     restored = osvgpu_ramfb_write(post->ramfb_item, post->scratch,
         post->scratch_physical, &post->firmware);
     osvgpu_wddm_record_qword(L"PostDisplayRestoreTrace", restored);
+    if (!restored)
+        osvgpu_wddm_post_black(post);
+    osvgpu_wddm_post_withdraw_view(post);
     if (restored) {
+        post->info = post->firmware;
         MmFreeContiguousMemory(post->surface);
         MmFreeContiguousMemory(post->scratch);
     }
     post->surface = NULL;
     post->scratch = NULL;
-    post->view = NULL;
-    post->info = post->firmware;
 }
 
 /* A return to D0 may follow a resume from disk, where the firmware has set
@@ -4130,12 +4140,14 @@ static VOID osvgpu_wddm_post_stop(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_post_display *post = &adapter->post;
     osvgpu_wddm_post_stop_copy(adapter);
     osvgpu_wddm_post_restore(adapter);
-    if (post->view != NULL)
-        MmUnmapIoSpace(post->view,
-                       (SIZE_T)post->info.Pitch * post->info.Height);
+    if (post->view != NULL) {
+        /* After a restore only a mapping of the firmware's buffer is left. */
+        PVOID view = post->view;
+        osvgpu_wddm_post_withdraw_view(post);
+        MmUnmapIoSpace(view, (SIZE_T)post->info.Pitch * post->info.Height);
+    }
     if (post->line != NULL)
         ExFreePoolWithTag(post->line, OSVGPU_WDDM_TAG);
-    post->view = NULL;
     post->line = NULL;
     RtlZeroMemory(&post->info, sizeof(post->info));
     RtlZeroMemory(&post->firmware, sizeof(post->firmware));
@@ -6921,13 +6933,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(
     if (miniport_context == NULL || target_id != 0 || display_info == NULL) {
         status = STATUS_INVALID_PARAMETER;
     } else if (osvgpu_wddm_post_usable(&adapter->post.info)) {
-        /* Hand back what Windows gave us, black, and stop as usual. */
-        DXGK_DISPLAY_INFORMATION info = adapter->post.firmware;
+        /* Hand back the framebuffer on show, black, and stop as usual. It is
+         * what Windows gave us; only if ramfb will not take that back is it
+         * ours, since the next driver has to draw where VNC looks. */
         osvgpu_wddm_post_stop_copy(adapter);
         if (adapter->post.surface != NULL)
             osvgpu_wddm_post_restore(adapter);
         else if (adapter->post.view != NULL)
             osvgpu_wddm_post_black(&adapter->post);
+        DXGK_DISPLAY_INFORMATION info = adapter->post.info;
         status = osvgpu_wddm_stop_device(adapter);
         if (NT_SUCCESS(status)) {
             info.TargetId = target_id;

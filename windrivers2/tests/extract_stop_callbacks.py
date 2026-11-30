@@ -78,6 +78,7 @@ for signature in (
     "static VOID osvgpu_wddm_post_stop_copy(",
     "static PVOID osvgpu_wddm_post_contiguous(",
     "static BOOLEAN osvgpu_wddm_post_resize(",
+    "static VOID osvgpu_wddm_post_withdraw_view(",
     "static VOID osvgpu_wddm_post_restore(",
     "static VOID osvgpu_wddm_post_resume(",
     "static VOID osvgpu_wddm_post_stop(",
@@ -93,7 +94,9 @@ for signature in (
     "static NTSTATUS APIENTRY osvgpu_wddm_system_display_enable(",
     "static VOID APIENTRY osvgpu_wddm_system_display_write(",
 ):
-    if signature == "static VOID osvgpu_wddm_arm_vsync(" and signature not in source:
+    if signature in ("static VOID osvgpu_wddm_arm_vsync(",
+                     "static VOID osvgpu_wddm_post_withdraw_view(") and \
+            signature not in source:
         continue  # Allow the same fixture to run against the prior candidate.
     start = source.index(signature)
     print(source[start:source.index("\n}", start) + 2])
