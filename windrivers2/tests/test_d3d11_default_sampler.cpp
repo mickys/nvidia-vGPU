@@ -939,6 +939,63 @@ static int compare_borders(IDXGIAdapter *adapter)
     return failures ? 1 : 0;
 }
 
+// --bc-dump: the point and linear CLAMP pictures of each BC UNORM format on
+// the vGPU and on WARP, printed in full, so the source of a difference can be
+// read per pixel (card #195).
+static int bc_dump(IDXGIAdapter *adapter)
+{
+    for (int w = 0; w < 2; ++w) {
+        const bool warp = w == 1;
+        Canvas canvas;
+        ID3D11Buffer *vertices;
+        open_scene(warp ? nullptr : adapter, warp, canvas, vertices);
+        ID3DBlob *ps_code = nullptr;
+        check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0",
+            0, 0, &ps_code, nullptr), "CompilePS");
+        ID3D11PixelShader *ps;
+        check(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(),
+            nullptr, &ps), "CreatePixelShader");
+        context->PSSetShader(ps, nullptr, 0);
+        for (const auto &format : border_formats) {
+            if (!format.block_bytes) continue;
+            HRESULT refused = S_OK;
+            ID3D11ShaderResourceView *view = border_texture(format, &refused);
+            if (!view) {
+                std::printf("dump %s %s: no texture or view 0x%08lx\n", warp ? "warp" : "vgpu",
+                    format.name, static_cast<unsigned long>(refused));
+                continue;
+            }
+            for (int linear = 0; linear < 2; ++linear) {
+                ID3D11SamplerState *state = sampler(
+                    linear ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT,
+                    D3D11_TEXTURE_ADDRESS_CLAMP);
+                const std::vector<UINT> pixels =
+                    draw(canvas, vertices, view, state, EXTENT, -0.5f, 1.5f);
+                state->Release();
+                std::printf("dump %s %s %s CLAMP:\n", warp ? "warp" : "vgpu", format.name,
+                    linear ? "linear" : "point");
+                for (size_t i = 0; i < pixels.size(); ++i)
+                    std::printf("%s%08x", i % 16 ? " " : (i ? "\n" : ""), pixels[i]);
+                std::printf("\n");
+            }
+            view->Release();
+        }
+        ps->Release();
+        ps_code->Release();
+        if (device->GetDeviceRemovedReason() != S_OK) {
+            std::printf("%s device removed 0x%08lx\n", warp ? "warp" : "vgpu",
+                static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+            ++failures;
+        }
+        context->ClearState();
+        context->Release();
+        device->Release();
+    }
+    std::printf("bc-dump: done\n");
+    std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
@@ -946,6 +1003,7 @@ int main(int argc, char **argv)
     const bool unbound_buffer = argc >= 2 && !std::strcmp(argv[1], "--unbound-buffer");
     const bool bordered = argc >= 2 && !std::strcmp(argv[1], "--border");
     const bool compared = argc == 2 && !std::strcmp(argv[1], "--border-compare");
+    const bool bcdump = argc == 2 && !std::strcmp(argv[1], "--bc-dump");
     const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
     const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
     const bool array_sizes = argc >= 2 && !std::strcmp(argv[1], "--array-size");
@@ -954,7 +1012,7 @@ int main(int argc, char **argv)
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
-    if (argc != 1 && !warp && !dropped && !compared && !(with_mode && argc == 2)) return 2;
+    if (argc != 1 && !warp && !dropped && !compared && !bcdump && !(with_mode && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     IDXGIFactory *factory = nullptr;
@@ -972,6 +1030,7 @@ int main(int argc, char **argv)
         if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     }
     if (compared) return compare_borders(adapter);
+    if (bcdump) return bc_dump(adapter);
     if (empties) return empty_slots(adapter, warp);
     if (rest) return empty_rest(adapter, warp);
     if (array_sizes) return array_size(adapter, warp);

@@ -126,14 +126,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
             const BOOL bc1_normal = v->format == DXGI_FORMAT_BC1_UNORM;
-            if (bc1_normal) {
-                const osvgpu_umd_sampler *normal_sampler = device->samplers[stage][1];
-                if (stage != 1 || slot != 1 || !(p->sampler_mask & 2u) ||
-                    !normal_sampler || normal_sampler->device != device ||
-                    !normal_sampler->packet_supported ||
-                    !osvgpu_bc1_normal_sampler(&normal_sampler->packet))
-                    return OSVGPU_DRAW_REJECTION();
-            }
+            /* BC1_UNORM is not a SquidRoom normal map: any pixel slot and any
+             * sampler work, as for every other UNORM view (card #195). The
+             * sRGB BC1 profiles keep their narrow bindings. */
             if (bc1 && (stage != 1 || (!bc1_normal && (slot != 0 || !(p->sampler_mask & 1u))) ||
                 (tiled_bc1 ? !osvgpu_single_pixel_texture_binding(textures) :
                     osvgpu_umd_mip_count(r->desc.flags) != 1) ||
@@ -145,7 +140,13 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 osvgpu_single_pixel_texture_binding(textures));
             const BOOL bc3 = (r->desc.flags &
                 (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
-            if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
+            /* Linear BC3_UNORM: any pixel slot and sampler (card #195). The
+             * tiled mip chain and the sRGB view stay at t0 with s0, as the
+             * shared validator and the miniport require. */
+            const BOOL bc3_narrow = v->format != DXGI_FORMAT_BC3_UNORM ||
+                (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3);
+            if (bc3 ? stage != 1 ||
+                    (bc3_narrow && (slot != 0 || !(p->sampler_mask & 1u))) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
                         v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
                 return OSVGPU_DRAW_REJECTION();

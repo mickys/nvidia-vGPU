@@ -145,8 +145,15 @@ static ULONGLONG query_interrupt_time(PULONGLONG qpc)
 static struct { PCWSTR name; ULONGLONG value; } host_traces[128];
 static ULONG host_trace_count;
 #endif
+/* What the textured Render path recorded last about a BC3 draw (card #195). */
+static ULONGLONG bc3_traced_va;
+static ULONG bc3_traced_tic[8], bc3_traces;
 static void osvgpu_wddm_record_qword(PCWSTR name,ULONGLONG value)
 {
+    if (!wcscmp(name, L"Bc3DrawSourceVaTrace")) {
+        bc3_traced_va = value;
+        ++bc3_traces;
+    }
 #if OSVGPU_INTERNAL_GPUMMU
     if (virtual_host) {
         /* The miniport's writer drops a value above PASSIVE_LEVEL, which a
@@ -443,7 +450,10 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
 }
 
 static void osvgpu_wddm_record_binary(PCWSTR name, const void *data, SIZE_T bytes)
-{ (void)name; (void)data; (void)bytes; }
+{
+    if (!wcscmp(name, L"Bc3DrawTicTrace") && bytes == sizeof(bc3_traced_tic))
+        memcpy(bc3_traced_tic, data, bytes);
+}
 static NTSTATUS osvgpu_wddm_mode_result(UINT op, NTSTATUS status)
 { (void)op; return status; }
 static NTSTATUS twod_status;
@@ -1284,6 +1294,119 @@ static void geometry_draw(void)
     printf("geometry draw: default gate rejected packet and preserved cursors\n");
 #endif
     CHECK(allocations == frees);
+}
+
+/* Card #195: BC1_UNORM and linear BC3_UNORM views through the miniport's whole
+ * textured Render, at slots and with samplers the narrow profiles refused.
+ * Allocation 0 is the target, 1 to 3 the programs and vertices, 4 the texture. */
+static struct osvgpu_wddm_textured_draw bc_packet;
+static void counted_setup(UINT i, ULONGLONG va, ULONG bytes, ULONG flags, ULONG width,
+    ULONG height, ULONG pitch, ULONG format, BOOLEAN write);
+static NTSTATUS bc_render(DXGKARG_RENDER *args, UINT stage, UINT slot, ULONG format,
+    ULONG samplers, ULONG unbound_slot0_index)
+{
+    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+    bc_packet.textures.srv_mask[stage][slot / 32] = 1u << (slot % 32);
+    bc_packet.textures.allocations[stage][slot] = 4;
+    bc_packet.textures.views[stage][slot] = (struct osvgpu_buffer_view){format, 0, 1};
+    bc_packet.textures.sampler_mask[stage] = samplers;
+    if (samplers)
+        bc_packet.textures.samplers[stage][0] =
+            (struct osvgpu_texture_sampler){0, 0, 3, 3, 3, 0, 0, 0, 0};
+    if (stage != 1 || slot)
+        bc_packet.textures.allocations[1][0] = unbound_slot0_index;
+    struct test_submission *p = &packets[1];
+    memset(&p->private, 0, sizeof(p->private));
+    args->pDmaBuffer = p->dma;
+    return osvgpu_wddm_render_clear(&context, args);
+}
+
+static void bc_texture(UINT i, ULONG format)
+{
+    const ULONG storage = osvgpu_bc_block_bytes(format) == 8 ?
+        OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB : OSVGPU_UMD_RESOURCE_LINEAR_BC3;
+    struct osvgpu_mip_layout layout;
+    CHECK(!osvgpu_bc_layout_make_storage(format, 4, 4, 1, storage, &layout));
+    counted_setup(i, 0x130040000ULL, osvgpu_bc3_allocation_bytes(&layout),
+        storage | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT), 4, 4,
+        layout.levels[0].row_bytes, format, FALSE);
+    backing[i].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+}
+
+static void bc_draws(void)
+{
+    memset(&bc_packet, 0, sizeof(bc_packet));
+    bc_packet.draw = (struct osvgpu_wddm_draw){
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(bc_packet), .operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW,
+        .width = 32, .height = 16, .pitch = 128, .format = 28,
+        .vs = 1, .ps = 2, .vs_bytes = 80, .ps_bytes = 112, .vs_gprs = 8, .ps_gprs = 8,
+        .topology = 4, .count = 3, .instances = 1, .blend = {.write_mask = 15},
+        .viewport_scale = {0x41800000, 0xc1000000, 0x3f800000},
+        .viewport_offset = {0x41800000, 0x41000000}, .depth_max = 0x3f800000,
+        .buffer_count = 1, .attribute_count = 1,
+        .buffers = {{3, 0, 16, 0}}, .attributes = {{0, 0, 0, 2, 0, 0}},
+    };
+    for (UINT i = 0; i < 4; ++i)
+        counted_setup(i, 0x130010000ULL + i * 4096, 4096, i ? OSVGPU_UMD_RESOURCE_BUFFER : 0,
+            i ? 384 : 32, i ? 1 : 16, i ? 384 : 128, i ? 0 : 28, i == 0);
+    DXGKARG_RENDER args = {
+        .pCommand = &bc_packet, .CommandLength = sizeof(bc_packet),
+        .DmaSize = sizeof(packets[1].dma),
+        .pDmaBufferPrivateData = &packets[1].private,
+        .DmaBufferPrivateDataSize = sizeof(packets[1].private),
+        .pAllocationList = refs, .AllocationListSize = 5,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    static const struct { UINT slot; ULONG samplers; } admitted[] = {
+        {0, 1}, {0, 0}, {1, 0}, {7, 0}, {7, 1}, {127, 0},
+    };
+    /* What the unbound slot 0 may hold: the target, one past the list, one past
+     * the 63-entry array, and an index far outside mapped memory. */
+    static const ULONG unbound[] = {0, 5, 500, 0x40000000u};
+    static const ULONG formats[] = {OSVGPU_DXGI_FORMAT_BC1_UNORM, OSVGPU_DXGI_FORMAT_BC3_UNORM};
+    for (UINT f = 0; f < RTL_NUMBER_OF(formats); ++f) {
+        const ULONG format = formats[f];
+        bc_texture(4, format);
+        for (UINT c = 0; c < RTL_NUMBER_OF(admitted); ++c)
+            for (UINT u = 0; u < RTL_NUMBER_OF(unbound); ++u) {
+                bc3_traced_va = 0;
+                bc3_traces = 0;
+                memset(bc3_traced_tic, 0, sizeof(bc3_traced_tic));
+                CHECK(bc_render(&args, 1, admitted[c].slot, format, admitted[c].samplers,
+                    unbound[u]) == STATUS_SUCCESS);
+                CHECK(packets[1].private.has_textures == 1);
+                if (format != OSVGPU_DXGI_FORMAT_BC3_UNORM) {
+                    CHECK(!bc3_traces);
+                    continue;
+                }
+                /* The BC3 traces name the slot that is bound, never slot 0's
+                 * unchecked index. */
+                CHECK(bc3_traces == 1 && bc3_traced_va == backing[4].gpu_virtual_address);
+                CHECK(!memcmp(bc3_traced_tic,
+                    packets[1].private.textures.textures[128 + admitted[c].slot],
+                    sizeof(bc3_traced_tic)) && bc3_traced_tic[0]);
+            }
+        /* Still refused: the vertex stage. */
+        CHECK(bc_render(&args, 0, 0, format, 1, 0) == STATUS_NOT_SUPPORTED);
+    }
+    /* The miniport's own BC1_UNORM rule: a texture the list marks as written,
+     * and an allocation in the list that no pixel slot binds, are refused. */
+    bc_texture(4, OSVGPU_DXGI_FORMAT_BC1_UNORM);
+    refs[4].WriteOperation = 1;
+    CHECK(bc_render(&args, 1, 7, OSVGPU_DXGI_FORMAT_BC1_UNORM, 0, 0) == STATUS_NOT_SUPPORTED);
+    refs[4].WriteOperation = 0;
+    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+    packets[1].private.magic = 0;
+    args.pDmaBuffer = packets[1].dma;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_NOT_SUPPORTED);
+    /* The sRGB views keep their narrow rule. */
+    bc_texture(4, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB);
+    CHECK(bc_render(&args, 1, 0, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 0) == STATUS_SUCCESS);
+    CHECK(!NT_SUCCESS(bc_render(&args, 1, 7, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 0)));
+    CHECK(!NT_SUCCESS(bc_render(&args, 1, 0, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 0, 0)));
+    printf("BC1/BC3 UNORM miniport draws: pixel slots 0, 1, 7 and 127, with and without a "
+        "sampler, accepted; unchecked slot-0 indices never read; refusals kept\n");
 }
 
 /* OSVGPU_WDDM_COMMAND_COUNTED_DRAW: an occlusion query's draw. The miniport
@@ -3666,6 +3789,7 @@ void mainCRTStartup(void)
     }
     ordinary();
     geometry_draw();
+    bc_draws();
     spirv_draw();
     timestamp_packet();
     counted_draw();

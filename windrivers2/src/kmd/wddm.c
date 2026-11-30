@@ -10813,10 +10813,16 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                 (args->pAllocationList[i].WriteOperation || !osvgpu_single_pixel_texture_binding(textures) ||
                  textures->allocations[1][0] != i))
                 return STATUS_NOT_SUPPORTED;
-            if (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC1_UNORM &&
-                (args->pAllocationList[i].WriteOperation || i >= draw_allocations ||
-                 !(textures->srv_mask[1][0] & 2u) || textures->allocations[1][1] != i))
-                return STATUS_NOT_SUPPORTED;
+            if (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC1_UNORM) {
+                /* Any pixel slot may hold the view, not only t1 (card #195). */
+                BOOLEAN bound = FALSE;
+                for (UINT slot = 0; slot < 128 && !bound; ++slot)
+                    bound = (textures->srv_mask[1][slot / 32] & (1u << (slot % 32))) &&
+                        textures->allocations[1][slot] == i &&
+                        textures->views[1][slot].format == OSVGPU_DXGI_FORMAT_BC1_UNORM;
+                if (args->pAllocationList[i].WriteOperation || i >= draw_allocations || !bound)
+                    return STATUS_NOT_SUPPORTED;
+            }
             status = osvgpu_wddm_bc1_draw_allocation(allocation);
             if (!NT_SUCCESS(status))
                 return status;
@@ -10911,6 +10917,10 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         return STATUS_INVALID_PARAMETER;
     }
     BOOLEAN bc3 = FALSE;
+    /* A bound pixel slot with a BC3 view, for the traces below. The packet's
+     * allocation index of an unbound slot is the caller's own value and is not
+     * checked, so it must never index `views`. */
+    UINT bc3_slot = 0;
     if (has_bc3_allocation) {
         for (UINT stage = 0; stage < 2; ++stage) {
             for (UINT slot = 0; slot < 128; ++slot) {
@@ -10918,8 +10928,12 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                     (textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM &&
                      textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB))
                     continue;
-                if (stage != 1 || slot != 0 || !(textures->sampler_mask[stage] & 1u))
+                if (stage != 1 ||
+                    (textures->views[stage][slot].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+                     (slot != 0 || !(textures->sampler_mask[stage] & 1u))))
                     return STATUS_NOT_SUPPORTED;
+                if (!bc3)
+                    bc3_slot = slot;
                 bc3 = TRUE;
             }
         }
@@ -10965,9 +10979,12 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     dma_private->reserved = 0;
     dma_private->has_textures = 1;
     if (bc3) {
-        osvgpu_wddm_record_binary(L"Bc3DrawTicTrace", dma_private->textures.textures[128],
-            sizeof(dma_private->textures.textures[128]));
-        osvgpu_wddm_record_qword(L"Bc3DrawSourceVaTrace", views[textures->allocations[1][0]].gpu_va);
+        /* Pixel slot n has pool entry 128 + n. The shared validator checked
+         * the allocation index of every bound slot. */
+        osvgpu_wddm_record_binary(L"Bc3DrawTicTrace", dma_private->textures.textures[128 + bc3_slot],
+            sizeof(dma_private->textures.textures[0]));
+        osvgpu_wddm_record_qword(L"Bc3DrawSourceVaTrace",
+            views[textures->allocations[1][bc3_slot]].gpu_va);
         osvgpu_wddm_record_qword(L"Bc3DrawPidTrace", (ULONG_PTR)PsGetCurrentProcessId());
     }
     if ((textures->srv_mask[1][0] & 1u) &&

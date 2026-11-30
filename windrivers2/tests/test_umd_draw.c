@@ -1591,6 +1591,81 @@ static HRESULT APIENTRY capture_window_clear(HANDLE handle, D3DDDICB_RENDER *ren
     return S_OK;
 }
 
+/* Card #195: the UMD's own admission of BC1_UNORM and linear BC3_UNORM views,
+ * at slots and with samplers the narrow profiles refused. What it admits goes
+ * through the shared validator too, as the miniport runs it. */
+static void test_bc_unorm_admission(void)
+{
+    osvgpu_umd_adapter adapter = {0};
+    adapter.adapter_info.features = OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
+        OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE | OSVGPU_UMD_FEATURE_BC3_SAMPLE;
+    osvgpu_umd_device d = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .adapter = &adapter};
+    D3D10DDI_HDEVICE h = {&d};
+    osvgpu_umd_shader vs = {0}, ps = {0};
+    d.shaders[1] = &vs;
+    d.shaders[0] = &ps;
+    osvgpu_umd_resource target = {.allocation = 13};
+
+    static const DXGI_FORMAT formats[] = {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM};
+    for (UINT f = 0; f < ARRAYSIZE(formats); ++f) {
+        const DXGI_FORMAT format = formats[f];
+        UINT support = UINT_MAX;
+        osvgpu_check_format_support(h, format, &support);
+        assert(support == D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
+
+        const UINT storage = format == DXGI_FORMAT_BC1_UNORM ?
+            OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB : OSVGPU_UMD_RESOURCE_LINEAR_BC3;
+        struct osvgpu_mip_layout layout;
+        assert(!osvgpu_bc_layout_make_storage(format, 4, 4, 1, storage, &layout));
+        osvgpu_umd_resource r = {
+            .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &d, .allocated = TRUE,
+            .allocation = 12, .bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE,
+            .format = format,
+            .desc = {.version = OSVGPU_UMD_RESOURCE_VERSION, .format = format,
+                .flags = storage | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+                .width = 4, .height = 4, .pitch = layout.levels[0].row_bytes,
+                .allocation_bytes = osvgpu_bc3_allocation_bytes(&layout)},
+        };
+        osvgpu_umd_srv v = {.resource = &r, .device = &d, .format = format,
+            .mip_count = 1, .layer_count = 1};
+        const struct osvgpu_draw_allocation allocations[] = {
+            {0x200000, r.desc.allocation_bytes, r.desc.flags, 4, 4, r.desc.pitch, format},
+            {0x300000, 8192, 0, 32, 16, 128, DXGI_FORMAT_R8G8B8A8_UNORM},
+        };
+        static struct osvgpu_draw_textures t;
+        osvgpu_umd_resource *refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
+        static const struct { UINT slot, samplers; } cases[] = {
+            {0, 1}, {0, 0}, {1, 0}, {7, 0}, {7, 1}, {127, 0},
+        };
+        for (UINT c = 0; c < ARRAYSIZE(cases); ++c) {
+            const UINT slot = cases[c].slot;
+            memset(&ps.program, 0, sizeof(ps.program));
+            memset(d.shader_resources, 0, sizeof(d.shader_resources));
+            ps.program.srv_mask[slot / 32] = 1u << (slot % 32);
+            ps.program.sampler_mask = cases[c].samplers;
+            d.shader_resources[1][slot] = &v;
+            UINT count = 0;
+            BOOL active = FALSE;
+            assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) == S_OK);
+            assert(active && count == 1 && refs[0] == &r && t.allocations[1][slot] == 0 &&
+                t.views[1][slot].format == (UINT)format && t.views[1][slot].count == 1);
+            assert(!osvgpu_textures_validate(&t, allocations, 2, 1));
+        }
+        /* A vertex shader's read stays refused. */
+        memset(&ps.program, 0, sizeof(ps.program));
+        memset(d.shader_resources, 0, sizeof(d.shader_resources));
+        vs.program.srv_mask[0] = 1;
+        d.shader_resources[0][0] = &v;
+        UINT count = 0;
+        BOOL active = FALSE;
+        assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) ==
+            DXGI_ERROR_UNSUPPORTED);
+        vs.program.srv_mask[0] = 0;
+    }
+    puts("BC1/BC3 UNORM UMD admission: pixel slots 0, 1, 7 and 127, with and without a "
+        "sampler, admitted and accepted by the shared validator");
+}
+
 static void test_srgb_window_views(void)
 {
     osvgpu_wddm_command command = {0};
@@ -5358,7 +5433,7 @@ int main(int argc, char **argv)
     test_dxgi_blt_rejects_non_linear_color();
     test_dxgi_present_blt_pitch();
     test_event_query();
-    test_present_resource();test_buffer_srv();test_index_binding();
+    test_present_resource();test_buffer_srv();test_bc_unorm_admission();test_index_binding();
     osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
     D3DDDI_DEVICECALLBACKS callbacks={0};callbacks.pfnRenderCb=capture_render;
     osvgpu_umd_resource target={0},buffer={0};

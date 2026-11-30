@@ -822,14 +822,6 @@ static inline int osvgpu_aniso_16_wrap_sampler(const struct osvgpu_texture_sampl
         !s->min_lod && s->max_lod == 4095 && !s->lod_bias;
 }
 
-/* Stock SquidRoom uses the linear-wrap sampler at s1 for its normal map. */
-static inline int osvgpu_bc1_normal_sampler(const struct osvgpu_texture_sampler *s)
-{
-    return s->min_linear == 1 && s->mag_linear == 1 && s->mip_filter == 2 &&
-        s->address_u == 1 && s->address_v == 1 && s->address_w == 1 &&
-        !s->min_lod && s->max_lod == 4095 && !s->lod_bias;
-}
-
 static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_textures *t,
     const struct osvgpu_draw_allocation *allocations,size_t count,const uint32_t *targets,size_t target_count)
 {
@@ -862,8 +854,9 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 bgra_array = 1;
             }
             if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM) {
-                if (stage != 1 || slot != 1 || !(t->sampler_mask[stage] & 2u) ||
-                    !osvgpu_bc1_normal_sampler(&t->samplers[stage][1]))
+                /* Any pixel slot and sampler, as for every UNORM view
+                 * (card #195); only the sRGB BC1 profiles stay narrow. */
+                if (stage != 1)
                     return -1;
             } else if ((allocations[index].flags & (OSVGPU_UMD_RESOURCE_TILED_BC3 |
                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&

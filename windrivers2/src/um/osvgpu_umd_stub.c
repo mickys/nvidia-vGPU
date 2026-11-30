@@ -4705,6 +4705,13 @@ static void APIENTRY osvgpu_check_format_support(
     if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
         osvgpu_bc1_srgb_sample_capable(device))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+    /* FL10 applications take BC1/BC3 UNORM sampling for granted (card #195). */
+    if (device && format == DXGI_FORMAT_BC1_UNORM &&
+        osvgpu_bc1_srgb_sample_capable(device))
+        *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+    if (device && format == DXGI_FORMAT_BC3_UNORM &&
+        osvgpu_bc3_sample_capable(device))
+        *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
     /* D24S8 has to say it too, or the runtime fails the device (card #155). */
     if (device && device->qualify_rgba8_4x &&
         (osvgpu_4x_color_dxgi_format(format) ||
