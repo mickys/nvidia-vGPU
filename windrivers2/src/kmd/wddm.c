@@ -67,6 +67,9 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #define OSVGPU_EDID_PIXEL_RATE 40000000u
 #define OSVGPU_EDID_VSYNC_PERIOD_100NS 165792ll
 #include "osvgpu_wddm_modes.inc"
+/* The framebuffer asked of ramfb (osvgpu_wddm_ramfb.inc). */
+#define OSVGPU_WDDM_POST_TARGET_WIDTH 1280u
+#define OSVGPU_WDDM_POST_TARGET_HEIGHT 800u
 /* Claim GPU virtual addressing and GPU-MMU (D3D12 step 1, card #26). */
 #ifndef OSVGPU_INTERNAL_GPUMMU
 #define OSVGPU_INTERNAL_GPUMMU 0
@@ -318,6 +321,7 @@ typedef struct {
 } osvgpu_wddm_stop_preempt_receipt;
 
 #include "osvgpu_wddm_primary.inc"
+#include "osvgpu_wddm_post.inc"
 
 typedef struct osvgpu_wddm_adapter {
     osvgpu_preempt_capture preempt_capture;
@@ -495,6 +499,7 @@ typedef struct osvgpu_wddm_adapter {
     PFN_NUMBER aperture_pfns[OSVGPU_APERTURE_PAGE_COUNT];
     volatile LONG aperture_map_calls;
     volatile LONG aperture_unmap_calls;
+    osvgpu_wddm_post_display post;
 } osvgpu_wddm_adapter;
 
 /* Interlocked operations supply the release/acquire barriers. A contended
@@ -3889,6 +3894,322 @@ static VOID osvgpu_wddm_record_vsync(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_record_qword(L"FlipLatchCountTrace", adapter->flip_latch_count);
 }
 
+/* The mode that matches the POST framebuffer, so that the copy into it is not
+ * scaled. Without one, or at a size we do not offer, the first mode. */
+static const osvgpu_wddm_display_mode *osvgpu_wddm_preferred_mode(
+    const osvgpu_wddm_adapter *adapter)
+{
+    const osvgpu_wddm_display_mode *mode = NULL;
+    if (adapter != NULL && adapter->post.info.Width != 0)
+        mode = osvgpu_wddm_find_display_mode(adapter->post.info.Width,
+                                             adapter->post.info.Height);
+    return mode != NULL ? mode : &osvgpu_wddm_display_modes[0];
+}
+
+/* The pixel rate of the EDID's detailed timing for the preferred mode. The
+ * first mode keeps its 40 MHz; the others round to the EDID's 10 kHz units. */
+static ULONGLONG osvgpu_wddm_edid_pixel_rate(
+    const osvgpu_wddm_display_mode *mode)
+{
+    if (mode == &osvgpu_wddm_display_modes[0])
+        return OSVGPU_EDID_PIXEL_RATE;
+    return (osvgpu_wddm_pixel_rate(mode) + 5000u) / 10000u * 10000u;
+}
+
+#include "osvgpu_wddm_ramfb.inc"
+
+/* The boot framebuffer (osvgpu_wddm_post.inc). The thread looks about 30
+ * times a second. It copies when a present was submitted or a flip made since
+ * its last copy, and otherwise at every eighth look, which covers drawing that
+ * reaches the primary some other way, and a present the GPU had not finished
+ * when its copy was made. DWM on this adapter presents by blt into one
+ * primary, not by flipping. */
+#define OSVGPU_WDDM_POST_PERIOD_100NS 333333ll
+#define OSVGPU_WDDM_POST_IDLE_TICKS 8u
+
+/* Copy the scanned primary into the framebuffer once. PASSIVE_LEVEL. */
+static VOID osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    const osvgpu_wddm_allocation *primary;
+
+    if (post->view == NULL || post->bugcheck_owner)
+        return;
+    ExAcquireFastMutex(&post->mutex);
+    primary = osvgpu_wddm_primary_allocation(&adapter->primary_binding);
+    if (!adapter->display_mode_active || !adapter->display_source_visible) {
+        /* A powered-off or hidden source is a dark monitor. Until our first
+         * picture, whatever the buffer holds stays. */
+        if (post->drawn) {
+            osvgpu_wddm_post_black(post);
+            post->drawn = FALSE;
+        }
+    } else if (primary != NULL &&
+        primary->magic == OSVGPU_WDDM_ALLOCATION_MAGIC &&
+        primary->backing_system_address != NULL &&
+        primary->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+        primary->desc.width != 0 &&
+        primary->desc.width <= OSVGPU_WDDM_POST_MAX_DIMENSION &&
+        primary->desc.height != 0 &&
+        primary->desc.height <= OSVGPU_WDDM_POST_MAX_DIMENSION &&
+        primary->desc.pitch >= primary->desc.width * 4u &&
+        (primary->desc.pitch & 3u) == 0 &&
+        (ULONGLONG)primary->desc.pitch * primary->desc.height <=
+            primary->desc.allocation_bytes) {
+        LARGE_INTEGER frequency, begin, end;
+        begin = KeQueryPerformanceCounter(&frequency);
+        osvgpu_wddm_post_blit(post, primary->backing_system_address,
+            primary->desc.width, primary->desc.height, primary->desc.pitch);
+        end = KeQueryPerformanceCounter(NULL);
+        post->last_us = (ULONG)((end.QuadPart - begin.QuadPart) * 1000000 /
+                                frequency.QuadPart);
+        if (post->last_us > post->max_us)
+            post->max_us = post->last_us;
+        post->total_us += post->last_us;
+        post->source_width = primary->desc.width;
+        post->source_height = primary->desc.height;
+        ++post->frames;
+        post->drawn = TRUE;
+    }
+    ExReleaseFastMutex(&post->mutex);
+}
+
+static VOID osvgpu_wddm_post_record(const osvgpu_wddm_post_display *post)
+{
+    osvgpu_wddm_record_qword(L"PostDisplayFramesTrace", post->frames);
+    osvgpu_wddm_record_qword(L"PostDisplaySourceTrace",
+        ((ULONGLONG)post->source_width << 32) | post->source_height);
+    osvgpu_wddm_record_qword(L"PostDisplayCopyLastUsTrace", post->last_us);
+    osvgpu_wddm_record_qword(L"PostDisplayCopyMaxUsTrace", post->max_us);
+    osvgpu_wddm_record_qword(L"PostDisplayCopyTotalUsTrace", post->total_us);
+}
+
+static VOID osvgpu_wddm_post_thread(PVOID context)
+{
+    osvgpu_wddm_adapter *adapter = context;
+    LARGE_INTEGER period;
+    ULONG recorded = 0, idle = 0;
+    LONG seen = 0;
+
+    period.QuadPart = -OSVGPU_WDDM_POST_PERIOD_100NS;
+    while (KeWaitForSingleObject(&adapter->post.stop, Executive, KernelMode,
+                                 FALSE, &period) == STATUS_TIMEOUT) {
+        /* An armed flip shows its address at the next vblank: count both. */
+        const LONG changes = (LONG)((ULONG)adapter->post.presents +
+            (ULONG)adapter->flip_arm_count + (ULONG)adapter->flip_latch_count);
+        if (changes == seen && ++idle < OSVGPU_WDDM_POST_IDLE_TICKS)
+            continue;
+        seen = changes;
+        idle = 0;
+        osvgpu_wddm_post_refresh(adapter);
+        if (adapter->post.frames != recorded &&
+            (recorded == 0 || adapter->post.frames - recorded >= 150u)) {
+            recorded = adapter->post.frames;
+            osvgpu_wddm_post_record(&adapter->post);
+        }
+    }
+    (void)PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* Returns once no copy is running and none will start. */
+static VOID osvgpu_wddm_post_stop_copy(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    if (post->thread == NULL)
+        return;
+    (void)KeSetEvent(&post->stop, IO_NO_INCREMENT, FALSE);
+    (void)KeWaitForSingleObject(post->thread, Executive, KernelMode, FALSE,
+                                NULL);
+    ObDereferenceObject(post->thread);
+    post->thread = NULL;
+    osvgpu_wddm_post_record(post);
+}
+
+static PVOID osvgpu_wddm_post_contiguous(SIZE_T bytes)
+{
+    PHYSICAL_ADDRESS lowest, highest, boundary;
+    lowest.QuadPart = 0;
+    highest.QuadPart = MAXLONGLONG;
+    boundary.QuadPart = 0;
+    return MmAllocateContiguousMemorySpecifyCache(bytes, lowest, highest,
+                                                   boundary, MmCached);
+}
+
+/* Point ramfb at a framebuffer of our own, of the target size. FALSE, with the
+ * firmware's description untouched, when the framebuffer already has that
+ * size, there is no ramfb to ask, or any step fails. */
+static BOOLEAN osvgpu_wddm_post_resize(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    DXGK_DISPLAY_INFORMATION wanted = post->firmware;
+    const SIZE_T bytes = (SIZE_T)OSVGPU_WDDM_POST_TARGET_WIDTH * 4u *
+        OSVGPU_WDDM_POST_TARGET_HEIGHT;
+    PVOID scratch, surface;
+    ULONGLONG scratch_physical;
+    USHORT item;
+
+    if (wanted.Width == OSVGPU_WDDM_POST_TARGET_WIDTH &&
+        wanted.Height == OSVGPU_WDDM_POST_TARGET_HEIGHT)
+        return FALSE;
+    item = osvgpu_ramfb_find();
+    osvgpu_wddm_record_qword(L"PostDisplayRamfbItemTrace", item);
+    if (item == 0)
+        return FALSE;
+    scratch = osvgpu_wddm_post_contiguous(PAGE_SIZE);
+    surface = scratch != NULL ? osvgpu_wddm_post_contiguous(bytes) : NULL;
+    if (surface == NULL) {
+        if (scratch != NULL)
+            MmFreeContiguousMemory(scratch);
+        return FALSE;
+    }
+    RtlZeroMemory(surface, bytes);
+    scratch_physical = (ULONGLONG)MmGetPhysicalAddress(scratch).QuadPart;
+    wanted.Width = OSVGPU_WDDM_POST_TARGET_WIDTH;
+    wanted.Height = OSVGPU_WDDM_POST_TARGET_HEIGHT;
+    wanted.Pitch = OSVGPU_WDDM_POST_TARGET_WIDTH * 4u;
+    wanted.PhysicAddress = MmGetPhysicalAddress(surface);
+    if (!osvgpu_ramfb_write(item, scratch, scratch_physical, &wanted)) {
+        MmFreeContiguousMemory(surface);
+        MmFreeContiguousMemory(scratch);
+        return FALSE;
+    }
+    post->ramfb_item = item;
+    post->scratch = scratch;
+    post->scratch_physical = scratch_physical;
+    post->surface = surface;
+    post->view = surface;
+    post->info = wanted;
+    return TRUE;
+}
+
+/* Give ramfb back the firmware's framebuffer, black, and free ours. The caller
+ * has stopped the copy. If fw_cfg refuses, our buffer is still on show and is
+ * left allocated rather than handed to someone else. */
+static VOID osvgpu_wddm_post_restore(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    const SIZE_T bytes = (SIZE_T)post->firmware.Pitch * post->firmware.Height;
+    PVOID view;
+    BOOLEAN restored;
+
+    if (post->surface == NULL)
+        return;
+    view = MmMapIoSpaceEx(post->firmware.PhysicAddress, bytes,
+                          PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (view != NULL) {
+        RtlZeroMemory(view, bytes);
+        KeMemoryBarrier();
+        MmUnmapIoSpace(view, bytes);
+    }
+    restored = osvgpu_ramfb_write(post->ramfb_item, post->scratch,
+        post->scratch_physical, &post->firmware);
+    osvgpu_wddm_record_qword(L"PostDisplayRestoreTrace", restored);
+    if (restored) {
+        MmFreeContiguousMemory(post->surface);
+        MmFreeContiguousMemory(post->scratch);
+    }
+    post->surface = NULL;
+    post->scratch = NULL;
+    post->view = NULL;
+    post->info = post->firmware;
+}
+
+/* A return to D0 may follow a resume from disk, where the firmware has set
+ * ramfb to its own framebuffer again. */
+static VOID osvgpu_wddm_post_resume(osvgpu_wddm_adapter *adapter)
+{
+    if (adapter->post.surface != NULL)
+        (void)osvgpu_ramfb_write(adapter->post.ramfb_item,
+            adapter->post.scratch, adapter->post.scratch_physical,
+            &adapter->post.info);
+}
+
+/* Stop copying, give back and forget the framebuffer. Safe to repeat. */
+static VOID osvgpu_wddm_post_stop(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    osvgpu_wddm_post_stop_copy(adapter);
+    osvgpu_wddm_post_restore(adapter);
+    if (post->view != NULL)
+        MmUnmapIoSpace(post->view,
+                       (SIZE_T)post->info.Pitch * post->info.Height);
+    if (post->line != NULL)
+        ExFreePoolWithTag(post->line, OSVGPU_WDDM_TAG);
+    post->view = NULL;
+    post->line = NULL;
+    RtlZeroMemory(&post->info, sizeof(post->info));
+    RtlZeroMemory(&post->firmware, sizeof(post->firmware));
+    post->bugcheck_owner = 0;
+    post->drawn = FALSE;
+    post->frames = post->last_us = post->max_us = 0;
+    post->source_width = post->source_height = 0;
+    post->total_us = 0;
+}
+
+/* PASSIVE_LEVEL, at the end of a successful StartDevice. A failure here costs
+ * the VNC picture, not the device. */
+static VOID osvgpu_wddm_post_start(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    DXGK_DISPLAY_INFORMATION info;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE thread = NULL;
+    NTSTATUS status;
+
+    osvgpu_wddm_post_stop(adapter);
+    if (adapter->dxgk.DxgkCbAcquirePostDisplayOwnership == NULL)
+        return;
+    RtlZeroMemory(&info, sizeof(info));
+    status = adapter->dxgk.DxgkCbAcquirePostDisplayOwnership(
+        adapter->dxgk.DeviceHandle, &info);
+    osvgpu_wddm_record_qword(L"PostDisplayStatusTrace", (ULONG)status);
+    osvgpu_wddm_record_qword(L"PostDisplaySizeTrace",
+        ((ULONGLONG)info.Width << 32) | info.Height);
+    osvgpu_wddm_record_qword(L"PostDisplayPitchTrace", info.Pitch);
+    osvgpu_wddm_record_qword(L"PostDisplayFormatTrace",
+                             (ULONG)info.ColorFormat);
+    osvgpu_wddm_record_qword(L"PostDisplayAddressTrace",
+                             (ULONGLONG)info.PhysicAddress.QuadPart);
+    if (!NT_SUCCESS(status) || !osvgpu_wddm_post_usable(&info))
+        return;
+    /* The display is ours from here on, mapped or not: a release has to give
+     * it back. */
+    post->firmware = info;
+    post->info = info;
+    if (!osvgpu_wddm_post_resize(adapter))
+        post->view = MmMapIoSpaceEx(info.PhysicAddress,
+            (SIZE_T)info.Pitch * info.Height,
+            PAGE_READWRITE | PAGE_WRITECOMBINE);
+    osvgpu_wddm_record_qword(L"PostDisplayShownSizeTrace",
+        ((ULONGLONG)post->info.Width << 32) | post->info.Height);
+    post->line = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        osvgpu_wddm_post_scratch_bytes(post->info.Width), OSVGPU_WDDM_TAG);
+    post->streaming = ExIsProcessorFeaturePresent(
+        PF_SSE4_1_INSTRUCTIONS_AVAILABLE) != 0;
+    if (post->view == NULL || post->line == NULL) {
+        osvgpu_wddm_record_qword(L"PostDisplayThreadTrace",
+                                 (ULONG)STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+    KeInitializeEvent(&post->stop, NotificationEvent, FALSE);
+    InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, &attributes,
+        NULL, NULL, osvgpu_wddm_post_thread, adapter);
+    if (NT_SUCCESS(status)) {
+        status = ObReferenceObjectByHandle(thread, THREAD_ALL_ACCESS,
+            *PsThreadType, KernelMode, &post->thread, NULL);
+        if (!NT_SUCCESS(status)) {
+            post->thread = NULL;
+            (void)KeSetEvent(&post->stop, IO_NO_INCREMENT, FALSE);
+            (void)ZwWaitForSingleObject(thread, FALSE, NULL);
+        }
+        (void)ZwClose(thread);
+    }
+    osvgpu_wddm_record_qword(L"PostDisplayThreadTrace", (ULONG)status);
+    osvgpu_wddm_record_qword(L"PostDisplayStreamingTrace", post->streaming);
+}
+
 /* DEVPKEY_Device_InstanceId from devpkey.h. No registry-path parsing. */
 static const DEVPROPKEY osvgpu_instance_key = {
     {0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, 256
@@ -3987,6 +4308,7 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     KeInitializeSpinLock(&adapter->graphics_submit_lock);
     ExInitializeFastMutex(&adapter->rpc_mutex);
     ExInitializeFastMutex(&adapter->escape_mutex);
+    ExInitializeFastMutex(&adapter->post.mutex);
     adapter->graphics_snapshot_work_item = IoAllocateWorkItem(physical_device);
     if (adapter->graphics_snapshot_work_item != NULL)
         adapter->graphics_timeout_work_item = IoAllocateWorkItem(physical_device);
@@ -4245,6 +4567,7 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
                              *number_of_children);
     osvgpu_wddm_record_start_trace(0, STATUS_SUCCESS);
     osvgpu_wddm_open_graphics_admission(adapter, device_info.PhysicalDeviceObject);
+    osvgpu_wddm_post_start(adapter);
     return STATUS_SUCCESS;
 }
 
@@ -4360,6 +4683,7 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     InterlockedExchange(&adapter->preempt_capture.enabled, 0);
     InterlockedExchange(&adapter->preempt_capture.stopped, 1);
     InterlockedExchange64(&adapter->source_identity_start, 0);
+    osvgpu_wddm_post_stop(adapter);
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
@@ -4393,6 +4717,7 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
     InterlockedExchange(&adapter->preempt_capture.enabled, 0);
     InterlockedExchange(&adapter->preempt_capture.stopped, 1);
     InterlockedExchange64(&adapter->source_identity_start, 0);
+    osvgpu_wddm_post_stop(adapter);
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
@@ -4423,7 +4748,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     ULONG caps_bytes;
     LARGE_INTEGER qai_time;
 
-    UNREFERENCED_PARAMETER(adapter_handle);
     if (query == NULL) {
         osvgpu_wddm_record_qword(L"QueryAdapterInfoLastTypeTrace",
                                  0xffffffffffffffffull);
@@ -5100,8 +5424,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     caps->HighestAcceptableAddress.QuadPart = -1;
     /* Present emits distinct patch slots for its source and destination. */
     caps->MaxAllocationListSlotId = DXGK_PRESENT_MAX_INDEX;
-    /* This adapter cannot release a POST framebuffer to the OS. */
-    caps->SupportNonVGA = FALSE;
+    /* TRUE only while StartDevice holds a POST framebuffer: it is what makes
+     * Windows stop the device through
+     * DxgkDdiStopDeviceAndReleasePostDisplayOwnership, which hands the
+     * framebuffer back. FALSE beside an emulated VGA card, as before. */
+    caps->SupportNonVGA = adapter_handle != NULL && osvgpu_wddm_post_usable(
+        &((const osvgpu_wddm_adapter *)adapter_handle)->post.info);
     /* Expose one scheduler node for the render-only adapter. */
     caps->SchedulingCaps.MultiEngineAware = 1;
     caps->SchedulingCaps.CancelCommandAware = 0;
@@ -5257,13 +5585,51 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_child_status(
     return STATUS_NOT_SUPPORTED;
 }
 
+/* The monitor's EDID. Its detailed timing, which Windows takes as the native
+ * mode, is 800x600's, or the preferred mode's when a POST framebuffer asks for
+ * another size. That is then another monitor (product code 2), so that settings
+ * Windows saved for the 800x600 one do not apply to it. */
+static VOID osvgpu_wddm_fill_edid(UCHAR *edid, const UCHAR *base,
+    const osvgpu_wddm_display_mode *mode)
+{
+    static const UCHAR name[13] = {
+        'O','S','V','G','P','U',' ','r','a','m','f','b','\n'};
+    UCHAR *timing = edid + 54;
+    ULONG clock, horizontal_blank, vertical_blank, front, i;
+    UCHAR sum = 0;
+
+    RtlCopyMemory(edid, base, 128);
+    if (mode == &osvgpu_wddm_display_modes[0])
+        return;
+    clock = (ULONG)(osvgpu_wddm_edid_pixel_rate(mode) / 10000u);
+    horizontal_blank = mode->total_width - mode->width;
+    vertical_blank = mode->total_height - mode->height;
+    front = horizontal_blank / 4u < 48u ? horizontal_blank / 4u : 48u;
+    edid[10] = 2;
+    timing[0] = (UCHAR)clock;
+    timing[1] = (UCHAR)(clock >> 8);
+    timing[2] = (UCHAR)mode->width;
+    timing[3] = (UCHAR)horizontal_blank;
+    timing[4] = (UCHAR)(((mode->width >> 8) << 4) | (horizontal_blank >> 8));
+    timing[5] = (UCHAR)mode->height;
+    timing[6] = (UCHAR)vertical_blank;
+    timing[7] = (UCHAR)(((mode->height >> 8) << 4) | (vertical_blank >> 8));
+    timing[8] = (UCHAR)front; /* horizontal front porch and sync width */
+    timing[9] = 32;
+    timing[10] = 0x36;        /* vertical front porch 3, sync width 6 */
+    timing[11] = 0;
+    RtlCopyMemory(edid + 72 + 5, name, sizeof(name));
+    for (i = 0; i < 127u; ++i)
+        sum = (UCHAR)(sum + edid[i]);
+    edid[127] = (UCHAR)(0u - sum);
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_query_device_descriptor(
     IN_CONST_PVOID miniport_context, IN_ULONG child_uid,
     INOUT_PDXGK_DEVICE_DESCRIPTOR descriptor)
 {
-    UNREFERENCED_PARAMETER(miniport_context);
     UNREFERENCED_PARAMETER(child_uid);
-    static const UCHAR edid[128] = {
+    static const UCHAR base_edid[128] = {
         0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x4c,0x2d,0x01,0x00,0x01,0x00,0x00,0x00,
         0x01,0x1e,0x01,0x04,0x80,0x34,0x1d,0x78,0x0a,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
         0x00,0x00,0x00,0x01,0x00,0x00,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
@@ -5276,8 +5642,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_device_descriptor(
     ULONG copy_bytes;
     ULONG sequence = (ULONG)InterlockedIncrement(
         &osvgpu_wddm_device_descriptor_sequence);
+    UCHAR edid[128];
 
-    UNREFERENCED_PARAMETER(miniport_context);
+    osvgpu_wddm_fill_edid(edid, base_edid, osvgpu_wddm_preferred_mode(
+        (const osvgpu_wddm_adapter *)miniport_context));
     osvgpu_wddm_record_qword(L"DeviceDescriptorCallCountTrace",
         (ULONG)InterlockedIncrement(&osvgpu_wddm_child_callback_count));
     osvgpu_wddm_record_qword(L"DeviceDescriptorChildUidTrace", child_uid);
@@ -5815,8 +6183,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
                 mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_UNINITIALIZED;
                 mode->WireFormatAndPreference.Rgb =
                     D3DKMDT_BITS_PER_COMPONENT_08;
-                mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED :
-                    D3DKMDT_MP_NOTPREFERRED;
+                mode->Preference = offer == osvgpu_wddm_preferred_mode(
+                    (const osvgpu_wddm_adapter *)adapter_handle) ?
+                    D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
                 osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetModeSizeTrace",
                                          sizeof(*mode));
                 osvgpu_wddm_record_qword(L"EnumVidPnCofuncTargetPixelRateTrace",
@@ -6180,9 +6549,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
                 status = STATUS_NOT_SUPPORTED; goto done;
             }
             const D3DKMDT_VIDEO_SIGNAL_INFO *signal = &target->VideoSignalInfo;
-            /* The EDID's own timing exists for the first mode only. */
-            const BOOLEAN edid_timing = mode == &osvgpu_wddm_display_modes[0] &&
-                signal->PixelRate == OSVGPU_EDID_PIXEL_RATE;
+            /* The EDID's own timing exists for the preferred mode only. */
+            const BOOLEAN edid_timing =
+                mode == osvgpu_wddm_preferred_mode(adapter) &&
+                signal->PixelRate == osvgpu_wddm_edid_pixel_rate(mode);
             if ((signal->PixelRate != osvgpu_wddm_pixel_rate(mode) && !edid_timing) ||
                 signal->HSyncFreq.Denominator == 0 ||
                 (ULONGLONG)signal->HSyncFreq.Numerator * signal->TotalSize.cx !=
@@ -6192,8 +6562,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
                 status = STATUS_NOT_SUPPORTED;
                 goto done;
             }
-            frame_period = edid_timing ?
-                OSVGPU_EDID_VSYNC_PERIOD_100NS : OSVGPU_VSYNC_PERIOD_100NS;
+            frame_period = !edid_timing ? OSVGPU_VSYNC_PERIOD_100NS :
+                mode == &osvgpu_wddm_display_modes[0] ?
+                OSVGPU_EDID_VSYNC_PERIOD_100NS :
+                (ULONG)((ULONGLONG)mode->total_width * mode->total_height *
+                        10000000u / signal->PixelRate);
             osvgpu_wddm_record_qword(L"CommitVidPnSourceModeTrace",
                 ((ULONGLONG)source->Format.Graphics.PrimSurfSize.cx << 32) |
                 source->Format.Graphics.PrimSurfSize.cy);
@@ -6288,7 +6661,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_recommend_monitor_modes(
     LARGE_INTEGER query_time;
     ULONG i;
 
-    UNREFERENCED_PARAMETER(adapter_handle);
     KeQuerySystemTimePrecise(&query_time);
     osvgpu_wddm_record_qword(L"RecommendMonitorModesSequenceTrace",
                              sequence);
@@ -6331,8 +6703,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_recommend_monitor_modes(
         osvgpu_wddm_fill_signal(&mode->VideoSignalInfo,
                                 &osvgpu_wddm_display_modes[i]);
         mode->Origin = D3DKMDT_MCO_DRIVER;
-        mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED :
-            D3DKMDT_MP_NOTPREFERRED;
+        mode->Preference = &osvgpu_wddm_display_modes[i] ==
+            osvgpu_wddm_preferred_mode(
+                (const osvgpu_wddm_adapter *)adapter_handle) ?
+            D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
         mode->ColorBasis = D3DKMDT_CB_SRGB;
         mode->ColorCoeffDynamicRanges.FirstChannel = 8;
         mode->ColorCoeffDynamicRanges.SecondChannel = 8;
@@ -6542,12 +6916,27 @@ static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(
     D3DDDI_VIDEO_PRESENT_TARGET_ID target_id,
     PDXGK_DISPLAY_INFORMATION display_info)
 {
+    osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)miniport_context;
     NTSTATUS status = STATUS_NOT_SUPPORTED;
-    if (miniport_context == NULL || target_id != 0 || display_info == NULL)
+    if (miniport_context == NULL || target_id != 0 || display_info == NULL) {
         status = STATUS_INVALID_PARAMETER;
+    } else if (osvgpu_wddm_post_usable(&adapter->post.info)) {
+        /* Hand back what Windows gave us, black, and stop as usual. */
+        DXGK_DISPLAY_INFORMATION info = adapter->post.firmware;
+        osvgpu_wddm_post_stop_copy(adapter);
+        if (adapter->post.surface != NULL)
+            osvgpu_wddm_post_restore(adapter);
+        else if (adapter->post.view != NULL)
+            osvgpu_wddm_post_black(&adapter->post);
+        status = osvgpu_wddm_stop_device(adapter);
+        if (NT_SUCCESS(status)) {
+            info.TargetId = target_id;
+            *display_info = info;
+        }
+    }
 
-    /* No CPU-accessible POST framebuffer can be handed off. Failure
-     * requests the ordinary StopDevice path for guest teardown. */
+    /* Without a POST framebuffer there is nothing to hand off: the failure
+     * requests the ordinary StopDevice path. */
     osvgpu_wddm_record_restart_callback(L"StopReleasePostDisplayTrace", status,
                                         target_id, 0, 0);
     return status;
@@ -6603,15 +6992,23 @@ static NTSTATUS APIENTRY osvgpu_wddm_system_display_enable(
     PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS flags,
     UINT *width, UINT *height, D3DDDIFORMAT *color_format)
 {
+    osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)miniport_context;
     UNREFERENCED_PARAMETER(flags);
+    UNREFERENCED_PARAMETER(target_id);
     if (miniport_context == NULL || width == NULL || height == NULL ||
         color_format == NULL)
         return STATUS_INVALID_PARAMETER;
 
-    /* VidPN backing can be replaced or unmapped during ordinary
-     * allocation teardown. There is no bugcheck-safe scanout handoff. */
-    UNREFERENCED_PARAMETER(target_id);
-    return STATUS_NOT_SUPPORTED;
+    /* Only the POST framebuffer stays mapped through a bugcheck. VidPN
+     * backing can be replaced or unmapped during ordinary allocation
+     * teardown, so without one there is no safe handoff. */
+    if (adapter->post.view == NULL)
+        return STATUS_NOT_SUPPORTED;
+    InterlockedExchange(&adapter->post.bugcheck_owner, 1);
+    *width = adapter->post.info.Width;
+    *height = adapter->post.info.Height;
+    *color_format = adapter->post.info.ColorFormat;
+    return STATUS_SUCCESS;
 }
 
 static VOID APIENTRY osvgpu_wddm_system_display_write(
@@ -6627,6 +7024,12 @@ static VOID APIENTRY osvgpu_wddm_system_display_write(
         source_height == 0 || source_width > MAXULONG / 4u ||
         source_stride < source_width * 4u)
         return;
+    if (adapter->post.bugcheck_owner) {
+        if (adapter->post.view != NULL)
+            osvgpu_wddm_post_system_write(&adapter->post, source, source_width,
+                source_height, source_stride, position_x, position_y);
+        return;
+    }
     allocation = osvgpu_wddm_primary_allocation(&adapter->primary_binding);
     if (allocation == NULL ||
         allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
@@ -6673,6 +7076,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_power_state(
                           action_type == PowerActionShutdownReset;
     const BOOLEAN resume = device_power_state == PowerDeviceD0;
     PCWSTR slot;
+    if (resume && device_uid == (ULONG)-1 && miniport_context != NULL)
+        osvgpu_wddm_post_resume((osvgpu_wddm_adapter *)miniport_context);
     if (device_uid == (ULONG)-1)
         slot = resume ? L"AdapterPowerD0Trace" :
             (reset ? L"AdapterShutdownResetTrace" : L"AdapterPowerTransitionTrace");
@@ -8631,6 +9036,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
         osvgpu_wddm_flip_retire(&adapter->flip_latch, allocation);
         osvgpu_wddm_primary_retire(&adapter->primary_binding, allocation);
         KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
+        /* A framebuffer copy may still be reading it. */
+        osvgpu_wddm_post_barrier(&adapter->post);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
         /* VidMm synchronizes accepted allocation references before Destroy.
          * Invalidate any stale unsubmitted DMA before starting remote release. */
@@ -12047,6 +12454,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         adapter->graphics_last_submitted_fence = packet->fence_id;
         InterlockedExchange64(&adapter->graphics_last_accepted_packet,
                               osvgpu_wddm_packet_breadcrumb(packet));
+        if (args->Flags.Present) /* tells the framebuffer copy */
+            InterlockedIncrement(&adapter->post.presents);
     }
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     if (!NT_SUCCESS(status))
@@ -12464,9 +12873,11 @@ static NTSTATUS osvgpu_wddm_bind_primary_pages(osvgpu_wddm_adapter *adapter,
     ExAcquireFastMutex(&adapter->escape_mutex);
     status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
     if (NT_SUCCESS(status)) {
+        ExAcquireFastMutex(&adapter->post.mutex); /* may be the primary */
         osvgpu_wddm_release_allocation_backing(allocation);
         allocation->backing_mdl = pinned;
         allocation->backing_system_address = pinned_address;
+        ExReleaseFastMutex(&adapter->post.mutex);
         allocation->owns_backing_pages = FALSE;
         allocation->desc.user_address = 0;
         allocation->gpu_virtual_address = 0;
@@ -12568,7 +12979,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
                 ExAcquireFastMutex(&adapter->escape_mutex);
                 status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
                 if (NT_SUCCESS(status)) {
+                    ExAcquireFastMutex(&adapter->post.mutex);
                     osvgpu_wddm_release_allocation_backing(allocation);
+                    ExReleaseFastMutex(&adapter->post.mutex);
                     allocation->gpu_virtual_address = 0;
                     allocation->desc.gpu_virtual_address = 0;
                 }

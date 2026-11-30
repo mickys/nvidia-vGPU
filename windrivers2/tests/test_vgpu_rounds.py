@@ -420,6 +420,49 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(self.host.domstate("vgpu-round-c01"), "shut off")
         self.assertNotIn(["virsh", "destroy", "vgpu-round-c01"], self.host.log)
 
+    def test_child_stop_hard_powers_off_at_once_and_keeps_the_disks(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.round_open()
+        self.t.child_start("c01")
+        child = self.t.slot_dir("c01")
+        kept = sorted(p.name for p in child.iterdir())
+        self.assertIn("disk.qcow2", kept)
+        self.host.log.clear()
+        clock = self.host.clock
+        with self.assertRaisesRegex(vr.Refused, "require-clean"):
+            self.t.child_stop("c01", require_clean=True, hard=True)
+        self.assertEqual(self.host.log, [])
+        self.assertEqual(self.host.domstate("vgpu-round-c01"), "running")
+        self.t.child_stop("c01", hard=True)
+        self.assertEqual(self.host.domstate("vgpu-round-c01"), "shut off")
+        self.assertIn(["virsh", "destroy", "vgpu-round-c01"], self.host.log)
+        self.assertNotIn(["virsh", "shutdown", "vgpu-round-c01"], self.host.log)
+        self.assertEqual(self.host.clock, clock)  # nothing was waited for
+        unit = self.t._tpm_unit("vgpu-round-c01")
+        self.assertIn(["systemctl", "stop", unit], self.host.log)
+        self.assertEqual(sorted(p.name for p in child.iterdir()), kept)
+        # Already off: nothing left to destroy.
+        self.host.log.clear()
+        self.t.child_stop("c01", hard=True)
+        self.assertNotIn(["virsh", "destroy", "vgpu-round-c01"], self.host.log)
+
+    def test_cold_start_gives_up_when_the_domain_ends(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.round_open()
+        dom = "vgpu-round-c01"
+
+        def agent(domain, command, arguments=None, timeout=30):
+            if self.host.clock - start >= 6:
+                self.host.doms[dom]["state"] = "shut off"  # the guest reset
+            return None
+        self.host.agent = agent
+        start = self.host.clock
+        with self.assertRaisesRegex(RuntimeError, "shut off after"):
+            self.t.child_start("c01")
+        self.assertLess(self.host.clock - start, 15)
+
     def test_shutdown_deadline_includes_virsh_time(self):
         builder = "vgpu-round-c00"
         self.host.doms[builder] = {"state": "running"}

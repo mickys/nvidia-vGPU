@@ -916,8 +916,11 @@ class Rounds:
             if self.host.agent(dom, "guest-ping", timeout=5) is not None:
                 self.say(f"{dom}: agent up after {waited}s")
                 return
-            self.host.sleep(5)
-            waited += 5
+            # A domain that has ended (a guest reset ends these) will not answer.
+            if self.host.domstate(dom) == "shut off":
+                raise RuntimeError(f"{dom}: shut off after {waited}s, before the guest agent came up")
+            self.host.sleep(2)
+            waited += 2
         raise RuntimeError(f"{dom}: guest agent not up after {limit}s")
 
     def _clean_install_shutdown(self, dom):
@@ -941,7 +944,7 @@ class Rounds:
                 if state == "shut off":
                     remaining()
                     break
-                self.host.sleep(min(5, remaining()))
+                self.host.sleep(min(2, remaining()))
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(f"{dom}: deferred install requires a clean shutdown (timed out)") from error
         self.say(f"{dom}: clean shutdown confirmed")
@@ -966,8 +969,8 @@ class Rounds:
             self.host.run(["virsh", "shutdown", dom], check=False)
             waited = 0
             while waited < self.cfg["shutdown_timeout_s"] and self.host.domstate(dom) not in (None, "shut off"):
-                self.host.sleep(5)
-                waited += 5
+                self.host.sleep(2)
+                waited += 2
             if self.host.domstate(dom) not in (None, "shut off"):
                 if not quiet:
                     self.say(f"{dom}: no clean shutdown after {waited}s, destroying")
@@ -1093,9 +1096,20 @@ class Rounds:
                 raise Refused(f"mdev {mdev} is in use by {name}")
         self._cold_start(dom, self.slot_dir(slot))
 
-    def child_stop(self, slot, require_clean=False):
+    def child_stop(self, slot, require_clean=False, hard=False):
+        """`hard` powers off at once, without asking Windows: for a guest that
+        has bugchecked or hangs and would never answer. The disks, with any
+        crash dump, are kept."""
+        if hard and require_clean:
+            raise Refused("--hard powers off without a Windows shutdown; it cannot be --require-clean")
         dom = self.domain_name(slot)
-        if require_clean:
+        if hard:
+            self._cold_stop(dom, discard=True)
+            state = self.host.domstate(dom)
+            if state not in (None, "shut off"):
+                raise RuntimeError(f"{dom}: still {state!r} after destroy")
+            self.say(f"{dom}: powered off (hard); disks kept")
+        elif require_clean:
             self._clean_install_shutdown(dom)
         else:
             self._cold_stop(dom)
@@ -1353,6 +1367,8 @@ def main(argv=None):
         x = cs.add_parser(n); x.add_argument("slot")
         if n == "stop":
             x.add_argument("--require-clean", action="store_true")
+            x.add_argument("--hard", action="store_true",
+                           help="power off at once, keeping the disks (a bugchecked or hung guest)")
     x = cs.add_parser("reset"); x.add_argument("slot"); x.add_argument("--start", action="store_true")
     x = cs.add_parser("release"); x.add_argument("slot"); x.add_argument("--evidence", nargs="*", default=[])
     x.add_argument("--failed", action="store_true")
@@ -1374,7 +1390,7 @@ def main(argv=None):
         elif a.cmd == "round" and a.sub == "open": t.round_open()
         elif a.cmd == "round": t.round_close()
         elif a.cmd == "child" and a.sub == "start": t.child_start(a.slot)
-        elif a.cmd == "child" and a.sub == "stop": t.child_stop(a.slot, a.require_clean)
+        elif a.cmd == "child" and a.sub == "stop": t.child_stop(a.slot, a.require_clean, a.hard)
         elif a.cmd == "child" and a.sub == "reset": t.child_reset(a.slot, a.start)
         elif a.cmd == "child": t.child_release(a.slot, a.evidence, a.failed)
         elif a.cmd == "audit": return 1 if t.audit() else 0

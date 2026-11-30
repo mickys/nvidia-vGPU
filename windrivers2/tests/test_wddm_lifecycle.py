@@ -100,6 +100,7 @@ typedef struct {
 #define RtlZeroMemory(ptr, size) memset(ptr, 0, size)
 #define UNREFERENCED_PARAMETER(value) ((void)(value))
 #define KernelMode 0
+typedef struct { ULONG untouched, TargetId, Width; } DXGK_DISPLAY_INFORMATION, *PDXGK_DISPLAY_INFORMATION;
 typedef struct {
     int rings_published, message_published;
     int rpc_poisoned, guest_info_complete;
@@ -130,7 +131,25 @@ typedef struct {
     void *graphics_snapshot_work_item, *graphics_timeout_work_item;
     DXGKRNL_INTERFACE dxgk;
     PEX_TIMER vsync_timer;
+    /* No POST framebuffer here; test_wddm_stop.c covers one. */
+    struct { DXGK_DISPLAY_INFORMATION info, firmware; void *view, *surface; } post;
 } osvgpu_wddm_adapter;
+static unsigned post_starts, post_stops;
+static void osvgpu_wddm_post_resume(osvgpu_wddm_adapter *adapter)
+{
+    assert(adapter);
+}
+static void osvgpu_wddm_post_start(osvgpu_wddm_adapter *adapter)
+{
+    /* Only after every step of StartDevice that can fail. */
+    assert(adapter->graphics_accepting_submissions);
+    ++post_starts;
+}
+static void osvgpu_wddm_post_stop(osvgpu_wddm_adapter *adapter)
+{
+    assert(adapter);
+    ++post_stops;
+}
 
 static unsigned freed, deleted;
 static unsigned unmapped, work_items_freed, contexts_freed;
@@ -217,7 +236,23 @@ static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *adapter, PCWSTR 
 #define REG_BINARY 3u
 typedef int BOOLEAN;
 typedef ULONG D3DDDI_VIDEO_PRESENT_TARGET_ID;
-typedef struct { ULONG untouched; } DXGK_DISPLAY_INFORMATION, *PDXGK_DISPLAY_INFORMATION;
+#define osvgpu_wddm_post_usable(information) ((void)(information), 0)
+static void osvgpu_wddm_post_stop_copy(osvgpu_wddm_adapter *adapter)
+{
+    (void)adapter;
+    assert(!"no POST framebuffer to hand back");
+}
+static void osvgpu_wddm_post_restore(void *adapter)
+{
+    (void)adapter;
+    assert(!"no POST framebuffer to hand back");
+}
+static void osvgpu_wddm_post_black(const void *post)
+{
+    (void)post;
+    assert(!"no POST framebuffer to hand back");
+}
+static NTSTATUS osvgpu_wddm_stop_device(PVOID context);
 static const wchar_t *restart_name;
 static uint32_t restart_words[8];
 static void osvgpu_wddm_record_value(PCWSTR name, ULONG type, PVOID data, ULONG size)
@@ -406,6 +441,7 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     DXGKRNL_INTERFACE interface = {&adapter, device_info, read_pci};
     ULONG sources = 0, children = 0;
     unsigned writes, frees_before = freed, unmaps_before = unmapped;
+    const unsigned post_starts_before = post_starts, post_stops_before = post_stops;
     unsigned contexts_before = contexts_freed, work_items_before = work_items_freed;
 
     memset(startup_bar, 0, sizeof(startup_bar));
@@ -427,7 +463,9 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     assert(adapter.rings_published && adapter.message_published);
     adapter.preempt_capture.enabled = 1;
     unsigned stop_before = stop_exports, remove_before = remove_exports;
+    assert(post_starts == post_starts_before + (expected == STATUS_SUCCESS));
     assert(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
+    assert(post_stops == post_stops_before + 1);
     assert(stop_exports == stop_before + 1 && !adapter.preempt_capture.enabled &&
            adapter.preempt_capture.stopped);
     assert(!adapter.bar0 && !adapter.dxgk.DeviceHandle && unmapped == unmaps_before + 1);
@@ -585,7 +623,7 @@ static void expect_restart_callback(PCWSTR name, NTSTATUS status,
 static void test_restart_observation(void)
 {
     int context = 0;
-    DXGK_DISPLAY_INFORMATION display = {0xabcdef};
+    DXGK_DISPLAY_INFORMATION display = {0xabcdef, 0, 0};
     assert(osvgpu_wddm_set_power_state(&context, (ULONG)-1, PowerDeviceD3,
                                       PowerActionShutdownReset) == STATUS_SUCCESS);
     expect_restart_callback(L"AdapterShutdownResetTrace", STATUS_SUCCESS,

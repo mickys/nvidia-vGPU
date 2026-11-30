@@ -247,7 +247,11 @@ typedef struct {
     int escape_mutex, aperture_lock;
     PFN_NUMBER aperture_pfns[OSVGPU_APERTURE_PAGE_COUNT];
     int aperture_map_calls, aperture_unmap_calls;
+    struct { int mutex; } post;
 } osvgpu_wddm_adapter;
+/* The boot framebuffer copy reads the primary's pages under post.mutex, so the
+ * paging paths must hold it whenever they release an allocation's backing. */
+static int post_mutex_held;
 typedef struct {
     ULONG magic;
     BOOLEAN is_standard, section_backed, owns_backing_pages, memory_registered;
@@ -265,14 +269,29 @@ typedef struct {
              struct { long long QuadPart; } DummyPage; HANDLE hAllocation; } UnmapApertureSegment;
 } DXGKARG_BUILDPAGINGBUFFER, *IN_PDXGKARG_BUILDPAGINGBUFFER;
 
-#define ExAcquireFastMutex(lock) ((void)(lock))
-#define ExReleaseFastMutex(lock) ((void)(lock))
+static osvgpu_wddm_adapter *paging_adapter;
+static void lock(int *mutex)
+{
+    if (paging_adapter && mutex == &paging_adapter->post.mutex)
+        assert(post_mutex_held++ == 0);
+}
+static void unlock(int *mutex)
+{
+    if (paging_adapter && mutex == &paging_adapter->post.mutex)
+        assert(post_mutex_held-- == 1);
+}
+#define ExAcquireFastMutex(mutex) lock(mutex)
+#define ExReleaseFastMutex(mutex) unlock(mutex)
 #define KeAcquireSpinLock(lock, old) ((void)(lock), *(old) = 0)
 #define KeReleaseSpinLock(lock, old) ((void)(lock), (void)(old))
 #define InterlockedIncrement(value) (++*(value))
 #define osvgpu_wddm_record_qword(name, value) ((void)(value))
 #define osvgpu_wddm_mode_result(operation, status) (status)
-static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *a) { (void)a; }
+static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *a)
+{
+    (void)a;
+    assert(!paging_adapter || post_mutex_held == 1);
+}
 
 /* The host: registration lets the GPU reach the backing pages; a free that it
  * refuses leaves them reachable. */
@@ -351,6 +370,7 @@ int main(void)
 {
     static osvgpu_wddm_adapter adapter;
     PMDL vidmm = describe(VIDMM);
+    paging_adapter = &adapter;
 
     for (int standard = 0; standard <= 1; ++standard) {
         /* Map: the GPU moves to VidMm's pages under the driver's own lock,
@@ -395,6 +415,7 @@ int main(void)
     assert(page(&adapter, &ordinary, vidmm) == STATUS_SUCCESS);
     assert(!rpcs && ordinary.backing_mdl->pfns[0] == PLACEHOLDER && !count(held, VIDMM));
     assert(page(&adapter, &ordinary, NULL) == STATUS_SUCCESS && !rpcs && ordinary.backing_mdl);
+    assert(!post_mutex_held);
     return 0;
 }
 """

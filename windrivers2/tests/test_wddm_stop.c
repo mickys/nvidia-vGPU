@@ -25,6 +25,15 @@ static BOOLEAN test_primary_exchange(volatile LONG64 *destination,
 #include "../src/kmd/osvgpu_wddm_primary.inc"
 #undef InterlockedCompareExchange128
 #include <stdio.h>
+/* The framebuffer copy's mutex; a copy must hold it. */
+static unsigned post_mutex_depth, post_mutex_acquires;
+static void post_lock(PFAST_MUTEX mutex);
+static void post_unlock(PFAST_MUTEX mutex);
+#undef ExAcquireFastMutex
+#undef ExReleaseFastMutex
+#define ExAcquireFastMutex(mutex) post_lock(mutex)
+#define ExReleaseFastMutex(mutex) post_unlock(mutex)
+#include "../src/kmd/osvgpu_wddm_post.inc"
 #include "../src/osvgpu_rgba8_4x_resolve.h"
 #include "osvgpu/rpc_poll.h"
 #include "osvgpu/draw.h"
@@ -147,15 +156,65 @@ static volatile LONG osvgpu_wddm_informational_etw_enabled;
 static LARGE_INTEGER source_address_clock(PLARGE_INTEGER frequency)
 {
     static LONGLONG tick;
-    CHECK(frequency == NULL);
+    if (frequency != NULL)
+        frequency->QuadPart = 10000000;
     return (LARGE_INTEGER){.QuadPart = ++tick};
 }
+
+static PVOID post_map(PHYSICAL_ADDRESS address, SIZE_T bytes, ULONG protect);
+static PVOID post_allocate(ULONG64 flags, SIZE_T bytes, ULONG tag);
+static NTSTATUS post_create_thread(PHANDLE, ULONG, POBJECT_ATTRIBUTES, HANDLE,
+    PCLIENT_ID, PKSTART_ROUTINE, PVOID);
+static NTSTATUS post_reference(HANDLE, ACCESS_MASK, POBJECT_TYPE,
+    KPROCESSOR_MODE, PVOID *, POBJECT_HANDLE_INFORMATION);
+static void post_dereference(PVOID);
+static NTSTATUS post_close(HANDLE);
+static NTSTATUS post_wait_handle(HANDLE, BOOLEAN, PLARGE_INTEGER);
+#define ZwWaitForSingleObject post_wait_handle
+static void post_event_init(PRKEVENT, EVENT_TYPE, BOOLEAN);
+static LONG post_event_set(PRKEVENT, KPRIORITY, BOOLEAN);
+static NTSTATUS post_wait(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN,
+    PLARGE_INTEGER);
+static NTSTATUS post_terminate(NTSTATUS);
+static POBJECT_TYPE post_thread_type;
+static BOOLEAN post_feature(ULONG feature);
+#undef ExIsProcessorFeaturePresent
+#define ExIsProcessorFeaturePresent post_feature
+#undef PsThreadType
+#define PsThreadType (&post_thread_type)
+#define MmMapIoSpaceEx post_map
+#undef ExAllocatePool2
+#define ExAllocatePool2 post_allocate
+#define PsCreateSystemThread post_create_thread
+#define ObReferenceObjectByHandle post_reference
+#undef ObDereferenceObject
+#define ObDereferenceObject post_dereference
+#define ZwClose post_close
+#define KeInitializeEvent post_event_init
+#define KeSetEvent post_event_set
+#define KeWaitForSingleObject post_wait
+#define PsTerminateSystemThread post_terminate
 
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql() PASSIVE_LEVEL
 #define KeQueryPerformanceCounter source_address_clock
 #define PsGetCurrentProcessId() ((HANDLE)(ULONG_PTR)17)
 #define PsGetCurrentThreadId() ((HANDLE)(ULONG_PTR)23)
+/* QEMU's fw_cfg, as far as the miniport uses it. */
+static UCHAR fwcfg_in8(USHORT port);
+static void fwcfg_out16(USHORT port, USHORT value);
+static void fwcfg_out32(USHORT port, ULONG value);
+#define OSVGPU_FWCFG_IN8(port) fwcfg_in8(port)
+#define OSVGPU_FWCFG_OUT16(port, value) fwcfg_out16((port), (value))
+#define OSVGPU_FWCFG_OUT32(port, value) fwcfg_out32((port), (value))
+#undef KeStallExecutionProcessor
+#define KeStallExecutionProcessor(microseconds) ((void)(microseconds))
+static PVOID ramfb_allocate(SIZE_T bytes, MEMORY_CACHING_TYPE cache);
+static PHYSICAL_ADDRESS ramfb_physical(PVOID address);
+#define MmAllocateContiguousMemorySpecifyCache(bytes, low, high, boundary, cache) \
+    ramfb_allocate((bytes), (cache))
+#define MmGetPhysicalAddress ramfb_physical
+#include "../src/kmd/osvgpu_wddm_ramfb.inc"
 #include "stop_callbacks.inc"
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
 
@@ -247,8 +306,130 @@ static NTSTATUS wait_workers(KPROCESSOR_MODE mode, BOOLEAN alertable,
     return STATUS_SUCCESS;
 }
 
+/* 8x6 pixels in rows of 12: the last four of each row are padding. */
+#define POST_WIDTH 8u
+#define POST_HEIGHT 6u
+#define POST_STRIDE 12u
+#define POST_PADDING 0x5a5a5a5au
+static ULONG post_framebuffer[POST_STRIDE * POST_HEIGHT];
+static DECLSPEC_ALIGN(16) ULONG post_scratch[1280 +
+    2u * OSVGPU_WDDM_POST_MAX_DIMENSION];
+static BOOLEAN post_sse41 = TRUE;
+static char post_thread_object;
+static unsigned post_maps, post_unmaps, post_line_frees, post_threads;
+static unsigned post_stop_sets, post_joins, post_dereferences;
+static unsigned post_timeouts_left, post_terminations;
+
+#define SURFACE_BYTES ((SIZE_T)1280 * 800 * 4)
+#define SCRATCH_PHYSICAL 0x10000000ull
+#define SURFACE_PHYSICAL 0x20000000ull
+static DECLSPEC_ALIGN(4096) UCHAR ramfb_scratch[4096];
+static DECLSPEC_ALIGN(4096) ULONG ramfb_surface[1280 * 800];
+static DECLSPEC_ALIGN(16) ULONG ramfb_primary[1280 * 800];
+static unsigned scratch_live, surface_live, ramfb_writes;
+static osvgpu_ramfb_config ramfb_shown; /* as last accepted, big endian */
+/* Faults: no fw_cfg at all, no DMA, no etc/ramfb, a failed allocation, or a
+ * refused DMA write. fw_cfg is absent unless a case asks for it. */
+static enum { FWCFG_ABSENT, FWCFG_NO_DMA, FWCFG_NO_RAMFB, FWCFG_NO_SURFACE,
+              FWCFG_REFUSES, FWCFG_PRESENT } fwcfg_mode;
+static USHORT fwcfg_item;
+static ULONG fwcfg_offset, fwcfg_dma_high;
+
+static UCHAR fwcfg_byte(USHORT item, ULONG offset)
+{
+    static UCHAR directory[4 + 3 * 64];
+    if (item == 0)
+        return offset < 4 ? (UCHAR)"QEMU"[offset] : 0;
+    if (item == 1)
+        return offset == 0 ? (fwcfg_mode == FWCFG_NO_DMA ? 1 : 3) : 0;
+    if (item == 0x19) {
+        static const char *const names[3] = {"etc/e820", "etc/ramfb-other", "etc/ramfb"};
+        RtlZeroMemory(directory, sizeof(directory));
+        directory[3] = fwcfg_mode == FWCFG_NO_RAMFB ? 2 : 3;
+        for (UINT i = 0; i < 3; ++i) {
+            UCHAR *entry = directory + 4 + i * 64;
+            entry[3] = 28;
+            entry[5] = (UCHAR)(0x20 + i);
+            for (UINT c = 0; names[i][c]; ++c)
+                entry[8 + c] = (UCHAR)names[i][c];
+        }
+        return offset < sizeof(directory) ? directory[offset] : 0;
+    }
+    return 0;
+}
+static UCHAR fwcfg_in8(USHORT port)
+{
+    CHECK(port == 0x511);
+    if (fwcfg_mode == FWCFG_ABSENT)
+        return 0xff;
+    return fwcfg_byte(fwcfg_item, fwcfg_offset++);
+}
+static void fwcfg_out16(USHORT port, USHORT value)
+{
+    CHECK(port == 0x510);
+    fwcfg_item = value;
+    fwcfg_offset = 0;
+}
+static void fwcfg_out32(USHORT port, ULONG value)
+{
+    osvgpu_fwcfg_dma *dma = (osvgpu_fwcfg_dma *)ramfb_scratch;
+    if (port == 0x514) {
+        fwcfg_dma_high = RtlUlongByteSwap(value);
+        return;
+    }
+    CHECK(port == 0x518 && scratch_live);
+    CHECK((((ULONGLONG)fwcfg_dma_high << 32) | RtlUlongByteSwap(value)) == SCRATCH_PHYSICAL);
+    /* select etc/ramfb (item 0x22) and write the 28-byte description */
+    CHECK(RtlUlongByteSwap(dma->control) == ((0x22u << 16) | 0x18u));
+    CHECK(RtlUlongByteSwap(dma->length) == 28);
+    CHECK(RtlUlonglongByteSwap(dma->address) == SCRATCH_PHYSICAL + 64);
+    if (fwcfg_mode == FWCFG_REFUSES) {
+        dma->control = RtlUlongByteSwap(1);
+        return;
+    }
+    RtlCopyMemory(&ramfb_shown, ramfb_scratch + 64, sizeof(ramfb_shown));
+    ++ramfb_writes;
+    dma->control = 0;
+}
+static PVOID ramfb_allocate(SIZE_T bytes, MEMORY_CACHING_TYPE cache)
+{
+    CHECK(cache == MmCached);
+    if (bytes == PAGE_SIZE) {
+        CHECK(!scratch_live);
+        scratch_live = 1;
+        return ramfb_scratch;
+    }
+    CHECK(bytes == SURFACE_BYTES && !surface_live);
+    if (fwcfg_mode == FWCFG_NO_SURFACE)
+        return NULL;
+    surface_live = 1;
+    RtlFillMemory(ramfb_surface, SURFACE_BYTES, 0xee);
+    return ramfb_surface;
+}
+static PHYSICAL_ADDRESS ramfb_physical(PVOID address)
+{
+    PHYSICAL_ADDRESS physical;
+    CHECK(address == ramfb_scratch || address == (PVOID)ramfb_surface);
+    physical.QuadPart = address == ramfb_scratch ? SCRATCH_PHYSICAL : SURFACE_PHYSICAL;
+    return physical;
+}
+static void check_ramfb_shows(ULONGLONG address, ULONG width, ULONG height, ULONG pitch)
+{
+    CHECK(RtlUlonglongByteSwap(ramfb_shown.address) == address &&
+          RtlUlongByteSwap(ramfb_shown.fourcc) == 0x34325258u && !ramfb_shown.flags &&
+          RtlUlongByteSwap(ramfb_shown.width) == width &&
+          RtlUlongByteSwap(ramfb_shown.height) == height &&
+          RtlUlongByteSwap(ramfb_shown.stride) == pitch);
+}
+
 static void unmap_bar(PVOID address, SIZE_T size)
 {
+    if (address == post_framebuffer) {
+        CHECK(size == sizeof(post_framebuffer) && !post_mutex_depth);
+        CHECK(adapter.post.thread == NULL);
+        ++post_unmaps;
+        return;
+    }
     CHECK(address == &bar && size == 1 && !unmaps && waits == 2);
     CHECK(adapter.dxgk.DeviceHandle == &adapter);
     ++unmaps;
@@ -256,6 +437,16 @@ static void unmap_bar(PVOID address, SIZE_T size)
 
 static void free_page(PVOID address)
 {
+    if (address == ramfb_scratch) {
+        CHECK(scratch_live);
+        scratch_live = 0;
+        return;
+    }
+    if (address == (PVOID)ramfb_surface) {
+        CHECK(surface_live && !post_mutex_depth && adapter.post.thread == NULL);
+        surface_live = 0;
+        return;
+    }
     CHECK(address == &message && !adapter.message_published && unmaps == 1);
     ++pages;
 }
@@ -270,6 +461,11 @@ static void free_item(PIO_WORKITEM item)
 
 static void free_context(PVOID context, ULONG tag)
 {
+    if (context == post_scratch) {
+        CHECK(tag == OSVGPU_WDDM_TAG);
+        ++post_line_frees;
+        return;
+    }
     CHECK(context == &adapter && tag == OSVGPU_WDDM_TAG && items == 2);
     CHECK(contexts++ == 0);
 }
@@ -1325,6 +1521,586 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
           adapter.graphics_stop_publication.gpget == 6);
 }
 
+static BOOLEAN post_feature(ULONG feature)
+{
+    CHECK(feature == PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
+    return post_sse41;
+}
+static void post_lock(PFAST_MUTEX mutex)
+{
+    UNREFERENCED_PARAMETER(mutex);
+    CHECK(post_mutex_depth++ == 0);
+    ++post_mutex_acquires;
+}
+static void post_unlock(PFAST_MUTEX mutex)
+{
+    UNREFERENCED_PARAMETER(mutex);
+    CHECK(post_mutex_depth-- == 1);
+}
+static PVOID post_map(PHYSICAL_ADDRESS address, SIZE_T bytes, ULONG protect)
+{
+    CHECK(address.QuadPart == 0x7b826000 && bytes == sizeof(post_framebuffer) &&
+          protect == (PAGE_READWRITE | PAGE_WRITECOMBINE));
+    ++post_maps;
+    return post_framebuffer;
+}
+static PVOID post_allocate(ULONG64 flags, SIZE_T bytes, ULONG tag)
+{
+    CHECK(flags == POOL_FLAG_NON_PAGED && tag == OSVGPU_WDDM_TAG &&
+          bytes == osvgpu_wddm_post_scratch_bytes(adapter.post.info.Width) &&
+          bytes <= sizeof(post_scratch));
+    return post_scratch;
+}
+static NTSTATUS post_create_thread(PHANDLE handle, ULONG access,
+    POBJECT_ATTRIBUTES attributes, HANDLE process, PCLIENT_ID client,
+    PKSTART_ROUTINE routine, PVOID context)
+{
+    CHECK(access == THREAD_ALL_ACCESS && attributes->Attributes == OBJ_KERNEL_HANDLE &&
+          !process && !client && routine == osvgpu_wddm_post_thread && context == &adapter);
+    *handle = &post_thread_object;
+    ++post_threads;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS post_reference(HANDLE handle, ACCESS_MASK access, POBJECT_TYPE type,
+    KPROCESSOR_MODE mode, PVOID *object, POBJECT_HANDLE_INFORMATION information)
+{
+    UNREFERENCED_PARAMETER(type);
+    CHECK(handle == &post_thread_object && access == THREAD_ALL_ACCESS &&
+          mode == KernelMode && !information);
+    *object = &post_thread_object;
+    return STATUS_SUCCESS;
+}
+static void post_dereference(PVOID object)
+{
+    CHECK(object == &post_thread_object);
+    ++post_dereferences;
+}
+static NTSTATUS post_wait_handle(HANDLE handle, BOOLEAN alertable, PLARGE_INTEGER timeout)
+{
+    UNREFERENCED_PARAMETER(handle);
+    UNREFERENCED_PARAMETER(alertable);
+    UNREFERENCED_PARAMETER(timeout);
+    CHECK(!"the thread reference cannot fail here");
+    return STATUS_SUCCESS;
+}
+static NTSTATUS post_close(HANDLE handle)
+{
+    CHECK(handle == &post_thread_object);
+    return STATUS_SUCCESS;
+}
+static void post_event_init(PRKEVENT event, EVENT_TYPE type, BOOLEAN state)
+{
+    CHECK(event == &adapter.post.stop && type == NotificationEvent && !state);
+}
+static LONG post_event_set(PRKEVENT event, KPRIORITY increment, BOOLEAN wait)
+{
+    CHECK(event == &adapter.post.stop && !increment && !wait);
+    ++post_stop_sets;
+    return 0;
+}
+/* The thread waits on the stop event with a timeout; its owner joins it. */
+static NTSTATUS post_wait(PVOID object, KWAIT_REASON reason, KPROCESSOR_MODE mode,
+    BOOLEAN alertable, PLARGE_INTEGER timeout)
+{
+    CHECK(reason == Executive && mode == KernelMode && !alertable && !post_mutex_depth);
+    if (object == &post_thread_object) {
+        CHECK(!timeout && post_stop_sets == post_joins + 1);
+        ++post_joins;
+        return STATUS_SUCCESS;
+    }
+    CHECK(object == &adapter.post.stop && timeout &&
+          timeout->QuadPart == -OSVGPU_WDDM_POST_PERIOD_100NS);
+    if (post_timeouts_left) {
+        --post_timeouts_left;
+        return STATUS_TIMEOUT;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS post_terminate(NTSTATUS status)
+{
+    CHECK(status == STATUS_SUCCESS);
+    ++post_terminations;
+    return STATUS_SUCCESS;
+}
+
+static DXGK_DISPLAY_INFORMATION post_answer;
+static NTSTATUS APIENTRY acquire_post(HANDLE device, PDXGK_DISPLAY_INFORMATION info)
+{
+    CHECK(device == &adapter);
+    *info = post_answer;
+    return STATUS_SUCCESS;
+}
+/* What Windows answered natively under ramfb, scaled down to the fixture. */
+static void post_answer_framebuffer(void)
+{
+    RtlZeroMemory(&post_answer, sizeof(post_answer));
+    post_answer.Width = POST_WIDTH;
+    post_answer.Height = POST_HEIGHT;
+    post_answer.Pitch = POST_STRIDE * 4u;
+    post_answer.ColorFormat = D3DDDIFMT_X8R8G8B8;
+    post_answer.PhysicAddress.QuadPart = 0x7b826000;
+    post_answer.TargetId = D3DDDI_ID_UNINITIALIZED;
+}
+static void fill_framebuffer(ULONG value)
+{
+    for (UINT i = 0; i < RTL_NUMBER_OF(post_framebuffer); ++i)
+        post_framebuffer[i] = i % POST_STRIDE < POST_WIDTH ? value : POST_PADDING;
+}
+static void check_framebuffer(ULONG value)
+{
+    for (UINT i = 0; i < RTL_NUMBER_OF(post_framebuffer); ++i)
+        CHECK(post_framebuffer[i] ==
+              (i % POST_STRIDE < POST_WIDTH ? value : POST_PADDING));
+}
+
+static void check_post_display(void)
+{
+    static DECLSPEC_ALIGN(16) ULONG pixels[16 * 12 + 4];
+    static osvgpu_wddm_allocation primary;
+    PDXGKDDI_SYSTEM_DISPLAY_ENABLE enable = osvgpu_wddm_system_display_enable;
+    UINT width = 123, height = 456, x, y;
+    D3DDDIFORMAT format = D3DDDIFMT_UNKNOWN;
+
+    /* An emulated VGA card owns the POST display: Windows answers zeros, and
+     * nothing is mapped, started or offered. */
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.dxgk.DeviceHandle = &adapter;
+    osvgpu_wddm_post_start(&adapter); /* no callback at all */
+    adapter.dxgk.DxgkCbAcquirePostDisplayOwnership = acquire_post;
+    RtlZeroMemory(&post_answer, sizeof(post_answer));
+    post_answer.TargetId = D3DDDI_ID_UNINITIALIZED;
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(!post_maps && !post_threads && !adapter.post.view && !adapter.post.thread &&
+          !adapter.post.info.Width);
+    osvgpu_wddm_post_refresh(&adapter);
+    CHECK(!post_mutex_acquires);
+    CHECK(enable(&adapter, 0, NULL, &width, &height, &format) == STATUS_NOT_SUPPORTED);
+    CHECK(width == 123 && height == 456 && format == D3DDDIFMT_UNKNOWN);
+    /* A description that cannot be a 32-bit framebuffer is not used. */
+    for (UINT bad = 0; bad < 4; ++bad) {
+        post_answer_framebuffer();
+        if (bad == 0) post_answer.Pitch = POST_WIDTH * 4u - 4u;
+        if (bad == 1) post_answer.ColorFormat = D3DDDIFMT_R5G6B5;
+        if (bad == 2) post_answer.PhysicAddress.QuadPart = 0;
+        if (bad == 3) post_answer.Height = OSVGPU_WDDM_POST_MAX_DIMENSION + 1u;
+        osvgpu_wddm_post_start(&adapter);
+        CHECK(!post_maps && !post_threads && !adapter.post.info.Width);
+    }
+
+    /* The vGPU is the only display. */
+    post_answer_framebuffer();
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(post_maps == 1 && post_threads == 1 && adapter.post.view == (PUCHAR)post_framebuffer &&
+          adapter.post.line == post_scratch && adapter.post.streaming &&
+          adapter.post.thread == &post_thread_object &&
+          adapter.post.info.Width == POST_WIDTH);
+
+    /* Before a mode is on, the boot picture stays. */
+    fill_framebuffer(0x00112233);
+    osvgpu_wddm_post_refresh(&adapter);
+    check_framebuffer(0x00112233);
+    adapter.display_mode_active = 1;
+    adapter.display_source_visible = TRUE;
+    osvgpu_wddm_post_refresh(&adapter); /* no primary yet */
+    check_framebuffer(0x00112233);
+    CHECK(!adapter.post.frames && !adapter.post.drawn);
+
+    /* Same size: rows are copied, the framebuffer's padding is left alone. */
+    primary.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    primary.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    primary.desc.width = POST_WIDTH;
+    primary.desc.height = POST_HEIGHT;
+    primary.desc.pitch = 16 * 4;
+    primary.desc.allocation_bytes = 16 * 12 * 4;
+    primary.backing_system_address = pixels;
+    for (y = 0; y < 12; ++y)
+        for (x = 0; x < 16; ++x)
+            pixels[y * 16 + x] = 0xff000000u | (y << 8) | x;
+    osvgpu_wddm_primary_publish(&adapter.primary_binding, &primary, 0x1000);
+    osvgpu_wddm_post_refresh(&adapter);
+    CHECK(adapter.post.frames == 1 && adapter.post.drawn &&
+          adapter.post.source_width == POST_WIDTH);
+    for (y = 0; y < POST_HEIGHT; ++y)
+        for (x = 0; x < POST_STRIDE; ++x)
+            CHECK(post_framebuffer[y * POST_STRIDE + x] ==
+                  (x < POST_WIDTH ? pixels[y * 16 + x] : POST_PADDING));
+
+    /* Twice the size: each output pixel is the mean of a 2x2 block. */
+    primary.desc.width = 16;
+    primary.desc.height = 12;
+    for (y = 0; y < 12; ++y)
+        for (x = 0; x < 16; ++x)
+            pixels[y * 16 + x] = ((x & 1) ? 0x00fe0000u : 0u) |
+                ((y & 1) ? 0x0000fe00u : 0u) | 0x40u;
+    osvgpu_wddm_post_refresh(&adapter);
+    check_framebuffer(0x007f7f40);
+
+    /* Smaller than the framebuffer: the corners stay the corners. */
+    primary.desc.width = 4;
+    primary.desc.height = 3;
+    for (y = 0; y < 3; ++y)
+        for (x = 0; x < 4; ++x)
+            pixels[y * 16 + x] = 0x00808080u;
+    pixels[0] = 0x00ff0000u;
+    pixels[3] = 0x0000ff00u;
+    pixels[2 * 16] = 0x000000ffu;
+    pixels[2 * 16 + 3] = 0x00ffffffu;
+    osvgpu_wddm_post_refresh(&adapter);
+    CHECK(post_framebuffer[0] == 0x00ff0000u &&
+          post_framebuffer[POST_WIDTH - 1] == 0x0000ff00u &&
+          post_framebuffer[(POST_HEIGHT - 1) * POST_STRIDE] == 0x000000ffu &&
+          post_framebuffer[(POST_HEIGHT - 1) * POST_STRIDE + POST_WIDTH - 1] == 0x00ffffffu &&
+          post_framebuffer[POST_WIDTH] == POST_PADDING);
+
+    /* The same picture with and without streaming loads: aligned rows, rows
+     * that are not 16-byte aligned, and rows too short for whole 64-byte
+     * pieces. */
+    {
+        static ULONG expected[POST_STRIDE * POST_HEIGHT];
+        for (UINT size = 0; size < 3; ++size) {
+            primary.desc.width = size == 0 ? POST_WIDTH : size == 1 ? 16 : 11;
+            primary.desc.height = size == 0 ? POST_HEIGHT : size == 1 ? 12 : 9;
+            for (UINT shift = 0; shift < 3; ++shift) {
+                ULONG *base = pixels + (shift == 1 ? 1 : 0);
+                primary.desc.pitch = shift == 2 ? primary.desc.width * 4u : 16 * 4;
+                for (x = 0; x < 16 * 12; ++x)
+                    base[x] = (x * 2654435761u) & 0x00ffffffu;
+                primary.backing_system_address = base;
+                adapter.post.streaming = FALSE;
+                osvgpu_wddm_post_refresh(&adapter);
+                RtlCopyMemory(expected, post_framebuffer, sizeof(expected));
+                fill_framebuffer(0);
+                adapter.post.streaming = TRUE;
+                osvgpu_wddm_post_refresh(&adapter);
+                for (x = 0; x < RTL_NUMBER_OF(expected); ++x)
+                    CHECK(post_framebuffer[x] == expected[x]);
+                if (size == 0)
+                    for (y = 0; y < POST_HEIGHT; ++y)
+                        for (x = 0; x < POST_WIDTH; ++x)
+                            CHECK(post_framebuffer[y * POST_STRIDE + x] ==
+                                  base[y * (primary.desc.pitch / 4u) + x]);
+            }
+        }
+        primary.backing_system_address = pixels;
+        primary.desc.pitch = 16 * 4;
+        primary.desc.width = 4;
+        primary.desc.height = 3;
+    }
+
+    /* A primary the copy must not read. */
+    fill_framebuffer(0x00445566);
+    const ULONG frames = adapter.post.frames;
+    primary.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    osvgpu_wddm_post_refresh(&adapter);
+    primary.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    primary.desc.height = 100; /* rows past the allocation */
+    osvgpu_wddm_post_refresh(&adapter);
+    primary.desc.height = 3;
+    primary.backing_system_address = NULL;
+    osvgpu_wddm_post_refresh(&adapter);
+    primary.backing_system_address = pixels;
+    primary.magic = 0;
+    osvgpu_wddm_post_refresh(&adapter);
+    primary.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    check_framebuffer(0x00445566);
+    CHECK(adapter.post.frames == frames);
+    /* A retired primary is not read again; the last picture stays. */
+    osvgpu_wddm_primary_retire(&adapter.primary_binding, &primary);
+    osvgpu_wddm_post_barrier(&adapter.post);
+    osvgpu_wddm_post_refresh(&adapter);
+    check_framebuffer(0x00445566);
+
+    /* A hidden source is black, written once. */
+    adapter.display_source_visible = FALSE;
+    osvgpu_wddm_post_refresh(&adapter);
+    check_framebuffer(0);
+    fill_framebuffer(0x00778899);
+    osvgpu_wddm_post_refresh(&adapter);
+    check_framebuffer(0x00778899);
+    adapter.display_source_visible = TRUE;
+    osvgpu_wddm_primary_publish(&adapter.primary_binding, &primary, 0x1000);
+
+    /* Without a flip the copy thread copies at every eighth look. */
+    unsigned before = adapter.post.frames;
+    post_timeouts_left = 2 * OSVGPU_WDDM_POST_IDLE_TICKS + 3;
+    osvgpu_wddm_post_thread(&adapter);
+    CHECK(adapter.post.frames == before + 2 && post_terminations == 1);
+    /* A present or a flip is copied at the next look, and only once. */
+    before = adapter.post.frames;
+    adapter.flip_latch_count = 5;
+    post_timeouts_left = 3;
+    osvgpu_wddm_post_thread(&adapter);
+    CHECK(adapter.post.frames == before + 1 && post_terminations == 2);
+    adapter.flip_latch_count = 0;
+    adapter.post.presents = 9;
+    before = adapter.post.frames;
+    post_timeouts_left = 3;
+    osvgpu_wddm_post_thread(&adapter);
+    CHECK(adapter.post.frames == before + 1 && post_terminations == 3);
+    adapter.post.presents = 0;
+
+    /* A bugcheck takes the framebuffer: no more copies, writes are clipped. */
+    CHECK(enable(&adapter, 0, NULL, &width, &height, &format) == STATUS_SUCCESS);
+    CHECK(width == POST_WIDTH && height == POST_HEIGHT && format == D3DDDIFMT_X8R8G8B8);
+    fill_framebuffer(0);
+    osvgpu_wddm_post_refresh(&adapter);
+    check_framebuffer(0);
+    for (x = 0; x < 16; ++x)
+        pixels[x] = pixels[16 + x] = pixels[32 + x] = 0x00123456u;
+    osvgpu_wddm_system_display_write(&adapter, pixels, 4, 3, 16 * 4, 6, 4);
+    for (y = 0; y < POST_HEIGHT; ++y)
+        for (x = 0; x < POST_STRIDE; ++x)
+            CHECK(post_framebuffer[y * POST_STRIDE + x] == (x >= POST_WIDTH ? POST_PADDING :
+                  (x >= 6 && y >= 4 ? 0x00123456u : 0u)));
+    fill_framebuffer(0);
+    osvgpu_wddm_system_display_write(&adapter, pixels, 4, 3, 16 * 4, POST_WIDTH, 0);
+    osvgpu_wddm_system_display_write(&adapter, pixels, 4, 3, 16 * 4, 0, POST_HEIGHT);
+    check_framebuffer(0);
+
+    /* Stopping joins the thread, unmaps once and forgets the framebuffer. */
+    osvgpu_wddm_post_stop(&adapter);
+    osvgpu_wddm_post_stop(&adapter);
+    CHECK(post_stop_sets == 1 && post_joins == 1 && post_dereferences == 1 &&
+          post_unmaps == 1 && post_line_frees == 1 && !adapter.post.view &&
+          !adapter.post.line && !adapter.post.info.Width && !adapter.post.bugcheck_owner &&
+          !adapter.post.frames && !post_mutex_depth);
+    /* A restart acquires it again. */
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(post_maps == 2 && post_threads == 2);
+    osvgpu_wddm_post_stop(&adapter);
+    CHECK(post_unmaps == 2 && post_joins == 2);
+    puts("POST framebuffer: absent under an emulated card; copy, scaling, blanking, bugcheck writes and stop passed");
+}
+
+/* The release DDI hands an owned framebuffer back black and stops the device. */
+static void check_post_release(void)
+{
+    PDXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP release_post =
+        osvgpu_wddm_stop_and_release_post_display;
+    DXGK_DISPLAY_INFORMATION info;
+    const unsigned maps = post_maps, unmapped = post_unmaps, joined = post_joins;
+
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    timers = flushes = waits = unmaps = pages = items = contexts = 0;
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbAcquirePostDisplayOwnership = acquire_post;
+    adapter.vsync_timer = (PEX_TIMER)&vsync;
+    adapter.graphics_completion_timer = (PEX_TIMER)&completion;
+    adapter.graphics_submit_active = 1;
+    adapter.preempt_pending = TRUE;
+    adapter.preempt_fence_id = 91;
+    adapter.preempt_report_inflight = 1;
+    adapter.preempt_report_fence_id = 90;
+    adapter.graphics_publication = (osvgpu_wddm_publication){
+        .attempt = 17, .state = OSVGPU_PUBLICATION_POSTED, .fence = 7,
+        .expected_gpget = 8, .semaphore = 0, .gpget = 6, .sampled = TRUE,
+    };
+    adapter.graphics_queue[0].fence_id = 7;
+    adapter.graphics_queue[1].fence_id = 8;
+    adapter.graphics_queue_count = 2;
+    adapter.graphics_snapshot_work_queued = 1;
+    adapter.graphics_timeout_work_pending = 1;
+    adapter.bar0 = &bar;
+    adapter.bar0_length = 1;
+    post_answer_framebuffer();
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(post_maps == maps + 1);
+    fill_framebuffer(0x00abcdef);
+    restart_records = 0;
+    stop_exports_base = stop_exports;
+    RtlFillMemory(&info, sizeof(info), 0xa5);
+    CHECK(release_post(&adapter, 0, &info) == STATUS_SUCCESS);
+    CHECK(restart_records == 1 && restart_status == (ULONG)STATUS_SUCCESS);
+    CHECK(info.Width == POST_WIDTH && info.Height == POST_HEIGHT &&
+          info.Pitch == POST_STRIDE * 4u && info.ColorFormat == D3DDDIFMT_X8R8G8B8 &&
+          info.PhysicAddress.QuadPart == 0x7b826000 && info.TargetId == 0);
+    check_framebuffer(0);
+    CHECK(post_joins == joined + 1 && post_unmaps == unmapped + 1 && unmaps == 1 &&
+          !adapter.post.view && !adapter.post.thread && !adapter.dxgk.DeviceHandle &&
+          stop_exports == stop_exports_base + 1);
+    puts("POST framebuffer: release hands it back black and stops the device passed");
+}
+
+/* The vGPU's ramfb can be made larger than the firmware could. */
+static void check_post_resize(void)
+{
+    PDXGKDDI_COMMITVIDPN commit = osvgpu_wddm_commit_vidpn;
+    PDXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP release_post =
+        osvgpu_wddm_stop_and_release_post_display;
+    static osvgpu_wddm_allocation primary;
+    DXGK_DISPLAY_INFORMATION info;
+    UCHAR edid[128];
+    DXGK_DEVICE_DESCRIPTOR descriptor = {
+        .DescriptorLength = sizeof(edid), .DescriptorBuffer = edid
+    };
+    unsigned maps = post_maps, unmapped = post_unmaps, writes = ramfb_writes;
+    UINT width, height, x, i;
+    D3DDDIFORMAT format;
+
+    /* Each fault leaves the firmware's framebuffer in use and nothing held. */
+    for (int fault = FWCFG_ABSENT; fault < FWCFG_PRESENT; ++fault) {
+        RtlZeroMemory(&adapter, sizeof(adapter));
+        adapter.dxgk.DeviceHandle = &adapter;
+        adapter.dxgk.DxgkCbAcquirePostDisplayOwnership = acquire_post;
+        post_answer_framebuffer();
+        fwcfg_mode = fault;
+        osvgpu_wddm_post_start(&adapter);
+        CHECK(post_maps == ++maps && adapter.post.view == (PUCHAR)post_framebuffer &&
+              adapter.post.info.Width == POST_WIDTH && !adapter.post.surface &&
+              !scratch_live && !surface_live && ramfb_writes == writes);
+        CHECK(osvgpu_wddm_preferred_mode(&adapter) == &osvgpu_wddm_display_modes[0]);
+        osvgpu_wddm_post_stop(&adapter);
+        CHECK(post_unmaps == ++unmapped);
+    }
+
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbAcquirePostDisplayOwnership = acquire_post;
+    post_answer_framebuffer();
+    fwcfg_mode = FWCFG_PRESENT;
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(post_maps == maps && adapter.post.surface == (PUCHAR)ramfb_surface &&
+          adapter.post.view == adapter.post.surface && scratch_live && surface_live);
+    CHECK(adapter.post.info.Width == 1280 && adapter.post.info.Height == 800 &&
+          adapter.post.info.Pitch == 5120 &&
+          adapter.post.info.PhysicAddress.QuadPart == SURFACE_PHYSICAL &&
+          adapter.post.info.ColorFormat == D3DDDIFMT_X8R8G8B8 &&
+          adapter.post.firmware.Width == POST_WIDTH &&
+          adapter.post.firmware.PhysicAddress.QuadPart == 0x7b826000);
+    CHECK(ramfb_writes == ++writes);
+    check_ramfb_shows(SURFACE_PHYSICAL, 1280, 800, 5120);
+    CHECK(!ramfb_surface[0] && !ramfb_surface[1280 * 800 - 1]);
+
+    /* 1280x800 is now the native mode: in the EDID, and the one whose EDID
+     * timing a mode set may use. */
+    CHECK(osvgpu_wddm_preferred_mode(&adapter) == &osvgpu_wddm_display_modes[2]);
+    CHECK(osvgpu_wddm_query_device_descriptor(&adapter, 0, &descriptor) == STATUS_SUCCESS);
+    UCHAR sum = 0;
+    for (i = 0; i < 128; ++i)
+        sum = (UCHAR)(sum + edid[i]);
+    const UCHAR *dtd = edid + 54;
+    CHECK(!sum && edid[0] == 0 && edid[1] == 0xff && edid[10] == 2);
+    CHECK((dtd[2] | ((dtd[4] & 0xf0) << 4)) == 1280 && (dtd[5] | ((dtd[7] & 0xf0) << 4)) == 800);
+    CHECK((dtd[3] | ((dtd[4] & 0xf) << 8)) == 160 && (dtd[6] | ((dtd[7] & 0xf) << 8)) == 23);
+    CHECK((dtd[0] | (dtd[1] << 8)) == 7111 && !(dtd[17] & 0x80));
+
+    init_vidpn();
+    source_mode.Format.Graphics.PrimSurfSize.cx = 1280;
+    source_mode.Format.Graphics.PrimSurfSize.cy = 800;
+    D3DKMDT_VIDEO_SIGNAL_INFO *signal = &target_mode.VideoSignalInfo;
+    *signal = (D3DKMDT_VIDEO_SIGNAL_INFO){
+        .ActiveSize = {1280, 800}, .TotalSize = {1440, 823},
+        .VSyncFreq = {71110000, 1440 * 823}, .HSyncFreq = {71110000, 1440},
+        .PixelRate = 71110000, .ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE
+    };
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify_interrupt;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(adapter.display_mode_active && adapter.display_active_lines == 800 &&
+          adapter.display_frame_period == 166660);
+    /* The driver's own timing for the same mode is still accepted. */
+    RtlZeroMemory(signal, sizeof(*signal));
+    osvgpu_wddm_fill_signal(signal, &osvgpu_wddm_display_modes[2]);
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs);
+    init_vidpn();
+
+    /* The desktop at the framebuffer's size is copied pixel for pixel. */
+    for (i = 0; i < 1280 * 800; ++i)
+        ramfb_primary[i] = (i * 2654435761u) & 0x00ffffffu;
+    primary.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    primary.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    primary.desc.width = 1280;
+    primary.desc.height = 800;
+    primary.desc.pitch = 5120;
+    primary.desc.allocation_bytes = SURFACE_BYTES;
+    primary.backing_system_address = ramfb_primary;
+    osvgpu_wddm_primary_publish(&adapter.primary_binding, &primary, 0x1000);
+    adapter.display_source_visible = TRUE;
+    osvgpu_wddm_post_refresh(&adapter);
+    CHECK(adapter.post.frames == 1);
+    for (i = 0; i < 1280 * 800; ++i)
+        CHECK(ramfb_surface[i] == ramfb_primary[i]);
+
+    /* A return to D0 describes our buffer to ramfb again. */
+    RtlZeroMemory(&ramfb_shown, sizeof(ramfb_shown));
+    osvgpu_wddm_post_resume(&adapter);
+    CHECK(ramfb_writes == ++writes);
+    check_ramfb_shows(SURFACE_PHYSICAL, 1280, 800, 5120);
+
+    /* A bugcheck screen is written into the buffer on show. */
+    PDXGKDDI_SYSTEM_DISPLAY_ENABLE enable = osvgpu_wddm_system_display_enable;
+    CHECK(enable(&adapter, 0, NULL, &width, &height, &format) == STATUS_SUCCESS);
+    CHECK(width == 1280 && height == 800 && format == D3DDDIFMT_X8R8G8B8);
+    x = 0x00123456u;
+    osvgpu_wddm_system_display_write(&adapter, &x, 1, 1, 4, 1279, 799);
+    CHECK(ramfb_surface[1280 * 800 - 1] == 0x00123456u);
+
+    /* Stopping gives ramfb back the firmware's framebuffer, black, and only
+     * then frees ours. */
+    fill_framebuffer(0x00abcdef);
+    ++maps;
+    osvgpu_wddm_post_stop(&adapter);
+    CHECK(post_maps == maps && post_unmaps == ++unmapped && ramfb_writes == ++writes);
+    check_ramfb_shows(0x7b826000, POST_WIDTH, POST_HEIGHT, POST_STRIDE * 4);
+    for (i = 0; i < RTL_NUMBER_OF(post_framebuffer); ++i)
+        CHECK(post_framebuffer[i] == 0); /* all of it, row padding too */
+    CHECK(!scratch_live && !surface_live && !adapter.post.surface && !adapter.post.view &&
+          !adapter.post.info.Width);
+    osvgpu_wddm_post_resume(&adapter);
+    CHECK(ramfb_writes == writes);
+
+    /* If fw_cfg refuses to take it back, our buffer is still on show and is
+     * not freed. */
+    post_answer_framebuffer();
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(surface_live);
+    fwcfg_mode = FWCFG_REFUSES;
+    ++maps;
+    osvgpu_wddm_post_stop(&adapter);
+    CHECK(post_maps == maps && post_unmaps == ++unmapped && surface_live && scratch_live &&
+          !adapter.post.surface && !adapter.post.view);
+    surface_live = scratch_live = 0;
+
+    /* Handing back returns what Windows gave us, not our larger buffer. */
+    adapter.vsync_timer = (PEX_TIMER)&vsync;
+    fwcfg_mode = FWCFG_PRESENT;
+    post_answer_framebuffer();
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(surface_live);
+    timers = flushes = waits = unmaps = pages = items = contexts = 0;
+    adapter.graphics_completion_timer = (PEX_TIMER)&completion;
+    adapter.graphics_submit_active = 1;
+    adapter.preempt_pending = TRUE;
+    adapter.preempt_fence_id = 91;
+    adapter.preempt_report_inflight = 1;
+    adapter.preempt_report_fence_id = 90;
+    adapter.graphics_publication = (osvgpu_wddm_publication){
+        .attempt = 17, .state = OSVGPU_PUBLICATION_POSTED, .fence = 7,
+        .expected_gpget = 8, .semaphore = 0, .gpget = 6, .sampled = TRUE,
+    };
+    adapter.graphics_queue[0].fence_id = 7;
+    adapter.graphics_queue[1].fence_id = 8;
+    adapter.graphics_queue_head = 0;
+    adapter.graphics_queue_count = 2;
+    adapter.graphics_snapshot_work_queued = 1;
+    adapter.graphics_timeout_work_pending = 1;
+    adapter.bar0 = &bar;
+    adapter.bar0_length = 1;
+    stop_exports_base = stop_exports;
+    ++maps;
+    writes = ramfb_writes;
+    CHECK(release_post(&adapter, 0, &info) == STATUS_SUCCESS);
+    CHECK(info.Width == POST_WIDTH && info.Height == POST_HEIGHT &&
+          info.PhysicAddress.QuadPart == 0x7b826000 && info.TargetId == 0);
+    CHECK(post_maps == maps && post_unmaps == ++unmapped && ramfb_writes == writes + 1 &&
+          !surface_live && !scratch_live && !adapter.post.view);
+    check_ramfb_shows(0x7b826000, POST_WIDTH, POST_HEIGHT, POST_STRIDE * 4);
+    fwcfg_mode = FWCFG_ABSENT;
+    puts("POST framebuffer: 1280x800 ramfb, preferred mode and EDID, faults, D0, restore and release passed");
+}
+
 static void check_system_display_enable(void)
 {
     PDXGKDDI_SYSTEM_DISPLAY_ENABLE enable = osvgpu_wddm_system_display_enable;
@@ -1442,6 +2218,9 @@ void mainCRTStartup(void)
     check_stop(FALSE, FALSE);
     check_stop(TRUE, FALSE);
     check_stop(FALSE, TRUE);
+    check_post_display();
+    check_post_release();
+    check_post_resize();
     printf("WDDM ordinary stop, POST fallback, RemoveDevice cleanup, and system-display enable rejection passed\n");
     ExitProcess(0);
 }

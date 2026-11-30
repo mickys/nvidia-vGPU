@@ -3,6 +3,10 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 #include "../src/kmd/osvgpu_wddm_primary.inc"
+/* No kernel here: the fixture is single threaded. */
+#define ExAcquireFastMutex(mutex) ((void)(mutex))
+#define ExReleaseFastMutex(mutex) ((void)(mutex))
+#include "../src/kmd/osvgpu_wddm_post.inc"
 #include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
@@ -50,6 +54,7 @@ typedef struct {
     volatile LONG vsync_enabled, display_mode_active;
     volatile LONG flip_arm_count, flip_latch_count;
     ULONG resource_handles;
+    osvgpu_wddm_post_display post;
 } osvgpu_wddm_adapter;
 
 /* These cases publish no host handles, so the extracted free path never
@@ -873,6 +878,16 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
         CHECK(caps.PresentationCaps.Value == expected.Value);
         CHECK(caps.MemoryManagementCaps.SectionBackedPrimary);
         CHECK(caps.MaxAllocationListSlotId == DXGK_PRESENT_MAX_INDEX);
+        /* Only a driver holding a POST framebuffer reports it can hand it back. */
+        CHECK(!caps.SupportNonVGA);
+        adapter->post.info.Width = 800;
+        adapter->post.info.Height = 600;
+        adapter->post.info.Pitch = 3200;
+        adapter->post.info.ColorFormat = D3DDDIFMT_X8R8G8B8;
+        adapter->post.info.PhysicAddress.QuadPart = 0x7b826000;
+        CHECK(query_caps(adapter, &query) == STATUS_SUCCESS && caps.SupportNonVGA);
+        RtlZeroMemory(&adapter->post.info, sizeof(adapter->post.info));
+        CHECK(query_caps(adapter, &query) == STATUS_SUCCESS && !caps.SupportNonVGA);
         for (ULONG offset = sizes[i]; offset < sizeof(caps); ++offset)
             CHECK(((const UCHAR *)&caps)[offset] == 0xa5);
     }

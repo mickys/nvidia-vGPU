@@ -1,7 +1,9 @@
 # One display: a boot framebuffer and the vGPU's own output, no emulated VGA (card #111, 2026-11-30)
 
-Trial on slot `c04` only. **The desktop does not reach VNC**, so c04 was put back
-to its normal definition, and the default is unchanged.
+Trial on slot `c04` only. **In this trial the desktop did not reach VNC**, so c04
+was put back to its normal definition, and the default is unchanged. **Card #115
+has since made it work, at 1280x800: see "The desktop on VNC" at the end.** The
+sections up to there describe the drivers of the first trial.
 
 | Stage on VNC, no emulated VGA | Result |
 | --- | --- |
@@ -93,9 +95,9 @@ disabled, VNC showed the desktop, 800x600, with the taskbar clock at the time of
 the capture; DWM had WARP loaded. So the boot framebuffer and the VNC path work all the way to a desktop
 when nothing else takes the display.
 
-## What is missing
+## What was missing
 
-Driver work, filed as a follow-up card. Two ways could be tried; **neither was
+Driver work, filed as a follow-up card (#115; it took the second way). Two ways could be tried; **neither was
 tested**:
 
 1. **Give the host a plane**: make the vGPU host's console follow the guest's
@@ -109,10 +111,100 @@ tested**:
    `DxgkCbAcquirePostDisplayOwnership` may not report it), its fixed 800x600
    size against the desktop's mode, and the cost of copying each frame.
 
-Until one of them works, keep the VGA definition.
+At the time neither worked, so the slots kept the VGA definition.
 
 ## Not covered
 
 Input through VNC, mode changes, a resolution other than the two above, the
 5514 trial with `child reset --start`, migration, and the other slots, whose
 definitions were not touched.
+
+## The desktop on VNC (card #115, 2026-11-30)
+
+With no emulated VGA, VNC now shows the Windows desktop at **1280x800**, firmware
+and boot pictures first. Trial 2026.11.29.5524 on `c04`.
+
+### What the driver does
+
+`DxgkCbAcquirePostDisplayOwnership`, at the end of StartDevice, is the only switch
+(`osvgpu_wddm_post.inc`). There is no registry value or build option.
+
+| | VGA definition | `ramfb` definition |
+| --- | --- | --- |
+| Answer | success, all zeros | success: 800x600, pitch 3200, `X8R8G8B8`, guest RAM (`0x7b826000`) |
+| Result | nothing changes: the card keeps the boot display | the driver owns the framebuffer VNC shows |
+
+With a framebuffer:
+
+- A system thread copies the scanned primary into it. It looks about 30 times a
+  second and copies when a present or flip happened since the last copy, otherwise
+  at every eighth look. **DWM does not flip on this adapter** (no MMIO flip was
+  counted); it presents by blt into one primary, so submissions with the
+  `Present` flag are what trigger copies.
+- It asks ramfb for **1280x800** (`osvgpu_wddm_ramfb.inc`): it allocates a
+  contiguous buffer and writes its description to the fw_cfg file `etc/ramfb`,
+  only where fw_cfg answers `QEMU`, offers DMA and has that file. If any step
+  fails it uses the firmware's framebuffer as it is.
+- 1280x800 becomes the preferred mode, with its own EDID (product code 2, name
+  `OSVGPU ramfb`). Windows chose it on a fresh child. The copy is then 1:1. Any
+  other desktop mode is stretched over the whole framebuffer (bilinear), so that
+  a VNC pointer position is the same relative position on the desktop; the aspect
+  ratio is not kept.
+- `SupportNonVGA` is TRUE only while it holds a framebuffer. With FALSE, disabling
+  the device did not call `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` and
+  VNC went black. With TRUE it was called, ramfb got the firmware's description
+  back, and VNC showed a live 800x600 desktop.
+- On a bugcheck, `SystemDisplayEnable`/`Write` draw into the same buffer. A
+  deliberate `CRITICAL_PROCESS_DIED` showed on VNC at 1280x800; the dump had no
+  frame in the driver. The guest stayed on that screen.
+
+### Why 1280x800 comes from the guest
+
+- QEMU's `xres`/`yres` on the vfio-pci device do not work: c04 did not start,
+  `xres and yres properties need edid support`. They fill the vfio display's EDID
+  region, which this vGPU does not have.
+- OVMF's `QemuRamfbDxe` has a fixed list, 640x480, 800x600 and 1024x768 (source
+  of `edk2-stable202505` and of master that day; the source of edi's build was not
+  checked). The firmware setup's preferred resolution can only pick from it.
+- QEMU's `hw/display/ramfb.c` (v11.1.2) takes whatever size the guest writes.
+
+Nothing on the host changes for this.
+
+### Cost
+
+| At 1280x800 | Copies a second | One copy | Share of one vCPU (of 4) |
+| --- | --- | --- | --- |
+| Idle desktop | 3.1 | 31 ms | 9.6 % |
+| A window animating all the time | 13.5 | 32 ms | 43 % |
+
+The time is all in reading the primary. Its pages (the standard shared primary,
+VidMm's) are **uncached** for the processor: about 101 ns a load whatever its
+width. A diagnostic build read a whole frame in 26.0 ms with `MOVNTDQA` and in
+26.0 ms with `memcpy`; 4-byte loads took 8.3 ms for 64 rows; writing a frame took
+0.19 ms. A first version that loaded one pixel at a time, scaling 1024x768 to
+800x600, took 215 to 260 ms a copy. Making it cheaper (wider loads, a GPU copy
+into cached memory) is a follow-up card.
+
+### Limits
+
+- VNC gets at most about 14 pictures a second. The copy is not synchronized with
+  the GPU, and DWM draws into the primary being copied, so a picture can be partly
+  updated until the next copy.
+- The size is fixed at 1280x800.
+- Not tried: pointer and keyboard through VNC, another desktop mode with this
+  build (stretching was seen natively at 1024x768 into 800x600 with earlier
+  builds), sleep or hibernation (the return to D0 is only in the replay), an
+  in-place driver update, other slots, a long run.
+- It needs this driver in the guest. Base `b0003` has release 357, which draws
+  nothing into the framebuffer and crash-loops DWM under `ramfb`.
+- The first cold start after `child reset` still ends itself under `ramfb`; a
+  second start works.
+
+### Tool
+
+`vgpu-rounds child stop cNN --hard` powers a bugchecked or hung guest off at once
+and keeps its disks. `child start` now gives up as soon as the domain is shut off
+(2 s on the first start after a reset). `slot display` is unchanged. **The copy
+installed on `edi` was not replaced**: it has no `slot display` or `--hard` and
+still waits out its agent timeout; the repository's tool was piped into the
+host's Python.

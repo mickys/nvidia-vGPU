@@ -96,7 +96,7 @@ A slot is the permanent pairing of one domain, one mdev, one MAC and one directo
 | `base build --package <iso> --pins <pins.json> [--publish]` | Build the next base from the current one (see Lifecycles). |
 | `base publish bNNNN` | Mark the gated base current and apply retention. |
 | `round open` | Run the audit, then create overlays and NVRAM for every slot on the current base. |
-| `child start cNN` / `child stop cNN [--require-clean]` | Start or shut down the slot's domain. Use `--require-clean` after a deferred install. |
+| `child start cNN` / `child stop cNN [--require-clean \| --hard]` | Start or shut down the slot's domain. Use `--require-clean` after a deferred install. `--hard` powers off at once and keeps the disks, for a guest that has bugchecked or hangs (it cannot answer a shutdown); it is refused together with `--require-clean`. A start gives up as soon as the domain is shut off again. |
 | `child release cNN [--failed]` | Copy evidence out, stop the domain, remove the overlay, NVRAM and media, reset TPM state. |
 | `round close` | Release every slot still held, verify no overlay remains. |
 | `audit` | Read-only. Compare ledger, root tree, `virsh list --all`, `mdevctl list -d` and backing chains. Exit non-zero on any difference. |
