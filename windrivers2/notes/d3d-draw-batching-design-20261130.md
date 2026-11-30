@@ -1,6 +1,7 @@
 # Design: several D3D10/11 draws in one DMA buffer (card #74, 2026-11-30)
 
-Status: **design only, nothing implemented.** It follows
+Status: **the command format and its validator exist (card #91, below);
+nothing sends, accepts or encodes a batch.** It follows
 `d3d-draw-split-20261130.md` (card #51) and the completion-path changes in
 `d3d-draw-completion-cpu-20261130.md`. The first measurement (card #78,
 `d3d-draw-batching-measurement-20261130.md`) did not meet the stop criterion
@@ -42,6 +43,20 @@ or 63 distinct allocations.
 
 **Limits.** `DmaBufferSize` becomes 64 KiB. The ABI version of the draw command
 changes, so an old UMD and a new miniport (or the reverse) refuse each other.
+
+**Built (card #91, first piece).** `include/osvgpu/draw_batch.h`: operation 49
+`DRAW_BATCH`, a 32-byte header with its own batch version, then 1 to 8 packets
+back to back (plain, MRT, indexed MRT, textured, indexed and textured MRT).
+`osvgpu_draw_batch_validate` in `src/draw.c`, built only with
+`OSVGPU_INTERNAL_DRAW_BATCH=1` (default 0; `tests/test_draw_batch.c` builds it
+with 1), checks the container, runs each record's single-draw validator on the
+shared allocation views and then the union of written allocations. It refuses
+the batched-backing, render-layer and Vulkan-viewport flags in a record.
+It does **not** apply the miniport's own per-allocation restrictions for
+textured draws (tiled arrays, BC storage, scene profiles): Render has to apply
+them to each record. It does not check the ordering rules below; breaking them
+costs that process its pixels, nothing else. The 100 000-vertex rule is also the
+user-mode driver's.
 
 **Render.** Check the header and each record's bounds before reading it. For
 each record, build its allocation views from the shared list and run the

@@ -21,13 +21,13 @@ ifneq ($(filter wddm-trial-package,$(MAKECMDGOALS)),)
 trial_path_invalid_bytes = $(shell printf '%s' '$(subst ','"'"',$(1))' | LC_ALL=C tr -d 'a-zA-Z0-9_./-' | wc -c)
 $(foreach path,BUILD OSVGPU_PACKAGE_DIR,$(if $(and $($(path)),$(filter 0,$(call trial_path_invalid_bytes,$($(path))))),,$(error $(path) must be a nonempty path using only letters, digits, underscore, dot, slash or hyphen for wddm-trial-package (no whitespace))))
 endif
-DRAW_INTERNAL_HEADERS := src/osvgpu_rgba8_4x_resolve.h src/osvgpu_rgba8_4x_resolve_sm89.inc src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
+DRAW_INTERNAL_HEADERS := include/osvgpu/draw_batch.h src/osvgpu_rgba8_4x_resolve.h src/osvgpu_rgba8_4x_resolve_sm89.inc src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
 
 .PHONY: native-etw-collector test test-umd test-gl-selection test-gl-client-array-types win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
 FORCE:
 
-test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_wddm_program_callbacks
+test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_wddm_program_callbacks
 	$(BUILD)/test_video_layout
 	$(BUILD)/test_mip_layout
 	$(BUILD)/test_texture
@@ -36,6 +36,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	$(BUILD)/test_ioctl_access
 	$(BUILD)/test_shader
 	$(BUILD)/test_draw
+	$(BUILD)/test_draw_batch
 	$(BUILD)/test_wddm_program_callbacks
 	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
@@ -98,6 +99,11 @@ $(BUILD)/test_twod_bytes: src/wire.c tests/test_twod_bytes.c include/osvgpu/wire
 $(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
+
+# The batch validator is compiled in for its test whatever the switch says.
+$(BUILD)/test_draw_batch: src/draw.c src/wire.c tests/test_draw_batch.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DOSVGPU_INTERNAL_DRAW_BATCH=1 -o $@ src/draw.c src/wire.c tests/test_draw_batch.c
 
 $(BUILD)/test_shader: src/shader.c tests/test_shader.c include/osvgpu/shader.h
 	mkdir -p $(BUILD)
@@ -293,6 +299,11 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
 
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_POINT_LIST
+
+# Several D3D10/11 draws in one command (card #91). Off: the miniport and the
+# user-mode driver do not use it; the switch builds the batch validator only.
+OSVGPU_INTERNAL_DRAW_BATCH ?= 0
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_DRAW_BATCH
 
 VULKAN_ICD_POINT_FLAGS += -DOSVGPU_INTERNAL_POINT_LIST=$(OSVGPU_INTERNAL_POINT_LIST)
 

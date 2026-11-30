@@ -1,5 +1,6 @@
 #include "osvgpu/texture.h"
 #include "osvgpu/draw.h"
+#include "osvgpu/draw_batch.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/shader.h"
 #include "osvgpu/spirv_graphics.h"
@@ -2811,3 +2812,170 @@ int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *packet,
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
 }
+
+#if OSVGPU_INTERNAL_DRAW_BATCH
+static size_t draw_batch_record_bytes(uint32_t operation)
+{
+    switch (operation) {
+    case OSVGPU_WDDM_COMMAND_DRAW: return sizeof(struct osvgpu_wddm_draw);
+    case OSVGPU_WDDM_COMMAND_MRT_DRAW: return sizeof(struct osvgpu_wddm_mrt_draw);
+    case OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW:
+        return sizeof(struct osvgpu_wddm_indexed_mrt_draw);
+    case OSVGPU_WDDM_COMMAND_TEXTURED_DRAW: return sizeof(struct osvgpu_wddm_textured_draw);
+    case OSVGPU_WDDM_COMMAND_INDEXED_DRAW: return sizeof(struct osvgpu_wddm_indexed_draw);
+    case OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW:
+        return sizeof(struct osvgpu_wddm_textured_mrt_draw);
+    default: return 0; /* no geometry, SPIR-V, copy, clear or nested batch */
+    }
+}
+
+int osvgpu_draw_batch_parse(const void *command, size_t bytes,
+    struct osvgpu_draw_batch_layout *layout, uint32_t *reason)
+{
+    if (reason) *reason = 0;
+    if (!layout) return reject(reason, OSVGPU_DRAW_BATCH_REASON_HEADER, OSVGPU_DRAW_INVALID);
+    *layout = (struct osvgpu_draw_batch_layout){0};
+    layout->failed_record = OSVGPU_DRAW_BATCH_NO_RECORD;
+    const struct osvgpu_wddm_draw_batch *header = command;
+    if (!command || ((uintptr_t)command & 7u) || bytes < sizeof(*header) ||
+        bytes > OSVGPU_DRAW_BATCH_MAX_BYTES ||
+        header->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        header->version != OSVGPU_WDDM_COMMAND_VERSION || header->size != bytes ||
+        header->operation != OSVGPU_WDDM_COMMAND_DRAW_BATCH ||
+        header->batch_version != OSVGPU_DRAW_BATCH_VERSION ||
+        header->reserved[0] || header->reserved[1])
+        return reject(reason, OSVGPU_DRAW_BATCH_REASON_HEADER, OSVGPU_DRAW_INVALID);
+    if (!header->count || header->count > OSVGPU_DRAW_BATCH_MAX_DRAWS)
+        return reject(reason, OSVGPU_DRAW_BATCH_REASON_COUNT, OSVGPU_DRAW_INVALID);
+    size_t at = sizeof(*header);
+    for (uint32_t i = 0; i < header->count; ++i) {
+        layout->failed_record = i;
+        /* magic, version, size, operation: the start of every draw packet. */
+        if (bytes - at < 4 * sizeof(uint32_t))
+            return reject(reason, OSVGPU_DRAW_BATCH_REASON_RECORD_BOUNDS, OSVGPU_DRAW_INVALID);
+        const uint32_t *record = (const uint32_t *)(const void *)((const uint8_t *)command + at);
+        const size_t expected = draw_batch_record_bytes(record[3]);
+        if (record[0] != OSVGPU_WDDM_COMMAND_MAGIC ||
+            record[1] != OSVGPU_WDDM_COMMAND_VERSION || !expected || record[2] != expected)
+            return reject(reason, OSVGPU_DRAW_BATCH_REASON_RECORD_HEADER, OSVGPU_DRAW_INVALID);
+        if (expected > bytes - at)
+            return reject(reason, OSVGPU_DRAW_BATCH_REASON_RECORD_BOUNDS, OSVGPU_DRAW_INVALID);
+        layout->records[i].offset = (uint32_t)at;
+        layout->records[i].bytes = (uint32_t)expected;
+        layout->records[i].operation = record[3];
+        at += expected;
+    }
+    layout->failed_record = OSVGPU_DRAW_BATCH_NO_RECORD;
+    if (at != bytes)
+        return reject(reason, OSVGPU_DRAW_BATCH_REASON_SIZE, OSVGPU_DRAW_INVALID);
+    layout->count = header->count;
+    return 0;
+}
+
+/* The plain MRT packets have no validate-only entry point: build the state the
+ * encoder would build and drop it. A function of its own so that its stack is
+ * used only for these records. */
+static int draw_batch_mrt_validate(const struct osvgpu_wddm_mrt_draw *packet,
+    const struct osvgpu_draw_index *index, const struct osvgpu_draw_allocation *alloc,
+    size_t count, uint32_t *reason)
+{
+    struct osvgpu_wddm_draw base;
+    uint32_t state[MRT_STATE_DWORDS];
+    size_t words;
+    return build_mrt_state(packet, index, alloc, count, &base, state, &words, reason);
+}
+
+static int draw_batch_record_validate(const void *record, uint32_t operation,
+    const struct osvgpu_draw_allocation *alloc, size_t count, uint32_t *reason)
+{
+    switch (operation) {
+    case OSVGPU_WDDM_COMMAND_DRAW:
+        return osvgpu_draw_validate(record, alloc, count, reason);
+    case OSVGPU_WDDM_COMMAND_MRT_DRAW:
+        return draw_batch_mrt_validate(record, NULL, alloc, count, reason);
+    case OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW: {
+        const struct osvgpu_wddm_indexed_mrt_draw *packet = record;
+        return draw_batch_mrt_validate(&packet->mrt, &packet->index, alloc, count, reason);
+    }
+    case OSVGPU_WDDM_COMMAND_TEXTURED_DRAW:
+        return osvgpu_textured_draw_validate(record,
+            sizeof(struct osvgpu_wddm_textured_draw), alloc, count, reason);
+    case OSVGPU_WDDM_COMMAND_INDEXED_DRAW:
+        return osvgpu_indexed_draw_validate(record,
+            sizeof(struct osvgpu_wddm_indexed_draw), alloc, count, reason);
+    case OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW:
+        return osvgpu_textured_mrt_draw_validate(record,
+            sizeof(struct osvgpu_wddm_textured_mrt_draw), alloc, count, reason);
+    default:
+        return OSVGPU_DRAW_INVALID;
+    }
+}
+
+static int draw_batch_marked(uint64_t write_mask, uint32_t index, size_t count)
+{
+    return index < count && ((write_mask >> index) & 1u);
+}
+
+/* What the miniport's single-draw write-access checks require, for a record
+ * that has passed its validator. */
+static int draw_batch_writes_marked(const void *record, uint32_t operation,
+    uint64_t write_mask, size_t count)
+{
+    const struct osvgpu_wddm_draw *draw = record;
+    if (!(draw->flags & OSVGPU_DRAW_DEPTH_ONLY) &&
+        !draw_batch_marked(write_mask, draw->target, count))
+        return 0;
+    const uint32_t depth = draw->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK;
+    if (osvgpu_draw_writes_depth(draw) &&
+        (!depth || !draw_batch_marked(write_mask, depth - 1u, count)))
+        return 0;
+    if (operation == OSVGPU_WDDM_COMMAND_MRT_DRAW ||
+        operation == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW ||
+        operation == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW) {
+        /* All three start with the MRT packet. */
+        const struct osvgpu_wddm_mrt_draw *mrt = record;
+        for (uint32_t slot = 1; slot < mrt->target_count &&
+                slot < OSVGPU_DRAW_COLOR_TARGETS; ++slot)
+            if (!draw_batch_marked(write_mask,
+                    mrt->additional_targets[slot - 1] & ~OSVGPU_DRAW_TARGET_SRGB, count))
+                return 0;
+    }
+    return 1;
+}
+
+int osvgpu_draw_batch_validate(const void *command, size_t bytes,
+    const struct osvgpu_draw_allocation *allocations, size_t allocation_count,
+    uint64_t write_mask, struct osvgpu_draw_batch_layout *layout, uint32_t *reason)
+{
+    int status = osvgpu_draw_batch_parse(command, bytes, layout, reason);
+    if (status) return status;
+    const uint32_t records = layout->count;
+    layout->count = 0;
+    if (!allocations || !allocation_count || allocation_count > OSVGPU_DRAW_MAX_ALLOCATIONS ||
+        (write_mask >> allocation_count))
+        return reject(reason, OSVGPU_DRAW_BATCH_REASON_ALLOCATIONS, OSVGPU_DRAW_INVALID);
+    for (uint32_t i = 0; i < records; ++i) {
+        const void *record = (const uint8_t *)command + layout->records[i].offset;
+        const uint32_t operation = layout->records[i].operation;
+        const struct osvgpu_wddm_draw *draw = record;
+        layout->failed_record = i;
+        /* Forms that change what the allocation list means, or that only the
+         * single-draw path knows. */
+        if (draw->flags & (OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK |
+                           OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT))
+            return reject(reason, OSVGPU_DRAW_BATCH_REASON_RECORD_FLAGS,
+                OSVGPU_DRAW_UNSUPPORTED);
+        uint32_t record_reason = 0;
+        status = draw_batch_record_validate(record, operation, allocations,
+            allocation_count, &record_reason);
+        if (status)
+            return reject(reason, record_reason ? record_reason :
+                OSVGPU_DRAW_BATCH_REASON_RECORD, status);
+        if (!draw_batch_writes_marked(record, operation, write_mask, allocation_count))
+            return reject(reason, OSVGPU_DRAW_BATCH_REASON_WRITE, OSVGPU_DRAW_INVALID);
+    }
+    layout->failed_record = OSVGPU_DRAW_BATCH_NO_RECORD;
+    layout->count = records;
+    return 0;
+}
+#endif
