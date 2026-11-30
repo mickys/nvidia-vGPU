@@ -7,6 +7,7 @@ State on 2026-11-23: H.264 encodes on the vGPU's NVENC engine through the minipo
 - [ ] Stop re-reading every buffer on each poll: read the semaphore and status while waiting, the bitstream once on completion.
 - [ ] Replace the copy-based WRITE/READ escapes with buffers mapped into the calling process, with unmap on process exit.
 - [ ] Take encoder input from a D3D surface instead of a CPU copy; the engine needs its own 64x16 tiled layout, so this needs a shader or compute pass.
+- [ ] Encode the live primary without a raw-frame copy: design in `screen-stream-capture-20261130.md` (card #123); the pass, the capture channel and the native proof are still to do.
 - [ ] Use the encoder's non-stall interrupt instead of polling.
 - [ ] Measure against the reference's 1-2 ms per 1080p frame; we are at 19 ms.
 

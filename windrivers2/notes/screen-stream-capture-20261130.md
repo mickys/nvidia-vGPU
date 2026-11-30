@@ -1,0 +1,102 @@
+# Screen stream: encoding the live primary (card #123, 2026-11-30)
+
+The goal is an H.264 stream of the guest's screen in which the CPU copies out
+only the bitstream. This note settles the first two questions from the code at
+`80f2e2d4`. **Nothing here was built or run.** No pass, escape or switch exists
+yet.
+
+## Can the encoder address the primary where it is?
+
+**Yes, as the code stands; not shown natively.** No new mapping and no copy is
+needed.
+
+- The NVENC0 channel group is allocated in `OSVGPU_VAS_H_OBJECT`
+  (`osvgpu_wddm_setup_nvenc_channel`; `osvgpu_encode_alloc_nvenc_tsg` accepts no
+  other address space).
+- `osvgpu_wddm_allocate_gpu_backing` maps an allocation into that same address
+  space and sets `gpu_virtual_address`.
+- A standard shared primary gets its backing there when VidMm maps it into the
+  aperture (`DxgkDdiBuildPagingBuffer`, `osvgpu_wddm_bind_primary_pages`). It
+  pins those pages; nothing is duplicated.
+- The surface on screen is whatever `primary_binding` names. It need not be the
+  standard primary, so a capture has to check what it finds, as the ramfb copy
+  does (`osvgpu_wddm_post_readable`: backing present, 4 bytes a pixel, pitch and
+  size in bounds), and also that it is linear (`desc.flags == 0`) and BGRA or
+  BGRX.
+
+**Lifetime.** The address is withdrawn in two places, `DestroyAllocation` (which
+also retires `primary_binding`) and the paging path (unmap, or a rebind to other
+pages). Both free the GPU mapping while holding `adapter->escape_mutex`, and the
+encoder escape runs under the same mutex. So a capture that holds it from reading
+`primary_binding` until the GPU has finished cannot lose the surface. The cost is
+that destroy and paging wait that long. A capture that releases the mutex earlier
+needs a pin, like `resolve_pins`.
+
+The GPU may still be drawing into the surface while it is read. Nothing here
+orders the capture after the frame's Present packet; the ramfb copy's retired
+Present record (`osvgpu_wddm_post_frame`, card #120) is the place to take that
+order from.
+
+## The encoder cannot read it directly
+
+The H.264 input surface configuration in NVIDIA's public `nvenc_drv.h`
+(`nvenc_h264_surface_cfg_s`) has semi-planar or planar YUV, a U/V order bit and
+tiling fields. It has no RGB format. The reference encoder takes BGRA only by
+converting it on the processor: `enc_load_bgra` calls `nvenc_in_tile_bgra`
+(`src/um/nvenc/osvgpu_nvenc_blocklinear.c`). So one GPU pass is needed, and that
+function is its specification: BT.709 video range, chroma from the 2x2 average,
+both planes in NVENC's input layout (64x16 tiles of 1 KiB, `nvenc_in_offset`),
+chroma after luma. Four luma bytes starting at a multiple of four are
+consecutive in that layout, so one invocation can write them as one 32-bit word
+and the pass needs no 8-bit storage.
+
+## How the miniport runs the pass
+
+**Decision: a compute program on a channel of its own, in
+`OSVGPU_VAS_H_OBJECT`, which the miniport submits to itself from the capture
+escape** and waits for on the launch's completion semaphore, as
+`osvgpu_wddm_nvenc_submit` drives the encoder channel.
+
+| Way | Why not |
+| --- | --- |
+| A DMA packet through the Windows scheduler | `DxgkDdiRender` takes addresses from the caller's allocation list. The capture process does not hold the primary, and no way for it to open that surface is known here |
+| The graphics channel, or the shared compute channel | The scheduler queue owns them: `osvgpu_wddm_sample_graphics_completion` retires the head packet by its semaphore and by `GPGET` reaching an expected value. An entry of our own would move both under it |
+| A process's isolated compute channel | It has its own address space, so the primary and the encoder buffer would each need an alias there and a second lifetime |
+| The copy engine | Its remap reorders components and inserts constants; it does not apply a colour matrix |
+| A draw on the 3D class | It needs render state as well as a program, for the same output |
+
+The new channel needs its own object handles and a change in `src/wire.c`:
+`encode_alloc_compute_channel` accepts either the shared channel's fixed handles
+or per-process handles that belong to an isolated address space. A wire change
+means the miniport build and the three replays.
+
+**The program.** The in-tree compiler builds compute programs only from SPIR-V
+(`osvgpu_compiler_compile_spirv_compute` and the profile entry). Its DXBC entry
+passes `compile_native` no compute descriptor, so HLSL compiled to DXBC cannot be
+used. No GLSL or HLSL to SPIR-V compiler was found on this machine (an old run
+directory under `tmp/runs/G04` holds a `spirv-as`, which is not part of the
+shared toolchain). Nothing offline executes the compiled program either, so its
+output has to be compared with `nvenc_in_tile_bgra` on a guest: write the same
+BGRA input both ways and compare the two NV12 buffers.
+
+## The client side
+
+The reference encoder already accepts an input it did not load: `Enc.extInput`,
+a GPU address of a picture in NVENC's layout, chroma at `+lumaSz`. The client
+allocates one encoder buffer of that size plus the slack its own input gets, asks
+the miniport to convert into it, and sets `extInput`.
+
+"Only the bitstream is copied out" also needs a change in
+`osvgpu_nvenc_backend.c`. Its `shadows_download` reads back every buffer that has
+a CPU copy, on each look while it waits, including the encoder's own unused input
+buffers. It has to read only the semaphore while waiting, then the status and
+the bitstream once.
+
+## Access
+
+A capture escape hands the desktop to whoever may call it. It stays behind a
+default-off build switch. Note that the existing encoder escapes already accept
+any method stream from any process (`nvenc-todo.md`, "Bound and validate
+submitted method segments"), so a process that learned the primary's GPU address
+could already point the engine at it. Both need a caller check before any of this
+is on by default (card #127).
