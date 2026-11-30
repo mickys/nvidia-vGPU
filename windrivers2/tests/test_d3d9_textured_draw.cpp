@@ -11,7 +11,10 @@
 // --dynamic-dxt runs only the lockable DXT1/3/5 cases: creation by pool and
 // usage, locks of every level, level 0 draws, and copies by UpdateSurface and
 // UpdateTexture. Its "probe" and "result" lines record calls without judging
-// them: this HAL samples level 0 only.
+// them: this HAL samples level 0 only. It ends with UpdateTexture from a 128
+// chain into a 64 chain, which is judged (cards #204 and #232): the HRESULT,
+// the blocks that locks of all seven levels return, level 0 draws and the device.
+// Draws of the lower levels there are judged on the reference only.
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation. It prints that adapter's name. Where
 // adapter 0 loads our driver, as on a guest whose only display is the vGPU,
@@ -1106,30 +1109,106 @@ static void dxt_changed(const char *what, IDirect3DTexture9 *texture, D3DFORMAT 
     if (!as_predicted) ++failures;
 }
 
-// Chains that start at different sizes, which the driver does not handle: what
-// the application gets is recorded, not judged. Last, in case it harms the device.
-static void dxt_larger_source(D3DFORMAT format)
+static bool reference_adapter; // --warp-reference
+
+// The whole texture over as many pixels a side as the level is wide, with point
+// filtering between levels too, so that Direct3D 9 samples that level. This HAL
+// samples level 0 only (card #217), so there it is recorded; on the reference
+// it is judged, which checks the expected pixels.
+static void dxt_minified_draw(const char *what, IDirect3DTexture9 *texture, UINT top,
+                              const dxt_model &model, UINT level)
 {
-    puts("=== UpdateTexture from a 128 chain into a 64 chain");
+    texture_only();
+    CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
+    begin(texture);
+    const UINT side = dxt_side(top, level);
+    const float a = -0.5f, b = side - 0.5f;
+    const vertex corners[4] = {
+        {a, a, 0.5f, 1, 0xffffffffu, 0, 0}, {b, a, 0.5f, 1, 0xffffffffu, 1, 0},
+        {a, b, 0.5f, 1, 0xffffffffu, 0, 1}, {b, b, 0.5f, 1, 0xffffffffu, 1, 1},
+    };
+    CALL(device->SetFVF(textured_fvf));
+    const HRESULT drawn = device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, corners,
+                                                  sizeof(vertex));
+    CALL(device->EndScene());
+    const std::vector<DWORD> pixels = read_target();
+    unsigned unlike_level = 0, unlike_zero = 0, outside = 0;
+    for (UINT y = 0; y < extent && !pixels.empty(); ++y)
+        for (UINT x = 0; x < extent; ++x) {
+            const DWORD got = pixels[y * extent + x];
+            if (x >= side || y >= side) {
+                outside += got != background;
+                continue;
+            }
+            const auto far_from = [got](DWORD want) {
+                for (UINT i = 0; i < 4; ++i)
+                    if (abs(static_cast<int>(channel(got, i)) -
+                            static_cast<int>(channel(want, i))) > 1) return true;
+                return false;
+            };
+            unlike_level += far_from(dxt_texel(model, top, level, x, y));
+            // Where the same pixel centre falls in level 0.
+            unlike_zero += far_from(dxt_texel(model, top, 0, (2 * x + 1) * top / (2 * side),
+                                              (2 * y + 1) * top / (2 * side)));
+        }
+    printf("%s %s minified draw of level %u over %ux%u pixels: draw=0x%08lx read=%u pixels unlike "
+           "level %u=%u, unlike level 0=%u of %u, outside not background=%u\n",
+           reference_adapter ? "check" : "probe", what, level, side, side,
+           static_cast<unsigned long>(drawn), !pixels.empty(), level, unlike_level, unlike_zero,
+           side * side, outside);
+    if (reference_adapter && (FAILED(drawn) || pixels.empty() || unlike_level || outside))
+        ++failures;
+    CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
+    CALL(device->SetTexture(0, nullptr));
+}
+
+// A chain that starts larger than the destination (card #204): the destination
+// takes the source's levels from its own size down. Last, in case it harms the
+// device.
+static void dxt_larger_source(D3DFORMAT format, const char *name)
+{
+    printf("=== %s UpdateTexture from a 128 chain into a 64 chain\n", name);
+    const unsigned at_start = failures;
     IDirect3DTexture9 *dst = dxt_create(extent, D3DUSAGE_DYNAMIC, format, D3DPOOL_DEFAULT);
     IDirect3DTexture9 *big = dxt_create(extent * 2, 0, format, D3DPOOL_SYSTEMMEM);
     if (dst && big) {
+        printf("levels: destination %lu, source %lu\n", dst->GetLevelCount(),
+               big->GetLevelCount());
+        if (dst->GetLevelCount() != 7 || big->GetLevelCount() != 8) ++failures;
         dxt_model dst_model = dxt_fresh(extent, dst->GetLevelCount());
         dxt_model big_model = dxt_fresh(extent * 2, big->GetLevelCount());
         dxt_write_chain(dst, format, extent, 0, 0, dst_model);
         dxt_write_chain(big, format, extent * 2, 7, 0, big_model);
-        result("UpdateTexture 128 chain into 64 chain", device->UpdateTexture(big, dst));
-        const dxt_model skipped(big_model.begin() + 1, big_model.end());
+        const HRESULT copied = device->UpdateTexture(big, dst);
+        char what[96];
+        snprintf(what, sizeof(what), "%s UpdateTexture 128 chain into 64 chain", name);
+        result(what, copied);
+        if (copied != S_OK) ++failures;
+        // What each destination level should now hold.
+        const dxt_model taken(big_model.begin() + 1, big_model.end());
         std::vector<std::pair<UINT, UINT>> all;
         for (UINT level = 0; level < dst_model.size(); ++level)
             all.push_back({0u, dxt_across(extent, level)});
         dxt_model now = dst_model;
-        const unsigned before = failures;
-        dxt_changed("128 into 64 (not judged)", dst, format, extent, dst_model, skipped, all, now);
-        failures = before;
-        dxt_draw("128 into 64", dst, extent, now);
-        result("TestCooperativeLevel", device->TestCooperativeLevel());
+        snprintf(what, sizeof(what), "%s 128 into 64", name);
+        if (taken.size() == dst_model.size()) {
+            dxt_changed(what, dst, format, extent, dst_model, taken, all, now);
+            dxt_locks(what, dst, format, extent, taken);
+            dxt_draw(what, dst, extent, taken);
+            for (UINT level = 1; level < taken.size(); ++level)
+                dxt_minified_draw(what, dst, extent, taken, level);
+        }
+        const HRESULT usable = device->TestCooperativeLevel();
+        result("TestCooperativeLevel", usable);
+        if (usable != S_OK) ++failures;
+        if (taken.size() == dst_model.size()) {
+            snprintf(what, sizeof(what), "%s 128 into 64, again after the lower levels", name);
+            dxt_draw(what, dst, extent, taken);
+        }
+    } else {
+        ++failures;
     }
+    printf("larger source %s: new failures=%u\n", name, failures - at_start);
     if (big) big->Release();
     if (dst) dst->Release();
 }
@@ -1337,7 +1416,8 @@ static void dynamic_dxt()
         dst->Release();
         src->Release();
     }
-    dxt_larger_source(D3DFMT_DXT1);
+    for (const auto &f : formats)
+        dxt_larger_source(f.format, f.name);
 }
 
 static bool narrow_only, dxt_only;
@@ -1592,6 +1672,7 @@ int main(int argc, char **argv)
         printf("osvgpu-wddm-umd.dll loaded=%u\n", ours);
         if (!ours) ++failures;
     }
+    reference_adapter = reference;
     if (reference) {
         const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
         D3DADAPTER_IDENTIFIER9 id = {};

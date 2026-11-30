@@ -346,7 +346,7 @@ changed the 16 blocks of level 0 only.
 `TexBlt1` with the source's level 0 rectangle (0,0,128,128) and `DstPoint`
 (0,0). The driver returns `D3DERR_NOTAVAILABLE`, the application got `E_FAIL`,
 no block changed, and the device stayed usable. Card #204 handles this case
-since (below); that change has not run on a guest.
+since (below, with its native run).
 
 No bugcheck, minidump, display event, application error or hang in the guest, and
 no host Xid (`journalctl -k` over the run window, watched during the test).
@@ -376,8 +376,38 @@ the 65x9 three-level one, video texels and the blocks a later lock reads, for
 DXT1, DXT3 and DXT5; and the refusals of a part, of another rectangle origin, of
 a destination point and of a size no level has. The cases fail if the copy is
 left out, takes the level above, accepts a destination point or any rectangle,
-or skips block formats. **Not run natively:** whether `d3d9.dll`'s call then
-succeeds and what a draw shows afterwards.
+or skips block formats. The native run is below.
+
+### Native run of the larger chain (card #232, first piece, 2026-11-30)
+
+`test_d3d9_textured_draw --dynamic-dxt` now judges the 128x128 into 64x64 case, and runs it for DXT1, DXT3 and DXT5:
+the `UpdateTexture` result, the 7 and 8 levels of the two chains, the blocks of all seven destination levels against
+the source's levels 1 to 7, a level 0 draw before and after the lower-level draws, and `TestCooperativeLevel`. Signed
+trial 2026.11.30.6123 (`main` at `4e0a9033` with this test, `OSVGPU_INTERNAL_D3D9_HAL=1`, no driver change), slot
+c01, round r0009, one cold boot after the install. The program ended `PASS failures=0` (90 `check` lines).
+
+For each of the three formats:
+
+- `UpdateTexture` returned `S_OK`;
+- read-only locks of the seven levels: 0 of 343 blocks differ from the source's matching level;
+- the level 0 draw: 0 of 4096 pixels wrong (largest channel difference 0), also after the lower-level draws;
+- `TestCooperativeLevel`: `S_OK`.
+
+**What this does not show: the video texels of levels 1 to 6.** A lock of this texture returns the driver's
+system-memory copy of the blocks, not the decoded texels the GPU samples, so the block check says nothing about video
+memory below level 0, and `d3d9.dll` refused a `StretchRect` from level 1 (card #213). A draw cannot show them
+either (card #217). With a point mip filter, each of the 18 minified draws of levels 1 to 6 failed with `E_FAIL`:
+by the code the HAL refuses a chain with a mip filter. With no mip filter and `D3DSAMP_MAXMIPLEVEL` 1 to 6, the 36
+probes on the mode's other 64x64 textures drew successfully and showed level 0.
+
+**Check of the expected pixels.** The same program with `--warp-reference` ran off the guest on Wine 10.0's own
+`d3d9` (wined3d) over Mesa llvmpipe, which judges the lower-level draws: every 128 into 64 check passed in the three
+formats, and each of the 18 minified draws matched its level with every pixel unlike level 0. That is neither WARP
+nor Microsoft's runtime. The whole mode ends `FAIL failures=3` there, in an earlier check outside this case: the
+blocks predicted for `UpdateTexture` of a dirty 4,4,20,20 rectangle (one failure per format).
+
+No bugcheck, minidump, application error or display or TDR event in the guest. `journalctl -k` on the host (37 kernel
+lines, watched during the run) had no `NVRM: Xid`. No memory pressure.
 
 ## Not done
 
