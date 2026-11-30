@@ -69,6 +69,24 @@ static void upload_fill(UINT *texels, UINT width, UINT height, UINT first)
             texels[row * width + column] = first + row * 1000u + column;
 }
 
+/* The copy named by `copy` is the piece (x, y, width, height) of a texture whose
+ * rows are `stride` texels apart: its texels are read from `texels` there. */
+static void upload_expect_piece(const struct upload_copy *copy, D3DKMT_HANDLE destination,
+    UINT x, UINT y, UINT width, UINT height, const UINT *texels, UINT stride)
+{
+    assert(copy->destination == destination && copy->source >= 700);
+    assert(!copy->packet.source_x && !copy->packet.source_y &&
+        copy->packet.destination_x == x && copy->packet.destination_y == y &&
+        copy->packet.width == width && copy->packet.height == height);
+    const BYTE *pages = discard_slot(copy->source)->memory;
+    for (UINT row = 0; row < height; ++row)
+        for (UINT column = 0; column < width; ++column) {
+            UINT texel;
+            memcpy(&texel, pages + row * OSVGPU_UPLOAD_WIDTH * 4u + column * 4u, 4);
+            assert(texel == texels[(y + row) * stride + x + column]);
+        }
+}
+
 static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     PFND3D10DDI_CREATEDEVICE create_device, D3D10DDIARG_CREATEDEVICE create, BOOL use_10_1)
 {
@@ -171,27 +189,23 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
 
     /* Everything else locks as before. */
     upload_fill(texels, 513, 4, 0);
-    const D3D10_DDI_BOX too_wide = {0, 0, 0, 513, 4, 1};
-    update(handle, target, 0, &too_wide, texels, 513 * 4, 0);
-    assert(device->last_error == S_OK && upload_copy_count == 10 && discard_locks == 1 &&
-        discard_unlocks == 1);
     const D3D10_DDI_BOX small = {1, 1, 0, 9, 9, 1};
     device->direct_upload = FALSE;
     update(handle, target, 0, &small, texels, 513 * 4, 0);
-    assert(upload_copy_count == 10 && discard_locks == 2);
+    assert(upload_copy_count == 10 && discard_locks == 1);
     device->direct_upload = TRUE;
     device->gpu_color_copy = FALSE;
     update(handle, target, 0, &small, texels, 513 * 4, 0);
-    assert(upload_copy_count == 10 && discard_locks == 3);
+    assert(upload_copy_count == 10 && discard_locks == 2);
     device->gpu_color_copy = TRUE;
     texture.misc_flags = D3D10_DDI_RESOURCE_MISC_SHARED;
     update(handle, target, 0, &small, texels, 513 * 4, 0);
-    assert(upload_copy_count == 10 && discard_locks == 4);
+    assert(upload_copy_count == 10 && discard_locks == 3);
     texture.misc_flags = 0;
     /* A texture the GPU was never given takes neither a copy nor a lock. */
     texture.gpu_referenced = FALSE;
     update(handle, target, 0, &small, texels, 513 * 4, 0);
-    assert(device->last_error == S_OK && upload_copy_count == 10 && discard_locks == 4);
+    assert(device->last_error == S_OK && upload_copy_count == 10 && discard_locks == 3);
     texture.gpu_referenced = TRUE;
 
     /* The other channel order has surfaces of its own. */
@@ -200,7 +214,7 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     upload_fill(texels, 8, 8, 0xb00000u);
     update(handle, target, 0, &small, texels, 8 * 4, 0);
     assert(device->last_error == S_OK && upload_copy_count == 11 &&
-        discard_internal_allocs == OSVGPU_UPLOAD_SLOTS + 1 && discard_locks == 4);
+        discard_internal_allocs == OSVGPU_UPLOAD_SLOTS + 1 && discard_locks == 3);
     upload_expect(&upload_copies[10], 602, 1, 1, 8, 8, 0xb00000u);
 
     /* A pitch-linear texture, as a single-mip shader resource is: copied only
@@ -213,17 +227,38 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     const UINT saved_features3 = device->adapter->adapter_info.features3;
     device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
     update(handle, target, 0, &small, texels, 8 * 4, 0);
-    assert(device->last_error == S_OK && upload_copy_count == 11 && discard_locks == 5);
+    assert(device->last_error == S_OK && upload_copy_count == 11 && discard_locks == 4);
     device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
     upload_fill(texels, 8, 8, 0xc00000u);
     update(handle, target, 0, &small, texels, 8 * 4, 0);
-    assert(device->last_error == S_OK && upload_copy_count == 12 && discard_locks == 5);
+    assert(device->last_error == S_OK && upload_copy_count == 12 && discard_locks == 4);
     upload_expect(&upload_copies[11], 602, 1, 1, 8, 8, 0xc00000u);
     upload_fill(staging_pages, 64, 16, 0xd00000u);
     copy_region(handle, target, 0, 7, 9, 0, source, 0, &part);
-    assert(device->last_error == S_OK && upload_copy_count == 13 && discard_locks == 5);
+    assert(device->last_error == S_OK && upload_copy_count == 13 && discard_locks == 4);
     upload_expect(&upload_copies[12], 602, 7, 9, 64, 16, 0xd00000u);
     device->adapter->adapter_info.features3 = saved_features3;
+
+    /* A rectangle larger than one surface is queued in pieces, in row order,
+     * on the tiled texture: the whole 640x320 texture is four copies of
+     * 512x256, 128x256, 512x64 and 128x64. Waits: none, as the GPU has run
+     * everything above. */
+    discard_gpu_run(discard_submitted);
+    texture.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    texture.desc.pitch = layout.levels[0].row_bytes;
+    texture.desc.allocation_bytes = bytes;
+    for (UINT i = 0; i < 640u * 320u; ++i) texels[i] = 0xe00000u + i;
+    const UINT before_pieces = upload_copy_count;
+    const D3D10_DDI_BOX whole_texture = {0, 0, 0, 640, 320, 1};
+    update(handle, target, 0, &whole_texture, texels, 640 * 4, 0);
+    assert(device->last_error == S_OK && !resource11_errors &&
+        upload_copy_count == before_pieces + 4 && discard_locks == 4);
+    upload_expect_piece(&upload_copies[13], 602, 0, 0, 512, 256, texels, 640);
+    upload_expect_piece(&upload_copies[14], 602, 512, 0, 128, 256, texels, 640);
+    upload_expect_piece(&upload_copies[15], 602, 0, 256, 512, 64, texels, 640);
+    upload_expect_piece(&upload_copies[16], 602, 512, 256, 128, 64, texels, 640);
+    discard_gpu_run(discard_submitted);
 
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);

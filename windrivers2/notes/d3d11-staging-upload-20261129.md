@@ -219,11 +219,19 @@ error or hang, and the host logged no new Xid. An earlier run on trial 5145,
 without the miniport change, left both sampled probes waiting. What the change
 saves in shell use was not measured.
 
+**Rectangles larger than one surface (card #118, first piece, offline, 2026-11-30).**
+The same path now takes a rectangle of any size: it is queued as pieces of at
+most 512x256, in row order, each on the same context, so the copies are the same
+as one copy and the wait rule is unchanged. A piece that finds no surface makes
+the caller write the whole rectangle under its lock, after the queued pieces,
+which carry the same texels. Offline only: `test_umd_upload_ring` checks a whole
+640x320 tiled texture as four pieces, and the UMD sweep and `make test` pass with
+the D3D9 switch off and on. No native run yet.
+
 **Still waiting:** a texture the GPU has used that is block-linear with mips or
-layers, in another format, or updated in a rectangle larger than 512x256;
-`ResourceIsStagingBusy` and `GenerateMips` are unchanged. A texture the GPU has
-finished with also still locks outside this path, because
-`gpu_referenced` is never cleared for textures.
+layers, or in another format; `ResourceIsStagingBusy` and `GenerateMips` are
+unchanged. A texture the GPU has finished with also still locks outside this path,
+because `gpu_referenced` is never cleared for textures.
 
 ## State
 

@@ -11,7 +11,8 @@
  * surface of the ring still has a copy outstanding, and then for the oldest.
  *
  * Covered: single-mip RGBA8 and BGRA8 textures of default usage, in rectangles
- * no larger than one surface: block-linear ones, and pitch-linear ones where
+ * of any size (one larger than a surface is copied as several pieces of at
+ * most one surface each, card #118): block-linear ones, and pitch-linear ones where
  * the miniport copies between two linear surfaces
  * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY). Everything else takes the runtime's
  * lock as before. */
@@ -95,20 +96,16 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
                              (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
          osvgpu_upload_linear_target(device, dst)) &&
         OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format) &&
-        width && height && width <= OSVGPU_UPLOAD_WIDTH &&
-        height <= OSVGPU_UPLOAD_HEIGHT &&
+        width && height &&
         x < dst->desc.width && width <= dst->desc.width - x &&
         y < dst->desc.height && height <= dst->desc.height - y;
 }
 
-/* Puts rows of texels in the texture's own format at (x, y). The caller has
- * submitted pending work. S_FALSE: not for this path, nothing was done, and the
- * caller locks the texture. */
-static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
-    osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height,
-    const BYTE *rows, SIZE_T row_pitch)
+/* Queues one piece of at most one surface. S_FALSE: no surface could be made,
+ * nothing was queued, and the caller goes on as below. */
+static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resource *dst,
+    UINT x, UINT y, UINT width, UINT height, const BYTE *rows, SIZE_T row_pitch)
 {
-    if (!osvgpu_upload_eligible(device, dst, x, y, width, height)) return S_FALSE;
     osvgpu_umd_upload_ring *ring = &device->upload_rings[
         dst->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM];
     osvgpu_umd_upload_slot *slot = &ring->slot[ring->next];
@@ -137,5 +134,33 @@ static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
     /* The copy is queued. Without its event the surface cannot be reused. */
     if (FAILED(status)) osvgpu_upload_drop(slot);
     ring->next = (ring->next + 1u) % OSVGPU_UPLOAD_SLOTS;
+    return S_OK;
+}
+
+/* Puts rows of texels in the texture's own format at (x, y). The caller has
+ * submitted pending work. A rectangle larger than one surface is queued as
+ * pieces in row order; each piece is queued on the same context, so the
+ * result is the same as one copy. S_FALSE: not for this path, nothing was
+ * done, and the caller locks the texture. A piece that finds no surface after
+ * earlier pieces were queued also returns S_FALSE: the caller then writes the
+ * whole rectangle under its lock, after the queued pieces, which carry the same
+ * texels, so the outcome is the same. */
+static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
+    osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height,
+    const BYTE *rows, SIZE_T row_pitch)
+{
+    if (!osvgpu_upload_eligible(device, dst, x, y, width, height)) return S_FALSE;
+    for (UINT top = 0; top < height; top += OSVGPU_UPLOAD_HEIGHT) {
+        const UINT piece_height = height - top < OSVGPU_UPLOAD_HEIGHT ?
+            height - top : OSVGPU_UPLOAD_HEIGHT;
+        for (UINT left = 0; left < width; left += OSVGPU_UPLOAD_WIDTH) {
+            const UINT piece_width = width - left < OSVGPU_UPLOAD_WIDTH ?
+                width - left : OSVGPU_UPLOAD_WIDTH;
+            const HRESULT status = osvgpu_upload_piece(device, dst, x + left, y + top,
+                piece_width, piece_height, rows + top * row_pitch + (SIZE_T)left * 4u,
+                row_pitch);
+            if (status != S_OK) return status;
+        }
+    }
     return S_OK;
 }
