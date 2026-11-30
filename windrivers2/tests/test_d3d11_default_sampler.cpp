@@ -6,7 +6,7 @@
 //
 // Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp] |
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
-//                                    --border [--warp]]
+//                                    --border [--warp] | --border-compare]
 // --unbound-buffer is the same as --unbound-texture for an empty Buffer<float4> slot.
 // --border samples from -0.5 to 1.5 with point filtering and BORDER addressing, with a
 // transparent black, opaque black and opaque white border colour and two others
@@ -23,6 +23,12 @@
 // keeps its clear colour)
 // and the device kept. The driver reports the drops at counts 1, 2 and 4: capture
 // its ETW provider {bf351d43-6f0d-405a-9355-fa1f390dd3c9} while this runs.
+// --border-compare draws each border case on the vGPU and on WARP in this process
+// and compares every pixel: an orange and an out-of-range border colour, point and
+// linear filtering, on textures of eleven formats. The out-of-range cases go through
+// a shader that returns sample * 0.25 + 0.5, so values from -2 to 2 stay visible in
+// the 8-bit target. A format the vGPU does not admit is listed as such. Each format
+// also draws a linear CLAMP control, reported and not counted.
 // Exit 0: all pixels as expected. Exit 1: wrong pixels. Exit 2: setup failure.
 #include <windows.h>
 #include <d3d11.h>
@@ -47,6 +53,7 @@ Vertex vs(float2 p : POSITION, float2 uv : TEXCOORD0)
     return v;
 }
 float4 ps(Vertex v) : SV_Target { return image.Sample(state, v.uv); }
+float4 ps_scaled(Vertex v) : SV_Target { return image.Sample(state, v.uv) * 0.25 + 0.5; }
 Buffer<float4> values : register(t1);
 float4 ps_buffer(Vertex v) : SV_Target { return values.Load(int(v.uv.x * 4)); }
 )";
@@ -162,17 +169,268 @@ static void expect(bool condition, const char *what)
     failures += !condition;
 }
 
+// One 4x4 texture of a format, with data both adapters get unchanged.
+struct BorderFormat {
+    DXGI_FORMAT format;
+    const char *name;
+    UINT texel_bytes; // 0 for a block format
+    UINT block_bytes;
+};
+static const BorderFormat border_formats[] = {
+    {DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM", 4, 0},
+    {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "R8G8B8A8_SRGB", 4, 0},
+    {DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8_UNORM", 4, 0},
+    {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, "B8G8R8A8_SRGB", 4, 0},
+    {DXGI_FORMAT_B8G8R8X8_UNORM, "B8G8R8X8_UNORM", 4, 0},
+    {DXGI_FORMAT_R8_UNORM, "R8_UNORM", 1, 0},
+    {DXGI_FORMAT_A8_UNORM, "A8_UNORM", 1, 0},
+    {DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT", 8, 0},
+    {DXGI_FORMAT_R32G32B32A32_FLOAT, "R32G32B32A32_FLOAT", 16, 0},
+    {DXGI_FORMAT_BC1_UNORM, "BC1_UNORM", 0, 8},
+    {DXGI_FORMAT_BC3_UNORM, "BC3_UNORM", 0, 16},
+};
+
+static ID3D11ShaderResourceView *border_texture(const BorderFormat &f, HRESULT *refused)
+{
+    unsigned char data[4 * 4 * 16] = {};
+    UINT pitch = 4 * f.texel_bytes;
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 4; ++x) {
+            unsigned char *at = data + y * pitch + x * f.texel_bytes;
+            if (f.texel_bytes == 4) {
+                const UINT value = texel(x, y);
+                std::memcpy(at, &value, 4);
+            } else if (f.texel_bytes == 1) {
+                *at = static_cast<unsigned char>(30 + 14 * (y * 4 + x));
+            } else if (f.texel_bytes == 8) {
+                // 0.25, 0.5, 0.75 and 1 as binary16, varied by position.
+                const unsigned short half[4] = {0x3400, 0x3800, 0x3a00, 0x3c00};
+                for (UINT c = 0; c < 4; ++c)
+                    std::memcpy(at + 2 * c, &half[(x + y + c) & 3], 2);
+            } else if (f.texel_bytes == 16) {
+                for (UINT c = 0; c < 4; ++c) {
+                    const float value = 0.25f * (1 + ((x + y + c) & 3));
+                    std::memcpy(at + 4 * c, &value, 4);
+                }
+            }
+        }
+    if (f.block_bytes) {
+        // One block: red and blue endpoints (BC3: with an alpha ramp before it).
+        const unsigned char colour[8] = {0x00, 0xf8, 0x1f, 0x00, 0xe4, 0x4e, 0x93, 0x39};
+        const unsigned char alpha[8] = {0xf0, 0x20, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa};
+        std::memset(data, 0, sizeof(data));
+        if (f.block_bytes == 16) std::memcpy(data, alpha, 8);
+        std::memcpy(data + f.block_bytes - 8, colour, 8);
+        pitch = f.block_bytes;
+    }
+    D3D11_TEXTURE2D_DESC desc = {4, 4, 1, 1, f.format, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    const D3D11_SUBRESOURCE_DATA initial = {data, pitch, 0};
+    ID3D11Texture2D *resource = nullptr;
+    *refused = device->CreateTexture2D(&desc, &initial, &resource);
+    if (FAILED(*refused)) return nullptr;
+    ID3D11ShaderResourceView *view = nullptr;
+    *refused = device->CreateShaderResourceView(resource, nullptr, &view);
+    resource->Release();
+    return view;
+}
+
+static const struct { float rgba[4]; const char *name; bool scaled; } border_colours[] = {
+    {{1, 0.25f, 0, 0.5f}, "orange", false},
+    {{2.0f, -1.0f, 0.5f, 1.5f}, "out-of-range", true},
+};
+
+struct BorderPicture {
+    HRESULT refused; // the texture or view the adapter did not make
+    std::vector<UINT> pixels;
+};
+
+// All cases on one new device, in a fixed order.
+static std::vector<BorderPicture> border_pictures(IDXGIAdapter *adapter, bool warp)
+{
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+    D3D_FEATURE_LEVEL selected;
+    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+        0, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context), "D3D11CreateDevice");
+    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) std::exit(2);
+    ID3DBlob *vs_code = nullptr, *ps_code = nullptr, *scaled_code = nullptr;
+    check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
+        &vs_code, nullptr), "CompileVS");
+    check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
+        &ps_code, nullptr), "CompilePS");
+    check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps_scaled",
+        "ps_4_0", 0, 0, &scaled_code, nullptr), "CompileScaledPS");
+    ID3D11VertexShader *vs;
+    ID3D11PixelShader *ps, *scaled;
+    ID3D11InputLayout *layout;
+    check(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr,
+        &vs), "CreateVertexShader");
+    check(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr,
+        &ps), "CreatePixelShader");
+    check(device->CreatePixelShader(scaled_code->GetBufferPointer(), scaled_code->GetBufferSize(),
+        nullptr, &scaled), "CreateScaledPixelShader");
+    const D3D11_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    check(device->CreateInputLayout(elements, 2, vs_code->GetBufferPointer(),
+        vs_code->GetBufferSize(), &layout), "CreateInputLayout");
+    D3D11_BUFFER_DESC vertex_desc = {96, D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER,
+        D3D11_CPU_ACCESS_WRITE, 0, 0};
+    ID3D11Buffer *vertices;
+    check(device->CreateBuffer(&vertex_desc, nullptr, &vertices), "CreateVertices");
+    Canvas canvas;
+    D3D11_TEXTURE2D_DESC desc = {EXTENT, EXTENT, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    check(device->CreateTexture2D(&desc, nullptr, &canvas.target), "CreateTarget");
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(device->CreateTexture2D(&desc, nullptr, &canvas.staging), "CreateStaging");
+    check(device->CreateRenderTargetView(canvas.target, nullptr, &canvas.view), "CreateRTV");
+    D3D11_RASTERIZER_DESC raster_desc = {D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, 0, 0, 0, TRUE,
+        FALSE, FALSE, FALSE};
+    ID3D11RasterizerState *raster;
+    check(device->CreateRasterizerState(&raster_desc, &raster), "CreateRasterizerState");
+    const UINT stride = 16, offset = 0;
+    context->IASetInputLayout(layout);
+    context->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(vs, nullptr, 0);
+    context->RSSetState(raster);
+
+    std::vector<BorderPicture> out;
+    for (const auto &format : border_formats) {
+        HRESULT refused = S_OK;
+        ID3D11ShaderResourceView *view = border_texture(format, &refused);
+        for (const auto &colour : border_colours)
+            for (int linear = 0; linear < 2; ++linear) {
+                BorderPicture picture = {refused, {}};
+                if (view) {
+                    ID3D11SamplerState *state = sampler(linear ?
+                        D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT,
+                        D3D11_TEXTURE_ADDRESS_BORDER, colour.rgba);
+                    context->PSSetShader(colour.scaled ? scaled : ps, nullptr, 0);
+                    picture.pixels = draw(canvas, vertices, view, state, EXTENT, -0.5f, 1.5f);
+                    state->Release();
+                }
+                out.push_back(picture);
+            }
+        BorderPicture control = {refused, {}};
+        if (view) {
+            ID3D11SamplerState *state =
+                sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP);
+            context->PSSetShader(ps, nullptr, 0);
+            control.pixels = draw(canvas, vertices, view, state, EXTENT, -0.5f, 1.5f);
+            state->Release();
+        }
+        out.push_back(control);
+        if (view) view->Release();
+    }
+    if (device->GetDeviceRemovedReason() != S_OK) {
+        std::printf("%s device removed 0x%08lx\n", warp ? "warp" : "vgpu",
+            static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+        ++failures;
+    }
+    context->ClearState();
+    context->Release();
+    device->Release();
+    return out;
+}
+
+// A pixel whose linear footprint holds texels only: half a texel (1/8 of 0..1)
+// inside every edge.
+static bool texels_only(size_t pixel)
+{
+    const float u = -0.5f + 2.0f * (pixel % EXTENT + 0.5f) / EXTENT;
+    const float v = -0.5f + 2.0f * (pixel / EXTENT + 0.5f) / EXTENT;
+    return u >= 0.125f && u <= 0.875f && v >= 0.125f && v <= 0.875f;
+}
+
+static int compare_borders(IDXGIAdapter *adapter)
+{
+    const auto vgpu = border_pictures(adapter, false);
+    const auto reference = border_pictures(nullptr, true);
+    size_t at = 0;
+    unsigned matched = 0, differing = 0, dropped = 0, not_admitted = 0;
+    for (const auto &format : border_formats) {
+        for (const auto &colour : border_colours)
+            for (int linear = 0; linear < 2; ++linear, ++at) {
+                const char *filter = linear ? "linear" : "point";
+                const BorderPicture &a = vgpu[at], &b = reference[at];
+                if (b.pixels.empty()) {
+                    std::printf("skip %s %s %s: WARP made no view (0x%08lx)\n", format.name,
+                        colour.name, filter, static_cast<unsigned long>(b.refused));
+                    ++failures;
+                    continue;
+                }
+                if (a.pixels.empty()) {
+                    std::printf("none %s %s %s: the vGPU made no texture or view (0x%08lx)\n",
+                        format.name, colour.name, filter, static_cast<unsigned long>(a.refused));
+                    ++not_admitted;
+                    continue;
+                }
+                UINT wrong = 0, worst = 0, clear = 0, inner = 0;
+                for (size_t i = 0; i < a.pixels.size(); ++i) {
+                    wrong += !close_to(a.pixels[i], b.pixels[i]);
+                    inner += !close_to(a.pixels[i], b.pixels[i]) && texels_only(i);
+                    clear += a.pixels[i] == rgba(255, 0, 255);
+                    for (UINT shift = 0; shift < 32; shift += 8) {
+                        const UINT d = static_cast<UINT>(std::abs(
+                            static_cast<int>((a.pixels[i] >> shift) & 255) -
+                            static_cast<int>((b.pixels[i] >> shift) & 255)));
+                        if (d > worst) worst = d;
+                    }
+                }
+                const bool all_clear = clear == a.pixels.size();
+                // Outside the texture, on its left edge, and at the centre.
+                const size_t probes[] = {0, 32 * EXTENT + 16, 32 * EXTENT + 32};
+                std::printf("%s %s %s %s: differ=%u maxdiff=%u differ_texels_only=%u "
+                    "vgpu=%08x,%08x,%08x warp=%08x,%08x,%08x\n",
+                    all_clear ? "drop" : wrong ? "FAIL" : "ok  ",
+                    format.name, colour.name, filter, wrong, worst, inner, a.pixels[probes[0]],
+                    a.pixels[probes[1]], a.pixels[probes[2]], b.pixels[probes[0]],
+                    b.pixels[probes[1]], b.pixels[probes[2]]);
+                if (all_clear) ++dropped;
+                else if (wrong) ++differing;
+                else ++matched;
+            }
+        // The control: not counted, it only says how ordinary linear filtering compares.
+        const BorderPicture &a = vgpu[at], &b = reference[at];
+        ++at;
+        if (a.pixels.empty() || b.pixels.empty()) continue;
+        UINT wrong = 0, worst = 0;
+        for (size_t i = 0; i < a.pixels.size(); ++i) {
+            wrong += !close_to(a.pixels[i], b.pixels[i]);
+            for (UINT shift = 0; shift < 32; shift += 8) {
+                const UINT d = static_cast<UINT>(std::abs(
+                    static_cast<int>((a.pixels[i] >> shift) & 255) -
+                    static_cast<int>((b.pixels[i] >> shift) & 255)));
+                if (d > worst) worst = d;
+            }
+        }
+        std::printf("ctrl %s linear CLAMP (no border): differ=%u maxdiff=%u\n", format.name,
+            wrong, worst);
+    }
+    failures += static_cast<int>(differing + dropped);
+    std::printf("border-compare: %u match, %u differ, %u dropped, %u not admitted of %u\n",
+        matched, differing, dropped, not_admitted, matched + differing + dropped + not_admitted);
+    std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
     const bool unbound = argc >= 2 && !std::strcmp(argv[1], "--unbound-texture");
     const bool unbound_buffer = argc >= 2 && !std::strcmp(argv[1], "--unbound-buffer");
     const bool bordered = argc >= 2 && !std::strcmp(argv[1], "--border");
+    const bool compared = argc == 2 && !std::strcmp(argv[1], "--border-compare");
     const bool with_mode = mirrored || unbound || unbound_buffer || bordered;
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
-    if (argc != 1 && !warp && !dropped && !(with_mode && argc == 2)) return 2;
+    if (argc != 1 && !warp && !dropped && !compared && !(with_mode && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     IDXGIFactory *factory = nullptr;
@@ -189,6 +447,7 @@ int main(int argc, char **argv)
         }
         if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     }
+    if (compared) return compare_borders(adapter);
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
     D3D_FEATURE_LEVEL selected;
     check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,

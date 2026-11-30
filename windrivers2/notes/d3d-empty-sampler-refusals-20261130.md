@@ -164,6 +164,24 @@ the miniport must come from the same package. The SPIR-V (Vulkan) sampler path a
 How the hardware treats a colour outside 0..1 on a UNORM or sRGB view was not checked against Direct3D; compare it
 with WARP natively. `test_d3d11_default_sampler --border` now includes grey and a half-transparent orange.
 
+**Native check of custom border colours (card #149, 2026-11-30).** Slot c02, base b0004, signed trial 2026.11.30.6205
+from `83dc6146`, default switches. `test_d3d11_default_sampler --border` passed on the vGPU and on WARP (the grey and
+orange read one level apart: the vGPU rounds 0.5 to `0x7f`, WARP to `0x80`). The new `--border-compare` draws, on both
+adapters in one process, an orange (1, 0.25, 0, 0.5) and an out-of-range colour (2, -1, 0.5, 1.5, through a shader that
+returns sample x 0.25 + 0.5) with point and linear filtering on eleven formats, and compares all 4096 pixels:
+
+- **Match within one level** (30 of the 32 admitted cases): R8G8B8A8 and B8G8R8A8 UNORM, B8G8R8X8, A8, R16G16B16A16_FLOAT
+  and R32G32B32A32_FLOAT, all four cases each; R8G8B8A8 and B8G8R8A8 sRGB, point (both colours) and out-of-range linear.
+  So the channel order of the BGRA, BGRX and A8 headers carries the border colour correctly.
+- **Two levels apart:** the orange with **linear** filtering on the sRGB views, in 28 pixels (R8G8B8A8) and 2
+  (B8G8R8A8) of 4096. Every differing pixel blends the border into the picture. The pixels that read texels only agree,
+  and a linear `CLAMP` control without a border agrees within one level on all eight admitted formats. The cause is
+  not established; the header does carry the 8-bit sRGB copy of the colour that sRGB textures read.
+- **Not run:** the default build makes no R8_UNORM (card #141), BC1_UNORM or BC3_UNORM texture (`CreateTexture2D`
+  returns `0x8007000e`).
+
+No new host Xid, no bugcheck or display reset.
+
 **An empty typed `Buffer` slot draws since card #86.** When the shader declares the slot a typed buffer, the driver
 binds one `R32G32B32A32_FLOAT` element of its zero buffer, so every load returns zero.
 
