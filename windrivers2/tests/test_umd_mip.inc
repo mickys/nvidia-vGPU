@@ -113,6 +113,90 @@ static void test_mip_resource_creation(void)
     args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
 }
 
+/* One row with pitch 0 on the levels of a block-linear mip chain (card #165). */
+static void test_one_row_mip_updates(void)
+{
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_color_mip_layout_make(DXGI_FORMAT_R8G8B8A8_UNORM,8,4,4,&layout));
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    D3DDDI_DEVICECALLBACKS cb={0};cb.pfnLockCb=mip_lock_test;cb.pfnUnlockCb=mip_unlock_test;
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;
+    static BYTE pages[4096],expected[4096];
+    assert(layout.bytes<=sizeof(pages));
+    osvgpu_umd_resource r={.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC,.device=&d,.allocated=TRUE,
+        .allocation=991,.usage=D3D10_DDI_USAGE_DEFAULT,
+        .desc={.width=8,.height=4,.pitch=layout.levels[0].row_bytes,
+            .format=DXGI_FORMAT_R8G8B8A8_UNORM,.allocation_bytes=sizeof(pages),
+            .flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(4u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)}};
+    D3D10DDI_HRESOURCE rh={&r};
+    mip_test_mapping=pages;mip_test_locks=mip_test_unlocks=0;
+    const uint32_t source[8]={0x11111111,0x22222222,0x33333333,0x44444444,
+        0x55555555,0x66666666,0x77777777,0x88888888};
+    const D3D10_DDI_BOX part={1,1,0,4,2,1},top_row={0,3,0,8,4,1};
+    const struct { UINT mip; const D3D10_DDI_BOX *box; UINT x,y,width,pitch; } rows[]={
+        {3,NULL,0,0,1,0},{2,NULL,0,0,2,0},{1,&part,1,1,3,0},{0,&top_row,0,3,8,0},{2,NULL,0,0,2,1},
+    };
+    for(unsigned c=0;c<ARRAYSIZE(rows);++c){
+        memset(pages,0xa5,sizeof(pages));memset(expected,0xa5,sizeof(expected));
+        for(UINT x=0;x<rows[c].width;++x){
+            uint32_t offset;
+            assert(!osvgpu_mip_texel_offset(&layout,rows[c].mip,rows[c].x+x,rows[c].y,&offset));
+            memcpy(expected+offset,&source[x],4);
+        }
+        osvgpu_update_buffer(dh,rh,rows[c].mip,rows[c].box,source,rows[c].pitch,0);
+        assert(d.last_error==S_OK && mip_test_locks==c+1 && mip_test_unlocks==c+1);
+        assert(!memcmp(pages,expected,sizeof(pages)));
+    }
+    memcpy(expected,pages,sizeof(pages));
+    const D3D10_DDI_BOX two={0,0,0,4,2,1};
+    osvgpu_update_buffer(dh,rh,1,&two,source,0,0);assert(d.last_error==E_INVALIDARG);
+    osvgpu_update_buffer(dh,rh,1,&two,source,15,0);assert(d.last_error==E_INVALIDARG);
+    osvgpu_update_buffer(dh,rh,1,NULL,source,0,0);assert(d.last_error==E_INVALIDARG);
+    assert(mip_test_locks==ARRAYSIZE(rows) && mip_test_unlocks==ARRAYSIZE(rows) &&
+        !memcmp(pages,expected,sizeof(pages)));
+}
+/* And one row of blocks on the levels of a block-linear BC3 chain. */
+static void test_one_row_bc_mip_updates(void)
+{
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_bc3_layout_make_storage(16,8,3,OSVGPU_UMD_RESOURCE_TILED_BC3,&layout));
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    D3DDDI_DEVICECALLBACKS cb={0};cb.pfnLockCb=mip_lock_test;cb.pfnUnlockCb=mip_unlock_test;
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;
+    static BYTE pages[65536],expected[65536];
+    assert(osvgpu_bc3_allocation_bytes(&layout)<=sizeof(pages));
+    osvgpu_umd_resource r={.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC,.device=&d,.allocated=TRUE,
+        .allocation=991,.usage=D3D10_DDI_USAGE_DEFAULT,
+        .desc={.version=OSVGPU_UMD_RESOURCE_VERSION,.width=16,.height=8,
+            .pitch=layout.levels[0].row_bytes,.format=DXGI_FORMAT_BC3_UNORM,
+            .allocation_bytes=osvgpu_bc3_allocation_bytes(&layout),
+            .flags=OSVGPU_UMD_RESOURCE_TILED_BC3|(3u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)}};
+    D3D10DDI_HRESOURCE rh={&r};
+    mip_test_mapping=pages;mip_test_locks=mip_test_unlocks=0;
+    BYTE source[64];for(unsigned i=0;i<sizeof(source);++i)source[i]=(BYTE)(i+1);
+    /* Level 0 is 4x2 blocks; levels 1 (8x4) and 2 (4x2 texels) are one row. */
+    const D3D10_DDI_BOX second={0,4,0,16,8,1};
+    const struct { UINT mip; const D3D10_DDI_BOX *box; UINT block_y,blocks; } rows[]={
+        {0,&second,1,4},{1,NULL,0,2},{2,NULL,0,1},
+    };
+    for(unsigned c=0;c<ARRAYSIZE(rows);++c){
+        memset(pages,0xa5,sizeof(pages));memset(expected,0xa5,sizeof(expected));
+        for(UINT x=0;x<rows[c].blocks;++x){
+            uint32_t offset;
+            assert(!osvgpu_bc_tiled_block_offset(&layout,16,rows[c].mip,x,rows[c].block_y,&offset));
+            memcpy(expected+offset,source+x*16,16);
+        }
+        osvgpu_update_buffer(dh,rh,rows[c].mip,rows[c].box,source,0,0);
+        assert(d.last_error==S_OK && mip_test_locks==c+1 && mip_test_unlocks==c+1);
+        assert(!memcmp(pages,expected,sizeof(pages)));
+    }
+    memcpy(expected,pages,sizeof(pages));
+    osvgpu_update_buffer(dh,rh,0,NULL,source,0,0);assert(d.last_error==E_INVALIDARG);
+    osvgpu_update_buffer(dh,rh,0,NULL,source,63,0);assert(d.last_error==E_INVALIDARG);
+    assert(mip_test_locks==ARRAYSIZE(rows) && mip_test_unlocks==ARRAYSIZE(rows) &&
+        !memcmp(pages,expected,sizeof(pages)));
+}
+
 static void test_d3d11_min_lod(void)
 {
     _Static_assert(offsetof(D3D11DDI_DEVICEFUNCS, pfnSetResourceMinLOD) ==

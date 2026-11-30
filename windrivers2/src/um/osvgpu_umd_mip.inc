@@ -103,6 +103,17 @@ static BOOL osvgpu_copy_view_offset(const struct osvgpu_copy_view *v,
     *offset=(UINT)address;return TRUE;
 }
 
+/* The source pitch is the distance between two rows, or two rows of blocks, so
+ * an update of one row never uses it and the caller may pass anything, 0
+ * included (card #165). Such an update gets the length of its row as its pitch,
+ * which every later check accepts. width and height are in texels. */
+static UINT osvgpu_update_row_pitch(const struct osvgpu_copy_view *view,
+    UINT width, UINT height, UINT row_pitch)
+{
+    if (height > (view->compressed ? OSVGPU_BC3_BLOCK_EXTENT : 1u)) return row_pitch;
+    return (view->compressed ? osvgpu_bc3_blocks(width) : width) * view->bpp;
+}
+
 /* CPU uploads target the real runtime allocation. They never write a stale
  * creation-time mapping after VidMm has moved or locked the resource. */
 static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
@@ -123,6 +134,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     UINT top=box?(UINT)box->top:0, bottom=box?(UINT)box->bottom:view.height;
     if (right > view.width || bottom > view.height || left > right || top > bottom)
         return E_INVALIDARG;
+    row_pitch = osvgpu_update_row_pitch(&view, right - left, bottom - top, row_pitch);
     if (view.compressed) {
         if (left == right || top == bottom) return S_OK;
         if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||

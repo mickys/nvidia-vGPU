@@ -363,6 +363,16 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
     texture.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
 
+    /* One row with pitch 0 goes through the ring like any other (card #165). */
+    discard_gpu_run(discard_submitted);
+    upload_fill(texels, 64, 1, 0x123400u);
+    const D3D10_DDI_BOX one_row = {3, 5, 0, 67, 6, 1};
+    const UINT row_copies = upload_copy_count, row_locks = discard_locks;
+    update(handle, target, 0, &one_row, texels, 0, 0);
+    assert(device->last_error == S_OK && !resource11_errors &&
+        upload_copy_count == row_copies + 1 && discard_locks == row_locks);
+    upload_expect(&upload_copies[row_copies], 602, 3, 5, 64, 1, 0x123400u);
+
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);
     (use_10_1 ? create.p10_1DeviceFuncs->pfnDestroyDevice :

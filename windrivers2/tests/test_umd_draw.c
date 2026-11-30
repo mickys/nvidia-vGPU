@@ -375,7 +375,7 @@ static void release_cb_program(struct osvgpu_compiled_program *program)
 {
     free(program->code);memset(program,0,sizeof(*program));cb_program_freed++;
 }
-static BYTE update_memory[128];
+static BYTE update_memory[1024];
 static unsigned update_locks, update_unlocks;
 static HRESULT APIENTRY update_lock(HANDLE handle,D3DDDICB_LOCK *args)
 {
@@ -1145,6 +1145,86 @@ static void test_one_byte_bytes(DXGI_FORMAT format)
     assert(osvgpu_copy_rectangle(&from,&to,gpu,cpu,0,0,0,0,4,3)==S_OK);
     for(unsigned i=0;i<sizeof(cpu);i++)
         assert(cpu[i]==(i%16<4?gpu[(i/16)*32+i%16]:0xa5));
+}
+/* A caller may pass any pitch, 0 included, with an update of one row or one row
+ * of blocks, because no second row is ever addressed (card #165). With two rows
+ * a pitch shorter than a row is still refused before anything is locked. */
+static void test_one_row_linear_updates(DXGI_FORMAT format, UINT texel_bytes)
+{
+    update_locks=update_unlocks=0;
+    osvgpu_umd_device device={0};device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE h={&device};D3DDDI_DEVICECALLBACKS callbacks={0};
+    callbacks.pfnLockCb=update_lock;callbacks.pfnUnlockCb=update_unlock;device.callbacks=&callbacks;
+    osvgpu_umd_resource r={0};D3D10DDI_HRESOURCE rh={&r};
+    r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;r.device=&device;r.allocated=TRUE;r.allocation=777;
+    r.usage=D3D10_DDI_USAGE_DEFAULT;r.desc.width=4;r.desc.height=3;r.desc.pitch=32;
+    r.desc.allocation_bytes=96;r.desc.format=format;
+    BYTE source[16];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i+1);
+    const struct { D3D10_DDI_BOX box; UINT pitch; } rows[]={
+        {{0,1,0,4,2,1},0},{{1,2,0,3,3,1},0},{{1,0,0,4,1,1},1},
+    };
+    for(unsigned c=0;c<ARRAYSIZE(rows);c++){
+        const D3D10_DDI_BOX *box=&rows[c].box;
+        const unsigned first=box->left*texel_bytes,bytes=(box->right-box->left)*texel_bytes;
+        memset(update_memory,0xa5,sizeof(update_memory));
+        osvgpu_update_buffer(h,rh,0,box,source,rows[c].pitch,0);
+        assert(device.last_error==S_OK && update_locks==c+1 && update_unlocks==c+1);
+        for(unsigned i=0;i<sizeof(update_memory);i++){
+            const BOOL inside=i/32==(unsigned)box->top && i%32>=first && i%32<first+bytes;
+            assert(update_memory[i]==(inside?source[i%32-first]:0xa5));
+        }
+    }
+    BYTE before[128];memcpy(before,update_memory,sizeof(before));
+    D3D10_DDI_BOX two={0,0,0,4,2,1};
+    osvgpu_update_buffer(h,rh,0,&two,source,0,0);
+    assert(device.last_error==E_INVALIDARG);
+    osvgpu_update_buffer(h,rh,0,&two,source,4*texel_bytes-1,0);
+    assert(device.last_error==E_INVALIDARG);
+    osvgpu_update_buffer(h,rh,0,NULL,source,0,0);
+    assert(device.last_error==E_INVALIDARG);
+    assert(update_locks==3 && update_unlocks==3 && !memcmp(before,update_memory,sizeof(before)));
+
+    /* A texture of one row, as a 1D texture or the last level, with no box. */
+    r.desc.height=1;r.desc.allocation_bytes=32;
+    memset(update_memory,0xa5,sizeof(update_memory));
+    osvgpu_update_buffer(h,rh,0,NULL,source,0,0);
+    assert(device.last_error==S_OK && update_locks==4 && update_unlocks==4);
+    for(unsigned i=0;i<sizeof(update_memory);i++)
+        assert(update_memory[i]==(i<4*texel_bytes?source[i]:0xa5));
+}
+/* The same for a pitch-linear BC3 texture, where a row is a row of blocks. */
+static void test_one_row_linear_bc_updates(void)
+{
+    update_locks=update_unlocks=0;
+    osvgpu_umd_device device={0};device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE h={&device};D3DDDI_DEVICECALLBACKS callbacks={0};
+    callbacks.pfnLockCb=update_lock;callbacks.pfnUnlockCb=update_unlock;device.callbacks=&callbacks;
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_bc3_layout_make(8,8,1,&layout));
+    osvgpu_umd_resource r={0};D3D10DDI_HRESOURCE rh={&r};
+    r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;r.device=&device;r.allocated=TRUE;r.allocation=777;
+    r.usage=D3D10_DDI_USAGE_DEFAULT;
+    r.desc.version=OSVGPU_UMD_RESOURCE_VERSION;r.desc.format=DXGI_FORMAT_BC3_UNORM;
+    r.desc.width=r.desc.height=8;r.desc.pitch=layout.levels[0].row_bytes;
+    r.desc.flags=OSVGPU_UMD_RESOURCE_LINEAR_BC3|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    r.desc.allocation_bytes=osvgpu_bc3_allocation_bytes(&layout);
+    struct osvgpu_copy_view view;
+    assert(osvgpu_copy_view_make(&r,0,&view) && view.compressed && !view.tiled);
+    const unsigned pitch=layout.levels[0].row_bytes;
+    assert(layout.levels[0].offset==0 && pitch+32<=sizeof(update_memory));
+    BYTE source[32];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i+1);
+    memset(update_memory,0xa5,sizeof(update_memory));
+    const D3D10_DDI_BOX second={0,4,0,8,8,1};
+    osvgpu_update_buffer(h,rh,0,&second,source,0,0);
+    assert(device.last_error==S_OK && update_locks==1 && update_unlocks==1);
+    for(unsigned i=0;i<sizeof(update_memory);i++)
+        assert(update_memory[i]==(i>=pitch && i<pitch+32?source[i-pitch]:0xa5));
+    static BYTE before[sizeof(update_memory)];memcpy(before,update_memory,sizeof(before));
+    osvgpu_update_buffer(h,rh,0,NULL,source,0,0);
+    assert(device.last_error==E_INVALIDARG);
+    osvgpu_update_buffer(h,rh,0,NULL,source,31,0);
+    assert(device.last_error==E_INVALIDARG);
+    assert(update_locks==1 && update_unlocks==1 && !memcmp(before,update_memory,sizeof(before)));
 }
 static void test_present_resource(void)
 {
@@ -5179,6 +5259,12 @@ int main(int argc, char **argv)
     test_texture_updates();
     test_one_byte_bytes(DXGI_FORMAT_A8_UNORM);
     test_one_byte_bytes(DXGI_FORMAT_R8_UNORM);
+    test_one_row_linear_updates(DXGI_FORMAT_A8_UNORM, 1);
+    test_one_row_linear_updates(DXGI_FORMAT_R8_UNORM, 1);
+    test_one_row_linear_updates(DXGI_FORMAT_R8G8B8A8_UNORM, 4);
+    test_one_row_linear_bc_updates();
+    test_one_row_mip_updates();
+    test_one_row_bc_mip_updates();
     test_rotate_present_resources();
     test_rotate_bound_rtv(DXGI_FORMAT_B8G8R8A8_UNORM);
     test_rotate_bound_rtv(DXGI_FORMAT_R16G16B16A16_FLOAT);

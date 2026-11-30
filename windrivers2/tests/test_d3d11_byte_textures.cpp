@@ -6,12 +6,15 @@
 // readback. Run it on both adapters: each is compared with the same expected
 // texels.
 //
+// A one-row UpdateSubresource with source pitch 0 (A8, R8 and an RGBA8
+// control, each on its own device) must write that row and nothing else, with
+// the device still there: the pitch of a single row is never used (card #165).
+//
 // Usage: test_d3d11_byte_textures [--warp]
-// Also recorded, not judged: what a one-row UpdateSubresource with source pitch
-// 0 does (with an RGBA8 control), and what the adapter answers when R8_UNORM is
-// asked for as a render target.
-// Exit 0: every texel of every judged step correct. 1: a call failed or a texel
-// differed. 2: setup failure.
+// Also recorded, not judged: what the adapter answers when A8_UNORM or
+// R8_UNORM is asked for as a render target.
+// Exit 0: every judged step correct. 1: a call failed, a texel differed or a
+// zero-pitch case failed. 2: setup failure.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -297,7 +300,9 @@ static void run(gpu &g, DXGI_FORMAT format, const char *name, UINT width, UINT h
 }
 
 // A one-row update with source pitch 0, on its own device: an error the runtime
-// gets back may remove it. Recorded, not judged.
+// gets back may remove it. One check per format: the device is there after the
+// update and at the end, the readback works, every byte of the row arrived and
+// no other byte changed. A failed create counts too.
 static void zero_pitch(bool warp, DXGI_FORMAT format, const char *name, UINT texel_bytes)
 {
     printf("=== zero pitch %s\n", name);
@@ -312,10 +317,18 @@ static void zero_pitch(bool warp, DXGI_FORMAT format, const char *name, UINT tex
     ID3D11Texture2D *texture = nullptr, *staging = nullptr;
     if (!ok(g.device->CreateTexture2D(&desc, &data, &texture), "zero pitch create")) return;
     const D3D11_BOX box = {0, 4, 0, width, 5, 1};
+    const auto removed = [&](const char *when) {
+        const HRESULT reason = g.device->GetDeviceRemovedReason();
+        printf("zero_pitch %s removed_reason_%s=0x%08lx\n", name, when,
+               static_cast<unsigned long>(reason));
+        return reason;
+    };
+    removed("before_update");
     g.context->UpdateSubresource(texture, 0, &box, row.data(), 0, 0);
+    removed("before_flush");
     g.context->Flush();
-    printf("zero_pitch %s removed_reason_after_update=0x%08lx\n", name,
-           static_cast<unsigned long>(g.device->GetDeviceRemovedReason()));
+    const HRESULT after_update = removed("after_update");
+    bool row_correct = false;
     D3D11_TEXTURE2D_DESC read = desc;
     read.Usage = D3D11_USAGE_STAGING;
     read.BindFlags = 0;
@@ -346,9 +359,12 @@ static void zero_pitch(bool warp, DXGI_FORMAT format, const char *name, UINT tex
         g.context->Unmap(staging, 0);
         printf("zero_pitch %s row_bytes_updated=%u unchanged=%u of %u other_bytes_changed=%u\n",
                name, updated, unchanged, width * texel_bytes, others_changed);
+        row_correct = updated == width * texel_bytes && !others_changed;
     }
-    printf("zero_pitch %s removed_reason_at_end=0x%08lx\n", name,
-           static_cast<unsigned long>(g.device->GetDeviceRemovedReason()));
+    const HRESULT at_end = removed("at_end");
+    char label[64];
+    snprintf(label, sizeof(label), "%s zero pitch one-row update", name);
+    report(label, after_update == S_OK && at_end == S_OK && row_correct ? 0 : 1, 1);
 }
 
 static void render_target_answers(gpu &g)
@@ -392,8 +408,8 @@ int main(int argc, char **argv)
     zero_pitch(warp, DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8-control", 4);
     zero_pitch(warp, DXGI_FORMAT_A8_UNORM, "A8", 1);
     zero_pitch(warp, DXGI_FORMAT_R8_UNORM, "R8", 1);
-    // The recorded cases count only if a plain call of theirs failed.
-    printf("%s checks=%u failures=%u (of them before the recorded cases: %u)\n",
+    // The render-target answers count only if a plain call of theirs failed.
+    printf("%s checks=%u failures=%u (of them before the render-target and zero-pitch cases: %u)\n",
            failures ? "FAIL" : "PASS", checks, failures, judged);
     return failures ? 1 : 0;
 }

@@ -30,6 +30,12 @@ runtime removes the device on that error. For A8 this is new with #141, which
 made one-byte textures use the caller's pitch (by code; the older build was not
 run). For four-byte textures the check is older. Card #165.
 
+Card #165 makes a one-row update ignore the pitch. The test run above only
+recorded these three cases and ended `PASS checks=40 failures=0`. Since #165 it
+judges them, one check per format (device still there, every byte of the row
+written, no other byte changed), so a full run has 43 checks. The new judging
+has not run on a guest.
+
 ## R8 and A8 as render targets
 
 On our adapter `CheckFormatSupport` tells the application that A8 and R8

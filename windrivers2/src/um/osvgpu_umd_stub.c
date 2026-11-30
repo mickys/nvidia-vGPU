@@ -4200,6 +4200,7 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     if (left > right || right > view.width || top > bottom || bottom > view.height)
         goto failed;
     if (left == right || top == bottom) { device->last_error = S_OK; return; }
+    row_pitch = osvgpu_update_row_pitch(&view, right - left, bottom - top, row_pitch);
     if (view.compressed) {
         if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||
             !osvgpu_bc3_axis_valid(top, bottom - top, view.height) ||
