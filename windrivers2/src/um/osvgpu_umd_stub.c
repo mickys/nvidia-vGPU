@@ -4012,11 +4012,12 @@ static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
     funcs->pfnSetRenderTargets = osvgpu_set_render_targets_11;
 }
 
+#include "osvgpu_umd_upload_trace.inc"
 #include "osvgpu_umd_mip.inc"
 #include "osvgpu_umd_copy.inc"
 
 /* CPU upload into the real runtime allocation, ordered against prior work. */
-static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
+static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     D3D10DDI_HRESOURCE resource_handle, UINT subresource,
     CONST D3D10_DDI_BOX *box, CONST VOID *data, UINT row_pitch, UINT depth_pitch)
 {
@@ -4110,6 +4111,24 @@ failed:
     if (FAILED(status) && device->core_callbacks != NULL &&
         device->core_callbacks->pfnSetErrorCb != NULL)
         device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
+    D3D10DDI_HRESOURCE resource_handle, UINT subresource,
+    CONST D3D10_DDI_BOX *box, CONST VOID *data, UINT row_pitch, UINT depth_pitch)
+{
+    const osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
+    const LONGLONG begin = osvgpu_upload_begin();
+    const BOOL used = resource && resource->gpu_referenced;
+    osvgpu_update_untimed(device_handle, resource_handle, subresource, box, data,
+        row_pitch, depth_pitch);
+    if (begin && resource) {
+        const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+        osvgpu_upload_end(begin, "update", resource, used, NULL, FALSE,
+            box ? (UINT)(box->right - box->left) : resource->desc.width,
+            box ? (UINT)(box->bottom - box->top) : resource->desc.height,
+            device ? device->last_error : E_FAIL);
+    }
 }
 
 static BOOL APIENTRY osvgpu_resource_is_staging_busy(
@@ -4285,7 +4304,21 @@ static void APIENTRY osvgpu_resource_map(
     D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE resource, UINT subresource,
     D3D10_DDI_MAP map_type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *mapped)
 {
+    const osvgpu_umd_resource *target = osvgpu_resource_from_handle(resource);
+    const LONGLONG begin = target && target->usage == D3D10_DDI_USAGE_STAGING ?
+        osvgpu_upload_begin() : 0;
+    const BOOL used = target && target->gpu_referenced;
     osvgpu_map_resource(device, resource, subresource, map_type, flags, mapped, FALSE);
+    if (begin) {
+        const osvgpu_umd_device *owner = osvgpu_device_from_handle(device);
+        const char *op = map_type == D3D10_DDI_MAP_READ ?
+            (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT ? "map-read-nowait" : "map-read") :
+            map_type == D3D10_DDI_MAP_WRITE ?
+            (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT ? "map-write-nowait" : "map-write") :
+            "map-readwrite";
+        osvgpu_upload_end(begin, op, target, used, NULL, FALSE, target->desc.width,
+            target->desc.height, owner ? owner->last_error : E_FAIL);
+    }
 }
 
 static void APIENTRY osvgpu_dynamic_resource_map_discard(

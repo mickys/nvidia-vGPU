@@ -174,7 +174,7 @@ static void osvgpu_mip_axis(UINT dst, UINT src_extent, UINT dst_extent,
     weights[0] = denominator - weights[1];
 }
 
-static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
+static HRESULT osvgpu_generate_mips_untimed(osvgpu_umd_srv *view)
 {
     osvgpu_umd_resource *resource = view->resource;
     if (!resource || !resource->allocated || resource->mapped || !resource->auto_mips ||
@@ -244,6 +244,17 @@ static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
     unlock.phAllocations = &lock.hAllocation;
     HRESULT released = device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
     return FAILED(status) ? status : released;
+}
+
+static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
+{
+    const LONGLONG begin = osvgpu_upload_begin();
+    const BOOL used = view->resource && view->resource->gpu_referenced;
+    const HRESULT status = osvgpu_generate_mips_untimed(view);
+    if (begin && view->resource)
+        osvgpu_upload_end(begin, "genmips", view->resource, used, NULL, FALSE,
+            view->resource->desc.width, view->resource->desc.height, status);
+    return status;
 }
 
 static void APIENTRY osvgpu_gen_mips(D3D10DDI_HDEVICE handle,

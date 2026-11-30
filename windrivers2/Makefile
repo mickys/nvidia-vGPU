@@ -588,7 +588,7 @@ $(BUILD)/umd-trace.config: FORCE
 UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c
 UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
 	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
-	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \
+	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_upload_trace.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \
 	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h \
 	src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h \
 	include/osvgpu/shader.h include/osvgpu/compiler.h include/osvgpu/spirv_compute.h include/osvgpu/umd_protocol.h \

@@ -67,7 +67,7 @@ static HRESULT osvgpu_copy_rectangle(const struct osvgpu_copy_view *sv,
 /* CPU fallback copies use blocking runtime locks on the real allocations. Submitting prior
  * work before locking preserves GPU->CPU->GPU ordering; no copy is deferred
  * to a later Map (which would incorrectly observe subsequent source writes). */
-static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
+static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
     osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL linear_chain, UINT whole_chain)
 {
@@ -241,6 +241,21 @@ release:
     if (stencil_stage)
         dst->stencil_snapshot_valid = SUCCEEDED(status) && SUCCEEDED(released);
     return FAILED(status) ? status : released;
+}
+
+static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
+    osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
+    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL linear_chain, UINT whole_chain)
+{
+    const LONGLONG begin = osvgpu_upload_begin();
+    const BOOL dst_used = dst && dst->gpu_referenced, src_used = src && src->gpu_referenced;
+    const HRESULT status = osvgpu_copy_untimed(device, dst, dst_sub, x, y, z, src, src_sub,
+        box, linear_chain, whole_chain);
+    if (begin && dst && src)
+        osvgpu_upload_end(begin, "copy", dst, dst_used, src, src_used,
+            box ? (UINT)(box->right - box->left) : src->desc.width,
+            box ? (UINT)(box->bottom - box->top) : src->desc.height, status);
+    return status;
 }
 
 static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,

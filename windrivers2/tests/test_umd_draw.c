@@ -2261,9 +2261,15 @@ static BOOL present_provider_enabled;
 static unsigned present_event_count;
 static WCHAR present_event[512];
 
+static BOOL upload_provider_enabled;
+static unsigned upload_event_count;
+static WCHAR upload_event[320];
+
 static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE handle, UCHAR level,
                                                    ULONGLONG keyword)
 {
+    if (keyword == 2) /* upload and map records */
+        return upload_provider_enabled != FALSE;
     assert(handle == 1 && level == 4 && keyword == 0);
     return present_provider_enabled != FALSE;
 }
@@ -2277,11 +2283,51 @@ static ULONG WINAPI test_present_event(REGHANDLE handle, UCHAR level,
         ++report_events;
         return ERROR_SUCCESS;
     }
+    if (keyword == 2) {
+        assert(upload_provider_enabled && level == 4 && wcslen(message) < ARRAYSIZE(upload_event));
+        wcscpy(upload_event, message);
+        ++upload_event_count;
+        return ERROR_SUCCESS;
+    }
     assert(handle == 1 && level == 4 && keyword == 0);
     assert(present_provider_enabled && wcslen(message) < ARRAYSIZE(present_event));
     wcscpy(present_event, message);
     ++present_event_count;
     return ERROR_SUCCESS;
+}
+
+/* The record tools/upload_trace_report.ps1 parses: nothing while no session
+ * listens, then every field in order. */
+static void test_upload_event(void)
+{
+    const osvgpu_umd_resource source = {.usage = D3D10_DDI_USAGE_STAGING};
+    const osvgpu_umd_resource target = {.format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        .usage = D3D10_DDI_USAGE_DEFAULT, .bind_flags = 0x8,
+        .desc = {.allocation_bytes = 65536}};
+    present_provider_enabled = FALSE;
+    assert(!osvgpu_upload_begin());
+    osvgpu_upload_end(0, "copy", &target, TRUE, &source, FALSE, 16, 8, S_OK);
+    assert(!upload_event_count);
+    upload_provider_enabled = TRUE;
+    const LONGLONG begin = osvgpu_upload_begin();
+    assert(begin);
+    osvgpu_upload_end(begin, "copy", &target, TRUE, &source, FALSE, 16, 8, S_OK);
+    upload_provider_enabled = FALSE;
+    assert(upload_event_count == 1);
+    WCHAR op[16], exe[65];
+    unsigned long long us;
+    unsigned w, h, bytes, format, usage, bind, used, source_used;
+    int source_usage;
+    unsigned long status;
+    assert(swscanf(upload_event, L"osvgpu-upload-v1 op=%15ls us=%llu w=%u h=%u bytes=%u fmt=%u "
+        L"dst_usage=%u dst_bind=0x%x dst_gpu=%u src_usage=%d src_gpu=%u status=0x%lx exe=%64ls",
+        op, &us, &w, &h, &bytes, &format, &usage, &bind, &used, &source_usage, &source_used,
+        &status, exe) == 13);
+    assert(!wcscmp(op, L"copy") && w == 16 && h == 8 && bytes == 65536 &&
+        format == DXGI_FORMAT_B8G8R8A8_UNORM && usage == D3D10_DDI_USAGE_DEFAULT &&
+        bind == 0x8 && used == 1 && source_usage == D3D10_DDI_USAGE_STAGING &&
+        !source_used && !status && wcsstr(exe, L".exe"));
+    puts("UMD upload record: silent when disabled, all fields when enabled");
 }
 
 static void check_present_event(const WCHAR *callback, const WCHAR *fields,
@@ -4505,6 +4551,8 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
 
 int main(int argc, char **argv)
 {
+    /* First: it registers the provider, whose handle later tests replace. */
+    test_upload_event();
     if (argc == 3 && !strcmp(argv[1], "--d3d11-uav-clear")) {
         HMODULE umd = LoadLibraryExA(argv[2], NULL,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
