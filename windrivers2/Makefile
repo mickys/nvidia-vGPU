@@ -192,6 +192,7 @@ OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS ?= 0
 OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?= 0
+OSVGPU_INTERNAL_GPUMMU ?= 0
 OSVGPU_INTERNAL_FULL_CUBE_BACKING ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_RGBA8_TARGET ?= 0
@@ -248,6 +249,7 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_TIMESTAMP
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_PROCESS_COMPUTE
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VA_REMAP_PROBE
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_LARGE_IMAGE_BACKING
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_GPUMMU
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_SAMPLED
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D16_MSAA4
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_RGBA8_MSAA4
@@ -330,6 +332,14 @@ $(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc sr
 	$(CLANG) $(WDDM_CFLAGS) -O2 -c -o $(BUILD)/test_wddm_mpo.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_mpo.obj $(WIN_KERNEL32_IMPORT) \
+	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# The GPU-MMU answers and page-table updates, with WDK declarations.
+$(BUILD)/test_wddm_gpummu.exe: tests/test_wddm_gpummu.c src/kmd/osvgpu_wddm_gpummu.inc
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) -O2 -c -o $(BUILD)/test_wddm_gpummu.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/test_wddm_gpummu.obj $(WIN_KERNEL32_IMPORT) \
 	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
 # Exercise the stop DDIs with WDK declarations and mocked kernel services.
@@ -421,7 +431,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

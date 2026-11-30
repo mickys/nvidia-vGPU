@@ -67,6 +67,13 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #define OSVGPU_EDID_PIXEL_RATE 40000000u
 #define OSVGPU_EDID_VSYNC_PERIOD_100NS 165792ll
 #include "osvgpu_wddm_modes.inc"
+/* Claim GPU virtual addressing and GPU-MMU (D3D12 step 1, card #26). */
+#ifndef OSVGPU_INTERNAL_GPUMMU
+#define OSVGPU_INTERNAL_GPUMMU 0
+#endif
+#if OSVGPU_INTERNAL_GPUMMU
+#include "osvgpu_wddm_gpummu.inc"
+#endif
 #define OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES 0x220u
 
 /* Preserve the known driver-capability ABI offsets across interface versions. */
@@ -5009,7 +5016,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         RtlZeroMemory(physical_caps, sizeof(*physical_caps));
         physical_caps->NumExecutionNodes = 1;
         physical_caps->PagingNodeIndex = 0;
-        physical_caps->Flags.GpuMmuSupported = FALSE;
+        physical_caps->Flags.GpuMmuSupported = OSVGPU_INTERNAL_GPUMMU;
         physical_caps->DxgkPhysicalAdapterHandle =
             adapter != NULL ? adapter->dxgk.DeviceHandle : NULL;
         osvgpu_wddm_record_qword(L"PhysicalAdapterHandleTrace",
@@ -5040,6 +5047,30 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
+#if OSVGPU_INTERNAL_GPUMMU
+    if (query->Type == DXGKQAITYPE_GPUMMUCAPS) {
+        if (query->pOutputData == NULL ||
+            query->OutputDataSize < sizeof(DXGK_GPUMMUCAPS)) {
+            osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_BUFFER_TOO_SMALL);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        osvgpu_gpummu_caps(query->pOutputData);
+        osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+    if (query->Type == DXGKQAITYPE_PAGETABLELEVELDESC) {
+        const DXGK_QUERYPAGETABLELEVELDESCIN *in = query->pInputData;
+        NTSTATUS level_status = STATUS_BUFFER_TOO_SMALL;
+        if (in != NULL && query->InputDataSize >= sizeof(*in) &&
+            query->pOutputData != NULL &&
+            query->OutputDataSize >= sizeof(DXGK_PAGE_TABLE_LEVEL_DESC))
+            level_status = in->PhysicalAdapterIndex ? STATUS_INVALID_PARAMETER :
+                osvgpu_gpummu_level(in->LevelIndex, OSVGPU_APERTURE_SEGMENT_ID,
+                                    query->pOutputData);
+        osvgpu_wddm_record_qai(qai_sequence, L"Status", level_status);
+        return level_status;
+    }
+#endif
     if (query->Type != DXGKQAITYPE_DRIVERCAPS) {
         osvgpu_wddm_record_qword(L"QueryAdapterInfoStatusTrace",
                                  STATUS_NOT_SUPPORTED);
@@ -5076,8 +5107,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     caps->SchedulingCaps.PreemptionAware = 0;
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
     caps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
-    caps->MemoryManagementCaps.VirtualAddressingSupported = FALSE;
-    caps->MemoryManagementCaps.GpuMmuSupported = FALSE;
+    caps->MemoryManagementCaps.VirtualAddressingSupported = OSVGPU_INTERNAL_GPUMMU;
+    caps->MemoryManagementCaps.GpuMmuSupported = OSVGPU_INTERNAL_GPUMMU;
     /* MMIO flip-on-VSync: Present accepts the null-DMA flip, the DIRQL
      * source-address call arms it, and the raster clock latches and
      * reports it at vblank. */
@@ -12478,6 +12509,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
         osvgpu_wddm_record_qword(L"ApertureMapPagesTrace", count);
         return osvgpu_wddm_mode_result(4, STATUS_SUCCESS);
     }
+#if OSVGPU_INTERNAL_GPUMMU
+    if (args->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE)
+        return osvgpu_wddm_mode_result(4,
+            osvgpu_gpummu_update(&args->UpdatePageTable));
+    /* Nothing caches a translation yet, so there is nothing to flush. */
+    if (args->Operation == DXGK_OPERATION_FLUSH_TLB)
+        return osvgpu_wddm_mode_result(4, STATUS_SUCCESS);
+    osvgpu_wddm_record_qword(L"GpuMmuPagingOperationTrace", args->Operation);
+#endif
     if (args->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT) {
         SIZE_T first = args->UnmapApertureSegment.OffsetInPages;
         SIZE_T count = args->UnmapApertureSegment.NumberOfPages;
@@ -13006,7 +13046,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_node_metadata(
     metadata->EngineType = DXGK_ENGINE_TYPE_3D;
     RtlCopyMemory(metadata->FriendlyName, L"OSVGPU GR Engine",
                   sizeof(L"OSVGPU GR Engine"));
-    metadata->GpuMmuSupported = FALSE;
+    metadata->GpuMmuSupported = OSVGPU_INTERNAL_GPUMMU;
     metadata->IoMmuSupported = FALSE;
     osvgpu_wddm_record_qword(L"NodeMetadataGpuMmuSupportedTrace",
                              metadata->GpuMmuSupported);
@@ -13213,6 +13253,24 @@ static NTSTATUS APIENTRY osvgpu_wddm_reset_engine(
     return NT_SUCCESS(status) ? osvgpu_wddm_restart_from_timeout(adapter_handle) : status;
 }
 
+#if OSVGPU_INTERNAL_GPUMMU
+static SIZE_T APIENTRY osvgpu_wddm_get_root_page_table_size(
+    HANDLE adapter_handle, INOUT_PDXGKARG_GETROOTPAGETABLESIZE args)
+{
+    UNREFERENCED_PARAMETER(adapter_handle);
+    return args == NULL ? 0 : osvgpu_gpummu_root_bytes(args->NumberOfPte);
+}
+
+/* No hardware walks VidMm's tables yet (step 2 builds the mapping layer). */
+static VOID APIENTRY osvgpu_wddm_set_root_page_table(
+    IN_CONST_HANDLE adapter_handle, IN_CONST_PDXGKARG_SETROOTPAGETABLE args)
+{
+    UNREFERENCED_PARAMETER(adapter_handle);
+    if (args != NULL)
+        osvgpu_wddm_record_qword(L"GpuMmuRootEntriesTrace", args->NumEntries);
+}
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_create_process(
     HANDLE adapter_handle, INOUT_PDXGKARG_CREATEPROCESS args)
 {
@@ -13309,6 +13367,11 @@ NTSTATUS NTAPI DriverEntry(
         osvgpu_wddm_query_engine_status;
     initialization.DxgkDdiResetEngine = osvgpu_wddm_reset_engine;
     initialization.DxgkDdiGetNodeMetadata = osvgpu_wddm_get_node_metadata;
+#if OSVGPU_INTERNAL_GPUMMU
+    initialization.DxgkDdiGetRootPageTableSize =
+        osvgpu_wddm_get_root_page_table_size;
+    initialization.DxgkDdiSetRootPageTable = osvgpu_wddm_set_root_page_table;
+#endif
     initialization.DxgkDdiCreateProcess = osvgpu_wddm_create_process;
     initialization.DxgkDdiDestroyProcess = osvgpu_wddm_destroy_process;
     initialization.DxgkDdiCalibrateGpuClock =
