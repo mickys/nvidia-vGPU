@@ -27,7 +27,7 @@ end = source.index("} osvgpu_wddm_adapter;", start)
 print(source[start:end + len("} osvgpu_wddm_adapter;")].replace(
     '#include "osvgpu_wddm_primary.inc"', "").replace(
     '#include "osvgpu_wddm_post.inc"', ""))
-for name in ("PERIOD_100NS", "IDLE_TICKS"):
+for name in ("PERIOD_100NS", "CACHED_PERIOD_100NS", "IDLE_TICKS", "STATIC_TICKS"):
     start = source.index(f"#define OSVGPU_WDDM_POST_{name} ")
     print(source[start:source.index("\n", start)])
 print("static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *, PCWSTR);")
@@ -72,7 +72,9 @@ for signature in (
     "static void osvgpu_wddm_unmap_bar(",
     "static VOID osvgpu_wddm_wait_graphics_snapshot_workers(",
     "static VOID osvgpu_wddm_stop_vsync(",
-    "static VOID osvgpu_wddm_post_refresh(",
+    "static BOOLEAN osvgpu_wddm_post_readable(",
+    "static BOOLEAN osvgpu_wddm_post_refresh(",
+    "static VOID osvgpu_wddm_post_drop(",
     "static VOID osvgpu_wddm_post_record(",
     "static VOID osvgpu_wddm_post_thread(",
     "static VOID osvgpu_wddm_post_stop_copy(",

@@ -8,7 +8,20 @@
  * model "none", mdev display='on' ramfb='on'), it gives us QEMU's ramfb, which
  * is ordinary guest memory. The driver gives the vGPU host no plane for its
  * output, so VNC keeps showing that buffer: copying the scanned primary into
- * it is how VNC gets the desktop. There is no other switch. */
+ * it is how VNC gets the desktop. There is no other switch.
+ *
+ * Reading a primary is expensive: VidMm's pages are not cached for the
+ * processor. Where the last Present left a primary equal to a cached surface,
+ * the copy reads that surface instead (osvgpu_wddm_post_frame). */
+
+/* What a Present leaves on a primary. `source`, when set, holds the same
+ * picture in cached pages: the Present copied all of it, 1:1, over all of the
+ * primary. Both are osvgpu_wddm_allocation pointers. */
+typedef struct osvgpu_wddm_post_frame {
+    PVOID destination; /* NULL: the packet is no Present to a primary */
+    PVOID source;      /* NULL: only the primary has the picture */
+} osvgpu_wddm_post_frame;
+
 typedef struct osvgpu_wddm_post_display {
     /* The framebuffer being shown; Width is 0 when we own no POST display. */
     DXGK_DISPLAY_INFORMATION info;
@@ -28,7 +41,18 @@ typedef struct osvgpu_wddm_post_display {
     /* Held while a primary is read. Whoever releases the backing of an
      * allocation that may be the primary takes it too. */
     FAST_MUTEX mutex;
-    volatile LONG presents;       /* present DMA buffers accepted */
+    volatile LONG presents;       /* Presents to a primary the GPU finished */
+    /* The last of them: graphics_submit_lock. */
+    osvgpu_wddm_post_frame latest;
+    /* What the last look saw, and whether the framebuffer now shows a picture
+     * read from a cached surface: the copy thread. */
+    LONG copied_presents, copied_flips;
+    BOOLEAN copied_cached;
+    /* Of the frames below, those read from a cached surface. A check is a read
+     * of the primary that follows such a copy with nothing new on the screen;
+     * a mismatch is one that changed the picture. */
+    ULONG cached_frames, checks, check_mismatches;
+    ULONGLONG cached_total_us;
     volatile LONG bugcheck_owner; /* SystemDisplayEnable took the buffer */
     BOOLEAN drawn;                /* it holds a desktop picture of ours */
     ULONG frames, source_width, source_height, last_us, max_us;
@@ -61,6 +85,36 @@ static VOID osvgpu_wddm_post_barrier(osvgpu_wddm_post_display *post)
 {
     ExAcquireFastMutex(&post->mutex);
     ExReleaseFastMutex(&post->mutex);
+}
+
+/* Caller holds graphics_submit_lock: the GPU finished a packet. */
+static VOID osvgpu_wddm_post_retired(osvgpu_wddm_post_display *post,
+    const osvgpu_wddm_post_frame *frame)
+{
+    if (frame->destination == NULL)
+        return;
+    post->latest = *frame;
+    (void)InterlockedIncrement(&post->presents);
+}
+
+/* Caller holds graphics_submit_lock: `allocation` is going away. */
+static VOID osvgpu_wddm_post_forget(osvgpu_wddm_post_frame *frame,
+    const VOID *allocation)
+{
+    if (frame->destination == allocation)
+        frame->destination = frame->source = NULL;
+    if (frame->source == allocation)
+        frame->source = NULL;
+}
+
+/* Before the copy thread starts: nothing of an earlier start is left. */
+static VOID osvgpu_wddm_post_reset_frames(osvgpu_wddm_post_display *post)
+{
+    post->latest.destination = post->latest.source = NULL;
+    post->copied_presents = post->copied_flips = 0;
+    post->copied_cached = FALSE;
+    post->cached_frames = post->checks = post->check_mismatches = 0;
+    post->cached_total_us = 0;
 }
 
 static VOID osvgpu_wddm_post_black(const osvgpu_wddm_post_display *post)
@@ -128,14 +182,35 @@ static VOID osvgpu_wddm_post_read_row(BOOLEAN streaming, ULONG *row,
         : : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
 }
 
+/* One finished row into the framebuffer. With `compare`, says whether it
+ * differs from what the framebuffer showed (the unused top byte does not
+ * count). Only for our own framebuffer, which is cached: reading the
+ * firmware's mapping back would be slow. */
+static __forceinline BOOLEAN osvgpu_wddm_post_put_row(
+    const osvgpu_wddm_post_display *post, ULONG row, const ULONG *pixels,
+    BOOLEAN compare)
+{
+    PUCHAR target = post->view + (SIZE_T)row * post->info.Pitch;
+    ULONG differs = 0, column;
+    if (compare)
+        for (column = 0; column < post->info.Width; ++column)
+            differs |= (((const ULONG *)target)[column] ^ pixels[column]) &
+                0x00ffffffu;
+    RtlCopyMemory(target, pixels, (SIZE_T)post->info.Width * 4u);
+    return differs != 0;
+}
+
 /* A 32-bit BGRX picture, stretched over the whole framebuffer: a pointer
  * position on VNC is then the same relative position on the desktop. Equal
  * sizes are a plain row copy; other sizes are filtered bilinearly. The caller
  * has checked that the source covers height rows of width pixels, both at most
- * OSVGPU_WDDM_POST_MAX_DIMENSION, and that a row fits in pitch bytes. */
-static VOID osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
-    const UCHAR *source, ULONG width, ULONG height, ULONG pitch)
+ * OSVGPU_WDDM_POST_MAX_DIMENSION, and that a row fits in pitch bytes.
+ * With `compare`, returns whether the framebuffer's picture changed. */
+static BOOLEAN osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
+    const UCHAR *source, ULONG width, ULONG height, ULONG pitch,
+    BOOLEAN compare)
 {
+    BOOLEAN altered = FALSE;
     const ULONG out_width = post->info.Width, out_height = post->info.Height;
     ULONG *const first = post->line + ((out_width + 3u) / 4u * 4u);
     ULONG *const rows[2] = {first, first + OSVGPU_WDDM_POST_MAX_DIMENSION};
@@ -148,11 +223,10 @@ static VOID osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
         for (row = 0; row < height; ++row) {
             osvgpu_wddm_post_read_row(post->streaming, rows[0],
                 source + (SIZE_T)row * pitch, (SIZE_T)width * 4u, pitch);
-            RtlCopyMemory(post->view + (SIZE_T)row * post->info.Pitch,
-                          rows[0], (SIZE_T)width * 4u);
+            altered |= osvgpu_wddm_post_put_row(post, row, rows[0], compare);
         }
         KeMemoryBarrier();
-        return;
+        return altered;
     }
     const ULONG step_x = (ULONG)(((ULONGLONG)width << 16) / out_width);
     const ULONG step_y = (ULONG)(((ULONGLONG)height << 16) / out_height);
@@ -183,10 +257,10 @@ static VOID osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
                 osvgpu_wddm_post_mix(bottom[left], bottom[right], weight_x),
                 weight_y);
         }
-        RtlCopyMemory(post->view + (SIZE_T)row * post->info.Pitch, post->line,
-                      (SIZE_T)out_width * 4u);
+        altered |= osvgpu_wddm_post_put_row(post, row, post->line, compare);
     }
     KeMemoryBarrier();
+    return altered;
 }
 
 /* DxgkDdiSystemDisplayWrite for the framebuffer: any IRQL, no locks. The

@@ -3145,6 +3145,33 @@ static void completion_kick(void)
            "per-processor setup and next-processor choice passed\n");
 }
 
+/* A Present packet's frame travels with it and reaches the framebuffer copy
+ * when the GPU has finished the packet, not at submission (card #120). */
+static void check_present_frame_retires(void)
+{
+    static ULONG words[2];
+    DXGKARG_SUBMITCOMMAND submit = scheduler_submit_head(1);
+    complete();
+    CHECK(!adapter.graphics_queue_count);
+    osvgpu_wddm_dma_private *dma = (osvgpu_wddm_dma_private *)submit.pDmaBufferPrivateData;
+    PVOID const saved = dma->dma_buffer;
+    dma->dma_buffer = words; /* the frame shares the union with that stream */
+    dma->present.destination = (PVOID)(ULONG_PTR)0x1000;
+    dma->present.source = (PVOID)(ULONG_PTR)0x2000;
+    adapter.post.presents = 0;
+    adapter.post.latest.destination = adapter.post.latest.source = NULL;
+    submit.SubmissionFenceId = 64;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    CHECK(adapter.graphics_queue_count == 1 && !adapter.post.presents &&
+          !adapter.post.latest.destination);
+    complete();
+    CHECK(!adapter.graphics_queue_count && adapter.post.presents == 1 &&
+          adapter.post.latest.destination == (PVOID)(ULONG_PTR)0x1000 &&
+          adapter.post.latest.source == (PVOID)(ULONG_PTR)0x2000);
+    dma->dma_buffer = saved;
+    puts("PRESENT_FRAME_RETIRES=PASS");
+}
+
 void mainCRTStartup(void)
 {
     if (getenv("OSVGPU_C6_D16") || getenv("OSVGPU_C6_D16_READBACK")) {
@@ -3278,5 +3305,7 @@ void mainCRTStartup(void)
     test_compute_process_binding();
 #endif
     completion_kick();
+    if (!scheduler_compute)
+        check_present_frame_retires();
     ExitProcess(0);
 }

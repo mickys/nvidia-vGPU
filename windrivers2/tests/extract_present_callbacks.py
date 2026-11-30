@@ -15,6 +15,7 @@ for name in (
     "OSVGPU_WDDM_D16_KIND", "OSVGPU_WDDM_D16_PATCH_ID",
     "OSVGPU_APERTURE_SEGMENT_ID", "OSVGPU_APERTURE_BASE", "OSVGPU_APERTURE_SIZE",
     "OSVGPU_APERTURE_PAGE_COUNT", "OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES",
+    "OSVGPU_WDDM_SUBMIT_QUEUE_SIZE",
 ):
     print(re.search(rf"^#define {name} .+$", source, re.M)[0])
 print(re.search(r"^typedef struct osvgpu_wddm_d16_batch \{.*?^\} osvgpu_wddm_d16_batch;",
@@ -56,9 +57,10 @@ for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
     "begin_allocation_trace", "emit_allocation_trace",
     "create_allocation_impl", "create_allocation",
-    "detach_compute_owner", "destroy_allocation", "open_allocation",
+    "detach_compute_owner", "post_drop", "destroy_allocation", "open_allocation",
     "close_allocation", "twod_surface", "copy_surface", "present_source", "control_etw_logging", "present_rect_valid",
-    "present_describe", "present_kind", "present_mmio_flip", "present",
+    "present_describe", "present_kind", "present_covers", "present_frame",
+    "present_mmio_flip", "present",
     "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "cache_source_identity", "open_source_identity", "set_vidpn_source_address", "system_display_write", "report_vsync",
 ):
     print(re.search(

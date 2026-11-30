@@ -319,6 +319,8 @@ static char post_thread_object;
 static unsigned post_maps, post_unmaps, post_line_frees, post_threads;
 static unsigned post_stop_sets, post_joins, post_dereferences;
 static unsigned post_timeouts_left, post_terminations;
+static LONGLONG post_last_period;
+static volatile ULONG *post_drawing;
 
 #define SURFACE_BYTES ((SIZE_T)1280 * 800 * 4)
 #define SCRATCH_PHYSICAL 0x10000000ull
@@ -1625,9 +1627,13 @@ static NTSTATUS post_wait(PVOID object, KWAIT_REASON reason, KPROCESSOR_MODE mod
         return STATUS_SUCCESS;
     }
     CHECK(object == &adapter.post.stop && timeout &&
-          timeout->QuadPart == -OSVGPU_WDDM_POST_PERIOD_100NS);
+          (timeout->QuadPart == -OSVGPU_WDDM_POST_PERIOD_100NS ||
+           timeout->QuadPart == -OSVGPU_WDDM_POST_CACHED_PERIOD_100NS));
+    post_last_period = -timeout->QuadPart;
     if (post_timeouts_left) {
         --post_timeouts_left;
+        if (post_drawing)
+            ++*post_drawing; /* drawing that no Present announces */
         return STATUS_TIMEOUT;
     }
     return STATUS_SUCCESS;
@@ -2154,6 +2160,214 @@ static void check_post_resize(void)
     puts("POST framebuffer: view withdrawn before unmap and free; a refused hand-back describes the buffer on show passed");
 }
 
+/* A Present that copied all of a cached surface over all of the primary lets
+ * the copy read that surface instead of the primary. */
+static void check_post_cached(void)
+{
+    static osvgpu_wddm_allocation primary, source, other;
+    static DECLSPEC_ALIGN(16) ULONG back[1280 * 800];
+    const osvgpu_wddm_post_frame whole = {&primary, &source};
+    const osvgpu_wddm_post_frame part = {&primary, NULL};
+    const osvgpu_wddm_post_frame elsewhere = {&other, &source};
+    const osvgpu_wddm_post_frame none = {NULL, NULL};
+    ULONG i, frames;
+
+#define SHOWS(picture) do { \
+    for (ULONG at = 0; at < 1280 * 800; ++at) \
+        CHECK(ramfb_surface[at] == (picture)[at]); \
+} while (0)
+#define PRESENT(frame) do { \
+    osvgpu_wddm_post_retired(&adapter.post, &(frame)); \
+    (void)osvgpu_wddm_post_refresh(&adapter); \
+} while (0)
+
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbAcquirePostDisplayOwnership = acquire_post;
+    post_answer_framebuffer();
+    fwcfg_mode = FWCFG_PRESENT;
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(adapter.post.surface == (PUCHAR)ramfb_surface);
+    for (i = 0; i < 1280 * 800; ++i) {
+        ramfb_primary[i] = (i * 2654435761u) & 0x00ffffffu;
+        back[i] = ramfb_primary[i] ^ 0x00010101u;
+    }
+    primary.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    primary.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    primary.desc.width = 1280;
+    primary.desc.height = 800;
+    primary.desc.pitch = 5120;
+    primary.desc.allocation_bytes = SURFACE_BYTES;
+    primary.backing_system_address = ramfb_primary;
+    source = primary;
+    source.backing_system_address = back;
+    other = primary;
+    adapter.display_mode_active = 1;
+    adapter.display_source_visible = TRUE;
+    osvgpu_wddm_primary_publish(&adapter.primary_binding, &primary, 0x1000);
+
+    /* A packet that is no Present to a primary tells the copy nothing. */
+    osvgpu_wddm_post_retired(&adapter.post, &none);
+    CHECK(!adapter.post.presents && !adapter.post.latest.destination);
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    SHOWS(ramfb_primary);
+    CHECK(!adapter.post.copied_cached && !adapter.post.cached_frames);
+
+    PRESENT(whole);
+    SHOWS(back);
+    CHECK(adapter.post.presents == 1 && adapter.post.copied_cached &&
+          adapter.post.cached_frames == 1 && adapter.post.frames == 2 &&
+          !adapter.post.checks);
+
+    /* The next look, with nothing new, reads the primary and finds that it
+     * differs: counted, and the primary's picture wins. */
+    CHECK(osvgpu_wddm_post_refresh(&adapter) == TRUE);
+    SHOWS(ramfb_primary);
+    CHECK(adapter.post.checks == 1 && adapter.post.check_mismatches == 1 &&
+          !adapter.post.copied_cached);
+    CHECK(osvgpu_wddm_post_refresh(&adapter) == FALSE);
+    CHECK(adapter.post.checks == 1);
+
+    /* Where they agree, the unused top byte does not count. */
+    for (i = 0; i < 1280 * 800; ++i)
+        back[i] = ramfb_primary[i] | 0xff000000u;
+    PRESENT(whole);
+    SHOWS(back);
+    CHECK(osvgpu_wddm_post_refresh(&adapter) == FALSE);
+    CHECK(adapter.post.checks == 2 && adapter.post.check_mismatches == 1);
+
+    /* A source is read only right after its Present: its owner draws the next
+     * frame into it. */
+    for (i = 0; i < 1280 * 800; ++i)
+        back[i] = ramfb_primary[i] ^ 0x00020202u;
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    SHOWS(ramfb_primary);
+
+    /* A flip since the last copy: the primary may have been drawn otherwise. */
+    osvgpu_wddm_post_retired(&adapter.post, &whole);
+    adapter.flip_latch_count = 1;
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    SHOWS(ramfb_primary);
+    /* The next Present after it is read from its source again. */
+    PRESENT(whole);
+    SHOWS(back);
+
+    /* A Present to another primary, a partial one, and a partial one that
+     * retires after a whole one all read the primary. */
+    PRESENT(elsewhere);
+    SHOWS(ramfb_primary);
+    PRESENT(whole);
+    PRESENT(part);
+    SHOWS(ramfb_primary);
+    PRESENT(whole);
+    osvgpu_wddm_post_retired(&adapter.post, &whole);
+    osvgpu_wddm_post_retired(&adapter.post, &part);
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    SHOWS(ramfb_primary);
+
+    /* A source that cannot be read as this picture. */
+    for (UINT bad = 0; bad < 6; ++bad) {
+        PRESENT(part);
+        if (bad == 0) source.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+        if (bad == 1) source.desc.width = 1279;
+        if (bad == 2) source.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS;
+        if (bad == 3) source.backing_system_address = NULL;
+        if (bad == 4) source.desc.allocation_bytes = SURFACE_BYTES - 5120;
+        if (bad == 5) source.magic = 0;
+        PRESENT(whole);
+        SHOWS(ramfb_primary);
+        CHECK(!adapter.post.copied_cached);
+        source = primary;
+        source.backing_system_address = back;
+    }
+    source.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    PRESENT(whole);
+    SHOWS(back);
+    source.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+
+    /* An allocation that is going away is forgotten, in the last frame and in
+     * packets still queued. */
+    osvgpu_wddm_post_retired(&adapter.post, &whole);
+    adapter.graphics_queue_head = OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1;
+    adapter.graphics_queue_count = 2;
+    adapter.graphics_queue[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1].frame = whole;
+    adapter.graphics_queue[0].frame = whole;
+    osvgpu_wddm_post_drop(&adapter, &source);
+    CHECK(adapter.post.latest.destination == &primary && !adapter.post.latest.source);
+    for (i = 0; i < 2; ++i) {
+        const osvgpu_wddm_post_frame *queued = &adapter.graphics_queue[
+            (OSVGPU_WDDM_SUBMIT_QUEUE_SIZE - 1 + i) % OSVGPU_WDDM_SUBMIT_QUEUE_SIZE].frame;
+        CHECK(queued->destination == &primary && !queued->source);
+    }
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    SHOWS(ramfb_primary);
+    adapter.graphics_queue[0].frame = whole;
+    adapter.post.latest = whole;
+    osvgpu_wddm_post_drop(&adapter, &primary);
+    CHECK(!adapter.post.latest.destination && !adapter.post.latest.source &&
+          !adapter.graphics_queue[0].frame.destination &&
+          !adapter.graphics_queue[0].frame.source);
+    adapter.graphics_queue_head = adapter.graphics_queue_count = 0;
+
+    /* A hidden source is black, and the next look is not taken for a check. */
+    PRESENT(whole);
+    frames = adapter.post.checks;
+    adapter.display_source_visible = FALSE;
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    CHECK(!ramfb_surface[0] && !ramfb_surface[1280 * 800 - 1] && !adapter.post.copied_cached);
+    adapter.display_source_visible = TRUE;
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    SHOWS(ramfb_primary);
+    CHECK(adapter.post.checks == frames);
+
+    /* The copy thread. A still picture: the first look with nothing new comes
+     * at the eighth tick, the next ones at every thirtieth. A new thread has
+     * seen no change, so the counters start from nothing. */
+    adapter.post.presents = adapter.post.copied_presents = 0;
+    adapter.flip_latch_count = adapter.post.copied_flips = 0;
+    frames = adapter.post.frames;
+    post_timeouts_left = OSVGPU_WDDM_POST_IDLE_TICKS +
+        2 * OSVGPU_WDDM_POST_STATIC_TICKS - 1;
+    osvgpu_wddm_post_thread(&adapter);
+    CHECK(adapter.post.frames == frames + 2 &&
+          post_last_period == OSVGPU_WDDM_POST_PERIOD_100NS);
+    frames = adapter.post.frames;
+    post_timeouts_left = OSVGPU_WDDM_POST_IDLE_TICKS +
+        2 * OSVGPU_WDDM_POST_STATIC_TICKS;
+    osvgpu_wddm_post_thread(&adapter);
+    CHECK(adapter.post.frames == frames + 3);
+    /* Drawing without a Present keeps it at every eighth tick. */
+    frames = adapter.post.frames;
+    post_drawing = ramfb_primary;
+    post_timeouts_left = 4 * OSVGPU_WDDM_POST_IDLE_TICKS;
+    osvgpu_wddm_post_thread(&adapter);
+    post_drawing = NULL;
+    CHECK(adapter.post.frames == frames + 4);
+    /* A finished Present is copied at the next tick, from its source, and the
+     * thread then waits the shorter period. */
+    frames = adapter.post.cached_frames;
+    osvgpu_wddm_post_retired(&adapter.post, &whole);
+    post_timeouts_left = 2;
+    osvgpu_wddm_post_thread(&adapter);
+    CHECK(adapter.post.cached_frames == frames + 1 &&
+          post_last_period == OSVGPU_WDDM_POST_CACHED_PERIOD_100NS);
+
+    osvgpu_wddm_post_stop(&adapter);
+    CHECK(!surface_live && !scratch_live);
+    /* A restart knows nothing of the last frame. */
+    adapter.post.latest = whole;
+    post_answer_framebuffer();
+    osvgpu_wddm_post_start(&adapter);
+    CHECK(!adapter.post.latest.destination && !adapter.post.latest.source &&
+          !adapter.post.copied_cached && !adapter.post.cached_frames &&
+          !adapter.post.checks && !adapter.post.check_mismatches);
+    osvgpu_wddm_post_stop(&adapter);
+    fwcfg_mode = FWCFG_ABSENT;
+#undef PRESENT
+#undef SHOWS
+    puts("POST framebuffer: cached source after a whole Present, fallbacks, forgetting, idle checks and schedule passed");
+}
+
 static void check_system_display_enable(void)
 {
     PDXGKDDI_SYSTEM_DISPLAY_ENABLE enable = osvgpu_wddm_system_display_enable;
@@ -2274,6 +2488,7 @@ void mainCRTStartup(void)
     check_post_display();
     check_post_release();
     check_post_resize();
+    check_post_cached();
     printf("WDDM ordinary stop, POST fallback, RemoveDevice cleanup, and system-display enable rejection passed\n");
     ExitProcess(0);
 }

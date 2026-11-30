@@ -32,14 +32,21 @@ typedef struct {
 /* PUBLICATION_TYPES */
 typedef unsigned char *PUCHAR;
 typedef void VOID, *PEX_TIMER;
+typedef void *PVOID, *HANDLE;
+/* POST_TYPES */
+/* What retirement tells the framebuffer copy; test_wddm_stop.c runs the copy. */
+typedef struct {
+    int presents;
+    osvgpu_wddm_post_frame latest;
+} osvgpu_wddm_post_display;
 /* Only the pointer is used: these cases run graphics packets, never compute. */
 typedef struct { void *push_page, *userd_page; } osvgpu_wddm_compute_channel;
 typedef struct {
     osvgpu_wddm_compute_channel *compute_channel;
     uint64_t deadline;
     UINT fence_id, diagnostic_kind;
+    osvgpu_wddm_post_frame frame;
 } osvgpu_wddm_submit_packet;
-typedef void *PVOID, *HANDLE;
 typedef struct {
     UINT NodeOrdinal, EngineOrdinal, PreemptionFenceId;
     struct { UINT Value; } Flags;
@@ -103,6 +110,7 @@ typedef struct {
     pthread_mutex_t graphics_submit_lock;
     UINT graphics_queue_head, graphics_queue_count;
     osvgpu_wddm_submit_packet graphics_queue[2];
+    osvgpu_wddm_post_display post;
 } osvgpu_wddm_adapter;
 
 #define TRUE 1
@@ -1012,8 +1020,14 @@ def fixture(source):
     begin = source.index("typedef enum osvgpu_wddm_publication_state {")
     end = source.index("#define OSVGPU_APERTURE_PAGE_COUNT", begin)
     stubs = STUBS.replace("/* PUBLICATION_TYPES */", source[begin:end])
+    post = SOURCE.with_name("osvgpu_wddm_post.inc").read_text()
+    frame = post.index("typedef struct osvgpu_wddm_post_frame {")
+    stubs = stubs.replace("/* POST_TYPES */", post[frame:post.index(
+        "} osvgpu_wddm_post_frame;", frame) + len("} osvgpu_wddm_post_frame;")])
+    start = post.index("static VOID osvgpu_wddm_post_retired(")
+    retired = post[start:post.index("\n}", start) + 3]
     return (
-        '#include "osvgpu/wddm_compute_launch.h"\n' + compute + "\n" + state + stubs + stop + "#define IN_CONST_PVOID const void *\n"
+        '#include "osvgpu/wddm_compute_launch.h"\n' + compute + "\n" + state + stubs + retired + stop + "#define IN_CONST_PVOID const void *\n"
         + "static VOID APIENTRY osvgpu_wddm_dpc(" + dpc
         + head + "typedef struct osvgpu_wddm_fault_report" + timer + "typedef struct osvgpu_wddm_fence_report_context" + report
         + "static NTSTATUS osvgpu_wddm_notify_completed_fence(" + notify

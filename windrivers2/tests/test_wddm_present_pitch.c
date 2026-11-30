@@ -55,6 +55,9 @@ typedef struct {
     volatile LONG flip_arm_count, flip_latch_count;
     ULONG resource_handles;
     osvgpu_wddm_post_display post;
+    /* What DestroyAllocation looks through for queued references. */
+    struct { osvgpu_wddm_post_frame frame; } graphics_queue[128];
+    ULONG graphics_queue_head, graphics_queue_count;
 } osvgpu_wddm_adapter;
 
 /* These cases publish no host handles, so the extracted free path never
@@ -594,6 +597,85 @@ static void check_bgrx_present(osvgpu_wddm_context *context)
     source.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_SRGB;
     present(context, &source, &destination, STATUS_INVALID_HANDLE);
     puts("KMD BGRX8 Present: read as X8R8G8B8; refused as destination, tiled or sRGB");
+}
+
+/* What a Present packet tells the framebuffer copy (card #120). */
+static void check_present_frames(osvgpu_wddm_context *context)
+{
+    MDL source_mdl = {0}, destination_mdl = {0};
+    osvgpu_wddm_allocation source = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .gpu_virtual_address = 0x100000, .backing_mdl = &source_mdl,
+        .desc = {.width = 64, .height = 64, .pitch = 256, .allocation_bytes = 16384,
+            .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM}};
+    osvgpu_wddm_allocation destination = source;
+    destination.gpu_virtual_address = 0x200000;
+    destination.backing_mdl = &destination_mdl;
+    destination.is_primary = destination.is_standard = TRUE;
+    DXGK_ALLOCATIONLIST allocations[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = &source;
+    allocations[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation = &destination;
+    ULONG dma[2 * OSVGPU_TWOD_RECT_DWORDS];
+    D3DDDI_PATCHLOCATIONLIST patches[4];
+    DXGKARG_PRESENT args;
+    RECT regions[2];
+
+#define FRAME_PRESENT(setup, wanted_source, wanted_destination) do { \
+    RtlZeroMemory(&args, sizeof(args)); \
+    args.pDmaBuffer = dma; args.DmaSize = sizeof(dma); \
+    args.pDmaBufferPrivateData = &private_data; \
+    args.DmaBufferPrivateDataSize = sizeof(private_data); \
+    args.pAllocationList = allocations; args.pPatchLocationListOut = patches; \
+    args.PatchLocationListOutSize = RTL_NUMBER_OF(patches); \
+    args.SrcRect = (RECT){0, 0, 64, 64}; args.DstRect = (RECT){0, 0, 64, 64}; \
+    args.Flags.Blt = 1; \
+    setup; \
+    memset(&private_data.present, 0xa5, sizeof(private_data.present)); \
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_SUCCESS); \
+    CHECK(private_data.reserved == 1 && \
+          private_data.present.source == (PVOID)(wanted_source) && \
+          private_data.present.destination == (PVOID)(wanted_destination)); \
+} while (0)
+
+    /* All of a caller's own surface over all of a primary, with no
+     * sub-rectangle or with one that is the whole of it. */
+    FRAME_PRESENT((void)0, &source, &destination);
+    regions[0] = (RECT){0, 0, 64, 64};
+    FRAME_PRESENT((args.SubRectCnt = 1, args.pDstSubRects = regions), &source, &destination);
+    /* Part of it: only the primary has the picture. */
+    regions[0] = (RECT){8, 8, 24, 24};
+    FRAME_PRESENT((args.SubRectCnt = 1, args.pDstSubRects = regions), NULL, &destination);
+    regions[0] = (RECT){0, 0, 64, 32};
+    regions[1] = (RECT){0, 32, 64, 64};
+    FRAME_PRESENT((args.SubRectCnt = 2, args.pDstSubRects = regions), NULL, &destination);
+    /* The second pass of a Present split over two DMA buffers. */
+    FRAME_PRESENT((args.SubRectCnt = 2, args.pDstSubRects = regions,
+                   args.MultipassOffset = 1), NULL, &destination);
+    /* Part of the source stretched over the whole primary. */
+    FRAME_PRESENT(args.SrcRect = ((RECT){0, 0, 32, 32}), NULL, &destination);
+    /* A fill has no source. */
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = NULL;
+    FRAME_PRESENT((args.Flags.Blt = 0, args.Flags.ColorFill = 1), NULL, &destination);
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = &source;
+    /* Sources that VidMm backs, or that may become so, are not cached. */
+    source.is_standard = TRUE;
+    FRAME_PRESENT((void)0, NULL, &destination);
+    source.is_standard = FALSE;
+    source.section_backed = TRUE;
+    FRAME_PRESENT((void)0, NULL, &destination);
+    source.section_backed = FALSE;
+    source.owns_backing_pages = TRUE;
+    FRAME_PRESENT((void)0, NULL, &destination);
+    source.owns_backing_pages = FALSE;
+    /* A source of another size. */
+    source.desc.height = 32;
+    FRAME_PRESENT((args.SrcRect = (RECT){0, 0, 64, 32}, args.DstRect = args.SrcRect),
+                  NULL, &destination);
+    source.desc.height = 64;
+    /* A Present to anything but a primary tells the copy nothing. */
+    destination.is_primary = FALSE;
+    FRAME_PRESENT((void)0, NULL, NULL);
+#undef FRAME_PRESENT
+    puts("KMD Present: records a cached source only for a whole copy onto a primary");
 }
 
 static void check_partial_present(osvgpu_wddm_context *context)
@@ -2225,6 +2307,7 @@ void mainCRTStartup(void)
     }
     check_partial_present(&context);
     check_bgrx_present(&context);
+    check_present_frames(&context);
     check_system_display_offset();
     const ULONG resize_widths[] = {192, 184, 192};
     const ULONG fixed_widths[] = {800, 800};

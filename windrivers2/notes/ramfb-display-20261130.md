@@ -140,7 +140,8 @@ With a framebuffer:
   second and copies when a present or flip happened since the last copy, otherwise
   at every eighth look. **DWM does not flip on this adapter** (no MMIO flip was
   counted); it presents by blt into one primary, so submissions with the
-  `Present` flag are what trigger copies.
+  `Present` flag are what trigger copies. (Card #120 changed what triggers a
+  copy and where it reads from: see "Cheaper copies" at the end.)
 - It asks ramfb for **1280x800** (`osvgpu_wddm_ramfb.inc`): it allocates a
   contiguous buffer and writes its description to the fw_cfg file `etc/ramfb`,
   only where fw_cfg answers `QEMU`, offers DMA and has that file. If any step
@@ -182,8 +183,8 @@ VidMm's) are **uncached** for the processor: about 101 ns a load whatever its
 width. A diagnostic build read a whole frame in 26.0 ms with `MOVNTDQA` and in
 26.0 ms with `memcpy`; 4-byte loads took 8.3 ms for 64 rows; writing a frame took
 0.19 ms. A first version that loaded one pixel at a time, scaling 1024x768 to
-800x600, took 215 to 260 ms a copy. Making it cheaper (wider loads, a GPU copy
-into cached memory) is a follow-up card.
+800x600, took 215 to 260 ms a copy. Making it cheaper was a follow-up card
+(#120, "Cheaper copies" at the end).
 
 ### Limits
 
@@ -269,3 +270,86 @@ guest restarted by itself after the dump, which ends the domain. Started without
 reset, the one dump had no stack address in the driver. Disabling the device
 called the release DDI (status 0, restore 1), and a window opened afterwards
 showed on VNC at 800x600.
+
+## Cheaper copies (card #120, 2026-11-30)
+
+While the desktop animates, VNC now gets every picture Windows presents, for
+under 2 % of one vCPU instead of 43 %. Trial 2026.11.29.5171 on `c01`.
+
+### Where the same pixels are cached
+
+DWM presents by blitting one of its *optional* primaries onto the primary that is
+scanned. This UMD makes an optional primary a linear surface over its own
+`VirtualAlloc` pages (the tiled layout needs no `pPrimaryDesc`): locked user
+pages, **cached** for the processor, and mapped snooped for the GPU. The UMD also
+waits for the surface's rendering before it asks for the Present. So when a
+Present copies all of such a surface, 1:1, over all of a primary, the primary
+equals that surface once the packet has run, and the copy thread can read the
+surface.
+
+- `DxgkDdiPresent` records, in the packet's DMA private data, the primary it draws
+  on and, only in that case, the source (`osvgpu_wddm_present_frame`). Partial,
+  stretched, multipass and fill Presents, and sources VidMm backs, record no
+  source.
+- The record travels with the packet and is published when the GPU has **finished**
+  it. That is now the trigger; before, it was the submission.
+- A source is read only by the first copy after its Present finished, with no flip
+  since, and only while that primary is the one scanned. Later its owner draws
+  into it again. Every other case reads the primary, as before.
+- Destroying an allocation removes it from the last record and from queued
+  packets, then waits for a running copy.
+- With nothing new, the primary is still read, for drawing that does not come
+  through Present: at the eighth look, and, while such reads find the picture
+  unchanged, at every thirtieth (before, always the eighth). With Windows'
+  15.6 ms clock a 33.3 ms wait lasts about 47 ms, so a still screen is read
+  about every 1.4 s (the run below averaged one direct read in 1.3 s). Drawing
+  that starts on a still screen without a Present can take that long to show;
+  before, about 0.4 s.
+- The wait between looks is 30 ms after a cached copy (two ticks of the 15.6 ms
+  clock) and 33.3 ms, as before, otherwise.
+
+No GPU work, allocation or mapping was added. The stop, restore and bugcheck
+paths are unchanged.
+
+### Cost
+
+One counted item is one pass of the copy thread that writes the whole 1280x800
+framebuffer, timed around that write (`PostDisplayFramesTrace`,
+`PostDisplayCopyTotalUsTrace`, as in "Cost" above). Both builds ran on `c01`, one
+boot each, on a child reset to `b0003`.
+
+| | | Copies a second | One copy | Share of one vCPU (of 4) |
+| --- | --- | --- | --- | --- |
+| Idle | before (5170) | 2.8 | 30.2 ms | 8.38 % |
+| | after (5171) | 0.9 | 33.1 ms mean: from the primary 38.3 ms, from cache 0.51 ms | 2.93 % |
+| A window animating | before (5170) | 13.6 of 28.2 Presents | 31.9 ms | 43.30 % |
+| | after (5171) | 28.2 of 28.3 Presents | 0.625 ms, all 600 from cache | 1.76 % |
+| The same after a DWM restart | after (5171) | 28.1 | 0.661 ms, all 600 from cache | 1.85 % |
+
+The direct reads that remain averaged more than before (38 ms against 30 ms when
+idle). An idle one now also compares each row with what is shown; how much of the
+difference that is was not measured.
+
+### Whether the picture is right
+
+- VNC and Windows' own screen capture were compared pixel by pixel: identical with
+  a window open, after the animation, and after a DWM restart. After a switch to
+  1024x768 and back, 34 pixels differed, all in the taskbar clock: VNC showed the
+  next minute.
+- Counters in the driver (`PostDisplayCheckTrace`,
+  `PostDisplayCheckMismatchTrace`): each time an idle read of the primary
+  followed a cached copy, it compared the whole frame with what was shown. 35
+  such checks, 0 differed.
+
+### Limits
+
+- The saving depends on DWM presenting whole frames from its own surfaces, which
+  it did for every counted animating copy here. Anything else costs what it did:
+  about 30 to 40 ms a copy.
+- Tearing was not measured. A cached copy takes under a millisecond instead of
+  about 30, but reads a surface its owner will draw into again; this relies on DWM
+  using several buffers in turn.
+- A desktop mode other than 1280x800 was switched to and looked at, not timed.
+- Not tried: pointer and keyboard through VNC, sleep or hibernation, an in-place
+  driver update, a bugcheck with this build, an application presenting
+  full-screen, a long run.

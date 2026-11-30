@@ -246,6 +246,9 @@ typedef struct osvgpu_wddm_resolve_dma {
 } osvgpu_wddm_resolve_dma;
 #endif
 
+#include "osvgpu_wddm_primary.inc"
+#include "osvgpu_wddm_post.inc"
+
 typedef struct osvgpu_wddm_compute_channel {
     ULONG vas_handle;
     ULONG tsg_handle;
@@ -268,6 +271,7 @@ typedef struct osvgpu_wddm_compute_channel {
 } osvgpu_wddm_compute_channel;
 
 typedef struct osvgpu_wddm_submit_packet {
+    osvgpu_wddm_post_frame frame; /* what the framebuffer copy learns from it */
     osvgpu_wddm_compute_channel *compute_channel;
     ULONGLONG deadline;
     ULONG fence_id;
@@ -319,9 +323,6 @@ typedef struct {
     ULONG publication_fence;
     ULONG queue_depth;
 } osvgpu_wddm_stop_preempt_receipt;
-
-#include "osvgpu_wddm_primary.inc"
-#include "osvgpu_wddm_post.inc"
 
 typedef struct osvgpu_wddm_adapter {
     osvgpu_preempt_capture preempt_capture;
@@ -705,6 +706,8 @@ typedef struct osvgpu_wddm_dma_private {
     ULONG has_textures;
     union {
         struct osvgpu_texture_pools textures;
+        /* A Present stream (reserved == 1). */
+        osvgpu_wddm_post_frame present;
         /* One rectangle, or two for a request above OSVGPU_TWOD_BYTE_RECT_MAX. */
         ULONG buffer_copy_dma[OSVGPU_TWOD_BYTE_COPY_DWORDS];
         struct osvgpu_wddm_compute_launch compute;
@@ -3919,24 +3922,57 @@ static ULONGLONG osvgpu_wddm_edid_pixel_rate(
 #include "osvgpu_wddm_ramfb.inc"
 
 /* The boot framebuffer (osvgpu_wddm_post.inc). The thread looks about 30
- * times a second. It copies when a present was submitted or a flip made since
- * its last copy, and otherwise at every eighth look, which covers drawing that
- * reaches the primary some other way, and a present the GPU had not finished
- * when its copy was made. DWM on this adapter presents by blt into one
- * primary, not by flipping. */
+ * times a second. It copies when the GPU has finished a Present to a primary
+ * or a flip was made since its last copy. DWM on this adapter presents by blt
+ * into one primary, not by flipping. With nothing new it reads the primary at
+ * every eighth look, for drawing that reaches it some other way, and, once
+ * such a read finds the picture unchanged, at every thirtieth. */
 #define OSVGPU_WDDM_POST_PERIOD_100NS 333333ll
+/* While the copy is cheap. With Windows' 15.6 ms clock this wait ends after
+ * two ticks, the longer one after three. */
+#define OSVGPU_WDDM_POST_CACHED_PERIOD_100NS 300000ll
 #define OSVGPU_WDDM_POST_IDLE_TICKS 8u
+#define OSVGPU_WDDM_POST_STATIC_TICKS 30u
 
-/* Copy the scanned primary into the framebuffer once. PASSIVE_LEVEL. */
-static VOID osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
+/* A linear 32-bit surface the framebuffer copy can read. */
+static BOOLEAN osvgpu_wddm_post_readable(const osvgpu_wddm_allocation *picture)
+{
+    return picture != NULL &&
+        picture->magic == OSVGPU_WDDM_ALLOCATION_MAGIC &&
+        picture->backing_system_address != NULL &&
+        picture->desc.width != 0 &&
+        picture->desc.width <= OSVGPU_WDDM_POST_MAX_DIMENSION &&
+        picture->desc.height != 0 &&
+        picture->desc.height <= OSVGPU_WDDM_POST_MAX_DIMENSION &&
+        picture->desc.pitch >= picture->desc.width * 4u &&
+        (picture->desc.pitch & 3u) == 0 &&
+        (ULONGLONG)picture->desc.pitch * picture->desc.height <=
+            picture->desc.allocation_bytes;
+}
+
+/* Bring the framebuffer up to date once. PASSIVE_LEVEL. FALSE when it is
+ * known that the picture did not change; only a look with nothing new on the
+ * screen can know that. */
+static BOOLEAN osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_wddm_post_display *post = &adapter->post;
     const osvgpu_wddm_allocation *primary;
+    osvgpu_wddm_post_frame latest;
+    BOOLEAN altered = TRUE;
+    KIRQL old_irql;
 
     if (post->view == NULL || post->bugcheck_owner)
-        return;
+        return altered;
     ExAcquireFastMutex(&post->mutex);
     primary = osvgpu_wddm_primary_allocation(&adapter->primary_binding);
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    latest = post->latest;
+    const LONG presents = post->presents;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+    const LONG flips = (LONG)((ULONG)adapter->flip_arm_count +
+                              (ULONG)adapter->flip_latch_count);
+    const BOOLEAN presented = presents != post->copied_presents;
+    const BOOLEAN flipped = flips != post->copied_flips;
     if (!adapter->display_mode_active || !adapter->display_source_visible) {
         /* A powered-off or hidden source is a dark monitor. Until our first
          * picture, whatever the buffer holds stays. */
@@ -3944,34 +3980,71 @@ static VOID osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
             osvgpu_wddm_post_black(post);
             post->drawn = FALSE;
         }
-    } else if (primary != NULL &&
-        primary->magic == OSVGPU_WDDM_ALLOCATION_MAGIC &&
-        primary->backing_system_address != NULL &&
-        primary->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
-        primary->desc.width != 0 &&
-        primary->desc.width <= OSVGPU_WDDM_POST_MAX_DIMENSION &&
-        primary->desc.height != 0 &&
-        primary->desc.height <= OSVGPU_WDDM_POST_MAX_DIMENSION &&
-        primary->desc.pitch >= primary->desc.width * 4u &&
-        (primary->desc.pitch & 3u) == 0 &&
-        (ULONGLONG)primary->desc.pitch * primary->desc.height <=
-            primary->desc.allocation_bytes) {
+        post->copied_cached = FALSE;
+    } else if (osvgpu_wddm_post_readable(primary) &&
+        primary->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM) {
+        /* A Present's source is used only right after that Present: later its
+         * owner draws into it again. After a flip the primary may have been
+         * drawn into some other way. */
+        const osvgpu_wddm_allocation *picture = primary;
+        const osvgpu_wddm_allocation *cached = latest.source;
+        if (presented && !flipped && latest.destination == primary &&
+            osvgpu_wddm_post_readable(cached) && cached->desc.flags == 0 &&
+            (cached->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+             cached->desc.format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM) &&
+            cached->desc.width == primary->desc.width &&
+            cached->desc.height == primary->desc.height)
+            picture = cached;
+        const BOOLEAN compare = !presented && !flipped && post->surface != NULL;
         LARGE_INTEGER frequency, begin, end;
         begin = KeQueryPerformanceCounter(&frequency);
-        osvgpu_wddm_post_blit(post, primary->backing_system_address,
-            primary->desc.width, primary->desc.height, primary->desc.pitch);
+        const BOOLEAN differs = osvgpu_wddm_post_blit(post,
+            picture->backing_system_address, picture->desc.width,
+            picture->desc.height, picture->desc.pitch, compare);
         end = KeQueryPerformanceCounter(NULL);
         post->last_us = (ULONG)((end.QuadPart - begin.QuadPart) * 1000000 /
                                 frequency.QuadPart);
         if (post->last_us > post->max_us)
             post->max_us = post->last_us;
         post->total_us += post->last_us;
-        post->source_width = primary->desc.width;
-        post->source_height = primary->desc.height;
+        post->source_width = picture->desc.width;
+        post->source_height = picture->desc.height;
         ++post->frames;
         post->drawn = TRUE;
+        if (compare) {
+            altered = differs;
+            if (post->copied_cached && latest.destination == primary) {
+                ++post->checks;
+                if (differs)
+                    ++post->check_mismatches;
+            }
+        }
+        post->copied_cached = picture != primary;
+        if (post->copied_cached) {
+            ++post->cached_frames;
+            post->cached_total_us += post->last_us;
+        }
     }
+    post->copied_presents = presents;
+    post->copied_flips = flips;
     ExReleaseFastMutex(&post->mutex);
+    return altered;
+}
+
+/* No later copy or retirement may use an allocation that is going away. A copy
+ * already running is waited for with osvgpu_wddm_post_barrier. */
+static VOID osvgpu_wddm_post_drop(osvgpu_wddm_adapter *adapter,
+    const VOID *allocation)
+{
+    KIRQL old_irql;
+    ULONG i;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    osvgpu_wddm_post_forget(&adapter->post.latest, allocation);
+    for (i = 0; i < adapter->graphics_queue_count; ++i)
+        osvgpu_wddm_post_forget(&adapter->graphics_queue[
+            (adapter->graphics_queue_head + i) %
+                OSVGPU_WDDM_SUBMIT_QUEUE_SIZE].frame, allocation);
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
 }
 
 static VOID osvgpu_wddm_post_record(const osvgpu_wddm_post_display *post)
@@ -3982,13 +4055,21 @@ static VOID osvgpu_wddm_post_record(const osvgpu_wddm_post_display *post)
     osvgpu_wddm_record_qword(L"PostDisplayCopyLastUsTrace", post->last_us);
     osvgpu_wddm_record_qword(L"PostDisplayCopyMaxUsTrace", post->max_us);
     osvgpu_wddm_record_qword(L"PostDisplayCopyTotalUsTrace", post->total_us);
+    osvgpu_wddm_record_qword(L"PostDisplayCachedFramesTrace",
+                             post->cached_frames);
+    osvgpu_wddm_record_qword(L"PostDisplayCachedTotalUsTrace",
+                             post->cached_total_us);
+    osvgpu_wddm_record_qword(L"PostDisplayCheckTrace", post->checks);
+    osvgpu_wddm_record_qword(L"PostDisplayCheckMismatchTrace",
+                             post->check_mismatches);
 }
 
 static VOID osvgpu_wddm_post_thread(PVOID context)
 {
     osvgpu_wddm_adapter *adapter = context;
     LARGE_INTEGER period;
-    ULONG recorded = 0, idle = 0;
+    ULONG recorded = 0, idle = 0, unrecorded_looks = 0;
+    ULONG quiet = OSVGPU_WDDM_POST_IDLE_TICKS;
     LONG seen = 0;
 
     period.QuadPart = -OSVGPU_WDDM_POST_PERIOD_100NS;
@@ -3997,14 +4078,24 @@ static VOID osvgpu_wddm_post_thread(PVOID context)
         /* An armed flip shows its address at the next vblank: count both. */
         const LONG changes = (LONG)((ULONG)adapter->post.presents +
             (ULONG)adapter->flip_arm_count + (ULONG)adapter->flip_latch_count);
-        if (changes == seen && ++idle < OSVGPU_WDDM_POST_IDLE_TICKS)
+        const BOOLEAN changed = changes != seen;
+        ++unrecorded_looks;
+        if (!changed && ++idle < quiet)
             continue;
         seen = changes;
         idle = 0;
-        osvgpu_wddm_post_refresh(adapter);
+        const BOOLEAN altered = osvgpu_wddm_post_refresh(adapter);
+        quiet = changed || altered ?
+            OSVGPU_WDDM_POST_IDLE_TICKS : OSVGPU_WDDM_POST_STATIC_TICKS;
+        period.QuadPart = adapter->post.copied_cached ?
+            -OSVGPU_WDDM_POST_CACHED_PERIOD_100NS :
+            -OSVGPU_WDDM_POST_PERIOD_100NS;
+        /* Every 150 copies, or about every ten seconds. */
         if (adapter->post.frames != recorded &&
-            (recorded == 0 || adapter->post.frames - recorded >= 150u)) {
+            (recorded == 0 || adapter->post.frames - recorded >= 150u ||
+             unrecorded_looks >= 300u)) {
             recorded = adapter->post.frames;
+            unrecorded_looks = 0;
             osvgpu_wddm_post_record(&adapter->post);
         }
     }
@@ -4203,6 +4294,7 @@ static VOID osvgpu_wddm_post_start(osvgpu_wddm_adapter *adapter)
                                  (ULONG)STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
+    osvgpu_wddm_post_reset_frames(post);
     KeInitializeEvent(&post->stop, NotificationEvent, FALSE);
     InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE,
                                NULL, NULL);
@@ -9051,6 +9143,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
         osvgpu_wddm_primary_retire(&adapter->primary_binding, allocation);
         KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
         /* A framebuffer copy may still be reading it. */
+        osvgpu_wddm_post_drop(adapter, allocation);
         osvgpu_wddm_post_barrier(&adapter->post);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
         /* VidMm synchronizes accepted allocation references before Destroy.
@@ -11520,6 +11613,41 @@ static NTSTATUS osvgpu_wddm_present_mmio_flip(const DXGKARG_PRESENT *args)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN osvgpu_wddm_present_covers(const RECT *rect,
+    const osvgpu_wddm_allocation *surface)
+{
+    return rect->left == 0 && rect->top == 0 &&
+        (ULONG)rect->right == surface->desc.width &&
+        (ULONG)rect->bottom == surface->desc.height;
+}
+
+/* For the framebuffer copy: which primary this packet draws on, and whether a
+ * cached surface will hold the primary's whole picture once it has run. That
+ * is a blit, in one pass, of all of a surface over all of a primary of the
+ * same size, from the caller's own locked pages, which the processor caches. A
+ * surface VidMm backs, as it does a primary, is not cached. */
+static osvgpu_wddm_post_frame osvgpu_wddm_present_frame(
+    const DXGKARG_PRESENT *args, osvgpu_wddm_allocation *source,
+    osvgpu_wddm_allocation *destination)
+{
+    osvgpu_wddm_post_frame frame = {0};
+    if (!destination->is_primary)
+        return frame;
+    frame.destination = destination;
+    if (!args->Flags.ColorFill && source != destination &&
+        args->MultipassOffset == 0 && args->SubRectCnt <= 1 &&
+        !source->is_standard && !source->section_backed &&
+        !source->owns_backing_pages &&
+        source->desc.width == destination->desc.width &&
+        source->desc.height == destination->desc.height &&
+        osvgpu_wddm_present_covers(&args->SrcRect, source) &&
+        osvgpu_wddm_present_covers(&args->DstRect, destination) &&
+        (args->SubRectCnt == 0 ||
+         osvgpu_wddm_present_covers(&args->pDstSubRects[0], destination)))
+        frame.source = source;
+    return frame;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_present(
     HANDLE context_handle, INOUT_PDXGKARG_PRESENT args)
 {
@@ -11737,6 +11865,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     private_data->dma_bytes = (ULONG)(used * sizeof(ULONG));
     private_data->has_textures = 0;
     private_data->reserved = 1; /* trusted KMD-generated GPU Present stream */
+    private_data->present = osvgpu_wddm_present_frame(args, source, destination);
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + private_data->dma_bytes;
     args->pPatchLocationListOut = patches + patch_count;
     args->MultipassOffset = index;
@@ -12434,6 +12563,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     packet->dma_bytes = dma_private->dma_bytes;
     packet->has_textures = dma_private->has_textures;
     packet->diagnostic_kind = dma_private->reserved == 1 ? 2u : 1u;
+    packet->frame = dma_private->reserved == 1 ?
+        dma_private->present : (osvgpu_wddm_post_frame){0};
     if (compute)
         packet->diagnostic_kind = OSVGPU_WDDM_COMPUTE_KIND;
     if (d16)
@@ -12468,8 +12599,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         adapter->graphics_last_submitted_fence = packet->fence_id;
         InterlockedExchange64(&adapter->graphics_last_accepted_packet,
                               osvgpu_wddm_packet_breadcrumb(packet));
-        if (args->Flags.Present) /* tells the framebuffer copy */
-            InterlockedIncrement(&adapter->post.presents);
     }
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     if (!NT_SUCCESS(status))
@@ -12630,6 +12759,7 @@ static VOID osvgpu_wddm_reconcile_graphics_completion(osvgpu_wddm_adapter *adapt
     if (head->diagnostic_kind == OSVGPU_WDDM_D16_KIND)
         osvgpu_wddm_release_d16_head(adapter, FALSE);
     InterlockedIncrement(&adapter->graphics_completion_success_count);
+    osvgpu_wddm_post_retired(&adapter->post, &head->frame); /* tells the copy */
     adapter->graphics_queue_head = (adapter->graphics_queue_head + 1u) %
         OSVGPU_WDDM_SUBMIT_QUEUE_SIZE;
     --adapter->graphics_queue_count;
