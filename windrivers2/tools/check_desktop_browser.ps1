@@ -10,7 +10,7 @@
 param(
     [Parameter(Mandatory)][string]$Page,
     [Parameter(Mandatory)][string]$OutDir,
-    [string]$Display = '\\.\DISPLAY2',
+    [string]$Display = '',    # a screen's device name; empty: the primary screen
     [int]$Seconds = 25,
     [string]$ExtraArguments = ''
 )
@@ -62,6 +62,7 @@ public static class BrowserCheck {
 }
 '@
 [void][BrowserCheck]::SetProcessDPIAware()
+if (-not $Display) { $Display = [Windows.Forms.Screen]::PrimaryScreen.DeviceName }
 $screen = [Windows.Forms.Screen]::AllScreens | Where-Object DeviceName -eq $Display
 if (-not $screen) { throw "no display $Display" }
 $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
