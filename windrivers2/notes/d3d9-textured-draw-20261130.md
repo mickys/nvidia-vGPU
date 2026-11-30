@@ -49,8 +49,9 @@ None of them is about textures:
 
 The device table on `main` before this change set neither of those two slots, so
 `DrawPrimitiveUP` would call address 0 there too; `main` itself was not run.
-`pfnSetIndicesUm` and the older `pfnDrawIndexedPrimitive` are **still null**.
-`DrawIndexedPrimitiveUP` was not tried and may crash the same way.
+`pfnSetIndicesUm` and the older `pfnDrawIndexedPrimitive` are still null.
+`DrawIndexedPrimitiveUP` was not tried then. Card #101 ran it later: it draws
+correctly without either slot (`d3d9-app-calls-20261130.md`).
 
 ## Check
 
