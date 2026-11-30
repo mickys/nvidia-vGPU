@@ -115,3 +115,50 @@ Edge was not run: its GPU path needs the 4x sample counts that this build does
 not report (`edge-skia-msaa-20261130.md`, cards #75 and #140), and no
 diagnostic build with them was made. Mip chains, arrays, `Map` of dynamic
 textures and other one-byte uses were not run.
+
+## Creation data with one row and `SysMemPitch` 0 (card #173, 2026-11-30)
+
+Guest test `tests/test_d3d11_one_row_pitch.cpp` (`make d3d11-one-row-pitch-test`): each case on its own device,
+feature level 10_0, once with ordinary pitches (control) and once with pitch 0 wherever a subresource has one row, on
+the vGPU and on WARP in one session. `c01`, base `b0004`; trial 2026.11.30.6117 is the driver as on `main`
+(`d1bb7331`), trial 2026.11.30.6118 adds the change below.
+
+| Case | WARP: control / pitch 0 | vGPU 6117 | vGPU 6118 |
+| --- | --- | --- | --- |
+| 2D: 64x1 RGBA8, BGRA8, R8, A8; immutable and staging RGBA8; 8x4 with 4 mips, default and staging | created / `E_INVALIDARG` | the same | the same |
+| 1D 16 texels `R32G32B32A32_FLOAT` | created / **created** | created / **`E_OUTOFMEMORY`** | created / created |
+
+- **2D, only for the cases in the table** (not arrays, not BC): the Direct3D 11 runtime itself refuses pitch 0 on
+  their creation data, on WARP as on the vGPU, so for these D3D11 cases what the driver accepts should make no
+  visible difference. All their controls read back equal on both. **Not run on a guest:** arrays, BC formats, the
+  Direct3D 10 runtime, and short pitches other than 0.
+- **1D: the runtime passes the 0 on, and the driver refused it.** This is the one failure seen on the guest, in
+  `CalcPrivateResourceSize`'s `R32G32B32A32_FLOAT` branch, the only one a 1D texture can take here. Trial 6118
+  changed this branch only.
+- **The same rule on every other creation path** (changed after the guest runs; **not run on a guest**): BC
+  (`osvgpu_validate_bc_resource`), linear mip chains and arrays (tiled arrays are checked there too), block-linear
+  mip chains, and single-level surfaces. A subresource now needs its pitch to hold a row only when it has more than
+  one row, or row of blocks (#165's rule). Missing data, short pitches with more rows and the overflow checks are
+  refused as before. The creation uploads multiply the pitch by the row index, so one row never reads it. The shared
+  `osvgpu_bc_upload_pitch_valid` is unchanged, and so are updates.
+- **This includes an upload route into block-linear BC storage in default builds.** A default-usage `BC3_UNORM` mip
+  chain with **no bind flags** needs no switch: the miniport reports `TILED_BC3`, and the driver gives it tiled BC3
+  storage. It was refused with pitch 0 on its one-row levels before and is created now. Offline only.
+- **The 1D texture's contents were not read back on the guest.** The driver creates no 1D staging texture, with or
+  without data (`0x8007000e`, also on 6117), and a pixel shader that samples a `Texture1D` is still refused
+  (card #216). So on the vGPU this shows creation and an intact device only; WARP reads its 256 bytes back equal.
+- Offline, in `test_umd_draw`. `test_one_row_creation_routes` creates 16 textures against a mock allocation: A8, R8
+  and RGBA8 single-level (default, immutable, staging; two two-row ones), RGBA8 mip chains (block-linear and staging),
+  linear and tiled RGBA8 arrays, two `BC1_UNORM_SRGB` textures (linear storage, with the storage feature bit), a 32x8
+  `BC3_UNORM` with four mips and no bind flags (tiled BC3 storage; its 23 blocks are compared at their tiled offsets)
+  and the 1D `R32G32B32A32_FLOAT`. For every subresource it asks the size answer with pitch 0 and with one byte less
+  than a row (accepted with one row, refused with more) and with no data (refused); then it creates the texture with
+  pitch 0 on the one-row subresources and compares every uploaded row with its source. `test_one_row_creation_data`
+  covers two-row `R32G32B32A32_FLOAT`. Restoring any one of the five checks to its old form fails the first. So does
+  making the block-linear BC creation upload ignore the pitch, at its block comparison. The older
+  `test_mip_resource_creation` expected a short pitch on a 1x1 level to be refused; it now expects that of a two-row
+  level. Not covered: **shader-resource** `BC3_UNORM`, which is refused without its sample switch (the first #173
+  review's BC3 probe, whose control was refused too, used a shader-resource bind), and tiled **`BC1`** storage, which
+  still needs its switches.
+- Both boots: adapter code 0, no minidump, bugcheck, application error or display/TDR event; the host's
+  `journalctl -k` over each session has no `NVRM: Xid` line.

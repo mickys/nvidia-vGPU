@@ -2629,9 +2629,10 @@ static BOOL osvgpu_validate_bc_resource(const osvgpu_umd_device *device,
             return FALSE;
         if (args->pInitialDataUP) {
             const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
-            if (!initial->pSysMem ||
+            /* One row of blocks never uses its pitch (cards #165, #173). */
+            if (!initial->pSysMem || (osvgpu_bc3_blocks(level->height) > 1 &&
                 !osvgpu_bc_upload_pitch_valid(level->width, level->height,
-                    initial->SysMemPitch, osvgpu_bc_block_bytes(args->Format)))
+                    initial->SysMemPitch, osvgpu_bc_block_bytes(args->Format))))
                 return FALSE;
         }
     }
@@ -2833,8 +2834,10 @@ static SIZE_T osvgpu_resource_admission(
             osvgpu_rgba32_float_pitch_layout(mip->TexelWidth, mip->TexelHeight, &pitch, &bytes))
             return OSVGPU_REFUSED_SIZE;
         const UINT row_bytes = mip->TexelWidth * OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
-        if (initial->SysMemPitch < row_bytes ||
-            (UINT64)(mip->TexelHeight - 1) * initial->SysMemPitch + row_bytes > SIZE_MAX)
+        /* One row never uses its pitch, and a 1D texture's data usually
+         * comes with 0, which the runtime passes on (cards #165, #173). */
+        if (mip->TexelHeight > 1 && (initial->SysMemPitch < row_bytes ||
+            (UINT64)(mip->TexelHeight - 1) * initial->SysMemPitch + row_bytes > SIZE_MAX))
             return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
     }
@@ -2930,8 +2933,9 @@ static SIZE_T osvgpu_resource_admission(
             for (UINT sub = 0; sub < args->ArraySize * layout.count; ++sub) {
                 const struct osvgpu_mip_level *level = &layout.levels[sub % layout.count];
                 const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[sub];
-                if (!initial->pSysMem || initial->SysMemPitch < level->width * texel_bytes ||
-                    (UINT64)(level->height - 1) * initial->SysMemPitch + level->width * texel_bytes > SIZE_MAX)
+                if (!initial->pSysMem || (level->height > 1 &&
+                    (initial->SysMemPitch < level->width * texel_bytes ||
+                    (UINT64)(level->height - 1) * initial->SysMemPitch + level->width * texel_bytes > SIZE_MAX)))
                     return OSVGPU_REFUSED_SIZE;
             }
         }
@@ -2955,7 +2959,8 @@ static SIZE_T osvgpu_resource_admission(
                 args->pMipInfoList[i].TexelHeight != layout.levels[i].height ||
                 args->pMipInfoList[i].TexelDepth != 1 ||
                 (args->pInitialDataUP && (!args->pInitialDataUP[i].pSysMem ||
-                 args->pInitialDataUP[i].SysMemPitch < layout.levels[i].width * texel_bytes)))
+                 (layout.levels[i].height > 1 &&
+                  args->pInitialDataUP[i].SysMemPitch < layout.levels[i].width * texel_bytes))))
                 return OSVGPU_REFUSED_SIZE;
         }
         return sizeof(osvgpu_umd_resource);
@@ -3034,7 +3039,8 @@ static SIZE_T osvgpu_resource_admission(
     }
     if (args->pInitialDataUP != NULL &&
         (args->pInitialDataUP[0].pSysMem == NULL ||
-         args->pInitialDataUP[0].SysMemPitch < args->pMipInfoList[0].TexelWidth * texel_bytes))
+         (args->pMipInfoList[0].TexelHeight > 1 &&
+          args->pInitialDataUP[0].SysMemPitch < args->pMipInfoList[0].TexelWidth * texel_bytes)))
         return OSVGPU_REFUSED_SIZE;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_ddi("ResourceCalc accepted\r\n",

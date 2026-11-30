@@ -109,7 +109,8 @@ static void test_mip_resource_creation(void)
     mip_test_read_write = FALSE;
     VirtualFree(resource.pixels,0,MEM_RELEASE);
     mip[1].TexelWidth=3;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);mip[1].TexelWidth=2;
-    initial[2].SysMemPitch=3;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);initial[2].SysMemPitch=32;
+    /* Level 0 has two rows, so its pitch must hold one (card #173). */
+    initial[0].SysMemPitch=15;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);initial[0].SysMemPitch=32;
     args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
 }
 
@@ -155,6 +156,220 @@ static void test_one_row_mip_updates(void)
     assert(mip_test_locks==ARRAYSIZE(rows) && mip_test_unlocks==ARRAYSIZE(rows) &&
         !memcmp(pages,expected,sizeof(pages)));
 }
+/* Creation data with one row (card #173): the runtime hands a 1D texture's
+ * SysMemPitch of 0 to the driver, and the pitch of a single row is never used.
+ * With two rows it is used, and a pitch below a row is still refused. */
+static void test_one_row_creation_data(void)
+{
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    static float texels[16*2*4];
+    D3D10DDI_MIPINFO mip={.TexelWidth=16,.TexelHeight=1,.TexelDepth=1};
+    D3D10_DDIARG_SUBRESOURCE_UP initial={texels,0,0};
+    D3D10DDIARG_CREATERESOURCE args={
+        .pMipInfoList=&mip,.pInitialDataUP=&initial,
+        .ResourceDimension=D3D10DDIRESOURCE_TEXTURE1D,.Usage=D3D10_DDI_USAGE_DEFAULT,
+        .BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,.Format=DXGI_FORMAT_R32G32B32A32_FLOAT,
+        .SampleDesc={1,0},.MipLevels=1,.ArraySize=1};
+    const UINT one_row[]={0,4,256};
+    for(unsigned dimension=0;dimension<2;++dimension){
+        args.ResourceDimension=dimension?D3D10DDIRESOURCE_TEXTURE2D:D3D10DDIRESOURCE_TEXTURE1D;
+        for(unsigned c=0;c<ARRAYSIZE(one_row);++c){
+            initial.SysMemPitch=one_row[c];
+            assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+        }
+    }
+    initial.pSysMem=NULL;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    initial.pSysMem=texels;
+    mip.TexelHeight=2;
+    initial.SysMemPitch=0;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    initial.SysMemPitch=255;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    initial.SysMemPitch=256;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+    puts("one-row creation data: the pitch is ignored, two rows still need it PASS");
+}
+
+/* Every creation route that takes initial data (card #173): a subresource with
+ * one row, or one row of blocks, is created whatever its pitch says and gets its
+ * bytes; one with more rows still needs a pitch that holds a row; missing data
+ * is still refused. */
+static const void *one_row_uploaded;
+static HRESULT APIENTRY one_row_allocate(HANDLE h, D3DDDICB_ALLOCATE *a)
+{
+    (void)h;
+    assert(a->NumAllocations==1 && a->pAllocationInfo2);
+    one_row_uploaded=a->pAllocationInfo2->pSystemMem;
+    a->pAllocationInfo2->hAllocation=993;
+    return S_OK;
+}
+
+enum one_row_route { ONE_ROW_SINGLE, ONE_ROW_LINEAR, ONE_ROW_TILED, ONE_ROW_BC,
+    ONE_ROW_TILED_BC };
+
+static void test_one_row_creation_routes(void)
+{
+    static const struct {
+        const char *name;
+        DXGI_FORMAT format;
+        UINT width, height, mips, slices;
+        D3D10_DDI_RESOURCE_USAGE usage;
+        UINT features;
+        enum one_row_route route;
+        UINT bind;
+    } cases[] = {
+        {"A8 64x1", DXGI_FORMAT_A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"R8 64x1", DXGI_FORMAT_R8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"A8 64x1 staging", DXGI_FORMAT_A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_STAGING, 0, ONE_ROW_SINGLE, 0},
+        {"RGBA8 64x1", DXGI_FORMAT_R8G8B8A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"RGBA8 64x1 immutable", DXGI_FORMAT_R8G8B8A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_IMMUTABLE, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"RGBA8 64x1 staging", DXGI_FORMAT_R8G8B8A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_STAGING, 0, ONE_ROW_SINGLE, 0},
+        /* Two rows on the single-level route: its pitch is still checked and used. */
+        {"A8 8x2", DXGI_FORMAT_A8_UNORM, 8,2,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"RGBA8 8x2 staging", DXGI_FORMAT_R8G8B8A8_UNORM, 8,2,1,1, D3D10_DDI_USAGE_STAGING, 0, ONE_ROW_SINGLE, 0},
+        {"RGBA8 8x4, 4 mips", DXGI_FORMAT_R8G8B8A8_UNORM, 8,4,4,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_TILED, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"RGBA8 8x4, 4 mips, staging", DXGI_FORMAT_R8G8B8A8_UNORM, 8,4,4,1, D3D10_DDI_USAGE_STAGING, 0, ONE_ROW_LINEAR, 0},
+        {"RGBA8 16x1, 2 layers", DXGI_FORMAT_R8G8B8A8_UNORM, 16,1,1,2, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_LINEAR, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"RGBA8 8x2, 3 mips, 2 layers, tiled", DXGI_FORMAT_R8G8B8A8_UNORM, 8,2,3,2, D3D10_DDI_USAGE_DEFAULT,
+            OSVGPU_UMD_FEATURE_TILED_ARRAY, ONE_ROW_TILED, D3D10_DDI_BIND_SHADER_RESOURCE},
+        /* No bind flags: default builds give a BC3 mip chain block-linear
+         * storage, with no sample switch (the miniport reports TILED_BC3). */
+        {"BC3 32x8, 4 mips, no bind, tiled", DXGI_FORMAT_BC3_UNORM, 32,8,4,1, D3D10_DDI_USAGE_DEFAULT,
+            OSVGPU_UMD_FEATURE_TILED_BC3|OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE, ONE_ROW_TILED_BC, 0},
+        {"BC1 sRGB 64x4", DXGI_FORMAT_BC1_UNORM_SRGB, 64,4,1,1, D3D10_DDI_USAGE_DEFAULT,
+            OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE, ONE_ROW_BC, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"BC1 sRGB 32x8, 4 mips", DXGI_FORMAT_BC1_UNORM_SRGB, 32,8,4,1, D3D10_DDI_USAGE_DEFAULT,
+            OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE, ONE_ROW_BC, D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"RGBA32F 1D 16", DXGI_FORMAT_R32G32B32A32_FLOAT, 16,1,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
+    };
+    static BYTE source[16][2048];
+    unsigned checked=0;
+    for(unsigned c=0;c<ARRAYSIZE(cases);++c){
+        osvgpu_umd_adapter adapter={0};
+        adapter.adapter_info.features=cases[c].features;
+        osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+        D3DDDI_DEVICECALLBACKS cb={0};cb.pfnAllocateCb=one_row_allocate;
+        d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;d.adapter=&adapter;
+        const BOOL tiled_bc=cases[c].route==ONE_ROW_TILED_BC;
+        const BOOL bc=cases[c].route==ONE_ROW_BC||tiled_bc;
+        const UINT unit=bc?(cases[c].format==DXGI_FORMAT_BC3_UNORM?16u:8u):cases[c].format==DXGI_FORMAT_R32G32B32A32_FLOAT?16u:
+            cases[c].format==DXGI_FORMAT_A8_UNORM||cases[c].format==DXGI_FORMAT_R8_UNORM?1u:4u;
+        const UINT subresources=cases[c].mips*cases[c].slices;
+        D3D10DDI_MIPINFO mips[4]={{0}};
+        D3D10_DDIARG_SUBRESOURCE_UP initial[8]={{0}};
+        UINT rows[8],row_bytes[8],pitch[8];
+        assert(cases[c].mips<=4 && subresources<=8);
+        for(UINT mip=0;mip<cases[c].mips;++mip){
+            const UINT w=cases[c].width>>mip?cases[c].width>>mip:1;
+            const UINT h=cases[c].height>>mip?cases[c].height>>mip:1;
+            mips[mip].TexelWidth=w;mips[mip].TexelHeight=h;mips[mip].TexelDepth=1;
+        }
+        for(UINT sub=0;sub<subresources;++sub){
+            const D3D10DDI_MIPINFO *m=&mips[sub%cases[c].mips];
+            row_bytes[sub]=(bc?(m->TexelWidth+3u)/4u:m->TexelWidth)*unit;
+            rows[sub]=bc?(m->TexelHeight+3u)/4u:m->TexelHeight;
+            /* One row: pitch 0. More rows: a pitch wider than the row. */
+            pitch[sub]=rows[sub]==1?0:row_bytes[sub]+16u;
+            assert((rows[sub]-1u)*pitch[sub]+row_bytes[sub]<=sizeof(source[0]));
+            for(UINT i=0;i<sizeof(source[0]);++i)source[sub][i]=(BYTE)(1u+c*17u+sub*43u+i*7u+i/251u);
+            initial[sub].pSysMem=source[sub];initial[sub].SysMemPitch=pitch[sub];
+        }
+        D3D10DDIARG_CREATERESOURCE args={0};
+        args.pMipInfoList=mips;args.pInitialDataUP=initial;
+        args.ResourceDimension=cases[c].format==DXGI_FORMAT_R32G32B32A32_FLOAT?
+            D3D10DDIRESOURCE_TEXTURE1D:D3D10DDIRESOURCE_TEXTURE2D;
+        args.Usage=cases[c].usage;args.Format=cases[c].format;
+        args.BindFlags=cases[c].bind;
+        args.MapFlags=cases[c].usage==D3D10_DDI_USAGE_STAGING?D3D10_DDI_CPU_ACCESS_READ:0;
+        args.MipLevels=cases[c].mips;args.ArraySize=cases[c].slices;args.SampleDesc.Count=1;
+        if(osvgpu_calc_private_resource_size(dh,&args)!=sizeof(osvgpu_umd_resource)){
+            fprintf(stderr,"one-row creation refused: %s\n",cases[c].name);
+            assert(0);
+        }
+        for(UINT sub=0;sub<subresources;++sub){
+            const UINT short_pitches[]={0,row_bytes[sub]-1u};
+            for(unsigned k=0;k<2;++k){
+                initial[sub].SysMemPitch=short_pitches[k];
+                const SIZE_T size=osvgpu_calc_private_resource_size(dh,&args);
+                if(size!=(rows[sub]==1?sizeof(osvgpu_umd_resource):(SIZE_T)-1)){
+                    fprintf(stderr,"one-row creation: %s, subresource %u (%u rows), pitch %u: %s\n",
+                        cases[c].name,sub,rows[sub],short_pitches[k],rows[sub]==1?"refused":"accepted");
+                    assert(0);
+                }
+                ++checked;
+            }
+            initial[sub].SysMemPitch=pitch[sub];
+            initial[sub].pSysMem=NULL;
+            assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+            initial[sub].pSysMem=source[sub];
+        }
+        osvgpu_umd_resource r={0};D3D10DDI_HRESOURCE rh={&r};D3D10DDI_HRTRESOURCE rt={0};
+        one_row_uploaded=NULL;
+        osvgpu_create_resource(dh,&args,rh,rt);
+        assert(r.allocated && r.allocation==993 && r.pixels && one_row_uploaded==r.pixels);
+        const BYTE *pixels=r.pixels;
+        struct osvgpu_mip_layout layout;
+        const BOOL tiled=(r.desc.flags&OSVGPU_UMD_RESOURCE_TILED_MIPS)!=0;
+        if(cases[c].route==ONE_ROW_TILED){
+            assert(tiled && !r.linear_mip_count);
+        }else if(cases[c].route==ONE_ROW_LINEAR){
+            assert(!tiled && r.linear_mip_count==cases[c].mips);
+            assert(osvgpu_linear_mip_layout(cases[c].width,cases[c].height,cases[c].mips,
+                cases[c].slices,&layout));
+        }else if(tiled_bc){
+            assert((r.desc.flags&OSVGPU_UMD_RESOURCE_TILED_BC3) &&
+                !(r.desc.flags&OSVGPU_UMD_RESOURCE_LINEAR_BC3) && !r.linear_mip_count);
+            assert(!osvgpu_bc3_layout_make_storage(cases[c].width,cases[c].height,
+                cases[c].mips,OSVGPU_UMD_RESOURCE_TILED_BC3,&layout));
+        }else if(bc){
+            assert(r.desc.flags&OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
+            assert(!osvgpu_bc_layout_make_storage(cases[c].format,cases[c].width,cases[c].height,
+                cases[c].mips,OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB,&layout));
+        }else assert(!tiled && !r.linear_mip_count);
+        for(UINT sub=0;sub<subresources;++sub){
+            const D3D10DDI_MIPINFO *m=&mips[sub%cases[c].mips];
+            struct osvgpu_array_span span;
+            if(cases[c].route==ONE_ROW_TILED){
+                const UINT layers=cases[c].slices;
+                if(layers>1)assert(!osvgpu_array_layout_from_resource(&r.desc,&layout));
+                else assert(!osvgpu_mip_layout_from_resource(r.desc.format,r.desc.width,
+                    r.desc.height,r.desc.pitch,r.desc.allocation_bytes,r.desc.flags,&layout));
+                assert(!osvgpu_array_span_make(&layout,layers,r.desc.allocation_bytes,sub,&span));
+            }
+            for(UINT y=0;y<rows[sub];++y){
+                const BYTE *from=source[sub]+(SIZE_T)y*pitch[sub];
+                if(tiled_bc){
+                    for(UINT x=0;x<row_bytes[sub]/unit;++x){
+                        uint32_t offset;
+                        assert(!osvgpu_bc_tiled_block_offset(&layout,unit,sub,x,y,&offset));
+                        assert(!memcmp(pixels+offset,from+x*unit,unit));
+                    }
+                }else if(cases[c].route==ONE_ROW_TILED){
+                    for(UINT x=0;x<m->TexelWidth;++x){
+                        UINT offset;
+                        assert(!osvgpu_array_texel_offset(&layout,&span,x,y,&offset));
+                        assert(!memcmp(pixels+offset,from+x*4u,4));
+                    }
+                }else{
+                    SIZE_T to=(SIZE_T)y*r.desc.pitch;
+                    if(cases[c].route==ONE_ROW_LINEAR){
+                        const struct osvgpu_mip_level *level=&layout.levels[sub%cases[c].mips];
+                        to=(sub/cases[c].mips)*(SIZE_T)layout.bytes+level->offset+
+                            (SIZE_T)y*level->row_bytes;
+                    }else if(bc){
+                        const struct osvgpu_mip_level *level=&layout.levels[sub];
+                        to=level->offset+(SIZE_T)y*level->row_bytes;
+                    }
+                    assert(!memcmp(pixels+to,from,row_bytes[sub]));
+                }
+            }
+        }
+        VirtualFree(r.pixels,0,MEM_RELEASE);
+    }
+    printf("one-row creation routes: %u cases, %u short-pitch answers, uploaded bytes equal PASS\n",
+        (unsigned)ARRAYSIZE(cases),checked);
+}
+
 /* And one row of blocks on the levels of a block-linear BC3 chain. */
 static void test_one_row_bc_mip_updates(void)
 {
