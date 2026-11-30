@@ -197,6 +197,27 @@ formats, 0 for the others), as did the test's earlier cases. The same program
 passed on adapter 0. The limits are those of the earlier formats: one stage
 operation, point filtering, one size, no mip chain.
 
+## Render-target textures (card #116, one piece)
+
+`CreateTexture` with `D3DUSAGE_RENDERTARGET`, one level, A8R8G8B8 and X8R8G8B8,
+in the default pool, behind the same switch. Before, creation returned
+`D3DERR_NOTAVAILABLE`: the driver accepted a render target only without the
+`Texture` flag. It now gets a render target's linear allocation, which the draw
+of cards #20 and #102 samples as any other video texture. No other code changed.
+The surface cannot be locked.
+
+Run natively on slot c04, on the kernel of signed trial 2026.11.29.5516 (switch
+on). With that trial's own driver (`main` at `22436f39`), both formats failed at
+creation. With the fixed user-mode driver swapped into its driver store,
+`test_d3d9_textured_draw` passed. Its new cases draw into the texture and sample
+it, twice in a row with different contents; draw another texture into it behind a
+depth test and sample that; and, for A8R8G8B8, fill it by `StretchRect` from a
+render target and sample it. Every pixel matched, and adapter 0 passed the same
+cases. `test_d3d9_surface_ops` passed too.
+
+Not covered: sizes other than 64x64, mip chains, other formats, multisampling,
+`D3DUSAGE_AUTOGENMIPMAP`, presenting after drawing into a texture, and speed.
+
 ## Linear StretchRect (card #113, first piece)
 
 `StretchRect` between video surfaces with `D3DTEXF_LINEAR`, A8R8G8B8 and

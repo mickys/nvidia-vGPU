@@ -1042,6 +1042,19 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     D3DDDIARG_LOCK denied = {.hResource = video.hResource};
     const unsigned locks = video_locks;
     CHECK(funcs->pfnLock(args->hDevice, &denied) == D3DERR_NOTAVAILABLE && video_locks == locks);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    /* A render target that is also a texture is a render target's surface. */
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.RenderTarget = 1, .Texture = 1};
+    CHECK(create_resource(funcs, args->hDevice, &video) == S_OK);
+    const D3DDDIARG_SETRENDERTARGET into_texture = {.hRenderTarget = video.hResource};
+    CHECK(funcs->pfnSetRenderTarget(args->hDevice, &into_texture) == S_OK);
+    D3DDDIARG_LOCK unlockable = {.hResource = video.hResource};
+    CHECK(funcs->pfnLock(args->hDevice, &unlockable) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
+    CHECK(create_resource(funcs, args->hDevice, &video) == S_OK);
     /* Only a dynamic texture takes a discard. */
     denied.Flags.Discard = 1;
     CHECK(funcs->pfnLock(args->hDevice, &denied) == E_INVALIDARG && video_locks == locks);

@@ -2,7 +2,7 @@
 // D3D9 fixed-function draws of pre-transformed vertices with one texture: the
 // stage 0 operations, point and linear filters, the wrap, mirror and clamp
 // address modes, X8R8G8B8 alpha, blending, depth, a second upload, a managed
-// texture and a dynamic one. Each case reads the whole 64x64 target back and compares every pixel
+// texture, a dynamic one and textures that are drawn into. Each case reads the whole 64x64 target back and compares every pixel
 // with a value computed here.
 //
 // Usage: test_d3d9_textured_draw [--warp-reference]
@@ -450,6 +450,94 @@ static void compressed_formats()
     }
 }
 
+// Textures that are drawn into and then sampled: cleared and drawn on, sampled,
+// drawn on again and sampled again, with a depth buffer, filled by StretchRect,
+// and read back from their own level.
+static void render_to_texture(IDirect3DBaseTexture9 *pattern_texture, D3DFORMAT format,
+                              const char *format_name)
+{
+    // The X byte of an X8R8G8B8 texel samples as one.
+    const DWORD opaque = format == D3DFMT_X8R8G8B8 ? 0xff000000u : 0u;
+    IDirect3DTexture9 *texture = nullptr;
+    IDirect3DSurface9 *level = nullptr, *depth = nullptr;
+    char name[96];
+    if (!CALL(device->CreateTexture(extent, extent, 1, D3DUSAGE_RENDERTARGET, format,
+            D3DPOOL_DEFAULT, &texture, nullptr)) ||
+        !CALL(texture->GetSurfaceLevel(0, &level)))
+        return;
+    texture_only();
+    // Two rounds: the second sample must see what was drawn after the first.
+    for (UINT round = 0; round < 2; ++round) {
+        const DWORD cleared = round ? 0x40208060u : 0x80c02040u;
+        const DWORD drawn = round ? 0xc0f0e010u : 0xff1060f0u;
+        CALL(device->SetRenderTarget(0, level));
+        CALL(device->Clear(0, nullptr, D3DCLEAR_TARGET, cleared, 1.0f, 0));
+        CALL(device->SetTexture(0, nullptr));
+        default_stage();
+        CALL(device->BeginScene());
+        {
+            const float l = 8 - 0.5f, t = 4 - 0.5f, r = 40 - 0.5f, b = 28 - 0.5f;
+            const vertex box[4] = {
+                {l, t, 0.5f, 1, drawn, 0, 0}, {r, t, 0.5f, 1, drawn, 0, 0},
+                {l, b, 0.5f, 1, drawn, 0, 0}, {r, b, 0.5f, 1, drawn, 0, 0},
+            };
+            CALL(device->SetFVF(textured_fvf));
+            CALL(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, box, sizeof(vertex)));
+        }
+        CALL(device->EndScene());
+        CALL(device->SetRenderTarget(0, target));
+        texture_only();
+        begin(texture);
+        quad(0, 0, 1, 1, 0xffffffffu);
+        snprintf(name, sizeof(name), "%s render texture, round %u", format_name, round);
+        finish(name, [=](UINT x, UINT y) {
+            return (x >= 8 && x < 40 && y >= 4 && y < 28 ? drawn : cleared) | opaque;
+        });
+        CALL(device->SetTexture(0, nullptr));
+    }
+
+    // Another texture drawn into it, with a depth buffer: the nearer quad stays.
+    if (CALL(device->CreateDepthStencilSurface(extent, extent, D3DFMT_D24S8,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &depth, nullptr))) {
+        CALL(device->SetRenderTarget(0, level));
+        CALL(device->SetDepthStencilSurface(depth));
+        CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE));
+        CALL(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, background,
+                           1.0f, 0));
+        CALL(device->SetTexture(0, pattern_texture));
+        CALL(device->BeginScene());
+        quad(0, 0, 1, 1, 0xffffffffu, 0.25f);
+        CALL(device->SetTexture(0, nullptr));
+        default_stage();
+        quad(0, 0, 1, 1, 0xff000000u, 0.75f);
+        CALL(device->EndScene());
+        CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
+        CALL(device->SetDepthStencilSurface(nullptr));
+        CALL(device->SetRenderTarget(0, target));
+        texture_only();
+        begin(texture);
+        quad(0, 0, 1, 1, 0xffffffffu);
+        snprintf(name, sizeof(name), "%s render texture with depth", format_name);
+        // The pattern texture holds what its second upload wrote.
+        finish(name, [=](UINT x, UINT y) { return texel(x, y, 97) | opaque; });
+        CALL(device->SetTexture(0, nullptr));
+        depth->Release();
+    }
+
+    // Filled by StretchRect from the other render target, as a post effect does.
+    CALL(device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff224466u, 1.0f, 0));
+    if (format == D3DFMT_A8R8G8B8 &&
+        CALL(device->StretchRect(target, nullptr, level, nullptr, D3DTEXF_NONE))) {
+        begin(texture);
+        quad(0, 0, 1, 1, 0xffffffffu);
+        snprintf(name, sizeof(name), "%s render texture filled by StretchRect", format_name);
+        finish(name, [](UINT, UINT) { return 0xff224466u; });
+        CALL(device->SetTexture(0, nullptr));
+    }
+    level->Release();
+    texture->Release();
+}
+
 static void run()
 {
     IDirect3DTexture9 *system = nullptr;
@@ -624,6 +712,9 @@ static void run()
 
     packed_formats();
     compressed_formats();
+
+    render_to_texture(argb, D3DFMT_A8R8G8B8, "A8R8G8B8");
+    render_to_texture(argb, D3DFMT_X8R8G8B8, "X8R8G8B8");
 
     // Without a texture the default stage still draws the diffuse colour.
     default_stage();

@@ -645,6 +645,12 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
      * contents Present may discard, which keeping them satisfies. */
     video_pool = video_pool || args->Pool == D3DDDIPOOL_LOCALVIDMEM;
     flags.DiscardRenderTarget = 0;
+    /* A render target that is also a texture (D3DUSAGE_RENDERTARGET): the same
+     * linear allocation, which a draw can sample. Nobody locks it. */
+    if (flags.RenderTarget && flags.Texture) {
+        flags.Texture = 0;
+        flags.NotLockable = 1;
+    }
 #endif
     BOOL plain = FALSE, depth = FALSE;
 #if OSVGPU_INTERNAL_D3D9_HAL
