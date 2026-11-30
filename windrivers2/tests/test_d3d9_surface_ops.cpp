@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // D3D9 surface operations that need no draws, on video-memory offscreen plain
-// surfaces and 2D textures with and without mips: UpdateSurface, UpdateTexture, StretchRect,
+// surfaces and 2D textures with and without mips: UpdateSurface, UpdateTexture, StretchRect
+// (copies and point stretches),
 // ColorFill, LockRect for reading and writing, and GetRenderTargetData. Every
 // step compares every pixel.
 //
@@ -303,6 +304,91 @@ static void run_mips(IDirect3DDevice9 *device, D3DFORMAT format, const char *nam
     system->Release();
 }
 
+// StretchRect with a point filter into part of a render target: each pixel takes
+// the source texel under its centre, and the pixels around keep their colour.
+// None of the three ratios puts a centre on a texel edge.
+static void stretch(IDirect3DDevice9 *device, const char *what, IDirect3DSurface9 *from,
+                    const RECT &source, IDirect3DSurface9 *target, const RECT &area,
+                    IDirect3DSurface9 *readback, DWORD mask)
+{
+    const DWORD background = 0xff336699u;
+    const RECT all = {0, 0, extent, extent};
+    image expected(extent * extent);
+    paint(expected, all, background);
+    const image texels = pattern();
+    const UINT from_width = source.right - source.left, from_height = source.bottom - source.top;
+    const UINT width = area.right - area.left, height = area.bottom - area.top;
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x)
+            expected[(area.top + y) * extent + area.left + x] =
+                texels[(source.top + (2 * y + 1) * from_height / (2 * height)) * extent +
+                       source.left + (2 * x + 1) * from_width / (2 * width)];
+    char label[64];
+    snprintf(label, sizeof(label), "StretchRect(%s, point)", what);
+    if (call("ColorFill(render target)", device->ColorFill(target, nullptr, background)) &&
+        call(label, device->StretchRect(from, &source, target, &area, D3DTEXF_POINT)) &&
+        call("GetRenderTargetData", device->GetRenderTargetData(target, readback)))
+        compare(label, readback, expected, mask);
+}
+
+static void run_stretch(IDirect3DDevice9 *device, D3DFORMAT format, const char *name)
+{
+    const DWORD mask = format == D3DFMT_X8R8G8B8 ? 0x00ffffffu : 0xffffffffu;
+    printf("=== stretch %s\n", name);
+    D3DCAPS9 caps = {};
+    if (call("GetDeviceCaps", device->GetDeviceCaps(&caps)))
+        printf("StretchRectFilterCaps=0x%08lx\n", caps.StretchRectFilterCaps);
+    IDirect3DSurface9 *source = nullptr, *readback = nullptr, *plain = nullptr,
+                      *other = nullptr, *target = nullptr, *level = nullptr;
+    IDirect3DTexture9 *system = nullptr, *video = nullptr;
+    if (!call("CreateOffscreenPlainSurface(system, source)",
+            device->CreateOffscreenPlainSurface(extent, extent, format, D3DPOOL_SYSTEMMEM,
+                &source, nullptr)) ||
+        !call("CreateOffscreenPlainSurface(system, readback)",
+            device->CreateOffscreenPlainSurface(extent, extent, format, D3DPOOL_SYSTEMMEM,
+                &readback, nullptr)) ||
+        !call("CreateOffscreenPlainSurface(default)",
+            device->CreateOffscreenPlainSurface(extent, extent, format, D3DPOOL_DEFAULT,
+                &plain, nullptr)) ||
+        !call("CreateRenderTarget(source)", device->CreateRenderTarget(extent, extent, format,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &other, nullptr)) ||
+        !call("CreateRenderTarget", device->CreateRenderTarget(extent, extent, format,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr)) ||
+        !call("CreateTexture(system)", device->CreateTexture(extent, extent, 1, 0, format,
+            D3DPOOL_SYSTEMMEM, &system, nullptr)) ||
+        !call("CreateTexture(default)", device->CreateTexture(extent, extent, 1, 0, format,
+            D3DPOOL_DEFAULT, &video, nullptr)))
+        return;
+    const image texels = pattern();
+    D3DLOCKED_RECT lock = {};
+    if (!call("LockRect(source)", source->LockRect(&lock, nullptr, 0))) return;
+    write_rows(lock, texels, extent);
+    call("UnlockRect(source)", source->UnlockRect());
+    if (!call("LockRect(system texture)", system->LockRect(0, &lock, nullptr, 0))) return;
+    write_rows(lock, texels, extent);
+    call("UnlockRect(system texture)", system->UnlockRect(0));
+    if (!call("UpdateSurface", device->UpdateSurface(source, nullptr, plain, nullptr)) ||
+        !call("StretchRect(video -> render target)",
+            device->StretchRect(plain, nullptr, other, nullptr, D3DTEXF_NONE)) ||
+        !call("UpdateTexture", device->UpdateTexture(system, video)) ||
+        !call("GetSurfaceLevel", video->GetSurfaceLevel(0, &level)))
+        return;
+    const RECT small = {4, 8, 20, 24}, large = {8, 8, 56, 56};
+    stretch(device, "offscreen plain, 16 to 48", plain, small, target, large, readback, mask);
+    const RECT wide = {0, 0, 48, 48}, narrow = {2, 3, 18, 19};
+    stretch(device, "render target, 48 to 16", other, wide, target, narrow, readback, mask);
+    const RECT middle = {10, 12, 50, 52}, whole = {0, 0, extent, extent};
+    stretch(device, "texture, 40 to 64", level, middle, target, whole, readback, mask);
+    level->Release();
+    video->Release();
+    system->Release();
+    target->Release();
+    other->Release();
+    plain->Release();
+    readback->Release();
+    source->Release();
+}
+
 int main(int argc, char **argv)
 {
     const bool reference = argc == 2 && !strcmp(argv[1], "--warp-reference");
@@ -343,6 +429,8 @@ int main(int argc, char **argv)
     run_texture(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     run_mips(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
     run_mips(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
+    run_stretch(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
+    run_stretch(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     d3d->Release();

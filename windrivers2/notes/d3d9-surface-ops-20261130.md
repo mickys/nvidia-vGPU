@@ -79,9 +79,29 @@ passed on our adapter, and the same program passed on adapter 0. The dirty
 rectangle's edges are whole numbers at all four levels, so the native run does
 not test the rounding; the offline test does, against the rule above only.
 
+## Point stretches (card #92, one piece)
+
+`StretchRect` between video surfaces of different sizes: from a render target,
+an offscreen plain surface or a texture level into part of a render target, with
+`D3DTEXF_POINT`. The caps add `StretchRectFilterCaps` for point minification and
+magnification only; there is no linear filter. It runs on the CPU through
+`LockCb`, one texel at a time, so it waits for submitted work and is slow for
+large surfaces. Each destination pixel takes the texel under its centre. A
+stretch between two system-memory surfaces keeps its older rule (the texel under
+the pixel's top-left corner); this change does not touch it.
+
+Run once natively: signed trial 2026.11.29.5507 (main `5d55e03d` and this change,
+switch on), slot c04. `test_d3d9_surface_ops` stretches 16x16 to 48x48 from an
+offscreen plain surface, 48x48 to 16x16 from a render target and 40x40 to 64x64
+from a texture level, in both formats, and compares all 4096 pixels each time,
+the untouched border included. All passed on our adapter, and the same program
+passed on adapter 0 of the same guest. None of the three ratios puts a pixel
+centre on a texel edge, so how a tie rounds (2:1 reduction, for one) is not
+checked. Stretches into offscreen plain surfaces were not tried.
+
 ## Not done
 
 Cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
-render targets with other formats or with mips, scaled or format-converting
+render targets with other formats or with mips, linear or format-converting
 `StretchRect` on video surfaces, discard and no-overwrite locks, automatic mips
 and resolve. Nothing samples a texture.

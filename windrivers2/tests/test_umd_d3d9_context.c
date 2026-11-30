@@ -644,10 +644,26 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
             CHECK(result[y][x] == (copied ? source[y - 5][x - 10] : source[y][x]));
         }
 
-    /* A scaled copy of a video surface and other filter flags stay refused. */
-    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
-        .SrcRect = {0, 0, 4, 2}, .DstRect = {0, 0, 8, 4}};
+    /* A stretch with a linear filter stays refused. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 6, 3}, .DstRect = {20, 6, 22, 7}, .Flags = {.Linear = 1}};
     CHECK(funcs->pfnBlt(args->hDevice, &blt) == D3DERR_NOTAVAILABLE && video_locks == 4);
+    /* A point stretch takes the texel under each destination pixel's centre:
+     * of 6x3 into 2x1, texels (1, 1) and (4, 1). One allocation, one lock. */
+    blt.Flags = (D3DDDI_BLTFLAGS){.Point = 1};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 5 && video_unlocks == 5 &&
+        video_write_locks == 4);
+    const UINT *stretched = (const UINT *)((const BYTE *)target_backing + 6 * 512);
+    CHECK(stretched[20] == source[1][1] && stretched[21] == source[1][4] &&
+        stretched[19] == source[6][19] && stretched[22] == source[6][22]);
+    /* Into system memory, 2x2 into 4x4 repeats each texel twice. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
+        .SrcRect = {30, 1, 32, 3}, .DstRect = {40, 2, 44, 6}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 6 &&
+        video_write_locks == 4);
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 4; ++x)
+            CHECK(result[2 + y][40 + x] == source[1 + y / 2][30 + x / 2]);
     D3DDDIARG_COLORFILL fill = {.hResource = video.hResource, .DstRect = {1, 2, 5, 6},
         .Color = 0x7bde2468u};
     const unsigned before = renders;

@@ -53,6 +53,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .Caps = 0x00000040, /* DDCAPS_BLT: notes/d3d9-windowed-present.md */
         .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
         .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
+        .StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT,
         .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_MIPMAP,
         .MaxTextureWidth = 8192, .MaxTextureHeight = 8192, .MaxTextureAspectRatio = 8192,
         .ZCmpCaps = 0xff, /* all eight comparisons */

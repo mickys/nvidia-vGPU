@@ -665,12 +665,6 @@ static BOOL region_fits(UINT start, UINT extent, UINT limit)
     return extent && start <= limit && extent <= limit - start;
 }
 
-static BYTE *pixel_at(const osvgpu_d3d9_resource *resource, UINT x, UINT y, UINT z)
-{
-    return resource->pixels + z * resource->slice_pitch + y * resource->pitch +
-        x * resource->bytes_per_element;
-}
-
 static BOOL box_fits(const osvgpu_d3d9_resource *resource, const D3DDDIBOX *box)
 {
     return region_fits(box->Left, box->Right - box->Left, resource->width) &&
@@ -920,12 +914,12 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
     D3DDDI_BLTFLAGS flags = args->Flags;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* StretchRect names its filter. A copy of equal sizes reads whole texels,
-     * so either filter gives the source's own values. */
+     * so either filter gives the source's own values. A stretch samples the
+     * nearest texel; there is no linear filter. */
     if (args->SrcRect.right - args->SrcRect.left == args->DstRect.right - args->DstRect.left &&
-        args->SrcRect.bottom - args->SrcRect.top == args->DstRect.bottom - args->DstRect.top) {
-        flags.Point = 0;
+        args->SrcRect.bottom - args->SrcRect.top == args->DstRect.bottom - args->DstRect.top)
         flags.Linear = 0;
-    }
+    flags.Point = 0;
 #endif
     OSVGPU_D3D9_TRACE("D3D9Blt flags srcw dstw dsth", args->Flags.Value,
         (UINT)(args->SrcRect.right - args->SrcRect.left),
@@ -953,8 +947,14 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         src->buffer || target->buffer || src->volume || target->volume ||
         src->format != target->format || !box_fits(src, &box) || !box_fits(target, &dst))
         return E_INVALIDARG;
-    if (!src->pixels || !target->pixels)
+    const BOOL video = !src->pixels || !target->pixels;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (video && (!copy_destination(target) || !copy_source(src, target)))
         return D3DERR_NOTAVAILABLE;
+#else
+    if (video)
+        return D3DERR_NOTAVAILABLE;
+#endif
 
     /* A snapshot also handles an overlapping blit within one surface. */
     const SIZE_T row_bytes = (SIZE_T)src_width * src->bytes_per_element;
@@ -963,19 +963,31 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
     BYTE *snapshot = HeapAlloc(GetProcessHeap(), 0, row_bytes * src_height);
     if (!snapshot)
         return E_OUTOFMEMORY;
+    BYTE *src_base, *dst_base;
+    HRESULT status = map_pair(device, src, target, &src_base, &dst_base);
+    if (FAILED(status)) {
+        HeapFree(GetProcessHeap(), 0, snapshot);
+        return status;
+    }
     for (UINT y = 0; y < src_height; ++y)
-        memcpy(snapshot + y * row_bytes, pixel_at(src, box.Left, box.Top + y, 0), row_bytes);
+        memcpy(snapshot + y * row_bytes, byte_at(src_base, src, box.Left, box.Top + y, 0),
+               row_bytes);
+    /* StretchRect on video surfaces takes the texel under each destination
+     * pixel's centre. A stretch between system surfaces keeps its rule, the
+     * texel under the pixel's top-left corner. */
+    const UINT centre = video ? 1 : 0;
     for (UINT y = 0; y < dst_height; ++y) {
-        const UINT sy = (UINT)((UINT64)y * src_height / dst_height);
+        const UINT sy = (UINT)((2 * (UINT64)y + centre) * src_height / (2 * (UINT64)dst_height));
         for (UINT x = 0; x < dst_width; ++x) {
-            const UINT sx = (UINT)((UINT64)x * src_width / dst_width);
-            memcpy(pixel_at(target, dst.Left + x, dst.Top + y, 0),
+            const UINT sx = (UINT)((2 * (UINT64)x + centre) * src_width /
+                                   (2 * (UINT64)dst_width));
+            memcpy(byte_at(dst_base, target, dst.Left + x, dst.Top + y, 0),
                    snapshot + sy * row_bytes + sx * src->bytes_per_element,
                    src->bytes_per_element);
         }
     }
     HeapFree(GetProcessHeap(), 0, snapshot);
-    return S_OK;
+    return unmap_pair(device, src, target);
 }
 
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
