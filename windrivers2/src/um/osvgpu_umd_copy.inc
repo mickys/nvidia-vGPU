@@ -195,9 +195,13 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
     src_lock.hAllocation = src->allocation;
     src_lock.Flags.LockEntire = TRUE; src_lock.Flags.ReadOnly = !same;
-    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &src_lock);
-    if (FAILED(status)) return status;
-    locked[locks++] = src_lock.hAllocation;
+    if (osvgpu_cpu_owned(src)) {
+        src_lock.pData = src->pixels;
+    } else {
+        status = device->callbacks->pfnLockCb(device->runtime_device.handle, &src_lock);
+        if (FAILED(status)) return status;
+        locked[locks++] = src_lock.hAllocation;
+    }
     if (!src_lock.pData) { status = E_FAIL; goto release; }
     if (same) {
         /* Distinct subresources of this validated layout occupy disjoint storage. */
@@ -205,9 +209,13 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     } else {
         dst_lock.hAllocation = dst->allocation;
         dst_lock.Flags.LockEntire = TRUE; dst_lock.Flags.WriteOnly = TRUE;
-        status = device->callbacks->pfnLockCb(device->runtime_device.handle, &dst_lock);
-        if (FAILED(status)) goto release;
-        locked[locks++] = dst_lock.hAllocation;
+        if (osvgpu_cpu_owned(dst)) {
+            dst_lock.pData = dst->pixels;
+        } else {
+            status = device->callbacks->pfnLockCb(device->runtime_device.handle, &dst_lock);
+            if (FAILED(status)) goto release;
+            locked[locks++] = dst_lock.hAllocation;
+        }
         if (!dst_lock.pData) { status = E_FAIL; goto release; }
     }
 #if OSVGPU_DDI_TRACE
@@ -247,7 +255,8 @@ release:
     /* Release every successful lock, including successful locks with NULL
      * mappings and failures of the second lock. Keep the first failure. */
     unlock.NumAllocations = locks; unlock.phAllocations = locked;
-    released = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    released = locks ?
+        device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock) : S_OK;
     if (stencil_stage)
         dst->stencil_snapshot_valid = SUCCEEDED(status) && SUCCEEDED(released);
     return FAILED(status) ? status : released;

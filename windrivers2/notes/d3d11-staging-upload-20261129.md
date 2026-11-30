@@ -132,9 +132,55 @@ buffers.
 
 Only (3) helps an atlas that is updated while earlier frames still sample it.
 
+## No lock for allocations the GPU never used (card #73, first step, 2026-11-30)
+
+Item 1 above is implemented, and the never-used half of "Allocations the GPU has
+finished with" for renamed buffers follows from it. `osvgpu_cpu_owned` is true
+for an allocation with the driver's own pages that the GPU was never given
+(`gpu_referenced` clear) and that nothing outside the device can reach: not
+shared, opened, presentable or a flip primary. For such an allocation the driver
+uses its own pointer instead of `LockCb` in:
+
+- a write-only `Map` of a staging texture (not one with a mip chain in a linear
+  layout); with `DO_NOT_WAIT` it is not busy;
+- either side of a CPU copy (`CopyResource`, `CopySubresourceRegion`);
+- `UpdateSubresource`, tiled and linear.
+
+Read maps, `GenerateMips` and `ResourceIsStagingBusy` are unchanged.
+`OSVGPU_DIRECT_UPLOAD=0` in the process environment brings the locks back. The
+staging replay checks the lock path with the switch off and has a case for the
+default path.
+
+Native, signed trial 2026.11.29.5141 (`e6a2f421` plus this change), slot c01, one
+boot, `test_d3d11_upload_cost --rounds 5`, first by default and then with the
+switch set to 0. Medians in ms; no wrong bytes in either run.
+
+| Probe | Default | `OSVGPU_DIRECT_UPLOAD=0` |
+|---|---|---|
+| map-write-staging-idle | 0.016, no wait | 96.7, waited |
+| map-write-staging-donotwait | 0.008, not busy | still drawing 5 of 5 |
+| copy-upload-idle | 0.010, no wait | 81.5, waited |
+| update-texture-idle | 0.011, no wait | 80.9, waited |
+| map-write-staging-in-flight | 0.009, no wait | waited |
+| copy-upload-sampled | 95.4, waited | 96.2, waited |
+| update-texture-sampled | 81.7, waited | 81.0, waited |
+| map-read-gpu-written, map-read-donotwait (controls) | waited | waited |
+
+One pass of shell use (Start, Search, Explorer, Settings, Task Manager, Paint,
+Calculator, Photos, Terminal, Edge, window moves, task view) on the same boot
+kept one `dwm.exe` process and logged no application error or hang. It is not a
+visual check. The shell records of this note were not repeated, so what the
+change saves in shell use was not measured; before it, the write-only waits
+there were 0.5 to 0.7 s a boot.
+
+**Still waiting (item 3):** an upload into a texture the GPU has used, such as a
+glyph atlas that earlier frames still sample. It needs a queued GPU copy or a
+renamed backing. A texture the GPU has finished with also still locks, because
+`gpu_referenced` is never cleared for textures.
+
 ## State
 
-Measured, not fixed: no wait has been removed. This card (#9) covers the
-measurement and its tools. Removing the upload waits, with the measurement after,
+Card #9 measured and removed no wait; card #73's first step is the section above.
+This card (#9) covers the measurement and its tools. Removing the upload waits, with the measurement after,
 is card #73; DWM's copies between its flip buffers are card #72. The shell
 figures come from `002816a5` plus these records, before later changes to main.

@@ -21,7 +21,7 @@ struct staging_mip_allocation {
     unsigned locks, unlocks, fail_on_lock;
 };
 
-static struct staging_mip_allocation staging_mip_allocations[40];
+static struct staging_mip_allocation staging_mip_allocations[48];
 static unsigned staging_mip_count, staging_mip_frees, staging_mip_renders;
 static unsigned staging_mip_nonblocking_exclusive_locks, staging_mip_unlock_calls;
 static BOOL staging_mip_reject_render;
@@ -1365,10 +1365,82 @@ static void test_staging_arrays(D3D10DDI_HDEVICE device,
     puts("G02 staging arrays: two slices, odd mips, map lifetime, copy bounds and layout PASS");
 }
 
+/* The default path (card #73): the CPU reaches an allocation the GPU was never
+ * given through the driver's own pointer, with no LockCb. One the GPU has been
+ * given is locked as before. */
+static void test_direct_upload(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+{
+    const D3D10DDI_MIPINFO mip = {.TexelWidth = 65, .TexelHeight = 7, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_STAGING,
+        .MapFlags = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .MipLevels = 1, .ArraySize = 1,
+        .SampleDesc = {1, 0},
+    };
+    D3D10DDI_HRESOURCE staging = {&msaa_destination}, texture = {&msaa_source};
+    const unsigned errors = core->errors, frees = staging_mip_frees;
+    funcs->pfnCreateResource(device, &args, staging, (D3D10DDI_HRTRESOURCE){(HANDLE)91});
+    struct staging_mip_allocation *upload = staging_mip_allocation(staging_mip_count);
+    args.Usage = D3D10_DDI_USAGE_DEFAULT;
+    args.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+    args.MapFlags = 0;
+    funcs->pfnCreateResource(device, &args, texture, (D3D10DDI_HRTRESOURCE){(HANDLE)92});
+    struct staging_mip_allocation *target = staging_mip_allocation(staging_mip_count);
+    assert(core->errors == errors);
+
+    /* Whatever a lock would report, a write map is not busy and takes none. */
+    upload->outstanding = TRUE;
+    D3D10DDI_MAPPED_SUBRESOURCE mapped = {0};
+    funcs->pfnStagingResourceMap(device, staging, 0, D3D10_DDI_MAP_WRITE,
+        D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+    assert(core->errors == errors && mapped.pData == upload->data && mapped.RowPitch == 512);
+    for (UINT y = 0; y < 7; ++y)
+        for (UINT x = 0; x < 65; ++x)
+            ((UINT *)((BYTE *)mapped.pData + y * 512))[x] = 0x5a000000u | y << 8 | x;
+    funcs->pfnStagingResourceUnmap(device, staging, 0);
+    upload->outstanding = FALSE;
+    assert(!upload->locks && !upload->unlocks);
+
+    /* Copy and UpdateSubresource into a texture the GPU was never given. */
+    const unsigned unlock_calls = staging_mip_unlock_calls;
+    funcs->pfnResourceCopy(device, texture, staging);
+    UINT update[7][65] = {{0x11223344}};
+    funcs->pfnResourceUpdateSubresourceUP(device, texture, 0, NULL, update,
+        sizeof(update[0]), 0);
+    assert(core->errors == errors && !upload->locks && !target->locks &&
+        staging_mip_unlock_calls == unlock_calls);
+
+    /* A read map still goes through the runtime. */
+    funcs->pfnStagingResourceMap(device, staging, 0, D3D10_DDI_MAP_READ, 0, &mapped);
+    assert(mapped.pData == upload->data && upload->locks == 1);
+    assert(((const UINT *)mapped.pData)[64] == (0x5a000000u | 64));
+    funcs->pfnStagingResourceUnmap(device, staging, 0);
+
+    /* Once the GPU has been given the texture, both calls lock it, and only it. */
+    osvgpu_resource_from_handle(texture)->gpu_referenced = TRUE;
+    funcs->pfnResourceCopy(device, texture, staging);
+    assert(core->errors == errors && upload->locks == 1 && target->locks == 1 &&
+        target->unlocks == 1 && !target->locked);
+    funcs->pfnResourceUpdateSubresourceUP(device, texture, 0, NULL, update,
+        sizeof(update[0]), 0);
+    assert(core->errors == errors && target->locks == 2 && target->unlocks == 2);
+
+    funcs->pfnDestroyResource(device, texture);
+    funcs->pfnDestroyResource(device, staging);
+    assert(staging_mip_frees == frees + 2);
+    puts("Direct upload: no runtime lock until the GPU is given the allocation PASS");
+}
+
 static void test_staging_subresources(D3D10DDI_HDEVICE device,
     const D3D10DDI_DEVICEFUNCS *funcs, const D3D10_1DDI_DEVICEFUNCS *funcs_10_1,
     const struct staging_busy_runtime *core)
 {
+    /* What follows checks the lock path, which OSVGPU_DIRECT_UPLOAD=0 selects. */
+    osvgpu_umd_device *internal = osvgpu_device_from_handle(device);
+    assert(internal->direct_upload);
+    internal->direct_upload = FALSE;
     const D3D10DDI_MIPINFO mips[] = {
         {.TexelWidth = 4, .TexelHeight = 4, .TexelDepth = 1},
         {.TexelWidth = 2, .TexelHeight = 2, .TexelDepth = 1},
@@ -1569,5 +1641,7 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
         cap_resource.linear_array_size == 2 && cap_resource.desc.pitch == 1280 &&
         cap_resource.desc.allocation_bytes == 16u * 1024 * 1024);
     funcs->pfnDestroyResource(device, cap_handle);
+    internal->direct_upload = TRUE;
+    test_direct_upload(device, funcs, core);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }

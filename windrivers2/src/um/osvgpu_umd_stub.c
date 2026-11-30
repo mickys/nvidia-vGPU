@@ -351,6 +351,7 @@ typedef struct osvgpu_umd_device {
     BOOL trace_present;
     BOOL gpu_color_copy;
     BOOL flip_copy; /* Flip primaries are copied by the 2D engine. */
+    BOOL direct_upload; /* CPU access without LockCb: osvgpu_cpu_owned. */
     BOOL flip_wait; /* A flip of a primary waits for its 2D-engine writes here. */
     UINT64 gpu_copies; /* 2D-engine copy packets submitted. */
     BOOL batched_color_copy;
@@ -2152,6 +2153,10 @@ static HRESULT APIENTRY osvgpu_create_device(
     WCHAR flip_copy[2];
     device->flip_copy = !(GetEnvironmentVariableW(L"OSVGPU_FLIP_COPY",
         flip_copy, ARRAYSIZE(flip_copy)) == 1 && flip_copy[0] == L'0');
+    /* Set to 0 to lock allocations the GPU was never given (card #73). */
+    WCHAR direct_upload[2];
+    device->direct_upload = !(GetEnvironmentVariableW(L"OSVGPU_DIRECT_UPLOAD",
+        direct_upload, ARRAYSIZE(direct_upload)) == 1 && direct_upload[0] == L'0');
     /* Set to 1 to make a flip wait on the CPU again. */
     WCHAR flip_wait[2];
     device->flip_wait = GetEnvironmentVariableW(L"OSVGPU_FLIP_WAIT",
@@ -4062,6 +4067,23 @@ static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
     funcs->pfnSetRenderTargets = osvgpu_set_render_targets_11;
 }
 
+/* Whether the CPU may use the driver's own pointer to an allocation instead of
+ * LockCb, which waits for all work the context has queued, whatever that work
+ * uses. The pages must be the driver's, the GPU must never have been given the
+ * allocation (or, for a renamed buffer, have finished with this backing), and
+ * nothing outside this device may be able to reach it: not shared, opened,
+ * presentable or a flip primary. OSVGPU_DIRECT_UPLOAD=0 brings the lock back. */
+static BOOL osvgpu_cpu_owned(const osvgpu_umd_resource *resource)
+{
+    /* Auto-generated mips, cube, indirect arguments, raw and structured
+     * buffers and the LOD clamp: none lets anyone else reach the allocation. */
+    const UINT local_flags = 0x1u | 0x4u | 0x10u | 0x20u | 0x40u | 0x80u;
+    return resource->device->direct_upload &&
+        resource->allocated && resource->pixels && !resource->gpu_referenced &&
+        !resource->scanout_primary && !(resource->misc_flags & ~local_flags) &&
+        !(resource->bind_flags & D3D10_DDI_BIND_PRESENT);
+}
+
 #include "osvgpu_umd_mip.inc"
 #include "osvgpu_umd_copy.inc"
 
@@ -4140,7 +4162,13 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     lock.hAllocation = resource->allocation;
     lock.Flags.LockEntire = TRUE;
     lock.Flags.WriteOnly = TRUE;
-    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    const BOOL owned = osvgpu_cpu_owned(resource);
+    if (owned) {
+        lock.pData = resource->pixels;
+        status = S_OK;
+    } else {
+        status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    }
     if (FAILED(status)) goto failed;
     if (renamable) resource->gpu_referenced = FALSE; /* The lock waited. */
     if (lock.pData != NULL)
@@ -4153,7 +4181,8 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     memset(&unlock, 0, sizeof(unlock));
     unlock.NumAllocations = 1;
     unlock.phAllocations = &allocation;
-    status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    status = owned ? S_OK :
+        device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
     if (SUCCEEDED(status) && lock.pData == NULL) status = E_FAIL;
 failed:
     device->last_error = status;
@@ -4273,6 +4302,7 @@ static void osvgpu_map_resource(
         lock.pData = resource->staging_map_base;
         goto mapped_level;
     }
+    BOOL direct = FALSE; /* Mapped through the driver's pointer. */
     const BOOL streamed = resource->usage == D3D10_DDI_USAGE_DYNAMIC &&
         osvgpu_buffer_renamable(resource) &&
         (map_type == D3D10_DDI_MAP_WRITE_NOOVERWRITE ||
@@ -4288,9 +4318,19 @@ static void osvgpu_map_resource(
             osvgpu_rename(resource, !(flags & D3D10_DDI_MAP_FLAG_DONOTWAIT)) : S_OK;
         lock.hAllocation = resource->allocation;
         lock.pData = resource->pixels;
+        direct = TRUE;
         goto locked;
     }
     lock.hAllocation = resource->allocation;
+    /* A write-only map of a staging resource the GPU was never given: nothing
+     * to wait for, so with DONOTWAIT it is not busy either. */
+    if (resource->usage == D3D10_DDI_USAGE_STAGING && !reads && !resource->linear_mip_count &&
+        osvgpu_cpu_owned(resource)) {
+        lock.pData = resource->pixels;
+        status = S_OK;
+        direct = TRUE;
+        goto locked;
+    }
     lock.Flags.LockEntire = TRUE;
     /* One lock backs all mapped subresources. Select access for the allocation
      * so later Maps can use any allowed access mode. */
@@ -4326,7 +4366,7 @@ locked:
     resource->map_allocation = lock.hAllocation;
     resource->staging_map_base = lock.pData;
     resource->dynamic_discard_locked = dynamic_discard;
-    resource->map_direct = streamed;
+    resource->map_direct = direct;
 mapped_level:
     resource->mapped |= 1u << subresource;
     if (resource->linear_mip_count) {

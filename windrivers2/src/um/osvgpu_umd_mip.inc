@@ -140,8 +140,12 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     if (FAILED(status))return status;
     D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
     lock.Flags.LockEntire=TRUE;lock.Flags.WriteOnly=TRUE;
-    status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
-    if (FAILED(status))return status;
+    const BOOL owned=osvgpu_cpu_owned(resource);
+    if (owned) lock.pData=resource->pixels;
+    else {
+        status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
+        if (FAILED(status))return status;
+    }
     if (!lock.pData) status=E_FAIL;
     else if (view.compressed) {
         if (osvgpu_upload_tiled_bc(&view.layout, view.bpp, view.mip, lock.pData, data,
@@ -157,7 +161,8 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
                 (SIZE_T)(y-top)*row_pitch+(SIZE_T)(x-left)*view.bpp, view.bpp);
         }
     D3DDDICB_UNLOCK unlock={0};unlock.NumAllocations=1;unlock.phAllocations=&lock.hAllocation;
-    HRESULT released=device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
+    HRESULT released=owned?S_OK:
+        device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
     return FAILED(status)?status:released;
 }
 
