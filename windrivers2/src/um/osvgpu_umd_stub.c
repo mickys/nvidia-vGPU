@@ -4150,8 +4150,8 @@ static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
 
 /* In osvgpu_umd_upload_ring.inc. */
 static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
-    osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height,
-    const BYTE *rows, SIZE_T row_pitch);
+    osvgpu_umd_resource *dst, UINT subresource, UINT x, UINT y, UINT width,
+    UINT height, const BYTE *rows, SIZE_T row_pitch);
 
 /* Whether the CPU may use the driver's own pointer to an allocation instead of
  * LockCb, which waits for all work the context has queued, whatever that work
@@ -4246,8 +4246,8 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
         device->last_error = S_OK;
         return;
     }
-    if (!renamable && !subresource && !view.compressed && view.bpp == 4u) {
-        status = osvgpu_upload_through_ring(device, resource, left, top,
+    if (!renamable && !view.compressed && view.bpp == 4u) {
+        status = osvgpu_upload_through_ring(device, resource, subresource, left, top,
             right - left, bottom - top, data, source_pitch);
         if (status != S_FALSE) goto failed;
     }

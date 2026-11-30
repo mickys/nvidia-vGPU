@@ -203,6 +203,8 @@ static inline uint32_t osvgpu_umd_layer_count(uint32_t flags)
 #define OSVGPU_WDDM_COMMAND_FILL_RECT 19u
 #define OSVGPU_WDDM_COMMAND_UPLOAD_D16 40u
 #define OSVGPU_WDDM_COMMAND_COPY_OPTIMAL_COLOR 41u
+/* osvgpu_wddm_level_copy (OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY). */
+#define OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL 51u
 #ifndef OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR
 #define OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR 0
 #endif
@@ -231,6 +233,14 @@ typedef struct osvgpu_wddm_color_copy {
     uint32_t magic, version, size, operation;
     uint32_t source_x, source_y, destination_x, destination_y, width, height;
 } osvgpu_wddm_color_copy;
+/* COPY_COLOR from a pitch-linear surface into one level of a block-linear RGBA8
+ * or BGRA8 mip chain of the same channel order, without array layers. The
+ * allocation list is COPY_COLOR's; copy.size is the size of this structure and
+ * the destination rectangle is in the level's texels. */
+typedef struct osvgpu_wddm_level_copy {
+    osvgpu_wddm_color_copy copy;
+    uint32_t destination_level;
+} osvgpu_wddm_level_copy;
 typedef struct osvgpu_wddm_rect_fill {
     uint32_t magic, version, size, operation;
     uint32_t left, top, right, bottom, color;
@@ -399,6 +409,8 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
  * ranges do not overlap. Without the bit it takes two only as two different
  * flip primaries. */
 #define OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY 0x01000000u
+/* In features3. The miniport takes OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL. */
+#define OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY 0x04000000u
 /* In features3. The miniport accepts OSVGPU_WDDM_COMMAND_TIMESTAMP: set in a
  * build with the D3D9 switch or with the Vulkan timestamp trial. Bit 0x01000000
  * is LINEAR_COLOR_COPY on main, so this takes the free bit 0x00010000. */

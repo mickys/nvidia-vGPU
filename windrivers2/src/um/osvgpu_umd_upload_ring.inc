@@ -10,7 +10,9 @@
  * an event queued behind its copy has signalled; the CPU waits only when every
  * surface of the ring still has a copy outstanding, and then for the oldest.
  *
- * Covered: single-mip RGBA8 and BGRA8 textures of default usage, in rectangles
+ * Covered: single-mip RGBA8 and BGRA8 textures of default usage, and each level
+ * of a block-linear mip chain of them without array layers where the miniport
+ * copies into a level (OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY), in rectangles
  * of any size (one larger than a surface is copied as several pieces of at
  * most one surface each, card #118): block-linear ones, and pitch-linear ones where
  * the miniport copies between two linear surfaces
@@ -82,10 +84,27 @@ static BOOL osvgpu_upload_linear_target(const osvgpu_umd_device *device,
         (device->adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY);
 }
 
-static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
-    const osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height)
+/* Whether dst is a block-linear mip chain whose levels the miniport copies
+ * into; *layout is then its layout. */
+static BOOL osvgpu_upload_chain_target(const osvgpu_umd_device *device,
+    const osvgpu_umd_resource *dst, struct osvgpu_mip_layout *layout)
 {
-    return device->direct_upload && device->gpu_color_copy && device->context_created &&
+    return dst->desc.version == OSVGPU_UMD_RESOURCE_VERSION &&
+        osvgpu_umd_mip_count(dst->desc.flags) >= 2u && device->adapter &&
+        (device->adapter->adapter_info.features3 &
+            OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY) &&
+        /* Refuses an array and every other layout flag. */
+        !osvgpu_mip_layout_from_resource(dst->desc.format, dst->desc.width,
+            dst->desc.height, dst->desc.pitch, dst->desc.allocation_bytes,
+            dst->desc.flags, layout);
+}
+
+/* *chain is set when the copy has to name the level of a mip chain. */
+static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
+    const osvgpu_umd_resource *dst, UINT subresource, UINT x, UINT y, UINT width,
+    UINT height, BOOL *chain)
+{
+    if (!(device->direct_upload && device->gpu_color_copy && device->context_created &&
         device->callbacks && device->callbacks->pfnSignalSynchronizationObject2Cb &&
         dst->device == device && dst->allocated && !dst->mapped &&
         /* A shared surface or primary that was opened keeps the lock. It
@@ -98,19 +117,30 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
         dst->gpu_referenced && dst->usage == D3D10_DDI_USAGE_DEFAULT &&
         !dst->scanout_primary && !(dst->misc_flags & ~OSVGPU_LOCAL_MISC_FLAGS) &&
         !(dst->bind_flags & D3D10_DDI_BIND_PRESENT) &&
-        (dst->desc.flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS |
-                             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
-         osvgpu_upload_linear_target(device, dst)) &&
-        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format) &&
-        width && height &&
-        x < dst->desc.width && width <= dst->desc.width - x &&
-        y < dst->desc.height && height <= dst->desc.height - y;
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format) && width && height))
+        return FALSE;
+    UINT level_width = dst->desc.width, level_height = dst->desc.height;
+    struct osvgpu_mip_layout layout;
+    *chain = osvgpu_upload_chain_target(device, dst, &layout);
+    if (*chain) {
+        if (subresource >= layout.count) return FALSE;
+        level_width = layout.levels[subresource].width;
+        level_height = layout.levels[subresource].height;
+    } else if (subresource ||
+        (dst->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) &&
+         !osvgpu_upload_linear_target(device, dst))) {
+        return FALSE;
+    }
+    return x < level_width && width <= level_width - x &&
+        y < level_height && height <= level_height - y;
 }
 
 /* Queues one piece of at most one surface. S_FALSE: no surface could be made,
  * nothing was queued, and the caller goes on as below. */
 static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resource *dst,
-    UINT x, UINT y, UINT width, UINT height, const BYTE *rows, SIZE_T row_pitch)
+    BOOL chain, UINT level, UINT x, UINT y, UINT width, UINT height, const BYTE *rows,
+    SIZE_T row_pitch)
 {
     osvgpu_umd_upload_ring *ring = &device->upload_rings[
         dst->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM];
@@ -127,8 +157,9 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
     for (UINT row = 0; row < height; ++row)
         memcpy((BYTE *)slot->surface->pixels + (SIZE_T)row * OSVGPU_UPLOAD_PITCH,
                rows + row * row_pitch, (SIZE_T)width * 4u);
-    HRESULT status = osvgpu_submit_color_copy(device, slot->surface, dst, 0, 0, x, y,
-                                              width, height);
+    HRESULT status = chain ?
+        osvgpu_submit_level_copy(device, slot->surface, dst, level, x, y, width, height) :
+        osvgpu_submit_color_copy(device, slot->surface, dst, 0, 0, x, y, width, height);
     if (FAILED(status)) {
         osvgpu_upload_drop(slot);
         return status;
@@ -152,19 +183,21 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
  * whole rectangle under its lock, after the queued pieces, which carry the same
  * texels, so the outcome is the same. */
 static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
-    osvgpu_umd_resource *dst, UINT x, UINT y, UINT width, UINT height,
-    const BYTE *rows, SIZE_T row_pitch)
+    osvgpu_umd_resource *dst, UINT subresource, UINT x, UINT y, UINT width,
+    UINT height, const BYTE *rows, SIZE_T row_pitch)
 {
-    if (!osvgpu_upload_eligible(device, dst, x, y, width, height)) return S_FALSE;
+    BOOL chain;
+    if (!osvgpu_upload_eligible(device, dst, subresource, x, y, width, height, &chain))
+        return S_FALSE;
     for (UINT top = 0; top < height; top += OSVGPU_UPLOAD_HEIGHT) {
         const UINT piece_height = height - top < OSVGPU_UPLOAD_HEIGHT ?
             height - top : OSVGPU_UPLOAD_HEIGHT;
         for (UINT left = 0; left < width; left += OSVGPU_UPLOAD_WIDTH) {
             const UINT piece_width = width - left < OSVGPU_UPLOAD_WIDTH ?
                 width - left : OSVGPU_UPLOAD_WIDTH;
-            const HRESULT status = osvgpu_upload_piece(device, dst, x + left, y + top,
-                piece_width, piece_height, rows + top * row_pitch + (SIZE_T)left * 4u,
-                row_pitch);
+            const HRESULT status = osvgpu_upload_piece(device, dst, chain, subresource,
+                x + left, y + top, piece_width, piece_height,
+                rows + top * row_pitch + (SIZE_T)left * 4u, row_pitch);
             if (status != S_OK) return status;
         }
     }

@@ -2089,6 +2089,95 @@ static void color_copy_primaries(void)
     memset(p, 0, sizeof(*p));
     printf("Colour copy offline: separate linear pairs and tiled/linear accepted; "
            "overlapping, same and tiled pairs refused\n");
+
+    /* The level copy: linear surface 0 into one level of the mip chain in
+     * surface 1, 1280x800 with five levels (the last is 80x50). */
+    struct osvgpu_mip_layout chain;
+    CHECK(!osvgpu_color_mip_layout_make(OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, 1280, 800, 5,
+        &chain));
+    const ULONG chain_flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (5u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    const ULONG chain_bytes = (chain.bytes + 4095u) & ~4095u;
+    pages[1].ByteCount = chain_bytes;
+    surfaces[0].desc.flags = 0;
+    surfaces[1].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    surfaces[1].desc.flags = chain_flags;
+    surfaces[1].desc.pitch = chain.levels[0].row_bytes;
+    surfaces[1].desc.allocation_bytes = chain_bytes;
+    surfaces[1].gpu_virtual_address = apart;
+    list[1].hDeviceSpecificAllocation = &surfaces[1];
+    osvgpu_wddm_level_copy leveled = {
+        {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(leveled),
+         OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL, 3, 7, 1, 8, 33, 3},
+    };
+    args.pCommand = &leveled;
+    args.CommandLength = sizeof(leveled);
+    for (UINT level = 0; level < 5; ++level) {
+        leveled.destination_level = level;
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0xa5, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+        const osvgpu_twod_surface source = {surfaces[0].gpu_virtual_address, 5120, 1280, 800,
+            0, 0, 4096000};
+        const osvgpu_twod_surface destination = {
+            apart + chain.levels[level].offset, chain.levels[level].row_bytes,
+            chain.levels[level].width, chain.levels[level].height, 0, 1,
+            chain.levels[level].bytes};
+        size_t words = 0;
+        CHECK(osvgpu_encode_twod_rect(&source, &destination, 3, 7, 1, 8, 33, 3, 0,
+            p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+        CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+            !memcmp(p->dma, p->expected, p->private.dma_bytes) && p->dma[words] == 0xa5a5a5a5);
+    }
+    const osvgpu_wddm_level_copy accepted = leveled;
+    const osvgpu_wddm_allocation linear_source = surfaces[0], chain_target = surfaces[1];
+    for (UINT refusal = 0; refusal < 12; ++refusal) {
+        leveled = accepted; /* level 4 */
+        surfaces[0] = linear_source;
+        surfaces[1] = chain_target;
+        list[1].hDeviceSpecificAllocation = &surfaces[1];
+        args.CommandLength = sizeof(leveled);
+        switch (refusal) {
+        case 0: leveled.destination_level = 5; break;
+        case 1: leveled.destination_level = 0xffffffffu; break;
+        case 2: leveled.copy.width = chain.levels[4].width; break; /* from x = 1 */
+        case 3: leveled.copy.destination_y = chain.levels[4].height - 2; break;
+        case 4: leveled.copy.operation = OSVGPU_WDDM_COMMAND_COPY_COLOR; break;
+        case 5: leveled.copy.size = sizeof(leveled.copy); break;
+        case 6: args.CommandLength = sizeof(leveled.copy); break;
+        case 7: surfaces[1].desc.flags |= OSVGPU_UMD_RESOURCE_TILED_ARRAY; break;
+        case 8: /* a descriptor whose size is below the layout's */
+            surfaces[1].desc.allocation_bytes = chain_bytes - 4096; break;
+        case 9: /* a tiled source */
+            surfaces[0].desc.flags = tiled; break;
+        case 10: surfaces[1].desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM; break;
+        default: /* a one-level destination takes COPY_COLOR, not this */
+            surfaces[1] = linear_source;
+            surfaces[1].gpu_virtual_address = apart;
+            leveled.destination_level = 0;
+            break;
+        }
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0x6b, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    }
+    /* COPY_COLOR still refuses a chain with more than one level. */
+    surfaces[0] = linear_source;
+    surfaces[1] = chain_target;
+    args.pCommand = (VOID *)&copy;
+    args.CommandLength = sizeof(copy);
+    memset(p, 0, sizeof(*p));
+    memset(p->dma, 0x6b, sizeof(p->dma));
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    memset(p, 0, sizeof(*p));
+    printf("Level copy offline: all five levels accepted at their offsets; "
+           "12 bad requests and a COPY_COLOR into the chain refused\n");
 }
 
 static void vulkan_buffer_copy(void)
@@ -3521,6 +3610,7 @@ void mainCRTStartup(void)
                              OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
                              (OSVGPU_INTERNAL_D3D9_HAL ?
                               OSVGPU_UMD_FEATURE3_COUNTED_DRAW : 0u) |
+                             OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
                              (OSVGPU_TIMESTAMP_PACKET_ENABLED ?
                               OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET : 0u)));
     /* Both forms of the record, through the same query. The buffer is larger

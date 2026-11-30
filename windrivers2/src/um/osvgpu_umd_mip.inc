@@ -150,8 +150,8 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
         return E_INVALIDARG;
     HRESULT status=osvgpu_submit_pending_render(device);
     if (FAILED(status))return status;
-    if (!view.compressed && !subresource) {
-        status = osvgpu_upload_through_ring(device, resource, left, top,
+    if (!view.compressed) {
+        status = osvgpu_upload_through_ring(device, resource, subresource, left, top,
             right - left, bottom - top, data, row_pitch);
         if (status != S_FALSE) return status;
     }

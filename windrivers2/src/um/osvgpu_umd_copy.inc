@@ -1,24 +1,22 @@
 /* SPDX-License-Identifier: MIT */
-static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
+/* Queues one colour copy packet: command_bytes of COPY_COLOR or of its level
+ * form, reading src and writing dst. */
+static HRESULT osvgpu_submit_copy_packet(osvgpu_umd_device *device,
     osvgpu_umd_resource *src, osvgpu_umd_resource *dst,
-    UINT left, UINT top, UINT x, UINT y, UINT width, UINT height)
+    const void *command, UINT command_bytes)
 {
-    const osvgpu_wddm_color_copy command = {
-        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(command),
-        OSVGPU_WDDM_COMMAND_COPY_COLOR, left, top, x, y, width, height,
-    };
     HRESULT status = osvgpu_make_resource_resident(src);
     if (SUCCEEDED(status)) status = osvgpu_make_resource_resident(dst);
     if (FAILED(status)) return status;
-    if (!device->command_buffer || device->command_buffer_size < sizeof(command) ||
+    if (!device->command_buffer || device->command_buffer_size < command_bytes ||
         !device->allocation_list || device->allocation_list_size < 2)
         return DXGI_ERROR_UNSUPPORTED;
     memset(device->allocation_list, 0, 2 * sizeof(device->allocation_list[0]));
     device->allocation_list[0].hAllocation = src->allocation;
     device->allocation_list[1].hAllocation = dst->allocation;
     device->allocation_list[1].WriteOperation = TRUE;
-    memcpy(device->command_buffer, &command, sizeof(command));
-    device->pending_command_bytes = sizeof(command);
+    memcpy(device->command_buffer, command, command_bytes);
+    device->pending_command_bytes = command_bytes;
     device->pending_allocations = 2;
     device->render_pending = TRUE;
 #if OSVGPU_DDI_TRACE
@@ -30,6 +28,30 @@ static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
         ++device->gpu_copies;
     }
     return status;
+}
+
+static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
+    osvgpu_umd_resource *src, osvgpu_umd_resource *dst,
+    UINT left, UINT top, UINT x, UINT y, UINT width, UINT height)
+{
+    const osvgpu_wddm_color_copy command = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(command),
+        OSVGPU_WDDM_COMMAND_COPY_COLOR, left, top, x, y, width, height,
+    };
+    return osvgpu_submit_copy_packet(device, src, dst, &command, sizeof(command));
+}
+
+/* From the pitch-linear src into one level of dst's mip chain. */
+static HRESULT osvgpu_submit_level_copy(osvgpu_umd_device *device,
+    osvgpu_umd_resource *src, osvgpu_umd_resource *dst, UINT level,
+    UINT x, UINT y, UINT width, UINT height)
+{
+    const osvgpu_wddm_level_copy command = {
+        {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(command),
+         OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL, 0, 0, x, y, width, height},
+        level,
+    };
+    return osvgpu_submit_copy_packet(device, src, dst, &command, sizeof(command));
 }
 
 static HRESULT osvgpu_copy_rectangle(const struct osvgpu_copy_view *sv,
@@ -196,10 +218,10 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
     /* From linear texels the CPU can read without a lock into a texture the
      * GPU has been given: queue the copy rather than wait for it. */
-    if (!linear_chain && !whole_chain && !depth && !stencil_stage && !same && !dst_sub &&
+    if (!linear_chain && !whole_chain && !depth && !stencil_stage && !same &&
         !sv.compressed && !dv.compressed && !sv.tiled && sv.bpp == 4u && dv.bpp == 4u &&
         src->desc.format == dst->desc.format && osvgpu_cpu_owned(src)) {
-        status = osvgpu_upload_through_ring(device, dst, x, y, width, height,
+        status = osvgpu_upload_through_ring(device, dst, dst_sub, x, y, width, height,
             (const BYTE *)src->pixels + sv.base + (SIZE_T)top * sv.pitch +
                 (SIZE_T)left * 4u, sv.pitch);
         if (status != S_FALSE) return status;

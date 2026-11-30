@@ -263,8 +263,28 @@ which carry the same texels. Offline only: `test_umd_upload_ring` checks a whole
 640x320 tiled texture as four pieces, and the UMD sweep and `make test` pass with
 the D3D9 switch off and on. No native run yet.
 
-**Still waiting:** a texture the GPU has used that is block-linear with mips or
-layers, or in another format; `ResourceIsStagingBusy` and `GenerateMips` are
+**Levels of a mip chain (card #147, first piece, offline, 2026-11-30).** A
+block-linear RGBA8 or BGRA8 mip chain without array layers now takes the same
+path, at every level, for `UpdateSubresource` and for a copy from texels the CPU
+may read without a lock. The colour layout uses blocks of one GOB at every level,
+so a level is a tiled 2D surface of its own at the level's offset. The miniport
+gets it as a new packet, `COPY_COLOR_LEVEL` (`osvgpu_wddm_level_copy`:
+`COPY_COLOR` plus the destination level): the source must be pitch-linear, the
+destination a chain of two or more levels whose descriptor matches the layout, the
+level inside it and the channel order the same. `COPY_COLOR` itself still refuses
+a chain. The user-mode driver sends the packet only when the miniport reports
+`OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY`; with an older miniport a level is locked
+as before. This is active in default builds. Offline only:
+`test_umd_upload_ring` checks the packet, level and bytes for several levels and
+the lock without the feature bit, and `test-wddm-c6-callbacks` compares the
+miniport's copy words with the encoder's at all five levels of a 1280x800 chain
+and checks 13 refusals. **No guest has run it**: that the 2D engine writes a
+level at an offset inside an allocation, and that a draw after it reads the new
+texels, are not shown.
+
+**Still waiting:** a texture the GPU has used that has array layers, or is in
+another format (a block-linear one-level or mip-chain RGBA8 or BGRA8 texture no
+longer is); `ResourceIsStagingBusy` and `GenerateMips` are
 unchanged. A texture the GPU has finished with also still locks outside this path,
 because `gpu_referenced` is never cleared for textures.
 
@@ -284,7 +304,8 @@ storage format. `test_umd_upload_ring` now checks the four formats, with their
 bytes unchanged and no lock, and that the ring refuses BGRX8, so that one still
 locks. Offline only.
 
-Of what those cards listed, these still lock: mip chains and arrays; every format
+Of what those cards listed, these still lock: arrays (mip chains without layers
+no longer do where the miniport copies into a level, card #147 above); every format
 other than RGBA8 and BGRA8 and their sRGB and typeless forms (BGRX8, one-byte
 and block-compressed among them); shared textures, created or opened (#153), and
 presentable ones; `GenerateMips`.

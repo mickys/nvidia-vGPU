@@ -6,6 +6,7 @@
 struct upload_copy {
     D3DKMT_HANDLE source, destination;
     osvgpu_wddm_color_copy packet;
+    UINT level; /* of a level copy; UINT32_MAX for COPY_COLOR */
 };
 static struct upload_copy upload_copies[32];
 static UINT upload_copy_count;
@@ -36,13 +37,22 @@ static HRESULT APIENTRY allocate_upload(HANDLE device, D3DDDICB_ALLOCATE *alloca
 static HRESULT APIENTRY render_upload(HANDLE device, D3DDDICB_RENDER *render)
 {
     assert(device == (HANDLE)2 && render->hContext == (HANDLE)3);
-    assert(render->CommandLength == sizeof(osvgpu_wddm_color_copy) &&
+    const BOOL leveled = render->CommandLength == sizeof(osvgpu_wddm_level_copy);
+    assert((leveled || render->CommandLength == sizeof(osvgpu_wddm_color_copy)) &&
         render->NumAllocations == 2 && upload_copy_count < ARRAYSIZE(upload_copies));
     struct upload_copy *copy = &upload_copies[upload_copy_count++];
     memcpy(&copy->packet, upload_device->command_buffer, sizeof(copy->packet));
+    copy->level = UINT32_MAX;
+    if (leveled) {
+        osvgpu_wddm_level_copy whole;
+        memcpy(&whole, upload_device->command_buffer, sizeof(whole));
+        copy->level = whole.destination_level;
+    }
+    assert(copy->packet.size == render->CommandLength);
     copy->source = upload_device->allocation_list[0].hAllocation;
     copy->destination = upload_device->allocation_list[1].hAllocation;
-    assert(copy->packet.operation == OSVGPU_WDDM_COMMAND_COPY_COLOR &&
+    assert(copy->packet.operation == (leveled ? OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL :
+                                                OSVGPU_WDDM_COMMAND_COPY_COLOR) &&
         !upload_device->allocation_list[0].WriteOperation &&
         upload_device->allocation_list[1].WriteOperation);
     ++discard_submitted;
@@ -132,7 +142,7 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     assert(!osvgpu_color_mip_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, 640, 320, 1,
                                          &layout));
     const UINT bytes = (layout.bytes + 4095u) & ~4095u;
-    static BYTE texture_pages[1024u * 1024u];
+    static BYTE texture_pages[2u * 1024u * 1024u];
     assert(bytes <= sizeof(texture_pages));
     osvgpu_umd_resource texture = {
         .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
@@ -357,9 +367,10 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     }
     /* BGRX8 is not one of them: its storage format stays BGRX, which the ring
      * refuses, as the miniport's copy takes it as a Present source only. */
-    assert(osvgpu_upload_eligible(device, &texture, 1, 1, 8, 8));
+    BOOL named_level;
+    assert(osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
     texture.desc.format = osvgpu_rgba8_storage_format(DXGI_FORMAT_B8G8R8X8_UNORM);
-    assert(!osvgpu_upload_eligible(device, &texture, 1, 1, 8, 8));
+    assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
     texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
     texture.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
 
@@ -372,6 +383,67 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     assert(device->last_error == S_OK && !resource11_errors &&
         upload_copy_count == row_copies + 1 && discard_locks == row_locks);
     upload_expect(&upload_copies[row_copies], 602, 3, 5, 64, 1, 0x123400u);
+
+    /* A level of a block-linear mip chain: the copy names the level, and the
+     * rectangle is in that level's texels. 640x320 with five levels. */
+    struct osvgpu_mip_layout chain;
+    assert(!osvgpu_color_mip_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, 640, 320, 5,
+                                         &chain));
+    const UINT chain_bytes = (chain.bytes + 4095u) & ~4095u;
+    assert(chain_bytes <= sizeof(texture_pages) && chain.levels[2].width == 160 &&
+        chain.levels[2].height == 80);
+    texture.desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    texture.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (5u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    texture.desc.pitch = chain.levels[0].row_bytes;
+    texture.desc.allocation_bytes = chain_bytes;
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    for (UINT level = 0; level < 3; ++level) {
+        const UINT copies = upload_copy_count, locks = discard_locks;
+        upload_fill(texels, 8, 8, 0x1100000u + (level << 12));
+        update(handle, target, level, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == copies + 1 && discard_locks == locks);
+        assert(upload_copies[copies].level == level);
+        upload_expect(&upload_copies[copies], 602, 1, 1, 8, 8, 0x1100000u + (level << 12));
+        discard_gpu_run(discard_submitted);
+    }
+    /* A whole level, without a box, and the last one, 40x20. */
+    {
+        const UINT copies = upload_copy_count, locks = discard_locks;
+        upload_fill(texels, 40, 20, 0x1200000u);
+        update(handle, target, 4, NULL, texels, 40 * 4, 0);
+        assert(device->last_error == S_OK && upload_copy_count == copies + 1 &&
+            discard_locks == locks && upload_copies[copies].level == 4);
+        upload_expect(&upload_copies[copies], 602, 0, 0, 40, 20, 0x1200000u);
+        discard_gpu_run(discard_submitted);
+        /* From a staging texture into a level. */
+        upload_fill(staging_pages, 64, 16, 0x1300000u);
+        copy_region(handle, target, 2, 7, 9, 0, source, 0, &part);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == copies + 2 && discard_locks == locks &&
+            upload_copies[copies + 1].level == 2);
+        upload_expect(&upload_copies[copies + 1], 602, 7, 9, 64, 16, 0x1300000u);
+        discard_gpu_run(discard_submitted);
+    }
+    /* A miniport without the level copy: every level is locked as before, and
+     * the texels land in the level. */
+    device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    for (UINT level = 0; level < 3; level += 2) {
+        const UINT copies = upload_copy_count, locks = discard_locks;
+        upload_fill(texels, 8, 8, 0x1400000u + (level << 12));
+        update(handle, target, level, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == copies && discard_locks == locks + 1);
+        uint32_t offset;
+        assert(!osvgpu_mip_texel_offset(&chain, level, 1, 1, &offset));
+        UINT first_texel;
+        memcpy(&first_texel, texture_pages + offset, sizeof(first_texel));
+        assert(first_texel == 0x1400000u + (level << 12));
+    }
+    device->adapter->adapter_info.features3 = saved_features3;
 
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);

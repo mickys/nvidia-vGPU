@@ -5111,7 +5111,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features3 |= OSVGPU_UMD_FEATURE3_FULL_CUBE_BACKING;
         if (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET;
-        info->features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+        info->features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
+                           OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -10667,6 +10668,35 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     return osvgpu_wddm_twod_surface(allocation, surface, FALSE);
 }
 
+/* One level of a block-linear RGBA8 or BGRA8 mip chain without array layers.
+ * Its layout uses blocks of one GOB at every level, so a level is a tiled
+ * surface of its own at the level's offset. */
+static BOOLEAN osvgpu_wddm_level_surface(const osvgpu_wddm_allocation *allocation,
+    ULONG level, osvgpu_twod_surface *surface)
+{
+    struct osvgpu_mip_layout layout;
+    if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        !allocation->backing_mdl || !allocation->gpu_virtual_address ||
+        allocation->desc.version != OSVGPU_UMD_RESOURCE_VERSION ||
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format) ||
+        osvgpu_umd_mip_count(allocation->desc.flags) < 2 ||
+        /* Refuses every other flag, an array's among them, and a descriptor
+         * whose pitch or size is not the layout's. */
+        osvgpu_mip_layout_from_resource(allocation->desc.format,
+            allocation->desc.width, allocation->desc.height, allocation->desc.pitch,
+            allocation->desc.allocation_bytes, allocation->desc.flags, &layout) ||
+        level >= layout.count)
+        return FALSE;
+    surface->gpu_va = allocation->gpu_virtual_address + layout.levels[level].offset;
+    surface->pitch = layout.levels[level].row_bytes;
+    surface->width = layout.levels[level].width;
+    surface->height = layout.levels[level].height;
+    surface->rgba_order = allocation->desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    surface->tiled = 1;
+    surface->backing_bytes = layout.levels[level].bytes;
+    return TRUE;
+}
+
 /* A Present blit may also read BGRX8, through the engine's X8R8G8B8 source
  * format. It is never a destination. */
 static BOOLEAN osvgpu_wddm_present_source(const osvgpu_wddm_allocation *allocation,
@@ -10892,6 +10922,7 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     INOUT_PDXGKARG_RENDER args, BOOLEAN buffer_copy)
 {
     osvgpu_wddm_context *context = context_handle;
+    osvgpu_wddm_level_copy leveled;
     osvgpu_wddm_color_copy command;
     osvgpu_wddm_buffer_copy buffer;
     osvgpu_wddm_dma_private *private_data;
@@ -10900,11 +10931,15 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     uint32_t push[OSVGPU_TWOD_BYTE_COPY_DWORDS];
     C_ASSERT(OSVGPU_TWOD_BYTE_COPY_DWORDS >= OSVGPU_TWOD_COPY_DWORDS);
     size_t words;
+    /* The level copy is COPY_COLOR with a destination level behind it. The
+     * operation word, read below, has to agree with the length. */
+    const BOOLEAN level_copy = !buffer_copy && args && args->CommandLength == sizeof(leveled);
 
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
         !context->device->adapter ||
-        args->CommandLength != (buffer_copy ? sizeof(buffer) : sizeof(command)) ||
+        args->CommandLength != (buffer_copy ? sizeof(buffer) :
+            level_copy ? sizeof(leveled) : sizeof(command)) ||
         (buffer_copy && args->MultipassOffset) || !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(*private_data) ||
         !args->pAllocationList || args->AllocationListSize != 2 ||
@@ -10918,6 +10953,8 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     __try {
         if (buffer_copy)
             RtlCopyMemory(&buffer, args->pCommand, sizeof(buffer));
+        else if (level_copy)
+            RtlCopyMemory(&leveled, args->pCommand, sizeof(leveled));
         else
             RtlCopyMemory(&command, args->pCommand, sizeof(command));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -10954,6 +10991,18 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
                 if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 3u);
                 return STATUS_INVALID_PARAMETER;
             }
+    } else if (level_copy) {
+        command = leveled.copy;
+        if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+            command.version != OSVGPU_WDDM_COMMAND_VERSION ||
+            command.size != sizeof(leveled) ||
+            command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL ||
+            source == destination ||
+            !osvgpu_wddm_copy_surface(source, &color_src) || color_src.tiled ||
+            !osvgpu_wddm_level_surface(destination, leveled.destination_level,
+                &color_dst) ||
+            color_src.rgba_order != color_dst.rgba_order)
+            return STATUS_INVALID_PARAMETER;
     } else {
         if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
@@ -11893,7 +11942,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         return osvgpu_wddm_render_d16(context_handle, args, TRUE);
     if (header[3] == OSVGPU_WDDM_COMMAND_FILL_RECT)
         return osvgpu_wddm_render_rect_fill(context_handle, args);
-    if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR)
+    if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR ||
+        header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL)
         return osvgpu_wddm_render_copy(context_handle, args, FALSE);
     if (header[3] == OSVGPU_WDDM_COMMAND_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_MRT_DRAW ||
