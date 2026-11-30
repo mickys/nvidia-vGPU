@@ -16,6 +16,8 @@
 // Usage: test_d3d11_mip_upload
 // Level 0 is larger than the driver's ring (8 surfaces of 512x256), so its
 // upload may wait; its time is printed and not judged.
+// A judged upload whose load came out too short to tell is repeated with a longer
+// one (under_long_load).
 // Exit 0: every byte equal to the model and to WARP, GenerateMips within one
 // level of WARP and equal to GenerateMips from creation data, no judged upload on
 // the vGPU waited and the control did.
@@ -32,9 +34,16 @@
 #include "../src/um/osvgpu_test_adapter.hpp"
 
 static const UINT WIDTH = 1280, HEIGHT = 800, LOAD_SIZE = 2048;
-// An upload call shorter than this did not wait for the queued load, which is
-// sized to run at least ten times as long.
+// An upload call shorter than this did not wait for the queued load. A judged
+// upload counts only if that load ran at least five times as long.
 static const double NO_WAIT_MS = 10.0;
+static const double FLOOR_MS = 5 * NO_WAIT_MS;
+// A load that came out shorter is repeated with more instances, aimed here. One
+// step is two to four times, and the count stops at MAX_REPEAT_INSTANCES, so
+// that a slow stretch stays far from the 2 s display timeout.
+static const double AIM_MS = 150.0;
+static const UINT MAX_REPEAT_INSTANCES = 16384;
+static const UINT MAX_REPEATS = 3;
 
 static const char shader[] = R"(
 Texture2D image : register(t0);
@@ -309,6 +318,30 @@ struct Result {
     std::vector<Pixels> read, drawn, generated;
 };
 
+// under_load, repeated while a load is too short to judge an upload that did not
+// wait. One measurement does not fix how long the load runs: in card #187's run
+// loads sized for 300 ms took 28 to 50 ms. `restore` puts the old texels back, so
+// that a repeat makes the same change and the bytes compared later are the same.
+template <typename Upload, typename Restore>
+static Timing under_long_load(Gpu &gpu, ID3D11ShaderResourceView *view, UINT level,
+    UINT want_before, UINT want_after, const Upload &upload, const Restore &restore)
+{
+    for (UINT repeat = 0;; ++repeat) {
+        const Timing t = under_load(gpu, view, level, want_before, want_after, upload);
+        if (gpu.warp || repeat == MAX_REPEATS || t.load_ms >= FLOOR_MS ||
+            t.call_ms >= NO_WAIT_MS || !t.before_right || !t.after_right ||
+            gpu.instances >= MAX_REPEAT_INSTANCES)
+            return t;
+        const double grow = std::min(4.0, std::max(2.0, AIM_MS / std::max(t.load_ms, 1.0)));
+        gpu.instances = static_cast<UINT>(std::min<double>(MAX_REPEAT_INSTANCES,
+            gpu.instances * grow));
+        std::printf("vgpu load of %.1f ms is under %.0f ms: restoring and repeating with "
+            "instances=%u\n", t.load_ms, FLOOR_MS, gpu.instances);
+        restore();
+        wait_idle(gpu);
+    }
+}
+
 static void report(Gpu &gpu, const char *what, const Timing &t, bool judged)
 {
     const char *where = gpu.warp ? "warp" : "vgpu";
@@ -317,7 +350,7 @@ static void report(Gpu &gpu, const char *what, const Timing &t, bool judged)
         t.call_ms, t.load_ms, waited ? "waited" : "no-wait",
         t.before_right ? "old" : "WRONG", t.after_right ? "new" : "WRONG");
     if (!t.before_right || !t.after_right) ++failures;
-    if (!gpu.warp && judged && (waited || t.load_ms < 5 * NO_WAIT_MS)) {
+    if (!gpu.warp && judged && (waited || t.load_ms < FLOOR_MS)) {
         std::printf("FAIL %s %s\n", what, waited ? "waited" : "load too short to tell");
         ++failures;
     }
@@ -352,10 +385,18 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
     for (UINT level = 0; level < count; ++level) {
         const UINT width = side(WIDTH, level), height = side(HEIGHT, level);
         const Pixels next = filled(2, level, width, height);
-        const Timing t = under_load(gpu, view, level, sampled(format, model[level][0]),
-            sampled(format, next[0]), [&] {
-                gpu.context->UpdateSubresource(chain, level, nullptr, next.data(), width * 4, 0);
-            });
+        const auto update = [&] {
+            gpu.context->UpdateSubresource(chain, level, nullptr, next.data(), width * 4, 0);
+        };
+        const auto restore = [&] {
+            gpu.context->UpdateSubresource(chain, level, nullptr, model[level].data(),
+                width * 4, 0);
+        };
+        const UINT old_texel = sampled(format, model[level][0]);
+        const UINT new_texel = sampled(format, next[0]);
+        const Timing t = level ?
+            under_long_load(gpu, view, level, old_texel, new_texel, update, restore) :
+            under_load(gpu, view, level, old_texel, new_texel, update);
         model[level] = next;
         std::snprintf(what, sizeof(what), "%s update level %u %ux%u", name, level, width, height);
         report(gpu, what, t, level != 0);
@@ -363,10 +404,13 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
     {   // A box of level 1 that covers no whole tile.
         const D3D11_BOX box = {3, 5, 0, 77, 41, 1};
         const Pixels part = filled(3, 1, box.right - box.left, box.bottom - box.top);
-        const Timing t = under_load(gpu, view, 1, sampled(format, model[1][0]),
+        const Timing t = under_long_load(gpu, view, 1, sampled(format, model[1][0]),
             sampled(format, model[1][0]), [&] {
                 gpu.context->UpdateSubresource(chain, 1, &box, part.data(),
                     (box.right - box.left) * 4, 0);
+            }, [&] {
+                gpu.context->UpdateSubresource(chain, 1, nullptr, model[1].data(),
+                    side(WIDTH, 1) * 4, 0);
             });
         for (UINT y = box.top; y < box.bottom; ++y)
             std::memcpy(&model[1][y * side(WIDTH, 1) + box.left],
@@ -385,9 +429,11 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
             std::memcpy(static_cast<char *>(mapped.pData) + y * mapped.RowPitch,
                 &next[y * width], width * 4);
         gpu.context->Unmap(staging, 0);
-        const Timing t = under_load(gpu, view, 2, sampled(format, model[2][0]),
+        const Timing t = under_long_load(gpu, view, 2, sampled(format, model[2][0]),
             sampled(format, next[0]), [&] {
                 gpu.context->CopySubresourceRegion(chain, 2, 0, 0, 0, staging, 0, nullptr);
+            }, [&] {
+                gpu.context->UpdateSubresource(chain, 2, nullptr, model[2].data(), width * 4, 0);
             });
         model[2] = next;
         std::snprintf(what, sizeof(what), "%s staging copy into level 2", name);

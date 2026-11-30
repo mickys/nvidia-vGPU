@@ -369,6 +369,27 @@ everything the card asked for.
 - No bugcheck, display reset or application error, and no `NVRM: Xid` line in the
   host's kernel journal over the runs.
 
+**The load is now long enough to judge (card #192, 2026-11-30).** The 50 ms floor
+is unchanged. When a judged upload has not waited but its load ran under the
+floor, the test now puts the level's old texels back, takes two to four times as
+many load instances (aiming at 150 ms, never past 16384 in a repeat) and makes
+the same upload again, up to three times. One run on c02 (round r0009, base
+b0004, trial 2026.11.30.6226: `main` at `073f5eb4`, default switches):
+
+- All 24 judged uploads returned without waiting, in 0.07 to 0.66 ms, while
+  their loads ran 133.9 to 237.3 ms. None was too short to tell.
+- One repeat: the first RGBA8 judged load ran 37.8 ms with the 3625 instances
+  calibration had chosen; 14370 instances ran 143.2 ms, and the later RGBA8 cases
+  kept that count. BGRA8's own calibration chose 25219 and needed no repeat. In
+  this one run, calibration's 1024 instances took 84.7 ms before RGBA8 and
+  12.2 ms before BGRA8. Why the same sample differs so much is not established.
+- Both shared-texture controls waited (134.70 of 135.4 ms, 232.96 of 235.1 ms).
+- All 11 levels of both formats equalled the CPU model and WARP, byte for byte.
+- The test still ends `FAIL`, with 14 failures: `GenerateMips` against WARP on
+  levels 4 to 10 of both formats (card #193), with the counts of the table above.
+- No bugcheck, minidump, display event, application error or hang, and no host
+  Xid (`journalctl -k` over the run window).
+
 **Still waiting:** a texture the GPU has used that has array layers, or is in
 another format (a block-linear one-level or mip-chain RGBA8 or BGRA8 texture no
 longer is); `ResourceIsStagingBusy` and `GenerateMips` are
