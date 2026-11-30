@@ -246,6 +246,11 @@ static void osvgpu_trace_words(const char *label, const UINT *words, UINT count)
     osvgpu_trace_ddi(line, n);
 }
 
+void osvgpu_d3d9_trace(const char *label, const UINT *words, UINT count)
+{
+    osvgpu_trace_words(label, words, count);
+}
+
 /* A refused CalcPrivate*Size reaches the application as E_OUTOFMEMORY with no
  * pfnSetErrorCb, so the trace names the refusing source line. */
 static SIZE_T osvgpu_refused_size_at(const char *file, int source_line)

@@ -5,4 +5,15 @@
 
 HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args);
 
+#if OSVGPU_DDI_TRACE
+/* One line in the process's trace log (osvgpu_umd_stub.c). */
+void osvgpu_d3d9_trace(const char *label, const UINT *words, UINT count);
+#define OSVGPU_D3D9_TRACE(label, ...) do { \
+    const UINT words_[] = {__VA_ARGS__}; \
+    osvgpu_d3d9_trace(label, words_, (UINT)(sizeof(words_) / sizeof(words_[0]))); \
+} while (0)
+#else
+#define OSVGPU_D3D9_TRACE(label, ...) ((void)0)
+#endif
+
 #endif

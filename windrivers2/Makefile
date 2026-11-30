@@ -140,6 +140,8 @@ WDK_UM ?=
 OSVGPU_D3D_UMD_INTERFACE_VERSION ?= 0xB003
 OSVGPU_ENABLE_D3D10_CLEAR ?= 1
 OSVGPU_INTERNAL_RGBA8_4X ?= 0
+# D3D9 HAL (card #18): off, the D3D9 adapter reports no HAL, as release 357 does.
+OSVGPU_INTERNAL_D3D9_HAL ?= 0
 OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ?= 0
 OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR ?= 0
 OSVGPU_INTERNAL_RG32_VERTICAL_BLUR ?= 0
@@ -279,6 +281,7 @@ override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_BGRA_SRGB_ARRAY OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE \
 	OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV OSVGPU_DDI_TRACE \
 	OSVGPU_EXPERIMENTAL_D3D10_1
+override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
 
@@ -855,6 +858,7 @@ $(BUILD)/test_umd_d3d12_adapter.exe: tests/test_umd_d3d12_adapter.c $(BUILD)/osv
 # Test the exported D3D9 entry point with mocked runtime adapter callbacks.
 $(BUILD)/test_umd_d3d9_caps.exe: tests/test_umd_d3d9_caps.c include/osvgpu/umd_protocol.h $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DOSVGPU_INTERNAL_D3D9_HAL=$(strip $(OSVGPU_INTERNAL_D3D9_HAL)) \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \

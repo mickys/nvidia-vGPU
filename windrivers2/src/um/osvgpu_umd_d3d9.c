@@ -7,18 +7,42 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu_umd_d3d9_context.h"
 
-/* Only these offscreen render targets have GPU allocation and fill support. */
+#ifndef OSVGPU_INTERNAL_D3D9_HAL
+#define OSVGPU_INTERNAL_D3D9_HAL 0
+#endif
+
+/* Only these offscreen render targets have GPU allocation and fill support.
+ * With the HAL switch, X8R8G8B8 is also the 3D-accelerated display format; the
+ * runtime reports no HAL without one (notes/d3d9-hal-caps.md). */
 static const FORMATOP osvgpu_d3d9_formats[] = {
+#if OSVGPU_INTERNAL_D3D9_HAL
+    {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
+        FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION},
+#else
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
+#endif
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 };
 static const UINT osvgpu_d3d9_format_count =
     sizeof(osvgpu_d3d9_formats) / sizeof(osvgpu_d3d9_formats[0]);
 static const D3DCAPS9 osvgpu_d3d9_caps = {
     .DeviceType = D3DDEVTYPE_HAL,
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* The least d3d9.dll accepts as a HAL: its fixed-function path (MaxStreams
+     * 0, shader versions 0.0, no hardware T&L). DevCaps must not be zero, or
+     * the runtime drops the first format when there is no 16 bpp mode. The
+     * other values are required by its checks, not features of this driver. */
+    .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
+    .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
+    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,
+    .FVFCaps = 1,
+    .MaxVertexIndex = 0xffff,
+    .VertexShaderVersion = D3DVS_VERSION(0, 0),
+    .PixelShaderVersion = D3DPS_VERSION(0, 0),
+#endif
 };
 
-static HRESULT APIENTRY osvgpu_d3d9_get_caps(
+static HRESULT osvgpu_d3d9_answer_caps(
     HANDLE adapter, const D3DDDIARG_GETCAPS *args)
 {
     const void *data;
@@ -52,12 +76,30 @@ static HRESULT APIENTRY osvgpu_d3d9_get_caps(
     return S_OK;
 }
 
+static HRESULT APIENTRY osvgpu_d3d9_get_caps(
+    HANDLE adapter, const D3DDDIARG_GETCAPS *args)
+{
+    const HRESULT status = osvgpu_d3d9_answer_caps(adapter, args);
+    if (args)
+        OSVGPU_D3D9_TRACE("D3D9GetCaps type size info status", (UINT)args->Type,
+            args->DataSize, args->pInfo != NULL, (UINT)status);
+    return status;
+}
+
 static HRESULT APIENTRY osvgpu_d3d9_create_device(
     HANDLE adapter, D3DDDIARG_CREATEDEVICE *args)
 {
     if (adapter == NULL || args == NULL)
         return E_INVALIDARG;
-    return osvgpu_d3d9_create_device_state(args);
+    const UINT interface_version = args->Interface, version = args->Version,
+        flags = args->Flags.Value;
+    const HRESULT status = osvgpu_d3d9_create_device_state(args);
+    OSVGPU_D3D9_TRACE("D3D9CreateDevice interface version flags status",
+        interface_version, version, flags, (UINT)status);
+    (void)interface_version;
+    (void)version;
+    (void)flags;
+    return status;
 }
 
 static HRESULT APIENTRY osvgpu_d3d9_close_adapter(HANDLE adapter)

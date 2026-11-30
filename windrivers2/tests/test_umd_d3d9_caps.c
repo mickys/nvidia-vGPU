@@ -6,6 +6,10 @@
 #include <string.h>
 #include "osvgpu/umd_protocol.h"
 
+#ifndef OSVGPU_INTERNAL_D3D9_HAL
+#define OSVGPU_INTERNAL_D3D9_HAL 0
+#endif
+
 #define CHECK(condition) do { \
     if (!(condition)) { fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } \
 } while (0)
@@ -37,7 +41,29 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     BYTE output[sizeof(D3DCAPS9) + sizeof(UINT)];
     BYTE expected[sizeof(output)];
     UINT count;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* What d3d9.dll requires of a fixed-function HAL, and nothing else
+     * (notes/d3d9-hal-caps.md). */
+    const D3DCAPS9 implemented = {
+        .DeviceType = D3DDEVTYPE_HAL,
+        .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
+        .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET,
+        .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,
+        .FVFCaps = 1,
+        .MaxVertexIndex = 0xffff,
+        .VertexShaderVersion = D3DVS_VERSION(0, 0),
+        .PixelShaderVersion = D3DPS_VERSION(0, 0),
+    };
+    const UINT operations[2] = {
+        FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION,
+        FORMATOP_OFFSCREEN_RENDERTARGET,
+    };
+#else
     const D3DCAPS9 implemented = {.DeviceType = D3DDEVTYPE_HAL};
+    const UINT operations[2] = {
+        FORMATOP_OFFSCREEN_RENDERTARGET, FORMATOP_OFFSCREEN_RENDERTARGET,
+    };
+#endif
     D3DDDIARG_GETCAPS caps = {
         .Type = D3DDDICAPS_GETFORMATCOUNT,
         .pData = output,
@@ -73,7 +99,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     CHECK(formats[0].Format == D3DDDIFMT_X8R8G8B8 &&
           formats[1].Format == D3DDDIFMT_A8R8G8B8);
     for (UINT i = 0; i < count; ++i)
-        CHECK(formats[i].Operations == FORMATOP_OFFSCREEN_RENDERTARGET &&
+        CHECK(formats[i].Operations == operations[i] &&
               !formats[i].FlipMsTypes && !formats[i].BltMsTypes &&
               !formats[i].PrivateFormatBitCount);
     CHECK(!memcmp(output + sizeof(formats), expected + sizeof(formats),
@@ -92,6 +118,13 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
     caps.pData = output;
     caps.Type = D3DDDICAPS_GETMULTISAMPLEQUALITYLEVELS;
+    CHECK(get_caps(adapter, &caps) == D3DERR_NOTAVAILABLE);
+    CHECK(!memcmp(output, expected, sizeof(output)));
+
+    /* The runtime asks for both and accepts a refusal, with either switch. */
+    caps.Type = D3DDDICAPS_GETD3DQUERYCOUNT;
+    CHECK(get_caps(adapter, &caps) == D3DERR_NOTAVAILABLE);
+    caps.Type = D3DDDICAPS_GETGAMMARAMPCAPS;
     CHECK(get_caps(adapter, &caps) == D3DERR_NOTAVAILABLE);
     CHECK(!memcmp(output, expected, sizeof(output)));
 
@@ -154,6 +187,7 @@ int main(void)
     CHECK(check_caps(args.hAdapter, funcs.pfnGetCaps) == 0);
     CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
     CHECK(FreeLibrary(dll));
-    puts("D3D9 OpenAdapter, format and caps negotiation passed");
+    printf("D3D9 OpenAdapter, format and caps negotiation passed (HAL switch %s)\n",
+           OSVGPU_INTERNAL_D3D9_HAL ? "on" : "off");
     return 0;
 }
