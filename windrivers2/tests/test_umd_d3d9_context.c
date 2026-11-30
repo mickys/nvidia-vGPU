@@ -1137,6 +1137,113 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
         .SrcRect = {40, 7, 44, 9}, .DstRect = {56, 0, 58, 1}, .Flags = {.Linear = 1}};
     CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == 9);
     CHECK(first_row[56] == 0x07070707u && first_row[57] == 0x0f0f0f0fu);
+    /* Format-converting StretchRect between A8R8G8B8 and X8R8G8B8, with point
+     * and linear filters. RGB is preserved; X8 source alpha becomes 0xFF in an
+     * A8 destination. */
+    static UINT x8_result[9][65], x8_source[9][65];
+    memset(x8_result, 0xa5, sizeof(x8_result));
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65; ++x)
+            x8_source[y][x] = 0x50000000u | (y << 8) | x;
+    D3DDDI_SURFACEINFO x8_surface = {
+        .Width = 65, .Height = 9, .pSysMem = x8_result, .SysMemPitch = sizeof(x8_result[0]),
+    };
+    D3DDDIARG_CREATERESOURCE x8_cpu = {
+        .hResource = &x8_surface, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &x8_surface, .SurfCount = 1,
+    };
+    CHECK(create_resource(funcs, args->hDevice, &x8_cpu) == S_OK);
+    D3DDDI_SURFACEINFO x8_from = {
+        .Width = 65, .Height = 9, .pSysMem = x8_source, .SysMemPitch = sizeof(x8_source[0]),
+    };
+    D3DDDIARG_CREATERESOURCE x8_src = {
+        .hResource = &x8_from, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &x8_from, .SurfCount = 1,
+    };
+    CHECK(create_resource(funcs, args->hDevice, &x8_src) == S_OK);
+
+    const unsigned x8_locks = video_locks, x8_writes = video_write_locks;
+    /* A8 to X8, point filter. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = x8_cpu.hResource,
+        .SrcRect = {0, 0, 4, 2}, .DstRect = {10, 5, 18, 9}, .Flags = {.Point = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == x8_locks + 1 &&
+        video_write_locks == x8_writes);
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 8; ++x)
+            CHECK(x8_result[5 + y][10 + x] == source[y / 2][x / 2]);
+    /* A8 to X8, linear filter: two texels across four pixels, blended as
+     * between like formats. Values by hand. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = x8_cpu.hResource,
+        .SrcRect = {40, 7, 42, 8}, .DstRect = {50, 0, 54, 1}, .Flags = {.Linear = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == x8_locks + 2);
+    CHECK(x8_result[0][49] == 0xa5a5a5a5u && x8_result[0][50] == 0x03030303u &&
+          x8_result[0][51] == 0x05050505u && x8_result[0][52] == 0x07070707u &&
+          x8_result[0][53] == 0x09090909u && x8_result[0][54] == 0xa5a5a5a5u);
+
+    /* X8 to A8, point filter: alpha becomes 0xFF. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = x8_src.hResource, .hDstResource = video.hResource,
+        .SrcRect = {0, 0, 4, 2}, .DstRect = {10, 5, 18, 9}, .Flags = {.Point = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == x8_locks + 3 &&
+        video_write_locks == x8_writes + 1);
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
+        .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 8; ++x)
+            CHECK(result[5 + y][10 + x] ==
+                  (0xFF000000u | (x8_source[y / 2][x / 2] & 0x00ffffffu)));
+    /* X8 to A8, linear filter: alpha becomes 0xFF. */
+    blt = (D3DDDIARG_BLT){.hSrcResource = x8_src.hResource, .hDstResource = video.hResource,
+        .SrcRect = {40, 7, 42, 8}, .DstRect = {50, 0, 54, 1}, .Flags = {.Linear = 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK && video_locks == x8_locks + 5 &&
+        video_write_locks == x8_writes + 2);
+    blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
+        .SrcRect = {50, 0, 54, 1}, .DstRect = {50, 0, 54, 1}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+    CHECK(result[0][50] == 0xff000728u && result[0][51] == 0xff000728u &&
+          result[0][52] == 0xff000729u && result[0][53] == 0xff000729u);
+
+    /* Equal sizes convert too, with either filter or none, pixel for pixel:
+     * X8 to A8 gets alpha one, A8 to X8 keeps the bytes. */
+    static const D3DDDI_BLTFLAGS equal_flags[3] = {{.Value = 0}, {.Point = 1},
+        {.Linear = 1}};
+    for (UINT i = 0; i < 3; ++i) {
+        blt = (D3DDDIARG_BLT){.hSrcResource = x8_src.hResource,
+            .hDstResource = video.hResource, .SrcRect = {3, 1, 11, 6},
+            .DstRect = {20, 2, 28, 7}, .Flags = equal_flags[i]};
+        CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+        blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
+            .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
+        CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+        for (UINT y = 0; y < 5; ++y)
+            for (UINT x = 0; x < 8; ++x)
+                CHECK(result[2 + y][20 + x] ==
+                      (0xFF000000u | (x8_source[1 + y][3 + x] & 0x00ffffffu)));
+        /* What is beside the rectangle is what it was: the point stretch
+         * above wrote it. */
+        CHECK(result[5][10] == (0xFF000000u | (x8_source[0][0] & 0x00ffffffu)));
+
+        memset(x8_result, 0xa5, sizeof(x8_result));
+        blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource,
+            .hDstResource = x8_cpu.hResource, .SrcRect = {20, 2, 28, 7},
+            .DstRect = {1, 3, 9, 8}, .Flags = equal_flags[i]};
+        CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+        for (UINT y = 0; y < 9; ++y)
+            for (UINT x = 0; x < 65; ++x)
+                CHECK(x8_result[y][x] == (x >= 1 && x < 9 && y >= 3 && y < 8 ?
+                      result[2 + y - 3][20 + x - 1] : 0xa5a5a5a5u));
+    }
+    /* Between two system surfaces as well. */
+    memset(x8_result, 0xa5, sizeof(x8_result));
+    blt = (D3DDDIARG_BLT){.hSrcResource = from_handle, .hDstResource = x8_cpu.hResource,
+        .SrcRect = {5, 2, 9, 4}, .DstRect = {0, 0, 4, 2}};
+    CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+    for (UINT y = 0; y < 2; ++y)
+        for (UINT x = 0; x < 4; ++x)
+            CHECK(x8_result[y][x] == source[2 + y][5 + x]);
+
+    CHECK(funcs->pfnDestroyResource(args->hDevice, x8_cpu.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(args->hDevice, x8_src.hResource) == S_OK);
     D3DDDIARG_COLORFILL fill = {.hResource = video.hResource, .DstRect = {1, 2, 5, 6},
         .Color = 0x7bde2468u};
     const unsigned before = renders;

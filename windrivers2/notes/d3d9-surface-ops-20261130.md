@@ -122,11 +122,27 @@ does not sample the textures. `test_d3d9_textured_draw` does (card #20's draw):
 two more cases write a 64x64 dynamic texture through a discard lock, draw with
 it, and do both again; they ran once natively with this change on top of #20.
 
+## StretchRect between A8R8G8B8 and X8R8G8B8 (card #119, first piece)
+
+Behind the same switch. `Blt` accepts the two formats as source and destination
+of each other, at any size, with the point or linear filter or none. RGB is
+treated as between like formats. An X8R8G8B8 source has no alpha, so an
+A8R8G8B8 destination gets 0xFF; an X8R8G8B8 destination keeps the source's
+fourth byte. At equal sizes the pair goes through the stretch loop, which maps
+each pixel to its own texel, because the copy path moves texels as they are and
+still refuses two formats (so `TexBlt` and the volume copies are unchanged).
+
+Offline only (`test_umd_d3d9_context`): both directions, every pixel, at equal
+sizes with each flag and stretched with both filters. **Not shown natively**, and
+not shown that `d3d9.dll` sends such a StretchRect to the driver at all: the
+format table in `osvgpu_umd_d3d9.c` lists no format-conversion operation. A
+native pass has to check that first.
+
 ## Not done
 
 Cube and volume textures, other formats (R5G6B5, A8, L8, DXT, float, depth),
-render targets with other formats or with mips, linear or format-converting
-`StretchRect` on video surfaces, renaming on a discard lock, no-wait locks,
+render targets with other formats or with mips, format-converting
+`StretchRect` between other formats, renaming on a discard lock, no-wait locks,
 automatic mips and resolve. A draw samples level 0 only
 (`d3d9-textured-draw-20261130.md`).
 \n

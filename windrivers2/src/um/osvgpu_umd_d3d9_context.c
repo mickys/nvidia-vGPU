@@ -645,6 +645,17 @@ static void decode_row(D3DDDIFORMAT format, BYTE *to, const BYTE *blocks, UINT p
     }
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* A8R8G8B8 and X8R8G8B8 have the same memory layout; the X byte is ignored
+ * for rendering but preserved by copies and stretches. */
+static BOOL same_texel_layout(D3DDDIFORMAT a, D3DDDIFORMAT b)
+{
+    return a == b ||
+        (a == D3DDDIFMT_A8R8G8B8 && b == D3DDDIFMT_X8R8G8B8) ||
+        (a == D3DDDIFMT_X8R8G8B8 && b == D3DDDIFMT_A8R8G8B8);
+}
+#endif
+
 static UINT mip_extent(UINT extent, UINT level)
 {
     return extent >> level ? extent >> level : 1;
@@ -1359,12 +1370,25 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
                                                args->SrcSubResourceIndex);
     osvgpu_d3d9_resource *target = level_of(find_resource(device, args->hDstResource),
                                             args->DstSubResourceIndex);
-    if (src_width == dst_width && src_height == dst_height)
+    /* A copy moves texels as they are. Between A8R8G8B8 and X8R8G8B8 an equal
+     * size goes through the loops below like a stretch, which maps each pixel to
+     * its own texel and gives an A8R8G8B8 destination its alpha. */
+    BOOL converting = FALSE;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    converting = src && target && src->format != target->format &&
+        same_texel_layout(src->format, target->format);
+#endif
+    if (src_width == dst_width && src_height == dst_height && !converting)
         return copy_box(device, target, src, dst.Left, dst.Top, 0, &box, FALSE);
 
     if (!src || !target || src->locked || target->locked ||
         src->buffer || target->buffer || src->volume || target->volume ||
-        src->format != target->format || !box_fits(src, &box) || !box_fits(target, &dst))
+#if OSVGPU_INTERNAL_D3D9_HAL
+        !same_texel_layout(src->format, target->format) ||
+#else
+        src->format != target->format ||
+#endif
+        !box_fits(src, &box) || !box_fits(target, &dst))
         return E_INVALIDARG;
     const BOOL video = !src->pixels || !target->pixels;
     /* The linear filter blends 8-bit channels, and only StretchRect asks it of
@@ -1410,6 +1434,9 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
      * pixel's centre. A stretch between system surfaces keeps its rule, the
      * texel under the pixel's top-left corner. */
     const UINT centre = video ? 1 : 0;
+    /* An X8R8G8B8 texel has no alpha: in an A8R8G8B8 destination it is one. */
+    const BOOL opaque = src->format == D3DDDIFMT_X8R8G8B8 &&
+        target->format == D3DDDIFMT_A8R8G8B8;
     for (UINT y = 0; linear && y < dst_height; ++y) {
         UINT upper, lower, down;
         linear_axis(y, box.Top, src_height, dst_height, src->height, &upper, &lower, &down);
@@ -1420,7 +1447,9 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
             for (UINT i = 0; i < 4; ++i)
                 memcpy(&texel[i], snapshot + (size_t)(at[i][1] - read.Top) * row_bytes +
                        (size_t)(at[i][0] - read.Left) * 4, 4);
-            const UINT blended = blend_texels(texel, across, down);
+            UINT blended = blend_texels(texel, across, down);
+            if (opaque)
+                blended |= 0xFF000000u;
             memcpy(byte_at(dst_base, target, dst.Left + x, dst.Top + y, 0), &blended, 4);
         }
     }
@@ -1429,9 +1458,17 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         for (UINT x = 0; x < dst_width; ++x) {
             const UINT sx = (UINT)((2 * (UINT64)x + centre) * src_width /
                                    (2 * (UINT64)dst_width));
-            memcpy(byte_at(dst_base, target, dst.Left + x, dst.Top + y, 0),
-                   snapshot + sy * row_bytes + sx * src->bytes_per_element,
-                   src->bytes_per_element);
+            const BYTE *from = snapshot + sy * row_bytes +
+                sx * src->bytes_per_element;
+            BYTE *to = byte_at(dst_base, target, dst.Left + x, dst.Top + y, 0);
+            if (opaque) { /* four bytes a texel */
+                UINT texel;
+                memcpy(&texel, from, sizeof(texel));
+                texel |= 0xFF000000u;
+                memcpy(to, &texel, sizeof(texel));
+            } else {
+                memcpy(to, from, src->bytes_per_element);
+            }
         }
     }
     HeapFree(GetProcessHeap(), 0, snapshot);
