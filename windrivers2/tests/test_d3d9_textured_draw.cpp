@@ -226,6 +226,74 @@ static DWORD bilinear(float u, float v)
     return out;
 }
 
+// A 64x64 texture of 8 or 16 bit texels, in the default pool through a
+// system-memory one, or managed.
+static IDirect3DTexture9 *packed_texture(D3DFORMAT format, UINT bytes, D3DPOOL pool,
+                                         const std::function<UINT(UINT, UINT)> &value)
+{
+    IDirect3DTexture9 *written = nullptr, *video = nullptr;
+    if (!CALL(device->CreateTexture(extent, extent, 1, 0, format,
+            pool == D3DPOOL_MANAGED ? D3DPOOL_MANAGED : D3DPOOL_SYSTEMMEM, &written, nullptr)))
+        return nullptr;
+    D3DLOCKED_RECT lock = {};
+    if (CALL(written->LockRect(0, &lock, nullptr, 0))) {
+        for (UINT y = 0; y < extent; ++y)
+            for (UINT x = 0; x < extent; ++x) {
+                const UINT texel_value = value(x, y);
+                memcpy(static_cast<BYTE *>(lock.pBits) + y * lock.Pitch + x * bytes,
+                       &texel_value, bytes);
+            }
+        CALL(written->UnlockRect(0));
+    }
+    if (pool == D3DPOOL_MANAGED) return written;
+    if (!CALL(device->CreateTexture(extent, extent, 1, 0, format, D3DPOOL_DEFAULT, &video,
+            nullptr)) || !CALL(device->UpdateTexture(written, video))) {
+        written->Release();
+        return nullptr;
+    }
+    written->Release();
+    return video;
+}
+
+// L8, A8 and R5G6B5, each drawn one texel to a pixel with the texture alone.
+static void packed_formats()
+{
+    const auto luminance = [](UINT x, UINT y) { return (x * 3u + y * 5u + 7u) & 255u; };
+    const auto alpha = [](UINT x, UINT y) { return (x * 5u + y * 3u + 11u) & 255u; };
+    const auto packed = [](UINT x, UINT y) {
+        return ((x & 31u) << 11) | ((y & 63u) << 5) | ((x + y) & 31u);
+    };
+    texture_only();
+    const struct {
+        const char *name; D3DFORMAT format; UINT bytes; D3DPOOL pool;
+        std::function<UINT(UINT, UINT)> value; expectation expected; UINT tolerance;
+    } cases[] = {
+        {"L8", D3DFMT_L8, 1, D3DPOOL_DEFAULT, luminance,
+         [=](UINT x, UINT y) { return 0xff000000u | luminance(x, y) * 0x010101u; }, 0},
+        {"A8", D3DFMT_A8, 1, D3DPOOL_DEFAULT, alpha,
+         [=](UINT x, UINT y) { return alpha(x, y) << 24; }, 0},
+        {"R5G6B5", D3DFMT_R5G6B5, 2, D3DPOOL_DEFAULT, packed,
+         [=](UINT x, UINT y) {
+             const UINT w = packed(x, y);
+             return 0xff000000u | ((((w >> 11) * 255u + 15u) / 31u) << 16) |
+                 (((((w >> 5) & 63u) * 255u + 31u) / 63u) << 8) |
+                 (((w & 31u) * 255u + 15u) / 31u);
+         }, 1},
+        {"managed L8", D3DFMT_L8, 1, D3DPOOL_MANAGED, luminance,
+         [=](UINT x, UINT y) { return 0xff000000u | luminance(x, y) * 0x010101u; }, 0},
+    };
+    for (const auto &c : cases) {
+        printf("=== %s\n", c.name);
+        IDirect3DTexture9 *texture = packed_texture(c.format, c.bytes, c.pool, c.value);
+        if (!texture) continue;
+        begin(texture);
+        quad(0, 0, 1, 1, 0xffffffffu);
+        finish(c.name, c.expected, 0xffffffffu, c.tolerance);
+        CALL(device->SetTexture(0, nullptr));
+        texture->Release();
+    }
+}
+
 static void run()
 {
     IDirect3DTexture9 *system = nullptr;
@@ -397,6 +465,8 @@ static void run()
             finish(name, [=](UINT x, UINT y) { return texel(x, y, salt); });
         }
     }
+
+    packed_formats();
 
     // Without a texture the default stage still draws the diffuse colour.
     default_stage();

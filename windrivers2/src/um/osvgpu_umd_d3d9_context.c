@@ -430,6 +430,49 @@ static BOOL plain_surface_flags(D3DDDI_RESOURCEFLAGS flags)
 }
 #endif
 
+/* Texture formats narrower than 32 bits. System memory holds the application's
+ * texels; a video texture holds each one widened to B8G8R8A8, which the
+ * miniport already samples. Returns the application's texel size, or 0. */
+static UINT widened_texel_bytes(D3DDDIFORMAT format)
+{
+#if OSVGPU_INTERNAL_D3D9_HAL
+    switch (format) {
+    case D3DDDIFMT_L8:
+    case D3DDDIFMT_A8:
+        return 1;
+    case D3DDDIFMT_R5G6B5:
+        return 2;
+    default:
+        return 0;
+    }
+#else
+    (void)format;
+    return 0;
+#endif
+}
+
+/* One row. A missing colour channel of A8 reads as zero, a missing alpha as
+ * one. A five or six bit channel is a fraction of 31 or 63, rounded to the
+ * nearest fraction of 255. */
+static void widen_row(D3DDDIFORMAT format, BYTE *to, const BYTE *from, UINT width)
+{
+    for (UINT i = 0; i < width; ++i) {
+        UINT texel;
+        if (format == D3DDDIFMT_L8) {
+            texel = 0xff000000u | from[i] * 0x010101u;
+        } else if (format == D3DDDIFMT_A8) {
+            texel = (UINT)from[i] << 24;
+        } else {
+            WORD packed;
+            memcpy(&packed, from + 2u * i, sizeof(packed));
+            const UINT red = packed >> 11, green = (packed >> 5) & 63u, blue = packed & 31u;
+            texel = 0xff000000u | ((red * 255u + 15u) / 31u << 16) |
+                ((green * 255u + 31u) / 63u << 8) | (blue * 255u + 15u) / 31u;
+        }
+        memcpy(to + 4u * i, &texel, sizeof(texel));
+    }
+}
+
 static UINT mip_extent(UINT extent, UINT level)
 {
     return extent >> level ? extent >> level : 1;
@@ -497,8 +540,13 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
      * the same linear allocation without the render-target use. */
     plain = !flags.RenderTarget && !depth;
 #endif
+    /* A widened format is only a texture whose texels the application never
+     * locks in video memory. */
+    const BOOL widened = widened_texel_bytes(args->Format) && args->Flags.Texture &&
+        !args->Flags.RenderTarget && !args->Flags.Dynamic;
     if (!video_pool || (depth ? args->Format != D3DDDIFMT_D24S8 :
-        args->Format != D3DDDIFMT_X8R8G8B8 && args->Format != D3DDDIFMT_A8R8G8B8) ||
+        args->Format != D3DDDIFMT_X8R8G8B8 && args->Format != D3DDDIFMT_A8R8G8B8 &&
+        !widened) ||
 #if OSVGPU_INTERNAL_D3D9_HAL
         (depth ? !depth_surface_flags(flags) :
          plain ? !plain_surface_flags(flags) : flags.Value != supported.Value) ||
@@ -703,11 +751,13 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
              args->Format != D3DDDIFMT_INDEX32))
             return D3DERR_NOTAVAILABLE;
     } else if (args->Format != D3DDDIFMT_A8R8G8B8 &&
-               args->Format != D3DDDIFMT_X8R8G8B8) {
+               args->Format != D3DDDIFMT_X8R8G8B8 &&
+               (!widened_texel_bytes(args->Format) || volume)) {
         return D3DERR_NOTAVAILABLE;
     }
 
-    const UINT element = buffer ? 1 : 4;
+    const UINT narrow = widened_texel_bytes(args->Format);
+    const UINT element = buffer ? 1 : narrow ? narrow : 4;
     const UINT height = buffer ? 1 : surface->Height;
     const UINT depth = volume ? surface->Depth : 1;
     const UINT pitch = buffer ? surface->Width : surface->SysMemPitch;
@@ -994,7 +1044,11 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
         !box_fits(src, box) || !region_fits(x, width, dst->width) ||
         !region_fits(y, height, dst->height) || !region_fits(z, depth, dst->depth))
         return E_INVALIDARG;
-    if (!copy_destination(dst) || !copy_source(src, dst))
+    /* Texel sizes differ only between an application's narrow texels and their
+     * widened video copy, and only that direction is made. */
+    const BOOL widen = src->bytes_per_element != dst->bytes_per_element;
+    if (!copy_destination(dst) || !copy_source(src, dst) ||
+        (widen && (!src->pixels || !dst->allocation)))
         return D3DERR_NOTAVAILABLE;
 
     BYTE *src_base, *dst_base;
@@ -1028,7 +1082,11 @@ static HRESULT copy_box(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *
         for (UINT row = 0; row < height; ++row) {
             const BYTE *input = snapshot ? snapshot + slice * slice_bytes + (SIZE_T)row * row_bytes
                 : byte_at(src_base, src, box->Left, box->Top + row, box->Front + slice);
-            memcpy(byte_at(dst_base, dst, x, y + row, z + slice), input, row_bytes);
+            if (widen)
+                widen_row(src->format, byte_at(dst_base, dst, x, y + row, z + slice), input,
+                          width);
+            else
+                memcpy(byte_at(dst_base, dst, x, y + row, z + slice), input, row_bytes);
         }
     }
     if (snapshot)
@@ -1080,7 +1138,8 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         return E_INVALIDARG;
     const BOOL video = !src->pixels || !target->pixels;
 #if OSVGPU_INTERNAL_D3D9_HAL
-    if (video && (!copy_destination(target) || !copy_source(src, target)))
+    if ((video && (!copy_destination(target) || !copy_source(src, target))) ||
+        src->bytes_per_element != target->bytes_per_element)
         return D3DERR_NOTAVAILABLE;
 #else
     if (video)

@@ -79,6 +79,7 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
             FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE,
         FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE,
         FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH,
+        FORMATOP_TEXTURE, FORMATOP_TEXTURE, FORMATOP_TEXTURE,
     };
 #else
     const D3DCAPS9 implemented = {.DeviceType = D3DDEVTYPE_HAL};
@@ -122,6 +123,8 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
           formats[1].Format == D3DDDIFMT_A8R8G8B8);
 #if OSVGPU_INTERNAL_D3D9_HAL
     CHECK(formats[2].Format == D3DDDIFMT_D24S8);
+    CHECK(formats[3].Format == D3DDDIFMT_L8 && formats[4].Format == D3DDDIFMT_A8 &&
+          formats[5].Format == D3DDDIFMT_R5G6B5);
 #endif
     for (UINT i = 0; i < count; ++i)
         CHECK(formats[i].Operations == operations[i] &&

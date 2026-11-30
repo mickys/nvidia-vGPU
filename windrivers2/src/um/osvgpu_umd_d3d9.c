@@ -29,6 +29,10 @@ static const FORMATOP osvgpu_d3d9_formats[] = {
         FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE},
     {.Format = D3DDDIFMT_D24S8, .Operations = FORMATOP_ZSTENCIL |
         FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH},
+    /* Textures only. In video memory their texels are stored as B8G8R8A8. */
+    {.Format = D3DDDIFMT_L8, .Operations = FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_A8, .Operations = FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_R5G6B5, .Operations = FORMATOP_TEXTURE},
 #else
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif

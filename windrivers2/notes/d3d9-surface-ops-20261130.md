@@ -129,3 +129,29 @@ render targets with other formats or with mips, linear or format-converting
 `StretchRect` on video surfaces, renaming on a discard lock, no-wait locks,
 automatic mips and resolve. A draw samples level 0 only
 (`d3d9-textured-draw-20261130.md`).
+\n
+## L8, A8 and R5G6B5 textures (card #104, first piece)
+
+Textures only, behind the same switch. System memory holds the application's
+own texels. A video texture in one of these formats stores each texel widened to
+B8G8R8A8, which the miniport already samples, so the miniport is unchanged. The
+copy from system to video memory (`UpdateTexture`, `UpdateSurface`, a managed
+texture's upload) widens the texels:
+
+- L8 reads as (L, L, L, 1);
+- A8 reads as (0, 0, 0, A);
+- R5G6B5 reads with alpha one, each channel rounded to the nearest 1/255.
+
+Refused for these formats: a dynamic texture (the application would lock narrow
+texels), a render target, a video offscreen plain surface, a copy from video
+back to system memory, and a stretch between the two texel sizes. A copy between
+two video textures of one of these formats is refused too.
+
+Run once natively: signed trial 2026.11.29.5224 (main `1e4cbcbc` with this
+change, switch on), slot c02. `test_d3d9_textured_draw` draws a 64x64 texture of
+each format one texel to a pixel, and a managed L8 texture: L8 and A8 matched
+every pixel exactly, R5G6B5 within a tolerance of 1 (largest difference seen:
+0). The test's earlier cases and `test_d3d9_surface_ops` passed in the same
+boot. Both programs passed on adapter 0. Only `SELECTARG1` of the texture was
+drawn with the new formats, with point filtering, at that one size, with no mip
+chain.

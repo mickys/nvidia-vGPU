@@ -652,6 +652,86 @@ static int check_queries(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     return 0;
 }
 
+/* L8, A8 and R5G6B5 textures: narrow in system memory, B8G8R8A8 in video
+ * memory, widened by the copy. Runs on the device of check_video_surface. */
+static int check_widened_textures(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    static const struct { D3DDDIFORMAT format; UINT bytes; } cases[] = {
+        {D3DDDIFMT_L8, 1}, {D3DDDIFMT_A8, 1}, {D3DDDIFMT_R5G6B5, 2},
+    };
+    static BYTE texels[9][65 * 2], copy[9][65 * 2];
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        for (UINT y = 0; y < 9; ++y)
+            for (UINT x = 0; x < sizeof(texels[0]); ++x)
+                texels[y][x] = (BYTE)(x * 7u + y * 29u + i);
+        D3DDDI_SURFACEINFO system = {.Width = 65, .Height = 9, .pSysMem = texels,
+            .SysMemPitch = sizeof(texels[0])};
+        D3DDDIARG_CREATERESOURCE cpu = {.hResource = &system, .Pool = D3DDDIPOOL_SYSTEMMEM,
+            .Format = cases[i].format, .pSurfList = &system, .SurfCount = 1,
+            .Flags = {.Texture = 1}};
+        CHECK(create_resource(funcs, device, &cpu) == S_OK);
+        D3DDDI_SURFACEINFO local = {.Width = 65, .Height = 9};
+        D3DDDIARG_CREATERESOURCE video = {.hResource = &runtime_target,
+            .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = cases[i].format, .pSurfList = &local,
+            .SurfCount = 1};
+        /* Not as an offscreen plain surface, a render target or a lockable texture. */
+        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+        video.Flags = (D3DDDI_RESOURCEFLAGS){.RenderTarget = 1, .NotLockable = 1};
+        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+        video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .Dynamic = 1};
+        CHECK(create_resource(funcs, device, &video) == D3DERR_NOTAVAILABLE);
+        video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
+        CHECK(create_resource(funcs, device, &video) == S_OK);
+
+        D3DDDIARG_TEXBLT1 upload = {.hDstResource = video.hResource,
+            .hSrcResource = cpu.hResource, .SrcRect = {0, 0, 65, 9}};
+        CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+        for (UINT y = 0; y < 9; ++y)
+            for (UINT x = 0; x < 65; ++x) {
+                UINT stored;
+                memcpy(&stored, (const BYTE *)target_backing + y * 512 + x * 4, 4);
+                UINT expected;
+                if (cases[i].format == D3DDDIFMT_L8) {
+                    expected = 0xff000000u | texels[y][x] * 0x010101u;
+                } else if (cases[i].format == D3DDDIFMT_A8) {
+                    expected = (UINT)texels[y][x] << 24;
+                } else {
+                    const UINT packed = texels[y][2 * x] | (UINT)texels[y][2 * x + 1] << 8;
+                    expected = 0xff000000u |
+                        ((((packed >> 11) * 527u + 23u) >> 6) << 16) |
+                        (((((packed >> 5) & 63u) * 259u + 33u) >> 6) << 8) |
+                        (((packed & 31u) * 527u + 23u) >> 6);
+                }
+                CHECK(stored == expected);
+            }
+
+        /* No copy back into narrow texels, and no stretch across the two sizes. */
+        D3DDDI_SURFACEINFO other = system;
+        other.pSysMem = copy;
+        D3DDDIARG_CREATERESOURCE second = cpu;
+        second.hResource = &other;
+        second.pSurfList = &other;
+        CHECK(create_resource(funcs, device, &second) == S_OK);
+        D3DDDIARG_BLT blt = {.hSrcResource = video.hResource, .hDstResource = second.hResource,
+            .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
+        CHECK(funcs->pfnBlt(device, &blt) == D3DERR_NOTAVAILABLE);
+        blt = (D3DDDIARG_BLT){.hSrcResource = cpu.hResource, .hDstResource = video.hResource,
+            .SrcRect = {0, 0, 4, 2}, .DstRect = {0, 0, 8, 4}};
+        CHECK(funcs->pfnBlt(device, &blt) == D3DERR_NOTAVAILABLE);
+        /* Between two system surfaces the texels are copied as they are. */
+        blt = (D3DDDIARG_BLT){.hSrcResource = cpu.hResource, .hDstResource = second.hResource,
+            .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
+        CHECK(funcs->pfnBlt(device, &blt) == S_OK);
+        for (UINT y = 0; y < 9; ++y)
+            CHECK(!memcmp(copy[y], texels[y], 65u * cases[i].bytes));
+
+        CHECK(funcs->pfnDestroyResource(device, second.hResource) == S_OK);
+        CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
+        CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+    }
+    return 0;
+}
+
 /* An offscreen plain surface in video memory: Lock, UpdateSurface into it,
  * a copy inside it, and a copy back to system memory. */
 static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
@@ -786,6 +866,7 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     CHECK(funcs->pfnLock(args->hDevice, &discard) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
     CHECK(check_mip_chain(args->hDevice, funcs) == 0);
+    CHECK(check_widened_textures(args->hDevice, funcs) == 0);
     CHECK(check_queries(args->hDevice, funcs) == 0);
     CHECK(funcs->pfnDestroyDevice(args->hDevice) == S_OK);
     alpha_mode = FALSE;
