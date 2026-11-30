@@ -11,6 +11,7 @@ import sys
 import subprocess
 import tempfile
 import unittest
+from xml.etree import ElementTree
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -679,6 +680,25 @@ class RoundsTest(unittest.TestCase):
         self.assertIn("bus='0x05'", balloon, "the balloon has its own root port; older addresses stay put")
         self.assertEqual(text.count("model='pcie-root-port'"), 5)
         self.assertIn("<currentMemory unit='MiB'>8192</currentMemory>", text)
+
+    def test_slot_xml_has_hyperv_enlightenments_in_both_displays(self):
+        for display in vr.DISPLAYS:
+            text = vr.domain_xml(self.t.cfg, "n", self.root / "slots/c01", "u", "m", 1,
+                                 display=display)
+            root = ElementTree.fromstring(text)
+            features = root.find("features")
+            hyperv = features.find("hyperv")
+            self.assertIsNotNone(hyperv, display)
+            for name in ("relaxed", "vapic", "spinlocks", "vpindex", "runtime", "synic",
+                         "stimer", "reset", "frequencies", "tlbflush", "ipi"):
+                self.assertEqual(hyperv.find(name).get("state"), "on", (display, name))
+            self.assertEqual(hyperv.find("spinlocks").get("retries"), "8191")
+            for kept in ("acpi", "apic", "smm"):
+                self.assertIsNotNone(features.find(kept), (display, kept))
+            clock = root.find("clock")
+            self.assertEqual(clock.get("offset"), "localtime")
+            timers = {t.get("name"): t.get("present") for t in clock.findall("timer")}
+            self.assertEqual(timers, {"hypervclock": "yes"}, display)
 
     def test_support_build_installs_balloon_and_gates_it(self):
         seed_base(self.t, self.root)

@@ -250,6 +250,29 @@ def next_id(prefix, existing):
 DISPLAYS = ("vga", "ramfb")
 
 
+# Hyper-V enlightenments for the Windows guests (card #80): the reference time
+# page and synthetic timers, the virtual APIC assist, enlightened spinlocks, IPIs
+# and TLB flushes. They add CPUID bits, synthetic MSRs and a clock, with no device
+# or PCI address change; base b0004, installed without them, booted unchanged with
+# them. synic needs vpindex; stimer needs synic
+# and the hypervclock timer; tlbflush and ipi need vpindex.
+HYPERV = """
+    <hyperv>
+      <relaxed state='on'/>
+      <vapic state='on'/>
+      <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <runtime state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
+      <reset state='on'/>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+    </hyperv>
+    """
+
+
 def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None, work=None,
                display="vga"):
     """Slot hardware. The PCI and drive addresses are pinned to the layout the
@@ -294,11 +317,13 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None,
     <loader readonly='yes' secure='yes' type='pflash'>{cfg['loader']}</loader>
     <nvram template='{cfg['nvram_template']}'>{slot_dir}/nvram.fd</nvram>
   </os>
-  <features><acpi/><apic/><smm state='on'/></features>
+  <features><acpi/><apic/>{HYPERV}<smm state='on'/></features>
   <cpu mode='host-passthrough' check='none' migratable='off'>
     <topology sockets='1' dies='1' cores='{cfg['vcpus']}' threads='1'/>
   </cpu>
-  <clock offset='localtime'/>
+  <clock offset='localtime'>
+    <timer name='hypervclock' present='yes'/>
+  </clock>
   <on_poweroff>destroy</on_poweroff>
   <on_reboot>destroy</on_reboot>
   <on_crash>destroy</on_crash>
