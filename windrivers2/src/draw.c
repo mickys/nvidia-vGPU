@@ -21,11 +21,15 @@ uint32_t osvgpu_vertex_format_bytes(uint32_t format)
     case 2: case 3: case 4: return 16; /* R32G32B32A32 */
     case 6: case 7: case 8: return 12; /* R32G32B32 */
     case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: return 8;
+    case 11: case 12: case 13: case 14: return 8; /* R16G16B16A16 */
     case 16: case 17: case 18: return 8; /* R32G32 */
     case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM:
-    case 34: /* R16G16_FLOAT */
-    case 38: /* R16G16_SINT */
-    case 28: case 30: case 32: case 41: case 42: case 43: return 4;
+    case 25: case 26: /* R10G10B10A2_UINT, R11G11B10_FLOAT */
+    case 34: case 35: case 36: case 37: case 38: /* R16G16 */
+    case 28: case 30: case 31: case 32: case 41: case 42: case 43: return 4;
+    case 49: case 50: case 51: case 52: /* R8G8 */
+    case 54: case 56: case 57: case 58: case 59: return 2; /* R16 */
+    case 61: case 62: case 63: case 64: return 1; /* R8 */
     default:return 0;
     }
 }
@@ -283,18 +287,30 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
  * stream[4:0], inactive[6], offset[20:7], widths[26:21], type[29:27]. */
 static uint32_t vertex_attribute(uint32_t format)
 {
+    /* NUMERICAL_TYPE values. */
+    enum { SNORM = 1, UNORM = 2, SINT = 3, UINT = 4, FLOAT = 7 };
     uint32_t widths, type;
     switch(format){
-    case 2: case 3: case 4: widths=1;type=format==2?7:format==3?4:3;break;
-    case 6: case 7: case 8: widths=2;type=format==6?7:format==7?4:3;break;
-    case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: widths=3;type=7;break; /* R16_G16_B16_A16, NUM_FLOAT */
-    case 16: case 17: case 18: widths=4;type=format==16?7:format==17?4:3;break;
-    case 28: case 30: case 32: widths=10;type=format==28?2:format==30?4:3;break;
-    case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM:
-        widths=0x30;type=2;break; /* A2B10G10R10, NUM_UNORM, R in the low bits */
-    case 34: widths=15;type=7;break; /* R16_G16, NUM_FLOAT */
-    case 38: widths=15;type=3;break; /* C997 R16_G16, NUM_SINT */
-    case 41: case 42: case 43: widths=18;type=format==41?7:format==42?4:3;break;
+    case 2: case 3: case 4: widths=1;type=format==2?FLOAT:format==3?UINT:SINT;break;
+    case 6: case 7: case 8: widths=2;type=format==6?FLOAT:format==7?UINT:SINT;break;
+    case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: widths=3;type=FLOAT;break; /* R16_G16_B16_A16 */
+    case 11: case 12: case 13: case 14:
+        widths=3;type=format==11?UNORM:format==12?UINT:format==13?SNORM:SINT;break;
+    case 16: case 17: case 18: widths=4;type=format==16?FLOAT:format==17?UINT:SINT;break;
+    case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM: case 25:
+        widths=0x30;type=format==25?UINT:UNORM;break; /* A2B10G10R10, R in the low bits */
+    case 26: widths=0x31;type=FLOAT;break; /* B10G11R11, R in the low bits */
+    case 28: case 30: case 31: case 32: /* R8_G8_B8_A8 */
+        widths=10;type=format==28?UNORM:format==30?UINT:format==31?SNORM:SINT;break;
+    case 34: case 35: case 36: case 37: case 38: /* R16_G16 */
+        widths=15;type=format==34?FLOAT:format==35?UNORM:format==36?UINT:format==37?SNORM:SINT;break;
+    case 41: case 42: case 43: widths=18;type=format==41?FLOAT:format==42?UINT:SINT;break;
+    case 49: case 50: case 51: case 52: /* R8_G8 */
+        widths=0x18;type=format==49?UNORM:format==50?UINT:format==51?SNORM:SINT;break;
+    case 54: case 56: case 57: case 58: case 59: /* R16 */
+        widths=0x1b;type=format==54?FLOAT:format==56?UNORM:format==57?UINT:format==58?SNORM:SINT;break;
+    case 61: case 62: case 63: case 64: /* R8 */
+        widths=0x1d;type=format==61?UNORM:format==62?UINT:format==63?SNORM:SINT;break;
     default:return 0;
     }
     return (widths<<21)|(type<<27);

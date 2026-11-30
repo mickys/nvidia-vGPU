@@ -362,7 +362,7 @@ static void test_squidroom_packed_vertex(void)
     --a[3].width;
     check(d, a, OSVGPU_DRAW_UNSUPPORTED, 6);
     ++a[3].width;
-    d.attributes[1].format = 25; /* R10G10B10A2_UINT is a different fetch type. */
+    d.attributes[1].format = 23; /* R10G10B10A2_TYPELESS */
     check(d, a, OSVGPU_DRAW_UNSUPPORTED, 6);
     d.attributes[1].format = OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
     d.attributes[2].format = 33; /* R16G16_TYPELESS */
@@ -1373,8 +1373,107 @@ static void test_c997_timestamp(void)
         OSVGPU_TIMESTAMP_METHOD_WORDS - 1u, &words));
 }
 
+/* Every vertex format the encoder accepts, with its size and the C997
+ * attribute word without stream and offset. */
+static void test_vertex_formats(void)
+{
+#define WORD(widths, type) (((uint32_t)(widths) << 21) | ((uint32_t)(type) << 27))
+    static const struct { uint32_t format, bytes, word; } formats[] = {
+        {2,16,WORD(1,7)}, {3,16,WORD(1,4)}, {4,16,WORD(1,3)},
+        {6,12,WORD(2,7)}, {7,12,WORD(2,4)}, {8,12,WORD(2,3)},
+        {10,8,WORD(3,7)}, {11,8,WORD(3,2)}, {12,8,WORD(3,4)}, {13,8,WORD(3,1)}, {14,8,WORD(3,3)},
+        {16,8,WORD(4,7)}, {17,8,WORD(4,4)}, {18,8,WORD(4,3)},
+        {24,4,WORD(0x30,2)}, {25,4,WORD(0x30,4)}, {26,4,WORD(0x31,7)},
+        {28,4,WORD(10,2)}, {30,4,WORD(10,4)}, {31,4,WORD(10,1)}, {32,4,WORD(10,3)},
+        {34,4,WORD(15,7)}, {35,4,WORD(15,2)}, {36,4,WORD(15,4)}, {37,4,WORD(15,1)}, {38,4,WORD(15,3)},
+        {41,4,WORD(18,7)}, {42,4,WORD(18,4)}, {43,4,WORD(18,3)},
+        {49,2,WORD(0x18,2)}, {50,2,WORD(0x18,4)}, {51,2,WORD(0x18,1)}, {52,2,WORD(0x18,3)},
+        {54,2,WORD(0x1b,7)}, {56,2,WORD(0x1b,2)}, {57,2,WORD(0x1b,4)}, {58,2,WORD(0x1b,1)}, {59,2,WORD(0x1b,3)},
+        {61,1,WORD(0x1d,2)}, {62,1,WORD(0x1d,4)}, {63,1,WORD(0x1d,1)}, {64,1,WORD(0x1d,3)},
+    };
+#undef WORD
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000,4096,0,32,16,128,28},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,240,1,240,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,384,1,384,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,96,1,128,0},
+    };
+    unsigned next = 0;
+    for (uint32_t format = 0; format < 256; ++format) {
+        const int listed = next < sizeof(formats)/sizeof(*formats) && formats[next].format == format;
+        assert(osvgpu_vertex_format_bytes(format) == (listed ? formats[next].bytes : 0));
+        if (!listed) continue;
+        struct osvgpu_wddm_draw d = fixture();
+        d.attribute_count = 1;
+        memset(&d.attributes[1], 0, sizeof(d.attributes[1]));
+        d.attributes[0].format = format;
+        uint32_t push[OSVGPU_C997_VERTEX_STATE_DWORDS];
+        size_t words;
+        assert(!osvgpu_encode_c997_vertex_state(&d, a, 4, push, sizeof(push)/sizeof(*push), &words));
+        unsigned found = 0;
+        for (size_t i = 0; i < words;) {
+            const uint32_t header = push[i++], count = (header >> 16) & 0x1fff;
+            if ((header & 0x1fff) * 4 == 0x1160) { assert(push[i] == formats[next].word); ++found; }
+            i += count;
+        }
+        assert(found == 1);
+        ++next;
+    }
+    assert(next == sizeof(formats)/sizeof(*formats));
+}
+
+/* LogonUI's indexed draw as the miniport received and refused it (card #55):
+ * three R8_UINT per-vertex attributes in a 3-byte stream and an instance stream
+ * with two R16_UINT values, 180 indices, 6 instances from instance 42. */
+static void test_logonui_indexed_vertex_layout(void)
+{
+    struct osvgpu_wddm_draw d = fixture();
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000,4096,0,32,16,128,28},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,240,1,240,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,384,1,384,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,186,1,256,0},
+        {0x500000,4096,OSVGPU_UMD_RESOURCE_BUFFER,1152,1,1280,0},
+    };
+    d.count = 1; d.instances = 6; d.first_instance = 42;
+    d.buffer_count = 2;
+    d.buffers[0] = (struct osvgpu_draw_buffer){3,0,3,0};
+    d.buffers[1] = (struct osvgpu_draw_buffer){4,0,24,0};
+    d.attribute_count = 9;
+    const struct osvgpu_draw_attribute layout[] = {
+        {0,0,0,62,0,0}, {1,0,1,62,0,0}, {2,0,2,62,0,0},
+        {3,1,0,16,1,1}, {4,1,8,42,1,1}, {5,1,12,42,1,1}, {6,1,16,42,1,1},
+        {7,1,20,57,1,1}, {8,1,22,57,1,1},
+    };
+    memcpy(d.attributes, layout, sizeof(layout));
+    uint32_t reason = 999;
+    assert(!osvgpu_draw_validate(&d, a, 5, &reason) && !reason);
+    uint32_t push[OSVGPU_C997_VERTEX_STATE_DWORDS];
+    size_t words;
+    assert(!osvgpu_encode_c997_vertex_state(&d, a, 5, push, sizeof(push)/sizeof(*push), &words));
+    unsigned seen = 0;
+    for (size_t i = 0; i < words;) {
+        const uint32_t header = push[i++], count = (header >> 16) & 0x1fff;
+        if ((header & 0x1fff) * 4 == 0x1160) {
+            for (unsigned n = 0; n < 3; ++n)
+                assert(push[i+n] == (((uint32_t)0x1d << 21) | (4u << 27) | (n << 7)));
+            for (unsigned n = 7; n < 9; ++n)
+                assert(push[i+n] == (((uint32_t)0x1b << 21) | (4u << 27) | ((20u + 2u*(n-7u)) << 7) | 1u));
+            ++seen;
+        }
+        i += count;
+    }
+    assert(seen == 1);
+    /* The last instance ends on the last byte of its stream. */
+    --a[4].width;
+    assert(osvgpu_draw_validate(&d, a, 5, &reason) == OSVGPU_DRAW_UNSUPPORTED && reason == 6);
+    puts("LogonUI indexed layout: R8_UINT and R16_UINT attributes accepted with exact bounds");
+}
+
 int main(void)
 {
+    test_vertex_formats();
+    test_logonui_indexed_vertex_layout();
     test_c997_timestamp();
     test_spirv_msaa4_color_draw();
     test_spirv_msaa_clear();
@@ -1413,7 +1512,7 @@ int main(void)
     d=fixture();d.buffers[31].stride=1;check(d,a,-1,5);
     d=fixture();d.attributes[1].reg=0;check(d,a,-1,6);
     d=fixture();d.attributes[1].slot=32;check(d,a,-1,6);
-    d=fixture();d.attributes[0].format=35;check(d,a,-2,6);
+    d=fixture();d.attributes[0].format=33;check(d,a,-2,6); /* R16G16_TYPELESS */
     d=fixture();d.attributes[1].offset=17;check(d,a,-2,6);
     d=fixture();d.buffers[0].offset=UINT32_MAX;check(d,a,-1,5);
     d=fixture();d.attributes[0].offset=UINT32_MAX;check(d,a,-2,6);
