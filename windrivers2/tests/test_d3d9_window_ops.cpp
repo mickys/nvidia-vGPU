@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT
+// D3D9 windowed device operations, one per run so that a crash in one does not
+// hide the others: drawing and Present, Reset with a resize, an additional swap
+// chain, two back buffers, a present interval, a stretched Present, queries and
+// D3D9Ex. What a window shows is read back from the screen. Run as the
+// logged-on user.
+//
+// Usage: test_d3d9_window_ops <step> [--warp-reference]
+// Steps: draw reset swapchain backbuffers interval stretch query ex flipex
+// --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
+// itself against another implementation.
+// Exit 0: every call and screen check succeeded. 1: something failed. 2: no
+// adapter or device.
+#include <windows.h>
+#include <d3d9.h>
+#include <cstdio>
+#include <cstring>
+
+static unsigned failures;
+static UINT ordinal;
+static POINT desktop; // the adapter's monitor origin
+static bool reference;
+
+static bool call(const char *what, HRESULT status)
+{
+    printf("%s=0x%08lx\n", what, static_cast<unsigned long>(status));
+    fflush(stdout);
+    if (FAILED(status)) ++failures;
+    return SUCCEEDED(status);
+}
+
+static void pump(DWORD milliseconds)
+{
+    const DWORD begin = GetTickCount();
+    do {
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+            DispatchMessageW(&message);
+        Sleep(10);
+    } while (GetTickCount() - begin < milliseconds);
+}
+
+static HWND make_window(int x, int y, int width, int height)
+{
+    WNDCLASSW cls = {};
+    cls.lpfnWndProc = DefWindowProcW;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"OsvgpuD3D9Window";
+    RegisterClassW(&cls);
+    HWND window = CreateWindowExW(WS_EX_TOPMOST, cls.lpszClassName, L"d3d9",
+        WS_POPUP | WS_VISIBLE, desktop.x + x, desktop.y + y, width, height,
+        nullptr, nullptr, cls.hInstance, nullptr);
+    pump(800);
+    return window;
+}
+
+// Every pixel of this part of the window's client area must be rgb on screen.
+static void shows(const char *what, HWND window, const RECT &part, DWORD rgb)
+{
+    const int width = part.right - part.left, height = part.bottom - part.top;
+    POINT origin = {part.left, part.top};
+    ClientToScreen(window, &origin);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *bits = nullptr;
+    HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    unsigned wrong = width * height;
+    DWORD first = 0;
+    if (bitmap) {
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        if (BitBlt(memory, 0, 0, width, height, screen, origin.x, origin.y,
+                   SRCCOPY | CAPTUREBLT)) {
+            GdiFlush();
+            const DWORD *pixels = static_cast<const DWORD *>(bits);
+            first = pixels[0] & 0xffffffu;
+            wrong = 0;
+            for (int i = 0; i < width * height; ++i) wrong += (pixels[i] & 0xffffffu) != rgb;
+        }
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    printf("check %s want=%06lx first=%06lx wrong=%u of %d\n", what,
+           static_cast<unsigned long>(rgb), static_cast<unsigned long>(first), wrong,
+           width * height);
+    fflush(stdout);
+    if (wrong) ++failures;
+}
+
+static void shows_all(const char *what, HWND window, DWORD rgb)
+{
+    RECT all = {};
+    GetClientRect(window, &all);
+    shows(what, window, all, rgb);
+}
+
+static D3DPRESENT_PARAMETERS windowed(HWND window, UINT width, UINT height)
+{
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.BackBufferWidth = width;
+    pp.BackBufferHeight = height;
+    pp.BackBufferCount = 1;
+    pp.hDeviceWindow = window;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    return pp;
+}
+
+static IDirect3DDevice9 *make_device(IDirect3D9 *d3d, D3DPRESENT_PARAMETERS &pp)
+{
+    IDirect3DDevice9 *device = nullptr;
+    call("CreateDevice", d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, pp.hDeviceWindow,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device));
+    return device;
+}
+
+// Three frames: a discard chain may be composed one frame late.
+static void clear_and_present(IDirect3DDevice9 *device, DWORD rgb)
+{
+    for (int frame = 0; frame < 3; ++frame) {
+        const HRESULT cleared = device->Clear(0, nullptr, D3DCLEAR_TARGET,
+            0xff000000u | rgb, 1.0f, 0);
+        const HRESULT presented = device->Present(nullptr, nullptr, nullptr, nullptr);
+        if (!frame || FAILED(cleared) || FAILED(presented)) {
+            call("Clear", cleared);
+            call("Present", presented);
+        }
+        pump(60);
+    }
+    pump(700);
+}
+
+static void release_device(IDirect3DDevice9 *device)
+{
+    const ULONG left = device->Release();
+    printf("device references left=%lu\n", left);
+    if (left) ++failures;
+}
+
+static void step_draw(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    struct vertex { float x, y, z, rhw; DWORD colour; };
+    const vertex triangle[] = {
+        {0, 0, 0.5f, 1, 0xffff0000}, {300, 0, 0.5f, 1, 0xffff0000},
+        {0, 220, 0.5f, 1, 0xffff0000},
+    };
+    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+    device->SetRenderState(D3DRS_LIGHTING, FALSE);
+    for (int frame = 0; frame < 3; ++frame) {
+        HRESULT status = device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff0000ff, 1.0f, 0);
+        if (SUCCEEDED(status)) status = device->BeginScene();
+        if (SUCCEEDED(status)) status = device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        if (SUCCEEDED(status))
+            status = device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle, sizeof(vertex));
+        if (SUCCEEDED(status)) status = device->EndScene();
+        const HRESULT presented = device->Present(nullptr, nullptr, nullptr, nullptr);
+        if (!frame || FAILED(status) || FAILED(presented)) {
+            call("draw", status);
+            call("Present", presented);
+        }
+        pump(60);
+    }
+    pump(700);
+    shows("inside the triangle", window, {20, 20, 52, 52}, 0xff0000);
+    shows("outside the triangle", window, {270, 190, 302, 222}, 0x0000ff);
+    release_device(device);
+}
+
+static void step_reset(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    clear_and_present(device, 0x123456);
+    shows_all("before Reset", window, 0x123456);
+    SetWindowPos(window, nullptr, 0, 0, 400, 300, SWP_NOMOVE | SWP_NOZORDER);
+    pp = windowed(window, 400, 300);
+    if (call("Reset(400x300)", device->Reset(&pp))) {
+        call("TestCooperativeLevel", device->TestCooperativeLevel());
+        D3DVIEWPORT9 view = {};
+        if (call("GetViewport", device->GetViewport(&view)))
+            printf("viewport %lux%lu\n", view.Width, view.Height);
+        clear_and_present(device, 0x40c020);
+        shows_all("after Reset to a larger size", window, 0x40c020);
+    }
+    SetWindowPos(window, nullptr, 0, 0, 200, 150, SWP_NOMOVE | SWP_NOZORDER);
+    pp = windowed(window, 200, 150);
+    if (call("Reset(200x150)", device->Reset(&pp))) {
+        clear_and_present(device, 0x00c8ff);
+        shows_all("after Reset to a smaller size", window, 0x00c8ff);
+    }
+    release_device(device);
+}
+
+static void step_swapchain(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    HWND other = make_window(400, 40, 240, 160);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    D3DPRESENT_PARAMETERS second = windowed(other, 240, 160);
+    IDirect3DSwapChain9 *chain = nullptr;
+    IDirect3DSurface9 *back = nullptr, *main_back = nullptr;
+    if (call("CreateAdditionalSwapChain", device->CreateAdditionalSwapChain(&second, &chain)) &&
+        call("GetBackBuffer(second)", chain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &back)) &&
+        call("GetRenderTarget", device->GetRenderTarget(0, &main_back))) {
+        if (call("SetRenderTarget(second)", device->SetRenderTarget(0, back)) &&
+            call("Clear(second)", device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xffc04080, 1.0f, 0)))
+            call("Present(second)", chain->Present(nullptr, nullptr, nullptr, nullptr, 0));
+        if (call("SetRenderTarget(first)", device->SetRenderTarget(0, main_back)))
+            clear_and_present(device, 0x205080);
+        shows_all("additional swap chain's window", other, 0xc04080);
+        shows_all("implicit swap chain's window", window, 0x205080);
+    }
+    if (main_back) main_back->Release();
+    if (back) back->Release();
+    if (chain) chain->Release();
+    release_device(device);
+}
+
+static void step_backbuffers(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    pp.BackBufferCount = 2;
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    const DWORD colours[] = {0xff0000, 0x00ff00, 0x0000ff, 0x808040, 0x123456};
+    for (DWORD colour : colours) {
+        clear_and_present(device, colour);
+        shows_all("two back buffers", window, colour);
+    }
+    release_device(device);
+}
+
+static void step_interval(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    clear_and_present(device, 0xa0b0c0);
+    shows_all("interval one", window, 0xa0b0c0);
+    release_device(device);
+}
+
+static void step_stretch(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 160, 120);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    clear_and_present(device, 0xc08020);
+    shows_all("stretched to the window", window, 0xc08020);
+    release_device(device);
+}
+
+static void run_query(IDirect3DDevice9 *device, D3DQUERYTYPE type, const char *name)
+{
+    printf("--- query %s\n", name);
+    IDirect3DQuery9 *query = nullptr;
+    if (!call("CreateQuery", device->CreateQuery(type, &query))) return;
+    if (type == D3DQUERYTYPE_OCCLUSION || type == D3DQUERYTYPE_TIMESTAMPDISJOINT)
+        call("Issue(begin)", query->Issue(D3DISSUE_BEGIN));
+    call("Clear", device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff102030, 1.0f, 0));
+    call("Issue(end)", query->Issue(D3DISSUE_END));
+    UINT64 data = 0;
+    HRESULT status = S_FALSE;
+    const DWORD begin = GetTickCount();
+    while ((status = query->GetData(&data, query->GetDataSize(), D3DGETDATA_FLUSH)) == S_FALSE &&
+           GetTickCount() - begin < 5000)
+        Sleep(1);
+    printf("GetData=0x%08lx size=%lu value=%llu\n", static_cast<unsigned long>(status),
+           query->GetDataSize(), static_cast<unsigned long long>(data));
+    if (status != S_OK || (type == D3DQUERYTYPE_EVENT && !(data & 1))) ++failures;
+    query->Release();
+}
+
+static void step_query(IDirect3D9 *d3d)
+{
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    IDirect3DDevice9 *device = make_device(d3d, pp);
+    if (!device) return;
+    run_query(device, D3DQUERYTYPE_EVENT, "event");
+    run_query(device, D3DQUERYTYPE_OCCLUSION, "occlusion");
+    run_query(device, D3DQUERYTYPE_TIMESTAMP, "timestamp");
+    release_device(device);
+}
+
+static void step_ex(bool flip)
+{
+    IDirect3D9Ex *d3d = nullptr;
+    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return;
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    if (flip) {
+        pp.SwapEffect = D3DSWAPEFFECT_FLIPEX;
+        pp.BackBufferCount = 2;
+    }
+    IDirect3DDevice9Ex *device = nullptr;
+    if (call("CreateDeviceEx", d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, nullptr, &device))) {
+        const DWORD colours[] = {0x7030a0, 0x30a070};
+        for (DWORD colour : colours) {
+            for (int frame = 0; frame < 3; ++frame) {
+                const HRESULT cleared = device->Clear(0, nullptr, D3DCLEAR_TARGET,
+                    0xff000000u | colour, 1.0f, 0);
+                const HRESULT presented =
+                    device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
+                if (!frame || FAILED(cleared) || FAILED(presented)) {
+                    call("Clear", cleared);
+                    call("PresentEx", presented);
+                }
+                pump(60);
+            }
+            pump(700);
+            shows_all(flip ? "FLIPEX" : "PresentEx", window, colour);
+        }
+        call("CheckDeviceState", device->CheckDeviceState(window));
+        pp.BackBufferWidth = 320;
+        call("ResetEx", device->ResetEx(&pp, nullptr));
+        release_device(device);
+    }
+    d3d->Release();
+}
+
+int main(int argc, char **argv)
+{
+    reference = argc == 3 && !strcmp(argv[2], "--warp-reference");
+    if (argc != 2 && !reference) return 2;
+    const char *step = argv[1];
+    SetProcessDPIAware();
+    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!d3d) return 2;
+    ordinal = reference ? 0 : UINT_MAX;
+    for (UINT i = 0; !reference && i < d3d->GetAdapterCount(); ++i) {
+        D3DADAPTER_IDENTIFIER9 id = {};
+        if (SUCCEEDED(d3d->GetAdapterIdentifier(i, 0, &id)) && id.VendorId == 0x10de)
+            ordinal = i;
+    }
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    if (ordinal == UINT_MAX || !GetMonitorInfoW(d3d->GetAdapterMonitor(ordinal), &monitor)) {
+        puts("no adapter");
+        return 2;
+    }
+    desktop = {monitor.rcMonitor.left, monitor.rcMonitor.top};
+    if (!strcmp(step, "draw")) step_draw(d3d);
+    else if (!strcmp(step, "reset")) step_reset(d3d);
+    else if (!strcmp(step, "swapchain")) step_swapchain(d3d);
+    else if (!strcmp(step, "backbuffers")) step_backbuffers(d3d);
+    else if (!strcmp(step, "interval")) step_interval(d3d);
+    else if (!strcmp(step, "stretch")) step_stretch(d3d);
+    else if (!strcmp(step, "query")) step_query(d3d);
+    else if (!strcmp(step, "ex")) step_ex(false);
+    else if (!strcmp(step, "flipex")) step_ex(true);
+    else return 2;
+    if (!reference)
+        printf("osvgpu-wddm-umd.dll loaded=%u\n",
+               GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr);
+    d3d->Release();
+    printf("%s %s failures=%u\n", failures ? "FAIL" : "PASS", step, failures);
+    return failures ? 1 : 0;
+}

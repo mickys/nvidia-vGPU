@@ -54,13 +54,39 @@ leaves the dword 0; not tried.)
 320x240 popup window on the vGPU output, a GDI fill as capture control, then four
 colours, each `Clear` + `Present` (three frames), read back from the screen.
 
+## Window operations (card #22, first step)
+
+`tests/test_d3d9_window_ops.cpp` (`make d3d9-window-ops-test`) runs one
+operation per process, so that a crash in one does not hide the others, and
+reads each window back from the screen. `--warp-reference` runs the same step on
+adapter 0 to check the test's expectations.
+
+Run once as the logged-on user: signed trial 2026.11.29.5222 (main `905cadde`,
+which has the 2D pitch fix of card #95; switch on), slot c02. Adapter 0 passed
+all nine steps, and the host logged no Xid. On our adapter:
+
+| Step | What it does | Result |
+|---|---|---|
+| `draw` | one pre-transformed triangle, then `Present` | pass |
+| `reset` | `Present`; `Reset` 320x240 to 400x300, then to 200x150, the window resized each time | pass |
+| `swapchain` | an additional swap chain on a second window, and the implicit one | pass |
+| `backbuffers` | two back buffers, five colours | pass |
+| `interval` | `D3DPRESENT_INTERVAL_ONE`; only the picture is checked, not the timing | pass |
+| `ex` | `CreateDeviceEx`, `PresentEx` | pass; `CheckDeviceState` and `ResetEx` were called without error |
+| `stretch` | a 160x120 back buffer in a 320x240 window | **fail**: the window stays black and no call fails |
+| `query` | event, occlusion and timestamp queries | **fail**: `CreateQuery` returns `NOTAVAILABLE` |
+| `flipex` | `D3DSWAPEFFECT_FLIPEX` | **fail**: `CreateDeviceEx` returns `NOTAVAILABLE` |
+
+Before the fix of #95, `reset` made the host log Xid 69
+(`notes/twod-linear-pitch-20261130.md`). No driver change is part of this step. Each result is from one run. `reset` resizes with no
+default-pool resources of the application alive, and nothing here loses a
+device.
+
 ## Not done
 
-- A stretch (back buffer and window of different sizes): the miniport refuses
-  it, and as above the application may not be told. Not tried.
-- Flip and full-screen presents, presents without a destination, the flip and
-  discard swap effects as flips, present intervals (not honoured), dirty
-  rectangles, several back buffers, additional swap chains, resize, `Reset`,
-  D3D9Ex and queries: card #22.
-- `DDCAPS_BLT` claims DirectDraw blits. `pfnBlt` still does only what it did:
-  system-memory copies and render-target readback.
+A stretch (the miniport refuses it, and the application is not told), queries,
+flip-model and full-screen presents, the flip and discard swap effects as flips,
+whether present intervals are honoured, dirty rectangles, lost-device handling,
+shared resources, and the vGPU as the only display.
+`DDCAPS_BLT` claims DirectDraw blits. `pfnBlt` does not do everything that
+claims.
