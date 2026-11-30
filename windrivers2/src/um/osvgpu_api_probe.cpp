@@ -381,13 +381,157 @@ bool d3d9_draw_indexed(IDirect3DDevice9 *device, char (&detail)[256])
     if (target != nullptr) target->Release();
     return SUCCEEDED(status) && passed == 2;
 }
+
+/* Blended squares over a cleared target, one case per Direct3D 9 rule. Inside,
+ * every channel must be within one step of the expected value; outside, the
+ * clear colour. The alpha of an X8R8G8B8 target is not compared. */
+bool d3d9_draw_blended(IDirect3DDevice9 *device, char (&detail)[256])
+{
+    struct vertex { float x, y, z, rhw; D3DCOLOR color; };
+    struct blend_case {
+        const char *name;
+        D3DFORMAT format;
+        D3DCOLOR clear, color;
+        DWORD source, destination, operation;
+        DWORD alpha_source, alpha_destination; /* 0: no separate alpha */
+        D3DCOLOR factor;
+        D3DCOLOR expected;
+    };
+    static const blend_case cases[] = {
+        {"srcalpha", D3DFMT_X8R8G8B8, 0xff285078, 0x40c86400,
+         D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, D3DBLENDOP_ADD, 0, 0, 0, 0x0050555a},
+        {"additive", D3DFMT_X8R8G8B8, 0xff285078, 0xfff064c8,
+         D3DBLEND_ONE, D3DBLEND_ONE, D3DBLENDOP_ADD, 0, 0, 0, 0x00ffb4ff},
+        {"revsubtract", D3DFMT_X8R8G8B8, 0xffc8b4a0, 0xff323c46,
+         D3DBLEND_ONE, D3DBLEND_ONE, D3DBLENDOP_REVSUBTRACT, 0, 0, 0, 0x0096785a},
+        {"factor", D3DFMT_X8R8G8B8, 0xff285078, 0xffffffff,
+         D3DBLEND_BLENDFACTOR, D3DBLEND_ZERO, D3DBLENDOP_ADD, 0, 0, 0xff336699, 0x00336699},
+        /* The X8 target is cleared with alpha 0 and must read as 1. */
+        {"x8-destalpha", D3DFMT_X8R8G8B8, 0x00285078, 0xffc86432,
+         D3DBLEND_DESTALPHA, D3DBLEND_ZERO, D3DBLENDOP_ADD, 0, 0, 0, 0x00c86432},
+        {"a8-destalpha", D3DFMT_A8R8G8B8, 0x00285078, 0xffc86432,
+         D3DBLEND_DESTALPHA, D3DBLEND_ONE, D3DBLENDOP_ADD, 0, 0, 0, 0x00285078},
+        {"a8-separate", D3DFMT_A8R8G8B8, 0x20285078, 0x40c86400,
+         D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, D3DBLENDOP_ADD,
+         D3DBLEND_ONE, D3DBLEND_ONE, 0, 0x6050555a},
+    };
+    const auto step = [](const char *name, HRESULT result) {
+        if (FAILED(result)) {
+            printf("D3D9Step %s=0x%08lx\n", name, static_cast<unsigned long>(result));
+            fflush(stdout);
+        }
+        return result;
+    };
+    IDirect3DSurface9 *back = nullptr;
+    HRESULT status = step("GetRenderTarget", device->GetRenderTarget(0, &back));
+    if (SUCCEEDED(status)) {
+        device->SetRenderState(D3DRS_LIGHTING, FALSE);
+        device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        device->SetRenderState(D3DRS_ZENABLE, FALSE);
+        status = step("SetFVF", device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
+    }
+    UINT passed = 0, ran = 0;
+    for (const blend_case &test : cases) {
+        if (FAILED(status))
+            break;
+        ++ran;
+        IDirect3DSurface9 *target = nullptr, *copy = nullptr;
+        if (test.format == D3DFMT_X8R8G8B8) {
+            target = back;
+            target->AddRef();
+        } else {
+            status = step("CreateRenderTarget", device->CreateRenderTarget(extent, extent,
+                test.format, D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr));
+        }
+        /* The back buffer is the render target a new device starts with. */
+        if (SUCCEEDED(status) && target != back)
+            status = step("SetRenderTarget", device->SetRenderTarget(0, target));
+        if (SUCCEEDED(status))
+            status = step("CreateOffscreenPlainSurface",
+                device->CreateOffscreenPlainSurface(extent, extent, test.format,
+                    D3DPOOL_SYSTEMMEM, &copy, nullptr));
+        if (SUCCEEDED(status))
+            status = step("Clear",
+                device->Clear(0, nullptr, D3DCLEAR_TARGET, test.clear, 1.0f, 0));
+        if (SUCCEEDED(status)) {
+            device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            device->SetRenderState(D3DRS_SRCBLEND, test.source);
+            device->SetRenderState(D3DRS_DESTBLEND, test.destination);
+            device->SetRenderState(D3DRS_BLENDOP, test.operation);
+            device->SetRenderState(D3DRS_BLENDFACTOR, test.factor);
+            device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, test.alpha_source != 0);
+            if (test.alpha_source != 0) {
+                device->SetRenderState(D3DRS_SRCBLENDALPHA, test.alpha_source);
+                device->SetRenderState(D3DRS_DESTBLENDALPHA, test.alpha_destination);
+                device->SetRenderState(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+            }
+            status = step("BeginScene", device->BeginScene());
+        }
+        if (SUCCEEDED(status)) {
+            const D3DCOLOR color = test.color;
+            const vertex square[] = {
+                {8.0f, 8.0f, 0.5f, 1.0f, color}, {56.0f, 8.0f, 0.5f, 1.0f, color},
+                {8.0f, 56.0f, 0.5f, 1.0f, color}, {56.0f, 56.0f, 0.5f, 1.0f, color},
+            };
+            status = step("DrawPrimitiveUP", device->DrawPrimitiveUP(
+                D3DPT_TRIANGLESTRIP, 2, square, sizeof(vertex)));
+        }
+        if (SUCCEEDED(status))
+            status = step("EndScene", device->EndScene());
+        if (SUCCEEDED(status))
+            status = step("GetRenderTargetData", device->GetRenderTargetData(target, copy));
+        D3DLOCKED_RECT lock = {};
+        if (SUCCEEDED(status))
+            status = step("LockRect", copy->LockRect(&lock, nullptr, D3DLOCK_READONLY));
+        if (SUCCEEDED(status)) {
+            const UINT channels = test.format == D3DFMT_A8R8G8B8 ? 4 : 3;
+            UINT bad = 0;
+            DWORD middle = 0;
+            for (UINT y = 0; y < extent; ++y) {
+                const DWORD *row = reinterpret_cast<const DWORD *>(
+                    static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+                for (UINT x = 0; x < extent; ++x) {
+                    const bool inside = x >= 8 && y >= 8 && x < 56 && y < 56;
+                    const DWORD want = inside ? test.expected : test.clear;
+                    for (UINT c = 0; c < channels; ++c) {
+                        const int delta = static_cast<int>((row[x] >> (8 * c)) & 0xff) -
+                            static_cast<int>((want >> (8 * c)) & 0xff);
+                        if (delta < (inside ? -1 : 0) || delta > (inside ? 1 : 0)) {
+                            ++bad;
+                            break;
+                        }
+                    }
+                    if (x == 32 && y == 32) middle = row[x];
+                }
+            }
+            printf("D3D9Blend case=%s expected=0x%08lx middle=0x%08lx wrong=%u\n",
+                   test.name, static_cast<unsigned long>(test.expected),
+                   static_cast<unsigned long>(middle), bad);
+            fflush(stdout);
+            passed += bad == 0;
+            status = step("UnlockRect", copy->UnlockRect());
+        }
+        if (copy != nullptr) copy->Release();
+        if (target != nullptr) {
+            if (target != back)
+                device->SetRenderTarget(0, back);
+            target->Release();
+        }
+    }
+    const UINT wanted = static_cast<UINT>(sizeof(cases) / sizeof(cases[0]));
+    snprintf(detail, sizeof(detail), "status=0x%08lx blend cases passed=%u/%u (ran %u)",
+             static_cast<unsigned long>(status), passed, wanted, ran);
+    if (back != nullptr) back->Release();
+    return SUCCEEDED(status) && passed == wanted;
+}
 #endif
 
 int probe_d3d9(const RECT &desktop, const wchar_t *output
 #ifdef OSVGPU_WOW64_PROBE
                , const LUID &luid, const osvgpu_module_identity &umd
 #else
-               , int mode = 0 /* 0 present, 1 readback, 2 draw, 3 indexed draws */
+               , int mode = 0 /* 0 present, 1 readback, 2 draw, 3 indexed draws,
+                                  4 blended draws */
 #endif
 )
 {
@@ -471,7 +615,8 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "CreateDevice(HAL, %s VP)=0x%08lx",
                  hardware_vertices ? "hardware" : "software", static_cast<unsigned long>(status));
-        const char *name = mode == 3 ? "d3d9-indexed" : mode == 2 ? "d3d9-draw" :
+        const char *name = mode == 4 ? "d3d9-blend" : mode == 3 ? "d3d9-indexed" :
+            mode == 2 ? "d3d9-draw" :
             mode ? "d3d9-readback" : "d3d9";
         const int result = verdict(name, false, detail);
         DestroyWindow(window);
@@ -479,13 +624,14 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
         return result;
     }
     if (mode) {
-        const bool exact = mode == 3 ? d3d9_draw_indexed(device, detail) :
+        const bool exact = mode == 4 ? d3d9_draw_blended(device, detail) :
+            mode == 3 ? d3d9_draw_indexed(device, detail) :
             mode == 2 ? d3d9_draw(device, detail) : d3d9_readback(device, detail);
         const ULONG left = device->Release();
         printf("D3D9DeviceRelease=%lu\n", left);
         const bool native = GetModuleHandleW(L"osvgpu-wddm-umd.dll") != nullptr &&
             GetModuleHandleW(L"d3d9on12.dll") == nullptr;
-        const int result = verdict(mode == 3 ? "d3d9-indexed" :
+        const int result = verdict(mode == 4 ? "d3d9-blend" : mode == 3 ? "d3d9-indexed" :
                                    mode == 2 ? "d3d9-draw" : "d3d9-readback",
                                    native && exact && left == 0, detail);
         DestroyWindow(window);
@@ -1251,7 +1397,7 @@ int wmain(int argc, wchar_t **argv)
         !staging_extent(argv[2], width) || !staging_extent(argv[3], height) ||
         (argc == 5 && wcscmp(argv[4], L"map-only") != 0)) : argc != 2) {
         fprintf(stderr, "Usage: osvgpu-api-probe d3d11-staging WIDTH HEIGHT [map-only]\n");
-        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-indexed|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-readback|d3d9-draw|d3d9-indexed|d3d9-blend|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
     IDXGIAdapter *adapter = nullptr;
@@ -1266,6 +1412,7 @@ int wmain(int argc, wchar_t **argv)
     if (wcscmp(argv[1], L"d3d9-readback") == 0) return probe_d3d9(desktop, output, 1);
     if (wcscmp(argv[1], L"d3d9-draw") == 0) return probe_d3d9(desktop, output, 2);
     if (wcscmp(argv[1], L"d3d9-indexed") == 0) return probe_d3d9(desktop, output, 3);
+    if (wcscmp(argv[1], L"d3d9-blend") == 0) return probe_d3d9(desktop, output, 4);
     if (wcscmp(argv[1], L"d3d9-colorfill") == 0) return probe_d3d9_colorfill(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);

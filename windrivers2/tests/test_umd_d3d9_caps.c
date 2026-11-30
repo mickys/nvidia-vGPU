@@ -42,8 +42,12 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     BYTE expected[sizeof(output)];
     UINT count;
 #if OSVGPU_INTERNAL_D3D9_HAL
-    /* What d3d9.dll requires of a fixed-function HAL, and nothing else
-     * (notes/d3d9-hal-caps.md). */
+    /* What d3d9.dll requires of a fixed-function HAL (notes/d3d9-hal-caps.md),
+     * and the blending the draws cover. */
+    const DWORD blends = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR |
+        D3DPBLENDCAPS_INVSRCCOLOR | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA |
+        D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
+        D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT | D3DPBLENDCAPS_BLENDFACTOR;
     const D3DCAPS9 implemented = {
         .DeviceType = D3DDEVTYPE_HAL,
         .Caps = 0x00000040, /* DDCAPS_BLT: notes/d3d9-windowed-present.md */
@@ -51,6 +55,9 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
         .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
         .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE,
         .MaxTextureWidth = 8192, .MaxTextureHeight = 8192, .MaxTextureAspectRatio = 8192,
+        .SrcBlendCaps = blends,
+        .DestBlendCaps = blends,
+        .NumSimultaneousRTs = 1,
         .FVFCaps = 1,
         .MaxVertexIndex = 0xffff,
         .VertexShaderVersion = D3DVS_VERSION(0, 0),

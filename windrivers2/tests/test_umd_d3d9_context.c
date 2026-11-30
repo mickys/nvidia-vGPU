@@ -969,17 +969,43 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     draw.PrimitiveType = D3DPT_LINELIST;
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
     draw.PrimitiveType = D3DPT_TRIANGLELIST;
-    D3DDDIARG_RENDERSTATE blending = {.State = D3DDDIRS_ALPHABLENDENABLE, .Value = 1};
-    CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+    D3DDDIARG_RENDERSTATE testing = {.State = D3DDDIRS_ALPHATESTENABLE, .Value = 1};
+    CHECK(funcs->pfnSetRenderState(device, &testing) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
-    blending.Value = 0;
-    CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+    testing.Value = 0;
+    CHECK(funcs->pfnSetRenderState(device, &testing) == S_OK);
     draw.PrimitiveCount = 2; /* six vertices do not fit three */
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_INVALIDARG);
     draw.PrimitiveCount = 1;
     const D3DDDIARG_VIEWPORTINFO outside = {.X = 65, .Width = 8, .Height = 8};
     CHECK(funcs->pfnSetViewport(device, &outside) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+    /* Blending: what the packet takes, and what is refused. */
+    const struct {
+        D3DDDIRENDERSTATETYPE state;
+        DWORD value, restored;
+        HRESULT result;
+    } blends[] = {
+        {D3DDDIRS_SRCBLEND, D3DBLEND_SRCALPHA, D3DBLEND_ONE, S_OK},
+        {D3DDDIRS_SRCBLEND, D3DBLEND_BLENDFACTOR, D3DBLEND_ONE, S_OK},
+        {D3DDDIRS_SRCBLEND, D3DBLEND_BOTHSRCALPHA, D3DBLEND_ONE, D3DERR_NOTAVAILABLE},
+        {D3DDDIRS_DESTBLEND, 0, D3DBLEND_ZERO, D3DERR_NOTAVAILABLE},
+        {D3DDDIRS_DESTBLEND, 16 /* second source */, D3DBLEND_ZERO, D3DERR_NOTAVAILABLE},
+        {D3DDDIRS_BLENDOP, D3DBLENDOP_MAX, D3DBLENDOP_ADD, S_OK},
+        {D3DDDIRS_BLENDOP, D3DBLENDOP_MAX + 1, D3DBLENDOP_ADD, D3DERR_NOTAVAILABLE},
+    };
+    D3DDDIARG_RENDERSTATE blending = {.State = D3DDDIRS_ALPHABLENDENABLE, .Value = 1};
+    CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* the default factors */
+    for (UINT i = 0; i < sizeof(blends) / sizeof(blends[0]); ++i) {
+        blending = (D3DDDIARG_RENDERSTATE){.State = blends[i].state, .Value = blends[i].value};
+        CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == blends[i].result);
+        blending.Value = blends[i].restored;
+        CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
+    }
+    blending = (D3DDDIARG_RENDERSTATE){.State = D3DDDIRS_ALPHABLENDENABLE, .Value = 0};
+    CHECK(funcs->pfnSetRenderState(device, &blending) == S_OK);
     /* Indexed: every named vertex has to lie in the three the buffer holds. */
     CHECK(funcs->pfnDrawIndexedPrimitive2);
     const WORD words[] = {9, 9, 9, 0, 1, 2};

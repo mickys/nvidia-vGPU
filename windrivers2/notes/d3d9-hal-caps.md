@@ -114,8 +114,9 @@ and every other pixel of the 64x64 target is untouched.
 
 Covered: triangle lists and strips with `POSITIONT` and `COLOR0`, culling, the
 viewport, the scissor test and the colour write mask. Refused: other primitive
-types and vertex layouts, blending, alpha test, fog, sRGB write, flat shading
-and non-solid fill. Not there yet: depth, textures, vertex or pixel shaders.
+types and vertex layouts, alpha test, fog, sRGB write, flat shading
+and non-solid fill (blending came with card #88, below). Not there yet: depth,
+textures, vertex or pixel shaders.
 This step checked only the one triangle natively.
 
 ## Indexed draws (card #85)
@@ -140,6 +141,31 @@ The driver reads the indices while it converts the vertices, so it submits a
 draw without indices, one converted vertex per corner. It checks every named
 vertex against the vertex buffer first. A draw of more than 2048 corners is
 still refused, indexed or not. Triangle fans, lines and points are refused.
+
+## Alpha blending (card #88)
+
+`osvgpu-api-probe d3d9-blend` draws a 48x48 square over a cleared target for
+each of seven blend states and compares all 4096 pixels: inside within one step
+per channel, outside exactly. All seven pass: source alpha, additive,
+reverse subtract, a blend factor constant, destination alpha on an X8R8G8B8
+target cleared with alpha 0, destination alpha on A8R8G8B8, and separate alpha
+blending (the alpha byte of the two A8R8G8B8 cases is compared too).
+
+- `D3DBLEND` 1 to 11, `BLENDFACTOR` and `INVBLENDFACTOR`, and `D3DBLENDOP`, have
+  the Direct3D 10 values the draw packet takes. A draw with blending enabled and
+  another factor (the two legacy `BOTH` ones, the second source) is refused.
+- An X8R8G8B8 target is stored as `B8G8R8A8` here, so for it the driver turns
+  destination alpha into one, its inverse into zero and `SRCALPHASAT` into zero.
+- In the alpha channel the driver turns a colour factor into its alpha factor,
+  and `SRCALPHASAT` into one. Only the offline test and the native cases above
+  ran; the other factors were not each drawn.
+- The caps report `SrcBlendCaps` and `DestBlendCaps`. With
+  `PrimitiveMiscCaps = BLENDOP | SEPARATEALPHABLEND` added as well,
+  `GetDeviceCaps(HAL)` returned `D3DERR_NOTAVAILABLE`; without that field it
+  succeeds. Which of the two bits did it, and why, was not examined, so neither
+  is reported although both work.
+- With `NumSimultaneousRTs` 0, `SetRenderTarget` returned
+  `D3DERR_NOTAVAILABLE`, also for the back buffer. The caps now report 1.
 
 ## Looking at the runtime again
 

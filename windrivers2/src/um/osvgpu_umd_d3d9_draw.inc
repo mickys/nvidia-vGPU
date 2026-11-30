@@ -14,7 +14,8 @@
  * not indexed.
  *
  * Covered: triangle lists and strips of POSITIONT and COLOR0, one render
- * target, culling, the viewport, the scissor test and the colour write mask.
+ * target, culling, the viewport, the scissor test, the colour write mask and
+ * alpha blending.
  * Everything else the packet could not express is refused. */
 
 #define OSVGPU_D3D9_VERTEX_BYTES 65536u
@@ -212,6 +213,64 @@ static HRESULT prepare_pipeline(osvgpu_d3d9_device *device)
     return status;
 }
 
+/* The packet takes the Direct3D 10 values, which Direct3D 9's factors 1..11,
+ * BLENDFACTOR and INVBLENDFACTOR share. The two legacy BOTH factors and the
+ * second-source ones are not covered. */
+static BOOL blend_factor(DWORD factor, BOOL alpha_channel, BOOL destination_alpha,
+                         uint32_t *out)
+{
+    if ((factor < D3DBLEND_ZERO || factor > D3DBLEND_SRCALPHASAT) &&
+        factor != D3DBLEND_BLENDFACTOR && factor != D3DBLEND_INVBLENDFACTOR)
+        return FALSE;
+    if (alpha_channel) {
+        /* In the alpha channel a colour factor means its alpha. */
+        if (factor == D3DBLEND_SRCCOLOR) factor = D3DBLEND_SRCALPHA;
+        else if (factor == D3DBLEND_INVSRCCOLOR) factor = D3DBLEND_INVSRCALPHA;
+        else if (factor == D3DBLEND_DESTCOLOR) factor = D3DBLEND_DESTALPHA;
+        else if (factor == D3DBLEND_INVDESTCOLOR) factor = D3DBLEND_INVDESTALPHA;
+        else if (factor == D3DBLEND_SRCALPHASAT) factor = D3DBLEND_ONE;
+    }
+    if (!destination_alpha) {
+        /* An X8R8G8B8 target reads as alpha one, but is stored with alpha. */
+        if (factor == D3DBLEND_DESTALPHA) factor = D3DBLEND_ONE;
+        else if (factor == D3DBLEND_INVDESTALPHA ||
+                 factor == D3DBLEND_SRCALPHASAT) factor = D3DBLEND_ZERO;
+    }
+    *out = factor;
+    return TRUE;
+}
+
+static BOOL blend_state(const DWORD *state, D3DDDIFORMAT target,
+                        struct osvgpu_draw_blend *blend)
+{
+    *blend = (struct osvgpu_draw_blend){
+        .write_mask = state[D3DDDIRS_COLORWRITEENABLE] & 0xfu,
+    };
+    if (!state[D3DDDIRS_ALPHABLENDENABLE]) return TRUE;
+    const BOOL separate = state[D3DDDIRS_SEPARATEALPHABLENDENABLE] != 0;
+    const BOOL destination_alpha = target == D3DDDIFMT_A8R8G8B8;
+    blend->enable = 1;
+    /* D3DBLENDOP has the Direct3D 10 values too. */
+    blend->color_op = state[D3DDDIRS_BLENDOP];
+    blend->alpha_op = state[separate ? D3DDDIRS_BLENDOPALPHA : D3DDDIRS_BLENDOP];
+    if (!blend_factor(state[D3DDDIRS_SRCBLEND], FALSE, destination_alpha,
+                      &blend->color_src) ||
+        !blend_factor(state[D3DDDIRS_DESTBLEND], FALSE, destination_alpha,
+                      &blend->color_dst) ||
+        !blend_factor(state[separate ? D3DDDIRS_SRCBLENDALPHA : D3DDDIRS_SRCBLEND],
+                      TRUE, destination_alpha, &blend->alpha_src) ||
+        !blend_factor(state[separate ? D3DDDIRS_DESTBLENDALPHA : D3DDDIRS_DESTBLEND],
+                      TRUE, destination_alpha, &blend->alpha_dst))
+        return FALSE;
+    const D3DCOLOR constant = state[D3DDDIRS_BLENDFACTOR];
+    const float rgba[4] = {
+        ((constant >> 16) & 0xffu) / 255.0f, ((constant >> 8) & 0xffu) / 255.0f,
+        (constant & 0xffu) / 255.0f, ((constant >> 24) & 0xffu) / 255.0f,
+    };
+    memcpy(blend->constant, rgba, sizeof(rgba));
+    return osvgpu_blend_valid(blend);
+}
+
 static HRESULT APIENTRY set_stream_source(HANDLE handle, const D3DDDIARG_SETSTREAMSOURCE *args)
 {
     osvgpu_d3d9_device *device = handle;
@@ -278,7 +337,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (count > OSVGPU_D3D9_MAX_VERTICES) return D3DERR_NOTAVAILABLE;
 
     const DWORD *state = device->states;
-    if (state[D3DDDIRS_ALPHABLENDENABLE] || state[D3DDDIRS_ALPHATESTENABLE] ||
+    if (state[D3DDDIRS_ALPHATESTENABLE] ||
         state[D3DDDIRS_FOGENABLE] || state[D3DDDIRS_SRGBWRITEENABLE] ||
         state[D3DDDIRS_FILLMODE] != D3DFILL_SOLID ||
         state[D3DDDIRS_SHADEMODE] != D3DSHADE_GOURAUD)
@@ -303,6 +362,8 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     }
     osvgpu_d3d9_resource *target = device->render_target;
     if (!target || !target->allocation) return E_INVALIDARG;
+    struct osvgpu_draw_blend blend;
+    if (!blend_state(state, target->format, &blend)) return D3DERR_NOTAVAILABLE;
 
     /* Pre-transformed vertices are placed by the viewport only as a clip. */
     LONG left = 0, top = 0, right = target->width, bottom = target->height;
@@ -381,7 +442,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
             {.reg = 0, .offset = 0, .format = DXGI_FORMAT_R32G32B32A32_FLOAT},
             {.reg = 1, .offset = 16, .format = DXGI_FORMAT_R32G32B32A32_FLOAT},
         },
-        .blend = {.write_mask = state[D3DDDIRS_COLORWRITEENABLE] & 0xfu},
+        .blend = blend,
     };
     /* Direct3D 9 names the winding it culls; clockwise is the front here. */
     if (state[D3DDDIRS_CULLMODE] == D3DCULL_CCW) command.flags |= OSVGPU_DRAW_CULL_BACK;

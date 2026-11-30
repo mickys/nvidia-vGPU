@@ -33,6 +33,13 @@ static const FORMATOP osvgpu_d3d9_formats[] = {
 };
 static const UINT osvgpu_d3d9_format_count =
     sizeof(osvgpu_d3d9_formats) / sizeof(osvgpu_d3d9_formats[0]);
+#if OSVGPU_INTERNAL_D3D9_HAL
+#define OSVGPU_D3D9_BLEND_CAPS (D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | \
+    D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR | D3DPBLENDCAPS_SRCALPHA | \
+    D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | \
+    D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT | \
+    D3DPBLENDCAPS_BLENDFACTOR)
+#endif
 static const D3DCAPS9 osvgpu_d3d9_caps = {
     .DeviceType = D3DDEVTYPE_HAL,
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -51,6 +58,12 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
     .MaxTextureWidth = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureHeight = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureAspectRatio = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
+    /* Alpha blending of the draws that are covered. With the blend bits of
+     * PrimitiveMiscCaps set too, the runtime reported no HAL. */
+    .SrcBlendCaps = OSVGPU_D3D9_BLEND_CAPS,
+    .DestBlendCaps = OSVGPU_D3D9_BLEND_CAPS,
+    /* Without it SetRenderTarget fails with D3DERR_NOTAVAILABLE. */
+    .NumSimultaneousRTs = 1,
     .FVFCaps = 1,
     .MaxVertexIndex = 0xffff,
     .VertexShaderVersion = D3DVS_VERSION(0, 0),

@@ -1300,6 +1300,13 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     device->states[D3DDDIRS_SHADEMODE] = D3DSHADE_GOURAUD;
     device->states[D3DDDIRS_CULLMODE] = D3DCULL_CCW;
     device->states[D3DDDIRS_COLORWRITEENABLE] = 0xf;
+    device->states[D3DDDIRS_SRCBLEND] = device->states[D3DDDIRS_SRCBLENDALPHA] =
+        D3DBLEND_ONE;
+    device->states[D3DDDIRS_DESTBLEND] = device->states[D3DDDIRS_DESTBLENDALPHA] =
+        D3DBLEND_ZERO;
+    device->states[D3DDDIRS_BLENDOP] = device->states[D3DDDIRS_BLENDOPALPHA] =
+        D3DBLENDOP_ADD;
+    device->states[D3DDDIRS_BLENDFACTOR] = 0xffffffffu;
 #endif
     device->allocate = args->pCallbacks->pfnAllocateCb;
     device->deallocate = args->pCallbacks->pfnDeallocateCb;
