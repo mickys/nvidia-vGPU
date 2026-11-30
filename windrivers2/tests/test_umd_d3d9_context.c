@@ -971,6 +971,36 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
     disabled.Value = D3DTOP_MODULATE;
     CHECK(funcs->pfnSetTextureStageState(device, &disabled) == S_OK);
+    /* What d3d9.dll declares for untextured vertices it transformed: a diffuse
+     * colour and a one-float coordinate set that no draw reads. A second colour
+     * is skipped only while specular is off. A one-float set cannot be sampled. */
+    const D3DDDIVERTEXELEMENT transformed[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+        {0, 20, D3DDECLTYPE_FLOAT1, 0, D3DDECLUSAGE_TEXCOORD, 0},
+        {0, 24, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL runtime_decl = {.NumVertexElements = 4};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &runtime_decl, transformed) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, runtime_decl.ShaderHandle) == S_OK);
+    source = (D3DDDIARG_SETSTREAMSOURCE){.hVertexBuffer = stream.hResource, .Stride = 28};
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE); /* sampling */
+    disabled.Value = D3DTOP_DISABLE;
+    CHECK(funcs->pfnSetTextureStageState(device, &disabled) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    D3DDDIARG_RENDERSTATE specular = {.State = D3DDDIRS_SPECULARENABLE, .Value = 1};
+    CHECK(funcs->pfnSetRenderState(device, &specular) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    specular.Value = 0;
+    CHECK(funcs->pfnSetRenderState(device, &specular) == S_OK);
+    disabled.Value = D3DTOP_MODULATE;
+    CHECK(funcs->pfnSetTextureStageState(device, &disabled) == S_OK);
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, runtime_decl.ShaderHandle) == S_OK);
+    source = (D3DDDIARG_SETSTREAMSOURCE){.hVertexBuffer = plain_stream, .Stride = 20};
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, plain_decl) == S_OK);
+
     /* Destroying the bound texture unbinds it. */
     CHECK(funcs->pfnDestroyResource(device, texture.hResource) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);

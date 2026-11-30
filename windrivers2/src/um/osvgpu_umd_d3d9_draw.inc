@@ -550,17 +550,27 @@ static HRESULT APIENTRY set_stream_source_um(HANDLE handle,
     return S_OK;
 }
 
-/* The declaration d3d9.dll builds for XYZRHW | DIFFUSE vertices, with or without
- * one 2D texture coordinate. *color and *coord are UINT_MAX when absent. */
-static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, UINT *position, UINT *color,
-                            UINT *coord)
+/* The declarations d3d9.dll builds for XYZRHW vertices, its own transformed ones
+ * included: a position, perhaps a diffuse colour, perhaps coordinates. *color and
+ * *coord (the first set, as two floats) are UINT_MAX when absent. What the draw
+ * does not read is skipped: coordinates of other sets or types (the runtime adds
+ * a one-float set to untextured vertices it transformed), and a second colour
+ * while specular is off. */
+static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
+                            UINT *color, UINT *coord)
 {
     BOOL have_position = FALSE, have_color = FALSE, have_coord = FALSE;
     *color = *coord = UINT_MAX;
     if (!decl) return FALSE;
     for (UINT i = 0; i < decl->count; ++i) {
         const D3DDDIVERTEXELEMENT *e = &decl->elements[i];
-        if (e->Stream || e->UsageIndex) return FALSE;
+        if (e->Stream) return FALSE;
+        if (e->Usage == D3DDECLUSAGE_TEXCOORD &&
+            (e->UsageIndex || e->Type != D3DDECLTYPE_FLOAT2))
+            continue;
+        if (e->Usage == D3DDECLUSAGE_COLOR && e->UsageIndex == 1 && !specular)
+            continue;
+        if (e->UsageIndex) return FALSE;
         if (e->Usage == D3DDECLUSAGE_POSITIONT && e->Type == D3DDECLTYPE_FLOAT4 &&
             !have_position) {
             *position = e->Offset;
@@ -663,7 +673,8 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     /* The textured packet has only been checked with triangles. */
     if (textured && (points || lines)) return D3DERR_NOTAVAILABLE;
     UINT position_offset = 0, color_offset = UINT_MAX, coord_offset = UINT_MAX;
-    if (!vertex_elements(device->decl, &position_offset, &color_offset, &coord_offset) ||
+    if (!vertex_elements(device->decl, state[D3DDDIRS_SPECULARENABLE] != 0,
+                         &position_offset, &color_offset, &coord_offset) ||
         /* Without a texture the colour comes from the vertex. */
         (textured ? coord_offset == UINT_MAX : color_offset == UINT_MAX))
         return D3DERR_NOTAVAILABLE;
