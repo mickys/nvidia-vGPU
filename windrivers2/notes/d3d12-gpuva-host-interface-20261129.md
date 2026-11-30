@@ -587,6 +587,10 @@ user:
 - instead of a fixed reservation per 2 MiB, each space has **one `NV01_MEMORY_VIRTUAL` (class `0x70`) object** over it
   (`NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS`, offset and limit 0), made at the first mapping, and every function 14 map
   and unmap goes through that object. The space's close frees it, after the maps and before the space.
+  If `destroy` fails (a refused unmap), the close keeps the object. `destroy` has then dropped all its records, so a
+  retried close frees the object although the refused mapping is still on the host; what the host does then is not
+  established (card #247). `test-wddm-gpuva-host` checks this sequence since card #223, and `test-wddm-virtual`'s
+  stand-in refuses a mapping below 1 MiB in a space made without a base.
 
 Nothing now holds the unmapped rest of a 2 MiB span against a host-placed allocation in the same space.
 

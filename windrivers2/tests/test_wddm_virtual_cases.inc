@@ -257,6 +257,10 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
     osvgpu_wddm_process *a = new_process(0x600, FALSE);
     osvgpu_wddm_process *b = new_process(0x700, FALSE);
     vidmm_maps(a, VIRTUAL_VA, 0, 1, FALSE);
+    /* VidMm's first mapping was at 64 KiB on a guest (card #182): the host takes
+     * it only in a space made with that base (the stand-in checks it). */
+    vidmm_maps(a, 0x10000u, 6, 1, FALSE);
+    CHECK(NT_SUCCESS(a->gpuva.failure));
     vidmm_maps(b, VIRTUAL_VA, 2, 1, FALSE);
     CHECK(open_context(new_device(a), TRUE, &context_a) == STATUS_SUCCESS);
     CHECK(open_context(new_device(b), TRUE, &context_b) == STATUS_SUCCESS);

@@ -278,6 +278,10 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         const ULONG r = host_dma(dma);
         (void)host_expect(memory, HOST_MEMORY);
         CHECK(at >= host_objects[r].base);
+        /* A space made without a base takes no mapping below 1 MiB (card
+         * #182's trials on the real host). */
+        const ULONG space = host_expect(host_objects[r].vas, HOST_VAS);
+        CHECK(at >= (host_objects[space].base ? host_objects[space].base : 0x100000u));
         if (host_objects[r].kind == HOST_VIRTUAL) {
             CHECK(at + bytes <= host_objects[r].base + host_objects[r].bytes);
         } else {

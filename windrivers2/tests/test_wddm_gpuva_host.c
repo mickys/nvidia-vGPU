@@ -483,6 +483,23 @@ static void check_low_pages(void)
     refuse_function = OSVGPU_FN_FREE;
     CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && sent_count == 1 &&
           first.gpuva_virtual);
+
+    /* An unmap refused while the close destroys the space: the object is not
+     * freed under the mapping and its handle is kept (card #223). */
+    fresh();
+    map(&first, 0x10000, 0x100, 1);
+    const ULONG kept = first.gpuva_virtual;
+    refuse_function = OSVGPU_FN_UNMAP_MEMORY_DMA;
+    CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && sent_count == 1 &&
+          sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+          sent[0].parent == kept && first.gpuva_virtual == kept);
+    /* The failed destroy dropped its records, so the retried close finds nothing
+     * to unmap (the refused mapping stays with the host) and frees the kept
+     * object, once. */
+    CHECK(close_space(&first) == STATUS_SUCCESS && sent_count == 1 &&
+          sent[0].function == OSVGPU_FN_FREE && sent[0].object == kept &&
+          !first.gpuva_virtual);
+    CHECK(close_space(&first) == STATUS_SUCCESS && !sent_count);
 }
 
 /* A space the host no longer follows drops everything it holds: VidMm may give
