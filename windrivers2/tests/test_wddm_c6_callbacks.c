@@ -739,6 +739,39 @@ static void stall(ULONG microseconds)
         *gpget = *gpput;
     }
 }
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+/* A ready screen capture channel beside the scheduled one (card #342). No
+ * packet of the scheduler runs on it, so a reset and the restart behind it
+ * must leave its state and its three pages as they were. */
+static UCHAR capture_idle_pages[3][PAGE_SIZE];
+static osvgpu_wddm_compute_channel capture_idle_state;
+static UINT capture_idle_checks;
+static void capture_idle_install(osvgpu_wddm_adapter *a)
+{
+    memset(capture_idle_pages, 0xa5, sizeof(capture_idle_pages));
+    memset(&a->capture_compute, 0, sizeof(a->capture_compute));
+    a->capture_compute.tsg_handle = OSVGPU_TSG_H_OBJECT;
+    a->capture_compute.share_handle = OSVGPU_CTXSHARE_H_OBJECT;
+    a->capture_compute.channel_handle = OSVGPU_CAPTURE_CHANNEL_H_OBJECT;
+    a->capture_compute.class_handle = OSVGPU_CAPTURE_CLASS_H_OBJECT;
+    a->capture_compute.stage = 9;
+    a->capture_compute.work_token = 0x5a;
+    a->capture_compute.userd_page = capture_idle_pages[0];
+    a->capture_compute.gpfifo_page = capture_idle_pages[1];
+    a->capture_compute.push_page = capture_idle_pages[2];
+    a->capture_compute.gpfifo_gpu_va = 0x3400000000ULL;
+    a->capture_compute.push_gpu_va = 0x3400001000ULL;
+    capture_idle_state = a->capture_compute;
+}
+static void capture_idle_check(const osvgpu_wddm_adapter *a)
+{
+    CHECK(!memcmp(&a->capture_compute, &capture_idle_state, sizeof(capture_idle_state)));
+    for (UINT page = 0; page < 3; ++page)
+        for (UINT i = 0; i < PAGE_SIZE; ++i)
+            CHECK(capture_idle_pages[page][i] == 0xa5);
+    ++capture_idle_checks;
+}
+#endif
 static DXGKARG_SUBMITCOMMAND scheduler_submit_head(UINT kind)
 {
     static ULONG message[PAGE_SIZE / sizeof(ULONG)];
@@ -763,6 +796,9 @@ static DXGKARG_SUBMITCOMMAND scheduler_submit_head(UINT kind)
     adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
     adapter.dxgk.DxgkCbNotifyInterrupt = notify;
     adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    capture_idle_install(&adapter);
+#endif
     if (scheduler_compute) {
         adapter.memory_stage = 3;
         adapter.shared_compute.tsg_handle = OSVGPU_TSG_H_OBJECT;
@@ -920,6 +956,29 @@ static void scheduler_review_probes(const char *probe)
     ExitProcess(0);
 }
 
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+/* One reset in every run, as the stall matrix below needs an environment
+ * variable: a graphics head that never completes makes ResetEngine free that
+ * channel and restart it, with a ready capture channel beside it (card #342).
+ * Last in the run: it leaves the scheduler's globals as its own. */
+static void capture_idle_reset(void)
+{
+    const UINT checks = capture_idle_checks;
+    (void)scheduler_submit_head(scheduler_first_kind());
+    CHECK(adapter.graphics_submit_active && adapter.graphics_queue_count == 1);
+    const UINT host_before = host_frees;
+    fail_host_free = FALSE;
+    DXGKARG_RESETENGINE reset = {0};
+    CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS);
+    CHECK(host_frees == host_before + 1 && !adapter.graphics_queue_count &&
+          adapter.graphics_accepting_submissions);
+    capture_idle_check(&adapter);
+    CHECK(capture_idle_checks == checks + 1);
+    printf("Screen capture channel: a ResetEngine that frees the scheduled head's channel "
+           "leaves it and its pages unchanged\n");
+}
+#endif
+
 /* Marker bits represent neither, either proof alone, and both. An
  * unpublished head can only have zero relevant markers. A successor
  * publication failure is reachable only after the head has both. */
@@ -1033,6 +1092,9 @@ static void scheduler_stall_matrix(void)
         } else {
             CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS);
         }
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+        capture_idle_check(&adapter);
+#endif
         const UINT after_reset = notifications;
         fail_notify = fail_fault = FALSE;
         adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
@@ -1044,6 +1106,11 @@ static void scheduler_stall_matrix(void)
     }
     printf("scheduler stall matrix: %u reachable cases (%s heads)\n",
         cases, scheduler_compute ? "compute" : "graphics/copy");
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    CHECK(capture_idle_checks == cases);
+    printf("screen capture channel and its pages unchanged by the reset of all %u cases\n",
+        capture_idle_checks);
+#endif
     printf("accepted-unpublished successor, markers-matched report failure, graphics-head TDR: PASS\n");
     ExitProcess(0);
 }
@@ -4758,6 +4825,9 @@ void mainCRTStartup(void)
         check_present_frame_retires();
 #if OSVGPU_INTERNAL_GPUMMU
     virtual_submission();
+#endif
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    capture_idle_reset();
 #endif
     ExitProcess(0);
 }

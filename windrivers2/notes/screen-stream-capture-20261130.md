@@ -356,3 +356,53 @@ any method stream from any process (`nvenc-todo.md`, "Bound and validate
 submitted method segments"), so a process that learned the primary's GPU address
 could already point the engine at it. Both need a caller check before any of this
 is on by default (card #127).
+
+## Reset, restart, stop and power transitions (card #342, first piece, 2026-12-01)
+
+What these paths do with the capture channel, which #324's first piece left unexamined. Read at `a5e82699`. Nothing
+calls the channel's setup yet. **Test and note only; no driver change, and nothing ran on a GPU or guest.**
+
+**What the code does, with `OSVGPU_INTERNAL_SCREEN_CAPTURE=1`:**
+
+- `ResetEngine` and `ResetFromTimeout` (`osvgpu_wddm_reset_scheduled_queue`, under `escape_mutex`) free at most one
+  channel: that of the packet at the head of the scheduler's queue, and only if the packet has not completed. No capture
+  work goes through that queue, so this is never the capture channel.
+- `RestartFromTimeout` (under `escape_mutex`) sets up the graphics channel again, or the 2D state on it, and the shared
+  compute channel if the reset freed that one. Nothing else.
+- `StopDevice` and `RemoveDevice` send the host no `FREE`, nor does anything they call, so they free no compute
+  channel. The only frees that name a channel are the reset's and the one in the teardown of a process's channel.
+  `osvgpu_wddm_free_unpublished` frees only the message page and the RPC rings, so a channel's pages are kept.
+- `SetPowerState` changes no channel state.
+
+So the capture channel gets what the shared compute channel gets when it does not hold the head: nothing.
+
+**Pinned** in `test-wddm-c6-callbacks` with the switch: each run now ends with one `ResetEngine` of a graphics head that
+never completes, beside a ready capture channel whose state and three pages must come through unchanged. The scheduler
+stall matrix (`OSVGPU_C6_SCHEDULER_STALLS`, not part of the standard run) checks the same after each case: 198 cases
+with graphics and copy heads, and 66 with compute heads (`OSVGPU_C6_SCHEDULER_COMPUTE`, SPIR-V compute and submit on).
+The test writes that channel state itself; it does not come from the setup. The host is the replay's mock.
+
+Controls, each one change to a copy of `wddm.c`, run with the switch:
+
+| Change | Replay before this card | Replay now (default run) |
+| --- | --- | --- |
+| the reset sets the capture channel's stage to 0 | passes | fails at the state comparison |
+| freeing the graphics channel also takes the capture channel back to stage 5 | passes | fails at the state comparison |
+| the restart clears the capture push page | passes | fails at the page bytes |
+
+**What the launch path will have to do** (conclusions from the code; none of it is built or tested):
+
+- **Hold `escape_mutex` from writing the push buffer until it has seen the completion.** Reset and restart take that
+  mutex, so neither runs in the middle of a launch. They also wait behind it, so the wait has to be short and bounded.
+  `osvgpu_wddm_nvenc_submit`, which the card names as the model, returns right after the doorbell and does not wait.
+- **Handle its own timeout.** No reset path frees the capture channel. A launch that has not completed may still write
+  the caller's picture buffer. Until a `FREE` of the channel (parent: the graphics channel group) succeeds, the buffers
+  it uses have to be kept; as `osvgpu_wddm_quiesce_scheduled_channel` says of its channels, a failed `FREE` proves
+  nothing has stopped. Refusing every later capture and keeping the buffers is the other choice.
+- If capture work were ever queued on the scheduler instead, the quiesce step would free the capture channel as it frees
+  any compute channel, but the restart would not set it up again: it restores only the shared one.
+
+**Not known:** whether on the real host a channel in the graphics channel group still runs after a reset freed another
+channel in it, or after the host's own channel recovery. The miniport already leaves the shared compute channel in
+place when it frees the graphics channel. That was not checked on a guest here, and a first guest run of the capture
+channel has to watch for it. Whether Windows can call `StopDevice` while an escape is running was not examined.
