@@ -234,6 +234,39 @@ no `NVRM: Xid` in the host journal for the window.
 Not covered: AV1, HEVC, two-pass and more than one frame in flight natively; desktop pictures; `Enc.extInput` and the
 miniport's capture channel and escape, which still do not exist. The raw input still goes from the CPU to the engine.
 
+### The encoder reads a picture from a buffer of the client's own (card #261, first piece, 2026-12-01)
+
+**Change** (the test client only; no driver or backend change). `osvgpu-nvenc-test -x` allocates one buffer through the
+backend's `rm_mem_alloc`, as large as one of the encoder's input buffers with the same 64 KiB of slack, tiles each
+picture into it as `enc_load_nv12` does, and sets `Enc.extInput` to its GPU address. By the reference's `enc.c`, the
+H.264 submit then takes the current picture's address, and the chroma's at `+lumaSz`, from `extInput`. `enc_load_nv12`
+is not called, so no picture goes into the encoder's own input buffer. This is the client half of the plan above. **The
+CPU still writes every picture**, into this buffer.
+
+**Native, one session:** slot c04, round r0009, base b0004 with its release driver 2026.11.30.6000 (no trial: only the
+client changed). The child was reset and started; the first start ended by itself after about three seconds and the
+second reached the desktop with Code 0. As the signed-in user, at each size the normal path and then `-x`, 60 frames
+each, `-v`, H.264, QP 28, one run each. All four exited 0 with `NVENC=PASS` and `DECODE=PASS` for 60 of 60 frames,
+worst luma PSNR 46.33 dB at 1280x800 and 46.32 dB at 1920x1080. **At each size the two streams are the same file** by
+SHA-256, hashed in the guest and again on a copy on the host: `04069e14…` (1,228,930 bytes) and `4fcfc22b…`
+(2,454,450 bytes), the two values #220's run gave. In the `-x` run the only buffer the client put pictures into is its
+own, and the decoded frames are compared with those pictures, so the encoder read them from there. Bytes written to
+the miniport were the same in both modes (67,551,232 and 130,990,080). One run each says nothing about speed.
+
+Health: Code 0 at every check, 0 minidumps, no memory dump, no bugcheck, display 4101 or application error, and no
+display or TDR event listed. Each check, the first one before any client ran, counted 2 unexpected-shutdown events (41
+or 6008) since boot; their text was not read before the child was reset. In #96's saved events from an earlier b0004
+child (c02), after the same kind of early stop, the restarted boot logged a 41 and a 6008, and the 6008 names the
+shutdown at 2:07:02 PM on 11/30, during the b0004 base build; these two are most likely that pair, inherited from the
+base, but this run does not show it. Host `journalctl -k` over the session (15:02:40 to 15:06:11): 18 kernel lines, no
+`NVRM: Xid` (the 16:25 control search finds that day's Xid 31). Afterwards the child was reset to b0004 and c04 was
+shut off.
+
+**Not shown:** a picture written by the GPU (the colour pass) into such a buffer; the miniport's capture channel and
+escape, which still do not exist; desktop pictures; HEVC, AV1, two-pass or more than one frame in flight (`-x` takes
+one frame in flight and 8-bit input only). So the card's goal, live desktop frames with no raw-frame CPU copy, is not
+met.
+
 ## Access
 
 A capture escape hands the desktop to whoever may call it. It stays behind a

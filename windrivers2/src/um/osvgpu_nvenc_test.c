@@ -1,9 +1,13 @@
 /* Encode H.264 frames of a moving synthetic NV12 picture on the vGPU's
  * NVENC engine through the OSVGPU miniport, using the mickys/nvenc encoder
  * sources on the Windows backend.
- *   osvgpu-nvenc-test [-v] [-a] W H QP FRAMES out.h264
+ *   osvgpu-nvenc-test [-v] [-a] [-x] W H QP FRAMES out.h264
  * -a reads every buffer back after each frame, instead of its status and
  * bitstream alone (card #220).
+ * -x puts each picture into a buffer the client allocates itself, laid out as
+ * the encoder's input, and has the encoder read it through Enc.extInput (card
+ * #261). No picture then goes into the encoder's own input buffer: its CPU copy
+ * stays as enc_open zeroed it. The CPU still writes every picture.
  * Writes an Annex B stream: SPS + PPS, then the slice NALs of each frame,
  * then decodes it with the Windows H.264 decoder and reports the luma PSNR
  * of every frame against its source. */
@@ -12,6 +16,7 @@
 #include "nvenc/osvgpu_nvenc_backend.h"
 #include "osvgpu/video_layout.h"
 #include "nvenc/osvgpu_h264_verify.h"
+#include "blocklinear.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,11 +47,12 @@ static uint64_t bitstream_bytes(void *context)
 int main(int argc, char **argv)
 {
     int ai = 1;
-    bool verbose = false, everything = false;
+    bool verbose = false, everything = false, external = false;
     if (argc > ai && !strcmp(argv[ai], "-v")) { verbose = true; ai++; }
     if (argc > ai && !strcmp(argv[ai], "-a")) { everything = true; ai++; }
+    if (argc > ai && !strcmp(argv[ai], "-x")) { external = true; ai++; }
     if (argc - ai < 5) {
-        fprintf(stderr, "usage: osvgpu-nvenc-test [-v] [-a] W H QP FRAMES out.h264\n");
+        fprintf(stderr, "usage: osvgpu-nvenc-test [-v] [-a] [-x] W H QP FRAMES out.h264\n");
         return 2;
     }
     const int W = atoi(argv[ai]), H = atoi(argv[ai + 1]), QP = atoi(argv[ai + 2]);
@@ -78,6 +84,24 @@ int main(int argc, char **argv)
         free(surface);
         printf("NVENC=FAIL enc_open\n");
         return 1;
+    }
+    /* -x: one buffer of the client's own, as large as one of the encoder's
+     * inputs, slack included (the engine reads past the chroma plane). One
+     * frame is in flight, so one is enough. */
+    RmMem own = {0};
+    if (external) {
+        if (e.cfg.depth != 1 || e.bps != 1 ||
+            rm_mem_alloc(&e.rm, &own, e.lumaSz + e.chromaSz + (64 << 10), 0x1000,
+                         true, true, true)) {
+            free(surface);
+            enc_close(&e);
+            printf("NVENC=FAIL external input buffer\n");
+            return 1;
+        }
+        memset(own.cpu, 0, own.size);
+        e.extInput = own.gpu;
+        printf("external input: %zu bytes at GPU address 0x%llx, chroma at +0x%zx\n",
+               (size_t)own.size, (unsigned long long)own.gpu, e.lumaSz);
     }
     /* enc_wait looks at the semaphore and nothing else until it is released,
      * and after it at the frame's status and the bytes of its bitstream the
@@ -118,7 +142,15 @@ int main(int argc, char **argv)
     for (int t = 0; t < frames && !failed; t++) {
         EncFrame fr;
         pattern(y, uv, W, H, t);
-        enc_load_nv12(&e, y, layout.row_pitch, uv, layout.row_pitch);
+        if (external) {
+            /* What enc_load_nv12 does, into the client's buffer. */
+            nvenc_in_tile_plane(own.cpu, y, layout.row_pitch, (size_t)W,
+                                (size_t)H, e.pitch);
+            nvenc_in_tile_plane((uint8_t *)own.cpu + e.lumaSz, uv, layout.row_pitch,
+                                (size_t)W, (size_t)(H + 1) / 2, e.pitch);
+        } else {
+            enc_load_nv12(&e, y, layout.row_pitch, uv, layout.row_pitch);
+        }
         const int rc = enc_encode(&e, t == 0, &fr);
         printf("frame %d: %s %s, %.2f ms, %u bits, ucode error %u, avgQP %u, intra MBs %u, inter MBs %u\n",
                t, fr.idr ? "IDR" : "P", rc ? "FAILED" : "ok", fr.ms, fr.bits, fr.ucode_error,
@@ -143,6 +175,8 @@ int main(int argc, char **argv)
     }
     free(surface);
     fclose(f);
+    if (external)
+        rm_mem_free(&e.rm, &own);
     enc_close(&e);
     printf("NVENC=%s %dx%d QP %d frames %d bytes %zu avg_ms %.2f\n", failed ? "FAIL" : "PASS",
            W, H, QP, frames, total, frames ? ms / frames : 0.0);
