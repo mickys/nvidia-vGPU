@@ -5123,20 +5123,25 @@ static int check_mip_copies(unsigned first, D3DKMT_HANDLE into, unsigned draws_b
     return 0;
 }
 
-/* The texel every position of level `level` of a converted chain is written
- * with: into `source` as the application's format holds it (a texel, or a 4x4
- * block of one colour), and returned as video memory holds it. */
-static UINT converted_texel(D3DDDIFORMAT format, UINT level, BYTE *source, UINT *size)
+/* The texel at (x, y) of level `level` of a converted chain, or for a
+ * block-compressed format the 4x4 block of one colour at block (x, y): into
+ * `source` as the application's format holds it, and returned as video memory
+ * holds it. It depends on the position, so that a texel or a block in the wrong
+ * place of its level shows (card #358); texels inside one block are alike. */
+static UINT converted_texel(D3DDDIFORMAT format, UINT level, UINT x, UINT y, BYTE *source,
+                            UINT *size)
 {
     static const UINT narrow[4] = {0x1234u, 0xabcdu, 0x7c1fu, 0x83e0u};
     if (format == D3DDDIFMT_DXT1 || format == D3DDDIFMT_DXT3 || format == D3DDDIFMT_DXT5) {
         *size = format == D3DDDIFMT_DXT1 ? 8u : 16u;
-        return solid_block(format, source, level * 5u + 2u);
+        return solid_block(format, source, level * 60u + y * 17u + x + 2u);
     }
-    UINT v = narrow[level];
+    /* Neighbours in a row and in a column differ, for the one-byte formats in
+     * their one byte. */
+    UINT v = narrow[level] + x * 0x0103u + y * 0x1043u;
     if (format == D3DDDIFMT_A8R8G8B8) {
         *size = 4;
-        v |= (0x40u + level) << 24 | 0x00560000u;
+        v = (((0x40u + level) << 24 | 0x00560000u) | narrow[level]) + x + y * 256u;
         memcpy(source, &v, 4);
         return v;
     }
@@ -5158,24 +5163,25 @@ static UINT converted_texel(D3DDDIFORMAT format, UINT level, BYTE *source, UINT 
         five((v >> 10) & 31u) << 16 | five((v >> 5) & 31u) << 8 | five(v & 31u);
 }
 
-/* The rows of a level of the application's format, filled with one texel or
- * block: `pitch` bytes apart, `rows` of them. */
+/* The rows of a level of the application's format, each texel or block its
+ * position's: `pitch` bytes apart. */
 static void fill_level(D3DDDIFORMAT format, UINT level, BYTE *to, UINT pitch,
                        UINT width, UINT height)
 {
     const BOOL blocks = format == D3DDDIFMT_DXT1 || format == D3DDDIFMT_DXT3 ||
         format == D3DDDIFMT_DXT5;
-    BYTE one[16];
-    UINT size = 0;
-    converted_texel(format, level, one, &size);
     const UINT across = blocks ? (width + 3u) / 4u : width;
     for (UINT y = 0; y < (blocks ? (height + 3u) / 4u : height); ++y)
-        for (UINT x = 0; x < across; ++x)
+        for (UINT x = 0; x < across; ++x) {
+            BYTE one[16];
+            UINT size = 0;
+            converted_texel(format, level, x, y, one, &size);
             memcpy(to + (size_t)y * pitch + (size_t)x * size, one, size);
+        }
 }
 
 /* Whether every texel the level copies read, where the miniport works each
- * level of the 65x9 chain out to be, is its level's converted texel. */
+ * level of the 65x9 chain out to be, is its position's converted texel. */
 static int levels_converted(D3DDDIFORMAT format)
 {
     static const UINT widths[4] = {65, 32, 16, 8}, heights[4] = {9, 4, 2, 1};
@@ -5185,11 +5191,14 @@ static int levels_converted(D3DDDIFORMAT format)
         if (level)
             CHECK(!osvgpu_linear_level_make(65, 9, level, &offset, &width, &height, &pitch));
         CHECK(width == widths[level] && height == heights[level]);
-        BYTE one[16];
-        UINT size = 0;
-        const UINT expected = converted_texel(format, level, one, &size);
+        const BOOL blocks = format == D3DDDIFMT_DXT1 || format == D3DDDIFMT_DXT3 ||
+            format == D3DDDIFMT_DXT5;
         for (UINT y = 0; y < height; ++y)
             for (UINT x = 0; x < width; ++x) {
+                BYTE one[16];
+                UINT size = 0;
+                const UINT expected = converted_texel(format, level,
+                    blocks ? x / 4u : x, blocks ? y / 4u : y, one, &size);
                 UINT stored;
                 memcpy(&stored, texture_pages + offset + (size_t)y * pitch + 4u * x, 4);
                 if (stored != expected) {
@@ -5253,7 +5262,7 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
                 for (UINT level = 0; level < 4; ++level) {
                     BYTE one[16];
                     UINT size = 0;
-                    converted_texel(format, level, one, &size);
+                    converted_texel(format, level, 0, 0, one, &size); /* for its size */
                     const UINT pitch = block ? (widths[level] + 3u) / 4u * block :
                         (widths[level] * size + 3u) & ~3u;
                     fill_level(format, level, system[level], pitch,

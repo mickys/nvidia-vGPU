@@ -324,5 +324,29 @@ from the block-linear copy. The mock runs the miniport's shared draw packet chec
 
 **Not shown:** any pixel, and so also not that the hardware samples the copy of such a chain as Direct3D 9 would.
 Each level holds one value, so a texel written to the wrong place within its level would not be seen by these cases.
+(Since card #358 each texel or block has its position's value: the next section.)
 The caps still name no mip filter (the section above): not changed here. `SetLOD`, copying only after a write, and the
 guest check are not done. The cost of the copies before each draw is not measured.
+
+## Converted chain texels now depend on their position (card #358, one case, 2026-12-01)
+
+**Test only; the driver is unchanged.** Offline: no GPU, guest or Windows runtime. In #345's converted-chain cases of
+`test_umd_d3d9_context` each texel now has a value of its own position: neighbours in a row and in a column differ,
+for `L8` and `A8` in their one byte. A DXT chain has a block of one colour of its own at each block position (65 distinct block
+colours over the four levels). Texels inside one DXT block are alike, so a texel moved within its 4x4 block still does
+not show. The checks are the same ones, now per position. The draws are unchanged, and so is #346's packet-count pin.
+
+**Controls** (HAL build under Wine; the test loads the user-mode DLL, so each change is made there). Each moves
+converted texels within a level at most 32 texels wide: the `UpdateTexture` copy or the dynamic unlock swaps
+neighbouring texels, rows or DXT blocks. The unchanged DLL passes both the earlier test and the new one.
+
+| Change | Earlier test | New test |
+| --- | --- | --- |
+| the copy swaps neighbouring widened texels in a row | **passes** | fails in the converted-chain check |
+| the copy swaps neighbouring DXT blocks | fails (an earlier DXT case) | fails (the same earlier case) |
+| the dynamic unlock swaps widened rows | fails (an earlier widened case) | fails (the same earlier case) |
+| the dynamic unlock swaps neighbouring DXT blocks | fails (an earlier DXT case) | fails (the same earlier case) |
+
+So only the first change was a gap in the whole test: other cases of the same program, with values by position, already
+saw the other three. Those three stop the program before it reaches the converted chains, so what the new cases
+themselves would say to them was not seen.
