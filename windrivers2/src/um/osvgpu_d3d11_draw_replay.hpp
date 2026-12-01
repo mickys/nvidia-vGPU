@@ -110,6 +110,11 @@ static unsigned replay_draws = 0, replay_failed = 0;
 static int replay_worst = 0;
 // A texel differs when a channel is further apart than this.
 static int replay_tolerance = 2;
+// For a draw that differs, this many of its differing texels are printed.
+static unsigned print_texels = 0;
+// A control: the mirror's draw is left out, so every draw that changed its
+// target by more than the tolerance has to be reported as differing.
+static bool omit_mirror_draw = false;
 
 // Shader bytecode and input layouts, kept to rebuild them on the mirror.
 struct shader_record {
@@ -539,6 +544,8 @@ static const char *replay(ID3D11DeviceContext *context, const draw_call &call,
         FAILED(mirror_device->CreateRenderTargetView(result.Get(), nullptr, &view)))
         return "render target";
     to->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+    if (omit_mirror_draw)
+        return nullptr;
     if (call.indexed && call.instanced)
         to->DrawIndexedInstanced(call.count, call.instances, call.first, call.base_vertex,
             call.first_instance);
@@ -574,6 +581,39 @@ static void compare(const pixels &a, const pixels &b, unsigned &different, int &
             if (texel > worst)
                 worst = texel;
             different += texel > replay_tolerance;
+        }
+    }
+}
+
+// The first `print_texels` texels of the first subresources that differ by more
+// than replay_tolerance, as bytes: the watched device's, then the mirror's.
+static void print_differing(const pixels &a, const pixels &b, unsigned draw)
+{
+    const unsigned bytes = texel_bytes(a.desc.Format);
+    unsigned shown = 0;
+    for (UINT y = 0; y < a.desc.Height && shown < print_texels; ++y) {
+        const uint8_t *p = static_cast<const uint8_t *>(a.data[0].pSysMem) +
+            static_cast<size_t>(y) * a.data[0].SysMemPitch;
+        const uint8_t *q = static_cast<const uint8_t *>(b.data[0].pSysMem) +
+            static_cast<size_t>(y) * b.data[0].SysMemPitch;
+        for (UINT x = 0; x < a.desc.Width && shown < print_texels; ++x) {
+            int texel = 0;
+            for (unsigned i = 0; i < bytes; ++i) {
+                const int d = abs(static_cast<int>(p[x * bytes + i]) -
+                    static_cast<int>(q[x * bytes + i]));
+                if (d > texel)
+                    texel = d;
+            }
+            if (texel <= replay_tolerance)
+                continue;
+            ++shown;
+            printf("replay-texel %s draw %u x=%u y=%u watched=", scene_name, draw, x, y);
+            for (unsigned i = 0; i < bytes; ++i)
+                printf("%02x", p[x * bytes + i]);
+            printf(" mirror=");
+            for (unsigned i = 0; i < bytes; ++i)
+                printf("%02x", q[x * bytes + i]);
+            printf("\n");
         }
     }
 }
@@ -617,6 +657,8 @@ static void replay_and_compare(ID3D11DeviceContext *context, const draw_call &ca
         if (printing || different)
             printf("replay %s draw %u changed=%u different=%u max_delta=%d\n", scene_name,
                 draw_number, changed, different, worst);
+        if (different && print_texels)
+            print_differing(after, mirrored, draw_number);
     }
     release(before);
     release(after);

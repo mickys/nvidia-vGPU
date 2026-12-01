@@ -146,6 +146,8 @@ an edge of WARP's picture, and nothing above 48. That test also replays every vG
 requires each to match within 2 (`osvgpu_d2d_scene_test.cpp`); this one does not. **So it is not shown whether the
 differences in the antialiased shapes (up to 30) and in the mask scene (up to 22) are Direct2D's or the driver's.**
 Those pictures are not equal, and their texels were not saved (card #243).
+**Since (card #243, [replay](d3d11-d2d-a8-replay-20261201.md)):** every vGPU draw of these two scenes, repeated on WARP,
+matches within 1, and Direct2D makes no draw call on WARP; the pictures are saved with that card.
 
 Code 0 before and after, no minidump, bugcheck 1001, application error or display or TDR event; `journalctl -k` on
 the host (38 kernel lines, watched during the run) had no `NVRM: Xid`. **Not run:** DWM or Edge creating an A8

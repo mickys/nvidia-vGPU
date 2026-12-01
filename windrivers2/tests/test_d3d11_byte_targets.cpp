@@ -29,7 +29,24 @@
 // and this test does not, so a pass of these scenes does not show whose the
 // differences are (card #243).
 //
-// Usage: test_d3d11_byte_targets [--mrt-d2d]
+// --d2d-replay takes the two antialiased scenes of --mrt-d2d whose pictures
+// differ from WARP's, the shapes and the opacity mask, to find whose the
+// differences are (card #243):
+//   every draw Direct2D makes on the vGPU is repeated alone on WARP
+//   (osvgpu_d3d11_draw_replay.hpp) and must match within 2. The replay trusts
+//   the buffers, textures and render target read back from the vGPU (nothing
+//   here checks them). A control run leaves the mirror's draw out and must be
+//   reported, which shows the comparison sees a draw's change;
+//   each scene is also drawn by Direct2D on the default WARP device and on one
+//   limited to feature level 10_1, the vGPU device's level, and the whole
+//   pictures are compared and printed in full;
+//   the Draw calls Direct2D makes on a hooked WARP device are counted, since a
+//   picture it makes without them is not what the replayed draws give.
+// Judged: the draws, the control, and that the counter counts a Draw on the
+// WARP device. The picture comparisons and WARP's draw count are printed, not
+// judged.
+//
+// Usage: test_d3d11_byte_targets [--mrt-d2d | --d2d-replay]
 // Exit 0: every check passed. 1: a check failed. 2: setup failure.
 #include <windows.h>
 #include <d3d11.h>
@@ -44,6 +61,7 @@
 #include <string>
 #include <vector>
 #include "../src/um/osvgpu_test_adapter.hpp"
+#include "../src/um/osvgpu_d3d11_draw_replay.hpp"
 
 namespace {
 
@@ -884,11 +902,167 @@ void d2d_cases(gpu &ours, gpu &warp)
     }
 }
 
+// A WARP device limited to the level the vGPU device gets.
+gpu create_warp_10_1()
+{
+    gpu g;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
+    need(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &g.device, nullptr,
+        &g.context), "D3D11CreateDevice WARP 10_1");
+    return g;
+}
+
+struct picture_difference {
+    unsigned largest = 0, over = 0, differing = 0;
+};
+
+picture_difference compare_pictures(const std::vector<BYTE> &a, const std::vector<BYTE> &b,
+    UINT texel)
+{
+    picture_difference out;
+    for (size_t at = 0; at < a.size(); at += texel) {
+        unsigned d = 0;
+        for (UINT k = 0; k < texel; ++k) {
+            const unsigned one = unsigned(std::abs(int(a[at + k]) - int(b[at + k])));
+            if (one > d) d = one;
+        }
+        if (d > out.largest) out.largest = d;
+        out.differing += d > 0;
+        out.over += d > 2;
+    }
+    return out;
+}
+
+void print_picture(const char *who, const char *scene, const std::vector<BYTE> &p, UINT texel)
+{
+    for (UINT y = 0; y < D2D_HEIGHT; ++y) {
+        printf("picture %s %s y=%u ", scene, who, y);
+        for (UINT x = 0; x < D2D_WIDTH * texel; ++x)
+            printf("%02x", p[size_t(y) * D2D_WIDTH * texel + x]);
+        printf("\n");
+    }
+}
+
+void d2d_replay_cases()
+{
+    gpu ours = create_gpu(false, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    gpu warp = create_gpu(true, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    gpu warp101 = create_warp_10_1();
+    // A device of its own for the draws that are watched: made here, hooked
+    // before Direct2D has used it.
+    gpu watched = create_gpu(false, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    printf("feature levels ours=0x%x watched=0x%x warp=0x%x warp101=0x%x\n",
+        ours.device->GetFeatureLevel(), watched.device->GetFeatureLevel(),
+        warp.device->GetFeatureLevel(), warp101.device->GetFeatureLevel());
+    judge("replay: the vGPU devices are at feature level 10_1, like WARP 10_1",
+        ours.device->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_1 &&
+        watched.device->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_1 &&
+        warp101.device->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_1);
+    // And a WARP device whose Draw calls are counted, not replayed.
+    gpu counted = create_warp_10_1();
+    if (!draw_replay::attach(watched.device, watched.context) ||
+        !draw_replay::attach(counted.device, counted.context)) {
+        puts("the draw hooks could not be installed");
+        std::exit(2);
+    }
+    const struct { d2d_scene scene; const char *name; UINT texel; } scenes[] = {
+        {D2D_ANTIALIASED, "shapes", 1}, {D2D_MASK, "mask", 4}};
+    for (const auto &c : scenes) {
+        printf("=== D2D replay %s\n", c.name);
+        // The unwatched vGPU picture, and WARP's at both levels.
+        std::vector<BYTE> plain, at_default, at_101, seen, omitted;
+        draw_replay::scene_name = c.name;
+        draw_replay::mirroring = false;
+        const bool drawn = run_d2d(ours, c.scene, plain) &&
+            run_d2d(warp, c.scene, at_default) && run_d2d(warp101, c.scene, at_101);
+
+        // How Direct2D draws the same scene on WARP.
+        std::vector<BYTE> counted_picture;
+        draw_replay::draw_number = 0;
+        draw_replay::printing = false;
+        memset(draw_replay::slot_calls, 0, sizeof(draw_replay::slot_calls));
+        const bool counted_drawn = run_d2d(counted, c.scene, counted_picture);
+        printf("warp draws %s: Direct2D made %u Draw calls on the hooked WARP 10_1 device "
+            "(drawn=%u, picture equal to the unhooked one=%u)\n", c.name,
+            draw_replay::draw_number, counted_drawn, counted_picture == at_101);
+        draw_replay::report_methods("on-warp");
+
+        const auto watch = [&](bool omit, std::vector<BYTE> &picture) {
+            draw_replay::draw_number = 0;
+            draw_replay::replay_draws = draw_replay::replay_failed = 0;
+            draw_replay::replay_worst = 0;
+            draw_replay::replay_tolerance = 2;
+            draw_replay::omit_mirror_draw = omit;
+            draw_replay::printing = true;
+            draw_replay::print_texels = omit ? 0 : 64;
+            draw_replay::mirroring = true;
+            const bool good = run_d2d(watched, c.scene, picture);
+            draw_replay::mirroring = false;
+            return good;
+        };
+        const bool replayed = watch(false, seen);
+        const unsigned draws = draw_replay::draw_number, compared = draw_replay::replay_draws;
+        const unsigned failed = draw_replay::replay_failed;
+        const int worst = draw_replay::replay_worst;
+        printf("methods of the watched run:\n");
+        draw_replay::report_methods("watched");
+        puts("control: the mirror's draw left out");
+        const bool controlled = watch(true, omitted);
+        const unsigned control_draws = draw_replay::replay_draws;
+        const unsigned control_failed = draw_replay::replay_failed;
+        draw_replay::omit_mirror_draw = false;
+        draw_replay::print_texels = 0;
+
+        char label[200];
+        snprintf(label, sizeof(label), "replay %s: every scene run was drawn, device still there",
+            c.name);
+        judge(label, drawn && replayed && controlled &&
+            ours.device->GetDeviceRemovedReason() == S_OK &&
+            watched.device->GetDeviceRemovedReason() == S_OK);
+        snprintf(label, sizeof(label), "replay %s: all %u vGPU draws repeated on WARP within 2 "
+            "(compared=%u differing_draws=%u largest=%d)", c.name, draws, compared, failed, worst);
+        judge(label, draws && compared == draws && !failed);
+        snprintf(label, sizeof(label), "replay %s: control, the left-out mirror draw is reported "
+            "(compared=%u differing_draws=%u)", c.name, control_draws, control_failed);
+        judge(label, control_draws == draws && control_failed);
+        if (!drawn || !replayed || plain.size() != at_default.size() ||
+            plain.size() != at_101.size() || plain.size() != seen.size())
+            continue;
+        const struct { const char *what; const std::vector<BYTE> *a, *b; } pairs[] = {
+            {"vgpu against warp-default", &plain, &at_default},
+            {"vgpu against warp-10_1", &plain, &at_101},
+            {"warp-10_1 against warp-default", &at_101, &at_default},
+            {"vgpu watched against vgpu", &seen, &plain}};
+        for (const auto &p : pairs) {
+            const picture_difference d = compare_pictures(*p.a, *p.b, c.texel);
+            printf("compare %s %s: largest=%u texels_over_2=%u texels_differing=%u\n", c.name,
+                p.what, d.largest, d.over, d.differing);
+        }
+        print_picture("vgpu", c.name, plain, c.texel);
+        print_picture("warp-default", c.name, at_default, c.texel);
+        print_picture("warp-10_1", c.name, at_101, c.texel);
+    }
+    // The counter does count on that device: one Draw of this test's own.
+    draw_replay::scene_name = "counter";
+    draw_replay::draw_number = 0;
+    counted.context->Draw(3, 0);
+    judge("replay: the counter counts a Draw on the hooked WARP device",
+        draw_replay::draw_number == 1);
+    // The helper's account of depth: a draw with a depth view cannot be repeated.
+    judge("replay: no watched draw had a depth view", draw_replay::report_depth());
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && !strcmp(argv[1], "--d2d-replay")) {
+        d2d_replay_cases();
+        printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--mrt-d2d")) {
         gpu ours = create_gpu(false, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
             warp = create_gpu(true, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
@@ -898,7 +1072,7 @@ int main(int argc, char **argv)
         return failures ? 1 : 0;
     }
     if (argc != 1) {
-        printf("usage: %s [--mrt-d2d]\n", argv[0]);
+        printf("usage: %s [--mrt-d2d | --d2d-replay]\n", argv[0]);
         return 2;
     }
     feature_levels();
