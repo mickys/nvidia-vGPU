@@ -306,6 +306,74 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
     fences_are(201, 201);
 }
 
+/* The live mappings made through one object: VidMm's go through the space's
+ * virtual memory object, a channel's own do not. */
+static ULONG maps_through(ULONG handle)
+{
+    ULONG n = 0;
+    for (ULONG i = 0; i < HOST_MAPS; ++i)
+        n += host_maps[i].live && host_maps[i].dma == handle;
+    return n;
+}
+
+/* The teardown after an unmap the host refused, refused in the destroy a failed
+ * update makes or in the one the teardown's close makes (card #247). Either way
+ * the close fails, and the mapping, the virtual memory object it was made
+ * through and the address space stay at the host. The process record stays only
+ * with a virtual channel: a space that a leaf update opened, with no virtual
+ * context, has no channel stage, and its record is freed. The test processes
+ * have no Windows process, so no reference to one is checked here. */
+static void virtual_refused_unmap_teardown(BOOLEAN with_context,
+    BOOLEAN in_update)
+{
+    virtual_adapter();
+    virtual_device_count = 0;
+    osvgpu_wddm_process *a = new_process(0x600, FALSE);
+    osvgpu_wddm_device *device = NULL;
+    if (with_context) {
+        osvgpu_wddm_context *context;
+        device = new_device(a);
+        CHECK(open_context(device, TRUE, &context) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_destroy_context(context) == STATUS_SUCCESS);
+    }
+    vidmm_maps(a, VIRTUAL_VA, 0, 1, FALSE);
+    CHECK(NT_SUCCESS(a->gpuva.failure));
+    const ULONG vas = a->virtual_channel.vas_handle;
+    const ULONG range = a->gpuva_virtual;
+    const ULONG channel = a->virtual_channel.channel_handle;
+    const ULONG group = a->virtual_channel.tsg_handle;
+    const ULONG share = a->virtual_channel.share_handle;
+    const PVOID push_page = a->virtual_channel.push_page;
+    CHECK(maps_through(range) == 1 && a->virtual_channel.stage ==
+        (with_context ? OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE : 0u));
+    host_refuse_function = OSVGPU_FN_UNMAP_MEMORY_DMA;
+    if (in_update) {
+        /* A 64 KiB update fails the space without a host call of its own. */
+        vidmm_maps(a, VIRTUAL_VA + 0x10000, 4, 1, TRUE);
+        CHECK(!host_refuse_function && !NT_SUCCESS(a->gpuva.failure));
+    }
+    if (with_context)
+        osvgpu_wddm_release_process(device->process); /* DestroyDevice */
+    CHECK(osvgpu_wddm_destroy_process(&adapter, a) == STATUS_SUCCESS &&
+          !host_refuse_function);
+    CHECK(traced_value(L"GpuVaDestroyStatusTrace") ==
+              (ULONG)STATUS_UNSUCCESSFUL);
+    CHECK(maps_through(range) == 1 && host_find(range) < HOST_OBJECTS &&
+          host_find(vas) < HOST_OBJECTS);
+    if (!with_context) {
+        CHECK(a->magic == 0); /* the record was freed */
+        return;
+    }
+    /* The record is kept, with the channel's group, context share and pages;
+     * the channel itself was freed first. */
+    CHECK(a->magic != 0 && a->gpuva_virtual == range);
+    CHECK(host_find(channel) == HOST_OBJECTS &&
+          host_find(group) < HOST_OBJECTS &&
+          host_find(share) < HOST_OBJECTS &&
+          a->virtual_channel.push_page == push_page &&
+          host_page_used[((PUCHAR)push_page - host_pages[0]) / PAGE_SIZE]);
+}
+
 static void virtual_submission(void)
 {
     osvgpu_wddm_context *context_a, *context_b, *ordinary_a, *context_s, *other;
@@ -720,7 +788,12 @@ static void virtual_submission(void)
 
     virtual_queued_recheck(FALSE);
     virtual_queued_recheck(TRUE);
+    for (UINT i = 0; i < 4; ++i)
+        virtual_refused_unmap_teardown((i & 1u) != 0, (i & 2u) != 0);
     virtual_host = FALSE;
     puts("WDDM virtual submission: a queued packet does not start once its "
          "space has failed or a reply is lost; it is reported faulted");
+    puts("WDDM virtual submission: after a refused unmap the mapping, its "
+         "virtual memory object and its space stay at the host; the process "
+         "record stays only with a virtual channel");
 }

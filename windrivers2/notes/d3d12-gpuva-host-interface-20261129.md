@@ -587,10 +587,30 @@ user:
 - instead of a fixed reservation per 2 MiB, each space has **one `NV01_MEMORY_VIRTUAL` (class `0x70`) object** over it
   (`NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS`, offset and limit 0), made at the first mapping, and every function 14 map
   and unmap goes through that object. The space's close frees it, after the maps and before the space.
-  If `destroy` fails (a refused unmap), the close keeps the object. `destroy` has then dropped all its records, so a
-  retried close frees the object although the refused mapping is still on the host; what the host does then is not
-  established (card #247). `test-wddm-gpuva-host` checks this sequence since card #223, and `test-wddm-virtual`'s
-  stand-in refuses a mapping below 1 MiB in a space made without a base.
+  If `destroy` fails and leaves a run mapped (a refused unmap, or another refusal while runs are still recorded), the
+  close keeps the object, and so does every later close (card #247): `destroy` drops its records, so it cannot unmap
+  the run later, and it now returns that refusal on every later call. This includes the `destroy` that a failed update
+  makes, whose status is not used there. By the code, the driver closes a space only in the process's teardown
+  (`osvgpu_wddm_release_process`, at the last reference). Before this change, after a failed update whose `destroy` had
+  left a run mapped, that close found an empty record and went on to free the object; now it fails, as a close whose own
+  unmap is refused already did. In both, the mapping, the virtual memory object and the address space stay at the host.
+  What else teardown keeps depends on the virtual channel:
+  - **With one** (`virtual_channel.stage` not 0): a built channel is freed first; the channel group, the context share,
+    the channel's pages (each as far as it had been made) and the process record are kept, and by the code the record's
+    reference to the Windows process.
+  - **Without one** (stage 0, such as a space a leaf update opened, with no virtual context): the process record is
+    **freed**, and by the code that reference is dropped, although the close failed (unless the process's compute
+    channel also failed to close). No process record then keeps the handles of what is left at the host. For the failed update this is new: by the code, the old close succeeded and
+    teardown went on to free the virtual memory object and the address space.
+
+  A refused free of a run's memory object after its unmap, with no other run left, does not set this. Not covered: a
+  map that the host answers at another address (`STATUS_DEVICE_PROTOCOL_ERROR`) is not recorded as a run, so it does not
+  set it either (card #274). What the host does when a virtual memory object with a live mapping is freed is still not
+  established. Offline only: `test-wddm-gpuva` checks the layer's second `destroy`, and `test-wddm-gpuva-host` the
+  close's cases and the failed update; neither runs the teardown. `test-wddm-virtual` runs it against its stand-in host
+  after a refused unmap, in the update and in the close, with a complete virtual channel (stage 10) and with none; it
+  does not run a partly built channel, and its processes have no Windows process. Its stand-in also refuses a mapping
+  below 1 MiB in a space made without a base.
 
 Nothing now holds the unmapped rest of a 2 MiB span against a host-placed allocation in the same space.
 

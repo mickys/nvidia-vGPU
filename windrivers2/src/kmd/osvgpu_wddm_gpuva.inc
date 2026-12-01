@@ -76,6 +76,9 @@ typedef struct osvgpu_gpuva_space {
     /* The first failure. The host no longer matches VidMm's tables after it,
      * so every later update is refused without a host call. */
     NTSTATUS failure;
+    /* The refusal of a destroy that left a run mapped. The record of that run
+     * is gone, so no later destroy can unmap it: each one returns this. */
+    NTSTATUS left_mapped;
     ULONG regions, runs;
     ULONGLONG maps, unmaps;
     osvgpu_gpuva_region *bucket[OSVGPU_GPUVA_BUCKETS];
@@ -355,7 +358,8 @@ static VOID osvgpu_gpuva_discard(osvgpu_gpuva_space *space)
 
 /* Unmaps and releases everything the record holds, and forgets it. Stops
  * calling the host at the first refusal, and returns it; what is left stays
- * with the host. */
+ * with the host. If a run is left mapped, every later call returns that refusal
+ * too, so the owner does not free what the run was mapped through. */
 static NTSTATUS osvgpu_gpuva_destroy(osvgpu_gpuva_space *space)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -374,6 +378,10 @@ static NTSTATUS osvgpu_gpuva_destroy(osvgpu_gpuva_space *space)
                                              region->reservation);
         }
     }
+    /* A run the record still counts is mapped on the host. */
+    if (!NT_SUCCESS(status) && space->runs != 0 &&
+        NT_SUCCESS(space->left_mapped))
+        space->left_mapped = status;
     osvgpu_gpuva_discard(space);
-    return status;
+    return NT_SUCCESS(space->left_mapped) ? status : space->left_mapped;
 }

@@ -493,13 +493,55 @@ static void check_low_pages(void)
     CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && sent_count == 1 &&
           sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
           sent[0].parent == kept && first.gpuva_virtual == kept);
-    /* The failed destroy dropped its records, so the retried close finds nothing
-     * to unmap (the refused mapping stays with the host) and frees the kept
-     * object, once. */
+    /* The failed destroy dropped its records, so a retried close has nothing
+     * to unmap. The mapping is still on the host: the object stays, and each
+     * retry fails as the first close did (card #247). */
+    for (ULONG retry = 0; retry < 2; ++retry)
+        CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && !sent_count &&
+              first.gpuva_virtual == kept && held_suffixes() == 1);
+
+    /* The same when the destroy is the one a failed update makes: the unmap
+     * is refused there, and the process's close, the first, must not free the
+     * object (card #247). The update fails without a host call of its own. */
+    fresh();
+    map(&first, 0x10000, 0x100, 1);
+    const ULONG under = first.gpuva_virtual;
+    RtlZeroMemory(entries, sizeof(entries));
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE large =
+        leaf((HANDLE)&first, 0x10000, 1);
+    large.Flags.Use64KBPages = 1;
+    refuse_function = OSVGPU_FN_UNMAP_MEMORY_DMA;
+    send(&large);
+    CHECK(sent_count == 1 && sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+          !refuse_function && first.gpuva.failure == STATUS_NOT_SUPPORTED);
+    CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && !sent_count &&
+          first.gpuva_virtual == under && held_suffixes() == 1);
+    CHECK(IsListEmpty(&first.gpuva_record_link));
+
+    /* A refused free of a run's memory object, after its unmap, with another
+     * run still mapped: the object stays on a retry too. */
+    fresh();
+    map(&first, 0x10000, 0x100, 1);
+    map(&first, 0x20000, 0x200, 1);
+    const ULONG other = first.gpuva_virtual;
+    refuse_function = OSVGPU_FN_FREE;
+    CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && sent_count == 2 &&
+          sent[0].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+          sent[1].function == OSVGPU_FN_FREE && sent[1].object != other);
+    CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && !sent_count &&
+          first.gpuva_virtual == other);
+
+    /* With that run the only one, nothing is left mapped, and a retried close
+     * frees the virtual memory object. The refused memory object stays. */
+    fresh();
+    map(&first, 0x10000, 0x100, 1);
+    const ULONG alone = first.gpuva_virtual;
+    refuse_function = OSVGPU_FN_FREE;
+    CHECK(close_space(&first) == STATUS_UNSUCCESSFUL && sent_count == 2 &&
+          sent[1].object != alone && first.gpuva_virtual == alone);
     CHECK(close_space(&first) == STATUS_SUCCESS && sent_count == 1 &&
-          sent[0].function == OSVGPU_FN_FREE && sent[0].object == kept &&
-          !first.gpuva_virtual);
-    CHECK(close_space(&first) == STATUS_SUCCESS && !sent_count);
+          sent[0].function == OSVGPU_FN_FREE && sent[0].object == alone &&
+          !first.gpuva_virtual && held_suffixes() == 1);
 }
 
 /* A space the host no longer follows drops everything it holds: VidMm may give

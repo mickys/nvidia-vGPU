@@ -511,6 +511,10 @@ static void check_refusals(void)
     refuse_op = OP_UNMAP;
     CHECK(osvgpu_gpuva_destroy(&space) == STATUS_UNSUCCESSFUL);
     CHECK(!call_count && live_objects == 2 && !allocations && !space.regions);
+    /* The run is still mapped and no longer recorded, so a later destroy
+     * calls nothing and does not report success (card #247). */
+    CHECK(osvgpu_gpuva_destroy(&space) == STATUS_UNSUCCESSFUL && !call_count &&
+          live_objects == 2);
 
     /* A refused free after an unmap: the run is gone from the record. */
     fresh();
