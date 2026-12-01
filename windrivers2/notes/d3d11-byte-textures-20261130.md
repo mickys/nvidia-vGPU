@@ -189,9 +189,10 @@ the vGPU and on WARP in one session. `c01`, base `b0004`; trial 2026.11.30.6117 
 - **This includes an upload route into block-linear BC storage in default builds.** A default-usage `BC3_UNORM` mip
   chain with **no bind flags** needs no switch: the miniport reports `TILED_BC3`, and the driver gives it tiled BC3
   storage. It was refused with pitch 0 on its one-row levels before and is created now. Offline only.
-- **The 1D texture's contents were not read back on the guest.** The driver creates no 1D staging texture, with or
-  without data (`0x8007000e`, also on 6117), and a pixel shader that samples a `Texture1D` is still refused
-  (card #216). So on the vGPU this shows creation and an intact device only; WARP reads its 256 bytes back equal.
+- **The 1D texture's contents were not read back on the guest in these two trials.** The driver then created no 1D
+  staging texture, with or without data (`0x8007000e`, also on 6117), and a pixel shader that samples a `Texture1D`
+  was still refused (card #216). So these runs show creation and an intact device only on the vGPU; WARP reads its 256
+  bytes back equal. Card #218 added the 1D staging texture; the next section reads it on a guest.
 - Offline, in `test_umd_draw`. `test_one_row_creation_routes` creates 16 textures against a mock allocation: A8, R8
   and RGBA8 single-level (default, immutable, staging; two two-row ones), RGBA8 mip chains (block-linear and staging),
   linear and tiled RGBA8 arrays, two `BC1_UNORM_SRGB` textures (linear storage, with the storage feature bit), a 32x8
@@ -207,6 +208,38 @@ the vGPU and on WARP in one session. `c01`, base `b0004`; trial 2026.11.30.6117 
   still needs its switches.
 - Both boots: adapter code 0, no minidump, bugcheck, application error or display/TDR event; the host's
   `journalctl -k` over each session has no `NVRM: Xid` line.
+
+## 1D staging textures on a guest (card #256, 2026-12-01)
+
+Signed trial 2026.11.30.6133 with default switches: the build script recorded `main` at `fbf94263`, which has #218,
+with the staged tree `57ae59e5` (the new probe and an offline test; no driver change). Slot c01, round r0009, one
+install and one cold boot after it, each program once for each adapter and runtime.
+
+- `tests/test_d3d11_staging_1d.cpp`, through Direct3D 11 (feature level 10_0) and Direct3D 10: **55 of 55 checks pass
+  on the vGPU and on WARP in both**, and each runtime's check lines are the same on the two adapters. At widths 1, 16,
+  17, 4096 and 8192 texels of `R32G32B32A32_FLOAT`:
+  - a staging texture is created without data (read, write, both) and with data (read; read and write), and the two
+    with data read back equal to it;
+  - `CopyResource` from a default texture that has initial data into a staging texture reads back equal to that data,
+    and so does a boxed copy of a part of it into a staging texture of zeros;
+  - bytes written through `Map` of a write-only staging texture and copied into the default texture are read from it;
+  - a read/write `Map` shows the bytes the texture held; one texel is changed through it, and the staging texture and
+    then a boxed copy of a part of it back into the default texture read as expected.
+- A read and a read/write `Map` of the write-only staging texture answer `E_INVALIDARG` at every width, on both
+  adapters and in both runtimes, and the device is still there at the end.
+- `test_d3d11_one_row_pitch` (Direct3D 11): the 1D 16-texel case, with ordinary pitches and with pitch 0, is now read
+  back with 0 of 256 bytes different, as on WARP. The program as a whole exited 1: 14 of its 32 checks failed on the
+  vGPU and 18 on WARP, none of them a 1D case. The trial ran the version of that test from before #249; `src` now has
+  a newer one.
+- **Offline:** `test_staging_1d_writes` in `test_umd_draw` covers the mapped writes, the edit, the boxed copy back
+  and the refused read `Map`. It also passes built by hand with `OSVGPU_INTERNAL_TILED_RGBA32_1D=1`, which the make
+  rule does not pass, so the sampled texture is block-linear.
+- **Not tested:** a shader that samples a `Texture1D` (card #271), block-linear 1D storage on a guest (the switch is
+  off by default), 1D arrays and mip chains, other formats.
+- Code 0 after the boot and at the end, no minidump, bugcheck 1001, application error or display or TDR event in the
+  searches made. A live `journalctl -k -f` watch on the host, separate from the session script, ran while the guest
+  did; `journalctl -k` over the window (40 kernel lines) has no `NVRM: Xid`, and the same search over 2026-11-30 16:25
+  to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the base and shut off.
 
 ## The other four creation sites on a guest (card #224, 2026-11-30)
 

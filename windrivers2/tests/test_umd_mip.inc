@@ -661,6 +661,81 @@ static void test_byte_mip_chains(void)
     puts("A8 and R8 mip chains: admitted shapes, creation data, copies and Map equal, other shapes refused PASS");
 }
 
+/* The write paths of a 1D staging texture (card #256): a mapped write-only one
+ * copied into the sampled texture, a read/write one edited through Map and part of
+ * it copied back, and no read Map of the write-only one. What the sampled texture
+ * holds is read through a read-only staging texture, so its storage, linear or
+ * block-linear, does not matter here. */
+static void test_staging_1d_writes(void)
+{
+    enum { WIDTH=17, TEXEL=16, ROW=WIDTH*TEXEL };
+    osvgpu_umd_adapter adapter={0};
+    adapter.adapter_info.features=OSVGPU_UMD_FEATURE_TILED_RGBA32_1D;
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    D3DDDI_DEVICECALLBACKS cb={0};
+    cb.pfnAllocateCb=staging_1d_allocate;cb.pfnLockCb=staging_1d_lock;cb.pfnUnlockCb=staging_1d_unlock;
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;d.adapter=&adapter;
+    staging_1d_allocations=staging_1d_locks=staging_1d_unlocks=0;
+    static BYTE first[ROW],written[ROW],expected[ROW];
+    for(UINT i=0;i<ROW;++i){first[i]=(BYTE)(i*7u+i/251u+3u);written[i]=(BYTE)(i*11u+i/241u+91u);}
+    D3D10DDI_MIPINFO mip={.TexelWidth=WIDTH,.TexelHeight=1,.TexelDepth=1};
+    D3D10_DDIARG_SUBRESOURCE_UP initial={first,0,0};
+    D3D10DDIARG_CREATERESOURCE args={
+        .pMipInfoList=&mip,.ResourceDimension=D3D10DDIRESOURCE_TEXTURE1D,
+        .Usage=D3D10_DDI_USAGE_DEFAULT,.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,
+        .pInitialDataUP=&initial,
+        .Format=DXGI_FORMAT_R32G32B32A32_FLOAT,.SampleDesc={1,0},.MipLevels=1,.ArraySize=1};
+    osvgpu_umd_resource sampled={0},reader={0},writer={0},editor={0};
+    D3D10DDI_HRESOURCE sampled_h={&sampled},reader_h={&reader},writer_h={&writer},editor_h={&editor};
+    const D3D10DDI_HRTRESOURCE rt={0};
+    osvgpu_create_resource(dh,&args,sampled_h,rt);
+    args.Usage=D3D10_DDI_USAGE_STAGING;args.BindFlags=0;args.pInitialDataUP=NULL;
+    args.MapFlags=D3D10_DDI_CPU_ACCESS_READ;
+    osvgpu_create_resource(dh,&args,reader_h,rt);
+    args.MapFlags=D3D10_DDI_CPU_ACCESS_WRITE;
+    osvgpu_create_resource(dh,&args,writer_h,rt);
+    args.MapFlags=D3D10_DDI_CPU_ACCESS_READ|D3D10_DDI_CPU_ACCESS_WRITE;
+    osvgpu_create_resource(dh,&args,editor_h,rt);
+    assert(sampled.allocated && reader.allocated && writer.allocated && editor.allocated);
+    assert(!!(sampled.desc.flags&OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D)==!!OSVGPU_INTERNAL_TILED_RGBA32_1D);
+
+    D3D10DDI_MAPPED_SUBRESOURCE mapped={0};
+    osvgpu_resource_map(dh,writer_h,0,D3D10_DDI_MAP_READ,0,&mapped);
+    assert(d.last_error==E_INVALIDARG && !mapped.pData && !writer.mapped);
+    osvgpu_resource_map(dh,writer_h,0,D3D10_DDI_MAP_READWRITE,0,&mapped);
+    assert(d.last_error==E_INVALIDARG && !mapped.pData && !writer.mapped);
+    osvgpu_resource_map(dh,writer_h,0,D3D10_DDI_MAP_WRITE,0,&mapped);
+    assert(d.last_error==S_OK && mapped.pData && mapped.RowPitch==512);
+    memcpy(mapped.pData,written,ROW);
+    osvgpu_resource_unmap(dh,writer_h,0);
+    assert(d.last_error==S_OK && !writer.mapped);
+    osvgpu_copy_resource(dh,sampled_h,writer_h);
+    assert(d.last_error==S_OK);
+    osvgpu_copy_resource(dh,reader_h,sampled_h);
+    assert(d.last_error==S_OK && !memcmp(reader.pixels,written,ROW));
+
+    /* Texel 3 changed in place; texels 2..6 of the result go to texels 9..13. */
+    osvgpu_copy_resource(dh,editor_h,sampled_h);
+    assert(d.last_error==S_OK);
+    osvgpu_resource_map(dh,editor_h,0,D3D10_DDI_MAP_READWRITE,0,&mapped);
+    assert(d.last_error==S_OK && mapped.pData && !memcmp(mapped.pData,written,ROW));
+    for(UINT i=0;i<TEXEL;++i)((BYTE*)mapped.pData)[3*TEXEL+i]^=0xff;
+    osvgpu_resource_unmap(dh,editor_h,0);
+    assert(d.last_error==S_OK && !editor.mapped);
+    const D3D10_DDI_BOX box={2,0,0,7,1,1};
+    osvgpu_copy_region(dh,sampled_h,0,9,0,0,editor_h,0,&box);
+    assert(d.last_error==S_OK);
+    memcpy(expected,written,ROW);
+    memcpy(expected+9*TEXEL,written+2*TEXEL,5*TEXEL);
+    for(UINT i=0;i<TEXEL;++i)expected[10*TEXEL+i]^=0xff;
+    osvgpu_copy_resource(dh,reader_h,sampled_h);
+    assert(d.last_error==S_OK && !memcmp(reader.pixels,expected,ROW));
+    assert(staging_1d_locks && staging_1d_locks==staging_1d_unlocks);
+    VirtualFree(sampled.pixels,0,MEM_RELEASE);VirtualFree(reader.pixels,0,MEM_RELEASE);
+    VirtualFree(writer.pixels,0,MEM_RELEASE);VirtualFree(editor.pixels,0,MEM_RELEASE);
+    puts("1D staging texture: mapped writes and a read/write edit reach the sampled texture PASS");
+}
+
 /* And one row of blocks on the levels of a block-linear BC3 chain. */
 static void test_one_row_bc_mip_updates(void)
 {
