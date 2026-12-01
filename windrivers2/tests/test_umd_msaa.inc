@@ -1305,6 +1305,69 @@ static void check_msaa_attachments(D3D10DDI_DEVICEFUNCS *funcs,
         msaa_format_name());
 }
 
+/* Card #307: a 4x draw whose command the miniport's buffer cannot hold is
+ * dropped by the driver, not sent. With a 4x D24S8 stencil state bound: an
+ * indexed draw with a depth bias and a sample mask holds 26 declared constant
+ * buffers and not 27. The fixture's command buffer holds only the plain packet,
+ * so the draw with 26 stops at the later buffer check, which names no reason. */
+static void check_oversize_4x_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_shader *ps = device->shaders[0], *vs = device->shaders[1];
+    const uint32_t ps_mask = ps->program.cb_mask, vs_mask = vs->program.cb_mask;
+    osvgpu_umd_resource constants = {.device = device, .allocated = TRUE,
+        .bind_flags = D3D10_DDI_BIND_CONSTANT_BUFFER,
+        .desc = {.width = 256, .flags = OSVGPU_UMD_RESOURCE_BUFFER}};
+    osvgpu_umd_resource indices = {.device = device, .allocated = TRUE,
+        .bind_flags = D3D10_DDI_BIND_INDEX_BUFFER,
+        .desc = {.width = 64, .flags = OSVGPU_UMD_RESOURCE_BUFFER}};
+    osvgpu_umd_resource *bound[2][14];
+    for (UINT stage = 0; stage < 2; ++stage)
+        for (UINT slot = 0; slot < 14; ++slot) {
+            bound[stage][slot] = device->constant_buffers[stage][slot];
+            device->constant_buffers[stage][slot] = &constants;
+        }
+    osvgpu_umd_resource *const index_buffer = device->index_buffer;
+    const DXGI_FORMAT index_format = device->index_format;
+    const UINT index_offset = device->index_offset;
+    device->index_buffer = &indices;
+    device->index_format = DXGI_FORMAT_R16_UINT;
+    device->index_offset = 0;
+    osvgpu_umd_raster *const raster_state = device->raster_state;
+    osvgpu_umd_raster biased = {0};
+    biased.desc.FillMode = D3D10_DDI_FILL_SOLID;
+    biased.desc.CullMode = D3D10_DDI_CULL_NONE;
+    biased.desc.DepthBias = 1;
+    device->raster_state = &biased;
+    funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, 0x5);
+    const unsigned draws = depth_draws;
+    for (UINT buffers = 26; buffers <= 27; ++buffers) {
+        vs->program.cb_mask = 0x3fffu;
+        ps->program.cb_mask = (1u << (buffers - 14)) - 1u;
+        const UINT refused = device->refused_draws;
+        funcs->pfnDrawIndexed(handle, 3, 0, 0);
+        assert(device->refused_draws == refused + 1 &&
+            device->last_error == DXGI_ERROR_UNSUPPORTED && !device->render_pending &&
+            depth_draws == draws);
+        if (buffers == 26)
+            assert(!device->refusal_reason);
+        else
+            assert(device->refusal_reason &&
+                !strcmp(device->refusal_reason, "4x draw command over the miniport's limit"));
+    }
+    funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, UINT_MAX);
+    device->raster_state = raster_state;
+    device->index_buffer = index_buffer;
+    device->index_format = index_format;
+    device->index_offset = index_offset;
+    for (UINT stage = 0; stage < 2; ++stage)
+        for (UINT slot = 0; slot < 14; ++slot)
+            device->constant_buffers[stage][slot] = bound[stage][slot];
+    vs->program.cb_mask = vs_mask;
+    ps->program.cb_mask = ps_mask;
+    device->last_error = S_OK;
+}
+
 static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
     D3D10DDI_HRENDERTARGETVIEW color, D3D10DDI_HRENDERTARGETVIEW single)
 {
@@ -1451,6 +1514,7 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, UINT_MAX);
     funcs->pfnDraw(handle, 3, 0);
     assert(depth_draws == 9 && depth_draw_hits == 45 && device->last_error == S_OK);
+    check_oversize_4x_draw(funcs, handle);
     for (UINT y = 0; y < 5; ++y)
         for (UINT x = 0; x < 9; ++x)
             for (UINT sample = 0; sample < 4; ++sample) {
@@ -1477,7 +1541,7 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     depth_draw_fixture = FALSE;
     funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
     printf("%s 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, "
-        "sample masks, depth writes, stencil per sample and 1x recovery passed\n",
+        "sample masks, depth writes, stencil per sample, oversize draw dropped and 1x recovery passed\n",
         srgb_target_fixture ? "RGBA8 sRGB" : msaa_format_name());
 }
 

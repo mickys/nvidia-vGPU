@@ -289,6 +289,110 @@ static void test_stencil_size(void)
     }
 }
 
+/* Card #307: osvgpu_c997_4x_draw_words, which the user-mode driver drops
+ * oversize draws with, against the encoder: the plain, textured and indexed
+ * packets, the last two with no texture and with one bound; no depth, depth, stencil alone and both; blend; no
+ * depth bias, a constant one, a sloped one and a clamp alone; the sample mask;
+ * scissor with culling and a strip; 0 to 28 declared constant buffers. */
+static void test_size_predicate(void)
+{
+    const struct osvgpu_draw_allocation a[] = {
+        {0x100000, 8192, OSVGPU_UMD_RESOURCE_RGBA8_4X, 32, 16, 256,
+            OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x110000, 4096, 1, 240, 1, 240, 0},
+        {0x120000, 4096, 1, 384, 1, 384, 0},
+        {0x130000, 4096, 1, 96, 1, 96, 0},
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 256,
+            OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x150000, 4096, 1, 256, 1, 256, 0}, /* constant buffer */
+        {0x160000, 4096, 1, 64, 1, 64, 0},   /* index buffer */
+        {0x170000, 4096, 0, 16, 16, 64, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM}, /* texture */
+    };
+    const struct osvgpu_draw_textures one_texture = {
+        .srv_mask = {{0}, {1}}, .sampler_mask = {0, 1}, .allocations = {{0}, {7}},
+        .samplers = {{{0}}, {{.address_u = 3, .address_v = 3, .address_w = 3, .max_lod = 4095}}},
+    };
+    enum { PLAIN, TEXTURED, INDEXED, GUARD = 64 };
+    static struct osvgpu_wddm_textured_draw textured;
+    static struct osvgpu_wddm_indexed_draw indexed;
+    static struct osvgpu_texture_pools pools;
+    static uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS + GUARD];
+    unsigned fitted = 0, refused = 0;
+    for (unsigned form = PLAIN; form <= INDEXED; ++form)
+    for (unsigned bound = 0; bound < (form == PLAIN ? 1u : 2u); ++bound)
+    for (unsigned zs = 0; zs < 4; ++zs)
+    for (unsigned blend = 0; blend < 2; ++blend)
+    for (unsigned bias = 0; bias < 4; ++bias)
+    for (unsigned mask = 0; mask < 2; ++mask)
+    for (unsigned other = 0; other < 2; ++other)
+    for (unsigned buffers = 0; buffers <= 28; ++buffers) {
+        struct osvgpu_wddm_draw d = fixture(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM);
+        if (zs & 1u) /* depth: entry 4, compare LESS, writes on */
+            d.depth_control = 5u | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
+                OSVGPU_DRAW_DEPTH_WRITE;
+        if (zs & 2u) {
+            d.depth_control = (zs & 1u ? d.depth_control : 5u) | OSVGPU_DRAW_STENCIL_ENABLE;
+            d.stencil = (struct osvgpu_stencil_state){
+                {1, 1, 3, 8}, {1, 1, 3, 8}, 1, 0xff, 0xff, 0};
+        }
+        if (blend) d.blend = (struct osvgpu_draw_blend){1, 15, 2, 1, 1, 2, 1, 1, {0, 0, 0, 0}};
+        if (bias == 1) d.depth_bias = 0x3f800000;
+        if (bias == 2) d.slope_scaled_depth_bias = 0x3f800000;
+        if (bias == 3) d.depth_bias_clamp = 0x3f800000;
+        if (mask) d.flags |= 0x5u << OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
+        if (other) {
+            d.flags |= OSVGPU_DRAW_SCISSOR | OSVGPU_DRAW_CULL_BACK;
+            d.scissor[2] = 31;
+            d.scissor[3] = 15;
+            d.topology = 5;
+        }
+        for (unsigned i = 0; i < buffers; ++i) {
+            d.cb_mask[i / 14] |= 1u << i % 14;
+            d.cbufs[i / 14][i % 14] = (struct osvgpu_draw_cbuf){5, 0, 256};
+        }
+        const unsigned predicted =
+            osvgpu_c997_4x_draw_words(&d, form == TEXTURED, form == INDEXED);
+        for (unsigned i = 0; i < OSVGPU_C997_DRAW_MAX_DWORDS + GUARD; ++i)
+            push[i] = 0xa5a5a5a5u;
+        size_t words = 1;
+        int status;
+        if (form == PLAIN) {
+            status = osvgpu_encode_c997_draw(&d, a, 8, push, OSVGPU_C997_DRAW_MAX_DWORDS,
+                &words);
+        } else if (form == TEXTURED) {
+            memset(&textured, 0, sizeof(textured));
+            textured.draw = d;
+            if (bound) textured.textures = one_texture;
+            textured.draw.size = sizeof(textured);
+            textured.draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+            status = osvgpu_textured_draw_prepare(&textured, sizeof(textured), a, 8,
+                0xa00000, &pools, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words, NULL);
+        } else {
+            memset(&indexed, 0, sizeof(indexed));
+            indexed.draw = d;
+            if (bound) indexed.textures = one_texture;
+            indexed.draw.size = sizeof(indexed);
+            indexed.draw.operation = OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
+            indexed.index_allocation = 6;
+            indexed.index_format = 57; /* R16_UINT */
+            status = osvgpu_indexed_draw_prepare(&indexed, sizeof(indexed), a, 8,
+                0xa00000, &pools, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words, NULL);
+        }
+        for (unsigned i = 0; i < GUARD; ++i)
+            assert(push[OSVGPU_C997_DRAW_MAX_DWORDS + i] == 0xa5a5a5a5u);
+        if (predicted <= OSVGPU_C997_DRAW_MAX_DWORDS) {
+            assert(!status && words == predicted);
+            ++fitted;
+        } else {
+            assert(status == OSVGPU_DRAW_UNSUPPORTED);
+            ++refused;
+        }
+    }
+    assert(fitted && refused);
+    printf("4x draw size predicate: %u fitting packets match the encoder's count, %u refused by both PASS\n",
+        fitted, refused);
+}
+
 int main(void)
 {
     _Static_assert(OSVGPU_INTERNAL_RGBA8_4X, "built with the 4x switch");
@@ -297,6 +401,7 @@ int main(void)
     test_clear();
     test_stencil();
     test_stencil_size();
+    test_size_predicate();
     puts("4x D24S8 stencil draw: accepted, packet, refusals and size limit checked PASS");
     puts("BGRA8 4x draw, draw with 4x D24S8 and clear packets: only the render target format differs PASS");
     return 0;

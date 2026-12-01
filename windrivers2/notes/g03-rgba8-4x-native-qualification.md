@@ -391,3 +391,38 @@ changed offline.
 the operations REPLACE and KEEP, the functions ALWAYS and EQUAL, masks `0xff`, the same state on both faces and depth
 testing off. Not stencil together with depth testing, and not the refusal of an oversize 4x stencil draw (the section
 above). The run does not show whether the GPU needs the `SET_STENCIL_COMPRESSION` word that #227 added.
+
+## The driver drops 4x draws too large for the miniport (card #307, one piece, offline only, 2026-12-01)
+
+The #227 section left this open: the user-mode driver sent a 4x draw whose command does not fit the miniport's 768
+words. The miniport would refuse such a draw. By the code the driver then reports the device removed unless
+`RenderCb` returns `DXGI_ERROR_UNSUPPORTED`; what it returns for that refusal was not observed. The driver drops the
+draw instead.
+
+**Change.** `osvgpu_c997_4x_draw_words` (`include/osvgpu/draw.h`) gives the words the encoder counts for a D3D draw
+into a 4x target: the packet form (plain, textured, indexed), depth and stencil, blend, depth bias, the sample mask
+and the declared constant buffers. `osvgpu_prepare_draw` drops a 4x draw that is over the limit, as it drops other
+draws it cannot express: nothing is sent, the device stays, `refused_draws` counts it and the reason reads
+`4x draw command over the miniport's limit`. It applies to every 4x draw, with or without stencil (#227 noted that
+some 4x depth draws without stencil were over the limit too). **The draw is not drawn;** splitting it or a larger
+miniport buffer is not done.
+
+**The function is a second description of the encoder's size, so a test holds the two together.**
+`tests/test_draw_bgra8_4x.c` encodes 18,560 draws with the real encoder: the three packets, the textured and indexed
+ones without and with a bound texture; no depth, depth, stencil alone, both; blend; no depth bias, a constant one, a
+sloped one, a clamp alone; with and without a sample mask, and a scissored, culled strip; 0 to 28 declared constant
+buffers. 17,944 fit and the encoder wrote exactly the predicted count; the other 616 are over by the prediction and
+the encoder refuses them, writing nothing past the buffer. This measures what the #227 section had from reading the
+code: a bound texture adds no command words (one `R8G8B8A8` texture was tried). **A change to what the encoder writes
+must change the function;** the test fails otherwise only for the forms and states it covers. Not covered, because
+the 4x validator refuses them or the driver does not send them at 4x: alpha-to-coverage, points, wireframe, multiple
+targets, a missing pixel shader, geometry and tessellation stages, the Vulkan packets.
+
+**Through the driver** (`tests/test_umd_msaa.inc`, in the sweep's 4x modes): with a 4x `D24S8` stencil state, an
+indexed draw with a depth bias and a sample mask and 27 declared constant buffers is dropped with that reason; with 26
+it passes the size check and stops at the fixture's small command buffer, which names no reason. The constant and
+index buffers and the shaders' buffer masks are set in the device structure by the test, not made through the DDI.
+
+Only the opt-in build (`OSVGPU_INTERNAL_RGBA8_4X=1`, with the qualification variable) makes 4x resources, so a default
+driver reaches none of this. **Not run on a guest.** What a runtime does with the dropped draw's missing pixels was
+not looked at. The rest of #307 is card #326.

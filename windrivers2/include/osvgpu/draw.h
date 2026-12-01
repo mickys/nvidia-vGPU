@@ -249,6 +249,29 @@ int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *ta
  * Instancing is rejected until its fetch state is implemented. This encoder
  * is not a claim of GPU execution or general D3D pipeline support. */
 #define OSVGPU_C997_DRAW_MAX_DWORDS 768u
+/* The words osvgpu_encode_c997_draw and its textured and indexed forms count for
+ * a D3D draw into a 4x colour target (card #307): solid triangles, one target, a
+ * pixel shader bound, no geometry or tessellation stage and no alpha coverage.
+ * textured and indexed name the packet the draw goes in. More than
+ * OSVGPU_C997_DRAW_MAX_DWORDS and the miniport refuses the draw, so the
+ * user-mode driver drops it first. tests/test_draw_bgra8_4x.c compares this
+ * with the encoder; a change of what the encoder writes must change both. */
+static inline unsigned osvgpu_c997_4x_draw_words(const struct osvgpu_wddm_draw *d,
+    int textured, int indexed)
+{
+    unsigned words = 621u; /* the plain packet: no depth, no constant buffer */
+    if (textured || indexed) words += 14u; /* the texture pools */
+    if (indexed) words += 8u;
+    if (d->depth_control)
+        words = d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE ? words + 8u : words - 9u;
+    if (d->blend.enable) words += 15u;
+    if ((d->depth_bias | d->slope_scaled_depth_bias) & 0x7fffffffu) words += 7u;
+    if (d->flags & OSVGPU_DRAW_SAMPLE_MASK) words += 5u;
+    for (unsigned stage = 0; stage < OSVGPU_DRAW_CBUF_STAGES; ++stage)
+        for (uint32_t mask = d->cb_mask[stage]; mask; mask &= mask - 1u)
+            words += 4u; /* each declared constant buffer */
+    return words;
+}
 #define OSVGPU_C997_BACKED_DRAW_MAX_DWORDS \
     (OSVGPU_C997_DRAW_MAX_DWORDS + 2u * OSVGPU_TWOD_RECT_DWORDS + 4u)
 int osvgpu_encode_c997_mrt_draw(const struct osvgpu_wddm_mrt_draw *, size_t packet_bytes,
