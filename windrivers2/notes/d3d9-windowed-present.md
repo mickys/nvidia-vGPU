@@ -528,3 +528,87 @@ display or TDR event. A live host Xid watch ran in each session and saw nothing.
 
 **Still not tested** (card #333): a full-screen FLIPEX chain, presentation intervals and present statistics, which view
 DWM uses for these buffers, a per-pixel-alpha window, other applications, and what the miniport sees of these presents.
+
+## Present pacing and statistics on a guest (card #333, one piece, 2026-12-01)
+
+`test_d3d9_window_ops` has a new step, `present-stats`: four windowed 320x240 chains, without FLIPEX and with it (two
+back buffers), each at `D3DPRESENT_INTERVAL_IMMEDIATE` and `D3DPRESENT_INTERVAL_ONE`. On each it presents ten frames,
+times 240 more `PresentEx` calls, reads `GetLastPresentCount` and `GetPresentStats` three times (at once, after ten
+more presents, 500 ms later) and checks that a last colour reaches the screen. The FLIPEX devices are made with
+`D3DCREATE_ENABLE_PRESENTSTATS`. It is a measurement: the step fails only on a failed create, clear or present call or
+a wrong last colour. Slot `c02`, `OSVGPU_INTERNAL_D3D9_HAL=1`, no driver source changed. **Two guest runs; the figures
+below are the second's, with the first's pacing in brackets.**
+
+**Why there were two runs: my first version of the step was wrong.** It did not pass
+`D3DCREATE_ENABLE_PRESENTSTATS`, which Microsoft requires before the statistics mean anything; I had written it
+without reading that. All four chains answered `D3DERR_INVALIDCALL` to both calls, which says nothing about the
+driver. I then added the flag to the FLIPEX chains and ran the guest again with the same driver package.
+That second version also added the middle reading, after ten more presents: the first run read each chain twice, at
+once and 500 ms later. Neither change touches the 240 timed presents, but run 2's FLIPEX chains have the flag and
+run 1's don't.
+
+**Pacing** (display 1280x800 at 60 Hz; presents per second over 240 calls; the host's load was not measured):
+
+| Chain | Immediate | Interval one |
+| --- | --- | --- |
+| `PresentEx`, no FLIPEX | 200.8 (184.8) | 58.5 (57.2) |
+| FLIPEX | 150.6 (141.7) | 61.6 (62.3) |
+
+At interval one both kinds of chain ran near the refresh rate. **What holds the presents back** (runtime, DWM or
+driver) **was not established.**
+
+**Statistics, FLIPEX chains with the flag** (`PresentRefreshCount`, `SyncRefreshCount` and `SyncQPCTime` left out:
+see below):
+
+| Chain | Reading | `GetLastPresentCount` | `GetPresentStats` | `PresentCount` |
+| --- | --- | --- | --- | --- |
+| immediate | at once | 250 | `0x88760884` (disjoint) | 239 |
+| immediate | after 10 more | 260 | `S_OK` | 239 |
+| immediate | 500 ms later | 260 | `S_OK` | 248 |
+| interval one | at once | 250 | `0x88760884` (disjoint) | 245 |
+| interval one | after 10 more | 260 | `S_OK` | 253 |
+| interval one | 500 ms later | 260 | `S_OK` | 259 |
+
+- `GetLastPresentCount` is the number of `PresentEx` calls made (250, then 260).
+- The first `GetPresentStats` answers `D3DERR_PRESENT_STATISTICS_DISJOINT`, as Microsoft says a first call does.
+- `PresentCount` was behind the last present count in each successful reading (by 21 and 12, and by 7 and 1); not
+  explained.
+- **`PresentRefreshCount`, `SyncRefreshCount` and `SyncQPCTime` were 0 in all six readings.** Microsoft describes the
+  last two as the vertical blank at which the present was submitted and about its time. An application that paces by
+  these fields got nothing here. **The cause was not looked into.**
+
+**The chains without FLIPEX** answered `D3DERR_INVALIDCALL` to both calls in both runs. **That is no evidence about
+the driver:** they were made without the flag, and then the data is undefined by Microsoft's account. That account also
+says that a windowed blt-model chain's statistics are all zero; it was not tried with the flag.
+
+Source: Microsoft, "Direct3D 9Ex Improvements"
+(`windows/win32/direct3darticles/direct3d-9ex-improvements` on learn.microsoft.com, fetched 2026-12-01, SHA-256
+`5a19054360fc2fa7f27309f30441bd1142a9df89e236149f735959c72cbebd92`; not copied into the tree). It calls the method
+`GetPresentStatistics`; the header's name is `GetPresentStats`. No reference driver ran beside ours.
+
+**Runs.** Signed trial 2026.11.30.6242 from `main` at `e5f05423` plus the first version of this test change (tree
+`b1951d3f`), `OSVGPU_INTERNAL_D3D9_HAL=1` (on the compile lines of the user-mode driver and the miniport in the package
+log, which starts with the build script's source record); no DDI trace. Both runs installed that package. Round r0009,
+base `b0004`, steps once each as the signed-in user: the controls `ex` and `flipex` (both passed, both runs), then
+`present-stats` (passed both runs: no failed present, every last colour right). The test program was hashed in the
+guest (first run `37df64aa...`, second `334db24b...`). Host times (UTC+2):
+
+| Step | First run | Second run |
+| --- | --- | --- |
+| child reset | 17:48:00 (reset 54) | 17:52:42 (reset 56) |
+| start 1, release 6000: **the domain went off during boot** | 17:48:00 to 17:48:06 | 17:52:43 to 17:52:49 |
+| start 2, release 6000; then 6242 installed | 17:48:06, up 17:48:33 | 17:52:49, up 17:53:17 |
+| clean stop of the install boot | 17:49:12 | 17:53:54 |
+| start 3, the counted test boot on 6242 | 17:49:21, up 17:49:45 | 17:54:03, up 17:54:27 |
+| `ex`, `flipex`, `present-stats` | 17:50:03 to 17:51:07 | 17:54:44 to 17:55:48 |
+| clean stop, shut off by | 17:51:38 | 17:56:18 |
+| child reset; shut off | 17:51:38 (reset 55) | 17:56:19 (reset 57) |
+
+Health before and after the steps of each counted boot: code 0, no minidump, bugcheck event, application error or
+display or TDR event. A live host Xid watch ran in each session. `journalctl -k` through each reset (17:47:59 to
+17:51:39: 27 kernel lines; 17:52:41 to 17:56:20: 27) has no `NVRM: Xid`; the same search over 2026-11-30 16:25 to
+16:26 finds that day's Xid 31. No memory pressure.
+
+**Still open** (card #349): the zero refresh counts and time, the blt-model statistics with the flag, what paces
+interval one, a full-screen chain, DWM's view of `A8R8G8B8` buffers, a per-pixel-alpha window, other applications and
+what the miniport sees of these presents.

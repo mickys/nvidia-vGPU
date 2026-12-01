@@ -8,6 +8,7 @@
 // Usage: test_d3d9_window_ops <step> [--warp-reference]
 // Steps: draw reset swapchain backbuffers interval stretch stretchmap query
 // event occlusion timestamp ex flipex flipex-argb ex-alpha flipex-alpha
+// present-stats
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
@@ -948,6 +949,100 @@ static void step_alpha(bool flip)
     DestroyWindow(backdrop);
 }
 
+// How PresentEx is paced and what GetPresentStats reports (card #333): 240
+// presents of a windowed chain, with and without FLIPEX, at the immediate and
+// the one-refresh interval, then the statistics, read at once, after ten more
+// presents and again half a second later. A FLIPEX device is made with
+// D3DCREATE_ENABLE_PRESENTSTATS, which Windows asks for before the statistics
+// mean anything; the first GetPresentStats of such a chain may answer
+// D3DERR_PRESENT_STATISTICS_DISJOINT. The other chains are made without the
+// flag, so what their statistics calls answer is no evidence about the driver
+// (card #349). A measurement: it judges only that the calls that make and
+// present the chain succeed and that a last colour reaches the screen.
+static void step_present_stats()
+{
+    IDirect3D9Ex *d3d = nullptr;
+    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return;
+    D3DDISPLAYMODE mode = {};
+    call("GetAdapterDisplayMode", d3d->GetAdapterDisplayMode(ordinal, &mode));
+    printf("display %ux%u refresh=%u Hz\n", mode.Width, mode.Height, mode.RefreshRate);
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    for (int flip = 0; flip < 2; ++flip)
+        for (int one = 0; one < 2; ++one) {
+            const char *name = flip ? (one ? "FLIPEX interval one" : "FLIPEX immediate")
+                                    : (one ? "PresentEx interval one" : "PresentEx immediate");
+            HWND window = make_window(40, 40, 320, 240);
+            D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+            pp.PresentationInterval = one ? D3DPRESENT_INTERVAL_ONE
+                                          : D3DPRESENT_INTERVAL_IMMEDIATE;
+            if (flip) {
+                pp.SwapEffect = D3DSWAPEFFECT_FLIPEX;
+                pp.BackBufferCount = 2;
+            }
+            IDirect3DDevice9Ex *device = nullptr;
+            const DWORD behaviour = D3DCREATE_SOFTWARE_VERTEXPROCESSING |
+                (flip ? D3DCREATE_ENABLE_PRESENTSTATS : 0);
+            if (!call("CreateDeviceEx", d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
+                    behaviour, &pp, nullptr, &device))) {
+                DestroyWindow(window);
+                continue;
+            }
+            IDirect3DSwapChain9 *chain = nullptr;
+            IDirect3DSwapChain9Ex *chain_ex = nullptr;
+            if (call("GetSwapChain", device->GetSwapChain(0, &chain)))
+                call("QueryInterface IDirect3DSwapChain9Ex", chain->QueryInterface(
+                    __uuidof(IDirect3DSwapChain9Ex), reinterpret_cast<void **>(&chain_ex)));
+            unsigned failed = 0;
+            LARGE_INTEGER begin = {}, end = {};
+            for (int frame = -10; frame < 240; ++frame) { // ten to settle
+                if (!frame) QueryPerformanceCounter(&begin);
+                failed += FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET,
+                    frame & 1 ? 0xff404040u : 0xffc0c0c0u, 1.0f, 0));
+                failed += FAILED(device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0));
+                MSG message;
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+                    DispatchMessageW(&message);
+            }
+            QueryPerformanceCounter(&end);
+            const double seconds =
+                double(end.QuadPart - begin.QuadPart) / double(frequency.QuadPart);
+            printf("pace %s: 240 presents in %.3f s, %.1f per second, failed calls %u\n",
+                   name, seconds, 240.0 / seconds, failed);
+            if (failed) ++failures;
+            const char *const when[] = {"at once", "after 10 more", "500ms later"};
+            for (int reading = 0; reading < 3 && chain_ex; ++reading) {
+                if (reading == 1)
+                    for (int frame = 0; frame < 10; ++frame)
+                        failures += FAILED(device->PresentEx(nullptr, nullptr, nullptr,
+                                                             nullptr, 0));
+                if (reading == 2) pump(500);
+                UINT last = 0;
+                const HRESULT counted = chain_ex->GetLastPresentCount(&last);
+                D3DPRESENTSTATS stats = {};
+                const HRESULT read = chain_ex->GetPresentStats(&stats);
+                printf("stats %s %s: GetLastPresentCount=0x%08lx %u GetPresentStats=0x%08lx "
+                       "PresentCount=%u PresentRefreshCount=%u SyncRefreshCount=%u "
+                       "SyncQPCTime=%lld\n", name, when[reading],
+                       static_cast<unsigned long>(counted), last,
+                       static_cast<unsigned long>(read), stats.PresentCount,
+                       stats.PresentRefreshCount, stats.SyncRefreshCount,
+                       static_cast<long long>(stats.SyncQPCTime.QuadPart));
+            }
+            fflush(stdout);
+            const DWORD last_colour = flip ? (one ? 0x305070 : 0x705030)
+                                           : (one ? 0x507030 : 0x503070);
+            clear_and_present(device, last_colour);
+            pump(700);
+            shows_all(name, window, last_colour);
+            if (chain_ex) chain_ex->Release();
+            if (chain) chain->Release();
+            release_device(device);
+            DestroyWindow(window);
+        }
+    d3d->Release();
+}
+
 int main(int argc, char **argv)
 {
     reference = argc == 3 && !strcmp(argv[2], "--warp-reference");
@@ -985,6 +1080,7 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "flipex-argb")) step_ex(true, D3DFMT_A8R8G8B8);
     else if (!strcmp(step, "ex-alpha")) step_alpha(false);
     else if (!strcmp(step, "flipex-alpha")) step_alpha(true);
+    else if (!strcmp(step, "present-stats")) step_present_stats();
     else return 2;
     if (!reference)
         printf("osvgpu-wddm-umd.dll loaded=%u\n",
