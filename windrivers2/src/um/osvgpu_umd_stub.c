@@ -2866,14 +2866,15 @@ static SIZE_T osvgpu_resource_admission(
         const D3D10DDI_MIPINFO *mip = args->pMipInfoList;
         const D3D10_DDIARG_SUBRESOURCE_UP *initial = args->pInitialDataUP;
         UINT pitch, bytes;
-        /* A 1D texture is read back through a staging one, which may come
-         * without creation data (card #218). The sampled one needs it. */
-        const BOOL staging_1d = texture_1d && args->Usage == D3D10_DDI_USAGE_STAGING &&
+        /* A 1D or 2D texture is read back through a staging one, which may
+         * come without creation data (cards #218 and #257). The sampled one
+         * needs it. */
+        const BOOL staging = args->Usage == D3D10_DDI_USAGE_STAGING &&
             !args->BindFlags && args->MapFlags &&
             !(args->MapFlags & ~(D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE));
         const BOOL sampled_default = args->Usage == D3D10_DDI_USAGE_DEFAULT &&
             args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE && !args->MapFlags && initial;
-        if ((!staging_1d && !sampled_default) || args->MiscFlags || args->pPrimaryDesc ||
+        if ((!staging && !sampled_default) || args->MiscFlags || args->pPrimaryDesc ||
             args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
             args->MipLevels != 1 || args->ArraySize != 1 || !mip || mip->TexelDepth != 1 ||
             (texture_1d && mip->TexelHeight != 1) || (initial && !initial->pSysMem) ||

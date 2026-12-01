@@ -377,7 +377,7 @@ static void test_one_row_creation_routes(void)
 /* A 1D staging texture (card #218): created with or without creation data,
  * filled from a sampled 1D texture by a resource copy and by a boxed region copy,
  * and read through Map. 17 texels give a row longer than one pitch unit. Other
- * staging shapes in this format are still refused. */
+ * staging shapes of a 1D texture are still refused. */
 static BYTE *staging_1d_pages[8];
 static UINT staging_1d_allocations, staging_1d_locks, staging_1d_unlocks;
 static HRESULT APIENTRY staging_1d_allocate(HANDLE h, D3DDDICB_ALLOCATE *a)
@@ -445,8 +445,6 @@ static void test_staging_1d(void)
     REFUSED(args.ArraySize=2);
     REFUSED(args.SampleDesc.Count=4);
     REFUSED(args.pInitialDataUP=&empty);
-    /* Not changed by this card: a 2D staging texture in this format. */
-    REFUSED(args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D);
     /* Nor a sampled 1D texture without data, or one the CPU may map. */
     REFUSED((args.Usage=D3D10_DDI_USAGE_DEFAULT,args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,args.MapFlags=0));
     REFUSED((args.Usage=D3D10_DDI_USAGE_DEFAULT,args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,args.pInitialDataUP=&initial));
@@ -734,6 +732,152 @@ static void test_staging_1d_writes(void)
     VirtualFree(sampled.pixels,0,MEM_RELEASE);VirtualFree(reader.pixels,0,MEM_RELEASE);
     VirtualFree(writer.pixels,0,MEM_RELEASE);VirtualFree(editor.pixels,0,MEM_RELEASE);
     puts("1D staging texture: mapped writes and a read/write edit reach the sampled texture PASS");
+}
+
+/* The 2D staging texture in this format (card #257), as the 1D one above: 17 by
+ * 9 texels, so a row of 272 bytes lies in a pitch of 512. The creation data come
+ * with a pitch of their own. The linear view that makes the copies work also
+ * lets UpdateSubresource write the sampled texture, which is run too. */
+static void test_staging_rgba32f_2d(void)
+{
+    enum { WIDTH=17, HEIGHT=9, ROW=WIDTH*16, PITCH=512, SOURCE_PITCH=ROW+4,
+        BYTES=8192 };
+    osvgpu_umd_adapter adapter={0};
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    D3DDDI_DEVICECALLBACKS cb={0};
+    cb.pfnAllocateCb=staging_1d_allocate;cb.pfnLockCb=staging_1d_lock;cb.pfnUnlockCb=staging_1d_unlock;
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;d.adapter=&adapter;
+    staging_1d_allocations=staging_1d_locks=staging_1d_unlocks=0;
+    static BYTE texels[SOURCE_PITCH*HEIGHT];
+    for(UINT i=0;i<sizeof(texels);++i)texels[i]=(BYTE)(i*13u+i/241u+5u);
+    /* The rows in the allocation's layout, with zeros between them. */
+    static BYTE laid[BYTES],expected[BYTES];
+    memset(laid,0,sizeof(laid));
+    for(UINT y=0;y<HEIGHT;++y)memcpy(laid+y*PITCH,texels+y*SOURCE_PITCH,ROW);
+    D3D10DDI_MIPINFO mip={.TexelWidth=WIDTH,.TexelHeight=HEIGHT,.TexelDepth=1};
+    D3D10_DDIARG_SUBRESOURCE_UP initial={texels,SOURCE_PITCH,0};
+    const D3D10DDIARG_CREATERESOURCE staging={
+        .pMipInfoList=&mip,.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage=D3D10_DDI_USAGE_STAGING,.MapFlags=D3D10_DDI_CPU_ACCESS_READ,
+        .Format=DXGI_FORMAT_R32G32B32A32_FLOAT,.SampleDesc={1,0},.MipLevels=1,.ArraySize=1};
+
+    D3D10DDIARG_CREATERESOURCE args=staging;
+    const UINT access[]={D3D10_DDI_CPU_ACCESS_READ,D3D10_DDI_CPU_ACCESS_WRITE,
+        D3D10_DDI_CPU_ACCESS_READ|D3D10_DDI_CPU_ACCESS_WRITE};
+    for(unsigned a=0;a<ARRAYSIZE(access);++a){
+        args.MapFlags=access[a];
+        args.pInitialDataUP=NULL;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+        args.pInitialDataUP=&initial;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+    }
+#define REFUSED(change) do{args=staging;change; \
+        assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);}while(0)
+    DXGI_DDI_PRIMARY_DESC primary={0};
+    D3D10_DDIARG_SUBRESOURCE_UP empty={NULL,SOURCE_PITCH,0};
+    REFUSED(args.MapFlags=0);
+    REFUSED(args.MapFlags|=0x40000000u);
+    REFUSED(args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE);
+    REFUSED(args.BindFlags=D3D10_DDI_BIND_RENDER_TARGET);
+    REFUSED(args.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED);
+    REFUSED(args.pPrimaryDesc=&primary);
+    REFUSED(args.MipLevels=2);
+    REFUSED(args.ArraySize=2);
+    REFUSED(args.SampleDesc.Count=4);
+    REFUSED(args.SampleDesc.Quality=1);
+    REFUSED(args.Usage=D3D10_DDI_USAGE_DYNAMIC);
+    REFUSED(args.pInitialDataUP=&empty);
+    REFUSED(args.ResourceDimension=D3D10DDIRESOURCE_TEXTURECUBE);
+    /* Still refused: a sampled texture without data, or one the CPU may map. */
+    REFUSED((args.Usage=D3D10_DDI_USAGE_DEFAULT,args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,args.MapFlags=0));
+    REFUSED((args.Usage=D3D10_DDI_USAGE_DEFAULT,args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,args.pInitialDataUP=&initial));
+    mip.TexelHeight=0;REFUSED((void)0);
+    mip.TexelHeight=OSVGPU_UMD_MAX_TEXTURE_DIMENSION+1u;REFUSED((void)0);mip.TexelHeight=HEIGHT;
+    mip.TexelDepth=2;REFUSED((void)0);mip.TexelDepth=1;
+#undef REFUSED
+
+    osvgpu_umd_resource source={0},whole={0},part={0},filled={0},target={0};
+    D3D10DDI_HRESOURCE source_h={&source},whole_h={&whole},part_h={&part},filled_h={&filled},
+        target_h={&target};
+    const D3D10DDI_HRTRESOURCE rt={0};
+    args=staging;args.Usage=D3D10_DDI_USAGE_DEFAULT;args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+    args.MapFlags=0;args.pInitialDataUP=&initial;
+    osvgpu_create_resource(dh,&args,source_h,rt);
+    osvgpu_create_resource(dh,&args,target_h,rt);
+    args=staging;
+    osvgpu_create_resource(dh,&args,whole_h,rt);
+    args.MapFlags=D3D10_DDI_CPU_ACCESS_READ|D3D10_DDI_CPU_ACCESS_WRITE;
+    osvgpu_create_resource(dh,&args,part_h,rt);
+    args=staging;args.pInitialDataUP=&initial;
+    osvgpu_create_resource(dh,&args,filled_h,rt);
+    assert(source.allocated && target.allocated && whole.allocated && part.allocated &&
+        filled.allocated);
+    assert(!whole.texture_1d && !whole.desc.flags && whole.desc.pitch==PITCH &&
+        whole.desc.height==HEIGHT && whole.desc.allocation_bytes==BYTES &&
+        whole.desc.format==OSVGPU_DXGI_FORMAT_RGBA32_FLOAT);
+    assert(!source.desc.flags && source.desc.pitch==PITCH);
+    static const BYTE zeros[BYTES];
+    BYTE *w=whole.pixels,*p=part.pixels,*t=target.pixels;
+    assert(!memcmp(w,zeros,BYTES) && !memcmp(p,zeros,BYTES));
+    /* The creation data, in the sampled textures and in the staging one. */
+    assert(!memcmp(source.pixels,laid,BYTES) && !memcmp(filled.pixels,laid,BYTES) &&
+        !memcmp(t,laid,BYTES));
+
+    d.last_error=E_FAIL;
+    osvgpu_copy_resource(dh,whole_h,source_h);
+    assert(d.last_error==S_OK && !memcmp(w,laid,BYTES));
+    /* Texels (3,2)..(11,7) of the source to (2,1). */
+    const D3D10_DDI_BOX box={3,2,0,11,7,1};
+    d.last_error=E_FAIL;
+    osvgpu_copy_region(dh,part_h,0,2,1,0,source_h,0,&box);
+    memset(expected,0,sizeof(expected));
+    for(UINT y=0;y<5;++y)
+        memcpy(expected+(1+y)*PITCH+2*16,laid+(2+y)*PITCH+3*16,8*16);
+    assert(d.last_error==S_OK && !memcmp(p,expected,BYTES));
+    /* Past the source's width, and past the destination's height. */
+    const D3D10_DDI_BOX wide={0,0,0,WIDTH+1,1,1};
+    osvgpu_copy_region(dh,part_h,0,0,0,0,source_h,0,&wide);
+    assert(d.last_error==E_INVALIDARG && !memcmp(p,expected,BYTES));
+    d.last_error=S_OK;
+    osvgpu_copy_region(dh,part_h,0,0,HEIGHT-4,0,source_h,0,&box);
+    assert(d.last_error==E_INVALIDARG && !memcmp(p,expected,BYTES));
+
+    D3D10DDI_MAPPED_SUBRESOURCE mapped={0};
+    d.last_error=S_OK;
+    osvgpu_resource_map(dh,whole_h,0,D3D10_DDI_MAP_READ,0,&mapped);
+    assert(d.last_error==S_OK && mapped.pData==w && mapped.RowPitch==PITCH &&
+        !memcmp(mapped.pData,laid,BYTES));
+    osvgpu_resource_unmap(dh,whole_h,0);
+    assert(d.last_error==S_OK && !whole.mapped);
+    osvgpu_resource_map(dh,whole_h,0,D3D10_DDI_MAP_WRITE,0,&mapped);
+    assert(d.last_error==E_INVALIDARG && !mapped.pData);
+
+    /* From a staging texture back into a sampled one. */
+    d.last_error=E_FAIL;
+    osvgpu_copy_resource(dh,target_h,part_h);
+    assert(d.last_error==S_OK && !memcmp(t,expected,BYTES));
+    /* UpdateSubresource: a box, then the whole texture. */
+    const D3D10_DDI_BOX updated={1,1,0,4,3,1};
+    d.last_error=E_FAIL;
+    osvgpu_update_buffer(dh,target_h,0,&updated,texels,64,0);
+    for(UINT y=0;y<2;++y)
+        memcpy(expected+(1+y)*PITCH+16,texels+y*64,3*16);
+    assert(d.last_error==S_OK && !memcmp(t,expected,BYTES));
+    /* A pitch below the row, with two rows, writes nothing. */
+    osvgpu_update_buffer(dh,target_h,0,&updated,texels,47,0);
+    assert(d.last_error==E_INVALIDARG && !memcmp(t,expected,BYTES));
+    d.last_error=E_FAIL;
+    osvgpu_update_buffer(dh,target_h,0,NULL,texels,SOURCE_PITCH,0);
+    for(UINT y=0;y<HEIGHT;++y)memcpy(expected+y*PITCH,laid+y*PITCH,ROW);
+    assert(d.last_error==S_OK && !memcmp(t,expected,BYTES));
+    /* A staging texture takes no update. */
+    osvgpu_update_buffer(dh,whole_h,0,NULL,zeros,ROW,0);
+    assert(d.last_error==E_INVALIDARG && !memcmp(w,laid,BYTES));
+    assert(staging_1d_locks && staging_1d_locks==staging_1d_unlocks);
+    VirtualFree(source.pixels,0,MEM_RELEASE);VirtualFree(whole.pixels,0,MEM_RELEASE);
+    VirtualFree(part.pixels,0,MEM_RELEASE);VirtualFree(filled.pixels,0,MEM_RELEASE);
+    VirtualFree(target.pixels,0,MEM_RELEASE);
+    puts("2D RGBA32F staging texture: created with and without data, copied to and from, mapped and updated, other shapes refused PASS");
 }
 
 /* And one row of blocks on the levels of a block-linear BC3 chain. */
