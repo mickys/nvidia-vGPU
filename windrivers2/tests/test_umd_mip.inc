@@ -448,6 +448,61 @@ static void test_bc1_unorm_immutable_refusals(void)
     puts("IMMUTABLE BC1_UNORM: default and immutable admitted; sRGB, no data, a map, two levels, no bind and no sample feature refused");
 }
 
+/* Card #309: what a build with the mip sample switches off (the default) does
+ * with a three-level BC texture, with every storage and sample feature the
+ * miniport can report advertised. The table is left out when
+ * OSVGPU_INTERNAL_BC3_MIP_SAMPLE or OSVGPU_BC1_MIP_SAMPLE_BUILD is on. It does
+ * not look at OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV. */
+static void test_bc_mip_creation_defaults(void)
+{
+#if !OSVGPU_INTERNAL_BC3_MIP_SAMPLE && !OSVGPU_BC1_MIP_SAMPLE_BUILD
+    osvgpu_umd_adapter adapter={0};
+    adapter.adapter_info.features=OSVGPU_UMD_FEATURE_BC3_SAMPLE|OSVGPU_UMD_FEATURE_TILED_BC3|
+        OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE|OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE|
+        OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE|OSVGPU_UMD_FEATURE_TILED_BC1_SRGB|
+        OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE;
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.adapter=&adapter;
+    static const struct { DXGI_FORMAT format; const char *name; UINT block;
+        /* Admitted: shader resource with data, DEFAULT; the same, IMMUTABLE;
+         * no bind flags, DEFAULT; STAGING, mapped for reading, with data. */
+        BOOL admitted[4]; } formats[]={
+        {DXGI_FORMAT_BC1_UNORM,"BC1_UNORM",8,{FALSE,FALSE,FALSE,FALSE}},
+        {DXGI_FORMAT_BC1_UNORM_SRGB,"BC1_UNORM_SRGB",8,{TRUE,FALSE,TRUE,TRUE}},
+        {DXGI_FORMAT_BC3_UNORM,"BC3_UNORM",16,{FALSE,FALSE,TRUE,TRUE}},
+        {DXGI_FORMAT_BC3_UNORM_SRGB,"BC3_UNORM_SRGB",16,{FALSE,FALSE,FALSE,FALSE}},
+    };
+    static BYTE bytes[256];
+    for(UINT f=0;f<ARRAYSIZE(formats);++f){
+        D3D10DDI_MIPINFO mips[3]={{0}};
+        D3D10_DDIARG_SUBRESOURCE_UP initial[3]={{0}};
+        for(UINT m=0;m<3;++m){
+            mips[m].TexelWidth=16u>>m;mips[m].TexelHeight=8u>>m;mips[m].TexelDepth=1;
+            initial[m].pSysMem=bytes;initial[m].SysMemPitch=((16u>>m)+3u)/4u*formats[f].block;
+        }
+        for(UINT shape=0;shape<4;++shape){
+            D3D10DDIARG_CREATERESOURCE args={0};
+            args.pMipInfoList=mips;args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+            args.Format=formats[f].format;args.MipLevels=3;args.ArraySize=1;
+            args.SampleDesc.Count=1;args.pInitialDataUP=initial;
+            args.BindFlags=shape>=2?0:D3D10_DDI_BIND_SHADER_RESOURCE;
+            args.Usage=shape==1?D3D10_DDI_USAGE_IMMUTABLE:
+                shape==3?D3D10_DDI_USAGE_STAGING:D3D10_DDI_USAGE_DEFAULT;
+            args.MapFlags=shape==3?D3D10_DDI_CPU_ACCESS_READ:0;
+            const BOOL admitted=
+                osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource);
+            if(admitted!=formats[f].admitted[shape]){
+                fprintf(stderr,"BC mip creation: %s shape %u admitted=%d\n",formats[f].name,
+                    shape,admitted);
+                assert(0);
+            }
+        }
+    }
+    puts("BC mip creation with the mip switches off: of three-level textures, a shader-resource "
+        "binding is admitted only for BC1_UNORM_SRGB (DEFAULT, with data)");
+#endif
+}
+
 /* A 1D staging texture (card #218): created with or without creation data,
  * filled from a sampled 1D texture by a resource copy and by a boxed region copy,
  * and read through Map. 17 texels give a row longer than one pitch unit. Other

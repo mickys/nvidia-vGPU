@@ -1769,6 +1769,59 @@ static void test_bc_unorm_admission(void)
             }
         memset(&vs.program, 0, sizeof(vs.program));
     }
+#if !OSVGPU_BC1_MIP_SAMPLE_BUILD && !OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV
+    /* Card #309: of the three-level linear BC1 sRGB texture that creation
+     * admits (test_bc_mip_creation_defaults), no shader view is made, of all
+     * its levels or of level 0; and a draw handed such a view all the same is
+     * refused, even at pixel t0 with s0. */
+    {
+        struct osvgpu_mip_layout layout;
+        assert(!osvgpu_bc_layout_make_storage(DXGI_FORMAT_BC1_UNORM_SRGB, 16, 8, 1,
+            OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB, &layout));
+        osvgpu_umd_resource r = {.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &d,
+            .allocation = 7, .allocated = TRUE, .bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE,
+            .desc = {.version = OSVGPU_UMD_RESOURCE_VERSION, .format = DXGI_FORMAT_BC1_UNORM_SRGB,
+                .flags = OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+                .width = 16, .height = 8, .pitch = layout.levels[0].row_bytes,
+                .allocation_bytes = osvgpu_bc3_allocation_bytes(&layout)},
+        };
+        const D3D10DDIARG_CREATESHADERRESOURCEVIEW one_level = {
+            .hDrvResource = {&r}, .Format = DXGI_FORMAT_BC1_UNORM_SRGB,
+            .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+            .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+        };
+        /* The control: of the same texture with one level, a view is made. */
+        assert(osvgpu_calc_srv(h, &one_level) == sizeof(osvgpu_umd_srv));
+        assert(!osvgpu_bc_layout_make_storage(DXGI_FORMAT_BC1_UNORM_SRGB, 16, 8, 3,
+            OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB, &layout));
+        r.desc.flags = OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | (3u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+        r.desc.pitch = layout.levels[0].row_bytes;
+        r.desc.allocation_bytes = osvgpu_bc3_allocation_bytes(&layout);
+        for (UINT levels = 1; levels <= 3; levels += 2) {
+            osvgpu_umd_srv v = {.resource = &r, .device = &d,
+                .format = DXGI_FORMAT_BC1_UNORM_SRGB, .mip_count = levels, .layer_count = 1};
+            static struct osvgpu_draw_textures t;
+            osvgpu_umd_resource *refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
+            D3D10DDI_HRESOURCE resource = {&r};
+            const D3D10DDIARG_CREATESHADERRESOURCEVIEW view = {
+                .hDrvResource = resource, .Format = DXGI_FORMAT_BC1_UNORM_SRGB,
+                .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+                .Tex2D = {.MipLevels = levels, .ArraySize = 1},
+            };
+            assert(osvgpu_calc_srv(h, &view) == OSVGPU_REFUSED_SIZE);
+            memset(&ps.program, 0, sizeof(ps.program));
+            memset(d.shader_resources, 0, sizeof(d.shader_resources));
+            ps.program.srv_mask[0] = 1;
+            ps.program.sampler_mask = 1;
+            d.shader_resources[1][0] = &v;
+            UINT count = 0;
+            BOOL active = FALSE;
+            assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) ==
+                DXGI_ERROR_UNSUPPORTED);
+        }
+        puts("BC1 sRGB mip chain with the mip switches off: no shader view, and draws from it are refused");
+    }
+#endif
     puts("BC1 UNORM and sRGB, BC3 UNORM UMD admission: vertex and pixel slots 0, 1, 7 and 127, with and "
         "without a sampler, admitted and accepted by the shared validator");
 }
@@ -5720,6 +5773,7 @@ int main(int argc, char **argv)
     test_one_row_creation_data();
     test_one_row_creation_routes();
     test_bc1_unorm_immutable_refusals();
+    test_bc_mip_creation_defaults();
     test_staging_1d();
     test_byte_mip_chains();
     test_staging_1d_writes();
