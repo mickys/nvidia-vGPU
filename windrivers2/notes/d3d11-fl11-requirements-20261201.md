@@ -87,10 +87,46 @@ texels wide (the 3D texture 64x64x4, the cube six 64x64 faces, no misc flag). "Y
   formats, and the 10-bit XR format (the list is not complete here). The card's evidence lists every format by name,
   met and missing, per row.
 
-**Columns of the format page not measured:** buffer, vertex and index buffer, stream output, `ld`, comparison and
-gather sampling, mips and their generation, every UAV column, CPU locking, multisample resolve, scan-out, casting,
-video, sharing; and, with no format required in them, 1-bit mono filtering, output merger logic ops and tiled
-resources.
+**Columns of the format page not measured:** `ld`, comparison and gather sampling, mips and their generation, every
+UAV column, CPU locking, multisample resolve, scan-out, casting, video, sharing; and, with no format required in them,
+1-bit mono filtering, output merger logic ops and tiled resources. (The four buffer columns are in the next section.)
+
+## The buffer columns of the format page (card #336, one piece, 2026-12-01)
+
+Measured at `15ac7da9` with the Makefile's default switches. CPU only, under Wine: nothing ran on a GPU or guest, and no
+Windows runtime was involved. The required formats are from #304's saved parse of the format page (page SHA-256 above);
+the page itself was not fetched again. A default driver hands the runtime the 10.0 and 10.1 tables, not this one
+(`OSVGPU_INTERNAL_D3D11_DDI`); their view size queries give the same 34 (measured in the review of #336).
+
+| Column of the format page | Required at 11_0 | Accepted | What was asked |
+| --- | --- | --- | --- |
+| Buffer | 44 formats, and an `UNKNOWN` row | 34 of the 44 | The 11.0 table's size query for a shader-resource view of four elements of a 64 KiB buffer, in that format |
+| Input Assembler Vertex Buffer | 44 | 42 | `osvgpu_vertex_format_bytes`, the element size the shared draw validator asks for |
+| Input Assembler Index Buffer | 2 | 2 | The 11.0 table's `IaSetIndexBuffer`, offset 0 |
+| Stream Output Buffer | 12 | 0 | The 11.0 table's slots (below) |
+
+- **Buffer.** This note reads the column as a typed view of a buffer; the saved parse has no definition of it. The
+  `UNKNOWN` row, a buffer with no format, was not measured (a typed view in `UNKNOWN` is refused). Missing:
+  `R32G32B32_FLOAT`, `_UINT` and `_SINT`, `R16G16B16A16_UNORM` and `_SNORM`, `R16G16_UNORM` and `_SNORM`, `R16_UNORM`
+  and `_SNORM`, `B8G8R8X8_UNORM`. The accepted ones are the rows of `osvgpu_texel_formats` (`include/osvgpu/texture.h`).
+- **Vertex buffer.** Missing: `B8G8R8A8_UNORM` and `B8G8R8X8_UNORM`. **The user-mode driver does not check vertex
+  formats:** `osvgpu_calc_layout` refuses only `UNKNOWN`, and the DLL does not link the validator. By reading, an input
+  layout with either format is accepted and the miniport's `osvgpu_draw_validate` then refuses the draw; no such draw
+  was run (card #350). The 42 accepted formats are the set `test_vertex_formats` (`tests/test_draw.c`, part of
+  `make test`) pins over all 256 format numbers, with each one's hardware attribute word; it passed on this tree. Each
+  element size equals the page's bits per element.
+- **Index buffer.** `R16_UINT` and `R32_UINT`, and no other format on the page.
+- **Stream output.** With the default switches the 11.0 table has no `CalcPrivateGeometryShaderWithStreamOutput`,
+  `CreateGeometryShaderWithStreamOutput` or `DrawAuto`. It does have `SoSetTargets`, which stores the buffers, and
+  `src/um/osvgpu_umd_shader.inc` has callbacks that check stream-output declarations but are put in no table. With
+  `OSVGPU_INTERNAL_D3D11_DDI=1`, #316's stubs fill the three empty slots (read in `osvgpu_umd_d3d11_stubs.inc`, not
+  built here). No format can be captured.
+- **Nothing the page marks optional or disallowed was accepted** in the three measured columns.
+- The answers for all 115 formats were the same with no feature bits, with the default miniport's words as #304
+  measured them, and with all bits.
+- **Controls:** an index buffer bind of a buffer without the index bind flag was refused, and so was a view that starts
+  past the buffer's end.
+- **An accepted query or binding is not a view that was created and read, or a draw.**
 
 ## The 11_0 column of the Direct3D 11 feature level table
 
@@ -129,7 +165,7 @@ and 10_1 today.
 
 The `ps_5_0` `Texture2DMS` load and size evidence the card names: those cases need an 11_0 device, and none can be
 created (#282). The format columns not measured, the "not checked" rows and the rest of Microsoft's documentation.
-The rest is card #336. (The switches of release and trial packages: the last section.)
+The rest is card #351. (The switches of release and trial packages: the last section.)
 
 ## The release 2026.11.30.6000 and cube maps (card #320, first piece, 2026-12-01)
 
