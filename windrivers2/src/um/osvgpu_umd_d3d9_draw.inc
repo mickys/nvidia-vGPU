@@ -1060,12 +1060,47 @@ static HRESULT submit_draw(osvgpu_d3d9_device *device,
     return submit_counted(device, &packet, sizeof(packet), allocations, writes, count);
 }
 
+static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
+                           UINT primitives, INT64 vertex_zero,
+                           const BYTE *indices, UINT index_size,
+                           UINT window_first, UINT window_count);
+
+/* The `count` vertices of a draw as several draws of at most `capacity` each,
+ * in order, so that together they draw its primitives once each (card #308).
+ * `count` counts the vertices as submitted: a fan is a list by then. A part of a
+ * list ends between primitives. A part of a strip repeats the vertices the next
+ * primitive shares, and a part of a triangle strip starts at an even vertex, so
+ * that each triangle keeps its winding. A part that fails leaves the ones before
+ * it drawn. */
+static HRESULT draw_parts(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
+                          UINT primitives, INT64 vertex_zero,
+                          const BYTE *indices, UINT index_size,
+                          UINT count, UINT capacity)
+{
+    const UINT unit = type == D3DPT_TRIANGLELIST || type == D3DPT_TRIANGLEFAN ? 3u :
+        type == D3DPT_LINELIST || type == D3DPT_TRIANGLESTRIP ? 2u : 1u;
+    const UINT shared = type == D3DPT_TRIANGLESTRIP ? 2u :
+        type == D3DPT_LINESTRIP ? 1u : 0u;
+    const UINT limit = capacity - capacity % unit;
+    if (limit <= shared) return D3DERR_NOTAVAILABLE;
+    for (UINT first = 0;;) {
+        const UINT part = min(limit, count - first);
+        const HRESULT status = draw_window(device, type, primitives, vertex_zero,
+                                           indices, index_size, first, part);
+        if (FAILED(status) || first + part == count) return status;
+        first += part - shared;
+    }
+}
+
 /* vertex_zero is the byte offset in stream 0 of the vertex that index 0, or the
  * first vertex of a draw without indices, names. It may be negative when there
- * are indices. indices points at the draw's first index and is NULL without. */
-static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
-                             UINT primitives, INT64 vertex_zero,
-                             const BYTE *indices, UINT index_size)
+ * are indices. indices points at the draw's first index and is NULL without.
+ * A window_count of zero draws the whole of it; otherwise the window_count
+ * submitted vertices from window_first on (draw_parts). */
+static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
+                           UINT primitives, INT64 vertex_zero,
+                           const BYTE *indices, UINT index_size,
+                           UINT window_first, UINT window_count)
 {
     if (!primitives) return S_OK;
     if (type < D3DPT_POINTLIST || type > D3DPT_TRIANGLEFAN ||
@@ -1120,18 +1155,16 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         return D3DERR_NOTAVAILABLE;
     /* With no texture bound, stage 1 off and the add off, a stage that reads the
      * second colour was drawn as the diffuse colour before card #292: in the
-     * 32-byte vertex (48 with an alpha test), without the second colour. Where
-     * the combiner cannot make such a draw -- more vertices than fit at its 80
-     * (96) bytes, or one that does not hold the second colour -- it is still
-     * drawn that way, so that a draw which succeeded does not fail. */
-    if (read && !device->texture && !state[D3DDDIRS_SPECULARENABLE] &&
-        color_offset != UINT_MAX) {
-        const UINT bytes = (UINT)(sizeof(osvgpu_d3d9_combiner_vertex) +
-            4u * sizeof(float) + (alpha_test ? 4u * sizeof(float) : 0u));
+     * 32-byte vertex (48 with an alpha test), without the second colour. Where a
+     * vertex does not hold the second colour it is still drawn that way, so that
+     * a draw which succeeded does not fail. More vertices than fit at the
+     * combiner's 80 (96) bytes are drawn in parts, below (card #308). */
+    const BOOL untextured_read =
+        read && !device->texture && !state[D3DDDIRS_SPECULARENABLE];
+    if (untextured_read && color_offset != UINT_MAX) {
         const UINT used = max(max(position_offset + 16u, color_offset + 4u),
                               specular_offset + 4u);
-        if (count > OSVGPU_D3D9_VERTEX_BYTES / bytes ||
-            !vertices_hold(device, type, count, vertex_zero, indices, index_size, used)) {
+        if (!vertices_hold(device, type, count, vertex_zero, indices, index_size, used)) {
             stage = (osvgpu_d3d9_stage){.color_diffuse = TRUE, .alpha_diffuse = TRUE};
             specular_offset = UINT_MAX;
         }
@@ -1152,7 +1185,12 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         sizeof(osvgpu_d3d9_combiner_vertex) + (specular ? 4u * sizeof(float) : 0u) :
         textured ? sizeof(osvgpu_d3d9_textured_vertex) : sizeof(osvgpu_d3d9_clip_vertex);
     const UINT vertex_bytes = plain_bytes + (alpha_test ? 4u * sizeof(float) : 0u);
-    if (count > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) return D3DERR_NOTAVAILABLE;
+    const UINT submitted = window_count ? window_count : count;
+    if (submitted > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) {
+        if (!untextured_read || !general || window_count) return D3DERR_NOTAVAILABLE;
+        return draw_parts(device, type, primitives, vertex_zero, indices, index_size,
+                          count, OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes);
+    }
     UINT64 vertex_data_bytes;
     const BYTE *vertex_data = stream_bytes(device, &vertex_data_bytes);
     if (!vertex_data) return E_INVALIDARG;
@@ -1251,10 +1289,10 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
          * samples at the half. */
         const float half_width = target->width * 0.5f, half_height = target->height * 0.5f;
         BYTE *out = lock.pData;
-        for (UINT i = 0; i < count; ++i) {
+        for (UINT i = 0; i < submitted; ++i) {
             const BYTE *in = vertex_data + (first +
                 (INT64)((UINT64)vertex_index(indices, index_size,
-                                             sequence_position(type, i)) * stride));
+                    sequence_position(type, window_first + i)) * stride));
             float xyzrhw[4];
             D3DCOLOR color = 0xffffffffu; /* a vertex without a diffuse colour */
             memcpy(xyzrhw, in + position_offset, sizeof(xyzrhw));
@@ -1348,7 +1386,7 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         .format = target->wddm_format,
         /* D3DPT_POINTLIST to D3DPT_TRIANGLESTRIP have the Direct3D 10 values. */
         .topology = type == D3DPT_TRIANGLEFAN ? D3DPT_TRIANGLELIST : type,
-        .count = count, .instances = 1,
+        .count = submitted, .instances = 1,
         .buffer_count = 1, .attribute_count = attributes + (alpha_test ? 1u : 0u),
         .buffers = {{.allocation = 3, .stride = vertex_bytes}},
         .attributes = {
@@ -1431,6 +1469,13 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     return submit_draw(device, &command, &stage, 5, allocations,
         (1u << 0) | (1u << linear) |
             (osvgpu_draw_writes_depth(&command) ? 1u << 4 : 0u), listed);
+}
+
+static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
+                             UINT primitives, INT64 vertex_zero,
+                             const BYTE *indices, UINT index_size)
+{
+    return draw_window(device, type, primitives, vertex_zero, indices, index_size, 0, 0);
 }
 
 /* The older entry, which names the first vertex by number. The runtime uses it

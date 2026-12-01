@@ -3581,6 +3581,42 @@ static HRESULT APIENTRY draw_signal(HANDLE device,
     return ring_signal_status;
 }
 
+/* While capturing, what each submitted draw holds, in submission order: its
+ * vertex count, topology and stride, and for each vertex the number written in
+ * its diffuse colour and, where it is carried, in its second colour (card #308). */
+enum { CAPTURED_PARTS = 8, CAPTURED_VERTICES = 8192 };
+static BOOL capturing;
+static UINT parts, part_vertices[CAPTURED_PARTS], part_topology[CAPTURED_PARTS],
+    part_stride[CAPTURED_PARTS], captured;
+static UINT captured_diffuse[CAPTURED_VERTICES], captured_second[CAPTURED_VERTICES];
+
+static UINT colour_number(const float *colour)
+{
+    return (UINT)(colour[0] * 255.0f + 0.5f) << 16 |
+        (UINT)(colour[1] * 255.0f + 0.5f) << 8 | (UINT)(colour[2] * 255.0f + 0.5f);
+}
+
+static void capture_part(const struct osvgpu_wddm_draw *sent)
+{
+    const UINT index = draw_list[sent->buffers[0].allocation].hAllocation - OWN_FIRST;
+    const UINT stride = sent->buffers[0].stride;
+    if (parts == CAPTURED_PARTS || index >= own_count ||
+        captured + sent->count > CAPTURED_VERTICES ||
+        (UINT64)sent->count * stride > own[index].bytes) {
+        unexpected_callback = TRUE;
+        return;
+    }
+    part_vertices[parts] = sent->count;
+    part_topology[parts] = sent->topology;
+    part_stride[parts++] = stride;
+    for (UINT i = 0; i < sent->count; ++i, ++captured) {
+        const BYTE *vertex = (const BYTE *)own[index].pages + (size_t)i * stride;
+        captured_diffuse[captured] = colour_number((const float *)(vertex + 16));
+        captured_second[captured] = stride >= 80 ?
+            colour_number((const float *)(vertex + 64)) : 0;
+    }
+}
+
 static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
 {
     (void)device;
@@ -3606,6 +3642,8 @@ static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
             if (ring_handle && draw_list[i].hAllocation == ring_handle)
                 unexpected_callback = TRUE;
         ++plain_draws;
+        if (capturing)
+            capture_part((const void *)draw_commands);
         return draw_status;
     }
     const struct osvgpu_wddm_counted_draw *counted = (const void *)draw_commands;
@@ -3634,6 +3672,8 @@ static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
     if (report->samples != UINT64_MAX)
         unexpected_callback = TRUE;
     ++counted_draws;
+    if (capturing)
+        capture_part((const void *)inner);
     last_report_offset = counted->report_offset;
     last_counted_operation = inner[3];
     last_counted_allocations = args->NumAllocations;
@@ -3774,28 +3814,42 @@ static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
     D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST};
     /* Without the alpha test and with it: up to 819 (682) vertices fit at 80
-     * (96) bytes, and up to 2048 (1365) at the plain 32 (48). A list takes
-     * multiples of three. Past the first the draw is the diffuse one, as every
-     * such draw was before; past the second it is refused, as before. */
-    const struct { UINT vertices, stride; } sizes[2][4] = {
-        {{819, 80}, {822, 32}, {2046, 32}, {2049, 0}},
-        {{681, 96}, {684, 48}, {1365, 48}, {1368, 0}},
+     * (96) bytes in one draw. A list takes multiples of three. Past that it is
+     * drawn in several such draws (card #308), up to the 2048 vertices any draw
+     * may have. `last` is the last part's vertex count. */
+    const struct { UINT vertices, parts, last; } sizes[2][5] = {
+        {{819, 1, 819}, {822, 2, 3}, {1638, 2, 819}, {2046, 3, 408}, {2049, 0, 0}},
+        {{681, 1, 681}, {684, 2, 3}, {1368, 3, 6}, {2046, 4, 3}, {2049, 0, 0}},
     };
     for (UINT test = 0; test < 2; ++test) {
         CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, test) == 0);
-        for (UINT i = 0; i < 4; ++i) {
+        for (UINT i = 0; i < 5; ++i) {
             draw.PrimitiveCount = sizes[test][i].vertices / 3;
-            const UINT stride = sizes[test][i].stride;
+            const UINT stride = test ? 96 : 80, split = sizes[test][i].parts;
+            const unsigned before = plain_draws;
             const HRESULT drawn = funcs->pfnDrawPrimitive2(device, &draw);
-            CHECK(drawn == (stride ? S_OK : D3DERR_NOTAVAILABLE));
-            if (stride == 80 || stride == 96)
+            CHECK(drawn == (split ? S_OK : D3DERR_NOTAVAILABLE));
+            CHECK(plain_draws == before + split);
+            if (split)
                 CHECK(second_colour_draw(sent, stride) &&
-                      sent->count == sizes[test][i].vertices);
-            else if (stride)
-                CHECK(plain_diffuse_draw(sent, stride) &&
-                      sent->count == sizes[test][i].vertices);
+                      sent->count == sizes[test][i].last);
         }
     }
+    /* A second colour past the stride is still drawn as the diffuse colour, in
+     * one draw of up to 2048 vertices (1365 with an alpha test). */
+    source.Stride = 22;
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
+    draw.PrimitiveCount = 455;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(plain_diffuse_draw(sent, 48) && sent->count == 1365);
+    draw.PrimitiveCount = 456;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
+    draw.PrimitiveCount = 682;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(plain_diffuse_draw(sent, 32) && sent->count == 2046);
+    source.Stride = 32;
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
     CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
     /* No fallback where the draw was refused before: with the add on, and with
      * a texture bound, whether or not the stage samples it. */
@@ -3831,8 +3885,8 @@ static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     CHECK(funcs->pfnSetStreamSourceUm(device, &source, words) == S_OK);
 
     /* A vertex without a diffuse colour was refused untextured; where the stage
-     * reads the second colour it now draws, with white for the diffuse one. It
-     * has no plain draw to fall back to. */
+     * reads the second colour it now draws, with white for the diffuse one, in
+     * parts like any other. */
     const D3DDDIVERTEXELEMENT second_only[] = {
         {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
         {0, 20, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1},
@@ -3845,7 +3899,11 @@ static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
           four_bytes(submitted_vertex(sent, 0, 16), 0xff, 0xff, 0xff, 0xff));
     CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
     draw.PrimitiveCount = 274;
-    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    const unsigned white_before = plain_draws;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK &&
+          plain_draws == white_before + 2);
+    CHECK(sent->count == 3 && sent->buffers[0].stride == 80 &&
+          four_bytes(submitted_vertex(sent, 0, 16), 0xff, 0xff, 0xff, 0xff));
     CHECK(funcs->pfnSetStreamSourceUm(device, &source, words) == S_OK);
     CHECK(funcs->pfnSetVertexShaderDecl(device, both_decl) == S_OK);
     CHECK(funcs->pfnDeleteVertexShaderDecl(device, bare.ShaderHandle) == S_OK);
@@ -4294,6 +4352,161 @@ static int check_specular(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     return 0;
 }
 
+/* The primitives of `n` vertices of a topology, each as the numbers of its
+ * corners in drawing order; a triangle strip's every second triangle swaps its
+ * first two. Returns how many. */
+static UINT primitives_of(UINT topology, const UINT *v, UINT n, UINT (*out)[3])
+{
+    const UINT corners = topology == D3DPT_POINTLIST ? 1u :
+        topology == D3DPT_LINELIST || topology == D3DPT_LINESTRIP ? 2u : 3u;
+    const BOOL strip = topology == D3DPT_LINESTRIP || topology == D3DPT_TRIANGLESTRIP;
+    const UINT step = strip ? 1u : corners;
+    UINT count = 0;
+    for (UINT i = 0; i + corners <= n; i += step, ++count) {
+        for (UINT c = 0; c < 3; ++c)
+            out[count][c] = c < corners ? v[i + c] : 0;
+        if (topology == D3DPT_TRIANGLESTRIP && (i & 1u)) {
+            out[count][0] = v[i + 1];
+            out[count][1] = v[i];
+        }
+    }
+    return count;
+}
+
+/* Draws and checks that the submitted parts hold the primitives of the whole
+ * draw, each once, in order and wound the same way, with each vertex's second
+ * colour still beside it. `index` is the list of an indexed draw, or NULL. */
+static int check_parts(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device,
+    D3DPRIMITIVETYPE type, UINT primitives, const WORD *index, UINT expected_parts,
+    UINT stride)
+{
+    static UINT whole[2048 * 3], drawn_primitives[2100][3], expected[2048][3];
+    const UINT n = type == D3DPT_POINTLIST ? primitives :
+        type == D3DPT_LINELIST ? primitives * 2 :
+        type == D3DPT_LINESTRIP ? primitives + 1 :
+        type == D3DPT_TRIANGLESTRIP ? primitives + 2 : primitives * 3;
+    const UINT topology = type == D3DPT_TRIANGLEFAN ? D3DPT_TRIANGLELIST : type;
+    for (UINT i = 0; i < n; ++i) {
+        /* A fan's triangle k has corners 0, k + 1 and k + 2. */
+        const UINT corner = type != D3DPT_TRIANGLEFAN ? i :
+            i % 3 == 0 ? 0 : i / 3 + i % 3;
+        whole[i] = index ? index[corner] : corner;
+    }
+    parts = captured = 0;
+    capturing = TRUE;
+    HRESULT status;
+    if (index) {
+        const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 indexed = {
+            .PrimitiveType = type, .NumVertices = 2048, .PrimitiveCount = primitives};
+        status = funcs->pfnDrawIndexedPrimitive2(device, &indexed, 2, index, NULL);
+    } else {
+        const D3DDDIARG_DRAWPRIMITIVE2 draw = {
+            .PrimitiveType = type, .PrimitiveCount = primitives};
+        status = funcs->pfnDrawPrimitive2(device, &draw);
+    }
+    capturing = FALSE;
+    CHECK(status == S_OK && parts == expected_parts);
+    const UINT wanted = primitives_of(topology, whole, n, expected);
+    CHECK(wanted == primitives);
+    UINT got = 0, at = 0;
+    for (UINT p = 0; p < parts; ++p) {
+        CHECK(part_topology[p] == topology && part_stride[p] == stride &&
+              part_vertices[p] <= 65536u / stride);
+        CHECK(got + part_vertices[p] <= 2100);
+        got += primitives_of(topology, captured_diffuse + at, part_vertices[p],
+                             drawn_primitives + got);
+        at += part_vertices[p];
+    }
+    CHECK(got == wanted && !memcmp(expected, drawn_primitives, wanted * sizeof(expected[0])));
+    for (UINT i = 0; i < captured; ++i)
+        CHECK(captured_second[i] == captured_diffuse[i]);
+    return 0;
+}
+
+/* Split draws (card #308): every topology, an indexed strip, a part that fails,
+ * and a counted draw with depth. Called with no query counting and a depth
+ * buffer bound; it leaves the device's state changed. */
+static int check_split_draws(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device, HANDLE query,
+                             HANDLE zbuffer)
+{
+    static UINT tagged[2048 * 8];
+    for (UINT i = 0; i < 2048; ++i) {
+        tagged[8 * i + 4] = 0x80000000u | i; /* diffuse */
+        tagged[8 * i + 5] = 0x01000000u | i; /* the second colour */
+    }
+    const D3DDDIVERTEXELEMENT elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+        {0, 20, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = 3};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &decl, elements) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+    const D3DDDIARG_SETSTREAMSOURCEUM source = {.Stride = 32};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, tagged) == S_OK);
+    CHECK(funcs->pfnSetTexture(device, 0, NULL) == S_OK);
+    const D3DDDIARG_SETDEPTHSTENCIL no_depth = {0};
+    CHECK(funcs->pfnSetDepthStencil(device, &no_depth) == S_OK);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
+    CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_DISABLE) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_SPECULAR) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_ALPHAOP, D3DTOP_SELECTARG1) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_ALPHAARG1, D3DTA_SPECULAR) == 0);
+
+    const struct { D3DPRIMITIVETYPE type; UINT primitives, parts; } cases[] = {
+        {D3DPT_POINTLIST, 819, 1}, {D3DPT_POINTLIST, 820, 2}, {D3DPT_POINTLIST, 2000, 3},
+        /* A line list ends each part on an even vertex: 818 of 819. */
+        {D3DPT_LINELIST, 409, 1}, {D3DPT_LINELIST, 410, 2}, {D3DPT_LINELIST, 900, 3},
+        {D3DPT_LINESTRIP, 818, 1}, {D3DPT_LINESTRIP, 819, 2}, {D3DPT_LINESTRIP, 2000, 3},
+        {D3DPT_TRIANGLELIST, 600, 3},
+        {D3DPT_TRIANGLESTRIP, 817, 1}, {D3DPT_TRIANGLESTRIP, 818, 2},
+        {D3DPT_TRIANGLESTRIP, 1998, 3},
+        {D3DPT_TRIANGLEFAN, 273, 1}, {D3DPT_TRIANGLEFAN, 274, 2},
+        {D3DPT_TRIANGLEFAN, 600, 3},
+    };
+    for (UINT i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        CHECK(check_parts(funcs, device, cases[i].type, cases[i].primitives, NULL,
+                          cases[i].parts, 80) == 0);
+    /* 682 fit with an alpha test: an even number, which a strip takes whole. */
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 1) == 0);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHAFUNC, D3DCMP_GREATER) == 0);
+    CHECK(check_parts(funcs, device, D3DPT_TRIANGLESTRIP, 680, NULL, 1, 96) == 0);
+    CHECK(check_parts(funcs, device, D3DPT_TRIANGLESTRIP, 1998, NULL, 3, 96) == 0);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
+
+    static WORD backwards[2048];
+    for (UINT i = 0; i < 2048; ++i)
+        backwards[i] = (WORD)(2047 - i);
+    CHECK(check_parts(funcs, device, D3DPT_TRIANGLESTRIP, 1998, backwards, 3, 80) == 0);
+    CHECK(check_parts(funcs, device, D3DPT_TRIANGLEFAN, 600, backwards, 3, 80) == 0);
+
+    /* A part that fails ends the draw: no later part is submitted. */
+    const D3DDDIARG_DRAWPRIMITIVE2 large = {
+        .PrimitiveType = D3DPT_TRIANGLELIST, .PrimitiveCount = 600};
+    const unsigned before = plain_draws;
+    draw_status = E_OUTOFMEMORY;
+    CHECK(funcs->pfnDrawPrimitive2(device, &large) == E_OUTOFMEMORY &&
+          plain_draws == before + 1);
+    draw_status = S_OK;
+
+    /* With a depth buffer each part is copied into the tiled target first, and
+     * each part of a counted draw has its own report: the query sums them. */
+    const D3DDDIARG_SETDEPTHSTENCIL depth = {.hZBuffer = zbuffer};
+    CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+    signal_at_once = TRUE;
+    CHECK(issue(funcs, device, query, TRUE) == S_OK);
+    const unsigned counted = counted_draws, copied = copies;
+    next_samples = 11;
+    CHECK(check_parts(funcs, device, D3DPT_TRIANGLELIST, 600, NULL, 3, 80) == 0);
+    CHECK(counted_draws == counted + 3 && copies == copied + 3);
+    CHECK(issue(funcs, device, query, FALSE) == S_OK &&
+          samples_of(funcs, device, query) == 33);
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+    return 0;
+}
+
 static int check_occlusion(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     const D3DDDIARG_CREATEDEVICE *base, const D3DDDI_DEVICECALLBACKS *base_callbacks,
     D3DDDI_DEVICEFUNCS *funcs)
@@ -4491,6 +4704,7 @@ static int check_occlusion(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     CHECK(funcs->pfnDestroyQuery(device, second) == S_OK);
     const unsigned counted_end = counted_draws;
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && counted_draws == counted_end);
+    CHECK(check_split_draws(funcs, device, first, zbuffer.hResource) == 0);
 
     /* A device destroyed with a query counting frees the ring. */
     CHECK(issue(funcs, device, first, TRUE) == S_OK);

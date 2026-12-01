@@ -314,7 +314,7 @@ one, it is still drawn that way**:
 **Such a draw shows the diffuse colour, not what its stage says, so what it shows depends on its vertex count.** Past
 2048 (1365) vertices it is refused, as before. The first hand-in of this card had no such rule: it refused these draws
 from 822 (684) vertices on, and returned `E_INVALIDARG` for the layout; its review measured both. Splitting a draw
-would remove the rule and is not done (card #308). There is no such rule where the draw was refused before: with the
+would remove the rule and is not done (card #308; its first piece, the next section, does it). There is no such rule where the draw was refused before: with the
 add on, more than 819 (682) vertices are refused, and a second colour past the stride is `E_INVALIDARG`. A bound
 texture that the stage does not sample has taken the combiner since #268, with the same limit and no plain draw.
 
@@ -360,3 +360,51 @@ bound, `D3DTA_TEMP` and `D3DTA_CONSTANT` are refused (the gap #268's review name
 code each fail the test: the old admission rule, no stage-1 condition, no second-colour condition, the highest admitted
 argument raised to `TEMP` or to `CONSTANT`, no plain-draw rule, that rule for any draw that samples nothing, that rule
 with the add on, no vertex-count part, the count bound one too low, and no stride part. The rest of #292 is card #308.
+
+## Untextured specular argument: large draws are drawn in parts (card #308, one piece, 2026-12-01)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL=1`, offline only: **no pixel of it has been drawn by a GPU.**
+
+**Before** (the section above): past 819 vertices (682 with an alpha test) such a draw showed the plain diffuse colour,
+up to 2048 (1365), whatever its stage said.
+
+**Change** (user-mode driver only). A combiner draw that reads the second colour with no texture bound, with the add off,
+and with more vertices than one draw holds, is submitted as **several combiner draws, in order** (`draw_parts`). Each
+part is a window of the vertices as they are submitted (a fan is already a list there) and goes through the whole
+ordinary draw path:
+
+| primitive type | a part ends | the next part starts |
+| --- | --- | --- |
+| point list | at the capacity | after it |
+| line list | on an even count | after it |
+| triangle list, fan | on a multiple of three | after it |
+| line strip | at the capacity | 1 vertex back |
+| triangle strip | on an even count | 2 vertices back, so at an even vertex: each triangle keeps its winding |
+
+**What changes for an application, by the code:**
+
+- those draws now show what their stage says, up to the 2048 vertices any draw may have;
+- with an alpha test, 1366 to 2048 vertices were refused and are now drawn (triangle lists and fans: 1368 to 2046);
+- a vertex without a diffuse colour was refused past one draw and is now drawn, with white for the diffuse colour.
+
+**Unchanged:** a vertex that does not hold the second colour is still drawn as the plain diffuse colour, in one draw of
+up to 2048 (1365) vertices. With the specular add on, or a texture bound, more vertices than one draw holds are still
+refused. Past 2048 vertices every draw is refused.
+
+**Costs and limits, by the code, none measured:** each part is its own submission. Locking the one vertex buffer waits
+for the part before it. With a depth or stencil test each part copies its rectangle into the tiled target first. A
+counted draw takes one occlusion report per part. **If a part fails, the call fails with the parts before it already
+submitted.**
+
+**Checks** (`tests/test_umd_d3d9_context.c`, HAL build). The test now keeps every submitted draw's vertices, each tagged
+with its number in both colours. From each part it rebuilds the primitives, a triangle strip's alternate triangles
+swapped, and compares them in order with those of the whole draw: all six primitive types, both sides of the first
+split for points, line lists, line strips, triangle strips and fans, three parts for each type, a strip at the alpha
+test's capacity, a strip and a fan through an index list, a part that fails (no later part is submitted), and a counted
+draw with depth in three parts (three reports, three copies, the query's sum). The limit table of the section above is
+rewritten for parts. The new test fails with the base's draw code, and with each of eight copies of the new code: strip
+parts or line-strip parts sharing no vertex; a strip, line-list or triangle-list part ending anywhere; the window
+ignored; a failed part not ending the draw; every combiner draw split. **The shared check is of the packets only:**
+`src/draw.c`'s validator is not run on them, and no GPU drew them.
+
+**Not covered:** a guest run; any comparison with Direct3D 9 or wined3d; speed; the other items of card #308.
