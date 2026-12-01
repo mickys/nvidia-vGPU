@@ -11,6 +11,9 @@
 #include "osvgpu/wddm_compute_store_profile.h"
 #include "osvgpu/texture.h"
 #include "../osvgpu_rgba8_4x_resolve.h"
+#if OSVGPU_INTERNAL_TESSELLATION_DRAW
+#include "../osvgpu_tessellation_draw.h"
+#endif
 
 #if OSVGPU_WDDM_COMMAND_COMPUTE_TILE == OSVGPU_WDDM_COMMAND_READBACK_D16
 #error "Compute tiles and D16 readback require distinct WDDM commands"
@@ -10859,6 +10862,54 @@ static BOOLEAN osvgpu_wddm_draw_render_slice(struct osvgpu_draw_allocation *view
     return TRUE;
 }
 
+#if OSVGPU_INTERNAL_TESSELLATION_DRAW
+/* The pair the encoder takes, from the command's values. Every field the
+ * encoder does not get from the command is zero or a constant of this
+ * profile. */
+static void osvgpu_wddm_tessellation_program_from_command(struct osvgpu_compiled_program *program,
+    uint32_t stage, const struct osvgpu_wddm_tessellation_program *command, void *not_read)
+{
+    program->size = sizeof(*program);
+    program->abi = OSVGPU_COMPILER_ABI;
+    program->stage = stage;
+    program->sm = 89;
+    program->code_bytes = command->code_bytes;
+    program->gprs = command->gprs;
+    RtlCopyMemory(program->sph, command->sph, sizeof(command->sph));
+    /* The encoder only tests that code is not null: the GPU reads the image
+     * from the allocation. */
+    program->code = not_read;
+}
+
+static NTSTATUS osvgpu_wddm_encode_tessellation(const struct osvgpu_wddm_draw *draw,
+    const struct osvgpu_wddm_tessellation_draw *command,
+    const struct osvgpu_draw_allocation *views, UINT count, uint64_t write_mask,
+    uint32_t *push, size_t *words, int *result)
+{
+    struct osvgpu_tessellation_pair *pair = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*pair), OSVGPU_WDDM_CONTEXT_TAG);
+    if (!pair) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(pair, sizeof(*pair));
+    osvgpu_wddm_tessellation_program_from_command(&pair->hull, OSVGPU_TESS_HULL,
+        &command->hull, pair);
+    osvgpu_wddm_tessellation_program_from_command(&pair->domain, OSVGPU_TESS_DOMAIN,
+        &command->domain, pair);
+    pair->input_control_points = command->input_control_points;
+    pair->output_control_points = command->output_control_points;
+    pair->control_point_register = command->control_point_register;
+    pair->control_point_mask = command->control_point_mask;
+    pair->outer_factor_count = command->outer_factor_count;
+    pair->inner_factor_count = command->inner_factor_count;
+    pair->tessellator_domain = command->tessellator_domain;
+    pair->partitioning = command->partitioning;
+    pair->output_primitive = command->output_primitive;
+    *result = osvgpu_encode_c997_tessellation_draw(draw, pair, command->hs, command->ds,
+        views, count, write_mask, push, OSVGPU_C997_DRAW_MAX_DWORDS, words);
+    ExFreePoolWithTag(pair, OSVGPU_WDDM_CONTEXT_TAG);
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RENDER args, ULONG operation)
 {
     osvgpu_wddm_context *context = context_handle;
@@ -10866,13 +10917,20 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         struct osvgpu_wddm_draw draw;
         struct osvgpu_wddm_indexed_mrt_draw indexed;
         struct osvgpu_wddm_geometry_draw geometry;
+        struct osvgpu_wddm_tessellation_draw tessellation;
     } packet;
     const BOOLEAN geometry = OSVGPU_INTERNAL_GEOMETRY_DRAW &&
         operation == OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW;
+    const BOOLEAN tessellation = OSVGPU_INTERNAL_TESSELLATION_DRAW &&
+        operation == OSVGPU_WDDM_COMMAND_TESSELLATION_DRAW;
+#if OSVGPU_INTERNAL_TESSELLATION_DRAW
+    struct osvgpu_wddm_draw patches = {0};
+#endif
     const BOOLEAN indexed_mrt = operation == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
     const BOOLEAN mrt = indexed_mrt || operation == OSVGPU_WDDM_COMMAND_MRT_DRAW;
     struct osvgpu_wddm_draw command;
-    const SIZE_T packet_bytes = geometry ? sizeof(packet.geometry) :
+    const SIZE_T packet_bytes = tessellation ? sizeof(packet.tessellation) :
+        geometry ? sizeof(packet.geometry) :
         indexed_mrt ? sizeof(packet.indexed) : mrt ? sizeof(packet.indexed.mrt) : sizeof(command);
     struct osvgpu_draw_allocation views[OSVGPU_DRAW_MAX_ALLOCATIONS];
     uint32_t reason = 0;
@@ -10899,13 +10957,22 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     }
     command = packet.draw;
     if (command.operation != operation) return STATUS_INVALID_PARAMETER;
-    if (geometry) {
-        if (command.size != packet_bytes || args->AllocationListSize != 5 ||
+    if (geometry || tessellation) {
+        if (command.size != packet_bytes || args->AllocationListSize != (tessellation ? 6u : 5u) ||
             (command.flags & OSVGPU_DRAW_BATCHED_BACKING))
             return STATUS_INVALID_PARAMETER;
         command.size = sizeof(command);
         command.operation = OSVGPU_WDDM_COMMAND_DRAW;
     }
+#if OSVGPU_INTERNAL_TESSELLATION_DRAW
+    if (tessellation) {
+        /* The encoder takes the command with its patch topology and checks it.
+         * The checks below, which bound every allocation index before it is
+         * used, take the same draw as a triangle list, as the encoder does. */
+        patches = command;
+        command.topology = 4;
+    }
+#endif
     if (mrt) {
         if (packet.indexed.mrt.target_count < 2 || packet.indexed.mrt.target_count > OSVGPU_DRAW_COLOR_TARGETS ||
             (command.flags & (OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_BATCHED_BACKING)))
@@ -10928,7 +10995,7 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
             !allocation->backing_mdl)
             return STATUS_INVALID_PARAMETER;
-        if (geometry && args->pAllocationList[i].WriteOperation)
+        if ((geometry || tessellation) && args->pAllocationList[i].WriteOperation)
             write_mask |= UINT64_C(1) << i;
         views[i].gpu_va = allocation->gpu_virtual_address;
         views[i].bytes = allocation->desc.allocation_bytes;
@@ -10954,6 +11021,16 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         OSVGPU_C997_DRAW_MAX_DWORDS * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
+#if OSVGPU_INTERNAL_TESSELLATION_DRAW
+    if (tessellation) {
+        status = osvgpu_wddm_encode_tessellation(&patches, &packet.tessellation, views,
+            draw_allocations, write_mask, push, &words, &result);
+        if (!NT_SUCCESS(status)) {
+            ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
+            return status;
+        }
+    } else
+#endif
     result = geometry ?
         osvgpu_encode_c997_geometry_draw(&packet.geometry, packet_bytes, views, draw_allocations,
             write_mask, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words) : indexed_mrt ?
@@ -10967,7 +11044,7 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
         return result == OSVGPU_DRAW_UNSUPPORTED ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
     }
-    if (geometry && words * sizeof(ULONG) > args->DmaSize) {
+    if ((geometry || tessellation) && words * sizeof(ULONG) > args->DmaSize) {
         ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
     }
@@ -12768,7 +12845,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     if (header[3] == OSVGPU_WDDM_COMMAND_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_MRT_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW ||
-        (OSVGPU_INTERNAL_GEOMETRY_DRAW && header[3] == OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW))
+        (OSVGPU_INTERNAL_GEOMETRY_DRAW && header[3] == OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW) ||
+        (OSVGPU_INTERNAL_TESSELLATION_DRAW &&
+         header[3] == OSVGPU_WDDM_COMMAND_TESSELLATION_DRAW))
         return osvgpu_wddm_render_draw(context_handle, args, header[3]);
     return osvgpu_wddm_render_clear_only(context_handle, args);
 }

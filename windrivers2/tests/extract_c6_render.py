@@ -49,7 +49,9 @@ for name in (
     "osvgpu_wddm_twod_surface", "osvgpu_wddm_copy_surface", "osvgpu_wddm_bgrx_destination", "osvgpu_wddm_level_surface", "osvgpu_wddm_linear_level_source", "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
     "osvgpu_wddm_render_clear_only", "osvgpu_wddm_emit_draw",
     "osvgpu_wddm_draw_write_access", "osvgpu_wddm_mrt_write_access",
-    "osvgpu_wddm_draw_render_slice", "osvgpu_wddm_render_draw",
+    "osvgpu_wddm_draw_render_slice",
+    "osvgpu_wddm_tessellation_program_from_command", "osvgpu_wddm_encode_tessellation",
+    "osvgpu_wddm_render_draw",
     "osvgpu_wddm_bc1_draw_allocation", "osvgpu_wddm_bc3_srgb_draw_allowed", "osvgpu_wddm_render_textured_private",
     "osvgpu_wddm_render_textured_draw", "osvgpu_wddm_render_spirv",
     "osvgpu_wddm_render_timestamp", "osvgpu_wddm_render_counted_draw",
@@ -67,6 +69,8 @@ for name in (
         assert name in ("osvgpu_wddm_rg32_render_slice", "osvgpu_wddm_draw_render_slice")
         continue
     gate = {
+        "osvgpu_wddm_tessellation_program_from_command": "OSVGPU_INTERNAL_TESSELLATION_DRAW",
+        "osvgpu_wddm_encode_tessellation": "OSVGPU_INTERNAL_TESSELLATION_DRAW",
         "osvgpu_wddm_render_spirv": "OSVGPU_INTERNAL_SPIRV_SUBMIT",
         "osvgpu_wddm_render_timestamp": "OSVGPU_TIMESTAMP_PACKET_ENABLED",
         "osvgpu_wddm_render_counted_draw": "OSVGPU_INTERNAL_D3D9_HAL",

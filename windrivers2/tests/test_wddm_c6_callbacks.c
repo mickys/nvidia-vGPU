@@ -11,6 +11,7 @@
 #include "osvgpu/wire.h"
 #include "osvgpu/texture.h"
 #include "../src/osvgpu_rgba8_4x_resolve.h"
+#include "../src/osvgpu_tessellation_draw.h"
 
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 int __cdecl printf(const char *, ...);
@@ -1228,6 +1229,209 @@ static void check_render_failure(DXGKARG_RENDER *args, NTSTATUS expected)
     for (size_t i = 0; i < sizeof(p->private); ++i)
         CHECK(((const UCHAR *)&p->private)[i] == 0x5a);
     CHECK(!memcmp(sites, sentinel, sizeof(sites)));
+}
+
+/* Card #301: the miniport's tessellation draw command through its whole
+ * Render. Allocation 0 is the target, 1 and 2 the vertex and pixel images, 3
+ * the vertex buffer, 4 and 5 the hull and domain images; 6 is a spare for the
+ * list-length case. The program words are the ones the encoder asks for; no
+ * compiled shader is needed, as neither the encoder nor the miniport reads an
+ * image. */
+static struct osvgpu_wddm_tessellation_draw tess_packet;
+static DXGKARG_RENDER tess_args;
+
+#if OSVGPU_INTERNAL_TESSELLATION_DRAW
+static void tess_refused_at(int line, NTSTATUS expected)
+{
+    printf("tessellation refusal at line %d\n", line);
+    check_render_failure(&tess_args, expected);
+}
+/* Change one value, expect the refusal, put it back. */
+#define TESS_BAD(value, bad, expected) do { \
+    const __typeof__(value) kept = (value); \
+    (value) = (bad); \
+    tess_refused_at(__LINE__, expected); \
+    (value) = kept; \
+    ++refusals; \
+} while (0)
+#endif
+
+static void tessellation_draw(void)
+{
+    const UINT pool_before = allocations, frees_before = frees;
+    tess_packet = (struct osvgpu_wddm_tessellation_draw){
+        .draw = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(tess_packet), .operation = OSVGPU_WDDM_COMMAND_TESSELLATION_DRAW,
+            .target = 0, .vs = 1, .ps = 2, .vs_bytes = 112, .ps_bytes = 256,
+            .vs_gprs = 24, .ps_gprs = 24, .width = 32, .height = 16, .pitch = 128,
+            .format = 28, .topology = OSVGPU_TESS_PATCH_LIST_3, .count = 3, .instances = 1,
+            .buffer_count = 1, .attribute_count = 1,
+            .viewport_scale = {0x41800000, 0xc1000000, 0x3f800000},
+            .viewport_offset = {0x41800000, 0x41000000, 0},
+            .depth_max = 0x3f800000, .blend = {.write_mask = 15},
+            .buffers = {{.allocation = 3, .stride = 16}},
+            .attributes = {{.format = 2}},
+        },
+        .hs = 4, .ds = 5,
+        .hull = {304, 8, {0x81u | (2u << 10), 6u << 24, 3u << 24, 0}},
+        .domain = {320, 8, {0x81u | (3u << 10), 0, 0, 0}},
+        .input_control_points = 3, .output_control_points = 3,
+        .control_point_register = 0, .control_point_mask = 15,
+        .outer_factor_count = 3, .inner_factor_count = 1,
+        .tessellator_domain = 2, .partitioning = 1, .output_primitive = 3,
+    };
+    static const ULONG widths[7] = {32, 240, 384, 48, 128 + 304, 128 + 320, 4096};
+    for (UINT i = 0; i < 7; ++i) {
+        backing[i].magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+        backing[i].backing_mdl = &mdls[i];
+        backing[i].gpu_virtual_address = 0x130010000ULL + i * 4096;
+        backing[i].desc.allocation_bytes = mdls[i].ByteCount = 4096;
+        backing[i].desc.flags = i ? OSVGPU_UMD_RESOURCE_BUFFER : 0;
+        backing[i].desc.width = widths[i];
+        backing[i].desc.height = i ? 1 : 16;
+        backing[i].desc.pitch = i ? widths[i] : 128;
+        backing[i].desc.format = i ? 0 : 28;
+        refs[i].hDeviceSpecificAllocation = &backing[i];
+        refs[i].WriteOperation = i == 0;
+        views[i] = (struct osvgpu_draw_allocation){
+            backing[i].gpu_virtual_address, backing[i].desc.allocation_bytes,
+            backing[i].desc.flags, backing[i].desc.width, backing[i].desc.height,
+            backing[i].desc.pitch, backing[i].desc.format,
+        };
+    }
+    struct test_submission *p = &packets[1];
+    tess_args = (DXGKARG_RENDER){
+        .pCommand = &tess_packet, .CommandLength = sizeof(tess_packet),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = refs, .AllocationListSize = 6,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+#if !OSVGPU_INTERNAL_TESSELLATION_DRAW
+    check_render_failure(&tess_args, STATUS_INVALID_PARAMETER);
+    printf("tessellation draw: default gate rejected packet and preserved cursors\n");
+#else
+    /* The encoder, called here with the same values, is the expected output. */
+    static struct osvgpu_tessellation_pair pair;
+    const struct osvgpu_wddm_tessellation_program *sent[] = {&tess_packet.hull, &tess_packet.domain};
+    struct osvgpu_compiled_program *programs[] = {&pair.hull, &pair.domain};
+    for (UINT i = 0; i < 2; ++i) {
+        programs[i]->size = sizeof(*programs[i]);
+        programs[i]->abi = OSVGPU_COMPILER_ABI;
+        programs[i]->stage = i ? OSVGPU_TESS_DOMAIN : OSVGPU_TESS_HULL;
+        programs[i]->sm = 89;
+        programs[i]->code_bytes = sent[i]->code_bytes;
+        programs[i]->gprs = sent[i]->gprs;
+        memcpy(programs[i]->sph, sent[i]->sph, sizeof(sent[i]->sph));
+        programs[i]->code = &pair;
+    }
+    pair.input_control_points = pair.output_control_points = 3;
+    pair.control_point_mask = 15;
+    pair.outer_factor_count = 3;
+    pair.inner_factor_count = 1;
+    pair.tessellator_domain = 2;
+    pair.partitioning = 1;
+    pair.output_primitive = 3;
+    struct osvgpu_wddm_draw plain = tess_packet.draw;
+    plain.size = sizeof(plain);
+    plain.operation = OSVGPU_WDDM_COMMAND_DRAW;
+    size_t words;
+    CHECK(!osvgpu_encode_c997_tessellation_draw(&plain, &pair, 4, 5, views, 6, 1,
+        p->expected, RTL_NUMBER_OF(p->expected), &words));
+    unsigned refusals = 0;
+    /* The packet's own shape. */
+    TESS_BAD(tess_args.CommandLength, sizeof(tess_packet) - 1, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_args.CommandLength, sizeof(tess_packet) + 4, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.draw.size, sizeof(struct osvgpu_wddm_draw), STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.draw.magic, 0, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_args.AllocationListSize, 5, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_args.AllocationListSize, 7, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.draw.flags, OSVGPU_DRAW_BATCHED_BACKING, STATUS_INVALID_PARAMETER);
+    /* Allocation indices, none of which may reach the allocation list. */
+    static const uint32_t far_off[] = {6, 63, 500, 0x40000000u, 0xffffffffu};
+    for (UINT i = 0; i < RTL_NUMBER_OF(far_off); ++i) {
+        TESS_BAD(tess_packet.draw.target, far_off[i], STATUS_INVALID_PARAMETER);
+        TESS_BAD(tess_packet.draw.vs, far_off[i], STATUS_INVALID_PARAMETER);
+        TESS_BAD(tess_packet.draw.ps, far_off[i], STATUS_INVALID_PARAMETER);
+        TESS_BAD(tess_packet.draw.buffers[0].allocation, far_off[i], STATUS_INVALID_PARAMETER);
+        TESS_BAD(tess_packet.hs, far_off[i], STATUS_INVALID_PARAMETER);
+        TESS_BAD(tess_packet.ds, far_off[i], STATUS_INVALID_PARAMETER);
+    }
+    TESS_BAD(tess_packet.hs, 5, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.ds, 4, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hs, 1, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.ds, 0, STATUS_INVALID_PARAMETER);
+    /* The draw outside the encoder's one profile. */
+    TESS_BAD(tess_packet.draw.topology, 4, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.topology, 99, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.count, 6, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.first, 1, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.instances, 2, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.first_instance, 1, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.blend.write_mask, 7, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.flags, OSVGPU_DRAW_WIREFRAME, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.buffers[0].stride, 32, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.attributes[0].per_instance, 1, STATUS_NOT_SUPPORTED);
+    TESS_BAD(tess_packet.draw.width, 33, STATUS_INVALID_PARAMETER);
+    /* The pair and the two program descriptions. */
+    TESS_BAD(tess_packet.input_control_points, 4, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.output_control_points, 32, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.control_point_register, 1, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.control_point_mask, 7, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.outer_factor_count, 4, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.inner_factor_count, 0, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.tessellator_domain, 3, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.partitioning, 2, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.output_primitive, 4, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.gprs, 0, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.gprs, 256, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.domain.gprs, 0xffffffffu, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.code_bytes, 0, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.code_bytes, 288, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.code_bytes, 320, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.domain.code_bytes, 0xfffffff0u, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.sph[0], tess_packet.domain.sph[0], STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.sph[1], 4u << 24, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.hull.sph[2], 4u << 24, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.domain.sph[0], tess_packet.domain.sph[0] | 0x10000u,
+        STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.domain.sph[1], 16, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_packet.domain.sph[3], 1, STATUS_INVALID_PARAMETER);
+    /* What the allocation list and the allocations say. */
+    static const UINT written[] = {0, 4, 5};
+    for (UINT i = 0; i < RTL_NUMBER_OF(written); ++i) {
+        /* The target not marked as written, then a shader image marked so. */
+        refs[written[i]].WriteOperation ^= 1;
+        tess_refused_at(__LINE__, STATUS_INVALID_PARAMETER);
+        refs[written[i]].WriteOperation ^= 1;
+        ++refusals;
+    }
+    TESS_BAD(backing[4].gpu_virtual_address, backing[1].gpu_virtual_address,
+        STATUS_INVALID_PARAMETER);
+    TESS_BAD(backing[5].gpu_virtual_address, backing[0].gpu_virtual_address,
+        STATUS_INVALID_PARAMETER);
+    TESS_BAD(backing[4].gpu_virtual_address, 0, STATUS_INVALID_PARAMETER);
+    TESS_BAD(backing[4].desc.flags, 0, STATUS_INVALID_PARAMETER);
+    TESS_BAD(backing[5].desc.width, 128 + 320 - 16, STATUS_INVALID_PARAMETER);
+    TESS_BAD(backing[5].backing_mdl, NULL, STATUS_INVALID_PARAMETER);
+    TESS_BAD(tess_args.DmaSize, (UINT)(words * 4 - 1), STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    tess_args.pDmaBuffer = p->dma;
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    memset(&p->private, 0, sizeof(p->private));
+    CHECK(osvgpu_wddm_render_clear(&context, &tess_args) == STATUS_SUCCESS);
+    CHECK(p->private.magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC &&
+        p->private.size == sizeof(p->private) && p->private.dma_buffer == p->dma &&
+        p->private.dma_bytes == words * 4 && !p->private.has_textures && !p->private.reserved);
+    CHECK(!memcmp(p->dma, p->expected, words * 4) && p->dma[words] == 0xa5a5a5a5);
+    CHECK(tess_args.pDmaBuffer == p->dma + words && tess_args.pCommand == &tess_packet &&
+        !tess_args.MultipassOffset && tess_args.pPatchLocationListOut == sites);
+    printf("tessellation draw: %zu DMA bytes matched the encoder's; %u refusals preserved "
+        "cursors\n", words * 4, refusals);
+#endif
+    CHECK(allocations == frees);
+    allocations = pool_before;
+    frees = frees_before;
 }
 
 static void geometry_draw(void)
@@ -4115,6 +4319,7 @@ void mainCRTStartup(void)
     }
     ordinary();
     geometry_draw();
+    tessellation_draw();
     bc_draws();
     level_view_draws();
     spirv_draw();

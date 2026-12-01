@@ -161,6 +161,28 @@ struct osvgpu_wddm_geometry_draw {
     struct osvgpu_wddm_draw draw;
     uint32_t gs, gs_bytes, gs_gprs;
 };
+/* One tessellation draw of three-control-point patches. The miniport has a
+ * dispatch for it only with OSVGPU_INTERNAL_TESSELLATION_DRAW; no user-mode
+ * driver sends it. draw keeps the patch-list topology
+ * (OSVGPU_TESS_PATCH_LIST_3); the allocation list holds exactly the target,
+ * the two shader images, the vertex buffer and the hull and domain images.
+ * The program words and pair values are the caller's description of the two
+ * images: the miniport checks them as the encoder does and cannot tell whether
+ * the images match them. */
+#define OSVGPU_WDDM_COMMAND_TESSELLATION_DRAW 52u
+struct osvgpu_wddm_tessellation_program {
+    uint32_t code_bytes, gprs;
+    uint32_t sph[4]; /* the first four words of the image's shader header */
+};
+struct osvgpu_wddm_tessellation_draw {
+    struct osvgpu_wddm_draw draw;
+    uint32_t hs, ds;
+    struct osvgpu_wddm_tessellation_program hull, domain;
+    uint32_t input_control_points, output_control_points;
+    uint32_t control_point_register, control_point_mask;
+    uint32_t outer_factor_count, inner_factor_count;
+    uint32_t tessellator_domain, partitioning, output_primitive;
+};
 #define OSVGPU_WDDM_COMMAND_MRT_DRAW 13u
 #define OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW 14u
 #define OSVGPU_DRAW_COLOR_TARGETS 8u
