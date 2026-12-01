@@ -19,7 +19,8 @@
 // prints one line: what was drawn or computed, or why nothing was. It judges
 // nothing: run it on the vGPU and with --warp and compare the lines.
 // --empty-slots draws with nothing bound to t0 declared as each shape, once reading
-// it and once asking for its size, each case on its own device (a shader the vGPU
+// it and once asking for its size (a Texture3D also by SampleBias, SampleLevel,
+// SampleGrad, Load and a sample with a texel offset), each case on its own device (a shader the vGPU
 // cannot compile removes the device): every pixel of every drawn case must read
 // (0, 0, 0, 0). A case whose shader is rejected or whose draw is dropped is listed
 // and not counted. A control with a view bound must report its size. Run it on the
@@ -98,6 +99,12 @@ float4 size(Vertex v) : SV_Target { uint w, h, m; image.GetDimensions(0, w, h, m
 Texture3D image : register(t0);
 float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, float3(v.uv, 0.5))); }
 float4 size(Vertex v) : SV_Target { uint w, h, d, m; image.GetDimensions(0, w, h, d, m); return size_of(w, d, m); }
+float4 bias(Vertex v) : SV_Target { return read_of(image.SampleBias(state, float3(v.uv, 0.5), 1)); }
+float4 level(Vertex v) : SV_Target { return read_of(image.SampleLevel(state, float3(v.uv, 0.5), 1)); }
+float4 grad(Vertex v) : SV_Target {
+    return read_of(image.SampleGrad(state, float3(v.uv, 0.5), float3(0.25, 0, 0), float3(0, 0.25, 0))); }
+float4 load(Vertex v) : SV_Target { return read_of(image.Load(int4(1, 1, 0, 0))); }
+float4 shifted(Vertex v) : SV_Target { return read_of(image.Sample(state, float3(v.uv, 0.5), int3(1, 1, 0))); }
 #elif SHAPE == 4
 Texture1D image : register(t0);
 float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, v.uv.x)); }
@@ -110,6 +117,8 @@ float4 read(Vertex v) : SV_Target { return read_of(image.Load(int(v.uv.x * 4)));
 static const char *const empty_shapes[] = {
     "Texture2D", "Texture2DArray", "TextureCube", "Texture3D", "Texture1D", "Buffer"};
 static const UINT EMPTY_BUFFER = 5; // read only: ps_4_0 has no size query for a buffer
+// The other Texture3D reads that compile to zero (card #216); "shifted" samples with a texel offset.
+static const char *const volume_reads[] = {"bias", "level", "grad", "load", "shifted"};
 
 static const UINT EXTENT = 64, TEXELS = 4, MIP_EXTENT = 64, MIP_LEVELS = 7;
 static ID3D11Device *device;
@@ -546,6 +555,8 @@ static int empty_slots(IDXGIAdapter *adapter, bool warp)
             if (shape != EMPTY_BUFFER || entry[0] == 'r')
                 judge(empty_picture(adapter, warp, shape, entry, 0, nullptr), empty_shapes[shape],
                     entry, 0);
+    for (const char *entry : volume_reads)
+        judge(empty_picture(adapter, warp, 3, entry, 0, nullptr), empty_shapes[3], entry, 0);
     for (UINT mode = 1; mode <= 2; ++mode)
         judge(empty_picture(adapter, warp, 0, "read", mode, nullptr), empty_shapes[0], "read",
             mode);

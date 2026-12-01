@@ -372,12 +372,32 @@ and claims no slot and no sampler. `CalculateLevelOfDetail` stays refused, a 2D 
 its slot and sampler, and a shader without a volume comes out the same with the flag. A compiler built with `Load`
 left out of the rule fails the test at `volume-load`. The sweep's draw test checks the driver's exact flags.
 
-**Not shown.** Nothing of this ran on a GPU, so no `Texture3D` case has been compared with WARP;
-`test_d3d11_default_sampler --empty-slots` already has a `Texture3D` read and size case for that. Only pixel shaders
+**Not shown** by #216 (the guest check is below, card #244). Nothing of this ran on a GPU, so no `Texture3D` case has
+been compared with WARP; `test_d3d11_default_sampler --empty-slots` already has a `Texture3D` read and size case for
+that. Only pixel shaders
 were compiled here; other stages, `ps_5_0` and deferred contexts were not tried.
 
 **Still refused, the rest of #171 and #216:** `Texture1D` (the driver does create `R32G32B32A32_FLOAT` ones, so a
 bound slot cannot be taken to be empty), `TextureCube.GetDimensions`, and every draw that samples a cube.
+
+**On a guest (card #244, one piece, 2026-12-01).** Signed trial 2026.11.30.6131 (`main` at `69436945`, default
+switches; the probe was the tree's only change), slot c01, round r0009, one cold boot after the install, as the
+signed-in user: `test_d3d11_default_sampler --empty-slots`, then the same with `--warp`. The probe now also has
+`ps_4_0` `Texture3D` cases for `SampleBias`, `SampleLevel`, `SampleGrad`, `Load` and a `Sample` with a texel offset.
+
+- **All seven `Texture3D` cases were drawn on the vGPU, every pixel (0, 0, 0, 0), the same picture as WARP's:** the
+  `Sample` read, the size query (the probe shows its width, depth and mip count, not its height) and the five new ones.
+- WARP drew all 18 cases of the run, all zero. The vGPU drew 14, each the same picture as WARP's, and not the other
+  four, the shapes #216 left alone: the `TextureCube` read (draw dropped), and the `TextureCube` size and both
+  `Texture1D` shaders (`CreatePixelShader` `0x887a0005`). Each case has its own device. Both runs exit 0: the probe
+  lists a case that is not drawn without failing it, so the lines were read one by one. Its bound-`Texture2D` control
+  reported a size with the view bound and zero after it was removed.
+- Not run: `CalculateLevelOfDetail` (still refused; the probe has no case), `ps_5_0`, other stages, deferred contexts.
+  No `Texture3D` can be created, so every case here has the slot empty.
+- Code 0 before and after, no minidump, bugcheck 1001, application error event or display or TDR event. A live
+  `journalctl -k -f` watch on the host ran from before the child's start until after it was shut off; `journalctl -k`
+  over 14:05:38 to 14:09:23 (35 kernel lines) has no `NVRM: Xid`, and the same search over 2026-11-30 16:25 to 16:26
+  finds that day's Xid 31. No memory pressure.
 
 **Two limits of #171's array size query, from its review, read in the code and unchanged:**
 
