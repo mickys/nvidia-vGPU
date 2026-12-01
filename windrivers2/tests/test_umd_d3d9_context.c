@@ -1929,20 +1929,25 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     static const D3DDDI_BLTFLAGS equal_flags[3] = {{.Value = 0}, {.Point = 1},
         {.Linear = 1}};
     for (UINT i = 0; i < 3; ++i) {
+        /* The whole surface first holds the A8 source, so that each setting's
+         * copy is seen on its own and every pixel beside it can be checked
+         * (card #319, asked for in #119's review). */
+        blt = (D3DDDIARG_BLT){.hSrcResource = from_handle, .hDstResource = video.hResource,
+            .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
+        CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
         blt = (D3DDDIARG_BLT){.hSrcResource = x8_src.hResource,
             .hDstResource = video.hResource, .SrcRect = {3, 1, 11, 6},
             .DstRect = {20, 2, 28, 7}, .Flags = equal_flags[i]};
         CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+        memset(result, 0, sizeof(result));
         blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = to_handle,
             .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9}};
         CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
-        for (UINT y = 0; y < 5; ++y)
-            for (UINT x = 0; x < 8; ++x)
-                CHECK(result[2 + y][20 + x] ==
-                      (0xFF000000u | (x8_source[1 + y][3 + x] & 0x00ffffffu)));
-        /* What is beside the rectangle is what it was: the point stretch
-         * above wrote it. */
-        CHECK(result[5][10] == (0xFF000000u | (x8_source[0][0] & 0x00ffffffu)));
+        for (UINT y = 0; y < 9; ++y)
+            for (UINT x = 0; x < 65; ++x)
+                CHECK(result[y][x] == (x >= 20 && x < 28 && y >= 2 && y < 7 ?
+                      (0xFF000000u | (x8_source[1 + y - 2][3 + x - 20] & 0x00ffffffu)) :
+                      source[y][x]));
 
         memset(x8_result, 0xa5, sizeof(x8_result));
         blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource,
@@ -1953,6 +1958,19 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
             for (UINT x = 0; x < 65; ++x)
                 CHECK(x8_result[y][x] == (x >= 1 && x < 9 && y >= 3 && y < 8 ?
                       result[2 + y - 3][20 + x - 1] : 0xa5a5a5a5u));
+    }
+    /* X8 to A8 between two system surfaces, at equal sizes, with each flag
+     * setting: alpha one inside, nothing written beside it (card #319). */
+    for (UINT i = 0; i < 3; ++i) {
+        memset(result, 0xa5, sizeof(result));
+        blt = (D3DDDIARG_BLT){.hSrcResource = x8_src.hResource, .hDstResource = to_handle,
+            .SrcRect = {3, 1, 11, 6}, .DstRect = {20, 2, 28, 7}, .Flags = equal_flags[i]};
+        CHECK(funcs->pfnBlt(args->hDevice, &blt) == S_OK);
+        for (UINT y = 0; y < 9; ++y)
+            for (UINT x = 0; x < 65; ++x)
+                CHECK(result[y][x] == (x >= 20 && x < 28 && y >= 2 && y < 7 ?
+                      (0xFF000000u | (x8_source[1 + y - 2][3 + x - 20] & 0x00ffffffu)) :
+                      0xa5a5a5a5u));
     }
     /* Between two system surfaces as well. */
     memset(x8_result, 0xa5, sizeof(x8_result));

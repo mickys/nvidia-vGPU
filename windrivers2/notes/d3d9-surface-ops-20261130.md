@@ -136,6 +136,16 @@ still refuses two formats (so `TexBlt` and the volume copies are unchanged).
 Offline (`test_umd_d3d9_context`): both directions, every pixel, at equal sizes
 with each flag and stretched with both filters.
 
+Card #319 (one piece, tests only) closed the gap #119's review named. At equal
+sizes from X8R8G8B8 into a video A8R8G8B8 surface, the test had checked only the
+rectangle and one distant pixel, and did not refill the surface between the three
+flag settings; it now refills it for each and compares all 585 pixels of the 65x9
+surface. It also copies X8R8G8B8 to A8R8G8B8 between two system surfaces at equal
+sizes with each setting, all 585 pixels (before, only A8 to X8 ran there). A
+driver that returns success without writing for an equal-size X8 to A8 copy with
+a filter flag, and one that leaves out the alpha between system surfaces, both
+pass the old test and fail the new one.
+
 ### Native run (card #151)
 
 **`d3d9.dll` sends these calls to the driver**, although the format table in
