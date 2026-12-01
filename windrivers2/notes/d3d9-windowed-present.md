@@ -432,4 +432,48 @@ the drawing relies on `LockCb`: the offline mock shows only the order, and the g
 mattered. No replay runs the miniport accepting the new view; the host test covers the shared function.
 
 **Not tested:** an `A8R8G8B8` flip chain, a full-screen one, presentation intervals and present statistics, other
-applications, and the miniport's side of these presents (whether Windows calls its `Present` was not recorded).
+applications, and the miniport's side of these presents (whether Windows calls its `Present` was not recorded). (The `A8R8G8B8` chain ran later: next section.)
+
+## An A8R8G8B8 flip chain on a guest (card #297, one piece, 2026-12-01)
+
+`test_d3d9_window_ops` has a new step, `flipex-argb`: the `flipex` step with an `A8R8G8B8` back buffer format (a
+windowed chain of two back buffers, 320x240, cleared with alpha 255). It **passes** in an
+`OSVGPU_INTERNAL_D3D9_HAL=1` build: `PASS flipex-argb failures=0`, and both colour checks, a `BitBlt` of the screen
+over the window with `CAPTUREBLT`, have 0 of 76,800 pixels wrong. No driver source changed for it.
+
+- Signed trial 2026.11.30.6141 from `main` at `dbc89d67` plus this test change (tree `f9602cee`),
+  `OSVGPU_INTERNAL_D3D9_HAL=1`, `OSVGPU_DDI_TRACE=1`; the build script recorded the source in the package log. Test
+  program SHA-256 `36935390d942becd62a3616462412255f8e6ee8c594d90d0a88a3bb86b92b934`; the copy in the guest, hashed
+  in the guest, is the same.
+- `c01`, round r0009, base `b0004`. **Three starts** (host time, UTC+2):
+
+| Time | Step |
+| --- | --- |
+| 16:26:37 | child reset (reset 74) |
+| 16:26:38 | start 1, release driver 6000: **the domain shut itself off after 5 s** |
+| 16:26:43 | start 2, release driver 6000: agent up at 16:27:03; 6141 installed at 16:27:48 |
+| 16:27:53 | clean stop, shut off at 16:28:03 |
+| 16:28:03 | start 3, the one traced test boot on 6141: agent up at 16:28:21 |
+| 16:30:32 | clean stop, shut off at 16:30:44 |
+| 16:30:58 | child reset (reset 75) |
+
+- On the test boot, each step once, as the signed-in user: `ex`, `flipex` (both controls, `X8R8G8B8`), then
+  `flipex-argb`. All three pass.
+- The `flipex-argb` process's trace shows its buffers created with Direct3D 9 format 21 (`A8R8G8B8`; the `flipex`
+  process: 22) and 6 `Present1` calls with no destination, each of which waited with status 0, as in `flipex`.
+- **DWM asked for no new view format.** The boot's one `dwm.exe` trace opens two sets of three 320x240 buffers of
+  origin 2; going by the order of the steps (the lines do not name the owning process), they are the `flipex` chain's
+  and then the `flipex-argb` chain's. The format-88 (`BGRX8`) view is asked for in three views (six `SrvAsk` lines), all
+  between the two sets. Every other `SrvAsk` line, including all those after the second set, asks for format 87
+  (`BGRA8`) on a format-87 surface; every `SrvAsk` line says accepted. The trace does not record which buffer a view
+  is on, so which view DWM used for the `A8R8G8B8` buffers is not shown.
+- Code 0, no minidump, bugcheck event, application error or display event. A live host Xid watch ran and saw
+  nothing; `journalctl -k` from 16:26:37 to 16:30:52 has 27 lines and no `NVRM: Xid` (the same search over 2026-11-30
+  16:25 to 16:26 finds that day's line). No memory pressure.
+- Console pictures: no task bar at boot, after `ex` and after `flipex`; **the picture after `flipex-argb`
+  (16:30:19) shows the task bar**, and none of the four shows a black strip. This differs from the #269 sessions
+  (card #298; not examined).
+
+**Limits:** one run, one windowed chain of two 320x240 back buffers (three 320x240 buffers in the trace), alpha 255 only: what the screen shows for an alpha
+below 255 was not tested. **Still not tested:** a full-screen FLIPEX chain, presentation intervals and present
+statistics, other applications, and whether Windows calls the miniport's `Present` for these presents.

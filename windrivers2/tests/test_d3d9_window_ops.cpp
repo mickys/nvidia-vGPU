@@ -7,7 +7,7 @@
 //
 // Usage: test_d3d9_window_ops <step> [--warp-reference]
 // Steps: draw reset swapchain backbuffers interval stretch stretchmap query
-// event occlusion timestamp ex flipex
+// event occlusion timestamp ex flipex flipex-argb
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
@@ -815,12 +815,13 @@ static void step_occlusion(IDirect3D9 *d3d)
     release_device(device);
 }
 
-static void step_ex(bool flip)
+static void step_ex(bool flip, D3DFORMAT format = D3DFMT_X8R8G8B8)
 {
     IDirect3D9Ex *d3d = nullptr;
     if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return;
     HWND window = make_window(40, 40, 320, 240);
     D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    pp.BackBufferFormat = format;
     if (flip) {
         pp.SwapEffect = D3DSWAPEFFECT_FLIPEX;
         pp.BackBufferCount = 2;
@@ -886,6 +887,7 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "occlusion")) step_occlusion(d3d);
     else if (!strcmp(step, "ex")) step_ex(false);
     else if (!strcmp(step, "flipex")) step_ex(true);
+    else if (!strcmp(step, "flipex-argb")) step_ex(true, D3DFMT_A8R8G8B8);
     else return 2;
     if (!reference)
         printf("osvgpu-wddm-umd.dll loaded=%u\n",
