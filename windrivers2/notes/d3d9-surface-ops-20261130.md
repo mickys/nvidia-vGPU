@@ -616,3 +616,26 @@ another failure passes through, and the level is not locked after either; withou
 runtime is not asked not to wait; a texture-chain copy asks no lock not to wait. **The runtime and its busy answer are
 the mock's**: what `d3d9.dll` passes down for `D3DLOCK_DONOTWAIT`, and what a real busy allocation returns, were not
 seen.
+
+## The rest of the `DoNotWait` lock rule, tested (card #348, one piece, 2026-12-01)
+
+Test and note only: the driver is unchanged. Offline, HAL build, the mock runtime of the section above.
+
+#332's review found four parts of the lock rule that no test would catch a break in. `tests/test_umd_d3d9_context.c`
+now covers them:
+
+- **A copy's source lock waits.** With the mock busy, a copy between two levels of one video chain (one lock, of the
+  source) and a copy from a video level to system memory succeed without asking the runtime not to wait.
+- **A converted-format texture's write back waits.** With the mock busy, a `DoNotWait` lock of each dynamic texture of a
+  narrow format that the replay's widened-format test makes is answered from the shadow with no runtime lock. Its
+  unlock takes one runtime lock without `DonotWait`, and video memory then holds the widened texels. So such an unlock
+  can still wait for the GPU, as the section above says. DXT textures go through the same write back; this case was not
+  added for them.
+- **A read-only `DoNotWait` lock asks not to wait**, idle and busy (a level of a dynamic chain).
+- **So does a `DoNotWait` lock of a plain offscreen video surface** (no texture, not dynamic), idle and busy.
+
+Each part was broken once in the driver: the earlier test passed with every one of the four breaks, and the new test
+fails with each. For the source lock it fails at the one-allocation copy, the first of its two copy cases, so the break
+never reached the second.
+
+**Not shown:** anything of a real runtime or GPU, as above.

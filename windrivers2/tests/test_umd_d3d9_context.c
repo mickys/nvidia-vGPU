@@ -782,6 +782,16 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
         CHECK(funcs->pfnLock(device, &level_lock) == busy[i]);
         CHECK(funcs->pfnUnlock(device, &level_unlock) == E_INVALIDARG);
     }
+    /* A read-only lock asks the same way (card #348): idle it is handed out,
+     * busy the caller hears of it and the level stays unlocked. */
+    level_lock.Flags = (D3DDDI_LOCKFLAGS){.ReadOnly = 1, .DoNotWait = 1};
+    video_busy_status = S_OK;
+    no_wait = video_nowait_locks;
+    CHECK(funcs->pfnLock(device, &level_lock) == S_OK && video_nowait_locks == no_wait + 1);
+    CHECK(funcs->pfnUnlock(device, &level_unlock) == S_OK);
+    video_busy_status = D3DERR_WASSTILLDRAWING;
+    CHECK(funcs->pfnLock(device, &level_lock) == D3DERR_WASSTILLDRAWING);
+    CHECK(funcs->pfnUnlock(device, &level_unlock) == E_INVALIDARG);
     /* Still busy: without DoNotWait the lock waits, and so does one that also
      * says Discard, which the runtime would not refuse. */
     video_busy_status = D3DERR_WASSTILLDRAWING;
@@ -850,7 +860,13 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     D3DDDIARG_BLT blt = {.hSrcResource = video.hResource, .hDstResource = video.hResource,
         .SrcSubResourceIndex = 1, .SrcRect = {0, 0, 4, 2}, .DstRect = {20, 6, 24, 8}};
     locks = video_locks;
-    CHECK(funcs->pfnBlt(device, &blt) == S_OK && video_locks == locks + 1);
+    /* That lock is the copy's source lock, and it waits too (card #348): the
+     * runtime, busy, would refuse one that did not. */
+    video_busy_status = D3DERR_WASSTILLDRAWING;
+    no_wait = video_nowait_locks;
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK && video_locks == locks + 1 &&
+          video_nowait_locks == no_wait);
+    video_busy_status = S_OK;
     for (UINT y = 0; y < 2; ++y)
         for (UINT x = 0; x < 4; ++x)
             CHECK(video_texel(0, 20 + x, 6 + y) == video_texel(1, x, y));
@@ -863,7 +879,14 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     CHECK(create_resource(funcs, device, &readback) == S_OK);
     blt = (D3DDDIARG_BLT){.hSrcResource = video.hResource, .hDstResource = readback.hResource,
         .SrcSubResourceIndex = 2, .SrcRect = {0, 0, 16, 2}, .DstRect = {0, 0, 16, 2}};
-    CHECK(funcs->pfnBlt(device, &blt) == S_OK);
+    /* Here the one lock is of the source alone: the destination is in system
+     * memory. It waits (card #348). */
+    video_busy_status = D3DERR_WASSTILLDRAWING;
+    no_wait = video_nowait_locks;
+    locks = video_locks;
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK && video_locks == locks + 1 &&
+          video_nowait_locks == no_wait);
+    video_busy_status = S_OK;
     for (UINT y = 0; y < 2; ++y)
         for (UINT x = 0; x < 16; ++x)
             CHECK(back[y][x] == video_texel(2, x, y));
@@ -1234,6 +1257,26 @@ static int check_dynamic_widened(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     lock.SubResourceIndex = 0;
     CHECK(funcs->pfnLock(device, &lock) == S_OK &&
           lock.Pitch == ((65u * bytes + 3u) & ~3u));
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+
+    /* A DoNotWait lock is answered from the shadow, with the runtime busy and
+     * no runtime lock. The unlock's lock, which writes the texels to video
+     * memory, is the driver's own and waits (card #348). */
+    video_busy_status = D3DERR_WASSTILLDRAWING;
+    const unsigned no_wait = video_nowait_locks;
+    locks = video_locks;
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.DoNotWait = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.pSurfData && video_locks == locks);
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65u * bytes; ++x)
+            ((BYTE *)lock.pSurfData)[y * pitch + x] = narrow_byte(x, y, 41);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK && video_locks == locks + 1 &&
+          video_nowait_locks == no_wait);
+    video_busy_status = S_OK;
+    for (UINT y = 0; y < 9; ++y)
+        for (UINT x = 0; x < 65; ++x)
+            CHECK(stored_texel(0, 512, x, y) ==
+                  widened_reference(format, (BYTE *)lock.pSurfData + y * pitch + x * bytes));
     CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
     return 0;
 }
@@ -2107,6 +2150,24 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
     discard.Flags = (D3DDDI_LOCKFLAGS){.NoOverwrite = 1};
     CHECK(funcs->pfnLock(args->hDevice, &discard) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    /* A DoNotWait lock of a plain offscreen surface, neither a texture nor
+     * dynamic, asks the runtime not to wait as well (card #348). */
+    video.hResource = &runtime_target;
+    video.Flags = (D3DDDI_RESOURCEFLAGS){0};
+    CHECK(create_resource(funcs, args->hDevice, &video) == S_OK);
+    D3DDDIARG_LOCK hurried = {.hResource = video.hResource, .Flags = {.DoNotWait = 1}};
+    const D3DDDIARG_UNLOCK hurried_done = {.hResource = video.hResource};
+    const unsigned asked = video_nowait_locks;
+    CHECK(funcs->pfnLock(args->hDevice, &hurried) == S_OK &&
+          video_nowait_locks == asked + 1 && hurried.pSurfData == target_backing);
+    CHECK(funcs->pfnUnlock(args->hDevice, &hurried_done) == S_OK);
+    video_busy_status = D3DERR_WASSTILLDRAWING;
+    CHECK(funcs->pfnLock(args->hDevice, &hurried) == D3DERR_WASSTILLDRAWING);
+    CHECK(funcs->pfnUnlock(args->hDevice, &hurried_done) == E_INVALIDARG);
+    video_busy_status = S_OK;
+    CHECK(funcs->pfnDestroyResource(args->hDevice, video.hResource) == S_OK);
+    puts("D3D9 DoNotWait: a copy's source locks and the converted-format write back wait; "
+         "read-only and plain offscreen surface locks ask not to wait passed");
     CHECK(check_mip_chain(args->hDevice, funcs) == 0);
     CHECK(check_widened_textures(args->hDevice, funcs) == 0);
     CHECK(check_block_textures(args->hDevice, funcs) == 0);
