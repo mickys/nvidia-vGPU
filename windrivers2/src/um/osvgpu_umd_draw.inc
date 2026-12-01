@@ -372,6 +372,19 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
     return S_OK;
 }
 
+/* The draw packet cannot describe a bound cube. An empty cube slot has nothing
+ * to describe: it leaves the SRV mask like any empty slot, and its samples read
+ * the null header (card #293). */
+static BOOL osvgpu_draw_bound_cube(const osvgpu_umd_device *device,
+    const osvgpu_umd_shader *ps)
+{
+    for (UINT slot = 0; slot < 128; ++slot)
+        if ((ps->cube_mask[slot / 32] & (1u << (slot % 32))) &&
+            device->shader_resources[1][slot])
+            return TRUE;
+    return FALSE;
+}
+
 static BOOL osvgpu_blend_packet(const osvgpu_umd_device *device, UINT target,
     struct osvgpu_draw_blend *out)
 {
@@ -563,8 +576,8 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         return OSVGPU_DRAW_REJECTION();
     if(!vs->program_resource.allocated || (ps && !ps->program_resource.allocated))
         return OSVGPU_DRAW_REJECTION_BECAUSE("a bound shader has no uploaded program");
-    if (ps && (ps->cube_mask[0] | ps->cube_mask[1] | ps->cube_mask[2] | ps->cube_mask[3])) {
-        return OSVGPU_DRAW_REJECTION_BECAUSE("the pixel shader samples a cube texture");
+    if (ps && osvgpu_draw_bound_cube(device, ps)) {
+        return OSVGPU_DRAW_REJECTION_BECAUSE("the pixel shader samples a bound cube texture");
     }
     target=depth_only?device->depth_view->resource:device->render_targets[0]->resource;
     if(!target || !target->allocated || target->device!=device ||

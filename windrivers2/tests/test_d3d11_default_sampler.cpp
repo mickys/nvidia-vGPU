@@ -569,8 +569,9 @@ static int empty_slots(IDXGIAdapter *adapter, bool warp)
     for (const char *entry : volume_reads)
         judge(empty_picture(adapter, warp, 3, entry, 0, nullptr), empty_shapes[3], entry, 0);
     for (UINT mode = 1; mode <= 2; ++mode)
-        judge(empty_picture(adapter, warp, 0, "read", mode, nullptr), empty_shapes[0], "read",
-            mode);
+        for (UINT shape : {0u, 2u}) // Texture2D, and TextureCube (card #293)
+            judge(empty_picture(adapter, warp, shape, "read", mode, nullptr),
+                empty_shapes[shape], "read", mode);
     // 4x4 with one level while the view is bound, zero after it is removed.
     std::vector<UINT> bound;
     const auto after = empty_picture(adapter, warp, 0, "size", 0, &bound);

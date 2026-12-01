@@ -3446,6 +3446,61 @@ static void test_tutorial07_draw(void)
     assert(device.last_error == S_OK && cube_empty_submits == 1 && color->gpu_copy_written &&
         !device.render_pending);
 
+    /* A pixel shader that samples a cube at t0 (card #293): with the slot
+     * empty the same draw goes out. */
+    ps.cube_mask[0] = 1;
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    cube_empty_t0 = TRUE;
+    cube_empty_submits = 0;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    cube_empty_t0 = FALSE;
+    assert(device.last_error == S_OK && cube_empty_submits == 1 && color->gpu_copy_written &&
+        !device.render_pending);
+
+    /* With a view in the cube slot the draw is dropped before RenderCb. */
+    osvgpu_set_resources(h, 0, 1, &srv_handle);
+    assert(device.last_error == S_OK && device.shader_resources[1][0] == &srv);
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    assert(FAILED(device.last_error) && !color->gpu_copy_written && !device.render_pending);
+    assert(packet.draw.size == 0);
+    device.last_error = S_OK;
+
+    /* Only cube slots count: a cube at t127, empty, beside the 2D texture at
+     * t0 leaves the first draw's packet as it was. A view at t127 drops it. */
+    ps.cube_mask[0] = 0;
+    ps.cube_mask[3] = ps.program.srv_mask[3] = 1u << 31;
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    assert(device.last_error == S_OK && color->gpu_copy_written && !device.render_pending &&
+        packet.draw.size == sizeof(packet));
+    device.shader_resources[1][127] = &srv;
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    assert(FAILED(device.last_error) && !color->gpu_copy_written && !device.render_pending);
+    assert(packet.draw.size == 0);
+    device.last_error = S_OK;
+    device.shader_resources[1][127] = NULL;
+    ps.cube_mask[3] = ps.program.srv_mask[3] = 0;
+
+    /* A vertex-stage view at t0 says nothing about the pixel stage's cube. */
+    osvgpu_set_resources(h, 0, 1, &(D3D10DDI_HSHADERRESOURCEVIEW){0});
+    ps.cube_mask[0] = 1;
+    device.shader_resources[0][0] = &srv;
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    cube_empty_t0 = TRUE;
+    cube_empty_submits = 0;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    cube_empty_t0 = FALSE;
+    assert(device.last_error == S_OK && cube_empty_submits == 1 && color->gpu_copy_written);
+    device.shader_resources[0][0] = NULL;
+    ps.cube_mask[0] = 0;
+
     /* A view of another device still rejects it before it reaches RenderCb. */
     memset(&packet, 0, sizeof(packet));
     color->gpu_copy_written = FALSE;

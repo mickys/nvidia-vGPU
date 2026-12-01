@@ -306,8 +306,9 @@ static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
     } else {
         result = device->compile_native(&request, &shader->program, error, sizeof(error));
     }
-    /* Keep the existing compiler paths first. Cube code can be cached, but
-     * the draw packet cannot describe cube bindings yet. */
+    /* Keep the existing compiler paths first. Cube code is cached; a draw with
+     * it goes out only while its cube slots are empty, since the draw packet
+     * cannot describe cube bindings yet. */
     if (result == OSVGPU_COMPILE_UNSUPPORTED &&
         shader->stage == OSVGPU_SHADER_PIXEL && device->compile_cube) {
         request.flags &= ~OSVGPU_COMPILE_ARRAY_SAMPLE;

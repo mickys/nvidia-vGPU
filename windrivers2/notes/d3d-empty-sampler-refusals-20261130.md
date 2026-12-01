@@ -441,3 +441,42 @@ this change and the probe), one cold boot after the install, as the signed-in us
 
 **Not shown:** other stages, `ps_5_0`, deferred contexts, the Direct3D 10.1 runtime's own device (the probe uses
 Direct3D 11 at feature level 10_1). `lod` on the other shapes is not changed by this. The rest of #271 is card #293.
+
+## A draw that samples an empty `TextureCube` slot is drawn (card #293, one piece, 2026-12-01)
+
+**Before.** A pixel shader that samples a `TextureCube` was created, but the user-mode driver dropped every draw with
+it, even with nothing in the cube's slot.
+
+**Change** (user-mode driver only; in default builds). The draw is dropped only when a view is bound in one of the
+shader's cube slots, because the draw packet still cannot describe a cube. An empty cube slot needs no description:
+it leaves the packet's SRV mask like any empty slot, so its sample reads the null header
+(`src/um/osvgpu_umd_draw.inc`).
+
+**Offline.** `test_umd_draw`'s Tutorial07 draw, with its shader marked as sampling a cube: at t0 it is submitted with
+the slot empty, with the same checks as the empty-t0 draw, and dropped with a view there. With a cube at t127 beside
+the 2D texture at t0 it is submitted while t127 is empty and dropped with a view there. A vertex-stage view at t0 does
+not drop it. The shader's cube mask is fixture data; no shader is compiled there. Five changed copies of the rule each
+fail the replay: any cube slot drops the draw (as before), no check, only the first 32 slots checked, any slot of the
+shader's SRV mask counted, and the vertex stage's views looked at.
+
+**Native.** c04, base b0004, round r0009, signed trial 2026.11.30.6414 (`d960e80a` plus this change, default
+switches), one boot after the install, as the signed-in user: `test_d3d11_default_sampler --empty-slots`, then the
+same with `--warp`, once each, feature level 10_0 except the `lod` case. The probe now also draws the empty
+`TextureCube` with the 16x anisotropic sampler (mode 1) and the point, white-`BORDER` one (mode 2).
+
+- **The three empty `TextureCube` `Sample` cases were drawn on the vGPU, every pixel (0, 0, 0, 0), with WARP's picture
+  hash.** The target is cleared to magenta first, so a dropped draw does not read as zero.
+- WARP drew all 21 cases of the run, all zero. The vGPU drew 18, each with WARP's hash, and not the other three: the
+  `TextureCube` size and both `Texture1D` shaders (`CreatePixelShader` `0x887a0005`). Both runs exit 0; a case that
+  is not drawn does not fail the probe, so the lines were read one by one.
+- At the readings before and after the runs: Code 0, no minidump, `MEMORY.DMP`, bugcheck 1001, application error or
+  display reset; no display or TDR event at the end. A live `journalctl -k -f` watch on the host ran during both
+  parts of the session; `journalctl -k` over 16:21:41 to 16:25:57 (27 kernel lines) has no `NVRM: Xid`, and the same
+  search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure.
+
+**Not shown:** a bound cube on a guest (still dropped; offline only), reads of a cube other than `Sample`, `ps_5_0`,
+deferred contexts, other stages. This relies, like the other empty-slot cases, on the all-zero header reading zero on
+this GPU, now seen for these three cube samples.
+
+**Still, the rest of #293 (card #314):** `TextureCube.GetDimensions`, `Texture1D` (sample and size), draws with a bound cube, and
+#171's two array limits above.
