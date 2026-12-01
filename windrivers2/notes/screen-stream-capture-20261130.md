@@ -143,6 +143,22 @@ Not measured: speed. Not shown: a tiled or live desktop surface as the source (t
 input is a linear buffer the test filled), the miniport's own capture channel and
 escape, which do not exist yet (card #181), or the encoder reading this picture.
 
+### The compiled programs in the miniport sources (card #288, first piece, 2026-12-01, offline only)
+
+The miniport has no shader compiler, so it has to carry the two programs. `src/kmd/osvgpu_wddm_capture_native.inc` holds
+their SM89 code (1520 and 1952 bytes), register count (24 each), workgroup size (4x1x1) and constant buffer 0's slot
+order (bindings 2, 0, 1 for both). It is generated, not written: `test_capture_program_compile <compiler.dll> --write
+<file>`. **No miniport code includes it yet**, so no miniport build changes. The launch itself (the channel, constant
+buffer 0, the descriptor for it) is not written.
+
+Without `--write` the same program compares the file with what the compiler makes of the SPIR-V modules: code byte for
+byte, size, registers, workgroup size and slot order. **The UMD sweep now runs it** with the compiler it builds from
+the tree, so a compiler or `capture_program.c` change that moves the code fails the sweep until the file is made again.
+A file with one code bit changed, with the slot order changed and with a register count changed each fail it. What it
+cannot show is that this code does the right thing: card #186's guest comparison with `nvenc_in_tile_bgra` was of what
+the compiler made then, through the user-mode compile path, on its own build; **the bytes in this file have not run on
+a GPU.** The rest of #288 is card #305.
+
 ## The client side
 
 The reference encoder already accepts an input it did not load: `Enc.extInput`,

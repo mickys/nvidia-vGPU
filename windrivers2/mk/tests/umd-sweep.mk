@@ -39,7 +39,8 @@ $(BUILD)/tessellation_fixtures.exe: tools/tessellation_fixtures.c src/compiler/o
 
 .PHONY: umd-sweep
 umd-sweep: $(UMD_SWEEP_TESTS:%=$(BUILD)/test_umd_%.exe) $(BUILD)/osvgpu-wddm-umd.dll \
-    $(BUILD)/hlsl_to_dxbc.exe $(BUILD)/compiler-abi-probe.exe $(BUILD)/tessellation_fixtures.exe
+    $(BUILD)/hlsl_to_dxbc.exe $(BUILD)/compiler-abi-probe.exe $(BUILD)/tessellation_fixtures.exe \
+    $(BUILD)/test_capture_program_compile.exe
 	$(MAKE) BUILD="$(UMD_SWEEP_DIR)/msaa4x-build" OSVGPU_INTERNAL_RGBA8_4X=1 \
 	  "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll"
 	python3 tests/run_umd_sweep.py --build "$(BUILD)" \

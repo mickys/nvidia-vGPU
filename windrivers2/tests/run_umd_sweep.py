@@ -60,6 +60,7 @@ PLAIN = ("test_umd_draw", "test_umd_d3d12_adapter", "test_umd_d3d12_device",
          "test_umd_format_query", "test_umd_multisample_query", "test_umd_compiler_reload",
          "test_umd_opened_trace")
 OWNERSHIP = ("test_umd_shader_ownership", "test_umd_shader_ownership_geometry")
+CAPTURE_CHECK = "test_capture_program_compile"
 # test_umd_draw modes that load the built DLL.
 DLL_MODES = ("--dxgi-flip-table", "--rgba8-4x-off", "--rgba8-4x-off-10.1", "--rgba8-4x-release",
              "--rgba8-4x-release-10.1", "--rgba8-production", "--rgba8-production-10.0",
@@ -187,6 +188,7 @@ def main():
               for name in (*PLAIN, *OWNERSHIP, "test_umd_tessellation", "test_umd_spirv")}
     needed.update({f"fixture tool {name}": build / name for name in FIXTURE_TOOLS})
     needed["the UMD DLL"] = build / "osvgpu-wddm-umd.dll"
+    needed["the capture program check"] = build / f"{CAPTURE_CHECK}.exe"
     needed["the 4x UMD DLL"] = args.msaa4x_umd.resolve()
     missing = [f"{what}: {path}" for what, path in needed.items() if not path.is_file()]
     if compiler is None:
@@ -216,6 +218,7 @@ def main():
         if name.startswith("test_") and name.endswith(".exe"):
             put(path, stage)
     put(needed["the UMD DLL"], stage)
+    put(needed["the capture program check"], stage)
     put(needed["the 4x UMD DLL"], msaa, "osvgpu-wddm-umd.dll")
     for directory in (stage, msaa, tessellation):
         for name in RUNTIME:
@@ -238,6 +241,8 @@ def main():
     runs += [(name, stage, name, archives) for name in OWNERSHIP]
     runs.append(("test_umd_tessellation", tessellation, "test_umd_tessellation", []))
     runs.append(("test_umd_spirv", stage, "test_umd_spirv", [umd]))
+    # The shader code the miniport carries must be what this compiler makes (card #288).
+    runs.append((CAPTURE_CHECK, stage, CAPTURE_CHECK, [windows_path(stage / COMPILER)]))
     runs.append(("test_umd_draw--shared-format-parity", stage, "test_umd_draw", ["--shared-format-parity"]))
     runs += [(f"test_umd_draw{mode}", stage, "test_umd_draw", [mode, umd]) for mode in DLL_MODES]
     runs += [(f"test_umd_draw{mode}", stage, "test_umd_draw",
