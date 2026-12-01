@@ -34,6 +34,20 @@ bodies = "\n\n".join(function(name) for name in (
     "release_pfn_tables", "reserve_resource_handle", "release_resource_handle",
     "allocate_gpu_backing", "free_gpu_backing"))
 history = (ROOT / "src/kmd/osvgpu_wddm_va_history.inc").read_text()
+# The fixed handles of the two families resources allocate from (#339): each one
+# is asserted at or below the base in wddm.c, and the mapping code names none of
+# them as a bare number.
+fixed = dict(re.findall(r"^#define +(\w+)\s+\(?(0xc1d[39][0-9a-fA-F]{4})",
+                        "".join(header.read_text() for header in
+                                sorted((ROOT / "include/osvgpu").glob("*.h"))), re.M))
+assert fixed and len(set(fixed.values())) == len(fixed)
+unasserted = sorted(name for name in fixed
+                    if f"\nOSVGPU_ASSERT_FIXED_HANDLE({name});\n" not in kmd)
+assert not unasserted, f"no C_ASSERT for {unasserted}"
+for path in (ROOT / "src/kmd/wddm.c", *sorted((ROOT / "src/kmd").glob("osvgpu_wddm_*"))):
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
+    bare = set(re.findall(r"0xc1d[39][0-9a-fA-F]{4}", code)) - {"0xc1d30000", "0xc1d90000"}
+    assert not bare, f"{path.name} names {sorted(bare)} without a define"
 local = {name for name in re.findall(r"\b(OSVGPU_[A-Z0-9_]+)\b", bodies)
          if re.search(rf"^#define {name}\b", kmd, re.M) and name not in handle_types}
 defines = "\n".join(define(name) for name in sorted(local))
@@ -204,6 +218,10 @@ static unsigned held(const osvgpu_wddm_adapter *adapter)
 int main(void)
 {
     static osvgpu_wddm_adapter adapter;
+    /* The host holds every fixed handle throughout, as live channels would. */
+    static const ULONG fixed_handles[] = {FIXED_HANDLES};
+    for (size_t i = 0; i < sizeof(fixed_handles) / sizeof(fixed_handles[0]); ++i)
+        *live_bit(fixed_handles[i]) = 1;
     static osvgpu_wddm_allocation all[OSVGPU_RUNTIME_RESOURCE_HANDLES], one, kept;
     adapter.message_page = message;
 
@@ -289,10 +307,15 @@ int main(void)
         assert(held(&lost) == 1u && one.handle_suffix);
         fail_poisons = 0;
     }
-    puts("resource handles: 200000 allocate/free cycles, exhaustion, refusal and poisoned replies passed");
+    printf("resource handles: 200000 allocate/free cycles, exhaustion, refusal and poisoned replies "
+        "passed with %zu fixed handles held\n", sizeof((ULONG[]){FIXED_HANDLES}) / sizeof(ULONG));
     return 0;
 }
 """
+
+assert fixture.count("FIXED_HANDLES}") == 2
+fixture = fixture.replace("FIXED_HANDLES}",
+                          ", ".join(f"{value}u" for value in fixed.values()) + "}")
 
 with tempfile.TemporaryDirectory() as directory:
     source = Path(directory) / "resource_handles.c"

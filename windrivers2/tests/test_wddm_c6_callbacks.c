@@ -3459,6 +3459,25 @@ static void resource_handle_exhaustion(void)
     CHECK(osvgpu_wddm_reserve_resource_handle(&handles) == (first == 0x100u ? 0x8000u : 0x100u));
 }
 
+/* No resource, of all that can be live at once, has a handle the channel
+ * names (#339). */
+static void channel_handles_outside_resources(const osvgpu_wddm_compute_channel *channel)
+{
+    static osvgpu_wddm_resource_handles handles;
+    const ULONG named[] = {channel->userd_handle, channel->gpfifo_handle,
+        channel->push_handle, channel->gpfifo_virtual_handle, channel->push_virtual_handle};
+    ULONG suffix, issued = 0;
+    memset((void *)&handles, 0, sizeof(handles));
+    while ((suffix = osvgpu_wddm_reserve_resource_handle(&handles)) != 0) {
+        for (unsigned i = 0; i < RTL_NUMBER_OF(named); ++i)
+            CHECK((0xc1d30000u | suffix) != named[i] && (0xc1d90000u | suffix) != named[i]);
+        ++issued;
+    }
+    CHECK(issued == OSVGPU_RUNTIME_RESOURCE_HANDLES);
+    printf("channel gpfifo %08lx push %08lx: no handle among %lu resource suffixes\n",
+        channel->gpfifo_handle, channel->push_handle, issued);
+}
+
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
 /* Card #324: the screen capture channel's setup through the real encoders, then
  * the shared channel's on the same adapter; neither touches the other. The mock
@@ -3571,6 +3590,7 @@ static void compute_submission(void)
         uploaded_code[0] ^= 1; /* Legacy preparation does not inspect code bytes. */
         check_render_failure(&args, STATUS_NOT_SUPPORTED);
         CHECK(compute_mock_calls == 11 && adapter.shared_compute.stage == 9);
+        channel_handles_outside_resources(&adapter.shared_compute);
         packet.storage_offset = 0;
         packet.storage_min_bytes = 4;
         check_render_failure(&args, STATUS_NOT_SUPPORTED);
@@ -3634,6 +3654,7 @@ static void compute_submission(void)
           compute_mock_calls == 11);
     CHECK(osvgpu_wddm_setup_compute_channel(&adapter) == STATUS_SUCCESS &&
           compute_mock_calls == 11);
+    channel_handles_outside_resources(&adapter.shared_compute);
     packet.group_count[2] = OSVGPU_COMPUTE_GROUP_COUNT_LIMIT + 1u;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     packet.group_count[2] = 1;

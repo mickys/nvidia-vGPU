@@ -2569,6 +2569,9 @@
 /* Fixed compute pages use the remaining IDs below the runtime resource range. */
 #define OSVGPU_COMPUTE_USERD_H_MEMORY 0xc1d3001du
 #define OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY 0xc1d30020u
+/* The shared channel's GPFIFO and push pages without SPIR-V compute. */
+#define OSVGPU_COMPUTE_LEGACY_GPFIFO_H_MEMORY 0xc1d30021u
+#define OSVGPU_COMPUTE_LEGACY_PUSH_H_MEMORY 0xc1d30022u
 #define OSVGPU_COMPUTE_GPFIFO_H_MEMORY 0xc1d3001eu
 #define OSVGPU_COMPUTE_PUSH_H_MEMORY 0xc1d3001fu
 #define OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY 0xc1d9001bu

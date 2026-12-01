@@ -350,7 +350,7 @@ smaller reservation at 0, other VA space parameters, and the black console.
 
 ### Limits
 
-- Each run uses one resource handle suffix, out of the 65,503 the allocations
+- Each run uses one resource handle suffix, out of the 65,501 the allocations
   also draw from (before card #182 each reservation used one too). At 64 KiB a
   run that is under 4 GiB mapped.
 - One host call per register, map, unmap and free: a fully mapped, new 64 KiB
@@ -376,7 +376,7 @@ and Windows has not made a virtual context or called
 - The last reference to the process frees the channel first, then what VidMm had
   mapped, then the channel's pages, share, group and space. A channel the host
   will not release keeps its process record, as process compute does.
-- All spaces together hold at most 32,768 of the 65,503 resource handle
+- All spaces together hold at most 32,768 of the 65,501 resource handle
   suffixes, so that mirroring cannot use up what allocations need. A space that
   asks for more fails.
 - `StopDevice` and `RemoveDevice` forget every record without a host call. Since
