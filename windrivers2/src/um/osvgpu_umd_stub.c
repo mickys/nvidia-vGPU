@@ -4402,7 +4402,9 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
         status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
     }
     if (FAILED(status)) goto failed;
-    if (renamable) resource->gpu_referenced = FALSE; /* The lock waited. */
+    /* The lock waited, or none was needed: until the GPU is given the resource
+     * again, the next update need not wait (card #300). */
+    resource->gpu_referenced = FALSE;
     if (lock.pData != NULL)
         for (y = top; y < bottom; ++y)
             memcpy((BYTE *)lock.pData + view.base + (SIZE_T)y * view.pitch +

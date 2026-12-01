@@ -162,6 +162,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     else {
         status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
         if (FAILED(status))return status;
+        resource->gpu_referenced = FALSE; /* The lock waited. */
     }
     if (!lock.pData) status=E_FAIL;
     else if (view.compressed) {

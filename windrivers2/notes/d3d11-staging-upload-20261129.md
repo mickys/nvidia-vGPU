@@ -396,7 +396,7 @@ b0004, trial 2026.11.30.6226: `main` at `073f5eb4`, default switches):
 another format (a block-linear one-level or mip-chain RGBA8 or BGRA8 texture no
 longer is); `ResourceIsStagingBusy` and `GenerateMips` are
 unchanged. A texture the GPU has finished with also still locks outside this path,
-because `gpu_referenced` is never cleared for textures.
+because `gpu_referenced` is never cleared for textures. (Card #300 has since cleared it after an `UpdateSubresource` lock, below.)
 
 ## State
 
@@ -702,3 +702,37 @@ The model was fixed and the session repeated from a fresh child and a new instal
 texture's memory was not seen. No driver without #179 or #250 ran: that these writes would have waited there is
 read from the code and from the control. `GenerateMips` on BGRX8 and copies into a BGRX8 level other than through
 `UpdateSubresource` were not run.
+
+## After an `UpdateSubresource` lock the CPU has the texture again (card #300, one case, 2026-12-01)
+
+**Before.** Only a renamed buffer's `gpu_referenced` was cleared after a lock. A texture that an update had locked
+kept the flag, so each later update of it took another lock, even with nothing given to the GPU in between. As above,
+a lock waits for the context's work, also work that does not use the texture.
+
+**Change** (user-mode driver only; in default builds). Once the lock of an `UpdateSubresource` has succeeded, the flag
+is cleared, in the pitch-linear and the block-linear path. The lock has waited for the work that could use the
+allocation, and pending work was submitted before it. Until the GPU is given the resource again, which sets the flag
+in `osvgpu_make_resource_resident`, the CPU may write through the driver's own pointer where `osvgpu_cpu_owned`
+allows it: so a following update takes no lock, and CPU copies that ask the same question do not either. Shared,
+opened, presentable and primary resources and `OSVGPU_DIRECT_UPLOAD=0` are excluded by that question and keep the
+lock every time. A lock that fails leaves the flag set.
+
+**What this rests on:** every D3D10/11 path that hands an allocation to the GPU calls that function each time, also
+for a resident one. Read in the code for draws (every reference), copies, `Present`, both clear paths, compute, and
+the SPIR-V path's target and vertices. That path's two program buffers are marked only when made; they are the
+driver's own, which no application can update. D3D9 and D3D12 do not take this update path.
+
+**Offline.** `test_umd_upload_ring`: an R8 texture, a format the ring does not take, locks once, is then updated
+twice without a lock with the bytes in place, locks again after `osvgpu_make_resource_resident`, stays the GPU's
+after a failed lock, and as a shared texture or with direct access off locks every time. A block-linear chain without
+the level copy locks for its first level and not for the next, and a failed lock there keeps the flag. Cases that set
+up a following update by hand now set the flag again, as a draw would. Six changed copies of the driver each fail the
+replay: either path keeping the flag, either clearing it after a failed lock, a resident allocation not marked again
+(caught by an older case), and a shared texture taken for the CPU's.
+
+**Not shown:** nothing ran on a GPU, so no guest has compared a texture written this way, after the GPU sampled it,
+with the lock path or WARP. How many locks or how much time this saves in an application was not measured. Locks
+taken by `Map`, copies and `GenerateMips` still leave the flag set.
+
+**Still, the rest of #300 (card #317):** array textures, one-byte, block-compressed and other formats through the ring, and
+`GenerateMips`. `ResourceIsStagingBusy` already asks with `DonotWait` and never waits; nothing was changed there.

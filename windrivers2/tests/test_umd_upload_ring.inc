@@ -204,17 +204,20 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
         !discard_locks && !staging.gpu_referenced);
     upload_expect(&upload_copies[9], 602, 100, 200, 64, 16, 0xa00000u);
 
-    /* Everything else locks as before. */
+    /* Everything else locks as before. After each lock a draw is stood in for
+     * by setting gpu_referenced again (card #300). */
     upload_fill(texels, 513, 4, 0);
     const D3D10_DDI_BOX small = {1, 1, 0, 9, 9, 1};
     device->direct_upload = FALSE;
     update(handle, target, 0, &small, texels, 513 * 4, 0);
     assert(upload_copy_count == 10 && discard_locks == 1);
     device->direct_upload = TRUE;
+    texture.gpu_referenced = TRUE;
     device->gpu_color_copy = FALSE;
     update(handle, target, 0, &small, texels, 513 * 4, 0);
     assert(upload_copy_count == 10 && discard_locks == 2);
     device->gpu_color_copy = TRUE;
+    texture.gpu_referenced = TRUE;
     texture.misc_flags = D3D10_DDI_RESOURCE_MISC_SHARED;
     update(handle, target, 0, &small, texels, 513 * 4, 0);
     assert(upload_copy_count == 10 && discard_locks == 3);
@@ -244,7 +247,9 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     const UINT saved_features3 = device->adapter->adapter_info.features3;
     device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
     update(handle, target, 0, &small, texels, 8 * 4, 0);
-    assert(device->last_error == S_OK && upload_copy_count == 11 && discard_locks == 4);
+    assert(device->last_error == S_OK && upload_copy_count == 11 && discard_locks == 4 &&
+        !texture.gpu_referenced);
+    texture.gpu_referenced = TRUE;
     device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
     upload_fill(texels, 8, 8, 0xc00000u);
     update(handle, target, 0, &small, texels, 8 * 4, 0);
@@ -327,7 +332,9 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
         UINT first_texel;
         memcpy(&first_texel, texture_pages + 640 * 4 + 4, sizeof(first_texel));
         assert(first_texel == 0xf00000u + (i << 12));
-        /* Control: nothing but its origin keeps it off the ring. */
+        /* Control: nothing but its origin keeps it off the ring, once a draw
+         * has named it again. */
+        opened.gpu_referenced = TRUE;
         opened.pitch_origin = OSVGPU_PITCH_CREATE;
         discard_gpu_run(discard_submitted);
         update(handle, opened_handle, 0, &small, texels, 8 * 4, 0);
@@ -508,22 +515,81 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
         upload_expect(&upload_copies[copies + 1], 602, 7, 9, 64, 16, 0x1300000u);
         discard_gpu_run(discard_submitted);
     }
-    /* A miniport without the level copy: every level is locked as before, and
-     * the texels land in the level. */
+    /* A miniport without the level copy: an update of a level takes the lock,
+     * and the texels land in the level. The lock gives the chain back to the
+     * CPU (card #300): the next level is written without one. */
     device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    texture.gpu_referenced = TRUE;
     for (UINT level = 0; level < 3; level += 2) {
         const UINT copies = upload_copy_count, locks = discard_locks;
         upload_fill(texels, 8, 8, 0x1400000u + (level << 12));
         update(handle, target, level, &small, texels, 8 * 4, 0);
         assert(device->last_error == S_OK && !resource11_errors &&
-            upload_copy_count == copies && discard_locks == locks + 1);
+            upload_copy_count == copies && discard_locks == locks + (level == 0) &&
+            !texture.gpu_referenced);
         uint32_t offset;
         assert(!osvgpu_mip_texel_offset(&chain, level, 1, 1, &offset));
         UINT first_texel;
         memcpy(&first_texel, texture_pages + offset, sizeof(first_texel));
         assert(first_texel == 0x1400000u + (level << 12));
     }
+    /* A lock that fails there has not waited either. */
+    texture.gpu_referenced = TRUE;
+    discard_lock_result = E_FAIL;
+    update(handle, target, 1, &small, texels, 8 * 4, 0);
+    assert(device->last_error == E_FAIL && resource11_errors == 1 && texture.gpu_referenced);
+    discard_lock_result = S_OK;
+    resource11_errors = 0;
     device->adapter->adapter_info.features3 = saved_features3;
+
+    /* A format the ring does not take, R8: it is locked while the GPU may still
+     * use it, and no longer (card #300). */
+    discard_gpu_run(discard_submitted);
+    texture.desc = (osvgpu_umd_resource_desc){
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(texture.desc), .width = 640, .height = 320, .pitch = 640,
+        .format = DXGI_FORMAT_R8_UNORM, .allocation_bytes = 640 * 320,
+    };
+    texture.format = DXGI_FORMAT_R8_UNORM;
+    static BYTE narrow[8 * 8];
+    const D3D10_DDI_BOX elsewhere = {20, 30, 0, 28, 38, 1};
+#define NARROW_UPDATE(box, value, locked)                                            \
+    do {                                                                             \
+        const UINT copies = upload_copy_count, locks = discard_locks;                \
+        memset(narrow, (value), sizeof(narrow));                                     \
+        update(handle, target, 0, &(box), narrow, 8, 0);                             \
+        assert(device->last_error == S_OK && !resource11_errors &&                   \
+            upload_copy_count == copies && discard_locks == locks + (locked) &&      \
+            !texture.gpu_referenced);                                                \
+        assert(texture_pages[(box).top * 640 + (box).left] == (value) &&             \
+            texture_pages[((box).bottom - 1) * 640 + (box).right - 1] == (value));   \
+    } while (0)
+    texture.gpu_referenced = TRUE;
+    NARROW_UPDATE(small, 0x11, 1);
+    NARROW_UPDATE(elsewhere, 0x22, 0);
+    NARROW_UPDATE(small, 0x33, 0);
+    /* The GPU is given it again, as by a draw: the next update waits again. */
+    assert(osvgpu_make_resource_resident(&texture) == S_OK && texture.gpu_referenced);
+    NARROW_UPDATE(small, 0x44, 1);
+    /* A lock that fails has not waited: the texture stays the GPU's. */
+    texture.gpu_referenced = TRUE;
+    discard_lock_result = E_FAIL;
+    update(handle, target, 0, &small, narrow, 8, 0);
+    assert(device->last_error == E_FAIL && resource11_errors == 1 && texture.gpu_referenced);
+    discard_lock_result = S_OK;
+    resource11_errors = 0;
+    /* What can be reached from outside the device, and the switch that turns
+     * direct access off, keep the lock every time. */
+    for (UINT kept = 0; kept < 2; ++kept) {
+        texture.misc_flags = kept ? 0 : D3D10_DDI_RESOURCE_MISC_SHARED;
+        device->direct_upload = !kept;
+        texture.gpu_referenced = TRUE;
+        NARROW_UPDATE(small, 0x55, 1);
+        NARROW_UPDATE(elsewhere, 0x66, 1);
+    }
+    texture.misc_flags = 0;
+    device->direct_upload = TRUE;
+#undef NARROW_UPDATE
 
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);
