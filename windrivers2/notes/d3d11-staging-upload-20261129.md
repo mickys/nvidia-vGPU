@@ -773,6 +773,31 @@ alone always locked (this one fails at the copy into the updated texture).
 path that gives the GPU a resource sets it again (above; six of those paths are pinned since #317, the draw and
 compute-storage paths before it; the SPIR-V draw's two are not).
 
-**Still (card #352):** what the card lists beside this case, and on a guest, whether the driver's pointer shows what
-the GPU wrote once the lock has waited. The upload-ring route a 4-byte copy can take has its own ownership check, which
-no test pins.
+**Still (card #367):** what the card lists beside this case, and on a guest, whether the driver's pointer shows what
+the GPU wrote once the lock has waited. (The upload-ring route's own ownership check: next section.)
+
+## The upload ring's own ownership check on a copy, pinned (card #352, one case, 2026-12-01)
+
+**Test only; the driver is unchanged.** Offline: no GPU, guest or Windows runtime. A copy between two four-byte textures
+of one format can be queued through the upload ring: the source's texels are read through the driver's pointer into a
+ring surface, with no lock. That branch of `ResourceCopyRegion` asks `osvgpu_cpu_owned(src)` itself
+(`src/um/osvgpu_umd_copy.inc`). #334's review found that with that check ignoring `gpu_referenced`, the whole sweep
+(D3D9 HAL off) still passed.
+
+`test_umd_upload_ring` now copies a 64x16 pitch-linear RGBA8 texture into a 640x320 pitch-linear one that the GPU
+has, with the linear copy feature on (both are linear, so the copy does not go to the GPU's tiled/linear copy). In turn:
+
+- The GPU has the source and has still to write one byte of it. The copy locks both textures, queues nothing, and the
+  destination gets the GPU's byte. The source stays marked.
+- An `UpdateSubresource` of the source under its lock (the linear copy feature off, so the ring does not take the
+  update) clears the mark.
+- The same copy then takes no lock and queues one ring copy to the same rectangle. The ring surface holds the source's
+  rows, with the GPU's byte and the update's texel.
+
+**Control:** the user-mode DLL built with that one check ignoring the mark passes the earlier test and fails the new one
+at its first step (a ring copy queued and no lock). In `--dxgi-flip-table` the copy runs in the built DLL, so the change
+has to be made there; the same change in the test program's own build of the driver code passes both tests and shows
+nothing.
+
+**Still (card #367):** arrays, one-byte, block-compressed and other formats through the ring, `GenerateMips`, the
+SPIR-V paths, and the guest check.

@@ -672,6 +672,88 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     discard_copy_locks = FALSE;
     discard_slot(cpu_allocation)->live = FALSE;
 
+    /* The upload ring's own branch of a copy asks it too (card #352): a copy
+     * between four-byte textures is queued from the source's pages, without a
+     * lock, only while the source is the CPU's. Both are pitch-linear here, so
+     * the copy cannot go to the GPU's tiled/linear copy, and the GPU has the
+     * destination. */
+    static UINT linear_texels[64 * 16];
+    const UINT features3_before_ring_copy = device->adapter->adapter_info.features3;
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    texture.desc = (osvgpu_umd_resource_desc){
+        .width = 640, .height = 320, .pitch = 640 * 4,
+        .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, .allocation_bytes = 640 * 4 * 320,
+    };
+    texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    assert(!discard_slot(cpu_allocation)->live);
+    *discard_slot(cpu_allocation) = (struct discard_backing){
+        .memory = (BYTE *)linear_texels, .live = TRUE};
+    osvgpu_umd_resource linear_source = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
+        .resident = TRUE, .allocation = cpu_allocation, .usage = D3D10_DDI_USAGE_DEFAULT,
+        .bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE, .format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .pixels = linear_texels,
+        .desc = {.width = 64, .height = 16, .pitch = 256,
+                 .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, .allocation_bytes = 4096},
+    };
+    const D3D10DDI_HRESOURCE linear_side = {&linear_source};
+    upload_fill(linear_texels, 64, 16, 0x2100000u);
+    discard_copy_locks = TRUE;
+    /* The GPU has the source and has still to write one byte of texel (20, 12). */
+    assert(osvgpu_make_resource_resident(&linear_source) == S_OK &&
+        osvgpu_make_resource_resident(&texture) == S_OK &&
+        linear_source.gpu_referenced && texture.gpu_referenced);
+    discard_gpu_write.at = (BYTE *)&linear_texels[12 * 64 + 20];
+    discard_gpu_write.value = 0xee;
+    discard_gpu_write.sequence = ++discard_submitted;
+    const UINT written_texel = ((0x2100000u + 12u * 1000u + 20u) & ~0xffu) | 0xeeu;
+    {
+        const UINT copies = upload_copy_count, locks = discard_locks;
+        copy_region(handle, target, 0, 100, 40, 0, linear_side, 0, NULL);
+        /* Both are locked, nothing is queued, and the GPU's byte arrives. The
+         * copy's own lock leaves the source marked. */
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == copies && discard_locks == locks + 2 &&
+            linear_source.gpu_referenced);
+        UINT arrived;
+        memcpy(&arrived, texture_pages + 52 * 640 * 4 + 120 * 4, sizeof(arrived));
+        assert(arrived == written_texel);
+    }
+    /* An update of the source under its lock (without the linear copy the ring
+     * does not take it) makes it the CPU's again. */
+    device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    upload_fill(texels, 8, 8, 0x2200000u);
+    {
+        const UINT copies = upload_copy_count, locks = discard_locks;
+        update(handle, linear_side, 0, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == copies && discard_locks == locks + 1 &&
+            !linear_source.gpu_referenced);
+    }
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    /* The same copy is now queued from the source's pages, without a lock, and
+     * carries both writes. */
+    assert(osvgpu_make_resource_resident(&texture) == S_OK && texture.gpu_referenced);
+    {
+        const UINT copies = upload_copy_count, locks = discard_locks;
+        copy_region(handle, target, 0, 100, 40, 0, linear_side, 0, NULL);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == copies + 1 && discard_locks == locks &&
+            !linear_source.gpu_referenced);
+        assert(linear_texels[12 * 64 + 20] == written_texel && linear_texels[64 + 1] == 0x2200000u);
+        const struct upload_copy *queued = &upload_copies[copies];
+        assert(queued->destination == 602 && queued->source >= 700 &&
+            queued->packet.destination_x == 100 && queued->packet.destination_y == 40 &&
+            queued->packet.width == 64 && queued->packet.height == 16);
+        const BYTE *pages = discard_slot(queued->source)->memory;
+        for (UINT row = 0; row < 16; ++row)
+            assert(!memcmp(pages + row * OSVGPU_UPLOAD_WIDTH * 4u, linear_texels + row * 64, 256));
+    }
+    discard_gpu_run(discard_submitted);
+    device->adapter->adapter_info.features3 = features3_before_ring_copy;
+    discard_copy_locks = FALSE;
+    discard_slot(cpu_allocation)->live = FALSE;
+
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);
     (use_10_1 ? create.p10_1DeviceFuncs->pfnDestroyDevice :
