@@ -230,3 +230,42 @@ level 4); thirteen bad requests are refused (level 0, 5, 31 and 0xffffffff, one 
 chain, a primary, a standard allocation, a rectangle past the level's width, the short size field, the other
 operation and an allocation that ends before the level starts). Without the switch the longer packet is refused. Nine changed copies of the miniport each fail the replay
 with the switch. The rest of #296 is card #312.
+
+## The Direct3D 9 driver takes a mip filter on a chain (card #312, first piece, 2026-12-01)
+
+**Offline only: no GPU, guest or Windows runtime has run this.** Behind `OSVGPU_INTERNAL_D3D9_HAL=1`.
+
+**Change** (user-mode driver). A draw with `D3DSAMP_MIPFILTER` point or linear on an `A8R8G8B8` or `X8R8G8B8` chain
+was refused. It is now submitted when the miniport reports both `OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY` and
+`OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE`. The driver gives the chain a block-linear BGRA8 copy with as many levels
+(`prepare_tiled_target`, in the resource's `tiled` allocation, which a chain does not otherwise use: a chain cannot
+be a render target). Before each such draw it fills the copy, one submitted copy per level: level 0 with the level
+copy, whose source is the whole linear surface at the allocation's start, and each smaller level with
+`osvgpu_wddm_level_source_copy` (#296). The draw reads the copy, through a sampler with `mip_filter` 1 or 2,
+`min_lod` 0, `max_lod` 4095, no bias and the plain view of all its levels.
+
+**Why it copies every time:** whatever has written the linear chain by then (a lock, `UpdateTexture` and the other
+copies) is what the draw's copy is made from, without the driver having to mark each of those paths. The cost is a
+copy of the whole chain before every mip-filtered draw; it has not been measured.
+
+**Still refused** with a mip filter: `D3DSAMP_MAXMIPLEVEL` other than 0, `D3DSAMP_MIPMAPLODBIAS` other than 0, other
+mip filters, and chains of widened or block-compressed formats. With either feature missing, every mip filter on a
+chain is refused as before. A texture of one level draws as before.
+
+**The level-0 source, which #296 left unchecked:** `test-wddm-c6-callbacks`, in both builds, gives the miniport's
+`Render` a level copy into level 0 of a block-linear chain whose source is a linear 1280x800 allocation that also
+holds levels 1 to 4. It is accepted, with the words of a copy from level 0's size and pitch at the allocation's
+start.
+
+**Offline.** `test_umd_d3d9_context`, HAL build, mock callbacks, on a 65x9 chain of four levels: the four copy
+packets and their two allocations, before the draw; the same four again before a second draw, into the same
+allocation; the draw's list, with and without a depth buffer, naming the copy and not the chain; the sampler; the
+copy's description under the shared layout rule, and the draw's texture table under `osvgpu_textures_validate`, which
+the miniport also runs (with made-up addresses for the other allocations); a failing second copy (its status is the
+draw's, and neither a third copy nor a draw follows); the refusals above, and each missing feature alone; the copy
+released with its chain.
+
+**Not shown:** any pixel. Whether the hardware picks the level Direct3D 9 would, and whether a draw reads what the
+copies before it have just written, need a guest. `MAXMIPLEVEL` and the LOD bias with a mip filter, `SetLOD`, and
+dynamic, widened and block-compressed chains above level 0 are not done (a dynamic `A8R8G8B8` chain does take a mip
+filter; no test covers it).

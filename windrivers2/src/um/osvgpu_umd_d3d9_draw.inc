@@ -391,9 +391,11 @@ static HRESULT prepare_tiled_target(osvgpu_d3d9_device *device,
                                     osvgpu_d3d9_resource *target)
 {
     if (target->tiled.allocation) return S_OK;
+    /* A render target has one level; a chain's copy has all of them. */
+    const UINT levels = target->levels ? target->levels : 1;
     struct osvgpu_mip_layout layout;
     if (osvgpu_color_mip_layout_make(target->wddm_format, target->width, target->height,
-                                     1, &layout))
+                                     levels, &layout))
         return D3DERR_NOTAVAILABLE;
     const UINT bytes = (layout.bytes + OSVGPU_PAGE_BYTES - 1u) & ~(OSVGPU_PAGE_BYTES - 1u);
     target->tiled.pages = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT,
@@ -404,12 +406,41 @@ static HRESULT prepare_tiled_target(osvgpu_d3d9_device *device,
         .size = sizeof(desc), .width = layout.levels[0].width,
         .height = layout.levels[0].height, .pitch = layout.levels[0].row_bytes,
         .format = target->wddm_format,
-        .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+        .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (levels << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
         .allocation_bytes = bytes,
         .user_address = (UINT64)(ULONG_PTR)target->tiled.pages,
     };
     target->tiled_pitch = desc.pitch;
     return publish_allocation(device, &target->tiled, desc);
+}
+
+/* A mip filter reads across levels, which needs them in one block-linear
+ * texture; the chain itself is linear. This fills the chain's block-linear copy
+ * from it, one copy per level: level 0 with the level copy, whose source is the
+ * linear surface at the allocation's start, and each smaller level with the
+ * copy that names a source level (card #296). It is done again before every
+ * mip-filtered draw, so no write of the chain can leave the copy stale. */
+static HRESULT fill_mip_copy(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *texture)
+{
+    HRESULT status = prepare_tiled_target(device, texture);
+    for (UINT level = 0; SUCCEEDED(status) && level < texture->levels; ++level) {
+        const osvgpu_d3d9_resource *at = level_of(texture, level);
+        const UINT bytes = level ? (UINT)sizeof(osvgpu_wddm_level_source_copy) :
+            (UINT)sizeof(osvgpu_wddm_level_copy);
+        const osvgpu_wddm_level_source_copy command = {
+            .level = {
+                .copy = {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, bytes,
+                         OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL, 0, 0, 0, 0,
+                         at->width, at->height},
+                .destination_level = level,
+            },
+            .source_level = level, /* not part of level 0's shorter packet */
+        };
+        const D3DKMT_HANDLE copied[2] = {texture->allocation, texture->tiled.allocation};
+        texture->submitted = texture->tiled.submitted = TRUE; /* Even if the call fails. */
+        status = submit_packet(device, &command, bytes, copied, 2u, 2);
+    }
+    return status;
 }
 
 /* The same packaged compiler the Direct3D 10/11 paths load, from the
@@ -599,21 +630,45 @@ typedef struct osvgpu_d3d9_stage {
     UINT level; /* The one level sampled; 0 is the whole texture's first. */
 } osvgpu_d3d9_stage;
 
-/* D3DSAMP_MAXMIPLEVEL with no mip filter samples that level alone. The packet
- * names the level and the miniport works out its place from the allocation's
- * dimensions, so this also checks that the chain lies where that says. */
-static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
-    const osvgpu_d3d9_resource *texture, DWORD level)
+/* Whether smaller level `level` of the chain lies where the miniport works it
+ * out to be from the allocation's dimensions. */
+static BOOL level_at_its_place(const osvgpu_d3d9_resource *texture, DWORD level)
 {
     uint64_t offset;
     uint32_t width, height, pitch;
-    if (!device->level_views || level >= texture->levels)
-        return FALSE;
     const osvgpu_d3d9_resource *at = &texture->mips[level - 1u];
     return !osvgpu_linear_level_make(texture->width, texture->height, level, &offset,
                &width, &height, &pitch) &&
         offset == at->offset && width == at->width && height == at->height &&
         pitch == at->pitch;
+}
+
+/* D3DSAMP_MAXMIPLEVEL with no mip filter samples that level alone. The packet
+ * names the level, so the chain has to lie where the miniport looks. */
+static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
+    const osvgpu_d3d9_resource *texture, DWORD level)
+{
+    return device->level_views && level < texture->levels &&
+        level_at_its_place(texture, level);
+}
+
+/* A mip filter on a chain is taken for a point or linear one on a 32-bit chain
+ * whose levels lie where the miniport's level copy looks, without
+ * D3DSAMP_MAXMIPLEVEL or a LOD bias, neither of which is put in the sampler. */
+static BOOL chain_can_be_mip_filtered(const osvgpu_d3d9_device *device,
+    const osvgpu_d3d9_resource *texture)
+{
+    const DWORD *state = device->stage;
+    const DWORD filter = state[D3DDDITSS_MIPFILTER];
+    if (!device->mip_copies ||
+        (filter != D3DTEXF_POINT && filter != D3DTEXF_LINEAR) ||
+        state[D3DDDITSS_MAXMIPLEVEL] || state[D3DDDITSS_MIPMAPLODBIAS] ||
+        (texture->format != D3DDDIFMT_A8R8G8B8 && texture->format != D3DDDIFMT_X8R8G8B8))
+        return FALSE;
+    for (UINT level = 1; level < texture->levels; ++level)
+        if (!level_at_its_place(texture, level))
+            return FALSE;
+    return TRUE;
 }
 
 static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
@@ -690,12 +745,15 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         return D3DERR_NOTAVAILABLE;
     const DWORD minify = state[D3DDDITSS_MINFILTER], magnify = state[D3DDDITSS_MAGFILTER];
     const DWORD u = state[D3DDDITSS_ADDRESSU], v = state[D3DDDITSS_ADDRESSV];
-    /* One level is sampled, so a chain may not be filtered between levels.
-     * Without a mip filter D3DSAMP_MAXMIPLEVEL names that level; a level the
-     * chain does not have is refused. A texture of one level has no smaller one
-     * to ask for. */
-    const DWORD largest = texture->levels > 1 ? state[D3DDDITSS_MAXMIPLEVEL] : 0;
-    if ((texture->levels > 1 && state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE) ||
+    /* Without a mip filter one level is sampled: D3DSAMP_MAXMIPLEVEL names it,
+     * and a level the chain does not have is refused. With one, the draw reads
+     * the chain's block-linear copy. A texture of one level has no smaller one
+     * to ask for or to filter to. */
+    const BOOL filtered = texture->levels > 1 &&
+        state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE;
+    const DWORD largest = texture->levels > 1 && !filtered ?
+        state[D3DDDITSS_MAXMIPLEVEL] : 0;
+    if ((filtered && !chain_can_be_mip_filtered(device, texture)) ||
         (largest && !level_can_be_named(device, texture, largest)) ||
         (minify != D3DTEXF_POINT && minify != D3DTEXF_LINEAR) ||
         (magnify != D3DTEXF_POINT && magnify != D3DTEXF_LINEAR) ||
@@ -712,6 +770,8 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
     stage->sampler = (struct osvgpu_texture_sampler){
         .min_linear = minify == D3DTEXF_LINEAR, .mag_linear = magnify == D3DTEXF_LINEAR,
         .address_u = u, .address_v = v, .address_w = D3DTADDRESS_CLAMP,
+        /* The packet's none, point and linear: 0, 1 and 2. */
+        .mip_filter = !filtered ? 0u : state[D3DDDITSS_MIPFILTER] == D3DTEXF_LINEAR ? 2u : 1u,
         .max_lod = 4095,
     };
     return S_OK;
@@ -1276,6 +1336,13 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         status = prepare_tiled_target(device, target);
         if (FAILED(status)) return status;
     }
+    /* The allocation the draw samples. */
+    D3DKMT_HANDLE sampled = textured ? stage.texture->allocation : 0;
+    if (textured && stage.sampler.mip_filter) {
+        status = fill_mip_copy(device, stage.texture);
+        if (FAILED(status)) return status;
+        sampled = stage.texture->tiled.allocation;
+    }
 
     /* Locking waits for the draw that read the buffer last. */
     D3DDDICB_LOCK lock = {.hAllocation = device->vertices.allocation};
@@ -1423,7 +1490,7 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (!depth) {
         const D3DKMT_HANDLE allocations[5] = {
             target->allocation, vs->buffer.allocation, ps->buffer.allocation,
-            device->vertices.allocation, textured ? stage.texture->allocation : 0,
+            device->vertices.allocation, sampled,
         };
         /* Even if the call fails. */
         target->submitted = TRUE;
@@ -1460,7 +1527,7 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         device->vertices.allocation, depth->allocation,
     };
     UINT listed = 5;
-    if (textured) allocations[listed++] = stage.texture->allocation;
+    if (textured) allocations[listed++] = sampled;
     const UINT linear = listed;
     allocations[listed++] = target->allocation;
     depth->submitted = TRUE;

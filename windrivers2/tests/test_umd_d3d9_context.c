@@ -3479,7 +3479,17 @@ static int check_resources(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
  * the vertex buffer, the report ring) and loads the shader compiler beside the
  * driver. The "GPU" writes each counted draw's report as it is submitted. */
 enum { OWN_ALLOCATIONS = 32, OWN_FIRST = 100 };
-static struct { void *pages; UINT bytes; BOOL live; } own[OWN_ALLOCATIONS];
+static struct { void *pages; UINT bytes; BOOL live; osvgpu_umd_resource_desc desc; }
+    own[OWN_ALLOCATIONS];
+/* The level copies submitted, each with its two allocations and the number of
+ * draws submitted before it. */
+enum { LEVEL_COPIES = 32 };
+static struct {
+    UINT bytes, allocations, draws_before;
+    D3DDDI_ALLOCATIONLIST from, to;
+    osvgpu_wddm_level_source_copy packet; /* level 0's is the shorter form */
+} level_copy[LEVEL_COPIES];
+static unsigned level_copy_count, failing_level_copy; /* 1-based, 0 never */
 static unsigned own_count, ring_frees;
 static D3DKMT_HANDLE ring_handle;
 static BYTE draw_commands[65536] __attribute__((aligned(8)));
@@ -3513,6 +3523,7 @@ static HRESULT APIENTRY draw_allocate(HANDLE device, D3DDDICB_ALLOCATE *args)
         return E_UNEXPECTED;
     own[own_count].pages = (void *)(UINT_PTR)info->pSystemMem;
     own[own_count].bytes = desc->allocation_bytes;
+    own[own_count].desc = *desc;
     own[own_count].live = TRUE;
     info->hAllocation = OWN_FIRST + own_count++;
     return S_OK;
@@ -3632,6 +3643,22 @@ static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
     if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR) {
         ++copies;
         return S_OK;
+    }
+    if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL) {
+        if (level_copy_count == LEVEL_COPIES || args->NumAllocations != 2 ||
+            args->CommandLength > sizeof(level_copy[0].packet)) {
+            unexpected_callback = TRUE;
+            return E_UNEXPECTED;
+        }
+        memset(&level_copy[level_copy_count], 0, sizeof(level_copy[0]));
+        level_copy[level_copy_count].bytes = args->CommandLength;
+        level_copy[level_copy_count].allocations = args->NumAllocations;
+        level_copy[level_copy_count].draws_before = plain_draws + counted_draws;
+        level_copy[level_copy_count].from = draw_list[0];
+        level_copy[level_copy_count].to = draw_list[1];
+        memcpy(&level_copy[level_copy_count].packet, draw_commands, args->CommandLength);
+        ++level_copy_count;
+        return level_copy_count == failing_level_copy ? E_OUTOFMEMORY : S_OK;
     }
     if (header[3] == OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
         header[3] == OSVGPU_WDDM_COMMAND_CLEAR_DEPTH)
@@ -4824,7 +4851,8 @@ static int check_level_views(PFND3DDDI_OPENADAPTER open,
               header[1] == (UINT)(record.gpu_va + offsets[level]) &&
               (header[4] & 0xffffu) == (65u >> level) - 1u);
     }
-    /* Levels the chain was not made with, and any mip filter, stay refused. */
+    /* Levels the chain was not made with stay refused, and so does any mip filter
+     * with a miniport that lacks the copies check_mip_filter's has. */
     static const UINT beyond[] = {4, 6, 13, 0xffffffffu};
     for (UINT i = 0; i < sizeof(beyond) / sizeof(beyond[0]); ++i) {
         largest.Value = beyond[i];
@@ -4860,7 +4888,311 @@ static int check_level_views(PFND3DDDI_OPENADAPTER open,
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
     CHECK(!unexpected_callback);
     puts("D3D9 MAXMIPLEVEL level views: levels 1 to 3 of a chain drawn as views, "
-         "others and mip filters refused");
+         "others and, without the mip copies, mip filters refused");
+    return 0;
+}
+
+/* The four copies that fill the block-linear copy of check_mip_filter's 65x9
+ * chain of four levels, from entry `first` of the log on, all before the draw
+ * that follows them. `into` is the copy's handle. */
+static int check_mip_copies(unsigned first, D3DKMT_HANDLE into, unsigned draws_before)
+{
+    static const UINT widths[4] = {65, 32, 16, 8}, heights[4] = {9, 4, 2, 1};
+    CHECK(level_copy_count == first + 4u);
+    for (UINT level = 0; level < 4; ++level) {
+        const osvgpu_wddm_level_source_copy *sent = &level_copy[first + level].packet;
+        const UINT bytes = level ? (UINT)sizeof(osvgpu_wddm_level_source_copy) :
+            (UINT)sizeof(osvgpu_wddm_level_copy);
+        CHECK(level_copy[first + level].bytes == bytes &&
+              level_copy[first + level].draws_before == draws_before);
+        CHECK(sent->level.copy.magic == OSVGPU_WDDM_COMMAND_MAGIC &&
+              sent->level.copy.version == OSVGPU_WDDM_COMMAND_VERSION &&
+              sent->level.copy.size == bytes &&
+              sent->level.copy.operation == OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL);
+        CHECK(!sent->level.copy.source_x && !sent->level.copy.source_y &&
+              !sent->level.copy.destination_x && !sent->level.copy.destination_y &&
+              sent->level.copy.width == widths[level] &&
+              sent->level.copy.height == heights[level] &&
+              sent->level.destination_level == level);
+        CHECK(!level || sent->source_level == level);
+        /* Handle 4 is the chain. */
+        CHECK(level_copy[first + level].from.hAllocation == 4 &&
+              !level_copy[first + level].from.WriteOperation &&
+              level_copy[first + level].to.hAllocation == into &&
+              level_copy[first + level].to.WriteOperation);
+    }
+    return 0;
+}
+
+/* A mip filter on a chain: the draw reads a block-linear copy, filled level by
+ * level before each such draw. */
+static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
+    const D3DDDIARG_CREATEDEVICE *base, const D3DDDI_DEVICECALLBACKS *base_callbacks,
+    D3DDDI_DEVICEFUNCS *funcs)
+{
+    D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_info};
+    D3DDDI_DEVICECALLBACKS callbacks = *base_callbacks;
+    callbacks.pfnCreateContextCb = draw_context;
+    callbacks.pfnRenderCb = draw_render;
+    callbacks.pfnAllocateCb = draw_allocate;
+    callbacks.pfnDeallocateCb = draw_deallocate;
+    callbacks.pfnDeallocate2Cb = draw_deallocate2;
+    callbacks.pfnMakeResidentCb = draw_resident;
+    callbacks.pfnLockCb = draw_lock;
+    callbacks.pfnUnlockCb = draw_unlock;
+    callbacks.pfnSignalSynchronizationObject2Cb = draw_signal;
+
+    const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
+    const D3DDDI_SURFACEINFO chain_surfaces[4] = {
+        {.Width = 65, .Height = 9}, {.Width = 32, .Height = 4},
+        {.Width = 16, .Height = 2}, {.Width = 8, .Height = 1}};
+    const D3DDDIARG_VIEWPORTINFO viewport = {.Width = 65, .Height = 9};
+    const D3DDDIVERTEXELEMENT elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+        {0, 20, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+    };
+    static const BYTE vertices[3 * 28];
+    const D3DDDIARG_SETSTREAMSOURCEUM source = {.Stride = 28};
+    const D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST,
+                                           .PrimitiveCount = 1};
+    const struct osvgpu_wddm_textured_draw *sent = (const void *)draw_commands;
+    D3DDDIARG_TEXTURESTAGESTATE filter = {0, D3DDDITSS_MIPFILTER, D3DTEXF_POINT};
+
+    /* Both copies are needed: a miniport with one of them is asked for neither,
+     * and the draw is refused. The third has both. */
+    static const UINT features[3] = {OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY,
+        OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE,
+        OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY | OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE};
+    for (UINT having = 0; having < 3; ++having) {
+        D3DDDI_ADAPTERFUNCS adapter_funcs = {0};
+        D3DDDIARG_OPENADAPTER adapter = {
+            .hAdapter = &runtime_device, .Interface = 9,
+            .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
+        };
+        extra_features3 = features[having] | OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW;
+        CHECK(open(&adapter) == S_OK);
+        extra_features3 = 0;
+        D3DDDIARG_CREATEDEVICE args = *base;
+        args.hDevice = &runtime_device;
+        args.pCallbacks = &callbacks;
+        own_count = 0;
+        ring_handle = 0;
+        alpha_mode = FALSE;
+        draw_status = ring_signal_status = allocate_status = deallocate_status = S_OK;
+        omit_allocation = FALSE;
+        level_copy_count = failing_level_copy = 0;
+        CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK);
+        const HANDLE device = args.hDevice;
+
+        D3DDDIARG_CREATERESOURCE target = {
+            .hResource = &runtime_target, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+            .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+            .Flags = {.RenderTarget = 1, .NotLockable = 1, .DiscardRenderTarget = 1},
+        };
+        CHECK(create_resource(funcs, device, &target) == S_OK);
+        CHECK(funcs->pfnSetViewport(device, &viewport) == S_OK);
+        D3DDDIARG_CREATEVERTEXSHADERDECL declaration = {.NumVertexElements = 3};
+        CHECK(funcs->pfnCreateVertexShaderDecl(device, &declaration, elements) == S_OK);
+        CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+        CHECK(funcs->pfnSetStreamSourceUm(device, &source, vertices) == S_OK);
+        D3DDDIARG_CREATERESOURCE chain = {
+            .hResource = &runtime_texture, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+            .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = chain_surfaces,
+            .SurfCount = 4, .MipLevels = 4, .Flags = {.Texture = 1, .NotLockable = 1},
+        };
+        CHECK(create_resource(funcs, device, &chain) == S_OK);
+        CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
+
+        /* Without a mip filter the draw reads the chain itself. */
+        filter.Value = D3DTEXF_NONE;
+        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(sent->draw.operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+              !sent->textures.samplers[1][0].mip_filter && !level_copy_count &&
+              draw_list[sent->textures.allocations[1][0]].hAllocation == 4);
+        const unsigned owned = own_count;
+
+        filter.Value = D3DTEXF_POINT;
+        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+        if (having < 2) {
+            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+            CHECK(!level_copy_count && own_count == owned);
+            CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
+            CHECK(funcs->pfnDestroyDevice(device) == S_OK);
+            CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
+            continue;
+        }
+
+        unsigned drawn = plain_draws;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(plain_draws == drawn + 1u && own_count == owned + 1u);
+        const UINT copy = own_count - 1u;
+        const D3DKMT_HANDLE into = OWN_FIRST + copy;
+        CHECK(check_mip_copies(0, into, drawn + counted_draws) == 0);
+        /* The draw reads the copy: a point mip filter, the whole chain. */
+        const UINT at = sent->textures.allocations[1][0];
+        CHECK(sent->draw.operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+              sent->textures.srv_mask[1][0] == 1 && at == 4 &&
+              draw_list[at].hAllocation == into && !draw_list[at].WriteOperation);
+        CHECK(sent->textures.samplers[1][0].mip_filter == 1 &&
+              !sent->textures.samplers[1][0].min_lod &&
+              sent->textures.samplers[1][0].max_lod == 4095 &&
+              !sent->textures.samplers[1][0].lod_bias &&
+              !sent->textures.views[1][0].format && !sent->textures.views[1][0].first &&
+              !sent->textures.views[1][0].count);
+        /* The copy's description, and what the miniport's shared checks make of
+         * it and of the draw: a block-linear chain, levels 0 to 3. The other
+         * allocations get addresses of the test's, apart from the copy's. */
+        const osvgpu_umd_resource_desc *made = &own[copy].desc;
+        struct osvgpu_mip_layout layout;
+        CHECK(made->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+              made->width == 65 && made->height == 9 &&
+              made->flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                              (4u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) &&
+              made->allocation_bytes % 4096u == 0 &&
+              !osvgpu_mip_layout_from_resource(made->format, made->width, made->height,
+                  made->pitch, made->allocation_bytes, made->flags, &layout) &&
+              layout.count == 4);
+        struct osvgpu_draw_allocation records[5] = {0};
+        for (UINT i = 0; i < 4; ++i)
+            records[i] = (struct osvgpu_draw_allocation){
+                .gpu_va = 0x20000000ull + i * 0x100000ull, .bytes = 4096};
+        records[at] = (struct osvgpu_draw_allocation){
+            0x10000000ull, made->allocation_bytes, made->flags, made->width,
+            made->height, made->pitch, made->format};
+        uint32_t header[8];
+        CHECK(!osvgpu_resource_view_header(&records[at], &sent->textures.views[1][0],
+                  header) &&
+              ((header[2] >> 21) & 7u) == 3u && (header[3] >> 28) == 3u &&
+              header[7] == 3u << 4);
+        CHECK(!osvgpu_textures_validate(&sent->textures, records, 5, sent->draw.target));
+
+        /* A second draw copies again, into the same allocation, so whatever the
+         * chain holds by then is what is sampled. */
+        filter.Value = D3DTEXF_LINEAR;
+        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+        drawn = plain_draws;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(plain_draws == drawn + 1u && own_count == owned + 1u &&
+              sent->textures.samplers[1][0].mip_filter == 2 &&
+              draw_list[sent->textures.allocations[1][0]].hAllocation == into);
+        CHECK(check_mip_copies(4, into, drawn + counted_draws) == 0);
+
+        /* A copy that fails is the draw's result: nothing is copied after it
+         * and nothing is drawn. */
+        level_copy_count = 0;
+        failing_level_copy = 2;
+        drawn = plain_draws;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_OUTOFMEMORY);
+        CHECK(level_copy_count == 2 && plain_draws == drawn);
+        level_copy_count = failing_level_copy = 0;
+
+        /* Beside a depth buffer the draw's list is longer; the copy is in it,
+         * not the chain. */
+        D3DDDI_SURFACEINFO zsurface = surface;
+        D3DDDIARG_CREATERESOURCE zbuffer = {
+            .hResource = &runtime_depth, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+            .Format = D3DDDIFMT_D24S8, .pSurfList = &zsurface, .SurfCount = 1,
+            .Flags = {.ZBuffer = 1},
+        };
+        CHECK(create_resource(funcs, device, &zbuffer) == S_OK);
+        D3DDDIARG_SETDEPTHSTENCIL depth = {.hZBuffer = zbuffer.hResource};
+        CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+        const D3DDDIARG_RENDERSTATE z_on = {D3DDDIRS_ZENABLE, D3DZB_TRUE},
+            z_less = {D3DDDIRS_ZFUNC, D3DCMP_LESSEQUAL};
+        CHECK(funcs->pfnSetRenderState(device, &z_on) == S_OK &&
+              funcs->pfnSetRenderState(device, &z_less) == S_OK);
+        drawn = plain_draws;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(plain_draws == drawn + 1u && sent->draw.depth_control &&
+              sent->textures.allocations[1][0] == 5 && draw_list[5].hAllocation == into &&
+              !draw_list[5].WriteOperation);
+        for (UINT i = 0; i < 7; ++i)
+            CHECK(draw_list[i].hAllocation != 4);
+        CHECK(check_mip_copies(0, into, drawn + counted_draws) == 0);
+        depth.hZBuffer = NULL;
+        D3DDDIARG_RENDERSTATE z_off = {D3DDDIRS_ZENABLE, D3DZB_FALSE};
+        CHECK(funcs->pfnSetRenderState(device, &z_off) == S_OK);
+
+        /* Refused, with nothing copied: MAXMIPLEVEL or a LOD bias with a mip
+         * filter, and another filter. */
+        level_copy_count = 0;
+        static const D3DDDIARG_TEXTURESTAGESTATE refused[] = {
+            {0, D3DDDITSS_MAXMIPLEVEL, 1}, {0, D3DDDITSS_MIPMAPLODBIAS, 0x3f000000u},
+            {0, D3DDDITSS_MIPFILTER, D3DTEXF_ANISOTROPIC},
+        };
+        for (UINT i = 0; i < 3; ++i) {
+            D3DDDIARG_TEXTURESTAGESTATE other = refused[i];
+            CHECK(funcs->pfnSetTextureStageState(device, &other) == S_OK);
+            drawn = plain_draws;
+            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+            CHECK(!level_copy_count && plain_draws == drawn);
+            other.Value = other.State == D3DDDITSS_MIPFILTER ? D3DTEXF_LINEAR : 0;
+            CHECK(funcs->pfnSetTextureStageState(device, &other) == S_OK);
+            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+            CHECK(level_copy_count == 4);
+            level_copy_count = 0;
+        }
+
+        /* The copy goes with its chain. */
+        CHECK(own[copy].live);
+        CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
+        CHECK(!own[copy].live);
+
+        /* An X8R8G8B8 chain is the same bytes, and is taken too. */
+        chain.hResource = &runtime_texture;
+        chain.Format = D3DDDIFMT_X8R8G8B8;
+        CHECK(create_resource(funcs, device, &chain) == S_OK);
+        CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
+        drawn = plain_draws;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(plain_draws == drawn + 1u && level_copy_count == 4 &&
+              sent->textures.samplers[1][0].mip_filter == 2);
+        CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
+
+        /* A chain of a widened or a block-compressed format is refused with a
+         * mip filter, and drawn from its own level 0 without one. */
+        static const D3DDDIFORMAT others[2] = {D3DDDIFMT_R5G6B5, D3DDDIFMT_DXT1};
+        for (UINT i = 0; i < 2; ++i) {
+            chain.hResource = &runtime_texture;
+            chain.Format = others[i];
+            CHECK(create_resource(funcs, device, &chain) == S_OK);
+            CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
+            filter.Value = D3DTEXF_LINEAR;
+            CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+            level_copy_count = 0;
+            drawn = plain_draws;
+            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+            CHECK(!level_copy_count && plain_draws == drawn);
+            filter.Value = D3DTEXF_NONE;
+            CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+            CHECK(plain_draws == drawn + 1u && !level_copy_count &&
+                  draw_list[sent->textures.allocations[1][0]].hAllocation == 4);
+            CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
+        }
+
+        /* A texture of one level has nothing to filter to: no copy. */
+        chain.hResource = &runtime_texture;
+        chain.Format = D3DDDIFMT_A8R8G8B8;
+        chain.pSurfList = &surface;
+        chain.SurfCount = chain.MipLevels = 1;
+        CHECK(create_resource(funcs, device, &chain) == S_OK);
+        CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
+        filter.Value = D3DTEXF_LINEAR;
+        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(!level_copy_count && !sent->textures.samplers[1][0].mip_filter &&
+              draw_list[sent->textures.allocations[1][0]].hAllocation == 4);
+        CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
+        CHECK(funcs->pfnDestroyResource(device, zbuffer.hResource) == S_OK);
+        CHECK(funcs->pfnDestroyDevice(device) == S_OK);
+        CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
+    }
+    CHECK(!unexpected_callback);
+    puts("D3D9 mip filter on a chain: point and linear drawn from a block-linear copy "
+         "filled before each draw; refusals passed");
     return 0;
 }
 #endif
@@ -5042,6 +5374,7 @@ int main(void)
     CHECK(check_hal_device(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_occlusion(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_level_views(open, &args, &callbacks, &funcs) == 0);
+    CHECK(check_mip_filter(open, &args, &callbacks, &funcs) == 0);
     CHECK(queue_creates && queue_destroys);
 #endif
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);

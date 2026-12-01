@@ -2902,6 +2902,37 @@ static void color_copy_primaries(void)
         surfaces[1] = chain_target;
         pages[0].ByteCount = source_bytes;
         list[1].hDeviceSpecificAllocation = &surfaces[1];
+        /* Level 0 of such a chain goes through the level copy there was (card
+         * #312): it takes the allocation that holds all the levels as its
+         * linear source, at the start, with level 0's size and pitch. */
+        {
+            osvgpu_wddm_level_copy whole = accepted;
+            whole.copy.source_x = whole.copy.source_y = 0;
+            whole.copy.destination_x = whole.copy.destination_y = 0;
+            whole.copy.width = 1280;
+            whole.copy.height = 800;
+            whole.destination_level = 0;
+            memset(p, 0, sizeof(*p));
+            memset(p->dma, 0xa5, sizeof(p->dma));
+            args.pCommand = &whole;
+            args.CommandLength = sizeof(whole);
+            args.pDmaBuffer = p->dma;
+            args.pDmaBufferPrivateData = &p->private;
+            CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+            const osvgpu_twod_surface source = {chain_source.gpu_virtual_address, 5120,
+                1280, 800, 0, 0, source_bytes};
+            const osvgpu_twod_surface destination = {
+                apart + chain.levels[0].offset, chain.levels[0].row_bytes,
+                chain.levels[0].width, chain.levels[0].height, 0, 1,
+                chain.levels[0].bytes};
+            size_t words = 0;
+            CHECK(osvgpu_encode_twod_rect(&source, &destination, 0, 0, 0, 0, 1280, 800, 0,
+                p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+            CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+                !memcmp(p->dma, p->expected, p->private.dma_bytes) &&
+                p->dma[words] == 0xa5a5a5a5);
+            printf("Level copy offline: level 0 taken from a linear chain allocation\n");
+        }
         args.pCommand = &from;
         args.CommandLength = sizeof(from);
 #if OSVGPU_INTERNAL_D3D9_HAL
