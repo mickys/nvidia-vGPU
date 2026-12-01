@@ -102,3 +102,44 @@ to 17:37:40 has 28 kernel lines and no `NVRM: Xid` (the control window above has
 17:29:51 release driver, the domain shut itself off (seen 17:29:56); 17:29:56 release driver, trial installed, clean
 stop, off by 17:31:30; 17:31:40 trial 6332, the one test boot, clean stop, off by 17:37:21. Child reset 57 at 17:29:51,
 58 at 17:37:33. No memory pressure. c03 was left shut off and reset to `b0004`.
+
+## The D3D9 test before the task bar first shows (card #344, 2026-12-01)
+
+**Still no black strip.** c03 (r0009 on `b0004`), signed trial 2026.11.30.6335 from a clean `148c5a3a` with
+`OSVGPU_INTERNAL_D3D9_HAL=1 OSVGPU_DDI_TRACE=1`, installed in a base-driver boot (the run script made the trace folder), then
+**one cold boot**. `test_d3d9_window_ops ex` was started 7 s after the run script saw the desktop's processes and had
+ended by 26 s; it passed (the program's hash in the guest equals the built one's).
+
+| picture, after the desktop's processes were seen | what it shows |
+| --- | --- |
+| 6 s, before the test | the sign-in screen's "Welcome", not yet a desktop |
+| 26, 47 and 89 s | the desktop, wallpaper to the bottom edge, **no task bar and no black strip** |
+| 149 and 209 s | the task bar drawn, no black strip |
+
+The 26, 47 and 89 s pictures are pixel for pixel identical to one another, to #322's 16 s picture and to #269's 20 s
+picture. They cannot show that the console kept updating in that time, and no window probe was taken then.
+
+So the test had ended before any picture showed the bar, and no picture up to 209 s has the strip.
+
+**This is still not shown to be #269's timing.** #269 started its test after a picture at 20 s that already showed the
+desktop (without the bar). Here the "Welcome" screen was up 1 s before the test started, and no picture was taken
+while it ran: **it may have run partly or wholly behind that screen.**
+
+**The build without the trace was not booted.** A trial with the HAL alone (2026.11.30.6336), built before the run, was
+selected for the next boot at the end of the trace boot; the lane had decided to boot it only if the strip showed. It
+did not show, and 6336 never ran. A boot of it could still have shown the strip, so **whether the strip needs the
+trace is still not known, and that part of card #344 is not met.**
+
+**My judgement, for whoever decides:** two trace-build runs showed no strip, from `fbcfa67d` with the test at 97 s
+(#322) and from `148c5a3a` at 7 s (this one). The D3D9 user-mode driver changed between those sources, neither run
+matched #269's timing, and neither booted a build without the trace. #269 saw the strip on c01 with older source. I
+would close this unless the strip shows up again; whether
+some later change removed it was not examined.
+
+Health: at the end of the trial boot, no driver problem, minidump, bugcheck event, application error or display or TDR
+event (the install boot was not read). A live `journalctl -k -f` guard ran in each boot; the host window 18:11:51 to
+18:19:30 has 49 kernel lines and no `NVRM: Xid` (the same search over 2026-11-30 16:25 to 16:26 finds that day's one).
+Three starts (host time): 18:11:53 release driver, the domain shut itself off (seen 18:11:58); 18:11:58 release
+driver, 6335 installed, clean stop, off by 18:13:17; 18:13:27 trial 6335, the one test boot, clean stop, off by
+18:18:37. Child reset 63 at 18:11:53, 64 at 18:19:01. No memory pressure. c03 was left shut off and reset
+to `b0004`.
