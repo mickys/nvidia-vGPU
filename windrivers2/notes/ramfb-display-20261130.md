@@ -758,3 +758,34 @@ call touched it. The host took two `virsh screenshot` pictures while the window 
   did; `journalctl -k` over the window (35 kernel lines) has no `NVRM: Xid`, and the same search over 2026-11-30 16:25
   to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the base and shut off.
 - **Not covered:** the stretched modes, a mode other than 1280x800, and the rest of #267. No driver change.
+
+## What a differing idle check differs in is now logged (card #290, one piece, 2026-12-01)
+
+**Before.** The miniport counted the idle checks that differed from the primary, and nothing else about them.
+
+**Change** (miniport only, in default builds). For each differing check it now logs the check's number, the copy's
+number, the time from the end of the cached copy the check follows to the check's start, and what the check changed in
+the framebuffer's picture, in framebuffer pixels (after any stretching): how many pixels, the box around them, and the
+first of them in row order, as `ramfb` showed it and as read from the primary. The unused top byte does not count. The
+last 16 are in the binary value `PostDisplayCheckDiffTrace`, written whenever the other `PostDisplay*` counters are:
+four 32-bit words (version 1, entry bytes 40, capacity 16, mismatches so far), then 16 entries of ten words: check,
+copy, microseconds since the cached copy, pixels, left, top, right, bottom (both in the box), shown, read. Mismatch
+number `n`, from 1, is in entry `(n - 1) % 16`. Any idle look that finds a change, a check or not, now also passes a
+second time over each differing row to count it (built with `-O2`); that cost was not measured.
+
+**Offline.** `tests/test_wddm_stop.c` checks the entries for a whole-picture difference, with its 70 ms; for three
+lone pixels that move each side of the box; that a changed look after no cached copy adds none; that 18 mismatches
+leave numbers 3 to 18; that the trace is the log; and that a restart empties it. `tests/test_wddm_stretch.c` checks the
+per-row count and columns. Ten changed copies of the sources each fail the stop replay: the left, right or bottom side
+kept from the first row, the two values swapped, the values taken from the last differing row, the end of the cached
+copy not kept, a log that does not wrap, a log kept over a restart, the trace not written, and the top byte counted.
+
+**On a guest: the log was read, and it was empty.** `c04`, base `b0004`, round r0009, trial 2026.11.30.6413
+(`883cd20d` plus this change, default switches), one boot after the install. The value was read 25 s into the desktop,
+and 25 s after each of #237's two runs of 600 frames (DXGI exclusive full screen, then a covering borderless window;
+every frame presented, exit 0). Checks since the driver's start: 9, 13 and 14. **None differed**, so every reading was
+version 1, 40, 16, 0 mismatches. This shows that the value is written and can be read on a guest. **No entry has been
+written on a guest, and what differs is still unknown.** In #237, three of five checks differed between a reading
+before such an exclusive run and a point early in it; nothing like that happened here, and the run was not repeated.
+In a boot where a check differs, the value will say where. No problem code, minidump, bugcheck event, application error or display reset in the searches after the runs;
+host `journalctl -k` over both parts of the session (61 kernel lines): no `NVRM: Xid`.

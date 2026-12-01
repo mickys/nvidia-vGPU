@@ -22,6 +22,30 @@ typedef struct osvgpu_wddm_post_frame {
     PVOID source;      /* NULL: only the primary has the picture */
 } osvgpu_wddm_post_frame;
 
+/* What one copy changed in the framebuffer's picture, in framebuffer pixels:
+ * how many differ, the box around them (right and bottom are in it), and the
+ * first of them in row order, as the framebuffer showed it and as the copy
+ * wrote it. */
+typedef struct osvgpu_wddm_post_diff {
+    ULONG pixels, left, top, right, bottom, shown, wrote;
+} osvgpu_wddm_post_diff;
+
+#define OSVGPU_WDDM_POST_MISMATCHES 16u
+
+/* The last idle checks that differed (PostDisplayCheckDiffTrace, card #290).
+ * Mismatch number n, from 1, is in entry (n - 1) % 16. `check` is its number
+ * among the checks, `frame` its number among the copies, and since_cached_us
+ * the time from the end of the cached copy it follows to its own start. */
+typedef struct osvgpu_wddm_post_mismatch_log {
+    ULONG version, entry_bytes, capacity, mismatches;
+    struct {
+        ULONG check, frame, since_cached_us;
+        osvgpu_wddm_post_diff diff;
+    } entry[OSVGPU_WDDM_POST_MISMATCHES];
+} osvgpu_wddm_post_mismatch_log;
+C_ASSERT(sizeof(osvgpu_wddm_post_mismatch_log) ==
+         16u + OSVGPU_WDDM_POST_MISMATCHES * 40u);
+
 typedef struct osvgpu_wddm_post_display {
     /* The framebuffer being shown; Width is 0 when we own no POST display. */
     DXGK_DISPLAY_INFORMATION info;
@@ -57,6 +81,8 @@ typedef struct osvgpu_wddm_post_display {
      * of the primary that follows such a copy with nothing new on the screen;
      * a mismatch is one that changed the picture. */
     ULONG cached_frames, checks, check_mismatches;
+    LONGLONG cached_end; /* performance counter, after the last cached copy */
+    osvgpu_wddm_post_mismatch_log mismatch_log;
     ULONGLONG cached_total_us;
     volatile LONG bugcheck_owner; /* SystemDisplayEnable took the buffer */
     BOOLEAN drawn;                /* it holds a desktop picture of ours */
@@ -130,6 +156,11 @@ static VOID osvgpu_wddm_post_reset_frames(osvgpu_wddm_post_display *post)
     post->copied_cached = FALSE;
     post->cached_frames = post->checks = post->check_mismatches = 0;
     post->cached_total_us = 0;
+    post->cached_end = 0;
+    RtlZeroMemory(&post->mismatch_log, sizeof(post->mismatch_log));
+    post->mismatch_log.version = 1;
+    post->mismatch_log.entry_bytes = sizeof(post->mismatch_log.entry[0]);
+    post->mismatch_log.capacity = OSVGPU_WDDM_POST_MISMATCHES;
 }
 
 static VOID osvgpu_wddm_post_black(const osvgpu_wddm_post_display *post)
@@ -149,6 +180,9 @@ void osvgpu_wddm_stretch_row(unsigned int *line, const unsigned int *top,
     unsigned int step_x, unsigned int weight_y);
 int osvgpu_wddm_rows_differ(const unsigned int *first,
     const unsigned int *second, unsigned int count);
+unsigned int osvgpu_wddm_row_difference(const unsigned int *first,
+    const unsigned int *second, unsigned int count, unsigned int *left,
+    unsigned int *right);
 
 /* One source row into cached memory. A primary's pages are not cached for the
  * processor: natively, a copy that loaded them one pixel at a time took over
@@ -182,18 +216,44 @@ static VOID osvgpu_wddm_post_read_row(BOOLEAN streaming, ULONG *row,
         : : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
 }
 
-/* One finished row into the framebuffer. With `compare`, says whether it
+/* Adds one differing row to what a copy changed. Rows come in order. */
+static VOID osvgpu_wddm_post_diff_row(osvgpu_wddm_post_diff *diff, ULONG row,
+    const ULONG *shown, const ULONG *wrote, ULONG width)
+{
+    unsigned int left = 0, right = 0;
+    const ULONG pixels = osvgpu_wddm_row_difference(
+        (const unsigned int *)shown, (const unsigned int *)wrote, width,
+        &left, &right);
+    if (!diff->pixels) {
+        diff->left = left;
+        diff->right = right;
+        diff->top = row;
+        diff->shown = shown[left] & 0x00ffffffu;
+        diff->wrote = wrote[left] & 0x00ffffffu;
+    }
+    if (left < diff->left)
+        diff->left = left;
+    if (right > diff->right)
+        diff->right = right;
+    diff->bottom = row;
+    diff->pixels += pixels;
+}
+
+/* One finished row into the framebuffer. With `diff`, says whether it
  * differs from what the framebuffer showed (the unused top byte does not
- * count). Only for a buffer of ours, which is cached: reading the firmware's
- * write-combined mapping back would be slow. */
+ * count), and adds what differs to it. Only for a buffer of ours, which is
+ * cached: reading the firmware's write-combined mapping back would be slow. */
 static __forceinline BOOLEAN osvgpu_wddm_post_put_row(
     const osvgpu_wddm_post_display *post, ULONG row, const ULONG *pixels,
-    BOOLEAN compare)
+    osvgpu_wddm_post_diff *diff)
 {
     PUCHAR target = post->view + (SIZE_T)row * post->info.Pitch;
-    const BOOLEAN differs = compare &&
+    const BOOLEAN differs = diff != NULL &&
         osvgpu_wddm_rows_differ((const unsigned int *)target,
             (const unsigned int *)pixels, post->info.Width);
+    if (differs)
+        osvgpu_wddm_post_diff_row(diff, row, (const ULONG *)target, pixels,
+                                  post->info.Width);
     RtlCopyMemory(target, pixels, (SIZE_T)post->info.Width * 4u);
     return differs;
 }
@@ -203,10 +263,11 @@ static __forceinline BOOLEAN osvgpu_wddm_post_put_row(
  * sizes are a plain row copy; other sizes are filtered bilinearly. The caller
  * has checked that the source covers height rows of width pixels, both at most
  * OSVGPU_WDDM_POST_MAX_DIMENSION, and that a row fits in pitch bytes.
- * With `compare`, returns whether the framebuffer's picture changed. */
+ * With `diff`, which the caller has zeroed, returns whether the framebuffer's
+ * picture changed and fills diff with what did. */
 static BOOLEAN osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
     const UCHAR *source, ULONG width, ULONG height, ULONG pitch,
-    BOOLEAN compare)
+    osvgpu_wddm_post_diff *diff)
 {
     BOOLEAN altered = FALSE;
     const ULONG out_width = post->info.Width, out_height = post->info.Height;
@@ -221,7 +282,7 @@ static BOOLEAN osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
         for (row = 0; row < height; ++row) {
             osvgpu_wddm_post_read_row(post->streaming, rows[0],
                 source + (SIZE_T)row * pitch, (SIZE_T)width * 4u, pitch);
-            altered |= osvgpu_wddm_post_put_row(post, row, rows[0], compare);
+            altered |= osvgpu_wddm_post_put_row(post, row, rows[0], diff);
         }
         KeMemoryBarrier();
         return altered;
@@ -247,7 +308,7 @@ static BOOLEAN osvgpu_wddm_post_blit(const osvgpu_wddm_post_display *post,
             (const unsigned int *)rows[wanted[0] & 1u],
             (const unsigned int *)rows[wanted[1] & 1u],
             out_width, width, step_x, weight_y);
-        altered |= osvgpu_wddm_post_put_row(post, row, post->line, compare);
+        altered |= osvgpu_wddm_post_put_row(post, row, post->line, diff);
     }
     KeMemoryBarrier();
     return altered;

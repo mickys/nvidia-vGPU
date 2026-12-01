@@ -241,8 +241,16 @@ static ULONG va_tags_save_reason;
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
 
 static osvgpu_wddm_stop_preempt_receipt stop_preempt_record;
+static osvgpu_wddm_post_mismatch_log post_diff_record;
+static unsigned post_diff_records;
 static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
 {
+    if (!wcscmp(name, L"PostDisplayCheckDiffTrace")) {
+        CHECK(!lock_depth && bytes == sizeof(post_diff_record));
+        RtlCopyMemory(&post_diff_record, data, bytes);
+        ++post_diff_records;
+        return;
+    }
     CHECK(!wcscmp(name, L"StopDevicePreemptReceiptTrace"));
     CHECK(!lock_depth && bytes == sizeof(stop_preempt_record));
     RtlCopyMemory(&stop_preempt_record, data, bytes);
@@ -2421,6 +2429,21 @@ static void check_post_resize(void)
     puts("POST framebuffer: view withdrawn before unmap and free; a refused hand-back describes the buffer on show passed");
 }
 
+/* What the log of differing idle checks holds for mismatch `number`. */
+static void check_post_mismatch(ULONG number, ULONG check, ULONG pixels,
+    ULONG left, ULONG top, ULONG right, ULONG bottom, ULONG shown, ULONG wrote)
+{
+    const osvgpu_wddm_post_mismatch_log *log = &adapter.post.mismatch_log;
+    const ULONG at = (number - 1u) % OSVGPU_WDDM_POST_MISMATCHES;
+    CHECK(log->entry[at].check == check);
+    CHECK(log->entry[at].diff.pixels == pixels &&
+          log->entry[at].diff.left == left && log->entry[at].diff.top == top &&
+          log->entry[at].diff.right == right &&
+          log->entry[at].diff.bottom == bottom);
+    CHECK(log->entry[at].diff.shown == (shown & 0x00ffffffu) &&
+          log->entry[at].diff.wrote == (wrote & 0x00ffffffu));
+}
+
 /* A Present that copied all of a cached surface over all of the primary lets
  * the copy read that surface instead of the primary. */
 static void check_post_cached(void)
@@ -2481,8 +2504,21 @@ static void check_post_cached(void)
           !adapter.post.checks);
 
     /* The next look, with nothing new, reads the primary and finds that it
-     * differs: counted, and the primary's picture wins. */
+     * differs: counted, and the primary's picture wins. What differed is
+     * logged, with the time since the cached copy ended: here 70 ms. */
+    CHECK(!adapter.post.mismatch_log.mismatches);
+    source_clock_step = 700000;
+    (void)source_address_clock(NULL);
+    source_clock_step = 1;
     CHECK(osvgpu_wddm_post_refresh(&adapter) == TRUE);
+    check_post_mismatch(1, 1, 1280 * 800, 0, 0, 1279, 799, back[0],
+                        ramfb_primary[0]);
+    CHECK(adapter.post.mismatch_log.version == 1 &&
+          adapter.post.mismatch_log.entry_bytes == 40 &&
+          adapter.post.mismatch_log.capacity == OSVGPU_WDDM_POST_MISMATCHES &&
+          adapter.post.mismatch_log.mismatches == 1 &&
+          adapter.post.mismatch_log.entry[0].frame == adapter.post.frames &&
+          adapter.post.mismatch_log.entry[0].since_cached_us == 70000);
     SHOWS(ramfb_primary);
     CHECK(adapter.post.checks == 1 && adapter.post.check_mismatches == 1 &&
           !adapter.post.copied_cached);
@@ -2495,7 +2531,52 @@ static void check_post_cached(void)
     PRESENT(whole);
     SHOWS(back);
     CHECK(osvgpu_wddm_post_refresh(&adapter) == FALSE);
-    CHECK(adapter.post.checks == 2 && adapter.post.check_mismatches == 1);
+    CHECK(adapter.post.checks == 2 && adapter.post.check_mismatches == 1 &&
+          adapter.post.mismatch_log.mismatches == 1);
+
+    /* Three lone pixels: the box is around all of them, each of its sides
+     * moved by a row after the first, and the values are those of the first
+     * in row order. */
+    const ULONG high = 3 * 1280 + 900, low = 10 * 1280 + 5,
+                last = 12 * 1280 + 1000;
+    back[low] ^= 0x00000001u;
+    back[high] ^= 0x00010000u;
+    back[last] ^= 0x00000200u;
+    PRESENT(whole);
+    CHECK(osvgpu_wddm_post_refresh(&adapter) == TRUE);
+    check_post_mismatch(2, 3, 3, 5, 3, 1000, 12, back[high],
+                        ramfb_primary[high]);
+    /* A change found by a look that follows no cached copy is no check, and
+     * is not logged. */
+    ramfb_primary[low] ^= 0x00000100u;
+    CHECK(osvgpu_wddm_post_refresh(&adapter) == TRUE);
+    CHECK(adapter.post.checks == 3 && adapter.post.mismatch_log.mismatches == 2);
+    ramfb_primary[low] ^= 0x00000100u;
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    back[low] = ramfb_primary[low] | 0xff000000u;
+    back[high] = ramfb_primary[high] | 0xff000000u;
+    back[last] = ramfb_primary[last] | 0xff000000u;
+    /* The log keeps the last 16: mismatches 17 and 18 take the places of 1
+     * and 2, and 3 is still there. Number n differs in pixel (n, n) only. */
+    for (i = 3; i <= 18; ++i) {
+        const ULONG at = i * 1280 + i;
+        back[at] ^= 0x00000010u;
+        PRESENT(whole);
+        CHECK(osvgpu_wddm_post_refresh(&adapter) == TRUE);
+        back[at] ^= 0x00000010u;
+    }
+    CHECK(adapter.post.mismatch_log.mismatches == 18 &&
+          adapter.post.check_mismatches == 18);
+    for (i = 3; i <= 18; ++i)
+        check_post_mismatch(i, i + 1, 1, i, i, i, i,
+                            ramfb_primary[i * 1280 + i] ^ 0x00000010u,
+                            ramfb_primary[i * 1280 + i]);
+    /* The trace is the log. */
+    const unsigned records = post_diff_records;
+    osvgpu_wddm_post_record(&adapter.post);
+    CHECK(post_diff_records == records + 1 &&
+          !memcmp(&post_diff_record, &adapter.post.mismatch_log,
+                  sizeof(post_diff_record)));
 
     /* A source is read only right after its Present: its owner draws the next
      * frame into it. */
@@ -2653,7 +2734,10 @@ static void check_post_cached(void)
     osvgpu_wddm_post_start(&adapter);
     CHECK(!adapter.post.latest.destination && !adapter.post.latest.source &&
           !adapter.post.copied_cached && !adapter.post.cached_frames &&
-          !adapter.post.checks && !adapter.post.check_mismatches);
+          !adapter.post.checks && !adapter.post.check_mismatches &&
+          !adapter.post.mismatch_log.mismatches &&
+          !adapter.post.mismatch_log.entry[0].diff.pixels &&
+          adapter.post.mismatch_log.version == 1);
     osvgpu_wddm_post_stop(&adapter);
     fwcfg_mode = FWCFG_ABSENT;
 #undef PRESENT

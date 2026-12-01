@@ -4507,11 +4507,13 @@ static BOOLEAN osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
             picture = cached;
         const BOOLEAN compare = !presented && !flipped &&
             (post->surface != NULL || post->view_kept);
+        osvgpu_wddm_post_diff diff = {0};
         LARGE_INTEGER frequency, begin, end;
         begin = KeQueryPerformanceCounter(&frequency);
         const BOOLEAN differs = osvgpu_wddm_post_blit(post,
             picture->backing_system_address, picture->desc.width,
-            picture->desc.height, picture->desc.pitch, compare);
+            picture->desc.height, picture->desc.pitch,
+            compare ? &diff : NULL);
         end = KeQueryPerformanceCounter(NULL);
         post->last_us = (ULONG)((end.QuadPart - begin.QuadPart) * 1000000 /
                                 frequency.QuadPart);
@@ -4526,14 +4528,24 @@ static BOOLEAN osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
             altered = differs;
             if (post->copied_cached && latest.destination == primary) {
                 ++post->checks;
-                if (differs)
-                    ++post->check_mismatches;
+                if (differs) {
+                    const ULONG at = post->check_mismatches++ %
+                        OSVGPU_WDDM_POST_MISMATCHES;
+                    post->mismatch_log.mismatches = post->check_mismatches;
+                    post->mismatch_log.entry[at].check = post->checks;
+                    post->mismatch_log.entry[at].frame = post->frames;
+                    post->mismatch_log.entry[at].since_cached_us =
+                        (ULONG)((begin.QuadPart - post->cached_end) * 1000000 /
+                                frequency.QuadPart);
+                    post->mismatch_log.entry[at].diff = diff;
+                }
             }
         }
         post->copied_cached = picture != primary;
         if (post->copied_cached) {
             ++post->cached_frames;
             post->cached_total_us += post->last_us;
+            post->cached_end = end.QuadPart;
         }
     }
     post->copied_presents = presents;
@@ -4573,6 +4585,8 @@ static VOID osvgpu_wddm_post_record(const osvgpu_wddm_post_display *post)
     osvgpu_wddm_record_qword(L"PostDisplayCheckTrace", post->checks);
     osvgpu_wddm_record_qword(L"PostDisplayCheckMismatchTrace",
                              post->check_mismatches);
+    osvgpu_wddm_record_binary(L"PostDisplayCheckDiffTrace",
+                              &post->mismatch_log, sizeof(post->mismatch_log));
 }
 
 static VOID osvgpu_wddm_post_thread(PVOID context)

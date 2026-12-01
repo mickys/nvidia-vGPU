@@ -98,6 +98,20 @@ int main(void)
         assert(!osvgpu_wddm_rows_differ(a, b, 1279));
         b[1279] ^= 1u << i;
     }
+    /* The difference count and its columns; the top byte does not count, and
+     * equal rows leave the columns alone. */
+    unsigned int left = 7, right = 9;
+    assert(!osvgpu_wddm_row_difference(a, b, 1280, &left, &right) &&
+           left == 7 && right == 9);
+    b[500] ^= 1u;
+    assert(osvgpu_wddm_row_difference(a, b, 1280, &left, &right) == 1 &&
+           left == 500 && right == 500);
+    b[1279] ^= 0x00800000u;
+    b[3] ^= 0x00000100u;
+    assert(osvgpu_wddm_row_difference(a, b, 1280, &left, &right) == 3 &&
+           left == 3 && right == 1279);
+    assert(osvgpu_wddm_row_difference(a, b, 1279, &left, &right) == 2 &&
+           left == 3 && right == 500);
     free(a);
     free(b);
     printf("framebuffer stretch rows: %u size and weight cases equal the "

@@ -59,3 +59,20 @@ int osvgpu_wddm_rows_differ(const unsigned int *first,
         differs |= (first[column] ^ second[column]) & 0x00ffffffu;
     return differs != 0;
 }
+
+/* How many pixels of two rows differ, the unused top byte aside. Where any do,
+ * *left and *right are the first and the last such column. */
+unsigned int osvgpu_wddm_row_difference(const unsigned int *first,
+    const unsigned int *second, unsigned int count, unsigned int *left,
+    unsigned int *right)
+{
+    unsigned int column, pixels = 0;
+    for (column = 0; column < count; ++column) {
+        if (!((first[column] ^ second[column]) & 0x00ffffffu))
+            continue;
+        if (!pixels++)
+            *left = column;
+        *right = column;
+    }
+    return pixels;
+}
