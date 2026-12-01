@@ -2145,8 +2145,9 @@ static inline void osvgpu_set_resource_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
 static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs);
 
 /* The runtime supplies a D3D11 table only for a negotiated 11.0 interface.
- * Keep this builder separate from the public 10.x admission gate until all
- * required 11.0 callbacks and feature semantics have been qualified. */
+ * CreateDevice builds it only with OSVGPU_INTERNAL_D3D11_DDI (card #284), and
+ * no 11.0 version is offered until all required 11.0 callbacks and feature
+ * semantics have been qualified (card #282). */
 static void APIENTRY osvgpu_relocate_11(D3D10DDI_HDEVICE handle,
     D3D11DDI_DEVICEFUNCS *functions)
 {
@@ -2181,10 +2182,22 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     functions->pfnDrawIndexedInstancedIndirect = osvgpu_draw_indexed_instanced_indirect;
 }
 
+#if OSVGPU_INTERNAL_D3D11_DDI
+/* The 11.0 interfaces, whose device table is D3D11DDI_DEVICEFUNCS. */
+static BOOL osvgpu_is_11(UINT version)
+{
+    return version == D3D11_0_DDI_INTERFACE_VERSION ||
+           version == D3D11_0_7_DDI_INTERFACE_VERSION;
+}
+#endif
+
 static BOOL osvgpu_supports_device_interface(UINT interface_version)
 {
 #if OSVGPU_EXPERIMENTAL_D3D10_1
     if (osvgpu_is_10_1(interface_version)) return TRUE;
+#endif
+#if OSVGPU_INTERNAL_D3D11_DDI
+    if (osvgpu_is_11(interface_version)) return TRUE;
 #endif
     return interface_version == D3D10_0_DDI_INTERFACE_VERSION ||
            interface_version == D3D10_0_7_DDI_INTERFACE_VERSION;
@@ -2390,6 +2403,13 @@ static HRESULT APIENTRY osvgpu_create_device(
     funcs->pfnRelocateDeviceFuncs = osvgpu_relocate_device_funcs;
 #if OSVGPU_EXPERIMENTAL_D3D10_1
     if (use_10_1) osvgpu_init_10_1_table(args->p10_1DeviceFuncs,&common);
+#endif
+#if OSVGPU_INTERNAL_D3D11_DDI
+    /* For an 11.0 interface the runtime's table is a D3D11 one (card #284).
+     * The builder clears all of it first, so none of the 10.0 layout written
+     * through the same pointer above stays. */
+    if (osvgpu_is_11(args->Interface))
+        osvgpu_init_11_table(args->p11DeviceFuncs, device);
 #endif
     if (args->DXGIBaseDDI.pDXGIDDIBaseFunctions != NULL) {
         DXGI_DDI_BASE_FUNCTIONS *dxgi = args->DXGIBaseDDI.pDXGIDDIBaseFunctions;

@@ -174,6 +174,9 @@ OSVGPU_INTERNAL_RGBA8_4X ?= 0
 OSVGPU_INTERNAL_D3D9_HAL ?= 0
 # D3D12 user-mode device (card #27): off, the D3D12 adapter offers no DDI version.
 OSVGPU_INTERNAL_D3D12 ?= 0
+# D3D11 device table (card #284): off, CreateDevice refuses an 11.0 interface. On, it builds the
+# D3D11 table for one. GetSupportedVersions offers no 11.0 version either way (card #282).
+OSVGPU_INTERNAL_D3D11_DDI ?= 0
 OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ?= 0
 OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR ?= 0
 OSVGPU_INTERNAL_RG32_VERTICAL_BLUR ?= 0
@@ -317,6 +320,7 @@ override UMD_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_D3D10_1
 override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
 override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D12
+override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D11_DDI
 # The miniport accepts the D3D9 trial's timestamp packet only with the switch.
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS

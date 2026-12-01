@@ -5190,16 +5190,18 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
     memset(sentinel, 0xa5, sizeof(sentinel));
     memcpy(&rejected_table, sentinel, sizeof(rejected_table));
     osvgpu_umd_device rejected_device = {0};
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_resource11};
+    /* Everything else is in order, so only the interface can be refused. */
     D3D10DDIARG_CREATEDEVICE rejected = {
         .Interface = D3D11_0_DDI_INTERFACE_VERSION,
         .Version = (UINT)D3D11_0_DDI_SUPPORTED | VISTA_GOLD_PRODUCT_VER,
         .hRTDevice = {(HANDLE)2}, .hDrvDevice = {&rejected_device},
         .pKTCallbacks = &callbacks, .p11DeviceFuncs = &rejected_table,
+        .pUMCallbacks = &core,
     };
     assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &rejected) == DXGI_ERROR_UNSUPPORTED);
     assert(!memcmp(&rejected_table, sentinel, sizeof(rejected_table)));
     assert(!rejected_device.magic);
-    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_resource11};
     const D3D10DDI_CORELAYER_DEVICECALLBACKS empty_core = {0};
     const D3D10DDI_CORELAYER_DEVICECALLBACKS *const missing_core[] = {NULL, &empty_core};
     DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {.pfnPresentCb = table_present_cb};
