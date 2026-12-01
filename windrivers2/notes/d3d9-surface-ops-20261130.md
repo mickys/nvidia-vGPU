@@ -67,8 +67,9 @@ copies. It is not a layout the GPU samples; sampling has to bring that.
 
 `TexBlt1` copies every level of the destination. For a partial rectangle, each
 lower level copies the same area at half the size, rounded outwards. Not
-handled: chains that start at different sizes, and a destination with more
-levels than the source (`NOTAVAILABLE`).
+handled (`NOTAVAILABLE`): chains that start at different sizes, except the one
+case that `OSVGPU_INTERNAL_D3D9_HAL` builds take (the larger-chain section
+below), and a destination with more levels than the source.
 
 Run once natively: signed trial 2026.11.29.5218 (main `7f26aa7e` with #84 and
 this change, switch on), slot c02. `test_d3d9_surface_ops` creates full
@@ -378,6 +379,23 @@ DXT1, DXT3 and DXT5; and the refusals of a part, of another rectangle origin, of
 a destination point and of a size no level has. The cases fail if the copy is
 left out, takes the level above, accepts a destination point or any rectangle,
 or skips block formats. The native run is below.
+
+**Each condition alone (card #231, first piece, offline, 2026-12-01).** The
+cases above did not separate the conditions of `copy_larger_chain`. Added: a
+destination that asks for one level more than the source has from the matching
+one (refused with nothing written, where the exact number is copied); each of the
+two destination point values and of the four rectangle values alone; and a
+destination with a source level's width but another height (the 30x4 case has the
+height and not the width). Ten changes to the function each fail the test: the
+level count left out or one too large (the test then dies of a null pointer
+read), each of those six values unchecked, and a size matched by width or by
+height only.
+
+Two things the driver does there, now run by the test and not requirements: a
+source and destination of different formats get `E_INVALIDARG` (`copy_box`'s
+answer, as in the same-size copy), not `NOTAVAILABLE`; and the levels are copied
+one by one, so when a smaller level fails (tried: a locked destination level) the
+levels above it have already been written and the call returns the error.
 
 ### Native run of the larger chain (card #232, first piece, 2026-11-30)
 

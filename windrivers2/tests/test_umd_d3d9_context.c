@@ -539,6 +539,104 @@ static UINT video_texel(UINT level, UINT x, UINT y)
 static UINT stored_texel(UINT offset, UINT pitch, UINT x, UINT y);
 #endif
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* The levels copy_larger_chain asks for (card #231), with system-memory
+ * resources on both sides. from is the whole 65x9 chain over texels. */
+static int check_larger_chain_levels(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
+                                     HANDLE from, UINT (*texels)[9][65])
+{
+    static UINT low[3][8][32];
+    D3DDDI_SURFACEINFO levels[3];
+    for (UINT i = 0; i < 3; ++i)
+        levels[i] = (D3DDDI_SURFACEINFO){.Width = chain_width(i + 1),
+            .Height = chain_height(i + 1), .pSysMem = low[i],
+            .SysMemPitch = sizeof(low[i][0])};
+    /* A source of three levels: 65x9, 32x4 and 16x2. */
+    D3DDDI_SURFACEINFO top[3];
+    for (UINT i = 0; i < 3; ++i)
+        top[i] = (D3DDDI_SURFACEINFO){.Width = chain_width(i), .Height = chain_height(i),
+            .pSysMem = texels[i], .SysMemPitch = sizeof(texels[i][0])};
+    D3DDDIARG_CREATERESOURCE cut = {.hResource = &top, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = top, .SurfCount = 3,
+        .MipLevels = 3, .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &cut) == S_OK);
+
+    /* From 32x4 down it has two levels. A destination of three asks for one more
+     * than there is: refused before anything is copied. */
+    D3DDDIARG_CREATERESOURCE three = {.hResource = &levels, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = levels, .SurfCount = 3,
+        .MipLevels = 3, .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &three) == S_OK);
+    memset(low, 0x5a, sizeof(low));
+    D3DDDIARG_TEXBLT1 tex = {.hDstResource = three.hResource,
+        .hSrcResource = cut.hResource, .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    CHECK(low[0][0][0] == 0x5a5a5a5au);
+    /* The whole chain has them. */
+    tex.hSrcResource = from;
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK);
+    for (UINT i = 0; i < 3; ++i)
+        CHECK(low[i][0][0] == texels[i + 1][0][0] &&
+              low[i][chain_height(i + 1) - 1][chain_width(i + 1) - 1] ==
+                  texels[i + 1][chain_height(i + 1) - 1][chain_width(i + 1) - 1]);
+    /* A locked smaller level ends the copy there, with the level above already
+     * written. This is what the driver does now, not a requirement. */
+    D3DDDIARG_LOCK lock = {.hResource = three.hResource, .SubResourceIndex = 1};
+    const D3DDDIARG_UNLOCK unlock = {.hResource = three.hResource,
+        .SubResourceIndex = 1};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK);
+    memset(low, 0x5a, sizeof(low));
+    CHECK(funcs->pfnTexBlt1(device, &tex) == E_INVALIDARG);
+    CHECK(low[0][0][0] == texels[1][0][0] && low[1][0][0] == 0x5a5a5a5au &&
+          low[2][0][0] == 0x5a5a5a5au);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, three.hResource) == S_OK);
+
+    /* Two levels are exactly what the three-level source has. */
+    D3DDDIARG_CREATERESOURCE two = {.hResource = &levels, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = levels, .SurfCount = 2,
+        .MipLevels = 2, .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &two) == S_OK);
+    memset(low, 0x5a, sizeof(low));
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = two.hResource,
+        .hSrcResource = cut.hResource, .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK);
+    CHECK(low[0][3][31] == texels[1][3][31] && low[1][1][15] == texels[2][1][15] &&
+          low[2][0][0] == 0x5a5a5a5au);
+    CHECK(funcs->pfnDestroyResource(device, two.hResource) == S_OK);
+
+    /* A level with the destination's width and another height is not its size.
+     * (The 30x4 surface above is the other way round.) */
+    D3DDDI_SURFACEINFO tall = {.Width = 32, .Height = 8, .pSysMem = low[0],
+        .SysMemPitch = sizeof(low[0][0])};
+    D3DDDIARG_CREATERESOURCE high = {.hResource = &tall, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &tall, .SurfCount = 1};
+    CHECK(create_resource(funcs, device, &high) == S_OK);
+    memset(low, 0x5a, sizeof(low));
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = high.hResource, .hSrcResource = from,
+        .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    CHECK(low[0][0][0] == 0x5a5a5a5au);
+    CHECK(funcs->pfnDestroyResource(device, high.hResource) == S_OK);
+
+    /* Another format fails as the same-size copy does, with copy_box's answer. */
+    D3DDDIARG_CREATERESOURCE opaque = {.hResource = &levels, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = levels, .SurfCount = 2,
+        .MipLevels = 2, .Flags = {.Texture = 1}};
+    CHECK(create_resource(funcs, device, &opaque) == S_OK);
+    memset(low, 0x5a, sizeof(low));
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = opaque.hResource, .hSrcResource = from,
+        .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == E_INVALIDARG);
+    CHECK(low[0][0][0] == 0x5a5a5a5au && low[1][0][0] == 0x5a5a5a5au);
+    CHECK(funcs->pfnDestroyResource(device, opaque.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, cut.hResource) == S_OK);
+    puts("D3D9 larger-chain UpdateTexture: level count, sizes, locked and other-format "
+         "levels passed");
+    return 0;
+}
+#endif
+
 /* A mipmapped texture: one video allocation holds the levels one after another.
  * Runs on the device and with the lock mocks of check_video_surface. */
 static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
@@ -694,6 +792,15 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     tex.SrcRect = (RECT){0, 0, 65, 9};
     tex.DstPoint = (POINT){1, 0};
     CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    /* Each of the other values alone (card #231). */
+    tex.DstPoint = (POINT){0, 1};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    tex.DstPoint = (POINT){0, 0};
+    static const RECT one_off[] = {{0, 1, 65, 9}, {0, 0, 64, 9}, {0, 0, 65, 8}};
+    for (UINT i = 0; i < 3; ++i) {
+        tex.SrcRect = one_off[i];
+        CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    }
     CHECK(stored_texel(0, 256, 0, 0) == 0x5a5a5a5au);
     CHECK(funcs->pfnDestroyResource(device, half.hResource) == S_OK);
 
@@ -708,6 +815,7 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
         .SrcRect = {0, 0, 65, 9}};
     CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
     CHECK(funcs->pfnDestroyResource(device, odd.hResource) == S_OK);
+    CHECK(check_larger_chain_levels(device, funcs, from, texels) == 0);
 #endif
     CHECK(funcs->pfnDestroyResource(device, from) == S_OK);
     return 0;
