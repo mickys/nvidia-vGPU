@@ -258,6 +258,27 @@ else in the driver changed, and no new format or sample count is reported. Befor
 route that pairs depth runs RGBA8 only), and **nothing ran on a GPU**: the 4x depth cases that equal WARP natively
 (#196) used RGBA8. 4x stencil is card #227. The rest of #228 is not done.
 
+### The paired draw through the driver, in BGRA8 (card #263, one piece, offline only, 2026-12-01)
+
+Closes the "no test here draws" gap above. Tests only: no driver source changed.
+
+- The UMD sweep has a new mode, `test_umd_draw --bgra8-4x-compiled`: the compiled route of `tests/test_umd_msaa.inc`
+  with its 4x targets, their 1x twins and the paired depth draws in BGRA8, on the same 4x UMD DLL, in a process of its
+  own. Run after an RGBA8 pass in the same process it stops on leftover fixture state (the #228 review saw that; not
+  looked into here). It goes through the 10.1 interface only. The typed sRGB targets inside the route stay RGBA8.
+- The fixture's draw check and its packet allocation follow the route's format. The compiled route now checks the
+  format of the draws on its 1x and 4x targets, which it did not before. The log lines name the format.
+- `test_4x_depth_binding` has one more refused case: a depth resource carrying the 4x `D24S8` flag with the format
+  `D32_FLOAT`. Resource creation does not make such a resource, so the case only holds the bind's own format check.
+- Shown by mutation, each in a copy of the tree: with that format check removed, the tree before this change passes
+  `test_umd_draw` and the new one fails on the added case. The BGRA8 mode fails with the bind's colour test put back to
+  RGBA8 only, with a paired BGRA8 draw sent as RGBA8, and with the shared encoder refusing 4x depth under a BGRA8
+  target; the RGBA8 compiled mode passes all three.
+
+**Not shown:** BGRA8 colour bytes under depth (the model checks the packet's format and state, and counts depth hits
+and writes; only the sRGB pass models colour), and **nothing ran on a GPU**. The comparison with WARP on a guest is
+not done. The rest of #263 is card #291.
+
 ## 4x stencil: no longer refused (card #227, 2026-11-30, offline only)
 
 The failing stencil case of the #196 section met a refusal of the driver's own, and

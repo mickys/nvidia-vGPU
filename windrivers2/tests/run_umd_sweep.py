@@ -67,7 +67,8 @@ DLL_MODES = ("--dxgi-flip-table", "--rgba8-4x-off", "--rgba8-4x-off-10.1", "--rg
              "--array-sample-10.0", "--array-sample-10.1", "--d3d11-uav-clear", "--d3d11-uav-create")
 # These ask for 4x MSAA, which only a DLL built with OSVGPU_INTERNAL_RGBA8_4X=1
 # can admit. The compiled ones also load the shader compiler beside that DLL.
-MSAA4X_MODES = ("--rgba8-4x-on", "--rgba8-4x-compiled", "--rgba8-4x-compiled-10.0")
+MSAA4X_MODES = ("--rgba8-4x-on", "--rgba8-4x-compiled", "--rgba8-4x-compiled-10.0",
+                "--bgra8-4x-compiled")
 OTHER_MODES = ("--shared-format-parity", "--geometry")
 
 

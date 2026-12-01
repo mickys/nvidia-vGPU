@@ -3,9 +3,17 @@
 #include "../src/um/osvgpu_rgba8_4x_shader.h"
 
 static BOOL msaa_compiled, msaa_release, array_sampling;
-/* The colour format of the callback fixture's targets. It runs once as RGBA8
- * and once as BGRA8 (card #140); the other routes stay RGBA8. */
+/* The colour format of the fixture's targets. The callback fixture runs once as
+ * RGBA8 and once as BGRA8 (card #140). The compiled route, with its paired
+ * depth draws, runs as BGRA8 in a mode and process of its own (card #263):
+ * after an RGBA8 pass in the same process it stops on leftover fixture state.
+ * The typed sRGB targets inside it stay RGBA8. */
 static DXGI_FORMAT msaa_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+static const char *msaa_format_name(void)
+{
+    return msaa_format == DXGI_FORMAT_B8G8R8A8_UNORM ? "BGRA8" : "RGBA8";
+}
 static struct osvgpu_wddm_textured_draw array_command;
 static D3DDDI_ALLOCATIONLIST array_refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
 static unsigned msaa_expected_mask = 15;
@@ -437,7 +445,7 @@ static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     assert(draw->operation == OSVGPU_WDDM_COMMAND_DRAW && draw->target == 0 &&
         draw->width == 9 && draw->height == 5 &&
         draw->pitch == (single_sample ? 64 : 128));
-    assert(msaa_compiled || msaa_release || draw->format == msaa_format);
+    assert(msaa_release || draw->format == msaa_format);
     assert(msaa_refs[0].hAllocation == (single_sample && msaa_compiled ? 505 : 501) &&
         msaa_refs[0].WriteOperation);
     const osvgpu_umd_resource_desc *target = &msaa_descs[single_sample && msaa_compiled ? 2 : 0];
@@ -673,7 +681,7 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
     assert(args->CommandLength == sizeof(*draw) && args->NumAllocations == (with_depth ? 4u : 3u));
     assert(draw->target == 0 && draw->vs == 1 && draw->ps == 2 && draw->count == 3 &&
         draw->width == 9 && draw->height == 5 && draw->format ==
-        (srgb_target_fixture ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM));
+        (srgb_target_fixture ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : msaa_format));
     assert(msaa_refs[0].WriteOperation &&
         msaa_refs[0].hAllocation == (srgb_target_fixture ? SRGB_TARGET_ALLOCATION : 501));
     if (with_depth) {
@@ -682,7 +690,8 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
         assert(msaa_refs[3].WriteOperation == !!osvgpu_draw_writes_depth(draw));
     } else assert(srgb_target_fixture);
     const struct osvgpu_draw_allocation alloc[] = {
-        {0x100000, 4096, OSVGPU_UMD_RESOURCE_RGBA8_4X, 9, 5, 128, DXGI_FORMAT_R8G8B8A8_UNORM},
+        {0x100000, 4096, OSVGPU_UMD_RESOURCE_RGBA8_4X, 9, 5, 128,
+            srgb_target_fixture ? DXGI_FORMAT_R8G8B8A8_UNORM : msaa_format},
         {0x110000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 1024, 1, 1024, 0},
         {0x120000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 1024, 1, 1024, 0},
         {0x130000, depth_desc.allocation_bytes, depth_desc.flags, 9, 5,
@@ -1292,7 +1301,8 @@ static void check_msaa_attachments(D3D10DDI_DEVICEFUNCS *funcs,
     funcs->pfnDestroyRenderTargetView(handle, wrong_rtv);
     for (UINT i = 0; i < ARRAYSIZE(depth); ++i)
         funcs->pfnDestroyDepthStencilView(handle, (D3D10DDI_HDEPTHSTENCILVIEW){&depth[i]});
-    puts("RGBA8 4x attachment matrix: allocation, atomic bind rejection and resolve admission PASS");
+    printf("%s 4x attachment matrix: allocation, atomic bind rejection and resolve admission PASS\n",
+        msaa_format_name());
 }
 
 static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
@@ -1466,7 +1476,9 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
         stock_depth_allocations == stock_depth_deallocations);
     depth_draw_fixture = FALSE;
     funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
-    puts("RGBA8 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, sample masks, depth writes, stencil per sample and 1x recovery passed");
+    printf("%s 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, "
+        "sample masks, depth writes, stencil per sample and 1x recovery passed\n",
+        srgb_target_fixture ? "RGBA8 sRGB" : msaa_format_name());
 }
 
 static void test_typed_srgb_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
@@ -1989,8 +2001,11 @@ static void test_4x_depth_binding(void)
         assert(device.depth_view == &dsv && device.render_targets[0] == &rtv &&
             device.render_target_count == 1 && !device.depth_4x_bind_rejected);
 
-        /* Each of these is refused, and the earlier attachments stay unbound. */
-        for (UINT bad = 0; bad < 5; ++bad) {
+        /* Each of these is refused, and the earlier attachments stay unbound.
+         * The last is a depth resource that carries the 4x D24S8 flag with
+         * another format. Resource creation does not make one, so this only
+         * holds the bind's own format check in place (card #263). */
+        for (UINT bad = 0; bad < 6; ++bad) {
             osvgpu_set_render_targets(dh, NULL, 0, 1, no_depth);
             const osvgpu_umd_resource kept_target = target, kept_depth = depth;
             const osvgpu_umd_rtv kept_rtv = rtv;
@@ -2000,6 +2015,7 @@ static void test_4x_depth_binding(void)
             if (bad == 3) target.desc.format = DXGI_FORMAT_R10G10B10A2_UNORM;
             if (bad == 4) rtv.format = colors[c].format == (DXGI_FORMAT)colors[c].storage ?
                 colors[(c + 1) % ARRAYSIZE(colors)].format : (DXGI_FORMAT)colors[c].storage;
+            if (bad == 5) depth.format = depth.desc.format = DXGI_FORMAT_D32_FLOAT;
             osvgpu_set_render_targets(dh, &color_handle, 1, 0, depth_handle);
             assert(!device.depth_view && !device.render_targets[0]);
             assert(device.depth_4x_bind_rejected);
@@ -2318,10 +2334,11 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     funcs.pfnDestroyDevice(handle);
     assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
     if (msaa_compiled)
-        puts("RGBA8 4x compiled route: all 16 masks with and without upper bits, alternating 4x/1x draw state, clear and resolve lock sequence PASS");
+        printf("%s 4x compiled route: all 16 masks with and without upper bits, alternating 4x/1x "
+            "draw state, clear and resolve lock sequence PASS\n", msaa_format_name());
     else
         printf("%s 4x callback fixture: clear and draw each matched 45 pixels and padding; failed lock preserved clear\n",
-            msaa_format == DXGI_FORMAT_B8G8R8A8_UNORM ? "BGRA8" : "RGBA8");
+            msaa_format_name());
 }
 
 /* The callback fixture again on a BGRA8 target, after the RGBA8 run: create,
