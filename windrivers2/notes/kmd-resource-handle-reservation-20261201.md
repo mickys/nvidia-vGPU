@@ -1,6 +1,6 @@
 # Fixed and resource handles in the 0xc1d30000 and 0xc1d90000 families (#339)
 
-Offline work: nothing here was run on a guest, and no host refusal was observed.
+#339's work, up to "Limits", was offline: it ran nothing on a guest. A later guest run is in the last section (#357).
 
 ## The overlap
 
@@ -53,8 +53,9 @@ semaphore had been a plain `0x20u`.
 
 ## Limits
 
-- What the real host does with a second allocation of a live handle is not
-  shown, in either order. The stand-in host's refusal is a model of it.
+- #339 did not show what the real host does with a second allocation of a live
+  handle; the stand-in host's refusal is a model of it. One earlier run record,
+  of one order, is in the last section.
 - The checks cover the two families resources allocate from. Other handle
   families were not audited.
 - The number check reads handles spelled `0xc1d3....` or `0xc1d9....`. A handle
@@ -63,3 +64,41 @@ semaphore had been a plain `0x20u`.
 - `src/kmd/osvgpu.c` (the `osvgpu.sys` target, not the WDDM miniport) writes
   `0xc1d30001` to `0xc1d30003` as numbers. They are at or below the base; the
   number check does not read that file.
+
+## A default build on a guest (card #357, 2026-12-01)
+
+**One run on c04.** Trial 2026.11.30.6419: `7b94af43` (clean tree, which has #339's merge `489e240a`), default
+switches; the miniport compiles carry `OSVGPU_INTERNAL_SPIRV_COMPUTE=0`. Round r0009, one boot after the install boot:
+`test_d3d11_byte_textures --filter`, the private compute probe (`tests/test_wddm_compute_native.cpp`, given the 80-byte
+image of `wddm_compute_store_profile.h`) twice, then the D3D11 test again.
+
+- The adapter showed Code 0. That the desktop came up was judged by a running `explorer` process and by the tests
+  running as the signed-in user through an interactive scheduled task; no picture of the console was taken. The D3D11 test passed both times (34 checks, 0 failures, against WARP).
+- Each probe run: the compute-prepare `D3DKMTRender` returned `0xC00000BB` (`STATUS_NOT_SUPPORTED`) and the control
+  with an empty allocation list `0xC000000D`. By the code, a default build gives `0xC00000BB` on this path only after
+  the packet and its two allocations have passed the checks and `osvgpu_wddm_setup_compute_channel` has returned
+  success; nothing found in the setup returns that status itself. The probe prints `WDDM_PROBE=FAIL` and exits 1, as
+  expected: a default build sets the channel up and then refuses the launch. The second run finds the channel set up.
+  The driver writes no registry trace on this path, so the status is the guest's only record of the setup.
+- Host: the vGPU manager's log from 18:39:15 to 18:44:15 has three c04 worker processes, one for each start. None
+  logged a `VGPU message ... failed` line. Each logged the same three fail or error lines in the second its vGPU
+  started. `journalctl -k` over the same window has 28 lines (header not counted) and
+  no Xid; the control window 2026-11-30 16:25:00 to 16:26:00 has 3016 lines and one Xid 31. A live `journalctl -k -f`
+  watch ran in both boots. No bugcheck, dump, display event 4101 or application fault in the guest after any step.
+- Three starts: the first after reset 55 ended during boot (18:39:29 to 18:39:35); the script saw the domain off,
+  waited at most 30 s for the first `child start` command to return, and started a second one at 18:40:05, which came
+  up; the measurement boot's one start at 18:41:37 came up. c04 was reset before and after (resets 55 and 56) and is
+  shut off (`virsh domstate`).
+
+**Not shown by this run:** the resource handles the guest used (nothing reports them; that they start at `0x23` is the
+source's), a compute launch, or the old base failing on this build: no build without #339 was run.
+
+**An earlier record of the refusal.** Card F02-05 of an earlier sprint (2026-11-27, trial 369, c04; its handoff and
+logs are in the qualification queue under `goal3/F02-05-compute-handle-collision`) saw the compute-prepare Render
+return `0xC0000001`, with the empty-list control at `0xC000000D`. The c04 vGPU worker logged `VGPU message 4 failed,
+result code: 0x19`, and the request it dumped names memory handle `0xc1d30022`, the channel's push page then, which the
+resource allocator, then starting at `0x21`, also gave out. That is one order only (the refused allocation was the channel's). Neither its handoff nor its
+logs show that a resource still held that handle when the host refused: that this was a duplicate-handle refusal is
+F02-05's diagnosis. Its handoff also reports trial 370, with the three fixed handles moved to `0xc1d3001d`–`0xc1d3001f`;
+that run's logs show the same render returning 0 and no `VGPU message ... failed` line. It does not
+show what the guest or the shared transport could do afterwards.
