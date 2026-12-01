@@ -5115,25 +5115,104 @@ static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
         D3DDDIARG_RENDERSTATE z_off = {D3DDDIRS_ZENABLE, D3DZB_FALSE};
         CHECK(funcs->pfnSetRenderState(device, &z_off) == S_OK);
 
-        /* Refused, with nothing copied: MAXMIPLEVEL or a LOD bias with a mip
-         * filter, and another filter. */
-        level_copy_count = 0;
+        /* D3DSAMP_MAXMIPLEVEL and D3DSAMP_MIPMAPLODBIAS with a mip filter go
+         * into the sampler, as its smallest LOD and its bias in 256ths. The
+         * copy is still the whole chain, read through the plain view. The bias
+         * bits: 0.5, -0.5, 1, -16, 16 - 1/256, -0, half a step either way and a
+         * quarter step. */
+        static const struct { DWORD level, bits; UINT min_lod; INT bias; } taken[] = {
+            {0, 0, 0, 0}, {1, 0, 256, 0}, {3, 0, 768, 0},
+            {0, 0x3f000000u, 0, 128}, {0, 0xbf000000u, 0, -128},
+            {2, 0x3f800000u, 512, 256},
+            {0, 0xc1800000u, 0, -4096}, {3, 0x417ff000u, 768, 4095},
+            {0, 0x80000000u, 0, 0}, {0, 0x3b000000u, 0, 1}, {0, 0xbb000000u, 0, -1},
+            {0, 0x3a800000u, 0, 0},
+        };
+        D3DDDIARG_TEXTURESTAGESTATE largest = {0, D3DDDITSS_MAXMIPLEVEL, 0},
+            biased = {0, D3DDDITSS_MIPMAPLODBIAS, 0};
+        for (UINT i = 0; i < sizeof(taken) / sizeof(taken[0]); ++i) {
+            largest.Value = taken[i].level;
+            biased.Value = taken[i].bits;
+            CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK &&
+                  funcs->pfnSetTextureStageState(device, &biased) == S_OK);
+            level_copy_count = 0;
+            drawn = plain_draws;
+            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+            CHECK(plain_draws == drawn + 1u);
+            CHECK(check_mip_copies(0, into, drawn + counted_draws) == 0);
+            const struct osvgpu_texture_sampler *used = &sent->textures.samplers[1][0];
+            CHECK(used->mip_filter == 2 && used->min_lod == taken[i].min_lod &&
+                  used->max_lod == 4095 && used->lod_bias == taken[i].bias);
+            CHECK(!sent->textures.views[1][0].format && !sent->textures.views[1][0].first &&
+                  !sent->textures.views[1][0].count);
+            /* The miniport's shared rules take the table, and the hardware words
+             * carry the two values: LOD limits in word 2, the bias in word 1. */
+            uint32_t words[8];
+            CHECK(!osvgpu_sampler_header_borders(used, sent->textures.borders, words) &&
+                  (words[2] & 0xfffu) == taken[i].min_lod &&
+                  ((words[2] >> 12) & 0xfffu) == 4095u &&
+                  ((words[1] >> 12) & 0x1fffu) == ((UINT)taken[i].bias & 0x1fffu));
+            CHECK(sent->textures.allocations[1][0] == at &&
+                  !osvgpu_textures_validate(&sent->textures, records, 5, sent->draw.target));
+        }
+
+        /* Refused, with nothing copied: a level the four-level chain does not
+         * have, a bias the packet cannot hold (16, a step below -16, a NaN, both
+         * infinities, the largest float), and another mip filter. */
         static const D3DDDIARG_TEXTURESTAGESTATE refused[] = {
-            {0, D3DDDITSS_MAXMIPLEVEL, 1}, {0, D3DDDITSS_MIPMAPLODBIAS, 0x3f000000u},
+            {0, D3DDDITSS_MAXMIPLEVEL, 4}, {0, D3DDDITSS_MAXMIPLEVEL, 16},
+            {0, D3DDDITSS_MAXMIPLEVEL, 0x01000000u},
+            {0, D3DDDITSS_MAXMIPLEVEL, 0xffffffffu},
+            {0, D3DDDITSS_MIPMAPLODBIAS, 0x41800000u},
+            {0, D3DDDITSS_MIPMAPLODBIAS, 0xc1800800u},
+            {0, D3DDDITSS_MIPMAPLODBIAS, 0x7fc00000u},
+            {0, D3DDDITSS_MIPMAPLODBIAS, 0x7f800000u},
+            {0, D3DDDITSS_MIPMAPLODBIAS, 0xff800000u},
+            {0, D3DDDITSS_MIPMAPLODBIAS, 0x7f7fffffu},
             {0, D3DDDITSS_MIPFILTER, D3DTEXF_ANISOTROPIC},
         };
-        for (UINT i = 0; i < 3; ++i) {
+        largest.Value = biased.Value = 0;
+        CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK &&
+              funcs->pfnSetTextureStageState(device, &biased) == S_OK);
+        level_copy_count = 0;
+        for (UINT i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
             D3DDDIARG_TEXTURESTAGESTATE other = refused[i];
             CHECK(funcs->pfnSetTextureStageState(device, &other) == S_OK);
             drawn = plain_draws;
-            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
-            CHECK(!level_copy_count && plain_draws == drawn);
+            const HRESULT status = funcs->pfnDrawPrimitive2(device, &draw);
+            if (status != D3DERR_NOTAVAILABLE || level_copy_count || plain_draws != drawn) {
+                printf("refusal %u: status 0x%08lx, %u copies\n", i, (unsigned long)status,
+                       level_copy_count);
+                return 1;
+            }
             other.Value = other.State == D3DDDITSS_MIPFILTER ? D3DTEXF_LINEAR : 0;
             CHECK(funcs->pfnSetTextureStageState(device, &other) == S_OK);
             CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
             CHECK(level_copy_count == 4);
             level_copy_count = 0;
         }
+
+        /* Without a mip filter the bias is left out, as before, and MAXMIPLEVEL
+         * names the one level through a view, not through the sampler. */
+        filter.Value = D3DTEXF_NONE;
+        largest.Value = 2;
+        biased.Value = 0x3f800000u;
+        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK &&
+              funcs->pfnSetTextureStageState(device, &largest) == S_OK &&
+              funcs->pfnSetTextureStageState(device, &biased) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(!level_copy_count && !sent->textures.samplers[1][0].mip_filter &&
+              !sent->textures.samplers[1][0].min_lod &&
+              !sent->textures.samplers[1][0].lod_bias &&
+              sent->textures.views[1][0].format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW &&
+              sent->textures.views[1][0].first == 2 &&
+              draw_list[sent->textures.allocations[1][0]].hAllocation == 4);
+        filter.Value = D3DTEXF_LINEAR;
+        largest.Value = biased.Value = 0;
+        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK &&
+              funcs->pfnSetTextureStageState(device, &largest) == S_OK &&
+              funcs->pfnSetTextureStageState(device, &biased) == S_OK);
+        level_copy_count = 0;
 
         /* The copy goes with its chain. */
         CHECK(own[copy].live);
@@ -5173,7 +5252,8 @@ static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
             CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
         }
 
-        /* A texture of one level has nothing to filter to: no copy. */
+        /* A texture of one level has nothing to filter to: no copy, and neither
+         * a level nor a bias in the sampler. */
         chain.hResource = &runtime_texture;
         chain.Format = D3DDDIFMT_A8R8G8B8;
         chain.pSurfList = &surface;
@@ -5181,9 +5261,17 @@ static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
         CHECK(create_resource(funcs, device, &chain) == S_OK);
         CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
         filter.Value = D3DTEXF_LINEAR;
-        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+        largest.Value = 3;
+        biased.Value = 0x3f800000u;
+        CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK &&
+              funcs->pfnSetTextureStageState(device, &largest) == S_OK &&
+              funcs->pfnSetTextureStageState(device, &biased) == S_OK);
+        level_copy_count = 0;
         CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
         CHECK(!level_copy_count && !sent->textures.samplers[1][0].mip_filter &&
+              !sent->textures.samplers[1][0].min_lod &&
+              !sent->textures.samplers[1][0].lod_bias &&
+              !sent->textures.views[1][0].format &&
               draw_list[sent->textures.allocations[1][0]].hAllocation == 4);
         CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
         CHECK(funcs->pfnDestroyResource(device, zbuffer.hResource) == S_OK);
@@ -5192,7 +5280,7 @@ static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
     }
     CHECK(!unexpected_callback);
     puts("D3D9 mip filter on a chain: point and linear drawn from a block-linear copy "
-         "filled before each draw; refusals passed");
+         "filled before each draw; MAXMIPLEVEL and LOD bias in the sampler; refusals passed");
     return 0;
 }
 #endif

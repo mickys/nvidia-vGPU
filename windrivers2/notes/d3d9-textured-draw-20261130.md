@@ -248,7 +248,8 @@ copy, whose source is the whole linear surface at the allocation's start, and ea
 copies) is what the draw's copy is made from, without the driver having to mark each of those paths. The cost is a
 copy of the whole chain before every mip-filtered draw; it has not been measured.
 
-**Still refused** with a mip filter: `D3DSAMP_MAXMIPLEVEL` other than 0, `D3DSAMP_MIPMAPLODBIAS` other than 0, other
+**Still refused** with a mip filter (the first two until card #330, next section): `D3DSAMP_MAXMIPLEVEL` other than
+0, `D3DSAMP_MIPMAPLODBIAS` other than 0, other
 mip filters, and chains of widened or block-compressed formats. With either feature missing, every mip filter on a
 chain is refused as before. A texture of one level draws as before.
 
@@ -269,3 +270,31 @@ released with its chain.
 copies before it have just written, need a guest. `MAXMIPLEVEL` and the LOD bias with a mip filter, `SetLOD`, and
 dynamic, widened and block-compressed chains above level 0 are not done (a dynamic `A8R8G8B8` chain does take a mip
 filter; no test covers it).
+
+## `MAXMIPLEVEL` and the LOD bias with a mip filter (card #330, one piece, 2026-12-01)
+
+**Offline only: no GPU, guest or Windows runtime has run this.** Behind `OSVGPU_INTERNAL_D3D9_HAL=1`.
+
+**Change** (user-mode driver). With a mip filter on a chain, the two sampler states #312 refused now go into the
+draw's sampler. `D3DSAMP_MAXMIPLEVEL`, the largest level that may be sampled, is its `min_lod` (the level times 256);
+a level the chain does not have is refused, as it is without a mip filter. `D3DSAMP_MIPMAPLODBIAS`, a float in the
+state's bits, is its `lod_bias` in 256ths, rounded half away from zero as the Direct3D 10/11 path rounds
+`MipLODBias`. A bias outside -16 to 15.99609375, which the packet cannot hold, is refused, a NaN or an infinity among
+them; what Direct3D 9 does with one was not looked into. The block-linear copy is still the whole chain, read through
+the plain view. Without a mip filter nothing changed: `MAXMIPLEVEL` names the one level through the linear level view
+and the bias is left out. A texture of one level takes neither. The miniport is unchanged: its shared sampler rules
+already take these ranges.
+
+**Offline.** `test_umd_d3d9_context`, HAL build: twelve pairs of the two states (levels 0 to 3; biases up to both
+ends of the range, minus zero, and half and quarter steps of 1/256), each with the four copies, the two sampler
+fields, the hardware sampler words that `osvgpu_sampler_header_borders` makes of them and the draw's table under
+`osvgpu_textures_validate`; ten refused values (levels 4, 16, 0x01000000 and 0xffffffff; biases 16, a step below
+-16, a NaN, both infinities and the largest float) and an anisotropic mip filter, with nothing copied or drawn;
+both states without a mip filter and on a one-level texture.
+
+**Not shown:** any pixel. Whether the hardware's smallest LOD and bias pick the levels Direct3D 9 would, and which of
+the minify and magnify filters it then uses near the clamp, need a guest. By the code, the Direct3D 9 caps this driver
+reports name no mip filter in `TextureFilterCaps` (`D3DPTFILTERCAPS_MIPFPOINT`, `MIPFLINEAR`) and do not set
+`D3DPRASTERCAPS_MIPMAPLODBIAS` (`osvgpu_umd_d3d9.c`), so an application that reads the caps first would not ask for
+either; not changed here. `SetLOD`, widened and block-compressed chains with a mip filter, and copying only after a
+write are not done.

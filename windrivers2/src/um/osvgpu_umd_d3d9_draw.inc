@@ -653,8 +653,7 @@ static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
 }
 
 /* A mip filter on a chain is taken for a point or linear one on a 32-bit chain
- * whose levels lie where the miniport's level copy looks, without
- * D3DSAMP_MAXMIPLEVEL or a LOD bias, neither of which is put in the sampler. */
+ * whose levels lie where the miniport's level copy looks. */
 static BOOL chain_can_be_mip_filtered(const osvgpu_d3d9_device *device,
     const osvgpu_d3d9_resource *texture)
 {
@@ -662,12 +661,24 @@ static BOOL chain_can_be_mip_filtered(const osvgpu_d3d9_device *device,
     const DWORD filter = state[D3DDDITSS_MIPFILTER];
     if (!device->mip_copies ||
         (filter != D3DTEXF_POINT && filter != D3DTEXF_LINEAR) ||
-        state[D3DDDITSS_MAXMIPLEVEL] || state[D3DDDITSS_MIPMAPLODBIAS] ||
         (texture->format != D3DDDIFMT_A8R8G8B8 && texture->format != D3DDDIFMT_X8R8G8B8))
         return FALSE;
     for (UINT level = 1; level < texture->levels; ++level)
         if (!level_at_its_place(texture, level))
             return FALSE;
+    return TRUE;
+}
+
+/* D3DSAMP_MIPMAPLODBIAS, a float in the state's bits, as the packet's bias in
+ * 256ths, rounded as the Direct3D 10/11 path rounds its own. FALSE for what the
+ * packet cannot hold, a NaN among it. */
+static BOOL mip_lod_bias(DWORD bits, int32_t *out)
+{
+    float bias;
+    memcpy(&bias, &bits, sizeof(bias));
+    if (!(bias >= -16.0f && bias <= 15.99609375f))
+        return FALSE;
+    *out = (int32_t)(bias * 256.0 + (bias < 0.0f ? -0.5 : 0.5));
     return TRUE;
 }
 
@@ -745,16 +756,19 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         return D3DERR_NOTAVAILABLE;
     const DWORD minify = state[D3DDDITSS_MINFILTER], magnify = state[D3DDDITSS_MAGFILTER];
     const DWORD u = state[D3DDDITSS_ADDRESSU], v = state[D3DDDITSS_ADDRESSV];
-    /* Without a mip filter one level is sampled: D3DSAMP_MAXMIPLEVEL names it,
-     * and a level the chain does not have is refused. With one, the draw reads
-     * the chain's block-linear copy. A texture of one level has no smaller one
-     * to ask for or to filter to. */
+    /* D3DSAMP_MAXMIPLEVEL is the largest level that may be sampled, and a level
+     * the chain does not have is refused. Without a mip filter that one level is
+     * sampled. With one, the draw reads the chain's block-linear copy, and the
+     * level and the LOD bias go into the sampler: its smallest LOD and its bias.
+     * A texture of one level has no smaller one to ask for or to filter to. */
     const BOOL filtered = texture->levels > 1 &&
         state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE;
-    const DWORD largest = texture->levels > 1 && !filtered ?
-        state[D3DDDITSS_MAXMIPLEVEL] : 0;
-    if ((filtered && !chain_can_be_mip_filtered(device, texture)) ||
-        (largest && !level_can_be_named(device, texture, largest)) ||
+    const DWORD largest = texture->levels > 1 ? state[D3DDDITSS_MAXMIPLEVEL] : 0;
+    int32_t bias = 0;
+    if ((filtered && (!chain_can_be_mip_filtered(device, texture) ||
+                      largest >= texture->levels ||
+                      !mip_lod_bias(state[D3DDDITSS_MIPMAPLODBIAS], &bias))) ||
+        (!filtered && largest && !level_can_be_named(device, texture, largest)) ||
         (minify != D3DTEXF_POINT && minify != D3DTEXF_LINEAR) ||
         (magnify != D3DTEXF_POINT && magnify != D3DTEXF_LINEAR) ||
         u < D3DTADDRESS_WRAP || u > D3DTADDRESS_CLAMP ||
@@ -763,7 +777,7 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         state[D3DDDITSS_SRGBTEXTURE])
         return D3DERR_NOTAVAILABLE;
     stage->texture = texture;
-    stage->level = largest;
+    stage->level = filtered ? 0 : largest;
     stage->color_texture = color_texture;
     stage->alpha_texture = alpha_texture;
     /* D3DTADDRESS wrap, mirror and clamp have the packet's values. */
@@ -772,7 +786,9 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         .address_u = u, .address_v = v, .address_w = D3DTADDRESS_CLAMP,
         /* The packet's none, point and linear: 0, 1 and 2. */
         .mip_filter = !filtered ? 0u : state[D3DDDITSS_MIPFILTER] == D3DTEXF_LINEAR ? 2u : 1u,
+        .min_lod = filtered ? largest << 8 : 0u,
         .max_lod = 4095,
+        .lod_bias = bias,
     };
     return S_OK;
 }
