@@ -508,8 +508,29 @@ static void bc3_vertex_bindings(void)
     }
 }
 
+/* Without the FP16 cube storage switch, a six-face FP16 allocation that the
+ * cube header function takes gets no header through the cube view (card #335):
+ * the draw table stays as it was. */
+static void fp16_cube_view_off(void)
+{
+    struct osvgpu_mip_layout layout;
+    uint32_t bytes = 0, header[8];
+    assert(!osvgpu_color_array_layout_make(OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, 64, 64, 5, 6,
+        &layout, &bytes));
+    const struct osvgpu_draw_allocation cube = {0x130040000ULL, bytes,
+        OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+            (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (5u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+        64, 64, layout.levels[0].row_bytes, OSVGPU_DXGI_FORMAT_RGBA16_FLOAT};
+    const struct osvgpu_buffer_view whole = {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 0, 5};
+    assert(!osvgpu_fp16_cube_texture_header(&cube, 0, 5, header));
+#if !OSVGPU_INTERNAL_FP16_CUBE_STORAGE
+    assert(osvgpu_resource_view_header(&cube, &whole, header) == -1);
+#endif
+}
+
 int main(void)
 {
+ fp16_cube_view_off();
  rgba8_4x_header();
  bc1_bindings();
  bc3_vertex_bindings();

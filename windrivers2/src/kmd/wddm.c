@@ -11294,12 +11294,19 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
             !allocation->backing_mdl)
             return STATUS_INVALID_PARAMETER;
+        /* An FP16 tiled array is the six-face cube class. With its storage
+         * switch a textured draw may only read it, through the cube view
+         * (card #335). */
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
-            (allocation->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-             (allocation->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
-              (!OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD || i >= draw_allocations ||
-               args->pAllocationList[i].WriteOperation || !osvgpu_single_pixel_texture_binding(textures) ||
-               textures->allocations[1][0] != i || textures->views[1][0].format != OSVGPU_TEXTURE_ARRAY_VIEW))))
+            allocation->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT &&
+            (!OSVGPU_INTERNAL_FP16_CUBE_STORAGE || i >= draw_allocations ||
+             args->pAllocationList[i].WriteOperation || !osvgpu_fp16_cube_binding(textures, i)))
+            return STATUS_NOT_SUPPORTED;
+        if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
+            allocation->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+            (!OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD || i >= draw_allocations ||
+             args->pAllocationList[i].WriteOperation || !osvgpu_single_pixel_texture_binding(textures) ||
+             textures->allocations[1][0] != i || textures->views[1][0].format != OSVGPU_TEXTURE_ARRAY_VIEW))
             return STATUS_NOT_SUPPORTED;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
             allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&

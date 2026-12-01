@@ -288,3 +288,47 @@ not run.
 
 **Not checked:** packages other than these (earlier release directories, packages built by hand), the environment of
 past builds beyond what their logs show, and what the Vulkan driver does with those switches on.
+
+## A cube view in the draw table, behind the storage switch (card #335, one piece, 2026-12-01)
+
+**Offline only: no GPU, guest or Windows runtime.** Item 1 of "what a drawn cube needs" above, the miniport and
+validator side. The user-mode driver does not send the view and still drops such draws (#343), and the size query is
+unchanged.
+
+**One correction to that item.** "The miniport's allocation check already takes the FP16 cube allocation under its
+switch" is true of `CreateAllocation` only. The textured `Render` refused every FP16 tiled array in a draw's list, with
+the switch on too.
+
+**What changed**, in effect only with `OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1`:
+
+- `OSVGPU_TEXTURE_FP16_CUBE_VIEW` in a draw's texture table; `first` and `count` are the mip range.
+  `osvgpu_resource_view_header` makes its header with `osvgpu_fp16_cube_texture_header`, which takes only a six-face
+  FP16 tiled array with square faces of at most 512 texels. Six faces take at most five mip levels (an array has at most
+  32 subresources). Only the pixel stage may bind the view.
+- The miniport's rule for an FP16 tiled array in the list of a textured, indexed or textured MRT draw (one function; the
+  render path of draws without a texture table is not changed): it must
+  not be the tiled backing, must not be marked as written, and a bound pixel slot must name it through the cube view.
+  An unbound slot's allocation index and view count for nothing, and the rule never indexes with them. The shared
+  validator then checks every bound slot as before.
+
+Neither the validator nor the miniport can see whether the shader samples that slot as a cube: the packet does not say.
+Only the user-mode driver can keep the two in step (#343). What the GPU does with a cube header under another kind of
+sample instruction is not known.
+
+**Checks.** `test-wddm-c6-callbacks` through the miniport's whole textured `Render`. With the switch on: pixel slots 0,
+7 and 127 (7 and 127 each with five values in the unbound slot 0 index), and a narrowed mip range are accepted, and the
+pool's header names the cube's address, the cube texture type and the mip range. Refused: a written cube; the vertex
+stage; the plain and the array view; an unbound slot that holds the cube's index and view; five bad mip ranges; a cube
+view of a 2D texture and of six RGBA8 faces; and beside the good pixel binding, a second cube view on a buffer, a second
+plain view of the cube and a vertex-stage cube view. With the switch off every cube draw is refused, and so is the view
+on an ordinary texture. `test_texture` (switch off) shows that a record the cube header function takes gets no header
+through the view. Six changes that each take out one rule fail these tests: the write check, the binding rule, the
+bound-slot test, the pixel-stage rule, and the switch in the miniport and in the header.
+
+**With the switch off** the answers are the same by reading the code, but the miniport is not byte for byte the same.
+Built twice from the base and once from this change, at one source path: the user-mode DLL's code and data sections
+match the base (its export section differs between the two base builds too). The miniport's code differs: the added
+view format compare of the pixel-stage rule, and the FP16 and BGRA refusals now written as two conditions.
+
+**Not done:** the user-mode driver's side (#343), any GPU or guest run (nothing has shown that this header samples the
+right texels), cube arrays, vertex-stage cube views, other formats.

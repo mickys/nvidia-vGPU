@@ -1762,6 +1762,136 @@ static void byte_aniso_draws(void)
          "4x and the pitch-linear 16x; two views, the vertex stage and BGRX8 refused");
 }
 
+/* Card #335: the cube view of an FP16 six-face allocation through the
+ * miniport's whole textured Render. cube_render binds pixel slot `slot` to
+ * allocation `index` with `view`; the slot's neighbours stay unbound. */
+static NTSTATUS cube_render(DXGKARG_RENDER *args, UINT stage, UINT slot, ULONG index,
+    struct osvgpu_buffer_view view, ULONG unbound_slot0_index)
+{
+    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+    bc_packet.textures.srv_mask[stage][slot / 32] = 1u << (slot % 32);
+    bc_packet.textures.allocations[stage][slot] = index;
+    bc_packet.textures.views[stage][slot] = view;
+    bc_packet.textures.sampler_mask[stage] = 1;
+    bc_packet.textures.samplers[stage][0] =
+        (struct osvgpu_texture_sampler){1, 1, 3, 3, 3, 2, 0, 4095, 0};
+    if (stage != 1 || slot)
+        bc_packet.textures.allocations[1][0] = unbound_slot0_index;
+    struct test_submission *p = &packets[1];
+    memset(&p->private, 0, sizeof(p->private));
+    args->pDmaBuffer = p->dma;
+    const UINT allocated_before = allocations, freed_before = frees;
+    const NTSTATUS status = osvgpu_wddm_render_clear(&context, args);
+    CHECK(allocations - allocated_before == frees - freed_before);
+    allocations = allocated_before;
+    frees = freed_before;
+    return status;
+}
+
+static void cube_view_draws(void)
+{
+    /* bc_draws has left bc_packet's draw and allocations 0 to 3 set up. */
+    DXGKARG_RENDER args = {
+        .pCommand = &bc_packet, .CommandLength = sizeof(bc_packet),
+        .DmaSize = sizeof(packets[1].dma),
+        .pDmaBufferPrivateData = &packets[1].private,
+        .DmaBufferPrivateDataSize = sizeof(packets[1].private),
+        .pAllocationList = refs, .AllocationListSize = 5,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    struct osvgpu_mip_layout layout;
+    uint32_t bytes = 0;
+    /* Six faces take at most five levels: an array has at most 32 subresources. */
+    CHECK(!osvgpu_color_array_layout_make(OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, 64, 64, 5, 6,
+        &layout, &bytes));
+    const ULONG storage = OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+        (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (5u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    counted_setup(4, 0x130040000ULL, bytes, storage, 64, 64, layout.levels[0].row_bytes,
+        OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
+    const struct osvgpu_buffer_view whole = {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 0, 5};
+    static const UINT slots[] = {0, 7, 127};
+    static const ULONG unbound[] = {0, 4, 5, 500, 0x40000000u};
+#if OSVGPU_INTERNAL_FP16_CUBE_STORAGE
+    for (UINT c = 0; c < RTL_NUMBER_OF(slots); ++c)
+        for (UINT u = 0; u < RTL_NUMBER_OF(unbound); ++u) {
+            CHECK(cube_render(&args, 1, slots[c], 4, whole, unbound[u]) == STATUS_SUCCESS);
+            const ULONG *tic = packets[1].private.textures.textures[128 + slots[c]];
+            /* This texture, as a cube (type 3) with mips 0 to 4. */
+            CHECK(packets[1].private.has_textures == 1 &&
+                  tic[1] == (ULONG)backing[4].gpu_virtual_address &&
+                  ((tic[4] >> 23) & 15u) == 3u && tic[7] == (4u << 4));
+        }
+    /* A narrowed mip range keeps the level-zero address. */
+    CHECK(cube_render(&args, 1, 0, 4, (struct osvgpu_buffer_view)
+        {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 2, 3}, 0) == STATUS_SUCCESS);
+    CHECK(packets[1].private.textures.textures[128][1] ==
+          (ULONG)backing[4].gpu_virtual_address &&
+          packets[1].private.textures.textures[128][7] == (2u | (4u << 4)));
+    /* The miniport's own rule: the cube is only read, and only where a bound
+     * pixel slot names it through the cube view. */
+    refs[4].WriteOperation = 1;
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    refs[4].WriteOperation = 0;
+    CHECK(cube_render(&args, 0, 0, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(cube_render(&args, 1, 0, 4, (struct osvgpu_buffer_view){0}, 0) ==
+          STATUS_NOT_SUPPORTED);
+    CHECK(cube_render(&args, 1, 0, 4, (struct osvgpu_buffer_view)
+        {OSVGPU_TEXTURE_ARRAY_VIEW, 0, (1u << 16) | 1u}, 0) == STATUS_NOT_SUPPORTED);
+    /* In the list, bound by no slot: an unbound slot that holds its index and
+     * the cube view does not count. */
+    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+    bc_packet.textures.allocations[1][3] = 4;
+    bc_packet.textures.views[1][3] = whole;
+    memset(&packets[1].private, 0, sizeof(packets[1].private));
+    args.pDmaBuffer = packets[1].dma;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_NOT_SUPPORTED);
+    /* What the shared validator refuses behind that rule: levels outside the
+     * chain, a cube view of something else, a second view of the cube that is
+     * no cube view, and a cube view in the vertex stage beside the pixel one. */
+    static const struct osvgpu_buffer_view bad[] = {
+        {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 0, 0}, {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 0, 6},
+        {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 5, 1}, {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 0xffffffffu, 2},
+        {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 1, 0xffffffffu}};
+    for (UINT i = 0; i < RTL_NUMBER_OF(bad); ++i)
+        CHECK(cube_render(&args, 1, 0, 4, bad[i], 0) == STATUS_INVALID_PARAMETER);
+    for (UINT other = 0; other < 3; ++other) {
+        (void)cube_render(&args, 1, 0, 4, whole, 0);
+        const UINT stage = other == 2 ? 0u : 1u, slot = other == 2 ? 0u : 9u;
+        bc_packet.textures.srv_mask[stage][0] |= 1u << slot;
+        bc_packet.textures.allocations[stage][slot] = other == 0 ? 1u : 4u;
+        bc_packet.textures.views[stage][slot] = other == 1 ?
+            (struct osvgpu_buffer_view){0} : whole;
+        memset(&packets[1].private, 0, sizeof(packets[1].private));
+        args.pDmaBuffer = packets[1].dma;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_INVALID_PARAMETER);
+    }
+    /* A cube view names nothing but the FP16 cube: not a 2D texture, and not
+     * six faces of RGBA8. */
+    counted_setup(4, 0x130040000ULL, 4096, 0, 32, 32, 128, 28, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    CHECK(cube_render(&args, 1, 0, 4, (struct osvgpu_buffer_view){0}, 0) == STATUS_SUCCESS);
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(!osvgpu_color_array_layout_make(28, 64, 64, 5, 6, &layout, &bytes));
+    counted_setup(4, 0x130040000ULL, bytes, storage, 64, 64, layout.levels[0].row_bytes,
+        28, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_INVALID_PARAMETER);
+    puts("FP16 cube view miniport draws: pixel slots 0, 7 and 127 and a narrowed mip range "
+         "accepted; writes, the vertex stage, other views and unbound slots refused");
+#else
+    for (UINT c = 0; c < RTL_NUMBER_OF(slots); ++c)
+        for (UINT u = 0; u < RTL_NUMBER_OF(unbound); ++u)
+            CHECK(cube_render(&args, 1, slots[c], 4, whole, unbound[u]) == STATUS_NOT_SUPPORTED);
+    /* Nor does the shared validator make a header for the view. */
+    counted_setup(4, 0x130040000ULL, 4096, 0, 32, 32, 128, 28, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    CHECK(cube_render(&args, 1, 0, 4, (struct osvgpu_buffer_view){0}, 0) == STATUS_SUCCESS);
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_INVALID_PARAMETER);
+    puts("FP16 cube view miniport draws: refused without the storage switch");
+#endif
+}
+
 /* Card #246: a smaller level of a linear BGRA8 chain through the miniport's
  * whole textured Render. The level is the packet's only word; the address in
  * the pool comes from the miniport's own record of the allocation. */
@@ -4507,6 +4637,7 @@ void mainCRTStartup(void)
     tessellation_draw();
     bc_draws();
     byte_aniso_draws();
+    cube_view_draws();
     level_view_draws();
     spirv_draw();
     timestamp_packet();

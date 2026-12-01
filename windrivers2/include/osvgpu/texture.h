@@ -543,6 +543,10 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
  * offset or size: the level's place follows from the allocation's own width and
  * height (osvgpu_linear_level_make). Pixel stage only. */
 #define OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW UINT32_C(0x80000003)
+/* The whole FP16 cube of a six-face allocation: `first` and `count` are its mip
+ * range. A header is made only with OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1, and
+ * only the pixel stage may bind it (card #335). */
+#define OSVGPU_TEXTURE_FP16_CUBE_VIEW UINT32_C(0x80000004)
 static inline struct osvgpu_buffer_view osvgpu_array_view(
     uint32_t first_layer, uint32_t layers, uint32_t first_mip, uint32_t mips)
 {
@@ -648,6 +652,19 @@ struct osvgpu_draw_textures {
     /* The colours bound samplers name. An entry none names is all zero. */
     struct osvgpu_border_color borders[OSVGPU_BORDER_COLORS];
 };
+/* Whether a bound pixel slot reads allocation `index` through the FP16 cube
+ * view. An unbound slot's index and view are the caller's own values and count
+ * for nothing. */
+static inline int osvgpu_fp16_cube_binding(const struct osvgpu_draw_textures *t,
+    uint32_t index)
+{
+    for (unsigned slot = 0; slot < 128; ++slot)
+        if ((t->srv_mask[1][slot / 32] & (1u << (slot % 32))) &&
+            t->allocations[1][slot] == index &&
+            t->views[1][slot].format == OSVGPU_TEXTURE_FP16_CUBE_VIEW)
+            return 1;
+    return 0;
+}
 /* Require the complete PS binding set. The UMD separately proves texture
  * instruction pairing in the compiler. KMD validates the packet shape. */
 static inline int osvgpu_scene_sampler_bindings(const struct osvgpu_draw_textures *t)
@@ -820,6 +837,10 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     if (!a || !v) return -1;
     if (v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW)
         return osvgpu_linear_level_texture_header(a, v, output);
+#if OSVGPU_INTERNAL_FP16_CUBE_STORAGE
+    if (v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW)
+        return osvgpu_fp16_cube_texture_header(a, v->first, v->count, output);
+#endif
     if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW)
         return osvgpu_array_texture_header(a,v,output);
     if (v->format == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW) {
@@ -928,7 +949,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 if (stage != 1) return -1;
                 array_sample = 1;
             }
-            if (v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW && stage != 1)
+            if ((v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW ||
+                 v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW) && stage != 1)
                 return -1;
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
