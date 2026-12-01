@@ -603,7 +603,7 @@ each mode once, with #128's counter script and animation window. The "before" fi
   differs in 544 pixels, all within x 581..635, y 572..590, where that window's running clock is, and the first in
   17,575 (the box that holds its moving square and clock). 1280x800, copied 1:1: 25 pixels differ by up to 13 in both,
   not examined. The comparison uses the same loops, so it shows that what ramfb held is what they make of the guest's
-  desktop; their arithmetic is checked by the offline test.
+  desktop; their arithmetic is checked by the offline test. (The 25 pixels: card #267, at the end of this note.)
 - Still short of every Present: at 1024x768, 20.8 copies for 28.3 Presents. The likely reason, from the code and not
   measured, is that the copy thread waits 30 ms after a copy and the wait ends on a 15.6 ms clock tick, so an 11 ms copy
   and its wait take three ticks. Pacing by deadline would be a separate change.
@@ -726,3 +726,35 @@ run, and whole pictures were fetched from the VNC server (QEMU's) while it ran.
 **Test gap from the #205 review, closed.** `tests/test_wddm_stop.c` now runs a look that follows a cached copy,
 reaches the refresh and copies nothing (the primary is unreadable), and expects the whole 30 ms wait. With
 `&& adapter->post.frames != frames` removed from `osvgpu_wddm_post_thread`, the replay fails there.
+
+## The 25 pixels at 1280x800: the guest's capture never wrote them (card #267, one item, 2026-12-01)
+
+**Windows' `Graphics.CopyFromScreen` loses every screen pixel of the colour RGB (13, 11, 12).** #161 compared the
+console picture with a capture made by that call. In that saved capture, the 25 pixels that differ are exactly the 25
+with alpha 0 (all other 1,023,975 have alpha 255); the capture shows them as (0, 0, 0, 0), and the console picture
+shows each as (13, 11, 12). So those pixels were not a fault of the copy to `ramfb`. Why the call does this was not
+examined.
+
+**Checked on a guest.** `c01`, base `b0004`, signed trial 2026.11.30.6135 from `b11bfcaf` (`main` as it was, clean
+tree, default switches), one boot after the install. A script run as the signed-in user showed four solid 120x120
+patches, (13, 11, 12) and three near colours, and with them on screen captured the whole desktop twice: with
+`CopyFromScreen`, and with GDI `BitBlt` from the screen into a 32-bit DIB section of its own, read before any other
+call touched it. The host took two `virsh screenshot` pictures while the window was up.
+
+| At the middle of the patch | (13, 11, 12) | (13, 11, 13) | (12, 11, 12) | (14, 11, 12) |
+| --- | --- | --- | --- | --- |
+| `CopyFromScreen` | **alpha 0**, (0, 0, 0) | exact | exact | exact |
+| `BitBlt` | exact | exact | exact | exact |
+| both console pictures | exact | exact | exact | exact |
+
+- **The `BitBlt` capture equals each console picture in all 1,024,000 pixels.**
+- The `CopyFromScreen` capture differs from each in 14,425 pixels: exactly those with alpha 0, each (13, 11, 12) on the
+  console. 14,400 are the first patch. **The other 25 are at the same 25 positions as in #161's pictures**, on the same
+  wallpaper.
+- **For later comparisons:** capture in the guest with `BitBlt`, or leave out `CopyFromScreen`'s alpha-0 pixels.
+  Earlier comparisons in this note that used `CopyFromScreen` could only show such pixels as differences.
+- At both guest readings: code 0, no minidump, bugcheck 1001, application error or display or TDR event (events read
+  once, at the end). A live `journalctl -k -f` watch on the host, separate from the session script, ran while the guest
+  did; `journalctl -k` over the window (35 kernel lines) has no `NVRM: Xid`, and the same search over 2026-11-30 16:25
+  to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the base and shut off.
+- **Not covered:** the stretched modes, a mode other than 1280x800, and the rest of #267. No driver change.
