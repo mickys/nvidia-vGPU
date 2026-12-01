@@ -478,3 +478,53 @@ over the window with `CAPTUREBLT`, have 0 of 76,800 pixels wrong. No driver sour
 **Limits:** one run, one windowed chain of two 320x240 back buffers (three 320x240 buffers in the trace), alpha 255 only: what the screen shows for an alpha
 below 255 was not tested. **Still not tested:** a full-screen FLIPEX chain, presentation intervals and present
 statistics, other applications, and whether Windows calls the miniport's `Present` for these presents.
+
+## A8R8G8B8 chains with alpha below 255 on a guest (card #315, one piece, 2026-12-01)
+
+**Result:** in windowed `A8R8G8B8` chains, with and without FLIPEX, back buffers cleared with alpha `0x80` and `0x00`
+**showed on screen as the clear colour alone, not blended with the white window behind.** One counted boot with the
+buffer readback, slot `c02`, `OSVGPU_INTERNAL_D3D9_HAL=1`. **No reference driver ran beside it, and no documentation
+was checked for the expected result.** No driver source changed.
+
+`test_d3d9_window_ops` has two new steps, `ex-alpha` (a `PresentEx` chain without FLIPEX) and `flipex-alpha`
+(`D3DSWAPEFFECT_FLIPEX`, two back buffers). Each puts a white topmost window up (its screen pixels are checked), a
+320x240 window over it, and presents four cases, alpha `0xff` (control), `0x80`, `0x00`, `0x80`, each with its own
+colour. Before the third present of a case it reads the back buffer back (`GetBackBuffer`, `GetRenderTargetData`):
+every pixel must hold the cleared alpha and colour. Then the screen over the window (`BitBlt` with `CAPTUREBLT`) must
+show the colour alone.
+
+- Both steps passed: all eight buffer checks and all eight screen checks had 0 of 76,800 pixels wrong. So the buffers
+  did hold `0x80` and `0x00` when presented. The controls `ex`, `flipex` and `flipex-argb` passed on the same boot.
+- **A first run without the readback also passed.** It could not tell this result from a driver that stored `0xff`
+  in the buffer, so the readback was added and the guest run repeated.
+- **Not shown: why.** These runs had no DDI trace, so which view DWM sampled the flip buffers through is not known.
+  A `B8G8R8X8` view, whose alpha reads as one (#269 added the one DWM asked for), would also explain an opaque window
+  (#297's trace saw only format-87 view requests after its `A8R8G8B8` chain's buffers were opened; it does not tie
+  views to buffers).
+  The readback shows the buffer as the application reads it, not what DWM sampled. A window set up to take per-pixel
+  alpha was not tried.
+
+**Runs.** Signed trial 2026.11.30.6241 from `main` at `3a026376` plus the first version of this test change (tree
+`22038bd1`), `OSVGPU_INTERNAL_D3D9_HAL=1`, no DDI trace; the build script recorded the source in the package log. Both
+runs installed that package; between the two test versions only `tests/test_d3d9_window_ops.cpp` differs. Each run:
+round r0009, base `b0004`, the steps once each as the signed-in user, test program hashed in the guest (the same as the
+host's: first run `0dc15425...`, second `cda5240c...`). Host times (UTC+2):
+
+| Step | First run | Second run |
+| --- | --- | --- |
+| child reset | 17:17:29 (reset 50) | 17:22:12 (reset 52) |
+| start 1, release 6000: **the domain went off during boot** | 17:17:29 to 17:17:35 | 17:22:12 to 17:22:18 |
+| start 2, release 6000; then 6241 installed | 17:17:35, agent up 17:18:04 | 17:22:18, agent up 17:22:47 |
+| clean stop of the install boot | 17:18:41 | 17:23:28 |
+| start 3, the counted test boot on 6241 | 17:18:55, up 17:19:19 | 17:23:56, up 17:24:22 |
+| three controls, then `ex-alpha` and `flipex-alpha` | 17:19:37 to 17:20:55 | 17:24:39 to 17:25:54 |
+| clean stop, shut off by | 17:21:17 | 17:26:20 |
+| child reset; shut off | 17:21:23 (reset 51) | 17:26:21 (reset 53) |
+
+Health before and after the steps of each counted boot: code 0, no minidump, bugcheck event, application error or
+display or TDR event. A live host Xid watch ran in each session and saw nothing. `journalctl -k` through each reset
+(17:17:28 to 17:21:40: 49 kernel lines; 17:22:11 to 17:26:40: 40) has no `NVRM: Xid`; the same search over 2026-11-30
+16:25 to 16:26 finds that day's Xid 31. No memory pressure.
+
+**Still not tested** (card #333): a full-screen FLIPEX chain, presentation intervals and present statistics, which view
+DWM uses for these buffers, a per-pixel-alpha window, other applications, and what the miniport sees of these presents.

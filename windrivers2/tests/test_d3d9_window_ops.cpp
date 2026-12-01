@@ -7,7 +7,7 @@
 //
 // Usage: test_d3d9_window_ops <step> [--warp-reference]
 // Steps: draw reset swapchain backbuffers interval stretch stretchmap query
-// event occlusion timestamp ex flipex flipex-argb
+// event occlusion timestamp ex flipex flipex-argb ex-alpha flipex-alpha
 // --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
 // itself against another implementation.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
@@ -853,6 +853,101 @@ static void step_ex(bool flip, D3DFORMAT format = D3DFMT_X8R8G8B8)
     d3d->Release();
 }
 
+// Every pixel of the 320x240 A8R8G8B8 back buffer must hold all of argb, alpha
+// too, read before it is presented.
+static void holds(const char *what, IDirect3DDevice9Ex *device, DWORD argb)
+{
+    IDirect3DSurface9 *back = nullptr, *copy = nullptr;
+    D3DLOCKED_RECT lock = {};
+    unsigned wrong = 320 * 240;
+    DWORD first = 0;
+    HRESULT status = device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+    if (SUCCEEDED(status))
+        status = device->CreateOffscreenPlainSurface(320, 240, D3DFMT_A8R8G8B8,
+            D3DPOOL_SYSTEMMEM, &copy, nullptr);
+    if (SUCCEEDED(status)) status = device->GetRenderTargetData(back, copy);
+    if (SUCCEEDED(status)) status = copy->LockRect(&lock, nullptr, D3DLOCK_READONLY);
+    if (SUCCEEDED(status)) {
+        wrong = 0;
+        for (UINT y = 0; y < 240; ++y) {
+            const DWORD *row = reinterpret_cast<const DWORD *>(
+                static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+            if (!y) first = row[0];
+            for (UINT x = 0; x < 320; ++x) wrong += row[x] != argb;
+        }
+        copy->UnlockRect();
+    }
+    if (copy) copy->Release();
+    if (back) back->Release();
+    printf("buffer %s status=0x%08lx want=%08lx first=%08lx wrong=%u of 76800\n", what,
+           static_cast<unsigned long>(status), static_cast<unsigned long>(argb),
+           static_cast<unsigned long>(first), wrong);
+    fflush(stdout);
+    if (wrong) ++failures;
+}
+
+// A8R8G8B8 back buffers cleared with an alpha below 255, over a white window
+// (card #315): what reaches the screen through a windowed PresentEx chain, with
+// and without FLIPEX. The check expects the colour alone, as for a window that
+// takes no per-pixel alpha; it prints the screen pixel either way, so another
+// result (a blend with the white window, say) can be read from the output.
+static void step_alpha(bool flip)
+{
+    WNDCLASSW cls = {};
+    cls.lpfnWndProc = DefWindowProcW;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"OsvgpuD3D9Backdrop";
+    cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+    RegisterClassW(&cls);
+    HWND backdrop = CreateWindowExW(WS_EX_TOPMOST, cls.lpszClassName, L"backdrop",
+        WS_POPUP | WS_VISIBLE, desktop.x + 20, desktop.y + 20, 360, 280,
+        nullptr, nullptr, cls.hInstance, nullptr);
+    pump(800);
+    const RECT behind = {20, 20, 340, 260}; // where the test window will be
+    shows("backdrop before the window", backdrop, behind, 0xffffff);
+
+    IDirect3D9Ex *d3d = nullptr;
+    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return;
+    HWND window = make_window(40, 40, 320, 240);
+    D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
+    pp.BackBufferFormat = D3DFMT_A8R8G8B8;
+    if (flip) {
+        pp.SwapEffect = D3DSWAPEFFECT_FLIPEX;
+        pp.BackBufferCount = 2;
+    }
+    IDirect3DDevice9Ex *device = nullptr;
+    if (call("CreateDeviceEx", d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, nullptr, &device))) {
+        // A colour for each alpha, so that a picture left from the step before
+        // cannot pass.
+        const struct { DWORD alpha, colour; } cases[] = {
+            {0xff, 0x7030a0}, {0x80, 0x30a070}, {0x00, 0xa07030}, {0x80, 0x204060}};
+        for (const auto &c : cases) {
+            char what[64];
+            snprintf(what, sizeof(what), "%s alpha=%02lx", flip ? "FLIPEX" : "PresentEx",
+                     static_cast<unsigned long>(c.alpha));
+            for (int frame = 0; frame < 3; ++frame) {
+                const HRESULT cleared = device->Clear(0, nullptr, D3DCLEAR_TARGET,
+                    c.alpha << 24 | c.colour, 1.0f, 0);
+                if (frame == 2) holds(what, device, c.alpha << 24 | c.colour);
+                const HRESULT presented =
+                    device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
+                if (!frame || FAILED(cleared) || FAILED(presented)) {
+                    call("Clear", cleared);
+                    call("PresentEx", presented);
+                }
+                pump(60);
+            }
+            pump(700);
+            shows_all(what, window, c.colour);
+        }
+        release_device(device);
+    }
+    d3d->Release();
+    DestroyWindow(window);
+    DestroyWindow(backdrop);
+}
+
 int main(int argc, char **argv)
 {
     reference = argc == 3 && !strcmp(argv[2], "--warp-reference");
@@ -888,6 +983,8 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "ex")) step_ex(false);
     else if (!strcmp(step, "flipex")) step_ex(true);
     else if (!strcmp(step, "flipex-argb")) step_ex(true, D3DFMT_A8R8G8B8);
+    else if (!strcmp(step, "ex-alpha")) step_alpha(false);
+    else if (!strcmp(step, "flipex-alpha")) step_alpha(true);
     else return 2;
     if (!reference)
         printf("osvgpu-wddm-umd.dll loaded=%u\n",
