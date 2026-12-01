@@ -423,7 +423,8 @@ after it, each program run once on the vGPU and once on WARP. The vGPU device is
   `E_INVALIDARG`, as on WARP. **A short pitch is still refused** (`0x8007000e`) where WARP creates the chain (card
   #249; trial 6132 did not include #249, and the two have not run together on a guest). Against card #224's saved output, the other changed vGPU lines are the 1D RGBA32F case in Direct3D 11,
   which now reads back (#218's change), and the totals. WARP's case lines are the same as then. The program still
-  ends `FAIL`: its count includes creates that WARP refuses too (pitch 0).
+  ends `FAIL`: its count includes creates that WARP refuses too (pitch 0). (With #249 in the
+  same trial, a short pitch is created too: card #287, at the end of this note.)
 
 **Not tested:** linear or anisotropic filtering, a level chosen by derivatives, other shader models and stages;
 copies from a sampled chain into a part of another texture, and between two sampled chains; chains larger than
@@ -468,3 +469,26 @@ lines are the same as the first run's. The vGPU device is feature level 10_1 her
 - **Not tested:** other `MaxAnisotropy` values, address modes other than clamp, other texture sizes, shader models above
   4.0, and anisotropic sampling of an RGBA8 chain in this test. The rest of card #278 (arrays, render-target and
   generated-mip chains) was not looked at.
+
+## #248 and #249 in one trial (card #287, 2026-12-01)
+
+Signed trial 2026.11.30.6139 with default switches from `eb1ca357` (`main` as it was, clean tree, recorded by the build
+script before the build; it has #248 and #249). `c01`, base `b0004`, round r0009. Three starts: the first one after the reset shut itself off after 5 s; the second came up
+on the release driver 6000, where 6139 was installed; the third was the one cold boot with 6139, where the program ran.
+`test_d3d11_one_row_pitch` ran once through Direct3D 11 and once through Direct3D 10, on the vGPU and on WARP. The
+build command and the program's hash are saved with the card; a second build with the same command is byte-identical
+(`-Wl,--no-insert-timestamp`).
+
+- **Every case line is the same on the vGPU and on WARP, in both runtimes.**
+- **The six short-pitch cases are created on both**, the A8 and R8 four-level chains among them, and each reads back
+  with 0 bytes different (the program compares with the data at `y * pitch`).
+- Pitch 0 is refused (`E_INVALIDARG`) in 12 cases in each runtime; the 1D 16-texel texture is created with it, in
+  Direct3D 11, as before (#173). The Direct3D 10 64x1 BGRA8 case is refused at either pitch on both.
+- The program ends `FAIL` on both adapters with the same totals (12 of 32 and 13 of 30): its count includes those
+  refusals.
+- Code 0, no minidump, bugcheck 1001, application error or display or TDR event. A live `journalctl -k -f` watch on the
+  host ran during the session; `journalctl -k` over it (47 kernel lines) has no `NVRM: Xid`, and the same search over
+  2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the base and shut
+  off.
+- **Not run:** sampling any of these textures (that is #248's and #278's test), and `UpdateSubresource` with a short
+  pitch (#276).
