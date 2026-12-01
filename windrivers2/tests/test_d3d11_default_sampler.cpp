@@ -8,7 +8,8 @@
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
 //                                    --border [--warp] | --border-compare | --border-dump |
 //                                    --empty-slots [--warp] | --empty-rest [--warp] |
-//                                    --array-size [--warp] | --vertex-bc | --bc-values]
+//                                    --array-size [--warp] | --vertex-bc | --bc-values |
+//                                    --bc3-alpha]
 // --vertex-bc draws, on the vGPU and on WARP in one process, what a vs_4_0
 // shader reads from one-level RGBA8 (control), BC1_UNORM, BC1_UNORM_SRGB and
 // BC3_UNORM views with Load and with point and linear SampleLevel, and the same
@@ -1058,6 +1059,12 @@ Colour vs_linear(Point v) { return make(v, blended(v.texel)); }
 float4 ps_colour(Colour v) : SV_Target { return v.colour; }
 Where vs_where(Point v) { Where o; o.position = float4(v.position, 0, 1); o.texel = v.texel; return o; }
 float4 ps_load(Where v) : SV_Target { return loaded(floor(v.texel + 0.5)); }
+// --bc3-alpha: the loaded alpha around 128/255, magnified: red spans 127.5 to
+// 128.5 steps of 1/255, green 128 to 128.25.
+float4 ps_window(Where v) : SV_Target {
+    float steps = loaded(floor(v.texel + 0.5)).a * 255.0;
+    return float4(saturate(steps - 127.5), saturate((steps - 128.0) * 4.0), 0, 1);
+}
 float4 ps_point(Where v) : SV_Target { return pointed(floor(v.texel + 0.5)); }
 float4 ps_linear(Where v) : SV_Target { return blended(floor(v.texel + 0.5)); }
 )";
@@ -1343,6 +1350,128 @@ static int bc_values(IDXGIAdapter *adapter)
     return failures ? 1 : 0;
 }
 
+// --bc3-alpha (card #347): the fourth BC3 block of --bc-values, whose sixteen
+// alphas the reference decodes to 128.2/255, read by a pixel shader's Load and
+// magnified in the shader (ps_window) into an RGBA8 target, on the vGPU and on
+// WARP. One step of the green byte is about 0.001/255 of the loaded alpha, where
+// the plain RGBA8 target of --bc-values resolves 1/255. The control is an RGBA8
+// texture whose alphas run 126 to 129 along each row.
+static void bc3_alpha_on(IDXGIAdapter *adapter, bool warp)
+{
+    const char *const who = warp ? "warp" : "vgpu";
+    Canvas canvas;
+    ID3D11Buffer *unused;
+    open_scene(adapter, warp, canvas, unused);
+    float quads[64 * 6][4];
+    static const float corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+    for (UINT quad = 0; quad < 64; ++quad)
+        for (UINT v = 0; v < 6; ++v) {
+            float *at = quads[quad * 6 + v];
+            at[0] = -1.0f + (quad % 8 + corner[v][0]) / 4.0f;
+            at[1] = 1.0f - (quad / 8 + corner[v][1]) / 4.0f;
+            at[2] = static_cast<float>(quad % 8);
+            at[3] = static_cast<float>(quad / 8);
+        }
+    const D3D11_BUFFER_DESC buffer_desc = {sizeof(quads), D3D11_USAGE_IMMUTABLE,
+        D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA buffer_data = {quads, 0, 0};
+    ID3D11Buffer *vertices = nullptr;
+    check(device->CreateBuffer(&buffer_desc, &buffer_data, &vertices), "CreateGrid");
+    ID3DBlob *vs_code = nullptr, *ps_code = nullptr;
+    check(D3DCompile(vertex_bc_shader, sizeof(vertex_bc_shader) - 1, nullptr, nullptr,
+        nullptr, "vs_where", "vs_4_0", 0, 0, &vs_code, nullptr), "vs_where");
+    check(D3DCompile(vertex_bc_shader, sizeof(vertex_bc_shader) - 1, nullptr, nullptr,
+        nullptr, "ps_window", "ps_4_0", 0, 0, &ps_code, nullptr), "ps_window");
+    ID3D11VertexShader *vs = nullptr;
+    ID3D11PixelShader *ps = nullptr;
+    check(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(),
+        nullptr, &vs), "vs_where");
+    check(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(),
+        nullptr, &ps), "ps_window");
+    const D3D11_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    ID3D11InputLayout *layout = nullptr;
+    check(device->CreateInputLayout(elements, 2, vs_code->GetBufferPointer(),
+        vs_code->GetBufferSize(), &layout), "CreateGridLayout");
+    vs_code->Release();
+    ps_code->Release();
+    const UINT stride = 16, offset = 0;
+    context->IASetInputLayout(layout);
+    context->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
+    context->VSSetShader(vs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    for (int bc3 = 0; bc3 < 2; ++bc3) {
+        ID3D11ShaderResourceView *view = nullptr;
+        if (bc3) {
+            view = vertex_bc_texture(DXGI_FORMAT_BC3_UNORM, 16);
+        } else {
+            UINT texels[64];
+            for (UINT i = 0; i < 64; ++i)
+                texels[i] = (126u + i % 4u) << 24;
+            const D3D11_TEXTURE2D_DESC desc = {8, 8, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+                {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+            const D3D11_SUBRESOURCE_DATA initial = {texels, 32, 0};
+            ID3D11Texture2D *resource = nullptr;
+            check(device->CreateTexture2D(&desc, &initial, &resource), "CreateControl");
+            check(device->CreateShaderResourceView(resource, nullptr, &view), "ControlView");
+            resource->Release();
+        }
+        const char *const name = bc3 ? "BC3_UNORM" : "RGBA8-control";
+        context->PSSetShaderResources(0, 1, &view);
+        const float magenta[4] = {1, 0, 1, 1};
+        context->ClearRenderTargetView(canvas.view, magenta);
+        context->OMSetRenderTargets(1, &canvas.view, nullptr);
+        const D3D11_VIEWPORT port = {0, 0, static_cast<float>(EXTENT),
+            static_cast<float>(EXTENT), 0, 1};
+        context->RSSetViewports(1, &port);
+        context->Draw(64 * 6, 0);
+        context->CopyResource(canvas.staging, canvas.target);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        check(context->Map(canvas.staging, 0, D3D11_MAP_READ, 0, &mapped), "MapWindow");
+        const UINT cell = EXTENT / 8;
+        UINT uneven = 0;
+        for (UINT y = 0; y < 8; ++y) {
+            std::printf("bc3a %s %s row %u:", who, name, y);
+            for (UINT x = 0; x < 8; ++x) {
+                UINT value = 0;
+                for (UINT py = 0; py < cell; ++py)
+                    for (UINT px = 0; px < cell; ++px) {
+                        UINT here;
+                        std::memcpy(&here, static_cast<const char *>(mapped.pData) +
+                            (y * cell + py) * mapped.RowPitch + (x * cell + px) * 4, 4);
+                        if (!py && !px) value = here;
+                        else uneven += here != value;
+                    }
+                std::printf(" %08x", value);
+            }
+            std::printf("\n");
+        }
+        std::printf("bc3a %s %s: %u pixels differ within their texel's square\n", who, name,
+            uneven);
+        failures += uneven != 0;
+        context->Unmap(canvas.staging, 0);
+        ID3D11ShaderResourceView *none = nullptr;
+        context->PSSetShaderResources(0, 1, &none);
+        view->Release();
+    }
+    expect(device->GetDeviceRemovedReason() == S_OK,
+        warp ? "WARP's device is not removed" : "the vGPU's device is not removed");
+    context->ClearState();
+    context->Release();
+    device->Release();
+}
+
+static int bc3_alpha(IDXGIAdapter *adapter)
+{
+    bc3_alpha_on(adapter, false);
+    bc3_alpha_on(nullptr, true);
+    std::printf("bc3-alpha: done\n");
+    std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 // The largest difference of any channel, and the pixels with one above `limit`.
 static unsigned apart(const std::vector<UINT> &a, const std::vector<UINT> &b, unsigned limit,
     UINT &above)
@@ -1407,6 +1536,7 @@ int main(int argc, char **argv)
     const bool bcdump = argc == 2 && !std::strcmp(argv[1], "--bc-dump");
     const bool vertexbc = argc == 2 && !std::strcmp(argv[1], "--vertex-bc");
     const bool bcvalues = argc == 2 && !std::strcmp(argv[1], "--bc-values");
+    const bool bc3alpha = argc == 2 && !std::strcmp(argv[1], "--bc3-alpha");
     const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
     const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
     const bool array_sizes = argc >= 2 && !std::strcmp(argv[1], "--array-size");
@@ -1416,6 +1546,7 @@ int main(int argc, char **argv)
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
     if (argc != 1 && !warp && !dropped && !compared && !bcdump && !vertexbc && !bcvalues &&
+        !bc3alpha &&
         !(with_mode && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -1437,6 +1568,7 @@ int main(int argc, char **argv)
     if (bcdump) return bc_dump(adapter);
     if (vertexbc) return vertex_bc(adapter);
     if (bcvalues) return bc_values(adapter);
+    if (bc3alpha) return bc3_alpha(adapter);
     if (empties) return empty_slots(adapter, warp);
     if (rest) return empty_rest(adapter, warp);
     if (array_sizes) return array_size(adapter, warp);
