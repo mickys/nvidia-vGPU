@@ -417,9 +417,9 @@ the test, with the adapter disabled and after it was enabled again.
   `VaDrainWaitCountTrace` and `VaDrainGaveUpCountTrace` were absent at all four reads, and after the removal the two
   `VaFree*` values did not come back. This is not card #219's run.
 - **The `OSVGPU_INTERNAL_GPUMMU=1` half was not reachable and not run:** the only guest program that makes a virtual
-  context failed at `D3DKMTCreateContextVirtual` in its one run, while card #182 was open (card #167, below; not
-  retried here), so no packet could be queued to a healthy space. The start recheck and the record list have still
-  only run offline.
+  context failed at `D3DKMTCreateContextVirtual` in the one run of it that tried to make one, while card #182 was
+  open (card #167, below; not retried here), so no packet could be queued to a healthy space. The start recheck and
+  the record list have still only run offline.
 
 ### The gaps the #99 review named
 

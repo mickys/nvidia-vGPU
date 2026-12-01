@@ -252,3 +252,38 @@ a lost reply, with the real submission, completion path and predicate: a free wo
 queued, not once the second is held back, and again once a packet is accepted behind it (failed space). It fails when
 the held packet is not marked, and when virtual packets are ignored altogether. The wait function itself was not run
 on a held head, and nothing ran on a guest. The memory-pressure ban stands.
+
+### #215 on a guest with GPU-MMU, no memory pressure (card #258, 2026-12-01)
+
+Signed trial 2026.11.30.6134 with `OSVGPU_INTERNAL_GPUMMU=1` from `52eb50a9` (`main` as it was, with #215 and #240;
+clean tree, recorded by the build script before the build). Slot c01, round r0009, one install and one cold boot after
+it, under a live `journalctl -k -f` watch on the host, separate from the session script, with a hard stop at the first
+`NVRM: Xid`; the script would also have stopped on a recorded head timeout, a bugcheck or event 4101. No memory
+pressure and no provoked fault.
+
+| Read (seconds after boot) | `VaDrainWaitCountTrace`, `VaDrainGaveUpCountTrace` | `VaFreeWhileQueuedCountTrace` | `WddmAsyncTerminalTimeoutTrace`, `VaHistoryTrace` |
+| --- | --- | --- | --- |
+| before the test, then all cleared (36) | absent | 6 | absent |
+| after the test (59) | absent | absent | absent |
+
+- Boot: device code 0; `explorer`, `dwm` and the signed-in user were there. **The console picture is incomplete**, as
+  card #270 describes for GPU-MMU builds: in both `virsh screenshot` captures (after the boot, after the test) the
+  task bar with Start and Search is drawn, the rest of the screen is black and task bar icons are missing. The first
+  capture has no clock; the second has one.
+- One ordinary Direct3D 11 test, `test_d3d11_byte_textures` on the vGPU by name (feature level 10_1; draws, copies,
+  updates and readbacks): `PASS checks=43 failures=0`. It was not run on WARP in this session.
+- **`VaDrainGaveUpCountTrace` and `VaDrainWaitCountTrace` stayed absent.** `VaFreeWhileQueuedCountTrace` did not come
+  back after the clear, so the driver wrote no new count of it between the clear and the second read. Nothing was read
+  after that read; the shutdown that followed is not covered.
+- At the last guest readings: code 0, no minidump, bugcheck 1001, application error or display or TDR event, no
+  `RpcFailureTrace`. Clean shutdown. `journalctl -k` over the run window (47 kernel lines, the same count as the live
+  watch) has no `NVRM: Xid`; the same search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. The child was
+  then reset to the base and shut off.
+- **No virtual submission was run: I found no record of one on any guest.** The guest program for one,
+  `test_wddm_virtual_native`, has one recorded run that tried to make a virtual context: card #167's, before card
+  #182, which failed at `D3DKMTCreateContextVirtual`. #182's later runs of it (trials 6224 and 6225, `--map-only`)
+  only mapped memory, with no virtual context and no submission. It was not run here. A first virtual submission
+  belongs to card #175, which is blocked and carries a review's request to check the host's behaviour with
+  overlapping mappings before one is made. The `GpuVa*` traces were not read.
+- **Not shown:** #215's changed path, a virtual packet held back at its turn, did not run; it stays offline only. No
+  wait episode was recorded, so the wait has still not been seen to run on a guest. The memory-pressure ban stands.
