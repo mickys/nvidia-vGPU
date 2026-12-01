@@ -538,6 +538,12 @@ done:
 
 /* DXGI supplies the destination. Resolve the full surface in one write;
  * an UNORM destination still receives encoded sRGB presentation bytes. */
+/* A Resolve|Present Blt writes its destination with the CPU under a lock. The
+ * caller chooses that surface. One from OpenResource, whatever its origin, is
+ * taken like one of the device's own, as the plain DXGI Blt takes it: neither
+ * looks at the origin (card #262, test_umd_opened_trace). OpenResource has
+ * checked that the surface's rows lie within the allocation its description
+ * names, and the checks below require the source's size and the whole surface. */
 static HRESULT osvgpu_dxgi_resolve_present(DXGI_DDI_ARG_BLT *args, osvgpu_umd_device *device)
 {
     osvgpu_umd_resource *src = osvgpu_resource_from_handle(

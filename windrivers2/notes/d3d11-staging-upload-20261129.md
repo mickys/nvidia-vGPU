@@ -576,6 +576,37 @@ then reset to the base and shut off. No memory pressure was run.
 
 **Still open:** a resolve Blt into an opened surface (it needs the 4x qualification), and `OpenedWrite` lines for
 `Map`, mip generation, resolve, unordered access clears, draws, clears and Present destinations (none is added here).
+(Card #262, next section, fixes and tests what the resolve Blt does, offline.)
+
+## The `OpenedWrite` lines offline, and a resolve Blt into an opened surface (card #262, 2026-12-01)
+
+Offline only; nothing ran on a guest.
+
+**The lines now have a test.** The other replays build the user-mode driver with `OSVGPU_DDI_TRACE=0`, so removing an
+`OpenedWrite` line passed all of them. `tests/test_umd_opened_trace.c`, a new run of the UMD sweep, builds it with the
+trace on and takes over the ETW calls. An update, a copy, a plain DXGI Blt and a `Resolve|Present` Blt into a surface
+from `OpenResource` must each give exactly one line, with the operation, origin, allocation, extent and "no copy
+packet"; the same routes into a surface of the device's own give none. It fails when any of the three trace sites is
+removed, when the Blt line is moved after the resolve branch, and when the primary origin is left out of the trace's
+filter. The line's last word is only tested as 0: this device queues no copy packet.
+
+**A resolve Blt into an opened surface is allowed, as before; no behaviour changes.** The reasons:
+
+- the caller chooses the Blt's destination, and the plain DXGI Blt writes an opened surface of any origin without
+  looking at where it came from. A refusal only on the resolve path would treat the two differently;
+- the write is bounded. `OpenResource` takes a surface only if its rows lie within the allocation size its description
+  gives, and the resolve takes only the whole surface, of the source's size, linear, in the matching format;
+- it needs the 4x qualification, which is off by default.
+
+The test resolves into another UMD's surface (origin 2), a standard one (3), a primary (4) and a BGRA standard one
+with `Convert`: exact bytes, nothing written outside the rows' pixels. Without the qualification, and into an opened
+surface one texel narrower than the source, the Blt is refused before any lock; both refusals are still logged,
+because the line is written on entry. `ResolveSubresource` is a different path and is not changed: by the code it
+requires a destination the device holds pages for, so an opened surface does not pass it (not exercised by this test).
+
+**Not shown:** whether Direct3D or DXGI on a guest ever asks for a resolve into an opened surface; what a window or
+another process sees after one; ordering against the surface owner's own writes. `Map`, mip generation, resolve
+(`ResolveSubresource`), unordered access clears, draws, clears and Present destinations still have no line.
 
 ## Single-level BGRX8 uploads take the ring (card #179, one case, 2026-11-30)
 

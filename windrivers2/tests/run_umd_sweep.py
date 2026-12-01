@@ -57,7 +57,8 @@ FIXTURE_TOOLS = ("hlsl_to_dxbc.exe", "compiler-abi-probe.exe", "tessellation_fix
 PLAIN = ("test_umd_draw", "test_umd_d3d12_adapter", "test_umd_d3d12_device",
          "test_umd_d3d9_caps", "test_umd_probe_record",
          "test_umd_adapter_record", "test_umd_d3d9_context", "test_umd_counters",
-         "test_umd_format_query", "test_umd_multisample_query", "test_umd_compiler_reload")
+         "test_umd_format_query", "test_umd_multisample_query", "test_umd_compiler_reload",
+         "test_umd_opened_trace")
 OWNERSHIP = ("test_umd_shader_ownership", "test_umd_shader_ownership_geometry")
 # test_umd_draw modes that load the built DLL.
 DLL_MODES = ("--dxgi-flip-table", "--rgba8-4x-off", "--rgba8-4x-off-10.1", "--rgba8-4x-release",
