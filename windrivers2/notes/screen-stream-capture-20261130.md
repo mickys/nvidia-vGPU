@@ -159,6 +159,38 @@ cannot show is that this code does the right thing: card #186's guest comparison
 the compiler made then, through the user-mode compile path, on its own build; **the bytes in this file have not run on
 a GPU.** The rest of #288 is card #305.
 
+### The capture check and the two launches (card #305, first piece, 2026-12-01, offline only)
+
+`src/kmd/osvgpu_wddm_capture_launch.inc` is what the capture escape will have to do before it touches the hardware.
+**No miniport code includes it yet** (the channel and the escape do not exist), no miniport build changes, and nothing
+ran on a GPU.
+
+- `osvgpu_capture_check` takes the surface as the miniport records it and the caller's picture: where it starts, how
+  large it is, and the **pitch and chroma offset of the encoder's input layout, which it does not assume**. It takes a
+  linear BGRA or BGRX surface whose size the programs take (width a multiple of 16, even rows, neither side over
+  16384, at most 262144 luma workgroups), whose pitch is a multiple of 4 that holds a row, and whose rows fit its bytes; a picture pitch that is a
+  multiple of 64, at least the width and at most 65536; a chroma offset on a 1 KiB tile at or after the end of the
+  luma plane; and both planes inside the picture's bytes. It bounds the bytes read and the bytes written by 1 GiB, wants the
+  surface address 4-byte and the picture address 256-byte aligned, and refuses a picture that overlaps the surface. It
+  returns the three parameter words and the two ranges.
+- `osvgpu_capture_build_launch` builds one plane's launch from the carried program through the general compute
+  builder (`osvgpu_build_wddm_compute_general`, the builder of command 47). It puts the three buffers in the carried
+  slot order, and refuses a parameter buffer that overlaps the picture. The general builder keeps every buffer clear of
+  the program and the launch's control page.
+
+**Offline** (`test_capture_program`, in `make test`): the interpreter now runs the SPIR-V with the parameter words
+the check returns, and the picture equals `nvenc_in_tile_bgra`'s at the eight sizes of before and in two layouts of the
+caller's own (80x34 with pitch 256 and 4096 bytes between the planes; 1280x800 with pitch 1536 and 1024 bytes
+between). The check refuses 35 bad surfaces and pictures and writes nothing; for both planes, constant buffer 0 holds
+each buffer's address in the slot the carried program names, with the plane's grid, and the whole launch equals the
+general builder's for a packet written out by hand; 14 bad launches write nothing. Twelve control reverts (a check
+removed, the chroma word taken from the plane size, two bindings swapped) each make the test fail.
+
+**Not shown:** the carried code still has not run on a GPU, and nothing here shows that the launch the builder makes
+would run on a channel the miniport owns: command 47 runs it on a process compute context. That the surface stays
+mapped during the pass, the order after Present and the caller check are the escape's, which is not written. The
+encoder's real pitch and chroma offset were not read here. The rest of #305 is card #324.
+
 ## The client side
 
 The reference encoder already accepts an input it did not load: `Enc.extInput`,

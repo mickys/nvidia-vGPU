@@ -63,7 +63,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 
 # The screen stream's colour pass, interpreted and compared with the NVENC
 # client's CPU conversion.
-$(BUILD)/test_capture_program: tests/test_capture_program.c src/capture_program.c include/osvgpu/capture_program.h src/um/nvenc/osvgpu_nvenc_blocklinear.c tests/compat/blocklinear.h
+$(BUILD)/test_capture_program: tests/test_capture_program.c src/capture_program.c include/osvgpu/capture_program.h src/kmd/osvgpu_wddm_capture_native.inc src/kmd/osvgpu_wddm_capture_launch.inc include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/escape.h src/um/nvenc/osvgpu_nvenc_blocklinear.c tests/compat/blocklinear.h
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Itests/compat -o $@ tests/test_capture_program.c src/capture_program.c src/um/nvenc/osvgpu_nvenc_blocklinear.c
 

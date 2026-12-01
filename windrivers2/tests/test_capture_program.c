@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "osvgpu/capture_program.h"
+#include "osvgpu/escape.h"
+#include "osvgpu/wddm_compute_general.h"
+#include "../src/kmd/osvgpu_wddm_capture_native.inc"
+#include "../src/kmd/osvgpu_wddm_capture_launch.inc"
 #include "blocklinear.h"
 
 #define CHECK(test) do { \
@@ -237,11 +241,21 @@ static void fill_source(uint32_t *source, size_t pitch_words, uint32_t width, ui
 
 static struct program programs[2];
 
-static void compare_size(uint32_t width, uint32_t rows)
+/* The surface and the picture as the miniport would describe them, at made-up
+ * GPU addresses: the interpreter works on the host buffers. */
+static osvgpu_capture_surface capture_surface(uint32_t width, uint32_t rows, uint32_t pitch)
+{
+    return (osvgpu_capture_surface){0x100000000ULL, (uint64_t)pitch * rows, width, rows, pitch,
+                                    OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, 0};
+}
+
+/* pitch_align: what the picture's pitch is rounded to. gap: bytes between the
+ * end of the luma plane and the chroma plane. */
+static void compare_size(uint32_t width, uint32_t rows, size_t pitch_align, size_t gap)
 {
     const size_t source_pitch = width + 5u; /* the surface's pitch need not be the width */
-    const size_t pitch = (width + 63u) & ~63u;
-    const size_t luma = nvenc_in_plane_size(pitch, rows);
+    const size_t pitch = (width + pitch_align - 1u) / pitch_align * pitch_align;
+    const size_t luma = nvenc_in_plane_size(pitch, rows) + gap;
     const size_t bytes = luma + nvenc_in_plane_size(pitch, rows / 2u);
     uint32_t *source = malloc(source_pitch * rows * 4u);
     uint32_t *picture = malloc(bytes);
@@ -252,13 +266,18 @@ static void compare_size(uint32_t width, uint32_t rows)
     memset(reference, 0xa5, bytes);
     nvenc_in_tile_bgra(reference, reference + luma, (const uint8_t *)source,
                        source_pitch * 4u, width, rows, pitch);
-    const struct osvgpu_capture_parameters parameters = {
-        .source_pitch_words = (uint32_t)source_pitch, .picture_pitch = (uint32_t)pitch,
-        .chroma_word = (uint32_t)(luma / 4u),
-    };
+    /* The parameters and sizes are the miniport's check's (card #305). */
+    const osvgpu_capture_surface surface =
+        capture_surface(width, rows, (uint32_t)source_pitch * 4u);
+    const osvgpu_capture_picture target = {0x200000000ULL, bytes, luma, (uint32_t)pitch};
+    osvgpu_capture_checked checked;
+    CHECK(osvgpu_capture_check(&surface, &target, &checked) == OSVGPU_OK);
+    CHECK(checked.picture.bytes == bytes && checked.source.bytes == source_pitch * rows * 4u);
+    CHECK(osvgpu_capture_plane_bytes((uint32_t)pitch, rows) == nvenc_in_plane_size(pitch, rows));
+    const struct osvgpu_capture_parameters parameters = checked.parameters;
     const struct buffers memory = {
         .source = source, .source_words = source_pitch * rows, .picture = picture,
-        .written = written, .picture_words = bytes / 4u,
+        .written = written, .picture_words = checked.picture.bytes / 4u,
         .parameters = &parameters.source_pitch_words,
     };
     for (int plane = 0; plane < 2; ++plane) {
@@ -284,6 +303,205 @@ static void compare_size(uint32_t width, uint32_t rows)
     free(picture);
     free(reference);
     free(written);
+}
+
+/* Card #305: what the miniport's capture check takes and refuses. */
+static void capture_checks(void)
+{
+    const osvgpu_capture_surface surface = capture_surface(1280, 800, 5120);
+    const uint64_t luma = 1280u * 800u, chroma = 1280u * 400u;
+    const osvgpu_capture_picture target = {0x200000000ULL, luma + chroma, luma, 1280};
+    osvgpu_capture_checked checked;
+    CHECK(osvgpu_capture_check(&surface, &target, &checked) == OSVGPU_OK);
+    CHECK(checked.parameters.source_pitch_words == 1280 &&
+          checked.parameters.picture_pitch == 1280 &&
+          checked.parameters.chroma_word == luma / 4u &&
+          checked.source.va == surface.gpu_va && checked.source.bytes == 5120u * 800u &&
+          checked.picture.va == target.gpu_va && checked.picture.bytes == luma + chroma);
+    /* BGRX is taken as BGRA is. */
+    osvgpu_capture_surface s = surface;
+    s.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    CHECK(osvgpu_capture_check(&s, &target, &checked) == OSVGPU_OK);
+    unsigned refusals = 0;
+    const osvgpu_capture_checked untouched = checked;
+    /* A picture with room to spare, so that one bad value is refused for itself
+     * and not for running into the luma plane or past the buffer. */
+    const osvgpu_capture_picture roomy = {0x200000000ULL, 8 * luma, 2 * luma, 1280};
+    {
+        osvgpu_capture_checked taken;
+        CHECK(osvgpu_capture_check(&surface, &roomy, &taken) == OSVGPU_OK);
+    }
+#define REFUSED(base, surface_member, surface_value, picture_member, picture_value, expected) do { \
+        osvgpu_capture_surface a = surface; \
+        osvgpu_capture_picture b = base; \
+        a.surface_member = (surface_value); \
+        b.picture_member = (picture_value); \
+        CHECK(osvgpu_capture_check(&a, &b, &checked) == (expected)); \
+        CHECK(!memcmp(&checked, &untouched, sizeof(checked))); \
+        ++refusals; \
+    } while (0)
+#define BAD_SURFACE(member, value, expected) \
+    REFUSED(roomy, member, value, pitch, roomy.pitch, expected)
+#define BAD_PICTURE(member, value) REFUSED(roomy, flags, 0, member, value, OSVGPU_ERR_RANGE)
+#define BAD_TIGHT(member, value) REFUSED(target, flags, 0, member, value, OSVGPU_ERR_RANGE)
+    BAD_SURFACE(flags, 1, OSVGPU_ERR_FORMAT);
+    BAD_SURFACE(format, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, OSVGPU_ERR_FORMAT);
+    BAD_SURFACE(format, 0, OSVGPU_ERR_FORMAT);
+    BAD_SURFACE(width, 0, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(width, 1272, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(width, 16400, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(height, 0, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(height, 799, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(height, 802, OSVGPU_ERR_RANGE);      /* past the surface's bytes */
+    BAD_SURFACE(pitch, 5116, OSVGPU_ERR_RANGE);      /* shorter than a row */
+    { /* not a multiple of 4, in bytes large enough for it */
+        osvgpu_capture_surface a = surface;
+        a.pitch = 5122;
+        a.bytes = 5122u * 800u;
+        CHECK(osvgpu_capture_check(&a, &target, &checked) == OSVGPU_ERR_RANGE);
+        ++refusals;
+    }
+    BAD_SURFACE(pitch, 0xfffffffcu, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(bytes, 5120u * 800u - 4u, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(gpu_va, 0, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(gpu_va, 0x100000002ULL, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(gpu_va, UINT64_MAX - 4095u, OSVGPU_ERR_RANGE);
+    BAD_SURFACE(gpu_va, roomy.gpu_va + 4096u, OSVGPU_ERR_RANGE); /* on the picture */
+    BAD_PICTURE(pitch, 0);
+    BAD_PICTURE(pitch, 1216);                          /* narrower than the surface */
+    BAD_PICTURE(pitch, 1312);                          /* not a multiple of 64 */
+    BAD_PICTURE(pitch, 0xffffffc0u);
+    BAD_PICTURE(chroma_offset, 0);
+    BAD_PICTURE(chroma_offset, luma - 1024u);          /* into the luma plane */
+    BAD_PICTURE(chroma_offset, 2 * luma + 512u);       /* not on a tile */
+    BAD_PICTURE(chroma_offset, UINT64_MAX - 1023u);
+    BAD_TIGHT(chroma_offset, luma + 1024u);            /* past the buffer */
+    BAD_TIGHT(bytes, luma + chroma - 1u);
+    BAD_PICTURE(gpu_va, 0);
+    BAD_PICTURE(gpu_va, 0x200000010ULL);
+    BAD_PICTURE(gpu_va, UINT64_MAX - 255u);
+    BAD_PICTURE(gpu_va, surface.gpu_va + 256u);        /* on the surface */
+    /* A pitch over the bound, in a layout that is good otherwise. */
+    {
+        const osvgpu_capture_picture wide = {0x200000000ULL, UINT64_C(1) << 29,
+            65600u * 800u, 65600};
+        CHECK(osvgpu_capture_check(&surface, &wide, &checked) == OSVGPU_ERR_RANGE);
+        ++refusals;
+    }
+    /* The byte bound, with a buffer large enough to say yes otherwise. */
+    {
+        osvgpu_capture_picture b = {0x200000000ULL, UINT64_C(1) << 40,
+            OSVGPU_CAPTURE_MAX_BYTES - 1024u, 1280};
+        CHECK(osvgpu_capture_check(&surface, &b, &checked) == OSVGPU_ERR_RANGE);
+        b.chroma_offset = OSVGPU_CAPTURE_MAX_BYTES + 1024u;
+        CHECK(osvgpu_capture_check(&surface, &b, &checked) == OSVGPU_ERR_RANGE);
+        osvgpu_capture_surface a = surface;
+        a.pitch = ((uint32_t)(OSVGPU_CAPTURE_MAX_BYTES / 800u) + 4u) & ~3u;
+        a.bytes = (uint64_t)a.pitch * 800u;
+        CHECK(a.bytes > OSVGPU_CAPTURE_MAX_BYTES &&
+              osvgpu_capture_check(&a, &target, &checked) == OSVGPU_ERR_RANGE);
+        refusals += 3;
+    }
+    CHECK(osvgpu_capture_check(NULL, &target, &checked) == OSVGPU_ERR_ARGUMENT);
+    CHECK(osvgpu_capture_check(&surface, NULL, &checked) == OSVGPU_ERR_ARGUMENT);
+    CHECK(osvgpu_capture_check(&surface, &target, NULL) == OSVGPU_ERR_ARGUMENT);
+#undef REFUSED
+#undef BAD_SURFACE
+#undef BAD_PICTURE
+#undef BAD_TIGHT
+    printf("capture check: BGRA and BGRX taken, %u surfaces and pictures refused\n", refusals);
+}
+
+static uint64_t cb0_u64(const struct osvgpu_wddm_compute_launch *launch, unsigned offset,
+                        unsigned bytes)
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < bytes; ++i)
+        value |= (uint64_t)launch->control.cb0[offset + i] << (8u * i);
+    return value;
+}
+
+/* The two launches: constant buffer 0 holds each buffer's address in the slot
+ * the carried program expects it in, and the grid is the plane's. */
+static void capture_launches(void)
+{
+    const osvgpu_capture_surface surface = capture_surface(1920, 1080, 7680);
+    const uint64_t luma = nvenc_in_plane_size(1920, 1080);
+    const osvgpu_capture_picture target = {0x200000000ULL,
+        luma + nvenc_in_plane_size(1920, 540), luma, 1920};
+    const struct osvgpu_wddm_compute_range program = {0x300000000ULL, 4096},
+        parameters = {0x300001000ULL, 4096}, control = {0x300002000ULL, 4096};
+    const uint64_t addresses[3] = {surface.gpu_va, target.gpu_va, parameters.va};
+    for (int plane = 0; plane < 2; ++plane) {
+        struct osvgpu_wddm_compute_launch launch;
+        osvgpu_capture_checked checked;
+        CHECK(osvgpu_capture_build_launch((enum osvgpu_capture_plane)plane, &surface, &target,
+            program, parameters, control, 7u, &checked, &launch) == OSVGPU_OK);
+        const osvgpu_capture_native_program *carried = &osvgpu_capture_native_programs[plane];
+        for (unsigned slot = 0; slot < 3; ++slot)
+            CHECK(cb0_u64(&launch, slot * 8u, 8) == addresses[carried->slot_binding[slot]]);
+        uint32_t groups[3];
+        CHECK(osvgpu_capture_groups((enum osvgpu_capture_plane)plane, 1920, 1080, groups));
+        for (unsigned axis = 0; axis < 3; ++axis)
+            CHECK(cb0_u64(&launch, OSVGPU_SPIRV_COMPUTE_GROUP_COUNT_OFFSET + axis * 4u, 4) ==
+                  groups[axis]);
+        CHECK(launch.push_dwords && checked.picture.bytes == target.bytes);
+        /* The launch is the general builder's for the same packet, written out
+         * here by hand from the carried values. */
+        struct osvgpu_wddm_compute_general packet = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL,
+            .code_bytes = plane ? 1952u : 1520u, .gprs = 24,
+            .grid = {120, plane ? 540u : 1080u, 1}, .local = {4, 1, 1}, .bindings = 3,
+            /* Slots 0, 1 and 2 are bindings 2, 0 and 1. */
+            .buffer = {{0, 12, OSVGPU_SPIRV_COMPUTE_READ},
+                       {0, 7680u * 1080u, OSVGPU_SPIRV_COMPUTE_READ},
+                       {0, (uint32_t)target.bytes, OSVGPU_SPIRV_COMPUTE_WRITE}},
+        };
+        const struct osvgpu_wddm_compute_range views[3] = {
+            {parameters.va, 12}, {surface.gpu_va, 7680u * 1080u}, {target.gpu_va, target.bytes}};
+        struct osvgpu_wddm_compute_launch expected;
+        CHECK(osvgpu_build_wddm_compute_general(&packet, views, 3, program, control, 7u,
+            &expected) == OSVGPU_OK);
+        CHECK(!memcmp(&launch, &expected, sizeof(launch)));
+    }
+    /* Refusals of the launch's own: nothing is written. */
+    static struct osvgpu_wddm_compute_launch launch, blank;
+    osvgpu_capture_checked checked, untouched;
+    memset(&checked, 0x5a, sizeof(checked));
+    memset(&untouched, 0x5a, sizeof(untouched));
+    unsigned refusals = 0;
+#define NO_LAUNCH(plane, surface_value, program_value, parameters_value, control_value, payload) do { \
+        CHECK(osvgpu_capture_build_launch((enum osvgpu_capture_plane)(plane), &(surface_value), \
+            &target, (program_value), (parameters_value), (control_value), (payload), &checked, \
+            &launch) != OSVGPU_OK); \
+        CHECK(!memcmp(&launch, &blank, sizeof(launch)) && \
+              !memcmp(&checked, &untouched, sizeof(checked))); \
+        ++refusals; \
+    } while (0)
+    osvgpu_capture_surface bad = surface;
+    bad.flags = 1;
+    NO_LAUNCH(0, bad, program, parameters, control, 7u);
+    NO_LAUNCH(2, surface, program, parameters, control, 7u);
+    const struct osvgpu_wddm_compute_range
+        none = {0, 0}, short_parameters = {0x300001000ULL, 8},
+        on_picture = {target.gpu_va + 4096u, 4096}, on_control = {control.va, 4096},
+        short_program = {0x300000000ULL, 1504}, unaligned = {0x300000008ULL, 4096};
+    NO_LAUNCH(0, surface, none, parameters, control, 7u);
+    NO_LAUNCH(0, surface, short_program, parameters, control, 7u);
+    NO_LAUNCH(0, surface, unaligned, parameters, control, 7u);
+    NO_LAUNCH(0, surface, on_picture, parameters, control, 7u);
+    NO_LAUNCH(0, surface, on_control, parameters, control, 7u);
+    NO_LAUNCH(0, surface, program, none, control, 7u);
+    NO_LAUNCH(0, surface, program, short_parameters, control, 7u);
+    NO_LAUNCH(0, surface, program, on_picture, control, 7u);
+    NO_LAUNCH(0, surface, program, on_control, control, 7u);
+    NO_LAUNCH(0, surface, program, parameters, on_picture, 7u);
+    NO_LAUNCH(0, surface, program, parameters, none, 7u);
+    NO_LAUNCH(0, surface, program, parameters, control, 0u);
+#undef NO_LAUNCH
+    printf("capture launches: both planes put each buffer in its carried slot; %u launches "
+           "refused\n", refusals);
 }
 
 int main(void)
@@ -325,7 +543,12 @@ int main(void)
     static const uint32_t sizes[][2] = {{16, 2}, {64, 16}, {80, 34}, {144, 18}, {128, 64},
         {800, 600}, {1280, 800}, {1920, 1080}};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
-        compare_size(sizes[i][0], sizes[i][1]);
+        compare_size(sizes[i][0], sizes[i][1], 64, 0);
+    /* A caller's own layout: a wider pitch and a chroma plane further on. */
+    compare_size(80, 34, 256, 4096);
+    compare_size(1280, 800, 512, 1024);
+    capture_checks();
+    capture_launches();
     puts("capture colour pass: PASS");
     return 0;
 }
