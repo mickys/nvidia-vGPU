@@ -5595,11 +5595,14 @@ int main(void)
     CHECK(check_occlusion(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_level_views(open, &args, &callbacks, &funcs) == 0);
     CHECK(check_mip_filter(open, &args, &callbacks, &funcs) == 0);
-    /* Every draw packet these three submitted, counted or not. */
-    CHECK(!refused_draws && textured_validated && validated_draws > textured_validated &&
-          backed_draws);
+    /* Every draw packet submitted through draw_render, counted or not. The
+     * numbers are pinned: a check that stopped seeing some packets (the counted
+     * ones, say) would still pass on the rest (card #346). A change that adds or
+     * removes a draw in these tests changes them: update them here. */
     printf("D3D9 draw packets: the shared validator accepted all %u, %u of them textured, "
            "%u with a tiled backing\n", validated_draws, textured_validated, backed_draws);
+    CHECK(!refused_draws && validated_draws == 12444 && textured_validated == 49 &&
+          backed_draws == 6);
     CHECK(queue_creates && queue_destroys);
 #endif
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);

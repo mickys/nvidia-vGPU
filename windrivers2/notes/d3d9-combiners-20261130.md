@@ -429,7 +429,7 @@ two functions as follows.
 All 12,423 packets were accepted: 28 textured, 6 with a tiled backing. Most are repeats, from the loop that fills the
 report ring: only 47 packets differ in their bytes, 14 of them textured (measured once with a temporary hash in the
 test, not part of it). These counts are from the handed-in tree `f32168da`; with #330 merged as well, the replay
-accepts 12,444 packets, 49 textured, 6 with a tiled backing. The test does not pin these counts.
+accepts 12,444 packets, 49 textured, 6 with a tiled backing. (The test pins these counts since card #346: last section.)
 
 Four changes to what the driver sends were each tried; all of them compiled:
 
@@ -447,3 +447,25 @@ nothing about it.
 Not covered: the checks the miniport makes around the validator (allocation objects, write access, the tiled backing and
 the report allocation), the encoder that turns a packet into GPU commands, and any GPU or guest. The second lane test,
 `tests/test_d3d9_textured_draw.cpp`, runs against the Windows runtime and does not see packets.
+
+## The packet counts are pinned (card #346, one piece, 2026-12-01)
+
+#328's review found that the final check pinned no counts: with the counted draws left unchecked, the replay still
+passed. It now requires exactly 12,444 checked packets, 49 of them textured, 6 with a tiled backing, and no refusal.
+The line with the counts is printed before the check, so a failing run shows them. **A change that adds or removes a
+draw in these tests has to update the three numbers.** The numbers cover every draw packet submitted through
+the replay's `draw_render` callback.
+
+Controls, each one change to the test on a copy of the tree, run with the check before and after this change (UMD sweep
+build, D3D9 HAL on, under Wine; judged by the last line the run printed as well as its exit status):
+
+| Change | Counts printed (checked / textured / backed) | Old check | New check |
+| --- | --- | --- | --- |
+| none | 12,444 / 49 / 6 | | passes |
+| counted draws not checked | 150 / 48 / 2 | passes | fails |
+| the first packet sent outside a counted draw not checked | 12,443 / 49 / 6 | passes | fails |
+| textured packets sent outside a counted draw not checked | 12,396 / 1 / 4 | passes | fails |
+| only one textured packet counted | 12,444 / 1 / 6 | passes | fails |
+| the first tiled backing not counted | 12,444 / 49 / 5 | passes | fails |
+
+Test only; no driver source changed. Nothing ran on a GPU or guest.
