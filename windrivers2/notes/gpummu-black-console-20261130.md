@@ -151,6 +151,7 @@ taken in the session). The capture taken inside the session, which does not go t
 copy, shows the same kind of black areas. The default build on this slot and base showed wallpaper, icons and window
 contents (card #208's 6231 captures, a day earlier; no default trial was booted in this run). So something before the
 copy is missing in this build. Its cause was not read; it has a card of its own (#270).
+(#270 found it; see "The incomplete desktop" at the end.)
 
 **Offline.** `test-wddm-stop` gains the segment 0 cases and now also builds with `OSVGPU_INTERNAL_GPUMMU=1` (one include
 path in its rule, and a stand-in for the GPU-VA call its stop paths make); it passes both ways. Five changes to the
@@ -167,3 +168,83 @@ told apart by the address reported at vblank), a change of resolution, monitor s
 flip goes through the same function with its plane's segment and address, so a GPU-MMU build now also takes one that
 names segment 0, address 0; no logged call in these boots was such a flip), and a second boot of either fixed trial. The record takes no lock between its writers and the save, so an entry written
 during a save can be half old.
+
+## The incomplete desktop (card #270, 2026-12-01)
+
+**Fix, GPU-MMU builds only:** `DxgkDdiCreateAllocation` now sets
+`FlagsWddm2.AccessedPhysically` on every allocation it makes. With it, the
+GPU-MMU boot's desktop was complete again. A default build does not set it.
+
+**Why it matters (Microsoft, "GPU segments",
+<https://learn.microsoft.com/en-us/windows-hardware/drivers/display/gpu-segments>):**
+an aperture-segment allocation without the flag is "Not mapped. System memory
+pages, only mapped by GPU page tables, not to the aperture segment"; with it,
+"Mapped when resident"; and "Primary surfaces that don't have this flag set will
+be mapped into the aperture only when being displayed." Every allocation of this
+miniport prefers the aperture segment; its `Render` and `Present` take
+allocations from the allocation list; and a standard or section-backed surface
+gets the miniport's mapping of its pages only from `MapApertureSegment` (read
+from the code). **That the missing content was in surfaces left without that
+mapping is my reading of these three things and the result below; the run did not
+identify the surfaces.**
+
+**The run.** c03, round r0009, base b0004, three counted boots, one each: release
+driver 6000 (the reference), then trial 2026.11.30.6322 (`main` at `13a2f2e1`,
+clean), then 2026.11.30.6323 (the same tree plus the miniport change and a test
+assertion; tree `a173d947`), both trials with `OSVGPU_INTERNAL_GPUMMU=1
+OSVGPU_DIAGNOSTIC_DISPLAY_LOG=1`; each build script wrote its source record
+before `make`. The two user-mode driver files have the same `.text`. Each boot:
+the registry values, a `virsh screenshot` when idle, a repainting window, a
+capture inside the session and a second screenshot. (In the reference boot my
+start script hid the window, so that boot shows the idle desktop only.) The
+miniport's display values were deleted after each install, before the shutdown.
+
+| | 6322, without the flag | 6323, with it |
+|---|---|---|
+| wallpaper, desktop icons | black, none | shown |
+| inside the windows, the repainting window's content | black (frames only) | shown (the moving square and the clock) |
+| task bar icons, clock | several missing, no clock | all there |
+| capture inside the session | the same black areas | the same content as the screenshot |
+| `CreateAllocationOutFlagsWddm2Trace` (the last allocation's) | 21 | 32789 (21 plus bit 15) |
+| `DxgkDdiSetVidPnSourceAddress` (display log) | segment 0, address 0 | segment 1, `0xc0000000` |
+| `ApertureMapCallCountTrace`, before and after the window | 89, 136 | 586, 757 |
+| `ApertureUnmapCallCountTrace` | 8, 8 | 195, 229 |
+| `PrimaryBind*`, before and after the window | unchanged (600 pages, one address) | changed (2 pages, then 192, new addresses) |
+
+Above the task bar (962,560 pixels), 6323's idle screenshot is **pixel for pixel
+the reference boot's second screenshot** (`release-window.png`). The reference's
+first one has another Windows Spotlight picture. In the task bar most pixels
+differ slightly and 649 by more than 32 levels (590 in the weather widget, where both read -2°C Sunny but only 6323 shows the weather icon, and 59 in the clock's minute).
+6322's idle screenshot is black in all 962,560.
+
+**Not as expected:** 6322's boot also held `PrimaryBind*` values and counted
+`MapApertureSegment` calls, although card #208 saw no `PrimaryBind*` in a
+GPU-MMU boot after deleting the values and booting again. `PrimaryBind*` did not
+change between 6322's two readings, and the install may have started the new
+driver in the old boot, so these values cannot be dated to the counted boot. **So
+this run does not show that no shared surface was bound without the flag**, only
+that binds went on while the window ran with it and none was recorded without
+it.
+
+**Segment 0.** In 6323's boot every logged source-address call named the aperture
+segment, so card #240's segment 0, address 0 form was not used. It is still
+accepted in GPU-MMU builds. Whether to remove it is open.
+
+All three boots at their last reading: Code 0, no minidump, bugcheck event,
+application error or display/TDR event. Host `journalctl -k` over the slot's whole
+use (15:25:54 to 15:36:32, 85 kernel lines): no `NVRM: Xid`; the same search over
+16:25 to 16:26 on 2026-11-30 finds that day's Xid 31. Each boot also ran under a
+live watch. No memory pressure and no provoked fault.
+
+**Offline.** `test_wddm_allocation_formats.py` compiles the miniport's
+`FlagsWddm2` statements with GPU-MMU off and on: the flag is set only with it on
+(without the change the GPU-MMU form fails). `test-wddm-present-pitch` asserts the
+default build leaves it unset. `test-wddm-stop` gained the two cases #270 listed
+for the segment 0 form (segment 0 at the aperture's base address, and a primary
+larger than the aperture, both refused); each code change they were listed for now
+fails it.
+
+**Not covered:** the card's suggested draw-and-read-back programs were not run;
+D3D12 or any virtual-context submission with the flag; flips, MPO, a resolution
+change, sleep and resume; aperture use under load (a GPU-MMU build now maps what
+a default build maps); a second boot of either trial.

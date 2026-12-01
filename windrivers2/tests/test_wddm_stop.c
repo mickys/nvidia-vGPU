@@ -2763,6 +2763,11 @@ static void check_segment0_primary(void)
     mode.PrimaryAddress.QuadPart = 0x1000;
     CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
           STATUS_INVALID_PARAMETER);
+    /* Nor segment 0 at the aperture's base address, which is offset 0 in the
+     * aperture segment. */
+    mode.PrimaryAddress.QuadPart = OSVGPU_APERTURE_BASE;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          STATUS_INVALID_PARAMETER);
     mode.PrimaryAddress.QuadPart = 0;
     mode.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID + 1u;
     CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
@@ -2780,6 +2785,12 @@ static void check_segment0_primary(void)
           STATUS_INVALID_PARAMETER);
     bad = a;
     bad.magic = 0;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          STATUS_INVALID_PARAMETER);
+    /* The range check also holds: no primary larger than the aperture. */
+    bad = a;
+    bad.desc.allocation_bytes = OSVGPU_APERTURE_SIZE + PAGE_SIZE;
+    CHECK(bad.desc.allocation_bytes > OSVGPU_APERTURE_SIZE);
     CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
           STATUS_INVALID_PARAMETER);
     CHECK(!osvgpu_wddm_primary_allocation(&adapter.primary_binding) && !lock_depth);

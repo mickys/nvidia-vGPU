@@ -487,6 +487,49 @@ def check_backing(kmd):
     print("WDDM section-backed allocation: fresh zeroed pages, no caller memory: passed")
 
 
+def check_residency_flags(kmd):
+    """The WDDM 2 residency flags a new allocation gets, in a default build and
+    in a GPU-MMU one. Under GPU-MMU only an allocation marked as accessed
+    physically is mapped into the aperture, which is where the miniport gets the
+    pages of a standard or section-backed surface (card #270)."""
+    create = kmd[kmd.index("static NTSTATUS osvgpu_wddm_create_allocation_impl("):]
+    block = create[create.index("    allocation_info->FlagsWddm2.Value = 0;\n"):
+                   create.index("    if (args->Flags.Resource && !allocation->is_standard &&\n")]
+    source = r"""
+#include <assert.h>
+#include <string.h>
+#define TRUE 1
+typedef struct { struct { unsigned Value, CpuVisible, ExistingSysMem, Cached,
+    AccessedPhysically; } FlagsWddm2; } ALLOCATION_INFO;
+int main(void)
+{
+    for (int owns_backing_pages = 0; owns_backing_pages < 2; ++owns_backing_pages) {
+        ALLOCATION_INFO info, *allocation_info = &info;
+        memset(&info, 0xa5, sizeof(info));
+        info.FlagsWddm2.AccessedPhysically = 0; /* a flag of the zeroed union */
+""" + block + r"""
+        assert(info.FlagsWddm2.CpuVisible == 1);
+        assert(info.FlagsWddm2.ExistingSysMem == (unsigned)!owns_backing_pages);
+        assert(info.FlagsWddm2.Cached == (unsigned)!owns_backing_pages);
+        assert(info.FlagsWddm2.AccessedPhysically == OSVGPU_INTERNAL_GPUMMU);
+    }
+    return 0;
+}
+"""
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "residency.c"
+        path.write_text(source)
+        for gpummu in (0, 1):
+            binary = Path(directory) / f"residency{gpummu}"
+            subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            f"-DOSVGPU_INTERNAL_GPUMMU={gpummu}",
+                            "-DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=0", str(path),
+                            "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+    print("WDDM allocation residency flags: accessed physically only under GPU-MMU: passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--triangle", type=Path, help="directory with verified VS/GS/PS SPH and code")
@@ -494,6 +537,7 @@ def main():
     inputs = triangle_source(args.triangle)
     kmd = (ROOT / "src/kmd/wddm.c").read_text()
     check_backing(kmd)
+    check_residency_flags(kmd)
     check_paging(kmd)
     create = kmd[kmd.index("static NTSTATUS osvgpu_wddm_create_allocation_impl("):]
     validation = create[create.index("    if (allocation_info->pPrivateDriverData != NULL"):

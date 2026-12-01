@@ -9932,6 +9932,15 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     allocation_info->FlagsWddm2.AccessedPhysically =
         osvgpu_wddm_clear_reference_register(adapter, allocation);
 #endif
+#if OSVGPU_INTERNAL_GPUMMU
+    /* Render and Present name allocations in their lists, and a standard or
+     * section-backed surface gets the miniport's mapping of its pages only from
+     * MapApertureSegment (card #270). Under GPU-MMU, VidMm maps an
+     * aperture-segment allocation there only if it is marked as accessed
+     * physically; without the mark its pages stay behind VidMm's own page
+     * tables. */
+    allocation_info->FlagsWddm2.AccessedPhysically = TRUE;
+#endif
     if (args->Flags.Resource && !allocation->is_standard &&
         !allocation->desc.flags && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format)) {
         allocation->trace_id = InterlockedIncrement64(&osvgpu_wddm_allocation_trace_sequence);

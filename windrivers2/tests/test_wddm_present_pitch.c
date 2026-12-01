@@ -553,6 +553,9 @@ static osvgpu_wddm_allocation *create_and_open(osvgpu_wddm_device *device,
     CHECK(info.FlagsWddm2.CpuVisible);
     CHECK(info.FlagsWddm2.ExistingSysMem == !owned);
     CHECK(info.FlagsWddm2.Cached == !owned);
+    /* A GPU-MMU build has to ask for the aperture mapping that a default build
+     * gets without asking (card #270). */
+    CHECK(info.FlagsWddm2.AccessedPhysically == OSVGPU_INTERNAL_GPUMMU);
     CHECK(info.PreferredSegment.SegmentId0 == OSVGPU_APERTURE_SEGMENT_ID);
     CHECK(info.SupportedReadSegmentSet == 1u << (OSVGPU_APERTURE_SEGMENT_ID - 1u));
     CHECK(info.SupportedWriteSegmentSet == info.SupportedReadSegmentSet);
