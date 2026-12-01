@@ -126,10 +126,10 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
             const BOOL bc1_normal = v->format == DXGI_FORMAT_BC1_UNORM;
-            /* BC1_UNORM is not a SquidRoom normal map: any pixel slot and any
-             * sampler work, as for every other UNORM view (card #195). The
-             * sRGB BC1 profiles keep their narrow bindings. */
-            if (bc1 && (stage != 1 || (!bc1_normal && (slot != 0 || !(p->sampler_mask & 1u))) ||
+            /* A linear BC1 view, UNORM or sRGB, binds at any pixel slot with
+             * any sampler or none (cards #195 and #260). The block-linear
+             * chain stays at t0 with s0 alone. */
+            if (bc1 && (stage != 1 ||
                 (tiled_bc1 ? !osvgpu_single_pixel_texture_binding(textures) :
                     osvgpu_umd_mip_count(r->desc.flags) != 1) ||
                 !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,

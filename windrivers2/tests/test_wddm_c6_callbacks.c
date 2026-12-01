@@ -152,8 +152,15 @@ static ULONG host_trace_count;
 /* What the textured Render path recorded last about a BC3 draw (card #195). */
 static ULONGLONG bc3_traced_va;
 static ULONG bc3_traced_tic[8], bc3_traces;
+/* And about a draw of a BC1_UNORM_SRGB view in pixel slot 0 (card #260). */
+static ULONGLONG bc1_traced_va;
+static ULONG bc1_traces;
 static void osvgpu_wddm_record_qword(PCWSTR name,ULONGLONG value)
 {
+    if (!wcscmp(name, L"Bc1DrawSourceVaTrace")) {
+        bc1_traced_va = value;
+        ++bc1_traces;
+    }
     if (!wcscmp(name, L"Bc3DrawSourceVaTrace")) {
         bc3_traced_va = value;
         ++bc3_traces;
@@ -1300,8 +1307,9 @@ static void geometry_draw(void)
     CHECK(allocations == frees);
 }
 
-/* Card #195: BC1_UNORM and linear BC3_UNORM views through the miniport's whole
- * textured Render, at slots and with samplers the narrow profiles refused.
+/* Cards #195 and #260: linear BC1_UNORM, BC1_UNORM_SRGB and BC3_UNORM views
+ * through the miniport's whole textured Render, at slots and with samplers the
+ * narrow profiles refused.
  * Allocation 0 is the target, 1 to 3 the programs and vertices, 4 the texture. */
 static struct osvgpu_wddm_textured_draw bc_packet;
 static void counted_setup(UINT i, ULONGLONG va, ULONG bytes, ULONG flags, ULONG width,
@@ -1322,7 +1330,14 @@ static NTSTATUS bc_render(DXGKARG_RENDER *args, UINT stage, UINT slot, ULONG for
     struct test_submission *p = &packets[1];
     memset(&p->private, 0, sizeof(p->private));
     args->pDmaBuffer = p->dma;
-    return osvgpu_wddm_render_clear(&context, args);
+    /* The mock pool never reuses a slot. A render frees what it takes, so its
+     * slots are given back. */
+    const UINT allocated_before = allocations, freed_before = frees;
+    const NTSTATUS status = osvgpu_wddm_render_clear(&context, args);
+    CHECK(allocations - allocated_before == frees - freed_before);
+    allocations = allocated_before;
+    frees = freed_before;
+    return status;
 }
 
 static void bc_texture(UINT i, ULONG format)
@@ -1368,7 +1383,8 @@ static void bc_draws(void)
     /* What the unbound slot 0 may hold: the target, one past the list, one past
      * the 63-entry array, and an index far outside mapped memory. */
     static const ULONG unbound[] = {0, 5, 500, 0x40000000u};
-    static const ULONG formats[] = {OSVGPU_DXGI_FORMAT_BC1_UNORM, OSVGPU_DXGI_FORMAT_BC3_UNORM};
+    static const ULONG formats[] = {OSVGPU_DXGI_FORMAT_BC1_UNORM, OSVGPU_DXGI_FORMAT_BC3_UNORM,
+        OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB};
     for (UINT f = 0; f < RTL_NUMBER_OF(formats); ++f) {
         const ULONG format = formats[f];
         bc_texture(4, format);
@@ -1377,9 +1393,16 @@ static void bc_draws(void)
                 bc3_traced_va = 0;
                 bc3_traces = 0;
                 memset(bc3_traced_tic, 0, sizeof(bc3_traced_tic));
+                bc1_traced_va = 0;
+                bc1_traces = 0;
                 CHECK(bc_render(&args, 1, admitted[c].slot, format, admitted[c].samplers,
                     unbound[u]) == STATUS_SUCCESS);
                 CHECK(packets[1].private.has_textures == 1);
+                /* The BC1 sRGB trace is for slot 0 alone, and only when bound. */
+                if (format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB && !admitted[c].slot)
+                    CHECK(bc1_traces == 1 && bc1_traced_va == backing[4].gpu_virtual_address);
+                else
+                    CHECK(!bc1_traces);
                 if (format != OSVGPU_DXGI_FORMAT_BC3_UNORM) {
                     CHECK(!bc3_traces);
                     continue;
@@ -1394,23 +1417,23 @@ static void bc_draws(void)
         /* Still refused: the vertex stage. */
         CHECK(bc_render(&args, 0, 0, format, 1, 0) == STATUS_NOT_SUPPORTED);
     }
-    /* The miniport's own BC1_UNORM rule: a texture the list marks as written,
-     * and an allocation in the list that no pixel slot binds, are refused. */
-    bc_texture(4, OSVGPU_DXGI_FORMAT_BC1_UNORM);
-    refs[4].WriteOperation = 1;
-    CHECK(bc_render(&args, 1, 7, OSVGPU_DXGI_FORMAT_BC1_UNORM, 0, 0) == STATUS_NOT_SUPPORTED);
-    refs[4].WriteOperation = 0;
-    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
-    packets[1].private.magic = 0;
-    args.pDmaBuffer = packets[1].dma;
-    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_NOT_SUPPORTED);
-    /* The sRGB views keep their narrow rule. */
-    bc_texture(4, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB);
-    CHECK(bc_render(&args, 1, 0, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 0) == STATUS_SUCCESS);
-    CHECK(!NT_SUCCESS(bc_render(&args, 1, 7, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 0)));
-    CHECK(!NT_SUCCESS(bc_render(&args, 1, 0, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 0, 0)));
-    printf("BC1/BC3 UNORM miniport draws: pixel slots 0, 1, 7 and 127, with and without a "
-        "sampler, accepted; unchecked slot-0 indices never read; refusals kept\n");
+    /* The miniport's own rule for a linear BC1 texture, UNORM or sRGB: one the
+     * list marks as written, and an allocation in the list that no pixel slot
+     * binds, are refused. */
+    static const ULONG bc1_formats[] = {OSVGPU_DXGI_FORMAT_BC1_UNORM,
+        OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB};
+    for (UINT f = 0; f < RTL_NUMBER_OF(bc1_formats); ++f) {
+        bc_texture(4, bc1_formats[f]);
+        refs[4].WriteOperation = 1;
+        CHECK(bc_render(&args, 1, 7, bc1_formats[f], 0, 0) == STATUS_NOT_SUPPORTED);
+        refs[4].WriteOperation = 0;
+        memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+        packets[1].private.magic = 0;
+        args.pDmaBuffer = packets[1].dma;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_NOT_SUPPORTED);
+    }
+    printf("BC1 UNORM and sRGB, BC3 UNORM miniport draws: pixel slots 0, 1, 7 and 127, with "
+        "and without a sampler, accepted; unchecked slot-0 indices never read; refusals kept\n");
 }
 
 /* Card #246: a smaller level of a linear BGRA8 chain through the miniport's

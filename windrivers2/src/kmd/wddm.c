@@ -11116,13 +11116,14 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                 (args->pAllocationList[i].WriteOperation || !osvgpu_single_pixel_texture_binding(textures) ||
                  textures->allocations[1][0] != i))
                 return STATUS_NOT_SUPPORTED;
-            if (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC1_UNORM) {
-                /* Any pixel slot may hold the view, not only t1 (card #195). */
+            if (!(allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) {
+                /* Any pixel slot may hold a linear BC1 view, UNORM or sRGB
+                 * (cards #195 and #260); a listed one is read through it. */
                 BOOLEAN bound = FALSE;
                 for (UINT slot = 0; slot < 128 && !bound; ++slot)
                     bound = (textures->srv_mask[1][slot / 32] & (1u << (slot % 32))) &&
                         textures->allocations[1][slot] == i &&
-                        textures->views[1][slot].format == OSVGPU_DXGI_FORMAT_BC1_UNORM;
+                        textures->views[1][slot].format == allocation->desc.format;
                 if (args->pAllocationList[i].WriteOperation || i >= draw_allocations || !bound)
                     return STATUS_NOT_SUPPORTED;
             }

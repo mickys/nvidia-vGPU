@@ -1591,8 +1591,9 @@ static HRESULT APIENTRY capture_window_clear(HANDLE handle, D3DDDICB_RENDER *ren
     return S_OK;
 }
 
-/* Card #195: the UMD's own admission of BC1_UNORM and linear BC3_UNORM views,
- * at slots and with samplers the narrow profiles refused. What it admits goes
+/* Cards #195 and #260: the UMD's own admission of linear BC1_UNORM,
+ * BC1_UNORM_SRGB and BC3_UNORM views, at slots and with samplers the narrow
+ * profiles refused. What it admits goes
  * through the shared validator too, as the miniport runs it. */
 static void test_bc_unorm_admission(void)
 {
@@ -1606,15 +1607,16 @@ static void test_bc_unorm_admission(void)
     d.shaders[0] = &ps;
     osvgpu_umd_resource target = {.allocation = 13};
 
-    static const DXGI_FORMAT formats[] = {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM};
+    static const DXGI_FORMAT formats[] = {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM,
+        DXGI_FORMAT_BC1_UNORM_SRGB};
     for (UINT f = 0; f < ARRAYSIZE(formats); ++f) {
         const DXGI_FORMAT format = formats[f];
         UINT support = UINT_MAX;
         osvgpu_check_format_support(h, format, &support);
         assert(support == D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
 
-        const UINT storage = format == DXGI_FORMAT_BC1_UNORM ?
-            OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB : OSVGPU_UMD_RESOURCE_LINEAR_BC3;
+        const UINT storage = format == DXGI_FORMAT_BC3_UNORM ?
+            OSVGPU_UMD_RESOURCE_LINEAR_BC3 : OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB;
         struct osvgpu_mip_layout layout;
         assert(!osvgpu_bc_layout_make_storage(format, 4, 4, 1, storage, &layout));
         osvgpu_umd_resource r = {
@@ -1662,7 +1664,7 @@ static void test_bc_unorm_admission(void)
             DXGI_ERROR_UNSUPPORTED);
         vs.program.srv_mask[0] = 0;
     }
-    puts("BC1/BC3 UNORM UMD admission: pixel slots 0, 1, 7 and 127, with and without a "
+    puts("BC1 UNORM and sRGB, BC3 UNORM UMD admission: pixel slots 0, 1, 7 and 127, with and without a "
         "sampler, admitted and accepted by the shared validator");
 }
 

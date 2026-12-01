@@ -923,9 +923,12 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                     return -1;
                 bgra_array = 1;
             }
-            if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM) {
-                /* Any pixel slot and sampler, as for every UNORM view
-                 * (card #195); only the sRGB BC1 profiles stay narrow. */
+            if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM ||
+                (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB &&
+                 (allocations[index].flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB))) {
+                /* A linear BC1 view, UNORM or sRGB: any pixel slot and
+                 * sampler (cards #195 and #260). The block-linear chain
+                 * stays narrow, below. */
                 if (stage != 1)
                     return -1;
             } else if ((allocations[index].flags & (OSVGPU_UMD_RESOURCE_TILED_BC3 |

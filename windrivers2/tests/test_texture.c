@@ -337,8 +337,9 @@ static void rgba8_4x_header(void)
     assert(!memcmp(words, aligned, sizeof(words)));
 }
 
-/* Card #195: a BC1_UNORM view binds at any pixel slot with any sampler or
- * none; the sRGB BC1 view stays at t0 with s0; no BC1 view on a vertex shader. */
+/* Cards #195 and #260: a linear BC1 view, UNORM or sRGB, binds at any pixel
+ * slot with any sampler or none; no BC1 view on a vertex shader. The
+ * block-linear sRGB chain stays at t0 with s0 alone. */
 static void bc1_bindings(void)
 {
     struct osvgpu_draw_allocation draw_allocations[2] = {
@@ -360,8 +361,9 @@ static void bc1_bindings(void)
         {OSVGPU_DXGI_FORMAT_BC1_UNORM, 1, 127, 0, 0},
         {OSVGPU_DXGI_FORMAT_BC1_UNORM, 0, 0, 1, -1},
         {OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 0, 1, 0},
-        {OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 0, 0, -1},
-        {OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 7, 1, -1},
+        {OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 0, 0, 0},
+        {OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 7, 1, 0},
+        {OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 1, 127, 0, 0},
         {OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 0, 0, 1, -1},
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -375,6 +377,30 @@ static void bc1_bindings(void)
         if (cases[i].samplers)
             textures.samplers[stage][0] = (struct osvgpu_texture_sampler){0,0,3,3,3,0,0,0,0};
         assert(osvgpu_textures_validate(&textures, draw_allocations, 2, 0) == cases[i].result);
+    }
+
+    assert(!osvgpu_bc_layout_make_storage(OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 64, 64, 3,
+        OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB, &layout));
+    draw_allocations[1] = (struct osvgpu_draw_allocation){
+        .gpu_va = 0x200000, .bytes = osvgpu_bc3_allocation_bytes(&layout),
+        .flags = OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB | (3u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+        .width = 64, .height = 64, .pitch = layout.levels[0].row_bytes,
+        .format = OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB};
+    static const struct { uint32_t slot, samplers; int result; } tiled[] = {
+        {0, 1, 0}, {0, 0, -1}, {7, 1, -1}, {7, 0, -1}, {0, 3, -1},
+    };
+    for (unsigned i = 0; i < sizeof(tiled) / sizeof(tiled[0]); ++i) {
+        struct osvgpu_draw_textures textures = {0};
+        const uint32_t slot = tiled[i].slot;
+        textures.srv_mask[1][slot / 32] = 1u << (slot % 32);
+        textures.allocations[1][slot] = 1;
+        textures.views[1][slot] = (struct osvgpu_buffer_view){
+            OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB, 0, 3};
+        textures.sampler_mask[1] = tiled[i].samplers;
+        for (unsigned s = 0; s < 2; ++s)
+            if (tiled[i].samplers & (1u << s))
+                textures.samplers[1][s] = (struct osvgpu_texture_sampler){0,0,3,3,3,0,0,0,0};
+        assert(osvgpu_textures_validate(&textures, draw_allocations, 2, 0) == tiled[i].result);
     }
 }
 
