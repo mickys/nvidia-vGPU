@@ -580,7 +580,8 @@ with `MaxAnisotropy` 2, 4, 8 and 16.
 
   In each of the 16 cases the RGBA8 twin differs from WARP's RGBA8 picture in that channel by the same largest amount and the same
   count of pixels above 2. So the A8 and R8 views add no difference of their own; why this GPU's anisotropic
-  pictures differ from WARP's, and whether Direct3D allows that much, was not examined.
+  pictures differ from WARP's, and whether Direct3D allows that much, was not examined. (Card #325 has since
+  read the specification on this: see "What Direct3D specifies about anisotropic filtering".)
 - The bilinear and trilinear cases stay within 2 of WARP, and the copies match all 15,018 bytes.
 - At the readings before and after the run: code 0, no minidump, `MEMORY.DMP`, bugcheck 1001, application error or
   display reset; no display or TDR event at the end. A live `journalctl -k -f` watch on the host ran during both parts
@@ -592,3 +593,46 @@ views, and deferred contexts.
 
 **Still, the rest of #302 (card #325):** A8 and R8 arrays, chains with a render-target bind and generated mips are refused as
 before.
+
+## What Direct3D specifies about anisotropic filtering (card #325, one piece, 2026-12-01)
+
+**Answer: in what was read, Direct3D does not fix the pixel values of anisotropic filtering of a 2D texture, so
+differing from WARP is not by itself a breach of it.** The passages read give no rule that the difference breaks; whether this GPU meets the
+parts that are specified is open (card #340). It does not
+explain this GPU's pictures in detail, and it does not show that they meet the parts that are specified. Reading
+only; nothing ran on a guest or a GPU.
+
+**Source:** Microsoft's [Direct3D 11.3 functional
+specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm), fetched 2026-12-01
+(2,208,643 bytes, SHA-256 `b3eeee59…76f9`). Read: every line that mentions anisotropy, the contents list of 7.18,
+7.18.11 from its start to its end, the passage of 7.18.6 on filters built from taps, and 7.18.13. The rest of the
+specification was not read for this, nor the reference rasterizer.
+
+- **What is specified for a 2D texture is the footprint's description** (7.18.11): from the derivatives, a ratio of
+  anisotropy (clamped to `MaxAnisotropy`), the direction of the line, and an LOD. Even for the footprint it says:
+  "it is also important to use these modified vectors to calculate the proper filtering footprint. D3D11.3 will allow
+  approximations to this effect. The following describes the ideal transformation". No bound on the approximation is
+  given there. Where the footprint's minor length is under one texel, two behaviours are named and "WHQL must
+  therefore allow implementations that support either behavior - clamping or not."
+- **How the line is sampled is not specified in what was read.** 7.18.6 mentions that such filters "choose their
+  "taps" by perturbing normalized texture coordinates (e.g. walking the line of anisotropy in Anisotropic Texture
+  Filtering)". No passage read gives the number of taps, their positions or their weights, and the contents of 7.18
+  have no section on filtering along the line for 2D textures. (7.18.13, "does not have specified/required behavior
+  except that it must at least behave no "worse" than tri-linear filtering would", is about cube textures only and is
+  not used here.)
+- **#302's cases do not rest on the named clamp:** in all four targets the footprint is 64/48 = 1.33 texels across,
+  over one, and its long side is 2, 4, 8 or 16 times that, equal to the case's `MaxAnisotropy`. So the ratio and LOD
+  have one ideal value in each case, and what is left open is how it is sampled and how closely the footprint is
+  approximated.
+
+**What follows, and what does not.** WARP's picture is one implementation's choice; a test that demands it, within any
+number, demands more than was found in the text. #302's measurements stay as they are: up to 34 levels apart, the same
+for RGBA8 as for A8 and R8. **Not shown:** that this GPU computes 7.18.11's ratio, direction and LOD, or approximates
+them well (no case isolated them); why its pictures differ from WARP's (no tap positions were measured on either);
+and anything about quality. No defect is filed: nothing read is shown broken. This is not a finding that the pictures
+are correct.
+
+**Still, the rest of #325 (card #340):** A8 and R8 arrays, chains with a render-target bind and generated mips are refused as
+before. By the code, `CheckFormatSupport` answers sample, render target and blendable for both formats, while a chain
+with a render-target bind is refused; what an application meets there was not run. And the anisotropic difference
+from WARP is still not explained, nor shown to meet 7.18.11's ratio, direction and LOD or 7.18.16.3's range rule.
