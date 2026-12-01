@@ -4,7 +4,7 @@ Follows `d3d11-fl11-survey-20261201.md`, whose list was only what the cards and 
 measurement and a code reading at `324de49f`. **Nothing ran on a GPU or guest, and no Windows runtime was involved.**
 The driver is unchanged. **Card #304's first piece (same day) measured the format table again at `62defb84`** with the
 default miniport's own feature words, and added five columns of the format page; the level table's rows are still the
-reading at `324de49f`, except the cube map row.
+reading at `324de49f`, except the cube map row and the rows card #351 added or split off (last section).
 
 ## Sources
 
@@ -154,7 +154,17 @@ the page itself was not fetched again. A default driver hands the runtime the 10
 | Simultaneous render targets 8 | Eight slots (`render_targets`); which formats and states work with several targets was not checked | Partly |
 | Occlusion queries | `osvgpu_create_query` takes event queries only | Not met |
 | Mirror once | Sampler address mode 5 (card #68, compared natively then) | Met |
-| Max texture repeat, primitive count, vertex index; alpha-to-coverage; separate alpha blend; independent write masks; overlapping vertex elements; instancing semantics; non-power-of-two textures; logic ops and other optional rows; typed UAV loads; target-independent rasterization (on which the page's two tables disagree, above); UAV-only forced sample count | | Not checked |
+| Alpha-to-coverage | A default build drops every draw whose blend state asks for it (`OSVGPU_INTERNAL_ALPHA_COVERAGE_1X` is 0). The switch's path takes one RGBA8 target and only some draws (#351) | Not met |
+| Separate alpha blend | The draw packet carries the alpha operation and factors apart from the colour ones, and the encoder writes both (#351) | Met |
+| Independent write masks | Each target's mask reaches the packet and the encoder, in the draws with several targets that `osvgpu_prepare_draw` takes (#351) | Met for those draws |
+| Overlapping vertex elements | The input layout, the draw validator and the vertex state encoder take two elements at one offset, or half over each other (#351) | Met |
+| Instancing | Per-instance elements with step rates 0, 1 and 3 are taken, with bounds by the last record read (#351) | Met |
+| Non-power-of-two textures, unconditionally | A 2D size query answers 65x63 and 33x17 as it answers 64x64 (#351). Sampling them was not run for this | Met for the 2D size query |
+| Logic operations (output merger) | Optional at 11_0 in this table | Nothing required |
+| Typed UAV loads (3 formats, more optional) | No UAV can be used: the output-merger bind rejects any (#285), and the compute slots are filled only under a private test qualification (#279) (#351) | Not met |
+| UAV-only rendering with a forced sample count up to 8 | The same: no UAV (#351) | Not met |
+| Max texture repeat (16384), primitive count and vertex index (2^32 - 1) | Not checked. Read only: the draw packet's counts are 32 bits, and the validator refuses a vertex or instance range that ends past 2^32 - 1 | Not checked |
+| Target-independent rasterization (on which the page's two tables disagree, above) | | Not checked |
 
 Several of the rows marked not met are also **feature level 10 requirements** in the same table: geometry shaders,
 stream out, occlusion queries, 3D textures (maximum volume extent 2048) and BC4/BC5 at 10_0 and 10_1, and cube map
@@ -164,8 +174,8 @@ and 10_1 today.
 ## Not in these pieces
 
 The `ps_5_0` `Texture2DMS` load and size evidence the card names: those cases need an 11_0 device, and none can be
-created (#282). The format columns not measured, the "not checked" rows and the rest of Microsoft's documentation.
-The rest is card #351. (The switches of release and trial packages: the last section.)
+created (#282). The format columns not measured, the rows still "not checked" and the rest of Microsoft's documentation.
+The rest is card #365. (The switches of release and trial packages: the last section.)
 
 ## The release 2026.11.30.6000 and cube maps (card #320, first piece, 2026-12-01)
 
@@ -332,3 +342,46 @@ view format compare of the pixel-stage rule, and the FP16 and BGRA refusals now 
 
 **Not done:** the user-mode driver's side (#343), any GPU or guest run (nothing has shown that this header samples the
 right texels), cube arrays, vertex-stage cube views, other formats.
+
+## Level table rows that were "not checked" (card #351, one piece, 2026-12-01)
+
+**Offline, CPU only, under Wine: nothing ran on a GPU or guest, no Windows runtime was involved, and no draw was
+submitted.** The driver is unchanged. Base `6100b175`. The required values are those of #281's saved parse of the
+Direct3D 11 table (the page SHA-256 under Sources); the page was not fetched again.
+
+**How.** A throwaway program (in the card's evidence) compiled the user-mode driver with the Makefile's default
+switches, linked `src/draw.c`, built the D3D11 table with `osvgpu_init_11_table` and gave it the default miniport's
+feature words (above). `Met` here is that run together with a reading of the path to the miniport's encoder. It is not a
+pixel. It asked the 11.0 table; a default driver hands the runtime the 10.0 and 10.1 tables.
+
+- **Separate alpha blend.** A state with colour `SRC_ALPHA`, `INV_SRC_ALPHA`, add, and alpha `ONE`, `ZERO`, max, made
+  and bound through the table: the user-mode driver's packet function (`osvgpu_blend_packet`) gives those six values,
+  and `osvgpu_encode_c997_blend_equation` writes the colour three and the alpha three as separate words.
+  `test_target_blend_equation` (`tests/test_draw.c`) pins the encoder with differing values.
+- **Independent write masks.** Masks 1 to 8 on the eight targets: with `IndependentBlendEnable` each target's packet has
+  its own, without it all have target 0's. `build_mrt_state` (`draw.c`) hands each target's mask to the attachment
+  encoder; `test_color_attachments` and `test_mrt_draw` cover that side. **Which draws with several targets are taken
+  at all** is narrower than Direct3D's: by reading `osvgpu_prepare_draw`, for one, every further target must have target
+  0's size and a single level.
+- **Alpha-to-coverage.** With the default build, a state with it is refused by the packet function and by the draw
+  profile check, which `osvgpu_prepare_draw`, the builder of the D3D10/11 draw packets, makes before it builds one (by
+  reading), with the default words and with every feature bit; the same state without it passes both. With the program built with `OSVGPU_INTERNAL_ALPHA_COVERAGE_1X=1` both pass when the coverage feature bit
+  (`0x08000000`) is set, and refuse with the default words, which lack it. By reading, a miniport built with the switch
+  sets that bit, and a default one neither sets it nor accepts the draw flag. The switch's path asks for one RGBA8
+  target that is not 4x, a triangle list or strip and solid fill (`osvgpu_blend_packet`), and has further refusals
+  elsewhere.
+- **Overlapping vertex elements.** Two `R32G32B32A32_FLOAT` elements of one slot at offsets 0 and 0, and 0 and 8: the
+  table makes the layout (control: a layout naming input slot 32 is refused). `osvgpu_draw_validate` accepts
+  `test_draw`'s fixture with its second attribute moved to those offsets, and `osvgpu_encode_c997_vertex_state` encodes
+  it.
+- **Instancing.** The table makes a per-instance layout with step rates 0, 1 and 3. For three instances from base
+  instance 1, two 16-byte attributes in 32-byte records: with step 1 the last record read is 3, and the validator and
+  the vertex state encoder accept a 128-byte buffer and refuse 127 and 64 bytes; with steps 0 and 3 it is record 1, and
+  64 bytes are accepted. What the hardware does with a step of 0 was not checked.
+- **Non-power-of-two.** For DXGI format numbers 1 to 132, four binds (shader resource, render target, both,
+  depth-stencil), with one level and with a full chain, a 2D size query without data, default usage: 65x63 and 33x17
+  were each answered as 64x64 was, with the default words and with all bits (39 one-level and 9 full-chain 64x64
+  queries accepted; no answer differed). Control: the same query tells 64x64 (accepted) from 8193x63 (refused). Other
+  shapes, creation with data, and sampling (any address mode, any level) were not asked.
+- **UAV rows.** Not run: `osvgpu_set_render_targets_11` rejects a UAV bind that names any view, and the compute stage's
+  slots are filled only when the device has the private compute qualification (`qualify_compute_prepare`).
