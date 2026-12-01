@@ -333,6 +333,11 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_DRAW_BATCH
 # (SharedMapTrace; notes/shared-surface-map-trace-20261130.md).
 OSVGPU_INTERNAL_SHARED_MAP_TRACE ?= 0
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SHARED_MAP_TRACE
+# Diagnostics for card #255, off: the miniport counts what the wait before a
+# GPU address is freed was asked with (VaDrainTagTrace;
+# notes/aperture-overcommit-20261130.md).
+OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG ?= 0
+override SYS_FEATURE_SWITCHES += OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
 # Diagnostics for card #240, off: the miniport keeps an ordered record of the
 # display mode calls and of what the framebuffer copy thread saw
 # (DisplayLogTrace; notes/gpummu-black-console-20261130.md).
@@ -438,7 +443,7 @@ $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/osvgpu_wddm_stretch.c src/kmd/osvgpu_wddm_va_history.inc src/kmd/osvgpu_wddm_post.inc $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/osvgpu_wddm_stretch.c src/kmd/osvgpu_wddm_va_history.inc src/kmd/osvgpu_wddm_va_tags.inc src/kmd/osvgpu_wddm_post.inc $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /stack:1048576,1048576 /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
@@ -522,7 +527,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_virtual.inc src/kmd/osvgpu_wddm_shared_trace.inc src/kmd/osvgpu_wddm_display_log.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_va_history.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_virtual.inc src/kmd/osvgpu_wddm_shared_trace.inc src/kmd/osvgpu_wddm_display_log.inc src/kmd/osvgpu_wddm_va_tags.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_va_history.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

@@ -287,3 +287,73 @@ pressure and no provoked fault.
   overlapping mappings before one is made. The `GpuVa*` traces were not read.
 - **Not shown:** #215's changed path, a virtual packet held back at its turn, did not run; it stays offline only. No
   wait episode was recorded, so the wait has still not been seen to run on a guest. The memory-pressure ban stands.
+
+## Fourth piece (card #255, 2026-12-01): the wait is asked with real DMA numbers on a guest
+
+#219 saw no wait and could not tell whether numbers reach allocations at all. **This adds a record, changes nothing in
+the wait, and applied no memory pressure.** The ban stands.
+
+**The record** (`OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG=1`, new, default 0; `src/kmd/osvgpu_wddm_va_tags.inc`). Each call of
+`osvgpu_wddm_drain_va_users` (one per callback about to free: DestroyAllocation, the aperture unmap of a standard or
+section-backed allocation, the primary rebind) is counted before it waits, under the queue's lock: all calls; those
+with a DMA number (`tagged`: the allocation, or the newest of a DestroyAllocation call, had been listed by a numbered
+buffer); of those, the ones with any packet queued, and the ones with a queued packet that might have listed it (the
+wait's own predicate). It also keeps the newest tagged call's number and the last number handed out then. A call
+writes it to `VaDrainTagTrace` when its clock reading is a second or more past the one saved by the last such write.
+That limits the writes of calls that follow one another; it is not "at most once a second": the clock is read before
+the lock is taken, so a call that gets the lock with an older reading than the saved one writes again (the unsigned
+difference wraps; the review showed the extra write by setting the saved time ahead of the clock), and the write is
+made outside the lock, so an older copy can land last. A value is the counts as one call copied them, which need not be
+the newest. `VaDrainTagStopTrace` is written as the adapter leaves D0 and in StopDevice. With default switches the
+miniport is byte for byte the one built without this change.
+
+**Offline.** `test_wddm_present_pitch` built with the switch checks the counts over its existing wait cases and then
+the write cadence, a queue with only newer buffers, a call without a number and the stop copy; eight changes to the
+record each fail it. `test-wddm-stop` with the switch checks that StopDevice asks for the last copy once (the
+power-state callback is not in that replay). With the switch the miniport builds, with GPU-MMU off and on, and
+`test-wddm-c6-callbacks`, `test-wddm-virtual` and `test-wddm-gpuva-host` pass.
+
+**Guest.** c02, base b0004: reset, release driver, then trial 2026.11.30.6238 (default switches plus this one; the
+package log records `80a45151` plus the staged files before `make`; archived tree `8e3daa4b`, which on that base held
+this change's miniport sources; the miniport has changed upstream since, with cards #248, #251 and #250) installed. The
+first start after the reset went off by itself during boot and was started again; the reset's own output was not saved.
+The drain values were deleted, the guest was shut down and cold booted; that boot is the one counted. #219's
+workload, `test_d3d11_byte_targets`, as the signed-in user: `PASS checks=220 failures=0`.
+
+| `VaDrainTagTrace`, counts since the driver started | as written 36 s after boot, before the test | 75 s after boot, after it |
+| --- | --- | --- |
+| calls of the wait | 297 | 635 |
+| with a DMA number | 194 | 289 |
+| of those, with a packet queued | 19 | 49 |
+| of those, with a queued packet that might list the allocation | **0** | **0** |
+| newest tagged call's number / last number handed out then | 2276 / 2287 | 3724 / 4332 |
+| `VaDrainWaitCountTrace`, `VaDrainGaveUpCountTrace` | absent | absent |
+| `VaFreeWhileQueuedCountTrace` (requests, counted per address) | 32 | 87 |
+
+No head-timeout record and no `VaHistoryTrace`. A second cold boot, read about 22 s after it, showed the same picture
+(221 calls, 125 with a number, 9 of them with a packet queued, 0 with a possible user).
+
+**What it shows.** DMA buffers get numbers on a guest and the numbers reach allocations: 289 frees asked about a
+numbered allocation, 49 of them while packets were queued, and in none of those was a queued number at or below the
+allocation's. So in this run the missing wait was not for want of tags, at least in those calls.
+
+**What it does not show.** The other 346 calls carried no number: allocations no buffer had listed, or a tag that was
+missed; the record cannot tell these apart, so it does not show that every listed allocation is tagged. It says nothing
+about #219's own run (another build and boot). **The wait itself has still not been seen to run on a guest**, and
+nothing here shows that it prevents a fault. **Frees during shutdown are still not covered:** after the counted boot's
+clean shutdown there was no `VaDrainTagStopTrace`. There was also no `StopDeviceTime100nsTrace`, which the driver
+writes beside every StopDevice status; an undated `StopDeviceStatusTrace` of 0 was there from the first reading on, and
+the newest dated stop record was a RemoveDevice of 2026-11-27, older than this child. Each power-state call writes one
+record: `AdapterPowerD0Trace`, `AdapterPowerTransitionTrace` or `AdapterShutdownResetTrace` for the adapter,
+`ChildPowerD0Trace`, `ChildPowerTransitionTrace` or `ChildShutdownResetTrace` for a child. On the second cold boot a
+search of the driver's Parameters key for names beginning `Adapter` or `Child` (and the stop, remove and restart
+records) found none of these; the only `Child*` values were the child-relations ones. Whether Windows made neither the
+StopDevice nor the power-state calls, or their writes were not kept, is not known. One counted boot.
+
+**Health.** The searches differ between the two cold boots. Counted boot: device Code 0, no minidump or `MEMORY.DMP`
+and no bugcheck event, searched before the first reading and again after the second; no display or TDR event since
+boot, searched after the second. **Application error events were not searched on the counted boot.** Second cold boot,
+after its reading: the same searches with the same results, and no application error event since boot. The three
+requested shutdowns were clean; the child was then reset to the base. Host `journalctl -k` from
+14:57:00 to 15:01:52 (44 kernel lines, also watched every 2 s while the scripts ran): no `NVRM: Xid` (the search over
+2026-11-30 16:25 to 16:26 finds that day's Xid 31).

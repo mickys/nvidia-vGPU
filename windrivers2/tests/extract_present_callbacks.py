@@ -50,7 +50,8 @@ if start >= 0:
 for name in ("free_rm_object", "drop_compute_alias", "va_event",
              "export_va_free_queued", "free_gpu_backing",
              "note_dma_use", "track_dma_begin", "track_dma",
-             "dma_may_be_queued", "drain_va_users",
+             "dma_may_be_queued", "va_tags_write", "va_tags_save", "va_tags_note",
+             "drain_va_users",
              "export_va_history", "graphics_timeout_worker"):
     fn = re.search(
         rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",
@@ -58,6 +59,9 @@ for name in ("free_rm_object", "drop_compute_alias", "va_event",
     )[0]
     if name == "free_gpu_backing":
         fn = fn.replace("osvgpu_wddm_free_gpu_backing", "test_isolated_free_gpu_backing")
+    # These exist only with their switch (card #255).
+    if name.startswith("va_tags_"):
+        fn = f"#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG\n{fn}\n#endif"
     print(fn)
 for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",

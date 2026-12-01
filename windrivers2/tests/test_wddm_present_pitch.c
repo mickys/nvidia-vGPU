@@ -4,6 +4,9 @@
 #include <dispmprt.h>
 #include "../src/kmd/osvgpu_wddm_primary.inc"
 #include "../src/kmd/osvgpu_wddm_va_history.inc"
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+#include "../src/kmd/osvgpu_wddm_va_tags.inc"
+#endif
 /* The address history's clock: a counter, so that records can be told apart. */
 static ULONGLONG va_history_clock;
 #define KeQueryInterruptTimePrecise(qpc) (*(qpc) = 0, ++va_history_clock)
@@ -68,6 +71,10 @@ typedef struct {
     int graphics_completion_state;
     DECLSPEC_ALIGN(8) volatile LONG64 dma_epoch;
     volatile LONG va_drain_waits, va_drain_gave_up;
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    osvgpu_va_drain_tags va_tags;
+    ULONGLONG va_tags_saved_100ns;
+#endif
     osvgpu_wddm_va_history va_history;
     /* What the terminal timeout worker also writes and clears. */
     ULONGLONG graphics_timeout_snapshot[2];
@@ -116,6 +123,10 @@ static ULONGLONG va_free_queued_count_trace;
 static unsigned va_free_queued_count_writes, va_free_queued_record_writes;
 static ULONGLONG va_drain_wait_trace, va_drain_gave_up_trace;
 static osvgpu_wddm_va_record va_free_queued_record_trace;
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+static osvgpu_va_drain_tags va_tags_trace, va_tags_stop_trace;
+static unsigned va_tags_writes, va_tags_stop_writes;
+#endif
 
 /* VaHistoryTrace: the copy the export allocates, and what it writes. */
 static osvgpu_wddm_va_history va_export_copy, va_export_written;
@@ -133,6 +144,15 @@ static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
         memcpy(&va_export_written, data, bytes);
         ++va_export_writes;
     }
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    if (!wcscmp(name, L"VaDrainTagTrace") || !wcscmp(name, L"VaDrainTagStopTrace")) {
+        /* No spin lock or fast mutex may be held for a registry write. */
+        CHECK(!vsync_lock_depth && !fast_mutex_depth && bytes == sizeof(va_tags_trace));
+        const BOOLEAN stop = !wcscmp(name, L"VaDrainTagStopTrace");
+        memcpy(stop ? &va_tags_stop_trace : &va_tags_trace, data, bytes);
+        ++*(stop ? &va_tags_stop_writes : &va_tags_writes);
+    }
+#endif
     if (!wcscmp(name, L"VaLastFreeWhileQueuedTrace")) {
         CHECK(bytes == sizeof(va_free_queued_record_trace));
         memcpy(&va_free_queued_record_trace, data, bytes);
@@ -2580,6 +2600,50 @@ static void check_va_drain(void)
     CHECK(!drain_delays && va_drain_gave_up_trace == 3);
     CHECK(!vsync_lock_depth && !fast_mutex_depth);
     puts("GPU_VA_DRAIN=PASS");
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    /* The calls above: one without a number, then seven with one; the first of
+     * the seven met only newer buffers, the other six a possible user. */
+    CHECK(adapter.va_tags.calls == 8 && adapter.va_tags.tagged == 7 &&
+          adapter.va_tags.tagged_queued == 7 && adapter.va_tags.tagged_possible == 6);
+    CHECK(adapter.va_tags.last_use == 4 && adapter.va_tags.issued == 2 &&
+          adapter.va_tags.queue_depth == 1 && adapter.va_tags.last_possible);
+
+    /* From nothing, with a clock the test moves. The first call is written, the
+     * next one a moment later is not, and one a second later is. */
+    memset(&adapter.va_tags, 0, sizeof(adapter.va_tags));
+    adapter.va_tags_saved_100ns = 0;
+    adapter.graphics_completion_state = OSVGPU_COMPLETION_POLLING;
+    adapter.graphics_queue_head = adapter.graphics_queue_count = 0;
+    va_tags_writes = va_tags_stop_writes = 0;
+    osvgpu_wddm_drain_va_users(&adapter, 0);
+    CHECK(va_tags_writes == 1 && va_tags_trace.version == 1 &&
+          va_tags_trace.bytes == sizeof(va_tags_trace) &&
+          va_tags_trace.reason == OSVGPU_VA_TAGS_WAIT && va_tags_trace.calls == 1 &&
+          !va_tags_trace.tagged && !va_tags_trace.last_use);
+    osvgpu_wddm_drain_va_users(&adapter, 2); /* nothing queued */
+    CHECK(va_tags_writes == 1 && adapter.va_tags.calls == 2 &&
+          adapter.va_tags.tagged == 1 && !adapter.va_tags.tagged_queued &&
+          !adapter.va_tags.tagged_possible && !adapter.va_tags.queue_depth);
+    va_history_clock += 10000000;
+    adapter.graphics_queue_count = 1;
+    adapter.graphics_queue[0].dma_epoch = 9;
+    osvgpu_wddm_drain_va_users(&adapter, 2); /* queued, and no possible user */
+    CHECK(va_tags_writes == 2 && va_tags_trace.calls == 3 && va_tags_trace.tagged == 2 &&
+          va_tags_trace.tagged_queued == 1 && !va_tags_trace.tagged_possible &&
+          va_tags_trace.queue_depth == 1 && !va_tags_trace.last_possible &&
+          va_tags_trace.last_use == 2 && va_tags_trace.issued == 2);
+    /* A call without a number leaves the newest tagged one as it was. */
+    osvgpu_wddm_drain_va_users(&adapter, 0);
+    CHECK(adapter.va_tags.calls == 4 && adapter.va_tags.tagged == 2 &&
+          adapter.va_tags.last_use == 2 && adapter.va_tags.queue_depth == 1);
+    /* The stop's own copy is written whenever it is asked for. */
+    osvgpu_wddm_va_tags_save(&adapter, OSVGPU_VA_TAGS_STOP);
+    CHECK(va_tags_stop_writes == 1 && va_tags_writes == 2 &&
+          va_tags_stop_trace.reason == OSVGPU_VA_TAGS_STOP &&
+          va_tags_stop_trace.calls == 4 && va_tags_stop_trace.tagged == 2);
+    CHECK(!vsync_lock_depth && !fast_mutex_depth);
+    puts("GPU_VA_DRAIN_TAG=PASS");
+#endif
 }
 
 void mainCRTStartup(void)

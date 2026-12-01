@@ -254,6 +254,12 @@ typedef struct osvgpu_wddm_resolve_dma {
 
 #include "osvgpu_wddm_primary.inc"
 #include "osvgpu_wddm_post.inc"
+#ifndef OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+#define OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG 0
+#endif
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+#include "osvgpu_wddm_va_tags.inc"
+#endif
 #ifndef OSVGPU_DIAGNOSTIC_DISPLAY_LOG
 #define OSVGPU_DIAGNOSTIC_DISPLAY_LOG 0
 #endif
@@ -431,6 +437,10 @@ typedef struct osvgpu_wddm_adapter {
      * that ended with such a packet still queued. */
     volatile LONG va_drain_waits;
     volatile LONG va_drain_gave_up;
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    osvgpu_va_drain_tags va_tags; /* protected by graphics_submit_lock */
+    ULONGLONG va_tags_saved_100ns;
+#endif
     ULONG graphics_queue_high_water;
     ULONGLONG graphics_report_deadline;
     LONG64 graphics_report_fence;
@@ -578,6 +588,10 @@ typedef struct osvgpu_wddm_adapter {
     ULONG gpuva_virtual_refusal; /* the last refusal's reason */
 #endif
 } osvgpu_wddm_adapter;
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+/* Defined with the wait; the power and stop callbacks above it use it. */
+static VOID osvgpu_wddm_va_tags_save(osvgpu_wddm_adapter *adapter, ULONG reason);
+#endif
 
 #if OSVGPU_INTERNAL_GPUMMU
 static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter);
@@ -5375,6 +5389,9 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
 #if OSVGPU_INTERNAL_GPUMMU
     osvgpu_wddm_gpuva_forget(adapter);
 #endif
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    osvgpu_wddm_va_tags_save(adapter, OSVGPU_VA_TAGS_STOP);
+#endif
     export_status = osvgpu_wddm_preempt_export(adapter,
         L"StopDevicePreemptTelemetryV1");
     osvgpu_wddm_record_qword(L"StopDevicePreemptTelemetryStatus",
@@ -7806,6 +7823,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_power_state(
     PCWSTR slot;
     if (resume && device_uid == (ULONG)-1 && miniport_context != NULL)
         osvgpu_wddm_post_resume((osvgpu_wddm_adapter *)miniport_context);
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    if (!resume && device_uid == (ULONG)-1 && miniport_context != NULL)
+        osvgpu_wddm_va_tags_save((osvgpu_wddm_adapter *)miniport_context,
+                                 OSVGPU_VA_TAGS_POWER);
+#endif
     if (device_uid == (ULONG)-1)
         slot = resume ? L"AdapterPowerD0Trace" :
             (reset ? L"AdapterShutdownResetTrace" : L"AdapterPowerTransitionTrace");
@@ -8763,6 +8785,61 @@ static BOOLEAN osvgpu_wddm_dma_may_be_queued(const osvgpu_wddm_adapter *adapter,
     return FALSE;
 }
 
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+/* Copies the counts and writes them. Holds graphics_submit_lock on entry and
+ * releases it. PASSIVE_LEVEL after that, as the registry write needs. */
+static VOID osvgpu_wddm_va_tags_write(osvgpu_wddm_adapter *adapter, PWSTR name,
+    ULONG reason, KIRQL irql)
+{
+    osvgpu_va_drain_tags copy = adapter->va_tags;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    LARGE_INTEGER now;
+    KeQuerySystemTimePrecise(&now);
+    copy.version = 1;
+    copy.bytes = sizeof(copy);
+    copy.reason = reason;
+    copy.time_utc = (ULONGLONG)now.QuadPart;
+    osvgpu_wddm_record_binary(name, &copy, sizeof(copy));
+}
+
+static VOID osvgpu_wddm_va_tags_save(osvgpu_wddm_adapter *adapter, ULONG reason)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    osvgpu_wddm_va_tags_write(adapter, L"VaDrainTagStopTrace", reason, irql);
+}
+
+/* One look per call of the wait, before it waits, under the lock the queue
+ * changes under: so "a packet queued" and "a possible user" are of one moment.
+ * The wait looks again for itself. */
+static VOID osvgpu_wddm_va_tags_note(osvgpu_wddm_adapter *adapter, ULONGLONG last_use)
+{
+    ULONG64 qpc;
+    const ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    osvgpu_va_drain_tags *tags = &adapter->va_tags;
+    ++tags->calls;
+    if (last_use != 0) {
+        ++tags->tagged;
+        tags->last_use = last_use;
+        tags->issued = (ULONGLONG)InterlockedCompareExchange64(&adapter->dma_epoch, 0, 0);
+        tags->queue_depth = adapter->graphics_queue_count;
+        tags->last_possible = osvgpu_wddm_dma_may_be_queued(adapter, last_use);
+        if (adapter->graphics_queue_count != 0)
+            ++tags->tagged_queued;
+        if (tags->last_possible)
+            ++tags->tagged_possible;
+    }
+    if (now - adapter->va_tags_saved_100ns < 10000000ull) { /* since boot, at first */
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+        return;
+    }
+    adapter->va_tags_saved_100ns = now;
+    osvgpu_wddm_va_tags_write(adapter, L"VaDrainTagTrace", OSVGPU_VA_TAGS_WAIT, irql);
+}
+#endif
+
 /* Before a GPU address is freed: waits until no queued packet may have listed
  * an allocation whose newest DMA buffer is `last_use`. PASSIVE_LEVEL, and
  * without escape_mutex: an engine reset takes it, and DxgKrnl resets only
@@ -8774,6 +8851,9 @@ static VOID osvgpu_wddm_drain_va_users(osvgpu_wddm_adapter *adapter, ULONGLONG l
 {
     ULONGLONG started = 0, qpc;
     BOOLEAN waited = FALSE, gave_up = FALSE;
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    osvgpu_wddm_va_tags_note(adapter, last_use);
+#endif
     if (last_use == 0)
         return;
     for (;;) {

@@ -229,6 +229,14 @@ static PHYSICAL_ADDRESS ramfb_physical(PVOID address);
  * are test-wddm-gpuva-host's and the virtual replay's). */
 #define osvgpu_wddm_gpuva_forget(adapter) ((void)(adapter))
 #endif
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+/* The record itself is test-wddm-present-pitch's (card #255); here only that
+ * StopDevice asks for its last copy. */
+static unsigned va_tags_saves;
+static ULONG va_tags_save_reason;
+#define osvgpu_wddm_va_tags_save(adapter, reason) \
+    ((void)(adapter), ++va_tags_saves, va_tags_save_reason = (reason))
+#endif
 #include "stop_callbacks.inc"
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
 
@@ -2164,7 +2172,14 @@ static void check_post_restart_after_refusal(DXGK_DISPLAY_INFORMATION handed)
     check_no_system_display();
     arm_stop_device();
     RtlFillMemory(&info, sizeof(info), 0xa5);
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    const unsigned tag_saves = va_tags_saves;
+#endif
     CHECK(release_post(&adapter, 0, &info) == STATUS_SUCCESS);
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+    CHECK(va_tags_saves == tag_saves + 1 && va_tags_save_reason == OSVGPU_VA_TAGS_STOP);
+    puts("StopDevice asks for the last drain tag copy once");
+#endif
     CHECK(info.Width == 1280 && info.PhysicAddress.QuadPart == SURFACE_PHYSICAL);
     CHECK(post_maps == maps && post_unmaps == unmapped && ramfb_writes == writes);
 
