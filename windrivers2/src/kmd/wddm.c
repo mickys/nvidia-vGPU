@@ -254,6 +254,12 @@ typedef struct osvgpu_wddm_resolve_dma {
 
 #include "osvgpu_wddm_primary.inc"
 #include "osvgpu_wddm_post.inc"
+#ifndef OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+#define OSVGPU_DIAGNOSTIC_DISPLAY_LOG 0
+#endif
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+#include "osvgpu_wddm_display_log.inc"
+#endif
 
 typedef struct osvgpu_wddm_compute_channel {
     ULONG vas_handle;
@@ -535,6 +541,14 @@ typedef struct osvgpu_wddm_adapter {
     osvgpu_wddm_shared_trace shared_trace;
 #endif
     osvgpu_wddm_post_display post;
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+    osvgpu_display_log display_log;
+    /* Only the copy thread and, after it ends, its stopper use these. */
+    ULONGLONG display_log_saved_100ns;
+    LONG display_log_saved;
+    ULONG display_log_look_state, display_log_look_nonzero;
+    const VOID *display_log_look_published;
+#endif
 #if OSVGPU_INTERNAL_GPUMMU
     /* The mapping layer, under escape_mutex. */
     LIST_ENTRY gpuva_processes; /* whose updates it follows */
@@ -4189,6 +4203,11 @@ static VOID osvgpu_wddm_vsync_timer(PEX_TIMER timer, PVOID context)
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 }
 
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+static VOID osvgpu_wddm_display_log_call(osvgpu_wddm_adapter *adapter, ULONG kind,
+    NTSTATUS status, ULONG arg0, ULONG arg1, const VOID *allocation, ULONGLONG address);
+#endif
+
 static VOID osvgpu_wddm_stop_vsync(osvgpu_wddm_adapter *adapter)
 {
     KIRQL old_irql;
@@ -4204,6 +4223,10 @@ static VOID osvgpu_wddm_stop_vsync(osvgpu_wddm_adapter *adapter)
     timer = adapter->vsync_timer;
     adapter->vsync_timer = NULL;
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+    osvgpu_wddm_display_log_call(adapter, OSVGPU_DISPLAY_LOG_STOP, STATUS_SUCCESS,
+                                 0, 0, NULL, 0);
+#endif
     if (timer != NULL)
         (void)ExDeleteTimer(timer, TRUE, TRUE, NULL);
 }
@@ -4275,6 +4298,109 @@ static BOOLEAN osvgpu_wddm_post_readable(const osvgpu_wddm_allocation *picture)
             picture->desc.allocation_bytes;
 }
 
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+/* check: the caller holds something that keeps the primary alive. */
+static ULONG osvgpu_wddm_display_log_state(const osvgpu_wddm_adapter *adapter,
+    const osvgpu_wddm_allocation *primary, BOOLEAN check)
+{
+    ULONG state = (adapter->display_mode_active ? OSVGPU_DISPLAY_STATE_ACTIVE : 0u) |
+        (adapter->display_source_visible ? OSVGPU_DISPLAY_STATE_VISIBLE : 0u) |
+        (primary != NULL ? OSVGPU_DISPLAY_STATE_PUBLISHED : 0u);
+    if (check) {
+        state |= OSVGPU_DISPLAY_STATE_CHECKED;
+        if (osvgpu_wddm_post_readable(primary)) {
+            state |= OSVGPU_DISPLAY_STATE_READABLE;
+            if (primary->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM)
+                state |= OSVGPU_DISPLAY_STATE_BGRA;
+        }
+    }
+    return state;
+}
+
+static VOID osvgpu_wddm_display_log_add(osvgpu_wddm_adapter *adapter, ULONG kind,
+    NTSTATUS status, ULONG arg0, ULONG arg1, const VOID *allocation, ULONGLONG address,
+    const VOID *published, ULONG state, ULONG nonzero)
+{
+    const ULONG index = (ULONG)InterlockedIncrement(&adapter->display_log.count) - 1u;
+    osvgpu_display_log_entry *entry = &adapter->display_log.entries[
+        index < OSVGPU_DISPLAY_LOG_HEAD ? index : OSVGPU_DISPLAY_LOG_HEAD +
+            (index - OSVGPU_DISPLAY_LOG_HEAD) %
+                (OSVGPU_DISPLAY_LOG_ENTRIES - OSVGPU_DISPLAY_LOG_HEAD)];
+    ULONG64 qpc;
+    entry->time_100ns = KeQueryInterruptTimePrecise(&qpc);
+    entry->kind = kind;
+    entry->status = (ULONG)status;
+    entry->arg0 = arg0;
+    entry->arg1 = arg1;
+    entry->allocation = (ULONGLONG)(ULONG_PTR)allocation;
+    entry->address = address;
+    entry->published = (ULONGLONG)(ULONG_PTR)published;
+    entry->state = state;
+    entry->nonzero = nonzero;
+}
+
+/* After a mode call, at any IRQL. A primary is retired under vsync_lock before
+ * it is freed, so it is read only under that lock. */
+static VOID osvgpu_wddm_display_log_call(osvgpu_wddm_adapter *adapter, ULONG kind,
+    NTSTATUS status, ULONG arg0, ULONG arg1, const VOID *allocation, ULONGLONG address)
+{
+    const BOOLEAN check = KeGetCurrentIrql() <= DISPATCH_LEVEL;
+    KIRQL old_irql = 0;
+    if (check)
+        KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+    const osvgpu_wddm_allocation *primary =
+        osvgpu_wddm_primary_allocation(&adapter->primary_binding);
+    osvgpu_wddm_display_log_add(adapter, kind, status, arg0, arg1, allocation, address,
+        primary, osvgpu_wddm_display_log_state(adapter, primary, check), 0);
+    if (check)
+        KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
+}
+
+/* A look of the copy thread, under post->mutex: an entry when what a copy needs,
+ * the published primary or whether it holds any colour has changed. */
+static VOID osvgpu_wddm_display_log_look(osvgpu_wddm_adapter *adapter,
+    const osvgpu_wddm_allocation *primary)
+{
+    const ULONG state = osvgpu_wddm_display_log_state(adapter, primary, TRUE);
+    ULONG nonzero = 0;
+    if (state & OSVGPU_DISPLAY_STATE_READABLE) {
+        const ULONG *words = (const ULONG *)primary->backing_system_address;
+        const ULONGLONG count = (ULONGLONG)primary->desc.pitch * primary->desc.height / 4u;
+        for (ULONGLONG i = 0; i < count; i += 997u)
+            if (words[i] & 0x00ffffffu)
+                ++nonzero;
+    }
+    if (adapter->display_log.count != 0 && state == adapter->display_log_look_state &&
+        primary == adapter->display_log_look_published &&
+        (nonzero != 0) == (adapter->display_log_look_nonzero != 0))
+        return;
+    adapter->display_log_look_state = state;
+    adapter->display_log_look_published = primary;
+    adapter->display_log_look_nonzero = nonzero;
+    osvgpu_wddm_display_log_add(adapter, OSVGPU_DISPLAY_LOG_LOOK, STATUS_SUCCESS, 0, 0,
+        NULL, 0, primary, state, nonzero);
+}
+
+/* PASSIVE_LEVEL, the copy thread or its stopper. */
+static VOID osvgpu_wddm_display_log_save(osvgpu_wddm_adapter *adapter, BOOLEAN last)
+{
+    const LONG count = adapter->display_log.count;
+    ULONG64 qpc;
+    const ULONGLONG now = KeQueryInterruptTimePrecise(&qpc);
+    if (!last && (count == adapter->display_log_saved ||
+                  now - adapter->display_log_saved_100ns < 10000000ull))
+        return;
+    adapter->display_log.version = 1;
+    adapter->display_log.entry_bytes = sizeof(osvgpu_display_log_entry);
+    adapter->display_log.head = OSVGPU_DISPLAY_LOG_HEAD;
+    adapter->display_log.capacity = OSVGPU_DISPLAY_LOG_ENTRIES;
+    osvgpu_wddm_record_binary(L"DisplayLogTrace", &adapter->display_log,
+                              sizeof(adapter->display_log));
+    adapter->display_log_saved = count;
+    adapter->display_log_saved_100ns = now;
+}
+#endif
+
 /* Bring the framebuffer up to date once. PASSIVE_LEVEL. FALSE when it is
  * known that the picture did not change; only a look with nothing new on the
  * screen can know that. */
@@ -4290,6 +4416,9 @@ static BOOLEAN osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
         return altered;
     ExAcquireFastMutex(&post->mutex);
     primary = osvgpu_wddm_primary_allocation(&adapter->primary_binding);
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+    osvgpu_wddm_display_log_look(adapter, primary);
+#endif
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     latest = post->latest;
     const LONG presents = post->presents;
@@ -4403,6 +4532,9 @@ static VOID osvgpu_wddm_post_thread(PVOID context)
     while (KeWaitForSingleObject(&adapter->post.stop, Executive, KernelMode,
                                  FALSE, &period) == STATUS_TIMEOUT) {
         period.QuadPart = -pace;
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+        osvgpu_wddm_display_log_save(adapter, FALSE);
+#endif
         /* An armed flip shows its address at the next vblank: count both. */
         const LONG changes = (LONG)((ULONG)adapter->post.presents +
             (ULONG)adapter->flip_arm_count + (ULONG)adapter->flip_latch_count);
@@ -4449,6 +4581,9 @@ static VOID osvgpu_wddm_post_stop_copy(osvgpu_wddm_adapter *adapter)
     ObDereferenceObject(post->thread);
     post->thread = NULL;
     osvgpu_wddm_post_record(post);
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+    osvgpu_wddm_display_log_save(adapter, TRUE);
+#endif
 }
 
 static PVOID osvgpu_wddm_post_contiguous(SIZE_T bytes)
@@ -6889,7 +7024,16 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
     }
     if (allocation != NULL &&
         (allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
-         args->PrimarySegment != OSVGPU_APERTURE_SEGMENT_ID ||
+         (args->PrimarySegment != OSVGPU_APERTURE_SEGMENT_ID
+#if OSVGPU_INTERNAL_GPUMMU
+          /* Under GPU-MMU, Windows has named a primary by segment 0 and
+           * address 0 (cards #208 and #240). The miniport reads a primary
+           * through the pages it gave the allocation, so it needs no address:
+           * the 0 passes the range check below as an offset and is what is
+           * reported at vblank. */
+          && (args->PrimarySegment != 0 || args->PrimaryAddress.QuadPart != 0)
+#endif
+         ) ||
          allocation->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
          allocation->backing_system_address == NULL)) {
         status = STATUS_INVALID_PARAMETER;
@@ -6935,6 +7079,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         (ULONGLONG)args->PrimaryAddress.QuadPart);
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 done:
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+    if (adapter != NULL && args != NULL)
+        osvgpu_wddm_display_log_call(adapter, OSVGPU_DISPLAY_LOG_ADDRESS, status,
+            args->PrimarySegment, args->Flags.Value, args->hAllocation,
+            (ULONGLONG)args->PrimaryAddress.QuadPart);
+#endif
     osvgpu_wddm_record_qword(L"SetVidPnSourceAddressStatusTrace", status);
     status = osvgpu_wddm_mode_result(7, status);
     if (log != NULL) {
@@ -6982,6 +7132,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_visibility(
     adapter->display_source_visible = args->Visible;
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 done:
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+    if (adapter != NULL && args != NULL)
+        osvgpu_wddm_display_log_call(adapter, OSVGPU_DISPLAY_LOG_VISIBILITY, status,
+            args->Visible, 0, NULL, args->VidPnSourceId);
+#endif
     osvgpu_wddm_record_qword(L"SetVidPnSourceVisibilityStatusTrace", status);
     return osvgpu_wddm_mode_result(8, status);
 }
@@ -7137,6 +7292,12 @@ done:
     if (source_set != 0) (void)vidpn->pfnReleaseSourceModeSet(args->hFunctionalVidPn, source_set);
     if (target_set != 0) (void)vidpn->pfnReleaseTargetModeSet(args->hFunctionalVidPn, target_set);
     if (path != NULL) (void)topology->pfnReleasePathInfo(topology_handle, path);
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+    if (adapter != NULL && args != NULL)
+        osvgpu_wddm_display_log_call(adapter, OSVGPU_DISPLAY_LOG_COMMIT, status,
+            (ULONG)path_count, args->Flags.PathPoweredOff, args->hPrimaryAllocation,
+            args->AffectedVidPnSourceId);
+#endif
     osvgpu_wddm_record_qword(L"CommitVidPnPathCountTrace", path_count);
     osvgpu_wddm_record_qword(L"CommitVidPnValidationStageTrace", stage);
     osvgpu_wddm_record_qword(L"CommitVidPnStatusTrace", (ULONG)status);
@@ -9770,10 +9931,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
         osvgpu_wddm_allocation *allocation =
             (osvgpu_wddm_allocation *)args->pAllocationList[i];
         KIRQL old_irql;
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+        const BOOLEAN published =
+            osvgpu_wddm_primary_allocation(&adapter->primary_binding) == allocation;
+#endif
         KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
         osvgpu_wddm_flip_retire(&adapter->flip_latch, allocation);
         osvgpu_wddm_primary_retire(&adapter->primary_binding, allocation);
         KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
+#if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
+        if (allocation->is_primary)
+            osvgpu_wddm_display_log_call(adapter, OSVGPU_DISPLAY_LOG_DESTROY,
+                STATUS_SUCCESS, published, 0, allocation, 0);
+#endif
         /* A framebuffer copy may still be reading it. */
         osvgpu_wddm_post_drop(adapter, allocation);
         osvgpu_wddm_post_barrier(&adapter->post);

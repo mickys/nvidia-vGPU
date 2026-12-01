@@ -1,7 +1,8 @@
 # A GPU-MMU boot's black console: what was seen, and what is still open (card #208)
 
 2026-11-30, slot `vgpu-round-c02` (vGPU-only `ramfb` display), round r0009, base b0004. Diagnosis only; **nothing is
-fixed, and the cause is not shown**: it is narrowed to the display path below. Trials 2026.11.30.6231 (default) and
+fixed, and the cause is not shown**: it is narrowed to the display path below. (Card #240 recorded the order of the
+calls and fixed the black console; see the last section, which also corrects two things left open here.) Trials 2026.11.30.6231 (default) and
 2026.11.30.6232 (`OSVGPU_INTERNAL_GPUMMU=1`). By the lane's own record both were built from `git archive` of
 `7707881f`, with that make variable as the only difference; the build script writes that record after `make`, and no
 package log was kept, so the sources are not otherwise shown. Source lines below are those of `7707881f`.
@@ -87,3 +88,82 @@ bugcheck event, application error (event 1000) or display/TDR event in the searc
 shows that day's Xid 31). The guest was shut down cleanly. The virtual-submission counters are written only when a
 virtual context is destroyed and were not seen, so whether any context used virtual submission is not known from this
 run.
+
+## The records, and the fix (card #240, 2026-12-01)
+
+**The fix, GPU-MMU builds only.** `DxgkDdiSetVidPnSourceAddress` now takes a primary named by `PrimarySegment` 0 and
+`PrimaryAddress` 0. Its other checks on the primary (a live allocation of ours, B8G8R8A8, pages mapped for the
+processor) are unchanged, nothing else about segment 0 is taken, and a default build still refuses the form. The
+miniport reads a primary through the allocation's own pages, so it needs no address; the 0 is what it reports at
+vblank. In a GPU-MMU boot the console then shows the shell again. **The desktop is not complete** (below).
+
+**The record.** `OSVGPU_DIAGNOSTIC_DISPLAY_LOG=1` (new, default 0) keeps an ordered list of the commit, source address
+and visibility calls, of every destroy of a primary, of the stop, and of each change in what the copy thread sees, in
+the `DisplayLogTrace` value (`src/kmd/osvgpu_wddm_display_log.inc`). With default switches the miniport built with
+this change differs from the one built without it only in the linker's time stamp (one byte in that comparison).
+
+**Runs.** c02, two sessions, each starting with `child reset` and release driver 6000. First: trial 2026.11.30.6234
+(GPU-MMU and the record), installed and cold booted, then 2026.11.30.6235 (the same and a first form of the fix)
+installed over it and cold booted. Second: 2026.11.30.6236 (GPU-MMU, the record and the fix as handed in). One
+counted boot of each trial. The package logs record the base commit plus the staged files, written before `make`, and
+the archived trees: `b62ccd2a` (6234) and `c38de018` (6235) on `27906a58`, `53a96c29` (6236) on `4cd1666d`; on that
+base the sources under `src/` of `53a96c29` are those of this change (the miniport's have not changed since). The first form held the condition in a local variable and
+skipped the aperture range check for it. The miniport is built without optimisation, so that variable changed the
+default build's code too; it was replaced by a condition that is compiled in GPU-MMU builds only, and the skip, which
+changes nothing at offset 0, was dropped.
+
+**6234, the black console: 24 entries, 8.3 to 13.2 s after boot, nothing after them while the run read the guest.**
+Four times over:
+
+1. a commit succeeds and publishes the new primary: active, readable, B8G8R8A8, source not visible;
+2. the source address call for it, segment 0, address 0, flags `0x1`, is refused with `0xC000000D`;
+3. two visibility calls both say not visible;
+4. that primary, still published, is destroyed.
+
+So **all four source address calls were refused** (card #208 could show that for two of the four failures), **no call
+in the boot made the source visible**, and **the committed primary did not stay published**: after the fourth destroy
+no commit or source address call followed and nothing was published. A copy needs a visible source and a published
+primary, and from the fourth destroy on it had neither. The copy thread looked while the first and the third of
+these primaries were published, and the words it sampled were all zero; the other two were never sampled.
+`virsh screenshot` was zero in every byte, idle and with the repainting window; the capture in the session was
+`WinDisc`, 1024x768.
+
+**6235 and 6236, with the fix: 19 entries each, the same calls in the same order.** The first source address call succeeded and the next call made the source
+visible. At 12.3 s Windows hid it, destroyed that primary and named a new one by a source address call with no commit
+in between; that was taken and the source made visible, and it stayed so. All four address calls succeeded
+(`ModeFailureCountTrace` 0), and at some of the later looks the sampled words of the second primary were not zero.
+`virsh screenshot`: 184,298
+of 3,072,000 bytes non-zero when idle, 1,562,981 with the window; the session was `\\.\DISPLAY1`, 1280x800;
+`PresentSequenceTrace` went from 282 to 1578 (6236: 280 to 1536) and `PostDisplayFramesTrace` from 195 to 1407
+(174 to 1386) over the window. The two `virsh screenshot` counts were the same in both boots. **Equal counts do not
+mean equal pictures** (both grey background and dark text are bytes that are not zero): the two idle pictures differ in
+405 pixels, all where the task bar's clock belongs, and the two with the window in 15,044.
+
+That the refusal caused the hiding is shown only this far: with the fix as the one difference in behaviour between
+6234 and 6235, the one boot of each differed as above.
+
+**What is still wrong in the GPU-MMU boot.** The shell is there (task bar, window frames and the repainting window's
+title bar), but the wallpaper, what is inside the windows and the repainting window's content are black, there are no
+desktop icons, and several task bar icons are missing, the task bar being bare where they belong. **6236, the
+handed-in source, shows no clock** in its idle capture: that corner is one plain grey. A clock does show there in the
+idle capture of 6235, the first form of the fix (neither build shows one in the picture with the window or in the one
+taken in the session). The capture taken inside the session, which does not go through the `ramfb`
+copy, shows the same kind of black areas. The default build on this slot and base showed wallpaper, icons and window
+contents (card #208's 6231 captures, a day earlier; no default trial was booted in this run). So something before the
+copy is missing in this build. Its cause was not read; it has a card of its own (#270).
+
+**Offline.** `test-wddm-stop` gains the segment 0 cases and now also builds with `OSVGPU_INTERNAL_GPUMMU=1` (one include
+path in its rule, and a stand-in for the GPU-VA call its stop paths make); it passes both ways. Five changes to the
+condition fail it: the switch left out, the form never taken, any address, any segment, and the other checks skipped
+for the form. The record has no offline test; it ran only on the guest.
+
+**Safety and limits.** One boot of each trial. No memory pressure and no provoked fault. At the last reading of the
+6235 and of the 6236 boot: Code 0, no minidump, bugcheck event, application error or display/TDR event in the
+searches; each session ended in a clean shutdown. Host `journalctl -k`, 2026-12-01, 13:51:31 to 13:58:47: 77 kernel
+lines; 14:05:26 to 14:09:17: 52 lines; no `NVRM: Xid` in either (the control
+window 16:25:00 to 16:26:00 on 2026-11-30 shows its Xid 31), with the journal also watched every 2 s while the install,
+boot, reading and stop scripts ran. Not tested: a flip (every address call seen had flags `0x1`, a mode change; flips named by address 0 could not be
+told apart by the address reported at vblank), a change of resolution, monitor sleep and resume, MPO calls (an MPO3
+flip goes through the same function with its plane's segment and address, so a GPU-MMU build now also takes one that
+names segment 0, address 0; no logged call in these boots was such a flip), and a second boot of either fixed trial. The record takes no lock between its writers and the save, so an entry written
+during a save can be half old.

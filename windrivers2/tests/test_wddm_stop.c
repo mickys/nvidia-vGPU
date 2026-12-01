@@ -224,6 +224,11 @@ static PHYSICAL_ADDRESS ramfb_physical(PVOID address);
     ramfb_allocate((bytes), (cache))
 #define MmGetPhysicalAddress ramfb_physical
 #include "../src/kmd/osvgpu_wddm_ramfb.inc"
+#if OSVGPU_INTERNAL_GPUMMU
+/* The stop paths drop the GPU-VA records; this test has none (the host maps
+ * are test-wddm-gpuva-host's and the virtual replay's). */
+#define osvgpu_wddm_gpuva_forget(adapter) ((void)(adapter))
+#endif
 #include "stop_callbacks.inc"
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
 
@@ -2718,6 +2723,55 @@ static void check_primary_interleave(void)
     puts("MPO3 disable before and after legacy atomic publication: coherent binding and vblank offset");
 }
 
+/* The form a GPU-MMU boot used to name a primary, segment 0 at address 0, is
+ * taken in a GPU-MMU build only (card #240). Nothing else about segment 0 is. */
+static void check_segment0_primary(void)
+{
+    static osvgpu_wddm_adapter adapter;
+    static osvgpu_wddm_allocation a, bad;
+    a.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    a.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    a.desc.allocation_bytes = PAGE_SIZE;
+    a.backing_system_address = &a;
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify_interleaved_vsync;
+    concurrent_adapter = &adapter;
+    DECLSPEC_ALIGN(16) LONG64 snapshot[2];
+    DXGKARG_SETVIDPNSOURCEADDRESS mode = {.hAllocation = &a, .PrimarySegment = 0};
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          (OSVGPU_INTERNAL_GPUMMU ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER));
+    osvgpu_wddm_primary_read(&adapter.primary_binding, snapshot);
+    CHECK(snapshot[0] == (OSVGPU_INTERNAL_GPUMMU ? (LONG64)(ULONG_PTR)&a : 0) &&
+          snapshot[1] == 0);
+    CHECK(osvgpu_wddm_report_vsync(&adapter) && concurrent_reported_offset == 0);
+    osvgpu_wddm_primary_publish(&adapter.primary_binding, NULL, 0);
+    mode.PrimaryAddress.QuadPart = 0x1000;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          STATUS_INVALID_PARAMETER);
+    mode.PrimaryAddress.QuadPart = 0;
+    mode.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID + 1u;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          STATUS_INVALID_PARAMETER);
+    /* The rest of the checks on the primary still hold for the segment 0 form. */
+    mode.PrimarySegment = 0;
+    bad = a;
+    mode.hAllocation = &bad;
+    bad.backing_system_address = NULL;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          STATUS_INVALID_PARAMETER);
+    bad = a;
+    bad.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM + 1u;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          STATUS_INVALID_PARAMETER);
+    bad = a;
+    bad.magic = 0;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
+          STATUS_INVALID_PARAMETER);
+    CHECK(!osvgpu_wddm_primary_allocation(&adapter.primary_binding) && !lock_depth);
+    puts(OSVGPU_INTERNAL_GPUMMU ? "segment 0 primary: taken at address 0 (GPU-MMU build)" :
+         "segment 0 primary: refused (default build)");
+}
+
 static void check_admission_identity(void)
 {
     static osvgpu_wddm_adapter isolated;
@@ -2751,6 +2805,7 @@ void mainCRTStartup(void)
 {
     check_admission_identity();
     check_primary_interleave();
+    check_segment0_primary();
     check_system_display_enable();
     check_vidpn_timing();
     check_display_modes();
