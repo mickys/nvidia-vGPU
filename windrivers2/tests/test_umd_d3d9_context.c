@@ -3496,9 +3496,11 @@ static UINT64 samples_of(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device, HANDLE 
 }
 
 /* Whether the pixel shader of the submitted draw is the one the compiler beside
- * the driver makes of this stage with the specular colour added (and, with
- * tested, the alpha test behind it): the bytes of the image are compared. */
-static BOOL specular_pixel_shader(const struct osvgpu_wddm_draw *sent,
+ * the driver makes of this stage, which may read D3DTA_SPECULAR, with the
+ * specular colour added where added is set (and, with tested, the alpha test
+ * behind it): the bytes of the image are compared. The stage has to add or read
+ * the specular colour: its shader is compiled with that input. */
+static BOOL stage_pixel_shader(const struct osvgpu_wddm_draw *sent, BOOL added,
     uint32_t color_op, uint32_t color1, uint32_t color2, uint32_t alpha_op,
     uint32_t alpha1, uint32_t alpha2, BOOL tested)
 {
@@ -3507,9 +3509,10 @@ static BOOL specular_pixel_shader(const struct osvgpu_wddm_draw *sent,
         out[] = {{0, 0, 0xf}};
     const uint32_t color[3] = {0, color1, color2}, alpha[3] = {0, alpha1, alpha2};
     osvgpu_d3d9_combiner key;
-    if (!osvgpu_d3d9_combiner_make(color_op, color, alpha_op, alpha, &key))
+    if (!osvgpu_d3d9_combiner_make_from(color_op, color, alpha_op, alpha,
+            D3DTA_SPECULAR, &key))
         return FALSE;
-    key.specular = 1;
+    key.specular = added ? 1 : 0;
     unsigned test_dwords;
     const uint32_t *test = osvgpu_d3d9_combiner_alpha_test(&key, &test_dwords);
     uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
@@ -3544,6 +3547,137 @@ static BOOL specular_pixel_shader(const struct osvgpu_wddm_draw *sent,
         !memcmp(image + OSVGPU_SHADER_HEADER_BYTES, program.code, program.code_bytes);
     release(&program);
     return same;
+}
+
+/* The same with the specular colour added. */
+static BOOL specular_pixel_shader(const struct osvgpu_wddm_draw *sent,
+    uint32_t color_op, uint32_t color1, uint32_t color2, uint32_t alpha_op,
+    uint32_t alpha1, uint32_t alpha2, BOOL tested)
+{
+    return stage_pixel_shader(sent, TRUE, color_op, color1, color2, alpha_op,
+        alpha1, alpha2, tested);
+}
+
+static int set_stage_state(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device, UINT stage,
+                           D3DDDITEXTURESTAGESTATETYPE state, DWORD value)
+{
+    const D3DDDIARG_TEXTURESTAGESTATE args = {stage, state, value};
+    CHECK(funcs->pfnSetTextureStageState(device, &args) == S_OK);
+    return 0;
+}
+
+static int set_render_state(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device,
+                            D3DDDIRENDERSTATETYPE state, UINT value);
+static const float *submitted_vertex(const struct osvgpu_wddm_draw *sent, UINT vertex,
+                                     UINT offset);
+static BOOL four_bytes(const float *got, UINT r, UINT g, UINT b, UINT a);
+static BOOL attribute_at(const struct osvgpu_wddm_draw *sent, UINT i);
+
+/* D3DTA_SPECULAR as a stage argument (card #268). Called from check_specular with
+ * its vertex (diffuse and specular colours and coordinates, 32 bytes), a texture
+ * bound, specular on and the stage SELECTARG1 of the texel, colour and alpha.
+ * plain_decl has no second colour. Leaves all of that as it found it. */
+static int check_specular_argument(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
+    HANDLE texture, HANDLE both_decl, HANDLE plain_decl, const UINT *words)
+{
+    const struct osvgpu_wddm_draw *sent = (const void *)draw_commands;
+    const D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST,
+                                           .PrimitiveCount = 1};
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG2, D3DTA_SPECULAR) == 0);
+    /* With D3DRS_SPECULARENABLE off the colour is read and not added, and the
+     * vertex carries it. */
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+          sent->attribute_count == 5 && sent->buffers[0].stride == 80 &&
+          attribute_at(sent, 4));
+    CHECK(four_bytes(submitted_vertex(sent, 1, 16), 0x40, 0x20, 0x11, 0x80));
+    CHECK(four_bytes(submitted_vertex(sent, 1, 64), 0xc0, 0xa0, 0x61, 0x01));
+    CHECK(stage_pixel_shader(sent, FALSE, D3DTOP_MODULATE, D3DTA_TEXTURE,
+        D3DTA_SPECULAR, D3DTOP_SELECTARG1, D3DTA_TEXTURE, 0, FALSE));
+    CHECK(!stage_pixel_shader(sent, TRUE, D3DTOP_MODULATE, D3DTA_TEXTURE,
+        D3DTA_SPECULAR, D3DTOP_SELECTARG1, D3DTA_TEXTURE, 0, FALSE));
+    const D3DKMT_HANDLE read_ps = draw_list[sent->ps].hAllocation;
+    /* On: read and added. */
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 1) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->attribute_count == 5 && sent->buffers[0].stride == 80 &&
+          draw_list[sent->ps].hAllocation != read_ps);
+    CHECK(stage_pixel_shader(sent, TRUE, D3DTOP_MODULATE, D3DTA_TEXTURE,
+        D3DTA_SPECULAR, D3DTOP_SELECTARG1, D3DTA_TEXTURE, 0, FALSE));
+    /* The alpha test behind a stage that only reads it. */
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 1) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->attribute_count == 6 && sent->buffers[0].stride == 96 &&
+          attribute_at(sent, 4) && attribute_at(sent, 5));
+    CHECK(four_bytes(submitted_vertex(sent, 2, 64), 0xc0, 0xa0, 0x62, 0x01));
+    const float *test = submitted_vertex(sent, 2, 80);
+    CHECK(test[0] == 5.0f && test[1] == 0.0f && test[2] == 0.0f && test[3] == 1.0f);
+    CHECK(stage_pixel_shader(sent, FALSE, D3DTOP_MODULATE, D3DTA_TEXTURE,
+        D3DTA_SPECULAR, D3DTOP_SELECTARG1, D3DTA_TEXTURE, 0, TRUE));
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
+    /* Read by the alpha operation alone. */
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_ALPHAARG1, D3DTA_SPECULAR) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+          sent->attribute_count == 5 && sent->buffers[0].stride == 80);
+    CHECK(stage_pixel_shader(sent, FALSE, D3DTOP_SELECTARG1, D3DTA_TEXTURE, 0,
+        D3DTOP_SELECTARG1, D3DTA_SPECULAR, 0, FALSE));
+    /* Colour and alpha both from it: nothing is sampled. */
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_SPECULAR) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 5 &&
+          sent->buffers[0].stride == 80 &&
+          four_bytes(submitted_vertex(sent, 0, 64), 0xc0, 0xa0, 0x60, 0x01));
+    CHECK(stage_pixel_shader(sent, FALSE, D3DTOP_SELECTARG1, D3DTA_SPECULAR, 0,
+        D3DTOP_SELECTARG1, D3DTA_SPECULAR, 0, FALSE));
+    /* A stride that ends inside the specular colour. */
+    D3DDDIARG_SETSTREAMSOURCEUM source = {.Stride = 22};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, words) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_INVALIDARG);
+    source.Stride = 32;
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, words) == S_OK);
+
+    /* Refused, with the add off and on: stage 1 enabled, a vertex without a
+     * second colour, and a second colour of another type. */
+    const D3DDDIVERTEXELEMENT float_second[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_COLOR, 1},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL typed = {.NumVertexElements = 2};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &typed, float_second) == S_OK);
+    for (UINT on = 0; on < 2; ++on) {
+        CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, on) == 0);
+        CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == 0);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+        CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_DISABLE) == 0);
+        CHECK(funcs->pfnSetVertexShaderDecl(device, plain_decl) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+        CHECK(funcs->pfnSetVertexShaderDecl(device, typed.ShaderHandle) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+        CHECK(funcs->pfnSetVertexShaderDecl(device, both_decl) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    }
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, typed.ShaderHandle) == S_OK);
+
+    /* With no texture bound the stage stays not covered: with the add off the
+     * draw is the plain one of the diffuse colour, as before this card. */
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(funcs->pfnSetTexture(device, 0, NULL) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 2 &&
+          sent->buffers[0].stride == 32);
+    CHECK(funcs->pfnSetTexture(device, 0, texture) == S_OK);
+
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG2, D3DTA_DIFFUSE) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_ALPHAARG1, D3DTA_TEXTURE) == 0);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 1) == 0);
+    puts("D3D9 specular as a stage argument: vertex bytes, programs and refusals passed");
+    return 0;
 }
 
 /* D3DRS_SPECULARENABLE (card #172): the packet and vertex bytes of a draw that
@@ -3724,6 +3858,8 @@ static int check_specular(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     CHECK(sent->attribute_count == 3 && sent->buffers[0].stride == 48 &&
           four_bytes(submitted_vertex(sent, 1, 16), 0xff, 0xff, 0xff, 0xff));
     CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 1) == 0);
+    CHECK(check_specular_argument(device, funcs, texture.hResource, both.ShaderHandle,
+        restored_decl, words) == 0);
     CHECK(funcs->pfnDestroyResource(device, texture.hResource) == S_OK);
 
     /* No diffuse colour: white, with the specular colour still read. */

@@ -148,7 +148,8 @@ interpolated like the diffuse one. A second colour of another type, or two of
 them, are still refused while specular is on. With specular off the second
 colour is skipped, and a vertex without one adds nothing, both as before.
 
-`D3DTA_SPECULAR` as a stage argument is not covered. With a texture bound such a
+`D3DTA_SPECULAR` as a stage argument is not covered. (Since card #268 it is
+where a texture is bound; see the last section.) With a texture bound such a
 stage is refused. With none bound, the driver has always left out a stage that
 is not covered and drawn the diffuse colour, and it still does for a draw that
 adds no specular colour. A draw that adds one is refused instead: where stage 0
@@ -250,3 +251,41 @@ checked here: what it does with an unbound texture on stage 0 and an enabled
 stage 1 stays open, as card #268 records. Running stage 1 is part of "more
 texture stages"; it is filed as card #268. Nothing is changed here: such a
 draw is still drawn, not refused.
+
+## D3DTA_SPECULAR as a stage argument (card #268, one piece, 2026-12-01)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL=1`, offline only: **no pixel of it has been drawn by a GPU or compared with
+Direct3D 9, wined3d or another implementation.**
+
+**Before.** A stage that read `D3DTA_SPECULAR` was not covered: with a texture bound the draw was refused.
+
+**Change** (user-mode driver only). Such a stage is covered **where a texture is bound and the vertex declaration has one
+second colour (`COLOR` index 1) of type `D3DCOLOR`**. The driver takes the argument to be that colour, interpolated like
+the diffuse one, with the complement and alpha-replicate modifiers as for other sources. The shader reads it from `v4`,
+which it now declares whether the colour is added (`D3DRS_SPECULARENABLE`, as card #172 does: after the stage), read by
+the stage, or both; the add still depends on that render state alone. The vertex carries the colour in either case (80
+bytes, 96 with the alpha test: at most 819 vertices a draw, 682 with the test). The stage need not sample: with colour
+and alpha both from this argument the draw is submitted without the texture.
+
+**What does not change, by the code.** A draw whose stage does not read the argument builds the same key, vertex and
+packet as before. With a texture bound, a stage that did read it was refused, so no draw that was accepted before now
+differs. With **no** texture bound the stage still counts as not covered, so the diffuse colour is drawn as before (and
+a draw that adds the specular colour is refused as before). Still refused with a texture bound: stage 1 enabled, a
+vertex without a second colour (what Direct3D 9 would give the argument then was not looked at), a second colour of
+another type, and `D3DTA_TEMP` and the stage constant.
+
+**Checks.** `tests/test_d3d9_combiner.c` walks five argument sources where it walked four: 6294 shaders run against the
+formulas it writes out again (5054 before), also checking each shader's declared inputs, which are flat, and that the
+alpha test reads the last one. Under Wine it compiles them with the shader compiler DLL, each also with the alpha test,
+with the pass-through vertex shaders: 12591 programs, 0 failures. `tests/test_umd_d3d9_context.c` (HAL build) checks the
+submitted packet, the vertex bytes and the pixel shader's image against the expected key: read with the add off and on,
+with the alpha test, read by the alpha operation alone, without a sample, a stride that ends inside the colour, the three
+refusals with the add off and on, and the unchanged draw with no texture bound. Eleven changed copies of the header and
+the draw code each fail a test: the argument never allowed, allowed without a texture, and allowed without a second
+colour; the vertex ignoring that the stage reads it; the colour added whenever the vertex carries it; the driver's
+attribute count, the alpha test's register, the input count and the interpolation each following the add alone; the
+argument read from the diffuse register; and the plain builder covering it by default. The draw-packet validator
+(`src/draw.c`) is not run on these packets by either test.
+
+**Not covered:** a guest run; any comparison with Direct3D 9 or another implementation; the argument with no texture
+bound; points and lines; the other items of card #268.

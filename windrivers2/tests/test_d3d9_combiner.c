@@ -131,6 +131,7 @@ static vec4 argument(uint8_t arg, const struct inputs *in, int alpha_one)
         if (alpha_one) value.c[3] = 1;
         break;
     case 3: value = in->factor; break;
+    case 4: value = in->specular; break; /* D3DTA_SPECULAR (card #268) */
     default: value = in->diffuse; break; /* diffuse, and current at stage 0 */
     }
     if (arg & 0x20) { /* alpha replicate */
@@ -212,6 +213,15 @@ static void check_inputs(const osvgpu_d3d9_combiner *key)
     uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
     unsigned test_dwords;
     const uint32_t *test = osvgpu_d3d9_combiner_alpha_test(key, &test_dwords);
+    /* v4 is declared where the shader adds the specular colour or reads it:
+     * worked out here from the key, not asked of the header. */
+    unsigned second = key->specular;
+    for (unsigned i = 0; i < 3; ++i)
+        second |= ((osvgpu_d3d9_op_arguments(key->color_op) & (1u << i)) &&
+                   (key->color_arg[i] & 0xfu) == 4u) ||
+                  (key->alpha_op != 1 &&
+                   (osvgpu_d3d9_op_arguments(key->alpha_op) & (1u << i)) &&
+                   (key->alpha_arg[i] & 0xfu) == 4u);
     for (unsigned tested = 0; tested < 2; ++tested) {
         const unsigned dwords = osvgpu_d3d9_combiner_ps(key, 0,
             tested ? test : NULL, tested ? test_dwords : 0, code);
@@ -219,14 +229,14 @@ static void check_inputs(const osvgpu_d3d9_combiner *key)
         for (unsigned at = 2; at < dwords; at += (code[at] >> 24) & 0x7fu) {
             if ((code[at] & 0x7ffu) != 0x62u) continue;
             const unsigned reg = code[at + 2], mode = (code[at] >> 11) & 0xfu;
-            const unsigned linear = reg < 3u || (reg == 4u && key->specular);
+            const unsigned linear = reg < 3u || (reg == 4u && second);
             if (reg != ++declared || mode != (linear ? 2u : 1u)) {
                 printf("input %u declared %u with mode %u (specular %u)\n", reg,
-                       declared, mode, key->specular);
+                       declared, mode, second);
                 ++failures;
             }
         }
-        const unsigned want = 3u + key->specular + tested;
+        const unsigned want = 3u + second + tested;
         if (declared != want) {
             printf("%u inputs declared, want %u\n", declared, want);
             ++failures;
@@ -237,9 +247,9 @@ static void check_inputs(const osvgpu_d3d9_combiner *key)
         /* An input as source, one component selected. */
         if ((test[i] & 0xffffffcfu) != 0x0010100au) continue;
         ++reads;
-        if (test[i + 1] != 4u + key->specular) {
+        if (test[i + 1] != 4u + second) {
             printf("the alpha test reads v%u (specular %u)\n", test[i + 1],
-                   key->specular);
+                   second);
             ++failures;
         }
     }
@@ -349,12 +359,13 @@ static void check_one(const osvgpu_d3d9_combiner *key)
             unsigned test_dwords;
             const uint32_t *test = osvgpu_d3d9_combiner_alpha_test(key, &test_dwords);
             const UINT samplers = osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_TEXTURE);
-            compile_shader(OSVGPU_SHADER_PIXEL, code, dwords, 3u + key->specular, 1,
+            const unsigned second = osvgpu_d3d9_combiner_takes_specular(key);
+            compile_shader(OSVGPU_SHADER_PIXEL, code, dwords, 3u + second, 1,
                            samplers);
             /* And as the driver builds it for a draw with the alpha test. */
             const unsigned tested = osvgpu_d3d9_combiner_ps(key, alpha_one, test,
                 test_dwords, code);
-            compile_shader(OSVGPU_SHADER_PIXEL, code, tested, 4u + key->specular, 1,
+            compile_shader(OSVGPU_SHADER_PIXEL, code, tested, 4u + second, 1,
                            samplers);
         }
 #endif
@@ -392,6 +403,17 @@ static void check_make(void)
     EXPECT(!osvgpu_d3d9_combiner_make(7, plain, 18, plain, &key));
     EXPECT(!osvgpu_d3d9_combiner_make(7, plain, 0, plain, &key));
     EXPECT(!osvgpu_d3d9_combiner_make(7, specular, 4, plain, &key));
+    /* D3DTA_SPECULAR is covered only where the caller says the draw has it
+     * (card #268); the temporary and the stage constant stay out. */
+    EXPECT(osvgpu_d3d9_combiner_make_from(7, specular, 4, plain, 4, &key));
+    EXPECT(osvgpu_d3d9_combiner_reads(&key, OSVGPU_D3D9_TA_SPECULAR) &&
+           osvgpu_d3d9_combiner_takes_specular(&key) && !key.specular);
+    /* SELECTARG2 does not read argument 1, where specular is named. */
+    EXPECT(osvgpu_d3d9_combiner_make_from(4, plain, 3, specular, 4, &key));
+    EXPECT(!osvgpu_d3d9_combiner_takes_specular(&key));
+    EXPECT(!osvgpu_d3d9_combiner_make_from(7, temp, 4, plain, 4, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make_from(7, constant, 4, plain, 4, &key));
+    EXPECT(!osvgpu_d3d9_combiner_make_from(7, specular, 4, plain, 3, &key));
     EXPECT(!osvgpu_d3d9_combiner_make(7, temp, 4, plain, &key));
     EXPECT(!osvgpu_d3d9_combiner_make(7, constant, 4, plain, &key));
     EXPECT(!osvgpu_d3d9_combiner_make(7, high, 4, plain, &key));
@@ -531,21 +553,21 @@ int main(int argc, char **argv)
     (void)argv;
 #endif
     check_make();
-    /* The arguments: four sources, alone, complemented, alpha-replicated, both. */
-    uint8_t arguments[16];
-    for (unsigned i = 0; i < 16; ++i)
-        arguments[i] = (uint8_t)((i & 3u) | ((i >> 2) << 4));
+    /* The arguments: five sources, alone, complemented, alpha-replicated, both. */
+    uint8_t arguments[20];
+    for (unsigned i = 0; i < 20; ++i)
+        arguments[i] = (uint8_t)((i % 5u) | ((i / 5u) << 4));
     for (unsigned op = 2; op <= 26; ++op) {
         if (!osvgpu_d3d9_op_covered(op, 0)) continue;
         const unsigned read = osvgpu_d3d9_op_arguments(op);
         for (unsigned place = 0; place < 3; ++place) {
             if (!(read & (1u << place))) continue;
-            for (unsigned i = 0; i < 16; ++i) {
+            for (unsigned i = 0; i < 20; ++i) {
                 uint32_t color[3] = {1, 2, 0};
                 const uint32_t alpha[3] = {3, 2, 1};
                 color[place] = arguments[i];
                 osvgpu_d3d9_combiner key;
-                EXPECT(osvgpu_d3d9_combiner_make(op, color, 4, alpha, &key));
+                EXPECT(osvgpu_d3d9_combiner_make_from(op, color, 4, alpha, 4, &key));
                 check(&key);
             }
         }
@@ -557,10 +579,10 @@ int main(int argc, char **argv)
         if (!osvgpu_d3d9_op_covered(op, 1)) continue;
         for (unsigned place = 0; place < 3; ++place) {
             if (!(read & (1u << place))) continue;
-            for (unsigned i = 0; i < 16; ++i) {
+            for (unsigned i = 0; i < 20; ++i) {
                 uint32_t alpha[3] = {3, 2, 0};
                 alpha[place] = arguments[i];
-                EXPECT(osvgpu_d3d9_combiner_make(7, color, op, alpha, &key));
+                EXPECT(osvgpu_d3d9_combiner_make_from(7, color, op, alpha, 4, &key));
                 check(&key);
             }
         }

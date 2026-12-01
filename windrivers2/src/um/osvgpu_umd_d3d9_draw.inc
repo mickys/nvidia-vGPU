@@ -111,6 +111,7 @@ _Static_assert(OSVGPU_D3D9_TOP_DISABLE == D3DTOP_DISABLE &&
     OSVGPU_D3D9_TOP_MODULATEALPHA_ADDCOLOR == D3DTOP_MODULATEALPHA_ADDCOLOR &&
     OSVGPU_D3D9_TOP_DOTPRODUCT3 == D3DTOP_DOTPRODUCT3 &&
     OSVGPU_D3D9_TOP_LERP == D3DTOP_LERP && OSVGPU_D3D9_TA_TFACTOR == D3DTA_TFACTOR &&
+    OSVGPU_D3D9_TA_SPECULAR == D3DTA_SPECULAR &&
     OSVGPU_D3D9_TA_TEXTURE == D3DTA_TEXTURE && OSVGPU_D3D9_TA_CURRENT == D3DTA_CURRENT &&
     OSVGPU_D3D9_TA_COMPLEMENT == D3DTA_COMPLEMENT &&
     OSVGPU_D3D9_TA_ALPHAREPLICATE == D3DTA_ALPHAREPLICATE, "D3D9 combiner values");
@@ -615,6 +616,22 @@ static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
         pitch == at->pitch;
 }
 
+static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
+                            UINT *color, UINT *second, UINT *coord);
+
+/* Whether a stage may read D3DTA_SPECULAR: a texture is bound and the vertex
+ * has one second colour of type D3DCOLOR. Anywhere else such a stage stays not
+ * covered: with a texture bound it is refused, and without one the diffuse
+ * colour is drawn, both as before card #268. (With stage 1 on, a covered stage
+ * on a bound texture is refused further on.) */
+static BOOL specular_argument_allowed(const osvgpu_d3d9_device *device)
+{
+    UINT position, color, second, coord;
+    return device->texture &&
+        vertex_elements(device->decl, TRUE, &position, &color, &second, &coord) &&
+        second != UINT_MAX;
+}
+
 static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage *stage)
 {
     const DWORD *state = device->stage;
@@ -634,8 +651,10 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
     const uint32_t alpha_arguments[3] = {state[D3DDDITSS_ALPHAARG0],
         state[D3DDDITSS_ALPHAARG1], state[D3DDDITSS_ALPHAARG2]};
     osvgpu_d3d9_combiner key;
-    const BOOL covered = osvgpu_d3d9_combiner_make(state[D3DDDITSS_COLOROP],
-        color_arguments, state[D3DDDITSS_ALPHAOP], alpha_arguments, &key);
+    const BOOL covered = osvgpu_d3d9_combiner_make_from(state[D3DDDITSS_COLOROP],
+        color_arguments, state[D3DDDITSS_ALPHAOP], alpha_arguments,
+        specular_argument_allowed(device) ? OSVGPU_D3D9_TA_SPECULAR :
+            OSVGPU_D3D9_TA_TFACTOR, &key);
     if (!device->texture) {
         /* With no texture bound, a stage that reads one is left out and the
          * pixel is the diffuse colour. So is one that is not covered, which
@@ -757,7 +776,8 @@ static HRESULT prepare_combiner_pipeline(osvgpu_d3d9_device *device,
         ps_in[] = {{0, 1, 0xf}, {0, 2, 0xf}, {0, 3, 0xf}, {0, 4, 0xf}, {0, 5, 0xf}},
         ps_out[] = {{0, 0, 0xf}};
     uint32_t code[OSVGPU_D3D9_COMBINER_TOKENS];
-    const UINT attributes = 4u + (key->specular ? 1u : 0u) + (alpha_test ? 1u : 0u);
+    const UINT attributes = 4u + (osvgpu_d3d9_combiner_takes_specular(key) ? 1u : 0u) +
+        (alpha_test ? 1u : 0u);
     *vs = &device->combiner_vs[attributes - 4u];
     if (!(*vs)->buffer.allocation) {
         const UINT dwords = osvgpu_d3d9_passthrough_vs(attributes, code);
@@ -917,12 +937,12 @@ static HRESULT APIENTRY set_stream_source_um(HANDLE handle,
 
 /* The declarations d3d9.dll builds for XYZRHW vertices, its own transformed ones
  * included: a position, perhaps a diffuse colour, perhaps coordinates, and with
- * specular on perhaps a specular colour. *color, *second (the specular colour)
+ * `specular` perhaps a specular colour. *color, *second (the specular colour)
  * and *coord (the first set, as two floats) are UINT_MAX when absent; a vertex
  * without a specular colour adds nothing. What the draw does not read is skipped:
  * coordinates of other sets or types (the runtime adds a one-float set to
- * untextured vertices it transformed), and a second colour while specular is
- * off. */
+ * untextured vertices it transformed), and a second colour where `specular` is
+ * not set: specular is off and the stage does not read it. */
 static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
                             UINT *color, UINT *second, UINT *coord)
 {
@@ -1061,13 +1081,17 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (textured && (points || lines)) return D3DERR_NOTAVAILABLE;
     UINT position_offset = 0, color_offset = UINT_MAX, coord_offset = UINT_MAX;
     UINT specular_offset = UINT_MAX;
-    if (!vertex_elements(device->decl, state[D3DDDIRS_SPECULARENABLE] != 0,
+    const BOOL read = stage.general &&
+        osvgpu_d3d9_combiner_reads(&stage.combiner, OSVGPU_D3D9_TA_SPECULAR);
+    if (!vertex_elements(device->decl, state[D3DDDIRS_SPECULARENABLE] != 0 || read,
                          &position_offset, &color_offset, &specular_offset,
                          &coord_offset))
         return D3DERR_NOTAVAILABLE;
+    /* The vertex carries the second colour on if it is added or read. */
     const BOOL specular = specular_offset != UINT_MAX;
-    if (specular && stage.unchecked) return D3DERR_NOTAVAILABLE;
-    if (specular) add_specular(device->stage, &stage);
+    const BOOL added = specular && state[D3DDDIRS_SPECULARENABLE] != 0;
+    if (added && stage.unchecked) return D3DERR_NOTAVAILABLE;
+    if (added) add_specular(device->stage, &stage);
     const BOOL general = stage.general;
     /* Without a texture the colour comes from the vertex. A combiner may not
      * read it, and one that does takes white where there is none. */

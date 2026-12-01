@@ -4,9 +4,9 @@
  * the host test can include this without the Windows headers.
  *
  * Pixel shader inputs: v1 the diffuse colour, v2.xy the texture coordinate, v3
- * the texture factor (flat), then, where the specular colour is added, v4 that
- * colour, and last, with the alpha test, its reference and pass mask (flat, in
- * v4 or v5). v0 is the position. */
+ * the texture factor (flat), then, where the specular colour is added or read as
+ * D3DTA_SPECULAR, v4 that colour, and last, with the alpha test, its reference
+ * and pass mask (flat, in v4 or v5). v0 is the position. */
 #ifndef OSVGPU_D3D9_COMBINER_H
 #define OSVGPU_D3D9_COMBINER_H
 #include <stdint.h>
@@ -41,6 +41,7 @@
 #define OSVGPU_D3D9_TA_CURRENT 1u /* at stage 0, the diffuse colour */
 #define OSVGPU_D3D9_TA_TEXTURE 2u
 #define OSVGPU_D3D9_TA_TFACTOR 3u
+#define OSVGPU_D3D9_TA_SPECULAR 4u
 #define OSVGPU_D3D9_TA_COMPLEMENT 0x10u
 #define OSVGPU_D3D9_TA_ALPHAREPLICATE 0x20u
 
@@ -90,8 +91,9 @@ static inline int osvgpu_d3d9_op_covered(uint32_t op, int alpha_channel)
  * operation reads left zero. Returns 0 for what is not covered. A disabled
  * alpha operation keeps the current alpha. A DOTPRODUCT3 colour operation
  * writes alpha too, so the alpha operation is not read. */
-static inline int osvgpu_d3d9_combiner_make(uint32_t color_op, const uint32_t color_arg[3],
-    uint32_t alpha_op, const uint32_t alpha_arg[3], osvgpu_d3d9_combiner *out)
+static inline int osvgpu_d3d9_combiner_make_from(uint32_t color_op,
+    const uint32_t color_arg[3], uint32_t alpha_op, const uint32_t alpha_arg[3],
+    uint32_t last_source, osvgpu_d3d9_combiner *out)
 {
     memset(out, 0, sizeof(*out));
     if (!osvgpu_d3d9_op_covered(color_op, 0)) return 0;
@@ -110,15 +112,25 @@ static inline int osvgpu_d3d9_combiner_make(uint32_t color_op, const uint32_t co
             if (!(osvgpu_d3d9_op_arguments(op) & (1u << i))) continue;
             if ((from[i] & ~(OSVGPU_D3D9_TA_SELECT | OSVGPU_D3D9_TA_COMPLEMENT |
                              OSVGPU_D3D9_TA_ALPHAREPLICATE)) ||
-                (from[i] & OSVGPU_D3D9_TA_SELECT) > OSVGPU_D3D9_TA_TFACTOR)
-                return 0; /* specular, temp and the stage constant */
+                (from[i] & OSVGPU_D3D9_TA_SELECT) > last_source)
+                return 0; /* temp, the stage constant and what the caller left out */
             to[i] = (uint8_t)from[i];
         }
     }
     return 1;
 }
 
-/* Whether the stage reads D3DTA_TEXTURE or D3DTA_TFACTOR anywhere. */
+/* The same with the sources every draw has: the specular colour, which only some
+ * vertices carry, is not covered. A caller that can supply it passes
+ * OSVGPU_D3D9_TA_SPECULAR to osvgpu_d3d9_combiner_make_from. */
+static inline int osvgpu_d3d9_combiner_make(uint32_t color_op, const uint32_t color_arg[3],
+    uint32_t alpha_op, const uint32_t alpha_arg[3], osvgpu_d3d9_combiner *out)
+{
+    return osvgpu_d3d9_combiner_make_from(color_op, color_arg, alpha_op, alpha_arg,
+        OSVGPU_D3D9_TA_TFACTOR, out);
+}
+
+/* Whether the stage reads a D3DTA_* source anywhere. */
 static inline int osvgpu_d3d9_combiner_reads(const osvgpu_d3d9_combiner *key, uint32_t source)
 {
     for (unsigned channel = 0; channel < 2; ++channel) {
@@ -132,6 +144,14 @@ static inline int osvgpu_d3d9_combiner_reads(const osvgpu_d3d9_combiner *key, ui
                 return 1;
     }
     return 0;
+}
+
+/* Whether the shader of a key has the specular colour as an input: it adds it,
+ * or the stage reads it. */
+static inline int osvgpu_d3d9_combiner_takes_specular(const osvgpu_d3d9_combiner *key)
+{
+    return key->specular ||
+        osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_SPECULAR);
 }
 
 /* Makes *key the key of a draw that adds the specular colour. general: the
@@ -240,7 +260,8 @@ static inline osvgpu_d3d9_operand osvgpu_d3d9_source(uint32_t source, int alpha_
         operand.token = alpha_replicate ? OSVGPU_D3D9_TEMP_WWWW : OSVGPU_D3D9_TEMP;
     } else {
         operand.token = alpha_replicate ? OSVGPU_D3D9_INPUT_WWWW : OSVGPU_D3D9_INPUT;
-        operand.index = source == OSVGPU_D3D9_TA_TFACTOR ? 3u : 1u;
+        operand.index = source == OSVGPU_D3D9_TA_TFACTOR ? 3u :
+            source == OSVGPU_D3D9_TA_SPECULAR ? 4u : 1u;
     }
     return operand;
 }
@@ -380,7 +401,7 @@ static inline const uint32_t *osvgpu_d3d9_combiner_alpha_test(
     static const uint32_t after_factor[] = {OSVGPU_D3D9_ALPHA_TEST(4u)};
     static const uint32_t after_specular[] = {OSVGPU_D3D9_ALPHA_TEST(5u)};
     *dwords = sizeof(after_factor) / sizeof(after_factor[0]);
-    return key->specular ? after_specular : after_factor;
+    return osvgpu_d3d9_combiner_takes_specular(key) ? after_specular : after_factor;
 }
 
 /* The pixel shader of a covered key. texture_alpha_one: the texture's alpha
@@ -393,7 +414,8 @@ static inline unsigned osvgpu_d3d9_combiner_ps(const osvgpu_d3d9_combiner *key,
     uint32_t *code)
 {
     const int samples = osvgpu_d3d9_combiner_reads(key, OSVGPU_D3D9_TA_TEXTURE);
-    const unsigned inputs = 3u + (key->specular ? 1u : 0u) + (alpha_test ? 1u : 0u);
+    const int takes_specular = osvgpu_d3d9_combiner_takes_specular(key);
+    const unsigned inputs = 3u + (takes_specular ? 1u : 0u) + (alpha_test ? 1u : 0u);
     osvgpu_d3d9_tokens out = {code, 0};
     code[out.count++] = 0x00000040u; /* ps_4_0 */
     out.count++;
@@ -406,7 +428,7 @@ static inline unsigned osvgpu_d3d9_combiner_ps(const osvgpu_d3d9_combiner *key,
         out.count += sizeof(declarations) / sizeof(declarations[0]);
     }
     for (unsigned reg = 1; reg <= inputs; ++reg) {
-        const int linear = reg < 3u || (reg == 4u && key->specular);
+        const int linear = reg < 3u || (reg == 4u && takes_specular);
         code[out.count++] = linear ? 0x03001062u : 0x03000862u; /* linear or flat */
         code[out.count++] = 0x001010f2u;
         code[out.count++] = reg;
