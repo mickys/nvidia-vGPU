@@ -98,7 +98,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         textures->sampler_mask[stage]=p->sampler_mask;
         if(p->sampler_mask&~0xffffu)return OSVGPU_DRAW_REJECTION();
         BOOL array_sample = FALSE, bc1_aniso = FALSE, rg32_blur = FALSE, bgra_array = FALSE, scene_array = FALSE;
-        UINT views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
+        UINT views = 0, pitch_unorm8_views = 0, mip_unorm8_views = 0;
         UINT resource_min_lod = 0;
         BOOL clamp_active = FALSE;
         for(UINT slot=0;slot<128;slot++){
@@ -270,11 +270,11 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     return OSVGPU_DRAW_REJECTION();
             }
             ++views;
-            if (osvgpu_aniso_rgba8_view(r->desc.format, textures->views[stage][slot].format)) {
+            if (osvgpu_aniso_unorm8_view(r->desc.format, textures->views[stage][slot].format)) {
                 if (!r->desc.flags)
-                    ++pitch_rgba8_views;
+                    ++pitch_unorm8_views;
                 else if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS)
-                    ++mip_rgba8_views;
+                    ++mip_unorm8_views;
             }
             UINT index=osvgpu_draw_reference(resources,references,r);
             if(index==OSVGPU_DRAW_UNBOUND)return OSVGPU_DRAW_REJECTION();
@@ -352,14 +352,14 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             } else if (packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
                 if (stage != 1 || views != 1)
                     return OSVGPU_DRAW_REJECTION();
-                if (mip_rgba8_views == 1 && device->adapter &&
+                if (mip_unorm8_views == 1 && device->adapter &&
                     (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO) &&
                     osvgpu_aniso_unrestricted_lod(&sampler->desc))
                     packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
-                else if (pitch_rgba8_views != 1)
+                else if (pitch_unorm8_views != 1)
                     return OSVGPU_DRAW_REJECTION();
             } else if (packet.mip_filter >= OSVGPU_SAMPLER_ANISO_BASE &&
-                       (stage != 1 || views != 1 || pitch_rgba8_views + mip_rgba8_views != 1))
+                       (stage != 1 || views != 1 || pitch_unorm8_views + mip_unorm8_views != 1))
                 return OSVGPU_DRAW_REJECTION();
             textures->samplers[stage][slot] = packet;
         }

@@ -387,10 +387,14 @@ static inline int osvgpu_buffer_texture_header(const struct osvgpu_draw_allocati
 #define OSVGPU_RG32_HORIZONTAL_BLUR_SLOT 5u
 #define OSVGPU_RG32_HORIZONTAL_BLUR_MASK (1u << OSVGPU_RG32_HORIZONTAL_BLUR_SLOT)
 
-static inline int osvgpu_aniso_rgba8_view(uint32_t resource_format, uint32_t view_format)
+/* The views an anisotropic sampler may read here, one at a time: the native
+ * view of RGBA8 or BGRA8 storage, or of one-byte A8 or R8 (card #302). */
+static inline int osvgpu_aniso_unorm8_view(uint32_t resource_format, uint32_t view_format)
 {
     return !view_format && (resource_format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
-                            resource_format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+                            resource_format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+                            resource_format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
+                            resource_format == OSVGPU_ESCAPE_FORMAT_A8_UNORM);
 }
 struct osvgpu_texture_sampler {
     uint32_t min_linear, mag_linear, address_u, address_v, address_w;
@@ -911,7 +915,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
     for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
         int array_sample = 0, bc1_aniso = 0, bgra_array = 0;
-        unsigned views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
+        unsigned views = 0, pitch_unorm8_views = 0, mip_unorm8_views = 0;
         if(t->sampler_mask[stage]&~0xffffu)return -1;
         for(unsigned slot=0;slot<128;slot++){
             const struct osvgpu_buffer_view *v=&t->views[stage][slot];
@@ -973,11 +977,11 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                     return -1;
             }
             ++views;
-            if (osvgpu_aniso_rgba8_view(allocations[index].format, v->format)) {
+            if (osvgpu_aniso_unorm8_view(allocations[index].format, v->format)) {
                 if (!allocations[index].flags)
-                    ++pitch_rgba8_views;
+                    ++pitch_unorm8_views;
                 else if (allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_MIPS)
-                    ++mip_rgba8_views;
+                    ++mip_unorm8_views;
             }
             /* Reject writable-target aliasing even through a different index. */
             uint64_t start=allocations[index].gpu_va,end=start+allocations[index].bytes;
@@ -1013,9 +1017,9 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             if ((bc1_aniso || bgra_array) && osvgpu_aniso_16_wrap_sampler(s))
                 continue;
             if ((s->mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
-                 (stage != 1 || views != 1 || pitch_rgba8_views != 1)) ||
+                 (stage != 1 || views != 1 || pitch_unorm8_views != 1)) ||
                 (s->mip_filter >= OSVGPU_SAMPLER_ANISO_BASE &&
-                 (stage != 1 || views != 1 || pitch_rgba8_views + mip_rgba8_views != 1)) ||
+                 (stage != 1 || views != 1 || pitch_unorm8_views + mip_unorm8_views != 1)) ||
                 (array_sample && !osvgpu_array_sampler_supported(s))) return -1;
         }
     }

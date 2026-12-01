@@ -18,9 +18,11 @@
 //
 // --filter runs filtered sampling of A8 and R8 chains (card #278) on both
 // adapters in one process and compares every target pixel: bilinear and
-// trilinear at fixed levels, trilinear and 4x anisotropic with the level chosen
-// from derivatives. A channel may differ by 2 (filtering weights are not exact);
-// the largest difference and the pixels above 1 are printed. It then copies a
+// trilinear at fixed levels, and trilinear with the level chosen from
+// derivatives. A channel may differ by 2 (filtering weights are not exact);
+// the largest difference and the pixels above 1 are printed. Anisotropic 2x to
+// 16x, on a chain and on a single level, is judged against the vGPU's own RGBA8
+// sampling of the same bytes (card #302; see anisotropic()). It then copies a
 // sampled chain to another one and a part of one level into a single-level
 // texture and into another chain; these are compared byte for byte.
 //
@@ -882,6 +884,105 @@ static bool copies(gpu &g, DXGI_FORMAT format, std::vector<std::vector<BYTE>> &r
     return good;
 }
 
+// An RGBA8 texture holding the chain's bytes in one channel: red beside R8,
+// alpha beside A8. The other channels hold different values.
+static ID3D11Texture2D *twin_texture(gpu &g, const chain_image &want, UINT channel)
+{
+    std::vector<std::vector<BYTE>> texels(want.size());
+    std::vector<D3D11_SUBRESOURCE_DATA> data;
+    for (size_t level = 0; level < want.size(); ++level) {
+        for (BYTE value : want[level].texels)
+            for (UINT c = 0; c < 4; ++c)
+                texels[level].push_back(c == channel ? value : static_cast<BYTE>(255 - value));
+        data.push_back({texels[level].data(), 4u * want[level].width, 0});
+    }
+    const D3D11_TEXTURE2D_DESC desc = chain_desc(DXGI_FORMAT_R8G8B8A8_UNORM, want,
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    ID3D11Texture2D *texture = nullptr;
+    ok(g.device->CreateTexture2D(&desc, data.data(), &texture), "CreateTwin");
+    return texture;
+}
+
+// Anisotropic sampling (card #302). This GPU's anisotropic pictures are not
+// WARP's, for RGBA8 either, so WARP is not the reference. Each A8 or R8 picture
+// must be drawn, and its sampled channel must be within 1 of what the vGPU draws
+// through the same sampler from an RGBA8 texture holding the same bytes there;
+// the channels the format does not store must equal WARP's. How far both
+// sampled channels are from WARP's is printed and not judged.
+static void anisotropic(gpu &ours, gpu &reference, ID3D11PixelShader *const pixel[2],
+    DXGI_FORMAT format, const char *name, const chain_image &chain)
+{
+    const UINT channel = format == DXGI_FORMAT_R8_UNORM ? 0 : 3;
+    // The chain, and its first level alone: one level is stored pitch-linear.
+    const chain_image single = {chain[0]};
+    const sampling cases[] = {
+        {"anisotropic 2x into 48x24", D3D11_FILTER_ANISOTROPIC, 2, 0.0f, true, 48, 24},
+        {"anisotropic 4x into 48x12", D3D11_FILTER_ANISOTROPIC, 4, 0.0f, true, 48, 12},
+        {"anisotropic 8x into 48x6", D3D11_FILTER_ANISOTROPIC, 8, 0.0f, true, 48, 6},
+        {"anisotropic 16x into 48x3", D3D11_FILTER_ANISOTROPIC, 16, 0.0f, true, 48, 3},
+    };
+    for (const chain_image *source : {&chain, &single}) {
+        gpu *both[2] = {&ours, &reference};
+        ID3D11Texture2D *texture[4] = {};
+        ID3D11ShaderResourceView *view[4] = {};
+        for (UINT i = 0; i < 4; ++i) { // ours, WARP's, our twin, WARP's twin
+            gpu &g = *both[i % 2];
+            texture[i] = i < 2 ? chain_texture(g, format, *source) :
+                twin_texture(g, *source, channel);
+            if (texture[i])
+                ok(g.device->CreateShaderResourceView(texture[i], nullptr, &view[i]),
+                   "CreateSRV");
+        }
+        if (view[0] && view[1] && view[2] && view[3])
+            for (const sampling &how : cases) {
+                std::vector<BYTE> drawn[4];
+                for (UINT i = 0; i < 4; ++i)
+                    drawn[i] = filtered(*both[i % 2], view[i], pixel[i % 2], how);
+                ++checks;
+                const size_t bytes = 4u * how.width * how.height;
+                if (drawn[0].size() != bytes || drawn[1].size() != bytes ||
+                    drawn[2].size() != bytes || drawn[3].size() != bytes) {
+                    printf("check %s %s: no picture\n", name, how.name);
+                    ++failures;
+                    continue;
+                }
+                const BYTE clear[4] = {51, 102, 153, 204};
+                size_t untouched = 0, varied = 0, from_warp_above_two = 0,
+                    twin_warp_above_two = 0;
+                unsigned twin = 0, from_warp = 0, twin_from_warp = 0;
+                for (size_t at = 0; at < bytes; at += 4) {
+                    untouched += !memcmp(&drawn[0][at], clear, 4);
+                    varied += drawn[0][at + channel] != drawn[0][channel];
+                    const unsigned beside = abs(int(drawn[0][at + channel]) -
+                        int(drawn[2][at + channel]));
+                    const unsigned warp = abs(int(drawn[0][at + channel]) -
+                        int(drawn[1][at + channel]));
+                    const unsigned other = abs(int(drawn[2][at + channel]) -
+                        int(drawn[3][at + channel]));
+                    if (beside > twin) twin = beside;
+                    if (warp > from_warp) from_warp = warp;
+                    if (other > twin_from_warp) twin_from_warp = other;
+                    from_warp_above_two += warp > 2;
+                    twin_warp_above_two += other > 2;
+                    // The channels the format does not store.
+                    for (UINT c = 0; c < 4; ++c)
+                        if (c != channel && drawn[0][at + c] != drawn[1][at + c]) twin = 256;
+                }
+                printf("check %s %s, %s: clear pixels %zu, from the vGPU's RGBA8 twin %u; "
+                       "from WARP %u (%zu of %zu above 2), the RGBA8 twin from WARP's %u (%zu "
+                       "above 2)\n", name, how.name,
+                       source->size() > 1 ? "chain" : "one level", untouched, twin, from_warp,
+                       from_warp_above_two, bytes / 4, twin_from_warp, twin_warp_above_two);
+                if (untouched || !varied || twin > 1) ++failures;
+                ok(ours.device->GetDeviceRemovedReason(), "vGPU device still there");
+            }
+        for (UINT i = 0; i < 4; ++i) {
+            if (view[i]) view[i]->Release();
+            if (texture[i]) texture[i]->Release();
+        }
+    }
+}
+
 static int filtering()
 {
     gpu ours = create_gpu(false), reference = create_gpu(true);
@@ -906,7 +1007,6 @@ static int filtering()
         {"trilinear, level 2.75 into 48x48", trilinear, 1, 2.75f, false, 48, 48},
         {"trilinear, derivatives into 24x24", trilinear, 1, 0.0f, true, 24, 24},
         {"trilinear, derivatives into 10x10", trilinear, 1, 0.0f, true, 10, 10},
-        {"anisotropic 4x, derivatives into 48x12", D3D11_FILTER_ANISOTROPIC, 4, 0.0f, true, 48, 12},
     };
     const struct { DXGI_FORMAT format; const char *name; } formats[] = {
         {DXGI_FORMAT_A8_UNORM, "A8"}, {DXGI_FORMAT_R8_UNORM, "R8"}};
@@ -931,6 +1031,7 @@ static int filtering()
             compare_filtered(label, mine, warp, f.format);
             ok(ours.device->GetDeviceRemovedReason(), "vGPU device still there");
         }
+        anisotropic(ours, reference, pixel, f.format, f.name, want);
         for (UINT i = 0; i < 2; ++i) {
             view[i]->Release();
             texture[i]->Release();

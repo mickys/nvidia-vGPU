@@ -76,6 +76,57 @@ static void r8_texture(void)
  struct osvgpu_draw_allocation bad=a;bad.pitch=2048+8;rejected(bad);
  bad=a;bad.bytes=2048u*2047u;rejected(bad);
 }
+/* Card #302: an anisotropic sampler may read one native view of A8 or R8
+ * storage on the pixel stage, as it may of RGBA8 or BGRA8. BGRX8, which the
+ * driver samples too, stays out. */
+static void aniso_views(void)
+{
+ static const struct { uint32_t format, bytes_per_texel; int admitted; } formats[] = {
+  {OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,4,1},{OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,4,1},
+  {OSVGPU_ESCAPE_FORMAT_R8_UNORM,1,1},{OSVGPU_ESCAPE_FORMAT_A8_UNORM,1,1},
+  {OSVGPU_DXGI_FORMAT_BGRX8_UNORM,4,0}};
+ for(unsigned f=0;f<sizeof(formats)/sizeof(formats[0]);++f){
+  struct osvgpu_draw_allocation a[2]={
+   {.gpu_va=0x100000,.bytes=4096,.width=16,.height=16,.pitch=64,
+    .format=OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+   {.gpu_va=0x200000,.bytes=65536,.width=64,.height=64,
+    .pitch=64*formats[f].bytes_per_texel,.format=formats[f].format}};
+  /* Block-linear chains of the admitted formats; the refused one is linear. */
+  for(unsigned chain=0;chain<(formats[f].admitted?2u:1u);++chain){
+   if(chain){
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_resource_mip_layout_make(formats[f].format,64,64,7,&layout));
+    a[1].flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(7u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    a[1].pitch=layout.levels[0].row_bytes;
+    a[1].bytes=(layout.bytes+4095u)&~4095u;
+   }
+   static const uint32_t modes[]={OSVGPU_SAMPLER_ANISO_BASE+2,OSVGPU_SAMPLER_ANISO_LAST,
+    OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16};
+   for(unsigned m=0;m<3;++m){
+    struct osvgpu_draw_textures t={0};
+    t.srv_mask[1][0]=1;t.allocations[1][0]=1;t.sampler_mask[1]=1;
+    if(chain)t.views[1][0]=(struct osvgpu_buffer_view){0,0,7};
+    t.samplers[1][0]=(struct osvgpu_texture_sampler){1,1,3,3,3,modes[m],0,4095,0};
+    /* The old 16x mode is the pitch-linear one: for a chain the driver sends
+     * the last of the new modes instead. */
+    const int want=formats[f].admitted &&
+     !(chain && modes[m]==OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16)?0:-1;
+    assert(osvgpu_textures_validate(&t,a,2,0)==want);
+    /* A second view, of the same texture, and the vertex stage. */
+    struct osvgpu_draw_textures two=t;
+    two.srv_mask[1][0]=3;two.allocations[1][1]=1;two.views[1][1]=two.views[1][0];
+    assert(osvgpu_textures_validate(&two,a,2,0)==-1);
+    struct osvgpu_draw_textures vertex={0};
+    vertex.srv_mask[0][0]=1;vertex.allocations[0][0]=1;vertex.sampler_mask[0]=1;
+    vertex.views[0][0]=t.views[1][0];vertex.samplers[0][0]=t.samplers[1][0];
+    assert(osvgpu_textures_validate(&vertex,a,2,0)==-1);
+    /* The same views with a trilinear sampler stay admitted. */
+    two.samplers[1][0]=(struct osvgpu_texture_sampler){1,1,3,3,3,2,0,4095,0};
+    assert(osvgpu_textures_validate(&two,a,2,0)==0);
+   }
+  }
+ }
+}
 /* R16_SINT: DWM views a 512 KiB shader-resource buffer as 262144 signed
  * 16-bit elements; refusing it removed DWM's device. */
 static void buffer_views_r16_sint(void)
@@ -467,7 +518,7 @@ int main(void)
  mip_views();
  srgb_views();
  rgb10a2_views();
- a8_texture();r8_texture();buffer_views();buffer_views_r16_sint();buffer_views_rg16_uint();buffer_views_format_table();
+ a8_texture();r8_texture();aniso_views();buffer_views();buffer_views_r16_sint();buffer_views_rg16_uint();buffer_views_format_table();
  buffer_view_transport();
  struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,
  .width=64,.height=32,.pitch=256,.format=28},bad;

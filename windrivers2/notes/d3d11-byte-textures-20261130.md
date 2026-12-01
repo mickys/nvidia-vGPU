@@ -462,6 +462,7 @@ lines are the same as the first run's. The vGPU device is feature level 10_1 her
   The test saw no failed call and no device removal.
   Nothing refuses it where the application could learn of it: the sampler and textures are created, and the draw is
   dropped. This is an open defect, not something the driver declines to offer; nothing was changed here (card #302).
+  (Card #302 has since admitted these draws, in "Anisotropic sampling of A8 and R8".)
 - At both sessions' guest readings: code 0, no minidump, bugcheck 1001, application error or display or TDR event.
   A live `journalctl -k -f` watch on the host ran during each; `journalctl -k` over the sessions (40 and 35 kernel
   lines) has no `NVRM: Xid`, and the same search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory
@@ -543,3 +544,51 @@ Host `journalctl -k` over both sessions had 116 kernel lines and no `NVRM: Xid` 
 is updated and read); boxes on block-compressed textures with a short pitch on a guest;
 buffers (they ignore the pitch), 1D and 3D textures; depth pitch; deferred contexts; feature levels above 10_0; one
 run.
+
+## Anisotropic sampling of A8 and R8 (card #302, one piece, 2026-12-01)
+
+**Change** (user-mode driver and miniport, through the header they share; in default builds). An anisotropic sampler
+may now read one A8 or R8 view, under the same conditions as one RGBA8 or BGRA8 view: pixel stage, the only view
+there, native format. The one function that says which storage counts is now `osvgpu_aniso_unorm8_view`
+(`include/osvgpu/texture.h`). No new feature bit: the driver and miniport of one package take the same rule, and a
+new user-mode driver on an older miniport would have such a draw refused at `Render`.
+
+**Offline.** `test_texture` (the validator) takes A8, R8, RGBA8 and BGRA8, linear and as seven-level chains, with 4x,
+the last extended mode and the pitch-linear 16x mode (refused on a chain, as for RGBA8); a second view and the vertex
+stage are refused, and two views with a trilinear sampler are not. BGRX8 stays refused. `test_umd_draw` gathers a
+draw over an A8, R8 or RGBA8 view with 4x and 16x, and drops it with a second view or a BGRX8 view.
+`test-wddm-c6-callbacks` sends A8 and R8 draws through the miniport's whole `Render`: 4x at pixel slots 0, 7 and 127
+with unbound slot 0's unchecked index at four values, 16x at slot 0; two views, the vertex stage and BGRX8 are
+refused, and the ratio reaches the sampler words.
+
+**Guest:** signed trial 2026.11.30.6415 with default switches (`fee1b0ee` plus this change, recorded by the build
+script), `c04`, base `b0004`, round r0009, one boot after the install, `test_d3d11_byte_textures --filter` once, the
+vGPU and WARP in one process: `PASS checks=34 failures=0`. Sources are the 64x64 seven-level chain and its first
+level alone (stored pitch-linear), drawn with texture coordinates 0 to 1 into 48x24, 48x12, 48x6 and 48x3 targets
+with `MaxAnisotropy` 2, 4, 8 and 16.
+
+- **All 16 anisotropic A8 and R8 pictures are drawn** (no pixel left at the clear colour). **In the stored channel**
+  (red for R8, alpha for A8) each is exactly what the vGPU draws from the RGBA8 twin, which holds the same bytes in that
+  channel and other values in the rest: largest difference 0. The channels the format does not store equal WARP's.
+  The twin's other channels were not compared.
+- **They are not WARP's.** In the sampled channel the largest difference from WARP, over A8 and R8, is:
+
+| `MaxAnisotropy` | 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- |
+| chain | 26 | 32 | 34 | 19 |
+| one level | 1 | 20 | 13 | 7 |
+
+  In each of the 16 cases the RGBA8 twin differs from WARP's RGBA8 picture in that channel by the same largest amount and the same
+  count of pixels above 2. So the A8 and R8 views add no difference of their own; why this GPU's anisotropic
+  pictures differ from WARP's, and whether Direct3D allows that much, was not examined.
+- The bilinear and trilinear cases stay within 2 of WARP, and the copies match all 15,018 bytes.
+- At the readings before and after the run: code 0, no minidump, `MEMORY.DMP`, bugcheck 1001, application error or
+  display reset; no display or TDR event at the end. A live `journalctl -k -f` watch on the host ran during both parts
+  of the session; `journalctl -k` over 16:55:10 to 16:59:12 (27 kernel lines) has no `NVRM: Xid`, and the same search
+  over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure.
+
+**Not shown:** other `MaxAnisotropy` values, address modes other than clamp, other sizes, BGRA8 on a guest, sRGB
+views, and deferred contexts.
+
+**Still, the rest of #302 (card #325):** A8 and R8 arrays, chains with a render-target bind and generated mips are refused as
+before.

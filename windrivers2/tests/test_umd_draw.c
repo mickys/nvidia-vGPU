@@ -269,6 +269,45 @@ static void test_empty_texture_slot(void)
         textures.allocations[1][3] == 1);
     assert(!osvgpu_texture_pools_build(&textures, allocations, 2, 0, &pools));
     expect_headers(&pools, 128 + 3);
+
+    /* Card #302: an anisotropic sampler over one A8 or R8 view is admitted as
+     * over an RGBA8 one, 4x and the pitch-linear 16x; a second view in the
+     * stage, or a BGRX8 view, drops the draw. */
+    aniso = osvgpu_default_sampler;
+    aniso.device = &device;
+    aniso.packet_supported = TRUE;
+    aniso.packet.min_linear = aniso.packet.mag_linear = 1;
+    device.samplers[1][0] = &aniso;
+    ps.program.srv_mask[0] |= 16; /* t4, a second slot */
+    static const struct { UINT storage, bytes_per_texel; HRESULT result; } byte_views[] = {
+        {OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, 4, S_OK},
+        {OSVGPU_ESCAPE_FORMAT_A8_UNORM, 1, S_OK},
+        {OSVGPU_ESCAPE_FORMAT_R8_UNORM, 1, S_OK},
+        {OSVGPU_DXGI_FORMAT_BGRX8_UNORM, 4, DXGI_ERROR_UNSUPPORTED},
+    };
+    static const UINT modes[] = {OSVGPU_SAMPLER_ANISO_BASE + 2,
+        OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16};
+    const osvgpu_umd_resource_desc plain = texture.desc;
+    for (UINT f = 0; f < ARRAYSIZE(byte_views); ++f) {
+        texture.desc.format = byte_views[f].storage;
+        texture.desc.pitch = 128 * byte_views[f].bytes_per_texel;
+        view.format = (DXGI_FORMAT)byte_views[f].storage;
+        for (UINT m = 0; m < ARRAYSIZE(modes); ++m) {
+            aniso.packet.mip_filter = modes[m];
+            assert(GATHER() == byte_views[f].result);
+            if (byte_views[f].result != S_OK) continue;
+            assert(references == 2 && textures.srv_mask[1][0] == 8 &&
+                textures.samplers[1][0].mip_filter == modes[m] &&
+                !textures.views[1][3].format);
+            device.shader_resources[1][4] = &view;
+            assert(GATHER() == DXGI_ERROR_UNSUPPORTED);
+            device.shader_resources[1][4] = NULL;
+        }
+    }
+    texture.desc = plain;
+    view.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ps.program.srv_mask[0] &= ~16u;
+    device.samplers[1][0] = NULL;
     device.shader_resources[1][3] = NULL;
 #undef GATHER
     puts("UMD empty shader-resource slots of any declared type use the null texture header");

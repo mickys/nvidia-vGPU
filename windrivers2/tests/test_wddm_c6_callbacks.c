@@ -1681,6 +1681,81 @@ static void bc_draws(void)
         "with and without a sampler, accepted; unchecked pixel slot-0 indices never read; refusals kept\n");
 }
 
+/* Card #302: an anisotropic sampler over an A8 or R8 view through the
+ * miniport's whole textured Render. `views` binds that many slots, from
+ * `slot`, to allocation 4. */
+static NTSTATUS aniso_render(DXGKARG_RENDER *args, UINT stage, UINT slot, UINT views_bound,
+    ULONG mode, ULONG unbound_slot0_index)
+{
+    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+    for (UINT i = slot; i < slot + views_bound; ++i) {
+        bc_packet.textures.srv_mask[stage][i / 32] |= 1u << (i % 32);
+        bc_packet.textures.allocations[stage][i] = 4;
+    }
+    bc_packet.textures.sampler_mask[stage] = 1;
+    bc_packet.textures.samplers[stage][0] =
+        (struct osvgpu_texture_sampler){1, 1, 3, 3, 3, mode, 0, 4095, 0};
+    if (stage != 1 || slot)
+        bc_packet.textures.allocations[1][0] = unbound_slot0_index;
+    struct test_submission *p = &packets[1];
+    memset(&p->private, 0, sizeof(p->private));
+    args->pDmaBuffer = p->dma;
+    const UINT allocated_before = allocations, freed_before = frees;
+    const NTSTATUS status = osvgpu_wddm_render_clear(&context, args);
+    CHECK(allocations - allocated_before == frees - freed_before);
+    allocations = allocated_before;
+    frees = freed_before;
+    return status;
+}
+
+static void byte_aniso_draws(void)
+{
+    /* bc_draws has left bc_packet's draw and allocations 0 to 3 set up. */
+    DXGKARG_RENDER args = {
+        .pCommand = &bc_packet, .CommandLength = sizeof(bc_packet),
+        .DmaSize = sizeof(packets[1].dma),
+        .pDmaBufferPrivateData = &packets[1].private,
+        .DmaBufferPrivateDataSize = sizeof(packets[1].private),
+        .pAllocationList = refs, .AllocationListSize = 5,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    static const ULONG formats[] = {OSVGPU_ESCAPE_FORMAT_A8_UNORM,
+        OSVGPU_ESCAPE_FORMAT_R8_UNORM};
+    static const ULONG unbound[] = {0, 5, 500, 0x40000000u};
+    static const UINT slots[] = {0, 7, 127};
+    /* 4x: the third of the extended modes. */
+    const ULONG four = OSVGPU_SAMPLER_ANISO_BASE + 2;
+    for (UINT f = 0; f < RTL_NUMBER_OF(formats); ++f) {
+        counted_setup(4, 0x130040000ULL, 4096, 0, 64, 64, 64, formats[f], FALSE);
+        backing[4].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+        for (UINT c = 0; c < RTL_NUMBER_OF(slots); ++c)
+            for (UINT u = 0; u < RTL_NUMBER_OF(unbound); ++u) {
+                CHECK(aniso_render(&args, 1, slots[c], 1, four, unbound[u]) == STATUS_SUCCESS);
+                const ULONG *tic = packets[1].private.textures.textures[128 + slots[c]];
+                CHECK(packets[1].private.has_textures == 1 && tic[0] &&
+                      tic[1] == (ULONG)backing[4].gpu_virtual_address);
+                /* The ratio reaches the sampler the GPU reads. */
+                CHECK(((packets[1].private.textures.samplers[16][0] >> 20) & 7u) == 2u);
+            }
+        CHECK(aniso_render(&args, 1, 0, 1, OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16, 0) ==
+              STATUS_SUCCESS);
+        /* Two views and the vertex stage stay refused; two views with a
+         * trilinear sampler do not. */
+        CHECK(!NT_SUCCESS(aniso_render(&args, 1, 0, 2, four, 0)));
+        CHECK(!NT_SUCCESS(aniso_render(&args, 1, 0, 2, OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16, 0)));
+        CHECK(!NT_SUCCESS(aniso_render(&args, 0, 0, 1, four, 0)));
+        CHECK(aniso_render(&args, 1, 0, 2, 2, 0) == STATUS_SUCCESS);
+    }
+    /* BGRX8 storage is sampled, but takes no anisotropic sampler here. */
+    counted_setup(4, 0x130040000ULL, 16384, 0, 64, 64, 256, OSVGPU_DXGI_FORMAT_BGRX8_UNORM,
+        FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    CHECK(aniso_render(&args, 1, 0, 1, 2, 0) == STATUS_SUCCESS);
+    CHECK(!NT_SUCCESS(aniso_render(&args, 1, 0, 1, four, 0)));
+    puts("A8 and R8 anisotropic miniport draws: one pixel view at slots 0, 7 and 127 accepted, "
+         "4x and the pitch-linear 16x; two views, the vertex stage and BGRX8 refused");
+}
+
 /* Card #246: a smaller level of a linear BGRA8 chain through the miniport's
  * whole textured Render. The level is the packet's only word; the address in
  * the pool comes from the miniport's own record of the allocation. */
@@ -4321,6 +4396,7 @@ void mainCRTStartup(void)
     geometry_draw();
     tessellation_draw();
     bc_draws();
+    byte_aniso_draws();
     level_view_draws();
     spirv_draw();
     timestamp_packet();
