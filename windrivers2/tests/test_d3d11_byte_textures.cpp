@@ -10,7 +10,13 @@
 // control, each on its own device) must write that row and nothing else, with
 // the device still there: the pitch of a single row is never used (card #165).
 //
-// Usage: test_d3d11_byte_textures [--warp]
+// --mips runs only the mip chain cases (card #248): default and immutable
+// chains with initial data, UpdateSubresource of rectangles and of a whole
+// level, copies from, to and between staging chains, one-level copies, and a
+// view starting at level 2. After each step every level is read back through a
+// staging chain and point-sampled with SampleLevel.
+//
+// Usage: test_d3d11_byte_textures [--warp] [--mips]
 // Also recorded, not judged: what the adapter answers when A8_UNORM or
 // R8_UNORM is asked for as a render target.
 // Exit 0: every judged step correct. 1: a call failed, a texel differed or a
@@ -390,12 +396,303 @@ static void render_target_answers(gpu &g)
     }
 }
 
+static const char level_shader[] = R"(
+Texture2D source : register(t0);
+SamplerState point_sampler : register(s0);
+cbuffer constants : register(b0) { float2 extent; float level; float unused; };
+float4 ps(float4 position : SV_Position) : SV_Target
+{
+    return source.SampleLevel(point_sampler, position.xy / extent, level);
+}
+)";
+
+using chain_image = std::vector<image>;
+
+static chain_image make_chain(UINT width, UINT height, UINT salt)
+{
+    chain_image levels;
+    for (UINT mip = 0;; ++mip) {
+        const UINT w = width >> mip ? width >> mip : 1, h = height >> mip ? height >> mip : 1;
+        levels.emplace_back(w, h, salt + mip * 29);
+        if (w == 1 && h == 1) return levels;
+    }
+}
+
+static D3D11_TEXTURE2D_DESC chain_desc(DXGI_FORMAT format, const chain_image &want,
+                                       D3D11_USAGE usage, UINT bind, UINT access)
+{
+    return {want[0].width, want[0].height, UINT(want.size()), 1, format, {1, 0}, usage, bind,
+        access, 0};
+}
+
+// The texels of one mapped level against `want`.
+static size_t wrong_bytes(const D3D11_MAPPED_SUBRESOURCE &mapped, const image &want)
+{
+    size_t wrong = 0;
+    for (UINT y = 0; y < want.height; ++y) {
+        const BYTE *row = static_cast<const BYTE *>(mapped.pData) + size_t(y) * mapped.RowPitch;
+        for (UINT x = 0; x < want.width; ++x)
+            wrong += row[x] != want.texels[size_t(y) * want.width + x];
+    }
+    return wrong;
+}
+
+// Maps every level of a staging chain for reading.
+static void read_chain(gpu &g, ID3D11Texture2D *staging, const chain_image &want,
+                       const char *what)
+{
+    size_t wrong = 0, total = 0;
+    for (UINT mip = 0; mip < want.size(); ++mip) {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (!ok(g.context->Map(staging, mip, D3D11_MAP_READ, 0, &mapped), "MapStagingLevel"))
+            return;
+        const size_t level_wrong = wrong_bytes(mapped, want[mip]);
+        g.context->Unmap(staging, mip);
+        if (level_wrong) printf("  readback level %u wrong=%zu\n", mip, level_wrong);
+        wrong += level_wrong;
+        total += want[mip].texels.size();
+    }
+    char label[192];
+    snprintf(label, sizeof(label), "%s, readback of %zu levels", what, want.size());
+    report(label, wrong, total);
+}
+
+// Point-samples level `first + i` of the view as level i into an RGBA8 target
+// and compares it with want[first + i].
+static void sample_levels(gpu &g, ID3D11ShaderResourceView *source, DXGI_FORMAT format,
+                          const chain_image &want, UINT first, ID3D11PixelShader *shader_level,
+                          const char *what)
+{
+    size_t wrong = 0, total = 0;
+    for (UINT mip = first; mip < want.size(); ++mip) {
+        const image &level = want[mip];
+        D3D11_TEXTURE2D_DESC desc = {level.width, level.height, 1, 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET,
+            0, 0};
+        ID3D11Texture2D *target = nullptr, *colour_staging = nullptr;
+        need(g.device->CreateTexture2D(&desc, nullptr, &target), "CreateTarget");
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        need(g.device->CreateTexture2D(&desc, nullptr, &colour_staging), "CreateColourStaging");
+        ID3D11RenderTargetView *view = nullptr;
+        need(g.device->CreateRenderTargetView(target, nullptr, &view), "CreateRTV");
+        const float clear[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+        g.context->ClearRenderTargetView(view, clear);
+        const D3D11_VIEWPORT viewport = {0, 0, float(level.width), float(level.height), 0, 1};
+        const float values[4] = {float(level.width), float(level.height), float(mip - first), 0};
+        g.context->UpdateSubresource(g.constants, 0, nullptr, values, 0, 0);
+        g.context->OMSetRenderTargets(1, &view, nullptr);
+        g.context->RSSetViewports(1, &viewport);
+        g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g.context->VSSetShader(g.vertex, nullptr, 0);
+        g.context->PSSetShader(shader_level, nullptr, 0);
+        g.context->PSSetSamplers(0, 1, &g.sampler);
+        g.context->PSSetConstantBuffers(0, 1, &g.constants);
+        g.context->PSSetShaderResources(0, 1, &source);
+        g.context->Draw(3, 0);
+        ID3D11ShaderResourceView *none = nullptr;
+        g.context->PSSetShaderResources(0, 1, &none);
+        g.context->CopyResource(colour_staging, target);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        size_t level_wrong = level.texels.size();
+        if (ok(g.context->Map(colour_staging, 0, D3D11_MAP_READ, 0, &mapped), "MapColour")) {
+            level_wrong = 0;
+            for (UINT y = 0; y < level.height; ++y) {
+                const BYTE *row = static_cast<const BYTE *>(mapped.pData) + size_t(y) * mapped.RowPitch;
+                for (UINT x = 0; x < level.width; ++x) {
+                    const BYTE t = level.texels[size_t(y) * level.width + x];
+                    const BYTE expected[4] = {
+                        BYTE(format == DXGI_FORMAT_R8_UNORM ? t : 0), 0, 0,
+                        BYTE(format == DXGI_FORMAT_R8_UNORM ? 255 : t)};
+                    level_wrong += memcmp(row + 4u * x, expected, 4) != 0;
+                }
+            }
+            g.context->Unmap(colour_staging, 0);
+        }
+        if (level_wrong) printf("  sampled level %u wrong=%zu\n", mip, level_wrong);
+        wrong += level_wrong;
+        total += level.texels.size();
+        ID3D11RenderTargetView *no_view = nullptr;
+        g.context->OMSetRenderTargets(1, &no_view, nullptr);
+        view->Release();
+        target->Release();
+        colour_staging->Release();
+    }
+    char label[192];
+    snprintf(label, sizeof(label), "%s, %zu levels sampled", what, want.size() - first);
+    report(label, wrong, total);
+}
+
+// Readback through a new staging chain, then every level sampled.
+static void compare_chain(gpu &g, ID3D11Texture2D *texture, DXGI_FORMAT format,
+                          const chain_image &want, ID3D11PixelShader *shader_level,
+                          const char *what)
+{
+    const D3D11_TEXTURE2D_DESC desc = chain_desc(format, want, D3D11_USAGE_STAGING, 0,
+        D3D11_CPU_ACCESS_READ);
+    ID3D11Texture2D *staging = nullptr;
+    if (ok(g.device->CreateTexture2D(&desc, nullptr, &staging), "CreateStagingChain")) {
+        g.context->CopyResource(staging, texture);
+        read_chain(g, staging, want, what);
+        staging->Release();
+    }
+    ID3D11ShaderResourceView *source = nullptr;
+    if (ok(g.device->CreateShaderResourceView(texture, nullptr, &source), "CreateSRV")) {
+        sample_levels(g, source, format, want, 0, shader_level, what);
+        source->Release();
+    }
+}
+
+static void run_chain(gpu &g, DXGI_FORMAT format, const char *name, UINT width, UINT height,
+                      ID3D11PixelShader *shader_level)
+{
+    char label[160];
+    const auto say = [&](const char *what) {
+        snprintf(label, sizeof(label), "%s %ux%u chain, %s", name, width, height, what);
+        return label;
+    };
+    chain_image want = make_chain(width, height, 3);
+    const UINT levels = UINT(want.size());
+    printf("=== %s %ux%u, %u levels\n", name, width, height, levels);
+
+    // Initial data: every level's rows three bytes further apart than they are wide.
+    std::vector<std::vector<BYTE>> rows;
+    std::vector<D3D11_SUBRESOURCE_DATA> data;
+    for (const image &level : want) rows.push_back(level.rows(level.width + 3));
+    for (UINT mip = 0; mip < levels; ++mip)
+        data.push_back({rows[mip].data(), want[mip].width + 3, 0});
+
+    const D3D11_TEXTURE2D_DESC fixed = chain_desc(format, want, D3D11_USAGE_IMMUTABLE,
+        D3D11_BIND_SHADER_RESOURCE, 0);
+    ID3D11Texture2D *immutable = nullptr;
+    if (ok(g.device->CreateTexture2D(&fixed, data.data(), &immutable), say("create immutable"))) {
+        compare_chain(g, immutable, format, want, shader_level, say("immutable"));
+        immutable->Release();
+    }
+
+    const D3D11_TEXTURE2D_DESC desc = chain_desc(format, want, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, 0);
+    ID3D11Texture2D *texture = nullptr;
+    if (!ok(g.device->CreateTexture2D(&desc, data.data(), &texture),
+            say("create with initial data")))
+        return;
+    compare_chain(g, texture, format, want, shader_level, say("initial data"));
+
+    // A rectangle in each of levels 1 and 2, from a wider source.
+    for (UINT mip = 1; mip < 3; ++mip) {
+        const UINT across = want[mip].width / 2, down = want[mip].height / 2;
+        const image part(across, down, 139 + mip * 17);
+        const std::vector<BYTE> source = part.rows(across + 13);
+        const D3D11_BOX box = {3, 1, 0, 3 + across, 1 + down, 1};
+        g.context->UpdateSubresource(texture, mip, &box, source.data(), across + 13, 0);
+        paste(want[mip], part, 3, 1);
+    }
+    compare_chain(g, texture, format, want, shader_level,
+                  say("rectangle updates of levels 1 and 2"));
+
+    // The whole of level 0.
+    want[0] = image(width, height, 71);
+    const std::vector<BYTE> whole = want[0].rows(width + 20);
+    g.context->UpdateSubresource(texture, 0, nullptr, whole.data(), width + 20, 0);
+    compare_chain(g, texture, format, want, shader_level, say("whole update of level 0"));
+
+    // A mapped staging chain, copied whole to a second one and to the texture.
+    chain_image next = make_chain(width, height, 191);
+    const D3D11_TEXTURE2D_DESC staged = chain_desc(format, want, D3D11_USAGE_STAGING, 0,
+        D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE);
+    ID3D11Texture2D *staging = nullptr, *second = nullptr;
+    if (!ok(g.device->CreateTexture2D(&staged, nullptr, &staging), say("create staging")) ||
+        !ok(g.device->CreateTexture2D(&staged, nullptr, &second), say("create second staging")))
+        return;
+    for (UINT mip = 0; mip < levels; ++mip) {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (!ok(g.context->Map(staging, mip, D3D11_MAP_WRITE, 0, &mapped), say("map to write")))
+            return;
+        for (UINT y = 0; y < next[mip].height; ++y)
+            memcpy(static_cast<BYTE *>(mapped.pData) + size_t(y) * mapped.RowPitch,
+                   &next[mip].texels[size_t(y) * next[mip].width], next[mip].width);
+        g.context->Unmap(staging, mip);
+    }
+    g.context->CopyResource(second, staging);
+    read_chain(g, second, next, say("staging to staging"));
+    g.context->CopyResource(texture, staging);
+    want = next;
+    compare_chain(g, texture, format, want, shader_level, say("copy from staging"));
+
+    // One level at a time: a rectangle of staging level 1 into level 1, and all
+    // of staging level 2 into level 2.
+    next = make_chain(width, height, 107);
+    const D3D11_TEXTURE2D_DESC source_desc = chain_desc(format, next, D3D11_USAGE_STAGING, 0,
+        D3D11_CPU_ACCESS_WRITE);
+    std::vector<std::vector<BYTE>> next_rows;
+    std::vector<D3D11_SUBRESOURCE_DATA> next_data;
+    for (const image &level : next) next_rows.push_back(level.rows(level.width + 3));
+    for (UINT mip = 0; mip < levels; ++mip)
+        next_data.push_back({next_rows[mip].data(), next[mip].width + 3, 0});
+    ID3D11Texture2D *filled = nullptr;
+    if (ok(g.device->CreateTexture2D(&source_desc, next_data.data(), &filled),
+           say("create staging with initial data"))) {
+        const UINT across = want[1].width / 2, down = want[1].height / 2;
+        const D3D11_BOX from = {2, 1, 0, 2 + across, 1 + down, 1};
+        g.context->CopySubresourceRegion(texture, 1, 5, 2, 0, filled, 1, &from);
+        for (UINT y = 0; y < down; ++y)
+            memcpy(&want[1].texels[size_t(2 + y) * want[1].width + 5],
+                   &next[1].texels[size_t(1 + y) * next[1].width + 2], across);
+        g.context->CopySubresourceRegion(texture, 2, 0, 0, 0, filled, 2, nullptr);
+        want[2] = next[2];
+        compare_chain(g, texture, format, want, shader_level, say("one-level copies"));
+        filled->Release();
+    }
+
+    // A view of levels 2 and up: its level 0 is the texture's level 2.
+    D3D11_SHADER_RESOURCE_VIEW_DESC from_two = {};
+    from_two.Format = format;
+    from_two.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    from_two.Texture2D.MostDetailedMip = 2;
+    from_two.Texture2D.MipLevels = levels - 2;
+    ID3D11ShaderResourceView *view = nullptr;
+    if (ok(g.device->CreateShaderResourceView(texture, &from_two, &view), say("view from 2"))) {
+        sample_levels(g, view, format, want, 2, shader_level, say("view from level 2"));
+        view->Release();
+    }
+    staging->Release();
+    second->Release();
+    texture->Release();
+    ok(g.device->GetDeviceRemovedReason(), say("device still there"));
+}
+
+static int mip_chains(bool warp)
+{
+    gpu g = create_gpu(warp);
+    ID3DBlob *code = nullptr;
+    need(D3DCompile(level_shader, sizeof(level_shader) - 1, nullptr, nullptr, nullptr, "ps",
+        "ps_4_0", 0, 0, &code, nullptr), "D3DCompile");
+    ID3D11PixelShader *shader_level = nullptr;
+    need(g.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+        &shader_level), "CreatePixelShader");
+    code->Release();
+    const struct { DXGI_FORMAT format; const char *name; } formats[] = {
+        {DXGI_FORMAT_A8_UNORM, "A8"}, {DXGI_FORMAT_R8_UNORM, "R8"}};
+    const UINT sizes[][2] = {{64, 32}, {300, 12}, {1024, 1024}};
+    for (const auto &f : formats)
+        for (const auto &size : sizes)
+            run_chain(g, f.format, f.name, size[0], size[1], shader_level);
+    ok(g.device->GetDeviceRemovedReason(), "device still there at the end");
+    printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
-    bool warp = false;
-    if (argc == 2 && !strcmp(argv[1], "--warp")) warp = true;
-    else if (argc != 1) return 2;
+    bool warp = false, mips = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--warp")) warp = true;
+        else if (!strcmp(argv[i], "--mips")) mips = true;
+        else return 2;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (mips) return mip_chains(warp);
     gpu g = create_gpu(warp);
     const struct { DXGI_FORMAT format; const char *name; } formats[] = {
         {DXGI_FORMAT_A8_UNORM, "A8"}, {DXGI_FORMAT_R8_UNORM, "R8"}};

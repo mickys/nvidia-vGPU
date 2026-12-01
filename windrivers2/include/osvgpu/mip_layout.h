@@ -408,6 +408,17 @@ static inline int osvgpu_depth_layout_matches(uint32_t format, uint32_t width,
         bytes <= OSVGPU_RESOURCE_MAX_BYTES;
 }
 
+/* The block-linear chain of a resource. An R8 chain has the one-byte layout an
+ * A8 chain has (card #248). The format rule above keeps R8 at the one level its
+ * other callers ask it for, so those are unchanged. */
+static inline int osvgpu_resource_mip_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
+{
+    if (format == OSVGPU_ESCAPE_FORMAT_R8_UNORM && count > 1)
+        return osvgpu_one_gob_mip_layout_make(1, width, height, count, out);
+    return osvgpu_color_mip_layout_make(format, width, height, count, out);
+}
+
 static inline int osvgpu_mip_layout_from_resource(uint32_t format, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t flags,
     struct osvgpu_mip_layout *out)
@@ -416,7 +427,7 @@ static inline int osvgpu_mip_layout_from_resource(uint32_t format, uint32_t widt
     uint32_t count = osvgpu_umd_mip_count(flags);
     if (!out || flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
             (count << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
-        osvgpu_color_mip_layout_make(format, width, height, count, &layout) ||
+        osvgpu_resource_mip_layout_make(format, width, height, count, &layout) ||
         pitch != layout.levels[0].row_bytes || bytes < layout.bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES) return -1;
     *out = layout;

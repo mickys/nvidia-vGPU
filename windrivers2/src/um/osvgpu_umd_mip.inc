@@ -46,13 +46,14 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
         return TRUE;
     }
     if (r->linear_mip_count) {
+        const UINT linear_texel = osvgpu_color_texel_bytes(r->desc.format);
         if (sub >= osvgpu_linear_subresource_count(r) ||
-            !osvgpu_linear_mip_layout(r->desc.width, r->desc.height,
+            !osvgpu_linear_mip_layout(linear_texel, r->desc.width, r->desc.height,
                 r->linear_mip_count, r->linear_array_size, &v->layout) ||
             v->layout.bytes > v->bytes / r->linear_array_size)
             return FALSE;
         const struct osvgpu_mip_level *level = &v->layout.levels[sub % r->linear_mip_count];
-        v->bpp = 4;
+        v->bpp = linear_texel;
         v->width = level->width;
         v->height = level->height;
         v->pitch = level->row_bytes;

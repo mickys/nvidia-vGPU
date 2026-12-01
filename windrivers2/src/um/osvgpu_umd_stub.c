@@ -2586,16 +2586,16 @@ static UINT osvgpu_linear_subresource_count(const osvgpu_umd_resource *resource)
 
 /* Compute one slice of a private, unshared linear allocation.
  * The KMD pins the entire backing using the descriptor byte count. */
-static BOOL osvgpu_linear_mip_layout(UINT width, UINT height, UINT count,
+static BOOL osvgpu_linear_mip_layout(UINT texel_bytes, UINT width, UINT height, UINT count,
     UINT slices, struct osvgpu_mip_layout *layout)
 {
     UINT bytes = 0;
-    if (!width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+    if (!texel_bytes || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS ||
         !slices || slices > OSVGPU_LINEAR_MAX_SUBRESOURCES / count)
         return FALSE;
     for (UINT mip = 0; mip < count; ++mip) {
-        UINT pitch = (width * 4u + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
+        UINT pitch = (width * texel_bytes + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
             ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
         UINT64 level_bytes = (UINT64)pitch * height;
         if (level_bytes > OSVGPU_UMD_MAX_RESOURCE_BYTES - bytes)
@@ -2896,15 +2896,17 @@ static SIZE_T osvgpu_resource_admission(
 #endif
         return OSVGPU_REFUSED_SIZE;
     }
-    /* A8 and R8 are single-level textures to sample or to stage, or a 2D
+    /* A8 and R8 are textures to sample or to stage, or a single-level 2D
      * render target, which is also what feature level 10_1 tells the
-     * application they can be (card #170). */
+     * application they can be (card #170). A sampled or staging one may be a
+     * mip chain (card #248): the rules for chains below take it only to
+     * sample or to stage. */
     const BOOL byte_target = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
         args->Usage == D3D10_DDI_USAGE_DEFAULT &&
         (args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
         !(args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE));
     if (osvgpu_byte_color_format(args->Format) &&
-        (args->MipLevels != 1 || args->ArraySize != 1 || args->MiscFlags || args->pPrimaryDesc ||
+        (args->ArraySize != 1 || args->MiscFlags || args->pPrimaryDesc ||
          (args->Usage != D3D10_DDI_USAGE_STAGING &&
           args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE && !byte_target) ||
          (args->Usage != D3D10_DDI_USAGE_STAGING && args->MapFlags))) {
@@ -2949,7 +2951,8 @@ static SIZE_T osvgpu_resource_admission(
         } else if (args->Usage == D3D10_DDI_USAGE_STAGING) {
             /* Typed sRGB uses the same linear allocation layout as UNORM. */
             if ((!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format) &&
-                 !osvgpu_rgba8_is_srgb(args->Format)) || args->BindFlags ||
+                 !osvgpu_rgba8_is_srgb(args->Format) &&
+                 !osvgpu_byte_color_format(args->Format)) || args->BindFlags ||
                 !args->MapFlags || (args->MapFlags & ~access))
                 return OSVGPU_REFUSED_SIZE;
         } else if (!cube && ((args->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
@@ -2964,7 +2967,7 @@ static SIZE_T osvgpu_resource_admission(
             (!osvgpu_try_tiled_array_layout(device, args, &layout, &array_bytes) &&
                 (cube || rg32 || (args->Usage == D3D10_DDI_USAGE_DEFAULT &&
                     args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
-                 !osvgpu_linear_mip_layout(width, height, args->MipLevels,
+                 !osvgpu_linear_mip_layout(texel_bytes, width, height, args->MipLevels,
                     args->ArraySize, &layout))))
             return OSVGPU_REFUSED_SIZE;
         for (UINT mip = 0; mip < layout.count; ++mip) {
@@ -2996,7 +2999,7 @@ static SIZE_T osvgpu_resource_admission(
             (!auto_mips && (args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MiscFlags)) ||
             args->MapFlags || args->pPrimaryDesc ||
             (args->Usage == D3D10_DDI_USAGE_IMMUTABLE && !args->pInitialDataUP) ||
-            osvgpu_color_mip_layout_make(storage_format, args->pMipInfoList[0].TexelWidth,
+            osvgpu_resource_mip_layout_make(storage_format, args->pMipInfoList[0].TexelWidth,
                 args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout))
             return OSVGPU_REFUSED_SIZE;
         for (UINT i=0;i<layout.count;++i) {
@@ -3329,14 +3332,14 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
         allocation_bytes = tiled_array_bytes;
     } else if (args->ArraySize > 1 ||
         (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1)) {
-        if (!osvgpu_linear_mip_layout(resource->desc.width, resource->desc.height,
+        if (!osvgpu_linear_mip_layout(texel_bytes, resource->desc.width, resource->desc.height,
                 args->MipLevels, args->ArraySize, &mip_layout)) { status = E_INVALIDARG; goto failed; }
         resource->linear_mip_count = mip_layout.count;
         resource->linear_array_size = args->ArraySize;
         pitch = mip_layout.levels[0].row_bytes;
         allocation_bytes = ((SIZE_T)mip_layout.bytes * args->ArraySize + 4095u) & ~(SIZE_T)4095u;
     } else if (args->MipLevels > 1 || tiled_color) {
-        if (osvgpu_color_mip_layout_make(resource->desc.format, resource->desc.width,
+        if (osvgpu_resource_mip_layout_make(resource->desc.format, resource->desc.width,
                 resource->desc.height, args->MipLevels, &mip_layout)) { status=E_INVALIDARG; goto failed; }
         resource->desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
             (args->MipLevels << OSVGPU_UMD_RESOURCE_MIP_SHIFT);

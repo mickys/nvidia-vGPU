@@ -31,6 +31,60 @@ static void coverage(uint32_t format, uint32_t width, uint32_t height, uint32_t 
     free(seen);
 }
 
+/* Field by field: the struct ends in padding, whose bytes mean nothing. */
+static int same_layout(const struct osvgpu_mip_layout *a, const struct osvgpu_mip_layout *b)
+{
+    return a->count == b->count && a->bytes == b->bytes && a->texel_bytes == b->texel_bytes &&
+        !memcmp(a->levels, b->levels, sizeof(a->levels)) &&
+        !memcmp(a->gob_height_log2, b->gob_height_log2, sizeof(a->gob_height_log2));
+}
+
+/* An R8 resource's chain and an A8 one's share one block-linear layout (card
+ * #248): one GOB per block at every level, one byte a texel. The format rule
+ * the other callers use still gives R8 one level only. */
+static void one_byte_chains(void)
+{
+    static const uint32_t sizes[][3] = {
+        {1, 1, 1}, {8, 4, 4}, {20, 12, 5}, {64, 32, 7}, {300, 7, 9}, {2048, 1024, 12},
+    };
+    for (unsigned c = 0; c < sizeof(sizes) / sizeof(sizes[0]); ++c) {
+        const uint32_t width = sizes[c][0], height = sizes[c][1], count = sizes[c][2];
+        struct osvgpu_mip_layout r8, a8, expected;
+        assert(!osvgpu_one_gob_mip_layout_make(1, width, height, count, &expected));
+        assert(!osvgpu_resource_mip_layout_make(61, width, height, count, &r8));
+        assert(!osvgpu_resource_mip_layout_make(65, width, height, count, &a8));
+        struct osvgpu_mip_layout other;
+        assert(!osvgpu_color_mip_layout_make(61, width, height, count, &other) == (count == 1));
+        /* What the miniport asks of a descriptor. */
+        const uint32_t bytes = (expected.bytes + 4095u) & ~4095u;
+        const uint32_t flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+            (count << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+        assert(!osvgpu_mip_layout_from_resource(61, width, height, expected.levels[0].row_bytes,
+            bytes, flags, &other) && same_layout(&other, &expected));
+        assert(osvgpu_mip_layout_from_resource(61, width, height,
+            expected.levels[0].row_bytes + 64, bytes, flags, &other));
+        assert(osvgpu_mip_layout_from_resource(61, width, height, expected.levels[0].row_bytes,
+            expected.bytes - 1, flags, &other));
+        assert(same_layout(&r8, &expected) && same_layout(&a8, &expected));
+        assert(r8.texel_bytes == 1 && r8.count == count);
+        uint32_t end = 0;
+        for (uint32_t mip = 0; mip < count; ++mip) {
+            const struct osvgpu_mip_level *l = &r8.levels[mip];
+            assert(l->width == (width >> mip ? width >> mip : 1) &&
+                l->height == (height >> mip ? height >> mip : 1));
+            assert(l->offset == end && !(l->row_bytes & 63) && l->row_bytes >= l->width &&
+                l->bytes == l->row_bytes * ((l->height + 7) & ~7u));
+            end += l->bytes;
+        }
+        assert(end == r8.bytes);
+        /* One level too many is refused for both. */
+        uint32_t extent = width > height ? width : height, levels = 0;
+        while (extent) { ++levels; extent >>= 1; }
+        assert(osvgpu_resource_mip_layout_make(61, width, height, levels + 1, &r8));
+        assert(osvgpu_resource_mip_layout_make(65, width, height, levels + 1, &a8));
+    }
+}
+
 static void rgba8_4x_storage_and_resolve(void)
 {
     struct osvgpu_mip_layout layout;
@@ -365,6 +419,7 @@ int main(void)
     assert(osvgpu_mip_layout_make(1,1,2,&layout));
     assert(osvgpu_mip_layout_make(16,16,0,&layout));
     assert(osvgpu_mip_layout_make(16,16,6,&layout));
+    one_byte_chains();
     tiled_array_descriptor();
     puts("Bounded tiled mip layout tests passed");
     return 0;

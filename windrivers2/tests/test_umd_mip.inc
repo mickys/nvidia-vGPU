@@ -318,7 +318,7 @@ static void test_one_row_creation_routes(void)
             assert(tiled && !r.linear_mip_count);
         }else if(cases[c].route==ONE_ROW_LINEAR){
             assert(!tiled && r.linear_mip_count==cases[c].mips);
-            assert(osvgpu_linear_mip_layout(cases[c].width,cases[c].height,cases[c].mips,
+            assert(osvgpu_linear_mip_layout(4,cases[c].width,cases[c].height,cases[c].mips,
                 cases[c].slices,&layout));
         }else if(tiled_bc){
             assert((r.desc.flags&OSVGPU_UMD_RESOURCE_TILED_BC3) &&
@@ -496,6 +496,169 @@ static void test_staging_1d(void)
     VirtualFree(source.pixels,0,MEM_RELEASE);VirtualFree(whole.pixels,0,MEM_RELEASE);
     VirtualFree(part.pixels,0,MEM_RELEASE);VirtualFree(filled.pixels,0,MEM_RELEASE);
     puts("1D staging texture: created with and without data, copied to and mapped, other shapes refused PASS");
+}
+
+/* A8 and R8 mip chains (card #248): a sampled one (default or immutable, shader
+ * resource only) is block-linear, a staging one is linear with one byte a
+ * texel. Creation data, copies sampled to staging and staging to staging, and
+ * Map of every level; arrays, targets and generated mips stay refused. The
+ * copies take the lock path: the fixture leaves direct_upload off. */
+static void test_byte_mip_chains(void)
+{
+    /* Wide enough that a four-byte pitch differs from a one-byte one. */
+    enum { WIDTH=300, HEIGHT=12, LEVELS=9, PADDING=3 };
+    static BYTE source[LEVELS][(WIDTH+PADDING)*HEIGHT];
+    const DXGI_FORMAT formats[]={DXGI_FORMAT_A8_UNORM,DXGI_FORMAT_R8_UNORM};
+    for(unsigned f=0;f<2;++f){
+        osvgpu_umd_adapter adapter={0};
+        osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+        D3DDDI_DEVICECALLBACKS cb={0};
+        cb.pfnAllocateCb=staging_1d_allocate;cb.pfnLockCb=staging_1d_lock;cb.pfnUnlockCb=staging_1d_unlock;
+        d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;d.adapter=&adapter;
+        staging_1d_allocations=staging_1d_locks=staging_1d_unlocks=0;
+        D3D10DDI_MIPINFO mips[LEVELS]={{0}};
+        D3D10_DDIARG_SUBRESOURCE_UP initial[LEVELS]={{0}};
+        for(UINT mip=0;mip<LEVELS;++mip){
+            mips[mip].TexelWidth=WIDTH>>mip?WIDTH>>mip:1;
+            mips[mip].TexelHeight=HEIGHT>>mip?HEIGHT>>mip:1;
+            mips[mip].TexelDepth=1;
+            for(UINT i=0;i<sizeof(source[0]);++i)source[mip][i]=(BYTE)(f*101u+mip*47u+i*13u+i/241u+1u);
+            initial[mip].pSysMem=source[mip];
+            initial[mip].SysMemPitch=mips[mip].TexelWidth+PADDING;
+        }
+        const D3D10DDIARG_CREATERESOURCE sampled={
+            .pMipInfoList=mips,.pInitialDataUP=initial,.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D,
+            .Usage=D3D10_DDI_USAGE_DEFAULT,.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE,
+            .Format=formats[f],.SampleDesc={1,0},.MipLevels=LEVELS,.ArraySize=1};
+        D3D10DDIARG_CREATERESOURCE staging=sampled;
+        staging.Usage=D3D10_DDI_USAGE_STAGING;staging.BindFlags=0;
+        staging.MapFlags=D3D10_DDI_CPU_ACCESS_READ;
+        D3D10DDIARG_CREATERESOURCE args=sampled;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+        args.pInitialDataUP=NULL;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+        args=sampled;args.Usage=D3D10_DDI_USAGE_IMMUTABLE;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+        args.pInitialDataUP=NULL;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+        args=staging;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+        args.MapFlags=D3D10_DDI_CPU_ACCESS_WRITE;args.pInitialDataUP=NULL;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+#define BYTE_REFUSED(base,change) do{args=base;change;            if(osvgpu_calc_private_resource_size(dh,&args)!=(SIZE_T)-1){            fprintf(stderr,"byte chain admitted: %s\n",#change);assert(0);}}while(0)
+        DXGI_DDI_PRIMARY_DESC primary={0};
+        BYTE_REFUSED(sampled,args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET);
+        BYTE_REFUSED(sampled,args.BindFlags=D3D10_DDI_BIND_RENDER_TARGET);
+        BYTE_REFUSED(sampled,(args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET,
+            args.MiscFlags=D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP));
+        BYTE_REFUSED(sampled,args.BindFlags=0);
+        BYTE_REFUSED(sampled,args.Usage=D3D10_DDI_USAGE_DYNAMIC);
+        BYTE_REFUSED(sampled,args.MapFlags=D3D10_DDI_CPU_ACCESS_WRITE);
+        BYTE_REFUSED(sampled,args.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED);
+        BYTE_REFUSED(sampled,args.pPrimaryDesc=&primary);
+        BYTE_REFUSED(sampled,args.ArraySize=2);
+        BYTE_REFUSED(sampled,args.SampleDesc.Count=4);
+        BYTE_REFUSED(sampled,args.MipLevels=LEVELS+1);
+        BYTE_REFUSED(staging,args.ArraySize=2);
+        BYTE_REFUSED(staging,args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE);
+        BYTE_REFUSED(staging,args.MapFlags=0);
+        /* A 1D or 3D chain, with dimensions that kind of texture could have. */
+        D3D10DDI_MIPINFO rows[LEVELS],boxes[LEVELS];
+        for(UINT mip=0;mip<LEVELS;++mip){
+            rows[mip]=boxes[mip]=mips[mip];
+            rows[mip].TexelHeight=1;
+        }
+        BYTE_REFUSED(sampled,(args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE1D,
+            args.pMipInfoList=rows,args.pInitialDataUP=NULL));
+        BYTE_REFUSED(staging,(args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE1D,
+            args.pMipInfoList=rows,args.pInitialDataUP=NULL));
+        BYTE_REFUSED(sampled,(args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE3D,
+            args.pMipInfoList=boxes,args.pInitialDataUP=NULL));
+        BYTE_REFUSED(staging,(args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE3D,
+            args.pMipInfoList=boxes,args.pInitialDataUP=NULL));
+#undef BYTE_REFUSED
+        /* A staging chain that fits the 16 MiB allocation limit at one byte a
+         * texel and would not at four. */
+        D3D10DDI_MIPINFO large[2]={{.TexelWidth=4096,.TexelHeight=2048,.TexelDepth=1},
+            {.TexelWidth=2048,.TexelHeight=1024,.TexelDepth=1}};
+        args=staging;args.pInitialDataUP=NULL;args.pMipInfoList=large;args.MipLevels=2;
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+
+        osvgpu_umd_resource texture={0},whole={0},again={0},part={0};
+        D3D10DDI_HRESOURCE texture_h={&texture},whole_h={&whole},again_h={&again},part_h={&part};
+        const D3D10DDI_HRTRESOURCE rt={0};
+        args=sampled;osvgpu_create_resource(dh,&args,texture_h,rt);
+        args=staging;args.pInitialDataUP=NULL;osvgpu_create_resource(dh,&args,whole_h,rt);
+        args.MapFlags=D3D10_DDI_CPU_ACCESS_READ|D3D10_DDI_CPU_ACCESS_WRITE;
+        osvgpu_create_resource(dh,&args,again_h,rt);
+        args=staging;osvgpu_create_resource(dh,&args,part_h,rt);
+        assert(texture.allocated && whole.allocated && again.allocated && part.allocated);
+        assert(texture.desc.format==(UINT)formats[f] && !texture.linear_mip_count &&
+            texture.desc.flags==(OSVGPU_UMD_RESOURCE_TILED_MIPS|(LEVELS<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)));
+        assert(!whole.desc.flags && whole.linear_mip_count==LEVELS && !part.desc.flags);
+        struct osvgpu_mip_layout tiled,linear;
+        assert(!osvgpu_mip_layout_from_resource(texture.desc.format,texture.desc.width,
+            texture.desc.height,texture.desc.pitch,texture.desc.allocation_bytes,texture.desc.flags,&tiled));
+        assert(osvgpu_linear_mip_layout(1,WIDTH,HEIGHT,LEVELS,1,&linear));
+        /* One byte a texel: level 0's 300 texels take two 256-byte pitch units. */
+        assert(linear.levels[0].row_bytes==512 && whole.desc.pitch==512 &&
+            linear.bytes<=whole.desc.allocation_bytes);
+        for(UINT mip=0;mip<LEVELS;++mip)
+            for(UINT y=0;y<mips[mip].TexelHeight;++y){
+                const BYTE *expected=source[mip]+y*initial[mip].SysMemPitch;
+                for(UINT x=0;x<mips[mip].TexelWidth;++x){
+                    UINT offset;
+                    assert(!osvgpu_mip_texel_offset(&tiled,mip,x,y,&offset));
+                    assert(((const BYTE*)texture.pixels)[offset]==expected[x]);
+                }
+                assert(!memcmp((const BYTE*)part.pixels+linear.levels[mip].offset+
+                    y*linear.levels[mip].row_bytes,expected,mips[mip].TexelWidth));
+            }
+
+        osvgpu_copy_resource(dh,whole_h,texture_h);
+        assert(d.last_error==S_OK);
+        /* A staging copy writes each row's texels and nothing past them. */
+        memset(again.pixels,0xcc,again.desc.allocation_bytes);
+        osvgpu_copy_resource(dh,again_h,whole_h);
+        assert(d.last_error==S_OK);
+        const osvgpu_umd_resource *copies[]={&whole,&again};
+        for(unsigned c=0;c<2;++c)
+            for(UINT mip=0;mip<LEVELS;++mip)
+                for(UINT y=0;y<mips[mip].TexelHeight;++y)
+                    assert(!memcmp((const BYTE*)copies[c]->pixels+linear.levels[mip].offset+
+                        y*linear.levels[mip].row_bytes,source[mip]+y*initial[mip].SysMemPitch,
+                        mips[mip].TexelWidth));
+        for(UINT mip=0;mip<LEVELS;++mip)
+            for(UINT y=0;y<mips[mip].TexelHeight;++y)
+                for(UINT x=mips[mip].TexelWidth;x<linear.levels[mip].row_bytes;++x)
+                    assert(((const BYTE*)again.pixels)[linear.levels[mip].offset+
+                        y*linear.levels[mip].row_bytes+x]==0xcc);
+        for(UINT mip=0;mip<LEVELS;++mip){
+            D3D10DDI_MAPPED_SUBRESOURCE mapped={0};
+            osvgpu_resource_map(dh,whole_h,mip,D3D10_DDI_MAP_READ,0,&mapped);
+            assert(d.last_error==S_OK &&
+                mapped.pData==(BYTE*)whole.pixels+linear.levels[mip].offset &&
+                mapped.RowPitch==linear.levels[mip].row_bytes);
+            const UINT last=mips[mip].TexelHeight-1;
+            assert(!memcmp((const BYTE*)mapped.pData+last*mapped.RowPitch,
+                source[mip]+last*initial[mip].SysMemPitch,mips[mip].TexelWidth));
+            osvgpu_resource_unmap(dh,whole_h,mip);
+        }
+        /* A boxed region: level 1's texels (3..8, 2..4) to (1, 0) of level 1. */
+        memset(again.pixels,0,again.desc.allocation_bytes);
+        const D3D10_DDI_BOX box={3,2,0,9,5,1};
+        osvgpu_copy_region(dh,again_h,1,1,0,0,texture_h,1,&box);
+        assert(d.last_error==S_OK);
+        for(UINT y=0;y<mips[1].TexelHeight;++y){
+            const BYTE *row=(const BYTE*)again.pixels+linear.levels[1].offset+y*linear.levels[1].row_bytes;
+            for(UINT x=0;x<mips[1].TexelWidth;++x)
+                assert(row[x]==(y<3 && x>=1 && x<7 ? source[1][(y+2)*initial[1].SysMemPitch+x+2] : 0));
+        }
+        assert(staging_1d_locks && staging_1d_locks==staging_1d_unlocks);
+        VirtualFree(texture.pixels,0,MEM_RELEASE);VirtualFree(whole.pixels,0,MEM_RELEASE);
+        VirtualFree(again.pixels,0,MEM_RELEASE);VirtualFree(part.pixels,0,MEM_RELEASE);
+    }
+    puts("A8 and R8 mip chains: admitted shapes, creation data, copies and Map equal, other shapes refused PASS");
 }
 
 /* And one row of blocks on the levels of a block-linear BC3 chain. */
@@ -908,7 +1071,7 @@ static void test_mip_copies(void)
     b.linear_array_size = 2;
     b.linear_mip_count = 2;
     struct osvgpu_mip_layout linear;
-    assert(osvgpu_linear_mip_layout(8, 4, 2, 2, &linear));
+    assert(osvgpu_linear_mip_layout(4, 8, 4, 2, 2, &linear));
     assert(2 * linear.bytes <= bytes);
     b.desc.pitch = linear.levels[0].row_bytes;
     const UINT array_offset = linear.bytes + linear.levels[1].offset + 4;

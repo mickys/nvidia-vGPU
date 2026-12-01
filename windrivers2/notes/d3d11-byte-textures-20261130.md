@@ -73,7 +73,8 @@ from linear staging rows and `UpdateSubresource`. **No GPU had rendered into
 one when this was written.** Card #206 then ran clears, draws and blends into
 both formats on a guest (next section, "R8 and A8 render targets on a guest");
 Direct2D into an A8 target was not part of that run. `_TYPELESS` parents, mip
-chains and arrays of these formats are still refused.
+chains and arrays of these formats are still refused. (Since card #248, at the end
+of this note, sampled and staging mip chains are created.)
 
 ## R8 and A8 render targets on a guest (card #206, 2026-11-30)
 
@@ -108,7 +109,7 @@ any comparison**.
 
 Not run: the opt-in 4x profile; Direct2D or Edge drawing into A8 targets (DWM
 and the shell ran, without anything that is known to use one); mips, arrays,
-typeless, MSAA, shared, mapped and presented textures, which are still refused.
+typeless, MSAA, shared, mapped and presented textures, which are still refused. (Mip chains: see card #248 at the end.)
 
 ## With a second target, and Direct2D (card #211, first piece, 2026-11-30)
 
@@ -157,8 +158,8 @@ target, and the opt-in 4x profile (card #239).
 
 Edge was not run: its GPU path needs the 4x sample counts that this build does
 not report (`edge-skia-msaa-20261130.md`, cards #75 and #140), and no
-diagnostic build with them was made. (Card #239, at the end of this note, ran it.) Mip chains, arrays, `Map` of dynamic
-textures and other one-byte uses were not run.
+diagnostic build with them was made. (Card #239, in a later section, ran it.) Mip chains, arrays, `Map` of dynamic
+textures and other one-byte uses were not run. (Card #248, at the end, ran sampled and staging mip chains.)
 
 ## Creation data with one row and `SysMemPitch` 0 (card #173, 2026-11-30)
 
@@ -222,7 +223,8 @@ our adapter and on WARP, one case per device.
 - **With ordinary pitches** the RGBA8 mip chains, the two-layer array and the no-bind BC3 chain are created and read
   back equal to the data given, as on WARP. By the code the no-bind BC3 chain's creation upload goes into
   block-linear storage on this miniport (its storage was not read in this run), so that route reads back right with
-  ordinary pitches. The **A8 and R8 mip chains are refused** (`0x8007000e`) where WARP creates them (card #248).
+  ordinary pitches. The **A8 and R8 mip chains are refused** (`0x8007000e`) where WARP creates them (card #248,
+  changed since: last section).
 - **Short pitch:** our adapter refuses all six (`0x8007000e`; for A8 and R8 the control is refused too). **WARP creates
   all six**, and what it reads back differs from the data given. So the card's expectation that both refuse a short
   pitch does not hold (card #249).
@@ -345,3 +347,57 @@ After the run: Code 0, no minidump, `MEMORY.DMP`, bugcheck, application error or
 clean shutdown, and the child was reset to the base. `journalctl -k` on the host from 14:30:48 to 14:34:10 (40 kernel
 lines, watched during the scripts) had no `NVRM: Xid`; the search over 2026-11-30 16:25 to 16:26 finds that day's
 Xid 31. No memory pressure.
+
+## A8 and R8 mip chains (card #248, 2026-12-01)
+
+**Now created:** a 2D, one-layer A8 or R8 texture with more than one level, either to sample (default or immutable
+usage, shader-resource bind only) or to stage. **Still refused:** arrays, chains with a render-target bind or
+generated mips, dynamic, shared and presented ones, and 1D and 3D textures of these formats.
+
+**Why they were refused.** The user-mode driver's one-byte rule refused any level count but 1, and the shared
+block-linear chain rule gave R8 one level only. (A8 chains were already taken by that shared rule, and so by the
+miniport's allocation check.)
+
+**Change.** The one-byte rule no longer tests the level count; the rules for chains that follow it take such a
+texture only to sample or to stage. The new `osvgpu_resource_mip_layout_make` gives an R8 chain the layout an A8
+chain has (one byte a texel, one GOB per block). The driver's admission and creation use it, and so does
+`osvgpu_mip_layout_from_resource`, so the miniport's allocation check now takes an R8 chain too.
+`osvgpu_color_mip_layout_make` is unchanged, and with it its other callers. The layout of linear (staging) chains
+and the two copy paths over it assumed four bytes a texel; they now use the format's size.
+
+**Offline.** `test_mip_layout` compares R8 and A8 chain layouts at six sizes with the one-byte layout.
+`test_umd_draw` takes a 300x12, nine-level chain of each format through admission (with the refused shapes), creation
+data, staging copies (row padding untouched), `Map` of each level and a boxed one-level copy. The present-pitch
+replay runs the miniport's `CreateAllocation` over a 64x64, seven-level chain of each format and refuses five other
+descriptors before pinning (pitch, byte count, level count 8 and 0, width). Reverting a new driver line makes one of
+these fail; the exception is the zero texel size guard in the linear layout function, which no caller can reach.
+
+**Guest.** Signed trial 2026.11.30.6132 with default switches (the build script recorded `main` at `c0784713` with
+the staged tree `a79e2363`, this change without this note), slot c01, round r0009, one install and one cold boot
+after it, each program run once on the vGPU and once on WARP. The vGPU device is feature level 10_1 here, WARP's
+11_0.
+
+- `test_d3d11_byte_textures --mips`: **84 of 84 checks pass on both**, and the two outputs' check lines are the
+  same. A8 and R8 at 64x32 (7 levels), 300x12 (9) and 1024x1024 (11). Steps: an immutable and a default chain with
+  initial data; `UpdateSubresource` of a rectangle in levels 1 and 2, then of all of level 0; a mapped staging chain
+  copied to a second staging chain and to the texture; a rectangle copy into level 1 and a whole-level copy into
+  level 2 from another staging chain; and a view that starts at level 2. After each step on a sampled texture, every
+  level is read back through a staging chain **and** point-sampled with `SampleLevel` (ps_4_0) into an RGBA8 target:
+  A8 as (0, 0, 0, a), R8 as (r, 0, 0, 1). The staging-to-staging copy is only read back; the view is only sampled.
+- The program's single-level cases: 43 of 43 pass on both.
+- `test_d3d11_one_row_pitch`, Direct3D 11 and 10: the **8x4, four-level A8 and R8 chains are created and read back
+  with 0 of 43 bytes different, as on WARP** (on trial 6128 both runtimes got `0x8007000e`). With pitch 0 both get
+  `E_INVALIDARG`, as on WARP. **A short pitch is still refused** (`0x8007000e`) where WARP creates the chain (card
+  #249; trial 6132 did not include #249, and the two have not run together on a guest). Against card #224's saved output, the other changed vGPU lines are the 1D RGBA32F case in Direct3D 11,
+  which now reads back (#218's change), and the totals. WARP's case lines are the same as then. The program still
+  ends `FAIL`: its count includes creates that WARP refuses too (pitch 0).
+
+**Not tested:** linear or anisotropic filtering, a level chosen by derivatives, other shader models and stages;
+copies from a sampled chain into a part of another texture, and between two sampled chains; chains larger than
+1024x1024; any program besides these two.
+
+**Run health.** Code 0 after the boot and at the end, no minidump, bugcheck 1001, application error or display or
+TDR event in the searches made. A live `journalctl -k -f` watch on the host, separate from the session script, ran
+while the guest did; `journalctl -k` over the window (28 kernel lines) has no `NVRM: Xid`, and the same search over
+2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the base and shut
+off.

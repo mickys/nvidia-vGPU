@@ -2263,6 +2263,60 @@ static void check_fp16_cube_allocation(void)
         OSVGPU_INTERNAL_FP16_CUBE_STORAGE);
 }
 
+/* A8 and R8 mip chains through the extracted CreateAllocation (card #248): the
+ * block-linear chain the user-mode driver describes is taken; a descriptor that
+ * is not that layout is refused before any page is pinned. */
+static void check_byte_chain_allocation(void)
+{
+    ULONG message[8] = {0}, send[4] = {0};
+    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    InitializeListHead(&adapter.allocations);
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    InitializeListHead(&adapter.clear_reference_allocations);
+#endif
+    const uint32_t formats[] = {OSVGPU_ESCAPE_FORMAT_A8_UNORM, OSVGPU_ESCAPE_FORMAT_R8_UNORM};
+    for (unsigned f = 0; f < 2; ++f) {
+        struct osvgpu_mip_layout layout;
+        CHECK(!osvgpu_resource_mip_layout_make(formats[f], 64, 64, 7, &layout));
+        const ULONG bytes = (layout.bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+        const osvgpu_umd_resource_desc stock = {
+            .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+            .size = sizeof(stock), .width = 64, .height = 64,
+            .pitch = layout.levels[0].row_bytes, .format = formats[f],
+            .allocation_bytes = bytes,
+            .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (7u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            .user_address = (ULONG_PTR)external_storage,
+        };
+        osvgpu_umd_resource_desc desc = stock;
+        DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc,
+            .PrivateDriverDataSize = sizeof(desc)};
+        DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
+        const unsigned initial_probes = probe_calls;
+        for (unsigned bad = 0; bad < 5; ++bad) {
+            desc = stock;
+            if (bad == 0) desc.pitch += 64;
+            if (bad == 1) desc.allocation_bytes = bytes - PAGE_SIZE;
+            if (bad == 2) desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                (8u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+            if (bad == 3) desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS;
+            if (bad == 4) desc.width = 128;
+            CHECK(bytes - PAGE_SIZE < layout.bytes);
+            CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+        }
+        CHECK(probe_calls == initial_probes && IsListEmpty(&adapter.allocations));
+        desc = stock;
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS);
+        retiring = info.hAllocation;
+        CHECK(retiring && !retiring->owns_backing_pages && info.Size == bytes);
+        CHECK(probe_calls == initial_probes + 1);
+        DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1,
+            .pAllocationList = &info.hAllocation};
+        CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_SUCCESS);
+        CHECK(IsListEmpty(&adapter.allocations));
+    }
+    puts("KMD A8 and R8 mip chains: the layout is taken, other descriptors refused before pinning");
+}
+
 static void check_compute_allocation_ownership(void)
 {
     if (!OSVGPU_INTERNAL_PROCESS_COMPUTE) return;
@@ -2646,6 +2700,7 @@ void mainCRTStartup(void)
     check_shared_lifetime(1, OSVGPU_DXGI_FORMAT_BGRA8_SRGB);
     CHECK(owned_page_frees == initial_owned_frees && owned_mdl_frees == initial_owned_frees);
     check_fp16_cube_allocation();
+    check_byte_chain_allocation();
     check_width_boundary(&context, 737);
     check_width_boundary(&context, 736);
     ExitProcess(0);

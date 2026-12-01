@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* A8, which Direct2D uses for masks, and R8, which Skia uses for its atlas
- * (card #141): one level, to sample or to stage. */
+ * (card #141): to sample or to stage. Mip chains of those two uses are card
+ * #248's (test_byte_mip_chains); a render target keeps one level. */
 static void test_umd_one_byte(DXGI_FORMAT format)
 {
     osvgpu_umd_device d={0};d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
@@ -41,7 +42,7 @@ static void test_umd_one_byte(DXGI_FORMAT format)
     desc=target;
     desc.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
     desc.MipLevels=2;
-    assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
     desc.MipLevels=1;
     desc.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED;
     assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);

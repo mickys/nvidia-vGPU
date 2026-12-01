@@ -121,6 +121,7 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     const BOOL depth = ((src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_DEPTH) != 0;
     struct osvgpu_mip_level depth_layout;
     struct osvgpu_mip_layout linear_layout;
+    UINT linear_texel = 0;
     if (stencil_stage) {
         if (linear_chain || whole_chain || box || x || y ||
             src_sub || dst_sub || src->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
@@ -144,7 +145,8 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         sv.bpp = 4;
     } else if (linear_chain) {
         /* Matching linear mip chains use the same layout in both allocations. */
-        if (!osvgpu_linear_mip_layout(src->desc.width, src->desc.height,
+        linear_texel = osvgpu_color_texel_bytes(src->desc.format);
+        if (!osvgpu_linear_mip_layout(linear_texel, src->desc.width, src->desc.height,
                 src->linear_mip_count, src->linear_array_size, &linear_layout) ||
             linear_layout.bytes > src->desc.allocation_bytes / src->linear_array_size ||
             linear_layout.bytes > dst->desc.allocation_bytes / src->linear_array_size)
@@ -263,7 +265,7 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
                 for (UINT row = 0; row < level->height; ++row) {
                     const SIZE_T offset = slice_base + level->offset + (SIZE_T)row * level->row_bytes;
                     memcpy((BYTE *)dst_lock.pData + offset,
-                        (const BYTE *)src_lock.pData + offset, (SIZE_T)level->width * 4);
+                        (const BYTE *)src_lock.pData + offset, (SIZE_T)level->width * linear_texel);
                 }
             }
         }
