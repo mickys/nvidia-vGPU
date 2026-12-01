@@ -374,6 +374,49 @@ static void virtual_refused_unmap_teardown(BOOLEAN with_context,
           host_page_used[((PUCHAR)push_page - host_pages[0]) / PAGE_SIZE]);
 }
 
+/* The other half of card #215's rule (from its review, card #245): a virtual
+ * packet whose start succeeded is running, and a free waits for it like for
+ * any other. Were the never-started mark set before its start was checked, it
+ * would not count here. */
+static void virtual_running_counts(void)
+{
+    osvgpu_wddm_context *context_a, *context_b;
+
+    virtual_adapter();
+    virtual_device_count = 0;
+    osvgpu_wddm_process *a = new_process(0x600, FALSE);
+    osvgpu_wddm_process *b = new_process(0x700, FALSE);
+    vidmm_maps(a, VIRTUAL_VA, 0, 1, FALSE);
+    vidmm_maps(a, 0x10000u, 6, 1, FALSE);
+    CHECK(NT_SUCCESS(a->gpuva.failure));
+    vidmm_maps(b, VIRTUAL_VA, 2, 1, FALSE);
+    CHECK(open_context(new_device(a), TRUE, &context_a) == STATUS_SUCCESS);
+    CHECK(open_context(new_device(b), TRUE, &context_b) == STATUS_SUCCESS);
+    write_commands(0x10, 8, 0xc0de0100u);
+    write_commands(2u * PAGE_SIZE + 0x10, 8, 0xc0de0200u);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 201) == STATUS_SUCCESS);
+    CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 202) == STATUS_SUCCESS);
+    CHECK(adapter.graphics_queue_count == 2);
+
+    /* A completes and B starts and runs: a free still waits for it. */
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0100u);
+    tick();
+    fences_are(201, 201);
+    CHECK(adapter.graphics_submit_active && adapter.graphics_queue_count == 1);
+    CHECK(osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+    CHECK(adapter.graphics_queue[adapter.graphics_queue_head].dma_epoch !=
+          OSVGPU_WDDM_DMA_EPOCH_NEVER_STARTED);
+
+    /* B completes too, and then nothing is queued. */
+    gpu_run(&b->virtual_channel);
+    ran(8, 0xc0de0200u);
+    tick();
+    fences_are(202, 202);
+    CHECK(!adapter.graphics_queue_count &&
+          !osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+}
+
 static void virtual_submission(void)
 {
     osvgpu_wddm_context *context_a, *context_b, *ordinary_a, *context_s, *other;
@@ -790,10 +833,14 @@ static void virtual_submission(void)
     virtual_queued_recheck(TRUE);
     for (UINT i = 0; i < 4; ++i)
         virtual_refused_unmap_teardown((i & 1u) != 0, (i & 2u) != 0);
-    virtual_host = FALSE;
     puts("WDDM virtual submission: a queued packet does not start once its "
          "space has failed or a reply is lost; it is reported faulted");
     puts("WDDM virtual submission: after a refused unmap the mapping, its "
          "virtual memory object and its space stay at the host; the process "
          "record stays only with a virtual channel");
+
+    virtual_running_counts();
+    virtual_host = FALSE;
+    puts("WDDM virtual submission: a running virtual packet still counts for "
+         "the free wait passed");
 }
