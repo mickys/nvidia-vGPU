@@ -590,8 +590,8 @@ typedef struct osvgpu_d3d9_stage {
     BOOL color_texture, color_diffuse, alpha_texture, alpha_diffuse;
     BOOL general;
     /* The diffuse colour stands for stages that were not looked at: stage 0 is
-     * not covered, or it samples nothing and stage 1 is on. A draw that adds
-     * the specular colour is then refused. */
+     * not covered, or it is a product that reads no texture and stage 1 is on.
+     * A draw that adds the specular colour is then refused. */
     BOOL unchecked;
     osvgpu_d3d9_combiner combiner;
     struct osvgpu_texture_sampler sampler;

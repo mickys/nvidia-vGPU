@@ -153,8 +153,8 @@ stage is refused. With none bound, the driver has always left out a stage that
 is not covered and drawn the diffuse colour, and it still does for a draw that
 adds no specular colour. A draw that adds one is refused instead: where stage 0
 is not covered (this argument, `TEMP`, the stage constant, an operation outside
-the list), and also where stage 0 is a product that samples nothing while stage
-1 is enabled, because stage 1 is not looked at on that way. Otherwise the draw
+the list), and also where stage 0 is a product that reads no texture while
+stage 1 is enabled, because stage 1 is not looked at on that way. Otherwise the draw
 would be one that was refused before and now gets a colour its states did not
 ask for.
 
@@ -191,3 +191,62 @@ the header or the draw code each fail a check. The validator of the draw packet
 **Not covered:** a guest run; the sum and its place in the pipeline against
 Direct3D 9 or an independent implementation; points and lines with a specular
 colour; an `X8R8G8B8` texture together with it.
+
+## Unbound texture on stage 0 (card #242, first piece, 2026-12-01)
+
+Three leftovers of the #172 v2 review. Offline only: nothing new is drawn by a
+GPU, and nothing ran on a guest.
+
+**A mock case with different colour and alpha sources.** `check_specular`
+(`tests/test_umd_d3d9_context.c`) gained a textured draw whose colour is
+`SELECTARG1` of the diffuse colour and whose alpha is `SELECTARG1` of the
+texel, with the specular colour added. Every specular mock case before it gave
+the two the same first argument, so passing the colour arguments as the alpha
+ones in `add_specular` passed the test. The new case checks both the shader the
+stage needs and that the comparison tells it from the one the swap would
+build. With the swap injected in the lane checkout the run fails at exactly
+this case; with the swap taken out again the run passes.
+
+**Wording.** "samples nothing" now reads "a product that reads no texture" in
+the `unchecked` comment and in the specular section above: a product that does
+read a texture (with none bound) is drawn, not refused.
+
+**Against an independent implementation.** `tests/test_d3d9_unbound_stage.cpp`
+(built by `mk/tests/d3d9-unbound-stage-test.mk`) draws one quad per case and
+prints the middle pixel; it judges nothing by itself. It ran on Wine 10.0
+(Debian `10.0~repack-6`), the builtin `d3d9.dll` and `wined3d.dll` on Mesa
+26.1.6's software OpenGL (`GL_RENDERER` "llvmpipe (LLVM 21.1.8, 256 bits)"), on
+a private `Xvfb`, off any guest and off any GPU — the same reference as card
+#185, with the same made-up adapter name "NVIDIA GeForce GTX 470"
+(`nvd3dum.dll`) and `osvgpu-wddm-umd.dll` not loaded; the modules and renderer
+are in the queue evidence. With diffuse `0x80402010`, specular `0xcc0a0b0c`,
+`TFACTOR` `0x7f103050`, and a second factor `0x40fefdfc`:
+
+- A control `SELECTARG1` of the diffuse colour draws `0x80402010`.
+- `SELECTARG1` or `MODULATE` of a texture that is not bound draws `0x80402010`
+  too. Stage 0 passes the diffuse colour on rather than sampling anything:
+  stage 1 `MODULATE(CURRENT, DIFFUSE)` draws diffuse×diffuse (`0x80100401`), so
+  stage 0's output was the diffuse colour.
+- **Stage 1 runs.** With stage 1 `SELECTARG1` of `TFACTOR` the pixel is the
+  factor (`0x80103050`); its alpha is the diffuse one because stage 1's alpha
+  operation is disabled.
+- The specular colour's red, green and blue are added to the stages' result
+  (`0x804a2b1c`), and the sum is clamped: with stage 1's factor `0x40fefdfc`,
+  each channel plus the specular colour's goes over 0xff, and the pixel is
+  `0x80ffffff` (0xff for red, green and blue; the diffuse alpha, as in the
+  plain factor case). Its alpha (`0xcc`) never takes part. With stage 1 on,
+  the sum comes after it (`0x801a3b5c`). That is the place and the channels
+  the driver's `add_specular` uses.
+- A bound texture's texel comes through (`0xff304050`), so the probe is shown
+  to see textures.
+
+So the driver's rule — a stage that names a texture with none bound is left
+out, the pixel is the diffuse colour (plus the specular one when it is added),
+and stage 1 is ignored — matches wined3d only while stage 1 is disabled. With
+stage 1 enabled, wined3d runs stage 1 (the factor's colour where the driver
+draws the diffuse one). **wined3d is not Microsoft's Direct3D 9** (see "The
+reference is Wine's own Direct3D 9" above), and Microsoft's Direct3D 9 was not
+checked here: what it does with an unbound texture on stage 0 and an enabled
+stage 1 stays open, as card #268 records. Running stage 1 is part of "more
+texture stages"; it is filed as card #268. Nothing is changed here: such a
+draw is still drawn, not refused.

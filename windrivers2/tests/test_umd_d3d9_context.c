@@ -3671,6 +3671,20 @@ static int check_specular(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
               D3DTOP_SELECTARG1, D3DTA_TEXTURE, 0, FALSE));
     stage[0].Value = D3DTOP_SELECTARG1;
     CHECK(funcs->pfnSetTextureStageState(device, &stage[0]) == S_OK);
+    /* Colour and alpha from different sources (the colour is the diffuse one,
+     * the alpha is the texel's). Were add_specular to pass the colour
+     * arguments as the alpha ones, it would build the shader the second
+     * comparison names, not the first. */
+    stage[1].Value = D3DTA_DIFFUSE;
+    CHECK(funcs->pfnSetTextureStageState(device, &stage[1]) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+          specular_pixel_shader(sent, D3DTOP_SELECTARG1, D3DTA_DIFFUSE, 0,
+              D3DTOP_SELECTARG1, D3DTA_TEXTURE, 0, FALSE) &&
+          !specular_pixel_shader(sent, D3DTOP_SELECTARG1, D3DTA_DIFFUSE, 0,
+              D3DTOP_SELECTARG1, D3DTA_DIFFUSE, 0, FALSE));
+    stage[1].Value = D3DTA_TEXTURE;
+    CHECK(funcs->pfnSetTextureStageState(device, &stage[1]) == S_OK);
     /* The same stage without specular is the textured product: three
      * attributes, with white in place of the diffuse colour. */
     CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
