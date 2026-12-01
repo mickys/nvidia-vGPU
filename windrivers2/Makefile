@@ -1009,13 +1009,15 @@ $(BUILD)/test_umd_adapter_record.exe: tests/test_umd_adapter_record.c include/os
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $< -ldxgi -ldxguid
 
-$(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu/umd_protocol.h include/osvgpu/texture.h src/um/osvgpu_d3d9_combiner.h include/osvgpu/compiler.h include/osvgpu/shader.h $(BUILD)/osvgpu-wddm-umd.dll
+# The replay checks its draw packets with src/draw.c, so it takes the
+# miniport's switches.
+$(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu/umd_protocol.h include/osvgpu/texture.h src/um/osvgpu_d3d9_combiner.h include/osvgpu/compiler.h include/osvgpu/shader.h src/draw.c src/wire.c $(DRAW_INTERNAL_HEADERS) $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
-	  -DOSVGPU_INTERNAL_D3D9_HAL=$(strip $(OSVGPU_INTERNAL_D3D9_HAL)) \
+	  $(call feature_defines,$(SYS_FEATURE_SWITCHES)) \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -o $@ $<
+	  -o $@ $< src/draw.c src/wire.c
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
 $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_upload_ring.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_retire.inc tests/test_umd_upload_ring.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/test_umd_uav_clear.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_present_order.inc tests/test_umd_blend.inc tests/test_umd_dwm_resources.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)

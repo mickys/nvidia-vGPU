@@ -408,3 +408,42 @@ ignored; a failed part not ending the draw; every combiner draw split. **The sha
 `src/draw.c`'s validator is not run on them, and no GPU drew them.
 
 **Not covered:** a guest run; any comparison with Direct3D 9 or wined3d; speed; the other items of card #308.
+
+## The D3D9 replay now runs the draw-packet validator (card #328, one piece, 2026-12-01)
+
+The sections above say that `src/draw.c`'s validator is not run on their packets. `tests/test_umd_d3d9_context.c` now
+runs it, with the HAL switch on, on every draw packet its replay submits. Only the test and its Makefile rule changed.
+
+The miniport calls `osvgpu_draw_validate` for an untextured draw (`osvgpu_wddm_render_draw`) and
+`osvgpu_textured_draw_validate` for a textured one (`osvgpu_wddm_render_textured_private`). The replay calls the same
+two functions as follows.
+
+- Each allocation's record is built from the description the driver passed to `pfnAllocateCb`: size, flags, width,
+  height, pitch and format. The miniport stores that description and adds the GPU address; the test makes up the
+  addresses, 16 MiB apart.
+- For a counted draw it takes the packet inside, and the list without the report allocation at its end.
+- For a draw with a tiled backing it first clears `OSVGPU_DRAW_BATCHED_BACKING` and drops the backing at the end of the
+  list, as both miniport paths do.
+- The test rule now compiles `src/draw.c` with the miniport's switch list (`SYS_FEATURE_SWITCHES`).
+
+All 12,423 packets were accepted: 28 textured, 6 with a tiled backing. Most are repeats, from the loop that fills the
+report ring: only 47 packets differ in their bytes, 14 of them textured (measured once with a temporary hash in the
+test, not part of it). These counts are from the handed-in tree `f32168da`; with #330 merged as well, the replay
+accepts 12,444 packets, 49 textured, 6 with a tiled backing. The test does not pin these counts.
+
+Four changes to what the driver sends were each tried; all of them compiled:
+
+| Change | Result |
+| --- | --- |
+| the depth path keeps the linear pitch for its tiled target | only the new check fails (reason 3, six packets) |
+| no pixel shader registers, in every packet | only the new check fails (reason 4, all packets) |
+| no pixel shader registers, in textured packets only | only the new check fails (reason 4, the 28 textured ones) |
+| a second sampler, all zero, named by textured packets | the mip-filter test's own binding check fails first; the new check also reports reason 11 |
+
+"Only the new check fails" means that the replay reached its last check with every earlier one passed. A fifth change, an
+attribute moved past the vertex, was already caught by the specular test and never reached the new check, so it shows
+nothing about it.
+
+Not covered: the checks the miniport makes around the validator (allocation objects, write access, the tiled backing and
+the report allocation), the encoder that turns a packet into GPU commands, and any GPU or guest. The second lane test,
+`tests/test_d3d9_textured_draw.cpp`, runs against the Windows runtime and does not see packets.

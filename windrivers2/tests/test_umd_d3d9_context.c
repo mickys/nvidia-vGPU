@@ -263,6 +263,33 @@ static BOOL half_target;
 /* The last description a texture was allocated with. */
 static osvgpu_umd_resource_desc texture_allocation;
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* What the miniport would hold of each allocation a draw lists, by handle:
+ * the numbers of the description the driver passed to pfnAllocateCb, at an
+ * address of the test's, 16 MiB apart. draw_render gives these to the checks
+ * the miniport runs on a draw packet. */
+enum { RECORDS = 160 };
+static struct osvgpu_draw_allocation records[RECORDS];
+
+static void record_allocation(D3DKMT_HANDLE handle, const void *data, UINT size)
+{
+    const osvgpu_umd_resource_desc *desc = data;
+    if (handle >= RECORDS)
+        return;
+    memset(&records[handle], 0, sizeof(records[handle]));
+    if (!desc || (size && size != sizeof(*desc)) || desc->magic != OSVGPU_UMD_RESOURCE_MAGIC)
+        return;
+    records[handle] = (struct osvgpu_draw_allocation){
+        0x10000000ull + handle * 0x1000000ull, desc->allocation_bytes, desc->flags,
+        desc->width, desc->height, desc->pitch, desc->format};
+}
+#else
+static void record_allocation(D3DKMT_HANDLE handle, const void *data, UINT size)
+{
+    (void)handle; (void)data; (void)size;
+}
+#endif
+
 static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
 {
     ++allocations;
@@ -282,6 +309,7 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
             z->user_address != (UINT64)(ULONG_PTR)info->pSystemMem)
             return E_UNEXPECTED;
         info->hAllocation = 3;
+        record_allocation(3, z, info->PrivateDriverDataSize);
         return S_OK;
     }
     if (args->hResource == &runtime_texture && info) {
@@ -289,6 +317,7 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
             info->PrivateDriverDataSize == sizeof(texture_allocation))
             memcpy(&texture_allocation, info->pPrivateDriverData, sizeof(texture_allocation));
         info->hAllocation = 4;
+        record_allocation(4, info->pPrivateDriverData, info->PrivateDriverDataSize);
         return S_OK;
     }
     if (!args->hResource) {
@@ -301,6 +330,7 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
         ++report_allocations;
         report_pages = (void *)(UINT_PTR)info->pSystemMem;
         info->hAllocation = 5;
+        record_allocation(5, report, info->PrivateDriverDataSize);
         return S_OK;
     }
     if (device != &runtime_device || args->hResource != &runtime_target ||
@@ -321,8 +351,10 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
     if (FAILED(allocate_status))
         return allocate_status;
     args->hKMResource = 1;
-    if (!omit_allocation)
+    if (!omit_allocation) {
         info->hAllocation = 2;
+        record_allocation(2, desc, info->PrivateDriverDataSize);
+    }
     return S_OK;
 }
 
@@ -3565,6 +3597,7 @@ static HRESULT APIENTRY draw_allocate(HANDLE device, D3DDDICB_ALLOCATE *args)
     own[own_count].desc = *desc;
     own[own_count].live = TRUE;
     info->hAllocation = OWN_FIRST + own_count++;
+    record_allocation(info->hAllocation, desc, info->PrivateDriverDataSize);
     return S_OK;
 }
 
@@ -3667,6 +3700,64 @@ static void capture_part(const struct osvgpu_wddm_draw *sent)
     }
 }
 
+_Static_assert((int)OWN_FIRST + (int)OWN_ALLOCATIONS <= (int)RECORDS, "a record per handle");
+static unsigned validated_draws, textured_validated, backed_draws, refused_draws;
+
+/* The shared check the miniport runs on a draw packet, with the allocations it
+ * would see: for a counted draw the packet inside, and the list without the
+ * report allocation at its end. As both miniport draw paths do first, a draw
+ * with a tiled backing loses that flag and the backing at the end of its list.
+ * The miniport's own checks around this one are not run here. */
+static void validate_sent(const void *packet, UINT bytes, UINT operation, UINT listed)
+{
+    static union {
+        struct osvgpu_wddm_draw plain;
+        struct osvgpu_wddm_textured_draw textured;
+    } copy;
+    struct osvgpu_draw_allocation views[sizeof(draw_list) / sizeof(draw_list[0])];
+    const BOOL textured = operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+    if (bytes != (textured ? sizeof(copy.textured) : sizeof(copy.plain))) {
+        fprintf(stderr, "draw packet refused: operation %u, %u bytes\n", operation, bytes);
+        ++refused_draws;
+        return;
+    }
+    memcpy(&copy, packet, bytes);
+    if (copy.plain.flags & OSVGPU_DRAW_BATCHED_BACKING) {
+        copy.plain.flags &= ~OSVGPU_DRAW_BATCHED_BACKING;
+        if (listed)
+            --listed;
+        ++backed_draws;
+    }
+    if (!listed || listed > sizeof(views) / sizeof(views[0])) {
+        fprintf(stderr, "draw packet refused: %u allocations listed\n", listed);
+        ++refused_draws;
+        return;
+    }
+    for (UINT i = 0; i < listed; ++i) {
+        const D3DKMT_HANDLE handle = draw_list[i].hAllocation;
+        if (handle >= RECORDS || !records[handle].bytes ||
+            (handle >= OWN_FIRST && !own[handle - OWN_FIRST].live)) {
+            fprintf(stderr, "draw lists allocation %u of %u, handle %u, with no record\n",
+                    i, listed, (unsigned)handle);
+            ++refused_draws;
+            return;
+        }
+        views[i] = records[handle];
+    }
+    uint32_t reason = 0;
+    const int result = textured ?
+        osvgpu_textured_draw_validate(&copy.textured, bytes, views, listed, &reason) :
+        osvgpu_draw_validate(&copy.plain, views, listed, &reason);
+    if (result) {
+        fprintf(stderr, "draw packet refused: operation %u, result %d, reason %u\n",
+                operation, result, (unsigned)reason);
+        ++refused_draws;
+        return;
+    }
+    ++validated_draws;
+    textured_validated += textured;
+}
+
 static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
 {
     (void)device;
@@ -3708,6 +3799,7 @@ static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
             if (ring_handle && draw_list[i].hAllocation == ring_handle)
                 unexpected_callback = TRUE;
         ++plain_draws;
+        validate_sent(draw_commands, args->CommandLength, header[3], args->NumAllocations);
         if (capturing)
             capture_part((const void *)draw_commands);
         return draw_status;
@@ -3738,6 +3830,7 @@ static HRESULT APIENTRY draw_render(HANDLE device, D3DDDICB_RENDER *args)
     if (report->samples != UINT64_MAX)
         unexpected_callback = TRUE;
     ++counted_draws;
+    validate_sent(inner, inner_bytes, inner[3], last);
     if (capturing)
         capture_part((const void *)inner);
     last_report_offset = counted->report_offset;
@@ -5502,6 +5595,11 @@ int main(void)
     CHECK(check_occlusion(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_level_views(open, &args, &callbacks, &funcs) == 0);
     CHECK(check_mip_filter(open, &args, &callbacks, &funcs) == 0);
+    /* Every draw packet these three submitted, counted or not. */
+    CHECK(!refused_draws && textured_validated && validated_draws > textured_validated &&
+          backed_draws);
+    printf("D3D9 draw packets: the shared validator accepted all %u, %u of them textured, "
+           "%u with a tiled backing\n", validated_draws, textured_validated, backed_draws);
     CHECK(queue_creates && queue_destroys);
 #endif
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
