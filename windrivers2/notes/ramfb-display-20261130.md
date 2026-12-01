@@ -661,3 +661,68 @@ the logged-on user, over windows of 26.5 to 28.9 s. The host is shared; other gu
   the copy.
 - Not taken here: tearing, writes that reach the primary without a Present, a full-screen application, partial, fill
   and flip presents, the cost of idle copies and the rest of the card.
+
+## A full-screen application on this display (card #237, one piece, 2026-12-01)
+
+**Full-screen frames reach VNC, in DXGI exclusive mode and in a covering borderless window.** No flip was seen while
+the copy counters were measured (see below for what that covers). No driver change.
+
+**Run.** Slot `c04`, base `b0004`, round r0009, trial 2026.11.30.6409 (`main` at `27906a58`, default switches; only
+`tests/test_wddm_stop.c` was staged, and the build script recorded that), one cold boot after the install boot.
+`osvgpu-d3d11-present-srgb-test hardware bgra8-unorm <mode> <prefix> --frames 600 --no-capture` at the desktop's
+1280x800, once with `fullscreen` and once with `hwnd-covering`: a flip-discard swap chain of two buffers, sync
+interval 1, frames alternating between two solid colours. The driver's counters were read over a window inside each
+run, and whole pictures were fetched from the VNC server (QEMU's) while it ran.
+
+| | `fullscreen` (exclusive) | `hwnd-covering` |
+| --- | --- | --- |
+| The test's own report | `SetFullscreenState(TRUE)` 0, `Fullscreen=1` | |
+| Frames, each `Present` and device status 0 | 600 | 600 |
+| DXGI's frame statistics | composed 599, unknown 1 | composed 598, none 1, unknown 1 |
+| Counter window | 19.3 s | 19.2 s |
+| Copies / `Present` calls a second | 15.6 / 15.5 | 15.6 / 15.7 |
+| Copies in the window: from the cached back buffer / from the primary | 300 / 0 | 300 / 0 |
+| One copy (mean) / share of one vCPU | 0.65 ms / 1.0 % | 0.62 ms / 1.0 % |
+| VNC pictures, **by sampled pixels**: first colour / second / both / neither | 27 / 36 / 0 / 0, every sampled row | 56 of 56 one frame colour in the sampled rows above y 752; the sampled rows from y 752 down matched neither |
+
+- **What was checked in each picture.** The pictures were fetched whole, but the script classified each from 1,000 of
+  its 1,024,000 pixels: x = 100, 400, 640, 900 and 1180 on every fourth row. A row got a frame colour when at least four
+  of its five pixels were within 3 per channel of it. So "one colour" and "no picture held both colours" are statements
+  about those pixels only. The 5 saved sample pictures were also checked at every pixel, in the review and again for
+  this note: the two from the exclusive run are one frame colour throughout, and the three from the covering run differ
+  from their frame colour only in rows 752 to 799 (61,440 pixels each). The other 114 pictures were not saved.
+- In the one covering sample that was looked at, rows 752 to 799 are the taskbar: the test's window does not take the
+  focus, and the taskbar stays above it.
+- By the sampled classification the picture changed colour between neighbouring VNC pictures 39 and 35 times, so VNC
+  was following the frames. It was not matched frame by frame.
+- **What the evidence shows about flips.** In each of the two counter windows, 19.3 and 19.2 seconds, all 300 copies
+  came from the cached back buffer. By the code a copy made after a newly counted flip reads the primary, so no flip
+  was seen in those two windows. This says nothing about the rest of either run, the switch to full screen included.
+  `FlipArmCountTrace` and `FlipLatchCountTrace` read 0, which shows nothing here: only `ControlInterrupt` writes them
+  to the registry, and its call count was not read. DXGI's frame statistics reported the frames as composed.
+- **Cost per copy,** 0.65 and 0.62 ms, is within this note's earlier figures for a window animating at 1280x800, each
+  from a separate single run: 0.625 and 0.661 ms (card #120), 0.68 ms (#128), 0.68 and 0.81 ms (#161, before and
+  after), 0.67 and 0.58 ms (#205, before and after). The share of one vCPU is lower here, about 1.0 % against 1.7 to
+  2.3 %, at about 15.6 copies a second against about 28.
+- The frame rate is the test's (it sleeps 50 ms and calls `DwmFlush` after each frame). **Nothing here says how the
+  copy does at a higher rate.**
+- After each run a VNC picture showed the desktop again (looked at, not compared).
+- **Tearing is not answered.** No picture held both colours in its sampled pixels; besides, about two pictures a second
+  were fetched and a copy takes under 1 ms of a frame of about 64 ms, so a torn copy could easily be missed.
+- **Idle checks that differed.** The counters read before the `fullscreen` run had 39 checks, 1 differing. The read
+  that closed its counter window had 44 and 4, and the read after the run 45 and 4. An idle check is a copy from the
+  primary, and the window had none. So all five checks from 39 to 44, **the three differing ones among them, happened
+  before the counter window opened.** Within that earlier time (the desktop before the test, the test's start, its
+  switch to full screen with a second without a `Present`, and its first seconds of presenting) they cannot be placed
+  more precisely; the driver writes these values only every 150 copies or about every ten seconds. The sixth check,
+  with no difference, came after the window. The covering run added 1 check, 0 differing. What differed was not
+  examined. #205's two boots counted 0.
+- Both parts of the session (install; boot and measurement; the guest off between them): after each run no problem
+  code, minidump, bugcheck event, application error (event 1000) or display reset (4101). A live `journalctl -k -f`
+  watch ran during each part; it and `journalctl -k` over the session (56 lines) showed no `NVRM: Xid`.
+- Not tried: full screen at another resolution than the desktop's (a mode change), a game or other real application,
+  Direct3D 9 full screen, flips, partial, stretched, fill and multipass Presents.
+
+**Test gap from the #205 review, closed.** `tests/test_wddm_stop.c` now runs a look that follows a cached copy,
+reaches the refresh and copies nothing (the primary is unreadable), and expects the whole 30 ms wait. With
+`&& adapter->post.frames != frames` removed from `osvgpu_wddm_post_thread`, the replay fails there.

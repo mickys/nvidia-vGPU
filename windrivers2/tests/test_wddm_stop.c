@@ -2608,6 +2608,22 @@ static void check_post_cached(void)
               post_previous_period == paces[i].wait &&
               post_last_period == OSVGPU_WDDM_POST_CACHED_PERIOD_100NS);
     }
+    /* A look that reaches the refresh after a cached copy and copies nothing,
+     * here with the primary unreadable, waits the whole shorter period: the
+     * last copy's time is not that look's. */
+    adapter.post.presents = adapter.post.copied_presents = 0;
+    osvgpu_wddm_post_retired(&adapter.post, &whole);
+    source_clock_step = 110000;
+    (void)osvgpu_wddm_post_refresh(&adapter);
+    source_clock_step = 1;
+    CHECK(adapter.post.copied_cached && adapter.post.last_us == 11000);
+    frames = adapter.post.frames;
+    primary.backing_system_address = NULL;
+    post_timeouts_left = 1;
+    osvgpu_wddm_post_thread(&adapter);
+    primary.backing_system_address = ramfb_primary;
+    CHECK(adapter.post.frames == frames && adapter.post.copied_cached &&
+          post_last_period == OSVGPU_WDDM_POST_CACHED_PERIOD_100NS);
 
     osvgpu_wddm_post_stop(&adapter);
     CHECK(!surface_live && !scratch_live);
