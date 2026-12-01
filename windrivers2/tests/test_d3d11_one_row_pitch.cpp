@@ -15,6 +15,11 @@
 // level of two rows or more (that level's pitch is one byte less than a row), and
 // --d3d10, which makes the same textures through the Direct3D 10 runtime.
 //
+// What is read back is compared by the rule of the Direct3D 11.3 functional
+// specification, 5.5 (card #249): row y of a level starts y times its
+// SysMemPitch after the first byte given. A short pitch is therefore created like
+// the others, and its rows overlap in the data given.
+//
 // Usage: test_d3d11_one_row_pitch [--d3d10] [--warp]
 // One line per case: what CreateTexture returned, whether the data read back
 // equal, and the device's state. Exit 0 when every case was created, read back
@@ -128,7 +133,8 @@ static bool has_short_variant(const Case &c)
     return c.height && extent_of(c, 0).rows > 1;
 }
 
-// Compares one mapped subresource with what was given.
+// Compares one mapped subresource with the bytes given for it, row y taken from
+// y times the pitch it was given with.
 static void compare_rows(const Case &c, const Data &d, UINT sub, const void *mapped,
     UINT row_pitch, UINT &different, UINT &compared)
 {
@@ -136,8 +142,9 @@ static void compare_rows(const Case &c, const Data &d, UINT sub, const void *map
     for (UINT y = 0; y < e.rows; ++y) {
         const unsigned char *row = static_cast<const unsigned char *>(mapped) +
             size_t(y) * row_pitch;
+        const size_t given = size_t(y) * d.initial[sub].SysMemPitch;
         for (UINT i = 0; i < e.row_bytes; ++i, ++compared)
-            different += row[i] != d.bytes[sub][size_t(y) * e.row_bytes + i];
+            different += row[i] != d.bytes[sub][given + i];
     }
 }
 
@@ -148,8 +155,6 @@ static bool report(const Case &c, Variant variant, HRESULT hr, HRESULT copy_hr, 
         "%u of %u bytes differ, device 0x%08lx%s\n", c.name, variant_names[variant],
         (unsigned long)hr, (unsigned long)copy_hr, (unsigned long)read, different, compared,
         (unsigned long)removed, !c.height && FAILED(copy_hr) ? ", not read back" : "");
-    // A short pitch must be refused.
-    if (variant == V_SHORT) return FAILED(hr) && removed == S_OK;
     if (!c.height && FAILED(copy_hr)) return SUCCEEDED(hr) && removed == S_OK;
     return SUCCEEDED(hr) && SUCCEEDED(read) && compared && !different && removed == S_OK;
 }

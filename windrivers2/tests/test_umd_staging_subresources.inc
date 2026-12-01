@@ -1102,8 +1102,8 @@ static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
         args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
         assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
         args.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
-        initial[COPY_UPDATED_SUBRESOURCE].SysMemPitch = 1;
-        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+        initial[COPY_UPDATED_SUBRESOURCE].SysMemPitch = 1; /* any pitch (card #249) */
+        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(osvgpu_umd_resource));
         initial[COPY_UPDATED_SUBRESOURCE].SysMemPitch = sizeof(stale[0]);
         initial[COPY_UPDATED_SUBRESOURCE].pSysMem = stale;
     }
@@ -1237,10 +1237,10 @@ static void test_staging_arrays(D3D10DDI_HDEVICE device,
         osvgpu_umd_resource private_resources[3] = {0};
         const D3D10DDI_HRESOURCE src = {&private_resources[0]}, dst = {&private_resources[1]},
             different = {&private_resources[2]};
-        /* Subresource 4 is slice 1's 64x2 level: two rows, so a pitch below
-         * a row is refused (the one-row level after it takes any, card #173). */
+        /* Subresource 4 is slice 1's 64x2 level: two rows, and a pitch below
+         * a row is taken there too (card #249). */
         initial[4].SysMemPitch = 64 * 4 - 1;
-        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(private_resources[0]));
         initial[4].SysMemPitch = sizeof(pixels[4][0]);
         assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(private_resources[0]));
         funcs->pfnCreateResource(device, &args, src, (D3D10DDI_HRTRESOURCE){(HANDLE)40});
@@ -1571,13 +1571,13 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     args.pMipInfoList = wide_mips;
     args.pInitialDataUP = initial;
     args.MapFlags |= D3D10_DDI_CPU_ACCESS_WRITE;
-    /* The 32x1 level has one row, so its pitch does not matter (card #173); a
-     * level with two rows still needs a pitch that holds one. */
+    /* Neither the 32x1 level's pitch (card #173) nor a short one on a level
+     * with two rows (card #249) is refused. */
     --initial[2].SysMemPitch;
     assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_destination));
     ++initial[2].SysMemPitch;
     initial[1].SysMemPitch = 64 * 4 - 1;
-    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_destination));
     initial[1].SysMemPitch = sizeof(initial1[0]);
     assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_destination));
     funcs->pfnCreateResource(device, &args, staging, (D3D10DDI_HRTRESOURCE){(HANDLE)13});

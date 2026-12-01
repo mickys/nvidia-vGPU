@@ -1351,7 +1351,7 @@ static void test_present_resource(void)
         for(unsigned x=128;x<resource.desc.pitch;x++)assert(!((BYTE *)resource.pixels)[y*resource.desc.pitch+x]);
     }
     assert(VirtualFree(resource.pixels,0,MEM_RELEASE));
-    initial.SysMemPitch=127;assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    initial.SysMemPitch=127;assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(osvgpu_umd_resource)); /* card #249 */
     initial.SysMemPitch=144;args.MapFlags=D3D10_DDI_CPU_ACCESS_WRITE;
     assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
     args.MapFlags=0;args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;

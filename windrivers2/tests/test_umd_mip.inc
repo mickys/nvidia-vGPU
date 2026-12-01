@@ -109,8 +109,8 @@ static void test_mip_resource_creation(void)
     mip_test_read_write = FALSE;
     VirtualFree(resource.pixels,0,MEM_RELEASE);
     mip[1].TexelWidth=3;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);mip[1].TexelWidth=2;
-    /* Level 0 has two rows, so its pitch must hold one (card #173). */
-    initial[0].SysMemPitch=15;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);initial[0].SysMemPitch=32;
+    /* Level 0 has two rows; a pitch shorter than a row is taken (card #249). */
+    initial[0].SysMemPitch=15;assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));initial[0].SysMemPitch=32;
     args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
 }
 
@@ -158,7 +158,7 @@ static void test_one_row_mip_updates(void)
 }
 /* Creation data with one row (card #173): the runtime hands a 1D texture's
  * SysMemPitch of 0 to the driver, and the pitch of a single row is never used.
- * With two rows it is used, and a pitch below a row is still refused. */
+ * With two rows it is used, whatever it is (card #249). */
 static void test_one_row_creation_data(void)
 {
     osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
@@ -183,17 +183,19 @@ static void test_one_row_creation_data(void)
     assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
     initial.pSysMem=texels;
     mip.TexelHeight=2;
-    initial.SysMemPitch=0;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
-    initial.SysMemPitch=255;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
-    initial.SysMemPitch=256;
-    assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
-    puts("one-row creation data: the pitch is ignored, two rows still need it PASS");
+    const UINT two_rows[]={0,255,256};
+    for(unsigned c=0;c<ARRAYSIZE(two_rows);++c){
+        initial.SysMemPitch=two_rows[c];
+        assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+    }
+    puts("one-row creation data: the pitch is ignored; two rows take any pitch PASS");
 }
 
-/* Every creation route that takes initial data (card #173): a subresource with
- * one row, or one row of blocks, is created whatever its pitch says and gets its
- * bytes; one with more rows still needs a pitch that holds a row; missing data
- * is still refused. */
+/* Every creation route that takes initial data (cards #173, #249): any pitch is
+ * taken, and row y, or row of blocks y, gets the bytes that start y times the
+ * pitch after the first. Each route is created three times: with the one-row
+ * subresources at pitch 0 and the others at a pitch wider than the row, one byte
+ * shorter than it, and 0. Missing data is still refused. */
 static const void *one_row_uploaded;
 static HRESULT APIENTRY one_row_allocate(HANDLE h, D3DDDICB_ALLOCATE *a)
 {
@@ -224,7 +226,7 @@ static void test_one_row_creation_routes(void)
         {"RGBA8 64x1", DXGI_FORMAT_R8G8B8A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
         {"RGBA8 64x1 immutable", DXGI_FORMAT_R8G8B8A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_IMMUTABLE, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
         {"RGBA8 64x1 staging", DXGI_FORMAT_R8G8B8A8_UNORM, 64,1,1,1, D3D10_DDI_USAGE_STAGING, 0, ONE_ROW_SINGLE, 0},
-        /* Two rows on the single-level route: its pitch is still checked and used. */
+        /* Two rows on the single-level route: its pitch is used. */
         {"A8 8x2", DXGI_FORMAT_A8_UNORM, 8,2,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
         {"RGBA8 8x2 staging", DXGI_FORMAT_R8G8B8A8_UNORM, 8,2,1,1, D3D10_DDI_USAGE_STAGING, 0, ONE_ROW_SINGLE, 0},
         {"RGBA8 8x4, 4 mips", DXGI_FORMAT_R8G8B8A8_UNORM, 8,4,4,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_TILED, D3D10_DDI_BIND_SHADER_RESOURCE},
@@ -244,6 +246,8 @@ static void test_one_row_creation_routes(void)
     };
     static BYTE source[16][2048];
     unsigned checked=0;
+    enum { WIDER_PITCH, SHORT_PITCH, ZERO_PITCH, PITCH_FORMS };
+    for(unsigned form=0;form<PITCH_FORMS;++form)
     for(unsigned c=0;c<ARRAYSIZE(cases);++c){
         osvgpu_umd_adapter adapter={0};
         adapter.adapter_info.features=cases[c].features;
@@ -268,8 +272,9 @@ static void test_one_row_creation_routes(void)
             const D3D10DDI_MIPINFO *m=&mips[sub%cases[c].mips];
             row_bytes[sub]=(bc?(m->TexelWidth+3u)/4u:m->TexelWidth)*unit;
             rows[sub]=bc?(m->TexelHeight+3u)/4u:m->TexelHeight;
-            /* One row: pitch 0. More rows: a pitch wider than the row. */
-            pitch[sub]=rows[sub]==1?0:row_bytes[sub]+16u;
+            /* One row: pitch 0. More rows: as the form says. */
+            pitch[sub]=rows[sub]==1||form==ZERO_PITCH?0:
+                form==SHORT_PITCH?row_bytes[sub]-1u:row_bytes[sub]+16u;
             assert((rows[sub]-1u)*pitch[sub]+row_bytes[sub]<=sizeof(source[0]));
             for(UINT i=0;i<sizeof(source[0]);++i)source[sub][i]=(BYTE)(1u+c*17u+sub*43u+i*7u+i/251u);
             initial[sub].pSysMem=source[sub];initial[sub].SysMemPitch=pitch[sub];
@@ -290,10 +295,9 @@ static void test_one_row_creation_routes(void)
             const UINT short_pitches[]={0,row_bytes[sub]-1u};
             for(unsigned k=0;k<2;++k){
                 initial[sub].SysMemPitch=short_pitches[k];
-                const SIZE_T size=osvgpu_calc_private_resource_size(dh,&args);
-                if(size!=(rows[sub]==1?sizeof(osvgpu_umd_resource):(SIZE_T)-1)){
-                    fprintf(stderr,"one-row creation: %s, subresource %u (%u rows), pitch %u: %s\n",
-                        cases[c].name,sub,rows[sub],short_pitches[k],rows[sub]==1?"refused":"accepted");
+                if(osvgpu_calc_private_resource_size(dh,&args)!=sizeof(osvgpu_umd_resource)){
+                    fprintf(stderr,"one-row creation: %s, subresource %u (%u rows), pitch %u: refused\n",
+                        cases[c].name,sub,rows[sub],short_pitches[k]);
                     assert(0);
                 }
                 ++checked;
@@ -366,8 +370,8 @@ static void test_one_row_creation_routes(void)
         }
         VirtualFree(r.pixels,0,MEM_RELEASE);
     }
-    printf("one-row creation routes: %u cases, %u short-pitch answers, uploaded bytes equal PASS\n",
-        (unsigned)ARRAYSIZE(cases),checked);
+    printf("one-row creation routes: %u cases in %u pitch forms, %u short-pitch answers, uploaded bytes equal PASS\n",
+        (unsigned)ARRAYSIZE(cases),(unsigned)PITCH_FORMS,checked);
 }
 
 /* A 1D staging texture (card #218): created with or without creation data,
@@ -1127,8 +1131,8 @@ static void test_rg32_cascade_storage(void)
         }
     }
     args.pInitialDataUP = initial;
-    initial[2].SysMemPitch = 4096;
-    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    initial[2].SysMemPitch = 4096; /* half a row, taken (card #249) */
+    assert(osvgpu_calc_private_resource_size(h, &args) == sizeof(osvgpu_umd_resource));
     initial[2].SysMemPitch = upload_pitch;
     osvgpu_umd_resource resource = {0}, staging = {0};
     const D3D10DDI_HRESOURCE rh = {&resource}, sh = {&staging};

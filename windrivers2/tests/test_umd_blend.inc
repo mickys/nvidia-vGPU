@@ -17,8 +17,8 @@ static void test_umd_one_byte(DXGI_FORMAT format)
     D3D10_DDIARG_SUBRESOURCE_UP initial={.pSysMem=texels,.SysMemPitch=16};
     desc.pInitialDataUP=&initial;
     assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
-    initial.SysMemPitch=15;
-    assert(osvgpu_calc_private_resource_size(dh,&desc)==(SIZE_T)-1);
+    initial.SysMemPitch=15; /* shorter than a row, taken (card #249) */
+    assert(osvgpu_calc_private_resource_size(dh,&desc)==admitted);
     desc.pInitialDataUP=NULL;
     /* A render target, with or without sampling (card #170): one level of one
      * 2D texture in default usage, not shared and not mapped. */

@@ -292,3 +292,56 @@ or TDR event in the searches made. A live `journalctl -k -f` watch on the host, 
 ran whenever the guest did; `journalctl -k` over the whole window (174 kernel lines) has no `NVRM: Xid`, and the same
 search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the
 base and shut off.
+
+## Creation data whose pitch is shorter than a row (card #249, 2026-12-01)
+
+**The documented rule: it is not an error.** The Direct3D 11.3 functional specification, section 5.5 "Resource
+Dimensions" (<https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm>; the copy read on
+2026-12-01 has SHA-256 `b3eeee598d3d0737f6aaff7121cd0fff9a2265e35b682ab7f6e62b4b45f476f9`):
+
+> Resource pitches are always expressed in bytes, and indicate the memory delta between the start of pixel rows or
+> array slices, with the only exception being block compressed formats, where the pitch is defined as between between
+> 'block' rows instead of pixel rows. Pitch values are restricted only to non-negative integers, intentionally
+> including zero for which the first row will be replicated to all rows.
+
+So with a short pitch, row y (of blocks, for a block format) still starts y times the pitch after the first, and the
+rows overlap in the data given. The Microsoft Learn pages for `D3D11_SUBRESOURCE_DATA`, `D3D10_SUBRESOURCE_DATA`,
+`D3D10_DDIARG_SUBRESOURCE_UP` and `CreateTexture2D`, read the same day, call the pitch the distance from one row to
+the next and state no minimum. The runtime is stricter than the quoted text in one case seen: 2D creation data with
+pitch 0 on a one-row subresource is `E_INVALIDARG` on WARP too (#173, #224, and this run).
+
+**The driver now follows the rule** (default builds). The five creation checks that wanted a pitch of at least a row
+for two rows or more (BC, `R32G32B32A32_FLOAT`, arrays, mip chains, single level) are one helper,
+`osvgpu_creation_pitch_valid`: any pitch, as long as the data's extent fits the address space. This replaces what the
+#173 section above says about short pitches with more rows. The creation uploads already read each row at y times the
+pitch, so they are unchanged; they read less of the caller's memory with a short pitch than with a full one.
+**`UpdateSubresource` is unchanged:** with more than one row it still refuses a source pitch shorter than a row
+(#276).
+
+**Guest run.** `test_d3d11_one_row_pitch` now compares every byte read back with the byte given at y times the pitch,
+for every variant, and expects a short-pitch create to work. c02, base b0004, release driver, then signed trial
+2026.11.30.6237 (default switches; the package log records `c0784713` plus the six staged files before `make`;
+archived tree `9f00d7ee`, whose driver source is this change's), installed and cold booted once. D3D11 and D3D10,
+each on the vGPU and on WARP, as the signed-in user.
+
+| The six short-pitch cases (one byte less than a row) | WARP, D3D11 and D3D10 | vGPU 6237, D3D11 and D3D10 |
+| --- | --- | --- |
+| 8x4 RGBA8 4 mips, default and staging; 8x4 RGBA8 4 mips 2 layers; 32x8 BC3 4 mips, no bind flags | created, 0 bytes differ | created, 0 bytes differ |
+| 8x4 A8 and R8, 4 mips | created, 0 bytes differ | `0x8007000e`, as their ordinary-pitch control is (#248): **not shown on the vGPU** |
+
+Apart from the A8 and R8 mip chain lines, every result line of the vGPU is the same as WARP's under both runtimes.
+All four runs end `FAIL`: the 2D pitch 0 variants expect a create that the runtime refuses, and the Direct3D 10
+runtime refuses the 64x1 BGRA8 control on both adapters. The vGPU's extra failures are the A8 and R8 mip chains. #224's counts of bytes that differed on WARP (96 of 172 and so on) were against the data taken a full row
+apart; by this rule WARP's contents are exactly right.
+
+Offline (`test_umd_draw` in the UMD sweep): the one-row creation route test now makes each of its 16 routes three
+times, with two-or-more-row subresources at a wider pitch, one byte short and 0, and compares every uploaded row with
+the bytes at y times the pitch. Ten changes each make `test_umd_draw` fail, several at an older test that runs
+before the route test: each of the five old refusals put back, and each of five uploads made to take the row's own
+size for the pitch (the upload through a lock, for shared surfaces, was not changed this way). Older tests that
+expected the refusal now expect the create. Pitch 0 with two or more rows is shown offline only; no guest run reached it.
+
+After the run: Code 0, no minidump, `MEMORY.DMP`, bugcheck, application error or display/TDR event in the searches;
+clean shutdown, and the child was reset to the base. `journalctl -k` on the host from 14:30:48 to 14:34:10 (40 kernel
+lines, watched during the scripts) had no `NVRM: Xid`; the search over 2026-11-30 16:25 to 16:26 finds that day's
+Xid 31. No memory pressure.
