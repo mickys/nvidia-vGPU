@@ -22,8 +22,19 @@
 // says how many of its texel-centre samples (k=0 and k=16) differ from the
 // linear ones.
 //
-// Usage: test_d3d11_srgb_precision
+// Card #252: with --roundtrip only the round trip runs (the specification's
+// 19.1.2, Data Invertability). A 256x1 R8G8B8A8_UNORM_SRGB texture holds every
+// code once in each channel. It is read at exact texel centres, with a point
+// and with a linear sampler, and the sample is written unchanged, blending off,
+// into a 256x1 target. Into an sRGB target the bytes must come back as they
+// went in. The control writes the same samples into a UNORM target, where R, G
+// and B must come back converted to linear, so a draw that only copied bytes
+// would show. "rt" lines give every texel's bytes as RRGGBBAA.
+//
+// Usage: test_d3d11_srgb_precision [--roundtrip]
 // Records only. Exit 0: every picture was made. 2: setup failure.
+// This holds for --roundtrip too: it exits 0 whether or not the bytes come back
+// unchanged, so it cannot catch a regression. Its lines have to be read.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -129,6 +140,127 @@ static gpu open_gpu(IDXGIAdapter *adapter, bool warp)
     return g;
 }
 
+static const char roundtrip_shader[] = R"(
+Texture2D image : register(t0);
+SamplerState state : register(s0);
+float4 ps(float4 p : SV_Position) : SV_Target
+{
+    // Pixel x has its centre at x + 0.5, which is texel x's centre.
+    return image.Sample(state, float2(p.x / 256.0, 0.5));
+}
+)";
+
+// Draws the 256 texels into a 256x1 target of `format` and returns its bytes.
+static std::vector<BYTE> through(gpu &g, const std::vector<BYTE> &texels,
+    D3D11_FILTER filter, DXGI_FORMAT format)
+{
+    ID3DBlob *code = nullptr;
+    check(D3DCompile(roundtrip_shader, sizeof(roundtrip_shader) - 1, nullptr, nullptr,
+        nullptr, "ps", "ps_4_0", 0, 0, &code, nullptr), "D3DCompile roundtrip");
+    ID3D11PixelShader *pixel = nullptr;
+    check(g.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
+        nullptr, &pixel), "CreatePixelShader roundtrip");
+    D3D11_TEXTURE2D_DESC desc = {256, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data = {texels.data(), 256 * 4, 0};
+    ID3D11Texture2D *texture = nullptr, *target = nullptr, *staging = nullptr;
+    ID3D11ShaderResourceView *source = nullptr;
+    ID3D11RenderTargetView *view = nullptr;
+    check(g.device->CreateTexture2D(&desc, &data, &texture), "CreateTexture roundtrip");
+    check(g.device->CreateShaderResourceView(texture, nullptr, &source), "CreateSRV roundtrip");
+    desc.Format = format;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    check(g.device->CreateTexture2D(&desc, nullptr, &target), "CreateTarget roundtrip");
+    check(g.device->CreateRenderTargetView(target, nullptr, &view), "CreateRTV roundtrip");
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(g.device->CreateTexture2D(&desc, nullptr, &staging), "CreateStaging roundtrip");
+    const D3D11_SAMPLER_DESC sampling = {filter,
+        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
+        D3D11_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D11_COMPARISON_NEVER, {0, 0, 0, 0},
+        0, D3D11_FLOAT32_MAX};
+    ID3D11SamplerState *sampler = nullptr;
+    check(g.device->CreateSamplerState(&sampling, &sampler), "CreateSampler roundtrip");
+    // A marker no case writes everywhere, so an untouched target shows.
+    const float marker[4] = {1, 0, 1, 0};
+    g.context->ClearRenderTargetView(view, marker);
+    const D3D11_VIEWPORT viewport = {0, 0, 256, 1, 0, 1};
+    g.context->OMSetRenderTargets(1, &view, nullptr);
+    g.context->RSSetViewports(1, &viewport);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(g.vertex, nullptr, 0);
+    g.context->PSSetShader(pixel, nullptr, 0);
+    g.context->PSSetSamplers(0, 1, &sampler);
+    g.context->PSSetShaderResources(0, 1, &source);
+    g.context->Draw(3, 0);
+    ID3D11ShaderResourceView *none = nullptr;
+    g.context->PSSetShaderResources(0, 1, &none);
+    g.context->OMSetRenderTargets(0, nullptr, nullptr);
+    g.context->CopyResource(staging, target);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    check(g.context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped), "Map roundtrip");
+    std::vector<BYTE> out(256 * 4);
+    memcpy(out.data(), mapped.pData, out.size());
+    g.context->Unmap(staging, 0);
+    check(g.device->GetDeviceRemovedReason(), "DeviceRemovedReason roundtrip");
+    sampler->Release();
+    view->Release();
+    source->Release();
+    staging->Release();
+    target->Release();
+    texture->Release();
+    pixel->Release();
+    code->Release();
+    return out;
+}
+
+static void roundtrip(gpu &ours, gpu &warp)
+{
+    // R runs up, G down and B starts half way, so each holds every code once;
+    // alpha, which is not converted, runs up too.
+    std::vector<BYTE> texels(256 * 4);
+    for (UINT i = 0; i < 256; ++i) {
+        texels[i * 4 + 0] = static_cast<BYTE>(i);
+        texels[i * 4 + 1] = static_cast<BYTE>(255 - i);
+        texels[i * 4 + 2] = static_cast<BYTE>(i + 128);
+        texels[i * 4 + 3] = static_cast<BYTE>(i);
+    }
+    const D3D11_FILTER filters[] = {D3D11_FILTER_MIN_MAG_MIP_POINT,
+        D3D11_FILTER_MIN_MAG_MIP_LINEAR};
+    const char *const filter_names[] = {"point", "linear"};
+    const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UNORM};
+    const char *const format_names[] = {"srgb-target", "unorm-target"};
+    for (UINT f = 0; f < 2; ++f) {
+        for (UINT t = 0; t < 2; ++t) {
+            const std::vector<BYTE> our = through(ours, texels, filters[f], formats[t]);
+            const std::vector<BYTE> other = through(warp, texels, filters[f], formats[t]);
+            UINT unlike_input[2] = {0, 0}, most[2] = {0, 0}, unlike_warp = 0;
+            for (UINT i = 0; i < 256 * 4; ++i) {
+                const BYTE got[2] = {our[i], other[i]};
+                for (UINT d = 0; d < 2; ++d) {
+                    const UINT off = static_cast<UINT>(std::abs(int(got[d]) - int(texels[i])));
+                    unlike_input[d] += off != 0;
+                    most[d] = std::max(most[d], off);
+                }
+                unlike_warp += our[i] != other[i];
+            }
+            for (UINT i = 0; i < 256; ++i) {
+                const BYTE *in = &texels[i * 4], *a = &our[i * 4], *b = &other[i * 4];
+                printf("rt %s %s texel=%u in=%02x%02x%02x%02x vgpu=%02x%02x%02x%02x "
+                    "warp=%02x%02x%02x%02x\n", filter_names[f], format_names[t], i,
+                    in[0], in[1], in[2], in[3], a[0], a[1], a[2], a[3],
+                    b[0], b[1], b[2], b[3]);
+            }
+            printf("roundtrip %s %s: bytes unlike the input, of 1024: vgpu %u (largest "
+                "difference %u), warp %u (largest difference %u); vgpu unlike warp %u\n",
+                filter_names[f], format_names[t], unlike_input[0], most[0],
+                unlike_input[1], most[1], unlike_warp);
+        }
+    }
+}
+
 static float from_half(unsigned short h)
 {
     const int exponent = (h >> 10) & 31, mantissa = h & 1023;
@@ -201,8 +333,10 @@ static picture readback(gpu &g)
     return out;
 }
 
-int main()
+int main(int argc, char **argv)
 {
+    const bool only_roundtrip = argc == 2 && !strcmp(argv[1], "--roundtrip");
+    if (argc != 1 && !only_roundtrip) { puts("usage: [--roundtrip]"); return 2; }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     IDXGIFactory *factory = nullptr;
     check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
@@ -218,6 +352,11 @@ int main()
     if (!adapter) { puts("Open Source vGPU adapter not found"); return 2; }
     gpu ours = open_gpu(adapter, false);
     gpu warp = open_gpu(nullptr, true);
+    if (only_roundtrip) {
+        roundtrip(ours, warp);
+        puts("DONE");
+        return 0;
+    }
     printf("target format %u\n", static_cast<unsigned>(target_format));
 
     const UINT anchors[CASES] = {255, 128, 255, 128};

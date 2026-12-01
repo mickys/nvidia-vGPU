@@ -106,6 +106,8 @@ Nothing here is evidence about the vendor driver's results; see #225.
 
 ## Direct3D
 
+(#191's text. Card #252 has since read more of the specification: see "Reading the specification" at the end.)
+
 Only #154's quotes were read; **19.1 and the other parts question 4 of the
 card names are still unread** (filed under #225). From the quoted parts of the
 Direct3D 11.3 functional specification:
@@ -166,4 +168,88 @@ Xid 31). c02 was shut down cleanly. A first attempt to start the test in the sam
 quoting broke the PowerShell command, so no output file and no test process existed.
 
 This does not show that the decode is within or outside Direct3D's allowance, what NVIDIA's own driver returns, or
-whether any header or sampler field changes the table; those stay open.
+whether any header or sampler field changes the table; those stay open. (The first has since been taken up: see the next
+section.)
+
+## Reading the specification (card #252, item 2, 2026-12-01)
+
+The rules found are first applied to the saved raw readings of #225's run (trial 6233; its 34,816 lines include the
+linear rows that repeat #191's); one short guest run then checks the one rule those readings cannot. Source: Microsoft's
+[Direct3D 11.3 functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm),
+fetched 2026-12-01 (2,208,643 bytes, SHA-256 `b3eeee59…76f9`).
+
+**Read:** 3.1.2, 3.2.2, 3.2.3.5 to 3.2.3.8, 7.18.7, 7.18.8, 7.18.9.1, 7.18.14, 7.18.16, 17.4, 19.1.1 to 19.1.3.4, the
+BC1 to BC3 decoding text in 19.5, and the lines mentioning sRGB found elsewhere outside 25.1.1 (legacy format mapping)
+and 26 (constants). **Not read:** the rest of the specification, the format spreadsheets that 19.1.4 links to, and the
+reference rasterizer, which 19.1.1 names as where ambiguity about filtering "will likely be clarified in this spec, and
+certainly in the D3D11.3 reference rasterizer".
+
+**Order.** 19.1.3.2 says of `_SRGB` formats that conversion "is required (pre-filtering)" (5.6.6 and 22.4.15 say the
+same order). So each texel is converted, then filtered.
+
+**How to read the fp16 readings.** The sweep's target is fp16, and 3.2.2 requires of a conversion to a lower range
+format: "Round-to-zero must be used during conversion to another float format." So each sample lies from its reading up
+to the next fp16 value. The readings agree: for the single texels of the UNORM anchor-255 case, where the exact value
+is known to be code/255, 254 readings are below it, none above and 2 equal; all 256 equal it rounded to zero and only
+133 equal it rounded to nearest. That holds on the vGPU and on WARP, with both samplers. WARP's single texels of the
+sRGB anchor-255 case (linear sampler) split the same way against 3.2.3.7's ideal value. The figures below use this
+range. Passages of the sections above that speak of values rounded to fp16 were not recomputed.
+
+**One texel's conversion: within 3.2.3.7.** It allows "a tolerance of 0.5f ULP (on the SRGB side)", measured by
+converting the result back with 3.2.3.8's ideal conversion without its rounding and subtracting the stored code; 0.0
+and 1.0 "must be exactly achievable". Measured that way on a read of one texel (point sample, or the linear sampler at
+its centre; the two are bit-identical), the vGPU is off by at most **0.4296** codes (code 251) and no code of the 256
+is over 0.5. Over the whole range from each reading to the next fp16 value, codes 1 to 254 stay within the same 0.4296.
+Code 0 reads 0 and code 255 reads 1. WARP's worst is 0.0800. So the **single-texel decode is allowed by this clause**,
+as seen through an fp16 target; #191 and #225 had left that open.
+
+**Two rules for filtered results: met in these readings.** 7.18.16.3: a filtered output "must fall between the min and
+the max values of the texels accessed", and in bilinear filtering "colors must increase or decrease monotonically as a
+function of the U or V filter weights". In the four linear cases (two sRGB, two UNORM; 256 pairs each, 17 weights) no
+vGPU or WARP reading is outside the two texels' readings and no step goes against the pair's direction. This covers one
+axis, these two anchors and what fp16 resolves. Its third statement used here, "Point sampling always yields a single
+texel", agrees with point = texel centre.
+
+**Blends are outside what allowed texel values give.** For each sRGB reading at k=1 to 15 I took every pair of texel
+values 3.2.3.7 allows and filtered them exactly. Next to white, **1,693 of 3,840** vGPU readings (148 of the 256 codes)
+cannot be reached that way, even with the whole fp16 range, by up to **1.72 levels** (code 21, k=15); next to code 128,
+121 readings (37 codes), by up to 0.68 levels. **No WARP reading is outside**, in either case. (Allowing a full fp16 step
+on both sides gives the same four counts.) So the single-texel result above does not carry over to the vGPU's blends.
+Readings cannot tell whether the coarse step belongs to the conversion on its way into the filter or to the filtering
+arithmetic. As conversion, it would be outside 3.2.3.7 (next to white, code 21 would reach the filter as 0). As
+arithmetic, the rule found for it is 7.18.16.2.
+
+**7.18.16.2, if the step is filtering arithmetic: not decided by what was read.** For fixed point formats it says only
+that filtering "must be done with at least as much precision as the format". In what I read it gives no error bound for
+sRGB, and does not say whether an sRGB format counts as fixed point here or how its precision is measured. (7.18.9.1
+speaks of "the precision the hardware performs filtering at for the format" without a number. The numeric bound seen,
+"at least UNORM8 precision" with an `absolute_error` of 1/255, is in the block-compression text.) What is measured:
+next to white, codes 0 to 21 give **one and the same** vGPU result at every weight k=1 to 15, though they are 22 stored
+values that a single-texel read tells apart. At k=1, 8 and 15, WARP returns 1, 8 and 22 different values for them, the
+same counts as exact arithmetic rounded to zero in fp16. The position for blended results stays **not shown to be
+within tolerance**; this reading does not show a violation either.
+
+**Data Invertability (19.1.2): met in one run.** The rule: data read by a point sample, or by a filtered read exactly
+on a texel, and written unchanged to the same format "must be identical in memory". The saved readings cannot show it,
+because the GPU's own conversion on writing is part of it. `test_d3d11_srgb_precision --roundtrip` holds every code
+once in each channel of a 256x1 `R8G8B8A8_UNORM_SRGB` texture, reads it at exact texel centres with a point and with a
+linear sampler, and writes each sample, blending off, into a 256x1 `R8G8B8A8_UNORM_SRGB` target: **0 of 1,024 bytes
+differ from the input**, with both samplers, on the vGPU and on WARP. Control, the same samples into a UNORM target: 762
+of the 1,024 bytes differ from the input on both (no alpha byte does), so the draw converts the texels and does not just
+copy them. There the vGPU's R, G and B bytes are up to 0.995 of 255 from the exact linear value, 54 of 768 more than
+3.2.3.6's 0.6 (WARP at most 0.499), and each of the 768 is within 0.6 of some value 3.2.3.7 allows for its input code.
+In the control the vGPU and WARP differ on 87 bytes.
+`--roundtrip` only records: it exits 0 whether or not the bytes come back unchanged, so it cannot catch a regression;
+its lines have to be read.
+
+**Run.** Slot c04, round r0009, base b0004, signed trial 2026.11.30.6411 from `0c14ca51` (default switches; the package
+log records the commit, the staged tree and the status before `make`; the staged changes were this note's draft and the
+test). One cold boot after installing, the test run once with `--roundtrip` as the signed-in user; the guest's copy of
+the `.exe` was hashed before it ran. The first start after the child reset ended by itself after about three seconds
+(libvirt: `shutting down, reason=shutdown`) and was started again. Health: Code 0 and driver 6411 at the three checks, 0
+minidumps, no memory dump, no bugcheck, unexpected shutdown, display 4101 or application error. Host `journalctl -k`
+over the slot (14:40:20 to 14:44:51): 27 kernel lines, no `NVRM: Xid` (the 16:25 control search finds that day's
+Xid 31). c04 was shut down cleanly and its child reset to b0004.
+
+Still open from #225: the vendor driver or a coordinator decision on it (item 1), the sampler and header field test
+(item 3), and, of item 2, whether blended results are within what Direct3D allows.
