@@ -39,9 +39,10 @@ its own query function returns in `test-wddm-c6-callbacks` (the `C6_ADAPTER_INFO
 and those switches are on by default: `OSVGPU_INTERNAL_VULKAN_BUFFER_COPY` (one bit of `features` and the one in
 `reserved`), `OSVGPU_INTERNAL_BC3_SAMPLE` and `OSVGPU_INTERNAL_BC1_SRGB_SAMPLE` (one bit of `features` each). The query
 function sets the other 14 with no condition; switches that are off by default can add bits
-(`OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1` adds `0x4000` to `features`). **Which switches a release or trial package was
-built with was not checked** (card #320 later checked one release for cube maps only: last section). "Default miniport" below is the driver given that record; "every bit" sets all bits of
-the three words and is an upper bound, not a build. "4x opt-in" is a user-mode driver built with
+(`OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1` adds `0x4000` to `features`). Which switches release and trial packages use
+is in the last section (card #321); card #320 checked release 6000 for cube maps, in the section before it. "Default
+miniport" below is the driver given that record; "every bit" sets all bits of the three words and is an upper bound,
+not a build. "4x opt-in" is a user-mode driver built with
 `OSVGPU_INTERNAL_RGBA8_4X=1` with its per-process qualification on. (#281's first table had instead only the one bit
 the adapter needs to open, which is well below the default: five formats' answers differ.)
 
@@ -127,8 +128,8 @@ and 10_1 today.
 ## Not in these pieces
 
 The `ps_5_0` `Texture2DMS` load and size evidence the card names: those cases need an 11_0 device, and none can be
-created (#282). The format columns not measured, the "not checked" rows, the switches of release and trial packages and
-the rest of Microsoft's documentation. All of it is card #321.
+created (#282). The format columns not measured, the "not checked" rows and the rest of Microsoft's documentation.
+The rest is card #336. (The switches of release and trial packages: the last section.)
 
 ## The release 2026.11.30.6000 and cube maps (card #320, first piece, 2026-12-01)
 
@@ -179,3 +180,75 @@ base, `fbcfa67d`):
 3. A guest run of `R16G16B16A16_FLOAT` cubes against WARP before the storage switch is turned on by default.
 4. Other formats: the size query refuses any other cube outright (`osvgpu_umd_stub.c`), so their uploads, views and
    draws have not been tried through it. Which formats feature level 10 requires of cubes was not listed here.
+
+## Which switches release and trial packages use (card #321, one piece, 2026-12-01)
+
+**Neither packaging rule sets a feature switch.** `wddm-trial-package` builds with `wddm-package`, and `wddm-release`
+(`tools/package_wddm_release.py`) runs `release-build-flags` and then `wddm-package` from a clean export of the
+checked-out revision. `wddm-package` builds the miniport, the user-mode driver **and the Vulkan driver**
+(`osvgpu-vulkan-icd.dll`, signed into every package). Each switch is the Makefile's default of the source built,
+unless the caller's command line or environment sets it.
+
+**Run:** `make wddm-release` three times from a clean checkout of `57e9278e` with the sprint's dependency paths and the
+repository's test keys (the script is in the card's evidence). All three completed.
+
+- **Nothing set.** `BUILD-FLAGS` has two lists. `[SYS]` (miniport), 71 lines: `OSVGPU_INTERNAL_VULKAN_BUFFER_COPY`,
+  `OSVGPU_INTERNAL_BC3_SAMPLE` and `OSVGPU_INTERNAL_BC1_SRGB_SAMPLE` at 1, the other 68 at 0. `[UMD]` (user-mode
+  driver), 23 lines: the two BC switches, `OSVGPU_ENABLE_D3D10_CLEAR` and `OSVGPU_EXPERIMENTAL_D3D10_1` at 1, 18 at 0,
+  and the interface version, `OSVGPU_D3D_UMD_INTERFACE_VERSION=0xB003`. The three miniport switches at 1 are the ones
+  the table above names as setting feature bits.
+- **`OSVGPU_INTERNAL_D3D9_HAL=1` on the command line and `OSVGPU_INTERNAL_BC3_MIP_SAMPLE=1` only in the
+  environment:** both reached the build, and `BUILD-FLAGS` differs from the first run in exactly those two names, in
+  both lists.
+- **`OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE=1` and `OSVGPU_INTERNAL_VULKAN_GDI_PRESENT=1` only in the
+  environment:** `BUILD-FLAGS` is **byte-identical** to the first run's, and no file in the archive holds either name.
+  The Vulkan driver did change: its compile line has `OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE=1`,
+  `-DOSVGPU_INTERNAL_VULKAN_GDI_PRESENT` and `-ldwmapi`, it imports `dwmapi.dll` (the first run's does not), and its
+  `.text` section is `0x87410` bytes instead of `0x825c0`.
+
+**So a switch left in the builder's environment changes a release, and `BUILD-FLAGS` does not show every such change.**
+It records the miniport's and the user-mode driver's switch lists, not the Vulkan driver's own switches. Of the other
+switches in the Vulkan driver's recipe, `OSVGPU_VULKAN_TEST_COMPUTE` (set from `OSVGPU_INTERNAL_SPIRV_COMPUTE`),
+`OSVGPU_INTERNAL_SUBGROUP_BASIC` and `OSVGPU_INTERNAL_POINT_LIST` follow switches that `[SYS]` records, and
+`OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY` is always defined; the trial-only fault switch (below) is not recorded. A
+raw flag variable of that recipe is open too (one tried): with `VULKAN_ICD_PRESENT_FLAGS=-DOSVGPU_REVIEW_PROBE` in the
+environment, a dry run shows that define on the Vulkan driver's compile line.
+
+**What the rules do refuse** (each tried with `make wddm-release` on `57e9278e`; none made an archive):
+
+- a recorded switch with a value other than 0 or 1 (`OSVGPU_INTERNAL_D3D9_HAL=2`: "must be 0 or 1 for release
+  provenance");
+- `WDDM_CFLAGS` or `WDDM_DEBUG_CFLAGS` given on the command line ("Release provenance requires the named SYS feature
+  switches"; the same rule names `WDDM_DEBUG_LINK`, not tried);
+- the trial-only fault switch `OSVGPU_TRIAL_IDLE_FAULTS=1` ("requires only the wddm-trial-package goal"). A **trial**
+  package accepts it, also from the environment: a dry run of `wddm-trial-package` shows
+  `-DOSVGPU_TRIAL_IDLE_FAULTS` on one command line.
+
+A recorded switch set to 0 or 1 passes, wherever it is set.
+
+**Records.** A release archive carries `BUILD-FLAGS`, with the limit above. A trial package made with
+`wddm-trial-package` has no such file; its record is whatever the building script keeps. The sprint's trial scripts
+keep the make output, and newer ones the make arguments they were given. The compile lines do not carry every switch
+as a `-D` of its own: `OSVGPU_KMD_SYMBOLS` is never one, the interface version goes in as
+`D3D_UMD_INTERFACE_VERSION`, and `OSVGPU_INTERNAL_VULKAN_GDI_PRESENT` leaves nothing when it is off.
+
+**Base `b0004`'s release driver 2026.11.30.6000** was made with `wddm-trial-package` from `46ba44cd`, with no switch
+in the build script's command line (the section above, and `qualification-queue/goal5/base-b0004`). At that commit
+`OSVGPU_INTERNAL_BC3_SAMPLE` and `OSVGPU_INTERNAL_BC1_SRGB_SAMPLE` still defaulted to 0, and its compile lines show 0.
+Each commit's own `test-wddm-c6-callbacks`, default switches, gives:
+
+| Source | `features` | `reserved` | `features3` | Bits set |
+| --- | --- | --- | --- | --- |
+| `46ba44cd` (release 6000's source) | `0x80010d7d` | `0x00000001` | `0x01000000` | 13 |
+| `46ba44cd` with the two BC switches at 1 | `0x80012dfd` | `0x00000001` | `0x01000000` | 15 |
+| `57e9278e` | `0x80012dfd` | `0x00000001` | `0x2d000000` | 18 |
+
+So **release 6000's source sets five fewer bits than `57e9278e`**: the BC3 and BC1 sRGB sample bits (`0x80` and
+`0x2000` of `features`), which the two switches set, and three copy bits of `features3` that its source does not set
+with them on either: `COLOR_LEVEL_COPY` (`0x04000000`), `BGRX_COLOR_COPY` (`0x08000000`) and `BGRX_LEVEL_COPY`
+(`0x20000000`). **The format table above does not describe release 6000.** Which of its answers differ there was not
+measured (the section above looked at cube maps only). These are replays of the source; the release's binaries were
+not run.
+
+**Not checked:** packages other than these (earlier release directories, packages built by hand), the environment of
+past builds beyond what their logs show, and what the Vulkan driver does with those switches on.
