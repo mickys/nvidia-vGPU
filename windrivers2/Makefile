@@ -27,11 +27,12 @@ DRAW_INTERNAL_HEADERS := include/osvgpu/draw_batch.h src/osvgpu_rgba8_4x_resolve
 
 FORCE:
 
-test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_draw_bgra8_4x $(BUILD)/test_capture_program $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
+test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_wire_capture $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_draw_bgra8_4x $(BUILD)/test_capture_program $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
 	$(BUILD)/test_video_layout
 	$(BUILD)/test_mip_layout
 	$(BUILD)/test_texture
 	$(BUILD)/test_wire
+	$(BUILD)/test_wire_capture
 	$(BUILD)/test_twod_bytes
 	$(BUILD)/test_ioctl_access
 	$(BUILD)/test_shader
@@ -106,6 +107,11 @@ $(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h in
 $(BUILD)/test_wire: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_wire.c
+
+# The same checks with the screen capture channel's handles taken (card #324).
+$(BUILD)/test_wire_capture: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(DRAW_INTERNAL_HEADERS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DOSVGPU_INTERNAL_SCREEN_CAPTURE=1 -o $@ src/wire.c tests/test_wire.c
 
 $(BUILD)/test_twod_bytes: src/wire.c tests/test_twod_bytes.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
@@ -199,6 +205,9 @@ OSVGPU_INTERNAL_BC3_SRGB_DRAW ?= 0
 OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
 # Miniport only: take the tessellation draw command (card #301). Nothing sends it.
 OSVGPU_INTERNAL_TESSELLATION_DRAW ?= 0
+# Miniport only: the setup of the screen capture's own compute channel (card
+# #324). Nothing calls it yet.
+OSVGPU_INTERNAL_SCREEN_CAPTURE ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
 OSVGPU_INTERNAL_VULKAN_OCCLUSION ?= 0
 OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS ?= 0
@@ -330,6 +339,7 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
 
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_POINT_LIST
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_TESSELLATION_DRAW
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SCREEN_CAPTURE
 
 # Several D3D10/11 draws in one command (card #91). Off: the miniport and the
 # user-mode driver do not use it; the switch builds the batch validator only.

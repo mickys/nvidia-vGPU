@@ -291,11 +291,13 @@ static NTSTATUS osvgpu_wddm_setup_graphics_channel(osvgpu_wddm_adapter *a)
     return STATUS_SUCCESS;
 }
 
-static UCHAR compute_mock_pages[3][PAGE_SIZE];
+static UCHAR compute_mock_pages[6][PAGE_SIZE];
 static UCHAR compute_mock_message[PAGE_SIZE];
 static ULONG compute_mock_page_count, compute_mock_calls;
 static ULONG compute_mock_fail_at, compute_mock_reject_at, compute_mock_bad_va_at;
 static BOOLEAN compute_mock_enabled;
+/* The setup being replayed is the screen capture channel's (card #324). */
+static BOOLEAN capture_mock;
 
 static PVOID osvgpu_wddm_alloc_page(void)
 {
@@ -366,12 +368,19 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         OSVGPU_FN_CTRL_GPFIFO_SCHEDULE, OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
         OSVGPU_FN_ALLOC_OBJECT,
     };
-    const ULONG userd_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+    /* The handles the setup must send. The capture channel's are written out
+     * here as numbers, apart from the header the driver takes them from. */
+    const ULONG userd_handle = capture_mock ? 0xc1de0003u : OSVGPU_INTERNAL_SPIRV_COMPUTE ?
         OSVGPU_COMPUTE_USERD_H_MEMORY : OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY;
-    const ULONG gpfifo_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+    const ULONG gpfifo_handle = capture_mock ? 0xc1de0004u : OSVGPU_INTERNAL_SPIRV_COMPUTE ?
         OSVGPU_COMPUTE_GPFIFO_H_MEMORY : 0xc1d30021u;
-    const ULONG push_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+    const ULONG push_handle = capture_mock ? 0xc1de0005u : OSVGPU_INTERNAL_SPIRV_COMPUTE ?
         OSVGPU_COMPUTE_PUSH_H_MEMORY : 0xc1d30022u;
+    const ULONG channel_handle = capture_mock ? 0xc1de0001u : OSVGPU_COMPUTE_CHANNEL_H_OBJECT;
+    const ULONG class_handle = capture_mock ? 0xc1de0002u : OSVGPU_COMPUTE_CLASS_H_OBJECT;
+    const ULONG gpfifo_virtual = capture_mock ? 0xc1de0006u :
+        OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY;
+    const ULONG push_virtual = capture_mock ? 0xc1de0007u : OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY;
 #if OSVGPU_INTERNAL_GPUMMU
     if (virtual_host)
         return host_exchange(a, function, length, sequence);
@@ -426,9 +435,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     case OSVGPU_FN_ALLOC_VIRTMEM: {
         CHECK(length == OSVGPU_VIRTMEM_MESSAGE);
         ULONG handle = compute_mock_u32(payload + 12);
-        CHECK(handle == (compute_mock_calls == 3 ?
-            OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY :
-            OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY));
+        CHECK(handle == (compute_mock_calls == 3 ? gpfifo_virtual : push_virtual));
         ULONGLONG gpu_va = compute_mock_calls == 3 ?
             0x2200000000ull : 0x2200001000ull;
         if (compute_mock_bad_va_at == compute_mock_calls) gpu_va = 1;
@@ -439,8 +446,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     case OSVGPU_FN_MAP_MEMORY_DMA:
         CHECK(length == OSVGPU_MAP_DMA_MESSAGE);
         CHECK(compute_mock_u32(payload + 8) ==
-            (compute_mock_calls == 4 ? OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY :
-                                      OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY));
+            (compute_mock_calls == 4 ? gpfifo_virtual : push_virtual));
         CHECK(compute_mock_u32(payload + 12) ==
             (compute_mock_calls == 4 ? gpfifo_handle : push_handle));
         CHECK(compute_mock_u64(payload + 0x28) ==
@@ -453,7 +459,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     case OSVGPU_FN_ALLOC_CHANNEL_DMA:
         CHECK(length == OSVGPU_CHANNEL_MESSAGE);
         CHECK(compute_mock_u32(payload + 4) == OSVGPU_TSG_H_OBJECT &&
-            compute_mock_u32(payload + 8) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT &&
+            compute_mock_u32(payload + 8) == channel_handle &&
             compute_mock_u32(payload + 12) == OSVGPU_AMPERE_CHANNEL_GPFIFO_A &&
             compute_mock_u64(payload + 0x20) == 0x2200000000ull &&
             compute_mock_u32(payload + 0x30) == OSVGPU_CTXSHARE_H_OBJECT &&
@@ -462,19 +468,19 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         break;
     case OSVGPU_FN_CTRL_GPFIFO_SCHEDULE:
         CHECK(length == OSVGPU_SCHEDULE_MESSAGE &&
-            compute_mock_u32(payload + 4) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT &&
+            compute_mock_u32(payload + 4) == channel_handle &&
             compute_mock_u32(payload + 8) == OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE &&
             payload[12] == 1);
         break;
     case OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN:
         CHECK(length == OSVGPU_TOKEN_MESSAGE &&
-            compute_mock_u32(payload + 4) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT);
+            compute_mock_u32(payload + 4) == channel_handle);
         *(volatile ULONG *)((UCHAR *)a->message_page + 0x28) = 0x5au;
         break;
     case OSVGPU_FN_ALLOC_OBJECT:
         CHECK(length == OSVGPU_ALLOC_OBJECT_MESSAGE &&
-            compute_mock_u32(payload + 4) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT &&
-            compute_mock_u32(payload + 8) == OSVGPU_COMPUTE_CLASS_H_OBJECT &&
+            compute_mock_u32(payload + 4) == channel_handle &&
+            compute_mock_u32(payload + 8) == class_handle &&
             compute_mock_u32(payload + 12) == OSVGPU_ADA_COMPUTE_A &&
             compute_mock_u32(payload + 16) == 0);
         break;
@@ -3453,6 +3459,58 @@ static void resource_handle_exhaustion(void)
     CHECK(osvgpu_wddm_reserve_resource_handle(&handles) == (first == 0x100u ? 0x8000u : 0x100u));
 }
 
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+/* Card #324: the screen capture channel's setup through the real encoders, then
+ * the shared channel's on the same adapter; neither touches the other. The mock
+ * takes the eleven calls of a compute channel setup with the capture handles. */
+static void capture_channel_setup(void)
+{
+    static osvgpu_wddm_adapter both;
+    memset(&both, 0, sizeof(both));
+    both.message_page = compute_mock_message;
+    both.memory_stage = 3;
+    compute_mock_page_count = compute_mock_calls = 0;
+    compute_mock_fail_at = compute_mock_reject_at = compute_mock_bad_va_at = 0;
+    compute_mock_enabled = TRUE;
+    capture_mock = TRUE;
+    CHECK(osvgpu_wddm_setup_capture_channel(&both) == STATUS_SUCCESS &&
+          compute_mock_calls == 11 && !both.rpc_poisoned);
+    const osvgpu_wddm_compute_channel *c = &both.capture_compute;
+    CHECK(c->stage == 9 && c->work_token == 0x5a && c->gpfifo_gpu_va == 0x2200000000ull &&
+          c->push_gpu_va == 0x2200001000ull && c->userd_page && c->gpfifo_page &&
+          c->push_page && c->userd_page != c->gpfifo_page && c->gpfifo_page != c->push_page);
+    CHECK(!both.shared_compute.stage && !both.shared_compute.push_page &&
+          !both.shared_compute.work_token);
+    CHECK(osvgpu_wddm_setup_capture_channel(&both) == STATUS_SUCCESS &&
+          compute_mock_calls == 11);
+    const osvgpu_wddm_compute_channel before = both.capture_compute;
+    capture_mock = FALSE;
+    compute_mock_calls = 0;
+    CHECK(osvgpu_wddm_setup_compute_channel(&both) == STATUS_SUCCESS &&
+          compute_mock_calls == 11 && both.shared_compute.stage == 9);
+    CHECK(!memcmp(&before, &both.capture_compute, sizeof(before)) &&
+          both.shared_compute.push_page != both.capture_compute.push_page &&
+          both.shared_compute.userd_page != both.capture_compute.userd_page);
+    /* A failed last call poisons the transport and is not retried. */
+    static osvgpu_wddm_adapter broken;
+    memset(&broken, 0, sizeof(broken));
+    broken.message_page = compute_mock_message;
+    broken.memory_stage = 3;
+    compute_mock_page_count = compute_mock_calls = 0;
+    capture_mock = TRUE;
+    compute_mock_fail_at = 11;
+    CHECK(osvgpu_wddm_setup_capture_channel(&broken) == STATUS_UNSUCCESSFUL &&
+          broken.capture_compute.stage == 8 && broken.rpc_poisoned);
+    CHECK(osvgpu_wddm_setup_capture_channel(&broken) == STATUS_DEVICE_NOT_READY &&
+          compute_mock_calls == 11);
+    compute_mock_fail_at = 0;
+    compute_mock_enabled = FALSE;
+    capture_mock = FALSE;
+    printf("Screen capture compute channel: set up with its own handles beside the "
+           "shared channel; a failed setup is not retried\n");
+}
+#endif
+
 static void compute_submission(void)
 {
     resource_handle_exhaustion();
@@ -4437,6 +4495,9 @@ void mainCRTStartup(void)
     vulkan_buffer_copy();
     vulkan_buffer_copy_legacy();
     compute_submission();
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    capture_channel_setup(); /* in every build: compute_submission may end early */
+#endif
     osvgpu_umd_adapter_info info;
     memset(&info, 0xa5, sizeof(info));
     DXGKARG_QUERYADAPTERINFO query = {

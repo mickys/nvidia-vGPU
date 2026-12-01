@@ -9152,6 +9152,72 @@ static void test_va_remap_encoders(void)
         osvgpu_encode_unmap_dma(msg, OSVGPU_UNMAP_DMA_MESSAGE - 1, &unmap, 9), OSVGPU_ERR_RANGE);
 }
 
+/* The compute channel encoders in the shared address space take the shared
+ * channel's fixed handles and, only in a build with OSVGPU_INTERNAL_SCREEN_CAPTURE
+ * (make test builds this file both ways), the screen capture's (card #324); never
+ * a mixture. The capture handles are written out as numbers here. */
+static void check_fixed_compute_channels(void)
+{
+    static uint8_t msg[4096];
+    const struct {
+        uint32_t channel, class_object, userd;
+    } sets[] = {
+        {0xc1d50004u, 0xc1db0002u, 0xc1d3001du},
+        {0xc1d50004u, 0xc1db0002u, 0xc1d30020u}, /* the legacy USERD */
+        {0xc1de0001u, 0xc1de0002u, 0xc1de0003u},
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        /* Whether this build knows the set's channel at all. */
+        const int known = i < 2 || OSVGPU_INTERNAL_SCREEN_CAPTURE;
+        for (unsigned j = 0; j < 3; ++j) {
+            const int same = known && sets[i].channel == sets[j].channel;
+            osvgpu_alloc_channel channel = {
+                .h_client = 0xc1d00001u, .h_parent = OSVGPU_TSG_H_OBJECT,
+                .h_object = sets[i].channel, .h_class = OSVGPU_AMPERE_CHANNEL_GPFIFO_A,
+                .h_object_error = OSVGPU_NOTIFIER_H_CTX, .gp_fifo_offset = 0x2200000000ull,
+                .gp_fifo_entries = OSVGPU_CHANNEL_ENTRIES, .flags = OSVGPU_CHANNEL_FLAGS,
+                .h_context_share = OSVGPU_CTXSHARE_H_OBJECT, .h_userd = sets[j].userd,
+                .engine_type = OSVGPU_ENGINE_TYPE_GRAPHICS,
+            };
+            expect_int("compute channel takes its own set's USERD only",
+                osvgpu_encode_alloc_compute_channel(msg, sizeof(msg), &channel, 5),
+                same ? OSVGPU_OK : OSVGPU_ERR_FORMAT);
+            expect_int("compute class takes its own channel's object only",
+                osvgpu_encode_alloc_compute_class(msg, sizeof(msg), 0xc1d00001u,
+                    sets[i].channel, sets[j].class_object, 6),
+                same ? OSVGPU_OK : OSVGPU_ERR_FORMAT);
+            if (i != j) continue;
+            const osvgpu_schedule schedule = {0xc1d00001u, sets[i].channel,
+                OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE, 1};
+            expect_int("compute schedule", osvgpu_encode_compute_schedule(msg, sizeof(msg),
+                &schedule, 7), known ? OSVGPU_OK : OSVGPU_ERR_FORMAT);
+            const osvgpu_work_token token = {.h_client = 0xc1d00001u,
+                .h_object = sets[i].channel};
+            expect_int("compute work token", osvgpu_encode_compute_work_token(msg,
+                sizeof(msg), &token, 8), known ? OSVGPU_OK : OSVGPU_ERR_FORMAT);
+            /* The isolated forms take per-process handles only. */
+            expect_int("isolated channel refuses a fixed set",
+                osvgpu_encode_alloc_compute_channel_isolated(msg, sizeof(msg), &channel, 9),
+                OSVGPU_ERR_FORMAT);
+            expect_int("isolated schedule refuses a fixed channel",
+                osvgpu_encode_compute_schedule_isolated(msg, sizeof(msg), &schedule, 9),
+                OSVGPU_ERR_FORMAT);
+        }
+    }
+    /* Neither set's neighbour is a channel. */
+    const uint32_t others[] = {0xc1d50003u, 0xc1d50005u, 0xc1de0000u, 0xc1de0002u,
+        OSVGPU_CHANNEL_H_OBJECT};
+    for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+        const osvgpu_schedule schedule = {0xc1d00001u, others[i],
+            OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE, 1};
+        expect_int("compute schedule refuses another channel",
+            osvgpu_encode_compute_schedule(msg, sizeof(msg), &schedule, 7), OSVGPU_ERR_FORMAT);
+        const osvgpu_work_token token = {.h_client = 0xc1d00001u, .h_object = others[i]};
+        expect_int("compute work token refuses another channel",
+            osvgpu_encode_compute_work_token(msg, sizeof(msg), &token, 8), OSVGPU_ERR_FORMAT);
+    }
+}
+
 int main(void)
 {
     test_va_remap_encoders();
@@ -9461,6 +9527,7 @@ int main(void)
         expect_int("nvenc probe unaligned", osvgpu_encode_nvenc_probe(
             nv_push, nv_gp, 0x100700010ull), OSVGPU_ERR_RANGE);
     }
+    check_fixed_compute_channels();
     if (g_failed) {
         fprintf(stderr, "%d failed\n", g_failed);
         return 1;

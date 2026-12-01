@@ -191,6 +191,39 @@ would run on a channel the miniport owns: command 47 runs it on a process comput
 mapped during the pass, the order after Present and the caller check are the escape's, which is not written. The
 encoder's real pitch and chroma offset were not read here. The rest of #305 is card #324.
 
+### The capture channel's setup (card #324, first piece, 2026-12-01, offline only)
+
+Behind `OSVGPU_INTERNAL_SCREEN_CAPTURE`, default 0. **Nothing calls the setup, and it has not run on a GPU.**
+
+- **The channel.** `osvgpu_wddm_setup_capture_channel` runs the shared compute channel's setup sequence with a state of
+  its own (`capture_compute`): a second compute channel in the graphics TSG, its context share and
+  `OSVGPU_VAS_H_OBJECT`, with its own channel and compute class objects, USERD, GPFIFO and push pages and virtual
+  reservations. **Whether the host accepts a second compute channel in that TSG is not shown.**
+- **Handles** (`OSVGPU_CAPTURE_*`, `include/osvgpu/wire.h`): a family of their own, `0xc1de0001` to `0xc1de0007`.
+  The compute channel's values below the runtime resources in `0xc1d30000` are all taken, and from `0x21` up that
+  family is the resources' (a collision of the legacy shared channel's two page handles with it is card #339);
+  assertions keep the capture channel's memory and reservations out of both resource families.
+- **`wire.c`.** The four compute encoders for the shared address space (channel, schedule, work token, compute class)
+  take the capture channel's handles **only in a build with the switch**, and never mixed with the shared channel's: the
+  capture channel takes its own USERD and class object alone. The per-process isolated forms are unchanged. In a default
+  build they take exactly the handles they took before; their code differs (two small helpers).
+- The setup's `ComputeChannel*Trace` registry values stay the shared channel's: the capture setup does not write them.
+
+**Offline.** `test_wire` is built both ways by `make test`: each of the three fixed handle sets (the shared channel with
+either USERD, and the capture's) with each other set's USERD and class, five neighbouring handles, and the isolated
+forms. Without the switch the four compute encoders refuse the capture channel, class and USERD handles. `test_wire`
+passes the GPFIFO, push and reservation handles (`0xc1de0004` to `07`) to no encoder: the four compute encoders have no
+field for them, and the memory, reservation and mapping encoders the setup uses accept them in every build, as before.
+`test-wddm-c6-callbacks` with the switch runs the miniport's setup against the replay's host: the eleven calls carry
+the capture handles (written out as numbers there), the second call sends nothing, and the shared channel's setup on
+the same adapter then leaves the capture state unchanged and uses other pages. In one more case the replay's host fails
+the last call the way a broken transport does: **the replay's host itself marks the transport poisoned** there, as the
+real exchange does after no reply or a bad one, and the setup then sends nothing more. The case shows no poisoning by
+the setup's own code.
+
+**Not done, and needed before anything calls it:** the engine reset and restart paths free and restore the shared
+compute channel only; what they, and stop, must do with this channel was not examined. The rest of #324 is card #342.
+
 ## The client side
 
 The reference encoder already accepts an input it did not load: `Enc.extInput`,

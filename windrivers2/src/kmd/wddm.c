@@ -235,6 +235,15 @@ C_ASSERT((OSVGPU_COMPUTE_GPFIFO_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HA
 C_ASSERT((OSVGPU_COMPUTE_PUSH_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
 C_ASSERT((OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
 C_ASSERT((OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
+/* The capture channel's memory and reservations lie outside both families that
+ * carry a runtime resource's suffix. */
+#define OSVGPU_OUTSIDE_RESOURCE_FAMILIES(handle) \
+    (((handle) & 0xffff0000u) != 0xc1d30000u && ((handle) & 0xffff0000u) != 0xc1d90000u)
+C_ASSERT(OSVGPU_OUTSIDE_RESOURCE_FAMILIES(OSVGPU_CAPTURE_USERD_H_MEMORY));
+C_ASSERT(OSVGPU_OUTSIDE_RESOURCE_FAMILIES(OSVGPU_CAPTURE_GPFIFO_H_MEMORY));
+C_ASSERT(OSVGPU_OUTSIDE_RESOURCE_FAMILIES(OSVGPU_CAPTURE_PUSH_H_MEMORY));
+C_ASSERT(OSVGPU_OUTSIDE_RESOURCE_FAMILIES(OSVGPU_CAPTURE_GPFIFO_VIRT_H_MEMORY));
+C_ASSERT(OSVGPU_OUTSIDE_RESOURCE_FAMILIES(OSVGPU_CAPTURE_PUSH_VIRT_H_MEMORY));
 C_ASSERT(OSVGPU_COMPUTE_CONTROL_OFFSET + sizeof(struct osvgpu_wddm_compute_control) <=
     OSVGPU_COMPUTE_PROGRAM_OFFSET);
 C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + sizeof(osvgpu_compute_store_fixture) <= PAGE_SIZE);
@@ -523,6 +532,10 @@ typedef struct osvgpu_wddm_adapter {
     BOOLEAN graphics_target_mapped;
     /* Compute owns a separate GPFIFO, USERD, push page and channel object. */
     osvgpu_wddm_compute_channel shared_compute;
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    /* The screen capture's compute channel (card #324). */
+    osvgpu_wddm_compute_channel capture_compute;
+#endif
     LIST_ENTRY allocations;
 #ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
     LIST_ENTRY program_allocations;
@@ -3185,7 +3198,11 @@ static NTSTATUS osvgpu_wddm_setup_compute_state(
 compute_done:
     /* A virtual channel is set up under escape_mutex, where nothing is
      * recorded. */
-    if (!OSVGPU_INTERNAL_SPIRV_COMPUTE && ready_stage == 9u) {
+    if (!OSVGPU_INTERNAL_SPIRV_COMPUTE && ready_stage == 9u
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+        && state != &adapter->capture_compute /* these name the shared one */
+#endif
+        ) {
         osvgpu_wddm_record_qword(L"ComputeChannelStageTrace", state->stage);
         osvgpu_wddm_record_qword(L"ComputeChannelTokenTrace", state->work_token);
         osvgpu_wddm_record_qword(L"ComputeGpfifoGpuVaTrace", state->gpfifo_gpu_va);
@@ -3217,6 +3234,32 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(osvgpu_wddm_adapter *adapter)
     state->push_virtual_handle = OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY;
     return osvgpu_wddm_setup_compute_state(adapter, state);
 }
+
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+/* The screen capture's own compute channel (card #324): like the shared one, in
+ * the graphics TSG, context share and address space (OSVGPU_VAS_H_OBJECT), with
+ * objects and pages of its own, so that a capture can submit to it without
+ * moving the graphics or compute channel's GPFIFO or completion semaphore under
+ * the scheduler. The caller holds escape_mutex. Nothing calls it yet: there is
+ * no capture escape, and the engine reset path does not know this channel. */
+__attribute__((unused))
+static NTSTATUS osvgpu_wddm_setup_capture_channel(osvgpu_wddm_adapter *adapter)
+{
+    if (!adapter)
+        return STATUS_INVALID_PARAMETER;
+    osvgpu_wddm_compute_channel *state = &adapter->capture_compute;
+    state->tsg_handle = OSVGPU_TSG_H_OBJECT;
+    state->share_handle = OSVGPU_CTXSHARE_H_OBJECT;
+    state->channel_handle = OSVGPU_CAPTURE_CHANNEL_H_OBJECT;
+    state->class_handle = OSVGPU_CAPTURE_CLASS_H_OBJECT;
+    state->userd_handle = OSVGPU_CAPTURE_USERD_H_MEMORY;
+    state->gpfifo_handle = OSVGPU_CAPTURE_GPFIFO_H_MEMORY;
+    state->push_handle = OSVGPU_CAPTURE_PUSH_H_MEMORY;
+    state->gpfifo_virtual_handle = OSVGPU_CAPTURE_GPFIFO_VIRT_H_MEMORY;
+    state->push_virtual_handle = OSVGPU_CAPTURE_PUSH_VIRT_H_MEMORY;
+    return osvgpu_wddm_setup_compute_state(adapter, state);
+}
+#endif
 
 
 /* A channel with a channel group of its own in an address space of its own,

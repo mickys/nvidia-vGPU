@@ -1550,6 +1550,19 @@ int osvgpu_encode_alloc_channel(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+/* A compute channel in the shared address space has fixed handles: the shared
+ * one's or, with the screen capture switch, the capture's. Each channel takes
+ * its own USERD and class object only. */
+static int capture_channel(uint32_t handle)
+{
+    return OSVGPU_INTERNAL_SCREEN_CAPTURE && handle == OSVGPU_CAPTURE_CHANNEL_H_OBJECT;
+}
+
+static int fixed_compute_channel(uint32_t handle)
+{
+    return handle == OSVGPU_COMPUTE_CHANNEL_H_OBJECT || capture_channel(handle);
+}
+
 static int encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
     const osvgpu_alloc_channel *channel, uint32_t sequence, int isolated)
 {
@@ -1559,7 +1572,7 @@ static int encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
         (isolated ? (!compute_process_handle(channel->h_parent) ||
         !compute_process_handle(channel->h_object) ||
         channel->h_parent == channel->h_object) : (channel->h_parent != OSVGPU_TSG_H_OBJECT ||
-        channel->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)) ||
+        !fixed_compute_channel(channel->h_object))) ||
         channel->h_class != OSVGPU_AMPERE_CHANNEL_GPFIFO_A ||
         channel->h_object_error != OSVGPU_NOTIFIER_H_CTX ||
         (isolated ?
@@ -1571,8 +1584,10 @@ static int encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
           channel->h_userd == channel->h_object ||
           channel->h_userd == channel->h_context_share) :
          (channel->h_context_share != OSVGPU_CTXSHARE_H_OBJECT ||
-        (channel->h_userd != OSVGPU_COMPUTE_USERD_H_MEMORY &&
-         channel->h_userd != OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY))) ||
+        (capture_channel(channel->h_object) ?
+         channel->h_userd != OSVGPU_CAPTURE_USERD_H_MEMORY :
+         (channel->h_userd != OSVGPU_COMPUTE_USERD_H_MEMORY &&
+          channel->h_userd != OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY)))) ||
         channel->engine_type != OSVGPU_ENGINE_TYPE_GRAPHICS)
         return OSVGPU_ERR_FORMAT;
     if (!channel->gp_fifo_offset ||
@@ -1686,7 +1701,7 @@ static int encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
     uint8_t *payload;
     if (!dst || !sched) return OSVGPU_ERR_ARGUMENT;
     if (sched->h_client != 0xc1d00001u ||
-        (isolated ? (!compute_process_handle(sched->h_object)) : (sched->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)) ||
+        (isolated ? (!compute_process_handle(sched->h_object)) : (!fixed_compute_channel(sched->h_object))) ||
         sched->cmd != OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE || sched->b_enable > 1u)
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_SCHEDULE_MESSAGE) return OSVGPU_ERR_RANGE;
@@ -1768,7 +1783,7 @@ static int encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
     uint8_t *payload;
     if (!dst || !token) return OSVGPU_ERR_ARGUMENT;
     if (token->h_client != 0xc1d00001u ||
-        (isolated ? (!compute_process_handle(token->h_object)) : (token->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)))
+        (isolated ? (!compute_process_handle(token->h_object)) : (!fixed_compute_channel(token->h_object))))
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_TOKEN_MESSAGE) return OSVGPU_ERR_RANGE;
     memset(dst, 0, OSVGPU_TOKEN_MESSAGE);
@@ -2521,8 +2536,9 @@ static int encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
     if (!dst) return OSVGPU_ERR_ARGUMENT;
     if (h_client != 0xc1d00001u ||
         (isolated ? (!compute_process_handle(h_parent) ||
-        !compute_process_handle(h_object) || h_parent == h_object) : (h_parent != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
-        h_object != OSVGPU_COMPUTE_CLASS_H_OBJECT)))
+        !compute_process_handle(h_object) || h_parent == h_object) : (!fixed_compute_channel(h_parent) ||
+        h_object != (capture_channel(h_parent) ?
+            OSVGPU_CAPTURE_CLASS_H_OBJECT : OSVGPU_COMPUTE_CLASS_H_OBJECT))))
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE) return OSVGPU_ERR_RANGE;
     memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);

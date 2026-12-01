@@ -2574,6 +2574,25 @@
 #define OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY 0xc1d9001bu
 #define OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY 0xc1d9001cu
 #define OSVGPU_COMPUTE_CLASS_H_OBJECT 0xc1db0002u
+/* The screen capture's compute channel (card #324): another channel in the
+ * graphics TSG and context share, as the shared compute channel is, with its own
+ * channel and class objects, USERD, GPFIFO and push memory, and their virtual
+ * reservations. A family of its own: runtime resources take 0xc1d30000 and
+ * 0xc1d90000 values from 0x21 up. With the switch below, the four compute
+ * encoders take either the shared channel's fixed handles or these, never a
+ * mixture. */
+#define OSVGPU_CAPTURE_CHANNEL_H_OBJECT 0xc1de0001u
+#define OSVGPU_CAPTURE_CLASS_H_OBJECT 0xc1de0002u
+#define OSVGPU_CAPTURE_USERD_H_MEMORY 0xc1de0003u
+#define OSVGPU_CAPTURE_GPFIFO_H_MEMORY 0xc1de0004u
+#define OSVGPU_CAPTURE_PUSH_H_MEMORY 0xc1de0005u
+#define OSVGPU_CAPTURE_GPFIFO_VIRT_H_MEMORY 0xc1de0006u
+#define OSVGPU_CAPTURE_PUSH_VIRT_H_MEMORY 0xc1de0007u
+/* The four compute encoders take the capture channel's handles only in builds
+ * with this. */
+#ifndef OSVGPU_INTERNAL_SCREEN_CAPTURE
+#define OSVGPU_INTERNAL_SCREEN_CAPTURE 0
+#endif
 /* Probe on the NVENC0 channel: a host semaphore release, SET_OBJECT of
  * the encoder class on subchannel 4, then a second release. Both markers
  * land in the push page, clear of the methods at byte 0. */
