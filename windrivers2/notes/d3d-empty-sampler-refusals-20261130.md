@@ -487,3 +487,33 @@ only when every declared cube slot is bound. The test now declares cubes at pixe
 alone, then at the other alone (both draws must drop), then at neither (the draw goes out). Both wrong forms pass the
 earlier test and fail this one. The user-mode driver is unchanged, no guest ran, and the rest of card #314 is card
 #331.
+
+## A `TextureCube` size query compiles (card #331, one piece, 2026-12-01)
+
+**Change** (compiler; active in default builds, Direct3D pixel shaders). Under the cube opt-in,
+`OSVGPU_COMPILE_CUBE_SAMPLE`, the compiler now also admits the size query and the mip-count query of a non-array
+`TextureCube` in a pixel shader (`src/compiler/osvgpu_tex.inc`); before, it took only a plain `Sample`. The slot is
+reported in `cube_mask`, as a sampled cube's is. The user-mode driver and the miniport are unchanged: the driver
+already calls the cube entry point for a pixel shader the other paths refuse, and already drops a draw with a view
+bound in a slot of `cube_mask` (above). So the query is only drawn with the slot empty, where it reads the all-zero
+header. Unlike the `Texture3D` change (#216) it is a real query, not a compiled-in zero, and it does not rest on cubes
+being impossible to create.
+
+**What the GPU is given.** With the same slot, the cube's size query, with and without the mip count, compiles to the
+same bytes as a `Texture2D`'s, header and register count included. Card #145's guest run has `Texture2D.GetDimensions`
+on an empty slot reading zero, as WARP did. **The cube query has not run on a GPU or guest.**
+
+**Offline.** `test_compiler_null_multisample` (run by hand; the sweep does not run it) through a compiler built from
+the tree: three query shaders (`ps_4_0` size and size with mips, `ps_4_1` mip count) are refused by the plain entry
+point and compile through the cube one, claiming the slot in both masks and no sampler; the byte comparison above; a
+query beside a 2D sample; a cube `Sample`. Still refused through the cube entry point, now run rather than read:
+`SampleLevel`, `SampleBias`, `SampleGrad`, `SampleCmp`, `SampleCmpLevelZero`, `Gather`, `CalculateLevelOfDetail`, a
+cube array's size, and a cube's size in a vertex shader. A throwaway program (not in the tree) ran the user-mode
+driver's compile step, `osvgpu_compile_owned_shader`, with the compiler beside it: with a compiler built from the base,
+both pixel shaders with a cube size query are refused (`DXGI_ERROR_UNSUPPORTED`); with the new one they compile and
+claim the slot as a cube, with and without the array features. `CreatePixelShader` itself and a draw were not run with
+such a shader; the draw rule's cases in `test_umd_draw` mark a shader's cube slots by hand.
+
+**Still (card #343):** `Texture1D` (sample and size); draws with a bound cube; #171's two array limits above. By the
+code, the first of those limits cannot be narrowed in the shared validator as the draw packet stands: the packet has a
+mask of views and a mask of samplers and does not say which sampler reads which view.

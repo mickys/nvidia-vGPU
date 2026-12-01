@@ -173,13 +173,19 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
         b->shader->info.stage == MESA_SHADER_FRAGMENT &&
         (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels);
+    /* TextureCube.GetDimensions in a Direct3D pixel shader, under the cube
+     * opt-in (card #331). As above it has no coordinate. The slot is reported as
+     * a cube, and the user-mode driver drops a draw with a view bound in a cube
+     * slot, so the query only runs on the empty slot's null header. */
+    const bool cube_query = b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+        (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels);
     const bool array_level = tex->is_array && !usage->sampled &&
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
         b->shader->info.stage == MESA_SHADER_FRAGMENT &&
         osvgpu_array_level_supported(tex);
     if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube && !volume) ||
        (cube && !usage->sampled && (!usage->allow_cube_sample || tex->is_array ||
-        !osvgpu_sample_xyz_supported(b, tex, false))) ||
+        (!cube_query && !osvgpu_sample_xyz_supported(b, tex, false)))) ||
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
         (nir_alu_type_get_base_type(tex->dest_type)!=nir_type_float &&
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint &&

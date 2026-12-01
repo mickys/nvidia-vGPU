@@ -10,6 +10,10 @@
  *   make compiler-null-multisample-test, then
  *   test_compiler_null_multisample.exe <osvgpu-shader-compiler.dll>
  *
+ * Also TextureCube's size query through the cube entry point (card #331): the
+ * shader claims the slot as a cube. The user-mode driver draws it only with the
+ * slot empty.
+ *
  * Checked, for each of the two: without its flag each shader is refused as
  * unsupported; with it, it compiles, claims no such slot, and a shader whose
  * result comes only from such a slot gives the same SM89 bytes as one that
@@ -29,11 +33,14 @@
 
 static osvgpu_compiler_compile_fn compile;
 static osvgpu_compiler_free_fn release;
+static osvgpu_compiler_compile_cube_fn compile_cube;
+static uint32_t stage = OSVGPU_SHADER_PIXEL;
 
 struct result {
     int status;
     struct osvgpu_compiled_program program;
     unsigned char code[4096];
+    uint32_t cube_mask[4];
 };
 
 static struct result run(const char *name, const char *source, const char *profile,
@@ -84,7 +91,7 @@ static struct result run(const char *name, const char *source, const char *profi
 
     struct osvgpu_compile_request request = {
         .size = sizeof(request), .abi = OSVGPU_COMPILER_ABI,
-        .stage = OSVGPU_SHADER_PIXEL, .sm = 89, .dwords = dwords,
+        .stage = stage, .sm = 89, .dwords = dwords,
         .flags = OSVGPU_COMPILE_BOUND_CBUFS | OSVGPU_COMPILE_BOUND_TEXTURES |
             OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID | OSVGPU_COMPILE_BUFFER_LOADS | extra_flags,
         .code = tokens, .inputs = inputs, .outputs = outputs,
@@ -94,7 +101,9 @@ static struct result run(const char *name, const char *source, const char *profi
     r.program.size = sizeof(r.program);
     r.program.abi = OSVGPU_COMPILER_ABI;
     char error[512] = {0};
-    r.status = compile(&request, &r.program, error, sizeof(error));
+    r.status = extra_flags & OSVGPU_COMPILE_CUBE_SAMPLE ?
+        compile_cube(&request, &r.program, error, sizeof(error), r.cube_mask) :
+        compile(&request, &r.program, error, sizeof(error));
     printf("%s %s flags=0x%x status=%d code=%u srv=%08x samplers=%08x %s\n", name, profile,
         request.flags, r.status, r.status ? 0 : r.program.code_bytes,
         r.status ? 0 : r.program.srv_mask[0], r.status ? 0 : r.program.sampler_mask, error);
@@ -130,7 +139,9 @@ int main(int argc, char **argv)
     CHECK(dll != NULL);
     compile = (osvgpu_compiler_compile_fn)(void *)GetProcAddress(dll, "osvgpu_compiler_compile");
     release = (osvgpu_compiler_free_fn)(void *)GetProcAddress(dll, "osvgpu_compiler_free");
-    CHECK(compile && release);
+    compile_cube = (osvgpu_compiler_compile_cube_fn)(void *)GetProcAddress(dll,
+        "osvgpu_compiler_compile_cube");
+    CHECK(compile && release && compile_cube);
 
     /* The two cases of the card, then the other shapes. Each returns only what
      * the empty slot gives. */
@@ -252,5 +263,102 @@ int main(int argc, char **argv)
     const struct result untouched = run("plain", plain, "ps_4_0", OSVGPU_COMPILE_NULL_VOLUME);
     CHECK(same_code(&before, &untouched));
     puts("COMPILER_NULL_VOLUME=PASS");
+
+    /* TextureCube.GetDimensions in a pixel shader (card #331): refused by the
+     * plain entry point; through the cube one the slot is claimed, as a cube,
+     * with no sampler. The flags the user-mode driver always adds ride along.
+     * The result depends on the query, so it is not the zero shader's. */
+    const uint32_t cube_flags = OSVGPU_COMPILE_CUBE_SAMPLE | OSVGPU_COMPILE_NULL_MULTISAMPLE |
+        OSVGPU_COMPILE_NULL_VOLUME;
+#define CUBE "TextureCube<float4> t : register(t3); SamplerState s : register(s2);\n" \
+    "float4 main(float4 p : SV_Position) : SV_Target { float3 c = p.xyz / 64; "
+    const struct { const char *name, *profile, *source; } cube_queries[] = {
+        {"cube-size", "ps_4_0",
+         CUBE "uint w, h; t.GetDimensions(w, h); return float4(w, h, 0, 0) + 0 * c.x; }"},
+        {"cube-size-mips", "ps_4_0",
+         CUBE "uint w, h, m; t.GetDimensions((uint)p.x, w, h, m);\n"
+         "  return float4(w, h, m, 0) + 0 * c.x; }"},
+        {"cube-levels", "ps_4_1",
+         CUBE "uint w, h, m; t.GetDimensions(0, w, h, m); return float4(m, 0, 0, 0) + 0 * c.x; }"},
+    };
+    for (unsigned i = 0; i < sizeof(cube_queries) / sizeof(cube_queries[0]); ++i) {
+        CHECK(run(cube_queries[i].name, cube_queries[i].source, cube_queries[i].profile,
+                  OSVGPU_COMPILE_NULL_MULTISAMPLE | OSVGPU_COMPILE_NULL_VOLUME).status ==
+              OSVGPU_COMPILE_UNSUPPORTED);
+        const struct result with = run(cube_queries[i].name, cube_queries[i].source,
+            cube_queries[i].profile, cube_flags);
+        CHECK(!with.status && with.program.srv_mask[0] == 8u && !with.program.srv_mask[1] &&
+              with.cube_mask[0] == 8u && !with.cube_mask[1] && !with.program.sampler_mask);
+        CHECK(!same_code(&with, &zero40));
+    }
+    /* The same bytes as a Texture2D's query of the same slot, which the plain
+     * entry point takes. */
+#define FLAT "Texture2D<float4> t : register(t3);\n" \
+    "float4 main(float4 p : SV_Position) : SV_Target { uint w, h, m; "
+#define CUBED "TextureCube<float4> t : register(t3);\n" \
+    "float4 main(float4 p : SV_Position) : SV_Target { uint w, h, m; "
+    static const char *const queries[2] = {
+        "t.GetDimensions(w, h); return float4(w, h, 0, 0); }",
+        "t.GetDimensions((uint)p.x, w, h, m); return float4(w, h, m, 0); }"};
+    for (unsigned i = 0; i < 2; ++i) {
+        char flat_source[512], cube_source[512];
+        snprintf(flat_source, sizeof(flat_source), FLAT "%s", queries[i]);
+        snprintf(cube_source, sizeof(cube_source), CUBED "%s", queries[i]);
+        const struct result flat = run("flat-query", flat_source, "ps_4_0",
+            OSVGPU_COMPILE_NULL_MULTISAMPLE | OSVGPU_COMPILE_NULL_VOLUME);
+        const struct result cubed = run("cube-query", cube_source, "ps_4_0", cube_flags);
+        CHECK(!flat.status && !cubed.status && flat.program.srv_mask[0] == 8u &&
+              !flat.cube_mask[0] && cubed.cube_mask[0] == 8u);
+        CHECK(same_code(&flat, &cubed));
+    }
+#undef CUBED
+#undef FLAT
+    /* A 2D sample beside the query keeps its slot and sampler and is no cube. */
+    static const char with_sample[] =
+        "TextureCube e : register(t0);\n"
+        "Texture2D a : register(t1); SamplerState s : register(s0);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  uint w, h; e.GetDimensions(w, h); return a.Sample(s, p.xy / 64) + float4(w, h, 0, 0); }";
+    const struct result queried = run("cube-size-beside-2d", with_sample, "ps_4_0", cube_flags);
+    CHECK(!queried.status && queried.program.srv_mask[0] == 3u && queried.cube_mask[0] == 1u &&
+          queried.program.sampler_mask == 1u);
+    /* A plain cube sample, which the entry point took before, still compiles. */
+    const struct result sampled = run("cube-sample", CUBE "return t.Sample(s, c); }", "ps_4_0",
+        cube_flags);
+    CHECK(!sampled.status && sampled.cube_mask[0] == 8u && sampled.program.sampler_mask == 4u);
+
+    /* Still refused through the cube entry point: every other cube read, the
+     * size query of a cube array, and a cube's size in a vertex shader. */
+    const struct { const char *name, *profile, *source; } cube_refused[] = {
+        {"cube-level", "ps_4_0", CUBE "return t.SampleLevel(s, c, p.x / 64); }"},
+        {"cube-bias", "ps_4_0", CUBE "return t.SampleBias(s, c, p.x / 64); }"},
+        {"cube-grad", "ps_4_0", CUBE "return t.SampleGrad(s, c, c.yzx, c.zxy); }"},
+        {"cube-compare", "ps_4_0",
+         "TextureCube<float> t : register(t3); SamplerComparisonState s : register(s2);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  return t.SampleCmp(s, p.xyz / 64, p.w); }"},
+        {"cube-compare-zero", "ps_4_0",
+         "TextureCube<float> t : register(t3); SamplerComparisonState s : register(s2);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  return t.SampleCmpLevelZero(s, p.xyz / 64, p.w); }"},
+        {"cube-gather", "ps_4_1", CUBE "return t.Gather(s, c); }"},
+        {"cube-lod", "ps_4_1", CUBE "return t.CalculateLevelOfDetail(s, c); }"},
+        {"cube-array-size", "ps_4_1",
+         "TextureCubeArray t : register(t3);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  uint w, h, n; t.GetDimensions(w, h, n); return float4(w, h, n, 0); }"},
+    };
+    for (unsigned i = 0; i < sizeof(cube_refused) / sizeof(cube_refused[0]); ++i)
+        CHECK(run(cube_refused[i].name, cube_refused[i].source, cube_refused[i].profile,
+                  cube_flags).status == OSVGPU_COMPILE_UNSUPPORTED);
+    stage = OSVGPU_SHADER_VERTEX;
+    CHECK(run("cube-size-vertex",
+        "TextureCube t : register(t3);\n"
+        "float4 main(float4 p : POSITION) : SV_Position {\n"
+        "  uint w, h; t.GetDimensions(w, h); return p + float4(w, h, 0, 0); }",
+        "vs_4_0", cube_flags).status == OSVGPU_COMPILE_UNSUPPORTED);
+    stage = OSVGPU_SHADER_PIXEL;
+#undef CUBE
+    puts("COMPILER_CUBE_QUERY=PASS");
     return 0;
 }

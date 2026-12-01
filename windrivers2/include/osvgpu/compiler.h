@@ -27,7 +27,8 @@
  * The generated code assumes a layer-rebased 2D-array TIC whose depth and
  * resource-view mip bounds describe the view. */
 #define OSVGPU_COMPILE_ARRAY_SAMPLE 16u
-/* Compile-only TextureCube.Sample opt-in for the cube-mask entry point. */
+/* Compile-only opt-in for the cube-mask entry point: TextureCube.Sample, and in
+ * a pixel shader TextureCube's size and mip-count query. */
 #define OSVGPU_COMPILE_CUBE_SAMPLE 32u
 /* Require only PS Texture2D.Sample t0/s0 and Texture2DArray.SampleGrad t5/s5.
  * Use the array entry point. Success attests to the pairs before codegen. */
