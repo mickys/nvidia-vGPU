@@ -58,8 +58,21 @@ static constexpr int default_size = 192;
 // whether ordinary composition copies them. Pixels are then not checked.
 static bool skip_capture = false;
 // --no-wait, with --no-capture only: leaves out the 50 ms sleep after each
-// frame, so that Present's sync interval and DwmFlush alone pace the frames.
+// frame; each frame still calls Present and DwmFlush. It
+// also prints the time at the first frame, every 60th and the last one, so that
+// the frames inside another program's counter window can be counted (#355).
 static bool skip_wait = false;
+
+// UTC in milliseconds since 1601, as .NET's DateTime.ToFileTimeUtc / 10000.
+static void mark_frame(unsigned number)
+{
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const unsigned long long ticks =
+        (static_cast<unsigned long long>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    printf("FrameMark Frame=%u FileTimeMs=%llu\n", number, ticks / 10000);
+    fflush(stdout);
+}
 
 static void pump_messages()
 {
@@ -482,6 +495,8 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
             else
                 ++presentation_unknown;
         }
+        if (skip_wait && (number == 1 || number % 60 == 0 || number == frame_count))
+            mark_frame(number);
         char path[MAX_PATH];
         if (i < 2) {
             const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);

@@ -865,3 +865,48 @@ off.
 
 **Not done:** an exclusive run with a counter window, a mode change, a real application, Direct3D 9 full screen, partial,
 stretched, multipass and fill Presents, flips, tearing and drawing without a Present.
+
+## Exclusive full screen over a counter window (card #355, one piece, 2026-12-01)
+
+**In DXGI exclusive full screen with the test's sleep left out, a 24.1 s window inside the run had 600 copies, all from
+the cached back buffer: 24.9 a second against 25.1 miniport `Present` calls a second, 0.64 ms each, 1.59 % of one
+vCPU. In the same window the application made 1140 to 1260 frames, and the miniport counted 605 `Present` calls.** No
+driver change.
+
+**Test change.** With `--no-wait`, `osvgpu-d3d11-present-srgb-test` now also prints the time at frame 1, every 60th
+frame and the last one (`FrameMark`, UTC milliseconds since 1601, flushed). The guest script prints the window's two
+ends in the same clock. The 1140 and 1260 are the marks inside the window and around it; interpolating between the
+marks at each end gives about 1207 frames.
+
+**Run.** `c02`, base `b0004`, round r0009, signed trial 2026.11.30.6244 (`6100b175` plus the test change, tree
+`e13920c6`, default switches), one test boot after the install, desktop 1280x800. One run, the first full-screen
+program of that boot: `hardware bgra8-unorm fullscreen <prefix> --frames 3600 --no-wait --no-capture`.
+`SetFullscreenState(TRUE)` 0, `Fullscreen=1`, every `Present` 0, exit 0; DXGI: composed 3599, unknown 1. The window
+opened 6.7 s after the first mark and ended while the program was still running.
+
+- **The application started slowly.** Frames 1 to 180 took 12.3 s (4.3 s, 5.0 s and 2.9 s per mark). From frame 180 to
+  the end it made 60.4 a second; the whole loop took 69.0 s (52 a second). The window starts between frames 60 and 120,
+  so it includes part of the slow start. Why it was slow was not examined.
+- **The miniport got about half as many `Present` calls as the application made.** In the window: 605 against 1140 to
+  1260. Between the readings before and after the whole run (97 s apart; the frame loop took 69.0 s), which also hold
+some idle desktop, `PresentSequenceTrace`
+  (the count of `DxgkDdiPresent` calls) rose by 1850 for the application's 3600 frames. DXGI reported the frames as
+  composed. What sets the miniport's rate was not examined, and the window gives no rate for the steady part alone.
+- **One idle check differed, and it differed in part of the picture.** The log was empty before the run (40 checks) and
+  had one entry afterwards: check 43, copy 354, 254 ms after a cached copy's end, 272,408 pixels in the box (0, 586) to
+  (1279, 799); first differing pixel, framebuffer before `0x00bf4080` (frame B's colour), primary `0x004080bf` (A).
+  **It happened before the window opened:** the window had no copy from the primary, so no idle check, and its closing
+  reading already counted the mismatch. By the copy numbers it came after the reading before the run (291 copies).
+  The rows above 586 did not differ, unlike #338's two entries, which differed in every pixel. **Which side was wrong
+  is still not known**; the entry keeps one pixel of each side.
+- The flip counters read 0, which shows nothing alone (above).
+- **Another guest was running on the same host:** `c03` (#354) was up from 18:35:58 to 18:38:43, which covers the whole
+  window and all but the last 12 s of the frame loop. Host load was not measured; no conclusion is drawn from it.
+- After the run: device OK, no minidump, bugcheck event, application error (event 1000) or display event. Host journal
+  from before the boot to after the reset, 18:34:53 to 18:40:41: 48 kernel lines, no `NVRM: Xid` (the same search over
+  2026-11-30 16:25 to 16:26 finds that day's one). No memory pressure.
+
+**Still not done here (card #369):** why the miniport counts about half as many `Present` calls as the application
+makes, the slow start, what differs in an idle check and
+why, tearing, writes without a `Present`, non-whole presents and flips, a mode change, a real application, Direct3D 9
+full screen.
