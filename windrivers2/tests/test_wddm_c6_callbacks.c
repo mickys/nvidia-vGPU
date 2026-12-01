@@ -2353,12 +2353,16 @@ static void color_copy_primaries(void)
             !memcmp(p->dma, p->expected, p->private.dma_bytes) && p->dma[words] == 0xa5a5a5a5);
     }
     surfaces[1].desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
-    for (UINT refusal = 0; refusal < 7; ++refusal) {
+    for (UINT refusal = 0; refusal < 8; ++refusal) {
         surfaces[0].desc.format = refusal == 0 ? OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM :
             refusal == 1 ? OSVGPU_DXGI_FORMAT_BGRX8_UNORM :
             OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
         surfaces[0].desc.flags = refusal == 2 ? tiled : 0;
         surfaces[1].desc.flags = refusal == 3 ? tiled : 0;
+        /* A flagless texture of another format whose pitch is wide enough:
+         * only the rule's format check refuses it (the review of card #179). */
+        surfaces[1].desc.format = refusal == 7 ? OSVGPU_ESCAPE_FORMAT_R8_UNORM :
+            OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
         surfaces[1].is_standard = refusal == 4;
         surfaces[1].is_primary = refusal == 5;
         /* Overlapping the source by a page. */
@@ -2460,6 +2464,63 @@ static void color_copy_primaries(void)
         args.pDmaBufferPrivateData = &p->private;
         check_render_failure(&args, STATUS_INVALID_PARAMETER);
     }
+    /* A level of a BGRX8 UNORM chain is written from a linear BGRA8 surface,
+     * with the same words as a level of a BGRA8 chain (card #250). */
+    struct osvgpu_mip_layout opaque;
+    CHECK(!osvgpu_color_mip_layout_make(OSVGPU_DXGI_FORMAT_BGRX8_UNORM, 1280, 800, 5,
+        &opaque));
+    CHECK(opaque.bytes == chain.bytes);
+    surfaces[0] = linear_source;
+    surfaces[1] = chain_target;
+    surfaces[1].is_standard = surfaces[1].is_primary = FALSE;
+    surfaces[1].desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    const osvgpu_wddm_allocation opaque_target = surfaces[1];
+    list[1].hDeviceSpecificAllocation = &surfaces[1];
+    for (UINT level = 0; level < 5; ++level) {
+        leveled = accepted;
+        leveled.destination_level = level;
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0xa5, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+        const osvgpu_twod_surface source = {surfaces[0].gpu_virtual_address, 5120, 1280, 800,
+            0, 0, 4096000};
+        const osvgpu_twod_surface destination = {
+            apart + opaque.levels[level].offset, opaque.levels[level].row_bytes,
+            opaque.levels[level].width, opaque.levels[level].height, 0, 1,
+            opaque.levels[level].bytes};
+        size_t words = 0;
+        CHECK(osvgpu_encode_twod_rect(&source, &destination, 3, 7, 1, 8, 33, 3, 0,
+            p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+        CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+            !memcmp(p->dma, p->expected, p->private.dma_bytes) && p->dma[words] == 0xa5a5a5a5);
+    }
+    /* The last is a chain of another four-byte format with a layout of its own:
+     * only the level copy's format check refuses it. */
+    struct osvgpu_mip_layout ten;
+    CHECK(!osvgpu_color_mip_layout_make(OSVGPU_DXGI_FORMAT_RGB10A2_UNORM, 1280, 800, 5,
+        &ten) && ten.bytes == chain.bytes);
+    for (UINT refusal = 0; refusal < 7; ++refusal) {
+        leveled = accepted; /* level 4 */
+        surfaces[0] = linear_source;
+        surfaces[1] = opaque_target;
+        switch (refusal) {
+        case 0: surfaces[0].desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM; break;
+        case 1: surfaces[0].desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM; break;
+        case 2: surfaces[1].desc.format = OSVGPU_DXGI_FORMAT_BGRX8_SRGB; break;
+        case 3: surfaces[1].is_standard = TRUE; break;
+        case 4: surfaces[1].is_primary = TRUE; break;
+        case 5: surfaces[1].desc.flags |= OSVGPU_UMD_RESOURCE_TILED_ARRAY; break;
+        default: surfaces[1].desc.format = OSVGPU_DXGI_FORMAT_RGB10A2_UNORM; break;
+        }
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0x6b, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    }
+
     /* COPY_COLOR still refuses a chain with more than one level. */
     surfaces[0] = linear_source;
     surfaces[1] = chain_target;
@@ -2473,6 +2534,8 @@ static void color_copy_primaries(void)
     memset(p, 0, sizeof(*p));
     printf("Level copy offline: all five levels accepted at their offsets; "
            "12 bad requests and a COPY_COLOR into the chain refused\n");
+    printf("BGRX8 level copy offline: all five levels accepted from linear BGRA8; "
+           "7 bad requests refused\n");
 
     /* A command that names a shared surface VidMm has taken out of the
      * aperture (no backing pages, no GPU address) is refused while Render
@@ -3941,6 +4004,7 @@ void mainCRTStartup(void)
                               OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW : 0u) |
                              OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
                              OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY |
+                             OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY |
                              (OSVGPU_TIMESTAMP_PACKET_ENABLED ?
                               OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET : 0u)));
     /* Both forms of the record, through the same query. The buffer is larger

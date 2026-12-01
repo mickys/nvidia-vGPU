@@ -5487,7 +5487,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET;
         info->features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
                            OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
-                           OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY;
+                           OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY |
+                           OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY;
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
@@ -11313,9 +11314,11 @@ static BOOLEAN osvgpu_wddm_bgrx_destination(
     return TRUE;
 }
 
-/* One level of a block-linear RGBA8 or BGRA8 mip chain without array layers.
- * Its layout uses blocks of one GOB at every level, so a level is a tiled
- * surface of its own at the level's offset. */
+/* One level of a block-linear RGBA8 or BGRA8 mip chain without array layers,
+ * or of such a BGRX8 UNORM chain that is neither a primary nor a standard
+ * allocation (OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY); the caller's source then
+ * has to be BGRA8. Its layout uses blocks of one GOB at every level, so a level
+ * is a tiled surface of its own at the level's offset. */
 static BOOLEAN osvgpu_wddm_level_surface(const osvgpu_wddm_allocation *allocation,
     ULONG level, osvgpu_twod_surface *surface)
 {
@@ -11323,7 +11326,9 @@ static BOOLEAN osvgpu_wddm_level_surface(const osvgpu_wddm_allocation *allocatio
     if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         !allocation->backing_mdl || !allocation->gpu_virtual_address ||
         allocation->desc.version != OSVGPU_UMD_RESOURCE_VERSION ||
-        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format) ||
+        !(OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format) ||
+          (allocation->desc.format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM &&
+           !allocation->is_standard && !allocation->is_primary)) ||
         osvgpu_umd_mip_count(allocation->desc.flags) < 2 ||
         /* Refuses every other flag, an array's among them, and a descriptor
          * whose pitch or size is not the layout's. */

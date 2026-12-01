@@ -403,16 +403,13 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
                OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
         discard_gpu_run(discard_submitted);
     }
-    /* A BGRX8 mip chain is block-linear, and the miniport copies into no level
-     * of it, even with the level copy. */
+    /* A level of a BGRX8 UNORM chain goes through the ring where the miniport
+     * writes into such a level (card #250), from a BGRA8 surface. Without that
+     * bit, or without the level copy or the BGRX8 copy, it keeps the lock, and
+     * so does an sRGB chain. The chain is laid out as creation does it. */
+    texture.format = DXGI_FORMAT_B8G8R8X8_UNORM;
     texture.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
     texture.desc.version = OSVGPU_UMD_RESOURCE_VERSION;
-    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
-    texture.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
-        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
-    assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
-    /* The chain as creation lays it out, which the ring would name levels of
-     * for any other format. */
     struct osvgpu_mip_layout bgrx_chain;
     assert(!osvgpu_color_mip_layout_make(OSVGPU_DXGI_FORMAT_BGRX8_UNORM, 640, 320, 3,
                                          &bgrx_chain));
@@ -420,11 +417,38 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
         (3u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     texture.desc.pitch = bgrx_chain.levels[0].row_bytes;
     texture.desc.allocation_bytes = (bgrx_chain.bytes + 4095u) & ~4095u;
-    struct osvgpu_mip_layout seen;
-    assert(osvgpu_upload_chain_target(device, &texture, &seen) && seen.count == 3);
+    assert(texture.desc.allocation_bytes <= sizeof(texture_pages));
+    static const UINT bgrx_level_bits[] = {OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY,
+        OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY, OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY};
+    UINT all_bits = features3_before;
+    for (UINT i = 0; i < ARRAYSIZE(bgrx_level_bits); ++i)
+        all_bits |= bgrx_level_bits[i];
+    for (UINT i = 0; i < ARRAYSIZE(bgrx_level_bits); ++i) {
+        device->adapter->adapter_info.features3 = all_bits & ~bgrx_level_bits[i];
+        for (UINT level = 0; level < 3; ++level)
+            assert(!osvgpu_upload_eligible(device, &texture, level, 1, 1, 8, 8,
+                                           &named_level));
+    }
+    device->adapter->adapter_info.features3 = all_bits;
+    assert(!osvgpu_upload_eligible(device, &texture, 3, 1, 1, 8, 8, &named_level));
+    texture.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_SRGB;
     for (UINT level = 0; level < 3; ++level)
         assert(!osvgpu_upload_eligible(device, &texture, level, 1, 1, 8, 8,
                                        &named_level));
+    texture.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    for (UINT level = 0; level < 3; ++level) {
+        upload_copy_count = 0;
+        const UINT value = 0x1180000u + (level << 12);
+        upload_fill(texels, 8, 8, value);
+        update(handle, target, level, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == 1 && discard_locks == locks_before_formats &&
+            upload_copies[0].level == level);
+        upload_expect(&upload_copies[0], 602, 1, 1, 8, 8, value);
+        assert(upload_surface_format[upload_copies[0].source - 700] ==
+               OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+        discard_gpu_run(discard_submitted);
+    }
     texture.desc = block_linear;
     device->adapter->adapter_info.features3 = features3_before;
     texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;

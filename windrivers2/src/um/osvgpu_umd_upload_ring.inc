@@ -18,8 +18,10 @@
  * the miniport copies between two linear surfaces
  * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY), and, where it also writes BGRX8 that
  * way (OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY), single-level pitch-linear BGRX8
- * textures, from a BGRA8 surface (card #179). Everything else takes the
- * runtime's lock as before. */
+ * textures, from a BGRA8 surface (card #179), and, with
+ * OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY too, each level of a block-linear BGRX8
+ * UNORM chain (card #250). Everything else takes the runtime's lock as
+ * before. */
 
 #define OSVGPU_UPLOAD_PITCH (OSVGPU_UPLOAD_WIDTH * 4u)
 #define OSVGPU_UPLOAD_BYTES (OSVGPU_UPLOAD_PITCH * OSVGPU_UPLOAD_HEIGHT)
@@ -127,8 +129,11 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
         return FALSE;
     UINT level_width = dst->desc.width, level_height = dst->desc.height;
     struct osvgpu_mip_layout layout;
-    /* The miniport copies into no level of a BGRX8 chain. */
-    *chain = !bgrx && osvgpu_upload_chain_target(device, dst, &layout);
+    /* A level of a BGRX8 chain needs a feature bit of its own. Only a UNORM
+     * chain has a layout, so an sRGB one is no chain target. */
+    *chain = (!bgrx || (device->adapter->adapter_info.features3 &
+                  OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY)) &&
+        osvgpu_upload_chain_target(device, dst, &layout);
     if (*chain) {
         if (subresource >= layout.count) return FALSE;
         level_width = layout.levels[subresource].width;

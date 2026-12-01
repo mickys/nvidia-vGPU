@@ -418,6 +418,10 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 /* A textured draw's view may name one smaller level of a linear BGRA8 mip chain
  * (OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, texture.h). */
 #define OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW 0x10000000u
+/* In features3. COPY_COLOR_LEVEL also writes a level of a block-linear
+ * B8G8R8X8_UNORM mip chain (no array layers, no primary or standard
+ * allocation) from a pitch-linear B8G8R8A8_UNORM surface, byte for byte. */
+#define OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY 0x20000000u
 /* In features3. The miniport accepts OSVGPU_WDDM_COMMAND_TIMESTAMP: set in a
  * build with the D3D9 switch or with the Vulkan timestamp trial. Bit 0x01000000
  * is LINEAR_COLOR_COPY on main, so this takes the free bit 0x00010000. */

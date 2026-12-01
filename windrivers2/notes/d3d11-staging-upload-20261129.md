@@ -592,8 +592,8 @@ or more levels is block-linear.
   the four bytes of each texel as they are, as the lock path's copy did; a sample of the texture reads the fourth byte
   as one.
 - The driver, where the bit is reported (and the two-linear-surfaces copy), takes such a texture through the ring,
-  staged in a `B8G8R8A8_UNORM` surface. BGRX8 chains keep the lock: the miniport copies into no level of them. So
-  does a miniport without the bit.
+  staged in a `B8G8R8A8_UNORM` surface. BGRX8 chains kept the lock in this change: the miniport copied into no level of
+  them (card #250, below, changes that). So does a miniport without the bit.
 
 **Offline.** `test_umd_upload_ring`: both formats go through the ring with their bytes unchanged, no lock, from a
 BGRA8 surface; they keep the lock without either feature bit, for another subresource, with a block-linear flag, and as
@@ -605,3 +605,34 @@ adapter record check expects the new bit. Seven changes to the two rules each fa
 **Not shown.** Nothing ran on a GPU: that the 2D engine writes the BGRX8 texture's bytes unchanged from an
 `A8R8G8B8` source into the same layout rests on the copy being between two surfaces of the same engine format, and no
 guest has compared it with the lock path or WARP. How often applications update BGRX8 textures was not measured.
+
+## A level of a BGRX8 chain takes the ring (card #250, one case, 2026-12-01)
+
+**Before.** An update of a level of a block-linear `B8G8R8X8_UNORM` mip chain the GPU had been given took the lock: the
+miniport's level copy wrote RGBA8 and BGRA8 chains only. An sRGB BGRX8 shader resource is created with one level only,
+and `osvgpu_color_mip_layout_make` lays out no sRGB BGRX8 chain.
+
+**Change** (miniport and user-mode driver; in default builds).
+
+- The miniport reports `OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY`. With it, `COPY_COLOR_LEVEL` from a pitch-linear
+  `B8G8R8A8_UNORM` surface may also write a level of a `B8G8R8X8_UNORM` chain without array layers that is neither a
+  primary nor a standard allocation. The push words are those of a BGRA8 chain's level.
+- The driver, where that bit, the level copy and the BGRX8 copy are all reported, takes each level of such a chain
+  through the ring, staged in a `B8G8R8A8_UNORM` surface. A miniport without the new bit keeps the lock.
+
+**Offline.** `test_umd_upload_ring`: each level of a three-level 640x320 chain goes through the ring with its bytes
+unchanged, no lock, from a BGRA8 surface, and the copy names the level; it keeps the lock without any one of the three
+bits, for a fourth level, and as sRGB. The miniport replay (`test-wddm-c6-callbacks`) accepts all five levels of a
+1280x800 chain with the push words of a BGRA8 chain. It refuses an RGBA8 or BGRX8 source, and as destination an sRGB
+BGRX8 chain, a standard or primary one, one with the array flag, and an RGB10A2 chain of the same layout. It also
+gained the case the review of card #179 asked for: `COPY_COLOR` refuses a flagless R8 destination of a wide enough
+pitch. The adapter record check expects the new bit. Each of these changed copies of the sources fails a test: the
+driver's ring file as before, or without the new bit's condition; the miniport's level rule as before, without its
+standard condition, without its primary condition, without the whole format condition, or refusing a format other
+than RGBA8 and BGRA8 only for a standard or primary allocation (the RGB10A2 case); the linear rule without its BGRX8
+format check (the R8 case); and a miniport that does not report the new bit.
+
+**Not shown.** Nothing ran on a GPU: that the 2D engine writes a BGRX8 level's bytes unchanged rests on its words being
+those of a BGRA8 level, and no guest has compared a BGRX8 update, single-level or in a chain, with the lock path or
+WARP. How often applications update BGRX8 chains was not measured. Arrays, one-byte and block-compressed formats,
+other formats and `GenerateMips` still lock (card #250's rest).
