@@ -1430,6 +1430,8 @@ static void test_c997_timestamp(void)
 static void test_vertex_formats(void)
 {
 #define WORD(widths, type) (((uint32_t)(widths) << 21) | ((uint32_t)(type) << 27))
+/* clc997.h SET_VERTEX_ATTRIBUTE_A_SWAP_R_AND_B, bit 31. */
+#define SWAPPED(widths, type) (WORD(widths, type) | 0x80000000u)
     static const struct { uint32_t format, bytes, word; } formats[] = {
         {2,16,WORD(1,7)}, {3,16,WORD(1,4)}, {4,16,WORD(1,3)},
         {6,12,WORD(2,7)}, {7,12,WORD(2,4)}, {8,12,WORD(2,3)},
@@ -1442,7 +1444,11 @@ static void test_vertex_formats(void)
         {49,2,WORD(0x18,2)}, {50,2,WORD(0x18,4)}, {51,2,WORD(0x18,1)}, {52,2,WORD(0x18,3)},
         {54,2,WORD(0x1b,7)}, {56,2,WORD(0x1b,2)}, {57,2,WORD(0x1b,4)}, {58,2,WORD(0x1b,1)}, {59,2,WORD(0x1b,3)},
         {61,1,WORD(0x1d,2)}, {62,1,WORD(0x1d,4)}, {63,1,WORD(0x1d,1)}, {64,1,WORD(0x1d,3)},
+        /* B8G8R8A8 and B8G8R8X8 (card #350): R8_G8_B8_A8, and R8_G8_B8 so that
+         * the X byte is not read as alpha; red and blue swapped. */
+        {87,4,SWAPPED(10,2)}, {88,4,SWAPPED(0x13,2)},
     };
+#undef SWAPPED
 #undef WORD
     struct osvgpu_draw_allocation a[] = {
         {0x100000,4096,0,32,16,128,28},

@@ -115,6 +115,16 @@ the page itself was not fetched again. A default driver hands the runtime the 10
   was run (card #350). The 42 accepted formats are the set `test_vertex_formats` (`tests/test_draw.c`, part of
   `make test`) pins over all 256 format numbers, with each one's hardware attribute word; it passed on this tree. Each
   element size equals the page's bits per element.
+  **Changed since (card #350, 2026-12-01, offline):** the validator and encoder accept both, so the same test now pins
+  all 44; the row above is the measurement before that. `src/draw.c` builds both attribute words with
+  `SWAP_R_AND_B` (bit 31 of `SET_VERTEX_ATTRIBUTE_A`, `clc997.h`). The choice of widths follows Mesa 26.3.0's vertex
+  table (`src/nouveau/vulkan/nvk_format.c`, `nvk_vf_formats`): `B8G8R8A8_UNORM` is `R8_G8_B8_A8` with the swap.
+  That table has no `X` format. `B8G8R8X8_UNORM` is given the entry Mesa uses for `B8G8R8_UNORM`, `R8_G8_B8` with
+  the swap, so the `X` byte is not fetched and alpha is the component the format lacks. That a missing alpha reads
+  as one is the Vulkan rule that table serves; it was not read from the class header and **has not run on a GPU**.
+  The element stays 4 bytes in the draw's bounds check. The change is in default builds, in the shared validator and
+  encoder; no miniport source file reads a draw's attribute formats itself. Whether the 10.x levels require the two
+  formats was not read. The guest read-back is card #363.
 - **Index buffer.** `R16_UINT` and `R32_UINT`, and no other format on the page.
 - **Stream output.** With the default switches the 11.0 table has no `CalcPrivateGeometryShaderWithStreamOutput`,
   `CreateGeometryShaderWithStreamOutput` or `DrawAuto`. It does have `SoSetTargets`, which stores the buffers, and

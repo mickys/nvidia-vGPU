@@ -28,6 +28,7 @@ uint32_t osvgpu_vertex_format_bytes(uint32_t format)
     case 25: case 26: /* R10G10B10A2_UINT, R11G11B10_FLOAT */
     case 34: case 35: case 36: case 37: case 38: /* R16G16 */
     case 28: case 30: case 31: case 32: case 41: case 42: case 43: return 4;
+    case 87: case 88: return 4; /* B8G8R8A8, B8G8R8X8 */
     case 49: case 50: case 51: case 52: /* R8G8 */
     case 54: case 56: case 57: case 58: case 59: return 2; /* R16 */
     case 61: case 62: case 63: case 64: return 1; /* R8 */
@@ -286,12 +287,13 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
 
 
 /* NVIDIA clc997.h: stream format stride[11:0], enable[12]; attribute
- * stream[4:0], inactive[6], offset[20:7], widths[26:21], type[29:27]. */
+ * stream[4:0], inactive[6], offset[20:7], widths[26:21], type[29:27],
+ * swap R and B[31]. */
 static uint32_t vertex_attribute(uint32_t format)
 {
     /* NUMERICAL_TYPE values. */
     enum { SNORM = 1, UNORM = 2, SINT = 3, UINT = 4, FLOAT = 7 };
-    uint32_t widths, type;
+    uint32_t widths, type, swap=0;
     switch(format){
     case 2: case 3: case 4: widths=1;type=format==2?FLOAT:format==3?UINT:SINT;break;
     case 6: case 7: case 8: widths=2;type=format==6?FLOAT:format==7?UINT:SINT;break;
@@ -313,9 +315,16 @@ static uint32_t vertex_attribute(uint32_t format)
         widths=0x1b;type=format==54?FLOAT:format==56?UNORM:format==57?UINT:format==58?SNORM:SINT;break;
     case 61: case 62: case 63: case 64: /* R8 */
         widths=0x1d;type=format==61?UNORM:format==62?UINT:format==63?SNORM:SINT;break;
+    /* Blue in the low byte. Mesa 26.3.0 nvk_format.c, nvk_vf_formats:
+     * B8G8R8A8_UNORM is R8_G8_B8_A8 with SWAP_R_AND_B, B8G8R8_UNORM is
+     * R8_G8_B8 with it. */
+    case 87: widths=10;type=UNORM;swap=1;break;
+    /* B8G8R8X8: the X byte is not fetched, so alpha reads as a missing
+     * component, which is one. */
+    case 88: widths=0x13;type=UNORM;swap=1;break; /* R8_G8_B8 */
     default:return 0;
     }
-    return (widths<<21)|(type<<27);
+    return (widths<<21)|(type<<27)|(swap<<31);
 }
 static void vertex_method(uint32_t *push,size_t *n,uint32_t method,
     const uint32_t *v,uint32_t count)
