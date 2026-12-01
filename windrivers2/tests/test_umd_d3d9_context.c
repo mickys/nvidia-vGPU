@@ -510,6 +510,7 @@ static int check_readback(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
 #if OSVGPU_INTERNAL_D3D9_HAL
 static unsigned video_locks, video_unlocks, video_write_locks;
 
+static unsigned fail_lock_call; /* the 1-based lock_video call to fail, 0 = never */
 static HRESULT APIENTRY lock_video(HANDLE device, D3DDDICB_LOCK *args)
 {
     ++video_locks;
@@ -517,6 +518,10 @@ static HRESULT APIENTRY lock_video(HANDLE device, D3DDDICB_LOCK *args)
     if (device != &runtime_device || args->hAllocation != 2 || !args->Flags.LockEntire ||
         args->Flags.Discard) /* the driver keeps the contents */
         return E_UNEXPECTED;
+    if (fail_lock_call == video_locks) {
+        fail_lock_call = 0;
+        return E_FAIL;
+    }
     args->pData = (void *)target_backing;
     return S_OK;
 }
@@ -543,6 +548,15 @@ static UINT video_texel(UINT level, UINT x, UINT y)
 
 #if OSVGPU_INTERNAL_D3D9_HAL
 static UINT stored_texel(UINT offset, UINT pitch, UINT x, UINT y);
+
+/* Whether the target's bytes from `at` up to `end` still hold the 0x5a fill. */
+static BOOL still_filled(UINT at, UINT end)
+{
+    for (; at < end; ++at)
+        if (((const BYTE *)target_backing)[at] != 0x5a)
+            return FALSE;
+    return TRUE;
+}
 #endif
 
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -840,7 +854,75 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
         CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
     }
     CHECK(stored_texel(0, 256, 0, 0) == 0x5a5a5a5au);
+
+    /* A LockCb failure at a smaller level (from the #231 review's untested
+     * list): the copy returns the lock's status, with the level above written
+     * and the failed level and those below untouched. These cases record what
+     * the driver does now; they are not requirements. */
+    memset((void *)target_backing, 0x5a, 4096);
+    const unsigned locks_before = video_locks, unlocks_before = video_unlocks;
+    fail_lock_call = video_locks + 2;
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = half.hResource,
+        .hSrcResource = from, .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == E_FAIL);
+    /* Two lock calls, and one unlock for the one that mapped. */
+    CHECK(video_locks == locks_before + 2 && video_unlocks == unlocks_before + 1);
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 32; ++x)
+            CHECK(stored_texel(0, 256, x, y) == texels[1][y][x]);
+    CHECK(still_filled(1024, 4096)); /* level 1 starts at byte 1024 */
+    /* The mock counts the failed call too. Later checks compare the lock and
+     * unlock counts, so take it out. */
+    --video_locks;
+
+    /* A locked source level (the same list): destination level 0 takes source
+     * level 1, then the locked source level 2 is refused. */
+    memset((void *)target_backing, 0x5a, 4096);
+    D3DDDIARG_LOCK src_lock = {.hResource = from, .SubResourceIndex = 2};
+    D3DDDIARG_UNLOCK src_unlock = {.hResource = from, .SubResourceIndex = 2};
+    CHECK(funcs->pfnLock(device, &src_lock) == S_OK);
+    CHECK(funcs->pfnTexBlt1(device, &tex) == E_INVALIDARG);
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 32; ++x)
+            CHECK(stored_texel(0, 256, x, y) == texels[1][y][x]);
+    CHECK(still_filled(1024, 4096));
+    CHECK(funcs->pfnUnlock(device, &src_unlock) == S_OK);
     CHECK(funcs->pfnDestroyResource(device, half.hResource) == S_OK);
+
+    /* Locked levels in same-size copies (the same list), in the destination and
+     * in the source. These copies go level by level too: a locked level 0 is
+     * refused with nothing written, a locked level 2 after levels 0 and 1 were
+     * written. */
+    D3DDDI_SURFACEINFO full[chain];
+    for (UINT i = 0; i < chain; ++i)
+        full[i] = (D3DDDI_SURFACEINFO){.Width = chain_width(i),
+            .Height = chain_height(i)};
+    D3DDDIARG_CREATERESOURCE same = {.hResource = &runtime_target,
+        .Pool = D3DDDIPOOL_VIDEOMEMORY, .Format = D3DDDIFMT_A8R8G8B8,
+        .pSurfList = full, .SurfCount = chain, .MipLevels = chain,
+        .Flags = {.Texture = 1, .Dynamic = 1}};
+    CHECK(create_resource(funcs, device, &same) == S_OK);
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = same.hResource,
+        .hSrcResource = from, .SrcRect = {0, 0, 65, 9}};
+    const HANDLE locked_in[2] = {same.hResource, from};
+    for (UINT side = 0; side < 2; ++side)
+        for (UINT level = 0; level <= 2; level += 2) {
+            const D3DDDIARG_UNLOCK level_done = {.hResource = locked_in[side],
+                .SubResourceIndex = level};
+            D3DDDIARG_LOCK level_held = {.hResource = locked_in[side],
+                .SubResourceIndex = level};
+            memset((void *)target_backing, 0x5a, 8192);
+            CHECK(funcs->pfnLock(device, &level_held) == S_OK);
+            CHECK(funcs->pfnTexBlt1(device, &tex) == E_INVALIDARG);
+            for (UINT i = 0; i < level; ++i)
+                for (UINT y = 0; y < chain_height(i); ++y)
+                    for (UINT x = 0; x < chain_width(i); ++x)
+                        CHECK(video_texel(i, x, y) == texels[i][y][x]);
+            CHECK(still_filled(chain_offset[level], 8192));
+            CHECK(funcs->pfnUnlock(device, &level_done) == S_OK);
+        }
+    CHECK(video_unlocks == video_locks);
+    CHECK(funcs->pfnDestroyResource(device, same.hResource) == S_OK);
 
     /* A destination whose size is none of the source's levels is refused. */
     static UINT other[4][30];

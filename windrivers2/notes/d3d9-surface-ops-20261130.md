@@ -414,6 +414,18 @@ answer, as in the same-size copy), not `NOTAVAILABLE`; and the levels are copied
 one by one, so when a smaller level fails (tried: a locked destination level) the
 levels above it have already been written and the call returns the error.
 
+The same review's three untested cases now run too (card #289, first piece,
+offline, HAL build), again as current behaviour and not requirements. In the
+larger-chain copy, a `LockCb` failure when level 1 is mapped returns the lock's
+status, and a locked source level 2 returns `E_INVALIDARG` when destination level
+1 is reached; both times destination level 0 has been written, and level 1 and
+those below have not. A same-size copy goes level by level as well. With level 0
+locked, in the destination or in the source, it returns `E_INVALIDARG` with
+nothing written. With level 2 locked, on either side, it returns `E_INVALIDARG`
+after levels 0 and 1 have been written, and level 2 and those below are
+untouched. These cases ran on the mock callbacks only; whether `d3d9.dll` sends a
+copy while a level is locked was not looked at.
+
 ### Native run of the larger chain (card #232, first piece, 2026-11-30)
 
 `test_d3d9_textured_draw --dynamic-dxt` now judges the 128x128 into 64x64 case, and runs it for DXT1, DXT3 and DXT5:
