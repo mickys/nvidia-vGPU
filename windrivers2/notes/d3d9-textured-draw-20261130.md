@@ -201,3 +201,32 @@ pressure.
 **Not shown:** dynamic, widened and block-compressed chains with a level above 0; a default-pool chain rewritten after
 a draw; larger-chain `UpdateTexture` (#236); how `SetLOD` reached the driver; sizes over 65. Mip filtering is still
 refused: card #296.
+
+## The miniport copies from a smaller level of a D3D9 chain (card #296, first piece, 2026-12-01)
+
+**Offline only; the new copy has not run on a GPU, no user-mode code sends it, and a mip filter is still refused.**
+
+Filtering across levels needs a layout the hardware can filter across; this piece is for a block-linear copy of the
+chain (the D3D10/11 layout). The miniport's level copy,
+`COPY_COLOR_LEVEL`, took its source as a whole linear surface, so it could not read level L of a Direct3D 9 chain,
+which lies at an offset inside the chain's one allocation.
+
+**Change** (miniport, behind `OSVGPU_INTERNAL_D3D9_HAL=1`). A new, longer form of the packet,
+`osvgpu_wddm_level_source_copy`, is the level copy plus `source_level` (1 or more); the source rectangle is in that
+level's texels. The caller names no offset: `osvgpu_wddm_linear_level_source` works the level's place and size out
+from the miniport's own record of the allocation with `osvgpu_linear_level_make`, as #246's textured level view
+does. It takes the source only if it is linear B8G8R8A8 (not a primary or standard allocation), its pitch is the
+chain's level-0 pitch, and the whole level lies inside the allocation; the 2D encoder then bounds the rectangle by the
+level's size. As for the view, it does not know how many levels the chain was made with: a level the sides allow that
+falls in padding would be read, from the caller's own memory. The destination rules are the level copy's. The miniport
+reports `OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE` in these builds.
+
+**Default builds are unchanged:** the code is compiled out, the default miniport differs from the base's only in the PE time stamp (one byte), and the
+longer packet is refused.
+
+**Offline.** `test-wddm-c6-callbacks`, the miniport's whole `Render`: with the switch, source levels 1 to 4 of a
+1280x800 chain give the words of a copy from surfaces at places written out in the test (the allocation ends with
+level 4); thirteen bad requests are refused (level 0, 5, 31 and 0xffffffff, one byte short, another pitch, an RGBA8
+chain, a primary, a standard allocation, a rectangle past the level's width, the short size field, the other
+operation and an allocation that ends before the level starts). Without the switch the longer packet is refused. Nine changed copies of the miniport each fail the replay
+with the switch. The rest of #296 is card #312.

@@ -5592,7 +5592,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features3 |= OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
 #if OSVGPU_INTERNAL_D3D9_HAL
         info->features3 |= OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
-                           OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW;
+                           OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW |
+                           OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE;
 #endif
 #if OSVGPU_TIMESTAMP_PACKET_ENABLED
         info->features3 |= OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
@@ -11455,6 +11456,39 @@ static BOOLEAN osvgpu_wddm_level_surface(const osvgpu_wddm_allocation *allocatio
     return TRUE;
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* Narrows `surface`, which osvgpu_wddm_copy_surface made of the whole
+ * allocation (the caller has refused a tiled one, so it has no layout flag),
+ * to smaller level `level` of the linear BGRA8 mip chain that
+ * starts there: the layout Direct3D 9's user-mode driver gives a chain, the
+ * same rule as the textured draw's linear level view (texture.h). How many
+ * levels the chain was made with is not known here; a level the dimensions
+ * allow is taken when it lies inside the allocation, which is the caller's own
+ * memory either way. Not a primary or standard allocation. */
+static BOOLEAN osvgpu_wddm_linear_level_source(const osvgpu_wddm_allocation *allocation,
+    ULONG level, osvgpu_twod_surface *surface)
+{
+    uint64_t offset;
+    uint32_t width, height, pitch;
+    if (allocation->is_primary || allocation->is_standard ||
+        allocation->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM || !level ||
+        /* Level 0 has to be the chain's: rows rounded up the same way. */
+        osvgpu_linear_level_make(allocation->desc.width, allocation->desc.height, 0,
+            &offset, &width, &height, &pitch) || allocation->desc.pitch != pitch ||
+        osvgpu_linear_level_make(allocation->desc.width, allocation->desc.height, level,
+            &offset, &width, &height, &pitch) ||
+        offset > allocation->desc.allocation_bytes ||
+        (ULONGLONG)pitch * height > allocation->desc.allocation_bytes - offset)
+        return FALSE;
+    surface->gpu_va += offset;
+    surface->pitch = pitch;
+    surface->width = width;
+    surface->height = height;
+    surface->backing_bytes = (ULONGLONG)pitch * height;
+    return TRUE;
+}
+#endif
+
 /* A Present blit may also read BGRX8, through the engine's X8R8G8B8 source
  * format. It is never a destination. */
 static BOOLEAN osvgpu_wddm_present_source(const osvgpu_wddm_allocation *allocation,
@@ -11691,12 +11725,24 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     size_t words;
     /* The level copy is COPY_COLOR with a destination level behind it. The
      * operation word, read below, has to agree with the length. */
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* Longer by one word, it also names a level of the source (card #296). */
+    osvgpu_wddm_level_source_copy from_level;
+    const BOOLEAN level_source = !buffer_copy && args &&
+        args->CommandLength == sizeof(from_level);
+    const BOOLEAN level_copy = level_source ||
+        (!buffer_copy && args && args->CommandLength == sizeof(leveled));
+#else
     const BOOLEAN level_copy = !buffer_copy && args && args->CommandLength == sizeof(leveled);
+#endif
 
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
         !context->device->adapter ||
         args->CommandLength != (buffer_copy ? sizeof(buffer) :
+#if OSVGPU_INTERNAL_D3D9_HAL
+            level_source ? sizeof(from_level) :
+#endif
             level_copy ? sizeof(leveled) : sizeof(command)) ||
         (buffer_copy && args->MultipassOffset) || !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(*private_data) ||
@@ -11711,6 +11757,12 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     __try {
         if (buffer_copy)
             RtlCopyMemory(&buffer, args->pCommand, sizeof(buffer));
+#if OSVGPU_INTERNAL_D3D9_HAL
+        else if (level_source) {
+            RtlCopyMemory(&from_level, args->pCommand, sizeof(from_level));
+            leveled = from_level.level;
+        }
+#endif
         else if (level_copy)
             RtlCopyMemory(&leveled, args->pCommand, sizeof(leveled));
         else
@@ -11753,10 +11805,18 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         command = leveled.copy;
         if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
+#if OSVGPU_INTERNAL_D3D9_HAL
+            command.size != (level_source ? sizeof(from_level) : sizeof(leveled)) ||
+#else
             command.size != sizeof(leveled) ||
+#endif
             command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL ||
             source == destination ||
             !osvgpu_wddm_copy_surface(source, &color_src) || color_src.tiled ||
+#if OSVGPU_INTERNAL_D3D9_HAL
+            (level_source && !osvgpu_wddm_linear_level_source(source,
+                from_level.source_level, &color_src)) ||
+#endif
             !osvgpu_wddm_level_surface(destination, leveled.destination_level,
                 &color_dst) ||
             color_src.rgba_order != color_dst.rgba_order)

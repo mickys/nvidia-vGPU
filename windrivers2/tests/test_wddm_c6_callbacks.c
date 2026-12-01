@@ -2601,6 +2601,110 @@ static void color_copy_primaries(void)
     printf("BGRX8 level copy offline: all five levels accepted from linear BGRA8; "
            "7 bad requests refused\n");
 
+    /* The level copy from a smaller level of a linear BGRA8 chain (card #296):
+     * surface 0 as a 1280x800 chain, its levels one after another from the
+     * start, rows rounded up to 256 bytes. Level places are written out here,
+     * not taken from the driver's helper; the allocation ends with level 4. */
+    {
+        static const struct { ULONG offset, pitch, width, height; } places[] = {
+            {4096000, 2560, 640, 400}, {5120000, 1280, 320, 200},
+            {5376000, 768, 160, 100}, {5452800, 512, 80, 50},
+        };
+        const ULONG source_bytes = 5478400;
+        const ULONG linear_pages = pages[0].ByteCount;
+        osvgpu_wddm_level_source_copy from = {accepted, 1};
+        from.level.copy.size = sizeof(from);
+        from.level.destination_level = 1;
+        osvgpu_wddm_allocation chain_source = linear_source;
+        /* A Direct3D 9 texture is neither (the BGRX copies above left both set). */
+        chain_source.is_primary = chain_source.is_standard = FALSE;
+        chain_source.desc.allocation_bytes = source_bytes;
+        surfaces[0] = chain_source;
+        surfaces[1] = chain_target;
+        pages[0].ByteCount = source_bytes;
+        list[1].hDeviceSpecificAllocation = &surfaces[1];
+        args.pCommand = &from;
+        args.CommandLength = sizeof(from);
+#if OSVGPU_INTERNAL_D3D9_HAL
+        for (UINT level = 1; level <= 4; ++level) {
+            from.source_level = level;
+            memset(p, 0, sizeof(*p));
+            memset(p->dma, 0xa5, sizeof(p->dma));
+            args.pDmaBuffer = p->dma;
+            args.pDmaBufferPrivateData = &p->private;
+            CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+            const osvgpu_twod_surface source = {
+                chain_source.gpu_virtual_address + places[level - 1].offset,
+                places[level - 1].pitch, places[level - 1].width,
+                places[level - 1].height, 0, 0,
+                (ULONGLONG)places[level - 1].pitch * places[level - 1].height};
+            const osvgpu_twod_surface destination = {
+                apart + chain.levels[1].offset, chain.levels[1].row_bytes,
+                chain.levels[1].width, chain.levels[1].height, 0, 1,
+                chain.levels[1].bytes};
+            size_t words = 0;
+            CHECK(osvgpu_encode_twod_rect(&source, &destination, 3, 7, 1, 8, 33, 3, 0,
+                p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+            CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+                !memcmp(p->dma, p->expected, p->private.dma_bytes) &&
+                p->dma[words] == 0xa5a5a5a5);
+        }
+        const osvgpu_wddm_level_source_copy named = from; /* source level 4 */
+        for (UINT refusal = 0; refusal < 13; ++refusal) {
+            from = named;
+            surfaces[0] = chain_source;
+            surfaces[1] = chain_target;
+            pages[0].ByteCount = source_bytes;
+            switch (refusal) {
+            case 0: from.source_level = 0; break;
+            /* 40x25 holds the rectangle, but the allocation ends before it. */
+            case 1: from.source_level = 5; break;
+            case 2: from.source_level = 31; break;
+            case 3: from.source_level = 0xffffffffu; break;
+            case 4: /* one byte short of level 4 */
+                surfaces[0].desc.allocation_bytes = pages[0].ByteCount = source_bytes - 1;
+                break;
+            case 5: surfaces[0].desc.pitch = 5376; break; /* not the chain's */
+            case 6: /* RGBA8 on both sides: only the source's format differs */
+                surfaces[0].desc.format = surfaces[1].desc.format =
+                    OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+                break;
+            case 7: surfaces[0].is_primary = TRUE; break;
+            case 8: surfaces[0].is_standard = TRUE; break;
+            case 9: from.level.copy.source_x = 48; break; /* 33 wide, in 80 */
+            case 10: from.level.copy.size = sizeof(from.level); break;
+            case 11: from.level.copy.operation = OSVGPU_WDDM_COMMAND_COPY_COLOR; break;
+            default: surfaces[0].desc.allocation_bytes = pages[0].ByteCount = places[3].offset - 1; break; /* ends before level 4 begins */
+            }
+            memset(p, 0, sizeof(*p));
+            memset(p->dma, 0x6b, sizeof(p->dma));
+            args.pDmaBuffer = p->dma;
+            args.pDmaBufferPrivateData = &p->private;
+            check_render_failure(&args, STATUS_INVALID_PARAMETER);
+        }
+        from = named; /* and the unchanged request is still taken */
+        surfaces[0] = chain_source;
+        surfaces[1] = chain_target;
+        pages[0].ByteCount = source_bytes;
+        memset(p, 0, sizeof(*p));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+        printf("Level source copy offline: source levels 1 to 4 read at their places; "
+               "13 bad requests refused\n");
+#else
+        (void)places;
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0x6b, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+        printf("Level source copy offline: refused without the D3D9 switch\n");
+#endif
+        pages[0].ByteCount = linear_pages;
+        memset(p, 0, sizeof(*p));
+    }
+
     /* A command that names a shared surface VidMm has taken out of the
      * aperture (no backing pages, no GPU address) is refused while Render
      * builds it (card #96), as source and as destination. */
@@ -4065,7 +4169,8 @@ void mainCRTStartup(void)
                              OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
                              (OSVGPU_INTERNAL_D3D9_HAL ?
                               OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
-                              OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW : 0u) |
+                              OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW |
+                              OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE : 0u) |
                              OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
                              OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY |
                              OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY |

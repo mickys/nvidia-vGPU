@@ -241,6 +241,15 @@ typedef struct osvgpu_wddm_level_copy {
     osvgpu_wddm_color_copy copy;
     uint32_t destination_level;
 } osvgpu_wddm_level_copy;
+/* COPY_COLOR_LEVEL whose source is one smaller level of a linear BGRA8 mip
+ * chain (OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE, card #296): level.copy.size
+ * is the size of this structure, source_level is 1 or more, and the source
+ * rectangle is in that level's texels. The level's place is the miniport's to
+ * work out (osvgpu_linear_level_make); the packet names no offset. */
+typedef struct osvgpu_wddm_level_source_copy {
+    osvgpu_wddm_level_copy level;
+    uint32_t source_level;
+} osvgpu_wddm_level_source_copy;
 typedef struct osvgpu_wddm_rect_fill {
     uint32_t magic, version, size, operation;
     uint32_t left, top, right, bottom, color;
@@ -422,6 +431,9 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
  * B8G8R8X8_UNORM mip chain (no array layers, no primary or standard
  * allocation) from a pitch-linear B8G8R8A8_UNORM surface, byte for byte. */
 #define OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY 0x20000000u
+/* In features3. The miniport takes osvgpu_wddm_level_source_copy: set in a
+ * build with the D3D9 switch. */
+#define OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE 0x40000000u
 /* In features3. The miniport accepts OSVGPU_WDDM_COMMAND_TIMESTAMP: set in a
  * build with the D3D9 switch or with the Vulkan timestamp trial. Bit 0x01000000
  * is LINEAR_COLOR_COPY on main, so this takes the free bit 0x00010000. */
