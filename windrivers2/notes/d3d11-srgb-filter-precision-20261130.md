@@ -253,3 +253,60 @@ Xid 31). c04 was shut down cleanly and its child reset to b0004.
 
 Still open from #225: the vendor driver or a coordinator decision on it (item 1), the sampler and header field test
 (item 3), and, of item 2, whether blended results are within what Direct3D allows.
+(Card #283 has since run the field test; see the next section.)
+
+## The unset header and sampler fields (card #283, field test, 2026-12-01)
+
+**Result: setting the fields that Mesa sets and the driver leaves at zero changed none of the readings.** So they are
+not what puts the vGPU's blends where the section above found them. Nothing is changed in the driver.
+
+**The fields.** Compared with NVK's sampler (`src/nouveau/vulkan/nvk_sampler.c`) and NIL's texture header for this
+GPU's header form (`src/nouveau/nil/descriptor.rs`, the `nvb097` function) in the Mesa 26.3.0 tree the shader
+compiler is built from, for what this test uses (a 2D pitch-linear, one-level texture; point and linear clamp
+samplers without anisotropy). Mesa sets these and `include/osvgpu/texture.h` leaves them zero:
+
+| where | field and Mesa's value | bits |
+|---|---|---|
+| texture header | `LOD_ANISO_QUALITY2` set, `LOD_ANISO_QUALITY` high, `LOD_ISO_QUALITY` high | word 3, bits 16, 17, 18 |
+| texture header | `ANISO_FINE_SPREAD_FUNC` two, `ANISO_COARSE_SPREAD_FUNC` one | word 6, bits 23 to 26 |
+| sampler | `FONT_FILTER_WIDTH` and `FONT_FILTER_HEIGHT` 2 | word 0, bits 14 to 19 |
+| sampler | `CUBEMAP_INTERFACE_FILTERING` auto span seam | word 1, bits 8 and 9 |
+
+In the rest that these two Mesa functions set for this case, I found no value that differs from the driver's
+(`TRILIN_OPT` among them: NVK's is 0 without anisotropy), apart from the sampler's border colour words, which NVK
+fills whatever the address mode is and a clamp sampler does not use. This is a comparison by reading.
+
+**Method.** `test_d3d11_srgb_precision` (no argument: 34,816 readings, each with the vGPU's and WARP's value) on c03,
+base b0004, round r0009, three signed trials with default switches, each from `main` at `421e35e1`, installed and
+cold booted once, the test run once each; each build script recorded its source before `make`:
+
+- **6325** (a), clean: the baseline.
+- **6326** (b): all the fields of the table set at once, in `osvgpu_texture_header` and in the general path of
+  `osvgpu_sampler_header_borders` (a diagnostic, not committed). A host program built from the same header showed
+  that it writes the table's field values and changes no other bit: it sets word 3 bits 16 to 18 and word 6 bits 24
+  and 25 of the header, and word 0 bits 14 and 17 and word 1 bit 9 of the samplers; none is cleared.
+- **6327** (c), a positive control at the same two places: the header reports half the texture's width, and the
+  sampler is forced to point filtering.
+
+**Readings.**
+
+- **a against b: no difference.** Leaving out the lines that hold the adapter's LUID or the DLL's path, all 34,829
+  output lines are identical, the 34,816 readings among them.
+- **c reaches the GPU through both places.** 30,158 of the vGPU's readings differ from a (the point rows too, which
+  forcing point filtering cannot change). In c every linear reading equals the point reading of the same case, code
+  and weight (4,352 of 4,352 in each of the four cases); in a and b that holds for 527 or 528 of 4,352.
+- WARP's readings are the same in all three runs.
+
+**What this does and does not show.** Together with the control, it shows that in this test the added bits, set
+together, do not change what is read. Not shown: each field by itself (they were set together; two that cancel each
+other would not be seen); anything about block-linear or mipped textures, or about anisotropic or mip filtering,
+which is where the quality and spread fields would be expected to act; fields that neither the driver nor these Mesa
+functions set; what NVIDIA's own driver sets. The control shows that the two places reach the GPU, not that each
+added bit is read by it. One run of each trial.
+
+**Health.** At each run: Code 0, no minidump, bugcheck event or application error, no display or TDR event. Host
+`journalctl -k` from 16:00:48 to 16:17:19 on 2026-12-01 (the three sessions and the time between them), 119 kernel
+lines: no `NVRM: Xid` (the search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31). No memory pressure.
+
+Still open from card #283: whether Direct3D allows the blended results (with the filter-weight tolerance question),
+and the vendor-driver comparison or a coordinator decision on it.
