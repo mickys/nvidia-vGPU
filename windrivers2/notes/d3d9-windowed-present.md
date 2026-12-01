@@ -333,7 +333,8 @@ and when any `Flags` are accepted.
 
 Code 0 before and after, no minidump, bugcheck 1001, application error or display or TDR event. `journalctl -k` on
 the host (27 kernel lines, watched during the run) had no `NVRM: Xid`. No memory pressure. No taskbar is visible in
-the screenshots after logon, including the one taken after `ex`, before `flipex` ran; that was not investigated.
+the screenshots after logon, including the one taken after `ex`, before `flipex` ran; that was not investigated. (Card #298
+later examined the missing task bar: `d3d9-taskbar-ddi-trace-20261201.md`.)
 
 ## FLIPEX: the refused `Present1` has no destination (card #241, first piece, 2026-12-01)
 

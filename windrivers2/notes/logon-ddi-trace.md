@@ -13,7 +13,8 @@ Hold the slot first; the script resets the child before and after.
 
 In a trace build:
 - With the directory `C:\ProgramData\osvgpu\trace` present, each process writes
-  `<exe>-<pid>.log` there (otherwise the old single file is used).
+  `<exe>-<pid>.log` there (otherwise the old single file is used). In the one boot compared, the task bar was drawn
+  late with this folder present (`d3d9-taskbar-ddi-trace-20261201.md`).
 - Every refused `CalcPrivate*Size` logs `Refused size <file> line <n>` (the value
   is the source line, in hex). The runtime turns such a refusal into
   `E_OUTOFMEMORY` for the application **without** calling `pfnSetErrorCb`, which
