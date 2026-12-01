@@ -609,6 +609,44 @@ display or TDR event. A live host Xid watch ran in each session. `journalctl -k`
 17:51:39: 27 kernel lines; 17:52:41 to 17:56:20: 27) has no `NVRM: Xid`; the same search over 2026-11-30 16:25 to
 16:26 finds that day's Xid 31. No memory pressure.
 
-**Still open** (card #349): the zero refresh counts and time, the blt-model statistics with the flag, what paces
-interval one, a full-screen chain, DWM's view of `A8R8G8B8` buffers, a per-pixel-alpha window, other applications and
-what the miniport sees of these presents.
+**Still open** (card #349, now card #364): the zero refresh counts and time, the blt-model statistics with the flag,
+what paces interval one, a full-screen chain, DWM's view of `A8R8G8B8` buffers, a per-pixel-alpha window, other
+applications and what the miniport sees of these presents.
+
+## The zero statistics fields are written, and windowed intervals two to four are refused (card #349, one piece, 2026-12-01)
+
+**Change: the guest test only.** `test_d3d9_window_ops present-stats` now fills `D3DPRESENTSTATS` with `0xA5` bytes
+before each `GetPresentStats`, prints every field in hex with `SyncGPUTime`, and adds intervals two to four to both
+kinds of chain; a refused create of one of those is a reading, not a failure.
+
+**Run.** c03 (r0009 on `b0004`), signed trial 2026.11.30.6338 with `OSVGPU_INTERNAL_D3D9_HAL=1`, no driver source
+changed, one boot after the install; the step ran once and passed (no failed present, every last colour right).
+
+- **FLIPEX chains made with `D3DCREATE_ENABLE_PRESENTSTATS` (immediate and interval one):** in all six readings,
+  `PresentRefreshCount`, `SyncRefreshCount`, `SyncQPCTime` and `SyncGPUTime` read 0, the first (disjoint) reading of
+  each chain included. **The pattern was gone, so something wrote those zeros**; #333's zeros could not be told from
+  unwritten fields. Who writes them (the runtime, DxgKrnl or from what the miniport reports) was **not** looked into:
+  the user-mode driver's table has no call that returns these statistics.
+- **Chains without FLIPEX (without the flag):** both statistics calls answered `D3DERR_INVALIDCALL` and the structure
+  kept the pattern in all six readings. As #333 says, that is no evidence about the driver.
+- **Intervals two, three and four:** `CreateDeviceEx` answered `D3DERR_INVALIDCALL` for every one, with FLIPEX and
+  without, so **no windowed chain with them could be run.** Microsoft's `D3DPRESENT` page
+  (`learn.microsoft.com/en-us/windows/win32/direct3d9/d3dpresent`, read 2026-12-01): "Windowed mode supports
+  D3DPRESENT_INTERVAL_DEFAULT, D3DPRESENT_INTERVAL_IMMEDIATE, and D3DPRESENT_INTERVAL_ONE." Which layer refused was
+  not established. Full screen was not tried.
+- Pacing, over 240 presents each: without FLIPEX 195.2 a second immediate and 57.0 at interval one; with FLIPEX 144.0
+  and 62.3 (one run; the host's load was not measured).
+- `PresentCount` was again behind `GetLastPresentCount` in every FLIPEX reading.
+
+Health: at the end of the test boot, no driver problem, minidump, bugcheck event, application error or display or TDR
+event (the install boot was not read). A live `journalctl -k -f` guard ran in each boot; the host window 18:26:50 to
+18:31:00 has 28 kernel lines and no `NVRM: Xid` (the same search over 2026-11-30 16:25 to 16:26 finds that day's one).
+Three starts: the first after the reset shut itself off after 5 s. No memory pressure. c03 was left shut off and reset
+to `b0004`.
+
+The trial was built from `68a5a33f` plus the test change, before #345's change to `osvgpu_umd_d3d9_draw.inc`; the
+step was `test_d3d9_window_ops present-stats`.
+
+**Still open** (card #364): who writes the zeros, blt-model statistics with the flag, the lagging `PresentCount`, what
+paces interval one, full screen and its intervals, why the FLIPEX window shows opaque and DWM's view of `A8R8G8B8`
+buffers, a per-pixel-alpha window, other applications and what the miniport sees of these presents.

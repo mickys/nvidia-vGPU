@@ -968,14 +968,23 @@ static void step_present_stats()
     printf("display %ux%u refresh=%u Hz\n", mode.Width, mode.Height, mode.RefreshRate);
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
+    /* Intervals two to four (card #349) may be refused for a windowed chain:
+     * then the create's answer is the reading. */
+    const struct { UINT value; const char *name; DWORD plain_colour, flip_colour; } intervals[] = {
+        {D3DPRESENT_INTERVAL_IMMEDIATE, "immediate", 0x503070, 0x705030},
+        {D3DPRESENT_INTERVAL_ONE, "interval one", 0x507030, 0x305070},
+        {D3DPRESENT_INTERVAL_TWO, "interval two", 0x703050, 0x307050},
+        {D3DPRESENT_INTERVAL_THREE, "interval three", 0x609020, 0x209060},
+        {D3DPRESENT_INTERVAL_FOUR, "interval four", 0x902060, 0x602090},
+    };
     for (int flip = 0; flip < 2; ++flip)
-        for (int one = 0; one < 2; ++one) {
-            const char *name = flip ? (one ? "FLIPEX interval one" : "FLIPEX immediate")
-                                    : (one ? "PresentEx interval one" : "PresentEx immediate");
+        for (int interval = 0; interval < 5; ++interval) {
+            char name[48];
+            snprintf(name, sizeof(name), "%s %s", flip ? "FLIPEX" : "PresentEx",
+                     intervals[interval].name);
             HWND window = make_window(40, 40, 320, 240);
             D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
-            pp.PresentationInterval = one ? D3DPRESENT_INTERVAL_ONE
-                                          : D3DPRESENT_INTERVAL_IMMEDIATE;
+            pp.PresentationInterval = intervals[interval].value;
             if (flip) {
                 pp.SwapEffect = D3DSWAPEFFECT_FLIPEX;
                 pp.BackBufferCount = 2;
@@ -983,8 +992,12 @@ static void step_present_stats()
             IDirect3DDevice9Ex *device = nullptr;
             const DWORD behaviour = D3DCREATE_SOFTWARE_VERTEXPROCESSING |
                 (flip ? D3DCREATE_ENABLE_PRESENTSTATS : 0);
-            if (!call("CreateDeviceEx", d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
-                    behaviour, &pp, nullptr, &device))) {
+            const HRESULT made = d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
+                behaviour, &pp, nullptr, &device);
+            printf("create %s: CreateDeviceEx=0x%08lx\n", name,
+                   static_cast<unsigned long>(made));
+            if (FAILED(made)) {
+                if (interval < 2) ++failures;
                 DestroyWindow(window);
                 continue;
             }
@@ -1019,19 +1032,23 @@ static void step_present_stats()
                 if (reading == 2) pump(500);
                 UINT last = 0;
                 const HRESULT counted = chain_ex->GetLastPresentCount(&last);
-                D3DPRESENTSTATS stats = {};
+                /* Filled with 0xA5 bytes: a field read as zero was written,
+                 * one that still holds the pattern was not (card #349). */
+                D3DPRESENTSTATS stats;
+                memset(&stats, 0xa5, sizeof(stats));
                 const HRESULT read = chain_ex->GetPresentStats(&stats);
                 printf("stats %s %s: GetLastPresentCount=0x%08lx %u GetPresentStats=0x%08lx "
-                       "PresentCount=%u PresentRefreshCount=%u SyncRefreshCount=%u "
-                       "SyncQPCTime=%lld\n", name, when[reading],
+                       "PresentCount=0x%08x PresentRefreshCount=0x%08x SyncRefreshCount=0x%08x "
+                       "SyncQPCTime=0x%016llx SyncGPUTime=0x%016llx\n", name, when[reading],
                        static_cast<unsigned long>(counted), last,
                        static_cast<unsigned long>(read), stats.PresentCount,
                        stats.PresentRefreshCount, stats.SyncRefreshCount,
-                       static_cast<long long>(stats.SyncQPCTime.QuadPart));
+                       static_cast<unsigned long long>(stats.SyncQPCTime.QuadPart),
+                       static_cast<unsigned long long>(stats.SyncGPUTime.QuadPart));
             }
             fflush(stdout);
-            const DWORD last_colour = flip ? (one ? 0x305070 : 0x705030)
-                                           : (one ? 0x507030 : 0x503070);
+            const DWORD last_colour = flip ? intervals[interval].flip_colour
+                                           : intervals[interval].plain_colour;
             clear_and_present(device, last_colour);
             pump(700);
             shows_all(name, window, last_colour);
