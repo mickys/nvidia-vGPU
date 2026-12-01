@@ -251,7 +251,8 @@ queued start fails is waited for as before.
 a lost reply, with the real submission, completion path and predicate: a free would wait while both packets are
 queued, not once the second is held back, and again once a packet is accepted behind it (failed space). It fails when
 the held packet is not marked, and when virtual packets are ignored altogether. The wait function itself was not run
-on a held head, and nothing ran on a guest. The memory-pressure ban stands.
+on a held head in this piece (card #272 since runs it offline; see the last section), and nothing ran on a guest. The
+memory-pressure ban stands.
 
 ### #215 on a guest with GPU-MMU, no memory pressure (card #258, 2026-12-01)
 
@@ -357,3 +358,31 @@ after its reading: the same searches with the same results, and no application e
 requested shutdowns were clean; the child was then reset to the base. Host `journalctl -k` from
 14:57:00 to 15:01:52 (44 kernel lines, also watched every 2 s while the scripts ran): no `NVRM: Xid` (the search over
 2026-11-30 16:25 to 16:26 finds that day's Xid 31).
+
+## Fifth piece (card #272, first piece, 2026-12-01): the wait itself on a held head, offline
+
+**Test only; the driver is unchanged.** `make test-wddm-virtual` now takes `osvgpu_wddm_drain_va_users` and its time
+limit from `wddm.c`, as it already took the wait's predicate, and `virtual_queued_recheck` calls it, for an allocation
+last used by DMA buffer 1, on the queues the real submission and completion code leaves. The replay's delay stub moves
+the clock 1 ms for each of the wait's sleeps where a case asks for it; any other sleep still ends the process. Nothing
+else runs during a sleep, so no queued packet retires while the wait is in it.
+
+| queue | completion state | 1 ms sleeps | wait counted | give-up counted |
+| --- | --- | --- | --- | --- |
+| the held packet alone (failed space, and lost reply) | `MARKERS_MATCHED` | 0 | no | no |
+| failed space, a packet accepted behind the held one | `MARKERS_MATCHED` | 2000 | yes | **yes** |
+| failed space, after the fault report, both still queued | `TERMINAL` | 0 | yes | **yes** |
+| lost reply, after the fault report, the held packet alone | `TERMINAL` | 0 | no | no |
+
+Each row also checks that each of the two registry traces is written exactly where its count rises. So the held packet
+by itself no longer delays a free, here through the wait and not only its predicate. **In the two rows with a give-up
+the wait returns with a packet queued that its predicate counts as a possible user, and by the code its caller then
+frees.** Those are two of the open give-up paths. Neither is fixed here: both move, with the rest of card #272's
+list, to card #295. The test records today's behaviour, so a change that closes one has to change these cases. Five
+changed copies of the wait each fail them: a terminal queue not taken as stuck, a 4 s limit, a give-up not counted,
+never waiting, and a wait counted with nothing queued for it. The delay stub also ends the replay at 10,000 sleeps, so
+a wait without a time limit fails it.
+
+**Not shown:** what happens when a packet retires during the wait (the present-pitch replay covers that on a queue it
+writes itself), a resetting queue with a held head, and anything on a guest. The memory-pressure ban stands, and no
+guest ran.

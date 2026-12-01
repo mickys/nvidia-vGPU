@@ -12,6 +12,9 @@ def emit(name):
 print('#if OSVGPU_INTERNAL_GPUMMU')
 print(re.search(r'^#define OSVGPU_WDDM_DMA_EPOCH_NEVER_STARTED [^\n]+$', s, re.M)[0])
 emit('dma_may_be_queued')
+# The wait itself, for the cases that run it on a held queue (card #272).
+print(re.search(r'^#define OSVGPU_VA_DRAIN_BOUND_100NS [^\n]+$', s, re.M)[0])
+emit('drain_va_users')
 print('#endif')
 print("#if OSVGPU_SPIRV_RENDER_PASS_ENABLED")
 for name in ("release_resolve_images", "discard_resolves", "pin_resolve_images", "upload_resolve"):

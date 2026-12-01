@@ -137,7 +137,21 @@ static ULONGLONG query_interrupt_time(PULONGLONG qpc)
     return now;
 }
 #define KeQueryInterruptTimePrecise query_interrupt_time
-#define KeDelayExecutionThread(mode,alertable,delay) (ExitProcess(1), 0)
+/* The one sleep the harness allows is the free wait's, of 1 ms, and only where a
+ * case asks for it: each moves the clock on and is counted. Any other sleep ends
+ * the process, as before, and so does a count far past the wait's limit: a wait
+ * that lost its limit then fails the replay instead of hanging it. */
+static BOOLEAN drain_sleeps_allowed;
+static UINT drain_sleeps;
+static __attribute__((unused)) NTSTATUS c6_delay(LONGLONG interval)
+{
+    if (!drain_sleeps_allowed || interval != -10000 || drain_sleeps >= 10000)
+        ExitProcess(1);
+    ++drain_sleeps;
+    now += 10000;
+    return STATUS_SUCCESS;
+}
+#define KeDelayExecutionThread(mode,alertable,delay) c6_delay((delay)->QuadPart)
 #define KeQueryPerformanceCounter query_performance_counter
 #define KeQuerySystemTimePrecise query_system_time
 #undef KeGetCurrentIrql
@@ -589,6 +603,10 @@ static NTSTATUS osvgpu_wddm_drop_compute_alias(osvgpu_wddm_adapter *a,
 { (void)a; (void)allocation; CHECK(FALSE); return STATUS_UNSUCCESSFUL; }
 static void osvgpu_wddm_detach_compute_owner(osvgpu_wddm_allocation *allocation)
 { (void)allocation; CHECK(FALSE); }
+#endif
+/* The replay does not check the tag record (card #255). */
+#if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
+#define osvgpu_wddm_va_tags_note(adapter, last_use) ((void)0)
 #endif
 #include "c6-queue.inc"
 

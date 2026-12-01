@@ -246,6 +246,37 @@ static void refused(DXGKARG_SUBMITCOMMANDVIRTUAL args, ULONG reason,
           adapter.graphics_last_submitted_fence == fence);
 }
 
+/* The wait before a free (osvgpu_wddm_drain_va_users) itself, for an
+ * allocation last used by DMA buffer 1, on the queue as it is (card #272): the
+ * 1 ms sleeps it takes, and what it counts and traces. It changes nothing in the
+ * queue, and here nothing else runs while it sleeps, so a packet that could
+ * retire does not. */
+static void drained(const char *when, UINT sleeps, LONG waits, LONG gave_up)
+{
+    const LONG waits_before = adapter.va_drain_waits;
+    const LONG gave_up_before = adapter.va_drain_gave_up;
+    const ULONG count = adapter.graphics_queue_count;
+    host_trace_count = 0;
+    drain_sleeps = 0;
+    drain_sleeps_allowed = TRUE;
+    osvgpu_wddm_drain_va_users(&adapter, 1);
+    drain_sleeps_allowed = FALSE;
+    if (drain_sleeps != sleeps ||
+        adapter.va_drain_waits - waits_before != waits ||
+        adapter.va_drain_gave_up - gave_up_before != gave_up)
+        printf("free wait, %s: %u sleeps, %ld waits, %ld give-ups\n", when,
+               drain_sleeps, (long)(adapter.va_drain_waits - waits_before),
+               (long)(adapter.va_drain_gave_up - gave_up_before));
+    CHECK(drain_sleeps == sleeps &&
+          adapter.va_drain_waits - waits_before == waits &&
+          adapter.va_drain_gave_up - gave_up_before == gave_up);
+    CHECK(traced_value(L"VaDrainWaitCountTrace") ==
+              (waits ? (ULONG)adapter.va_drain_waits : ~0ull) &&
+          traced_value(L"VaDrainGaveUpCountTrace") ==
+              (gave_up ? (ULONG)adapter.va_drain_gave_up : ~0ull));
+    CHECK(adapter.graphics_queue_count == count && !locks && !mutex_depth);
+}
+
 /* A packet waiting behind another one was accepted while its space followed
  * VidMm. If that ends before its turn, it is not given to the channel. */
 static void virtual_queued_recheck(BOOLEAN lost_reply)
@@ -292,6 +323,9 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
           adapter.graphics_queued_fault_status == STATUS_DEVICE_NOT_READY);
     /* Held back, never shown to the host: no free waits for it (card #215). */
     CHECK(!osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+    /* Nor does the wait itself: with the held packet alone it returns without a
+     * sleep and counts nothing. */
+    drained("the held packet alone", 0, 0, 0);
     if (!lost_reply) {
         /* A packet accepted behind it has not been held back: it counts. */
         CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 203) == STATUS_SUCCESS);
@@ -299,11 +333,32 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
               osvgpu_wddm_dma_may_be_queued(&adapter, 1));
     }
 
+    if (!lost_reply) {
+        /* The packet behind the held one counts, and the queue is not terminal
+         * yet (the held head waits for its fault in MARKERS_MATCHED): the wait
+         * sleeps its 2 s out and gives up. Its caller then frees, with that
+         * packet queued. */
+        CHECK(adapter.graphics_completion_state == OSVGPU_COMPLETION_MARKERS_MATCHED);
+        /* The bound, written out: 2 s of 1 ms sleeps. */
+        drained("a packet behind the held one", 2000, 1, 1);
+        CHECK(osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+    } else {
+        drained("a lost reply, before the fault", 0, 0, 0);
+    }
+
     /* It takes the queued-fault path once its time is up. */
     now += OSVGPU_HEAD_TIMEOUT_100NS;
     tick();
     CHECK(fault_notifications == faults + 1 && faulted_fence == 202);
     fences_are(201, 201);
+    /* The queue is terminal now. With a packet still queued behind the held one
+     * the wait gives up at once and counts it, and its caller frees. With the
+     * held packet alone there is nothing to wait for. */
+    CHECK(adapter.graphics_completion_state == OSVGPU_COMPLETION_TERMINAL);
+    if (!lost_reply)
+        drained("the terminal queue with a packet behind", 0, 1, 1);
+    else
+        drained("the terminal queue with the held packet alone", 0, 0, 0);
 }
 
 /* The live mappings made through one object: VidMm's go through the space's
@@ -835,6 +890,9 @@ static void virtual_submission(void)
         virtual_refused_unmap_teardown((i & 1u) != 0, (i & 2u) != 0);
     puts("WDDM virtual submission: a queued packet does not start once its "
          "space has failed or a reply is lost; it is reported faulted");
+    puts("WDDM virtual submission: the wait before a free on a held head: none "
+         "for the held packet alone; with a packet behind it, 2 s and a give-up, "
+         "and a give-up at once on the terminal queue");
     puts("WDDM virtual submission: after a refused unmap the mapping, its "
          "virtual memory object and its space stay at the host; the process "
          "record stays only with a virtual channel");
