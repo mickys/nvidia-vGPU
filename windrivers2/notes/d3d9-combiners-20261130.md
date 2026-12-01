@@ -469,3 +469,7 @@ build, D3D9 HAL on, under Wine; judged by the last line the run printed as well 
 | the first tiled backing not counted | 12,444 / 49 / 5 | passes | fails |
 
 Test only; no driver source changed. Nothing ran on a GPU or guest.
+
+**Since card #345:** its cases submit 20 more packets, all textured (21 draws of converted chains and one after the new
+refused bias, less the two of the refusal case it replaces). The pin is 12,464 packets, 69 textured, 6 with a tiled
+backing.

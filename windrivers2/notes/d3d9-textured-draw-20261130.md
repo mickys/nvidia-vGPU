@@ -250,8 +250,8 @@ copy of the whole chain before every mip-filtered draw; it has not been measured
 
 **Still refused** with a mip filter (the first two until card #330, next section): `D3DSAMP_MAXMIPLEVEL` other than
 0, `D3DSAMP_MIPMAPLODBIAS` other than 0, other
-mip filters, and chains of widened or block-compressed formats. With either feature missing, every mip filter on a
-chain is refused as before. A texture of one level draws as before.
+mip filters, and chains of widened or block-compressed formats (those until card #345, the last section). With
+either feature missing, every mip filter on a chain is refused as before. A texture of one level draws as before.
 
 **The level-0 source, which #296 left unchecked:** `test-wddm-c6-callbacks`, in both builds, gives the miniport's
 `Render` a level copy into level 0 of a block-linear chain whose source is a linear 1280x800 allocation that also
@@ -269,7 +269,7 @@ released with its chain.
 **Not shown:** any pixel. Whether the hardware picks the level Direct3D 9 would, and whether a draw reads what the
 copies before it have just written, need a guest. `MAXMIPLEVEL` and the LOD bias with a mip filter, `SetLOD`, and
 dynamic, widened and block-compressed chains above level 0 are not done (a dynamic `A8R8G8B8` chain does take a mip
-filter; no test covers it).
+filter; covered by a test since card #345).
 
 ## `MAXMIPLEVEL` and the LOD bias with a mip filter (card #330, one piece, 2026-12-01)
 
@@ -298,3 +298,31 @@ reports name no mip filter in `TextureFilterCaps` (`D3DPTFILTERCAPS_MIPFPOINT`, 
 `D3DPRASTERCAPS_MIPMAPLODBIAS` (`osvgpu_umd_d3d9.c`), so an application that reads the caps first would not ask for
 either; not changed here. `SetLOD`, widened and block-compressed chains with a mip filter, and copying only after a
 write are not done.
+
+## Widened and DXT chains with a mip filter (card #345, one piece, 2026-12-01)
+
+**Offline only: no GPU, guest or Windows runtime has run this.** Behind `OSVGPU_INTERNAL_D3D9_HAL=1`.
+
+**Change** (user-mode driver). A point or linear mip filter is now also taken on a chain of `L8`, `A8`, `R5G6B5`,
+`A1R5G5B5`, `X1R5G5B5`, `A4R4G4B4`, `A8L8`, `DXT1`, `DXT3` or `DXT5`. The format test in the mip filter rule is gone.
+The copies need nothing new: such a video texture is allocated as B8G8R8A8, with its levels where an `A8R8G8B8`
+chain has them, and `UpdateTexture`'s copy and a dynamic level's unlock each convert a level into it as they write it
+(other writers of these textures were not looked at for this card). The level copies and the draw are those of an
+`A8R8G8B8` chain. What a stage may sample is otherwise unchanged, as are the rules for `MAXMIPLEVEL`, the LOD bias and
+where the levels lie. The miniport is unchanged.
+
+**Also** (a test gap from #330's review): a bias with the bits `0x417fffff`, below 16 but rounding to 4096 in 256ths,
+is now among the refused values.
+
+**Offline.** `test_umd_d3d9_context`, HAL build, mock callbacks, 65x9 chains of four levels, each level filled with
+one texel or block of its own. Ten chains, one per format above, filled by `UpdateTexture`'s copy from a system memory
+chain; eleven dynamic chains, the same ten and `A8R8G8B8`, filled level by level through lock and unlock. For each: every
+texel of every level, at the offset and pitch `osvgpu_linear_level_make` gives (the rule the miniport's level copy
+uses), is the level's texel as B8G8R8A8, before and after the draw (expected values worked out in the test, not with the
+driver's conversion); the chain's allocation is B8G8R8A8; a linear mip filter then draws once after four level copies,
+from the block-linear copy. The mock runs the miniport's shared draw packet check on the draw.
+
+**Not shown:** any pixel, and so also not that the hardware samples the copy of such a chain as Direct3D 9 would.
+Each level holds one value, so a texel written to the wrong place within its level would not be seen by these cases.
+The caps still name no mip filter (the section above): not changed here. `SetLOD`, copying only after a write, and the
+guest check are not done. The cost of the copies before each draw is not measured.

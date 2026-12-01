@@ -652,16 +652,16 @@ static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
         level_at_its_place(texture, level);
 }
 
-/* A mip filter on a chain is taken for a point or linear one on a 32-bit chain
- * whose levels lie where the miniport's level copy looks. */
+/* A mip filter on a chain is taken for a point or linear one on a chain whose
+ * levels lie where the miniport's level copy looks. Every format a stage samples
+ * has 32-bit texels at each level in video memory: those of a narrow or
+ * compressed format were converted as they were written. */
 static BOOL chain_can_be_mip_filtered(const osvgpu_d3d9_device *device,
     const osvgpu_d3d9_resource *texture)
 {
     const DWORD *state = device->stage;
     const DWORD filter = state[D3DDDITSS_MIPFILTER];
-    if (!device->mip_copies ||
-        (filter != D3DTEXF_POINT && filter != D3DTEXF_LINEAR) ||
-        (texture->format != D3DDDIFMT_A8R8G8B8 && texture->format != D3DDDIFMT_X8R8G8B8))
+    if (!device->mip_copies || (filter != D3DTEXF_POINT && filter != D3DTEXF_LINEAR))
         return FALSE;
     for (UINT level = 1; level < texture->levels; ++level)
         if (!level_at_its_place(texture, level))

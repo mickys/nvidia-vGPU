@@ -260,8 +260,9 @@ static BOOL backing_committed(void)
  * 32x4 with rows of 256 bytes. */
 static BOOL half_target;
 
-/* The last description a texture was allocated with. */
+/* The last description a texture was allocated with, and its pages. */
 static osvgpu_umd_resource_desc texture_allocation;
+static BYTE *texture_pages;
 
 #if OSVGPU_INTERNAL_D3D9_HAL
 /* What the miniport would hold of each allocation a draw lists, by handle:
@@ -313,6 +314,7 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
         return S_OK;
     }
     if (args->hResource == &runtime_texture && info) {
+        texture_pages = (BYTE *)(UINT_PTR)info->pSystemMem;
         if (info->pPrivateDriverData &&
             info->PrivateDriverDataSize == sizeof(texture_allocation))
             memcpy(&texture_allocation, info->pPrivateDriverData, sizeof(texture_allocation));
@@ -3636,6 +3638,10 @@ static HRESULT APIENTRY draw_resident(HANDLE device, D3DDDI_MAKERESIDENT *args)
 static HRESULT APIENTRY draw_lock(HANDLE device, D3DDDICB_LOCK *args)
 {
     (void)device;
+    if (args->hAllocation == 4 && texture_pages) {
+        args->pData = texture_pages;
+        return S_OK;
+    }
     const UINT index = args->hAllocation - OWN_FIRST;
     if (index >= own_count || !own[index].live)
         return E_UNEXPECTED;
@@ -5056,6 +5062,183 @@ static int check_mip_copies(unsigned first, D3DKMT_HANDLE into, unsigned draws_b
     return 0;
 }
 
+/* The texel every position of level `level` of a converted chain is written
+ * with: into `source` as the application's format holds it (a texel, or a 4x4
+ * block of one colour), and returned as video memory holds it. */
+static UINT converted_texel(D3DDDIFORMAT format, UINT level, BYTE *source, UINT *size)
+{
+    static const UINT narrow[4] = {0x1234u, 0xabcdu, 0x7c1fu, 0x83e0u};
+    if (format == D3DDDIFMT_DXT1 || format == D3DDDIFMT_DXT3 || format == D3DDDIFMT_DXT5) {
+        *size = format == D3DDDIFMT_DXT1 ? 8u : 16u;
+        return solid_block(format, source, level * 5u + 2u);
+    }
+    UINT v = narrow[level];
+    if (format == D3DDDIFMT_A8R8G8B8) {
+        *size = 4;
+        v |= (0x40u + level) << 24 | 0x00560000u;
+        memcpy(source, &v, 4);
+        return v;
+    }
+    *size = format == D3DDDIFMT_L8 || format == D3DDDIFMT_A8 ? 1u : 2u;
+    v &= *size == 1 ? 0xffu : 0xffffu;
+    memcpy(source, &v, *size);
+    if (format == D3DDDIFMT_L8)
+        return 0xff000000u | v * 0x010101u;
+    if (format == D3DDDIFMT_A8)
+        return v << 24;
+    if (format == D3DDDIFMT_A8L8)
+        return (v >> 8) << 24 | (v & 255u) * 0x010101u;
+    if (format == D3DDDIFMT_R5G6B5)
+        return opaque565(v);
+    if (format == D3DDDIFMT_A4R4G4B4)
+        return (v >> 12) * 17u << 24 | ((v >> 8) & 15u) * 17u << 16 |
+            ((v >> 4) & 15u) * 17u << 8 | (v & 15u) * 17u;
+    return (format == D3DDDIFMT_X1R5G5B5 || v >> 15 ? 0xff000000u : 0) |
+        five((v >> 10) & 31u) << 16 | five((v >> 5) & 31u) << 8 | five(v & 31u);
+}
+
+/* The rows of a level of the application's format, filled with one texel or
+ * block: `pitch` bytes apart, `rows` of them. */
+static void fill_level(D3DDDIFORMAT format, UINT level, BYTE *to, UINT pitch,
+                       UINT width, UINT height)
+{
+    const BOOL blocks = format == D3DDDIFMT_DXT1 || format == D3DDDIFMT_DXT3 ||
+        format == D3DDDIFMT_DXT5;
+    BYTE one[16];
+    UINT size = 0;
+    converted_texel(format, level, one, &size);
+    const UINT across = blocks ? (width + 3u) / 4u : width;
+    for (UINT y = 0; y < (blocks ? (height + 3u) / 4u : height); ++y)
+        for (UINT x = 0; x < across; ++x)
+            memcpy(to + (size_t)y * pitch + (size_t)x * size, one, size);
+}
+
+/* Whether every texel the level copies read, where the miniport works each
+ * level of the 65x9 chain out to be, is its level's converted texel. */
+static int levels_converted(D3DDDIFORMAT format)
+{
+    static const UINT widths[4] = {65, 32, 16, 8}, heights[4] = {9, 4, 2, 1};
+    for (UINT level = 0; level < 4; ++level) {
+        uint64_t offset = 0;
+        uint32_t width = 65, height = 9, pitch = texture_allocation.pitch;
+        if (level)
+            CHECK(!osvgpu_linear_level_make(65, 9, level, &offset, &width, &height, &pitch));
+        CHECK(width == widths[level] && height == heights[level]);
+        BYTE one[16];
+        UINT size = 0;
+        const UINT expected = converted_texel(format, level, one, &size);
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x) {
+                UINT stored;
+                memcpy(&stored, texture_pages + offset + (size_t)y * pitch + 4u * x, 4);
+                if (stored != expected) {
+                    printf("format %u level %u texel %u,%u is %08x, expected %08x\n",
+                           (unsigned)format, level, x, y, stored, expected);
+                    return 1;
+                }
+            }
+    }
+    return 0;
+}
+
+/* A mip filter on a chain whose application format is not 32-bit (card #345):
+ * every level is converted into video memory by the copies from system memory
+ * (as UpdateTexture makes them) or, for a dynamic chain, by each level's unlock,
+ * and the draw reads the block-linear copy made from those levels. */
+static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
+    const D3DDDIARG_CREATERESOURCE *base, const D3DDDIARG_DRAWPRIMITIVE2 *draw)
+{
+    static const D3DDDIFORMAT formats[] = {D3DDDIFMT_R5G6B5, D3DDDIFMT_X1R5G5B5,
+        D3DDDIFMT_A1R5G5B5, D3DDDIFMT_A4R4G4B4, D3DDDIFMT_A8L8, D3DDDIFMT_L8,
+        D3DDDIFMT_A8, D3DDDIFMT_DXT1, D3DDDIFMT_DXT3, D3DDDIFMT_DXT5,
+        D3DDDIFMT_A8R8G8B8};
+    static const UINT widths[4] = {65, 32, 16, 8}, heights[4] = {9, 4, 2, 1};
+    static BYTE system[4][9 * 512];
+    const struct osvgpu_wddm_textured_draw *sent = (const void *)draw_commands;
+    D3DDDIARG_TEXTURESTAGESTATE filter = {0, D3DDDITSS_MIPFILTER, D3DTEXF_NONE};
+    UINT updated = 0, locked = 0;
+    for (UINT n = 0; n < ARRAYSIZE(formats); ++n)
+        for (UINT dynamic = 0; dynamic < 2; ++dynamic) {
+            const D3DDDIFORMAT format = formats[n];
+            /* A8R8G8B8 is not converted; here for its dynamic chain only. */
+            if (format == D3DDDIFMT_A8R8G8B8 && !dynamic)
+                continue;
+            const UINT block = format == D3DDDIFMT_DXT1 ? 8u :
+                format == D3DDDIFMT_DXT3 || format == D3DDDIFMT_DXT5 ? 16u : 0u;
+            D3DDDIARG_CREATERESOURCE video = *base;
+            video.hResource = &runtime_texture;
+            video.Format = format;
+            video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1,
+                .NotLockable = !dynamic, .Dynamic = dynamic};
+            CHECK(create_resource(funcs, device, &video) == S_OK);
+            CHECK(texture_allocation.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+                  texture_allocation.pitch == 512);
+            memset(texture_pages, 0x5a, texture_allocation.allocation_bytes);
+            if (dynamic) {
+                for (UINT level = 0; level < 4; ++level) {
+                    D3DDDIARG_LOCK lock = {.hResource = video.hResource,
+                                           .SubResourceIndex = level};
+                    const D3DDDIARG_UNLOCK unlock = {.hResource = video.hResource,
+                                                     .SubResourceIndex = level};
+                    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.pSurfData);
+                    fill_level(format, level, lock.pSurfData, lock.Pitch,
+                               widths[level], heights[level]);
+                    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+                }
+                ++locked;
+                CHECK(!levels_converted(format));
+            } else {
+                D3DDDI_SURFACEINFO surfaces[4];
+                for (UINT level = 0; level < 4; ++level) {
+                    BYTE one[16];
+                    UINT size = 0;
+                    converted_texel(format, level, one, &size);
+                    const UINT pitch = block ? (widths[level] + 3u) / 4u * block :
+                        (widths[level] * size + 3u) & ~3u;
+                    fill_level(format, level, system[level], pitch,
+                               widths[level], heights[level]);
+                    surfaces[level] = (D3DDDI_SURFACEINFO){.Width = widths[level],
+                        .Height = heights[level], .pSysMem = system[level],
+                        .SysMemPitch = pitch};
+                }
+                D3DDDIARG_CREATERESOURCE cpu = {.hResource = system,
+                    .Pool = D3DDDIPOOL_SYSTEMMEM, .Format = format, .pSurfList = surfaces,
+                    .SurfCount = 4, .MipLevels = 4, .Flags = {.Texture = 1}};
+                CHECK(create_resource(funcs, device, &cpu) == S_OK);
+                const D3DDDIARG_TEXBLT1 upload = {.hDstResource = video.hResource,
+                    .hSrcResource = cpu.hResource, .SrcRect = {0, 0, 65, 9}};
+                CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
+                ++updated;
+                CHECK(!levels_converted(format));
+                CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
+            }
+            CHECK(funcs->pfnSetTexture(device, 0, video.hResource) == S_OK);
+            filter.Value = D3DTEXF_LINEAR;
+            CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+            level_copy_count = 0;
+            const unsigned drawn = plain_draws, owned = own_count;
+            memset(draw_commands, 0, sizeof(struct osvgpu_wddm_textured_draw));
+            CHECK(funcs->pfnDrawPrimitive2(device, draw) == S_OK);
+            CHECK(plain_draws == drawn + 1u && own_count == owned + 1u);
+            const D3DKMT_HANDLE into = OWN_FIRST + own_count - 1u;
+            CHECK(check_mip_copies(0, into, drawn + counted_draws) == 0);
+            CHECK(sent->textures.samplers[1][0].mip_filter == 2 &&
+                  !sent->textures.views[1][0].format &&
+                  draw_list[sent->textures.allocations[1][0]].hAllocation == into);
+            /* The copies read the levels; they leave them as they were. */
+            CHECK(!levels_converted(format));
+            filter.Value = D3DTEXF_NONE;
+            CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
+            CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
+        }
+    CHECK(updated == 10u && locked == 11u);
+    printf("D3D9 mip filter on converted chains: %u filled from system memory and %u "
+           "dynamic, each level converted where the copies read it and drawn from the "
+           "block-linear copy passed\n", updated, locked);
+    level_copy_count = 0;
+    return 0;
+}
+
 /* A mip filter on a chain: the draw reads a block-linear copy, filled level by
  * level before each such draw. */
 static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
@@ -5296,6 +5479,8 @@ static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
             {0, D3DDDITSS_MAXMIPLEVEL, 0x01000000u},
             {0, D3DDDITSS_MAXMIPLEVEL, 0xffffffffu},
             {0, D3DDDITSS_MIPMAPLODBIAS, 0x41800000u},
+            /* Below 16, but its 256ths round to 4096, one past the packet's. */
+            {0, D3DDDITSS_MIPMAPLODBIAS, 0x417fffffu},
             {0, D3DDDITSS_MIPMAPLODBIAS, 0xc1800800u},
             {0, D3DDDITSS_MIPMAPLODBIAS, 0x7fc00000u},
             {0, D3DDDITSS_MIPMAPLODBIAS, 0x7f800000u},
@@ -5362,27 +5547,7 @@ static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
               sent->textures.samplers[1][0].mip_filter == 2);
         CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
 
-        /* A chain of a widened or a block-compressed format is refused with a
-         * mip filter, and drawn from its own level 0 without one. */
-        static const D3DDDIFORMAT others[2] = {D3DDDIFMT_R5G6B5, D3DDDIFMT_DXT1};
-        for (UINT i = 0; i < 2; ++i) {
-            chain.hResource = &runtime_texture;
-            chain.Format = others[i];
-            CHECK(create_resource(funcs, device, &chain) == S_OK);
-            CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
-            filter.Value = D3DTEXF_LINEAR;
-            CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
-            level_copy_count = 0;
-            drawn = plain_draws;
-            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
-            CHECK(!level_copy_count && plain_draws == drawn);
-            filter.Value = D3DTEXF_NONE;
-            CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
-            CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
-            CHECK(plain_draws == drawn + 1u && !level_copy_count &&
-                  draw_list[sent->textures.allocations[1][0]].hAllocation == 4);
-            CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
-        }
+        CHECK(!check_converted_chains(device, funcs, &chain, &draw));
 
         /* A texture of one level has nothing to filter to: no copy, and neither
          * a level nor a bias in the sampler. */
@@ -5601,7 +5766,7 @@ int main(void)
      * removes a draw in these tests changes them: update them here. */
     printf("D3D9 draw packets: the shared validator accepted all %u, %u of them textured, "
            "%u with a tiled backing\n", validated_draws, textured_validated, backed_draws);
-    CHECK(!refused_draws && validated_draws == 12444 && textured_validated == 49 &&
+    CHECK(!refused_draws && validated_draws == 12464 && textured_validated == 69 &&
           backed_draws == 6);
     CHECK(queue_creates && queue_destroys);
 #endif
