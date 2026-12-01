@@ -636,9 +636,39 @@ static int check_larger_chain_levels(HANDLE device, const D3DDDI_DEVICEFUNCS *fu
     CHECK(funcs->pfnTexBlt1(device, &tex) == E_INVALIDARG);
     CHECK(low[0][0][0] == 0x5a5a5a5au && low[1][0][0] == 0x5a5a5a5au);
     CHECK(funcs->pfnDestroyResource(device, opaque.hResource) == S_OK);
+
+    /* An opened surface, whose record has no level count (card #266), is taken
+     * as one level: the copy goes on to copy_box, which refuses an opened
+     * destination. Taken as no level, the call would report success having
+     * copied nothing. 32x4 is the source's level 1. */
+    const osvgpu_umd_standard_desc shared = {
+        .magic = OSVGPU_WDDM_STANDARD_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION,
+        .size = sizeof(shared), .width = 32, .height = 4, .pitch = 256,
+        .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = 4096,
+    };
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    D3DDDI_OPENALLOCATIONINFO2 info = {
+#else
+    D3DDDI_OPENALLOCATIONINFO info = {
+#endif
+        .hAllocation = 9, .pPrivateDriverData = (void *)&shared,
+        .PrivateDriverDataSize = sizeof(shared),
+    };
+    int runtime_surface;
+    D3DDDIARG_OPENRESOURCE open = {.NumAllocations = 1, .hResource = &runtime_surface};
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    open.pOpenAllocationInfo2 = &info;
+#else
+    open.pOpenAllocationInfo = &info;
+#endif
+    CHECK(funcs->pfnOpenResource(device, &open) == S_OK);
+    tex = (D3DDDIARG_TEXBLT1){.hDstResource = open.hResource, .hSrcResource = from,
+        .SrcRect = {0, 0, 65, 9}};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnDestroyResource(device, open.hResource) == S_OK);
     CHECK(funcs->pfnDestroyResource(device, cut.hResource) == S_OK);
     puts("D3D9 larger-chain UpdateTexture: level count, sizes, locked and other-format "
-         "levels passed");
+         "levels and an opened destination passed");
     return 0;
 }
 #endif
@@ -802,8 +832,10 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     tex.DstPoint = (POINT){0, 1};
     CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
     tex.DstPoint = (POINT){0, 0};
-    static const RECT one_off[] = {{0, 1, 65, 9}, {0, 0, 64, 9}, {0, 0, 65, 8}};
-    for (UINT i = 0; i < 3; ++i) {
+    /* The last two go past the source, to the right and below (card #266). */
+    static const RECT one_off[] = {{0, 1, 65, 9}, {0, 0, 64, 9}, {0, 0, 65, 8},
+                                   {0, 0, 66, 9}, {0, 0, 65, 10}};
+    for (UINT i = 0; i < 5; ++i) {
         tex.SrcRect = one_off[i];
         CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
     }

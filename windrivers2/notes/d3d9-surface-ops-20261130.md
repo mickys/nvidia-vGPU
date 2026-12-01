@@ -383,13 +383,30 @@ or skips block formats. The native run is below.
 **Each condition alone (card #231, first piece, offline, 2026-12-01).** The
 cases above did not separate the conditions of `copy_larger_chain`. Added: a
 destination that asks for one level more than the source has from the matching
-one (refused with nothing written, where the exact number is copied); each of the
-two destination point values and of the four rectangle values alone; and a
+one (refused with nothing written, where the exact number is copied); separate
+cases for the destination point's vertical value and the rectangle's top, right
+and bottom (its horizontal value and left edge already had their own); and a
 destination with a source level's width but another height (the 30x4 case has the
 height and not the width). Ten changes to the function each fail the test: the
 level count left out or one too large (the test then dies of a null pointer
-read), each of those six values unchecked, and a size matched by width or by
-height only.
+read), each of the six point and rectangle values unchecked, and a size matched
+by width or by height only. Three of the ten, the point's horizontal value, the
+rectangle's left edge and a size matched by height only, already failed the tests
+from before this card; the other seven passed them (run for card #266 on the
+tree before #231, `27906a58`).
+
+**Two changes that survived the review of #231 (card #266, first piece, offline,
+2026-12-01).** Both passed the whole test and now fail it. *The level count's
+fallback:* `copy_larger_chain` takes a destination without a level count as one
+level. By the code, among the resources an application's handle can name, only an
+opened shared surface has none (`open_resource`; system-memory and video
+resources, render targets among them, set it from the surface count). An
+`UpdateTexture` into an opened 32x4 surface from the larger chain now has a case:
+it gets `D3DERR_NOTAVAILABLE`, from `copy_box`, which takes no opened
+destination; without the fallback it returns success having copied nothing.
+Whether `d3d9.dll` ever sends such a call was not looked at. *A rectangle past the
+source:* cases with a right edge of 66 and a bottom of 10 on the 65x9 source;
+refusing only a rectangle that is too small, on either edge, now fails.
 
 Two things the driver does there, now run by the test and not requirements: a
 source and destination of different formats get `E_INVALIDARG` (`copy_box`'s
