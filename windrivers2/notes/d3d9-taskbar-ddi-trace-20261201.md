@@ -62,3 +62,43 @@ Each boot had its own live `journalctl -k -f` guard, with no `NVRM: Xid`. The ho
 kernel lines and no `NVRM: Xid` (the control window, 2026-11-30 16:25 to 16:26, has one). At the end of each boot the
 guest showed no driver problem, minidump, bugcheck event, application error or display event. Seven starts: the first
 after the reset shut itself off after 6 s. No memory pressure. c03 was left shut off and reset to `b0004`.
+
+## Both switches, and a D3D9 test (card #322, 2026-12-01)
+
+**#269's black strip was not seen.** One run on c03 (r0009 on `b0004`): signed trial 2026.11.30.6332 from a clean
+`fbcfa67d` with `OSVGPU_INTERNAL_D3D9_HAL=1 OSVGPU_DDI_TRACE=1`, installed by the base driver, which also made the
+trace folder, then **one cold boot** of the trial. In it `test_d3d9_window_ops ex` ran once and passed (the program's
+hash in the guest equals the built one's). Times are from the moment the run script saw the desktop.
+
+| picture | task bar | black strip |
+| --- | --- | --- |
+| 16 s and 62 s, before the test | **not drawn**; the wallpaper reaches the bottom edge | none |
+| *the test was started at 97 s and had ended before the next picture* | | |
+| 118, 174, 229 and 285 s | drawn | none |
+
+- With both switches the bar was late, as with the trace alone in the boots above (one boot of each kind).
+- A window probe at 86 s, before the test, found `Shell_TrayWnd` visible with `TrayNotifyWnd` and `Start` of zero
+  width; the one at 290 s found them 207 and 45 pixels wide.
+- In a listing, Explorer's log (1,033,238 bytes) and DWM's (1,868,876 bytes) were both last written at 17:36:00, 234 s
+  after the desktop came up, so Explorer was still writing lines well after the bar was in the pictures. This time the
+  logs were saved with the card's evidence; the saved copies are 1,035,144 and 1,872,214 bytes, so both were written
+  again after that listing. Their lines carry no time, and they were not analysed.
+- **This was not #269's timing.** #269 started its test less than 43 s after the desktop came up (its boot picture, at
+  20 s, has no bar and no strip; the first picture after the test, at 43 s, already has the black strip).
+  Here the test started at 97 s. No picture or probe was taken at that moment, so it is not known whether the bar was drawn by then. **So the run does not say
+  whether the strip appears, or how long it lasts, when a D3D9 test runs before the bar is first drawn.**
+- Not done: any change to how lines are written, so **the cause of the delay is still not measured**
+  (`osvgpu_trace_ddi` tries an ETW session first and writes files only when none takes the line; no session was used).
+
+**My judgement, for whoever decides:** the strip has been seen only in #269's two sessions, both trace builds with the
+HAL. Neither #298 nor this run ran a D3D9 test on a build without the trace, so **whether the strip needs the trace is
+not known**. Here the bar is first seen in the picture after the test, so this boot does not show whether it came by
+itself; in #298's boot, which ran no D3D9 test, it did (149 s). I would treat the **delay** as a limit of the trace
+build. The strip question stays open (card #344).
+
+Health: at the end of the trial boot, no driver problem, minidump, bugcheck event, application error or display event
+(read once; the install boot was not read). A live `journalctl -k -f` guard ran in each boot; the host window 17:29:48
+to 17:37:40 has 28 kernel lines and no `NVRM: Xid` (the control window above has one). Three starts (host time):
+17:29:51 release driver, the domain shut itself off (seen 17:29:56); 17:29:56 release driver, trial installed, clean
+stop, off by 17:31:30; 17:31:40 trial 6332, the one test boot, clean stop, off by 17:37:21. Child reset 57 at 17:29:51,
+58 at 17:37:33. No memory pressure. c03 was left shut off and reset to `b0004`.
