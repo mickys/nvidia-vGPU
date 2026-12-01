@@ -8,7 +8,11 @@
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
 //                                    --border [--warp] | --border-compare | --border-dump |
 //                                    --empty-slots [--warp] | --empty-rest [--warp] |
-//                                    --array-size [--warp]]
+//                                    --array-size [--warp] | --vertex-bc]
+// --vertex-bc draws, on the vGPU and on WARP in one process, what a vs_4_0
+// shader reads from one-level RGBA8 (control), BC1_UNORM, BC1_UNORM_SRGB and
+// BC3_UNORM views with Load and with point and linear SampleLevel, and the same
+// reads from a pixel shader (card #310; see vertex_bc()).
 // --array-size asks a 16x8 RGBA8 array of 4 layers and 3 mips for its size through
 // two views (all of it, and mips 1..2 of layers 1..2), for the view's mip 0 and 1,
 // the mip given at run time, and checks width, height, layers and mip count.
@@ -1032,6 +1036,234 @@ static int bc_dump(IDXGIAdapter *adapter)
     return failures ? 1 : 0;
 }
 
+// --vertex-bc (card #310): a vertex shader reads the one-level BC views that
+// card #294 admitted. The 64x64 target is an 8x8 grid of quads; each quad's
+// colour is what the vertex shader read for one texel of an 8x8 texture (four
+// different blocks). The same read in a pixel shader, whose path ran on a GPU
+// before, is the vGPU's own reference.
+static const char vertex_bc_shader[] = R"(
+Texture2D image : register(t0);
+SamplerState state : register(s0);
+struct Point { float2 position : POSITION; float2 texel : TEXCOORD0; };
+struct Colour { float4 position : SV_Position; float4 colour : COLOR0; };
+struct Where { float4 position : SV_Position; float2 texel : TEXCOORD0; };
+float4 loaded(float2 t) { return image.Load(int3(t, 0)); }
+// The texel's centre, and a place between texels, also across block edges.
+float4 pointed(float2 t) { return image.SampleLevel(state, (t + 0.5) / 8.0, 0); }
+float4 blended(float2 t) { return image.SampleLevel(state, (t + float2(0.8, 0.3)) / 8.0, 0); }
+Colour make(Point v, float4 c) { Colour o; o.position = float4(v.position, 0, 1); o.colour = c; return o; }
+Colour vs_load(Point v) { return make(v, loaded(v.texel)); }
+Colour vs_point(Point v) { return make(v, pointed(v.texel)); }
+Colour vs_linear(Point v) { return make(v, blended(v.texel)); }
+float4 ps_colour(Colour v) : SV_Target { return v.colour; }
+Where vs_where(Point v) { Where o; o.position = float4(v.position, 0, 1); o.texel = v.texel; return o; }
+float4 ps_load(Where v) : SV_Target { return loaded(floor(v.texel + 0.5)); }
+float4 ps_point(Where v) : SV_Target { return pointed(floor(v.texel + 0.5)); }
+float4 ps_linear(Where v) : SV_Target { return blended(floor(v.texel + 0.5)); }
+)";
+
+// An 8x8 texture: RGBA8 texels as the control, or four BC blocks.
+static ID3D11ShaderResourceView *vertex_bc_texture(DXGI_FORMAT format, UINT block_bytes)
+{
+    static const unsigned char colour[4][8] = {
+        {0x00, 0xf8, 0x1f, 0x00, 0xe4, 0x4e, 0x93, 0x39},
+        {0xe0, 0x07, 0x00, 0x00, 0x1b, 0xe4, 0x6c, 0xb1},
+        // The first endpoint below the second: BC1's three colours and
+        // transparent black.
+        {0x1f, 0x00, 0xff, 0xff, 0xe4, 0x1b, 0xe4, 0x1b},
+        {0x34, 0x92, 0x0b, 0x21, 0x55, 0xaa, 0xff, 0x00},
+    };
+    // BC3's alpha halves; the second and fourth use the six-value form.
+    static const unsigned char alpha[4][8] = {
+        {0xf0, 0x20, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa},
+        {0x10, 0xd0, 0x77, 0x39, 0x05, 0x77, 0x39, 0x05},
+        {0xff, 0x00, 0xe4, 0x4e, 0x93, 0x39, 0x1b, 0x6c},
+        {0x80, 0x81, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49},
+    };
+    unsigned char data[8 * 8 * 4] = {};
+    UINT pitch = 8 * 4;
+    if (block_bytes) {
+        pitch = 2 * block_bytes;
+        for (UINT block = 0; block < 4; ++block) {
+            unsigned char *at = data + block * block_bytes;
+            if (block_bytes == 16) std::memcpy(at, alpha[block], 8);
+            std::memcpy(at + block_bytes - 8, colour[block], 8);
+        }
+    } else {
+        for (UINT y = 0; y < 8; ++y)
+            for (UINT x = 0; x < 8; ++x) {
+                const UINT value = rgba(10 + x * 33, 20 + y * 31, 40 + ((x ^ y) & 7) * 29);
+                std::memcpy(data + y * pitch + x * 4, &value, 4);
+            }
+    }
+    const D3D11_TEXTURE2D_DESC desc = {8, 8, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    const D3D11_SUBRESOURCE_DATA initial = {data, pitch, 0};
+    ID3D11Texture2D *resource = nullptr;
+    check(device->CreateTexture2D(&desc, &initial, &resource), "CreateVertexTexture");
+    ID3D11ShaderResourceView *view = nullptr;
+    check(device->CreateShaderResourceView(resource, nullptr, &view), "CreateVertexView");
+    resource->Release();
+    return view;
+}
+
+static const struct { DXGI_FORMAT format; const char *name; UINT block_bytes; } vertex_formats[] = {
+    {DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM (control)", 0},
+    {DXGI_FORMAT_BC1_UNORM, "BC1_UNORM", 8},
+    {DXGI_FORMAT_BC1_UNORM_SRGB, "BC1_UNORM_SRGB", 8},
+    {DXGI_FORMAT_BC3_UNORM, "BC3_UNORM", 16},
+};
+static const char *const vertex_reads[3] = {"Load", "point SampleLevel", "linear SampleLevel"};
+
+// On one adapter, for each format and read: the vertex shader's picture, then
+// the pixel shader's.
+static std::vector<std::vector<UINT>> vertex_bc_pictures(IDXGIAdapter *adapter, bool warp)
+{
+    Canvas canvas;
+    ID3D11Buffer *unused;
+    open_scene(adapter, warp, canvas, unused);
+    float quads[64 * 6][4];
+    static const float corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+    for (UINT quad = 0; quad < 64; ++quad)
+        for (UINT v = 0; v < 6; ++v) {
+            float *at = quads[quad * 6 + v];
+            at[0] = -1.0f + (quad % 8 + corner[v][0]) / 4.0f;
+            at[1] = 1.0f - (quad / 8 + corner[v][1]) / 4.0f;
+            at[2] = static_cast<float>(quad % 8);
+            at[3] = static_cast<float>(quad / 8);
+        }
+    const D3D11_BUFFER_DESC buffer_desc = {sizeof(quads), D3D11_USAGE_IMMUTABLE,
+        D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA buffer_data = {quads, 0, 0};
+    ID3D11Buffer *vertices = nullptr;
+    check(device->CreateBuffer(&buffer_desc, &buffer_data, &vertices), "CreateGrid");
+    const char *const vs_names[4] = {"vs_load", "vs_point", "vs_linear", "vs_where"};
+    const char *const ps_names[4] = {"ps_load", "ps_point", "ps_linear", "ps_colour"};
+    ID3D11VertexShader *vs[4] = {};
+    ID3D11PixelShader *ps[4] = {};
+    ID3D11InputLayout *layout = nullptr;
+    for (UINT i = 0; i < 8; ++i) {
+        const bool vertex = i < 4;
+        const char *name = vertex ? vs_names[i] : ps_names[i - 4];
+        ID3DBlob *code = nullptr;
+        check(D3DCompile(vertex_bc_shader, sizeof(vertex_bc_shader) - 1, nullptr, nullptr,
+            nullptr, name, vertex ? "vs_4_0" : "ps_4_0", 0, 0, &code, nullptr), name);
+        if (vertex)
+            check(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(),
+                nullptr, &vs[i]), name);
+        else
+            check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
+                nullptr, &ps[i - 4]), name);
+        if (!i) {
+            const D3D11_INPUT_ELEMENT_DESC elements[] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            };
+            check(device->CreateInputLayout(elements, 2, code->GetBufferPointer(),
+                code->GetBufferSize(), &layout), "CreateGridLayout");
+        }
+        code->Release();
+    }
+    const UINT stride = 16, offset = 0;
+    context->IASetInputLayout(layout);
+    context->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
+    ID3D11SamplerState *points = sampler(D3D11_FILTER_MIN_MAG_MIP_POINT,
+        D3D11_TEXTURE_ADDRESS_CLAMP);
+    ID3D11SamplerState *linear = sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        D3D11_TEXTURE_ADDRESS_CLAMP);
+    std::vector<std::vector<UINT>> pictures;
+    for (const auto &format : vertex_formats) {
+        ID3D11ShaderResourceView *view = vertex_bc_texture(format.format, format.block_bytes);
+        for (UINT read = 0; read < 3; ++read)
+            for (UINT stage = 0; stage < 2; ++stage) { // 0: the vertex shader reads
+                ID3D11SamplerState *state = read == 2 ? linear : points;
+                ID3D11ShaderResourceView *none = nullptr;
+                context->VSSetShaderResources(0, 1, stage ? &none : &view);
+                context->PSSetShaderResources(0, 1, stage ? &view : &none);
+                context->VSSetSamplers(0, 1, &state);
+                context->PSSetSamplers(0, 1, &state);
+                context->VSSetShader(stage ? vs[3] : vs[read], nullptr, 0);
+                context->PSSetShader(stage ? ps[read] : ps[3], nullptr, 0);
+                const float magenta[4] = {1, 0, 1, 1};
+                context->ClearRenderTargetView(canvas.view, magenta);
+                context->OMSetRenderTargets(1, &canvas.view, nullptr);
+                const D3D11_VIEWPORT port = {0, 0, static_cast<float>(EXTENT),
+                    static_cast<float>(EXTENT), 0, 1};
+                context->RSSetViewports(1, &port);
+                context->Draw(64 * 6, 0);
+                context->CopyResource(canvas.staging, canvas.target);
+                D3D11_MAPPED_SUBRESOURCE mapped = {};
+                check(context->Map(canvas.staging, 0, D3D11_MAP_READ, 0, &mapped), "MapGrid");
+                std::vector<UINT> out(EXTENT * EXTENT);
+                for (UINT y = 0; y < EXTENT; ++y)
+                    std::memcpy(&out[y * EXTENT], static_cast<const char *>(mapped.pData) +
+                        y * mapped.RowPitch, EXTENT * 4);
+                context->Unmap(canvas.staging, 0);
+                pictures.push_back(out);
+            }
+        view->Release();
+    }
+    expect(device->GetDeviceRemovedReason() == S_OK,
+        warp ? "WARP's device is not removed" : "the vGPU's device is not removed");
+    context->ClearState();
+    context->Release();
+    device->Release();
+    return pictures;
+}
+
+// The largest difference of any channel, and the pixels with one above `limit`.
+static unsigned apart(const std::vector<UINT> &a, const std::vector<UINT> &b, unsigned limit,
+    UINT &above)
+{
+    unsigned largest = 0;
+    above = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned worst = 0;
+        for (UINT shift = 0; shift < 32; shift += 8) {
+            const unsigned d = std::abs(static_cast<int>((a[i] >> shift) & 255) -
+                static_cast<int>((b[i] >> shift) & 255));
+            if (d > worst) worst = d;
+        }
+        if (worst > largest) largest = worst;
+        above += worst > limit;
+    }
+    return largest;
+}
+
+static int vertex_bc(IDXGIAdapter *adapter)
+{
+    const auto ours = vertex_bc_pictures(adapter, false);
+    const auto theirs = vertex_bc_pictures(nullptr, true);
+    size_t at = 0;
+    for (const auto &format : vertex_formats)
+        for (UINT read = 0; read < 3; ++read, at += 2) {
+            const std::vector<UINT> &vertex = ours[at];
+            UINT cleared = 0;
+            std::vector<UINT> distinct;
+            for (UINT value : theirs[at]) {
+                bool seen = false;
+                for (UINT other : distinct) seen |= other == value;
+                if (!seen) distinct.push_back(value);
+            }
+            for (UINT value : vertex) cleared += value == 0xffff00ffu;
+            // Filter weights are not exact: 2 for the blend, 1 otherwise.
+            const unsigned limit = read == 2 ? 2 : 1;
+            UINT own_above = 0, warp_above = 0, pixel_above = 0;
+            const unsigned own = apart(vertex, ours[at + 1], 0, own_above);
+            const unsigned warp = apart(vertex, theirs[at], limit, warp_above);
+            const unsigned pixel = apart(ours[at + 1], theirs[at + 1], limit, pixel_above);
+            std::printf("vertex-bc %s, %s: clear pixels %u, WARP's distinct colours %zu; "
+                "vGPU vertex read from its pixel read %u (%u differ); from WARP's vertex read %u "
+                "(%u above %u); the pixel read from WARP's %u (%u above %u)\n", format.name,
+                vertex_reads[read], cleared, distinct.size(), own, own_above, warp, warp_above,
+                limit, pixel, pixel_above, limit);
+            expect(!cleared && distinct.size() > 4 && own <= 1 && !warp_above,
+                "drawn, the vertex read as the pixel read, and as WARP");
+        }
+    std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
@@ -1041,6 +1273,7 @@ int main(int argc, char **argv)
     const bool border_dump = argc == 2 && !std::strcmp(argv[1], "--border-dump");
     const bool compared = border_dump || (argc == 2 && !std::strcmp(argv[1], "--border-compare"));
     const bool bcdump = argc == 2 && !std::strcmp(argv[1], "--bc-dump");
+    const bool vertexbc = argc == 2 && !std::strcmp(argv[1], "--vertex-bc");
     const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
     const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
     const bool array_sizes = argc >= 2 && !std::strcmp(argv[1], "--array-size");
@@ -1049,7 +1282,8 @@ int main(int argc, char **argv)
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
     const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
-    if (argc != 1 && !warp && !dropped && !compared && !bcdump && !(with_mode && argc == 2)) return 2;
+    if (argc != 1 && !warp && !dropped && !compared && !bcdump && !vertexbc &&
+        !(with_mode && argc == 2)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     IDXGIFactory *factory = nullptr;
@@ -1068,6 +1302,7 @@ int main(int argc, char **argv)
     }
     if (compared) return compare_borders(adapter, border_dump);
     if (bcdump) return bc_dump(adapter);
+    if (vertexbc) return vertex_bc(adapter);
     if (empties) return empty_slots(adapter, warp);
     if (rest) return empty_rest(adapter, warp);
     if (array_sizes) return array_size(adapter, warp);
