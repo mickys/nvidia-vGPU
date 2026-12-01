@@ -155,7 +155,7 @@ target, and the opt-in 4x profile (card #239).
 
 Edge was not run: its GPU path needs the 4x sample counts that this build does
 not report (`edge-skia-msaa-20261130.md`, cards #75 and #140), and no
-diagnostic build with them was made. Mip chains, arrays, `Map` of dynamic
+diagnostic build with them was made. (Card #239, at the end of this note, ran it.) Mip chains, arrays, `Map` of dynamic
 textures and other one-byte uses were not run.
 
 ## Creation data with one row and `SysMemPitch` 0 (card #173, 2026-11-30)
@@ -227,3 +227,66 @@ our adapter and on WARP, one case per device.
 - The 1D case is as in #173: created, not read back on our adapter (#218).
 - Code 0 before and after, no minidump, bugcheck 1001, application error or display or TDR event; `journalctl -k` on
   the host (27 kernel lines, watched during the run) had no `NVRM: Xid`. No memory pressure.
+
+## Who makes R8 or A8 render targets, and the opt-in 4x profile (card #239, 2026-12-01)
+
+Signed trial 2026.11.30.6130 (`main` at `27906a58`, clean tree; `OSVGPU_DDI_TRACE=1`, `OSVGPU_INTERNAL_RGBA8_4X=1`),
+slot c01, round r0009, one install and two traced cold boots. A process opts into the 4x profile only when
+`OSVGPU_RGBA8_4X_QUALIFY=1` is in its environment; every other process, `dwm.exe` among them, got none.
+
+**Device creation with the 4x profile: works at 10_0 and 10_1, and R8 and A8 answer as without it.**
+`tools/d3d11_caps_dump.c` ran at both levels with and without the variable and made a device each time. With it, the
+answers change for 11 formats: the RGBA8 family (27 to 32), BGRA8 (87, 90, 91), and `R24G8_TYPELESS` and `D24S8`
+(44, 45). The answers for formats 60 to 65 are the same with and without it: `R8_UNORM` (61) and `A8_UNORM` (65)
+say render target, **not** multisample render target, and quality levels 1, 0, 0, 0 for 1, 2, 4 and 8 samples.
+WARP says multisample render target for both.
+
+`test_d3d11_byte_targets` ran in both modes, each without and with the variable. The driver's format answers in the
+traces carry the 4x render-target bit in one process of each pair, so the opt-in reached the test.
+
+- Default mode: 220 of 220 checks pass both times; the two outputs are the same line for line.
+- `--mrt-d2d`: 114 checks and the same 4 failures both times (the outputs differ only in the runner's exit line).
+  All four are the clear of the RGBA8 target in slot 1, with an R8 or A8 target in slot 0, to (37/255, 0.9, 0.1,
+  211/255), at 100x20 and 513x257: the first difference is green 229 where WARP has 230, card #238's.
+
+**`dwm.exe` and Edge: no R8 or A8 render target seen.** In all 52 per-process logs that were on the guest at the end, a
+search read every resource size query (`ResAsk`; the D3D10/11 driver gets one for each resource it is asked to create),
+every render-target view query (`RtvAsk`) and every `Opened` line, for formats 60 to 65. R8 or A8 with a render-target
+bind, or a view of one, appears **only in the test's processes** (168 lines, so the search finds them). No process
+opened a surface of these formats (the opened ones were RGBA8 or BGRA8).
+
+- `dwm.exe` (one log per boot, 544 and 434 size queries): nothing in formats 60 to 65. In the first boot Notepad, an
+  Explorer window and Settings' display page were opened as the signed-in user, and the Windows key and then Esc were
+  sent. (A first pass of the same script through the guest agent ran in session 0 and showed no window.)
+- Edge 158.0.4370.45, without the variable: its processes asked for 0 to 10 resources each, none R8 or A8.
+- Edge with the variable (its processes opted in, by the same trace answers): 418 size queries for `R8_UNORM` across
+  four processes, **every one with a shader-resource bind only**; no `A8_UNORM`, no R8 render target and no
+  multisampled resource.
+
+This is what these runs asked for, not what Edge or the compositor can ask for. The pages:
+`tests/desktop_browser_probe.html` with, added for this run, a 2D canvas of ellipses with a shadow blur, a curve and a
+line of text (the copy is with the card's evidence); the launches for Edge's own GPU report show `about:blank`. The
+trace does not show which target a draw uses.
+
+**Edge itself drew on the vGPU only with the variable** (second boot, no other window open; flags `--use-angle=d3d11
+--ignore-gpu-blocklist --disable-features=msEdgeWelcomePage,SkiaGraphite,CalculateNativeWinOcclusion
+--disable-gpu-sandbox --force-color-profile=srgb`, one run each by `tools/check_desktop_browser.ps1`):
+
+- With it: **PASS, 10 of 10 screen captures** matched the probe's blocks, the WebGL one among them. The GPU process had
+  loaded `osvgpu-wddm-umd.dll` and `osvgpu-shader-compiler.dll`, the title named the vGPU as WebGL renderer, and the
+  first capture (looked at) shows the canvas shapes and text. A separate launch for Edge's own GPU report counted no
+  GPU process crash.
+- Without it: the window was still blank in the first capture, about 30 s after the start, the title still said
+  `starting`, and no capture showed the probe, though the GPU process there at that time had our driver loaded. The
+  separate report launch counted 2 GPU process crashes (1 in the first boot, where the GPU process of the check ended
+  with `--use-gl=disabled`).
+- Edge's report gave `maxMsaaSamples` **0 both ways**. Why the opt-in answers let it draw was not examined, and the
+  first boot's captures say nothing about drawing: a Settings window covered the probe and its marker read (249, 0,
+  249), so the second boot changed three things at once (no other window, and the last two flag changes). Edge with its
+  default flags was not run, and no frame rate was measured.
+
+**Run health.** At the end of each traced boot: Code 0, no minidump, bugcheck 1001, application error event or display
+or TDR event in the searches made. A live `journalctl -k -f` watch on the host, separate from the session scripts,
+ran whenever the guest did; `journalctl -k` over the whole window (174 kernel lines) has no `NVRM: Xid`, and the same
+search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the
+base and shut off.

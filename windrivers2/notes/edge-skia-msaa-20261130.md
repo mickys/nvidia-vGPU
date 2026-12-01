@@ -6,6 +6,13 @@ vGPU as the only display. Command as in `edge-d3d11-surface-20261130.md`
 --disable-features=msEdgeWelcomePage,SkiaGraphite --disable-gpu-sandbox`).
 Default Edge was not changed.
 
+**Later (card #239, 2026-12-01):** with a build of `OSVGPU_INTERNAL_RGBA8_4X=1` and `OSVGPU_RGBA8_4X_QUALIFY=1` in
+Edge's environment, Edge forced onto the vGPU drew a probe page and passed its screen check; without the variable it
+did not pass the check (one run each). This does not show that Edge draws nothing without the variable: in the first
+boot without it, the page was drawn after Edge's GPU process fell back to software rendering. Flags, limits and
+what it asked for are in `d3d11-byte-textures-20261130.md`, last section. Default builds are unchanged, and the result
+below is about them.
+
 ## Result
 
 **The capability is multisampling: the vGPU reports no 2x, 4x or 8x quality
