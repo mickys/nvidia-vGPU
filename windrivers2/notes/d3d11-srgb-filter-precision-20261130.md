@@ -309,4 +309,66 @@ added bit is read by it. One run of each trial.
 lines: no `NVRM: Xid` (the search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31). No memory pressure.
 
 Still open from card #283: whether Direct3D allows the blended results (with the filter-weight tolerance question),
-and the vendor-driver comparison or a coordinator decision on it.
+and the vendor-driver comparison or a coordinator decision on it. (Both have since
+been taken up: see the next section.)
+
+## Whether Direct3D allows the blends (card #311, 2026-12-01)
+
+**Answer: undecidable from what was read.** The one weight-related tolerance read that has a number (0.6 ULP, on the
+coordinate conversion) allows nothing at these coordinates; a sentence without a number lets weights be kept with
+less precision; and no sentence read says clearly whether the filter arithmetic may be this coarse. Nothing new ran on a guest or a
+GPU. **The vendor-driver comparison is closed, not done,** by the coordinator's decision of 2026-12-01 on card #311:
+no Windows install with NVIDIA's driver can run here, and WARP stays the reference.
+
+**Read this time:** the specification as in the section before (the same 2,208,643 bytes, SHA-256
+`b3eeee59…76f9`, fetched again): 3.1.2, 3.2.2, 3.2.4 to 3.2.4.2, 7.18.5 to 7.18.8, 7.18.16.1 to 7.18.16.3, the
+lines that say "fixed point format", and the blending text on precision in chapter 17. Of the spreadsheets that 19.1.4
+links to, those for feature levels 10_0, 10_1 and 11_0: tables of which uses each format supports, with no mention of
+precision, ULP or tolerance in them. The other four were not fetched. **Still not read:** the rest of the
+specification and the reference rasterizer, which was neither read nor run.
+
+**The coordinate conversion gives these samples no weight allowance.** 7.18.8: the coordinate, multiplied by the size
+and then reduced by 0.5, "is converted to at least 16.8 Fixed Point(3.2.4.1)", and the weight is its fraction. 3.2.4.1 permits "0.6f
+ULP(3.1.2) tolerance in the integer result vs. the infinitely precise value n*2^f", and 3.2.2 names this tolerance
+for the sampler's conversion. In this test the scaled coordinate is exactly `2j + k/16` (the shader builds it from
+integers and sixteenths, all exact in float32), so with 8 or more fraction bits `n*2^f` is itself an integer. By
+3.1.2 a ULP of the integer result is 1, and no other integer lies within 0.6 of it. **So the exact weight `k/16` is
+the only one this clause allows here.** The `±0.6/256` figures quoted on cards #283 and #311 apply the 0.6 on both
+sides of a value that cannot move; they are more generous than the clause.
+
+**One looser sentence, with no number.** 7.18.8 also says that "using less than full float32 precision for computing
+and processing wCeilU and wFloorU is permitted". It states no bound. Eight fraction bits, which 7.18.16.1 requires of
+the subtexel position, hold every `k/16` exactly.
+
+**A weight error that covered the readings would have to be large, and partly particular to sRGB.** Recomputed from
+#225's saved readings with the most generous model (each texel any value 3.2.3.7 allows, the weight anywhere within
+`e` of `k/16`, exact arithmetic, a reading standing for its value up to the next fp16): of 3,840 filtered sRGB readings,
+those left unexplained are:
+
+| `e` | next to white | next to code 128 |
+| --- | --- | --- |
+| 0 | 1,693 | 121 |
+| 0.6/256 | 500 | 24 |
+| 1/256 | 174 | 0 |
+
+The smallest `e` that explains every reading is **2.101/256** next to white and 0.901/256 next to code 128. The
+UNORM rows, drawn in the same run by the same linear sampler at the same coordinates, need at most **0.375/256**
+(0.004/256 next to code 128); with exact weights 27 and 34 of their readings are unexplained too, and with `e` =
+0.6/256 none is. Those are maxima at different positions, and where a UNORM pair has little contrast it hardly
+constrains the weight. So the two were also compared **position by position**: one weight for the sRGB reading and
+for both UNORM readings of its column, the UNORM ones given the 0.375/256 they need somewhere. For **684 of the
+1,693** readings next to white, and 40 of the 121 next to code 128, no such weight exists (with 1/256 for the UNORM
+ones: 144 and 0); for the others one does. WARP needs no weight but `k/16` anywhere. 7.18.8 derives the weight from
+the coordinate and says nothing of the format, so for those 684 readings weight error is an explanation only if the
+vGPU's weights for an sRGB texture differ from its weights for a UNORM one.
+
+**What is left is the filter's arithmetic or the value that enters it, and the text does not settle the first.**
+7.18.16.2 asks of fixed point formats only "at least as much precision as the format". The specification, in what was
+read, does not say that an `_SRGB` format is a "fixed point format" there, nor how the precision of one is measured.
+Counted in sRGB steps, a filter that gives one result for codes 0 to 21 next to white (as measured) keeps fewer
+distinct values than the format stores, which WARP keeps apart; counted as 8 bits of a linear value it could be said
+to keep as many bits. The text chooses neither. If instead the coarse step is the texel's conversion on its way into
+the filter, then it is 3.2.3.7 that applies, and values such as 0 for code 21 are outside what it allows; a read of
+one texel is within it (#252's section), and the readings cannot tell the two apart. So the vGPU's blends are neither
+shown allowed nor shown forbidden. They remain what the sections above measured: coarser than WARP's, and not
+reachable from texel values the specification allows by exact filtering.
