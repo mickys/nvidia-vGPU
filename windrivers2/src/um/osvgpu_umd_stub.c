@@ -2631,12 +2631,13 @@ static BOOL osvgpu_linear_mip_layout(UINT texel_bytes, UINT width, UINT height, 
     return bytes <= OSVGPU_UMD_MAX_RESOURCE_BYTES / slices;
 }
 
-/* Whether creation data with this many rows, or rows of blocks, can be read.
- * Row y starts y times SysMemPitch after the first one for any pitch, one
- * shorter than a row or zero among them (Direct3D 11.3 functional
- * specification 5.5, card #249), so all that is left is that the data's extent
- * fits the address space. One row never uses its pitch (cards #165, #173). */
-static BOOL osvgpu_creation_pitch_valid(UINT rows, UINT row_bytes, UINT pitch)
+/* Whether source data with this many rows, or rows of blocks, can be read, for
+ * creation and for an update. Row y starts y times the pitch after the first one
+ * for any pitch, one shorter than a row or zero among them (Direct3D 11.3
+ * functional specification 5.5, cards #249 and #276), so all that is left is
+ * that the data's extent fits the address space. One row never uses its pitch
+ * (cards #165, #173). */
+static BOOL osvgpu_source_pitch_valid(UINT rows, UINT row_bytes, UINT pitch)
 {
     return rows <= 1 || (UINT64)(rows - 1u) * pitch + row_bytes <= SIZE_MAX;
 }
@@ -2689,7 +2690,7 @@ static BOOL osvgpu_validate_bc_resource(const osvgpu_umd_device *device,
             return FALSE;
         if (args->pInitialDataUP) {
             const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
-            if (!initial->pSysMem || !osvgpu_creation_pitch_valid(
+            if (!initial->pSysMem || !osvgpu_source_pitch_valid(
                     osvgpu_bc3_blocks(level->height),
                     osvgpu_bc3_blocks(level->width) * osvgpu_bc_block_bytes(args->Format),
                     initial->SysMemPitch))
@@ -2902,7 +2903,7 @@ static SIZE_T osvgpu_resource_admission(
         const UINT row_bytes = mip->TexelWidth * OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
         /* A 1D texture's data usually comes with pitch 0, which the runtime
          * passes on (card #173). */
-        if (initial && !osvgpu_creation_pitch_valid(mip->TexelHeight, row_bytes,
+        if (initial && !osvgpu_source_pitch_valid(mip->TexelHeight, row_bytes,
                 initial->SysMemPitch))
             return OSVGPU_REFUSED_SIZE;
         return sizeof(osvgpu_umd_resource);
@@ -3002,7 +3003,7 @@ static SIZE_T osvgpu_resource_admission(
             for (UINT sub = 0; sub < args->ArraySize * layout.count; ++sub) {
                 const struct osvgpu_mip_level *level = &layout.levels[sub % layout.count];
                 const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[sub];
-                if (!initial->pSysMem || !osvgpu_creation_pitch_valid(level->height,
+                if (!initial->pSysMem || !osvgpu_source_pitch_valid(level->height,
                         level->width * texel_bytes, initial->SysMemPitch))
                     return OSVGPU_REFUSED_SIZE;
             }
@@ -3027,7 +3028,7 @@ static SIZE_T osvgpu_resource_admission(
                 args->pMipInfoList[i].TexelHeight != layout.levels[i].height ||
                 args->pMipInfoList[i].TexelDepth != 1 ||
                 (args->pInitialDataUP && (!args->pInitialDataUP[i].pSysMem ||
-                 !osvgpu_creation_pitch_valid(layout.levels[i].height,
+                 !osvgpu_source_pitch_valid(layout.levels[i].height,
                     layout.levels[i].width * texel_bytes,
                     args->pInitialDataUP[i].SysMemPitch))))
                 return OSVGPU_REFUSED_SIZE;
@@ -3108,7 +3109,7 @@ static SIZE_T osvgpu_resource_admission(
     }
     if (args->pInitialDataUP != NULL &&
         (args->pInitialDataUP[0].pSysMem == NULL ||
-         !osvgpu_creation_pitch_valid(args->pMipInfoList[0].TexelHeight,
+         !osvgpu_source_pitch_valid(args->pMipInfoList[0].TexelHeight,
             args->pMipInfoList[0].TexelWidth * texel_bytes,
             args->pInitialDataUP[0].SysMemPitch)))
         return OSVGPU_REFUSED_SIZE;
@@ -4323,8 +4324,7 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     row_pitch = osvgpu_update_row_pitch(&view, right - left, bottom - top, row_pitch);
     if (view.compressed) {
         if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||
-            !osvgpu_bc3_axis_valid(top, bottom - top, view.height) ||
-            !osvgpu_bc_upload_pitch_valid(right - left, bottom - top, row_pitch, view.bpp))
+            !osvgpu_bc3_axis_valid(top, bottom - top, view.height))
             goto failed;
         left /= OSVGPU_BC3_BLOCK_EXTENT;
         top /= OSVGPU_BC3_BLOCK_EXTENT;
@@ -4335,7 +4335,8 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     /* Only a buffer ignores the pitch. A8 and R8 textures are one byte per
      * texel too, and their rows are row_pitch apart. */
     source_pitch = resource->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ? copy_bytes : row_pitch;
-    if (source_pitch < copy_bytes) goto failed;
+    /* A buffer's one row has no pitch to check. */
+    if (!osvgpu_source_pitch_valid(bottom - top, copy_bytes, (UINT)source_pitch)) goto failed;
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status)) goto failed;
     const BOOL renamable = osvgpu_buffer_renamable(resource);

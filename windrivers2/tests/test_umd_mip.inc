@@ -148,13 +148,26 @@ static void test_one_row_mip_updates(void)
         assert(d.last_error==S_OK && mip_test_locks==c+1 && mip_test_unlocks==c+1);
         assert(!memcmp(pages,expected,sizeof(pages)));
     }
-    memcpy(expected,pages,sizeof(pages));
+    /* Two rows take any pitch, one shorter than a row or zero among them: row
+     * y is read y times the pitch after the first (card #276). Level 1 is 4 by
+     * 2 texels, 16 bytes a row. */
     const D3D10_DDI_BOX two={0,0,0,4,2,1};
-    osvgpu_update_buffer(dh,rh,1,&two,source,0,0);assert(d.last_error==E_INVALIDARG);
-    osvgpu_update_buffer(dh,rh,1,&two,source,15,0);assert(d.last_error==E_INVALIDARG);
-    osvgpu_update_buffer(dh,rh,1,NULL,source,0,0);assert(d.last_error==E_INVALIDARG);
-    assert(mip_test_locks==ARRAYSIZE(rows) && mip_test_unlocks==ARRAYSIZE(rows) &&
-        !memcmp(pages,expected,sizeof(pages)));
+    const struct { const D3D10_DDI_BOX *box; UINT pitch; } short_rows[]={
+        {&two,0},{&two,15},{NULL,1},
+    };
+    for(unsigned c=0;c<ARRAYSIZE(short_rows);++c){
+        memset(pages,0xa5,sizeof(pages));memset(expected,0xa5,sizeof(expected));
+        for(UINT y=0;y<2;++y)for(UINT x=0;x<4;++x){
+            uint32_t offset;
+            assert(!osvgpu_mip_texel_offset(&layout,1,x,y,&offset));
+            memcpy(expected+offset,(const BYTE *)source+y*short_rows[c].pitch+x*4,4);
+        }
+        d.last_error=E_FAIL;
+        osvgpu_update_buffer(dh,rh,1,short_rows[c].box,source,short_rows[c].pitch,0);
+        assert(d.last_error==S_OK && !memcmp(pages,expected,sizeof(pages)));
+    }
+    assert(mip_test_locks==ARRAYSIZE(rows)+ARRAYSIZE(short_rows) &&
+        mip_test_unlocks==ARRAYSIZE(rows)+ARRAYSIZE(short_rows));
 }
 /* Creation data with one row (card #173): the runtime hands a 1D texture's
  * SysMemPitch of 0 to the driver, and the pitch of a single row is never used.
@@ -924,9 +937,13 @@ static void test_staging_rgba32f_2d(void)
     for(UINT y=0;y<2;++y)
         memcpy(expected+(1+y)*PITCH+16,texels+y*64,3*16);
     assert(d.last_error==S_OK && !memcmp(t,expected,BYTES));
-    /* A pitch below the row, with two rows, writes nothing. */
+    /* A pitch one byte below the row, with two rows: the second is read from
+     * byte 47 (card #276). */
+    d.last_error=E_FAIL;
     osvgpu_update_buffer(dh,target_h,0,&updated,texels,47,0);
-    assert(d.last_error==E_INVALIDARG && !memcmp(t,expected,BYTES));
+    for(UINT y=0;y<2;++y)
+        memcpy(expected+(1+y)*PITCH+16,texels+y*47,3*16);
+    assert(d.last_error==S_OK && !memcmp(t,expected,BYTES));
     d.last_error=E_FAIL;
     osvgpu_update_buffer(dh,target_h,0,NULL,texels,SOURCE_PITCH,0);
     for(UINT y=0;y<HEIGHT;++y)memcpy(expected+y*PITCH,laid+y*PITCH,ROW);
@@ -959,7 +976,7 @@ static void test_one_row_bc_mip_updates(void)
             .flags=OSVGPU_UMD_RESOURCE_TILED_BC3|(3u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)}};
     D3D10DDI_HRESOURCE rh={&r};
     mip_test_mapping=pages;mip_test_locks=mip_test_unlocks=0;
-    BYTE source[64];for(unsigned i=0;i<sizeof(source);++i)source[i]=(BYTE)(i+1);
+    BYTE source[128];for(unsigned i=0;i<sizeof(source);++i)source[i]=(BYTE)(i+1);
     /* Level 0 is 4x2 blocks; levels 1 (8x4) and 2 (4x2 texels) are one row. */
     const D3D10_DDI_BOX second={0,4,0,16,8,1};
     const struct { UINT mip; const D3D10_DDI_BOX *box; UINT block_y,blocks; } rows[]={
@@ -976,11 +993,21 @@ static void test_one_row_bc_mip_updates(void)
         assert(d.last_error==S_OK && mip_test_locks==c+1 && mip_test_unlocks==c+1);
         assert(!memcmp(pages,expected,sizeof(pages)));
     }
-    memcpy(expected,pages,sizeof(pages));
-    osvgpu_update_buffer(dh,rh,0,NULL,source,0,0);assert(d.last_error==E_INVALIDARG);
-    osvgpu_update_buffer(dh,rh,0,NULL,source,63,0);assert(d.last_error==E_INVALIDARG);
-    assert(mip_test_locks==ARRAYSIZE(rows) && mip_test_unlocks==ARRAYSIZE(rows) &&
-        !memcmp(pages,expected,sizeof(pages)));
+    /* Two rows of blocks take any pitch too (card #276); a row is 64 bytes. */
+    const UINT short_pitches[]={0,63};
+    for(unsigned c=0;c<ARRAYSIZE(short_pitches);++c){
+        memset(pages,0xa5,sizeof(pages));memset(expected,0xa5,sizeof(expected));
+        for(UINT y=0;y<2;++y)for(UINT x=0;x<4;++x){
+            uint32_t offset;
+            assert(!osvgpu_bc_tiled_block_offset(&layout,16,0,x,y,&offset));
+            memcpy(expected+offset,source+y*short_pitches[c]+x*16,16);
+        }
+        d.last_error=E_FAIL;
+        osvgpu_update_buffer(dh,rh,0,NULL,source,short_pitches[c],0);
+        assert(d.last_error==S_OK && !memcmp(pages,expected,sizeof(pages)));
+    }
+    assert(mip_test_locks==ARRAYSIZE(rows)+ARRAYSIZE(short_pitches) &&
+        mip_test_unlocks==ARRAYSIZE(rows)+ARRAYSIZE(short_pitches));
 }
 
 static void test_d3d11_min_lod(void)

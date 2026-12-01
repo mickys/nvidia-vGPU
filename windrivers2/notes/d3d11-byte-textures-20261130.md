@@ -350,8 +350,8 @@ for two rows or more (BC, `R32G32B32A32_FLOAT`, arrays, mip chains, single level
 `osvgpu_creation_pitch_valid`: any pitch, as long as the data's extent fits the address space. This replaces what the
 #173 section above says about short pitches with more rows. The creation uploads already read each row at y times the
 pitch, so they are unchanged; they read less of the caller's memory with a short pitch than with a full one.
-**`UpdateSubresource` is unchanged:** with more than one row it still refuses a source pitch shorter than a row
-(#276).
+#249 left `UpdateSubresource` as it was; card #276 changed it (see "Updates with a pitch shorter than a row" at
+the end).
 
 **Guest run.** `test_d3d11_one_row_pitch` now compares every byte read back with the byte given at y times the pitch,
 for every variant, and expects a short-pitch create to work. c02, base b0004, release driver, then signed trial
@@ -424,7 +424,7 @@ after it, each program run once on the vGPU and once on WARP. The vGPU device is
   #249; trial 6132 did not include #249, and the two have not run together on a guest). Against card #224's saved output, the other changed vGPU lines are the 1D RGBA32F case in Direct3D 11,
   which now reads back (#218's change), and the totals. WARP's case lines are the same as then. The program still
   ends `FAIL`: its count includes creates that WARP refuses too (pitch 0). (With #249 in the
-  same trial, a short pitch is created too: card #287, at the end of this note.)
+  same trial, a short pitch is created too: card #287, in its section below.)
 
 **Not tested:** linear or anisotropic filtering, a level chosen by derivatives, other shader models and stages;
 copies from a sampled chain into a part of another texture, and between two sampled chains; chains larger than
@@ -492,3 +492,54 @@ build command and the program's hash are saved with the card; a second build wit
   off.
 - **Not run:** sampling any of these textures (that is #248's and #278's test), and `UpdateSubresource` with a short
   pitch (#276).
+
+## Updates with a pitch shorter than a row (card #276, 2026-12-01)
+
+**`UpdateSubresource` now takes any source pitch** (default builds): row y, or row y of blocks, is read y times the
+pitch after the first, as #249 made creation do, by the specification text quoted above. Before, with two or more
+rows, a pitch below a row was refused by the driver, which removed the application's device.
+
+**Measured first.** `tests/test_d3d11_short_update.cpp` (`make d3d11-short-update-test`) updates a `DEFAULT`
+texture from a source that is always as large as a full pitch needs, copies it to a staging texture and compares
+every byte of level 0 with the rule's result. A device for every run; Direct3D 11 (feature level 10_0) and Direct3D
+10; the vGPU and WARP; six shapes (16x4 RGBA8, whole and an 8x2 box; 64x4 R8; 16x8 BC1; 16x8 RGBA8 with 4 mips;
+32x8 BC3 with 4 mips and no bind flags); the full pitch (the control), a row minus 1, and 0. 72 runs.
+
+- **WARP, both runtimes: all 36 runs follow the rule**, pitch 0 (the first row repeated) among them.
+- **vGPU with release driver 6000:** the full pitch followed the rule on RGBA8, the box and both mip shapes; **every
+  short pitch on those four removed the device** (removed reason `0x887a0020`), under both runtimes. So both runtimes
+  hand a short pitch to the driver. That driver is older than this tree: it would not create the R8 or the BC1
+  texture (`0x8007000e`, the control too).
+- **vGPU with the change** (trial 2026.11.30.6324): all 30 runs on the five shapes other than BC1, R8 among them,
+  **follow the rule, with the device left usable.** The six BC1 runs, the control too, created the `DEFAULT`
+  texture, but the BC1 staging texture to read it back was refused (`0x8007000e`). The program then skips the update,
+  so **no BC1 `UpdateSubresource` ran on a guest**: neither BC1's bytes nor the device's state after a BC1 update was
+  checked. The result line is `FAIL: 66 of 72 runs follow the rule`, exit 1, for those six.
+- **Byte counts of runs with no read-back are placeholders, not measurements.** Where a texture or its staging copy
+  could not be created (the six BC1 runs with the change; R8 and BC1 on release 6000), the program's line says that
+  every byte differs from the rule and from the texture as it was ("64 of 64", "256 of 256"). It compared nothing
+  there. The removed-reason word on such a line is the state of a device that was given no update. (A line of a run
+  whose device was removed also has such counts: nothing could be read back.)
+
+**Change.** The two update paths (`osvgpu_update_untimed` and `osvgpu_update_mip_resource`) now ask only what
+creation asks, that the rows' extent fits the address space; the helper is renamed `osvgpu_source_pitch_valid`. The
+copy loops already read row y at y times the pitch and take one row's bytes (through a lock, through the upload ring
+and into block-linear BC). `osvgpu_bc_upload_pitch_valid` has no user left in the driver; `test_mip_layout` still
+tests its BC3 form.
+
+**Offline** (`test_umd_draw` in the UMD sweep): the assertions that expected a refusal now compare the stored bytes
+with the source at y times the pitch: a linear texture of four and of one byte a texel (boxes and no box), a one-byte
+box, pitch-linear BC3, a block-linear RGBA8 chain, a block-linear BC3 chain and #257's 2D `R32G32B32A32_FLOAT` case.
+
+**Guest.** c03, base b0004, round r0009; one measuring boot of release 6000 after a child reset, then, from another
+boot of it, trial 6324 installed (default switches; the build script recorded `main` at `65e50306` with the staged
+change, tree `9fc84af0`, which has everything in #276 but this note, though not the later `main` changes) and cold
+booted once; the program ran once on each
+driver. At the end of each: Code 0, no minidump, bugcheck event or application error, no display or TDR event.
+Host `journalctl -k` over both sessions had 116 kernel lines and no `NVRM: Xid` (the search over 2026-11-30 16:25 to
+16:26 finds that day's Xid 31). No memory pressure.
+
+**Not covered:** any BC1 update on a guest; on a guest, any level but 0 of the two shapes with mips (only level 0
+is updated and read); boxes on block-compressed textures with a short pitch on a guest;
+buffers (they ignore the pitch), 1D and 3D textures; depth pitch; deferred contexts; feature levels above 10_0; one
+run.

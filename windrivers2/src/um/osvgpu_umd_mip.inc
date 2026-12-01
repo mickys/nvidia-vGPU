@@ -139,15 +139,14 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     if (view.compressed) {
         if (left == right || top == bottom) return S_OK;
         if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||
-            !osvgpu_bc3_axis_valid(top, bottom - top, view.height) ||
-            !osvgpu_bc_upload_pitch_valid(right - left, bottom - top, row_pitch, view.bpp))
+            !osvgpu_bc3_axis_valid(top, bottom - top, view.height))
             return E_INVALIDARG;
         left /= OSVGPU_BC3_BLOCK_EXTENT;
         top /= OSVGPU_BC3_BLOCK_EXTENT;
         right = osvgpu_bc3_blocks(right);
         bottom = osvgpu_bc3_blocks(bottom);
-    } else if (row_pitch < (right - left) * view.bpp ||
-        (UINT64)(bottom - top - 1) * row_pitch + (right - left) * view.bpp > SIZE_MAX)
+    }
+    if (!osvgpu_source_pitch_valid(bottom - top, (right - left) * view.bpp, row_pitch))
         return E_INVALIDARG;
     HRESULT status=osvgpu_submit_pending_render(device);
     if (FAILED(status))return status;

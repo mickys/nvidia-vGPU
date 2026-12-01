@@ -411,19 +411,31 @@ static void test_texture_updates(void)
         unsigned row=i/32,col=i%32;
         assert(update_memory[i]==(row>=1 && row<3 && col>=4 && col<12?source[(row-1)*12+col-4]:0xa5));
     }
+    /* A pitch one byte short of the box's 8-byte row, and 0: row y is read y
+     * times the pitch after the first (card #276). */
+    const UINT short_pitches[]={7,0};
+    for(unsigned c=0;c<ARRAYSIZE(short_pitches);++c){
+        memset(update_memory,0xa5,sizeof(update_memory));
+        osvgpu_update_buffer(h,rh,0,&box,source,short_pitches[c],0);
+        assert(device.last_error==S_OK && update_locks==3+c && update_unlocks==3+c);
+        for(unsigned i=0;i<sizeof(update_memory);i++){
+            unsigned row=i/32,col=i%32;
+            assert(update_memory[i]==(row>=1 && row<3 && col>=4 && col<12?
+                source[(row-1)*short_pitches[c]+col-4]:0xa5));
+        }
+    }
     BYTE before[128];memcpy(before,update_memory,sizeof(before));
-    osvgpu_update_buffer(h,rh,0,&box,source,7,0);assert(FAILED(device.last_error));
     box.right=5;osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(FAILED(device.last_error));
     box.right=3;box.top=-1;osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(FAILED(device.last_error));
     box.top=1;r.desc.allocation_bytes=95;osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(FAILED(device.last_error));
-    assert(update_locks==2 && update_unlocks==2 && !memcmp(before,update_memory,sizeof(before)));
+    assert(update_locks==4 && update_unlocks==4 && !memcmp(before,update_memory,sizeof(before)));
     r.desc.allocation_bytes=96;box.right=box.left;
-    osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(device.last_error==S_OK && update_locks==2);
+    osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(device.last_error==S_OK && update_locks==4);
     r.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;r.desc.width=r.desc.pitch=32;r.desc.height=1;
     r.desc.format=DXGI_FORMAT_UNKNOWN;
     box=(D3D10_DDI_BOX){4,0,0,12,1,1};
     osvgpu_update_buffer(h,rh,0,&box,source,0,0);
-    assert(device.last_error==S_OK && update_locks==3 && update_unlocks==3);
+    assert(device.last_error==S_OK && update_locks==5 && update_unlocks==5);
     assert(!memcmp(update_memory+4,source,8));
 }
 static void test_rotate_present_resources(void)
@@ -1130,9 +1142,14 @@ static void test_one_byte_bytes(DXGI_FORMAT format)
         const unsigned row=i/32,col=i%32;
         assert(update_memory[i]==(row>=1 && row<3 && col>=1 && col<3?source[(row-1)*12+col-1]:0xa5));
     }
-    BYTE before[128];memcpy(before,update_memory,sizeof(before));
+    /* One byte short of the box's row (card #276): row y from y times 1. */
+    memset(update_memory,0xa5,sizeof(update_memory));
     osvgpu_update_buffer(h,rh,0,&box,source,1,0);
-    assert(FAILED(device.last_error) && update_locks==2 && !memcmp(before,update_memory,sizeof(before)));
+    assert(device.last_error==S_OK && update_locks==3 && update_unlocks==3);
+    for(unsigned i=0;i<sizeof(update_memory);i++){
+        const unsigned row=i/32,col=i%32;
+        assert(update_memory[i]==(row>=1 && row<3 && col>=1 && col<3?source[(row-1)*1+col-1]:0xa5));
+    }
 
     /* The default-to-staging copy between two different pitches. */
     osvgpu_umd_resource staging=r;staging.usage=D3D10_DDI_USAGE_STAGING;
@@ -1222,8 +1239,9 @@ static void test_one_byte_target_bytes(DXGI_FORMAT format)
     assert(!memcmp(update_memory,expected,sizeof(expected)));
 }
 /* A caller may pass any pitch, 0 included, with an update of one row or one row
- * of blocks, because no second row is ever addressed (card #165). With two rows
- * a pitch shorter than a row is still refused before anything is locked. */
+ * of blocks, because no second row is ever addressed (card #165). With more rows
+ * any pitch is taken too: row y is read y times the pitch after the first (card
+ * #276). */
 static void test_one_row_linear_updates(DXGI_FORMAT format, UINT texel_bytes)
 {
     update_locks=update_unlocks=0;
@@ -1234,7 +1252,7 @@ static void test_one_row_linear_updates(DXGI_FORMAT format, UINT texel_bytes)
     r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;r.device=&device;r.allocated=TRUE;r.allocation=777;
     r.usage=D3D10_DDI_USAGE_DEFAULT;r.desc.width=4;r.desc.height=3;r.desc.pitch=32;
     r.desc.allocation_bytes=96;r.desc.format=format;
-    BYTE source[16];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i+1);
+    BYTE source[64];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i+1);
     const struct { D3D10_DDI_BOX box; UINT pitch; } rows[]={
         {{0,1,0,4,2,1},0},{{1,2,0,3,3,1},0},{{1,0,0,4,1,1},1},
     };
@@ -1249,21 +1267,26 @@ static void test_one_row_linear_updates(DXGI_FORMAT format, UINT texel_bytes)
             assert(update_memory[i]==(inside?source[i%32-first]:0xa5));
         }
     }
-    BYTE before[128];memcpy(before,update_memory,sizeof(before));
+    /* Two rows by a box, and all three without one, below a row's length. */
     D3D10_DDI_BOX two={0,0,0,4,2,1};
-    osvgpu_update_buffer(h,rh,0,&two,source,0,0);
-    assert(device.last_error==E_INVALIDARG);
-    osvgpu_update_buffer(h,rh,0,&two,source,4*texel_bytes-1,0);
-    assert(device.last_error==E_INVALIDARG);
-    osvgpu_update_buffer(h,rh,0,NULL,source,0,0);
-    assert(device.last_error==E_INVALIDARG);
-    assert(update_locks==3 && update_unlocks==3 && !memcmp(before,update_memory,sizeof(before)));
+    const struct { const D3D10_DDI_BOX *box; unsigned count; UINT pitch; } many[]={
+        {&two,2,0},{&two,2,4*texel_bytes-1},{NULL,3,0},
+    };
+    for(unsigned c=0;c<ARRAYSIZE(many);c++){
+        memset(update_memory,0xa5,sizeof(update_memory));
+        osvgpu_update_buffer(h,rh,0,many[c].box,source,many[c].pitch,0);
+        assert(device.last_error==S_OK && update_locks==4+c && update_unlocks==4+c);
+        for(unsigned i=0;i<sizeof(update_memory);i++){
+            const BOOL inside=i/32<many[c].count && i%32<4*texel_bytes;
+            assert(update_memory[i]==(inside?source[(i/32)*many[c].pitch+i%32]:0xa5));
+        }
+    }
 
     /* A texture of one row, as a 1D texture or the last level, with no box. */
     r.desc.height=1;r.desc.allocation_bytes=32;
     memset(update_memory,0xa5,sizeof(update_memory));
     osvgpu_update_buffer(h,rh,0,NULL,source,0,0);
-    assert(device.last_error==S_OK && update_locks==4 && update_unlocks==4);
+    assert(device.last_error==S_OK && update_locks==7 && update_unlocks==7);
     for(unsigned i=0;i<sizeof(update_memory);i++)
         assert(update_memory[i]==(i<4*texel_bytes?source[i]:0xa5));
 }
@@ -1287,19 +1310,25 @@ static void test_one_row_linear_bc_updates(void)
     assert(osvgpu_copy_view_make(&r,0,&view) && view.compressed && !view.tiled);
     const unsigned pitch=layout.levels[0].row_bytes;
     assert(layout.levels[0].offset==0 && pitch+32<=sizeof(update_memory));
-    BYTE source[32];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i+1);
+    BYTE source[64];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)(i+1);
     memset(update_memory,0xa5,sizeof(update_memory));
     const D3D10_DDI_BOX second={0,4,0,8,8,1};
     osvgpu_update_buffer(h,rh,0,&second,source,0,0);
     assert(device.last_error==S_OK && update_locks==1 && update_unlocks==1);
     for(unsigned i=0;i<sizeof(update_memory);i++)
         assert(update_memory[i]==(i>=pitch && i<pitch+32?source[i-pitch]:0xa5));
-    static BYTE before[sizeof(update_memory)];memcpy(before,update_memory,sizeof(before));
-    osvgpu_update_buffer(h,rh,0,NULL,source,0,0);
-    assert(device.last_error==E_INVALIDARG);
-    osvgpu_update_buffer(h,rh,0,NULL,source,31,0);
-    assert(device.last_error==E_INVALIDARG);
-    assert(update_locks==1 && update_unlocks==1 && !memcmp(before,update_memory,sizeof(before)));
+    /* Both rows of blocks below a row's 32 bytes (card #276). */
+    const UINT short_pitches[]={0,31};
+    for(unsigned c=0;c<ARRAYSIZE(short_pitches);c++){
+        memset(update_memory,0xa5,sizeof(update_memory));
+        osvgpu_update_buffer(h,rh,0,NULL,source,short_pitches[c],0);
+        assert(device.last_error==S_OK && update_locks==2+c && update_unlocks==2+c);
+        for(unsigned i=0;i<sizeof(update_memory);i++){
+            const unsigned block_row=i/pitch,col=i%pitch;
+            assert(update_memory[i]==(block_row<2 && col<32?
+                source[block_row*short_pitches[c]+col]:0xa5));
+        }
+    }
 }
 static void test_present_resource(void)
 {
