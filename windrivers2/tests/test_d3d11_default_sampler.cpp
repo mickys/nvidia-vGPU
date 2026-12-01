@@ -6,7 +6,7 @@
 //
 // Usage: test_d3d11_default_sampler [--warp | --dropped-draw | --mirror-once [--warp] |
 //                                    --unbound-texture [--warp] | --unbound-buffer [--warp] |
-//                                    --border [--warp] | --border-compare |
+//                                    --border [--warp] | --border-compare | --border-dump |
 //                                    --empty-slots [--warp] | --empty-rest [--warp] |
 //                                    --array-size [--warp]]
 // --array-size asks a 16x8 RGBA8 array of 4 layers and 3 mips for its size through
@@ -890,7 +890,16 @@ static int empty_rest(IDXGIAdapter *adapter, bool warp)
     return 0;
 }
 
-static int compare_borders(IDXGIAdapter *adapter)
+static void print_picture(const char *side, const char *format, const char *name,
+    const std::vector<UINT> &pixels)
+{
+    std::printf("dump %s %s %s:\n", side, format, name);
+    for (size_t i = 0; i < pixels.size(); ++i)
+        std::printf("%s%08x", i % 16 ? " " : (i ? "\n" : ""), pixels[i]);
+    std::printf("\n");
+}
+
+static int compare_borders(IDXGIAdapter *adapter, bool dump)
 {
     const auto vgpu = border_pictures(adapter, false);
     const auto reference = border_pictures(nullptr, true);
@@ -937,6 +946,13 @@ static int compare_borders(IDXGIAdapter *adapter)
                 if (all_clear) ++dropped;
                 else if (wrong) ++differing;
                 else ++matched;
+                // --border-dump: the two BC pictures in full (card #299).
+                if (dump && format.block_bytes) {
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "%s %s BORDER", colour.name, filter);
+                    print_picture("vgpu", format.name, name, a.pixels);
+                    print_picture("warp", format.name, name, b.pixels);
+                }
             }
         // The control: not counted, it only says how ordinary linear filtering compares.
         const BorderPicture &a = vgpu[at], &b = reference[at];
@@ -995,11 +1011,8 @@ static int bc_dump(IDXGIAdapter *adapter)
                 const std::vector<UINT> pixels =
                     draw(canvas, vertices, view, state, EXTENT, -0.5f, 1.5f);
                 state->Release();
-                std::printf("dump %s %s %s CLAMP:\n", warp ? "warp" : "vgpu", format.name,
-                    linear ? "linear" : "point");
-                for (size_t i = 0; i < pixels.size(); ++i)
-                    std::printf("%s%08x", i % 16 ? " " : (i ? "\n" : ""), pixels[i]);
-                std::printf("\n");
+                print_picture(warp ? "warp" : "vgpu", format.name,
+                    linear ? "linear CLAMP" : "point CLAMP", pixels);
             }
             view->Release();
         }
@@ -1025,7 +1038,8 @@ int main(int argc, char **argv)
     const bool unbound = argc >= 2 && !std::strcmp(argv[1], "--unbound-texture");
     const bool unbound_buffer = argc >= 2 && !std::strcmp(argv[1], "--unbound-buffer");
     const bool bordered = argc >= 2 && !std::strcmp(argv[1], "--border");
-    const bool compared = argc == 2 && !std::strcmp(argv[1], "--border-compare");
+    const bool border_dump = argc == 2 && !std::strcmp(argv[1], "--border-dump");
+    const bool compared = border_dump || (argc == 2 && !std::strcmp(argv[1], "--border-compare"));
     const bool bcdump = argc == 2 && !std::strcmp(argv[1], "--bc-dump");
     const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
     const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
@@ -1052,7 +1066,7 @@ int main(int argc, char **argv)
         }
         if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     }
-    if (compared) return compare_borders(adapter);
+    if (compared) return compare_borders(adapter, border_dump);
     if (bcdump) return bc_dump(adapter);
     if (empties) return empty_slots(adapter, warp);
     if (rest) return empty_rest(adapter, warp);
