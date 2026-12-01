@@ -2145,9 +2145,10 @@ static inline void osvgpu_set_resource_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
 static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs);
 
 /* The runtime supplies a D3D11 table only for a negotiated 11.0 interface.
- * CreateDevice builds it only with OSVGPU_INTERNAL_D3D11_DDI (card #284), and
- * no 11.0 version is offered until all required 11.0 callbacks and feature
- * semantics have been qualified (card #282). */
+ * CreateDevice builds it only with OSVGPU_INTERNAL_D3D11_DDI (card #284). With
+ * that switch, default off, GetSupportedVersions also offers 11.0 at the 10.x
+ * pipeline level (card #316). A default build offers none until all required
+ * 11.0 callbacks and feature semantics have been qualified (card #282). */
 static void APIENTRY osvgpu_relocate_11(D3D10DDI_HDEVICE handle,
     D3D11DDI_DEVICEFUNCS *functions)
 {
@@ -2186,6 +2187,8 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     functions->pfnDrawIndexedInstancedIndirect = osvgpu_draw_indexed_instanced_indirect;
 #if OSVGPU_INTERNAL_D3D11_DDI
     osvgpu_fill_11_stubs(functions); /* last: only what is still empty */
+    /* Over the 10.x size query, which refuses compute (card #316). */
+    functions->pfnCalcPrivateShaderSize = osvgpu_11_calc_shader_size;
 #endif
 }
 
@@ -2491,6 +2494,9 @@ static HRESULT APIENTRY osvgpu_get_supported_versions(
 #else
     *entry_count = 2;
 #endif
+#if OSVGPU_INTERNAL_D3D11_DDI
+    *entry_count += 2;
+#endif
     if (versions == NULL)
         return S_OK;
     if (capacity < *entry_count)
@@ -2504,6 +2510,14 @@ static HRESULT APIENTRY osvgpu_get_supported_versions(
     versions[1] = D3D10_1_DDI_SUPPORTED;
     versions[2] = D3D10_0_7_DDI_SUPPORTED;
     versions[3] = D3D10_0_DDI_SUPPORTED;
+#endif
+#if OSVGPU_INTERNAL_D3D11_DDI
+    /* The 11.0 interfaces first, ahead of the 10.x ones above (card #316). The
+     * pipeline level stays 10.x and the compute cap 0 (get_caps). */
+    for (UINT i = *entry_count - 1u; i >= 2u; --i)
+        versions[i] = versions[i - 2u];
+    versions[0] = D3D11_0_7_DDI_SUPPORTED;
+    versions[1] = D3D11_0_DDI_SUPPORTED;
 #endif
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("GetSupportedVersions interface", (HRESULT)(versions[0] >> 32));

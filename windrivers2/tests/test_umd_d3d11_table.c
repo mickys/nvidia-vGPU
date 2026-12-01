@@ -355,7 +355,9 @@ int main(void)
     check(!contexts && !queues, "nothing is left");
     check(adapter.pfnCloseAdapter(open.hAdapter) == S_OK, "close adapter");
 
-    /* No runtime is offered 11.0: GetSupportedVersions lists none (card #282). */
+    /* With the switch, 11.0 is offered first, the Windows 7 build before the
+     * other, and the 10.x versions follow (card #316). A build without the
+     * switch offers none: test_umd_draw checks that. */
     D3D10_2DDI_ADAPTERFUNCS adapter_2;
     open.Interface = D3D10_1_7_DDI_INTERFACE_VERSION;
     open.pAdapterFuncs_2 = &adapter_2;
@@ -365,8 +367,43 @@ int main(void)
     check(adapter_2.pfnGetSupportedVersions(open.hAdapter, &count, NULL) == S_OK &&
         count && count <= ARRAYSIZE(versions), "version count");
     check(adapter_2.pfnGetSupportedVersions(open.hAdapter, &count, versions) == S_OK, "versions");
-    for (UINT32 i = 0; i < count; ++i)
-        check((versions[i] >> 48) == 10, "only 10.x versions are offered");
+    check(count == (OSVGPU_EXPERIMENTAL_D3D10_1 ? 6u : 4u) &&
+        versions[0] == D3D11_0_7_DDI_SUPPORTED && versions[1] == D3D11_0_DDI_SUPPORTED,
+        "11.0 is offered first");
+    for (UINT32 i = 2; i < count; ++i)
+        check((versions[i] >> 48) == 10, "then only 10.x versions");
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    check(versions[2] == D3D10_1_7_DDI_SUPPORTED && versions[3] == D3D10_1_DDI_SUPPORTED &&
+        versions[4] == D3D10_0_7_DDI_SUPPORTED && versions[5] == D3D10_0_DDI_SUPPORTED,
+        "the 10.x versions keep their order");
+#else
+    check(versions[2] == D3D10_0_7_DDI_SUPPORTED && versions[3] == D3D10_0_DDI_SUPPORTED,
+        "the 10.x versions keep their order");
+#endif
+    /* A caller with room for the 10.x versions alone is told it is too small. */
+    UINT32 small = count - 2u;
+    UINT64 untouched[16] = {0};
+    check(adapter_2.pfnGetSupportedVersions(open.hAdapter, &small, untouched) ==
+        HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && small == count && !untouched[0],
+        "too little room is refused and nothing is written");
+    /* The 11.0 table's shader size query: compute names some storage, and every
+     * other program gets the 10.x answer, here a refusal of a vertex program
+     * that is only its two header words. */
+    {
+        osvgpu_umd_device sized = {0};
+        D3D11DDI_DEVICEFUNCS functions;
+        osvgpu_init_11_table(&functions, &sized);
+        const UINT compute[2] = {0x00050040u, 2}, compute_5[2] = {0x00050050u, 2};
+        const UINT vertex[2] = {0x00010040u, 2};
+        const D3D10DDI_HDEVICE nobody = {NULL};
+        check(functions.pfnCalcPrivateShaderSize(nobody, compute, NULL) == sizeof(void *) &&
+            functions.pfnCalcPrivateShaderSize(nobody, compute_5, NULL) == sizeof(void *),
+            "a compute shader's size query names some storage");
+        check(functions.pfnCalcPrivateShaderSize(nobody, vertex, NULL) ==
+                osvgpu_calc_shader_size(nobody, vertex, NULL) &&
+            functions.pfnCalcPrivateShaderSize(nobody, vertex, NULL) == OSVGPU_REFUSED_SIZE,
+            "another program gets the 10.x answer");
+    }
     check(adapter_2.pfnCloseAdapter(open.hAdapter) == S_OK, "close adapter 10.2");
 
     printf("PASS D3D11 device table: %u checks\n", checks);
