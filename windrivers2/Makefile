@@ -703,6 +703,7 @@ $(BUILD)/umd-trace.config: FORCE
 
 UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c
 UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
+  src/um/osvgpu_umd_d3d11_stubs.inc \
   src/um/osvgpu_umd_d3d9_draw.inc src/um/osvgpu_d3d9_combiner.h \
 	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
 	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_upload_trace.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \

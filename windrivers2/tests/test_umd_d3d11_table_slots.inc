@@ -1,6 +1,7 @@
 /* The 150 slots of D3D11DDI_DEVICEFUNCS (D3D_UMD_INTERFACE_VERSION 0xB003), in
- * the order of d3d10umddi.h (10.0.26100). The second argument is 1 where
- * osvgpu_init_11_table leaves the slot empty for an ordinary device (card #284). */
+ * the order of d3d10umddi.h (10.0.26100). The second argument is 1 where the
+ * driver has nothing for the slot on an ordinary device and
+ * osvgpu_init_11_table puts a stub there (cards #284 and #277). */
 OSVGPU_11_SLOT(pfnDefaultConstantBufferUpdateSubresourceUP, 0)
 OSVGPU_11_SLOT(pfnVsSetConstantBuffers, 0)
 OSVGPU_11_SLOT(pfnPsSetShaderResources, 0)

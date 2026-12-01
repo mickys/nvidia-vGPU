@@ -2156,6 +2156,10 @@ static void APIENTRY osvgpu_relocate_11(D3D10DDI_HDEVICE handle,
         device->device_functions = (D3D10DDI_DEVICEFUNCS *)functions;
 }
 
+#if OSVGPU_INTERNAL_D3D11_DDI
+#include "osvgpu_umd_d3d11_stubs.inc"
+#endif
+
 static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *functions,
     const osvgpu_umd_device *device)
 {
@@ -2180,6 +2184,9 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     osvgpu_set_om_callbacks_11(functions);
     functions->pfnDrawInstancedIndirect = osvgpu_draw_instanced_indirect;
     functions->pfnDrawIndexedInstancedIndirect = osvgpu_draw_indexed_instanced_indirect;
+#if OSVGPU_INTERNAL_D3D11_DDI
+    osvgpu_fill_11_stubs(functions); /* last: only what is still empty */
+#endif
 }
 
 #if OSVGPU_INTERNAL_D3D11_DDI

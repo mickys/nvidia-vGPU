@@ -1,5 +1,6 @@
 /* The D3D11 device table CreateDevice builds for an 11.0 interface with
- * OSVGPU_INTERNAL_D3D11_DDI=1, and which of its slots are empty (card #284).
+ * OSVGPU_INTERNAL_D3D11_DDI=1, which of its slots hold stubs (cards #284 and
+ * #277) and what each stub does.
  * Built with the switch on. CPU only: the Windows runtime calls none of it. */
 #include "../src/um/osvgpu_umd_stub.c"
 #include <stdio.h>
@@ -19,8 +20,8 @@ static void check(BOOL value, const char *why)
     }
 }
 
-static const struct { const char *name; size_t offset; int empty; } slots[] = {
-#define OSVGPU_11_SLOT(name, empty) {#name, offsetof(D3D11DDI_DEVICEFUNCS, name), empty},
+static const struct { const char *name; size_t offset; int stub; } slots[] = {
+#define OSVGPU_11_SLOT(name, stub) {#name, offsetof(D3D11DDI_DEVICEFUNCS, name), stub},
 #include "test_umd_d3d11_table_slots.inc"
 #undef OSVGPU_11_SLOT
 };
@@ -97,7 +98,14 @@ static HRESULT APIENTRY unused_escape(HANDLE h, const D3DDDICB_ESCAPE *a) { (voi
 static HRESULT APIENTRY unused_resident(HANDLE h, D3DDDI_MAKERESIDENT *a) { (void)h; (void)a; check(FALSE, "make resident"); return E_FAIL; }
 static HRESULT APIENTRY unused_evict(HANDLE h, D3DDDICB_EVICT *a) { (void)h; (void)a; check(FALSE, "evict"); return E_FAIL; }
 static HRESULT APIENTRY unused_wait(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *a) { (void)h; (void)a; check(FALSE, "wait"); return E_FAIL; }
-static void APIENTRY set_error(D3D10DDI_HRTCORELAYER core, HRESULT status) { (void)core; (void)status; }
+static unsigned errors;
+static HRESULT last_status;
+static void APIENTRY set_error(D3D10DDI_HRTCORELAYER core, HRESULT status)
+{
+    (void)core;
+    ++errors;
+    last_status = status;
+}
 
 static const D3DDDI_DEVICECALLBACKS callbacks = {
     .pfnAllocateCb = unused_allocate, .pfnDeallocateCb = unused_deallocate,
@@ -109,23 +117,29 @@ static const D3DDDI_DEVICECALLBACKS callbacks = {
 };
 static const D3D10DDI_CORELAYER_DEVICECALLBACKS core_callbacks = {.pfnSetErrorCb = set_error};
 
-/* The slots an ordinary device leaves empty, and what the two qualification
- * states add. */
+/* No slot is empty; the slots an ordinary device has nothing for hold their
+ * stubs, and what the two qualification states add replaces four of those. */
 static void audit(void)
 {
     osvgpu_umd_device device = {0};
-    D3D11DDI_DEVICEFUNCS table, qualified;
-    unsigned empty = 0;
+    D3D11DDI_DEVICEFUNCS table, qualified, stubs;
+    unsigned stubbed = 0;
+    /* Into an empty table every stub goes, and nothing else. */
+    memset(&stubs, 0, sizeof(stubs));
+    osvgpu_fill_11_stubs(&stubs);
     memset(&table, 0xa5, sizeof(table));
     osvgpu_init_11_table(&table, &device);
     for (unsigned i = 0; i < ARRAYSIZE(slots); ++i) {
-        const BOOL is_empty = slot_of(&table, slots[i].offset) == NULL;
+        const void *value = slot_of(&table, slots[i].offset);
+        const void *stub = slot_of(&stubs, slots[i].offset);
         check(slots[i].offset == i * sizeof(void *), "the list follows the table's order");
-        if (is_empty != slots[i].empty) {
-            fprintf(stderr, "slot %s is %s\n", slots[i].name, is_empty ? "empty" : "filled");
-            check(FALSE, "the empty slots are the listed ones");
+        if (value == NULL || (stub != NULL) != slots[i].stub ||
+            (slots[i].stub && value != stub)) {
+            fprintf(stderr, "slot %s: %s, %s\n", slots[i].name, value ? "filled" : "empty",
+                stub ? "has a stub" : "has no stub");
+            check(FALSE, "no slot is empty and the stubs sit in the listed ones");
         }
-        empty += is_empty;
+        stubbed += slots[i].stub;
     }
     device.qualify_rgba8_4x = TRUE;
     device.qualify_compute_prepare = TRUE;
@@ -133,11 +147,107 @@ static void audit(void)
     unsigned added = 0;
     for (unsigned i = 0; i < ARRAYSIZE(slots); ++i)
         added += slot_of(&table, slots[i].offset) != slot_of(&qualified, slots[i].offset);
-    check(added == 4 && qualified.pfnResourceResolveSubresource && qualified.pfnCsSetShader &&
-        qualified.pfnCsSetUnorderedAccessViews && qualified.pfnDispatch,
-        "qualification adds resolve and the three private compute slots");
-    printf("D3D11 table: %u slots, %u empty for an ordinary device\n",
-        (unsigned)ARRAYSIZE(slots), empty);
+    check(added == 4 &&
+        qualified.pfnResourceResolveSubresource != stubs.pfnResourceResolveSubresource &&
+        qualified.pfnCsSetShader != stubs.pfnCsSetShader &&
+        qualified.pfnCsSetUnorderedAccessViews != stubs.pfnCsSetUnorderedAccessViews &&
+        qualified.pfnDispatch != stubs.pfnDispatch,
+        "qualification puts resolve and the three private compute callbacks over their stubs");
+    printf("D3D11 table: %u slots, %u of them stubs for an ordinary device\n",
+        (unsigned)ARRAYSIZE(slots), stubbed);
+}
+
+/* A call that reports nothing, and one that reports the device removed once. */
+#define QUIET(call) do { const unsigned before = errors; call; \
+    check(errors == before, "quiet: " #call); } while (0)
+#define REFUSED(call) do { const unsigned before = errors; last_status = S_OK; call; \
+    check(errors == before + 1 && last_status == D3DDDIERR_DEVICEREMOVED, \
+        "refused: " #call); } while (0)
+
+/* Every stubbed slot, called through the runtime's table: unbinding forms and
+ * releases are quiet, anything that needs the missing feature is refused, size
+ * queries name some storage. */
+static void stubs_behave(const D3D11DDI_DEVICEFUNCS *t, D3D10DDI_HDEVICE h)
+{
+    static int object;
+    const D3D10DDI_HSHADER none = {NULL}, shader = {&object};
+    /* The second of two is the one that names something. */
+    const D3D10DDI_HSHADERRESOURCEVIEW no_views[2] = {{NULL}, {NULL}};
+    const D3D10DDI_HSHADERRESOURCEVIEW views[2] = {{NULL}, {&object}};
+    const D3D10DDI_HSAMPLER no_samplers[2] = {{NULL}, {NULL}};
+    const D3D10DDI_HSAMPLER samplers[2] = {{NULL}, {&object}};
+    const D3D10DDI_HRESOURCE no_buffers[2] = {{NULL}, {NULL}};
+    const D3D10DDI_HRESOURCE buffers[2] = {{NULL}, {&object}};
+    const D3D11DDI_HUNORDEREDACCESSVIEW no_uavs[2] = {{NULL}, {NULL}};
+    const D3D11DDI_HUNORDEREDACCESSVIEW uavs[2] = {{NULL}, {&object}};
+    const D3D10DDI_HRESOURCE resource = {&object};
+    const D3D11DDI_HCOMMANDLIST list = {&object};
+    const D3D11DDI_HRTCOMMANDLIST runtime_list = {&object};
+    const D3D10DDI_HRTSHADER runtime_shader = {&object};
+    const UINT counts[2] = {0, 0}, code[2] = {0, 2};
+
+#define SET_STAGE(stage) \
+    QUIET(t->pfn##stage##SetShaderResources(h, 0, 2, no_views)); \
+    QUIET(t->pfn##stage##SetShaderResources(h, 0, 0, NULL)); \
+    REFUSED(t->pfn##stage##SetShaderResources(h, 0, 2, views)); \
+    QUIET(t->pfn##stage##SetShader(h, none)); \
+    REFUSED(t->pfn##stage##SetShader(h, shader)); \
+    QUIET(t->pfn##stage##SetSamplers(h, 0, 2, no_samplers)); \
+    REFUSED(t->pfn##stage##SetSamplers(h, 0, 2, samplers)); \
+    QUIET(t->pfn##stage##SetConstantBuffers(h, 0, 2, no_buffers)); \
+    REFUSED(t->pfn##stage##SetConstantBuffers(h, 0, 2, buffers))
+    SET_STAGE(Hs);
+    SET_STAGE(Ds);
+    SET_STAGE(Cs);
+#undef SET_STAGE
+    QUIET(t->pfnCsSetUnorderedAccessViews(h, 0, 2, no_uavs, counts));
+    REFUSED(t->pfnCsSetUnorderedAccessViews(h, 0, 2, uavs, counts));
+#define IFACES(stage) \
+    QUIET(t->pfn##stage##SetShaderWithIfaces(h, none, 0, NULL, NULL)); \
+    REFUSED(t->pfn##stage##SetShaderWithIfaces(h, shader, 0, NULL, NULL)); \
+    REFUSED(t->pfn##stage##SetShaderWithIfaces(h, none, 1, counts, NULL))
+    IFACES(Ps);
+    IFACES(Vs);
+    IFACES(Gs);
+    IFACES(Hs);
+    IFACES(Ds);
+    IFACES(Cs);
+#undef IFACES
+
+    check(t->pfnCalcPrivateGeometryShaderWithStreamOutput(h, NULL, NULL) >= sizeof(void *) &&
+        t->pfnCalcPrivateTessellationShaderSize(h, code, NULL) >= sizeof(void *) &&
+        t->pfnCalcDeferredContextHandleSize(h, D3D11DDI_HT_COMMANDLIST, &object) >=
+            sizeof(void *) &&
+        t->pfnCalcPrivateDeferredContextSize(h, NULL) >= sizeof(void *) &&
+        t->pfnCalcPrivateCommandListSize(h, NULL) >= sizeof(void *),
+        "each size query names some storage");
+    REFUSED(t->pfnCreateGeometryShaderWithStreamOutput(h, NULL, shader, runtime_shader, NULL));
+    REFUSED(t->pfnCreateHullShader(h, code, shader, runtime_shader, NULL));
+    REFUSED(t->pfnCreateDomainShader(h, code, shader, runtime_shader, NULL));
+    REFUSED(t->pfnCreateComputeShader(h, code, shader, runtime_shader));
+
+    REFUSED(t->pfnDrawAuto(h));
+    REFUSED(t->pfnResourceResolveSubresource(h, resource, 0, resource, 0,
+        DXGI_FORMAT_R8G8B8A8_UNORM));
+    REFUSED(t->pfnDispatch(h, 1, 1, 1));
+    REFUSED(t->pfnDispatchIndirect(h, resource, 0));
+    REFUSED(t->pfnCopyStructureCount(h, resource, 0, uavs[1]));
+    QUIET(t->pfnSetTextFilterSize(h, 0, 0));
+
+    UINT handle_sizes = 7;
+    QUIET(t->pfnCheckDeferredContextHandleSizes(h, &handle_sizes, NULL));
+    check(!handle_sizes, "no deferred context handles are listed");
+    REFUSED(t->pfnCreateDeferredContext(h, NULL));
+    REFUSED(t->pfnCreateCommandList(h, NULL, list, runtime_list));
+    REFUSED(t->pfnCommandListExecute(h, list));
+    QUIET(t->pfnAbandonCommandList(h));
+    QUIET(t->pfnDestroyCommandList(h, list));
+    QUIET(t->pfnRecycleCommandList(h, list));
+    QUIET(t->pfnRecycleDestroyCommandList(h, list));
+    check(t->pfnRecycleCreateCommandList(h, NULL, list, runtime_list) ==
+            D3DDDIERR_DEVICEREMOVED &&
+        t->pfnRecycleCreateDeferredContext(h, NULL) == D3DDDIERR_DEVICEREMOVED,
+        "the recycled creates fail");
 }
 
 #define GUARD 512
@@ -201,9 +311,13 @@ int main(void)
             table.eleven.pfnDestroyDevice == osvgpu_destroy_device,
             "the 11 callbacks sit at the 11 offsets");
         for (unsigned s = 0; s < ARRAYSIZE(slots); ++s)
-            check((slot_of(&table.eleven, slots[s].offset) == NULL) == slots[s].empty,
-                "the created table has the audited empty slots");
+            check(slot_of(&table.eleven, slots[s].offset) != NULL,
+                "the created table has no empty slot");
         D3D10DDI_HDEVICE handle = {&device};
+        stubs_behave(&table.eleven, handle);
+        check(errors && device.last_error == D3DDDIERR_DEVICEREMOVED,
+            "a refusal is the device's last error");
+        errors = 0;
         memcpy(&moved, &table, sizeof(moved));
         table.eleven.pfnRelocateDeviceFuncs(handle, &moved.eleven);
         check((void *)device.device_functions == (void *)&moved.eleven,
@@ -223,11 +337,11 @@ int main(void)
         "10.1 device");
     check(untouched_from(&table, sizeof(D3D10_1DDI_DEVICEFUNCS)) &&
         table.ten_one.pfnRelocateDeviceFuncs == osvgpu_relocate_10_1, "a 10.1 table");
-    /* Empty in the 11 table and in the 10.1 table Windows is given today. */
+    /* Stubs in the 11 table; empty in the 10.1 table Windows is given today. */
     check(!table.ten_one.pfnDrawAuto && !table.ten_one.pfnResourceResolveSubresource &&
         !table.ten_one.pfnCalcPrivateGeometryShaderWithStreamOutput &&
         !table.ten_one.pfnCreateGeometryShaderWithStreamOutput &&
-        !table.ten_one.pfnSetTextFilterSize, "five of the empty slots are empty at 10.1 too");
+        !table.ten_one.pfnSetTextFilterSize, "five of the stubbed slots are empty at 10.1");
     table.ten_one.pfnDestroyDevice((D3D10DDI_HDEVICE){&plain});
 #endif
 
