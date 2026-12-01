@@ -22,7 +22,9 @@ static bool osvgpu_empty_slot_read(const struct osvgpu_texture_usage *usage,
         return tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
             tex->op == nir_texop_txl || tex->op == nir_texop_txd ||
             tex->op == nir_texop_txf || tex->op == nir_texop_txs ||
-            tex->op == nir_texop_query_levels;
+            tex->op == nir_texop_query_levels ||
+            /* CalculateLevelOfDetail: 0 with nothing bound (D3D11.3, 22.5.6). */
+            tex->op == nir_texop_lod;
     return false;
 }
 

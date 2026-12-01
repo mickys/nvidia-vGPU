@@ -20,7 +20,7 @@
 // nothing: run it on the vGPU and with --warp and compare the lines.
 // --empty-slots draws with nothing bound to t0 declared as each shape, once reading
 // it and once asking for its size (a Texture3D also by SampleBias, SampleLevel,
-// SampleGrad, Load and a sample with a texel offset), each case on its own device (a shader the vGPU
+// SampleGrad, Load, a sample with a texel offset and CalculateLevelOfDetail), each case on its own device (a shader the vGPU
 // cannot compile removes the device): every pixel of every drawn case must read
 // (0, 0, 0, 0). A case whose shader is rejected or whose draw is dropped is listed
 // and not counted. A control with a view bound must report its size. Run it on the
@@ -105,6 +105,13 @@ float4 grad(Vertex v) : SV_Target {
     return read_of(image.SampleGrad(state, float3(v.uv, 0.5), float3(0.25, 0, 0), float3(0, 0.25, 0))); }
 float4 load(Vertex v) : SV_Target { return read_of(image.Load(int4(1, 1, 0, 0))); }
 float4 shifted(Vertex v) : SV_Target { return read_of(image.Sample(state, float3(v.uv, 0.5), int3(1, 1, 0))); }
+#ifdef SHADER_MODEL_4_1
+// Red: the clamped level is not 0. Green: the unclamped one is not 0.
+float4 lod(Vertex v) : SV_Target {
+    float3 at = float3(v.uv, 0.5);
+    return float4(image.CalculateLevelOfDetail(state, at) != 0,
+        image.CalculateLevelOfDetailUnclamped(state, at) != 0, 0, 0); }
+#endif
 #elif SHAPE == 4
 Texture1D image : register(t0);
 float4 read(Vertex v) : SV_Target { return read_of(image.Sample(state, v.uv.x)); }
@@ -118,7 +125,8 @@ static const char *const empty_shapes[] = {
     "Texture2D", "Texture2DArray", "TextureCube", "Texture3D", "Texture1D", "Buffer"};
 static const UINT EMPTY_BUFFER = 5; // read only: ps_4_0 has no size query for a buffer
 // The other Texture3D reads that compile to zero (card #216); "shifted" samples with a texel offset.
-static const char *const volume_reads[] = {"bias", "level", "grad", "load", "shifted"};
+// "lod" (card #271) is CalculateLevelOfDetail, which needs ps_4_1 and feature level 10_1.
+static const char *const volume_reads[] = {"bias", "level", "grad", "load", "shifted", "lod"};
 
 static const UINT EXTENT = 64, TEXELS = 4, MIP_EXTENT = 64, MIP_LEVELS = 7;
 static ID3D11Device *device;
@@ -422,15 +430,18 @@ static bool texels_only(size_t pixel)
 static std::vector<UINT> empty_picture(IDXGIAdapter *adapter, bool warp, UINT shape,
     const char *entry, UINT mode, std::vector<UINT> *with_view)
 {
+    const bool newer = !std::strcmp(entry, "lod");
     Canvas canvas;
     ID3D11Buffer *vertices;
-    open_scene(adapter, warp, canvas, vertices);
+    open_scene(adapter, warp, canvas, vertices,
+        newer ? D3D_FEATURE_LEVEL_10_1 : D3D_FEATURE_LEVEL_10_0);
     std::vector<UINT> pixels;
     const char digit[2] = {static_cast<char>('0' + shape), 0};
-    const D3D_SHADER_MACRO macros[] = {{"SHAPE", digit}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO macros[] = {{"SHAPE", digit},
+        {newer ? "SHADER_MODEL_4_1" : nullptr, newer ? "1" : nullptr}, {nullptr, nullptr}};
     ID3DBlob *code = nullptr;
     HRESULT hr = D3DCompile(empty_shader, sizeof(empty_shader) - 1, nullptr, macros, nullptr,
-        entry, "ps_4_0", 0, 0, &code, nullptr);
+        entry, newer ? "ps_4_1" : "ps_4_0", 0, 0, &code, nullptr);
     ID3D11PixelShader *pixel = nullptr;
     if (SUCCEEDED(hr))
         hr = device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,

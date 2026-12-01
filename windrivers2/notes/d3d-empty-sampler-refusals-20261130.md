@@ -361,14 +361,15 @@ what header a 3D slot gets does not arise: the shader claims none.
 beside card #188's `OSVGPU_COMPILE_NULL_MULTISAMPLE` (`src/um/osvgpu_umd_shader.inc`; it is active in default
 builds). Outside the SPIR-V path, `Sample`, `SampleBias`, `SampleLevel`, `SampleGrad`, `Load` and `GetDimensions` on a
 `Texture3D` compile to zero; the shader claims no slot in `srv_mask` and, for such reads, no sampler, so whatever is
-bound to that slot is not read. `CalculateLevelOfDetail` on a `Texture3D` is still refused, which still removes the
-device. Whoever adds volume textures must take the flag out.
+bound to that slot is not read. `CalculateLevelOfDetail` on a `Texture3D` was still refused by this change, which
+removes the device (admitted since by card #271, last section). Whoever adds volume textures must take the flag out.
 
 **Offline.** `test_compiler_null_multisample` (`make compiler-null-multisample-test`, run under Wine with the tree's
-compiler DLL; not part of `make test` or the sweep) has eight volume shaders: sample, sample with an offset, bias,
+compiler DLL; not part of `make test` or the sweep) has eight volume shaders (as of #216): sample, sample with an offset, bias,
 level, gradients, `Load` of floats and of unsigned integers, and the size with the mip count. With only the
 multisample flag each is unsupported; with the new one each gives the same SM89 bytes as a shader that returns zero,
-and claims no slot and no sampler. `CalculateLevelOfDetail` stays refused, a 2D sample beside an empty volume keeps
+and claims no slot and no sampler. `CalculateLevelOfDetail` stays refused (as of #216; #271 added the two `lod`
+cases), a 2D sample beside an empty volume keeps
 its slot and sampler, and a shader without a volume comes out the same with the flag. A compiler built with `Load`
 left out of the rule fails the test at `volume-load`. The sweep's draw test checks the driver's exact flags.
 
@@ -407,3 +408,36 @@ signed-in user: `test_d3d11_default_sampler --empty-slots`, then the same with `
   even when the sampler belongs to another 2D texture.
 - Without a sampler only the ordinary RGBA8 array path is open. The `R32G32_FLOAT` and sRGB BGRA array paths still ask
   for their particular sampler bindings, so a size-only shader with one of those views bound is not drawn.
+
+## `CalculateLevelOfDetail` on a `Texture3D` reads zero (card #271, one piece, 2026-12-01)
+
+**Change.** `OSVGPU_COMPILE_NULL_VOLUME` now also takes `lod` (`nir_texop_lod`), so both
+`CalculateLevelOfDetail` and `CalculateLevelOfDetailUnclamped` on a `Texture3D` compile to zero and claim no slot and
+no sampler (`src/compiler/osvgpu_tex.inc`; active in default builds, D3D shaders). The Direct3D 11.3 functional spec,
+22.5.6 `lod`: "If there is no resource bound to the specified slot, 0 is returned." As for #216, this is right only
+because no `Texture3D` can be created. The user-mode driver is unchanged.
+
+**Offline.** `test_compiler_null_multisample` now has the two `ps_4_1` cases among its volume shaders (in place of the
+check that `lod` stays refused): refused without the volume flag; with it, the same SM89 bytes as a shader returning
+zero, with no slot and no sampler. A compiler built without the new line fails the test at `volume-lod`.
+
+**Native.** c02, base b0004, round r0009: reset, release driver 6000, signed trial 2026.11.30.6239 (default switches;
+this change and the probe), one cold boot after the install, as the signed-in user: `test_d3d11_default_sampler
+--empty-slots`, then the same with `--warp`. The probe's new `Texture3D` case `lod` is `ps_4_1` on a feature level
+10_1 device; red is 1 if the clamped level is not 0, green if the unclamped one is not 0.
+
+- **`Texture3D lod`: drawn on the vGPU, every pixel (0, 0, 0, 0), the same picture hash as WARP's.** So WARP returns
+  zero for both levels here too.
+- WARP drew all 19 cases, all zero. The vGPU drew 15, each with WARP's hash, and not the other four: the `TextureCube`
+  read (draw dropped), the `TextureCube` size and both `Texture1D` shaders (`CreatePixelShader` `0x887a0005`), as on
+  trial 6131. Both runs exit 0 with `PASS: 0 check(s) failed`; a case that is not drawn does not fail the probe, so
+  the lines were read one by one.
+- The same shader was not run on a driver without this change; that it was refused rests on the offline test.
+- Counted boot: Code 0, no minidump, bugcheck, application error or display or TDR event, searched before and after
+  the two runs. The first start after the reset went off during boot and was started again. A thread read the host's
+  journal every 2 s during the scripts; `journalctl -k` over 15:30:01 to 15:33:04 (30 kernel lines) has no
+  `NVRM: Xid`, and the same search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. Two other slots (c01, c03)
+  were running when the slot was taken. No memory pressure.
+
+**Not shown:** other stages, `ps_5_0`, deferred contexts, the Direct3D 10.1 runtime's own device (the probe uses
+Direct3D 11 at feature level 10_1). `lod` on the other shapes is not changed by this. The rest of #271 is card #293.

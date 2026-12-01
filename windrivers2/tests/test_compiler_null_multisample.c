@@ -204,8 +204,8 @@ int main(int argc, char **argv)
     CHECK(!before.status && before.program.srv_mask[0] == 2u && same_code(&before, &after));
     puts("COMPILER_NULL_MULTISAMPLE=PASS");
 
-    /* Texture3D: every kind of read and query Direct3D has on it but
-     * CalculateLevelOfDetail. The other flag does not admit them. */
+    /* Texture3D: the reads and queries Direct3D has on it, CalculateLevelOfDetail
+     * among them (card #271). The other flag does not admit them. */
 #define VOLUME "Texture3D<float4> t : register(t0); SamplerState s : register(s3);\n" \
     "float4 main(float4 p : SV_Position) : SV_Target { float3 c = p.xyz / 64; "
     const struct { const char *name, *profile, *source; } volumes[] = {
@@ -223,6 +223,9 @@ int main(int argc, char **argv)
         {"volume-size", "ps_4_0",
          VOLUME "uint w, h, d, m; t.GetDimensions((uint)p.x, w, h, d, m);\n"
          "  return float4(w, h, d, m) + 0 * c.x; }"},
+        {"volume-lod", "ps_4_1", VOLUME "return t.CalculateLevelOfDetail(s, c); }"},
+        {"volume-lod-unclamped", "ps_4_1",
+         VOLUME "return t.CalculateLevelOfDetailUnclamped(s, c); }"},
     };
     for (unsigned i = 0; i < sizeof(volumes) / sizeof(volumes[0]); ++i) {
         CHECK(run(volumes[i].name, volumes[i].source, volumes[i].profile,
@@ -235,9 +238,6 @@ int main(int argc, char **argv)
     }
     /* The multisampled flag's cases are refused with only the volume one. */
     CHECK(run(empty_only[0].name, empty_only[0].source, empty_only[0].profile,
-              OSVGPU_COMPILE_NULL_VOLUME).status == OSVGPU_COMPILE_UNSUPPORTED);
-    /* CalculateLevelOfDetail is not admitted. */
-    CHECK(run("volume-lod", VOLUME "return t.CalculateLevelOfDetail(s, c); }", "ps_4_1",
               OSVGPU_COMPILE_NULL_VOLUME).status == OSVGPU_COMPILE_UNSUPPORTED);
     /* A 2D sample beside the empty volume keeps its slot and its sampler. */
     static const char beside[] =
