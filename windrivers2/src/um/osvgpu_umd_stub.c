@@ -2636,7 +2636,9 @@ static BOOL osvgpu_validate_bc_resource(const osvgpu_umd_device *device,
     const UINT linear_storage = bc1 ? OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
         OSVGPU_UMD_RESOURCE_LINEAR_BC3;
     const BOOL typed_upload = !bc3 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
-        args->Usage == D3D10_DDI_USAGE_DEFAULT && args->pInitialDataUP && !args->MapFlags;
+        args->pInitialDataUP && !args->MapFlags &&
+        (args->Usage == D3D10_DDI_USAGE_DEFAULT ||
+         (bc1_unorm && args->Usage == D3D10_DDI_USAGE_IMMUTABLE));
     const BOOL sampled = bc3 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
         osvgpu_bc3_sample_capable(device) && args->MipLevels == 1 &&
         args->pInitialDataUP && !args->MapFlags &&

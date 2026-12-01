@@ -242,6 +242,15 @@ static void test_one_row_creation_routes(void)
             OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE, ONE_ROW_BC, D3D10_DDI_BIND_SHADER_RESOURCE},
         {"BC1 sRGB 32x8, 4 mips", DXGI_FORMAT_BC1_UNORM_SRGB, 32,8,4,1, D3D10_DDI_USAGE_DEFAULT,
             OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE, ONE_ROW_BC, D3D10_DDI_BIND_SHADER_RESOURCE},
+        /* Card #259: IMMUTABLE BC1_UNORM takes the typed route like DEFAULT.
+         * The default row runs first, so a run without the change still shows
+         * it admitted before it stops at the immutable row. */
+        {"BC1 16x4 default", DXGI_FORMAT_BC1_UNORM, 16,4,1,1, D3D10_DDI_USAGE_DEFAULT,
+            OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE|OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE, ONE_ROW_BC,
+            D3D10_DDI_BIND_SHADER_RESOURCE},
+        {"BC1 16x4 immutable", DXGI_FORMAT_BC1_UNORM, 16,4,1,1, D3D10_DDI_USAGE_IMMUTABLE,
+            OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE|OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE, ONE_ROW_BC,
+            D3D10_DDI_BIND_SHADER_RESOURCE},
         {"RGBA32F 1D 16", DXGI_FORMAT_R32G32B32A32_FLOAT, 16,1,1,1, D3D10_DDI_USAGE_DEFAULT, 0, ONE_ROW_SINGLE, D3D10_DDI_BIND_SHADER_RESOURCE},
     };
     static BYTE source[16][2048];
@@ -372,6 +381,58 @@ static void test_one_row_creation_routes(void)
     }
     printf("one-row creation routes: %u cases in %u pitch forms, %u short-pitch answers, uploaded bytes equal PASS\n",
         (unsigned)ARRAYSIZE(cases),(unsigned)PITCH_FORMS,checked);
+}
+
+/* IMMUTABLE BC1_UNORM (card #259): only the typed route takes it, and only
+ * as BC1_UNORM; the other shapes of it stay refused. */
+static void test_bc1_unorm_immutable_refusals(void)
+{
+    osvgpu_umd_adapter adapter={0};
+    adapter.adapter_info.features=OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE|
+        OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.adapter=&adapter;
+    D3D10DDI_MIPINFO mips[2]={{0}};
+    mips[0].TexelWidth=16;mips[0].TexelHeight=4;mips[0].TexelDepth=1;
+    mips[1].TexelWidth=8;mips[1].TexelHeight=2;mips[1].TexelDepth=1;
+    static BYTE bytes[128];
+    D3D10_DDIARG_SUBRESOURCE_UP initial[2]={{0}};
+    initial[0].pSysMem=bytes;initial[0].SysMemPitch=64;
+    initial[1].pSysMem=bytes;initial[1].SysMemPitch=32;
+    D3D10DDIARG_CREATERESOURCE args={0};
+    args.pMipInfoList=mips;args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    args.Format=DXGI_FORMAT_BC1_UNORM;args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+    args.Usage=D3D10_DDI_USAGE_IMMUTABLE;args.MipLevels=1;args.ArraySize=1;
+    args.SampleDesc.Count=1;args.pInitialDataUP=initial;
+    /* The unchanged arguments are admitted, DEFAULT and IMMUTABLE alike. */
+    args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+    args.Usage=D3D10_DDI_USAGE_IMMUTABLE;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+    /* IMMUTABLE BC1_UNORM_SRGB stays refused. */
+    args.Format=DXGI_FORMAT_BC1_UNORM_SRGB;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    args.Format=DXGI_FORMAT_BC1_UNORM;
+    /* Without creation data IMMUTABLE has nothing to hold. */
+    args.pInitialDataUP=NULL;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    args.pInitialDataUP=initial;
+    /* IMMUTABLE maps nothing. */
+    args.MapFlags=D3D10_DDI_CPU_ACCESS_WRITE;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    args.MapFlags=0;
+    /* Only one level is covered so far. */
+    args.MipLevels=2;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    args.MipLevels=1;
+    /* The typed route binds the shader. */
+    args.BindFlags=0;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+    /* Without the sample feature the BC1_UNORM typed route stays refused. */
+    adapter.adapter_info.features=OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+    puts("IMMUTABLE BC1_UNORM: default and immutable admitted; sRGB, no data, a map, two levels, no bind and no sample feature refused");
 }
 
 /* A 1D staging texture (card #218): created with or without creation data,

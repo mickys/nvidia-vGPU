@@ -5427,6 +5427,7 @@ int main(int argc, char **argv)
     test_one_row_mip_updates();
     test_one_row_creation_data();
     test_one_row_creation_routes();
+    test_bc1_unorm_immutable_refusals();
     test_staging_1d();
     test_byte_mip_chains();
     test_staging_1d_writes();
