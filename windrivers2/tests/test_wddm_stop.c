@@ -2497,15 +2497,20 @@ static void check_post_cached(void)
     SHOWS(ramfb_primary);
     CHECK(!adapter.post.copied_cached && !adapter.post.cached_frames);
 
+    /* The cached copy takes 30 ms of the clock, so its start and its end are
+     * different times (card #306). */
+    source_clock_step = 300000;
     PRESENT(whole);
+    source_clock_step = 1;
     SHOWS(back);
     CHECK(adapter.post.presents == 1 && adapter.post.copied_cached &&
           adapter.post.cached_frames == 1 && adapter.post.frames == 2 &&
-          !adapter.post.checks);
+          !adapter.post.checks && adapter.post.last_us == 30000);
 
     /* The next look, with nothing new, reads the primary and finds that it
      * differs: counted, and the primary's picture wins. What differed is
-     * logged, with the time since the cached copy ended: here 70 ms. */
+     * logged, with the time since the cached copy ended: here 70 ms. Counted
+     * from that copy's start it would be 100 ms. */
     CHECK(!adapter.post.mismatch_log.mismatches);
     source_clock_step = 700000;
     (void)source_address_clock(NULL);

@@ -789,3 +789,9 @@ written on a guest, and what differs is still unknown.** In #237, three of five 
 before such an exclusive run and a point early in it; nothing like that happened here, and the run was not repeated.
 In a boot where a check differs, the value will say where. No problem code, minidump, bugcheck event, application error or display reset in the searches after the runs;
 host `journalctl -k` over both parts of the session (61 kernel lines): no `NVRM: Xid`.
+
+**Test gap from #290's review, closed (card #306; test only).** The replay's cached copy took almost no clock time, so
+a time counted from that copy's start would have passed. In the first mismatch case of `tests/test_wddm_stop.c` the
+cached copy now takes 30 ms of the replay's clock: the entry's 70 ms is the time from the copy's end, and counted from
+its start it would be 100 ms. A changed copy of `wddm.c` that keeps the copy's start as `cached_end` passes the old
+test and fails the new one. No guest ran, and the rest of card #306 is not taken here.
