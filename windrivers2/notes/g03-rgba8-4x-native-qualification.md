@@ -256,7 +256,8 @@ else in the driver changed, and no new format or sample count is reported. Befor
 
 **Not shown:** no test here draws through the driver's draw entry point with a BGRA8 4x target and depth (the compiled
 route that pairs depth runs RGBA8 only), and **nothing ran on a GPU**: the 4x depth cases that equal WARP natively
-(#196) used RGBA8. 4x stencil is card #227. The rest of #228 is not done.
+(#196) used RGBA8. 4x stencil is card #227. The rest of #228 is not done. (BGRA8 with depth ran on a GPU later:
+card #291, last section.)
 
 ### The paired draw through the driver, in BGRA8 (card #263, one piece, offline only, 2026-12-01)
 
@@ -277,7 +278,7 @@ Closes the "no test here draws" gap above. Tests only: no driver source changed.
 
 **Not shown:** BGRA8 colour bytes under depth (the model checks the packet's format and state, and counts depth hits
 and writes; only the sRGB pass models colour), and **nothing ran on a GPU**. The comparison with WARP on a guest is
-not done. The rest of #263 is card #291.
+not done (run since: card #291, last section). The rest of #263 is card #291.
 
 ## 4x stencil: no longer refused (card #227, 2026-11-30, offline only)
 
@@ -347,4 +348,46 @@ process that sets `OSVGPU_RGBA8_4X_QUALIFY=1`. **The user-mode driver should dro
 these draws before 4x leaves opt-in.** That is not done here.
 
 **Not run on a guest.** The native pass is the probe's `--depth` case on a build
-with `OSVGPU_INTERNAL_RGBA8_4X=1`.
+with `OSVGPU_INTERNAL_RGBA8_4X=1`. (Run since: card #291, below.)
+
+## BGRA8 with 4x D24S8 natively, and the first GPU run of 4x stencil (card #291, one piece, 2026-12-01)
+
+A native run only: no driver or test source changed. It runs the probe's `--depth` cases with BGRA8 colour, which
+had not run on a GPU, and with RGBA8 beside them. Both include the stencil case that failed in #196 and that #227
+changed offline.
+
+- Trial 2026.11.30.6140 from `main` at `462a65b6` with `OSVGPU_INTERNAL_RGBA8_4X=1` (the build script recorded the
+  source in the package log). The probe was built from the same commit, SHA-256
+  `3598a82bc2c6efc04a5f137e0f7b41566fb8282f7631cb5356691c4af9a141ea`; the copy in the guest, hashed in the guest,
+  is the same.
+- Slot c01, round r0009, base b0004. **Three starts** (host time, UTC+2):
+
+| Time | Step |
+| --- | --- |
+| 16:12:40 | child reset (reset 72) |
+| 16:12:41 | start 1, release driver 6000: **the domain shut itself off after 5 s** |
+| 16:12:46 | start 2, release driver 6000: agent up at 16:13:06; 6140 installed at 16:13:52 |
+| 16:13:55 | clean stop, shut off at 16:14:20 |
+| 16:14:20 | start 3, the one test boot on 6140: agent up at 16:14:38 |
+| 16:16:09 | clean stop, shut off at 16:16:17 |
+| 16:16:34 | child reset (reset 73) |
+
+- On the test boot, in this order, each with `--dump-all`: `--warp --bgra8 --depth`, `--warp --depth`,
+  `--qualify-nvidia --bgra8 --depth`, `--qualify-nvidia --depth`. All four exit 0: the six cases of the #196 table
+  pass, the single-sample draw before and after them passes, and the device stays usable.
+- For each colour format the vGPU's readbacks are **byte-identical to WARP's**: 40 pixel rows, that is 8 readbacks
+  (the six cases and the two single-sample draws) of 5 rows of 9 texels, 360 texels. Swapping the R and B bytes of
+  the vGPU's BGRA8 rows gives its RGBA8 rows.
+- **4x stencil works in this case:** REPLACE 1 by red on samples 0 and 1, then green with stencil EQUAL 0, resolves
+  to two red and two green samples in every pixel, as on WARP, in both formats. This is the first GPU run of the 4x
+  stencil path since #227.
+- Code 0, no minidump, bugcheck event, application error or display event. `journalctl -k` on the host from
+  16:12:40 to 16:16:34: 48 lines, no `NVRM: Xid`; a live watch armed to stop the guest saw none. (The same search over
+  2026-11-30 16:25:00 to 16:26:00 finds that day's Xid line.)
+- **The order of the probe's options matters.** `--bgra8` goes before `--depth`. By reading `main`, the order #228
+  named, `--qualify-nvidia --depth --bgra8`, ends in the usage message; it was not run.
+
+**Not shown:** one run of each, 9x5, `D24S8` only, `vs_4_0`/`ps_4_0`, through `ResolveSubresource`. For stencil, only
+the operations REPLACE and KEEP, the functions ALWAYS and EQUAL, masks `0xff`, the same state on both faces and depth
+testing off. Not stencil together with depth testing, and not the refusal of an oversize 4x stencil draw (the section
+above). The run does not show whether the GPU needs the `SET_STENCIL_COMPRESSION` word that #227 added.
