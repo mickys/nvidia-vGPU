@@ -480,3 +480,10 @@ this GPU, now seen for these three cube samples.
 
 **Still, the rest of #293 (card #314):** `TextureCube.GetDimensions`, `Texture1D` (sample and size), draws with a bound cube, and
 #171's two array limits above.
+
+**Test gap from #293's review, closed (card #314; test only).** No case of `tests/test_umd_draw.c` declared two cube
+slots, so two wrong forms of the rule passed: one that looks only at the first declared cube slot, and one that drops
+only when every declared cube slot is bound. The test now declares cubes at pixel t0 and t127 and binds a view at one
+alone, then at the other alone (both draws must drop), then at neither (the draw goes out). Both wrong forms pass the
+earlier test and fail this one. The user-mode driver is unchanged, no guest ran, and the rest of card #314 is card
+#331.

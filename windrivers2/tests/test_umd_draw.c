@@ -3526,6 +3526,35 @@ static void test_tutorial07_draw(void)
     device.shader_resources[1][127] = NULL;
     ps.cube_mask[3] = ps.program.srv_mask[3] = 0;
 
+    /* Two cube slots, t0 and t127 (card #314): a view in either one alone drops
+     * the draw, so the rule looks at every declared cube slot and one bound slot
+     * is enough. With both empty the draw goes out. */
+    ps.cube_mask[0] = 1;
+    ps.cube_mask[3] = ps.program.srv_mask[3] = 1u << 31;
+    for (UINT bound = 0; bound < 2; ++bound) {
+        osvgpu_set_resources(h, 0, 1, bound == 0 ? &srv_handle :
+            &(D3D10DDI_HSHADERRESOURCEVIEW){0});
+        device.shader_resources[1][127] = bound == 1 ? &srv : NULL;
+        assert(device.last_error == S_OK);
+        memset(&packet, 0, sizeof(packet));
+        color->gpu_copy_written = FALSE;
+        osvgpu_draw_indexed(h, 36, 0, 0);
+        assert(FAILED(device.last_error) && !color->gpu_copy_written && !device.render_pending);
+        assert(packet.draw.size == 0);
+        device.last_error = S_OK;
+    }
+    device.shader_resources[1][127] = NULL;
+    assert(!device.shader_resources[1][0]);
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    cube_empty_t0 = TRUE;
+    cube_empty_submits = 0;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    cube_empty_t0 = FALSE;
+    assert(device.last_error == S_OK && cube_empty_submits == 1 && color->gpu_copy_written &&
+        !device.render_pending);
+    ps.cube_mask[0] = ps.cube_mask[3] = ps.program.srv_mask[3] = 0;
+
     /* A vertex-stage view at t0 says nothing about the pixel stage's cube. */
     osvgpu_set_resources(h, 0, 1, &(D3D10DDI_HSHADERRESOURCEVIEW){0});
     ps.cube_mask[0] = 1;
