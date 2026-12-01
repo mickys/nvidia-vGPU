@@ -57,6 +57,9 @@ static constexpr int default_size = 192;
 // itself make the compositor read window surfaces back, which would hide
 // whether ordinary composition copies them. Pixels are then not checked.
 static bool skip_capture = false;
+// --no-wait, with --no-capture only: leaves out the 50 ms sleep after each
+// frame, so that Present's sync interval and DwmFlush alone pace the frames.
+static bool skip_wait = false;
 
 static void pump_messages()
 {
@@ -432,6 +435,7 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
     if (!discard && !blit_sequential)
         check("Query IDXGISwapChain3", chain.As(&indexed_chain));
     const auto &frames = srgb ? srgb_frames : unorm_frames;
+    const ULONGLONG loop_start = GetTickCount64();
     for (unsigned i = 0; i < frame_count; ++i) {
         const frame &expected = frames[i % (sizeof(frames) / sizeof(frames[0]))];
         const unsigned number = i + 1;
@@ -484,7 +488,8 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
             if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
         }
         if (skip_capture) {
-            Sleep(50);
+            if (!skip_wait)
+                Sleep(50);
             continue;
         }
         PHASE_CALL(number, "capture",
@@ -505,6 +510,8 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
             presentation_modes[DXGI_FRAME_PRESENTATION_MODE_COMPOSITION_FAILURE],
             presentation_unknown);
     printf(skip_capture ? "FramesPresentedUnchecked=%u\n" : "FramesChecked=%u\n", frame_count);
+    printf("FrameLoopMs=%llu NoWait=%d\n",
+        static_cast<unsigned long long>(GetTickCount64() - loop_start), skip_wait ? 1 : 0);
     return passed;
 }
 
@@ -532,6 +539,12 @@ static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
 {
     skip_capture = argc >= 2 && !strcmp(argv[argc - 1], "--no-capture");
     if (skip_capture) --argc;
+    skip_wait = argc >= 2 && !strcmp(argv[argc - 1], "--no-wait");
+    if (skip_wait) --argc;
+    if (skip_wait && !skip_capture) {
+        fprintf(stderr, "--no-wait needs --no-capture after it\n");
+        return 2;
+    }
     const bool event_query = argc >= 2 && !strcmp(argv[argc - 1], "--event-query");
     if (event_query) --argc;
     const char *phase_path = nullptr;
@@ -544,8 +557,8 @@ static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
     if (argc >= 3 && !strcmp(argv[argc - 2], "--frames")) {
         char *end = nullptr;
         const long value = strtol(argv[argc - 1], &end, 10);
-        if (*end || value < 2 || value > 600) {
-            fprintf(stderr, "--frames requires a count from 2 to 600\n");
+        if (*end || value < 2 || value > 3600) {
+            fprintf(stderr, "--frames requires a count from 2 to 3600\n");
             return 2;
         }
         frame_count = static_cast<unsigned>(value);
@@ -575,7 +588,7 @@ static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
         (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
             "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard|hwnd-covering|fullscreen> <capture-prefix> "
-            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count] [--phase-log new-file] [--event-query] [--no-capture]\n",
+            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count] [--phase-log new-file] [--event-query] [--no-wait] [--no-capture]\n",
             argv[0]);
         return 2;
     }

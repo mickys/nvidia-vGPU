@@ -803,3 +803,65 @@ entry would read 90 ms. The test also checks `max_us`, `total_us` and `cached_to
 maximum). Changed copies of `wddm.c` that measure to the check's end, leave out the maximum's or either total's update,
 take the last copy as the maximum, or add every copy to the cached total each fail the new test; the first, and the
 three that leave out an update, pass the old one. No guest ran.
+
+## Full screen without the test's sleep, and the first entries in the log of differing checks (card #338, one piece, 2026-12-01)
+
+**In a covering borderless window with the test's sleep left out, 600 copies, all from the cached back buffer, ran at
+26.1 a second against 26.7 miniport Presents a second, 0.69 ms each, 1.8 % of one vCPU.** With the sleep, #237 had
+15.6 copies a second at 0.62 ms and 1.0 % (another slot and trial). In exclusive full screen there is no counter window,
+only totals. **Two idle checks differed between the readings around the first exclusive run, each in every pixel.** This
+note has no earlier entry from a guest. No driver change.
+
+**Test change.** `osvgpu-d3d11-present-srgb-test` takes `--no-wait` before `--no-capture`: it leaves out the 50 ms sleep
+after each frame; each frame still calls `Present` (sync interval 1) and `DwmFlush`. What sets the frame rate was
+not measured. It also prints `FrameLoopMs`, and
+`--frames` goes to 3600.
+
+**Run.** `c01`, base `b0004`, round r0009, signed trial 2026.11.30.6143 (`f51df679` plus the test change, tree
+`b562714a`, default switches), one test boot after the install, desktop 1280x800. Flip-discard chain of two buffers, two
+solid colours in turn: A is RGB (64, 128, 191), B is (191, 64, 128).
+
+| Run, in this order | Frames and rate (the test's own) | The miniport's counters |
+| --- | --- | --- |
+| 1. `fullscreen`, 1500 frames. `SetFullscreenState(TRUE)` 0, `Fullscreen=1` | all 1500 `Present` calls 0; 34.9 s, 43 a second | **No window:** my script missed the start and ended. Between a reading before the run and one after it (73 s, idle time on both sides): 851 copies, 821 of them from cache at 0.67 ms mean, 30 from the primary at 33.0 ms; 825 miniport Presents |
+| 2. `fullscreen`, 3600 frames | **did not present:** `SetFullscreenState(TRUE)` returned `0x887a0022`, exit 1 | The window measured the idle desktop: 25.6 s, 22 copies (0.9 a second), 21 from the primary at 31.1 ms mean, 2.55 % of one vCPU |
+| 3. `hwnd-covering`, 3600 frames | all presented, exit 0; 74.0 s, 48.7 a second; DXGI: composed 3595, none 4, unknown 1 | 23.0 s window: 600 copies (26.1 a second), all from cache, mean 0.69 ms, 1.80 % of one vCPU; miniport Presents 26.7 a second |
+
+- **The miniport got fewer Presents than the application made** (26.7 a second in the window of run 3; 825 against 1500
+  over run 1). DXGI reported the frames as composed. What sets the miniport's rate was not examined. In run 3's window
+  the copy thread made 600 copies while the miniport counted about 614 Presents (26.7 times 23.0 s). The difference was
+  not examined.
+- **Exclusive full screen at this rate is not measured over a window.** Run 1's totals include the test's start and end.
+  Why run 2 was refused was not examined, and it was not tried again.
+- Flip counters (`FlipArmCountTrace`, `FlipLatchCountTrace`) read 0 at every reading, which shows nothing alone (above).
+- A console picture taken during run 3 shows frame A over the whole screen above the task bar. Pictures were not
+  classified, so **nothing here is about tearing**.
+
+**The log of differing checks.** It had no entry at the reading before run 1 (38 checks) and two at the reading after it
+(43 checks). The readings around runs 2 and 3 show more checks and no new entry (51 checks at the end).
+
+| Entry | Check | Copy | After the cached copy's end | Pixels changed, box | First pixel: framebuffer before, primary |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 40 | 314 | 251 ms | 1,024,000: (0, 0) to (1279, 799) | `0x00f0f0f0`, `0x004080bf` (frame A's colour) |
+| 2 | 42 | 417 | 257 ms | 1,024,000: (0, 0) to (1279, 799) | `0x00bf4080` (frame B's colour), `0x004080bf` (A) |
+
+- A check follows a copy from a Present's cached source when the miniport has counted no later Present or flip. It reads
+  the primary into the framebuffer. **So twice, the framebuffer held one picture from that cached copy, and about 250 ms
+  later the primary differed from it at every pixel;** after the check the framebuffer had the primary's picture.
+- By the copy numbers both happened after the reading before run 1 (265 copies then). They are not placed inside the run
+  more closely. #237 saw three differing checks between a reading before its exclusive run and a point early in it.
+- **Which side was wrong is not known.** The entry keeps one pixel of each side and the size of the difference. From the
+  code, the two can differ if the primary changed with no Present or flip that the miniport counts, if the source was
+  drawn into again before the copy thread read it, or if the primary never held the source's picture. None of these was
+  checked.
+
+**Health.** After runs 2 and 3, which covers the whole test boot: device OK, no minidump, bugcheck event 1001 or
+application error (event 1000), and no display event in the list. A live `journalctl -k -f` watch on the host ran
+throughout; the host window 18:01:43 to 18:09:45 has 27 kernel lines and no `NVRM: Xid` (the same search over
+2026-11-30 16:25 to 16:26 finds that day's one). No memory pressure. Starts (host time): 18:01:44 release driver, the
+domain shut itself off (18:01:49); 18:01:49 release driver, trial installed, clean stop, off by 18:03:26; 18:03:26 trial
+6143, the one test boot, clean stop, off by 18:09:06. Child reset 78 at 18:01:43, 79 at 18:09:43. `c01` was left shut
+off.
+
+**Not done:** an exclusive run with a counter window, a mode change, a real application, Direct3D 9 full screen, partial,
+stretched, multipass and fill Presents, flips, tearing and drawing without a Present.
