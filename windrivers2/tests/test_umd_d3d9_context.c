@@ -511,8 +511,16 @@ static int check_readback(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
 static unsigned video_locks, video_unlocks, video_write_locks;
 
 static unsigned fail_lock_call; /* the 1-based lock_video call to fail, 0 = never */
+static unsigned video_nowait_locks;
+/* What the runtime says to a DonotWait lock while the GPU uses the allocation;
+ * S_OK while it is idle. A lock without DonotWait waits and succeeds. */
+static HRESULT video_busy_status;
 static HRESULT APIENTRY lock_video(HANDLE device, D3DDDICB_LOCK *args)
 {
+    video_nowait_locks += args->Flags.DonotWait;
+    /* A refused lock is not one of the locks counted below. */
+    if (FAILED(video_busy_status) && args->Flags.DonotWait)
+        return video_busy_status;
     ++video_locks;
     video_write_locks += !args->Flags.ReadOnly;
     if (device != &runtime_device || args->hAllocation != 2 || !args->Flags.LockEntire ||
@@ -723,6 +731,34 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     CHECK(funcs->pfnLock(device, &level_lock) == S_OK && level_lock.pSurfData ==
           (BYTE *)target_backing + chain_offset[2] && level_lock.Pitch == chain_pitch(2));
     CHECK(funcs->pfnUnlock(device, &level_unlock) == S_OK);
+    /* DoNotWait (card #332): the runtime is asked not to wait, and what it says
+     * reaches the caller, for a busy allocation the "still drawing" result
+     * (D3DERR_ and D3DDDIERR_WASSTILLDRAWING are one number); the level stays
+     * unlocked. So does another failure. */
+    unsigned no_wait = video_nowait_locks;
+    level_lock.Flags.DoNotWait = 1;
+    CHECK(funcs->pfnLock(device, &level_lock) == S_OK &&
+          video_nowait_locks == no_wait + 1 && level_lock.pSurfData ==
+          (BYTE *)target_backing + chain_offset[2]);
+    CHECK(funcs->pfnUnlock(device, &level_unlock) == S_OK);
+    C_ASSERT(D3DERR_WASSTILLDRAWING == D3DDDIERR_WASSTILLDRAWING);
+    const HRESULT busy[] = {D3DERR_WASSTILLDRAWING, E_ACCESSDENIED};
+    for (UINT i = 0; i < 2; ++i) {
+        video_busy_status = busy[i];
+        CHECK(funcs->pfnLock(device, &level_lock) == busy[i]);
+        CHECK(funcs->pfnUnlock(device, &level_unlock) == E_INVALIDARG);
+    }
+    /* Still busy: without DoNotWait the lock waits, and so does one that also
+     * says Discard, which the runtime would not refuse. */
+    video_busy_status = D3DERR_WASSTILLDRAWING;
+    no_wait = video_nowait_locks;
+    level_lock.Flags = (D3DDDI_LOCKFLAGS){0};
+    CHECK(funcs->pfnLock(device, &level_lock) == S_OK && video_nowait_locks == no_wait);
+    CHECK(funcs->pfnUnlock(device, &level_unlock) == S_OK);
+    level_lock.Flags = (D3DDDI_LOCKFLAGS){.DoNotWait = 1, .Discard = 1};
+    CHECK(funcs->pfnLock(device, &level_lock) == S_OK && video_nowait_locks == no_wait);
+    CHECK(funcs->pfnUnlock(device, &level_unlock) == S_OK);
+    video_busy_status = S_OK;
     CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
     video.hResource = &runtime_target;
     video.Flags = (D3DDDI_RESOURCEFLAGS){.Texture = 1, .NotLockable = 1};
@@ -749,8 +785,11 @@ static int check_mip_chain(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     D3DDDIARG_TEXBLT1 tex = {.hDstResource = video.hResource, .hSrcResource = from,
         .SrcRect = {0, 0, 65, 9}};
     unsigned locks = video_locks, writes = video_write_locks;
+    no_wait = video_nowait_locks;
     CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK && video_locks == locks + chain &&
         video_write_locks == writes + chain && video_unlocks == video_locks);
+    /* The driver's own locks, as for this copy, always wait (card #332). */
+    CHECK(video_nowait_locks == no_wait);
     for (UINT i = 0; i < chain; ++i)
         for (UINT y = 0; y < chain_height(i); ++y)
             for (UINT x = 0; x < chain_width(i); ++x)

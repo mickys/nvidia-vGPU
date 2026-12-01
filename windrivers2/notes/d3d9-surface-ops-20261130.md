@@ -589,3 +589,30 @@ from a texture level, in both formats, with a tolerance of 2 per channel. All
 passed on our adapter (largest difference 1) and on adapter 0 (largest 1), along
 with the test's other cases. Not tried: a stretch into an offscreen plain
 surface, and a source rectangle at the surface's own edge (offline only).
+
+## A `DoNotWait` lock of a video surface no longer waits (card #332, one piece, 2026-12-01)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL=1`, offline only: **not run on a guest.**
+
+**Before.** `lock_resource` accepted `DoNotWait` and did not pass it on, so such a lock of a video surface waited for the
+GPU like any other.
+
+**Change** (user-mode driver only). The lock asks the runtime with `DonotWait`. Microsoft's `pfnLockCb` page: with that
+flag the call fails with `D3DERR_WASSTILLDRAWING` "if the graphics hardware is still using the allocation"; the
+`pfnLock` page gives `D3DDDIERR_WASSTILLDRAWING` for a driver's `Lock`. **The two names are one number**
+(`0x8876021c`), so the runtime's result is returned as it is, and the surface stays unlocked. The same `pfnLockCb` page
+says `DonotWait` has no effect beside the runtime call's `Discard`. This driver does not pass `Discard` to the runtime
+(it keeps the contents), and it also leaves `DonotWait` clear when the application's lock says `Discard`, so such a
+lock waits. That is the driver's choice, not something the page's rule requires. The driver's own locks (copies,
+widening a shadow, the flip wait) never ask not to wait.
+
+**Not reached by this change:** a lock of a converted-format texture is answered from its shadow without a runtime
+lock, as before (the unlock of a write lock then waits). Default builds cannot lock a video surface (by the code,
+only the HAL build creates one that can be), so their behaviour is unchanged.
+
+**Offline** (`tests/test_umd_d3d9_context.c`, HAL build, on a level of a dynamic texture chain): a `DoNotWait` lock
+reaches the runtime's mock with `DonotWait` and succeeds when idle; with the mock busy the caller gets the busy result,
+another failure passes through, and the level is not locked after either; without the flag, or with `Discard` too, the
+runtime is not asked not to wait; a texture-chain copy asks no lock not to wait. **The runtime and its busy answer are
+the mock's**: what `d3d9.dll` passes down for `D3DLOCK_DONOTWAIT`, and what a real busy allocation returns, were not
+seen.

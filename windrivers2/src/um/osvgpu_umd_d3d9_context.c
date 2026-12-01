@@ -1309,9 +1309,12 @@ static D3DDDIBOX rect_box(const RECT *rect)
 }
 
 /* The CPU address of a surface: the application's own memory, or the video
- * allocation locked through the runtime. The lock waits for submitted work. */
+ * allocation locked through the runtime. The lock waits for submitted work,
+ * unless no_wait is set: then, with the work still running, pfnLockCb fails with
+ * D3DERR_WASSTILLDRAWING (card #332). That is the number pfnLock returns as
+ * D3DDDIERR_WASSTILLDRAWING, so the result is passed on as it is. */
 static HRESULT map_surface(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *resource,
-                           BOOL write, BYTE **base)
+                           BOOL write, BOOL no_wait, BYTE **base)
 {
     if (resource->pixels) {
         *base = resource->pixels;
@@ -1323,6 +1326,7 @@ static HRESULT map_surface(osvgpu_d3d9_device *device, const osvgpu_d3d9_resourc
     lock.hAllocation = resource->allocation;
     lock.Flags.LockEntire = TRUE;
     lock.Flags.ReadOnly = !write;
+    lock.Flags.DonotWait = !!no_wait;
     HRESULT status = device->lock_allocation(device->runtime_device, &lock);
     if (FAILED(status))
         return status;
@@ -1419,7 +1423,12 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
     }
 #endif
     BYTE *base;
-    HRESULT status = map_surface(device, resource, !args->Flags.ReadOnly, &base);
+    /* The driver keeps the contents, so it never passes Discard to the
+     * runtime, and it also leaves DonotWait clear when the application's
+     * lock says Discard: such a lock waits by the driver's choice (pfnLockCb's
+     * DonotWait-beside-Discard rule is about the runtime call's Discard). */
+    HRESULT status = map_surface(device, resource, !args->Flags.ReadOnly,
+                                 args->Flags.DoNotWait && !args->Flags.Discard, &base);
     if (FAILED(status))
         return status;
     resource->locked = TRUE;
@@ -1435,7 +1444,7 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
 static HRESULT widen_shadow(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *resource)
 {
     BYTE *base;
-    const HRESULT status = map_surface(device, resource, TRUE, &base);
+    const HRESULT status = map_surface(device, resource, TRUE, FALSE, &base);
     if (FAILED(status))
         return status;
     const D3DDDIBOX *area = &resource->shadow_area;
@@ -1510,14 +1519,14 @@ static BOOL same_mapping(const osvgpu_d3d9_resource *src, const osvgpu_d3d9_reso
 static HRESULT map_pair(osvgpu_d3d9_device *device, const osvgpu_d3d9_resource *src,
                         const osvgpu_d3d9_resource *dst, BYTE **src_base, BYTE **dst_base)
 {
-    HRESULT status = map_surface(device, src, same_mapping(src, dst), src_base);
+    HRESULT status = map_surface(device, src, same_mapping(src, dst), FALSE, src_base);
     if (FAILED(status))
         return status;
     if (same_mapping(src, dst)) {
         *dst_base = *src_base - src->offset + dst->offset;
         return S_OK;
     }
-    status = map_surface(device, dst, TRUE, dst_base);
+    status = map_surface(device, dst, TRUE, FALSE, dst_base);
     if (FAILED(status))
         (void)!unmap_surface(device, src); /* The mapping failure is the result. */
     return status;
@@ -2364,7 +2373,7 @@ static HRESULT APIENTRY set_marker_mode(HANDLE device, D3DDDI_MARKERTYPE type, U
 static HRESULT present_flip_buffer(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *source)
 {
     BYTE *unread;
-    HRESULT status = map_surface(device, source, FALSE, &unread);
+    HRESULT status = map_surface(device, source, FALSE, FALSE, &unread);
     if (SUCCEEDED(status))
         status = unmap_surface(device, source);
     OSVGPU_D3D9_TRACE("D3D9Present1Flip waited", (UINT)status);
