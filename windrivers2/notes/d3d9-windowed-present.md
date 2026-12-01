@@ -334,3 +334,42 @@ and when any `Flags` are accepted.
 Code 0 before and after, no minidump, bugcheck 1001, application error or display or TDR event. `journalctl -k` on
 the host (27 kernel lines, watched during the run) had no `NVRM: Xid`. No memory pressure. No taskbar is visible in
 the screenshots after logon, including the one taken after `ex`, before `flipex` ran; that was not investigated.
+
+## FLIPEX: the refused `Present1` has no destination (card #241, first piece, 2026-12-01)
+
+**Change: trace lines only, no change of behaviour.** In a build with `OSVGPU_INTERNAL_D3D9_HAL=1` and
+`OSVGPU_DDI_TRACE=1`, `open_resource` writes `D3D9OpenResourceEntry` on every entry, before any refusal (allocation
+count, the first allocation's private data size and first word, and whether it has a handle), and `present1` writes
+`D3D9Present1Args` before its existing line. Its four words are: the destination (bit 0 `hDstResource` given, bit 1 a
+resource of this device, bit 2 opened), the first source (bit 0 given, bit 1 a resource of this device, bit 2 with an
+allocation, bit 3 opened), the source's subresource index and the destination's. The trace labels are cut to 32
+characters in the log. Without those switches neither line is compiled.
+
+**Guest.** Signed trial 2026.11.30.6410 (`main` at `27906a58` with this change, both switches), slot `c04`, round
+r0009, one traced cold boot: `test_d3d9_window_ops ex` (control), then `flipex`, as the signed-in user.
+
+| | `ex` (passes) | `flipex` (fails, 8 checks) |
+| --- | --- | --- |
+| `D3D9OpenResourceEntry` lines in the process's log | 1: one allocation, 40 bytes of private data starting `0x5347564f` (the miniport's standard-surface magic), with a handle; the open succeeded | **none** |
+| `Present1` calls | 6, each `S_OK` | 6, each `0x8876086a` |
+| Flags, sources, interval | `0x1` (`Blt`), 1, 0 | the same |
+| Destination word | 7: given, known, opened | **0: `hDstResource` is zero** |
+| Source word, subresources | 7, 0 and 0 | 7, 0 and 0: given, known, with an allocation, not opened |
+
+- So in this run **the runtime asked `flipex`'s device to open nothing** (the section above could not rule out a
+  refused open), and each `Present1` named as the source a resource of this device that has an allocation and was not opened (inferred to be
+  the driver's own back buffer; the trace does not record which resource) and **no destination**. By the
+  code, that alone makes `present_copy` answer `D3DERR_NOTAVAILABLE`: it requires a destination. A destination alone
+  would not be enough: a later check also requires an opened one, and nothing shows that any change makes it pass.
+- Run health: after `ex`, after `flipex` and at the end, Code 0, no minidump, bugcheck 1001, display 4101,
+  unexpected shutdown or application error. A live `journalctl -k -f` watch ran during both parts of the session
+  (install; boot and test, the guest off between them); it and `journalctl -k` over the session (69 lines) showed no
+  `NVRM: Xid`. No memory pressure.
+
+**The next requirement is not shown.** From the code only: the D3D10/11 driver already makes flip-model presents
+with no destination (`osvgpu_dxgi_present_impl` calls the runtime's present callback with `hDstAllocation` 0, after
+waiting for the source's rendering unless the source is a scanned primary). The D3D9 path would need the same through
+`pfnPresentCb`. The miniport's `Present` refuses packets with the `Flip` or `RedirectedFlip` flags (an MMIO flip
+without a DMA buffer aside), and its blit needs a destination. Whether Windows calls the miniport at all for such a
+present, with which flags, and whether DWM then opens the buffer are unknown. Nothing here was changed to try it
+(card #269).

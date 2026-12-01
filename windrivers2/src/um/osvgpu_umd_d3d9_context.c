@@ -2202,12 +2202,41 @@ static HRESULT APIENTRY update_w_info(HANDLE device, const D3DDDIARG_WINFO *args
     return device && args ? S_OK : E_INVALIDARG;
 }
 
+#if OSVGPU_DDI_TRACE
+/* What an open asks for: the allocation count, the first allocation's private
+ * data size, its first word (the miniport's magic for a standard surface) and
+ * whether it has an allocation handle. Zeros where there is nothing to read. */
+static void trace_open_entry(const D3DDDIARG_OPENRESOURCE *args)
+{
+    UINT count = 0, size = 0, first = 0, allocation = 0;
+    if (args && args->NumAllocations && args->pOpenAllocationInfo) {
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+        const D3DDDI_OPENALLOCATIONINFO2 *info = args->pOpenAllocationInfo2;
+#else
+        const D3DDDI_OPENALLOCATIONINFO *info = args->pOpenAllocationInfo;
+#endif
+        size = info->PrivateDriverDataSize;
+        if (info->pPrivateDriverData && size >= sizeof(first))
+            memcpy(&first, info->pPrivateDriverData, sizeof(first));
+        allocation = info->hAllocation != 0;
+    }
+    if (args)
+        count = args->NumAllocations;
+    OSVGPU_D3D9_TRACE("D3D9OpenResourceEntry allocations private first handle",
+        count, size, first, allocation);
+}
+#endif
+
 /* For a windowed Present the runtime opens the redirection surface DWM composes
  * the window from. Only the miniport's standard-allocation surface is accepted.
  * The allocation is the runtime's: DestroyResource drops the driver's record. */
 static HRESULT APIENTRY open_resource(HANDLE handle, D3DDDIARG_OPENRESOURCE *args)
 {
     osvgpu_d3d9_device *device = handle;
+#if OSVGPU_DDI_TRACE
+    /* Every entry, before any refusal: the refusals below write nothing. */
+    trace_open_entry(args);
+#endif
     if (!device || !args || !args->hResource || !args->pOpenAllocationInfo)
         return E_INVALIDARG;
     if (args->NumAllocations != 1)
@@ -2353,12 +2382,39 @@ static HRESULT present_copy(osvgpu_d3d9_device *device, const D3DDDIARG_PRESENT1
 }
 #endif
 
+#if OSVGPU_DDI_TRACE
+/* The arguments present_copy can refuse on. destination: bit 0 hDstResource
+ * given, bit 1 a resource of this device, bit 2 opened by open_resource.
+ * source: bit 0 an array and at least one entry, bit 1 a resource of this
+ * device, bit 2 with an allocation, bit 3 opened. Subresources: ~0 unread. */
+static void trace_present_args(osvgpu_d3d9_device *device, const D3DDDIARG_PRESENT1 *args)
+{
+    UINT destination = 0, source = 0, source_sub = ~0u;
+    if (args->hDstResource) {
+        const osvgpu_d3d9_resource *found = find_resource(device, args->hDstResource);
+        destination = 1u | (found ? 2u : 0u) | (found && found->opened ? 4u : 0u);
+    }
+    if (args->phSrcResources && args->SrcResources) {
+        const osvgpu_d3d9_resource *found =
+            find_resource(device, args->phSrcResources[0].hResource);
+        source = 1u | (found ? 2u : 0u) | (found && found->allocation ? 4u : 0u) |
+            (found && found->opened ? 8u : 0u);
+        source_sub = args->phSrcResources[0].SubResourceIndex;
+    }
+    OSVGPU_D3D9_TRACE("D3D9Present1Args destination source source_sub destination_sub",
+        destination, source, source_sub, args->DstSubResourceIndex);
+}
+#endif
+
 /* A WDDM 2.0 device must fill this slot. Without the HAL switch it refuses. */
 static HRESULT APIENTRY present1(HANDLE device, D3DDDIARG_PRESENT1 *args)
 {
     if (!device || !args)
         return E_INVALIDARG;
 #if OSVGPU_INTERNAL_D3D9_HAL
+#if OSVGPU_DDI_TRACE
+    trace_present_args(device, args);
+#endif
     const HRESULT status = present_copy(device, args);
     OSVGPU_D3D9_TRACE("D3D9Present1 sources flags interval status",
         args->SrcResources, args->Flags.Value, (UINT)args->FlipInterval, (UINT)status);
