@@ -126,27 +126,26 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
             const BOOL bc1_normal = v->format == DXGI_FORMAT_BC1_UNORM;
-            /* A linear BC1 view, UNORM or sRGB, binds at any pixel slot with
-             * any sampler or none (cards #195 and #260). The block-linear
-             * chain stays at t0 with s0 alone. */
-            if (bc1 && (stage != 1 ||
-                (tiled_bc1 ? !osvgpu_single_pixel_texture_binding(textures) :
+            /* A linear BC1 view, UNORM or sRGB, binds at any vertex or pixel
+             * slot with any sampler or none (cards #195, #260 and #294). The
+             * block-linear chain stays at pixel t0 with s0 alone. */
+            if (bc1 && ((tiled_bc1 ? stage != 1 || !osvgpu_single_pixel_texture_binding(textures) :
                     osvgpu_umd_mip_count(r->desc.flags) != 1) ||
                 !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,
                     v->mip_count, v->first_layer, v->layer_count)))
                 return OSVGPU_DRAW_REJECTION();
-            bc1_aniso |= tiled_bc1 || (bc1 && !bc1_normal && OSVGPU_BC1_PITCH_ANISO_BUILD &&
+            bc1_aniso |= tiled_bc1 || (stage == 1 && bc1 && !bc1_normal && OSVGPU_BC1_PITCH_ANISO_BUILD &&
                 (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO) &&
                 osvgpu_single_pixel_texture_binding(textures));
             const BOOL bc3 = (r->desc.flags &
                 (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
-            /* Linear BC3_UNORM: any pixel slot and sampler (card #195). The
-             * tiled mip chain and the sRGB view stay at t0 with s0, as the
-             * shared validator and the miniport require. */
+            /* Linear BC3_UNORM: any vertex or pixel slot and sampler (cards
+             * #195 and #294). The tiled mip chain and the sRGB view stay at
+             * pixel t0 with s0, as the shared validator and the miniport
+             * require. */
             const BOOL bc3_narrow = v->format != DXGI_FORMAT_BC3_UNORM ||
                 (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3);
-            if (bc3 ? stage != 1 ||
-                    (bc3_narrow && (slot != 0 || !(p->sampler_mask & 1u))) ||
+            if (bc3 ? (bc3_narrow && (stage != 1 || slot != 0 || !(p->sampler_mask & 1u))) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
                         v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
                 return OSVGPU_DRAW_REJECTION();

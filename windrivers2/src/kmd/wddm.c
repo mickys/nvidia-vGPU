@@ -11140,13 +11140,15 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                  textures->allocations[1][0] != i))
                 return STATUS_NOT_SUPPORTED;
             if (!(allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) {
-                /* Any pixel slot may hold a linear BC1 view, UNORM or sRGB
-                 * (cards #195 and #260); a listed one is read through it. */
+                /* Any vertex or pixel slot may hold a linear BC1 view, UNORM
+                 * or sRGB (cards #195, #260 and #294); a listed one is read
+                 * through it. */
                 BOOLEAN bound = FALSE;
-                for (UINT slot = 0; slot < 128 && !bound; ++slot)
-                    bound = (textures->srv_mask[1][slot / 32] & (1u << (slot % 32))) &&
-                        textures->allocations[1][slot] == i &&
-                        textures->views[1][slot].format == allocation->desc.format;
+                for (UINT stage = 0; stage < 2 && !bound; ++stage)
+                    for (UINT slot = 0; slot < 128 && !bound; ++slot)
+                        bound = (textures->srv_mask[stage][slot / 32] & (1u << (slot % 32))) &&
+                            textures->allocations[stage][slot] == i &&
+                            textures->views[stage][slot].format == allocation->desc.format;
                 if (args->pAllocationList[i].WriteOperation || i >= draw_allocations || !bound)
                     return STATUS_NOT_SUPPORTED;
             }
@@ -11255,10 +11257,12 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                     (textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM &&
                      textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB))
                     continue;
-                if (stage != 1 ||
-                    (textures->views[stage][slot].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
-                     (slot != 0 || !(textures->sampler_mask[stage] & 1u))))
+                if (textures->views[stage][slot].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+                    (stage != 1 || slot != 0 || !(textures->sampler_mask[stage] & 1u)))
                     return STATUS_NOT_SUPPORTED;
+                /* The traces below read the pixel pool only. */
+                if (stage != 1)
+                    continue;
                 if (!bc3)
                     bc3_slot = slot;
                 bc3 = TRUE;

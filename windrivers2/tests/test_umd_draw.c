@@ -1682,19 +1682,33 @@ static void test_bc_unorm_admission(void)
                 t.views[1][slot].format == (UINT)format && t.views[1][slot].count == 1);
             assert(!osvgpu_textures_validate(&t, allocations, 2, 1));
         }
-        /* A vertex shader's read stays refused. */
-        memset(&ps.program, 0, sizeof(ps.program));
-        memset(d.shader_resources, 0, sizeof(d.shader_resources));
-        vs.program.srv_mask[0] = 1;
-        d.shader_resources[0][0] = &v;
-        UINT count = 0;
-        BOOL active = FALSE;
-        assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) ==
-            DXGI_ERROR_UNSUPPORTED);
-        vs.program.srv_mask[0] = 0;
+        /* A vertex shader reads it at the same slots (card #294), alone and
+         * beside a pixel shader that reads it too. */
+        for (UINT both = 0; both < 2; ++both)
+            for (UINT c = 0; c < ARRAYSIZE(cases); ++c) {
+                const UINT slot = cases[c].slot;
+                memset(&ps.program, 0, sizeof(ps.program));
+                memset(&vs.program, 0, sizeof(vs.program));
+                memset(d.shader_resources, 0, sizeof(d.shader_resources));
+                vs.program.srv_mask[slot / 32] = 1u << (slot % 32);
+                vs.program.sampler_mask = cases[c].samplers;
+                d.shader_resources[0][slot] = &v;
+                if (both) {
+                    ps.program.srv_mask[0] = 1u << 3;
+                    d.shader_resources[1][3] = &v;
+                }
+                UINT count = 0;
+                BOOL active = FALSE;
+                assert(osvgpu_draw_textures(&d, &t, refs, &count, &target, 0, &active) == S_OK);
+                assert(active && count == 1 && refs[0] == &r && t.allocations[0][slot] == 0 &&
+                    t.views[0][slot].format == (UINT)format && t.views[0][slot].count == 1);
+                assert(!both || (t.allocations[1][3] == 0 && t.views[1][3].format == (UINT)format));
+                assert(!osvgpu_textures_validate(&t, allocations, 2, 1));
+            }
+        memset(&vs.program, 0, sizeof(vs.program));
     }
-    puts("BC1 UNORM and sRGB, BC3 UNORM UMD admission: pixel slots 0, 1, 7 and 127, with and without a "
-        "sampler, admitted and accepted by the shared validator");
+    puts("BC1 UNORM and sRGB, BC3 UNORM UMD admission: vertex and pixel slots 0, 1, 7 and 127, with and "
+        "without a sampler, admitted and accepted by the shared validator");
 }
 
 static void test_srgb_window_views(void)
