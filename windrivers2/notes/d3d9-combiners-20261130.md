@@ -269,8 +269,9 @@ and alpha both from this argument the draw is submitted without the texture.
 
 **What does not change, by the code.** A draw whose stage does not read the argument builds the same key, vertex and
 packet as before. With a texture bound, a stage that did read it was refused, so no draw that was accepted before now
-differs. With **no** texture bound the stage still counts as not covered, so the diffuse colour is drawn as before (and
-a draw that adds the specular colour is refused as before). Still refused with a texture bound: stage 1 enabled, a
+differs. With **no** texture bound the stage still counted as not covered, so the diffuse colour was drawn as before
+(and a draw that adds the specular colour was refused as before; card #292, last section, changes this with stage 1
+off). Still refused with a texture bound: stage 1 enabled, a
 vertex without a second colour (what Direct3D 9 would give the argument then was not looked at), a second colour of
 another type, and `D3DTA_TEMP` and the stage constant.
 
@@ -289,3 +290,73 @@ argument read from the diffuse register; and the plain builder covering it by de
 
 **Not covered:** a guest run; any comparison with Direct3D 9 or another implementation; the argument with no texture
 bound; points and lines; the other items of card #268.
+
+## D3DTA_SPECULAR with no texture bound (card #292, one piece, 2026-12-01)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL=1`, offline only: **no pixel of it has been drawn by a GPU.**
+
+**Before.** With no texture bound, a stage that read `D3DTA_SPECULAR` counted as not covered, so the draw succeeded and
+showed the diffuse colour, whatever the stage said.
+
+**Change** (user-mode driver only, `specular_argument_allowed`). With no texture bound the argument is now admitted
+**where stage 1 is disabled** (and, as with a texture, the vertex declaration has one `D3DCOLOR` second colour). A
+stage that reads it and no texture is then run by the combiner, **within the limits below**, and
+`D3DRS_SPECULARENABLE` adds the colour after it as usual (such a draw with the add on was refused before).
+
+**Limits, and where the diffuse colour is still drawn.** The combiner's vertex is 80 bytes (96 with an alpha test), so
+one draw holds 819 (682) vertices, and nothing splits a draw. The plain diffuse draw, 32 (48) bytes a vertex, holds
+2048 (1365). With the add off these draws succeeded before as plain diffuse ones, so **where the combiner cannot make
+one, it is still drawn that way**:
+
+- more than 819 (682) vertices: a triangle list of 822 to 2046 (684 to 1365) vertices;
+- a vertex that does not hold the second colour (it ends past the stride, or past the vertex buffer).
+
+**Such a draw shows the diffuse colour, not what its stage says, so what it shows depends on its vertex count.** Past
+2048 (1365) vertices it is refused, as before. The first hand-in of this card had no such rule: it refused these draws
+from 822 (684) vertices on, and returned `E_INVALIDARG` for the layout; its review measured both. Splitting a draw
+would remove the rule and is not done (card #308). There is no such rule where the draw was refused before: with the
+add on, more than 819 (682) vertices are refused, and a second colour past the stride is `E_INVALIDARG`. A bound
+texture that the stage does not sample has taken the combiner since #268, with the same limit and no plain draw.
+
+**Vertices without a diffuse colour.** Untextured, the draws this card newly covers were refused before for such a
+vertex (a combiner stage that did not need the second colour already drew them, with white). Where the combiner now draws one (the
+stage reads the second colour, or the side effect below with the add on) **it is given white for the diffuse colour**,
+so a stage that reads the diffuse colour reads white, and so does a stage that is left out. There is no plain draw for
+such a vertex: past 819 (682) vertices it is refused.
+
+**Kept as before:** with stage 1 enabled and no texture, the diffuse colour is drawn (admitting the argument there
+would have turned a successful draw into a refused one, since the driver does not run stage 1); without a second
+colour, the same.
+
+**Side effect.** A stage that reads the argument and also the missing texture is left out as before. It now counts as
+looked at, as other covered stages that read a missing texture do, so a draw with the add on, refused before, is drawn:
+the diffuse colour and alpha, plus the second colour. **In wined3d the alpha differs** (below): wherever stage 0's
+alpha operation gives something other than the diffuse alpha, these newly drawn pixels have another alpha there.
+
+**What wined3d drew** (another implementation, which is not Microsoft's Direct3D 9; **no pixel of our driver was
+drawn**). A throwaway probe (the card's evidence) drew untextured quads with Wine's own `d3d9.dll` and `wined3d.dll`
+over Mesa's llvmpipe (LLVM 21.1.8) on Xvfb. Wine reports the adapter as a GeForce GTX 470, which names no hardware
+here.
+
+- `SELECTARG1 SPECULAR`, the same with the specular add, and `MODULATE DIFFUSE SPECULAR` (alpha `SELECTARG1 SPECULAR`
+  in all three) gave the fixed-function values within 1.
+- With the colour operation `MODULATE TEXTURE SPECULAR` and no texture, wined3d's colour was the diffuse one (plus the
+  second colour with the add on), **and it still ran the alpha operation**: `SELECTARG1 SPECULAR` and `TFACTOR` gave
+  those alphas with the add off and on; `CURRENT` (the diffuse colour at stage 0), with the add on, gave the diffuse
+  alpha. Only this one colour operation was tried.
+- With stage 1 on, it ran both stages.
+
+So two cases the driver draws as plain diffuse differ in wined3d. **Microsoft's Direct3D 9 was not checked.**
+
+**Checks.** `tests/test_umd_d3d9_context.c` (HAL build), with no texture bound: the submitted packet, vertex bytes and
+pixel shader image for the second colour alone (add off and on) and for its product with the diffuse colour; the plain
+diffuse draw for a stage that also reads the texture, for stage 1 on and for a vertex without a second colour. **Both
+sides of each limit:** 819, 822, 2046 and 2049 vertices, and 681, 684, 1365 and 1368 with an alpha test (stride,
+attribute count, vertex count, the colour carried); 819 and 822 with the add on and with a texture bound (refused, no
+plain draw); a stride that holds the diffuse colour and not the second one (add off, add on, texture bound) and one
+that holds neither; a vertex with no diffuse colour (drawn with white at 3 vertices, refused at 822). The case of a
+vertex buffer that ends inside the last second colour is the same function and has no case of its own. With a texture
+bound, `D3DTA_TEMP` and `D3DTA_CONSTANT` are refused (the gap #268's review named). Eleven changed copies of the draw
+code each fail the test: the old admission rule, no stage-1 condition, no second-colour condition, the highest admitted
+argument raised to `TEMP` or to `CONSTANT`, no plain-draw rule, that rule for any draw that samples nothing, that rule
+with the add on, no vertex-count part, the count bound one too low, and no stride part. The rest of #292 is card #308.

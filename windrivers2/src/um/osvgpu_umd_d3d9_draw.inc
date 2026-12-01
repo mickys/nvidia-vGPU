@@ -619,15 +619,16 @@ static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
 static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
                             UINT *color, UINT *second, UINT *coord);
 
-/* Whether a stage may read D3DTA_SPECULAR: a texture is bound and the vertex
- * has one second colour of type D3DCOLOR. Anywhere else such a stage stays not
- * covered: with a texture bound it is refused, and without one the diffuse
- * colour is drawn, both as before card #268. (With stage 1 on, a covered stage
- * on a bound texture is refused further on.) */
+/* Whether a stage may read D3DTA_SPECULAR: the vertex has one second colour of
+ * type D3DCOLOR, and either a texture is bound (card #268) or stage 1 is off
+ * (card #292). Anywhere else such a stage stays not covered: with a texture
+ * bound it is refused, and without one the diffuse colour is drawn. (With
+ * stage 1 on, a covered stage on a bound texture is refused further on; one
+ * without a texture is left uncovered so that it is still drawn, not refused.) */
 static BOOL specular_argument_allowed(const osvgpu_d3d9_device *device)
 {
     UINT position, color, second, coord;
-    return device->texture &&
+    return (device->texture || device->second_stage_operation == D3DTOP_DISABLE) &&
         vertex_elements(device->decl, TRUE, &position, &color, &second, &coord) &&
         second != UINT_MAX;
 }
@@ -1004,6 +1005,36 @@ static UINT vertex_index(const BYTE *indices, UINT index_size, UINT i)
     return index;
 }
 
+/* Stream 0's bytes, or NULL without a stream. A pointer the caller gave has no
+ * known end. */
+static const BYTE *stream_bytes(osvgpu_d3d9_device *device, UINT64 *bytes)
+{
+    *bytes = INT64_MAX;
+    if (device->user_stream) return device->user_stream;
+    const osvgpu_d3d9_resource *stream = find_resource(device, device->stream);
+    if (!stream || !stream->buffer || !stream->pixels) return NULL;
+    *bytes = stream->width;
+    return stream->pixels;
+}
+
+/* Whether every vertex the draw uses holds its first `used` bytes. vertex_zero
+ * and indices are draw_vertices'. */
+static BOOL vertices_hold(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type, UINT count,
+    INT64 vertex_zero, const BYTE *indices, UINT index_size, UINT used)
+{
+    UINT64 bytes;
+    const UINT stride = device->stream_stride;
+    if (!stream_bytes(device, &bytes) || !stride || stride < used) return FALSE;
+    const INT64 first = (INT64)device->stream_offset + vertex_zero;
+    for (UINT i = 0; i < count; ++i) {
+        const INT64 at = first +
+            (INT64)((UINT64)vertex_index(indices, index_size,
+                                         sequence_position(type, i)) * stride);
+        if (at < 0 || (UINT64)at + used > bytes) return FALSE;
+    }
+    return TRUE;
+}
+
 /* Submits the draw, as the miniport's textured packet if the stage samples.
  * texture_index is then the texture's place in the allocation list. */
 static HRESULT submit_draw(osvgpu_d3d9_device *device,
@@ -1087,6 +1118,24 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                          &position_offset, &color_offset, &specular_offset,
                          &coord_offset))
         return D3DERR_NOTAVAILABLE;
+    /* With no texture bound, stage 1 off and the add off, a stage that reads the
+     * second colour was drawn as the diffuse colour before card #292: in the
+     * 32-byte vertex (48 with an alpha test), without the second colour. Where
+     * the combiner cannot make such a draw -- more vertices than fit at its 80
+     * (96) bytes, or one that does not hold the second colour -- it is still
+     * drawn that way, so that a draw which succeeded does not fail. */
+    if (read && !device->texture && !state[D3DDDIRS_SPECULARENABLE] &&
+        color_offset != UINT_MAX) {
+        const UINT bytes = (UINT)(sizeof(osvgpu_d3d9_combiner_vertex) +
+            4u * sizeof(float) + (alpha_test ? 4u * sizeof(float) : 0u));
+        const UINT used = max(max(position_offset + 16u, color_offset + 4u),
+                              specular_offset + 4u);
+        if (count > OSVGPU_D3D9_VERTEX_BYTES / bytes ||
+            !vertices_hold(device, type, count, vertex_zero, indices, index_size, used)) {
+            stage = (osvgpu_d3d9_stage){.color_diffuse = TRUE, .alpha_diffuse = TRUE};
+            specular_offset = UINT_MAX;
+        }
+    }
     /* The vertex carries the second colour on if it is added or read. */
     const BOOL specular = specular_offset != UINT_MAX;
     const BOOL added = specular && state[D3DDDIRS_SPECULARENABLE] != 0;
@@ -1104,29 +1153,18 @@ static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         textured ? sizeof(osvgpu_d3d9_textured_vertex) : sizeof(osvgpu_d3d9_clip_vertex);
     const UINT vertex_bytes = plain_bytes + (alpha_test ? 4u * sizeof(float) : 0u);
     if (count > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) return D3DERR_NOTAVAILABLE;
-    const BYTE *vertex_data = device->user_stream;
-    UINT64 vertex_data_bytes = INT64_MAX;
-    if (!vertex_data) {
-        const osvgpu_d3d9_resource *stream = find_resource(device, device->stream);
-        if (!stream || !stream->buffer || !stream->pixels) return E_INVALIDARG;
-        vertex_data = stream->pixels;
-        vertex_data_bytes = stream->width;
-    }
+    UINT64 vertex_data_bytes;
+    const BYTE *vertex_data = stream_bytes(device, &vertex_data_bytes);
+    if (!vertex_data) return E_INVALIDARG;
     const UINT stride = device->stream_stride;
     UINT used = position_offset + 16u;
     if (color_offset != UINT_MAX) used = max(used, color_offset + 4u);
     if (specular) used = max(used, specular_offset + 4u);
     if (textured) used = max(used, coord_offset + 8u);
-    if (!stride || stride < used) return E_INVALIDARG;
     const INT64 first = (INT64)device->stream_offset + vertex_zero;
     /* Every vertex is checked before anything is written or submitted. */
-    for (UINT i = 0; i < count; ++i) {
-        const INT64 at = first +
-            (INT64)((UINT64)vertex_index(indices, index_size,
-                                         sequence_position(type, i)) * stride);
-        if (at < 0 || (UINT64)at + used > vertex_data_bytes)
-            return E_INVALIDARG;
-    }
+    if (!vertices_hold(device, type, count, vertex_zero, indices, index_size, used))
+        return E_INVALIDARG;
     osvgpu_d3d9_resource *target = device->render_target;
     if (!target || !target->allocation) return E_INVALIDARG;
     if (textured && stage.texture->allocation == target->allocation)

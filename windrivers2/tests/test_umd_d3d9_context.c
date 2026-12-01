@@ -3640,6 +3640,118 @@ static const float *submitted_vertex(const struct osvgpu_wddm_draw *sent, UINT v
 static BOOL four_bytes(const float *got, UINT r, UINT g, UINT b, UINT a);
 static BOOL attribute_at(const struct osvgpu_wddm_draw *sent, UINT i);
 
+/* Whether the last draw is the plain one of the diffuse colour, `stride` bytes a
+ * vertex, holding check_specular's first diffuse colour. */
+static BOOL plain_diffuse_draw(const struct osvgpu_wddm_draw *sent, UINT stride)
+{
+    return sent->operation == OSVGPU_WDDM_COMMAND_DRAW &&
+        sent->attribute_count == (stride == 48 ? 3u : 2u) &&
+        sent->buffers[0].stride == stride &&
+        four_bytes(submitted_vertex(sent, 0, 16), 0x40, 0x20, 0x10, 0x80);
+}
+
+/* Whether it is the combiner's draw, `stride` bytes a vertex, with the second
+ * colour carried. */
+static BOOL second_colour_draw(const struct osvgpu_wddm_draw *sent, UINT stride)
+{
+    return sent->operation == OSVGPU_WDDM_COMMAND_DRAW &&
+        sent->attribute_count == (stride == 96 ? 6u : 5u) &&
+        sent->buffers[0].stride == stride &&
+        four_bytes(submitted_vertex(sent, 0, 64), 0xc0, 0xa0, 0x60, 0x01);
+}
+
+/* The limits of the untextured specular argument (card #292). The state on entry
+ * and exit: no texture, stage 1 off, the add off, colour and alpha SELECTARG1 of
+ * the second colour; `words` are the three vertices of both_decl. */
+static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
+    HANDLE texture, HANDLE both_decl, const UINT *words)
+{
+    const struct osvgpu_wddm_draw *sent = (const void *)draw_commands;
+    static UINT many[2049 * 8];
+    for (UINT i = 0; i < 2049; ++i)
+        memcpy(many + 8 * i, words + 8 * (i % 3), 32);
+    D3DDDIARG_SETSTREAMSOURCEUM source = {.Stride = 32};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
+    D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST};
+    /* Without the alpha test and with it: up to 819 (682) vertices fit at 80
+     * (96) bytes, and up to 2048 (1365) at the plain 32 (48). A list takes
+     * multiples of three. Past the first the draw is the diffuse one, as every
+     * such draw was before; past the second it is refused, as before. */
+    const struct { UINT vertices, stride; } sizes[2][4] = {
+        {{819, 80}, {822, 32}, {2046, 32}, {2049, 0}},
+        {{681, 96}, {684, 48}, {1365, 48}, {1368, 0}},
+    };
+    for (UINT test = 0; test < 2; ++test) {
+        CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, test) == 0);
+        for (UINT i = 0; i < 4; ++i) {
+            draw.PrimitiveCount = sizes[test][i].vertices / 3;
+            const UINT stride = sizes[test][i].stride;
+            const HRESULT drawn = funcs->pfnDrawPrimitive2(device, &draw);
+            CHECK(drawn == (stride ? S_OK : D3DERR_NOTAVAILABLE));
+            if (stride == 80 || stride == 96)
+                CHECK(second_colour_draw(sent, stride) &&
+                      sent->count == sizes[test][i].vertices);
+            else if (stride)
+                CHECK(plain_diffuse_draw(sent, stride) &&
+                      sent->count == sizes[test][i].vertices);
+        }
+    }
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
+    /* No fallback where the draw was refused before: with the add on, and with
+     * a texture bound, whether or not the stage samples it. */
+    for (UINT bound = 0; bound < 2; ++bound) {
+        CHECK(funcs->pfnSetTexture(device, 0, bound ? texture : NULL) == S_OK);
+        CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, !bound) == 0);
+        draw.PrimitiveCount = 273;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(second_colour_draw(sent, 80));
+        draw.PrimitiveCount = 274;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    }
+    CHECK(funcs->pfnSetTexture(device, 0, NULL) == S_OK);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    /* A second colour that ends past the stride: 22 holds the diffuse colour
+     * (at 16) and not the second (at 20). */
+    draw.PrimitiveCount = 1;
+    source.Stride = 22;
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(plain_diffuse_draw(sent, 32));
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 1) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_INVALIDARG);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(funcs->pfnSetTexture(device, 0, texture) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_INVALIDARG);
+    CHECK(funcs->pfnSetTexture(device, 0, NULL) == S_OK);
+    /* A stride that does not hold the diffuse colour either stays an error. */
+    source.Stride = 18;
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == E_INVALIDARG);
+    source.Stride = 32;
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, words) == S_OK);
+
+    /* A vertex without a diffuse colour was refused untextured; where the stage
+     * reads the second colour it now draws, with white for the diffuse one. It
+     * has no plain draw to fall back to. */
+    const D3DDDIVERTEXELEMENT second_only[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 20, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL bare = {.NumVertexElements = 2};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &bare, second_only) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, bare.ShaderHandle) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(second_colour_draw(sent, 80) &&
+          four_bytes(submitted_vertex(sent, 0, 16), 0xff, 0xff, 0xff, 0xff));
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
+    draw.PrimitiveCount = 274;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, words) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, both_decl) == S_OK);
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, bare.ShaderHandle) == S_OK);
+    return 0;
+}
+
 /* D3DTA_SPECULAR as a stage argument (card #268). Called from check_specular with
  * its vertex (diffuse and specular colours and coordinates, 32 bytes), a texture
  * bound, specular on and the stage SELECTARG1 of the texel, colour and alpha.
@@ -3730,13 +3842,63 @@ static int check_specular_argument(HANDLE device, const D3DDDI_DEVICEFUNCS *func
     }
     CHECK(funcs->pfnDeleteVertexShaderDecl(device, typed.ShaderHandle) == S_OK);
 
-    /* With no texture bound the stage stays not covered: with the add off the
-     * draw is the plain one of the diffuse colour, as before this card. */
-    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    /* A source past D3DTA_SPECULAR stays refused with a texture bound and a
+     * second colour: D3DTA_TEMP and the stage constant (card #292, the gap the
+     * review of #268 named). */
+    const UINT beyond[] = {D3DTA_TEMP, D3DTA_CONSTANT};
+    for (UINT i = 0; i < 2; ++i) {
+        CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, beyond[i]) == 0);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    }
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_SPECULAR) == 0);
+
+    /* With no texture bound (card #292) a stage that reads the argument and no
+     * texture runs: here colour and alpha are the second colour's, and the add
+     * puts it on again where it is on. */
     CHECK(funcs->pfnSetTexture(device, 0, NULL) == S_OK);
+    for (UINT on = 0; on < 2; ++on) {
+        CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, on) == 0);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 5 &&
+              sent->buffers[0].stride == 80 &&
+              four_bytes(submitted_vertex(sent, 0, 64), 0xc0, 0xa0, 0x60, 0x01));
+        CHECK(stage_pixel_shader(sent, on != 0, D3DTOP_SELECTARG1, D3DTA_SPECULAR, 0,
+            D3DTOP_SELECTARG1, D3DTA_SPECULAR, 0, FALSE));
+    }
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(check_specular_limits(device, funcs, texture, both_decl, words) == 0);
+    /* A product with the diffuse colour. */
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_DIFFUSE) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(stage_pixel_shader(sent, FALSE, D3DTOP_MODULATE, D3DTA_DIFFUSE,
+        D3DTA_SPECULAR, D3DTOP_SELECTARG1, D3DTA_SPECULAR, 0, FALSE));
+    /* Three that stay the plain draw of the diffuse colour, as before: a stage
+     * that also reads the missing texture, stage 1 on, and a vertex without a
+     * second colour. */
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE) == 0);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
     CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 2 &&
           sent->buffers[0].stride == 32);
+    /* With the add on that one puts the second colour on the diffuse one. */
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 1) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(specular_pixel_shader(sent, D3DTOP_SELECTARG1, D3DTA_DIFFUSE, D3DTA_DIFFUSE,
+        D3DTOP_SELECTARG1, D3DTA_DIFFUSE, D3DTA_DIFFUSE, FALSE));
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_DIFFUSE) == 0);
+    CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == 0);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 2 &&
+          sent->buffers[0].stride == 32);
+    CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_DISABLE) == 0);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, plain_decl) == S_OK);
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 2);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, both_decl) == S_OK);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_SPECULAR) == 0);
     CHECK(funcs->pfnSetTexture(device, 0, texture) == S_OK);
 
     CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE) == 0);
@@ -3951,7 +4113,7 @@ static int check_specular(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     } unbound[] = {
         {D3DTOP_ADD, D3DTA_TEXTURE, D3DTOP_DISABLE, FALSE},
         {D3DTOP_MODULATE, D3DTA_TEXTURE, D3DTOP_MODULATE, FALSE},
-        {D3DTOP_SELECTARG1, D3DTA_SPECULAR, D3DTOP_DISABLE, TRUE},
+        {D3DTOP_SELECTARG1, D3DTA_SPECULAR, D3DTOP_MODULATE, TRUE},
         {D3DTOP_SELECTARG1, D3DTA_TEMP, D3DTOP_DISABLE, TRUE},
         {D3DTOP_PREMODULATE, D3DTA_DIFFUSE, D3DTOP_DISABLE, TRUE},
         {D3DTOP_SELECTARG1, D3DTA_DIFFUSE, D3DTOP_MODULATE, TRUE},
