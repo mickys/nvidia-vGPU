@@ -149,6 +149,7 @@ static struct {
 static ULONG sent_count;
 static ULONG refuse_function; /* the host refuses this one, once */
 static BOOLEAN wrong_address; /* the host places a mapping elsewhere */
+static BOOLEAN lost_reply;    /* the reply never comes (wddm.c's fail: path) */
 static ULONG refuse_class;    /* the host refuses an object of this class, once */
 
 static ULONG word(ULONG at)
@@ -209,6 +210,11 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         sent[sent_count].address = quad(0x18);
     }
     ++sent_count;
+    if (lost_reply && function == OSVGPU_FN_MAP_MEMORY_DMA) {
+        lost_reply = FALSE;
+        adapter.rpc_poisoned = TRUE;
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
     if (refuse_function == function) {
         refuse_function = 0;
         ((ULONG *)message)[4] = 0x56; /* the reply header's result */
@@ -602,7 +608,8 @@ static void check_failures(void)
     CHECK(!sent_count && !trace_count && adapter.compute_sequence == handles);
 
     /* A mapping the host places elsewhere is refused, and its memory object
-     * freed, which takes the mapping with it. */
+     * freed. That the free takes the mapping with it is the stand-in's
+     * assumption, not shown on any host. */
     fresh();
     wrong_address = TRUE;
     map(&first, 0x200000, 0x100, 1);
@@ -612,6 +619,35 @@ static void check_failures(void)
           sent[4].object == sent[2].object);
     CHECK(traced(L"GpuVaStatusTrace", (ULONG)STATUS_DEVICE_PROTOCOL_ERROR) &&
           !held_suffixes() && !pool_live && !adapter.gpuva_handles);
+
+    /* What cannot be recorded can never be unmapped, so the close keeps the
+     * virtual memory object, as for a run left mapped (card #274). */
+    const ULONG stray = first.gpuva_virtual;
+    CHECK(first.gpuva.failure == STATUS_DEVICE_PROTOCOL_ERROR);
+    CHECK(close_space(&first) == STATUS_DEVICE_PROTOCOL_ERROR && !sent_count &&
+          first.gpuva_virtual == stray);
+    for (ULONG retry = 0; retry < 2; ++retry)
+        CHECK(close_space(&first) == STATUS_DEVICE_PROTOCOL_ERROR &&
+              !sent_count && first.gpuva_virtual == stray);
+
+    /* A lost reply on the map gives the same refusal: the answer cannot be
+     * told apart from a changed address (card #274). */
+    fresh();
+    lost_reply = TRUE;
+    map(&first, 0x200000, 0x100, 1);
+    /* The channel is poisoned, so the run's memory object cannot be freed
+     * either: it stays, like the kept objects of card #247. */
+    CHECK(adapter.rpc_poisoned && sent_count == 4 &&
+          sent[3].function == OSVGPU_FN_MAP_MEMORY_DMA &&
+          adapter.gpuva_handles == 1 && held_suffixes() == 1);
+    CHECK(traced(L"GpuVaStatusTrace", (ULONG)STATUS_DEVICE_PROTOCOL_ERROR));
+    const ULONG astray = first.gpuva_virtual;
+    CHECK(first.gpuva.failure == STATUS_DEVICE_PROTOCOL_ERROR);
+    CHECK(close_space(&first) == STATUS_DEVICE_PROTOCOL_ERROR && !sent_count &&
+          first.gpuva_virtual == astray);
+    for (ULONG retry = 0; retry < 2; ++retry)
+        CHECK(close_space(&first) == STATUS_DEVICE_PROTOCOL_ERROR &&
+              !sent_count && first.gpuva_virtual == astray);
 
     /* An aperture page outside the segment is refused before any mapping. */
     fresh();

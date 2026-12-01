@@ -76,8 +76,14 @@ typedef struct osvgpu_gpuva_space {
     /* The first failure. The host no longer matches VidMm's tables after it,
      * so every later update is refused without a host call. */
     NTSTATUS failure;
-    /* The refusal of a destroy that left a run mapped. The record of that run
-     * is gone, so no later destroy can unmap it: each one returns this. */
+    /* The refusal of a destroy that left a run mapped, or of a map whose
+     * exchange came back STATUS_DEVICE_PROTOCOL_ERROR: the host may have
+     * mapped at another address than asked, the reply may have been lost or
+     * unusable, or it may never have taken the request, and the layer cannot
+     * tell them apart. Neither mapping can be unmapped from the record: each
+     * destroy returns this, so the owner does not free what it may have been
+     * mapped through. Where nothing was mapped, the object is simply kept
+     * longer. */
     NTSTATUS left_mapped;
     ULONG regions, runs;
     ULONGLONG maps, unmaps;
@@ -171,6 +177,15 @@ static NTSTATUS osvgpu_gpuva_map_run(osvgpu_gpuva_space *space,
         count * OSVGPU_GPUVA_PAGE_BYTES);
     if (!NT_SUCCESS(status)) {
         (void)space->ops->release(space->context, memory);
+        /* The exchange came back STATUS_DEVICE_PROTOCOL_ERROR: a changed
+         * address, a lost or unusable reply or a request the host never took,
+         * and they cannot be told apart. Nothing of a possible stray mapping
+         * can be recorded, so no destroy can unmap it. As for a run left
+         * mapped, the owner keeps what it may have been mapped through — the
+         * safe side. */
+        if (status == STATUS_DEVICE_PROTOCOL_ERROR &&
+            NT_SUCCESS(space->left_mapped))
+            space->left_mapped = status;
         return status;
     }
     RtlCopyMemory(&region->frame[page], frames,

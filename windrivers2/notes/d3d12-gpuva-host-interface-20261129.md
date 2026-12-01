@@ -603,10 +603,16 @@ user:
     channel also failed to close). No process record then keeps the handles of what is left at the host. For the failed update this is new: by the code, the old close succeeded and
     teardown went on to free the virtual memory object and the address space.
 
-  A refused free of a run's memory object after its unmap, with no other run left, does not set this. Not covered: a
-  map that the host answers at another address (`STATUS_DEVICE_PROTOCOL_ERROR`) is not recorded as a run, so it does not
-  set it either (card #274). What the host does when a virtual memory object with a live mapping is freed is still not
-  established. Offline only: `test-wddm-gpuva` checks the layer's second `destroy`, and `test-wddm-gpuva-host` the
+  A refused free of a run's memory object after its unmap, with no other run left, does not set this. Since card
+  #274, a map whose exchange comes back `STATUS_DEVICE_PROTOCOL_ERROR` — a changed address, a lost or unusable reply
+  or a request the host never took; the layer cannot tell them apart — also sets it, with the offline case in
+  `test-wddm-gpuva-host`. For a changed address, where the channel still works, the paragraph on what teardown keeps
+  then covers this case as well (with and without a virtual channel, including the freed process record). Where the
+  status came from the exchange's `fail:` path, the channel is poisoned and teardown sends nothing to the host. With a
+  built virtual channel the channel's own free is refused first (`STATUS_DEVICE_NOT_READY`): the channel is not freed,
+  the GPU VA close is not reached and the process record is kept. Without one, the close is reached and returns the
+  stored refusal, and the record is treated as that paragraph says. No test in the tree runs teardown for either case.
+  What the host does when a virtual memory object with a live mapping is freed is still not established. Offline only: `test-wddm-gpuva` checks the layer's second `destroy`, and `test-wddm-gpuva-host` the
   close's cases and the failed update; neither runs the teardown. `test-wddm-virtual` runs it against its stand-in host
   after a refused unmap, in the update and in the close, with a complete virtual channel (stage 10) and with none; it
   does not run a partly built channel, and its processes have no Windows process. Its stand-in also refuses a mapping
