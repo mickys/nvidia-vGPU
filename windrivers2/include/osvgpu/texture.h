@@ -853,6 +853,18 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
             return osvgpu_bc3_mip_texture_header(a,v->first,v->count,output);
         return v->first == 0 && v->count == 1 ? osvgpu_bc3_texture_header(a,output) : -1;
     }
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* DWM samples a D3D9 flip chain's X8R8G8B8 back buffer through a BGRX8
+     * view (card #269). The buffer is a linear BGRA8 surface; the view reads it
+     * as BGRX8, whose alpha is one. */
+    if (v->format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM &&
+        a->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM && !a->flags &&
+        !v->first && !v->count) {
+        struct osvgpu_draw_allocation opaque = *a;
+        opaque.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+        return osvgpu_texture_header(&opaque, output);
+    }
+#endif
     if (v->format && (!osvgpu_rgba8_is_srgb(v->format) ||
         osvgpu_rgba8_storage_format(v->format) != a->format))
         return -1;

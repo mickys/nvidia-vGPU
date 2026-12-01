@@ -2355,18 +2355,45 @@ static HRESULT APIENTRY set_marker_mode(HANDLE device, D3DDDI_MARKERTYPE type, U
 }
 
 #if OSVGPU_INTERNAL_D3D9_HAL
+/* A FLIPEX present names no destination (cards #241, #269): the kernel is given
+ * the chain's shared back buffer alone, as the D3D10/11 driver gives it a
+ * flip-model back buffer. Another process may read the buffer, so the work that
+ * draws into it must have run first: a lock of it waits for that. */
+static HRESULT present_flip_buffer(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *source)
+{
+    BYTE *unread;
+    HRESULT status = map_surface(device, source, FALSE, &unread);
+    if (SUCCEEDED(status))
+        status = unmap_surface(device, source);
+    OSVGPU_D3D9_TRACE("D3D9Present1Flip waited", (UINT)status);
+    if (FAILED(status))
+        return status;
+    D3DDDICB_PRESENT present = {
+        .hSrcAllocation = source->allocation,
+        .hContext = device->context,
+    };
+    source->submitted = TRUE; /* Even if the call fails. */
+    return device->present(device->runtime_device, &present);
+}
+
 /* A windowed copy present: the kernel blits the back buffer into the opened
  * redirection surface, after the work already queued on this context. The
- * miniport refuses a stretch. The flip interval is not honoured. Flips and
+ * miniport refuses a stretch. The flip interval is not honoured. Without a
+ * destination only a FLIPEX back buffer is presented (above). Flips and other
  * presents without a destination (full screen) are not implemented. */
 static HRESULT present_copy(osvgpu_d3d9_device *device, const D3DDDIARG_PRESENT1 *args)
 {
     const D3DDDI_PRESENTFLAGS blt_only = {.Blt = 1};
     if (!args->phSrcResources || args->SrcResources != 1 ||
-        args->Flags.Value != blt_only.Value || !args->hDstResource ||
+        args->Flags.Value != blt_only.Value ||
         args->phSrcResources[0].SubResourceIndex || args->DstSubResourceIndex)
         return D3DERR_NOTAVAILABLE;
     osvgpu_d3d9_resource *source = find_resource(device, args->phSrcResources[0].hResource);
+    if (!args->hDstResource) {
+        if (!source || !source->section_backed || !source->allocation || !device->present)
+            return D3DERR_NOTAVAILABLE;
+        return present_flip_buffer(device, source);
+    }
     const osvgpu_d3d9_resource *destination = find_resource(device, args->hDstResource);
     if (!source || !destination || !destination->opened ||
         source->opened || !source->allocation)

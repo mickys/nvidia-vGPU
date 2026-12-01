@@ -552,9 +552,26 @@ struct osvgpu_umd_dsv {
     osvgpu_umd_dsv *next;
 };
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* Another UMD's linear BGRA8 surface seen as B8G8R8X8: what DWM asks for a
+ * D3D9 flip chain's X8R8G8B8 back buffer, which the D3D9 side describes as
+ * BGRA8 (cards #210, #269). */
+static BOOL osvgpu_opaque_view_of_shared(const osvgpu_umd_resource *resource, UINT format)
+{
+    return format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM &&
+        resource->pitch_origin == OSVGPU_PITCH_OPEN_UMD && !resource->desc.flags &&
+        resource->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+        resource->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+}
+#endif
+
 static BOOL osvgpu_color_view_compatible(const osvgpu_umd_resource *resource,
     UINT format, BOOL rtv)
 {
+#if OSVGPU_INTERNAL_D3D9_HAL
+    if (osvgpu_opaque_view_of_shared(resource, format))
+        return !rtv;
+#endif
     if (format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT)
         return !rtv && resource->format == format && resource->desc.format == format;
     if ((!osvgpu_color_texel_bytes(format) && !osvgpu_rgba8_is_srgb(format)) ||

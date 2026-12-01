@@ -372,4 +372,64 @@ waiting for the source's rendering unless the source is a scanned primary). The 
 `pfnPresentCb`. The miniport's `Present` refuses packets with the `Flip` or `RedirectedFlip` flags (an MMIO flip
 without a DMA buffer aside), and its blit needs a destination. Whether Windows calls the miniport at all for such a
 present, with which flags, and whether DWM then opens the buffer are unknown. Nothing here was changed to try it
-(card #269).
+(card #269, next section).
+
+## FLIPEX presents on a guest (card #269, 2026-12-01)
+
+`flipex` passes in a build with `OSVGPU_INTERNAL_D3D9_HAL=1`. **Change**, all behind that switch, in two pieces:
+
+1. **D3D9.** A `Blt` present with one source and no destination, whose source is a flip chain's shared back buffer, is
+   sent on: the buffer is locked read-only and unlocked, which waits for the work that draws into it, then
+   `pfnPresentCb` gets the buffer as `hSrcAllocation` with `hDstAllocation` 0. A failed lock presents nothing. Every
+   other present without a destination is refused as before.
+2. **Direct3D 10/11 and the shared texture header.** DWM samples that buffer through a `B8G8R8X8_UNORM` view: it is
+   `X8R8G8B8` to Direct3D 9, while #210 describes the allocation as BGRA8. The user-mode driver now accepts that view
+   (shader resource only, UNORM only) of a linear BGRA8 surface opened with the driver's own private description. The
+   flip buffer is one; a Direct3D 10/11 shared surface of that format opened by another device counts too. The draw
+   packet carries the view's format, and `osvgpu_resource_view_header` encodes it as a BGRX8 surface, whose alpha reads
+   as one. The miniport checks sampled views with the same function, so it is built with the change too. In that
+   function the new case tests only the allocation's format and flags and that the view's first and count are 0:
+   nothing in it tells such a surface from any other allocation of that format and flags (read from the code; no
+   miniport case was run, and the miniport was not fully audited). No feature bit was added: an older miniport would
+   refuse such a draw, and the two drivers ship in one package.
+
+**Default builds:** with the switch off the code is not compiled. Built with and without the patch, the miniport
+differs in one byte (the PE time stamp); the user-mode driver differs in its time stamp, its checksum and 71
+instructions that differ only in a line number, moved by the lines added to two source files: 58 load it into `%edx`
+(by 3) and 13 into `%r9d` (2 by 3, 11 by 17).
+
+**With the first piece alone, DWM crashed.** Signed trial 2026.11.30.6136 (`main` at `f1259e6f` with the staged tree
+`676f3900`, `OSVGPU_INTERNAL_D3D9_HAL=1`, `OSVGPU_DDI_TRACE=1`), `c01`, one traced boot: `ex` passed. In `flipex` the
+trace has **7** `Present1` calls with no destination for the test's 6 `PresentEx` calls; all 7 waited with status 0
+and returned 0, and where the seventh came from was not found. The window was black at both pixel checks (`FAIL
+flipex failures=2`), and `dwm.exe` crashed twice (`dwmcore.dll`, code `0xc00001ad`, 15:27:22 and 15:28:01). The
+console picture taken after `flipex` (15:28:09, after the second crash) is completely black. Each of the two DWM
+traces that stop there had opened three 320x240 buffers (origin 2) and asked for a view of format 88 on a surface of
+format 87, which the driver refused (one `SrvAsk` line, answer 0). The crash events were read from the same child in
+one more boot with no workload.
+
+**Both pieces.** Trial 2026.11.30.6137 (same base and switches, staged tree `1735120e`: this change without this
+section), `c01`, base `b0004`, one traced boot, each step once, as the signed-in user:
+
+- `ex` (control): `PASS ex failures=0`. `flipex`: **`PASS flipex failures=0`**; both colour checks, a `BitBlt` of the
+  screen over the window with `CAPTUREBLT`, have 0 of 76,800 pixels wrong. The test binary is #241's.
+- In the `flipex` process's trace: 6 `Present1` calls with no destination, each waited with status 0 and returned 0.
+- **One `dwm.exe` trace for the whole boot.** It opens the three 320x240 buffers (origin 2; it opens other origin-2 surfaces too), and DWM asked for the format-88 view
+  three times (six `SrvAsk` lines: each view writes one at the size query and one at creation), all accepted; no
+  rejected view line. The trace does not record which buffer each view is on.
+- No application error event, minidump, bugcheck 1001 or display or TDR event at any reading; code 0.
+- The console pictures of these HAL and trace boots show **no task bar** at boot, and a black strip in its place after
+  `ex`, before `flipex` ran, in both sessions (#210 saw no task bar either). Not examined.
+
+**Run health.** A live `journalctl -k -f` watch ran during each session and the read-back boot. `journalctl -k` over
+the first session and read-back boot (15:24:15 to 15:30:30, 70 kernel lines) and over the second session (41 lines)
+has no `NVRM: Xid`; the same search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure. The
+child was reset to the base and shut off.
+
+**Limits:** one run of each trial, with one windowed `X8R8G8B8` chain. That the missing view caused the DWM crashes
+rests on the refusal just before each crashing trace ends and on the one run with both pieces. That the lock waits for
+the drawing relies on `LockCb`: the offline mock shows only the order, and the guest runs do not show whether the wait
+mattered. No replay runs the miniport accepting the new view; the host test covers the shared function.
+
+**Not tested:** an `A8R8G8B8` flip chain, a full-screen one, presentation intervals and present statistics, other
+applications, and the miniport's side of these presents (whether Windows calls its `Present` was not recorded).

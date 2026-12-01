@@ -2369,6 +2369,44 @@ static HRESULT APIENTRY flip_deallocate2(HANDLE device, const D3DDDICB_DEALLOCAT
     return S_OK;
 }
 
+/* Presents of that buffer (card #269): its lock, which waits for the drawing,
+ * and the present callback. */
+static unsigned flip_locks, flip_unlocks, flip_presents, flip_waits_seen;
+static HRESULT flip_lock_status, flip_present_status;
+static BYTE flip_pages[8192];
+
+static HRESULT APIENTRY flip_lock(HANDLE device, D3DDDICB_LOCK *args)
+{
+    if (device != &runtime_device || args->hAllocation != 2 || !args->Flags.LockEntire ||
+        !args->Flags.ReadOnly || args->Flags.DonotWait || args->Flags.Discard)
+        return E_UNEXPECTED;
+    if (FAILED(flip_lock_status))
+        return flip_lock_status;
+    ++flip_locks;
+    args->pData = flip_pages;
+    return S_OK;
+}
+
+static HRESULT APIENTRY flip_unlock(HANDLE device, const D3DDDICB_UNLOCK *args)
+{
+    if (device != &runtime_device || args->NumAllocations != 1 || !args->phAllocations ||
+        args->phAllocations[0] != 2)
+        return E_UNEXPECTED;
+    ++flip_unlocks;
+    return S_OK;
+}
+
+static HRESULT APIENTRY flip_present(HANDLE device, D3DDDICB_PRESENT *args)
+{
+    ++flip_presents;
+    /* The buffer alone, no destination, and only after a lock of it came back. */
+    if (device != &runtime_device || args->hContext != &runtime_context ||
+        args->hSrcAllocation != 2 || args->hDstAllocation || args->BroadcastContextCount)
+        unexpected_callback = TRUE;
+    flip_waits_seen += flip_locks == flip_unlocks && flip_unlocks == flip_presents;
+    return flip_present_status;
+}
+
 static int check_flip_back_buffer(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     D3DDDIARG_CREATEDEVICE *args, D3DDDI_DEVICECALLBACKS *callbacks, D3DDDI_DEVICEFUNCS *funcs)
 {
@@ -2387,6 +2425,9 @@ static int check_flip_back_buffer(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_h
     callbacks->pfnAllocateCb = flip_allocate;
     callbacks->pfnDeallocateCb = flip_deallocate;
     callbacks->pfnDeallocate2Cb = flip_deallocate2;
+    callbacks->pfnLockCb = flip_lock;
+    callbacks->pfnUnlockCb = flip_unlock;
+    callbacks->pfnPresentCb = flip_present;
     render_status = allocate_status = deallocate_status = S_OK;
     omit_allocation = alpha_mode = FALSE;
     initial_command_size = sizeof(commands[0]);
@@ -2438,6 +2479,32 @@ static int check_flip_back_buffer(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_h
     CHECK(funcs->pfnSetRenderTarget(args->hDevice, &bind) == S_OK);
     const unsigned before = renders;
     CHECK(funcs->pfnClear(args->hDevice, &clear, 0, NULL) == S_OK && renders == before + 1);
+
+    /* A FLIPEX present names no destination: wait for the drawing, then give
+     * the kernel the buffer alone. */
+    D3DDDIARG_PRESENTSURFACE from = {.hResource = buffer.hResource};
+    D3DDDIARG_PRESENT1 flipped = {.phSrcResources = &from, .SrcResources = 1, .Flags.Blt = 1};
+    CHECK(funcs->pfnPresent1(args->hDevice, &flipped) == S_OK);
+    CHECK(flip_locks == 1 && flip_unlocks == 1 && flip_presents == 1 && flip_waits_seen == 1);
+    flip_present_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnPresent1(args->hDevice, &flipped) == E_ACCESSDENIED);
+    CHECK(flip_presents == 2 && flip_waits_seen == 2);
+    flip_present_status = S_OK;
+    /* A wait that fails presents nothing. */
+    flip_lock_status = E_OUTOFMEMORY;
+    CHECK(funcs->pfnPresent1(args->hDevice, &flipped) == E_OUTOFMEMORY && flip_presents == 2);
+    flip_lock_status = S_OK;
+    for (unsigned i = 0; i < 4; ++i) {
+        D3DDDIARG_PRESENT1 other = flipped;
+        D3DDDIARG_PRESENTSURFACE level = from;
+        if (i == 0) { other.Flags.Value = 0; other.Flags.Flip = 1; }
+        if (i == 1) other.SrcResources = 2;
+        if (i == 2) { level.SubResourceIndex = 1; other.phSrcResources = &level; }
+        if (i == 3) other.DstSubResourceIndex = 1;
+        CHECK(funcs->pfnPresent1(args->hDevice, &other) == D3DERR_NOTAVAILABLE);
+    }
+    CHECK(flip_locks == 2 && flip_unlocks == 2 && flip_presents == 2 && !unexpected_callback);
+
     CHECK(funcs->pfnDestroyResource(args->hDevice, buffer.hResource) == S_OK);
     CHECK(flip_frees == 2 && flip_waited_frees == 1);
 

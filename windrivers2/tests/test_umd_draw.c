@@ -2020,6 +2020,96 @@ static void test_open_color_resource(void)
     assert(device.last_error == S_OK);
 }
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* DWM's view of a D3D9 flip chain's X8R8G8B8 back buffer (card #269): a
+ * B8G8R8X8 shader resource view of another UMD's linear BGRA8 surface, which
+ * reads alpha as one. Nothing else may be viewed that way. */
+static void open_flip_buffer(osvgpu_umd_device *device, osvgpu_umd_resource *resource,
+    UINT format, BOOL standard)
+{
+    osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc), .width = 32, .height = 16, .pitch = 128, .format = format,
+        .allocation_bytes = 4096, .gpu_virtual_address = 0x20000};
+    osvgpu_umd_standard_desc kernel = {
+        .magic = OSVGPU_WDDM_STANDARD_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION,
+        .size = sizeof(kernel), .width = 32, .height = 16, .pitch = 128, .format = format,
+        .allocation_bytes = 4096, .gpu_virtual_address = 0x20000};
+    D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 61,
+        .pPrivateDriverData = standard ? (void *)&kernel : (void *)&desc,
+        .PrivateDriverDataSize = standard ? sizeof(kernel) : sizeof(desc)};
+    const D3D10DDIARG_OPENRESOURCE args = {.NumAllocations = 1, .pOpenAllocationInfo = &info,
+        .hKMResource = {62}};
+    osvgpu_open_resource((D3D10DDI_HDEVICE){device}, &args, (D3D10DDI_HRESOURCE){resource},
+        (D3D10DDI_HRTRESOURCE){(HANDLE)63});
+    assert(device->last_error == S_OK && resource->allocated);
+}
+
+static void test_d3d9_shared_view(void)
+{
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
+    const D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource buffer = {0};
+    open_flip_buffer(&device, &buffer, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE);
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW args = {
+        .hDrvResource = {&buffer}, .Format = DXGI_FORMAT_B8G8R8X8_UNORM,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Tex2D = {.MipLevels = 1, .ArraySize = 1}};
+    assert(osvgpu_calc_srv(handle, &args) == sizeof(osvgpu_umd_srv));
+    osvgpu_umd_srv srv = {0};
+    osvgpu_create_srv(handle, &args, (D3D10DDI_HSHADERRESOURCEVIEW){&srv},
+        (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    assert(srv.resource == &buffer && srv.format == DXGI_FORMAT_B8G8R8X8_UNORM);
+
+    /* The draw carries the view's format, and its texture header is the one of a
+     * BGRX8 surface: the BGRA8 one with alpha read as one. */
+    osvgpu_umd_shader shader = {0};
+    shader.program.srv_mask[0] = 1;
+    device.shaders[0] = &shader;
+    device.shader_resources[1][0] = &srv;
+    osvgpu_umd_resource target = {.allocation = 99};
+    struct osvgpu_draw_textures textures;
+    osvgpu_umd_resource *references[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    UINT count = 0;
+    BOOL active = FALSE;
+    assert(osvgpu_draw_textures(&device, &textures, references, &count, &target, 0,
+        &active) == S_OK);
+    assert(active && count == 1 && references[0] == &buffer &&
+        textures.views[1][0].format == DXGI_FORMAT_B8G8R8X8_UNORM);
+    const struct osvgpu_draw_allocation backing = {
+        .gpu_va = 0x20000, .bytes = 4096, .width = 32, .height = 16, .pitch = 128,
+        .format = DXGI_FORMAT_B8G8R8A8_UNORM};
+    struct osvgpu_draw_allocation opaque = backing;
+    opaque.format = DXGI_FORMAT_B8G8R8X8_UNORM;
+    uint32_t viewed[8], wanted[8], plain[8];
+    assert(!osvgpu_resource_view_header(&backing, &textures.views[1][0], viewed));
+    assert(!osvgpu_texture_header(&opaque, wanted) && !osvgpu_texture_header(&backing, plain));
+    assert(!memcmp(viewed, wanted, sizeof(viewed)));
+    assert((viewed[0] ^ plain[0]) == (7u ^ 5u) << 28 &&
+        !memcmp(viewed + 1, plain + 1, sizeof(viewed) - sizeof(viewed[0])));
+    device.shaders[0] = NULL;
+    device.shader_resources[1][0] = NULL;
+
+    /* No render target view, no sRGB form. */
+    assert(!osvgpu_color_view_compatible(&buffer, DXGI_FORMAT_B8G8R8X8_UNORM, TRUE));
+    args.Format = DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    assert(osvgpu_calc_srv(handle, &args) == (SIZE_T)-1);
+    args.Format = DXGI_FORMAT_B8G8R8X8_UNORM;
+    /* Not of the device's own surface, of a standard one, or of an RGBA8 one. */
+    const enum osvgpu_pitch_origin origin = buffer.pitch_origin;
+    buffer.pitch_origin = (enum osvgpu_pitch_origin)0;
+    assert(osvgpu_calc_srv(handle, &args) == (SIZE_T)-1);
+    buffer.pitch_origin = origin;
+    osvgpu_umd_resource other = {0};
+    args.hDrvResource.pDrvPrivate = &other;
+    open_flip_buffer(&device, &other, DXGI_FORMAT_B8G8R8A8_UNORM, TRUE);
+    assert(osvgpu_calc_srv(handle, &args) == (SIZE_T)-1);
+    open_flip_buffer(&device, &other, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE);
+    assert(osvgpu_calc_srv(handle, &args) == (SIZE_T)-1);
+    puts("D3D9 flip buffer: DWM's BGRX8 view of the shared BGRA8 surface reads alpha as one PASS");
+}
+#endif
+
 struct shared_lifetime {
     BYTE backing[4096];
     osvgpu_umd_resource_desc exported;
@@ -5381,6 +5471,9 @@ int main(int argc, char **argv)
     assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
     test_tutorial07_draw();
     test_open_color_resource();
+#if OSVGPU_INTERNAL_D3D9_HAL
+    test_d3d9_shared_view();
+#endif
     test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM, OpenAdapter10, FALSE);
     test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, OpenAdapter10, FALSE);
     test_shared_lifetime(FALSE, DXGI_FORMAT_B8G8R8A8_UNORM, OpenAdapter10, FALSE);

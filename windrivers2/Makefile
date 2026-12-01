@@ -1017,6 +1017,7 @@ $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/u
 	  -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -DOSVGPU_INTERNAL_BC3_SAMPLE=$(OSVGPU_INTERNAL_BC3_SAMPLE) \
 	  -DOSVGPU_INTERNAL_BC1_SRGB_SAMPLE=$(OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) \
+	  -DOSVGPU_INTERNAL_D3D9_HAL=$(strip $(OSVGPU_INTERNAL_D3D9_HAL)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $< src/shader.c src/draw.c src/wire.c -ld3dcompiler_47 -ladvapi32

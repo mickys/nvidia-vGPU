@@ -247,6 +247,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             } else if (!array) {
                 struct osvgpu_buffer_view *view = &textures->views[stage][slot];
                 if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;
+#if OSVGPU_INTERNAL_D3D9_HAL
+                if (osvgpu_opaque_view_of_shared(r, v->format)) view->format = v->format;
+#endif
                 if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
                     view->first = v->first_mip;
                     view->count = v->mip_count;
