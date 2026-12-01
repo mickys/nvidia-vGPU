@@ -155,9 +155,49 @@ views that the miniport's function accepts for the driver's own allocation, 4
 and above and any mip filter are refused, and a one-level texture ignores the
 state; on the adapter without the bit every smaller level stays refused.
 
-**Not shown:** any of it on a guest or GPU: that the hardware samples these
+**Not shown by #246** (the guest check is the next section, card #273): any of it on a guest or GPU: that the hardware samples these
 headers as expected, that `d3d9.dll` passes `D3DSAMP_MAXMIPLEVEL` through, and
 what the application gets. Dynamic, widened and block-compressed chains use the
 same layout and were not drawn in a test with a level above 0. A managed
 texture's `SetLOD` was not looked at. Mip filtering needs a layout the hardware
 can filter across and is not started.
+
+## `D3DSAMP_MAXMIPLEVEL` levels on a guest (card #273, first piece, 2026-12-01)
+
+No driver change; a new guest probe, `tests/test_d3d9_max_mip_level.cpp` (`make d3d9-max-mip-level-test`). Every texel
+of every level says its level (red) and its place (green, blue). With no mip filter and a texture-only stage, one quad
+is drawn per case and the whole 64x64 target compared with computed values: point samples exactly, linear within 2; a
+point sample within 1/64 texel of an edge is not compared (at most 252 of 4096 pixels in a case).
+
+**Run.** c02, base b0004, round r0009: reset, release driver 6000, signed trial 2026.11.30.6240
+(`OSVGPU_INTERNAL_D3D9_HAL=1` for the whole package, the tree's only other change being the probe), one cold boot after
+the install, as the signed-in user. **All 50 judged cases right on the vGPU:**
+
+- 65x9 and 64x16 `A8R8G8B8` chains of 7 levels, default pool, filled by `UpdateTexture` of the whole chain: each level
+  0 to 6 (point, clamp), levels 0, 1, 2 and 6 with wrap, mirror and clamp coordinates from -0.5 to 1.5, and levels 0,
+  1 and 3 with linear filtering (largest difference 1);
+- a managed 65x9 chain at levels 0, 3 and 5, and under `SetLOD(2)` with `MAXMIPLEVEL` 0, which showed level 2;
+- so `d3d9.dll` hands `D3DSAMP_MAXMIPLEVEL` to the driver and the hardware samples the miniport's level headers as
+  computed. This is concluded from the pictures: the driver has no other way to sample a smaller level; no DDI trace
+  was taken.
+
+**The refused states** (#217's open question): `MAXMIPLEVEL` 7 and a point mip filter each make `DrawPrimitiveUP`
+return `E_FAIL` (`0x80004005`) to the program, and a draw after each is right.
+
+**No reference ran on the guest.** Adapter 0 loads our driver (`--adapter0` says so and stops), and
+`Direct3DCreate9On12` over a Direct3D 12 WARP device (`--warp-on12`) gave a device on our driver with `d3d9on12.dll`
+not loaded, so it stops too. **This is not a comparison with WARP.** The computed values were also checked against
+Wine's `d3d9` (wined3d on Xvfb), for part of the cases: every level 0 case is right there with no difference (point,
+wrap, mirror, clamp, linear), and so is the `SetLOD(2)` case, which shows level 2. wined3d showed level 0 for the
+`MAXMIPLEVEL` cases above level 0, with no mip filter: its 37 failures. The red channel alone differs by 36 between
+neighbouring levels, so a wrong level cannot pass.
+
+**Health.** Code 0, no minidump, bugcheck, application error or display or TDR event, searched before and after the
+runs. The first start after the reset went off during boot and was started again. A thread read the host's journal
+every 2 s during the scripts; `journalctl -k` over 15:37:38 to 15:41:16 (28 kernel lines) has no `NVRM: Xid`, and the
+same search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. c01 was running when the slot was taken. No memory
+pressure.
+
+**Not shown:** dynamic, widened and block-compressed chains with a level above 0; a default-pool chain rewritten after
+a draw; larger-chain `UpdateTexture` (#236); how `SetLOD` reached the driver; sizes over 65. Mip filtering is still
+refused: card #296.
