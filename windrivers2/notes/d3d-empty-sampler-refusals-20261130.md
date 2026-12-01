@@ -517,3 +517,52 @@ such a shader; the draw rule's cases in `test_umd_draw` mark a shader's cube slo
 **Still (card #343):** `Texture1D` (sample and size); draws with a bound cube; #171's two array limits above. By the
 code, the first of those limits cannot be narrowed in the shared validator as the draw packet stands: the packet has a
 mask of views and a mask of samplers and does not say which sampler reads which view.
+
+## A `Texture1D` read gives zero (card #343, one piece, 2026-12-01)
+
+**Before.** A shader with a `Texture1D` read or size query did not compile, and `CreatePixelShader` removed the device
+(`0x887a0005` on trial 6414 with nothing bound; WARP draws zero).
+
+**Change** (compiler and user-mode driver; active in default builds; Direct3D 10 and 11 vertex and pixel shaders).
+Under the new `OSVGPU_COMPILE_ZERO_1D`, a non-array `Texture1D`'s `Sample` (also with an offset, bias, level or
+gradient), `Load`, size and mip-count queries and `CalculateLevelOfDetail` compile to the constant zero
+(`src/compiler/osvgpu_tex.inc`). The GPU is given no 1D texture instruction, so no header is needed.
+
+**A bound view.** The driver can create a 1D texture, so the slot cannot be taken to be empty. Unlike the `Texture3D`
+change (#216), the slot **stays in the shader's `srv_mask`**, with no sampler. The draw's texture loop, unchanged,
+takes an empty slot out of the mask, and rejects a view of a 1D texture in a slot that is in it
+(`osvgpu_draw_textures`, `DXGI_ERROR_UNSUPPORTED`). So such a shader draws with the slot empty, and a draw with a 1D
+view bound there is **dropped**; it never reads zero in place of a bound 1D texture. WARP reads the texture, so this
+is a difference that remains. A view of another shape in that slot does not match the shader's declaration. The new
+code does not refuse it. A plain 2D view is admitted, and the shader then reads zero; the loop's older checks drop the
+draw for a buffer, 2D-array or depth view. (Offline only, those four; none ran on a GPU.)
+
+**Only where the draw checks it.** That loop handles the vertex and pixel stages, so the user-mode driver sets the
+flag for those two only; compute and geometry shaders are compiled as before. The compiler also limits the rule to
+those two stages. No test reaches the compiler's own limit: from DXBC only vertex, pixel and geometry shaders
+arrive there, and the admitted geometry profiles take no texture reads. 1D arrays and comparison samples stay
+refused. A shader without a non-array 1D read compiles as before (one plain shader compared byte for byte).
+
+**Offline.** `test_compiler_null_multisample` (run by hand; the sweep does not run it), through a compiler built from
+the tree, prints `COMPILER_ZERO_1D=PASS`: eleven pixel shaders and a vertex shader are refused without the flag; with
+it they give the zero shader's bytes, claim their slot in `srv_mask` and no sampler. A 2D sample beside a 1D read
+keeps its slot and sampler. In `test_umd_draw` (`test_empty_texture_slot`), a draw with a bound 1D view in a pixel or
+vertex slot of `srv_mask` is refused, the same draw with the slot empty is sent without it, and the driver's compile
+request carries the flag for a vertex and a pixel shader and not for a geometry or a compute shader.
+
+**Native** (c02, round r0009, trial 2026.11.30.6243, default build, one run). `test_d3d11_default_sampler
+--empty-slots` ran on the vGPU and with `--warp`: both `PASS: 0 check(s) failed`, and the 21 picture rows are
+identical, `Texture1D` `read` and `size` among them (feature level 10_0, pixel shader). A new case draws with a
+4-texel `R32G32B32A32_FLOAT` 1D view bound: WARP reads it in all 4096 pixels; the vGPU dropped the whole draw; after
+the view is removed both read zero in all 4096 pixels, and no device was removed. The guest's health search showed no
+bugcheck, minidump or display event; the host journal showed no Xid. Not run natively: `Load`, offset, bias, level,
+gradient and `CalculateLevelOfDetail` on a 1D slot, a vertex shader's reads, and Direct3D 10.
+
+**Still (card #360):** drawing with a bound 1D view; 1D arrays and comparisons; 1D reads in compute and geometry shaders; draws
+with a bound cube (#335's validator side is merged as `49c9405f`; the user-mode driver's side is #360) and the other
+cube reads. #171's two array limits were looked at and
+not changed. The first cannot be narrowed in the validator as the packet stands (above). For the second, narrowing it
+in the user-mode driver alone would not draw: the miniport (`osvgpu_wddm_render_textured_private`) admits a tiled
+sRGB BGRA array only as the single pixel texture binding at `t0`, and a tiled `R32G32_FLOAT` array only as the render
+slice, the scene shadow or the horizontal-blur source, so a size-only draw with such a view bound would need those
+rules widened.

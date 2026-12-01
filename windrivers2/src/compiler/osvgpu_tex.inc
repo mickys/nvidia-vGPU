@@ -9,7 +9,17 @@ struct osvgpu_texture_usage {
     bool invalid, allow_buffers, allow_array_sample, allow_cube_sample, require_scene_pairs;
     bool null_multisample; /* OSVGPU_COMPILE_NULL_MULTISAMPLE */
     bool null_volume;      /* OSVGPU_COMPILE_NULL_VOLUME */
+    bool zero_1d;          /* OSVGPU_COMPILE_ZERO_1D */
 };
+
+/* The reads and queries Direct3D has on a non-array texture that give zero with
+ * nothing bound; CalculateLevelOfDetail is among them (D3D11.3, 22.5.6). */
+static bool osvgpu_zero_when_empty(nir_texop op)
+{
+    return op == nir_texop_tex || op == nir_texop_txb || op == nir_texop_txl ||
+        op == nir_texop_txd || op == nir_texop_txf || op == nir_texop_txs ||
+        op == nir_texop_query_levels || op == nir_texop_lod;
+}
 
 /* Whether an instruction reads a slot that is always empty. */
 static bool osvgpu_empty_slot_read(const struct osvgpu_texture_usage *usage,
@@ -19,12 +29,7 @@ static bool osvgpu_empty_slot_read(const struct osvgpu_texture_usage *usage,
         return tex->op == nir_texop_txf_ms || tex->op == nir_texop_txs ||
             tex->op == nir_texop_texture_samples;
     if (usage->null_volume && tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
-        return tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
-            tex->op == nir_texop_txl || tex->op == nir_texop_txd ||
-            tex->op == nir_texop_txf || tex->op == nir_texop_txs ||
-            tex->op == nir_texop_query_levels ||
-            /* CalculateLevelOfDetail: 0 with nothing bound (D3D11.3, 22.5.6). */
-            tex->op == nir_texop_lod;
+        return osvgpu_zero_when_empty(tex->op);
     return false;
 }
 
@@ -139,6 +144,33 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     nir_tex_instr *tex=nir_instr_as_tex(instr);
     /* A slot that is always empty: zero, and no slot. */
     if (!usage->sampled && osvgpu_empty_slot_read(usage, tex)) {
+        b->cursor = nir_before_instr(instr);
+        nir_def_rewrite_uses(&tex->def,
+            nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
+        nir_instr_remove(instr);
+        return true;
+    }
+    /* A Texture1D read: zero, and the slot is claimed, so that the caller sees
+     * what is bound there (card #343). No sampler is claimed. */
+    if (!usage->sampled && usage->zero_1d && tex->sampler_dim == GLSL_SAMPLER_DIM_1D &&
+        !tex->is_array && !tex->is_shadow && osvgpu_zero_when_empty(tex->op) &&
+        (b->shader->info.stage == MESA_SHADER_VERTEX ||
+         b->shader->info.stage == MESA_SHADER_FRAGMENT)) {
+        const int source = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+        nir_deref_instr *deref = source < 0 ? NULL : nir_src_as_deref(tex->src[source].src);
+        const nir_variable *var = deref && deref->deref_type == nir_deref_type_var ?
+            nir_deref_instr_get_variable(deref) : NULL;
+        if (!var || var->data.descriptor_set != 1 || var->data.binding >= 128) {
+            usage->invalid = true;
+            return false;
+        }
+        const unsigned word = var->data.binding / 32;
+        const uint32_t bit = 1u << (var->data.binding % 32);
+        if ((usage->arrays[word] | usage->buffers[word] | usage->cubes[word]) & bit) {
+            usage->invalid = true; /* the slot was claimed as another shape */
+            return false;
+        }
+        usage->resources[word] |= bit;
         b->cursor = nir_before_instr(instr);
         nir_def_rewrite_uses(&tex->def,
             nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
@@ -329,6 +361,7 @@ static bool osvgpu_lower_textures(nir_shader *nir, struct osvgpu_texture_usage *
     usage->require_scene_pairs = (flags & OSVGPU_COMPILE_SCENE_PAIRS) != 0;
     usage->null_multisample = (flags & OSVGPU_COMPILE_NULL_MULTISAMPLE) != 0;
     usage->null_volume = (flags & OSVGPU_COMPILE_NULL_VOLUME) != 0;
+    usage->zero_1d = (flags & OSVGPU_COMPILE_ZERO_1D) != 0;
     nir_shader_instructions_pass(nir,osvgpu_lower_texture,nir_metadata_control_flow,usage);
     return !usage->invalid && (!usage->require_scene_pairs ||
         (usage->resources[0] == 0x21u && usage->arrays[0] == 0x20u));

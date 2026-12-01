@@ -43,6 +43,12 @@
  * CalculateLevelOfDetail (card #271) read zero, and it claims no slot in
  * srv_mask and no sampler. Without this flag these are refused. */
 #define OSVGPU_COMPILE_NULL_VOLUME 256u
+/* A non-array Texture1D's reads and queries give zero, as Direct3D does with
+ * nothing bound (card #343). Unlike the two flags above the slot stays in
+ * srv_mask: a device can create a 1D texture, so a caller that sets this must
+ * refuse a draw with such a view bound in a slot of srv_mask. Vertex and pixel
+ * shaders only; 1D arrays and comparisons stay unsupported. */
+#define OSVGPU_COMPILE_ZERO_1D 512u
 #define OSVGPU_COMPILE_INVALID (-1)
 #define OSVGPU_COMPILE_UNSUPPORTED (-2)
 #define OSVGPU_COMPILE_FAILED (-3)

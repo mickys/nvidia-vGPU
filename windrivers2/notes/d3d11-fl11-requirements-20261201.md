@@ -302,7 +302,7 @@ past builds beyond what their logs show, and what the Vulkan driver does with th
 ## A cube view in the draw table, behind the storage switch (card #335, one piece, 2026-12-01)
 
 **Offline only: no GPU, guest or Windows runtime.** Item 1 of "what a drawn cube needs" above, the miniport and
-validator side. The user-mode driver does not send the view and still drops such draws (#343), and the size query is
+validator side. The user-mode driver does not send the view and still drops such draws (#360), and the size query is
 unchanged.
 
 **One correction to that item.** "The miniport's allocation check already takes the FP16 cube allocation under its
@@ -322,7 +322,7 @@ the switch on too.
   validator then checks every bound slot as before.
 
 Neither the validator nor the miniport can see whether the shader samples that slot as a cube: the packet does not say.
-Only the user-mode driver can keep the two in step (#343). What the GPU does with a cube header under another kind of
+Only the user-mode driver can keep the two in step (#360). What the GPU does with a cube header under another kind of
 sample instruction is not known.
 
 **Checks.** `test-wddm-c6-callbacks` through the miniport's whole textured `Render`. With the switch on: pixel slots 0,
@@ -340,7 +340,7 @@ Built twice from the base and once from this change, at one source path: the use
 match the base (its export section differs between the two base builds too). The miniport's code differs: the added
 view format compare of the pixel-stage rule, and the FP16 and BGRA refusals now written as two conditions.
 
-**Not done:** the user-mode driver's side (#343), any GPU or guest run (nothing has shown that this header samples the
+**Not done:** the user-mode driver's side (#360), any GPU or guest run (nothing has shown that this header samples the
 right texels), cube arrays, vertex-stage cube views, other formats.
 
 ## Level table rows that were "not checked" (card #351, one piece, 2026-12-01)

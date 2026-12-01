@@ -275,6 +275,13 @@ static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
      * every Texture3D slot is empty (card #216). Whoever adds volume textures
      * must revisit this flag. */
     request.flags |= OSVGPU_COMPILE_NULL_VOLUME;
+    /* A Texture1D can be created, but no draw can describe a bound one. Its
+     * reads compile to zero and its slot stays in the SRV mask: a draw drops an
+     * empty slot from the mask and is refused with a 1D view bound there (card
+     * #343, osvgpu_draw_textures). Only for the two stages whose slots a draw
+     * goes through. */
+    if (shader->stage == OSVGPU_SHADER_VERTEX || shader->stage == OSVGPU_SHADER_PIXEL)
+        request.flags |= OSVGPU_COMPILE_ZERO_1D;
     request.code = shader->code; request.dwords = shader->dwords;
     request.input_count = shader->signatures.NumInputSignatureEntries;
     request.output_count = shader->signatures.NumOutputSignatureEntries;

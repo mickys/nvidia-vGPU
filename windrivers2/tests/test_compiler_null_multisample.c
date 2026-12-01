@@ -14,7 +14,11 @@
  * shader claims the slot as a cube. The user-mode driver draws it only with the
  * slot empty.
  *
- * Checked, for each of the two: without its flag each shader is refused as
+ * And Texture1D under OSVGPU_COMPILE_ZERO_1D (card #343): its reads give zero,
+ * the slot stays claimed and no sampler is, in vertex and pixel shaders; 1D
+ * arrays and comparisons stay refused.
+ *
+ * Checked, for each of the first two: without its flag each shader is refused as
  * unsupported; with it, it compiles, claims no such slot, and a shader whose
  * result comes only from such a slot gives the same SM89 bytes as one that
  * returns zero. A shader without such a texture gives the same bytes with and
@@ -360,5 +364,85 @@ int main(int argc, char **argv)
     stage = OSVGPU_SHADER_PIXEL;
 #undef CUBE
     puts("COMPILER_CUBE_QUERY=PASS");
+
+    /* Texture1D (card #343): refused without the flag, the other two flags set
+     * or not; with it the shader compiles to the zero shader's bytes, claims its
+     * slot in srv_mask and no sampler. */
+    const uint32_t without_1d = OSVGPU_COMPILE_NULL_MULTISAMPLE | OSVGPU_COMPILE_NULL_VOLUME;
+    const uint32_t with_1d = without_1d | OSVGPU_COMPILE_ZERO_1D;
+#define LINE "Texture1D<float4> t : register(t3); SamplerState s : register(s2);\n" \
+    "float4 main(float4 p : SV_Position) : SV_Target { float c = p.x / 64; "
+    const struct { const char *name, *profile, *source; } lines[] = {
+        {"1d-sample", "ps_4_0", LINE "return t.Sample(s, c); }"},
+        {"1d-sample-offset", "ps_4_0", LINE "return t.Sample(s, c, 1); }"},
+        {"1d-bias", "ps_4_0", LINE "return t.SampleBias(s, c, p.y / 64); }"},
+        {"1d-level", "ps_4_0", LINE "return t.SampleLevel(s, c, p.y / 64); }"},
+        {"1d-grad", "ps_4_0", LINE "return t.SampleGrad(s, c, p.y, p.z); }"},
+        {"1d-load", "ps_4_0", LINE "return t.Load(int2(p.xy)) + 0 * c; }"},
+        {"1d-load-uint", "ps_4_0",
+         "Texture1D<uint4> t : register(t3);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  return float4(t.Load(int2(p.x, 0))); }"},
+        {"1d-size", "ps_4_0",
+         LINE "uint w, m; t.GetDimensions((uint)p.y, w, m); return float4(w, m, 0, 0) + 0 * c; }"},
+        {"1d-width", "ps_4_0",
+         LINE "uint w; t.GetDimensions(w); return float4(w, 0, 0, 0) + 0 * c; }"},
+        {"1d-lod", "ps_4_1", LINE "return t.CalculateLevelOfDetail(s, c); }"},
+        {"1d-lod-unclamped", "ps_4_1",
+         LINE "return t.CalculateLevelOfDetailUnclamped(s, c); }"},
+    };
+    for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        CHECK(run(lines[i].name, lines[i].source, lines[i].profile, without_1d).status ==
+              OSVGPU_COMPILE_UNSUPPORTED);
+        const struct result with = run(lines[i].name, lines[i].source, lines[i].profile,
+                                       with_1d);
+        CHECK(!with.status && with.program.srv_mask[0] == 8u && !with.program.srv_mask[1] &&
+              !with.program.srv_mask[2] && !with.program.srv_mask[3] &&
+              !with.program.buffer_mask[0] && !with.program.sampler_mask);
+        CHECK(same_code(&with, &zero40));
+    }
+    /* A 2D sample beside it keeps its slot and its sampler; the 1D slot is
+     * claimed without one. */
+    static const char line_beside[] =
+        "Texture1D v : register(t0);\n"
+        "Texture2D a : register(t1); SamplerState s : register(s0);\n"
+        "SamplerState other : register(s1);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  return a.Sample(s, p.xy / 64) + v.Sample(other, p.x / 64); }";
+    CHECK(run("1d-beside", line_beside, "ps_4_0", without_1d).status ==
+          OSVGPU_COMPILE_UNSUPPORTED);
+    const struct result paired = run("1d-beside", line_beside, "ps_4_0", with_1d);
+    CHECK(!paired.status && paired.program.srv_mask[0] == 3u &&
+          paired.program.sampler_mask == 1u);
+    const struct result alone = run("plain", plain, "ps_4_0", with_1d);
+    CHECK(same_code(&before, &alone));
+    /* Still refused with the flag: a 1D array and a comparison. */
+    CHECK(run("1d-array",
+        "Texture1DArray t : register(t3); SamplerState s : register(s2);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target { return t.Sample(s, p.xy / 64); }",
+        "ps_4_0", with_1d).status == OSVGPU_COMPILE_UNSUPPORTED);
+    CHECK(run("1d-compare",
+        "Texture1D<float> t : register(t3); SamplerComparisonState s : register(s2);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  return t.SampleCmpLevelZero(s, p.x / 64, p.w); }",
+        "ps_4_0", with_1d).status == OSVGPU_COMPILE_UNSUPPORTED);
+    /* A vertex shader's reads and size query, the same. */
+    stage = OSVGPU_SHADER_VERTEX;
+    const struct result still = run("still",
+        "float4 main(float4 p : POSITION) : SV_Position { return p + float4(0, 0, 0, 0); }",
+        "vs_4_0", with_1d);
+    static const char line_vertex[] =
+        "Texture1D t : register(t3); SamplerState s : register(s2);\n"
+        "float4 main(float4 p : POSITION) : SV_Position {\n"
+        "  uint w, m; t.GetDimensions(0, w, m);\n"
+        "  return p + t.SampleLevel(s, p.x, 0) + t.Load(int2(1, 0)) + float4(w, m, 0, 0); }";
+    CHECK(run("1d-vertex", line_vertex, "vs_4_0", without_1d).status ==
+          OSVGPU_COMPILE_UNSUPPORTED);
+    const struct result moved = run("1d-vertex", line_vertex, "vs_4_0", with_1d);
+    CHECK(!still.status && !moved.status && moved.program.srv_mask[0] == 8u &&
+          !moved.program.sampler_mask && same_code(&moved, &still));
+    stage = OSVGPU_SHADER_PIXEL;
+#undef LINE
+    puts("COMPILER_ZERO_1D=PASS");
     return 0;
 }

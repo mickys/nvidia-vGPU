@@ -270,6 +270,19 @@ static void test_empty_texture_slot(void)
     assert(!osvgpu_texture_pools_build(&textures, allocations, 2, 0, &pools));
     expect_headers(&pools, 128 + 3);
 
+    /* Card #343: a shader's Texture1D reads compile to zero with the slot kept
+     * in the SRV mask, so that a 1D view bound there refuses the draw, in the
+     * pixel stage and in the vertex stage. */
+    texture.texture_1d = TRUE;
+    assert(GATHER() == DXGI_ERROR_UNSUPPORTED);
+    device.shader_resources[1][3] = NULL;
+    assert(GATHER() == S_OK && references == 1 && !textures.srv_mask[1][0]);
+    device.shader_resources[0][0] = &view;
+    assert(GATHER() == DXGI_ERROR_UNSUPPORTED);
+    device.shader_resources[0][0] = NULL;
+    texture.texture_1d = FALSE;
+    device.shader_resources[1][3] = &view;
+
     /* Card #302: an anisotropic sampler over one A8 or R8 view is admitted as
      * over an RGBA8 one, 4x and the pitch-linear 16x; a second view in the
      * stage, or a BGRX8 view, drops the draw. */
@@ -405,7 +418,8 @@ static unsigned cb_program_freed;
 static int compile_requiring_cb(const struct osvgpu_compile_request *request,
     struct osvgpu_compiled_program *out,char *error,uint32_t error_bytes)
 {
-    (void)error;(void)error_bytes;assert(request->flags==(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_NULL_MULTISAMPLE|OSVGPU_COMPILE_NULL_VOLUME));
+    (void)error;(void)error_bytes;assert(request->flags==(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_NULL_MULTISAMPLE|OSVGPU_COMPILE_NULL_VOLUME|
+        (request->stage==OSVGPU_SHADER_VERTEX||request->stage==OSVGPU_SHADER_PIXEL?OSVGPU_COMPILE_ZERO_1D:0u)));
     out->size=sizeof(*out);out->abi=OSVGPU_COMPILER_ABI;out->sm=89;
     out->stage=request->stage;out->gprs=24;out->code_bytes=16;
     out->cb_mask=1u<<14;out->code=calloc(1,16);assert(out->code);return 0;
@@ -6506,16 +6520,21 @@ int main(int argc, char **argv)
     /* Default UMD must reject/free a compiler result needing unbound CBs. The
      * null-multisample flag is set on every device (card #188): the compile
      * runs with the 4x qualification off and on, and the mock asserts the
-     * flag's exact set both ways. */
+     * flag's exact set both ways, for the four stages: the Texture1D flag is
+     * for vertex and pixel shaders only (card #343). */
     osvgpu_umd_shader *requiring=calloc(1,sizeof(*requiring)+12);assert(requiring);
-    requiring->device=&device;requiring->stage=1;requiring->dwords=3;
+    requiring->device=&device;requiring->dwords=3;
     device.compile_native=compile_requiring_cb;device.free_native=release_cb_program;
-    for(UINT q=0;q<2;q++){
+    const UINT stages[]={OSVGPU_SHADER_VERTEX,OSVGPU_SHADER_PIXEL,
+        OSVGPU_SHADER_GEOMETRY,OSVGPU_SHADER_COMPUTE};
+    for(UINT q=0,compiles=0;q<2;q++)for(UINT s=0;s<4;s++){
         device.compiler_attempted=TRUE;device.compiler_status=S_OK;device.qualify_rgba8_4x=q;
+        requiring->stage=stages[s];
         osvgpu_compile_owned_shader(requiring);
         assert(requiring->native_status==DXGI_ERROR_UNSUPPORTED && !requiring->program.code);
-        assert(!requiring->program_resource.allocated && cb_program_freed==q+1);
+        assert(!requiring->program_resource.allocated && cb_program_freed==++compiles);
     }
+    puts("UMD compile flags: vertex, pixel, geometry and compute");
     free(requiring);device.qualify_rgba8_4x=FALSE;
     /* Unknown allocation ownership is cached, never retried or freed early. */
     osvgpu_umd_device failed_device={0};D3DDDI_DEVICECALLBACKS failed_callbacks={0};

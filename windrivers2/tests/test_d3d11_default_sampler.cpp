@@ -28,7 +28,8 @@
 // SampleGrad, Load, a sample with a texel offset and CalculateLevelOfDetail), each case on its own device (a shader the vGPU
 // cannot compile removes the device): every pixel of every drawn case must read
 // (0, 0, 0, 0). A case whose shader is rejected or whose draw is dropped is listed
-// and not counted. A control with a view bound must report its size. Run it on the
+// and not counted. A control with a view bound must report its size. A bound
+// Texture1D must be read by WARP and its draw dropped by the vGPU. Run it on the
 // vGPU and with --warp and compare the lines.
 // --unbound-buffer is the same as --unbound-texture for an empty Buffer<float4> slot.
 // --border samples from -0.5 to 1.5 with point filtering and BORDER addressing, with a
@@ -429,6 +430,21 @@ static bool texels_only(size_t pixel)
     return u >= 0.125f && u <= 0.875f && v >= 0.125f && v <= 0.875f;
 }
 
+// A 4-texel R32G32B32A32_FLOAT 1D view, every component 1.
+static ID3D11ShaderResourceView *line_view()
+{
+    const float ones[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const D3D11_SUBRESOURCE_DATA data = {ones, sizeof(ones), 0};
+    const D3D11_TEXTURE1D_DESC desc = {4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ID3D11Texture1D *line = nullptr;
+    check(device->CreateTexture1D(&desc, &data, &line), "CreateTexture1D");
+    ID3D11ShaderResourceView *view = nullptr;
+    check(device->CreateShaderResourceView(line, nullptr, &view), "CreateLineView");
+    line->Release();
+    return view;
+}
+
 // One empty-slot case on a new device. Returns the picture, or nothing when the
 // shader is rejected. With bound set, a 4x4 view is drawn first and then removed:
 // the first picture goes to *with_view, the returned one is drawn empty.
@@ -463,7 +479,7 @@ static std::vector<UINT> empty_picture(IDXGIAdapter *adapter, bool warp, UINT sh
         const float low = mode == 2 ? -0.5f : 0.0f, high = mode == 2 ? 1.5f : 1.0f;
         context->PSSetShader(pixel, nullptr, 0);
         if (with_view) {
-            ID3D11ShaderResourceView *view = texture(TEXELS, 1, false);
+            ID3D11ShaderResourceView *view = shape == 4 ? line_view() : texture(TEXELS, 1, false);
             *with_view = draw(canvas, vertices, view, state, EXTENT, low, high);
             view->Release();
         }
@@ -584,6 +600,24 @@ static int empty_slots(IDXGIAdapter *adapter, bool warp)
         after.empty() ? magenta : after[0]);
     expect(!bound.empty() && bound[0] == 0x01040400u, "a bound view reports its size");
     expect(!after.empty() && after[0] == 0, "the slot reports size zero once the view is removed");
+    // The vGPU's shader reads zero from a Texture1D slot whatever is bound there, so
+    // its driver drops a draw with a view bound; WARP reads the texels (card #343).
+    std::vector<UINT> bound_line;
+    const auto after_line = empty_picture(adapter, warp, 4, "read", 0, &bound_line);
+    UINT line_cleared = 0, line_read = 0, line_zero = 0;
+    for (UINT value : bound_line) {
+        line_cleared += value == magenta;
+        line_read += value != 0 && value != magenta;
+    }
+    for (UINT value : after_line) line_zero += value == 0;
+    std::printf("bound Texture1D read: first=%08x dropped=%u read=%u, then empty zero=%u of %zu\n",
+        bound_line.empty() ? 0 : bound_line[0], line_cleared, line_read, line_zero,
+        after_line.size());
+    expect(!bound_line.empty() && (warp ? line_read == bound_line.size() :
+        line_cleared == bound_line.size()),
+        "a bound Texture1D is read by WARP and its draw dropped by the vGPU");
+    expect(!after_line.empty() && line_zero == after_line.size(),
+        "the Texture1D slot reads zero once the view is removed");
     std::printf("empty slots: %u drawn, %u not drawn\n", drawn, not_drawn);
     std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
