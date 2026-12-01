@@ -40,7 +40,7 @@ and those switches are on by default: `OSVGPU_INTERNAL_VULKAN_BUFFER_COPY` (one 
 `reserved`), `OSVGPU_INTERNAL_BC3_SAMPLE` and `OSVGPU_INTERNAL_BC1_SRGB_SAMPLE` (one bit of `features` each). The query
 function sets the other 14 with no condition; switches that are off by default can add bits
 (`OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1` adds `0x4000` to `features`). **Which switches a release or trial package was
-built with was not checked.** "Default miniport" below is the driver given that record; "every bit" sets all bits of
+built with was not checked** (card #320 later checked one release for cube maps only: last section). "Default miniport" below is the driver given that record; "every bit" sets all bits of
 the three words and is an upper bound, not a build. "4x opt-in" is a user-mode driver built with
 `OSVGPU_INTERNAL_RGBA8_4X=1` with its per-process qualification on. (#281's first table had instead only the one bit
 the adapter needs to open, which is well below the default: five formats' answers differ.)
@@ -129,3 +129,53 @@ and 10_1 today.
 The `ps_5_0` `Texture2DMS` load and size evidence the card names: those cases need an 11_0 device, and none can be
 created (#282). The format columns not measured, the "not checked" rows, the switches of release and trial packages and
 the rest of Microsoft's documentation. All of it is card #321.
+
+## The release 2026.11.30.6000 and cube maps (card #320, first piece, 2026-12-01)
+
+**Offline: no GPU, guest or Windows runtime. Nothing in the driver changed.** Only cube maps, only this one release (the
+one on base `b0004`); no other package or trial was looked at.
+
+**What it was built from.** The records kept with base `b0004` (workspace
+`tmp/qualification-queue/goal5/base-b0004/`) name source `46ba44cd3d35651d22526c5c0363352f3d9b4fe6`, and `release.sh`
+runs the package target without naming a feature switch. In `package-build.log` the miniport's three compile lines
+carry `OSVGPU_INTERNAL_FP16_CUBE_STORAGE=0` (and `OSVGPU_INTERNAL_FULL_CUBE_BACKING=0`).
+
+**What that source answers** (run again from `git archive` of that commit; the shipped binaries were not run):
+
+- Miniport: its `test-wddm-c6-callbacks`, default switches, gives `features` `0x80010d7d`, `reserved` `0x00000001`,
+  `features3` `0x01000000`. The FP16 cube bit, `0x4000`, is clear.
+- User-mode driver: a throwaway program, built with that source's compile line for the user-mode DLL (its 22 `-D`
+  options are those of the line in `package-build.log`), asked the Direct3D 10 resource size query, which the 10.0 and
+  10.1 tables share, about 64x64 cubes with those words. For DXGI format numbers 0 to 132, with one level and with
+  seven, six queries each (shader resource, render target, depth-stencil, both of the first two, shader resource with
+  data in default and in immutable usage), 1596 queries: **no cube was accepted.** The same run accepted a 2D texture
+  for 21 formats. With `0x4000` added to `features`, one format got an accepted cube: 10, `R16G16B16A16_FLOAT`.
+
+So, as far as these replays of its source show, the release refuses every one of those cubes. #304 found the same of
+the defaults at `62defb84` (above). What a Windows application sees from this was not run.
+
+**`OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1` alone would not give a cube that can be drawn with** (this part is the handed-in
+base, `fbcfa67d`):
+
+- Run: for a 64x64 one-level `R16G16B16A16_FLOAT` cube allocation, none of 1300 views (view formats 0 to 255 and the
+  four named view markers, `first` 0, five `count` values) makes `osvgpu_resource_view_header` produce a texture
+  header. That function is what the shared draw validator, which the miniport runs, uses for every view of the draw's
+  texture table (the grass pool builder, off by default, makes two more headers with other functions, neither for an
+  FP16 cube). A header
+  function for such a cube, `osvgpu_fp16_cube_texture_header`, is in `texture.h` and takes the same record, but
+  nothing in the tree calls it. (The Vulkan path, `sampled_texture_header` in `draw.c`, behind its SPIR-V switches, does make
+  headers for `R8G8B8A8_UNORM` cubes and volumes, with `osvgpu_spatial_mip_texture_header`; the Direct3D draw's
+  texture table does not go through it, and it takes no FP16 allocation.)
+- Read: the user-mode driver drops a draw when any view is bound in a slot the pixel shader samples as a cube
+  (`osvgpu_draw_bound_cube`, `osvgpu_umd_draw.inc`; `test_umd_draw` has cases).
+
+**What a drawn cube needs, from reading the code** (not a design, and not tried):
+
+1. A cube view in the draw's texture table (`texture.h`), which the validator and so the miniport accept for a cube
+   allocation only, for a shader slot compiled as a cube and no other. The miniport's allocation check already takes
+   the FP16 cube allocation under its switch (`wddm.c`).
+2. The user-mode driver sends that view in place of dropping the draw. `compile_cube` already reports which slots are
+   cubes; which cube operations it takes was not checked here (#331 has a reading).
+3. A guest run of `R16G16B16A16_FLOAT` cubes against WARP before the storage switch is turned on by default.
+4. Other formats: the size query refuses any other cube outright (`osvgpu_umd_stub.c`), so their uploads, views and
+   draws have not been tried through it. Which formats feature level 10 requires of cubes was not listed here.
