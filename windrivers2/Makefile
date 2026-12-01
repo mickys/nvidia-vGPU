@@ -996,7 +996,7 @@ $(BUILD)/test_umd_adapter_record.exe: tests/test_umd_adapter_record.c include/os
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $< -ldxgi -ldxguid
 
-$(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu/umd_protocol.h src/um/osvgpu_d3d9_combiner.h include/osvgpu/compiler.h include/osvgpu/shader.h $(BUILD)/osvgpu-wddm-umd.dll
+$(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu/umd_protocol.h include/osvgpu/texture.h src/um/osvgpu_d3d9_combiner.h include/osvgpu/compiler.h include/osvgpu/shader.h $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DOSVGPU_INTERNAL_D3D9_HAL=$(strip $(OSVGPU_INTERNAL_D3D9_HAL)) \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \

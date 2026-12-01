@@ -595,7 +595,25 @@ typedef struct osvgpu_d3d9_stage {
     BOOL unchecked;
     osvgpu_d3d9_combiner combiner;
     struct osvgpu_texture_sampler sampler;
+    UINT level; /* The one level sampled; 0 is the whole texture's first. */
 } osvgpu_d3d9_stage;
+
+/* D3DSAMP_MAXMIPLEVEL with no mip filter samples that level alone. The packet
+ * names the level and the miniport works out its place from the allocation's
+ * dimensions, so this also checks that the chain lies where that says. */
+static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
+    const osvgpu_d3d9_resource *texture, DWORD level)
+{
+    uint64_t offset;
+    uint32_t width, height, pitch;
+    if (!device->level_views || level >= texture->levels)
+        return FALSE;
+    const osvgpu_d3d9_resource *at = &texture->mips[level - 1u];
+    return !osvgpu_linear_level_make(texture->width, texture->height, level, &offset,
+               &width, &height, &pitch) &&
+        offset == at->offset && width == at->width && height == at->height &&
+        pitch == at->pitch;
+}
 
 static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage *stage)
 {
@@ -652,11 +670,13 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         return D3DERR_NOTAVAILABLE;
     const DWORD minify = state[D3DDDITSS_MINFILTER], magnify = state[D3DDDITSS_MAGFILTER];
     const DWORD u = state[D3DDDITSS_ADDRESSU], v = state[D3DDDITSS_ADDRESSV];
-    /* Only level 0 is sampled, so a chain may not be filtered between levels,
-     * nor ask for a smaller level as the largest one used. A texture of one
-     * level has no smaller one to ask for. */
-    if ((texture->levels > 1 && (state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE ||
-                                 state[D3DDDITSS_MAXMIPLEVEL])) ||
+    /* One level is sampled, so a chain may not be filtered between levels.
+     * Without a mip filter D3DSAMP_MAXMIPLEVEL names that level; a level the
+     * chain does not have is refused. A texture of one level has no smaller one
+     * to ask for. */
+    const DWORD largest = texture->levels > 1 ? state[D3DDDITSS_MAXMIPLEVEL] : 0;
+    if ((texture->levels > 1 && state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE) ||
+        (largest && !level_can_be_named(device, texture, largest)) ||
         (minify != D3DTEXF_POINT && minify != D3DTEXF_LINEAR) ||
         (magnify != D3DTEXF_POINT && magnify != D3DTEXF_LINEAR) ||
         u < D3DTADDRESS_WRAP || u > D3DTADDRESS_CLAMP ||
@@ -665,6 +685,7 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         state[D3DDDITSS_SRGBTEXTURE])
         return D3DERR_NOTAVAILABLE;
     stage->texture = texture;
+    stage->level = largest;
     stage->color_texture = color_texture;
     stage->alpha_texture = alpha_texture;
     /* D3DTADDRESS wrap, mirror and clamp have the packet's values. */
@@ -980,6 +1001,10 @@ static HRESULT submit_draw(osvgpu_d3d9_device *device,
     packet.textures.sampler_mask[1] = 1u;
     packet.textures.allocations[1][0] = texture_index;
     packet.textures.samplers[1][0] = stage->sampler;
+    /* A zero view is the texture from its start, level 0. */
+    if (stage->level)
+        packet.textures.views[1][0] = (struct osvgpu_buffer_view){
+            OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, stage->level, 1};
     stage->texture->submitted = TRUE;
     return submit_counted(device, &packet, sizeof(packet), allocations, writes, count);
 }

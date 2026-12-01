@@ -125,6 +125,12 @@ static BOOL osvgpu_d3d9_timestamps(HANDLE adapter)
               OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET);
 }
 
+static BOOL osvgpu_d3d9_level_views(HANDLE adapter)
+{
+    return !!(((const osvgpu_umd_adapter_info *)adapter)->features3 &
+              OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW);
+}
+
 static BOOL osvgpu_d3d9_occlusion(HANDLE adapter)
 {
     return !!(((const osvgpu_umd_adapter_info *)adapter)->features3 &
@@ -218,9 +224,10 @@ static HRESULT APIENTRY osvgpu_d3d9_create_device(
         flags = args->Flags.Value;
 #if OSVGPU_INTERNAL_D3D9_HAL
     const HRESULT status = osvgpu_d3d9_create_device_state(args,
-        osvgpu_d3d9_timestamps(adapter), osvgpu_d3d9_occlusion(adapter));
+        osvgpu_d3d9_timestamps(adapter), osvgpu_d3d9_occlusion(adapter),
+        osvgpu_d3d9_level_views(adapter));
 #else
-    const HRESULT status = osvgpu_d3d9_create_device_state(args, FALSE, FALSE);
+    const HRESULT status = osvgpu_d3d9_create_device_state(args, FALSE, FALSE, FALSE);
 #endif
     OSVGPU_D3D9_TRACE("D3D9CreateDevice interface version flags status",
         interface_version, version, flags, (UINT)status);

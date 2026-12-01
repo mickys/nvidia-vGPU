@@ -125,6 +125,7 @@ typedef struct osvgpu_d3d9_device {
     osvgpu_d3d9_query *queries;
     BOOL timestamps; /* The miniport writes GPU times. */
     BOOL occlusion; /* The miniport takes counted draws. */
+    BOOL level_views; /* A draw may name a smaller level of a chain. */
 #endif
     PFND3DDDI_LOCKCB lock_allocation;
     PFND3DDDI_UNLOCKCB unlock_allocation;
@@ -2426,7 +2427,7 @@ static HRESULT APIENTRY present1(HANDLE device, D3DDDIARG_PRESENT1 *args)
 #endif
 
 HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL timestamps,
-                                        BOOL occlusion)
+                                        BOOL occlusion, BOOL level_views)
 {
     static const D3DDDI_DEVICEFUNCS funcs = {
         .pfnDestroyDevice = destroy_device,
@@ -2483,6 +2484,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
         return E_OUTOFMEMORY;
 
     (void)timestamps;
+    (void)level_views;
     (void)occlusion;
     device->runtime_device = args->hDevice;
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -2541,6 +2543,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
     device->signal = args->pCallbacks->pfnSignalSynchronizationObject2Cb;
     device->timestamps = OSVGPU_D3D9_RESIDENCY && timestamps;
     device->occlusion = OSVGPU_D3D9_RESIDENCY && occlusion;
+    device->level_views = level_views;
 #endif
     device->lock_allocation = args->pCallbacks->pfnLockCb;
     device->unlock_allocation = args->pCallbacks->pfnUnlockCb;

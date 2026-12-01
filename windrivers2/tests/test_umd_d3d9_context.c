@@ -260,6 +260,9 @@ static BOOL backing_committed(void)
  * 32x4 with rows of 256 bytes. */
 static BOOL half_target;
 
+/* The last description a texture was allocated with. */
+static osvgpu_umd_resource_desc texture_allocation;
+
 static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
 {
     ++allocations;
@@ -282,6 +285,9 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
         return S_OK;
     }
     if (args->hResource == &runtime_texture && info) {
+        if (info->pPrivateDriverData &&
+            info->PrivateDriverDataSize == sizeof(texture_allocation))
+            memcpy(&texture_allocation, info->pPrivateDriverData, sizeof(texture_allocation));
         info->hAllocation = 4;
         return S_OK;
     }
@@ -3053,15 +3059,19 @@ static HRESULT APIENTRY destroy_context(
     return destroy_status;
 }
 
+/* Bits added to the adapter record, for a check that opens its own adapter. */
+static UINT extra_features3;
+
 static HRESULT APIENTRY query_info(HANDLE adapter, const D3DDDICB_QUERYADAPTERINFO *query)
 {
-    const osvgpu_umd_adapter_info info = {
+    osvgpu_umd_adapter_info info = {
         .magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC,
         .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
         .size = sizeof(info), .device_id = 0x26b1,
         .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR,
         .features3 = OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET | OSVGPU_UMD_FEATURE3_COUNTED_DRAW,
     };
+    info.features3 |= extra_features3;
     if (adapter != &runtime_device || query->PrivateDriverDataSize != sizeof(info))
         return E_INVALIDARG;
     memcpy(query->pPrivateDriverData, &info, sizeof(info));
@@ -3986,6 +3996,150 @@ static int check_occlusion(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
 }
 #endif
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+/* Card #246, with a miniport that takes level views: D3DSAMP_MAXMIPLEVEL with
+ * no mip filter draws that level alone. The adapter without the bit is the
+ * texture stage check, where every smaller level of a chain stays refused. */
+static int check_level_views(PFND3DDDI_OPENADAPTER open,
+    const D3DDDIARG_CREATEDEVICE *base, const D3DDDI_DEVICECALLBACKS *base_callbacks,
+    D3DDDI_DEVICEFUNCS *funcs)
+{
+    D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_info};
+    D3DDDI_ADAPTERFUNCS adapter_funcs = {0};
+    D3DDDIARG_OPENADAPTER adapter = {
+        .hAdapter = &runtime_device, .Interface = 9,
+        .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
+    };
+    extra_features3 = OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW;
+    CHECK(open(&adapter) == S_OK);
+    extra_features3 = 0;
+    D3DDDI_DEVICECALLBACKS callbacks = *base_callbacks;
+    callbacks.pfnCreateContextCb = draw_context;
+    callbacks.pfnRenderCb = draw_render;
+    callbacks.pfnAllocateCb = draw_allocate;
+    callbacks.pfnDeallocateCb = draw_deallocate;
+    callbacks.pfnDeallocate2Cb = draw_deallocate2;
+    callbacks.pfnMakeResidentCb = draw_resident;
+    callbacks.pfnLockCb = draw_lock;
+    callbacks.pfnUnlockCb = draw_unlock;
+    callbacks.pfnSignalSynchronizationObject2Cb = draw_signal;
+    D3DDDIARG_CREATEDEVICE args = *base;
+    args.hDevice = &runtime_device;
+    args.pCallbacks = &callbacks;
+    own_count = 0;
+    ring_handle = 0;
+    alpha_mode = FALSE;
+    draw_status = ring_signal_status = allocate_status = deallocate_status = S_OK;
+    omit_allocation = FALSE;
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK);
+    const HANDLE device = args.hDevice;
+
+    const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE target = {
+        .hResource = &runtime_target, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+        .Flags = {.RenderTarget = 1, .NotLockable = 1, .DiscardRenderTarget = 1},
+    };
+    CHECK(create_resource(funcs, device, &target) == S_OK);
+    const D3DDDIARG_VIEWPORTINFO viewport = {.Width = 65, .Height = 9};
+    CHECK(funcs->pfnSetViewport(device, &viewport) == S_OK);
+    const D3DDDIVERTEXELEMENT elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+        {0, 20, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL declaration = {.NumVertexElements = 3};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &declaration, elements) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+    static const BYTE vertices[3 * 28];
+    const D3DDDIARG_SETSTREAMSOURCEUM source = {.Stride = 28};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, vertices) == S_OK);
+    const D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST,
+                                           .PrimitiveCount = 1};
+
+    const D3DDDI_SURFACEINFO chain_surfaces[4] = {
+        {.Width = 65, .Height = 9}, {.Width = 32, .Height = 4},
+        {.Width = 16, .Height = 2}, {.Width = 8, .Height = 1}};
+    D3DDDIARG_CREATERESOURCE chain = {
+        .hResource = &runtime_texture, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = chain_surfaces,
+        .SurfCount = 4, .MipLevels = 4, .Flags = {.Texture = 1, .NotLockable = 1},
+    };
+    memset(&texture_allocation, 0, sizeof(texture_allocation));
+    CHECK(create_resource(funcs, device, &chain) == S_OK);
+    CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
+    CHECK(texture_allocation.width == 65 && texture_allocation.height == 9 &&
+          texture_allocation.pitch == 512 && !texture_allocation.flags);
+    /* The miniport's record of this allocation, at an address of the test's. */
+    const struct osvgpu_draw_allocation record = {
+        0x10000000ull, texture_allocation.allocation_bytes, texture_allocation.flags,
+        texture_allocation.width, texture_allocation.height, texture_allocation.pitch,
+        texture_allocation.format};
+    static const UINT offsets[4] = {0, 4608, 5632, 6144};
+
+    const struct osvgpu_wddm_textured_draw *sent = (const void *)draw_commands;
+    D3DDDIARG_TEXTURESTAGESTATE largest = {0, D3DDDITSS_MAXMIPLEVEL, 0};
+    for (UINT level = 0; level < 4; ++level) {
+        largest.Value = level;
+        CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK);
+        memset(draw_commands, 0, sizeof(struct osvgpu_wddm_textured_draw));
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+        CHECK(sent->draw.operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+              sent->textures.srv_mask[1][0] == 1);
+        const struct osvgpu_buffer_view *view = &sent->textures.views[1][0];
+        if (!level) {
+            CHECK(!view->format && !view->first && !view->count);
+            continue;
+        }
+        CHECK(view->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW && view->first == level &&
+              view->count == 1);
+        /* What the miniport makes of it, with this allocation. */
+        uint32_t header[8];
+        CHECK(!osvgpu_resource_view_header(&record, view, header) &&
+              header[1] == (UINT)(record.gpu_va + offsets[level]) &&
+              (header[4] & 0xffffu) == (65u >> level) - 1u);
+    }
+    /* Levels the chain was not made with, and any mip filter, stay refused. */
+    static const UINT beyond[] = {4, 6, 13, 0xffffffffu};
+    for (UINT i = 0; i < sizeof(beyond) / sizeof(beyond[0]); ++i) {
+        largest.Value = beyond[i];
+        CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    }
+    D3DDDIARG_TEXTURESTAGESTATE between = {0, D3DDDITSS_MIPFILTER, D3DTEXF_POINT};
+    CHECK(funcs->pfnSetTextureStageState(device, &between) == S_OK);
+    for (UINT level = 0; level < 2; ++level) {
+        largest.Value = level;
+        CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    }
+    between.Value = D3DTEXF_NONE;
+    CHECK(funcs->pfnSetTextureStageState(device, &between) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
+
+    /* A texture of one level has no smaller one: its draw is the plain view. */
+    D3DDDIARG_CREATERESOURCE single = chain;
+    single.hResource = &runtime_texture;
+    single.pSurfList = &surface;
+    single.SurfCount = single.MipLevels = 1;
+    CHECK(create_resource(funcs, device, &single) == S_OK);
+    CHECK(funcs->pfnSetTexture(device, 0, single.hResource) == S_OK);
+    largest.Value = 3;
+    CHECK(funcs->pfnSetTextureStageState(device, &largest) == S_OK);
+    memset(draw_commands, 0, sizeof(struct osvgpu_wddm_textured_draw));
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
+    CHECK(sent->draw.operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+          !sent->textures.views[1][0].format);
+    CHECK(funcs->pfnDestroyResource(device, single.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyDevice(device) == S_OK);
+    CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
+    CHECK(!unexpected_callback);
+    puts("D3D9 MAXMIPLEVEL level views: levels 1 to 3 of a chain drawn as views, "
+         "others and mip filters refused");
+    return 0;
+}
+#endif
+
 int main(void)
 {
     HMODULE dll = LoadLibraryW(L"osvgpu-wddm-umd.dll");
@@ -4162,6 +4316,7 @@ int main(void)
     CHECK(check_video_surface(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_hal_device(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_occlusion(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
+    CHECK(check_level_views(open, &args, &callbacks, &funcs) == 0);
     CHECK(queue_creates && queue_destroys);
 #endif
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);

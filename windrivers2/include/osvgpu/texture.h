@@ -534,6 +534,11 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
 #define OSVGPU_TEXTURE_ARRAY_VIEW UINT32_C(0x80000000)
 #define OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW UINT32_C(0x80000001)
 #define OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW UINT32_C(0x80000002)
+/* One level of a linear BGRA8 mip chain (OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW):
+ * first is the level, 1 or more, and count is 1. The packet names no address,
+ * offset or size: the level's place follows from the allocation's own width and
+ * height (osvgpu_linear_level_make). Pixel stage only. */
+#define OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW UINT32_C(0x80000003)
 static inline struct osvgpu_buffer_view osvgpu_array_view(
     uint32_t first_layer, uint32_t layers, uint32_t first_mip, uint32_t mips)
 {
@@ -744,10 +749,73 @@ int osvgpu_indexed_draw_validate(const struct osvgpu_wddm_indexed_draw *,
 int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *,
     size_t,const struct osvgpu_draw_allocation *,size_t,uint64_t,
     struct osvgpu_texture_pools *,uint32_t *,size_t,size_t *,uint32_t *);
+/* Where level `level` of a linear BGRA8 mip chain lies, as the D3D9 driver
+ * lays one out: the levels follow each other from the allocation's start, each
+ * half the one before in both directions down to 1, its rows rounded up to
+ * OSVGPU_UMD_ROW_ALIGNMENT bytes. Fails for a level the chain cannot have. */
+static inline int osvgpu_linear_level_make(uint32_t width, uint32_t height,
+    uint32_t level, uint64_t *offset, uint32_t *level_width,
+    uint32_t *level_height, uint32_t *pitch)
+{
+    uint64_t at = 0;
+    if (!width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !offset || !level_width ||
+        !level_height || !pitch)
+        return -1;
+    for (uint32_t i = 0;; ++i) {
+        const uint32_t row = (width * 4u + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
+            ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
+        if (i == level) {
+            *offset = at;
+            *level_width = width;
+            *level_height = height;
+            *pitch = row;
+            return 0;
+        }
+        if (width == 1 && height == 1)
+            return -1;
+        at += (uint64_t)row * height;
+        width = width > 1 ? width >> 1 : 1;
+        height = height > 1 ? height >> 1 : 1;
+    }
+}
+
+/* The header of one smaller level, as a pitch-linear texture of its own. `a` is
+ * the whole chain's allocation. How many levels the chain was made with is not
+ * known here: a level the dimensions allow is admitted when it lies inside the
+ * allocation, which is the caller's own memory either way. */
+static inline int osvgpu_linear_level_texture_header(
+    const struct osvgpu_draw_allocation *a, const struct osvgpu_buffer_view *v,
+    uint32_t output[8])
+{
+    uint64_t offset;
+    uint32_t width, height, pitch;
+    struct osvgpu_draw_allocation level;
+    if (!a || !v || v->format != OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW || !v->first ||
+        v->count != 1 || a->flags || a->format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        /* Level 0 has to be the chain's: rows rounded up the same way. */
+        osvgpu_linear_level_make(a->width, a->height, 0, &offset, &width, &height,
+            &pitch) || a->pitch != pitch ||
+        osvgpu_linear_level_make(a->width, a->height, v->first, &offset, &width,
+            &height, &pitch) ||
+        offset > a->bytes || (uint64_t)pitch * height > a->bytes - offset ||
+        a->gpu_va > UINT64_MAX - offset)
+        return -1;
+    level = *a;
+    level.gpu_va = a->gpu_va + offset;
+    level.width = width;
+    level.height = height;
+    level.pitch = pitch;
+    level.bytes = (uint64_t)pitch * height;
+    return osvgpu_texture_header(&level, output);
+}
+
 static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocation *a,
     const struct osvgpu_buffer_view *v,uint32_t output[8])
 {
     if (!a || !v) return -1;
+    if (v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW)
+        return osvgpu_linear_level_texture_header(a, v, output);
     if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW)
         return osvgpu_array_texture_header(a,v,output);
     if (v->format == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW) {
@@ -844,6 +912,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 if (stage != 1) return -1;
                 array_sample = 1;
             }
+            if (v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW && stage != 1)
+                return -1;
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
                osvgpu_resource_view_header(&allocations[index],v,header))return -1;

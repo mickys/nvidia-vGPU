@@ -1522,8 +1522,118 @@ static void test_logonui_indexed_vertex_layout(void)
     puts("LogonUI indexed layout: R8_UINT and R16_UINT attributes accepted with exact bounds");
 }
 
+/* One smaller level of a linear BGRA8 chain (card #246). The 65x9 chain's
+ * places are written out here by hand: rows of 256-byte multiples, one level
+ * after the other. */
+static void test_linear_level_view(void)
+{
+    static const struct { uint32_t offset, width, height, pitch; } levels[7] = {
+        {0, 65, 9, 512}, {4608, 32, 4, 256}, {5632, 16, 2, 256},
+        {6144, 8, 1, 256}, {6400, 4, 1, 256}, {6656, 2, 1, 256},
+        {6912, 1, 1, 256},
+    };
+    const struct osvgpu_draw_allocation chain = {0x123400000ull, 8192, 0, 65, 9, 512,
+        OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM};
+    struct osvgpu_buffer_view view = {OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, 0, 1};
+    uint32_t out[8], plain[8];
+    uint64_t offset;
+    uint32_t width, height, pitch;
+    for (uint32_t level = 0; level < 7; ++level) {
+        assert(!osvgpu_linear_level_make(65, 9, level, &offset, &width, &height, &pitch));
+        assert(offset == levels[level].offset && width == levels[level].width &&
+               height == levels[level].height && pitch == levels[level].pitch);
+    }
+    assert(osvgpu_linear_level_make(65, 9, 7, &offset, &width, &height, &pitch));
+    assert(osvgpu_linear_level_make(65, 9, UINT32_MAX, &offset, &width, &height, &pitch));
+    assert(osvgpu_linear_level_make(0, 9, 0, &offset, &width, &height, &pitch));
+    assert(osvgpu_linear_level_make(65, 0, 0, &offset, &width, &height, &pitch));
+    assert(osvgpu_linear_level_make(OSVGPU_UMD_MAX_TEXTURE_DIMENSION + 1u, 1, 0, &offset,
+        &width, &height, &pitch));
+    /* A tall chain runs until both sides are 1. */
+    assert(!osvgpu_linear_level_make(1, 8192, 13, &offset, &width, &height, &pitch) &&
+           width == 1 && height == 1 && offset == 256u * 16383u - 256u);
+
+    for (uint32_t level = 1; level < 7; ++level) {
+        view.first = level;
+        assert(!osvgpu_resource_view_header(&chain, &view, out));
+        /* A pitch-linear header of the level alone, at its own address. */
+        assert(out[1] == (uint32_t)(chain.gpu_va + levels[level].offset));
+        assert((out[2] & 0xffffu) == (uint32_t)(chain.gpu_va >> 32));
+        assert((out[3] & 0xffffu) == levels[level].pitch >> 5);
+        assert((out[4] & 0xffffu) == levels[level].width - 1);
+        assert((out[5] & 0xffffu) == levels[level].height - 1);
+        const struct osvgpu_draw_allocation alone = {
+            chain.gpu_va + levels[level].offset,
+            (uint64_t)levels[level].pitch * levels[level].height, 0,
+            levels[level].width, levels[level].height, levels[level].pitch, chain.format};
+        assert(!osvgpu_texture_header(&alone, plain) && !memcmp(out, plain, sizeof(out)));
+    }
+
+    /* Level 0 is the plain view; no other count; no level the sides lack. */
+    const struct osvgpu_buffer_view refused[] = {
+        {OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, 0, 1}, {OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, 7, 1},
+        {OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, UINT32_MAX, 1},
+        {OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, 1, 0}, {OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, 1, 2},
+    };
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i)
+        assert(osvgpu_resource_view_header(&chain, &refused[i], out));
+    view.first = 6;
+    struct osvgpu_draw_allocation other = chain;
+    other.bytes = 6912 + 256; /* the last level ends here */
+    assert(!osvgpu_resource_view_header(&other, &view, out));
+    --other.bytes;
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    other.bytes = 100; /* the level starts past the end */
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    view.first = 1;
+    other = chain;
+    other.pitch = 768; /* not the chain's rows */
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    other = chain;
+    other.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    other = chain;
+    other.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    other.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    /* Level 1 of a 128x16 chain, 64x8, would pass as a one-level tiled surface
+     * of its own: only the flags check keeps a tiled allocation out. */
+    other = (struct osvgpu_draw_allocation){chain.gpu_va, 12288, 0, 128, 16, 512,
+        chain.format};
+    view.first = 1;
+    assert(!osvgpu_resource_view_header(&other, &view, out));
+    other.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    other = chain;
+    other.gpu_va += 16; /* a level's address would not be 32-byte aligned */
+    assert(osvgpu_resource_view_header(&other, &view, out));
+    other = chain;
+    other.gpu_va = UINT64_MAX - 31; /* the level's address would wrap */
+    assert(osvgpu_resource_view_header(&other, &view, out));
+
+    /* In a packet: the pixel stage only, and never the draw's target. */
+    struct osvgpu_draw_allocation list[2] = {
+        {0x100000, 4096, 0, 32, 16, 128, 28}, chain};
+    static struct osvgpu_draw_textures textures;
+    static struct osvgpu_texture_pools pools;
+    memset(&textures, 0, sizeof(textures));
+    textures.srv_mask[1][0] = 1;
+    textures.allocations[1][0] = 1;
+    textures.views[1][0] = (struct osvgpu_buffer_view){OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, 2, 1};
+    assert(!osvgpu_texture_pools_build(&textures, list, 2, 0, &pools));
+    assert(pools.textures[128][1] == (uint32_t)(chain.gpu_va + 5632));
+    assert(osvgpu_textures_validate(&textures, list, 2, 1));
+    textures.srv_mask[0][0] = 1;
+    textures.allocations[0][0] = 1;
+    textures.views[0][0] = textures.views[1][0];
+    assert(osvgpu_textures_validate(&textures, list, 2, 0));
+    puts("linear level view: hand-computed places, headers and refusals PASS");
+}
+
 int main(void)
 {
+    test_linear_level_view();
     test_vertex_formats();
     test_logonui_indexed_vertex_layout();
     test_c997_timestamp();

@@ -4,9 +4,10 @@
 #include <d3dumddi.h>
 
 /* timestamps: the miniport takes OSVGPU_WDDM_COMMAND_TIMESTAMP. occlusion: it
- * takes OSVGPU_WDDM_COMMAND_COUNTED_DRAW. */
+ * takes OSVGPU_WDDM_COMMAND_COUNTED_DRAW. level_views: a textured draw may name
+ * a smaller level of a linear chain (OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW). */
 HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL timestamps,
-                                        BOOL occlusion);
+                                        BOOL occlusion, BOOL level_views);
 
 #if OSVGPU_DDI_TRACE
 /* One line in the process's trace log (osvgpu_umd_stub.c). */

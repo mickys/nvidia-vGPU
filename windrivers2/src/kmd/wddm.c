@@ -5517,7 +5517,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
 #if OSVGPU_INTERNAL_D3D9_HAL
-        info->features3 |= OSVGPU_UMD_FEATURE3_COUNTED_DRAW;
+        info->features3 |= OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
+                           OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW;
 #endif
 #if OSVGPU_TIMESTAMP_PACKET_ENABLED
         info->features3 |= OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
@@ -10909,6 +10910,15 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     }
     const BOOLEAN batched = (draw->flags & OSVGPU_DRAW_BATCHED_BACKING) != 0;
     if (draw->operation != operation || (mrt && batched)) return STATUS_INVALID_PARAMETER;
+#if !OSVGPU_INTERNAL_D3D9_HAL
+    /* Views of one level of a linear chain belong to the D3D9 trial (card
+     * #246): without its switch the miniport neither offers nor takes one. */
+    for (UINT stage = 0; stage < 2; ++stage)
+        for (UINT slot = 0; slot < 128; ++slot)
+            if ((textures->srv_mask[stage][slot / 32] & (1u << (slot % 32))) &&
+                textures->views[stage][slot].format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW)
+                return STATUS_NOT_SUPPORTED;
+#endif
     const UINT draw_allocations = args->AllocationListSize - (batched ? 1u : 0u);
     const ULONG slice = (draw->flags & OSVGPU_DRAW_RT_LAYER_MASK) >> OSVGPU_DRAW_RT_LAYER_SHIFT;
     const UINT blur_slot = OSVGPU_RG32_HORIZONTAL_BLUR_SLOT;

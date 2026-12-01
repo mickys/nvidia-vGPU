@@ -1409,6 +1409,97 @@ static void bc_draws(void)
         "sampler, accepted; unchecked slot-0 indices never read; refusals kept\n");
 }
 
+/* Card #246: a smaller level of a linear BGRA8 chain through the miniport's
+ * whole textured Render. The level is the packet's only word; the address in
+ * the pool comes from the miniport's own record of the allocation. */
+static NTSTATUS level_render(DXGKARG_RENDER *args, UINT stage, ULONG index, ULONG level,
+    ULONG count)
+{
+    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+    bc_packet.textures.srv_mask[stage][0] = 1;
+    bc_packet.textures.allocations[stage][0] = index;
+    bc_packet.textures.views[stage][0] = (struct osvgpu_buffer_view){
+        OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, level, count};
+    bc_packet.textures.sampler_mask[stage] = 1;
+    bc_packet.textures.samplers[stage][0] =
+        (struct osvgpu_texture_sampler){0, 0, 3, 3, 3, 0, 0, 0, 0};
+    struct test_submission *p = &packets[1];
+    memset(&p->private, 0, sizeof(p->private));
+    args->pDmaBuffer = p->dma;
+    return osvgpu_wddm_render_clear(&context, args);
+}
+
+static void level_view_draws(void)
+{
+    /* bc_draws has left bc_packet's draw and allocations 0 to 3 set up. */
+    DXGKARG_RENDER args = {
+        .pCommand = &bc_packet, .CommandLength = sizeof(bc_packet),
+        .DmaSize = sizeof(packets[1].dma),
+        .pDmaBufferPrivateData = &packets[1].private,
+        .DmaBufferPrivateDataSize = sizeof(packets[1].private),
+        .pAllocationList = refs, .AllocationListSize = 5,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    /* The pool never hands a slot out twice: give these draws' slots back at
+     * the end, once all of them have been freed. */
+    const UINT allocated_before = allocations, freed_before = frees;
+    /* 65x9: levels at 4608 (32x4), 5632 (16x2), ... 6912 (1x1). */
+    counted_setup(4, 0x130040000ULL, 8192, 0, 65, 9, 512,
+        OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+#if !OSVGPU_INTERNAL_D3D9_HAL
+    /* The default miniport takes no level view, on any stage; the same draw
+     * with the plain view of level 0 is what shows the rest of it is good. */
+    for (ULONG level = 1; level < 7; ++level)
+        CHECK(level_render(&args, 1, 4, level, 1) == STATUS_NOT_SUPPORTED);
+    CHECK(level_render(&args, 0, 4, 1, 1) == STATUS_NOT_SUPPORTED);
+    memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+    bc_packet.textures.srv_mask[1][0] = 1;
+    bc_packet.textures.allocations[1][0] = 4;
+    bc_packet.textures.sampler_mask[1] = 1;
+    bc_packet.textures.samplers[1][0] =
+        (struct osvgpu_texture_sampler){0, 0, 3, 3, 3, 0, 0, 0, 0};
+    memset(&packets[1].private, 0, sizeof(packets[1].private));
+    args.pDmaBuffer = packets[1].dma;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    puts("linear level view miniport draws: refused without the D3D9 switch; "
+         "the plain view of the same chain draws");
+#else
+    static const ULONG offsets[7] = {0, 4608, 5632, 6144, 6400, 6656, 6912};
+    for (ULONG level = 1; level < 7; ++level) {
+        CHECK(level_render(&args, 1, 4, level, 1) == STATUS_SUCCESS);
+        CHECK(packets[1].private.has_textures == 1);
+        CHECK(packets[1].private.textures.textures[128][1] ==
+              (ULONG)(backing[4].gpu_virtual_address + offsets[level]));
+        CHECK((packets[1].private.textures.textures[128][4] & 0xffffu) ==
+              (65u >> level) - 1u);
+    }
+    /* What the packet may not do. */
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 4, 0, 1)));
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 4, 7, 1)));
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 4, 0xffffffffu, 1)));
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 4, 1, 2)));
+    CHECK(!NT_SUCCESS(level_render(&args, 0, 4, 1, 1)));
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 0, 1, 1)));  /* the target */
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 5, 1, 1)));  /* past the list */
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 0x40000000u, 1, 1)));
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 3, 1, 1)));  /* a buffer */
+    /* An allocation that ends inside the level, and one that is not BGRA8. */
+    counted_setup(4, 0x130040000ULL, 4608, 0, 65, 9, 512,
+        OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 4, 1, 1)));
+    counted_setup(4, 0x130040000ULL, 8192, 0, 65, 9, 512, 28, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    CHECK(!NT_SUCCESS(level_render(&args, 1, 4, 1, 1)));
+    printf("linear level view miniport draws: levels 1 to 6 at the miniport's own offsets; "
+        "other levels, counts, stages, targets and allocations refused\n");
+#endif
+    CHECK(allocations - allocated_before == frees - freed_before);
+    allocations = allocated_before;
+    frees = freed_before;
+}
+
 /* OSVGPU_WDDM_COMMAND_COUNTED_DRAW: an occlusion query's draw. The miniport
  * must send the draw's own methods unchanged, with the counter's around them. */
 static void counted_setup(UINT i, ULONGLONG va, ULONG bytes, ULONG flags, ULONG width,
@@ -3790,6 +3881,7 @@ void mainCRTStartup(void)
     ordinary();
     geometry_draw();
     bc_draws();
+    level_view_draws();
     spirv_draw();
     timestamp_packet();
     counted_draw();
@@ -3841,7 +3933,8 @@ void mainCRTStartup(void)
     CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large |
                              OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
                              (OSVGPU_INTERNAL_D3D9_HAL ?
-                              OSVGPU_UMD_FEATURE3_COUNTED_DRAW : 0u) |
+                              OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
+                              OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW : 0u) |
                              OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
                              OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY |
                              (OSVGPU_TIMESTAMP_PACKET_ENABLED ?
