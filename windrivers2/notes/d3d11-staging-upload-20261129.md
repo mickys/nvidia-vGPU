@@ -746,3 +746,33 @@ passes the earlier `test_umd_draw` and fails the new one; with all six broken at
 `make test` also pass (shown for that combined run only, not for each break alone). **The other two, the SPIR-V
 draw's target and vertices, are not pinned:** they exist only with `OSVGPU_INTERNAL_SPIRV_SUBMIT` (off by default),
 and this test's build does not have it. The driver is unchanged, no guest ran, and the rest of card #317 is card #334.
+
+## CPU copies from and into an updated texture, pinned (card #334, one case, 2026-12-01)
+
+**Test only; the driver is unchanged.** Offline: no GPU, guest or Windows runtime. The #300 review left one use of
+the cleared flag untested: a CPU copy asks `osvgpu_cpu_owned` too, so after an update's lock it reads or writes through
+the driver's pointer without a lock of its own.
+
+`test_umd_upload_ring` now copies a whole 640x320 pitch-linear R8 texture to and from an R8 staging texture that the
+GPU never had, through `ResourceCopyRegion` (R8 takes the CPU path). The mock GPU writes one byte of the texture only
+once it has been waited for, which the mock `LockCb` does:
+
+- With the texture given to the GPU, a copy out locks it, gets the GPU's byte, and leaves the flag set, so the next
+  copy locks again.
+- After the GPU writes it and then an update locks, a copy out takes no lock and has both the GPU's byte and the
+  update's; a copy into it takes no lock and lands in the driver's pages.
+- Given to the GPU again, a copy out and a copy into it each lock; the copy into it comes after the GPU's write, which a
+  later wait does not bring back over it.
+- A shared texture locks both ways with nothing given to the GPU.
+
+Five changed copies of the copy path each pass the earlier test files and fail the new ones, each on a count of locks:
+the source always locked, never locked; the destination always locked, never locked; and a default-usage destination
+alone always locked (this one fails at the copy into the updated texture).
+
+**By reading, not by this test:** the copy skips its lock only while `gpu_referenced` is clear, and every D3D10/11
+path that gives the GPU a resource sets it again (above; six of those paths are pinned since #317, the draw and
+compute-storage paths before it; the SPIR-V draw's two are not).
+
+**Still (card #352):** what the card lists beside this case, and on a guest, whether the driver's pointer shows what
+the GPU wrote once the lock has waited. The upload-ring route a 4-byte copy can take has its own ownership check, which
+no test pins.

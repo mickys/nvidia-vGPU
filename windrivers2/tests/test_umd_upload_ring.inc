@@ -591,6 +591,87 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     device->direct_upload = TRUE;
 #undef NARROW_UPDATE
 
+    /* CPU copies from and into the texture ask the same question as an update
+     * (card #334), here with a staging texture on the other side, which the GPU
+     * never had. Where the GPU has been given the texture, one of its texels is
+     * written by the stand-in GPU, and only once it is waited for: a copy that
+     * took no lock would read the old byte, or lose its own to the GPU's. */
+    static BYTE cpu_texels[640 * 320];
+    /* It has the mock's last slot, so a copy that locked it would be counted. */
+    const D3DKMT_HANDLE cpu_allocation = 699 + DISCARD_BACKINGS - 1;
+    assert(!discard_slot(cpu_allocation)->live);
+    *discard_slot(cpu_allocation) = (struct discard_backing){
+        .memory = cpu_texels, .live = TRUE};
+    osvgpu_umd_resource cpu_texture = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
+        .allocation = cpu_allocation, .usage = D3D10_DDI_USAGE_STAGING,
+        .format = DXGI_FORMAT_R8_UNORM, .pixels = cpu_texels, .desc = texture.desc,
+    };
+    const D3D10DDI_HRESOURCE cpu_side = {&cpu_texture};
+    discard_copy_locks = TRUE;
+    const UINT copies_before = upload_copy_count;
+#define AT(n) ((n) * 640u + (n))
+#define GPU_WRITES(n, byte)                                                          \
+    do {                                                                             \
+        /* As a draw or a clear does before the GPU may write it. */                 \
+        assert(osvgpu_make_resource_resident(&texture) == S_OK);                     \
+        discard_gpu_write.at = texture_pages + AT(n);                                \
+        discard_gpu_write.value = (byte);                                            \
+        discard_gpu_write.sequence = ++discard_submitted;                            \
+    } while (0)
+#define CPU_COPY(to, from, locked)                                                   \
+    do {                                                                             \
+        const UINT locks = discard_locks;                                            \
+        copy_region(handle, (to), 0, 0, 0, 0, (from), 0, NULL);                      \
+        assert(device->last_error == S_OK && !resource11_errors &&                   \
+            upload_copy_count == copies_before && discard_locks == locks + (locked)); \
+    } while (0)
+    /* Out of a texture the GPU has: a lock, every time, as the copy's own lock
+     * leaves the texture marked. */
+    GPU_WRITES(100, 0x77);
+    memset(cpu_texels, 0, sizeof(cpu_texels));
+    CPU_COPY(cpu_side, target, 1);
+    assert(cpu_texels[AT(100)] == 0x77 && texture.gpu_referenced);
+    CPU_COPY(cpu_side, target, 1);
+    /* The GPU writes it, an update locks (and so waits), and the copy out then
+     * takes no lock: it has the GPU's byte and the update's. */
+    GPU_WRITES(101, 0x78);
+    memset(narrow, 0x11, sizeof(narrow));
+    const UINT locks_before_update = discard_locks;
+    update(handle, target, 0, &small, narrow, 8, 0);
+    assert(device->last_error == S_OK && discard_locks == locks_before_update + 1 &&
+        !texture.gpu_referenced);
+    memset(cpu_texels, 0, sizeof(cpu_texels));
+    CPU_COPY(cpu_side, target, 0);
+    assert(cpu_texels[AT(101)] == 0x78 && cpu_texels[AT(100)] == 0x77 &&
+        cpu_texels[AT(1)] == 0x11);
+    /* Into it, still the CPU's: no lock, through the driver's pointer. */
+    memset(cpu_texels, 0x3c, sizeof(cpu_texels));
+    CPU_COPY(target, cpu_side, 0);
+    assert(texture_pages[0] == 0x3c && texture_pages[AT(101)] == 0x3c &&
+        texture_pages[640 * 320 - 1] == 0x3c && !texture.gpu_referenced);
+    /* Given to the GPU again, both ways lock. The copy in comes after the GPU's
+     * write, which a later wait must not bring back over it. */
+    GPU_WRITES(102, 0x79);
+    CPU_COPY(cpu_side, target, 1);
+    assert(cpu_texels[AT(102)] == 0x79);
+    GPU_WRITES(103, 0x7a);
+    memset(cpu_texels, 0x4d, sizeof(cpu_texels));
+    CPU_COPY(target, cpu_side, 1);
+    discard_gpu_run(discard_submitted);
+    assert(texture_pages[AT(103)] == 0x4d);
+    /* A shared texture keeps the lock even with nothing given to the GPU. */
+    texture.gpu_referenced = FALSE;
+    texture.misc_flags = D3D10_DDI_RESOURCE_MISC_SHARED;
+    CPU_COPY(cpu_side, target, 1);
+    CPU_COPY(target, cpu_side, 1);
+    texture.misc_flags = 0;
+#undef CPU_COPY
+#undef GPU_WRITES
+#undef AT
+    discard_copy_locks = FALSE;
+    discard_slot(cpu_allocation)->live = FALSE;
+
     /* Teardown frees every surface. */
     discard_gpu_run(discard_submitted);
     (use_10_1 ? create.p10_1DeviceFuncs->pfnDestroyDevice :

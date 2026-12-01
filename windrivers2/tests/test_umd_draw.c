@@ -4076,6 +4076,11 @@ static osvgpu_umd_resource *discard_buffer;
 static BOOL discard_null_data;
 static HRESULT discard_render_result, discard_lock_result, discard_unlock_result;
 static HRESULT discard_internal_result, discard_signal_result;
+/* One byte the stand-in GPU writes once it has completed `sequence`
+ * submissions, so only after a wait for them; and whether a lock may be a CPU
+ * copy's, which reads or writes (test_umd_upload_ring.inc, card #334). */
+static struct { BYTE *at; BYTE value; UINT sequence; } discard_gpu_write;
+static BOOL discard_copy_locks;
 static UINT discard_renders, discard_locks, discard_unlocks, discard_signals;
 static UINT discard_internal_allocs, discard_internal_frees;
 
@@ -4089,6 +4094,10 @@ static struct discard_backing *discard_slot(D3DKMT_HANDLE handle)
 static void discard_gpu_run(UINT sequence)
 {
     if (sequence > discard_completed) discard_completed = sequence;
+    if (discard_gpu_write.at && discard_gpu_write.sequence <= discard_completed) {
+        *discard_gpu_write.at = discard_gpu_write.value;
+        discard_gpu_write.at = NULL;
+    }
     UINT kept = 0;
     for (UINT i = 0; i < discard_pending_signals; ++i) {
         if (discard_signals_pending[i].sequence <= discard_completed)
@@ -4204,7 +4213,9 @@ static HRESULT APIENTRY lock_discard(HANDLE device, D3DDDICB_LOCK *lock)
     assert(device == (HANDLE)2);
     struct discard_backing *backing = discard_slot(lock->hAllocation);
     assert(backing->live);
-    assert(lock->Flags.LockEntire && lock->Flags.WriteOnly && !lock->Flags.ReadOnly);
+    assert(lock->Flags.LockEntire);
+    assert(discard_copy_locks ? !!lock->Flags.WriteOnly != !!lock->Flags.ReadOnly :
+        lock->Flags.WriteOnly && !lock->Flags.ReadOnly);
     assert(!lock->Flags.Discard && !lock->Flags.IgnoreSync && !lock->Flags.IgnoreReadSync);
     assert(!lock->Flags.NoExistingReference && !lock->Flags.DonotWait);
     ++discard_locks;
@@ -4218,8 +4229,11 @@ static HRESULT APIENTRY lock_discard(HANDLE device, D3DDDICB_LOCK *lock)
 
 static HRESULT APIENTRY unlock_discard(HANDLE device, const D3DDDICB_UNLOCK *unlock)
 {
-    assert(device == (HANDLE)2 && unlock->NumAllocations == 1);
-    assert(discard_slot(*unlock->phAllocations)->live);
+    /* A CPU copy releases what it locked in one call, up to both sides. */
+    assert(device == (HANDLE)2 && (unlock->NumAllocations == 1 ||
+        (discard_copy_locks && unlock->NumAllocations == 2)));
+    for (UINT i = 0; i < unlock->NumAllocations; ++i)
+        assert(discard_slot(unlock->phAllocations[i])->live);
     assert(resource11_frees == 0);
     ++discard_unlocks;
     return discard_unlock_result;
@@ -4240,6 +4254,8 @@ static void discard_reset(void)
     discard_pending_signals = discard_submitted = discard_completed = 0;
     discard_null_data = FALSE;
     discard_lock_result = discard_unlock_result = discard_render_result = S_OK;
+    discard_gpu_write.at = NULL;
+    discard_copy_locks = FALSE;
     discard_internal_result = discard_signal_result = S_OK;
     resource11_allocs = resource11_frees = 0;
 }
