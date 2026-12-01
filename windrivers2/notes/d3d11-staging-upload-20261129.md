@@ -736,3 +736,13 @@ taken by `Map`, copies and `GenerateMips` still leave the flag set.
 
 **Still, the rest of #300 (card #317):** array textures, one-byte, block-compressed and other formats through the ring, and
 `GenerateMips`. `ResourceIsStagingBusy` already asks with `DonotWait` and never waits; nothing was changed there.
+
+**Re-marking pinned on six more paths (card #317; test only).** An update lock now clears `gpu_referenced`, so every
+path that gives the GPU a resource has to mark it again, also when it is resident already. The #300 review found the
+draw and compute-storage paths pinned and eight others not. `tests/test_umd_draw.c` now pins six of them: copy-packet
+source and destination (the packet function called directly), clear render target view, clear depth view, and Present
+source and destination. For each, a changed copy of the driver that skips the mark for an already resident resource
+passes the earlier `test_umd_draw` and fails the new one; with all six broken at once, the earlier HAL=0 sweep and
+`make test` also pass (shown for that combined run only, not for each break alone). **The other two, the SPIR-V
+draw's target and vertices, are not pinned:** they exist only with `OSVGPU_INTERNAL_SPIRV_SUBMIT` (off by default),
+and this test's build does not have it. The driver is unchanged, no guest ran, and the rest of card #317 is card #334.

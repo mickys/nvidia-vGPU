@@ -626,6 +626,7 @@ static void test_rotate_bound_rtv(DXGI_FORMAT format)
         assert(resources[i].allocation == 100 + i && resources[i].pixels == pixels[i]);
 
     fixture.submit_result = S_OK;
+    UINT resident_clears = 0;
     for (UINT step = 1; step <= ARRAYSIZE(resources); ++step) {
         assert(osvgpu_dxgi_rotate(&rotate) == S_OK && !device.render_pending);
         for (UINT i = 0; i < ARRAYSIZE(resources); ++i) {
@@ -638,12 +639,34 @@ static void test_rotate_bound_rtv(DXGI_FORMAT format)
         }
         assert(fixture.submits == 2 + step);
         fixture.expected_allocation = resources[0].allocation;
+        /* A clear gives the GPU an already resident target again (card #317). */
+        const BOOL was_resident = resources[0].resident;
+        resources[0].gpu_referenced = FALSE;
         osvgpu_clear_rtv(dh, vh, color);
         assert(device.last_error == S_OK && fixture.submits == 3 + step);
+        assert(resources[0].gpu_referenced);
+        resident_clears += was_resident;
     }
+    /* At least one of those clears was of a target that was resident already. */
+    assert(resident_clears);
     osvgpu_destroy_rtv(dh, vh);
     for (UINT i = 0; i < ARRAYSIZE(resources); ++i)
         assert(VirtualFree(pixels[i], 0, MEM_RELEASE));
+}
+
+/* A copy packet gives the GPU both of its resources, resident already or not
+ * (card #317). The device has no command buffer, so the call stops after that,
+ * before it writes a packet. */
+static void test_copy_packet_marks_both(void)
+{
+    osvgpu_umd_device device = {0};
+    osvgpu_umd_resource source = {.device = &device, .resident = TRUE};
+    osvgpu_umd_resource destination = {.device = &device, .resident = TRUE};
+    const osvgpu_wddm_color_copy copy = {0};
+    assert(osvgpu_submit_copy_packet(&device, &source, &destination, &copy,
+        sizeof(copy)) == DXGI_ERROR_UNSUPPORTED);
+    assert(source.gpu_referenced && destination.gpu_referenced);
+    puts("Copy packet: an already resident source and destination are marked as the GPU's");
 }
 
 struct residency_fixture {
@@ -1952,8 +1975,11 @@ static void test_depth_resource_admission(void)
     resource.resident=TRUE;resource.allocation=401;
     resource.desc.width=17;resource.desc.height=9;resource.desc.pitch=128;
     device.last_error=S_OK;
+    resource.gpu_referenced=FALSE;
     osvgpu_clear_dsv(handle,dsv,D3D10_DDI_CLEAR_DEPTH,0.5f,0);
     assert(command.operation==OSVGPU_WDDM_COMMAND_CLEAR_DEPTH && !device.render_pending);
+    /* A clear gives the GPU an already resident buffer again (card #317). */
+    assert(resource.resident && resource.gpu_referenced);
     assert(command.format==OSVGPU_DXGI_FORMAT_D32_FLOAT);
     assert(command.rgba[0]==0x3f000000 && !command.rgba[1] && !command.rgba[2]);
     assert(device.last_error==S_OK);
@@ -3171,7 +3197,12 @@ static void test_present_correlation(void)
         fixture.locks = fixture.unlocks = 0;
         present_provider_enabled = TRUE;
         device.trace_present = FALSE;
+        /* A Present gives the GPU both of its already resident surfaces again
+         * (card #317). */
+        source.gpu_referenced = destination.gpu_referenced = FALSE;
         assert(osvgpu_dxgi_present(&present) == S_OK);
+        assert(source.resident && destination.resident &&
+            source.gpu_referenced && destination.gpu_referenced);
         device.trace_present = TRUE;
         present_provider_enabled = FALSE;
         assert(osvgpu_dxgi_present(&present) == S_OK);
@@ -5694,6 +5725,7 @@ int main(int argc, char **argv)
     test_staging_1d_writes();
     test_staging_rgba32f_2d();
     test_one_row_bc_mip_updates();
+    test_copy_packet_marks_both();
     test_rotate_present_resources();
     test_rotate_bound_rtv(DXGI_FORMAT_B8G8R8A8_UNORM);
     test_rotate_bound_rtv(DXGI_FORMAT_R16G16B16A16_FLOAT);
