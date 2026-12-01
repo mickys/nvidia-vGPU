@@ -51,7 +51,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	  -fno-sanitize-recover=undefined tests/test_wddm_stretch.c -o $(BUILD)/test_wddm_stretch
 	$(BUILD)/test_wddm_stretch
 	python3 tests/test_va_history.py
-	CC="$(CC)" python3 tests/test_sampler_lod.py
+	CC="$(CC) $(HOST_TEST_SWITCH)" python3 tests/test_sampler_lod.py
 	python3 tests/test_firefox_gpu_activity.py
 	python3 tests/test_wddm_release.py
 	python3 tests/test_vgpu_rounds.py
@@ -117,23 +117,23 @@ $(BUILD)/test_twod_bytes: src/wire.c tests/test_twod_bytes.c include/osvgpu/wire
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_twod_bytes.c
 
-$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS) $(BUILD)/host-test-switch.config
 	mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
+	$(CC) $(CFLAGS) $(HOST_TEST_SWITCH) -o $@ src/draw.c src/wire.c tests/test_draw.c
 
 # The batch validator is compiled in for its test whatever the switch says.
 $(BUILD)/test_d3d9_combiner: tests/test_d3d9_combiner.c src/um/osvgpu_d3d9_combiner.h
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $< -lm
 
-$(BUILD)/test_draw_batch: src/draw.c src/wire.c tests/test_draw_batch.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_draw_batch: src/draw.c src/wire.c tests/test_draw_batch.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) $(BUILD)/host-test-switch.config
 	mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DOSVGPU_INTERNAL_DRAW_BATCH=1 -o $@ src/draw.c src/wire.c tests/test_draw_batch.c
+	$(CC) $(CFLAGS) $(HOST_TEST_SWITCH) -DOSVGPU_INTERNAL_DRAW_BATCH=1 -o $@ src/draw.c src/wire.c tests/test_draw_batch.c
 
 # BGRA8 4x colour targets exist only with the 4x qualification switch.
-$(BUILD)/test_draw_bgra8_4x: src/draw.c src/wire.c tests/test_draw_bgra8_4x.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_draw_bgra8_4x: src/draw.c src/wire.c tests/test_draw_bgra8_4x.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) $(BUILD)/host-test-switch.config
 	mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -DOSVGPU_INTERNAL_RGBA8_4X=1 -o $@ src/draw.c src/wire.c tests/test_draw_bgra8_4x.c
+	$(CC) $(CFLAGS) $(HOST_TEST_SWITCH) -DOSVGPU_INTERNAL_RGBA8_4X=1 -o $@ src/draw.c src/wire.c tests/test_draw_bgra8_4x.c
 
 $(BUILD)/test_shader: src/shader.c tests/test_shader.c include/osvgpu/shader.h
 	mkdir -p $(BUILD)
@@ -178,6 +178,13 @@ OSVGPU_ENABLE_D3D10_CLEAR ?= 1
 OSVGPU_INTERNAL_RGBA8_4X ?= 0
 # D3D9 HAL (card #18): off, the D3D9 adapter reports no HAL, as release 357 does.
 OSVGPU_INTERNAL_D3D9_HAL ?= 0
+# make test's host programs whose source this switch changes take the value make
+# was run with: test_texture, test_draw, test_draw_batch, test_draw_bgra8_4x and
+# the program tests/test_sampler_lod.py builds (card #341 compared the
+# preprocessed source of every compile; test_d3d9_opaque_view sets the switch in
+# its source, and the other compiles came out the same). The config file
+# rebuilds the four make programs when the value changes.
+HOST_TEST_SWITCH = -DOSVGPU_INTERNAL_D3D9_HAL=$(strip $(OSVGPU_INTERNAL_D3D9_HAL))
 # D3D12 user-mode device (card #27): off, the D3D12 adapter offers no DDI version.
 OSVGPU_INTERNAL_D3D12 ?= 0
 # D3D11 device table (card #284): off, CreateDevice refuses an 11.0 interface. On, it builds the
@@ -537,6 +544,12 @@ $(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.o
 	  $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/stretch-wddm.obj $(BUILD)/kmd-version.obj \
 	  "$(WDK_KM_LIB)/displib.lib" "$(WDK_KM_LIB)/ntoskrnl.lib" \
 	  "$(WDK_KM_LIB)/hal.lib" "$(WDK_KM_LIB)/BufferOverflowK.lib"
+
+$(BUILD)/host-test-switch.config: FORCE
+	mkdir -p $(BUILD)
+	@set -e; tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' 0; \
+	  printf '%s\n' '$(HOST_TEST_SWITCH)' > "$$tmp"; \
+	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
 $(BUILD)/kmd-symbols.config: FORCE
 	mkdir -p $(BUILD)
@@ -1065,9 +1078,9 @@ $(BUILD)/osvgpu-d3d10-cbuf-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -DOSVGPU_CBUF_MATRIX=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/test_texture: tests/test_texture.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/draw.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h
+$(BUILD)/test_texture: tests/test_texture.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/draw.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h $(BUILD)/host-test-switch.config
 	mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/test_texture.c
+	$(CC) $(CFLAGS) $(HOST_TEST_SWITCH) -o $@ tests/test_texture.c
 
 $(BUILD)/osvgpu-d3d10-texture-test.exe: src/um/osvgpu_d3d10_texture_test.cpp src/um/osvgpu_d3d10_mip_probe.inc src/um/osvgpu_d3d10_blend_probe.inc src/um/osvgpu_d3d10_hazard_probe.inc
 	mkdir -p $(BUILD)

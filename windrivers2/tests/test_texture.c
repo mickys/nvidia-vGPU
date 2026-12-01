@@ -644,10 +644,30 @@ static void bc_chain_extents(void)
            (unsigned long long)slack);
 }
 
+/* A B8G8R8X8 view of a linear BGRA8 surface exists only with the D3D9 HAL switch
+ * (card #269; test_d3d9_opaque_view checks its header's words). This is built
+ * with the value make test was run with (card #341). */
+static void bgrx_view_follows_switch(void)
+{
+    const struct osvgpu_draw_allocation bgra = {
+        .gpu_va = 0x200000, .bytes = 1280 * 240, .width = 320, .height = 240, .pitch = 1280,
+        .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM};
+    const struct osvgpu_buffer_view opaque = {OSVGPU_DXGI_FORMAT_BGRX8_UNORM, 0, 0};
+    uint32_t header[8];
+#if OSVGPU_INTERNAL_D3D9_HAL
+    assert(!osvgpu_resource_view_header(&bgra, &opaque, header));
+    puts("B8G8R8X8 view of BGRA8: made (D3D9 HAL switch 1)");
+#else
+    assert(osvgpu_resource_view_header(&bgra, &opaque, header) == -1);
+    puts("B8G8R8X8 view of BGRA8: refused (D3D9 HAL switch 0)");
+#endif
+}
+
 int main(void)
 {
  fp16_cube_view_off();
  bc_chain_extents();
+ bgrx_view_follows_switch();
  rgba8_4x_header();
  bc1_bindings();
  bc3_vertex_bindings();
