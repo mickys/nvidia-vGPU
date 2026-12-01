@@ -636,6 +636,7 @@ adapter record check expects the new bit. Seven changes to the two rules each fa
 **Not shown.** Nothing ran on a GPU: that the 2D engine writes the BGRX8 texture's bytes unchanged from an
 `A8R8G8B8` source into the same layout rests on the copy being between two surfaces of the same engine format, and no
 guest has compared it with the lock path or WARP. How often applications update BGRX8 textures was not measured.
+(Card #275 has since compared it with WARP on a guest, in "BGRX8 uploads on a guest".)
 
 ## A level of a BGRX8 chain takes the ring (card #250, one case, 2026-12-01)
 
@@ -666,4 +667,38 @@ format check (the R8 case); and a miniport that does not report the new bit.
 **Not shown.** Nothing ran on a GPU: that the 2D engine writes a BGRX8 level's bytes unchanged rests on its words being
 those of a BGRA8 level, and no guest has compared a BGRX8 update, single-level or in a chain, with the lock path or
 WARP. How often applications update BGRX8 chains was not measured. Arrays, one-byte and block-compressed formats,
-other formats and `GenerateMips` still lock (card #250's rest).
+other formats and `GenerateMips` still lock (card #250's rest). (Card #275 has since compared what a shader reads
+after such updates with WARP on a guest, below.)
+
+## BGRX8 uploads on a guest (card #275, one case, 2026-12-01)
+
+**What ran.** `test_d3d11_mip_upload --bgrx` (new mode) on `vgpu-round-c04`: trial 2026.11.30.6412, default
+switches, driver source `23880de1`, on the vGPU and on WARP in one process. The driver makes `B8G8R8X8_UNORM` only
+as a sampled default or immutable texture with creation data (read in the creation rules, not tried), so the test
+reads no BGRX8 bytes back: it draws each level into an RGBA8 target and compares that with a CPU model (red, green
+and blue of the uploaded texel, alpha one; the uploaded fourth byte differs from texel to texel) and with WARP.
+
+**Writes.** A 1280x800 chain of 11 levels: each level whole and one 74x36 box of level 1. Single-level textures of
+640x400 and 1280x800: the whole level, drawn, then a 547x291 box, drawn (the box is wider and taller than one
+512x256 ring surface). Each write comes while queued work still samples the texture, with a draw of the first texel
+before and after it.
+
+**Result.** All 15 vGPU draws match the model and WARP: 0 of 3,925,318 texels differ from WARP, and WARP differs
+from the model nowhere. Every draw of the first texel before a write showed the old value and after it the new one.
+For the three box writes this says nothing about order: the boxes start at (3,5), so the first texel does not change,
+and only a later draw of the whole level checks their content.
+
+**Which path.** Judged by time, as for card #187; no trace names the path. The 14 judged writes (chain levels 1 to
+10 and the box, the 640x400 level and its box, the box of the 1280x800 one) did not wait: the calls took 0.08 to
+1.28 ms under queued work that ran 132.8 to 139.0 ms. The control, an update of a shared BGRA8 texture, which keeps
+the lock, took 133.91 ms. The two whole 1280x800 writes, twelve pieces for a ring of eight surfaces, are not
+judged and waited (45.23 ms for the chain's level 0, 134.25 ms for the single level).
+
+**The first session failed on the test's own fault.** The model's `sampled()` did not swap red and blue or set
+alpha to one for BGRX8: 73 failures, the same draw counts on WARP as on the vGPU, and 0 texels between the two.
+The model was fixed and the session repeated from a fresh child and a new install of the same trial.
+
+**Limits.** One passing run, one boot, feature level 10_0, point sampling, UNORM only. The fourth byte in the
+texture's memory was not seen. No driver without #179 or #250 ran: that these writes would have waited there is
+read from the code and from the control. `GenerateMips` on BGRX8 and copies into a BGRX8 level other than through
+`UpdateSubresource` were not run.

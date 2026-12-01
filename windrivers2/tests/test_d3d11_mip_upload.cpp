@@ -17,7 +17,14 @@
 // work returns long before it finishes. A shared texture, which the upload ring
 // does not take, is the control that has to wait.
 //
-// Usage: test_d3d11_mip_upload
+// With --bgrx (card #275) it does the same for B8G8R8X8_UNORM alone, whose
+// uploads cards #179 and #250 gave the ring: every level and a box of level 1 of
+// a 1280x800 chain, and whole and box updates of single-level 640x400 and
+// 1280x800 textures, drawn and compared with the CPU model and with WARP (the
+// driver makes no BGRX8 staging texture). The control is the shared BGRA8
+// texture.
+//
+// Usage: test_d3d11_mip_upload [--bgrx]
 // Level 0 is larger than the driver's ring (8 surfaces of 512x256), so its
 // upload may wait; its time is printed and not judged.
 // A judged upload whose load came out too short to tell is repeated with a longer
@@ -118,11 +125,14 @@ static Pixels filled(UINT seed, UINT level, UINT width, UINT height)
 }
 
 // What a shader's output into an RGBA8 target holds for these texel bytes.
+// BGRX8 has no alpha: it reads as one.
 static UINT sampled(DXGI_FORMAT format, UINT value)
 {
-    return format == DXGI_FORMAT_B8G8R8A8_UNORM ?
-        (value & 0xff00ff00u) | ((value & 0x00ff0000u) >> 16) | ((value & 0x000000ffu) << 16) :
-        value;
+    if (format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_B8G8R8X8_UNORM)
+        return value;
+    const UINT swapped = (value & 0xff00ff00u) | ((value & 0x00ff0000u) >> 16) |
+        ((value & 0x000000ffu) << 16);
+    return format == DXGI_FORMAT_B8G8R8X8_UNORM ? swapped | 0xff000000u : swapped;
 }
 
 struct Gpu {
@@ -477,6 +487,42 @@ static unsigned differing(const Pixels &a, const Pixels &b)
     return wrong;
 }
 
+// The control: a shared texture, which the upload ring does not take. (It has
+// one level: CreateTexture2D refused a shared mip chain with 0x8007000e.)
+static void run_control(Gpu &gpu, DXGI_FORMAT format, const char *name)
+{
+    char what[96];
+    const Pixels first = filled(5, 0, 640, 400), next = filled(6, 0, 640, 400);
+    const D3D11_SUBRESOURCE_DATA data = {first.data(), 640 * 4, 0};
+    ID3D11Texture2D *shared = texture(gpu, 640, 400, 1, 1, format, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED, &data);
+    ID3D11ShaderResourceView *shared_view;
+    check(gpu.device->CreateShaderResourceView(shared, nullptr, &shared_view), "SharedSRV");
+    draw(gpu, gpu.before_view, 1, 1, gpu.witness, shared_view, 0, 1, nullptr);
+    const Timing t = under_load(gpu, shared_view, 0, sampled(format, first[0]),
+        sampled(format, next[0]), [&] {
+            gpu.context->UpdateSubresource(shared, 0, nullptr, next.data(), 640 * 4, 0);
+        });
+    std::snprintf(what, sizeof(what), "%s control: shared texture", name);
+    report(gpu, what, t, false);
+    if (!gpu.warp && t.call_ms < NO_WAIT_MS) {
+        std::printf("FAIL %s the control did not wait: the timing proves nothing\n", name);
+        ++failures;
+    }
+    shared_view->Release();
+    shared->Release();
+}
+
+static void check_device(Gpu &gpu, const char *name)
+{
+    const HRESULT removed = gpu.device->GetDeviceRemovedReason();
+    if (removed != S_OK) {
+        std::printf("%s %s device removed 0x%08lx\n", gpu.warp ? "warp" : "vgpu", name,
+            static_cast<unsigned long>(removed));
+        ++failures;
+    }
+}
+
 static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
 {
     Result result;
@@ -580,29 +626,7 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
     view->Release();
     chain->Release();
 
-    {   // The control: a shared texture, which the upload ring does not take. (It
-        // has one level: CreateTexture2D refused a shared mip chain with
-        // 0x8007000e.)
-        const Pixels first = filled(5, 0, 640, 400), next = filled(6, 0, 640, 400);
-        const D3D11_SUBRESOURCE_DATA data = {first.data(), 640 * 4, 0};
-        ID3D11Texture2D *shared = texture(gpu, 640, 400, 1, 1, format, D3D11_USAGE_DEFAULT,
-            D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_SHARED, &data);
-        ID3D11ShaderResourceView *shared_view;
-        check(gpu.device->CreateShaderResourceView(shared, nullptr, &shared_view), "SharedSRV");
-        draw(gpu, gpu.before_view, 1, 1, gpu.witness, shared_view, 0, 1, nullptr);
-        const Timing t = under_load(gpu, shared_view, 0, sampled(format, first[0]),
-            sampled(format, next[0]), [&] {
-                gpu.context->UpdateSubresource(shared, 0, nullptr, next.data(), 640 * 4, 0);
-            });
-        std::snprintf(what, sizeof(what), "%s control: shared texture", name);
-        report(gpu, what, t, false);
-        if (!gpu.warp && t.call_ms < NO_WAIT_MS) {
-            std::printf("FAIL %s the control did not wait: the timing proves nothing\n", name);
-            ++failures;
-        }
-        shared_view->Release();
-        shared->Release();
-    }
+    run_control(gpu, format, name);
 
     {   // GenerateMips after an upload into level 0 through the same path.
         std::vector<Pixels> zero(count);
@@ -654,12 +678,7 @@ static Result run_format(Gpu &gpu, DXGI_FORMAT format, const char *name)
         given_view->Release();
         given->Release();
     }
-    const HRESULT removed = gpu.device->GetDeviceRemovedReason();
-    if (removed != S_OK) {
-        std::printf("%s %s device removed 0x%08lx\n", gpu.warp ? "warp" : "vgpu", name,
-            static_cast<unsigned long>(removed));
-        ++failures;
-    }
+    check_device(gpu, name);
     return result;
 }
 
@@ -714,7 +733,166 @@ static void compare_generated(const char *name, const std::vector<Pixels> &ours,
     }
 }
 
-int main()
+// B8G8R8X8_UNORM (cards #179 and #250). The driver creates it as a sampled
+// DEFAULT texture only, with creation data: there is no BGRX8 staging texture,
+// so its bytes are seen by drawing it. A shader reads its alpha as one, and the
+// fourth byte uploaded here differs from texel to texel.
+static const DXGI_FORMAT BGRX = DXGI_FORMAT_B8G8R8X8_UNORM;
+
+// Draws one level into an RGBA8 target, compares that with the model and keeps
+// it for the comparison with WARP.
+static void judge_drawn(Gpu &gpu, ID3D11ShaderResourceView *view, UINT level, UINT width,
+    UINT height, const Pixels &model, const char *what, std::vector<Pixels> &drawn)
+{
+    ID3D11Texture2D *target = texture(gpu, width, height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0);
+    ID3D11RenderTargetView *target_view;
+    check(gpu.device->CreateRenderTargetView(target, nullptr, &target_view), "BgrxRTV");
+    draw(gpu, target_view, width, height, gpu.draw_level, view, level, 1, nullptr);
+    drawn.push_back(read_level(gpu, target, 0, width, height, DXGI_FORMAT_R8G8B8A8_UNORM));
+    target_view->Release();
+    target->Release();
+    Pixels expected = model;
+    for (UINT &value : expected) value = sampled(BGRX, value);
+    const unsigned wrong = differing(drawn.back(), expected);
+    std::printf("%s %s %ux%u: draw wrong=%u of %u\n", gpu.warp ? "warp" : "vgpu", what,
+        width, height, wrong, width * height);
+    failures += wrong != 0;
+}
+
+static void write_box(Pixels &model, UINT width, const D3D11_BOX &box, const Pixels &part)
+{
+    for (UINT y = box.top; y < box.bottom; ++y)
+        std::memcpy(&model[y * width + box.left],
+            &part[(y - box.top) * (box.right - box.left)], (box.right - box.left) * 4);
+}
+
+// A 1280x800 chain: every level and a box of level 1, written while queued work
+// samples the texture.
+static void run_bgrx_chain(Gpu &gpu, std::vector<Pixels> &drawn)
+{
+    const UINT count = levels_of(WIDTH, HEIGHT);
+    std::vector<Pixels> model(count);
+    std::vector<D3D11_SUBRESOURCE_DATA> initial(count);
+    for (UINT level = 0; level < count; ++level) {
+        model[level] = filled(1, level, side(WIDTH, level), side(HEIGHT, level));
+        initial[level] = {model[level].data(), side(WIDTH, level) * 4, 0};
+    }
+    ID3D11Texture2D *chain = texture(gpu, WIDTH, HEIGHT, 0, 1, BGRX, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, 0, 0, initial.data());
+    ID3D11ShaderResourceView *view;
+    check(gpu.device->CreateShaderResourceView(chain, nullptr, &view), "BgrxChainSRV");
+    calibrate(gpu, view);
+    draw(gpu, gpu.before_view, 1, 1, gpu.witness, view, 0, 1, nullptr);
+    wait_idle(gpu);
+
+    char what[96];
+    for (UINT level = 0; level < count; ++level) {
+        const UINT width = side(WIDTH, level), height = side(HEIGHT, level);
+        const Pixels next = filled(2, level, width, height);
+        const auto update = [&] {
+            gpu.context->UpdateSubresource(chain, level, nullptr, next.data(), width * 4, 0);
+        };
+        const auto restore = [&] {
+            gpu.context->UpdateSubresource(chain, level, nullptr, model[level].data(),
+                width * 4, 0);
+        };
+        const UINT old_texel = sampled(BGRX, model[level][0]);
+        const UINT new_texel = sampled(BGRX, next[0]);
+        const Timing t = level ?
+            under_long_load(gpu, view, level, old_texel, new_texel, update, restore) :
+            under_load(gpu, view, level, old_texel, new_texel, update);
+        model[level] = next;
+        std::snprintf(what, sizeof(what), "BGRX8 chain update level %u %ux%u", level, width,
+            height);
+        report(gpu, what, t, level != 0);
+    }
+    const D3D11_BOX box = {3, 5, 0, 77, 41, 1};
+    const Pixels part = filled(3, 1, box.right - box.left, box.bottom - box.top);
+    const Timing t = under_long_load(gpu, view, 1, sampled(BGRX, model[1][0]),
+        sampled(BGRX, model[1][0]), [&] {
+            gpu.context->UpdateSubresource(chain, 1, &box, part.data(),
+                (box.right - box.left) * 4, 0);
+        }, [&] {
+            gpu.context->UpdateSubresource(chain, 1, nullptr, model[1].data(),
+                side(WIDTH, 1) * 4, 0);
+        });
+    write_box(model[1], side(WIDTH, 1), box, part);
+    report(gpu, "BGRX8 chain update level 1 box (3,5)-(77,41)", t, true);
+    for (UINT level = 0; level < count; ++level) {
+        std::snprintf(what, sizeof(what), "BGRX8 chain level %u", level);
+        judge_drawn(gpu, view, level, side(WIDTH, level), side(HEIGHT, level), model[level],
+            what, drawn);
+    }
+    view->Release();
+    chain->Release();
+}
+
+// A single level: the whole of it, then a box wider than one ring surface. Each
+// is drawn before the next one. The whole update of a level larger than the ring
+// (judged == false) may wait.
+static void run_bgrx_single(Gpu &gpu, UINT width, UINT height, bool judged,
+    std::vector<Pixels> &drawn)
+{
+    Pixels model = filled(1, 0, width, height);
+    const D3D11_SUBRESOURCE_DATA data = {model.data(), width * 4, 0};
+    ID3D11Texture2D *single = texture(gpu, width, height, 1, 1, BGRX, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, 0, 0, &data);
+    ID3D11ShaderResourceView *view;
+    check(gpu.device->CreateShaderResourceView(single, nullptr, &view), "BgrxSingleSRV");
+    draw(gpu, gpu.before_view, 1, 1, gpu.witness, view, 0, 1, nullptr);
+    wait_idle(gpu);
+
+    char what[96];
+    const Pixels next = filled(2, 0, width, height);
+    const auto update = [&] {
+        gpu.context->UpdateSubresource(single, 0, nullptr, next.data(), width * 4, 0);
+    };
+    const auto restore = [&] {
+        gpu.context->UpdateSubresource(single, 0, nullptr, model.data(), width * 4, 0);
+    };
+    const UINT old_texel = sampled(BGRX, model[0]), new_texel = sampled(BGRX, next[0]);
+    const Timing whole = judged ?
+        under_long_load(gpu, view, 0, old_texel, new_texel, update, restore) :
+        under_load(gpu, view, 0, old_texel, new_texel, update);
+    model = next;
+    std::snprintf(what, sizeof(what), "BGRX8 single %ux%u whole update", width, height);
+    report(gpu, what, whole, judged);
+    std::snprintf(what, sizeof(what), "BGRX8 single after the whole update");
+    judge_drawn(gpu, view, 0, width, height, model, what, drawn);
+
+    const D3D11_BOX box = {3, 5, 0, 3 + 547, 5 + 291, 1};
+    const Pixels part = filled(3, 0, box.right - box.left, box.bottom - box.top);
+    const Timing boxed = under_long_load(gpu, view, 0, sampled(BGRX, model[0]),
+        sampled(BGRX, model[0]), [&] {
+            gpu.context->UpdateSubresource(single, 0, &box, part.data(),
+                (box.right - box.left) * 4, 0);
+        }, [&] {
+            gpu.context->UpdateSubresource(single, 0, nullptr, model.data(), width * 4, 0);
+        });
+    write_box(model, width, box, part);
+    std::snprintf(what, sizeof(what), "BGRX8 single %ux%u box (3,5)-(550,296)", width, height);
+    report(gpu, what, boxed, true);
+    std::snprintf(what, sizeof(what), "BGRX8 single after the box");
+    judge_drawn(gpu, view, 0, width, height, model, what, drawn);
+    view->Release();
+    single->Release();
+}
+
+static std::vector<Pixels> run_bgrx(Gpu &gpu)
+{
+    std::vector<Pixels> drawn;
+    run_bgrx_chain(gpu, drawn);
+    // 640x400 fits in the ring (four pieces of at most 512x256). 1280x800 takes
+    // more pieces than the ring has surfaces.
+    run_bgrx_single(gpu, 640, 400, true, drawn);
+    run_bgrx_single(gpu, WIDTH, HEIGHT, false, drawn);
+    run_control(gpu, DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8");
+    check_device(gpu, "BGRX8");
+    return drawn;
+}
+
+int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     IDXGIFactory *factory = nullptr;
@@ -731,6 +909,22 @@ int main()
     if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     Gpu vgpu, warp;
     if (!open_gpu(vgpu, adapter, false) || !open_gpu(warp, nullptr, true)) return 2;
+
+    if (argc == 2 && !std::strcmp(argv[1], "--bgrx")) {
+        const std::vector<Pixels> ours = run_bgrx(vgpu), theirs = run_bgrx(warp);
+        unsigned apart = 0;
+        size_t texels = 0;
+        for (size_t i = 0; i < ours.size(); ++i) {
+            apart += differing(ours[i], theirs[i]);
+            texels += ours[i].size();
+        }
+        std::printf("BGRX8 vs warp: draw differ=%u of %zu texels in %zu draws\n", apart, texels,
+            ours.size());
+        failures += apart != 0;
+        std::printf("%s bgrx upload: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
+    if (argc != 1) { std::puts("usage: test_d3d11_mip_upload [--bgrx]"); return 2; }
 
     const struct { DXGI_FORMAT format; const char *name; } formats[] = {
         {DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8"}};
