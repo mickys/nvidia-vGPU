@@ -249,8 +249,8 @@ static void refused(DXGKARG_SUBMITCOMMANDVIRTUAL args, ULONG reason,
 /* The wait before a free (osvgpu_wddm_drain_va_users) itself, for an
  * allocation last used by DMA buffer 1, on the queue as it is (card #272): the
  * 1 ms sleeps it takes, and what it counts and traces. It changes nothing in the
- * queue, and here nothing else runs while it sleeps, so a packet that could
- * retire does not. */
+ * queue, and here nothing else runs while it sleeps (no hook is set), so a
+ * packet that could retire does not. */
 static void drained(const char *when, UINT sleeps, LONG waits, LONG gave_up)
 {
     const LONG waits_before = adapter.va_drain_waits;
@@ -275,6 +275,19 @@ static void drained(const char *when, UINT sleeps, LONG waits, LONG gave_up)
           traced_value(L"VaDrainGaveUpCountTrace") ==
               (gave_up ? (ULONG)adapter.va_drain_gave_up : ~0ull));
     CHECK(adapter.graphics_queue_count == count && !locks && !mutex_depth);
+}
+
+/* The GPU finishes the packet at the head and the completion timer sees it, as
+ * either may while the wait before a free sleeps. */
+static const osvgpu_wddm_process *retiring;
+static ULONG retire_seen_sleeps;
+static void head_retires(void)
+{
+    retire_seen_sleeps = drain_sleeps;
+    CHECK(!locks && !mutex_depth);
+    gpu_run(&retiring->virtual_channel);
+    ran(8, 0xc0de0100u);
+    tick();
 }
 
 /* A packet waiting behind another one was accepted while its space followed
@@ -310,11 +323,30 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
         CHECK(!NT_SUCCESS(b->gpuva.failure));
     }
 
-    /* The packet ahead completes; B's turn gives its channel nothing. */
+    /* A free that waits while the packet ahead still runs (card #295). The GPU
+     * finishes that packet during the third sleep. B's turn then gives its
+     * channel nothing, so nothing is left that could read the address: the wait
+     * ends there, and counts a wait and no give-up. */
     const UINT rung = doorbells, faults = fault_notifications;
-    gpu_run(&a->virtual_channel);
-    ran(8, 0xc0de0100u);
-    tick();
+    const LONG waits_before = adapter.va_drain_waits;
+    const LONG gave_up_before = adapter.va_drain_gave_up;
+    CHECK(osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+    retiring = a;
+    retire_seen_sleeps = 0;
+    host_trace_count = 0;
+    drain_sleeps = 0;
+    drain_hook_sleep = 3;
+    drain_hook = head_retires;
+    drain_sleeps_allowed = TRUE;
+    osvgpu_wddm_drain_va_users(&adapter, 1);
+    drain_sleeps_allowed = FALSE;
+    CHECK(drain_hook == NULL && retire_seen_sleeps == 3 && drain_sleeps == 3);
+    CHECK(adapter.va_drain_waits - waits_before == 1 &&
+          adapter.va_drain_gave_up == gave_up_before);
+    CHECK(traced_value(L"VaDrainWaitCountTrace") ==
+              (ULONG)adapter.va_drain_waits &&
+          traced_value(L"VaDrainGaveUpCountTrace") == ~0ull);
+    CHECK(!locks && !mutex_depth);
     fences_are(201, 201);
     CHECK(doorbells == rung && !gp_put_of(&b->virtual_channel) &&
           !adapter.graphics_submit_active &&
@@ -342,6 +374,12 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
         /* The bound, written out: 2 s of 1 ms sleeps. */
         drained("a packet behind the held one", 2000, 1, 1);
         CHECK(osvgpu_wddm_dma_may_be_queued(&adapter, 1));
+        /* The same queue while a reset is under way (card #295): the wait gives
+         * up at once, counts it, and its caller frees with that packet queued.
+         * The state is set here; no reset runs. */
+        adapter.graphics_completion_state = OSVGPU_COMPLETION_RESETTING;
+        drained("a resetting queue with a packet behind", 0, 1, 1);
+        adapter.graphics_completion_state = OSVGPU_COMPLETION_MARKERS_MATCHED;
     } else {
         drained("a lost reply, before the fault", 0, 0, 0);
     }

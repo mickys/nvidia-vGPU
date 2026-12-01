@@ -365,7 +365,8 @@ requested shutdowns were clean; the child was then reset to the base. Host `jour
 limit from `wddm.c`, as it already took the wait's predicate, and `virtual_queued_recheck` calls it, for an allocation
 last used by DMA buffer 1, on the queues the real submission and completion code leaves. The replay's delay stub moves
 the clock 1 ms for each of the wait's sleeps where a case asks for it; any other sleep still ends the process. Nothing
-else runs during a sleep, so no queued packet retires while the wait is in it.
+else runs during a sleep in these rows (card #295 added one case where something does: the next section), so in them no
+queued packet retires while the wait is in it.
 
 | queue | completion state | 1 ms sleeps | wait counted | give-up counted |
 | --- | --- | --- | --- | --- |
@@ -384,5 +385,37 @@ never waiting, and a wait counted with nothing queued for it. The delay stub als
 a wait without a time limit fails it.
 
 **Not shown:** what happens when a packet retires during the wait (the present-pitch replay covers that on a queue it
-writes itself), a resetting queue with a held head, and anything on a guest. The memory-pressure ban stands, and no
-guest ran.
+writes itself), a resetting queue with a held head (card #295 added both: the next section), and anything on a guest.
+The memory-pressure ban stands, and no guest ran.
+
+## Sixth piece (card #295, first piece, 2026-12-01): a retirement during the wait, and a resetting queue, offline
+
+**Test only; the driver is unchanged.** The two held-head cases the fifth piece left out are added to
+`virtual_queued_recheck` in `make test-wddm-virtual`. **Over-commit still removes the device, and no give-up path is
+fixed.** The rest of card #295's list, including the give-up paths, is open on card #313.
+
+**A retirement during the wait** (failed space, and lost reply). A and B are queued, A running. The wait is called for
+an allocation last used by DMA buffer 1, and during its third sleep the replay's delay stub runs a hook: the stand-in
+GPU finishes A and the completion timer routine runs. That routine retires A and holds B back, which gives B the "never
+started" mark. The wait looks again, finds no possible user, and returns after 3 sleeps: a wait counted, no give-up. The
+hook runs on the waiting thread, from inside the stub, with no lock and no mutex held: **there is no second thread**, so
+this shows what the loop does when the queue changes between two looks, and nothing about two processors racing.
+
+**A resetting queue** (failed space, with the packet accepted behind the held one). The replay **sets** the completion
+state to `RESETTING` on the queue the fifth piece's 2 s row leaves, calls the wait, and sets the state back. **No reset
+runs.** The wait returns without a sleep and counts a wait and a give-up, and by the code its caller then frees with
+that packet still queued. This is today's behaviour and another open give-up path; the test records it.
+
+Four changed copies of `wddm.c`, each run through `test-wddm-virtual`, once with the new test files and once with those
+of `d960e80a`:
+
+| change in the copy | old test files | new test files |
+| --- | --- | --- |
+| the queue is looked at on the wait's first turn only | passes | fails |
+| every wait counted and traced as a give-up | passes | fails |
+| a resetting queue not taken as stuck | passes | fails |
+| a held virtual packet not marked "never started" | fails | fails |
+
+This is about this one test only; I did not run the other replays on the changed copies. **Not shown:** anything on a
+guest (the memory-pressure ban stands, and no guest ran), a real reset while the wait sleeps, and the one chain of
+Render, Submit and a free in a single replay.

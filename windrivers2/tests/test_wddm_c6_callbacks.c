@@ -143,12 +143,21 @@ static ULONGLONG query_interrupt_time(PULONGLONG qpc)
  * that lost its limit then fails the replay instead of hanging it. */
 static BOOLEAN drain_sleeps_allowed;
 static UINT drain_sleeps;
+/* What else happens while the wait sleeps, run once, in the sleep whose number
+ * is drain_hook_sleep (card #295). The wait holds no lock while it sleeps. */
+static void (*drain_hook)(void);
+static UINT drain_hook_sleep;
 static __attribute__((unused)) NTSTATUS c6_delay(LONGLONG interval)
 {
     if (!drain_sleeps_allowed || interval != -10000 || drain_sleeps >= 10000)
         ExitProcess(1);
     ++drain_sleeps;
     now += 10000;
+    if (drain_hook != NULL && drain_sleeps == drain_hook_sleep) {
+        void (*run)(void) = drain_hook;
+        drain_hook = NULL;
+        run();
+    }
     return STATUS_SUCCESS;
 }
 #define KeDelayExecutionThread(mode,alertable,delay) c6_delay((delay)->QuadPart)
