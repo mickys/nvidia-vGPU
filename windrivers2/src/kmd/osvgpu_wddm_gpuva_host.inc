@@ -264,7 +264,7 @@ static void osvgpu_wddm_gpuva_list(osvgpu_wddm_adapter *adapter,
     ExAcquireFastMutex(&adapter->escape_mutex);
     InsertTailList(&adapter->gpuva_processes, &process->gpuva_link);
     process->gpuva_listed = TRUE;
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
 }
 
 /* No later update is this process's. Its space stays until the process is
@@ -431,7 +431,7 @@ static void osvgpu_wddm_gpuva_leaf(osvgpu_wddm_adapter *adapter,
     trace.refused_result = adapter->gpuva_refused_result;
     if (!trace.space && !trace.applied)
         trace.refused_function = 0; /* nothing of this update's to record */
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
 
     if (trace.space) {
         osvgpu_wddm_record_qword(L"GpuVaSpaceStatusTrace", trace.space_status);
@@ -500,5 +500,5 @@ static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
         process->gpuva_virtual = 0;
     }
     adapter->gpuva_handles = 0;
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
 }

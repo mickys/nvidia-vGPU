@@ -62,7 +62,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_program_allocation(
 
     ExAcquireFastMutex(&adapter->escape_mutex);
     InsertTailList(&adapter->program_allocations, &program->link);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     info->hAllocation = program;
     return STATUS_SUCCESS;
 }
@@ -85,11 +85,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_program_allocation(
             CONTAINING_RECORD(entry, struct osvgpu_wddm_program, link);
         if (program == args->pAllocationList[0]) {
             RemoveEntryList(entry);
-            ExReleaseFastMutex(&adapter->escape_mutex);
+            osvgpu_wddm_escape_unlock(adapter);
             ExFreePoolWithTag(program, OSVGPU_PROGRAM_POOL_TAG);
             return STATUS_SUCCESS;
         }
     }
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     return STATUS_INVALID_PARAMETER;
 }

@@ -48,6 +48,10 @@ static UINT mutex_depth;
 #define ExAcquireFastMutex(lock) ((void)(lock), (void)++mutex_depth)
 #define ExReleaseFastMutex(lock) \
     do { (void)(lock); CHECK(mutex_depth-- != 0); } while (0)
+/* wddm.c's release, which also writes a waiting failure record
+ * (tests/test_wddm_rpc_failure.py runs that). */
+#define osvgpu_wddm_escape_unlock(adapter) \
+    ExReleaseFastMutex(&(adapter)->escape_mutex)
 #undef KeAcquireSpinLock
 #undef KeReleaseSpinLock
 #define KeAcquireSpinLock(lock,old) do { CHECK(lock && !locks); *(old)=0; ++locks; } while (0)

@@ -42,9 +42,8 @@ free, so these writes are removed instead.
   header mismatch, 7 acknowledge failed), function, sequence, length, send put
   and get, microseconds waited for the reply, the first 16 words of the
   message page, then (from byte 96) the start attempt, a zero word and the system
-  time. It is written after the mutex is released, so it reaches the
-  registry when the caller runs at `PASSIVE_LEVEL`, as StartDevice does. A
-  failure under a caller that already holds a fast mutex is still not recorded.
+  time. It is filled while `rpc_mutex` is held and written at
+  `PASSIVE_LEVEL`; see "A failure under `escape_mutex`" below.
 - Since card #230, also what poisons the channel outside the exchange, in the same
   112-byte record with a step of its own: `0x101` to `0x104`, guest info after its
   message was published (the stores or the wait, no reply, a reply that is not its
@@ -87,15 +86,50 @@ exchange: a token of 0 or above 255 writes `CeTokenRefusalTrace` without
 poisoning the channel, a usable one writes none, and both records carry the
 attempt and time they were written with. Since card #230 it runs guest info, the
 dynamic page map, the compute alias and the copy transfer too, each of the nine new
-steps, and the cases where an exchange's record has to stay. It does not model IRQL.
+steps, and the cases where an exchange's record has to stay.
 
-**Which of the new records can reach a guest's registry** (read from the code; none
-has been produced on a guest): guest info, and the page maps (for the NVENC channel)
-and the copy transfer that StartDevice runs, are called without a fast mutex. Calls
-from Render, Escape, context creation and engine reset hold `escape_mutex`, so there
-the record is not written, as for the exchange's own. As the callers stand, the
-compute alias is only mapped under it, so `0x108` would not be written. Card #251
-holds this limit.
+## A failure under `escape_mutex` (card #251)
+
+Until card #251 the record was written straight after `rpc_mutex` was released.
+Most runtime callers of an RPC (Render, Escape, context creation, engine reset)
+hold `escape_mutex`, also a fast mutex, so they were still at `APC_LEVEL` and the
+registry writer wrote nothing. This held for the exchange's own record and for
+card #230's; as the callers stood, `0x108` could only be reached that way.
+
+Now the record is first put in the adapter, under `rpc_mutex`.
+`osvgpu_wddm_write_rpc_failure` takes it from there and writes it if the caller
+is at `PASSIVE_LEVEL`; otherwise it stays. It runs where a record is made, after
+`rpc_mutex` is released, and after every release of `escape_mutex`, which all go
+through `osvgpu_wddm_escape_unlock`. What is written is the channel as it was at
+the failure: step, indices, message words, start attempt and time. Statuses,
+poisoning and retries are unchanged.
+
+Read from the code, not shown on a guest:
+
+- The miniport has three fast mutexes: `rpc_mutex`, `escape_mutex` and the
+  boot-framebuffer copy's `post.mutex`. No RPC is made under `post.mutex`, and
+  where it is taken inside `escape_mutex` it is released first. So the thread
+  that made a record under `escape_mutex` calls the writer right after its
+  release. The writer takes whatever record is waiting, whoever made it: another
+  thread that reaches it first at `PASSIVE_LEVEL` (any release, or `poison_rpc`)
+  writes the record instead. Either way it is taken and written once.
+- There is no step for it in StopDevice: for the callers above, a record waits
+  only while its maker still holds `escape_mutex`. If some caller were at
+  `APC_LEVEL` for another reason, its record would stay in the adapter until a
+  later release of `escape_mutex` at `PASSIVE_LEVEL`, and with none it would not
+  reach the registry.
+- Until that release the record is only in memory: a bugcheck or a hang while
+  the mutex is still held leaves no registry value.
+
+`tests/test_wddm_rpc_failure.py` now models the IRQL: a held fast mutex gives
+`APC_LEVEL`, the miniport's own registry writer runs, and the mock registry takes
+a write only at `PASSIVE_LEVEL`. Under `escape_mutex` it runs each of the
+exchange's seven steps, a dynamic page map with an unusable address, a compute
+alias that cannot be freed, an exchange record followed by a second poisoning,
+and a release while another fast mutex is held. It also reads `src/kmd` and fails
+if `escape_mutex` is released anywhere but in the helper. The replays that include
+or extract miniport code with such a release use a stand-in for the helper that
+only releases. No record of this kind has been produced on a guest.
 
 ## Native check
 

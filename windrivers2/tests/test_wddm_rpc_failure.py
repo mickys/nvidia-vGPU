@@ -12,8 +12,12 @@ What poisons the channel outside the exchange is run too (card #230): guest
 info, the dynamic page map, a compute alias that cannot be freed and a
 copy-engine timeout. Each writes the same record with a step of its own, and
 none replaces the record of an exchange that had poisoned the channel first.
-The mocks do not model IRQL: that the registry takes a record only at
-PASSIVE_LEVEL is not checked here."""
+
+The mocks model the IRQL a fast mutex gives (card #251): its holder is at
+APC_LEVEL, and the registry takes a value only at PASSIVE_LEVEL. The record is
+written by the miniport's own registry writer. Failures under escape_mutex are
+run too, and the source is checked for a release of that mutex that does not go
+through the helper which writes a waiting record."""
 import os
 import re
 import shlex
@@ -30,8 +34,32 @@ def block(first, last):
     return kmd[start:kmd.index(last, start) + len(last)]
 
 
+
+# A raw release would leave a waiting record unwritten. Outside comments, the
+# mutex may only be declared, initialised, acquired, and released by the helper.
+releases = []
+for path in sorted((ROOT / "src/kmd").iterdir()):
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: "\n" * m[0].count("\n"),
+                  path.read_text(), flags=re.S)
+    for number, line in enumerate(code.splitlines(), 1):
+        if not re.search(r"\bescape_mutex\b", line):
+            continue
+        if re.fullmatch(r"\s*(FAST_MUTEX escape_mutex;|Ex(Acquire|Initialize)FastMutex"
+                        r"\(&(\w+->)*escape_mutex\);)\s*", line):
+            continue
+        assert re.fullmatch(r"\s*ExReleaseFastMutex\(&adapter->escape_mutex\);\s*", line), \
+            f"{path.name}:{number}: unexpected use of escape_mutex: {line.strip()}"
+        releases.append((path.name, number))
+unlock = re.search(r"^static void osvgpu_wddm_escape_unlock\([^;{]*\{.*?^\}", kmd,
+                   re.M | re.S)
+first_line = kmd[:unlock.start()].count("\n") + 1
+assert len(releases) == 1 and releases[0][0] == "wddm.c" and \
+    first_line < releases[0][1] <= first_line + unlock[0].count("\n"), \
+    f"release escape_mutex with osvgpu_wddm_escape_unlock: {releases}"
+
 types = (block("typedef struct osvgpu_wddm_rpc_waiter {", "} osvgpu_wddm_rpc_waiter;") + "\n" +
-         block("enum {\n    OSVGPU_RPC_FAILED_DESCRIPTOR", "} osvgpu_wddm_rpc_failure;") + "\n" +
+         block("enum {\n    OSVGPU_RPC_FAILED_DESCRIPTOR", "\n};") + "\n" +
+         block("typedef struct osvgpu_wddm_rpc_failure {", "} osvgpu_wddm_rpc_failure;") + "\n" +
          block("typedef struct osvgpu_wddm_ce_token_refusal {", "} osvgpu_wddm_ce_token_refusal;"))
 # The stamp and the refusal record, and StartDevice's token step as it stands.
 stamp = re.search(r"^static void osvgpu_wddm_failure_stamp\([^;{]*\{.*?^\}", kmd, re.M | re.S)[0]
@@ -45,6 +73,10 @@ def function(name):
                      kmd, re.M | re.S)[0]
 
 
+# The registry writer and what keeps a record until it can be used.
+writer = "\n".join(function(name) for name in (
+    "osvgpu_wddm_record_binary", "osvgpu_wddm_write_rpc_failure",
+    "osvgpu_wddm_escape_unlock"))
 helpers = function("osvgpu_wddm_fill_rpc_failure")
 sites = "\n".join(function(name) for name in (
     "osvgpu_wddm_record_bootstrap_failure", "osvgpu_wddm_rpc_guest_info"))
@@ -52,7 +84,7 @@ after = "\n".join(function(name) for name in (
     "osvgpu_wddm_poison_rpc", "osvgpu_wddm_map_dynamic_system_page",
     "osvgpu_wddm_map_compute_alias", "osvgpu_wddm_run_copy_locked"))
 local = sorted(name for name in set(re.findall(r"\b(OSVGPU_[A-Z0-9_]+)\b",
-                                              body + token_step + helpers + sites + after))
+                                              writer + body + token_step + helpers + sites + after))
                if re.search(rf"^#define {name}\b", kmd, re.M))
 defines = "\n".join(re.search(rf"^#define {name}\b(?:[^\n]*\\\n)*[^\n]*$", kmd, re.M)[0]
                     for name in local)
@@ -101,24 +133,7 @@ typedef struct { int64_t QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 
-typedef struct osvgpu_wddm_adapter {
-    int rpc_mutex;
-    BOOLEAN rpc_poisoned;
-    void *message_page, *send_page, *recv_page, *bar0;
-    SIZE_T bar0_length;
-    ULONG rpc_latency_buckets[OSVGPU_RPC_LATENCY_BUCKETS];
-    ULONG rpc_latency_max_us;
-    ULONG ce_stage, ce_work_token;
-    /* Guest info. */
-    BOOLEAN message_published, guest_info_complete, rings_published;
-    ULONG send_pfn, recv_pfn, pci_bar0[2];
-    PHYSICAL_ADDRESS bar0_physical;
-    /* The copy-engine transfer. */
-    UCHAR *ce_userd_page, *ce_gpfifo_page, *ce_push_page, *system_memory_page,
-        *destination_page;
-    ULONGLONG system_gpu_va, destination_gpu_va;
-    BOOLEAN copy_complete;
-} osvgpu_wddm_adapter;
+typedef struct osvgpu_wddm_adapter osvgpu_wddm_adapter;
 static size_t RtlCompareMemory(const void *a, const void *b, size_t bytes)
 {
     return memcmp(a, b, bytes) ? 0 : bytes;
@@ -127,9 +142,37 @@ static size_t RtlCompareMemory(const void *a, const void *b, size_t bytes)
 
 static ULONG message[1024], send_ring[1024], recv_ring[1024];
 static ULONG bar[(OSVGPU_BAR0_RPC + 0x1000u) / 4u];
+/* A fast mutex is not recursive, and its holder runs at APC_LEVEL. */
 static int mutex_depth;
-#define ExAcquireFastMutex(m) ((void)(m), assert(++mutex_depth == 1))
-#define ExReleaseFastMutex(m) ((void)(m), assert(--mutex_depth == 0))
+static void ExAcquireFastMutex(int *mutex)
+{
+    assert(!*mutex);
+    *mutex = 1;
+    ++mutex_depth;
+}
+static void ExReleaseFastMutex(int *mutex)
+{
+    assert(*mutex && mutex_depth);
+    *mutex = 0;
+    --mutex_depth;
+}
+#define PASSIVE_LEVEL 0
+#define APC_LEVEL 1
+static int KeGetCurrentIrql(void) { return mutex_depth ? APC_LEVEL : PASSIVE_LEVEL; }
+
+/* The registry, as the miniport's writer uses it. */
+typedef struct { const wchar_t *name; } UNICODE_STRING;
+typedef int OBJECT_ATTRIBUTES;
+typedef void *HANDLE, *PVOID;
+#define RTL_CONSTANT_STRING(text) {text}
+#define RtlInitUnicodeString(string, text) ((string)->name = (text))
+#define InitializeObjectAttributes(a, path, flags, root, security) \
+    ((void)(path), *(a) = 0)
+#define OBJ_CASE_INSENSITIVE 0x40
+#define OBJ_KERNEL_HANDLE 0x200
+#define KEY_SET_VALUE 2
+#define REG_OPTION_NON_VOLATILE 0
+#define REG_BINARY 3
 #define KeMemoryBarrier() ((void)0)
 #define RtlCopyMemory(to, from, bytes) memcpy(to, from, bytes)
 static volatile LONG osvgpu_wddm_start_attempt_id;
@@ -199,24 +242,61 @@ static NTSTATUS osvgpu_wddm_ack_rpc_reply(osvgpu_wddm_adapter *adapter, ULONG pu
 }
 """
 
+adapter_type = r"""
+struct osvgpu_wddm_adapter {
+    int rpc_mutex, escape_mutex, other_mutex;
+    osvgpu_wddm_rpc_failure rpc_failure;
+    volatile BOOLEAN rpc_failure_waiting;
+    BOOLEAN rpc_poisoned;
+    void *message_page, *send_page, *recv_page, *bar0;
+    SIZE_T bar0_length;
+    ULONG rpc_latency_buckets[OSVGPU_RPC_LATENCY_BUCKETS];
+    ULONG rpc_latency_max_us;
+    ULONG ce_stage, ce_work_token;
+    /* Guest info. */
+    BOOLEAN message_published, guest_info_complete, rings_published;
+    ULONG send_pfn, recv_pfn, pci_bar0[2];
+    PHYSICAL_ADDRESS bar0_physical;
+    /* The copy-engine transfer. */
+    UCHAR *ce_userd_page, *ce_gpfifo_page, *ce_push_page, *system_memory_page,
+        *destination_page;
+    ULONGLONG system_gpu_va, destination_gpu_va;
+    BOOLEAN copy_complete;
+};
+"""
+
 # The record's type comes from the miniport, so the mock that keeps it follows it.
 mocks = r"""
 static unsigned records, refusals, tokens_traced;
 static osvgpu_wddm_rpc_failure last;
 static osvgpu_wddm_ce_token_refusal last_refusal;
-static void osvgpu_wddm_record_binary(PWSTR name, const void *data, SIZE_T bytes)
+static NTSTATUS ZwCreateKey(HANDLE *key, ULONG access, OBJECT_ATTRIBUTES *attributes,
+    ULONG index, void *class, ULONG options, ULONG *disposition)
 {
-    /* The registry writer drops anything above PASSIVE_LEVEL. */
-    assert(!mutex_depth);
+    (void)access; (void)attributes; (void)index; (void)class; (void)options;
+    (void)disposition;
+    assert(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    *key = &records;
+    return STATUS_SUCCESS;
+}
+static void ZwClose(HANDLE key) { assert(key == &records); }
+static NTSTATUS ZwSetValueKey(HANDLE key, UNICODE_STRING *value, ULONG title,
+    ULONG type, void *data, ULONG bytes)
+{
+    const wchar_t *name = value->name;
+    assert(key == &records && !title && type == REG_BINARY);
+    /* Registry I/O is for PASSIVE_LEVEL only. */
+    assert(KeGetCurrentIrql() == PASSIVE_LEVEL);
     if (!wcscmp(name, L"CeTokenRefusalTrace")) {
         assert(bytes == sizeof(last_refusal));
         memcpy(&last_refusal, data, sizeof(last_refusal));
         ++refusals;
-        return;
+        return STATUS_SUCCESS;
     }
     assert(!wcscmp(name, L"RpcFailureTrace") && bytes == sizeof(last));
     memcpy(&last, data, sizeof(last));
     ++records;
+    return STATUS_SUCCESS;
 }
 static void osvgpu_wddm_record_qword(PWSTR name, ULONGLONG value)
 {
@@ -308,6 +388,7 @@ static void reset(void)
     sent_function = 76; sent_length = 48; sent_sequence = 21;
     clock_us = 0;
     records = 0;
+    echo = calls = silent_from = 0;
     memset(&last, 0, sizeof(last));
 }
 static NTSTATUS exchange(void)
@@ -320,7 +401,7 @@ static NTSTATUS exchange(void)
 static void poisoned_once(ULONG step)
 {
     assert(exchange() == STATUS_DEVICE_PROTOCOL_ERROR);
-    assert(adapter.rpc_poisoned && records == 1);
+    assert(adapter.rpc_poisoned && records == 1 && !adapter.rpc_failure_waiting);
     assert(last.version == 2 && last.step == step && last.function == 76 &&
         last.length == 48 && last.sequence == 21);
     /* The record names the start that wrote it, and when. */
@@ -332,7 +413,8 @@ static void poisoned_once(ULONG step)
 /* One record from outside the exchange, naming what failed. */
 static void recorded(ULONG step, ULONG function, ULONG length, ULONG sequence)
 {
-    assert(!mutex_depth && adapter.rpc_poisoned && records == 1);
+    assert(!mutex_depth && adapter.rpc_poisoned && records == 1 &&
+        !adapter.rpc_failure_waiting);
     assert(last.version == 2 && last.step == step && last.function == function &&
         last.length == length && last.sequence == sequence && !last.waited_us);
     assert(last.start_attempt == 3 && last.time_100ns == 1000 && !last.reserved);
@@ -509,6 +591,112 @@ static void check_copy(void)
     recorded(OSVGPU_RPC_POISONED_COPY, 0, 0, 0);
 }
 
+/* As Render, Escape, context creation and engine reset call: under
+ * escape_mutex, where the registry takes nothing. */
+static void hold_escape(void) { ExAcquireFastMutex(&adapter.escape_mutex); }
+static void drop_escape(void) { osvgpu_wddm_escape_unlock(&adapter); }
+/* A later hold of the mutex has nothing left to write. */
+static void nothing_more(unsigned written)
+{
+    hold_escape(); drop_escape();
+    assert(records == written && !adapter.rpc_failure_waiting && !mutex_depth);
+}
+static NTSTATUS held_exchange(void)
+{
+    const NTSTATUS status = osvgpu_wddm_rpc_exchange(&adapter, sent_function,
+        sent_length, sent_sequence);
+    assert(adapter.escape_mutex && !adapter.rpc_mutex);
+    return status;
+}
+static void recorded_after_unlock(ULONG step)
+{
+    assert(held_exchange() == STATUS_DEVICE_PROTOCOL_ERROR);
+    assert(adapter.rpc_poisoned && !records && adapter.rpc_failure_waiting);
+    /* A poisoned channel refuses, and the waiting record stays as it is. */
+    assert(held_exchange() == STATUS_DEVICE_PROTOCOL_ERROR && !records);
+    /* What is written is the channel as it was at the failure. */
+    system_time = 5000; osvgpu_wddm_start_attempt_id = 9;
+    memset(message, 0xa5, sizeof(message));
+    send_ring[2] = send_ring[3] = 0x70;
+    drop_escape();
+    assert(records == 1 && last.version == 2 && last.step == step &&
+        last.function == 76 && last.length == 48 && last.sequence == 21 &&
+        last.start_attempt == 3 && last.time_100ns == 1000 &&
+        last.reply[3] != 0xa5a5a5a5u && last.send_put != 0x70);
+    nothing_more(1);
+}
+static void check_under_escape_mutex(void)
+{
+    ULONGLONG va = 0;
+
+    /* Nothing failed: nothing is written. */
+    reset(); hold_escape();
+    assert(held_exchange() == STATUS_SUCCESS);
+    drop_escape();
+    assert(!records && !adapter.rpc_failure_waiting);
+
+    /* Each step of the exchange. */
+    reset(); page_address.QuadPart = -1; hold_escape();
+    recorded_after_unlock(OSVGPU_RPC_FAILED_DESCRIPTOR);
+    reset(); consumes = 0; hold_escape();
+    recorded_after_unlock(OSVGPU_RPC_FAILED_NOT_CONSUMED);
+    reset(); send_ring[2] = 8; hold_escape();
+    recorded_after_unlock(OSVGPU_RPC_FAILED_SEND_RING);
+    assert(last.send_put == 8 && !last.send_get);
+    reset(); adapter.bar0_length = 4; hold_escape();
+    recorded_after_unlock(OSVGPU_RPC_FAILED_STORES);
+    reset(); replies = 0; hold_escape();
+    recorded_after_unlock(OSVGPU_RPC_FAILED_NO_REPLY);
+    assert(last.waited_us >= OSVGPU_RPC_TIMEOUT_US);
+    reset(); reply_sequence = 20; hold_escape();
+    recorded_after_unlock(OSVGPU_RPC_FAILED_REPLY_HEADER);
+    assert(last.reply[6] == 20 && last.reply[15] == 15);
+    reset(); acks = 0; hold_escape();
+    recorded_after_unlock(OSVGPU_RPC_FAILED_ACK);
+    assert(last.reply[6] == 21 && last.reply[11] == 11);
+
+    /* The poisonings outside the exchange. */
+    reset_sites(); reply_va = 0x123400800ull; hold_escape();
+    assert(osvgpu_wddm_map_dynamic_system_page(&adapter, 0xbeef0001u,
+        0xcafe0001u, &va) == STATUS_DEVICE_PROTOCOL_ERROR && !records);
+    drop_escape();
+    recorded(OSVGPU_RPC_POISONED_MAP_ADDRESS, OSVGPU_FN_ALLOC_VIRTMEM,
+        OSVGPU_VIRTMEM_MESSAGE, 41);
+    nothing_more(1);
+
+    reset_sites(); results[1] = 0x1f; free_outcome = 1; hold_escape();
+    assert(osvgpu_wddm_map_compute_alias(&adapter,
+        OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 1u, 0xbeef0002u,
+        OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 2u, 4096, &va) ==
+        STATUS_UNSUCCESSFUL && frees == 1 && !records);
+    drop_escape();
+    recorded(OSVGPU_RPC_POISONED_ALIAS_FREE, OSVGPU_FN_FREE, 0, 0);
+    nothing_more(1);
+
+    /* An exchange's record is not replaced by a later poisoning. */
+    reset_sites(); silent_from = 2; hold_escape();
+    assert(osvgpu_wddm_map_dynamic_system_page(&adapter, 0xbeef0001u,
+        0xcafe0001u, &va) == STATUS_DEVICE_PROTOCOL_ERROR);
+    osvgpu_wddm_poison_rpc(&adapter, OSVGPU_RPC_POISONED_COPY, 0, 0, 0);
+    assert(!records);
+    drop_escape();
+    assert(records == 1 && last.step == OSVGPU_RPC_FAILED_NO_REPLY &&
+        last.sequence == 42);
+
+    /* Released while another fast mutex keeps the IRQL up: the record stays
+     * for the next release that reaches PASSIVE_LEVEL. */
+    reset(); replies = 0;
+    ExAcquireFastMutex(&adapter.other_mutex);
+    hold_escape();
+    assert(held_exchange() == STATUS_DEVICE_PROTOCOL_ERROR);
+    drop_escape();
+    assert(!records && adapter.rpc_failure_waiting);
+    ExReleaseFastMutex(&adapter.other_mutex);
+    hold_escape(); drop_escape();
+    assert(records == 1 && last.step == OSVGPU_RPC_FAILED_NO_REPLY);
+    nothing_more(1);
+}
+
 int main(void)
 {
     reset();
@@ -584,16 +772,18 @@ int main(void)
     check_dynamic_map();
     check_alias_free();
     check_copy();
+    check_under_escape_mutex();
 
     puts("RPC failure record: all steps, no record on success or host refusal; "
          "token refusal record; both name their start; guest info, dynamic map, "
-         "alias free and copy record their own steps, and keep an earlier record");
+         "alias free and copy record their own steps, and keep an earlier record; "
+         "under escape_mutex the record is written after the release");
     return 0;
 }
 """
 
-source = "\n".join([fixture, defines, types, mocks, site_mocks, stamp, refusal, helpers,
-                    body, after, sites, step, driver])
+source = "\n".join([fixture, defines, types, adapter_type, mocks, writer, site_mocks,
+                    stamp, refusal, helpers, body, after, sites, step, driver])
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "rpc_failure.c"
     binary = Path(directory) / "rpc_failure"

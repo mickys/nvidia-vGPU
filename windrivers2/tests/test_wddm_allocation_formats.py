@@ -292,6 +292,8 @@ static void unlock(int *mutex)
 }
 #define ExAcquireFastMutex(mutex) lock(mutex)
 #define ExReleaseFastMutex(mutex) unlock(mutex)
+/* wddm.c's release, which also writes a waiting failure record. */
+#define osvgpu_wddm_escape_unlock(adapter) unlock(&(adapter)->escape_mutex)
 #define KeAcquireSpinLock(lock, old) ((void)(lock), *(old) = 0)
 #define KeReleaseSpinLock(lock, old) ((void)(lock), (void)(old))
 #define InterlockedIncrement(value) (++*(value))

@@ -353,6 +353,15 @@ typedef struct {
 #if OSVGPU_INTERNAL_SHARED_MAP_TRACE
 #include "osvgpu_wddm_shared_trace.inc"
 #endif
+typedef struct osvgpu_wddm_rpc_failure {
+    ULONG version, step, function, sequence, length, send_put, send_get, waited_us;
+    ULONG reply[16]; /* The message page then: 8 header words, 8 payload words. */
+    /* Since version 2 (card #203): see osvgpu_wddm_failure_stamp. */
+    ULONG start_attempt, reserved;
+    ULONGLONG time_100ns;
+} osvgpu_wddm_rpc_failure;
+_Static_assert(sizeof(osvgpu_wddm_rpc_failure) == 112, "RpcFailureTrace layout");
+
 typedef struct osvgpu_wddm_adapter {
     osvgpu_preempt_capture preempt_capture;
     PDEVICE_OBJECT physical_device;
@@ -516,6 +525,10 @@ typedef struct osvgpu_wddm_adapter {
     /* Host reply latency, updated under rpc_mutex. */
     ULONG rpc_latency_buckets[OSVGPU_RPC_LATENCY_BUCKETS];
     ULONG rpc_latency_max_us;
+    /* The record of what poisoned the channel, until the registry can take it
+     * (card #251). Filled and taken under rpc_mutex. */
+    osvgpu_wddm_rpc_failure rpc_failure;
+    volatile BOOLEAN rpc_failure_waiting;
     osvgpu_wddm_primary_binding primary_binding;
     osvgpu_wddm_flip_latch flip_latch;
     volatile BOOLEAN display_source_visible;
@@ -645,6 +658,8 @@ typedef struct osvgpu_wddm_process {
 } osvgpu_wddm_process;
 
 static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data);
+/* The only release of escape_mutex (card #251). */
+static void osvgpu_wddm_escape_unlock(osvgpu_wddm_adapter *adapter);
 static NTSTATUS osvgpu_wddm_destroy_process_compute(osvgpu_wddm_process *process);
 #if OSVGPU_INTERNAL_GPUMMU
 static void osvgpu_wddm_gpuva_unlist(osvgpu_wddm_process *process);
@@ -677,7 +692,7 @@ static void osvgpu_wddm_release_process(osvgpu_wddm_process *process)
         refused_result = adapter->gpuva_refused_result;
 #endif
     }
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     if (!final)
         return;
 #if OSVGPU_INTERNAL_GPUMMU
@@ -1701,14 +1716,6 @@ enum {
     OSVGPU_RPC_POISONED_ALIAS_FREE,   /* A failed compute alias could not be freed. */
     OSVGPU_RPC_POISONED_COPY,         /* A copy-engine transfer did not complete. */
 };
-typedef struct osvgpu_wddm_rpc_failure {
-    ULONG version, step, function, sequence, length, send_put, send_get, waited_us;
-    ULONG reply[16]; /* The message page then: 8 header words, 8 payload words. */
-    /* Since version 2 (card #203): see osvgpu_wddm_failure_stamp. */
-    ULONG start_attempt, reserved;
-    ULONGLONG time_100ns;
-} osvgpu_wddm_rpc_failure;
-_Static_assert(sizeof(osvgpu_wddm_rpc_failure) == 112, "RpcFailureTrace layout");
 
 /* CeTokenRefusalTrace (cards #159 and #203): the refused reply's first 64
  * bytes, then a version and which start wrote them. */
@@ -1744,6 +1751,34 @@ static void osvgpu_wddm_record_ce_token_refusal(const void *message)
     osvgpu_wddm_record_binary(L"CeTokenRefusalTrace", &refusal, sizeof(refusal));
 }
 
+/* The registry takes a value only at PASSIVE_LEVEL, and rpc_mutex and
+ * escape_mutex are fast mutexes, whose holder runs at APC_LEVEL. So a record
+ * waits in the adapter. This writes it if the caller can: it runs after
+ * rpc_mutex is released, for callers that held nothing else, and after every
+ * release of escape_mutex, which most runtime RPC callers hold. */
+static void osvgpu_wddm_write_rpc_failure(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_rpc_failure failure = {0};
+
+    if (!adapter->rpc_failure_waiting || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    ExAcquireFastMutex(&adapter->rpc_mutex);
+    const BOOLEAN waiting = adapter->rpc_failure_waiting;
+    if (waiting)
+        failure = adapter->rpc_failure;
+    adapter->rpc_failure_waiting = FALSE;
+    ExReleaseFastMutex(&adapter->rpc_mutex);
+    if (waiting)
+        osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure,
+                                  sizeof(failure));
+}
+
+static void osvgpu_wddm_escape_unlock(osvgpu_wddm_adapter *adapter)
+{
+    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_write_rpc_failure(adapter);
+}
+
 /* What a record says of the channel as it is now. */
 static void osvgpu_wddm_fill_rpc_failure(const osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_rpc_failure *failure, ULONG step, ULONG function, ULONG length,
@@ -1770,13 +1805,17 @@ static void osvgpu_wddm_fill_rpc_failure(const osvgpu_wddm_adapter *adapter,
 /* Guest info keeps the channel poisoned while it runs, so a failure after its
  * message was published is recorded here. */
 static void osvgpu_wddm_record_bootstrap_failure(
-    const osvgpu_wddm_adapter *adapter, ULONG step)
+    osvgpu_wddm_adapter *adapter, ULONG step)
 {
     osvgpu_wddm_rpc_failure failure = {0};
 
     osvgpu_wddm_fill_rpc_failure(adapter, &failure, step,
         OSVGPU_FN_SET_GUEST_SYSTEM_INFO, OSVGPU_GUEST_INFO_MESSAGE, 1);
-    osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure, sizeof(failure));
+    ExAcquireFastMutex(&adapter->rpc_mutex);
+    adapter->rpc_failure = failure;
+    adapter->rpc_failure_waiting = TRUE;
+    ExReleaseFastMutex(&adapter->rpc_mutex);
+    osvgpu_wddm_write_rpc_failure(adapter);
 }
 
 static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
@@ -2065,12 +2104,11 @@ static const osvgpu_rpc_wait_ops osvgpu_wddm_rpc_reply_ops = {
     osvgpu_wddm_rpc_elapsed_us, osvgpu_wddm_rpc_reply_ready,
     osvgpu_wddm_rpc_stall, osvgpu_wddm_rpc_sleep};
 
-/* Why an exchange poisoned the channel (card #159). The exchange holds
- * rpc_mutex, a fast mutex, so it runs at APC_LEVEL, where
- * osvgpu_wddm_record_value writes nothing: the record is built under the mutex
- * and written after its release. That reaches the registry when the caller runs
- * at PASSIVE_LEVEL, as StartDevice does. Only the exchange that poisons the
- * channel writes it; later calls return before they get that far. */
+/* Why an exchange poisoned the channel (card #159). The record is built under
+ * rpc_mutex and kept in the adapter; osvgpu_wddm_write_rpc_failure writes it
+ * once the caller is at PASSIVE_LEVEL (card #251). Only the exchange that
+ * poisons the channel makes one; later calls return before they get that
+ * far. */
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
                                          ULONG sequence)
@@ -2177,8 +2215,10 @@ fail:
     osvgpu_wddm_fill_rpc_failure(adapter, &failure, step, function, length,
                                  sequence);
     failure.waited_us = (ULONG)waited_us;
+    adapter->rpc_failure = failure;
+    adapter->rpc_failure_waiting = TRUE;
     ExReleaseFastMutex(&adapter->rpc_mutex);
-    osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure, sizeof(failure));
+    osvgpu_wddm_write_rpc_failure(adapter);
     return STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
@@ -2193,12 +2233,14 @@ static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *adapter, ULONG step,
     ExAcquireFastMutex(&adapter->rpc_mutex);
     const BOOLEAN first = !adapter->rpc_poisoned;
     adapter->rpc_poisoned = TRUE;
-    if (first)
+    if (first) {
         osvgpu_wddm_fill_rpc_failure(adapter, &failure, step, function, length,
                                      sequence);
+        adapter->rpc_failure = failure;
+        adapter->rpc_failure_waiting = TRUE;
+    }
     ExReleaseFastMutex(&adapter->rpc_mutex);
-    if (first)
-        osvgpu_wddm_record_binary(L"RpcFailureTrace", &failure, sizeof(failure));
+    osvgpu_wddm_write_rpc_failure(adapter);
 }
 
 static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
@@ -7662,7 +7704,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present_display_only(
         }
         KeMemoryBarrier();
     }
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     progress.VidPnSourceId = args->VidPnSourceId;
     progress.ProgressId = NT_SUCCESS(status) ?
         DXGK_PRESENT_DISPLAYONLY_PROGRESS_ID_COMPLETE :
@@ -8136,7 +8178,7 @@ static NTSTATUS osvgpu_wddm_nvenc_escape(osvgpu_wddm_adapter *adapter,
     }
 done:
     request->status = (uint32_t)status;
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     osvgpu_wddm_record_qword(L"NvencEscapeLastTrace",
         ((ULONGLONG)request->operation << 32) | (ULONG)status);
     return status;
@@ -8196,7 +8238,7 @@ static NTSTATUS osvgpu_wddm_bind_compute_process(osvgpu_wddm_adapter *adapter,
     }
     InterlockedExchange(&device->compute_binding, OSVGPU_COMPUTE_BINDING_BOUND);
 done:
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     if (NT_SUCCESS(status))
         osvgpu_wddm_record_qword(L"ComputeProcessBindPidTrace", (ULONG_PTR)PsGetProcessId(caller));
     return status;
@@ -8420,7 +8462,7 @@ static NTSTATUS osvgpu_wddm_va_remap_probe(osvgpu_wddm_adapter *adapter,
     report->read_word[0] = report->read_word[1] = report->read_word[2] = 0;
     ExAcquireFastMutex(&adapter->escape_mutex);
     const NTSTATUS status = osvgpu_wddm_va_probe_locked(adapter, report);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     report->status = (ULONG)status;
     return STATUS_SUCCESS;
 }
@@ -8549,7 +8591,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
     osvgpu_wddm_record_qword(L"UserEscapeStatusTrace", status);
     osvgpu_wddm_record_qword(L"UserEscapeOperationTrace",
                              operation);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     return status;
 }
 
@@ -9722,7 +9764,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     if (adapter->rpc_poisoned || adapter->message_page == NULL) {
         ULONG reason = (adapter->rpc_poisoned ? 1u : 0u) |
             (adapter->message_page == NULL ? 2u : 0u);
-        ExReleaseFastMutex(&adapter->escape_mutex);
+        osvgpu_wddm_escape_unlock(adapter);
         osvgpu_wddm_record_qword(L"CreateAllocationPrePublishStatusTrace",
                                  STATUS_DEVICE_PROTOCOL_ERROR);
         osvgpu_wddm_record_qword(L"CreateAllocationPrePublishReasonTrace",
@@ -9744,7 +9786,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         NTSTATUS release_status =
             osvgpu_wddm_free_gpu_backing(adapter, allocation);
         if (NT_SUCCESS(release_status)) {
-            ExReleaseFastMutex(&adapter->escape_mutex);
+            osvgpu_wddm_escape_unlock(adapter);
             osvgpu_wddm_record_allocation_rpc(status, rpc_header,
                                              rpc_indices, rpc_poisoned);
             osvgpu_wddm_release_allocation_backing(allocation);
@@ -9764,7 +9806,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
     KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
 #endif
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     osvgpu_wddm_record_allocation_rpc(status, rpc_header,
                                      rpc_indices, rpc_poisoned);
     if (!NT_SUCCESS(status))
@@ -9917,7 +9959,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
 #endif
         ) {
             KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
-            ExReleaseFastMutex(&adapter->escape_mutex);
+            osvgpu_wddm_escape_unlock(adapter);
             return STATUS_DEVICE_BUSY;
         }
     }
@@ -9955,7 +9997,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
 #endif
         NTSTATUS status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
         if (!NT_SUCCESS(status)) {
-            ExReleaseFastMutex(&adapter->escape_mutex);
+            osvgpu_wddm_escape_unlock(adapter);
             return status;
         }
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
@@ -9972,7 +10014,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
         allocation->magic = 0;
         ExFreePoolWithTag(allocation, OSVGPU_WDDM_ALLOCATION_TAG);
     }
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     osvgpu_wddm_export_va_free_queued(adapter);
     if (resource != NULL) {
         resource->magic = 0;
@@ -10167,7 +10209,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
                 allocation->compute_owner = process;
                 InsertTailList(&process->compute_aliases, &allocation->compute_alias_link);
             }
-            ExReleaseFastMutex(&device->adapter->escape_mutex);
+            osvgpu_wddm_escape_unlock(device->adapter);
         }
         open_info->hDeviceSpecificAllocation = allocation;
         if (args->Flags.Create) {
@@ -10308,7 +10350,7 @@ static NTSTATUS osvgpu_wddm_open_virtual_context(osvgpu_wddm_context *context)
     stage = process->virtual_channel.stage;
     refused_function = adapter->gpuva_refused_function;
     refused_result = adapter->gpuva_refused_result;
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
 
     if (asked) {
         osvgpu_wddm_record_qword(L"GpuVaSpaceStatusTrace", (ULONG)space);
@@ -10580,7 +10622,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
      * with allocation/map/free callers, not just the doorbell exchange. */
     ExAcquireFastMutex(&adapter->escape_mutex);
     status = osvgpu_wddm_setup_graphics_channel(adapter);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     if (!NT_SUCCESS(status)) {
         osvgpu_wddm_record_qword(L"WddmRenderSetupStatusTrace",
                                  (ULONGLONG)(ULONG)status);
@@ -10827,7 +10869,7 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     adapter = context->device->adapter;
     ExAcquireFastMutex(&adapter->escape_mutex);
     status = osvgpu_wddm_setup_graphics_channel(adapter);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     if (!NT_SUCCESS(status)) {
         ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
         return status;
@@ -11125,7 +11167,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     ExAcquireFastMutex(&adapter->escape_mutex);
     status = osvgpu_wddm_setup_graphics_channel(adapter);
     if(NT_SUCCESS(status))status=osvgpu_wddm_prepare_texture_backing(adapter);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     /* Fast mutex raises IRQL to APC_LEVEL; record only after releasing it. */
     if(!NT_SUCCESS(status)){
         osvgpu_wddm_record_qword(L"TextureBackingStatusTrace",status);
@@ -11215,7 +11257,7 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
 {
     ExAcquireFastMutex(&adapter->escape_mutex);
     const NTSTATUS status = osvgpu_wddm_setup_twod_locked(adapter);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     return status;
 }
 
@@ -11799,7 +11841,7 @@ static NTSTATUS osvgpu_wddm_render_spirv_with(HANDLE context_handle,
         osvgpu_wddm_adapter *adapter = context->device->adapter;
         ExAcquireFastMutex(&adapter->escape_mutex);
         NTSTATUS backed = osvgpu_wddm_prepare_texture_backing(adapter);
-        ExReleaseFastMutex(&adapter->escape_mutex);
+        osvgpu_wddm_escape_unlock(adapter);
         if (!NT_SUCCESS(backed)) {
             ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
             return backed;
@@ -11848,7 +11890,7 @@ static NTSTATUS osvgpu_wddm_render_spirv_with(HANDLE context_handle,
             } else {
                 ExAcquireFastMutex(&adapter->escape_mutex);
                 status = osvgpu_wddm_setup_graphics_channel(adapter);
-                ExReleaseFastMutex(&adapter->escape_mutex);
+                osvgpu_wddm_escape_unlock(adapter);
             }
             if (NT_SUCCESS(status)) {
                 RtlCopyMemory(args->pDmaBuffer, push, words * sizeof(*push));
@@ -11929,7 +11971,7 @@ static NTSTATUS osvgpu_wddm_render_timestamp(HANDLE context_handle,
     osvgpu_wddm_adapter *adapter = context->device->adapter;
     ExAcquireFastMutex(&adapter->escape_mutex);
     const NTSTATUS status = osvgpu_wddm_setup_graphics_channel(adapter);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     if (!NT_SUCCESS(status))
         return status;
     RtlCopyMemory(args->pDmaBuffer, push, words * sizeof(*push));
@@ -12138,7 +12180,7 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
         osvgpu_wddm_adapter *adapter = context->device->adapter;
         ExAcquireFastMutex(&adapter->escape_mutex);
         const NTSTATUS status = osvgpu_wddm_setup_compute_channel(adapter);
-        ExReleaseFastMutex(&adapter->escape_mutex);
+        osvgpu_wddm_escape_unlock(adapter);
         return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
     }
 
@@ -12204,7 +12246,7 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
         rpc_function = header[3];
         rpc_result = header[4];
     }
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     /* Registry writes require PASSIVE_LEVEL, restored when the mutex is released. */
     if (isolated && NT_SUCCESS(status))
         osvgpu_wddm_record_qword(first_process_channel ? L"ComputeFirstProcessChannelTrace" :
@@ -12388,7 +12430,7 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + data->dma_bytes;
     args->pDmaBufferPrivateData = (PUCHAR)data + sizeof(*data);
 done:
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     if (NT_SUCCESS(status))
         osvgpu_wddm_record_qword(L"ComputeGeneralChannelTrace", process->compute.channel_handle);
     else
@@ -12478,7 +12520,7 @@ static NTSTATUS osvgpu_wddm_render_resolve(HANDLE context_handle, INOUT_PDXGKARG
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + data->dma_bytes;
     args->pDmaBufferPrivateData = (PUCHAR)data + sizeof(*data);
 out:
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     return status;
 }
 #endif
@@ -14135,7 +14177,7 @@ static NTSTATUS osvgpu_wddm_bind_primary_pages(osvgpu_wddm_adapter *adapter,
         status = osvgpu_wddm_allocate_gpu_backing(adapter, allocation);
         allocation->desc.gpu_virtual_address = allocation->gpu_virtual_address;
     }
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     if (pinned != NULL) {
         MmUnlockPages(pinned);
         IoFreeMdl(pinned);
@@ -14249,7 +14291,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
                     allocation->gpu_virtual_address = 0;
                     allocation->desc.gpu_virtual_address = 0;
                 }
-                ExReleaseFastMutex(&adapter->escape_mutex);
+                osvgpu_wddm_escape_unlock(adapter);
                 osvgpu_wddm_record_qword(L"PrimaryUnbindStatusTrace", (ULONG)status);
                 osvgpu_wddm_export_va_free_queued(adapter);
                 if (!NT_SUCCESS(status))
@@ -14908,7 +14950,7 @@ static NTSTATUS osvgpu_wddm_reset_scheduled_queue(osvgpu_wddm_adapter *adapter,
     adapter->graphics_restart_pending = TRUE;
 out:
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     return status;
 }
 
@@ -14939,7 +14981,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_restart_from_timeout(HANDLE adapter_handle)
             KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         }
     }
-    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(adapter);
     return status;
 }
 
@@ -15016,7 +15058,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_process(
      * reference. */
     ExAcquireFastMutex(&process->adapter->escape_mutex);
     osvgpu_wddm_gpuva_unlist(process);
-    ExReleaseFastMutex(&process->adapter->escape_mutex);
+    osvgpu_wddm_escape_unlock(process->adapter);
 #endif
     osvgpu_wddm_release_process(process);
     return STATUS_SUCCESS;

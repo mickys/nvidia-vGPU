@@ -63,6 +63,10 @@ static void drop_mutex(PFAST_MUTEX mutex)
 #undef ExReleaseFastMutex
 #define ExAcquireFastMutex(mutex) take_mutex(mutex)
 #define ExReleaseFastMutex(mutex) drop_mutex(mutex)
+/* wddm.c's release, which also writes a waiting failure record
+ * (tests/test_wddm_rpc_failure.py runs that). */
+#define osvgpu_wddm_escape_unlock(adapter) \
+    ExReleaseFastMutex(&(adapter)->escape_mutex)
 /* SubmitCommandVirtual reads a record under graphics_submit_lock, so each time
  * it is taken stands for one wait for such a reader. */
 static unsigned reader_waits;

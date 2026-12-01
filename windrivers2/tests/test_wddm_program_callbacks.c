@@ -80,6 +80,12 @@ static void ExReleaseFastMutex(int *lock)
     *lock = 0;
 }
 
+/* wddm.c's release, which also writes a waiting failure record. */
+static void osvgpu_wddm_escape_unlock(osvgpu_wddm_adapter *adapter)
+{
+    ExReleaseFastMutex(&adapter->escape_mutex);
+}
+
 static void InsertTailList(LIST_ENTRY *head, LIST_ENTRY *entry)
 {
     entry->Flink = head;
