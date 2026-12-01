@@ -2506,16 +2506,28 @@ static void check_post_cached(void)
     CHECK(adapter.post.presents == 1 && adapter.post.copied_cached &&
           adapter.post.cached_frames == 1 && adapter.post.frames == 2 &&
           !adapter.post.checks && adapter.post.last_us == 30000);
+    /* The first copy took no whole microsecond: the longest copy and both
+     * totals are this one's (card #323). */
+    CHECK(adapter.post.max_us == 30000 && adapter.post.total_us == 30000 &&
+          adapter.post.cached_total_us == 30000);
 
     /* The next look, with nothing new, reads the primary and finds that it
      * differs: counted, and the primary's picture wins. What differed is
-     * logged, with the time since the cached copy ended: here 70 ms. Counted
-     * from that copy's start it would be 100 ms. */
+     * logged, with the time from the cached copy's end to this check's start:
+     * here 50 ms and the clock's step to that start, 70 ms. Counted from the
+     * cached copy's start it would be 100 ms; counted to this check's end,
+     * whose copy takes 20 ms, 90 ms (card #323). */
     CHECK(!adapter.post.mismatch_log.mismatches);
-    source_clock_step = 700000;
+    source_clock_step = 500000;
     (void)source_address_clock(NULL);
-    source_clock_step = 1;
+    source_clock_step = 200000;
     CHECK(osvgpu_wddm_post_refresh(&adapter) == TRUE);
+    source_clock_step = 1;
+    /* A shorter copy that was not from a cached surface: the maximum stays,
+     * the total grows and the cached total does not. */
+    CHECK(adapter.post.last_us == 20000 && adapter.post.max_us == 30000 &&
+          adapter.post.total_us == 50000 &&
+          adapter.post.cached_total_us == 30000);
     check_post_mismatch(1, 1, 1280 * 800, 0, 0, 1279, 799, back[0],
                         ramfb_primary[0]);
     CHECK(adapter.post.mismatch_log.version == 1 &&
@@ -2533,8 +2545,13 @@ static void check_post_cached(void)
     /* Where they agree, the unused top byte does not count. */
     for (i = 0; i < 1280 * 800; ++i)
         back[i] = ramfb_primary[i] | 0xff000000u;
+    source_clock_step = 400000;
     PRESENT(whole);
+    source_clock_step = 1;
     SHOWS(back);
+    /* A longer cached copy: a new maximum, and both totals grow. */
+    CHECK(adapter.post.max_us == 40000 && adapter.post.total_us == 90000 &&
+          adapter.post.cached_total_us == 70000);
     CHECK(osvgpu_wddm_post_refresh(&adapter) == FALSE);
     CHECK(adapter.post.checks == 2 && adapter.post.check_mismatches == 1 &&
           adapter.post.mismatch_log.mismatches == 1);

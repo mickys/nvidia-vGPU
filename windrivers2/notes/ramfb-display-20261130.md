@@ -795,3 +795,11 @@ a time counted from that copy's start would have passed. In the first mismatch c
 cached copy now takes 30 ms of the replay's clock: the entry's 70 ms is the time from the copy's end, and counted from
 its start it would be 100 ms. A changed copy of `wddm.c` that keeps the copy's start as `cached_end` passes the old
 test and fails the new one. No guest ran, and the rest of card #306 is not taken here.
+
+**Two test gaps left by #306, closed (card #323; test only).** The check's copy took one clock tick, so a time measured
+to its end instead of its start still gave 70 ms; it now takes 20 ms of the replay's clock, and measured to its end the
+entry would read 90 ms. The test also checks `max_us`, `total_us` and `cached_total_us` exactly after a cached copy of
+30 ms, after the 20 ms check (the maximum stays, the cached total does not grow) and after a cached copy of 40 ms (a new
+maximum). Changed copies of `wddm.c` that measure to the check's end, leave out the maximum's or either total's update,
+take the last copy as the maximum, or add every copy to the cached total each fail the new test; the first, and the
+three that leave out an update, pass the old one. No guest ran.
