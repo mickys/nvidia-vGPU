@@ -404,6 +404,18 @@ int main(void)
             functions.pfnCalcPrivateShaderSize(nobody, vertex, NULL) == OSVGPU_REFUSED_SIZE,
             "another program gets the 10.x answer");
     }
+    /* The pipeline answer beside an offered 11.0 DDI names every level the
+     * driver has, one bit each (card #337). */
+    {
+        D3D11DDI_3DPIPELINESUPPORT_CAPS pipeline = {0};
+        D3D10_2DDIARG_GETCAPS caps = {.Type = D3D11DDICAPS_3DPIPELINESUPPORT,
+            .pData = &pipeline, .DataSize = sizeof(pipeline)};
+        const UINT ten = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0);
+        const UINT ten_one = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);
+        check(adapter_2.pfnGetCaps(open.hAdapter, &caps) == S_OK &&
+            pipeline.Caps == (OSVGPU_EXPERIMENTAL_D3D10_1 ? ten | ten_one : ten),
+            "the pipeline answer has a bit for each level, and none above 10.x");
+    }
     check(adapter_2.pfnCloseAdapter(open.hAdapter) == S_OK, "close adapter 10.2");
 
     printf("PASS D3D11 device table: %u checks\n", checks);

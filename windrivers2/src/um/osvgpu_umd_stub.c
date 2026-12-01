@@ -2520,8 +2520,11 @@ static HRESULT APIENTRY osvgpu_get_supported_versions(
     versions[1] = D3D11_0_DDI_SUPPORTED;
 #endif
 #if OSVGPU_DDI_TRACE
-    osvgpu_trace_status("GetSupportedVersions interface", (HRESULT)(versions[0] >> 32));
-    osvgpu_trace_status("GetSupportedVersions build", (HRESULT)(UINT)versions[0]);
+    /* The whole list, in the order the runtime is given it (card #337). */
+    for (UINT i = 0; i < *entry_count; ++i) {
+        osvgpu_trace_status("GetSupportedVersions interface", (HRESULT)(versions[i] >> 32));
+        osvgpu_trace_status("GetSupportedVersions build", (HRESULT)(UINT)versions[i]);
+    }
 #endif
     return S_OK;
 #endif
@@ -2573,6 +2576,15 @@ static HRESULT APIENTRY osvgpu_get_caps(
             D3D11DDI_3DPIPELINELEVEL_10_1);
 #else
             D3D11DDI_3DPIPELINELEVEL_10_0);
+#endif
+#if OSVGPU_INTERNAL_D3D11_DDI && OSVGPU_EXPERIMENTAL_D3D10_1
+        /* The header's comment on Caps ORs one encoded bit per level. A driver
+         * that offers the 11.0 DDI names the lower level too (card #337). */
+        caps->Caps |= D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(
+            D3D11DDI_3DPIPELINELEVEL_10_0);
+#endif
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("GetCaps 3D pipeline answer", (HRESULT)caps->Caps);
 #endif
         return S_OK;
     }
@@ -5059,6 +5071,10 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(
     HRESULT status;
     if (args == NULL || args->pAdapterFuncs_2 == NULL)
         return E_INVALIDARG;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("OpenAdapter10_2 interface", (HRESULT)args->Interface);
+    osvgpu_trace_status("OpenAdapter10_2 version", (HRESULT)args->Version);
+#endif
     status = osvgpu_open_adapter(args);
     if (FAILED(status))
         return status;
