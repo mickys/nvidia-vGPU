@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT
+// Samples every level of block-linear BC3_UNORM and BC1_UNORM_SRGB mip chains
+// on the vGPU and on WARP in one process and compares every texel (card #329).
+// The vGPU makes and samples these chains only in a build with
+// OSVGPU_INTERNAL_BC3_MIP_SAMPLE, OSVGPU_INTERNAL_BC1_SRGB_MIP_SAMPLE and
+// OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV set.
+//
+// Every compressed block of a chain holds one colour of its own (a permutation
+// of the 16-bit colours numbers them), so a read from the wrong block, level or
+// offset shows as another colour. Each level is drawn texel for texel with a
+// point sampler, pixel stage, t0 with s0, twice: through a view of the whole
+// chain with SampleLevel(level), and through a view of that level alone with
+// SampleLevel(0). The target is cleared to a colour no texel decodes to, so a
+// dropped draw shows. Each vGPU picture is compared with WARP's and with the
+// block colours decoded here.
+//
+// Usage: test_d3d11_bc_mips [--warp-only]
+// --warp-only compares WARP with the colours decoded here, to check the test.
+// Exit 0: every level drawn and within the tolerance. 1: otherwise. 2: setup.
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include "../src/um/osvgpu_test_adapter.hpp"
+
+static const char shaders[] = R"(
+Texture2D image : register(t0);
+SamplerState state : register(s0);
+cbuffer Level : register(b0) { float2 extent; float lod; float unused; };
+float4 vs(float2 p : POSITION) : SV_Position { return float4(p, 0, 1); }
+float4 ps(float4 at : SV_Position) : SV_Target {
+    return image.SampleLevel(state, at.xy / extent, lod); }
+)";
+
+// The largest per-channel difference accepted between two decodes of one texel.
+static const unsigned TOLERANCE = 2;
+static const UINT TARGET = 512, CLEARED = 0x00ff00ffu; /* magenta, alpha 0 */
+static int failures;
+
+struct Chain { DXGI_FORMAT format; const char *name; UINT width, height, levels; };
+// 16x8 and 64x64 clamp the block height at once or a few levels down; 300x180 is
+// not a power of two; 68x340 and 512x512 start at the largest block height.
+static const Chain chains[] = {
+    {DXGI_FORMAT_BC3_UNORM, "BC3_UNORM", 16, 8, 3},
+    {DXGI_FORMAT_BC3_UNORM, "BC3_UNORM", 64, 64, 7},
+    {DXGI_FORMAT_BC3_UNORM, "BC3_UNORM", 300, 180, 9},
+    {DXGI_FORMAT_BC3_UNORM, "BC3_UNORM", 68, 340, 9},
+    {DXGI_FORMAT_BC3_UNORM, "BC3_UNORM", 512, 512, 10},
+    {DXGI_FORMAT_BC1_UNORM_SRGB, "BC1_UNORM_SRGB", 16, 8, 3},
+    {DXGI_FORMAT_BC1_UNORM_SRGB, "BC1_UNORM_SRGB", 64, 64, 7},
+    {DXGI_FORMAT_BC1_UNORM_SRGB, "BC1_UNORM_SRGB", 300, 180, 9},
+    {DXGI_FORMAT_BC1_UNORM_SRGB, "BC1_UNORM_SRGB", 68, 340, 9},
+    {DXGI_FORMAT_BC1_UNORM_SRGB, "BC1_UNORM_SRGB", 512, 512, 10},
+};
+
+static void check(HRESULT hr, const char *operation)
+{
+    if (FAILED(hr)) {
+        std::printf("%s failed: 0x%08lx\n", operation, static_cast<unsigned long>(hr));
+        std::exit(2);
+    }
+}
+
+static UINT side(UINT base, UINT level) { return base >> level ? base >> level : 1; }
+
+// Block number `index` of a chain: its 5:6:5 colour and, for BC3, its alpha.
+static UINT colour_of(UINT index) { return (index * 40503u + 0x1234u) & 0xffffu; }
+static UINT alpha_of(UINT index) { return (index * 37u + 11u) & 0xffu; }
+
+// What a texel of that block reads as, written to an RGBA8_UNORM target.
+static UINT expected(const Chain &chain, UINT index)
+{
+    const UINT c = colour_of(index);
+    const double unit[3] = {(c >> 11) / 31.0, ((c >> 5) & 63u) / 63.0, (c & 31u) / 31.0};
+    UINT out = (chain.format == DXGI_FORMAT_BC3_UNORM ? alpha_of(index) : 255u) << 24;
+    for (UINT i = 0; i < 3; ++i) {
+        double value = unit[i];
+        if (chain.format == DXGI_FORMAT_BC1_UNORM_SRGB)
+            value = value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+        out |= static_cast<UINT>(value * 255.0 + 0.5) << (8 * i);
+    }
+    return out;
+}
+
+static unsigned apart(UINT a, UINT b)
+{
+    unsigned largest = 0;
+    for (UINT i = 0; i < 4; ++i) {
+        const int d = static_cast<int>((a >> (8 * i)) & 255u) - static_cast<int>((b >> (8 * i)) & 255u);
+        const unsigned size = static_cast<unsigned>(d < 0 ? -d : d);
+        if (size > largest) largest = size;
+    }
+    return largest;
+}
+
+struct Level { bool drawn; std::vector<UINT> whole, alone; };
+struct Result { bool made; HRESULT status; std::vector<UINT> first_block; std::vector<Level> levels; };
+
+struct Side {
+    ID3D11Device *device = nullptr;
+    ID3D11DeviceContext *context = nullptr;
+    ID3D11Texture2D *target = nullptr, *copy = nullptr;
+    ID3D11RenderTargetView *rtv = nullptr;
+    ID3D11Buffer *constants = nullptr, *vertices = nullptr;
+    ID3D11VertexShader *vs = nullptr;
+    ID3D11PixelShader *ps = nullptr;
+    ID3D11InputLayout *layout = nullptr;
+    ID3D11SamplerState *points = nullptr;
+    ID3D11RasterizerState *raster = nullptr;
+};
+
+static Side open_side(IDXGIAdapter *adapter, bool warp)
+{
+    Side s;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+    D3D_FEATURE_LEVEL selected;
+    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+        0, &level, 1, D3D11_SDK_VERSION, &s.device, &selected, &s.context), "D3D11CreateDevice");
+    if (!warp && !osvgpu_test_adapter_identity(s.device, adapter)) std::exit(2);
+    D3D11_TEXTURE2D_DESC desc = {TARGET, TARGET, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    check(s.device->CreateTexture2D(&desc, nullptr, &s.target), "CreateTarget");
+    check(s.device->CreateRenderTargetView(s.target, nullptr, &s.rtv), "CreateRTV");
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(s.device->CreateTexture2D(&desc, nullptr, &s.copy), "CreateStaging");
+    const D3D11_BUFFER_DESC constant_desc = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    check(s.device->CreateBuffer(&constant_desc, nullptr, &s.constants), "CreateConstants");
+    static const float triangle[3][2] = {{-1, -1}, {-1, 3}, {3, -1}};
+    const D3D11_BUFFER_DESC vertex_desc = {sizeof(triangle), D3D11_USAGE_IMMUTABLE,
+        D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA vertex_data = {triangle, 0, 0};
+    check(s.device->CreateBuffer(&vertex_desc, &vertex_data, &s.vertices), "CreateVertices");
+    ID3DBlob *code = nullptr;
+    check(D3DCompile(shaders, sizeof(shaders) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
+        &code, nullptr), "CompileVS");
+    check(s.device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+        &s.vs), "CreateVertexShader");
+    const D3D11_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0,
+        D3D11_INPUT_PER_VERTEX_DATA, 0};
+    check(s.device->CreateInputLayout(&element, 1, code->GetBufferPointer(), code->GetBufferSize(),
+        &s.layout), "CreateInputLayout");
+    code->Release();
+    check(D3DCompile(shaders, sizeof(shaders) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
+        &code, nullptr), "CompilePS");
+    check(s.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+        &s.ps), "CreatePixelShader");
+    code->Release();
+    D3D11_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    check(s.device->CreateSamplerState(&sampler, &s.points), "CreateSampler");
+    D3D11_RASTERIZER_DESC raster = {};
+    raster.FillMode = D3D11_FILL_SOLID;
+    raster.CullMode = D3D11_CULL_NONE;
+    raster.DepthClipEnable = TRUE;
+    check(s.device->CreateRasterizerState(&raster, &s.raster), "CreateRasterizer");
+    return s;
+}
+
+// The level's picture through `view`, reading its mip `lod`; empty if a call failed.
+static std::vector<UINT> draw(Side &s, ID3D11ShaderResourceView *view, UINT width, UINT height,
+    float lod)
+{
+    static const float clear[4] = {1, 0, 1, 0};
+    const float constants[4] = {static_cast<float>(width), static_cast<float>(height), lod, 0};
+    const UINT stride = 8, offset = 0;
+    const D3D11_VIEWPORT viewport = {0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+    s.context->ClearState();
+    s.context->UpdateSubresource(s.constants, 0, nullptr, constants, 0, 0);
+    s.context->ClearRenderTargetView(s.rtv, clear);
+    s.context->OMSetRenderTargets(1, &s.rtv, nullptr);
+    s.context->RSSetViewports(1, &viewport);
+    s.context->RSSetState(s.raster);
+    s.context->IASetInputLayout(s.layout);
+    s.context->IASetVertexBuffers(0, 1, &s.vertices, &stride, &offset);
+    s.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    s.context->VSSetShader(s.vs, nullptr, 0);
+    s.context->PSSetShader(s.ps, nullptr, 0);
+    s.context->PSSetConstantBuffers(0, 1, &s.constants);
+    s.context->PSSetShaderResources(0, 1, &view);
+    s.context->PSSetSamplers(0, 1, &s.points);
+    s.context->Draw(3, 0);
+    s.context->CopyResource(s.copy, s.target);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(s.context->Map(s.copy, 0, D3D11_MAP_READ, 0, &mapped)))
+        return std::vector<UINT>();
+    std::vector<UINT> pixels(static_cast<size_t>(width) * height);
+    for (UINT y = 0; y < height; ++y)
+        std::memcpy(&pixels[static_cast<size_t>(y) * width],
+            static_cast<const BYTE *>(mapped.pData) + y * mapped.RowPitch, width * 4);
+    s.context->Unmap(s.copy, 0);
+    return pixels;
+}
+
+static Result run(Side &s, const Chain &chain)
+{
+    Result result = {false, S_OK, {}, {}};
+    const UINT block_bytes = chain.format == DXGI_FORMAT_BC3_UNORM ? 16 : 8;
+    std::vector<std::vector<BYTE>> data(chain.levels);
+    std::vector<D3D11_SUBRESOURCE_DATA> initial(chain.levels);
+    UINT index = 0;
+    for (UINT level = 0; level < chain.levels; ++level) {
+        const UINT across = (side(chain.width, level) + 3) / 4;
+        const UINT down = (side(chain.height, level) + 3) / 4;
+        result.first_block.push_back(index);
+        data[level].assign(static_cast<size_t>(across) * down * block_bytes, 0);
+        for (UINT b = 0; b < across * down; ++b, ++index) {
+            BYTE *block = &data[level][static_cast<size_t>(b) * block_bytes];
+            if (block_bytes == 16) {
+                // Both alpha ends equal, every alpha index 0.
+                block[0] = block[1] = static_cast<BYTE>(alpha_of(index));
+                block += 8;
+            }
+            // Both colour ends equal, every colour index 0.
+            const UINT c = colour_of(index);
+            block[0] = block[2] = static_cast<BYTE>(c);
+            block[1] = block[3] = static_cast<BYTE>(c >> 8);
+        }
+        initial[level] = {data[level].data(), across * block_bytes, 0};
+    }
+    const D3D11_TEXTURE2D_DESC desc = {chain.width, chain.height, chain.levels, 1, chain.format,
+        {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ID3D11Texture2D *texture = nullptr;
+    result.status = s.device->CreateTexture2D(&desc, initial.data(), &texture);
+    if (FAILED(result.status)) return result;
+    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+    view_desc.Format = chain.format;
+    view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    view_desc.Texture2D.MipLevels = chain.levels;
+    ID3D11ShaderResourceView *whole = nullptr;
+    result.status = s.device->CreateShaderResourceView(texture, &view_desc, &whole);
+    if (FAILED(result.status)) { texture->Release(); return result; }
+    result.made = true;
+    for (UINT level = 0; level < chain.levels; ++level) {
+        const UINT width = side(chain.width, level), height = side(chain.height, level);
+        Level picture = {true, {}, {}};
+        picture.whole = draw(s, whole, width, height, static_cast<float>(level));
+        view_desc.Texture2D.MostDetailedMip = level;
+        view_desc.Texture2D.MipLevels = 1;
+        ID3D11ShaderResourceView *one = nullptr;
+        const HRESULT made = s.device->CreateShaderResourceView(texture, &view_desc, &one);
+        if (SUCCEEDED(made)) {
+            picture.alone = draw(s, one, width, height, 0);
+            one->Release();
+        }
+        picture.drawn = !picture.whole.empty() && !picture.alone.empty();
+        result.levels.push_back(picture);
+        if (FAILED(s.device->GetDeviceRemovedReason())) break;
+    }
+    whole->Release();
+    texture->Release();
+    return result;
+}
+
+// One picture against the block colours decoded here and, when given, WARP's.
+static void judge(const Chain &chain, UINT level, const char *how, const Result &ours,
+    const std::vector<UINT> &picture, const std::vector<UINT> *warp)
+{
+    const UINT width = side(chain.width, level), height = side(chain.height, level);
+    const UINT across = (width + 3) / 4;
+    unsigned cleared = 0, off_decode = 0, worst_decode = 0, off_warp = 0, worst_warp = 0;
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            const size_t at = static_cast<size_t>(y) * width + x;
+            const UINT want = expected(chain, ours.first_block[level] + (y / 4) * across + x / 4);
+            if (picture[at] == CLEARED) ++cleared;
+            const unsigned from_decode = apart(picture[at], want);
+            if (from_decode > TOLERANCE) ++off_decode;
+            if (from_decode > worst_decode) worst_decode = from_decode;
+            if (warp) {
+                const unsigned from_warp = apart(picture[at], (*warp)[at]);
+                if (from_warp > TOLERANCE) ++off_warp;
+                if (from_warp > worst_warp) worst_warp = from_warp;
+            }
+        }
+    const bool good = !cleared && !off_decode && !off_warp;
+    if (!good) ++failures;
+    std::printf("%s %ux%ux%u level=%u (%ux%u) %s: texels=%u clear=%u decode_off=%u decode_max=%u",
+        chain.name, chain.width, chain.height, chain.levels, level, width, height, how,
+        width * height, cleared, off_decode, worst_decode);
+    if (warp)
+        std::printf(" warp_off=%u warp_max=%u", off_warp, worst_warp);
+    std::printf(" %s\n", good ? "ok" : "BAD");
+}
+
+int main(int argc, char **argv)
+{
+    const bool warp_only = argc == 2 && !std::strcmp(argv[1], "--warp-only");
+    if (argc != 1 && !warp_only) return 2;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    IDXGIAdapter *adapter = nullptr;
+    if (!warp_only) {
+        IDXGIFactory *factory = nullptr;
+        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
+            "CreateDXGIFactory");
+        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
+            DXGI_ADAPTER_DESC info = {};
+            adapter->GetDesc(&info);
+            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
+            adapter->Release();
+            adapter = nullptr;
+        }
+        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
+    }
+    Side reference = open_side(nullptr, true);
+    Side ours;
+    if (!warp_only) ours = open_side(adapter, false);
+    unsigned drawn = 0, wanted = 0;
+    for (const Chain &chain : chains) {
+        const Result theirs = run(reference, chain);
+        if (!theirs.made || theirs.levels.size() != chain.levels) {
+            std::printf("%s %ux%ux%u: WARP did not draw it (0x%08lx)\n", chain.name, chain.width,
+                chain.height, chain.levels, static_cast<unsigned long>(theirs.status));
+            return 2;
+        }
+        wanted += 2 * chain.levels;
+        const Result mine = warp_only ? theirs : run(ours, chain);
+        if (!mine.made) {
+            std::printf("%s %ux%ux%u: not made, 0x%08lx BAD\n", chain.name, chain.width,
+                chain.height, chain.levels, static_cast<unsigned long>(mine.status));
+            ++failures;
+            continue;
+        }
+        for (UINT level = 0; level < chain.levels; ++level) {
+            if (level >= mine.levels.size() || !mine.levels[level].drawn) {
+                std::printf("%s %ux%ux%u level=%u: not run BAD\n", chain.name, chain.width,
+                    chain.height, chain.levels, level);
+                ++failures;
+                continue;
+            }
+            drawn += 2;
+            judge(chain, level, "whole-view", mine, mine.levels[level].whole,
+                warp_only ? nullptr : &theirs.levels[level].whole);
+            judge(chain, level, "level-view", mine, mine.levels[level].alone,
+                warp_only ? nullptr : &theirs.levels[level].alone);
+        }
+        if (!warp_only) {
+            const HRESULT removed = ours.device->GetDeviceRemovedReason();
+            if (FAILED(removed)) {
+                std::printf("vGPU device removed: 0x%08lx\n", static_cast<unsigned long>(removed));
+                ++failures;
+                break;
+            }
+        }
+    }
+    std::printf("%s: pictures=%u of %u failures=%d tolerance=%u%s\n",
+        failures || drawn != wanted ? "FAIL" : "PASS", drawn, wanted, failures, TOLERANCE,
+        warp_only ? " (WARP against the decode)" : "");
+    return failures || drawn != wanted ? 1 : 0;
+}

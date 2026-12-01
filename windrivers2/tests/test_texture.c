@@ -528,9 +528,126 @@ static void fp16_cube_view_off(void)
 #endif
 }
 
+/* Card #329: what the GPU may read through a block-linear BC mip chain's
+ * header, derived from the header's eight words alone by the rule of NIL, the
+ * texture layout library of the pinned Mesa (0a6fa60a, src/nouveau/nil): the
+ * header holds level 0's block height; at each level it is lowered to the
+ * smallest power of two GOBs that covers the level's rows of blocks
+ * (Tiling::clamp, "done by the hardware at each LOD"); a block is one GOB (64
+ * bytes by 8 rows) wide; each level is rounded up to whole blocks and follows
+ * the one before. Nothing here calls the driver's layout code to derive them.
+ * It says where the hardware reads if it follows that rule, not that it does. */
+struct bc_header_reads {
+    uint64_t base, end;
+    uint32_t width, height, levels, view_first, view_last;
+    uint64_t offset[16], size[16], row[16];
+};
+
+static int bc_header_decode(const uint32_t w[8], uint32_t block_bytes,
+    struct bc_header_reads *r)
+{
+    /* Block-linear, one GOB wide and deep, depth one. */
+    if ((w[2] >> 21) != 3u || (w[2] & 0x001f0000u) || (w[3] & 7u) || ((w[3] >> 6) & 7u) ||
+        ((w[5] >> 16) & 0x7fffu) || (w[1] & 511u))
+        return -1;
+    const uint32_t base_log2 = (w[3] >> 3) & 7u;
+    r->base = w[1] | ((uint64_t)(w[2] & 0xffffu) << 32);
+    r->width = (w[4] & 0xffffu) + 1u;
+    r->height = (w[5] & 0xffffu) + 1u;
+    r->levels = (w[3] >> 28) + 1u;
+    r->view_first = w[7] & 15u;
+    r->view_last = (w[7] >> 4) & 15u;
+    if (r->view_first > r->view_last || r->view_last >= r->levels)
+        return -1;
+    uint64_t at = 0;
+    for (uint32_t level = 0; level < r->levels; ++level) {
+        const uint32_t width = r->width >> level ? r->width >> level : 1u;
+        const uint32_t height = r->height >> level ? r->height >> level : 1u;
+        const uint32_t gob_rows = ((height + 3u) / 4u + 7u) / 8u;
+        uint32_t log2 = 0;
+        while ((1u << log2) < gob_rows)
+            ++log2;
+        if (log2 > base_log2)
+            log2 = base_log2;
+        const uint64_t row = (((width + 3u) / 4u) * (uint64_t)block_bytes + 63u) / 64u * 64u;
+        const uint64_t tile_rows = 8u << log2;
+        const uint64_t rows = ((height + 3u) / 4u + tile_rows - 1u) / tile_rows * tile_rows;
+        r->offset[level] = at;
+        r->row[level] = row;
+        r->size[level] = row * rows;
+        at += row * rows;
+    }
+    r->end = at;
+    return 0;
+}
+
+/* Every chain the layout accepts for this size, through the header function
+ * the miniport uses: the levels the rule derives are where the driver uploads
+ * them, and the last one ends inside the allocation. */
+static void bc_chain_extent(uint32_t format, uint32_t width, uint32_t height,
+    unsigned long long *chains, uint64_t *largest_slack)
+{
+    const uint32_t block_bytes = format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? 16u : 8u;
+    const uint32_t storage = format == OSVGPU_DXGI_FORMAT_BC3_UNORM ?
+        OSVGPU_UMD_RESOURCE_TILED_BC3 : OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB;
+    for (uint32_t count = 2; count <= OSVGPU_MAX_MIP_LEVELS; ++count) {
+        struct osvgpu_mip_layout layout;
+        if (osvgpu_bc_layout_make_storage(format, width, height, count, storage, &layout))
+            continue;
+        const uint32_t bytes = osvgpu_bc3_allocation_bytes(&layout);
+        const struct osvgpu_draw_allocation chain = {0x140000000ULL, bytes,
+            storage | (count << OSVGPU_UMD_RESOURCE_MIP_SHIFT), width, height,
+            layout.levels[0].row_bytes, format};
+        /* The whole chain, its first level alone, and its last level alone. */
+        const uint32_t views[3][2] = {{0, count}, {0, 1}, {count - 1, 1}};
+        for (unsigned v = 0; v < 3; ++v) {
+            uint32_t header[8];
+            struct bc_header_reads reads;
+            assert(!osvgpu_bc_mip_texture_header(&chain, format, views[v][0], views[v][1],
+                header));
+            assert(!bc_header_decode(header, block_bytes, &reads));
+            assert(reads.base == chain.gpu_va && reads.width == width &&
+                   reads.height == height && reads.view_first == views[v][0] &&
+                   reads.view_last == views[v][0] + views[v][1] - 1);
+            assert(reads.levels == (reads.view_last ? count : 1));
+            for (uint32_t level = 0; level < reads.levels; ++level) {
+                assert(reads.offset[level] == layout.levels[level].offset);
+                assert(reads.size[level] == layout.levels[level].bytes);
+                assert(reads.row[level] == layout.levels[level].row_bytes);
+            }
+            assert(reads.end <= bytes);
+            if (v == 0 && bytes - reads.end > *largest_slack)
+                *largest_slack = bytes - reads.end;
+        }
+        ++*chains;
+    }
+}
+
+static void bc_chain_extents(void)
+{
+    static const uint32_t formats[] = {OSVGPU_DXGI_FORMAT_BC3_UNORM,
+        OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB};
+    /* Every height and every width up to the limit, each against sizes at the
+     * block-height steps and the limit. */
+    static const uint32_t edges[] = {1, 4, 5, 16, 17, 64, 65, 257, 512, 513, 1024, 4096, 8192};
+    unsigned long long chains = 0;
+    uint64_t slack = 0;
+    for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f)
+        for (uint32_t side = 1; side <= OSVGPU_UMD_MAX_TEXTURE_DIMENSION; ++side)
+            for (unsigned e = 0; e < sizeof(edges) / sizeof(edges[0]); ++e) {
+                bc_chain_extent(formats[f], edges[e], side, &chains, &slack);
+                bc_chain_extent(formats[f], side, edges[e], &chains, &slack);
+            }
+    assert(chains);
+    printf("block-linear BC chains: %llu checked, every level where NIL's rule puts it and "
+           "inside the allocation (largest unused tail %llu bytes)\n", chains,
+           (unsigned long long)slack);
+}
+
 int main(void)
 {
  fp16_cube_view_off();
+ bc_chain_extents();
  rgba8_4x_header();
  bc1_bindings();
  bc3_vertex_bindings();
