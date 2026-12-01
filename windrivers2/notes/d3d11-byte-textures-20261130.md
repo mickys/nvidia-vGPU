@@ -434,3 +434,37 @@ TDR event in the searches made. A live `journalctl -k -f` watch on the host, sep
 while the guest did; `journalctl -k` over the window (28 kernel lines) has no `NVRM: Xid`, and the same search over
 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory pressure. The child was then reset to the base and shut
 off.
+
+## A8 and R8 chains filtered on a guest (card #278, first piece, 2026-12-01)
+
+**Test only; no driver change.** `test_d3d11_byte_textures --filter` makes a vGPU device and a WARP device in one
+process, draws a 64x64 A8 and R8 chain (seven levels, each with its own texels) through the same sampler on both, and
+compares every target pixel, allowing a difference of 2 in a channel. It also copies a sampled chain to another one, a
+box of level 1 into a single-level texture and a box of level 2 into level 1 of another chain, and compares every byte.
+
+**Guest:** signed trial 2026.11.30.6138 with default switches (the build script recorded `main` at `6db44646` with the
+staged test change only), `c01`, base `b0004`, round r0009; two sessions, each one install and one cold boot, the
+program once in each. The second run's program also counts the vGPU pixels still holding the clear colour; its 20 check
+lines are the same as the first run's. The vGPU device is feature level 10_1 here, WARP's 11_0.
+
+| Case, for A8 and for R8 | Result |
+| --- | --- |
+| bilinear, point mip: levels 0, 1 and 3 into 48x48 | within 2; at most 9 pixels of 2,304 above 1 |
+| trilinear: levels 0.5, 1.25 and 2.75 into 48x48 | within 2; at most 11 above 1 |
+| trilinear, level from derivatives: into 24x24 and 10x10 | within 2; at most 2 above 1 |
+| copies (the three above) | all 15,018 bytes as WARP's |
+| **anisotropic, 4x**, from derivatives into 48x12 | **nothing drawn:** all 576 vGPU pixels keep the clear colour; WARP draws |
+
+- **The anisotropic draw is dropped, and the application is not told.** By the code (`osvgpu_draw_textures`), outside
+  its special BC1 and BGRA array profiles, a draw with an anisotropic sampler is admitted only when its stage is the
+  pixel stage and binds one view, an RGBA8 or BGRA8 one; an A8 or R8 view does not count, so the draw is rejected.
+  The test saw no failed call and no device removal.
+  Nothing refuses it where the application could learn of it: the sampler and textures are created, and the draw is
+  dropped. This is an open defect, not something the driver declines to offer; nothing was changed here (card #302).
+- At both sessions' guest readings: code 0, no minidump, bugcheck 1001, application error or display or TDR event.
+  A live `journalctl -k -f` watch on the host ran during each; `journalctl -k` over the sessions (40 and 35 kernel
+  lines) has no `NVRM: Xid`, and the same search over 2026-11-30 16:25 to 16:26 finds that day's Xid 31. No memory
+  pressure. The child was then reset to the base and shut off.
+- **Not tested:** other `MaxAnisotropy` values, address modes other than clamp, other texture sizes, shader models above
+  4.0, and anisotropic sampling of an RGBA8 chain in this test. The rest of card #278 (arrays, render-target and
+  generated-mip chains) was not looked at.
