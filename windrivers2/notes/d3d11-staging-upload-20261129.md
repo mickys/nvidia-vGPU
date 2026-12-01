@@ -576,7 +576,7 @@ then reset to the base and shut off. No memory pressure was run.
 
 **Still open:** a resolve Blt into an opened surface (it needs the 4x qualification), and `OpenedWrite` lines for
 `Map`, mip generation, resolve, unordered access clears, draws, clears and Present destinations (none is added here).
-(Card #262, next section, fixes and tests what the resolve Blt does, offline.)
+(Card #262, next section, pins down and tests what the resolve Blt does, offline; its behaviour is unchanged.)
 
 ## The `OpenedWrite` lines offline, and a resolve Blt into an opened surface (card #262, 2026-12-01)
 

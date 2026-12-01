@@ -5,7 +5,7 @@
  * outside the program. Each route that logs a line is run into a surface from
  * OpenResource and must give exactly that line; into a private surface, none.
  *
- * It also fixes what a Resolve|Present Blt into an opened surface does (card
+ * It also pins down what a Resolve|Present Blt into an opened surface does (card
  * #262): with the 4x qualification it is allowed for all three origins, as the
  * plain DXGI Blt is, and is refused before any lock when the surface does not
  * match or the device has no qualification. */
