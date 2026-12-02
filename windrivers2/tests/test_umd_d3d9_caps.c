@@ -234,6 +234,26 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     caps.DataSize = sizeof(output);
     CHECK(get_caps(adapter, &caps) == S_OK);
     CHECK(!memcmp(output, expected, sizeof(output)));
+#if OSVGPU_INTERNAL_D3D9_HAL
+    /* Both copy operations are required for mip filtering a chain. */
+    const UINT copy = OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    const UINT source = OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE;
+    const UINT feature_sets[] = {copy, source, copy | source};
+    osvgpu_umd_adapter_info *adapter_info = adapter;
+    const UINT saved_features = adapter_info->features3;
+    D3DCAPS9 mip_caps = implemented;
+    mip_caps.TextureFilterCaps |= D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR;
+    mip_caps.RasterCaps |= D3DPRASTERCAPS_MIPMAPLODBIAS;
+    for (UINT i = 0; i < sizeof(feature_sets) / sizeof(feature_sets[0]); ++i) {
+        adapter_info->features3 = saved_features | feature_sets[i];
+        const D3DCAPS9 *wanted = feature_sets[i] == (copy | source) ? &mip_caps : &implemented;
+        memcpy(expected, wanted, sizeof(*wanted));
+        memset(output, 0xa5, sizeof(output));
+        CHECK(get_caps(adapter, &caps) == S_OK);
+        CHECK(!memcmp(output, expected, sizeof(output)));
+    }
+    adapter_info->features3 = saved_features;
+#endif
     return 0;
 }
 

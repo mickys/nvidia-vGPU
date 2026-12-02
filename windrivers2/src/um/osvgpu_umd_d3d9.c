@@ -175,6 +175,7 @@ static HRESULT osvgpu_d3d9_answer_caps(
     if (adapter == NULL || args == NULL)
         return E_INVALIDARG;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    D3DCAPS9 caps;
     D3DDDIQUERYTYPE queries[OSVGPU_D3D9_MAX_QUERY_TYPES];
     const UINT query_count = osvgpu_d3d9_query_types(adapter, queries);
 #endif
@@ -191,6 +192,14 @@ static HRESULT osvgpu_d3d9_answer_caps(
     case D3DDDICAPS_GETD3D9CAPS:
         data = &osvgpu_d3d9_caps;
         size = sizeof(osvgpu_d3d9_caps);
+#if OSVGPU_INTERNAL_D3D9_HAL
+        if (osvgpu_d3d9_mip_copies(adapter)) {
+            caps = osvgpu_d3d9_caps;
+            caps.TextureFilterCaps |= D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR;
+            caps.RasterCaps |= D3DPRASTERCAPS_MIPMAPLODBIAS;
+            data = &caps;
+        }
+#endif
         break;
 #if OSVGPU_INTERNAL_D3D9_HAL
     case D3DDDICAPS_GETD3DQUERYCOUNT:
