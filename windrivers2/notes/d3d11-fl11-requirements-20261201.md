@@ -124,7 +124,7 @@ the page itself was not fetched again. A default driver hands the runtime the 10
   as one is the Vulkan rule that table serves; it was not read from the class header and **has not run on a GPU**.
   The element stays 4 bytes in the draw's bounds check. The change is in default builds, in the shared validator and
   encoder; no miniport source file reads a draw's attribute formats itself. Whether the 10.x levels require the two
-  formats was not read. The guest read-back is card #363.
+  formats was not read. The guest read-back is card #363; its result is in the last section.
 - **Index buffer.** `R16_UINT` and `R32_UINT`, and no other format on the page.
 - **Stream output.** With the default switches the 11.0 table has no `CalcPrivateGeometryShaderWithStreamOutput`,
   `CreateGeometryShaderWithStreamOutput` or `DrawAuto`. It does have `SoSetTargets`, which stores the buffers, and
@@ -395,3 +395,38 @@ pixel. It asked the 11.0 table; a default driver hands the runtime the 10.0 and 
   shapes, creation with data, and sampling (any address mode, any level) were not asked.
 - **UAV rows.** Not run: `osvgpu_set_render_targets_11` rejects a UAV bind that names any view, and the compute stage's
   slots are filled only when the device has the private compute qualification (`qualify_compute_prepare`).
+
+## `B8G8R8A8_UNORM` and `B8G8R8X8_UNORM` vertex elements on a guest (card #363, 2026-12-01)
+
+**Both read as WARP reads them, in one run.** Trial 2026.11.30.6420: `76efab02`, which has #350's merge `97283555`,
+plus this card's probe and its build rule (staged tree `44e36df4`; the driver sources are `76efab02`'s), default
+switches. c04, round r0009, one boot after the install boot. `tests/test_d3d11_bgra_vertex.cpp` was run first on WARP
+alone (6 of 6 pictures as expected), then once on the vGPU and WARP.
+
+It fills a 64x64 `R8G8B8A8_UNORM` target with 128 triangles. Each triangle's three vertices hold one four-byte value of
+its own, with four different bytes, except that in a `B8G8R8X8` element the fourth byte is `0x40`, and `0x00` or `0xFF`
+on every sixteenth triangle and the one after it. Each format is drawn from a colour stream of its own (stride 4, a
+1,536-byte buffer that ends on the last element's last byte) and interleaved after the position (stride 12).
+`R8G8B8A8_UNORM` is the control.
+
+| Format | Both layouts: pixels equal to WARP | Pixels off the diagonals equal to the expected colour | Example: stored bytes, read as R, G, B, A |
+| --- | --- | --- | --- |
+| `R8G8B8A8_UNORM` | 4096 of 4096 | 3584 of 3584 | `0b 54 c9 93` reads `0b 54 c9 93` |
+| `B8G8R8A8_UNORM` | 4096 of 4096 | 3584 of 3584 | `0b 54 c9 93` reads `c9 54 0b 93` |
+| `B8G8R8X8_UNORM` | 4096 of 4096 | 3584 of 3584; alpha is 255 in all 4096 | `0b 54 c9 00` reads `c9 54 0b ff` |
+
+So red and blue are swapped as Direct3D defines, and the missing alpha of the `X` format reads as one, whatever the
+`X` byte holds. Both WARP and the vGPU answer `CheckFormatSupport` for all three formats with the vertex-buffer bit.
+
+**Host.** `journalctl -k` from 18:47:55 to 18:53:00 has 64 lines (header not counted; other slots' lines among them)
+and no Xid; the control window 2026-11-30 16:25:00 to 16:26:00 has 3016 lines and one Xid 31. A live `journalctl -k -f`
+watch ran in both boots. No bugcheck, dump, display event 4101 or application fault in the guest after either probe
+run. Three starts: the first after reset 57 ended during boot (18:48:09 to 18:48:15); the script saw the domain off,
+waited at most 30 s for the first `child start` command to return, and started a second one at 18:48:45, which came up;
+the measurement boot's one start at 18:50:28 came up. c04 was reset before and after (resets 57 and 58) and is shut off
+(`virsh domstate`).
+
+**Limits.** One run. `vs_4_0` with a `float4` input, non-indexed triangle lists, per-vertex data, buffers at offset 0.
+Not run: indexed or instanced draws, element offsets other than 0 and 8, nonzero stream offsets, a stream that ends on a
+page boundary or past the buffer (the probe's own-stream buffer is not a whole number of pages), stream output, and
+feature level 11_0. A right picture does not show how many bytes the hardware fetched for the `X` format's element.
