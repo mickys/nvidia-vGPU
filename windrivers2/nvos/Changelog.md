@@ -1,3 +1,7 @@
+## Windows shader compiler trial media (card #382) · OFFLINE, evidence only
+
+Two test-signed packages contain the corrected shader compiler. Trial 2026.12.2.1366 targets #366 BC mip decode from source 2d053a6b. Trial 2026.12.2.1360 targets the historical FP16 cube overlay at tree 2b4acf9c. Both media manifests and all 14 standalone signature checks passed independently. The corrected compiler compiled VS and PS at request flags 0x300 and 0x38f. The stale compiler rejected both flagged requests. Native decode and cube comparisons remain open.
+
 ## SPIR-V resource re-marking and retirement (card #387) · OFFLINE, merge `31f20a1f`
 
 Seven gated Wine scenarios passed. The two controls that cleared target or vertex ownership failed at their intended assertions. Signaling the retirement event released deferred backing. Offline test coverage for #367.
