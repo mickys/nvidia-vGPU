@@ -15,8 +15,9 @@
 // A pixel whose coordinate is within 1/64 of a texel of a point-sampled texel
 // edge is not compared; the line says how many were.
 //
-// Usage: test_d3d9_max_mip_level [--adapter0 | --warp-on12]
-// Without an option the NVIDIA adapter is used, and our driver must be loaded.
+// Usage: test_d3d9_max_mip_level [--adapter0 | --warp-on12] [--setlod-only]
+// --setlod-only changes the LOD of one bound managed texture and reads each draw.
+// By default the NVIDIA adapter is used, and our driver must be loaded.
 // --adapter0 uses adapter 0 as a reference: where it loads our driver, as on a
 // guest whose only display is the vGPU, it says so and exits 2.
 // --warp-on12 makes the Direct3D 9 object through Direct3DCreate9On12 over a
@@ -146,13 +147,13 @@ static bool expected(const chain &c, UINT level, const view &v, UINT px, UINT py
 struct vertex { float x, y, z, rhw, u, v; };
 
 // Draws the quad and returns what DrawPrimitiveUP said.
-static HRESULT draw(IDirect3DTexture9 *texture, const view &v)
+static HRESULT draw(IDirect3DTexture9 *texture, const view &v, bool bind = true)
 {
     const float a = -0.5f, b = extent - 0.5f;
     const vertex corners[4] = {{a, a, 0.5f, 1, v.low, v.low}, {b, a, 0.5f, 1, v.high, v.low},
                                {a, b, 0.5f, 1, v.low, v.high}, {b, b, 0.5f, 1, v.high, v.high}};
     CALL(device->Clear(0, nullptr, D3DCLEAR_TARGET, background, 1.0f, 0));
-    CALL(device->SetTexture(0, texture));
+    if (bind) CALL(device->SetTexture(0, texture));
     CALL(device->SetSamplerState(0, D3DSAMP_MINFILTER, v.filter));
     CALL(device->SetSamplerState(0, D3DSAMP_MAGFILTER, v.filter));
     CALL(device->SetSamplerState(0, D3DSAMP_ADDRESSU, v.mode));
@@ -213,6 +214,35 @@ static void level_case(const chain &c, UINT level, const view &v, const char *wh
         return;
     }
     compare(name, c, level, v);
+}
+
+// Keep the texture bound so the runtime must apply SetLOD without another
+// application SetTexture or MAXMIPLEVEL call between draws.
+static void run_setlod_cases()
+{
+    chain managed = {65, 9, 0, nullptr};
+    if (make_chain(managed, D3DPOOL_MANAGED) &&
+        CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0)) &&
+        CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE)) &&
+        CALL(device->SetTexture(0, managed.texture))) {
+        const DWORD requested[] = {0, 2, MAXDWORD, 0};
+        for (DWORD lod : requested) {
+            const DWORD level = lod < managed.levels ? lod : managed.levels - 1;
+            const DWORD returned = managed.texture->SetLOD(lod);
+            const DWORD actual = managed.texture->GetLOD();
+            printf("SetLOD(%lu) returned %lu, GetLOD=%lu, expected=%lu\n",
+                   static_cast<unsigned long>(lod), static_cast<unsigned long>(returned),
+                   static_cast<unsigned long>(actual), static_cast<unsigned long>(level));
+            if (actual != level) ++failures;
+            char name[96];
+            snprintf(name, sizeof(name), "managed SetLOD(%lu) shows level %lu",
+                     static_cast<unsigned long>(lod), static_cast<unsigned long>(level));
+            if (CALL(draw(managed.texture, inside, false)))
+                compare(name, managed, level, inside);
+        }
+        CALL(device->SetTexture(0, nullptr));
+    }
+    if (managed.texture) managed.texture->Release();
 }
 
 static void run_cases()
@@ -310,9 +340,13 @@ static IDirect3D9 *create_on_warp()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool adapter0 = argc == 2 && !strcmp(argv[1], "--adapter0");
-    const bool on12 = argc == 2 && !strcmp(argv[1], "--warp-on12");
-    if (argc != 1 && !adapter0 && !on12) return 2;
+    bool adapter0 = false, on12 = false, setlod_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--adapter0") && !adapter0 && !on12) adapter0 = true;
+        else if (!strcmp(argv[i], "--warp-on12") && !adapter0 && !on12) on12 = true;
+        else if (!strcmp(argv[i], "--setlod-only") && !setlod_only) setlod_only = true;
+        else return 2;
+    }
     IDirect3D9 *d3d = on12 ? create_on_warp() : Direct3DCreate9(D3D_SDK_VERSION);
     if (!d3d) { puts("no Direct3D 9 object"); return 2; }
     UINT ordinal = D3DADAPTER_DEFAULT;
@@ -373,7 +407,8 @@ int main(int argc, char **argv)
         CALL(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
         CALL(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1));
         CALL(device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE));
-        run_cases();
+        if (setlod_only) run_setlod_cases();
+        else run_cases();
     }
     printf("%s: %u judged cases, %u failure(s)\n", failures ? "FAIL" : "PASS", judged, failures);
     return failures ? 1 : 0;

@@ -2116,7 +2116,11 @@ static HRESULT APIENTRY set_texture(HANDLE handle, UINT stage, HANDLE texture)
     if (!device) return E_INVALIDARG;
     /* Only stage 0 is sampled; a draw refuses an enabled stage 1. */
     if (stage) return S_OK;
-    if (texture && !find_resource(handle, texture)) return E_INVALIDARG;
+    const osvgpu_d3d9_resource *resource = texture ? find_resource(handle, texture) : NULL;
+    if (texture && !resource) return E_INVALIDARG;
+    OSVGPU_D3D9_TRACE("D3D9Tex alloc w h levels", resource ? resource->allocation : 0,
+        resource ? resource->width : 0, resource ? resource->height : 0,
+        resource ? resource->levels : 0);
     device->texture = texture;
     return S_OK;
 }
@@ -2126,6 +2130,10 @@ static HRESULT APIENTRY set_texture_stage_state(HANDLE handle,
 {
     osvgpu_d3d9_device *device = handle;
     if (!device || !args) return E_INVALIDARG;
+#if OSVGPU_DDI_TRACE
+    if (!args->Stage && args->State == D3DDDITSS_MAXMIPLEVEL)
+        OSVGPU_D3D9_TRACE("D3D9Tex MAXMIPLEVEL", args->Value);
+#endif
     if (!args->Stage && (UINT)args->State < ARRAYSIZE(device->stage))
         device->stage[args->State] = args->Value;
     if (args->Stage == 1 && args->State == D3DDDITSS_COLOROP)

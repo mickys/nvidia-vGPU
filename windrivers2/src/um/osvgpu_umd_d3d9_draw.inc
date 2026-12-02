@@ -778,6 +778,8 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         return D3DERR_NOTAVAILABLE;
     stage->texture = texture;
     stage->level = filtered ? 0 : largest;
+    OSVGPU_D3D9_TRACE("D3D9Mip alloc level max filter", texture->allocation,
+        stage->level, state[D3DDDITSS_MAXMIPLEVEL], state[D3DDDITSS_MIPFILTER]);
     stage->color_texture = color_texture;
     stage->alpha_texture = alpha_texture;
     /* D3DTADDRESS wrap, mirror and clamp have the packet's values. */
