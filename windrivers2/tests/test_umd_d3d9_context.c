@@ -1491,6 +1491,27 @@ static int check_dynamic_blocks(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     CHECK(blocks_are(format, base, pitch, dxt_columns, dxt_rows, ids));
     CHECK(funcs->pfnUnlock(device, &unlock) == S_OK && video_locks == locks);
 
+    /* As with the narrow formats (card #348), for a block-compressed one (card
+     * #361): a DoNotWait lock is answered from the shadow with the runtime busy,
+     * and the unlock's own lock, which unpacks the blocks into video memory,
+     * waits. */
+    video_busy_status = D3DERR_WASSTILLDRAWING;
+    const unsigned no_wait = video_nowait_locks;
+    locks = video_locks;
+    lock = (D3DDDIARG_LOCK){.hResource = video.hResource, .Flags = {.DoNotWait = 1}};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK && lock.pSurfData == base &&
+          video_locks == locks);
+    for (UINT by = 0; by < dxt_rows; ++by)
+        for (UINT bx = 0; bx < dxt_columns; ++bx) {
+            ids[by][bx] = 130u + by * dxt_columns + bx;
+            solid_block(format, base + by * pitch + bx * size, ids[by][bx]);
+        }
+    memset((void *)target_backing, 0x5a, 9 * 512);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK && video_locks == locks + 1 &&
+          video_nowait_locks == no_wait);
+    video_busy_status = S_OK;
+    CHECK(video_shows(format, 0, 512, 65, 9, (RECT){0, 0, 65, 9}, ids));
+
     /* UpdateTexture from system blocks fills video memory and the later lock. */
     for (UINT by = 0; by < dxt_rows; ++by)
         for (UINT bx = 0; bx < dxt_columns; ++bx) {

@@ -630,12 +630,27 @@ now covers them:
   narrow format that the replay's widened-format test makes is answered from the shadow with no runtime lock. Its
   unlock takes one runtime lock without `DonotWait`, and video memory then holds the widened texels. So such an unlock
   can still wait for the GPU, as the section above says. DXT textures go through the same write back; this case was not
-  added for them.
+  added for them here (card #361 added it: next section).
 - **A read-only `DoNotWait` lock asks not to wait**, idle and busy (a level of a dynamic chain).
 - **So does a `DoNotWait` lock of a plain offscreen video surface** (no texture, not dynamic), idle and busy.
 
 Each part was broken once in the driver: the earlier test passed with every one of the four breaks, and the new test
 fails with each. For the source lock it fails at the one-allocation copy, the first of its two copy cases, so the break
 never reached the second.
+
+**Not shown:** anything of a real runtime or GPU, as above.
+
+## The write back of a DXT texture waits too, tested (card #361, one piece, 2026-12-01)
+
+Test and note only: the driver is unchanged. Offline, HAL build, the mock runtime of the sections above. #348's review
+found that a change which skipped the waiting write back only for `DXT1`, `DXT3` and `DXT5` still passed the test.
+For the dynamic one-level texture of each of the three, `tests/test_umd_d3d9_context.c` now does what the narrow-format
+case does: with the mock busy, a `DoNotWait` lock is answered from the shadow with no runtime lock, all the blocks are
+rewritten, and the unlock takes one runtime lock without `DonotWait`; video memory then holds the new blocks, unpacked.
+It adds no draw, so #346's packet-count pin is unchanged.
+
+**Control** (the test loads the user-mode DLL, so the change is made there): a DLL whose write back asks the runtime not
+to wait for block-compressed formats only passes the earlier test, and the new one fails at that unlock. The unchanged
+DLL passes both.
 
 **Not shown:** anything of a real runtime or GPU, as above.
