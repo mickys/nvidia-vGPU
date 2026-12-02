@@ -955,10 +955,12 @@ static void step_alpha(bool flip)
 // presents and again half a second later. A FLIPEX device is made with
 // D3DCREATE_ENABLE_PRESENTSTATS, which Windows asks for before the statistics
 // mean anything; the first GetPresentStats of such a chain may answer
-// D3DERR_PRESENT_STATISTICS_DISJOINT. The other chains are made without the
-// flag, so what their statistics calls answer is no evidence about the driver
-// (card #349). A measurement: it judges only that the calls that make and
-// present the chain succeed and that a last colour reaches the screen.
+// D3DERR_PRESENT_STATISTICS_DISJOINT. The chains named "PresentEx" are made
+// without the flag, so what their statistics calls answer is no evidence about
+// the driver (card #349). Those named "PresentEx+flag" are chains without
+// FLIPEX made with it (card #364). A measurement: it judges only that the calls
+// that make and present the chain succeed and that a last colour reaches the
+// screen.
 static void step_present_stats()
 {
     IDirect3D9Ex *d3d = nullptr;
@@ -977,10 +979,15 @@ static void step_present_stats()
         {D3DPRESENT_INTERVAL_THREE, "interval three", 0x609020, 0x209060},
         {D3DPRESENT_INTERVAL_FOUR, "interval four", 0x902060, 0x602090},
     };
-    for (int flip = 0; flip < 2; ++flip)
-        for (int interval = 0; interval < 5; ++interval) {
+    /* Kind 2 (card #364): the chain without FLIPEX made with the statistics
+     * flag too, at immediate and interval one; Microsoft says the statistics of a
+     * windowed blt-model chain are all zero. */
+    for (int kind = 0; kind < 3; ++kind)
+        for (int interval = 0; interval < (kind == 2 ? 2 : 5); ++interval) {
+            const bool flip = kind == 1;
             char name[48];
-            snprintf(name, sizeof(name), "%s %s", flip ? "FLIPEX" : "PresentEx",
+            snprintf(name, sizeof(name), "%s %s",
+                     flip ? "FLIPEX" : kind == 2 ? "PresentEx+flag" : "PresentEx",
                      intervals[interval].name);
             HWND window = make_window(40, 40, 320, 240);
             D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
@@ -991,7 +998,7 @@ static void step_present_stats()
             }
             IDirect3DDevice9Ex *device = nullptr;
             const DWORD behaviour = D3DCREATE_SOFTWARE_VERTEXPROCESSING |
-                (flip ? D3DCREATE_ENABLE_PRESENTSTATS : 0);
+                (kind ? D3DCREATE_ENABLE_PRESENTSTATS : 0);
             const HRESULT made = d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
                 behaviour, &pp, nullptr, &device);
             printf("create %s: CreateDeviceEx=0x%08lx\n", name,

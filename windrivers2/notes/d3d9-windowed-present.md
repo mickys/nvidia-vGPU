@@ -650,3 +650,56 @@ step was `test_d3d9_window_ops present-stats`.
 **Still open** (card #364): who writes the zeros, blt-model statistics with the flag, the lagging `PresentCount`, what
 paces interval one, full screen and its intervals, why the FLIPEX window shows opaque and DWM's view of `A8R8G8B8`
 buffers, a per-pixel-alpha window, other applications and what the miniport sees of these presents.
+
+## Blt-model statistics with the flag: not available, and the structure comes back zeroed (card #364, one case, 2026-12-01)
+
+**Change: the guest test only.** `test_d3d9_window_ops present-stats` also runs the chain without FLIPEX made with
+`D3DCREATE_ENABLE_PRESENTSTATS` ("PresentEx+flag"), at the immediate and interval-one settings. #333 and #349 never gave
+a chain without FLIPEX the flag.
+
+**Result,** all six readings of the two new chains (three each: at once, after ten more presents, 500 ms later; at least
+250 presents had been made):
+
+| Call | Chain without the flag (as before) | Chain without FLIPEX, with the flag (new) |
+| --- | --- | --- |
+| `GetLastPresentCount` | `0x8876086c` (`D3DERR_INVALIDCALL`) | `S_OK`, **count 0** |
+| `GetPresentStats` | `0x8876086c` | **`0x8876086a` (`D3DERR_NOTAVAILABLE`)** |
+| `D3DPRESENTSTATS`, filled with `0xA5` first | still the pattern | **every field 0**, `SyncGPUTime` included |
+
+Microsoft's "Direct3D 9Ex Improvements" article (the section above) says a windowed blt-model chain's statistics are all
+zero. The fields here are zero and the count is 0, but `GetPresentStats` does not succeed; what the article says the
+call returns was not re-read for this card, and **no reference driver ran beside ours.** Which layer answers was not
+established: the user-mode driver's table has no call for these statistics. An application cannot take the zeros as
+readings without looking at the result.
+
+The FLIPEX readings were as #349 describes them: the refresh counts and times 0, `PresentCount` behind
+`GetLastPresentCount` (239, 239 and 255 against 250, 260 and 260 immediate; 244, 254 and 258 at interval one).
+Intervals two to four were again refused with `D3DERR_INVALIDCALL`. Pacing over 240 presents, immediate and interval
+one: without the flag 180.1 and 57.1 a second, with it 178.1 and 59.8, FLIPEX 139.2 and 59.3 (one run; the host's load
+was not measured).
+
+**Run.** `c01`, round r0009, base `b0004`, signed trial 2026.11.30.6144 from `33dccf43` plus the test change (tree
+`b34285fe`), `OSVGPU_INTERNAL_D3D9_HAL=1`; the build script recorded the source in the package log. One test boot after
+the install: `ex` and `flipex` (controls, both passed), then `present-stats` (passed: no failed create or present, every
+last colour right). The test program's copy in the guest, hashed in the guest, equals the build's
+(`5d3e6d76...`). Starts (host time, UTC+2):
+
+| Time | Step |
+| --- | --- |
+| 18:50:16 | child reset (reset 80) |
+| 18:50:16 | start 1, release driver 6000: **the domain shut itself off after 6 s** |
+| 18:50:22 | start 2, release driver 6000: agent up 18:50:42; 6144 installed 18:51:26 |
+| 18:51:29 | clean stop, shut off by 18:51:59 |
+| 18:51:59 | start 3, the one test boot on 6144: agent up 18:52:17 |
+| 18:52:57 to 18:54:15 | `ex`, `flipex`, `present-stats` |
+| 18:54:21 | clean stop, shut off by 18:54:41 |
+| 18:54:59 | child reset (reset 81); shut off |
+
+Health after each step: device OK, no minidump, bugcheck event or application error; no display event in the list at the
+end. A live `journalctl -k -f` watch on the host ran during the session and saw nothing; `journalctl -k` from
+18:50:16 to 18:55:01 has 59 kernel lines and no `NVRM: Xid` (the same search over 2026-11-30 16:25 to 16:26 finds that day's
+one). No memory pressure.
+
+**Still open** (card #364's list): who writes the FLIPEX zeros and who refuses these calls, the lagging `PresentCount`,
+what paces interval one, full screen and its intervals, why the FLIPEX window shows opaque and DWM's view of
+`A8R8G8B8` buffers, a per-pixel-alpha window, other applications and what the miniport sees of these presents.
