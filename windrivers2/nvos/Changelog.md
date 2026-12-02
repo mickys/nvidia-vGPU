@@ -1,3 +1,7 @@
+## Single-sample alpha-to-coverage comparison (card #391) · NATIVE, evidence only
+
+Trial 2026.12.2.1386 on c03 matched WARP on all 405 coverage decisions, including 23 covered and 22 clear pixels for half alpha with alpha-to-coverage enabled. At half alpha, 113 covered samples stored alpha 0x7f on vGPU and 0x80 on WARP. The signed loaded driver reported Code 0, and c03 stopped cleanly with no NVIDIA Xid in the recorded interval. This covers the A2C arm of #386.
+
 ## Indexed FP16 cube draw preparation (card #390, merge `448eb137`) · OFFLINE qualification
 
 Offline qualification passed with cube storage enabled and disabled. Indexed t0 and t0+t127 packets produced 2,948 DMA bytes each when enabled and were refused with zero DMA when disabled. Scoped c03 trial 2360 matched WARP at all 384 pixels. The installation Xid follower gap was backfilled, and the shared Render marker does not identify a process. Default storage and broader #353/#360 cases remain open.
