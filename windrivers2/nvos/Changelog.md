@@ -1,3 +1,7 @@
+## Managed second start on r0010 (card #389) · NATIVE, evidence only
+
+The first managed starts of c03 and c04 on base b0004 ended before the guest agent connected. A single second start of each retained child reached driver 2026.11.30.6000 and adapter Code 0. The c03 WARP reference and all four c04 D3D10.x format queries passed. Both children stopped cleanly, with no new NVIDIA Xid in the recorded intervals. The initial shutdown initiator remains unknown.
+
 ## Windows shader compiler trial media (card #382) · OFFLINE, evidence only
 
 Two test-signed packages contain the corrected shader compiler. Trial 2026.12.2.1366 targets #366 BC mip decode from source 2d053a6b. Trial 2026.12.2.1360 targets the historical FP16 cube overlay at tree 2b4acf9c. Both media manifests and all 14 standalone signature checks passed independently. The corrected compiler compiled VS and PS at request flags 0x300 and 0x38f. The stale compiler rejected both flagged requests. Native decode and cube comparisons remain open.
