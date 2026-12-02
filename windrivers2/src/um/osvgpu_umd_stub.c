@@ -327,7 +327,8 @@ typedef struct osvgpu_umd_uav osvgpu_umd_uav;
 typedef struct osvgpu_umd_compute_program osvgpu_umd_compute_program;
 
 /* The surfaces uploads into GPU-used textures pass through
- * (osvgpu_umd_upload_ring.inc): one ring for each channel order and one for R8. */
+ * (osvgpu_umd_upload_ring.inc): one ring for each channel order and one for
+ * one-byte formats. */
 #define OSVGPU_UPLOAD_SLOTS 8u
 #define OSVGPU_UPLOAD_WIDTH 512u
 #define OSVGPU_UPLOAD_HEIGHT 256u

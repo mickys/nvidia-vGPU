@@ -855,9 +855,9 @@ A single-level, pitch-linear R8 texture that the GPU has used can now take the u
 linear color copies. This does not widen R8 into RGBA8: a separate ring allocates 512x256 R8 surfaces with a 512-byte
 pitch, rows and horizontal pieces advance by one byte per texel, and the miniport accepts only a non-tiled R8-to-R8
 pair. `osvgpu_encode_twod_rect_y8` exposes the existing rectangle encoder's NV902D Y8 mode: format `0xf3`, one byte per
-pixel, byte pitches and integer coordinates. The 128-byte pitch alignment rule is unchanged. A8, tiled R8, mip chains,
+pixel, byte pitches and integer coordinates. The 128-byte pitch alignment rule is unchanged. Tiled R8, mip chains,
 arrays, shared/opened/presentable textures, and destinations without the linear-copy feature keep their existing lock
-path. No hardware execution was added by this offline pass.
+path. A8 support is added in the next section. No hardware execution was added by this offline pass.
 
 `test_umd_upload_ring` checks an 8x8 update from 12-byte rows, including four untouched ring guards per row, then a
 640x2 update split into 512- and 128-byte pieces with exact source bytes and no locks. The base driver fails the first
@@ -873,3 +873,26 @@ Offline: UMD sweep 38 of 38 with the D3D9 HAL off and on, `make test` in both mo
 
 **Still (card #367):** A8 and other one-byte shapes, block-compressed and other formats through the ring,
 `GenerateMips`, the SPIR-V paths, and the guest checks. The tiled-array case is separately reviewed in #383.
+
+## Pitch-linear A8 through the same raw-byte Y8 ring (card #367, 2026-12-02)
+
+Single-level pitch-linear A8 now shares the one-byte upload ring with R8 where the miniport advertises
+`OSVGPU_UMD_FEATURE3_A8_COLOR_COPY` as well as linear color copies. The independent bit is necessary because an older
+miniport advertises the linear bit but rejects A8. Y8 is only a byte transport, not an alpha-to-luminance conversion:
+the ring stores A8 with its own format tag and 512-byte pitch, and KMD requires matching A8 allocations on both sides.
+A slot whose previous allocation has the other one-byte format is dropped only after its copy has retired, then
+reallocated with the new format. Mixed R8/A8 pairs are refused, as are tiled, mip, array, shared, opened and presentable
+shapes and destinations without the applicable capabilities. Everything else about the R8 route, including 128-byte
+pitch alignment and backing bounds, is unchanged.
+
+`test_umd_upload_ring` admits A8 and checks an 8x8 update from 12-byte rows, its A8 surface tag, four guards per row and
+no locks; tiled A8 still falls back. Alternating R8 and A8 through ten uploads crosses the ring wrap in both
+directions and checks every submitted allocation format and byte. With the A8 capability clear, an A8 update takes the
+actual lock while R8 still queues through its old route. The pre-A8 driver fails its eligibility assertion, and a
+four-byte A8 row mutant fails at the guard. The C6 replay accepts exact matching-A8 Y8 DMA and continues to reject
+R8/A8 mixed pairs; the base miniport fails the first A8 Render. Both UMD sweeps pass 38 of 38 with the D3D9 HAL off and
+on, `make test` passes in both modes, `test_wire`, both GPUMMU miniport builds and all three Wine replays pass. No guest
+or GPU run. Evidence: `tmp/runs/G05/goal7-card367-next/a8-rework`.
+
+**Still (card #367):** other one-byte shapes, block-compressed and other formats through the ring, `GenerateMips`, the
+SPIR-V paths, and the guest checks.

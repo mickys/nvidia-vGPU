@@ -3047,6 +3047,22 @@ static void color_copy_primaries(void)
         !memcmp(p->dma, p->expected, p->private.dma_bytes) &&
         p->dma[byte_words] == 0xa5a5a5a5 && p->dma[3] == 0xf3 && p->dma[22] == 0xf3);
     const osvgpu_wddm_allocation r8_source = surfaces[0], r8_target = surfaces[1];
+    /* Matching A8 allocations take the same raw Y8 path. Mixed R8/A8 pairs in
+     * the refusal loop still do not. */
+    surfaces[0].desc.format = surfaces[1].desc.format = OSVGPU_ESCAPE_FORMAT_A8_UNORM;
+    memset(p, 0, sizeof(*p));
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    byte_words = 0;
+    CHECK(osvgpu_encode_twod_rect_y8(&byte_source, &byte_destination, 3, 7, 1, 8, 33, 3,
+        p->expected, RTL_NUMBER_OF(p->expected), &byte_words) == OSVGPU_OK);
+    CHECK(p->private.dma_bytes == byte_words * sizeof(ULONG) &&
+        !memcmp(p->dma, p->expected, p->private.dma_bytes) &&
+        p->dma[byte_words] == 0xa5a5a5a5 && p->dma[3] == 0xf3 && p->dma[22] == 0xf3);
+    surfaces[0] = r8_source;
+    surfaces[1] = r8_target;
     for (UINT refusal = 0; refusal < 9; ++refusal) {
         surfaces[0] = r8_source;
         surfaces[1] = r8_target;
@@ -4940,6 +4956,7 @@ void mainCRTStartup(void)
     /* The GPU time packet bit is set in a build with the D3D9 switch too. */
     CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large |
                              OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
+                             OSVGPU_UMD_FEATURE3_A8_COLOR_COPY |
                              (OSVGPU_INTERNAL_D3D9_HAL ?
                               OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
                               OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW |

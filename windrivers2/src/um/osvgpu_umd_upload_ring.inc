@@ -17,8 +17,8 @@
  * of any size (one larger than a surface is copied as several pieces of at
  * most one surface each, card #118): block-linear ones, and pitch-linear ones where
  * the miniport copies between two linear surfaces
- * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY), including single-level R8 through
- * NV902D Y8 without widening, and, where it also writes BGRX8 that way
+ * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY), including single-level R8 and A8
+ * through NV902D Y8 without widening, and, where it also writes BGRX8 that way
  * (OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY), single-level pitch-linear BGRX8
  * textures, from a BGRA8 surface (card #179), and, with
  * OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY too, each level of a block-linear BGRX8
@@ -26,7 +26,8 @@
  * before. */
 
 #define OSVGPU_UPLOAD_TEXEL_BYTES(format) \
-    ((format) == OSVGPU_ESCAPE_FORMAT_R8_UNORM ? 1u : 4u)
+    ((format) == OSVGPU_ESCAPE_FORMAT_R8_UNORM || \
+     (format) == OSVGPU_ESCAPE_FORMAT_A8_UNORM ? 1u : 4u)
 #define OSVGPU_UPLOAD_PITCH(format) (OSVGPU_UPLOAD_WIDTH * OSVGPU_UPLOAD_TEXEL_BYTES(format))
 #define OSVGPU_UPLOAD_BYTES(format) (OSVGPU_UPLOAD_PITCH(format) * OSVGPU_UPLOAD_HEIGHT)
 
@@ -130,8 +131,12 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
         !(dst->bind_flags & D3D10_DDI_BIND_PRESENT) && width && height))
         return FALSE;
     const BOOL bgrx = osvgpu_bgrx8_format(dst->desc.format);
-    const BOOL r8 = dst->desc.format == OSVGPU_ESCAPE_FORMAT_R8_UNORM;
-    if (r8 ? !osvgpu_upload_linear_target(device, dst) :
+    const BOOL a8 = dst->desc.format == OSVGPU_ESCAPE_FORMAT_A8_UNORM;
+    const BOOL one_byte = dst->desc.format == OSVGPU_ESCAPE_FORMAT_R8_UNORM || a8;
+    if (a8 && (!device->adapter || !(device->adapter->adapter_info.features3 &
+            OSVGPU_UMD_FEATURE3_A8_COLOR_COPY)))
+        return FALSE;
+    if (one_byte ? !osvgpu_upload_linear_target(device, dst) :
         bgrx ? !(device->adapter && (device->adapter->adapter_info.features3 &
                      OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY)) :
                !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format))
@@ -140,7 +145,7 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
     struct osvgpu_mip_layout layout;
     /* A level of a BGRX8 chain needs a feature bit of its own. Only a UNORM
      * chain has a layout, so an sRGB one is no chain target. */
-    *chain = !r8 && (!bgrx || (device->adapter->adapter_info.features3 &
+    *chain = !one_byte && (!bgrx || (device->adapter->adapter_info.features3 &
                   OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY)) &&
         osvgpu_upload_chain_target(device, dst, &layout);
     if (*chain) {
@@ -173,7 +178,8 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
     const UINT texel_bytes = OSVGPU_UPLOAD_TEXEL_BYTES(format);
     osvgpu_umd_upload_ring *ring = &device->upload_rings[
         format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? 1u :
-        format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ? 2u : 0u];
+        (format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
+         format == OSVGPU_ESCAPE_FORMAT_A8_UNORM) ? 2u : 0u];
     osvgpu_umd_upload_slot *slot = &ring->slot[ring->next];
     if (slot->waiting) {
         osvgpu_umd_backing backing = {.retired = slot->retired, .waiting = TRUE};
@@ -181,6 +187,10 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
         if (FAILED(status)) return status;
         slot->waiting = FALSE;
     }
+    /* The slot is reusable only after the wait above. Its allocation's format
+     * must match too: R8 and A8 share this ring but not a KMD allocation. */
+    if (slot->surface && slot->surface->desc.format != format)
+        osvgpu_upload_drop(slot);
     if (!slot->surface &&
         FAILED(osvgpu_upload_surface(device, format, &slot->surface)))
         return S_FALSE;

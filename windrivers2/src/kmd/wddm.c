@@ -5628,6 +5628,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_LARGE_RENDER_TARGET_ENABLED && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET;
         info->features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
+                           OSVGPU_UMD_FEATURE3_A8_COLOR_COPY |
                            OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
                            OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY |
                            OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY;
@@ -11592,15 +11593,17 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     return osvgpu_wddm_twod_surface(allocation, surface, FALSE);
 }
 
-/* COPY_COLOR also takes two pitch-linear, single-level R8 surfaces. NV902D Y8
- * copies their bytes without widening them; no other one-byte shape is taken. */
-static BOOLEAN osvgpu_wddm_r8_copy_surface(const osvgpu_wddm_allocation *allocation,
+/* COPY_COLOR also takes two pitch-linear, single-level R8 or A8 surfaces of
+ * the same format. NV902D Y8 copies their bytes without widening them; no other
+ * one-byte shape is taken. */
+static BOOLEAN osvgpu_wddm_byte_copy_surface(const osvgpu_wddm_allocation *allocation,
     osvgpu_twod_surface *surface)
 {
     if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         !allocation->backing_mdl || !allocation->gpu_virtual_address ||
         !allocation->desc.allocation_bytes ||
-        allocation->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
+        (allocation->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
+         allocation->desc.format != OSVGPU_ESCAPE_FORMAT_A8_UNORM) ||
         allocation->desc.flags || allocation->is_standard || allocation->is_primary)
         return FALSE;
     surface->gpu_va = allocation->gpu_virtual_address;
@@ -12048,12 +12051,13 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
             color_src.rgba_order != color_dst.rgba_order)
             return STATUS_INVALID_PARAMETER;
     } else {
-        const BOOLEAN r8_copy = osvgpu_wddm_r8_copy_surface(source, &color_src) &&
-            osvgpu_wddm_r8_copy_surface(destination, &color_dst);
+        const BOOLEAN byte_copy = osvgpu_wddm_byte_copy_surface(source, &color_src) &&
+            osvgpu_wddm_byte_copy_surface(destination, &color_dst);
         if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
             command.size != sizeof(command) || command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR ||
-            (!r8_copy && (!osvgpu_wddm_copy_surface(source, &color_src) ||
+            (byte_copy && source->desc.format != destination->desc.format) ||
+            (!byte_copy && (!osvgpu_wddm_copy_surface(source, &color_src) ||
             (!osvgpu_wddm_copy_surface(destination, &color_dst) &&
              (color_src.tiled ||
               !osvgpu_wddm_bgrx_destination(destination, &color_dst))))) ||
@@ -12078,7 +12082,8 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
                 return STATUS_INVALID_PARAMETER;
             }
     } else {
-        const int encoded = source->desc.format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ?
+        const int encoded = source->desc.format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
+            source->desc.format == OSVGPU_ESCAPE_FORMAT_A8_UNORM ?
             osvgpu_encode_twod_rect_y8(&color_src, &color_dst, command.source_x,
                 command.source_y, command.destination_x, command.destination_y,
                 command.width, command.height, push, RTL_NUMBER_OF(push), &words) :

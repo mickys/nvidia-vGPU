@@ -51,7 +51,7 @@ print("#if OSVGPU_INTERNAL_GPUMMU")
 print(source[match.start():source.index("\n}", match.end()) + 2])
 print("#endif")
 for name in (
-    "osvgpu_wddm_twod_surface", "osvgpu_wddm_copy_surface", "osvgpu_wddm_r8_copy_surface", "osvgpu_wddm_bgrx_destination", "osvgpu_wddm_level_surface", "osvgpu_wddm_linear_level_source", "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
+    "osvgpu_wddm_twod_surface", "osvgpu_wddm_copy_surface", "osvgpu_wddm_byte_copy_surface", "osvgpu_wddm_bgrx_destination", "osvgpu_wddm_level_surface", "osvgpu_wddm_linear_level_source", "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
     "osvgpu_wddm_render_clear_only", "osvgpu_wddm_emit_draw",
     "osvgpu_wddm_draw_write_access", "osvgpu_wddm_mrt_write_access",
     "osvgpu_wddm_draw_render_slice",
