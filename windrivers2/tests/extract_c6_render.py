@@ -47,6 +47,12 @@ for name in (
                 "osvgpu_wddm_probe_capture_channel"):
         print("#endif")
 
+print("#if OSVGPU_INTERNAL_SCREEN_CAPTURE && OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE")
+match = re.search(r"^static NTSTATUS osvgpu_wddm_capture_setup_escape\([^;]+?\n\{",
+                  source, re.M)
+print(source[match.start():source.index("\n}", match.end()) + 2])
+print("#endif")
+
 match = re.search(r"^static NTSTATUS osvgpu_wddm_setup_virtual_channel\([^;]+?\n\{",
                   source, re.M)
 if not match:

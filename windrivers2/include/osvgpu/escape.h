@@ -224,6 +224,23 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
  * read it with a GPU copy, unmap, map page B at the same address and read it,
  * then A again, then release everything. */
 #define OSVGPU_ESCAPE_VA_REMAP_PROBE 12u
+#define OSVGPU_ESCAPE_CAPTURE_SETUP_PROBE 13u
+#define OSVGPU_CAPTURE_PROBE_ABI 1u
+#define OSVGPU_CAPTURE_PROBE_RPC_COUNT 12u
+#define OSVGPU_CAPTURE_PROBE_INSTANCE_CHARS 200u
+
+typedef struct osvgpu_escape_capture_setup {
+    uint32_t magic, version, operation, abi;
+    uint64_t expected_start, expected_pid;
+    uint16_t instance[OSVGPU_CAPTURE_PROBE_INSTANCE_CHARS];
+    uint32_t completed, final_status, setup_status, setup_stage;
+    uint32_t transport_poisoned, rpc_count;
+    struct {
+        uint32_t function, sequence, failure_step, sampled;
+        uint32_t header[8];
+    } rpc[OSVGPU_CAPTURE_PROBE_RPC_COUNT];
+} osvgpu_escape_capture_setup;
+
 #define OSVGPU_VA_PROBE_MEMORY    0x001u /* both pages registered */
 #define OSVGPU_VA_PROBE_RESERVED  0x002u /* reservation placed at gpu_va */
 #define OSVGPU_VA_PROBE_MAP_A     0x004u

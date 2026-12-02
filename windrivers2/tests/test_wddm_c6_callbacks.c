@@ -335,6 +335,15 @@ static ULONG compute_mock_fail_at, compute_mock_reject_at, compute_mock_bad_va_a
 static BOOLEAN compute_mock_enabled;
 /* The setup being replayed is the screen capture channel's (card #324). */
 static BOOLEAN capture_mock, capture_probe_mock;
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE && OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
+static BOOLEAN capture_escape_mock, capture_privileged;
+static KPROCESSOR_MODE capture_mode;
+static BOOLEAN capture_privilege(LUID luid, KPROCESSOR_MODE mode)
+{
+    CHECK(luid.LowPart == SE_TCB_PRIVILEGE && !luid.HighPart && mode == UserMode);
+    return capture_privileged;
+}
+#endif
 
 static PVOID osvgpu_wddm_alloc_page(void)
 {
@@ -456,7 +465,22 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     ++compute_mock_calls;
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
     if (capture_probe_mock) {
-        CHECK(mutex_depth == 1 && !locks && capture_refs == 1 && critical_depth == 1);
+        UINT refs = 1;
+#if OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
+        refs += capture_escape_mock;
+        if (capture_escape_mock) {
+            osvgpu_capture_probe_result *result = a->capture_result;
+            CHECK(a->capture_rpc_thread == PsGetCurrentThread() && result &&
+                result->rpc_count < OSVGPU_CAPTURE_PROBE_RPC_COUNT);
+            const ULONG index = result->rpc_count++;
+            result->rpc[index].function = function;
+            result->rpc[index].sequence = sequence;
+            result->rpc[index].sampled = TRUE;
+            if (compute_mock_reject_at == compute_mock_calls)
+                result->rpc[index].header[4] = 0x1234;
+        }
+#endif
+        CHECK(mutex_depth == 1 && !locks && capture_refs == refs && critical_depth == refs);
         if (function == OSVGPU_FN_FREE) {
             const UCHAR *payload = (const UCHAR *)a->message_page + OSVGPU_RPC_HEADER_BYTES;
             CHECK(length == OSVGPU_FREE_MESSAGE && compute_mock_u32(payload) == 0xc1d00001u &&
@@ -659,7 +683,20 @@ static ULONG osvgpu_wddm_reserve_resource_handle(
 static VOID osvgpu_wddm_release_resource_handle(
     osvgpu_wddm_resource_handles *handles, ULONG suffix);
 #endif
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE && OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
+#undef ExGetPreviousMode
+#define ExGetPreviousMode() capture_mode
+#undef SeSinglePrivilegeCheck
+#define SeSinglePrivilegeCheck capture_privilege
+#undef RtlCompareMemory
+#define RtlCompareMemory(a, b, size) (memcmp((a), (b), (size)) ? 0u : (size))
+#endif
 #include "c6-render.inc"
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE && OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE && \
+    OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE
+#undef ExGetPreviousMode
+#define ExGetPreviousMode() binding_mode
+#endif
 static KDEFERRED_ROUTINE osvgpu_wddm_completion_kick_dpc;
 #if OSVGPU_INTERNAL_GPUMMU
 #define MmFreeContiguousMemory host_free_page
@@ -3925,6 +3962,77 @@ static void channel_handles_outside_resources(const osvgpu_wddm_compute_channel 
 }
 
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
+#if OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
+static void capture_setup_escape(void)
+{
+    static osvgpu_wddm_adapter probe;
+    osvgpu_wddm_device device = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &probe};
+    osvgpu_escape_capture_setup packet = {
+        .magic = OSVGPU_ESCAPE_MAGIC, .version = OSVGPU_ESCAPE_VERSION,
+        .operation = OSVGPU_ESCAPE_CAPTURE_SETUP_PROBE, .abi = OSVGPU_CAPTURE_PROBE_ABI,
+        .expected_start = 42, .instance = {'P','C','I','\\','X'},
+    };
+    DXGKARG_ESCAPE args = {
+        .hDevice = (HANDLE)&device, .Flags = {.HardwareAccess = 1},
+        .pPrivateDriverData = &packet, .PrivateDriverDataSize = sizeof(packet),
+    };
+    memcpy(probe.source_identity_instance, packet.instance, sizeof(packet.instance));
+    probe.source_identity_chars = 5;
+    probe.bar0 = probe.send_page = probe.recv_page = probe.message_page = compute_mock_message;
+    probe.memory_stage = 3;
+    probe.capture_started = probe.graphics_accepting_submissions = TRUE;
+    probe.graphics_stage = 12;
+    probe.source_identity_start = 42;
+    compute_mock_page_count = compute_mock_calls = 0;
+    compute_mock_fail_at = compute_mock_reject_at = compute_mock_bad_va_at = 0;
+    compute_mock_enabled = capture_mock = capture_probe_mock = capture_escape_mock = TRUE;
+
+    capture_mode = UserMode;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_ACCESS_DENIED);
+    capture_privileged = TRUE;
+    capture_mode = KernelMode;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_ACCESS_DENIED);
+    capture_mode = UserMode;
+    args.Flags.Value = 0;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_INVALID_PARAMETER);
+    args.Flags.Value = 1;
+    --args.PrivateDriverDataSize;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_INVALID_PARAMETER);
+    ++args.PrivateDriverDataSize;
+    ++packet.expected_pid;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_INVALID_PARAMETER);
+    --packet.expected_pid;
+    device.adapter = NULL;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_INVALID_PARAMETER);
+    device.adapter = &probe;
+    rundown_closed = TRUE;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_DEVICE_NOT_READY);
+    rundown_closed = FALSE;
+    packet.instance[4] = 'Y';
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_INVALID_PARAMETER);
+    packet.instance[4] = 'X';
+    CHECK(!probe.capture_probe_attempted && !compute_mock_calls && !packet.completed && !capture_refs);
+    ++packet.expected_start;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_SUCCESS);
+    CHECK(packet.completed && packet.final_status == (ULONG)STATUS_DEVICE_NOT_READY &&
+        !packet.rpc_count && !probe.capture_probe_attempted && !compute_mock_calls);
+    --packet.expected_start;
+    compute_mock_reject_at = 12;
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_SUCCESS);
+    CHECK(packet.completed && packet.final_status == (ULONG)STATUS_UNSUCCESSFUL &&
+        !packet.setup_status && packet.setup_stage == 9 && packet.rpc_count == 12 &&
+        packet.rpc[11].function == OSVGPU_FN_FREE && packet.rpc[11].header[4] == 0x1234 &&
+        compute_mock_calls == 12 && !capture_refs && !critical_depth);
+    CHECK(osvgpu_wddm_capture_setup_escape(&probe, &args) == STATUS_SUCCESS);
+    CHECK(packet.final_status == (ULONG)STATUS_INVALID_DEVICE_STATE &&
+        !packet.rpc_count && !packet.rpc[11].sampled && !packet.rpc[11].header[4] &&
+        compute_mock_calls == 12);
+    compute_mock_reject_at = 0;
+    compute_mock_enabled = capture_mock = capture_probe_mock = capture_escape_mock = FALSE;
+    printf("Capture setup escape: access, PID/device/start, fixed receipts, rundown and one-shot passed\n");
+}
+#endif
+
 static void finish_capture_ref(void)
 {
     CHECK(capture_refs == 1 && !drain_signaled && !mock_acquire_rundown());
@@ -5062,6 +5170,9 @@ void mainCRTStartup(void)
     compute_submission();
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
     capture_channel_setup(); /* in every build: compute_submission may end early */
+#if OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
+    capture_setup_escape();
+#endif
     capture_channel_probe();
 #endif
     osvgpu_umd_adapter_info info;

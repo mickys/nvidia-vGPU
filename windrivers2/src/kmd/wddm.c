@@ -345,7 +345,6 @@ typedef struct osvgpu_wddm_resolve_dma {
 #endif
 
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
-#define OSVGPU_CAPTURE_RPC_COUNT 12u
 typedef struct osvgpu_capture_probe_result {
     NTSTATUS setup_status;
     ULONG setup_stage;
@@ -355,7 +354,7 @@ typedef struct osvgpu_capture_probe_result {
         ULONG function, sequence, failure_step;
         BOOLEAN sampled;
         ULONG header[8];
-    } rpc[OSVGPU_CAPTURE_RPC_COUNT];
+    } rpc[OSVGPU_CAPTURE_PROBE_RPC_COUNT];
 } osvgpu_capture_probe_result;
 #endif
 
@@ -8773,6 +8772,70 @@ static NTSTATUS osvgpu_wddm_va_remap_probe(osvgpu_wddm_adapter *adapter,
 }
 #endif
 
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE && OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
+/* HardwareAccess dispatch supplies a synchronous DXGK adapter/device binding.
+ * The outer rundown additionally covers validation and receipt copy-out. */
+static NTSTATUS osvgpu_wddm_capture_setup_escape(osvgpu_wddm_adapter *adapter,
+    const DXGKARG_ESCAPE *escape)
+{
+    if (!adapter || !escape || !escape->pPrivateDriverData ||
+        escape->PrivateDriverDataSize != sizeof(osvgpu_escape_capture_setup) ||
+        escape->Flags.Value != 1 || escape->hContext || !escape->hDevice)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || ExGetPreviousMode() != UserMode ||
+        !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_TCB_PRIVILEGE), UserMode))
+        return STATUS_ACCESS_DENIED;
+
+    osvgpu_escape_capture_setup packet;
+    RtlCopyMemory(&packet, escape->pPrivateDriverData, sizeof(packet));
+    if (packet.magic != OSVGPU_ESCAPE_MAGIC || packet.version != OSVGPU_ESCAPE_VERSION ||
+        packet.operation != OSVGPU_ESCAPE_CAPTURE_SETUP_PROBE ||
+        packet.abi != OSVGPU_CAPTURE_PROBE_ABI || !packet.expected_start ||
+        packet.expected_pid != (ULONG_PTR)PsGetCurrentProcessId())
+        return STATUS_INVALID_PARAMETER;
+
+    KeEnterCriticalRegion();
+    if (!ExAcquireRundownProtection(&adapter->capture_rundown)) {
+        KeLeaveCriticalRegion();
+        return STATUS_DEVICE_NOT_READY;
+    }
+    const osvgpu_wddm_device *device = escape->hDevice;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    if (device->magic != OSVGPU_WDDM_DEVICE_MAGIC || device->adapter != adapter ||
+        !adapter->source_identity_chars ||
+        RtlCompareMemory(packet.instance, adapter->source_identity_instance,
+            sizeof(packet.instance)) != sizeof(packet.instance))
+        goto done;
+
+    osvgpu_capture_probe_result result = {0};
+    status = osvgpu_wddm_probe_capture_channel(adapter, (LONG64)packet.expected_start, &result);
+    /* Copy only sanitized, fixed-size setup receipts. No frame or address
+     * payload and no caller pointer ever reaches the probe. */
+    RtlZeroMemory(&packet.completed, sizeof(packet) -
+        FIELD_OFFSET(osvgpu_escape_capture_setup, completed));
+    packet.completed = 1;
+    packet.final_status = status;
+    packet.setup_status = result.setup_status;
+    packet.setup_stage = result.setup_stage;
+    packet.transport_poisoned = result.transport_poisoned;
+    packet.rpc_count = result.rpc_count;
+    for (ULONG i = 0; i < result.rpc_count; ++i) {
+        packet.rpc[i].function = result.rpc[i].function;
+        packet.rpc[i].sequence = result.rpc[i].sequence;
+        packet.rpc[i].failure_step = result.rpc[i].failure_step;
+        packet.rpc[i].sampled = result.rpc[i].sampled;
+        RtlCopyMemory(packet.rpc[i].header, result.rpc[i].header, sizeof(packet.rpc[i].header));
+    }
+    RtlCopyMemory(escape->pPrivateDriverData, &packet, sizeof(packet));
+    status = STATUS_SUCCESS; /* Keep terminal helper failure in the receipt. */
+
+done:
+    ExReleaseRundownProtection(&adapter->capture_rundown);
+    KeLeaveCriticalRegion();
+    return status;
+}
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_escape(
     IN_CONST_HANDLE adapter_handle, IN_CONST_PDXGKARG_ESCAPE escape)
 {
@@ -8798,6 +8861,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
         packet16->version != OSVGPU_ESCAPE_VERSION)
         return STATUS_INVALID_PARAMETER;
     operation = packet16->operation;
+    if (operation == OSVGPU_ESCAPE_CAPTURE_SETUP_PROBE) {
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE && OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
+        return osvgpu_wddm_capture_setup_escape(adapter, escape);
+#else
+        return STATUS_NOT_SUPPORTED;
+#endif
+    }
 #if OSVGPU_INTERNAL_VA_REMAP_PROBE
     if (operation == OSVGPU_ESCAPE_VA_REMAP_PROBE)
         return osvgpu_wddm_va_remap_probe(adapter, escape);

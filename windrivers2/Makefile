@@ -215,6 +215,7 @@ OSVGPU_INTERNAL_TESSELLATION_DRAW ?= 0
 # Miniport only: the setup of the screen capture's own compute channel (card
 # #324). Nothing calls it yet.
 OSVGPU_INTERNAL_SCREEN_CAPTURE ?= 0
+OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
 OSVGPU_INTERNAL_VULKAN_OCCLUSION ?= 0
 OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS ?= 0
@@ -346,7 +347,7 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
 
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_POINT_LIST
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_TESSELLATION_DRAW
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SCREEN_CAPTURE
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SCREEN_CAPTURE OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
 
 # Several D3D10/11 draws in one command (card #91). Off: the miniport and the
 # user-mode driver do not use it; the switch builds the batch validator only.
@@ -2108,3 +2109,8 @@ $(BUILD)/test_vulkan_query_marker_priority_fixture.exe: tests/test_vulkan_query_
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
+
+# Explicit trial tool. It is not staged by the standard driver package.
+$(BUILD)/osvgpu-capture-setup-probe.exe: src/um/osvgpu_capture_setup_probe.c include/osvgpu/escape.h include/osvgpu/wire.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -idirafter $(SDK_SHARED) -municode -Wl,--no-insert-timestamp -o $@ $<

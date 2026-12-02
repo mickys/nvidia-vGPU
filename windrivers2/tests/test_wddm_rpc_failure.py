@@ -57,7 +57,7 @@ assert len(releases) == 1 and releases[0][0] == "wddm.c" and \
     first_line < releases[0][1] <= first_line + unlock[0].count("\n"), \
     f"release escape_mutex with osvgpu_wddm_escape_unlock: {releases}"
 
-types = (block("#define OSVGPU_CAPTURE_RPC_COUNT ", "} osvgpu_capture_probe_result;") + "\n" +
+types = (block("typedef struct osvgpu_capture_probe_result {", "} osvgpu_capture_probe_result;") + "\n" +
          block("typedef struct osvgpu_wddm_rpc_waiter {", "} osvgpu_wddm_rpc_waiter;") + "\n" +
          block("enum {\n    OSVGPU_RPC_FAILED_DESCRIPTOR", "\n};") + "\n" +
          block("typedef struct osvgpu_wddm_rpc_failure {", "} osvgpu_wddm_rpc_failure;") + "\n" +
@@ -98,6 +98,7 @@ fixture = r"""
 #include <wchar.h>
 #define OSVGPU_INTERNAL_SCREEN_CAPTURE 1
 #include "osvgpu/compute_qmd.h"
+#include "osvgpu/escape.h"
 #include "osvgpu/rpc_poll.h"
 #include "osvgpu/wire.h"
 
