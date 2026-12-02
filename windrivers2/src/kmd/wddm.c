@@ -11592,6 +11592,27 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     return osvgpu_wddm_twod_surface(allocation, surface, FALSE);
 }
 
+/* COPY_COLOR also takes two pitch-linear, single-level R8 surfaces. NV902D Y8
+ * copies their bytes without widening them; no other one-byte shape is taken. */
+static BOOLEAN osvgpu_wddm_r8_copy_surface(const osvgpu_wddm_allocation *allocation,
+    osvgpu_twod_surface *surface)
+{
+    if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        !allocation->backing_mdl || !allocation->gpu_virtual_address ||
+        !allocation->desc.allocation_bytes ||
+        allocation->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
+        allocation->desc.flags || allocation->is_standard || allocation->is_primary)
+        return FALSE;
+    surface->gpu_va = allocation->gpu_virtual_address;
+    surface->pitch = allocation->desc.pitch;
+    surface->width = allocation->desc.width;
+    surface->height = allocation->desc.height;
+    surface->rgba_order = 0;
+    surface->tiled = 0;
+    surface->backing_bytes = allocation->desc.allocation_bytes;
+    return TRUE;
+}
+
 /* A copy from a linear BGRA8 surface may also write a pitch-linear BGRX8
  * texture (OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY). The engine writes the bytes as
  * they are, as a write under a lock would; a sample reads the fourth byte as
@@ -12027,13 +12048,15 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
             color_src.rgba_order != color_dst.rgba_order)
             return STATUS_INVALID_PARAMETER;
     } else {
+        const BOOLEAN r8_copy = osvgpu_wddm_r8_copy_surface(source, &color_src) &&
+            osvgpu_wddm_r8_copy_surface(destination, &color_dst);
         if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
             command.size != sizeof(command) || command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR ||
-            !osvgpu_wddm_copy_surface(source, &color_src) ||
+            (!r8_copy && (!osvgpu_wddm_copy_surface(source, &color_src) ||
             (!osvgpu_wddm_copy_surface(destination, &color_dst) &&
              (color_src.tiled ||
-              !osvgpu_wddm_bgrx_destination(destination, &color_dst))) ||
+              !osvgpu_wddm_bgrx_destination(destination, &color_dst))))) ||
             color_src.rgba_order != color_dst.rgba_order ||
             /* Never two tiled surfaces; two linear ones only on pages of
              * their own, each pitch times height long
@@ -12054,10 +12077,15 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
                 if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 4u);
                 return STATUS_INVALID_PARAMETER;
             }
-    } else if (osvgpu_encode_twod_rect(&color_src, &color_dst, command.source_x, command.source_y,
-        command.destination_x, command.destination_y, command.width,
-        command.height, 0, push, RTL_NUMBER_OF(push), &words) != OSVGPU_OK) {
-        return STATUS_INVALID_PARAMETER;
+    } else {
+        const int encoded = source->desc.format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ?
+            osvgpu_encode_twod_rect_y8(&color_src, &color_dst, command.source_x,
+                command.source_y, command.destination_x, command.destination_y,
+                command.width, command.height, push, RTL_NUMBER_OF(push), &words) :
+            osvgpu_encode_twod_rect(&color_src, &color_dst, command.source_x,
+                command.source_y, command.destination_x, command.destination_y,
+                command.width, command.height, 0, push, RTL_NUMBER_OF(push), &words);
+        if (encoded != OSVGPU_OK) return STATUS_INVALID_PARAMETER;
     }
     if (words * sizeof(ULONG) > args->DmaSize)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;

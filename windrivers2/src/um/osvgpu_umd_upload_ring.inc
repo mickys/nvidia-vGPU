@@ -17,15 +17,18 @@
  * of any size (one larger than a surface is copied as several pieces of at
  * most one surface each, card #118): block-linear ones, and pitch-linear ones where
  * the miniport copies between two linear surfaces
- * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY), and, where it also writes BGRX8 that
- * way (OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY), single-level pitch-linear BGRX8
+ * (OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY), including single-level R8 through
+ * NV902D Y8 without widening, and, where it also writes BGRX8 that way
+ * (OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY), single-level pitch-linear BGRX8
  * textures, from a BGRA8 surface (card #179), and, with
  * OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY too, each level of a block-linear BGRX8
  * UNORM chain (card #250). Everything else takes the runtime's lock as
  * before. */
 
-#define OSVGPU_UPLOAD_PITCH (OSVGPU_UPLOAD_WIDTH * 4u)
-#define OSVGPU_UPLOAD_BYTES (OSVGPU_UPLOAD_PITCH * OSVGPU_UPLOAD_HEIGHT)
+#define OSVGPU_UPLOAD_TEXEL_BYTES(format) \
+    ((format) == OSVGPU_ESCAPE_FORMAT_R8_UNORM ? 1u : 4u)
+#define OSVGPU_UPLOAD_PITCH(format) (OSVGPU_UPLOAD_WIDTH * OSVGPU_UPLOAD_TEXEL_BYTES(format))
+#define OSVGPU_UPLOAD_BYTES(format) (OSVGPU_UPLOAD_PITCH(format) * OSVGPU_UPLOAD_HEIGHT)
 
 static void osvgpu_upload_drop(osvgpu_umd_upload_slot *slot)
 {
@@ -53,7 +56,7 @@ static HRESULT osvgpu_upload_surface(osvgpu_umd_device *device, UINT format,
     osvgpu_umd_resource *surface =
         HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*surface));
     if (!surface) return E_OUTOFMEMORY;
-    surface->pixels = VirtualAlloc(NULL, OSVGPU_UPLOAD_BYTES, MEM_RESERVE | MEM_COMMIT,
+    surface->pixels = VirtualAlloc(NULL, OSVGPU_UPLOAD_BYTES(format), MEM_RESERVE | MEM_COMMIT,
                                    PAGE_READWRITE);
     if (!surface->pixels) {
         HeapFree(GetProcessHeap(), 0, surface);
@@ -65,8 +68,8 @@ static HRESULT osvgpu_upload_surface(osvgpu_umd_device *device, UINT format,
     surface->desc = (osvgpu_umd_resource_desc){
         .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
         .size = sizeof(surface->desc), .width = OSVGPU_UPLOAD_WIDTH,
-        .height = OSVGPU_UPLOAD_HEIGHT, .pitch = OSVGPU_UPLOAD_PITCH, .format = format,
-        .allocation_bytes = OSVGPU_UPLOAD_BYTES,
+        .height = OSVGPU_UPLOAD_HEIGHT, .pitch = OSVGPU_UPLOAD_PITCH(format), .format = format,
+        .allocation_bytes = OSVGPU_UPLOAD_BYTES(format),
         .user_address = (UINT64)(ULONG_PTR)surface->pixels,
     };
     const HRESULT status = osvgpu_allocate_internal_buffer(surface);
@@ -127,7 +130,9 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
         !(dst->bind_flags & D3D10_DDI_BIND_PRESENT) && width && height))
         return FALSE;
     const BOOL bgrx = osvgpu_bgrx8_format(dst->desc.format);
-    if (bgrx ? !(device->adapter && (device->adapter->adapter_info.features3 &
+    const BOOL r8 = dst->desc.format == OSVGPU_ESCAPE_FORMAT_R8_UNORM;
+    if (r8 ? !osvgpu_upload_linear_target(device, dst) :
+        bgrx ? !(device->adapter && (device->adapter->adapter_info.features3 &
                      OSVGPU_UMD_FEATURE3_BGRX_COLOR_COPY)) :
                !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format))
         return FALSE;
@@ -135,7 +140,7 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
     struct osvgpu_mip_layout layout;
     /* A level of a BGRX8 chain needs a feature bit of its own. Only a UNORM
      * chain has a layout, so an sRGB one is no chain target. */
-    *chain = (!bgrx || (device->adapter->adapter_info.features3 &
+    *chain = !r8 && (!bgrx || (device->adapter->adapter_info.features3 &
                   OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY)) &&
         osvgpu_upload_chain_target(device, dst, &layout);
     if (*chain) {
@@ -165,8 +170,10 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
     /* BGRX8's bytes go through a BGRA8 surface. */
     const UINT format = osvgpu_bgrx8_format(dst->desc.format) ?
         OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM : dst->desc.format;
+    const UINT texel_bytes = OSVGPU_UPLOAD_TEXEL_BYTES(format);
     osvgpu_umd_upload_ring *ring = &device->upload_rings[
-        format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM];
+        format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? 1u :
+        format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ? 2u : 0u];
     osvgpu_umd_upload_slot *slot = &ring->slot[ring->next];
     if (slot->waiting) {
         osvgpu_umd_backing backing = {.retired = slot->retired, .waiting = TRUE};
@@ -178,8 +185,8 @@ static HRESULT osvgpu_upload_piece(osvgpu_umd_device *device, osvgpu_umd_resourc
         FAILED(osvgpu_upload_surface(device, format, &slot->surface)))
         return S_FALSE;
     for (UINT row = 0; row < height; ++row)
-        memcpy((BYTE *)slot->surface->pixels + (SIZE_T)row * OSVGPU_UPLOAD_PITCH,
-               rows + row * row_pitch, (SIZE_T)width * 4u);
+        memcpy((BYTE *)slot->surface->pixels + (SIZE_T)row * OSVGPU_UPLOAD_PITCH(format),
+               rows + row * row_pitch, (SIZE_T)width * texel_bytes);
     HRESULT status = chain ?
         osvgpu_submit_level_copy(device, slot->surface, dst, level, x, y, width, height) :
         osvgpu_submit_color_copy(device, slot->surface, dst, 0, 0, x, y, width, height);
@@ -220,7 +227,8 @@ static HRESULT osvgpu_upload_through_ring(osvgpu_umd_device *device,
                 width - left : OSVGPU_UPLOAD_WIDTH;
             const HRESULT status = osvgpu_upload_piece(device, dst, chain, subresource,
                 x + left, y + top, piece_width, piece_height,
-                rows + top * row_pitch + (SIZE_T)left * 4u, row_pitch);
+                rows + top * row_pitch +
+                    (SIZE_T)left * OSVGPU_UPLOAD_TEXEL_BYTES(dst->desc.format), row_pitch);
             if (status != S_OK) return status;
         }
     }

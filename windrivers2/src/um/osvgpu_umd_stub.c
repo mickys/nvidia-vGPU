@@ -327,7 +327,7 @@ typedef struct osvgpu_umd_uav osvgpu_umd_uav;
 typedef struct osvgpu_umd_compute_program osvgpu_umd_compute_program;
 
 /* The surfaces uploads into GPU-used textures pass through
- * (osvgpu_umd_upload_ring.inc): one ring for each channel order. */
+ * (osvgpu_umd_upload_ring.inc): one ring for each channel order and one for R8. */
 #define OSVGPU_UPLOAD_SLOTS 8u
 #define OSVGPU_UPLOAD_WIDTH 512u
 #define OSVGPU_UPLOAD_HEIGHT 256u
@@ -395,7 +395,7 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_resource *constant_buffers[3][OSVGPU_DRAW_CBUF_SLOTS];
     osvgpu_umd_resource *zero_cbuf;
     HRESULT zero_cbuf_status;
-    osvgpu_umd_upload_ring upload_rings[2];
+    osvgpu_umd_upload_ring upload_rings[3];
     /* Stands in for an empty Texture2D slot that a shader reads. */
     D3D10_DDI_PRIMITIVE_TOPOLOGY topology;
     D3D10_DDI_VIEWPORT viewports[16];
@@ -4435,7 +4435,7 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
         device->last_error = S_OK;
         return;
     }
-    if (!renamable && !view.compressed && view.bpp == 4u) {
+    if (!renamable && !view.compressed && (view.bpp == 4u || view.bpp == 1u)) {
         status = osvgpu_upload_through_ring(device, resource, subresource, left, top,
             right - left, bottom - top, data, source_pitch);
         if (status != S_FALSE) goto failed;

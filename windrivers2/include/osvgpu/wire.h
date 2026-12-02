@@ -4121,6 +4121,12 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     uint32_t destination_x, uint32_t destination_y, uint32_t width,
     uint32_t height, uint32_t argb_fill, uint32_t *push, size_t capacity,
     size_t *written);
+/* The same 1:1 rectangle with NV902D Y8 surfaces: one byte per texel, pitch in
+ * bytes, integer coordinates. Both surfaces must be pitch-linear. */
+int osvgpu_encode_twod_rect_y8(const osvgpu_twod_surface *source,
+    const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,
+    uint32_t destination_x, uint32_t destination_y, uint32_t width,
+    uint32_t height, uint32_t *push, size_t capacity, size_t *written);
 
 /* Byte-exact linear Y8 copy on the existing 2D subchannel. A view names real
  * GPU backing: gpu_va and allocation_bytes are multiples of

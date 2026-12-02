@@ -3011,6 +3011,65 @@ static void color_copy_primaries(void)
     memset(p, 0, sizeof(*p));
     printf("BGRX8 copy offline: from linear BGRA8 only, into a linear texture only\n");
 
+    /* R8 to R8 is a pitch-linear NV902D Y8 rectangle: one byte per texel, with
+     * no widened RGBA surface. Other formats, layouts and a 64-byte pitch keep
+     * the refusal (card #367). */
+    const osvgpu_wddm_allocation color_source = surfaces[0], color_target = surfaces[1];
+    for (UINT i = 0; i < 2; ++i) {
+        surfaces[i].is_primary = surfaces[i].is_standard = FALSE;
+        surfaces[i].desc.flags = 0;
+        surfaces[i].desc.format = OSVGPU_ESCAPE_FORMAT_R8_UNORM;
+    }
+    surfaces[0].desc.width = 512;
+    surfaces[0].desc.height = 256;
+    surfaces[0].desc.pitch = 512;
+    surfaces[0].desc.allocation_bytes = 512 * 256;
+    surfaces[1].desc.width = 640;
+    surfaces[1].desc.height = 320;
+    surfaces[1].desc.pitch = 640;
+    surfaces[1].desc.allocation_bytes = 640 * 320;
+    surfaces[1].gpu_virtual_address = apart;
+    pages[0].ByteCount = surfaces[0].desc.allocation_bytes;
+    pages[1].ByteCount = surfaces[1].desc.allocation_bytes;
+    list[1].hDeviceSpecificAllocation = &surfaces[1];
+    memset(p, 0, sizeof(*p));
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    const osvgpu_twod_surface byte_source = {surfaces[0].gpu_virtual_address, 512, 512, 256,
+        0, 0, 512 * 256};
+    const osvgpu_twod_surface byte_destination = {apart, 640, 640, 320, 0, 0, 640 * 320};
+    size_t byte_words = 0;
+    CHECK(osvgpu_encode_twod_rect_y8(&byte_source, &byte_destination, 3, 7, 1, 8, 33, 3,
+        p->expected, RTL_NUMBER_OF(p->expected), &byte_words) == OSVGPU_OK);
+    CHECK(p->private.dma_bytes == byte_words * sizeof(ULONG) &&
+        !memcmp(p->dma, p->expected, p->private.dma_bytes) &&
+        p->dma[byte_words] == 0xa5a5a5a5 && p->dma[3] == 0xf3 && p->dma[22] == 0xf3);
+    const osvgpu_wddm_allocation r8_source = surfaces[0], r8_target = surfaces[1];
+    for (UINT refusal = 0; refusal < 9; ++refusal) {
+        surfaces[0] = r8_source;
+        surfaces[1] = r8_target;
+        switch (refusal) {
+        case 0: surfaces[0].desc.format = OSVGPU_ESCAPE_FORMAT_A8_UNORM; break;
+        case 1: surfaces[1].desc.format = OSVGPU_ESCAPE_FORMAT_A8_UNORM; break;
+        case 2: surfaces[0].desc.flags = tiled; break;
+        case 3: surfaces[1].desc.flags = tiled; break;
+        case 4: surfaces[1].desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM; break;
+        case 5: surfaces[1].desc.pitch = 640 - 64; break;
+        case 6: surfaces[1].desc.allocation_bytes -= 128; break;
+        case 7: surfaces[0].is_primary = TRUE; break;
+        default: surfaces[1].is_standard = TRUE; break;
+        }
+        memset(p, 0, sizeof(*p));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    }
+    surfaces[0] = color_source;
+    surfaces[1] = color_target;
+    pages[0].ByteCount = pages[1].ByteCount = 4096000;
+
     /* The level copy: linear surface 0 into one level of the mip chain in
      * surface 1, 1280x800 with five levels (the last is 80x50). */
     struct osvgpu_mip_layout chain;

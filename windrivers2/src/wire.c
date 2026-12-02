@@ -7279,6 +7279,20 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
         written, 4u, NULL);
 }
 
+int osvgpu_encode_twod_rect_y8(const osvgpu_twod_surface *source,
+    const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,
+    uint32_t destination_x, uint32_t destination_y, uint32_t width,
+    uint32_t height, uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!source || source->tiled || !destination || destination->tiled) {
+        if (written) *written = 0;
+        return OSVGPU_ERR_RANGE;
+    }
+    return osvgpu_encode_twod_rect_format(source, destination, source_x, source_y,
+        destination_x, destination_y, width, height, 0, push, capacity,
+        written, 1u, NULL);
+}
+
 static int osvgpu_twod_stretch_axis_valid(uint32_t source, uint32_t destination)
 {
     return source && destination && source <= 65535u && destination <= 65535u &&

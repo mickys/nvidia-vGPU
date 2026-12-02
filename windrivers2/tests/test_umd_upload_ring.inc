@@ -18,10 +18,11 @@ static HRESULT APIENTRY allocate_upload(HANDLE device, D3DDDICB_ALLOCATE *alloca
 {
     D3DDDI_ALLOCATIONINFO2 *info = allocate->pAllocationInfo2;
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    const UINT texel_bytes = desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ? 1u : 4u;
     assert(device == (HANDLE)2 && !allocate->hResource && allocate->NumAllocations == 1);
     assert(info->PrivateDriverDataSize == sizeof(*desc) && !desc->flags &&
         desc->width == OSVGPU_UPLOAD_WIDTH && desc->height == OSVGPU_UPLOAD_HEIGHT &&
-        desc->pitch == OSVGPU_UPLOAD_WIDTH * 4u &&
+        desc->pitch == OSVGPU_UPLOAD_WIDTH * texel_bytes &&
         desc->allocation_bytes == desc->pitch * desc->height &&
         desc->user_address == (ULONG_PTR)info->pSystemMem);
     if (FAILED(discard_internal_result)) return discard_internal_result;
@@ -589,8 +590,9 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     discard_gpu_run(discard_submitted);
     device->adapter->adapter_info.features3 = saved_features3;
 
-    /* A format the ring does not take, R8: it is locked while the GPU may still
-     * use it, and no longer (card #300). */
+    /* Without the linear-copy feature R8 keeps its old lock path: locked while
+     * the GPU may still use it, and no longer (card #300). */
+    device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
     discard_gpu_run(discard_submitted);
     texture.desc = (osvgpu_umd_resource_desc){
         .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
@@ -718,6 +720,69 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
 #undef AT
     discard_copy_locks = FALSE;
     discard_slot(cpu_allocation)->live = FALSE;
+
+    /* With two pitch-linear surfaces the same R8 texture uses a one-byte Y8
+     * ring. The source rows have four guard bytes, which must not be copied. */
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    texture.gpu_referenced = TRUE;
+    BOOL byte_chain;
+    assert(osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &byte_chain) &&
+        !byte_chain);
+    assert(!osvgpu_upload_eligible(device, &texture, 1, 1, 1, 8, 8, &byte_chain));
+    texture.linear_mip_count = 1;
+    assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &byte_chain));
+    texture.linear_mip_count = 0;
+    texture.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &byte_chain));
+    texture.desc.flags = 0;
+    texture.desc.format = OSVGPU_ESCAPE_FORMAT_A8_UNORM;
+    assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &byte_chain));
+    texture.desc.format = OSVGPU_ESCAPE_FORMAT_R8_UNORM;
+    static BYTE byte_rows[8 * 12];
+    for (UINT i = 0; i < ARRAYSIZE(byte_rows); ++i) byte_rows[i] = (BYTE)(0x80u + i);
+    texture.gpu_referenced = TRUE;
+    const UINT byte_copies = upload_copy_count, byte_locks = discard_locks;
+    update(handle, target, 0, &small, byte_rows, 12, 0);
+    assert(device->last_error == S_OK && !resource11_errors &&
+        upload_copy_count == byte_copies + 1 && discard_locks == byte_locks &&
+        texture.gpu_referenced);
+    const struct upload_copy *byte_copy = &upload_copies[byte_copies];
+    assert(byte_copy->destination == 602 && byte_copy->source >= 700 &&
+        byte_copy->packet.destination_x == 1 && byte_copy->packet.destination_y == 1 &&
+        byte_copy->packet.width == 8 && byte_copy->packet.height == 8 &&
+        upload_surface_format[byte_copy->source - 700] == OSVGPU_ESCAPE_FORMAT_R8_UNORM);
+    const BYTE *byte_pages = discard_slot(byte_copy->source)->memory;
+    for (UINT row = 0; row < 8; ++row) {
+        assert(!memcmp(byte_pages + row * OSVGPU_UPLOAD_WIDTH, byte_rows + row * 12, 8));
+        for (UINT guard = 8; guard < 12; ++guard)
+            assert(!byte_pages[row * OSVGPU_UPLOAD_WIDTH + guard]);
+    }
+    discard_gpu_run(discard_submitted);
+    /* Two horizontal pieces: the second starts at source byte 512, not 2048. */
+    static BYTE wide_bytes[640 * 2];
+    for (UINT i = 0; i < ARRAYSIZE(wide_bytes); ++i) wide_bytes[i] = (BYTE)(i * 13u + 7u);
+    const D3D10_DDI_BOX wide = {0, 0, 0, 640, 2, 1};
+    update(handle, target, 0, &wide, wide_bytes, 640, 0);
+    assert(device->last_error == S_OK && !resource11_errors &&
+        upload_copy_count == byte_copies + 3 && discard_locks == byte_locks);
+    for (UINT piece = 0; piece < 2; ++piece) {
+        const UINT left = piece * OSVGPU_UPLOAD_WIDTH;
+        const UINT width = 640 - left < OSVGPU_UPLOAD_WIDTH ?
+            640 - left : OSVGPU_UPLOAD_WIDTH;
+        const struct upload_copy *part = &upload_copies[byte_copies + 1 + piece];
+        assert(part->destination == 602 && part->source >= 700 &&
+            part->packet.destination_x == left && !part->packet.destination_y &&
+            part->packet.width == width && part->packet.height == 2);
+        const BYTE *pages = discard_slot(part->source)->memory;
+        for (UINT row = 0; row < 2; ++row) {
+            assert(!memcmp(pages + row * OSVGPU_UPLOAD_WIDTH,
+                wide_bytes + row * 640 + left, width));
+            if (width < OSVGPU_UPLOAD_WIDTH) assert(!pages[row * OSVGPU_UPLOAD_WIDTH + width]);
+        }
+    }
+    discard_gpu_run(discard_submitted);
+    device->adapter->adapter_info.features3 = saved_features3;
 
     /* The upload ring's own branch of a copy asks it too (card #352): a copy
      * between four-byte textures is queued from the source's pages, without a

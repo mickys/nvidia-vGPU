@@ -848,3 +848,28 @@ GPU run. Evidence: `tmp/runs/G05/goal7-card367` and `tmp/runs/G05/goal7-card367-
 
 **Still (card #367):** linear arrays, one-byte, block-compressed and other formats through the ring, `GenerateMips`,
 the SPIR-V paths, and the guest checks.
+
+## Pitch-linear R8 through a one-byte Y8 ring (card #367, 2026-12-02)
+
+A single-level, pitch-linear R8 texture that the GPU has used can now take the upload ring where the miniport supports
+linear color copies. This does not widen R8 into RGBA8: a separate ring allocates 512x256 R8 surfaces with a 512-byte
+pitch, rows and horizontal pieces advance by one byte per texel, and the miniport accepts only a non-tiled R8-to-R8
+pair. `osvgpu_encode_twod_rect_y8` exposes the existing rectangle encoder's NV902D Y8 mode: format `0xf3`, one byte per
+pixel, byte pitches and integer coordinates. The 128-byte pitch alignment rule is unchanged. A8, tiled R8, mip chains,
+arrays, shared/opened/presentable textures, and destinations without the linear-copy feature keep their existing lock
+path. No hardware execution was added by this offline pass.
+
+`test_umd_upload_ring` checks an 8x8 update from 12-byte rows, including four untouched ring guards per row, then a
+640x2 update split into 512- and 128-byte pieces with exact source bytes and no locks. The base driver fails the first
+eligibility check. Two mutants fail respectively at a guard when four-byte rows are copied, and at the second piece's
+byte comparison when the old four-byte offset is used. `test_twod_bytes` decodes a multi-row Y8 rectangle and checks
+its pitches, dimensions, coordinates and output guard. The C6 replay checks exact R8 DMA and refuses A8, mixed formats,
+tiled surfaces, short backing, primaries/standard allocations and a 64-byte pitch; the base miniport rejects its first
+R8 copy.
+
+Offline: UMD sweep 38 of 38 with the D3D9 HAL off and on, `make test` in both modes, `test_wire`, both miniport builds
+(`OSVGPU_INTERNAL_GPUMMU=0` and `1`), and the three Wine replays all pass. Evidence:
+`tmp/runs/G05/goal7-card367-onebyte`.
+
+**Still (card #367):** A8 and other one-byte shapes, block-compressed and other formats through the ring,
+`GenerateMips`, the SPIR-V paths, and the guest checks. The tiled-array case is separately reviewed in #383.

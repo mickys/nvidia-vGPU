@@ -415,9 +415,9 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 /* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS 0x00040000u
 #define OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION 0x00080000u
-/* In features3. COPY_COLOR takes any two pitch-linear surfaces whose GPU address
- * ranges do not overlap. Without the bit it takes two only as two different
- * flip primaries. */
+/* In features3. COPY_COLOR takes any two supported pitch-linear surfaces whose
+ * GPU address ranges do not overlap, including an R8-to-R8 copy through NV902D
+ * Y8. Without the bit it takes two only as two different flip primaries. */
 #define OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY 0x01000000u
 /* In features3. The miniport takes OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL. */
 #define OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY 0x04000000u

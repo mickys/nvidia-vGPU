@@ -34,9 +34,8 @@ static void decode(const uint32_t *push, size_t words, uint32_t *r)
     assert(!r[0x210/4] && !r[0x290/4] && !r[0x29c/4]);
     assert(r[0x2dc/4] == 1 && r[0x2ac/4] == 3);
     assert(r[0x888/4] == 1 && r[0x88c/4] == 1);
-    assert(!r[0x8b4/4] && r[0x8bc/4] == 1);
     assert(!r[0x8c0/4] && r[0x8c4/4] == 1 && !r[0x8c8/4] && r[0x8cc/4] == 1);
-    assert(!r[0x8d0/4] && !r[0x8d8/4] && !r[0x8dc/4]);
+    assert(!r[0x8d0/4] && !r[0x8d8/4]);
 }
 
 /* The surface the engine is told about, base to base + pitch, must lie inside
@@ -72,6 +71,7 @@ static void copy_case(osvgpu_twod_buffer src, osvgpu_twod_buffer dst,
         const uint64_t sa = ((uint64_t)regs[0x250/4] << 32) | regs[0x254/4];
         const uint64_t da = ((uint64_t)regs[0x220/4] << 32) | regs[0x224/4];
         const unsigned sx = regs[0x8d4/4], dx = regs[0x8b0/4], n = regs[0x8b8/4];
+        assert(!regs[0x8b4/4] && regs[0x8bc/4] == 1 && !regs[0x8dc/4]);
         assert(n && n <= OSVGPU_TWOD_BYTE_RECT_MAX && n <= bytes - done);
         assert(sa + sx == src.gpu_va + so + done && da + dx == dst.gpu_va + d + done);
         assert(!(sa & 127) && !(da & 127) && sx < 128 && dx < 128);
@@ -180,6 +180,28 @@ int main(void)
         legacy_push,49,&legacy_words)==OSVGPU_OK && legacy_words==49);
     assert(legacy_push[3]==0xd5 && legacy_push[22]==0xd5);
     assert(legacy_push[11]==0xff && legacy_push[12]==0xffffff80u);
+    /* A multi-row Y8 rectangle keeps byte pitches and integer coordinates. */
+    const osvgpu_twod_surface ysrc = {.gpu_va=src.gpu_va,.pitch=512,
+        .width=512,.height=256,.tiled=0,.backing_bytes=512*256};
+    const osvgpu_twod_surface ydst = {.gpu_va=dst.gpu_va,.pitch=640,
+        .width=640,.height=320,.tiled=0,.backing_bytes=640*320};
+    uint32_t ypush[OSVGPU_TWOD_COPY_DWORDS+1], regs[0x900/4];
+    memset(ypush,0xa5,sizeof(ypush));
+    size_t ywords=0;
+    assert(osvgpu_encode_twod_rect_y8(&ysrc,&ydst,3,7,1,8,33,3,
+        ypush,OSVGPU_TWOD_COPY_DWORDS,&ywords)==OSVGPU_OK && ywords==OSVGPU_TWOD_COPY_DWORDS);
+    assert(ypush[OSVGPU_TWOD_COPY_DWORDS]==0xa5a5a5a5u);
+    decode(ypush,ywords,regs);
+    assert(regs[0x214/4]==640 && regs[0x218/4]==640 && regs[0x21c/4]==320);
+    assert(regs[0x244/4]==512 && regs[0x248/4]==512 && regs[0x24c/4]==256);
+    assert(regs[0x8b0/4]==1 && regs[0x8b4/4]==8 && regs[0x8b8/4]==33 && regs[0x8bc/4]==3);
+    assert(regs[0x8d4/4]==3 && regs[0x8dc/4]==7);
+    osvgpu_twod_surface bad=ysrc;bad.tiled=1;ywords=123;
+    assert(osvgpu_encode_twod_rect_y8(&bad,&ydst,0,0,0,0,1,1,
+        ypush,OSVGPU_TWOD_COPY_DWORDS,&ywords)==OSVGPU_ERR_RANGE && !ywords);
+    bad=ysrc;bad.pitch=64;
+    assert(osvgpu_encode_twod_rect_y8(&bad,&ydst,0,0,0,0,1,1,
+        ypush,OSVGPU_TWOD_COPY_DWORDS,&ywords)==OSVGPU_ERR_RANGE && !ywords);
     reject(src,src,0,1,3,49); reject(src,src,1,0,3,49); reject(src,src,0,0,1,49);
     reject(src,dst,0,0,0,49);
     reject(src,dst,0,0,OSVGPU_TWOD_BYTE_COPY_MAX+1,OSVGPU_TWOD_BYTE_COPY_DWORDS);
