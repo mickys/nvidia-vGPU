@@ -5373,8 +5373,10 @@ static void fill_level(D3DDDIFORMAT format, UINT level, BYTE *to, UINT pitch,
 
 /* Whether every texel the level copies read, where the miniport works each
  * level of the 65x9 chain out to be, is its position's converted texel.
- * Levels outside written_levels must still contain the initial canary. */
-static int levels_converted(D3DDDIFORMAT format, UINT written_levels)
+ * Levels outside written_levels must still contain the initial canary.
+ * A partial Blt replaces only its destination rectangle with source texels. */
+static int levels_converted(D3DDDIFORMAT format, UINT written_levels,
+                            const D3DDDIARG_BLT *partial)
 {
     static const UINT widths[4] = {65, 32, 16, 8}, heights[4] = {9, 4, 2, 1};
     for (UINT level = 0; level < 4; ++level) {
@@ -5389,9 +5391,17 @@ static int levels_converted(D3DDDIFORMAT format, UINT written_levels)
             for (UINT x = 0; x < width; ++x) {
                 BYTE one[16];
                 UINT size = 0;
+                UINT sx = x, sy = y, source_level = level;
+                if (partial && level == partial->DstSubResourceIndex &&
+                    (LONG)x >= partial->DstRect.left && (LONG)x < partial->DstRect.right &&
+                    (LONG)y >= partial->DstRect.top && (LONG)y < partial->DstRect.bottom) {
+                    sx = x - partial->DstRect.left + partial->SrcRect.left;
+                    sy = y - partial->DstRect.top + partial->SrcRect.top;
+                    source_level = partial->SrcSubResourceIndex;
+                }
                 const UINT expected = (written_levels & (1u << level)) ?
-                    converted_texel(format, level, blocks ? x / 4u : x,
-                                    blocks ? y / 4u : y, one, &size) : 0x5a5a5a5au;
+                    converted_texel(format, source_level, blocks ? sx / 4u : sx,
+                                    blocks ? sy / 4u : sy, one, &size) : 0x5a5a5a5au;
                 UINT stored;
                 memcpy(&stored, texture_pages + offset + (size_t)y * pitch + 4u * x, 4);
                 if (stored != expected) {
@@ -5420,6 +5430,12 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
     const struct osvgpu_wddm_textured_draw *sent = (const void *)draw_commands;
     D3DDDIARG_TEXTURESTAGESTATE filter = {0, D3DDDITSS_MIPFILTER, D3DTEXF_NONE};
     const UINT all_levels = (1u << ARRAYSIZE(widths)) - 1u;
+    /* Copy a two-block-wide row into the middle of level 1, leaving the
+     * surrounding texels and the other levels as they were. */
+    const D3DDDIARG_BLT partial = {
+        .SrcSubResourceIndex = 1, .DstSubResourceIndex = 1,
+        .SrcRect = {4, 0, 12, 4}, .DstRect = {16, 0, 24, 4},
+    };
     UINT updated = 0, locked = 0;
     for (UINT n = 0; n < ARRAYSIZE(formats); ++n)
         for (UINT dynamic = 0; dynamic < 2; ++dynamic) {
@@ -5450,7 +5466,7 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
                     CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
                 }
                 ++locked;
-                CHECK(!levels_converted(format, all_levels));
+                CHECK(!levels_converted(format, all_levels, NULL));
             } else {
                 D3DDDI_SURFACEINFO surfaces[4];
                 for (UINT level = 0; level < 4; ++level) {
@@ -5473,7 +5489,7 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
                     .hSrcResource = cpu.hResource, .SrcRect = {0, 0, 65, 9}};
                 CHECK(funcs->pfnTexBlt1(device, &upload) == S_OK);
                 ++updated;
-                CHECK(!levels_converted(format, all_levels));
+                CHECK(!levels_converted(format, all_levels, NULL));
                 /* Upload each level directly, out of order. An earlier Blt's
                  * level must keep its contents and later levels must keep the canary. */
                 memset(texture_pages, 0x5a, texture_allocation.allocation_bytes);
@@ -5489,9 +5505,14 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
                     };
                     CHECK(funcs->pfnBlt(device, &blt) == S_OK);
                     written_levels |= 1u << level;
-                    CHECK(!levels_converted(format, written_levels));
+                    CHECK(!levels_converted(format, written_levels, NULL));
                 }
                 CHECK(written_levels == all_levels);
+                D3DDDIARG_BLT patch = partial;
+                patch.hSrcResource = cpu.hResource;
+                patch.hDstResource = video.hResource;
+                CHECK(funcs->pfnBlt(device, &patch) == S_OK);
+                CHECK(!levels_converted(format, all_levels, &partial));
                 CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
                 for (UINT level = 0; level < ARRAYSIZE(widths); ++level) {
                     const D3DDDIARG_COLORFILL fill = {
@@ -5499,7 +5520,7 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
                         .DstRect = {0, 0, widths[level], heights[level]}, .Color = 0xff123456u,
                     };
                     CHECK(funcs->pfnColorFill(device, &fill) == D3DERR_NOTAVAILABLE);
-                    CHECK(!levels_converted(format, all_levels));
+                    CHECK(!levels_converted(format, all_levels, &partial));
                 }
             }
             CHECK(funcs->pfnSetTexture(device, 0, video.hResource) == S_OK);
@@ -5516,7 +5537,7 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
                   !sent->textures.views[1][0].format &&
                   draw_list[sent->textures.allocations[1][0]].hAllocation == into);
             /* The copies read the levels; they leave them as they were. */
-            CHECK(!levels_converted(format, all_levels));
+            CHECK(!levels_converted(format, all_levels, dynamic ? NULL : &partial));
             filter.Value = D3DTEXF_NONE;
             CHECK(funcs->pfnSetTextureStageState(device, &filter) == S_OK);
             CHECK(funcs->pfnDestroyResource(device, video.hResource) == S_OK);
@@ -5525,7 +5546,7 @@ static int check_converted_chains(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs
     printf("D3D9 mip filter on converted chains: %u filled from system memory and %u "
            "dynamic, each level converted where the copies read it and drawn from the "
            "block-linear copy passed\n", updated, locked);
-    printf("D3D9 Blt and ColorFill on %u converted chains: per-level uploads and "
+    printf("D3D9 Blt and ColorFill on %u converted chains: whole-level and offset partial uploads, "
            "non-writing ColorFill refusals passed\n", updated);
     level_copy_count = 0;
     return 0;
