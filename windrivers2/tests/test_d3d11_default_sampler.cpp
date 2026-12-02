@@ -1559,6 +1559,55 @@ static int vertex_bc(IDXGIAdapter *adapter)
     return failures ? 1 : 0;
 }
 
+// Record runtime announcements separately from the functional shader cases.
+static int format_support(IDXGIAdapter *adapter, bool warp, D3D_FEATURE_LEVEL level)
+{
+    ID3D11Device *query = nullptr;
+    D3D_FEATURE_LEVEL selected = {};
+    const HRESULT created = D3D11CreateDevice(adapter,
+        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+        &level, 1, D3D11_SDK_VERSION, &query, &selected, nullptr);
+    std::printf("format-query: requested=%04x selected=%04x warp=%u hr=%08lx\n",
+        static_cast<unsigned>(level), static_cast<unsigned>(selected),
+        static_cast<unsigned>(warp), static_cast<unsigned long>(created));
+    if (FAILED(created)) return 3;
+    if (selected != level || (!warp && !osvgpu_test_adapter_identity(query, adapter))) {
+        query->Release();
+        return 2;
+    }
+
+    D3D11_FEATURE_DATA_D3D11_OPTIONS options = {};
+    HRESULT hr = query->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options));
+    std::printf("options: hr=%08lx forced-one=%d uav-only-forced=%d logic-op=%d extended-sharing=%d\n",
+        static_cast<unsigned long>(hr), options.MultisampleRTVWithForcedSampleCountOne,
+        options.UAVOnlyRenderingForcedSampleCount, options.OutputMergerLogicOp,
+        options.ExtendedResourceSharing);
+    D3D11_FEATURE_DATA_D3D11_OPTIONS1 options1 = {};
+    hr = query->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &options1, sizeof(options1));
+    std::printf("options1: hr=%08lx tiled=%u\n",
+        static_cast<unsigned long>(hr), static_cast<unsigned>(options1.TiledResourcesTier));
+
+    std::puts("format,flags_hr,flags,support2_hr,support2");
+    // All format IDs appearing in the three Microsoft 10_0 through 11_0 tables.
+    // Reserved enum holes remain in the output as explicit query controls.
+    for (unsigned id = 0; id <= 132; ++id) {
+        const auto format = static_cast<DXGI_FORMAT>(id);
+        UINT flags = 0;
+        const HRESULT flags_hr = query->CheckFormatSupport(format, &flags);
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 extra = {format, 0};
+        const HRESULT extra_hr = query->CheckFeatureSupport(
+            D3D11_FEATURE_FORMAT_SUPPORT2, &extra, sizeof(extra));
+        std::printf("%u,%08lx,%08x,%08lx,%08x\n", id,
+            static_cast<unsigned long>(flags_hr), flags,
+            static_cast<unsigned long>(extra_hr), extra.OutFormatSupport2);
+    }
+    const HRESULT removed = query->GetDeviceRemovedReason();
+    query->Release();
+    std::printf("format-query: complete device-status=%08lx\n",
+        static_cast<unsigned long>(removed));
+    return FAILED(removed) ? 4 : 0;
+}
+
 int main(int argc, char **argv)
 {
     const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
@@ -1574,7 +1623,11 @@ int main(int argc, char **argv)
     const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
     const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
     const bool array_sizes = argc >= 2 && !std::strcmp(argv[1], "--array-size");
-    const bool with_mode = mirrored || unbound || unbound_buffer || bordered || empties || rest ||
+    D3D_FEATURE_LEVEL format_level = {};
+    if (argc >= 2 && !std::strcmp(argv[1], "--formats-10-0")) format_level = D3D_FEATURE_LEVEL_10_0;
+    if (argc >= 2 && !std::strcmp(argv[1], "--formats-10-1")) format_level = D3D_FEATURE_LEVEL_10_1;
+    if (argc >= 2 && !std::strcmp(argv[1], "--formats-11-0")) format_level = D3D_FEATURE_LEVEL_11_0;
+    const bool with_mode = format_level || mirrored || unbound || unbound_buffer || bordered || empties || rest ||
         array_sizes;
     const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
         (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
@@ -1598,6 +1651,7 @@ int main(int argc, char **argv)
         }
         if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     }
+    if (format_level) return format_support(adapter, warp, format_level);
     if (compared) return compare_borders(adapter, border_dump);
     if (bcdump) return bc_dump(adapter);
     if (vertexbc) return vertex_bc(adapter);

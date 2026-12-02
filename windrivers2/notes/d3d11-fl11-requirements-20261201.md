@@ -89,7 +89,7 @@ texels wide (the 3D texture 64x64x4, the cube six 64x64 faces, no misc flag). "Y
 
 **Columns of the format page not measured:** `ld`, comparison and gather sampling, mips and their generation, every
 UAV column, CPU locking, multisample resolve, scan-out, casting, video, sharing; and, with no format required in them,
-1-bit mono filtering, output merger logic ops and tiled resources. (The four buffer columns are in the next section.)
+1-bit mono filtering, output merger logic ops and tiled resources. (The #375 section below gives the requirement counts and measurement methods. The four buffer columns are in the next section.)
 
 ## The buffer columns of the format page (card #336, one piece, 2026-12-01)
 
@@ -430,3 +430,112 @@ the measurement boot's one start at 18:50:28 came up. c04 was reset before and a
 Not run: indexed or instanced draws, element offsets other than 0 and 8, nonzero stream offsets, a stream that ends on a
 page boundary or past the buffer (the probe's own-stream buffer is not a whole number of pages), stream output, and
 feature level 11_0. A right picture does not show how many bytes the hardware fetched for the `X` format's element.
+
+## Remaining requirements and native measurement plan (card #375)
+
+This pass covers current source after the Vulkan release argument-recording merge. The earlier tables
+retain their original source pins. No driver capabilities are changed.
+
+### Format requirements versus runtime answers
+
+The counts below are mandatory cells in the three Microsoft tables, including the UNKNOWN row when
+it carries a requirement. The extraction found 109 format sections each at 10_0 and 10_1 and 115 at
+11_0. The evidence retains optional, dependent and disallowed cells separately. Video rows are
+included because the pages include them. Their presence does not establish that the current display
+driver exposes a video device. [10_0 format table](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/format-support-for-direct3d-feature-level-10-0-hardware) · [10_1 format table](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/format-support-for-direct3d-feature-level-10-1-hardware) · [11_0 format table](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/format-support-for-direct3d-11-0-feature-level-hardware)
+
+The probe's `--formats-10-0`, `--formats-10-1` and `--formats-11-0` modes request one exact feature
+level and emit both HRESULTs and raw bit fields for IDs 0–132. Run with the selected vGPU and again
+with `--warp`. Only successful queries yield countable flags. The runtime can synthesize support
+from feature level and other inputs. In current source `osvgpu_check_format_support` writes only
+sample, render target, blendable and qualification-only multisample render-target bits. Its
+output alone cannot answer the columns below. The functional checks describe the separate
+evidence required before counting a format as working. [Format flags](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_format_support) · [Format support 2 flags](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_format_support2)
+
+| Column | Required 10_0 / 10_1 / 11_0 | Announcement and functional evidence |
+| --- | --- | --- |
+| Shader load | 78 / 78 / 82 | `SHADER_LOAD`. Create the legal SRV and read indexed known texels into a staging result. Test UINT/SINT/float paths and a control with a different value. |
+| Comparison sample | 4 / 4 / 4 | `SHADER_SAMPLE_COMPARISON`. Use a depth SRV and compare above and below the same depth with both point and filtered controls. The UMD sampler has a special scene-shadow path awaiting per-format evidence. |
+| Gather and comparison gather | 0 / 18 / 58 and 0 / 0 / 4 | `SHADER_GATHER` and `SHADER_GATHER_COMPARISON`. Verify four lanes against four distinct texels or depth comparisons. A successful ordinary sample supplies no gather evidence. |
+| Mip and autogen | 94 / 94 / 100 and 28 / 28 / 28 | `MIP` and `MIP_AUTOGEN`. Upload a different pattern per level and read explicit LODs, then run autogen with legal SRV and render-target bindings and compare generated lower levels. `osvgpu_generate_mips_untimed` is restricted to eligible RGBA8 storage and layout. |
+| Typed UAV view, load and store | 0 / 0 / 50, 0 / 0 / 3, 0 / 0 / 50 | `TYPED_UNORDERED_ACCESS_VIEW` plus support2 `UAV_TYPED_LOAD` and `UAV_TYPED_STORE`. Prove view creation, bind, and independent read/write results. The output-merger callback rejects UAV binds, and the compute path is qualification-gated. |
+| Raw and structured UAV/SRV | 0 / 0 / 1 each | At 11_0 the raw requirement is on `DXGI_FORMAT_R32_TYPELESS` (39) and the structured requirement is on `DXGI_FORMAT_UNKNOWN` (0). The raw cell at 0 is disallowed. Query 10.x raw/structured compute options separately. Create the raw or structured buffer with appropriate misc, stride and view descriptors, then execute a write/readback and a neighboring-element control. |
+| UAV atomic add, bitwise, compare store/exchange, exchange, signed and unsigned min/max | 0 / 0 / 2 each except exchange 0 / 0 / 3 | Six independent support2 atomic bits. Check the original value returned where the intrinsic returns one and the final memory value. Use negative operands for the signed/unsigned distinction and match/mismatch controls for comparison. |
+| CPU locking | 108 / 108 / 114 | `CPU_LOCKABLE`. Map and unmap legal staging or dynamic resources with the appropriate CPU flags, check row pitch and known bytes. A staging map does not prove a default allocation can be mapped. |
+| MSAA resolve | 30 / 30 / 30 | `MULTISAMPLE_RESOLVE` and nonzero quality for the queried count. Resolve distinguishable samples and read back color. The UMD resolve callback needs the private 4x qualification and matching restricted source/destination shapes. |
+| Display scan-out | 7 / 7 / 7 | `DISPLAY`, output mode enumeration and real presentation with displayed pixels. Match the output to the adapter and record mode, swap chain and desktop format. Scan-out is not equivalent to render-target creation. |
+| Cast within layout and fully typed back-buffer cast | 85 / 85 / 91 and 0 / 0 / 6 | `CAST_WITHIN_BIT_LAYOUT` and `BACK_BUFFER_CAST`. Verify legal typed views of typeless storage and the separate fully typed swap-chain case. Compare interpreted bytes and include an incompatible family. |
+| Video decoder, processor in and processor out | 2 / 2 / 2, 8 / 8 / 8 and 6 / 6 / 9 | `DECODER_OUTPUT` and the processor input/output bits. Check the decoder profile or processor format first, then execute a compatible decode or conversion and inspect pixels. |
+| Sharing | 65 / 65 / 65 | support2 `SHAREABLE` where available. Open the appropriate handle in a second device/process and verify synchronized changes. The current `osvgpu_open_resource` path restricts descriptors and allocation count. Test the applicable legacy and NT handle models separately. |
+| Mono filtering, logic op, tiled | 0 / 0 / 0 each | These rows contain no unconditional requirements. Probe `SHADER_SAMPLE_MONO_TEXT`, support2 `OUTPUT_MERGER_LOGIC_OP` and `TILED` as applicable. Functional checks are a one-bit filtering pattern, known source/destination logic-op values, and mapping then accessing a known tile. |
+
+The ten typed buffer view gaps in the earlier section are implementation work outside this
+investigation. Keep them separate from the UAV results.
+
+### Remaining level rows and limits
+
+- **Texture repeat 16384.** The driver can encode wrap address modes, but sampler creation has no
+  maximum-repeat query. A native pixel test needs finite UVs separated by 16384 repeats and
+  fractional offsets that survive float precision, a small nonuniform texture, wrap and clamp
+  controls, and WARP output. The implementation ceiling remains unmeasured.
+- **Primitive count and vertex index 2^32 − 1.** The host draw suite accepts an unsigned max
+  starting vertex for a one-vertex stride-zero packet and rejects the same start with count two
+  for overflow. Indexed packets also have independent buffer span, alignment and fetched index
+  checks. The D3D11 draw arguments and packet counts are 32-bit, and a count is in vertices or
+  indices, so a triangle-list draw cannot submit 2^32 − 1 triangles in one call. Neither a
+  successful boundary packet nor that API limit measures a maximum primitive count across
+  workloads. Do not schedule an unbounded draw to test it.
+- **Target-independent rasterization.** Microsoft's Windows 8 UMD requirements distinguish
+  limited sample-count-one TIR on 10/10.1/11 from full TIR at 11.1. The two overview
+  tables use different API contexts. Check the runtime options HRESULT and
+  `MultisampleRTVWithForcedSampleCountOne`, then exercise a rasterizer state with forced
+  count one and an eligible render target. Test UAV-only forced sample count independently.
+  Existing 4x qualification does not prove either TIR path. [Windows 8 UMD requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/software-requirements) · [Level tables](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-devices-downlevel-intro)
+- **Resource limits.** FL11 lists 16,384-wide 1D/2D and cube resources, 2,048-deep 3D resources,
+  and 2,048 slices on 1D/2D arrays. The implementation's limited format/layout support in
+  the earlier rows already prevents general compliance. Its tiled array path has a
+  32-subresource ceiling. A per-resource byte limit depends on dedicated VRAM, separately
+  from per-axis limits. Other examples are 4,096 constant buffer elements, 128 input resource
+  slots and 16 sampler slots. The advertised limits and handle/state paths need independent
+  coverage at their documented boundaries. [Resource limits](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits)
+- **Compute.** FL11 needs cs_5_0, up to 1,024 total threads per group with x/y limits 1,024 and
+  z 64, up to 65,535 groups on each axis, and eight UAV slots. 10.x compute is optional and
+  has a smaller model, including a one-UAV limit and no atomics. Default UMD compute
+  qualification is absent. Small boundary dispatches can test group shapes and UAV
+  visibility when the feature exists. No current default execution limit is established.
+  [Compute stages](https://learn.microsoft.com/en-us/windows/win32/direct3d11/direct3d-11-advanced-stages-compute-shader)
+
+### Native carryover and release record
+
+For the unmeasured #351 pixels start with asymmetric alpha blending, deliberately unequal MRT
+write masks, overlapping element offsets with distinct source values, and an instancing shader
+that writes the fetched value to pixels. Compare step 0 with step 1 and step 3 from a nonzero
+base instance. For NPOT compare point/linear and clamp/wrap at 65x63 and 33x17, then initialized
+and immutable creation, nonzero mip, and supported 1D/3D/cube sides. Record unsupported resource
+shapes separately from bad pixels.
+
+For alpha-to-coverage, use #351's qualified path in a separately approved UMD/KMD build with
+`OSVGPU_INTERNAL_ALPHA_COVERAGE_1X=1` and verify the miniport capability bit `0x08000000`.
+Render solid triangles to one single-sample RGBA8 target, with ordinary blending disabled and
+a contrasting clear color. Test alpha 0, 0.5 and 1 with `AlphaToCoverageEnable` off and on.
+Read back interior pixels and record coverage counts and patterns per alpha. Repeat the off
+draw immediately after the on draw to catch leaked draw state. The off control should paint
+all interior pixels at each alpha. A WARP 1x run provides API reference context for this
+private driver path. If a separately approved default-off package is used, check that its
+off draw paints and record the enabled draw's disposition separately. This isolates 1x
+coverage from blending, a dropped draw, and the separate 4x qualification.
+
+For the #188 Texture2DMS cases run `--empty-rest --warp` and `--empty-rest` and retain the exact
+`Texture2DMS load, ps_5_0` and `Texture2DMS size, ps_5_0` rows. The executable's exit zero
+means it finished collecting. Read the rows and check actual FL11 device creation, compiler and
+shader creation, untouched sentinel versus readback and the device-removal status. Both empty
+cases need the matched WARP result. The 4.0/4.1 controls supply evidence at their own profiles.
+The vGPU portion is gated on #282's qualified 11_0 device. A released 10.x driver can supply
+10.x query data before then.
+
+#378 keeps the raw Vulkan compiler argument record alongside the package and the release wrapper
+compares both records before and after pack. `BUILD-FLAGS` still describes a switch inventory.
+It cannot recover previous environment contents or reconstruct historical trial binaries.
+Compiler identity, SDK/WDK, Mesa inputs and external tools still need their own pins for
+reproducibility. The optional policy for rejecting unknown inputs is deferred. This pass changes
+neither packaging behavior nor feature-level exposure.
