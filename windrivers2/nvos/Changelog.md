@@ -1,3 +1,7 @@
+## Indexed FP16 cube draw preparation (card #390, merge `448eb137`) · OFFLINE qualification
+
+Offline qualification passed with cube storage enabled and disabled. Indexed t0 and t0+t127 packets produced 2,948 DMA bytes each when enabled and were refused with zero DMA when disabled. Scoped c03 trial 2360 matched WARP at all 384 pixels. The installation Xid follower gap was backfilled, and the shared Render marker does not identify a process. Default storage and broader #353/#360 cases remain open.
+
 ## Managed second start on r0010 (card #389) · NATIVE, evidence only
 
 The first managed starts of c03 and c04 on base b0004 ended before the guest agent connected. A single second start of each retained child reached driver 2026.11.30.6000 and adapter Code 0. The c03 WARP reference and all four c04 D3D10.x format queries passed. Both children stopped cleanly, with no new NVIDIA Xid in the recorded intervals. The initial shutdown initiator remains unknown.
