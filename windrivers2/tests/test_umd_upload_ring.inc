@@ -542,6 +542,53 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
     resource11_errors = 0;
     device->adapter->adapter_info.features3 = saved_features3;
 
+    /* A tiled RGBA8 array: the level packet names the D3D subresource, not just
+     * the mip, so each layer's own offset is copied into (card #367). */
+    struct osvgpu_mip_layout array;
+    UINT array_bytes;
+    assert(!osvgpu_color_array_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        64, 32, 2, 3, &array, &array_bytes) && array_bytes <= sizeof(texture_pages));
+    texture.desc = (osvgpu_umd_resource_desc){
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION,
+        .size = sizeof(texture.desc), .width = 64, .height = 32,
+        .pitch = array.levels[0].row_bytes, .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+            (2u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (3u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT),
+        .allocation_bytes = array_bytes,
+    };
+    texture.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture.gpu_referenced = TRUE;
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    const UINT locks_before_array = discard_locks;
+    upload_copy_count = 0;
+    for (UINT sub = 0; sub < 6; ++sub) {
+        upload_fill(texels, 8, 8, 0x1500000u + (sub << 12));
+        update(handle, target, sub, &small, texels, 8 * 4, 0);
+        assert(device->last_error == S_OK && !resource11_errors &&
+            upload_copy_count == sub + 1 && discard_locks == locks_before_array &&
+            upload_copies[sub].level == sub);
+        upload_expect(&upload_copies[sub], 602, 1, 1, 8, 8, 0x1500000u + (sub << 12));
+        discard_gpu_run(discard_submitted);
+    }
+    assert(!osvgpu_upload_eligible(device, &texture, 6, 1, 1, 8, 8, &named_level));
+    assert(!osvgpu_upload_eligible(device, &texture, 1, 1, 1, 64, 32, &named_level));
+    device->adapter->adapter_info.features3 &= ~OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    assert(!osvgpu_upload_eligible(device, &texture, 0, 1, 1, 8, 8, &named_level));
+    device->adapter->adapter_info.features3 |= OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY;
+    /* One mip still needs the level packet to reach any layer after the first. */
+    assert(!osvgpu_color_array_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        64, 32, 1, 2, &array, &array_bytes) && array_bytes <= sizeof(texture_pages));
+    texture.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (2u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT);
+    texture.desc.allocation_bytes = array_bytes;
+    upload_fill(texels, 8, 8, 0x156000u);
+    update(handle, target, 1, &small, texels, 8 * 4, 0);
+    assert(device->last_error == S_OK && !resource11_errors && upload_copy_count == 7 &&
+        discard_locks == locks_before_array && upload_copies[6].level == 1);
+    upload_expect(&upload_copies[6], 602, 1, 1, 8, 8, 0x156000u);
+    discard_gpu_run(discard_submitted);
+    device->adapter->adapter_info.features3 = saved_features3;
+
     /* A format the ring does not take, R8: it is locked while the GPU may still
      * use it, and no longer (card #300). */
     discard_gpu_run(discard_submitted);

@@ -10,9 +10,10 @@
  * an event queued behind its copy has signalled; the CPU waits only when every
  * surface of the ring still has a copy outstanding, and then for the oldest.
  *
- * Covered: single-mip RGBA8 and BGRA8 textures of default usage, and each level
- * of a block-linear mip chain of them without array layers where the miniport
- * copies into a level (OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY), in rectangles
+ * Covered: single-mip RGBA8 and BGRA8 textures of default usage, each level of
+ * a block-linear mip chain of them without array layers, and each subresource
+ * of a tiled array of them where the miniport copies into a level
+ * (OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY), in rectangles
  * of any size (one larger than a surface is copied as several pieces of at
  * most one surface each, card #118): block-linear ones, and pitch-linear ones where
  * the miniport copies between two linear surfaces
@@ -88,22 +89,25 @@ static BOOL osvgpu_upload_linear_target(const osvgpu_umd_device *device,
         (device->adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY);
 }
 
-/* Whether dst is a block-linear mip chain whose levels the miniport copies
- * into; *layout is then its layout. */
+/* Whether dst is a block-linear mip chain or tiled array whose levels the
+ * miniport copies into; *layout is then its layout. */
 static BOOL osvgpu_upload_chain_target(const osvgpu_umd_device *device,
     const osvgpu_umd_resource *dst, struct osvgpu_mip_layout *layout)
 {
+    if (!device->adapter || !(device->adapter->adapter_info.features3 &
+            OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY))
+        return FALSE;
+    if (dst->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY)
+        return OSVGPU_ESCAPE_FORMAT_IS_RGBA8(dst->desc.format) &&
+            !osvgpu_array_layout_from_resource(&dst->desc, layout);
     return dst->desc.version == OSVGPU_UMD_RESOURCE_VERSION &&
-        osvgpu_umd_mip_count(dst->desc.flags) >= 2u && device->adapter &&
-        (device->adapter->adapter_info.features3 &
-            OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY) &&
-        /* Refuses an array and every other layout flag. */
+        osvgpu_umd_mip_count(dst->desc.flags) >= 2u &&
         !osvgpu_mip_layout_from_resource(dst->desc.format, dst->desc.width,
             dst->desc.height, dst->desc.pitch, dst->desc.allocation_bytes,
             dst->desc.flags, layout);
 }
 
-/* *chain is set when the copy has to name the level of a mip chain. */
+/* *chain is set when the copy has to name a level or array subresource. */
 static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
     const osvgpu_umd_resource *dst, UINT subresource, UINT x, UINT y, UINT width,
     UINT height, BOOL *chain)
@@ -135,9 +139,13 @@ static BOOL osvgpu_upload_eligible(const osvgpu_umd_device *device,
                   OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY)) &&
         osvgpu_upload_chain_target(device, dst, &layout);
     if (*chain) {
-        if (subresource >= layout.count) return FALSE;
-        level_width = layout.levels[subresource].width;
-        level_height = layout.levels[subresource].height;
+        const BOOL array = (dst->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0;
+        const UINT level = array ? subresource % layout.count : subresource;
+        if (subresource >= layout.count * (array ?
+                osvgpu_umd_layer_count(dst->desc.flags) : 1u))
+            return FALSE;
+        level_width = layout.levels[level].width;
+        level_height = layout.levels[level].height;
     } else if (subresource ||
         (!osvgpu_upload_linear_target(device, dst) &&
          (bgrx || dst->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |

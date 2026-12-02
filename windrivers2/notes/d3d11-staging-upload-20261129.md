@@ -824,3 +824,27 @@ only the flip-table run. This adds no coverage; it completes the record of what 
 
 **Still (card #367):** arrays, one-byte, block-compressed and other formats through the ring, `GenerateMips`, the
 SPIR-V paths, and the guest check.
+
+## Tiled arrays through the upload ring (card #367, 2026-12-02)
+
+A tiled RGBA8 or BGRA8 array whose GPU copy feature includes `OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY` now uses the
+ring for every subresource, including a one-mip array's layers after layer zero. The level packet's
+`destination_level` is the D3D subresource for an array, and remains the mip level for a non-array chain. The
+miniport validates the array descriptor with `osvgpu_array_layout_from_resource`, resolves the layer and mip with
+`osvgpu_array_span_make`, and bounds the destination rectangle against that mip. Invalid subresources, layouts and
+feature-less destinations keep the lock path. Linear arrays also keep it: their kernel descriptor does not carry the
+array shape needed to locate a layer.
+
+`test_umd_upload_ring` updates all six subresources of a three-layer, two-mip RGBA8 array and one layer of a
+one-mip array, checks every queued row and the absence of locks, and exercises the selector, rectangle and feature
+refusals. The C6 callback replay checks the exact DMA for all 15 subresources of a three-layer, five-mip BGRA8
+array, plus an out-of-range subresource and a short allocation. As revert controls, the base UMD and miniport with
+only the new tests fail respectively at the first array update (exit 3) and first array Render (exit 1); the changed
+builds pass.
+
+Offline on the changed tree: both UMD sweeps pass 38 of 38 (D3D9 HAL off and on), `make test` passes in both modes,
+`test_wire`, both miniport builds (`OSVGPU_INTERNAL_GPUMMU=0` and `1`), and all three Wine replays pass. No guest or
+GPU run. Evidence: `tmp/runs/G05/goal7-card367` and `tmp/runs/G05/goal7-card367-resume`.
+
+**Still (card #367):** linear arrays, one-byte, block-compressed and other formats through the ring, `GenerateMips`,
+the SPIR-V paths, and the guest checks.

@@ -11615,36 +11615,49 @@ static BOOLEAN osvgpu_wddm_bgrx_destination(
     return TRUE;
 }
 
-/* One level of a block-linear RGBA8 or BGRA8 mip chain without array layers,
- * or of such a BGRX8 UNORM chain that is neither a primary nor a standard
- * allocation (OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY); the caller's source then
- * has to be BGRA8. Its layout uses blocks of one GOB at every level, so a level
- * is a tiled surface of its own at the level's offset. */
+/* One level of a block-linear RGBA8 or BGRA8 mip chain or tiled array, or of
+ * such a BGRX8 UNORM chain without array layers that is neither a primary nor
+ * a standard allocation (OSVGPU_UMD_FEATURE3_BGRX_LEVEL_COPY); the caller's
+ * source then has to be BGRA8. Its layout uses blocks of one GOB at every level,
+ * so a level is a tiled surface of its own at the level's offset. An array's
+ * level argument is its D3D subresource. */
 static BOOLEAN osvgpu_wddm_level_surface(const osvgpu_wddm_allocation *allocation,
     ULONG level, osvgpu_twod_surface *surface)
 {
     struct osvgpu_mip_layout layout;
+    struct osvgpu_array_span span;
+    ULONG mip = level, offset;
     if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         !allocation->backing_mdl || !allocation->gpu_virtual_address ||
-        allocation->desc.version != OSVGPU_UMD_RESOURCE_VERSION ||
         !(OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format) ||
           (allocation->desc.format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM &&
-           !allocation->is_standard && !allocation->is_primary)) ||
-        osvgpu_umd_mip_count(allocation->desc.flags) < 2 ||
-        /* Refuses every other flag, an array's among them, and a descriptor
-         * whose pitch or size is not the layout's. */
-        osvgpu_mip_layout_from_resource(allocation->desc.format,
-            allocation->desc.width, allocation->desc.height, allocation->desc.pitch,
-            allocation->desc.allocation_bytes, allocation->desc.flags, &layout) ||
-        level >= layout.count)
+           !allocation->is_standard && !allocation->is_primary)))
         return FALSE;
-    surface->gpu_va = allocation->gpu_virtual_address + layout.levels[level].offset;
-    surface->pitch = layout.levels[level].row_bytes;
-    surface->width = layout.levels[level].width;
-    surface->height = layout.levels[level].height;
+    if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
+        if (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format) ||
+            osvgpu_array_layout_from_resource(&allocation->desc, &layout) ||
+            osvgpu_array_span_make(&layout, osvgpu_umd_layer_count(allocation->desc.flags),
+                allocation->desc.allocation_bytes, level, &span))
+            return FALSE;
+        mip = span.mip;
+        offset = span.begin;
+    } else {
+        if (allocation->desc.version != OSVGPU_UMD_RESOURCE_VERSION ||
+            osvgpu_umd_mip_count(allocation->desc.flags) < 2 ||
+            osvgpu_mip_layout_from_resource(allocation->desc.format,
+                allocation->desc.width, allocation->desc.height, allocation->desc.pitch,
+                allocation->desc.allocation_bytes, allocation->desc.flags, &layout) ||
+            level >= layout.count)
+            return FALSE;
+        offset = layout.levels[level].offset;
+    }
+    surface->gpu_va = allocation->gpu_virtual_address + offset;
+    surface->pitch = layout.levels[mip].row_bytes;
+    surface->width = layout.levels[mip].width;
+    surface->height = layout.levels[mip].height;
     surface->rgba_order = allocation->desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
     surface->tiled = 1;
-    surface->backing_bytes = layout.levels[level].bytes;
+    surface->backing_bytes = layout.levels[mip].bytes;
     return TRUE;
 }
 

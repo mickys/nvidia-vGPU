@@ -3086,6 +3086,51 @@ static void color_copy_primaries(void)
         args.pDmaBufferPrivateData = &p->private;
         check_render_failure(&args, STATUS_INVALID_PARAMETER);
     }
+    /* For a tiled array the packet's level is the D3D subresource. Each layer's
+     * mip chain starts at its own offset (card #367). */
+    struct osvgpu_mip_layout array;
+    uint32_t array_bytes32;
+    CHECK(!osvgpu_color_array_layout_make(OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+        1280, 800, 5, 3, &array, &array_bytes32));
+    pages[1].ByteCount = (ULONG)array_bytes32;
+    surfaces[0] = linear_source;
+    surfaces[1] = chain_target;
+    surfaces[1].desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
+    surfaces[1].desc.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
+    surfaces[1].desc.size = sizeof(surfaces[1].desc);
+    surfaces[1].desc.flags = chain_flags | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+        (3u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT);
+    surfaces[1].desc.pitch = array.levels[0].row_bytes;
+    surfaces[1].desc.allocation_bytes = array_bytes32;
+    list[1].hDeviceSpecificAllocation = &surfaces[1];
+    for (UINT sub = 0; sub < 15; ++sub) {
+        struct osvgpu_array_span span;
+        CHECK(!osvgpu_array_span_make(&array, 3, array_bytes32, sub, &span));
+        leveled = accepted;
+        leveled.destination_level = sub;
+        memset(p, 0, sizeof(*p));
+        memset(p->dma, 0xa5, sizeof(p->dma));
+        args.pDmaBuffer = p->dma;
+        args.pDmaBufferPrivateData = &p->private;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+        const struct osvgpu_mip_level *level = &array.levels[span.mip];
+        const osvgpu_twod_surface source = {surfaces[0].gpu_virtual_address, 5120, 1280, 800,
+            0, 0, 4096000};
+        const osvgpu_twod_surface destination = {apart + span.begin, level->row_bytes,
+            level->width, level->height, 0, 1, level->bytes};
+        size_t words = 0;
+        CHECK(osvgpu_encode_twod_rect(&source, &destination, 3, 7, 1, 8, 33, 3, 0,
+            p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+        CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+            !memcmp(p->dma, p->expected, p->private.dma_bytes) && p->dma[words] == 0xa5a5a5a5);
+    }
+    leveled.destination_level = 15;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    surfaces[1].desc.allocation_bytes = array_bytes32 - 4096;
+    leveled.destination_level = 14;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    pages[1].ByteCount = chain_bytes;
+
     /* A level of a BGRX8 UNORM chain is written from a linear BGRA8 surface,
      * with the same words as a level of a BGRA8 chain (card #250). */
     struct osvgpu_mip_layout opaque;

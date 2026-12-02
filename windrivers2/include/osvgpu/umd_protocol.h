@@ -234,9 +234,10 @@ typedef struct osvgpu_wddm_color_copy {
     uint32_t source_x, source_y, destination_x, destination_y, width, height;
 } osvgpu_wddm_color_copy;
 /* COPY_COLOR from a pitch-linear surface into one level of a block-linear RGBA8
- * or BGRA8 mip chain of the same channel order, without array layers. The
+ * or BGRA8 mip chain of the same channel order, or such a tiled array. The
  * allocation list is COPY_COLOR's; copy.size is the size of this structure and
- * the destination rectangle is in the level's texels. */
+ * the destination rectangle is in the level's texels. destination_level is the
+ * D3D subresource for an array and the mip level otherwise. */
 typedef struct osvgpu_wddm_level_copy {
     osvgpu_wddm_color_copy copy;
     uint32_t destination_level;

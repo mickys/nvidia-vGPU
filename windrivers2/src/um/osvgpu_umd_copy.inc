@@ -41,7 +41,8 @@ static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
     return osvgpu_submit_copy_packet(device, src, dst, &command, sizeof(command));
 }
 
-/* From the pitch-linear src into one level of dst's mip chain. */
+/* From the pitch-linear src into one level of dst's mip chain, or one
+ * subresource of its tiled array. */
 static HRESULT osvgpu_submit_level_copy(osvgpu_umd_device *device,
     osvgpu_umd_resource *src, osvgpu_umd_resource *dst, UINT level,
     UINT x, UINT y, UINT width, UINT height)
