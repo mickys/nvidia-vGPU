@@ -539,3 +539,44 @@ It cannot recover previous environment contents or reconstruct historical trial 
 Compiler identity, SDK/WDK, Mesa inputs and external tools still need their own pins for
 reproducibility. The optional policy for rejecting unknown inputs is deferred. This pass changes
 neither packaging behavior nor feature-level exposure.
+
+### Follow-up on repeat, draw bounds, and limited TIR
+
+This offline pass uses source `eb7b4387`. The draw fixture compiles the production validator and
+encoder, then decodes the emitted methods on the CPU. The synthetic buffer records describe
+bounds only. The fixture allocates no corresponding GPU memory and submits no commands.
+
+- **Primitive count and vertex index.** A stride-zero draw with count 4,294,967,295 and first
+  vertex 0 or 1 validates and keeps the two full-width fields in method 0x0270. First vertex 2
+  with that count fails the inclusive end check. First vertex 4,294,967,295 with count 1 also
+  validates and encodes at stride zero. With stride 32 and the same small vertex buffer it
+  fails the input-fetch byte bound. This verifies the representation of first and count and
+  the software bounds. A count of vertices cannot establish a count of primitives.
+- **Indexed bounds.** With synthetic index-buffer width 4,294,967,292 bytes, offset and first
+  both zero, the validator accepts 1,073,741,823 R32_UINT elements or 2,147,483,646 R16_UINT
+  elements and rejects one additional element in either format. The index span is checked
+  before the base draw is validated. The validator does not read GPU index contents. The
+  range of values stored in the buffer and actual GPU fetch behavior remain unmeasured.
+- **Texture repeat.** The sampler encoder emits selector zero on each wrap axis. Changing U
+  to clamp changes the low word from 0x00002000 to 0x00002002, and address mode zero is
+  rejected. The sampler stores addressing modes and no coordinate/repeat limit. This
+  isolates the encoder coverage from the still-unmeasured repeat ceiling. For a future
+  pixel check, use point sampling of a nonuniform texture at 0.25, 16,384.25 and −16,383.75
+  with an interior-pixel readback. The latter two have the same fractional part and the
+  clamp control should distinguish the out-of-range coordinates.
+- **Limited TIR.** The WDK's `D3D11_1_DDI_RASTERIZER_DESC` adds `ForcedSampleCount`. The
+  current UMD tables bind `osvgpu_create_rasterizer_state` to a
+  `D3D10_DDI_RASTERIZER_DESC` state object, which has no field for it. The optional 11.0
+  table uses the same callback. The current D3D state path therefore has no explicit
+  propagation of a forced sample count into the draw. This is a source gap specific to
+  limited TIR. The existing rasterizer's `MultisampleEnable` or the Vulkan sample-count
+  path supplies no evidence for that D3D11.1 DDI operation. A future Windows check should
+  record both the options query and `CreateRasterizerState1` result, then compare coverage
+  on an eligible multisampled target with depth/stencil disabled, force count 1 versus
+  force count 0. An ordinary 1x target alone cannot distinguish the forced path from the
+  baseline. [Windows 8 limited TIR](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/directx-feature-improvements-in-windows-8) · [DDI rasterizer descriptor](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/ns-d3d10umddi-d3d11_1_ddi_rasterizer_desc)
+
+The runtime format collection and pixel checks remain with #386. Native 11_0 queries and
+the two `ps_5_0` Texture2DMS rows still need the qualified #282 device. The typed buffer
+view implementation gaps remain separate work. The release-side policy for unknown flags
+remains optional and is outside this measurement.
