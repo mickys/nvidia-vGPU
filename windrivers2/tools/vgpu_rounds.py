@@ -25,9 +25,11 @@ import subprocess
 import sys
 import time
 
+from vgpu_admission_lock import AdmissionRefused, EDI_SLICE, LIBVIRT_PARTITION, manager_mutation
+
 DEFAULT_ROOT = "/mnt/vgpu"
 PREFIX = "vgpu-round-"
-CONTROL = {"ledger.jsonl", "ledger.jsonl.1", "ledger.lock", "config.json", "bases", "slots", "evidence", "dumps"}
+CONTROL = {"ledger.jsonl", "ledger.jsonl.1", "ledger.lock", "config.json", "bases", "slots", "evidence", "dumps", ".admission"}
 LIVE_OPS = {"created", "published"}
 GIB = 1 << 30
 
@@ -274,7 +276,7 @@ HYPERV = """
 
 
 def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None, work=None,
-               display="vga"):
+               display="vga", managed_partition=False):
     """Slot hardware. The PCI and drive addresses are pinned to the layout the
     base was installed on; any change makes Windows reinstall devices (and our
     driver) on every fresh overlay."""
@@ -293,6 +295,9 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None,
         mdev_display = "display='off'"
     source = f"\n      <source file='{media}'/>" if media else ""
     ident = f"\n  <uuid>{uuid}</uuid>" if uuid else ""
+    resource = ""
+    if managed_partition and name in {f"{PREFIX}c0{i}" for i in range(1, 5)}:
+        resource = f"\n  <resource><partition>{LIBVIRT_PARTITION}</partition></resource>"
     workdisk = ""
     if work:
         workdisk = f"""
@@ -308,7 +313,7 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None,
       <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x{i - 1}'{" multifunction='on'" if i == 1 else ""}/>
     </controller>""" for i in range(1, 6))
     return f"""<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
-  <name>{name}</name>{ident}
+  <name>{name}</name>{ident}{resource}
   <memory unit='MiB'>{cfg['memory_mib']}</memory>
   <currentMemory unit='MiB'>{cfg['memory_mib']}</currentMemory>
   <vcpu placement='static'>{cfg['vcpus']}</vcpu>
@@ -612,7 +617,8 @@ class Rounds:
                     (d / "slot.json").write_text(json.dumps(dict(slot=slot, domain=dom, **sc), indent=1) + "\n")
                     self.ledger.append("created", "slot", f"slot/{slot}")
                     self.ledger.append("intent", "domain", f"domain/{dom}", path=xml_path, external=True)
-                xml = domain_xml(cfg, dom, d, sc["mdev"], sc["mac"], sc["vnc"], uuid=uuid, work=d / "work.qcow2")
+                xml = domain_xml(cfg, dom, d, sc["mdev"], sc["mac"], sc["vnc"], uuid=uuid, work=d / "work.qcow2",
+                                 managed_partition=(self.root / ".admission").is_dir())
                 tmp = d / "domain.xml.tmp"
                 tmp.write_text(xml)
                 try:
@@ -643,7 +649,8 @@ class Rounds:
                 raise Refused(f"{dom} must be shut off to redefine")
             uuid = self.host.run(["virsh", "domuuid", dom]).stdout.strip() or None
             xml = domain_xml(cfg, dom, d, sc["mdev"], sc["mac"], sc["vnc"], uuid=uuid,
-                             work=d / "work.qcow2", display=display)
+                             work=d / "work.qcow2", display=display,
+                             managed_partition=(self.root / ".admission").is_dir())
             self.say(f"{slot}: redefine {dom} with display {display} (uuid {uuid})")
             tmp = d / "domain.xml.tmp"
             tmp.write_text(xml)
@@ -916,8 +923,9 @@ class Rounds:
             return
         self.host.run(["systemctl", "reset-failed", unit], check=False)
         t = self.cfg["swtpm_root"]
+        placement = ["-p", f"Slice={EDI_SLICE}"] if (self.root / ".admission").is_dir() else []
         self.host.run(["systemd-run", "--unit", unit, "--uid=libvirt-qemu", "--gid=libvirt-qemu",
-                       "-p", f"RuntimeDirectory={unit}", "-p", "RuntimeDirectoryMode=0750", "-p", "UMask=0077",
+                       *placement, "-p", f"RuntimeDirectory={unit}", "-p", "RuntimeDirectoryMode=0750", "-p", "UMask=0077",
                        "-E", f"LD_LIBRARY_PATH={t}/usr/lib/x86_64-linux-gnu/swtpm:{t}/usr/lib/x86_64-linux-gnu",
                        f"{t}/usr/bin/swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state_dir}/tpm-state,mode=0600",
                        "--ctrl", f"type=unixio,path=/run/{unit}/swtpm.sock,mode=0600"])
@@ -932,10 +940,12 @@ class Rounds:
         self.host.run(["systemctl", "stop", unit], check=False)
         self.host.run(["systemctl", "reset-failed", unit], check=False)
 
-    def _cold_start(self, dom, state_dir: Path):
+    def _cold_start(self, dom, state_dir: Path, check_tpm=None):
         if self.host.domstate(dom) == "running":
             raise Refused(f"{dom} is already running")
         self._start_tpm(dom, state_dir)
+        if check_tpm is not None:
+            check_tpm()
         self.host.run(["virsh", "start", dom])
         limit = self.cfg["agent_timeout_s"]
         waited = 0
@@ -1114,14 +1124,14 @@ class Rounds:
             raise Refused(f"{slot} holds no child in {rnd['id']}")
         return rnd, live[key]
 
-    def child_start(self, slot):
+    def child_start(self, slot, check_tpm=None):
         self._child(slot)
         dom = self.domain_name(slot)
         mdev = self.cfg["slots"][slot]["mdev"]
         for name, state in self.host.domains().items():
             if name != dom and state == "running" and mdev in self.host.domain_mdevs(name):
                 raise Refused(f"mdev {mdev} is in use by {name}")
-        self._cold_start(dom, self.slot_dir(slot))
+        self._cold_start(dom, self.slot_dir(slot), check_tpm)
 
     def child_stop(self, slot, require_clean=False, hard=False):
         """`hard` powers off at once, without asking Windows: for a guest that
@@ -1228,6 +1238,8 @@ class Rounds:
             return p in owned_set or any(o in p.parents for o in owned_set) or any(p in o.parents for o in owned_set)
 
         for dirpath, dirs, files in os.walk(self.root):
+            if Path(dirpath) == self.root and ".admission" in dirs:
+                dirs.remove(".admission")
             for name in dirs + files:
                 p = Path(dirpath) / name
                 rel = p.relative_to(self.root)
@@ -1405,28 +1417,31 @@ def main(argv=None):
     l = sub.add_parser("ledger"); ls = l.add_subparsers(dest="sub", required=True); ls.add_parser("compact")
     a = ap.parse_args(argv)
     t = Rounds(a.root)
+    readonly = a.cmd in {"audit", "status"} or (a.cmd == "gc" and not a.apply)
     try:
-        if a.cmd == "init": t.init()
-        elif a.cmd == "adopt": t.adopt()
-        elif a.cmd == "slot" and a.sub == "define": t.slot_define(a.count)
-        elif a.cmd == "slot" and a.sub == "display": t.slot_display(a.slot, a.display)
-        elif a.cmd == "slot": t.slot_undefine(a.slot)
-        elif a.cmd == "base" and a.sub == "import": t.base_import(a.dir, a.src, a.note)
-        elif a.cmd == "base" and a.sub == "publish": t.base_publish(a.id)
-        elif a.cmd == "base": t.base_build(a.package, a.pins, a.publish, tidy=not a.skip_tidy, support_iso=a.support)
-        elif a.cmd == "round" and a.sub == "open": t.round_open()
-        elif a.cmd == "round": t.round_close()
-        elif a.cmd == "child" and a.sub == "start": t.child_start(a.slot)
-        elif a.cmd == "child" and a.sub == "stop": t.child_stop(a.slot, a.require_clean, a.hard)
-        elif a.cmd == "child" and a.sub == "reset": t.child_reset(a.slot, a.start)
-        elif a.cmd == "child": t.child_release(a.slot, a.evidence, a.failed)
-        elif a.cmd == "audit": return 1 if t.audit() else 0
-        elif a.cmd == "gc": t.gc(a.apply)
-        elif a.cmd == "status": t.status()
-        elif a.cmd == "ledger":
-            with t.ledger.lock():
-                t.ledger.compact()
-    except Refused as e:
+        operation = "/".join(filter(None, (a.cmd, getattr(a, "sub", None))))
+        with contextlib.nullcontext() if readonly else manager_mutation(t.root, operation):
+            if a.cmd == "init": t.init()
+            elif a.cmd == "adopt": t.adopt()
+            elif a.cmd == "slot" and a.sub == "define": t.slot_define(a.count)
+            elif a.cmd == "slot" and a.sub == "display": t.slot_display(a.slot, a.display)
+            elif a.cmd == "slot": t.slot_undefine(a.slot)
+            elif a.cmd == "base" and a.sub == "import": t.base_import(a.dir, a.src, a.note)
+            elif a.cmd == "base" and a.sub == "publish": t.base_publish(a.id)
+            elif a.cmd == "base": t.base_build(a.package, a.pins, a.publish, tidy=not a.skip_tidy, support_iso=a.support)
+            elif a.cmd == "round" and a.sub == "open": t.round_open()
+            elif a.cmd == "round": t.round_close()
+            elif a.cmd == "child" and a.sub == "start": t.child_start(a.slot)
+            elif a.cmd == "child" and a.sub == "stop": t.child_stop(a.slot, a.require_clean, a.hard)
+            elif a.cmd == "child" and a.sub == "reset": t.child_reset(a.slot, a.start)
+            elif a.cmd == "child": t.child_release(a.slot, a.evidence, a.failed)
+            elif a.cmd == "audit": return 1 if t.audit() else 0
+            elif a.cmd == "gc": t.gc(a.apply)
+            elif a.cmd == "status": t.status()
+            elif a.cmd == "ledger":
+                with t.ledger.lock():
+                    t.ledger.compact()
+    except (Refused, AdmissionRefused) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
     return 0
