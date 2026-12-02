@@ -431,6 +431,7 @@ typedef struct osvgpu_umd_device {
     osvgpu_compiler_compile_fn compile_native;
     osvgpu_compiler_compile_array_fn compile_array;
     osvgpu_compiler_compile_cube_fn compile_cube;
+    osvgpu_compiler_compile_1d_fn compile_1d;
     osvgpu_compiler_free_fn free_native;
     volatile HRESULT last_error;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW

@@ -132,9 +132,23 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 continue;
             }
             osvgpu_umd_resource *r=v->resource;
-            /* Current TIC encoders have no Texture1D sampling contract. */
-            if(v->device!=device || !r || !r->allocated || r->device!=device || r->texture_1d)
+            if (v->device != device || !r || !r->allocated || r->device != device)
                 return OSVGPU_DRAW_REJECTION();
+            const BOOL texture_1d = (shader->texture_1d_mask[slot / 32] & (1u << (slot % 32))) != 0;
+            if (texture_1d != (r->texture_1d != FALSE) ||
+                (!texture_1d && r->desc.flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D))
+                return OSVGPU_DRAW_REJECTION();
+            if (texture_1d) {
+                const struct osvgpu_draw_allocation described = {0x200u, r->desc.allocation_bytes,
+                    r->desc.flags, r->desc.width, r->desc.height, r->desc.pitch, r->desc.format};
+                uint32_t header[8];
+                if (!OSVGPU_INTERNAL_TILED_RGBA32_1D || stage != 1 || !device->adapter ||
+                    !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_RGBA32_1D) ||
+                    v->format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+                    v->first_mip || v->mip_count != 1 || v->first_layer || v->layer_count != 1 ||
+                    r->resource_min_lod > 0.0f || osvgpu_rgba32_1d_texture_header(&described, header))
+                    return OSVGPU_DRAW_REJECTION();
+            }
             /* The view of a typeless depth buffer exists, but no encoder here
              * samples depth storage. */
             if (r->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH)
@@ -266,6 +280,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             } else if (bc1 || bc3) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
                     v->format, v->first_mip, v->mip_count};
+            } else if (texture_1d) {
+                textures->views[stage][slot] = (struct osvgpu_buffer_view){
+                    OSVGPU_TEXTURE_RGBA32_1D_VIEW, 0, 1};
             } else if (cube) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
                     OSVGPU_TEXTURE_FP16_CUBE_VIEW, v->first_mip, v->mip_count};

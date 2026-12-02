@@ -545,7 +545,7 @@ static bool osvgpu_specialize_view_index(nir_builder *b, nir_intrinsic_instr *lo
 
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
-    struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask,
+    struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask, uint32_t *texture_1d_mask,
     const char **lowering_error, struct osvgpu_spirv_compute *compute, bool physical_store,
     const struct osvgpu_spirv_resources *resources,
     struct osvgpu_spirv_sampled_resources *sampled,
@@ -761,6 +761,7 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     memcpy(out->buffer_mask,textures.buffers,sizeof(out->buffer_mask));
     if (array_mask) memcpy(array_mask, textures.arrays, sizeof(textures.arrays));
     if (cube_mask) memcpy(cube_mask, textures.cubes, sizeof(textures.cubes));
+    if (texture_1d_mask) memcpy(texture_1d_mask, textures.textures_1d, sizeof(textures.textures_1d));
     status = 0;
 native_done:
     if (binary) nak_shader_bin_destroy(binary);
@@ -775,12 +776,17 @@ native_done:
 #include "osvgpu_spirv_compute.inc"
 
 static int osvgpu_compile(const struct osvgpu_compile_request *in,
-    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t *array_mask, uint32_t *cube_mask)
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t *array_mask, uint32_t *cube_mask,
+    uint32_t *texture_1d_mask)
 {
     uint32_t stage, count;
     if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_COMPILER_ABI ||
         out->size != sizeof(*out) || out->abi != OSVGPU_COMPILER_ABI ||
-        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_ARRAY_SAMPLE|OSVGPU_COMPILE_CUBE_SAMPLE|OSVGPU_COMPILE_SCENE_PAIRS|OSVGPU_COMPILE_NULL_MULTISAMPLE|OSVGPU_COMPILE_NULL_VOLUME|OSVGPU_COMPILE_ZERO_1D)) ||
+        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_ARRAY_SAMPLE|OSVGPU_COMPILE_CUBE_SAMPLE|OSVGPU_COMPILE_SCENE_PAIRS|OSVGPU_COMPILE_NULL_MULTISAMPLE|OSVGPU_COMPILE_NULL_VOLUME|OSVGPU_COMPILE_ZERO_1D|OSVGPU_COMPILE_SAMPLE_1D)) ||
+        ((in->flags & OSVGPU_COMPILE_SAMPLE_1D) &&
+         (!texture_1d_mask || in->stage != OSVGPU_SHADER_PIXEL ||
+          !(in->flags & OSVGPU_COMPILE_BOUND_TEXTURES) ||
+          (in->flags & (OSVGPU_COMPILE_ZERO_1D | OSVGPU_COMPILE_ARRAY_SAMPLE)))) ||
         ((in->flags & OSVGPU_COMPILE_CUBE_SAMPLE) &&
          (!cube_mask || !(in->flags & OSVGPU_COMPILE_BOUND_TEXTURES) ||
           (in->flags & OSVGPU_COMPILE_ARRAY_SAMPLE))) ||
@@ -858,7 +864,8 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     if (status < 0) { status = OSVGPU_COMPILE_FAILED; goto done; }
     spirv_owned = 1;
     status = compile_native(spirv.code, spirv.size / 4, "main", stage, in->flags,
-        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error, NULL, false, NULL, NULL, NULL);
+        leaf, &pixel_modes, out, array_mask, cube_mask, texture_1d_mask,
+        &lowering_error, NULL, false, NULL, NULL, NULL);
 done:
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
         messages ? messages : "Shader lowering unsupported or compilation failed");
@@ -875,7 +882,7 @@ done:
 OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_request *in,
     struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes)
 {
-    return osvgpu_compile(in, out, error, error_bytes, NULL, NULL);
+    return osvgpu_compile(in, out, error, error_bytes, NULL, NULL, NULL);
 }
 
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_array(const struct osvgpu_compile_request *in,
@@ -883,7 +890,15 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_array(const struct osvgpu_compil
 {
     if (!array_mask || !in || !(in->flags & OSVGPU_COMPILE_ARRAY_SAMPLE))
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Array opt-in and output mask required");
-    return osvgpu_compile(in, out, error, error_bytes, array_mask, NULL);
+    return osvgpu_compile(in, out, error, error_bytes, array_mask, NULL, NULL);
+}
+
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_1d(const struct osvgpu_compile_request *in,
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t texture_1d_mask[4])
+{
+    if (!texture_1d_mask || !in || !(in->flags & OSVGPU_COMPILE_SAMPLE_1D))
+        return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Texture1D opt-in and output mask required");
+    return osvgpu_compile(in, out, error, error_bytes, NULL, NULL, texture_1d_mask);
 }
 
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_cube(const struct osvgpu_compile_request *in,
@@ -891,5 +906,5 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_cube(const struct osvgpu_compile
 {
     if (!cube_mask || !in || !(in->flags & OSVGPU_COMPILE_CUBE_SAMPLE))
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Cube opt-in and output mask required");
-    return osvgpu_compile(in, out, error, error_bytes, NULL, cube_mask);
+    return osvgpu_compile(in, out, error, error_bytes, NULL, cube_mask, NULL);
 }

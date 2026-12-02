@@ -177,7 +177,7 @@ static int tessellation_compile(const struct vkd3d_shader_code *dxbc, unsigned s
         status = OSVGPU_COMPILE_FAILED;
     } else {
         status = compile_native(spirv.code, spirv.size / 4, "main", stage, 0,
-            false, NULL, out, NULL, NULL, &lowering_error, NULL, false, NULL, NULL, NULL);
+            false, NULL, out, NULL, NULL, NULL, &lowering_error, NULL, false, NULL, NULL, NULL);
         vkd3d_shader_free_shader_code(&spirv);
     }
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :

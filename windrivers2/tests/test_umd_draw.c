@@ -3407,6 +3407,167 @@ static void check_bound_cube_packet(const osvgpu_umd_device *device,
     ++cube_bound_submits;
 }
 
+/* Use real shader/resource creation with the tutorial's existing indexed state. */
+static BOOL texture1d_fixture;
+static osvgpu_umd_resource *texture1d_resources;
+static const osvgpu_umd_resource *texture1d_source;
+static const osvgpu_umd_resource *texture1d_program;
+static unsigned texture1d_submits;
+
+static HRESULT APIENTRY texture1d_allocate(HANDLE handle, D3DDDICB_ALLOCATE *allocate)
+{
+    (void)handle;
+    assert(allocate->NumAllocations == 1);
+    D3DDDI_ALLOCATIONINFO2 *info = allocate->pAllocationInfo2;
+    assert(info->PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc));
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    info->hAllocation = allocate->hResource ? 700 : 701;
+    if (allocate->hResource)
+        assert(desc->flags == (OSVGPU_INTERNAL_TILED_RGBA32_1D ? OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D : 0));
+    else
+        assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER);
+    return S_OK;
+}
+
+static HRESULT APIENTRY texture1d_deallocate(HANDLE handle, const D3DDDICB_DEALLOCATE *deallocate)
+{
+    (void)handle;
+    (void)deallocate;
+    return S_OK;
+}
+
+static HRESULT APIENTRY texture1d_resident(HANDLE handle, D3DDDI_MAKERESIDENT *resident)
+{
+    (void)handle;
+    assert(resident->NumAllocations == 1 && (*resident->AllocationList == 700 ||
+        *resident->AllocationList == 701));
+    return S_OK;
+}
+
+static HRESULT APIENTRY capture_texture1d(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device = handle;
+    const struct osvgpu_wddm_indexed_draw *packet = device->command_buffer;
+    assert(render->CommandLength == sizeof(*packet) && render->NumAllocations <= CUBE_REFS);
+    struct osvgpu_draw_allocation allocations[CUBE_REFS] = {0};
+    for (UINT i = 0; i < render->NumAllocations; ++i) {
+        const D3DKMT_HANDLE allocation = device->allocation_list[i].hAllocation;
+        assert(allocation == 700 || allocation == 701 ||
+            (allocation >= 600 && allocation < 600 + CUBE_REFS));
+        const osvgpu_umd_resource *resource = allocation == 700 ? texture1d_source :
+            allocation == 701 ? texture1d_program : &texture1d_resources[allocation - 600];
+        const osvgpu_umd_resource_desc *desc = &resource->desc;
+        const UINT bytes = desc->allocation_bytes ? desc->allocation_bytes :
+            desc->flags == OSVGPU_UMD_RESOURCE_BUFFER ? 4096 : desc->pitch * desc->height;
+        allocations[i] = (struct osvgpu_draw_allocation){0x100000ull * (i + 1), bytes,
+            desc->flags, desc->width, desc->height ? desc->height : 1,
+            desc->pitch ? desc->pitch : desc->width, desc->format};
+    }
+    const struct osvgpu_draw_textures *textures = &packet->textures;
+    const BOOL bound = device->shader_resources[1][0] != NULL;
+    assert(!textures->srv_mask[0][0] && textures->srv_mask[1][0] == (UINT)bound);
+    assert(textures->sampler_mask[1] == (UINT)OSVGPU_INTERNAL_TILED_RGBA32_1D);
+    if (bound) {
+        const UINT index = textures->allocations[1][0];
+        const struct osvgpu_buffer_view view = textures->views[1][0];
+        assert(view.format == OSVGPU_TEXTURE_RGBA32_1D_VIEW && !view.first && view.count == 1);
+        assert(index < render->NumAllocations && device->allocation_list[index].hAllocation == 700 &&
+            !device->allocation_list[index].WriteOperation);
+    }
+    static struct osvgpu_texture_pools pools;
+    static uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
+    uint32_t reason = 0;
+    size_t words = 0;
+    const int status = osvgpu_indexed_draw_prepare(packet, render->CommandLength, allocations,
+        render->NumAllocations, 0x2000000, &pools, push, ARRAYSIZE(push), &words, &reason);
+    if (status)
+        fprintf(stderr, "Texture1D shared prepare reason=%u\n", reason);
+    assert(!status && words);
+    assert(pools.textures[128][0] == (bound ?
+        osvgpu_color_texture_word(OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) : 0));
+    assert(!bound || pools.textures[128][4] >> 29 == 7);
+    ++texture1d_submits;
+    return S_OK;
+}
+
+static void test_texture1d_callbacks(D3D10DDI_HDEVICE h, osvgpu_umd_resource *resources,
+    D3D10DDI_HSHADERRESOURCEVIEW wrong_view)
+{
+    osvgpu_umd_device *device = h.pDrvPrivate;
+    osvgpu_umd_adapter adapter = {0};
+    adapter.adapter_info.features = OSVGPU_UMD_FEATURE_TILED_RGBA32_1D;
+    device->adapter = &adapter;
+    device->paging_queue_created = TRUE;
+    D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnMakeResidentCb = texture1d_resident,
+        .pfnAllocateCb = texture1d_allocate, .pfnDeallocateCb = texture1d_deallocate,
+        .pfnRenderCb = capture_texture1d,
+    };
+    device->callbacks = &callbacks;
+    const D3D10DDI_DEVICEFUNCS funcs = {
+        .pfnCalcPrivateShaderSize = osvgpu_calc_shader_size, .pfnCreatePixelShader = osvgpu_create_ps,
+    };
+    const D3D10DDI_HSHADER shader = create_compiled_test_shader(&funcs, h, FALSE,
+        "Texture1D<float4> image : register(t0); SamplerState samp : register(s0);"
+        "float4 ps() : SV_Target { return image.Sample(samp, 0.375); }", "ps");
+    const osvgpu_umd_shader *ps = shader.pDrvPrivate;
+    assert(ps->native_status == S_OK && ps->program.code && ps->program.srv_mask[0] == 1);
+    assert(ps->texture_1d_mask[0] == (UINT)OSVGPU_INTERNAL_TILED_RGBA32_1D);
+    assert(ps->program.sampler_mask == (UINT)OSVGPU_INTERNAL_TILED_RGBA32_1D);
+    osvgpu_bind_ps(h, shader);
+
+    osvgpu_umd_resource resource = {0};
+    const D3D10DDI_HRESOURCE resource_handle = {&resource};
+    const D3D10DDI_MIPINFO mip = {8, 1, 1, 8, 1, 1};
+    FLOAT pixels[8][4] = {{1, 0, 0, 1}, [3] = {0, 1, 0, 1}, [7] = {0, 0, 1, 1}};
+    const D3D10_DDIARG_SUBRESOURCE_UP initial = {.pSysMem = pixels};
+    const D3D10DDIARG_CREATERESOURCE create = {
+        .pInitialDataUP = &initial,
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE1D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE,
+        .Format = DXGI_FORMAT_R32G32B32A32_FLOAT, .MipLevels = 1, .ArraySize = 1,
+        .SampleDesc = {1, 0},
+    };
+    osvgpu_create_resource(h, &create, resource_handle, (D3D10DDI_HRTRESOURCE){(HANDLE)1});
+    assert(resource.allocated && resource.texture_1d);
+    osvgpu_umd_srv view;
+    const D3D10DDI_HSHADERRESOURCEVIEW srv = {&view};
+    const D3D10DDIARG_CREATESHADERRESOURCEVIEW view_args = {
+        .hDrvResource = resource_handle, .Format = create.Format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE1D, .Tex1D = {.MipLevels = 1, .ArraySize = 1},
+    };
+    assert(osvgpu_calc_srv(h, &view_args) == sizeof(view));
+    osvgpu_create_srv(h, &view_args, srv, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    assert(device->last_error == S_OK && view.resource == &resource);
+    texture1d_resources = resources;
+    texture1d_source = &resource;
+    texture1d_program = &ps->program_resource;
+
+    osvgpu_set_resources(h, 0, 1, &srv);
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    const UINT expected = OSVGPU_INTERNAL_TILED_RGBA32_1D;
+    assert(texture1d_submits == expected);
+    assert(device->last_error == (expected ? S_OK : DXGI_ERROR_UNSUPPORTED));
+    if (expected) {
+        osvgpu_set_resources(h, 0, 1, &wrong_view);
+        osvgpu_draw_indexed(h, 36, 0, 0);
+        assert(texture1d_submits == expected && device->last_error == DXGI_ERROR_UNSUPPORTED);
+        osvgpu_set_resources(h, 0, 1, &srv);
+        adapter.adapter_info.features = 0;
+        osvgpu_draw_indexed(h, 36, 0, 0);
+        assert(texture1d_submits == expected && device->last_error == DXGI_ERROR_UNSUPPORTED);
+    }
+    device->last_error = S_OK;
+    osvgpu_set_resources(h, 0, 1, &(D3D10DDI_HSHADERRESOURCEVIEW){0});
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    assert(texture1d_submits == expected + 1 && device->last_error == S_OK);
+    osvgpu_destroy_srv(h, srv);
+    osvgpu_destroy_resource(h, resource_handle);
+    osvgpu_destroy_shader(h, shader);
+    free(shader.pDrvPrivate);
+    printf("Texture1D compiled shader, bind and indexed shared preparation passed (storage=%u)\n", expected);
+}
+
 static HRESULT APIENTRY capture_cube_draw(HANDLE handle, D3DDDICB_RENDER *render)
 {
     const osvgpu_umd_device *device = handle;
@@ -3615,6 +3776,14 @@ static void test_tutorial07_draw(void)
     osvgpu_create_sampler(h, &sampler_desc, sampler_handle, (D3D10DDI_HRTSAMPLER){0});
     osvgpu_set_samplers(h, 0, 1, &sampler_handle);
     assert(device.last_error == S_OK);
+    if (texture1d_fixture) {
+        /* Use the tiled target directly so the submitted packet needs no
+         * backing-copy translation before shared preparation. */
+        rtv.resource = &resources[CUBE_TILED];
+        resources[CUBE_VS].desc.width = OSVGPU_SHADER_HEADER_BYTES + vs.program.code_bytes;
+        test_texture1d_callbacks(h, resources, srv_handle);
+        return;
+    }
     /* Until the draw the sampled texture is the CPU's: no lock is needed. The
      * draw itself, not the test, has to end that. */
     static BYTE texture_pages[16];
@@ -5872,6 +6041,11 @@ int main(int argc, char **argv)
         if (!umd) return 2;
         test_d3d11_uav_r16_creation();
         assert(FreeLibrary(umd));
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--texture1d")) {
+        texture1d_fixture = TRUE;
+        test_tutorial07_draw();
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--shared-format-parity")) {

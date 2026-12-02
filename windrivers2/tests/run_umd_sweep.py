@@ -70,7 +70,7 @@ DLL_MODES = ("--dxgi-flip-table", "--rgba8-4x-off", "--rgba8-4x-off-10.1", "--rg
 # can admit. The compiled ones also load the shader compiler beside that DLL.
 MSAA4X_MODES = ("--rgba8-4x-on", "--rgba8-4x-compiled", "--rgba8-4x-compiled-10.0",
                 "--bgra8-4x-compiled", "--bgra8-4x-compiled-10.0")
-OTHER_MODES = ("--shared-format-parity", "--geometry")
+OTHER_MODES = ("--shared-format-parity", "--geometry", "--texture1d")
 
 
 def unlisted():
@@ -243,7 +243,8 @@ def main():
     runs.append(("test_umd_spirv", stage, "test_umd_spirv", [umd]))
     # The shader code the miniport carries must be what this compiler makes (card #288).
     runs.append((CAPTURE_CHECK, stage, CAPTURE_CHECK, [windows_path(stage / COMPILER)]))
-    runs.append(("test_umd_draw--shared-format-parity", stage, "test_umd_draw", ["--shared-format-parity"]))
+    for mode in ("--shared-format-parity", "--texture1d"):
+        runs.append((f"test_umd_draw{mode}", stage, "test_umd_draw", [mode]))
     runs += [(f"test_umd_draw{mode}", stage, "test_umd_draw", [mode, umd]) for mode in DLL_MODES]
     runs += [(f"test_umd_draw{mode}", stage, "test_umd_draw",
               [mode, windows_path(msaa / "osvgpu-wddm-umd.dll")]) for mode in MSAA4X_MODES]

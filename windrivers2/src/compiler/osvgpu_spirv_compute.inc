@@ -160,7 +160,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute(
 
     const char *reason = NULL;
     status = compile_native(in->code, in->dwords, name, OSVGPU_SHADER_COMPUTE, 0, false, NULL,
-        &result.program, NULL, NULL, &reason, &result, false, NULL, NULL, NULL);
+        &result.program, NULL, NULL, NULL, &reason, &result, false, NULL, NULL, NULL);
     if (status)
         return fail(error, error_bytes, status, reason ? reason : "SPIR-V compute compilation failed");
     *out = result;
@@ -194,7 +194,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_physical_store(
 
     const char *reason = NULL;
     const int status = compile_native(in->code, in->dwords, name,
-        OSVGPU_SHADER_COMPUTE, 0, false, NULL, &result.program, NULL, NULL,
+        OSVGPU_SHADER_COMPUTE, 0, false, NULL, &result.program, NULL, NULL, NULL,
         &reason, &result, true, NULL, NULL, NULL);
     if (status)
         return fail(error, error_bytes, status,
@@ -242,7 +242,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute_profile(
 
     const char *reason = NULL;
     status = compile_native(in->code, in->dwords, name, OSVGPU_SHADER_COMPUTE, 0, false, NULL,
-        &result.native.program, NULL, NULL, &reason, &result.native, false, &result.constants,
+        &result.native.program, NULL, NULL, NULL, &reason, &result.native, false, &result.constants,
         NULL, &result);
     if (status)
         return fail(error, error_bytes, status, reason ? reason : "Compute profile compilation failed");

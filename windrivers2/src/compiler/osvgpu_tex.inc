@@ -2,13 +2,14 @@
  * Interface mapping: SRV set1 bindings0..127, sampler set2 bindings0..15.
  * Call only after frontend validation; pool storage is a runtime obligation. */
 struct osvgpu_texture_usage {
-    uint32_t resources[4], buffers[4], arrays[4], cubes[4];
+    uint32_t resources[4], buffers[4], arrays[4], cubes[4], textures_1d[4];
     uint32_t samplers;
     struct osvgpu_spirv_sampled_resources *sampled;
     unsigned image_count, sampler_count;
     bool invalid, allow_buffers, allow_array_sample, allow_cube_sample, require_scene_pairs;
     bool null_multisample; /* OSVGPU_COMPILE_NULL_MULTISAMPLE */
     bool null_volume;      /* OSVGPU_COMPILE_NULL_VOLUME */
+    bool sample_1d;
     bool zero_1d;          /* OSVGPU_COMPILE_ZERO_1D */
 };
 
@@ -215,7 +216,13 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
         b->shader->info.stage == MESA_SHADER_FRAGMENT &&
         osvgpu_array_level_supported(tex);
-    if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube && !volume) ||
+    /* Keep the scalar coordinate and ONE_D dimension for NAK. */
+    const bool texture_1d = tex->sampler_dim == GLSL_SAMPLER_DIM_1D && usage->sample_1d &&
+        b->shader->info.stage == MESA_SHADER_FRAGMENT && !tex->is_array &&
+        tex->op == nir_texop_tex && tex->coord_components == 1 &&
+        nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+        nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0;
+    if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !texture_1d && !buffer && !cube && !volume) ||
        (cube && !usage->sampled && (!usage->allow_cube_sample || tex->is_array ||
         (!cube_query && !osvgpu_sample_xyz_supported(b, tex, false)))) ||
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
@@ -314,13 +321,15 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     if ((usage->resources[word] & bit) &&
         (((usage->arrays[word] & bit) != 0) != tex->is_array ||
          ((usage->buffers[word] & bit) != 0) != buffer ||
-         ((usage->cubes[word] & bit) != 0) != cube)) {
+         ((usage->cubes[word] & bit) != 0) != cube ||
+         ((usage->textures_1d[word] & bit) != 0) != texture_1d)) {
         usage->invalid = true;
         return false;
     }
     usage->resources[word] |= bit;
     if (buffer) usage->buffers[word] |= bit;
     if (cube) usage->cubes[word] |= bit;
+    if (texture_1d) usage->textures_1d[word] |= bit;
     if (tex->is_array) usage->arrays[word] |= bit;
     if(sv)usage->samplers|=1u<<s;
     b->cursor=nir_before_instr(instr);
@@ -361,6 +370,7 @@ static bool osvgpu_lower_textures(nir_shader *nir, struct osvgpu_texture_usage *
     usage->require_scene_pairs = (flags & OSVGPU_COMPILE_SCENE_PAIRS) != 0;
     usage->null_multisample = (flags & OSVGPU_COMPILE_NULL_MULTISAMPLE) != 0;
     usage->null_volume = (flags & OSVGPU_COMPILE_NULL_VOLUME) != 0;
+    usage->sample_1d = (flags & OSVGPU_COMPILE_SAMPLE_1D) != 0;
     usage->zero_1d = (flags & OSVGPU_COMPILE_ZERO_1D) != 0;
     nir_shader_instructions_pass(nir,osvgpu_lower_texture,nir_metadata_control_flow,usage);
     return !usage->invalid && (!usage->require_scene_pairs ||
