@@ -2120,6 +2120,62 @@ int main(void)
         0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && words==0);
     assert(!memcmp(&old_pools,&prepared_pools,sizeof(old_pools)) && !memcmp(saved_draw,draw,sizeof(draw)));
 
+    struct osvgpu_wddm_textured_draw one_d_packet = packet;
+    struct osvgpu_draw_allocation one_d_alloc[6];
+    memcpy(one_d_alloc, texture_alloc, sizeof(one_d_alloc));
+    one_d_alloc[5] = (struct osvgpu_draw_allocation){
+        UINT64_C(0x12800900000), 4096, OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D,
+        16, 1, 256, OSVGPU_DXGI_FORMAT_RGBA32_FLOAT
+    };
+    struct osvgpu_buffer_view *one_d_view = &one_d_packet.textures.views[1][3];
+    *one_d_view = (struct osvgpu_buffer_view){OSVGPU_TEXTURE_RGBA32_1D_VIEW, 0, 1};
+#if OSVGPU_INTERNAL_TILED_RGBA32_1D
+    const uint32_t one_d_tic[8] = {
+        0x58d7ff81, 0x00900000, 0x00600128, 0x00070000,
+        0xe000000f, 0x80000000, 0x03000000, 0
+    };
+    assert(!osvgpu_textured_draw_prepare(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, 0xa00000, &prepared_pools, draw, 768, &words, &reason) &&
+        words == 732);
+    assert(!memcmp(prepared_pools.textures[131], one_d_tic, sizeof(one_d_tic)));
+
+    one_d_view->first = 1;
+    assert(osvgpu_textured_draw_validate(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, &reason) == -1 && reason == 11);
+    one_d_view->first = 0;
+    one_d_view->count = 2;
+    assert(osvgpu_textured_draw_validate(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, &reason) == -1 && reason == 11);
+    one_d_view->count = 1;
+
+    one_d_alloc[5].flags = 0;
+    assert(osvgpu_textured_draw_validate(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, &reason) == -1 && reason == 11);
+    one_d_alloc[5].flags = OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D;
+    one_d_alloc[5].pitch -= 64;
+    assert(osvgpu_textured_draw_validate(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, &reason) == -1 && reason == 11);
+    one_d_alloc[5].pitch += 64;
+
+    one_d_alloc[5].gpu_va = one_d_alloc[0].gpu_va;
+    assert(osvgpu_textured_draw_validate(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, &reason) == -1 && reason == 11);
+    one_d_alloc[5].gpu_va = UINT64_C(0x12800900000);
+
+    one_d_packet.textures.srv_mask[0][0] = 1u << 3;
+    one_d_packet.textures.allocations[0][3] = 5;
+    one_d_packet.textures.views[0][3] = *one_d_view;
+    one_d_packet.textures.srv_mask[1][0] = 0;
+    *one_d_view = (struct osvgpu_buffer_view){0};
+    assert(osvgpu_textured_draw_validate(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, &reason) == -1 && reason == 11);
+#else
+    assert(osvgpu_textured_draw_validate(&one_d_packet, sizeof(one_d_packet),
+        one_d_alloc, 6, &reason) == -1 && reason == 11);
+#endif
+    printf("Tiled RGBA32 Texture1D draw packet checks passed (storage=%d)\n",
+        OSVGPU_INTERNAL_TILED_RGBA32_1D);
+
     struct osvgpu_wddm_textured_draw bc3_packet = packet;
     struct osvgpu_draw_allocation bc3_alloc[6];
     memcpy(bc3_alloc, texture_alloc, sizeof(bc3_alloc));

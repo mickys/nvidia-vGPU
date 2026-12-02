@@ -547,6 +547,8 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
  * range. A header is made only with OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1, and
  * only the pixel stage may bind it (card #335). */
 #define OSVGPU_TEXTURE_FP16_CUBE_VIEW UINT32_C(0x80000004)
+/* The single level of a tiled RGBA32_FLOAT Texture1D, for a pixel SRV. */
+#define OSVGPU_TEXTURE_RGBA32_1D_VIEW UINT32_C(0x80000005)
 static inline struct osvgpu_buffer_view osvgpu_array_view(
     uint32_t first_layer, uint32_t layers, uint32_t first_mip, uint32_t mips)
 {
@@ -841,6 +843,11 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     if (v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW)
         return osvgpu_fp16_cube_texture_header(a, v->first, v->count, output);
 #endif
+#if OSVGPU_INTERNAL_TILED_RGBA32_1D
+    if (v->format == OSVGPU_TEXTURE_RGBA32_1D_VIEW)
+        return !v->first && v->count == 1 ?
+            osvgpu_rgba32_1d_texture_header(a, output) : -1;
+#endif
     if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW)
         return osvgpu_array_texture_header(a,v,output);
     if (v->format == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW) {
@@ -950,7 +957,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 array_sample = 1;
             }
             if ((v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW ||
-                 v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW) && stage != 1)
+                 v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW ||
+                 v->format == OSVGPU_TEXTURE_RGBA32_1D_VIEW) && stage != 1)
                 return -1;
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
