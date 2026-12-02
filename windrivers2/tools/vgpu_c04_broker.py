@@ -18,7 +18,8 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-from vgpu_admission_lock import (AdmissionRefused, C04_TRANSFER, C04_TRANSFER_PREPARED, EDI_CGROUP,
+from vgpu_admission_lock import (AdmissionRefused, C04_ADMISSION, C04_ADMISSION_PREPARED, C04_CUSTODY_FENCES,
+                                 C04_TRANSFER, C04_TRANSFER_PREPARED, EDI_CGROUP,
                                  EDI_SLICE, LIBVIRT_PARTITION, common_lock, private)
 from vgpu_rounds import Rounds
 
@@ -155,8 +156,8 @@ class Broker:
                              "destroy", "tpm-stop", "inspect", "drain", "close"}:
             refuse("operation outside broker contract")
         with common_lock(self.root) as directory:
-            if any(os.path.lexists(directory / name) for name in (C04_TRANSFER, C04_TRANSFER_PREPARED)):
-                refuse("#369 custody transfer fence blocks the #379 broker")
+            if any(os.path.lexists(directory / name) for name in C04_CUSTODY_FENCES):
+                refuse("#369 custody fence blocks the #379 broker")
             release = read(directory / "goal7-c04-release.json")
             binding = dict(attempt=request["attempt"], principal=principal, released_card=366,
                            card=379, owner="G04", uuid=UUID, child=CHILD, base=BASE, mdev=MDEV)
@@ -869,51 +870,62 @@ def serve_connection(root, receive, send, backend_factory, session):
             return
 
 
+def transfer_intent(directory, nonce, approval_pins):
+    if (not isinstance(nonce, str) or not NONCE.fullmatch(nonce)
+            or not isinstance(approval_pins, (tuple, list)) or len(approval_pins) != 2 or not all(
+                isinstance(pin, str) and DIGEST.fullmatch(pin) for pin in approval_pins)):
+        refuse("invalid transfer nonce or approval pins")
+    target = dict(slot="c04", uuid=UUID, round=ROUND, child=CHILD, base=BASE, mdev=MDEV)
+    approvals = []
+    for role, pin in zip(("custodian", "host-owner"), approval_pins):
+        path = directory / f"c04-transfer-{nonce}-{role}.json"
+        approval = read(path, pin)
+        if (type(approval) is not dict or set(approval) != {"role", "intent"}
+                or approval["role"] != role):
+            refuse("transfer approval digest or role mismatch")
+        approvals.append(approval["intent"])
+    intent = approvals[0]
+    evidence_name = f"c04-transfer-{nonce}-evidence.manifest"
+    if (intent != approvals[1] or type(intent) is not dict or set(intent) != {
+            "released_card", "card", "owner", "nonce", "target", "child_sequence",
+            "retained_paths", "evidence_ref", "evidence_sha256", "proof_sha256"
+            } or type(intent["released_card"]) is not int or intent["released_card"] != 366
+            or type(intent["card"]) is not int or intent["card"] != 369 or intent["owner"] != "G04"
+            or intent["nonce"] != nonce or intent["target"] != target
+            or type(intent["child_sequence"]) is not int or intent["child_sequence"] < 1
+            or intent["evidence_ref"] != evidence_name
+            or any(not isinstance(intent[key], str) or not DIGEST.fullmatch(intent[key])
+                   for key in ("evidence_sha256", "proof_sha256"))):
+        refuse("approvals do not concur on exact transfer, target and evidence")
+    evidence = read_protected(directory / evidence_name, intent["evidence_sha256"])
+    if not evidence:
+        refuse("retained evidence manifest is empty")
+    return intent
+
+
+def transfer_identity(directory, backend, intent):
+    proof_path = directory / "proof-deployment.json"
+    deployment = read(proof_path, intent["proof_sha256"])
+    backend.bind(deployment["manager_sha256"], deployment["deployment"])
+    backend.verify_off()
+    identity = backend.identity("shut off", retained=True)
+    if identity["child_sequence"] != intent["child_sequence"]:
+        refuse("c04 child ledger sequence changed")
+    if identity["retained_paths"] != intent["retained_paths"]:
+        refuse("retained child inode identity changed")
+    return identity
+
+
 def transfer_c04(root, backend, nonce, approval_pins):
     """Record custody only, using the common lock and immutable approvals."""
-    if not NONCE.fullmatch(nonce) or len(approval_pins) != 2 or not all(
-            DIGEST.fullmatch(pin) for pin in approval_pins):
-        refuse("invalid transfer nonce or approval pins")
     with common_lock(root) as directory:
         if any(os.path.lexists(directory / name) for name in (
-                C04_TRANSFER, C04_TRANSFER_PREPARED, LEASE, FENCE, PENDING, IN_FLIGHT
+                *C04_CUSTODY_FENCES, LEASE, FENCE, PENDING, IN_FLIGHT
         )):
             refuse("existing custody, transfer or unresolved operation")
-        target = dict(slot="c04", uuid=UUID, round=ROUND, child=CHILD, base=BASE, mdev=MDEV)
-        approvals = []
-        for role, pin in zip(("custodian", "host-owner"), approval_pins):
-            path = directory / f"c04-transfer-{nonce}-{role}.json"
-            approval = read(path, pin)
-            if (type(approval) is not dict or set(approval) != {"role", "intent"}
-                    or approval["role"] != role):
-                refuse("transfer approval digest or role mismatch")
-            approvals.append(approval["intent"])
-        intent = approvals[0]
-        evidence_name = f"c04-transfer-{nonce}-evidence.manifest"
-        if (intent != approvals[1] or type(intent) is not dict or set(intent) != {
-                "released_card", "card", "owner", "nonce", "target", "child_sequence",
-                "retained_paths", "evidence_ref", "evidence_sha256", "proof_sha256"
-                } or type(intent["released_card"]) is not int or intent["released_card"] != 366
-                or type(intent["card"]) is not int or intent["card"] != 369 or intent["owner"] != "G04"
-                or intent["nonce"] != nonce or intent["target"] != target
-                or type(intent["child_sequence"]) is not int or intent["child_sequence"] < 1
-                or intent["evidence_ref"] != evidence_name
-                or any(not isinstance(intent[key], str) or not DIGEST.fullmatch(intent[key])
-                       for key in ("evidence_sha256", "proof_sha256"))):
-            refuse("approvals do not concur on exact transfer, target and evidence")
-        evidence = read_protected(directory / evidence_name, intent["evidence_sha256"])
-        if not evidence:
-            refuse("retained evidence manifest is empty")
-        proof_path = directory / "proof-deployment.json"
-        deployment = read(proof_path, intent["proof_sha256"])
-        backend.bind(deployment["manager_sha256"], deployment["deployment"])
-        backend.verify_off()
-        identity = backend.identity("shut off", retained=True)
-        if identity["child_sequence"] != intent["child_sequence"]:
-            refuse("c04 child ledger sequence changed")
-        if identity["retained_paths"] != intent["retained_paths"]:
-            refuse("retained child inode identity changed")
-        receipt = dict(intent=intent, verified_evidence_sha256=hashlib.sha256(evidence).hexdigest(), approval_sha256=list(approval_pins), identity=identity,
+        intent = transfer_intent(directory, nonce, approval_pins)
+        identity = transfer_identity(directory, backend, intent)
+        receipt = dict(intent=intent, verified_evidence_sha256=intent["evidence_sha256"], approval_sha256=list(approval_pins), identity=identity,
                        disposition="custody-only", recorded_unix_ns=time.time_ns())
         # Publish complete bytes under an exclusive name. The receipt is also
         # the persistent fence. No retry may replace it or use the staging file.
@@ -924,15 +936,81 @@ def transfer_c04(root, backend, nonce, approval_pins):
         return receipt
 
 
+def consume_c04_admission(root, backend, nonce, attempt, approval_pin):
+    """Consume the exact transfer once and record an admission reservation."""
+    if not NONCE.fullmatch(nonce) or not NONCE.fullmatch(attempt) or not DIGEST.fullmatch(approval_pin):
+        refuse("invalid admission nonce, attempt or approval pin")
+    with common_lock(root) as directory:
+        if any(os.path.lexists(directory / name) for name in (
+                C04_ADMISSION, C04_ADMISSION_PREPARED, LEASE, FENCE, PENDING, IN_FLIGHT
+        )):
+            refuse("admission already consumed, prepared or blocked by unresolved operation")
+        approval = read(directory / f"c04-369-{attempt}-admission.json", approval_pin)
+        binding = dict(card=369, owner="G04", transfer_nonce=nonce, attempt=attempt, epoch=1)
+        if (type(approval) is not dict or set(approval) != (
+                set(binding) | {"receipt_sha256", "profile_sha256", "expires_unix_ns"})
+                or any(type(approval[key]) is not type(value) or approval[key] != value
+                       for key, value in binding.items())
+                or type(approval["expires_unix_ns"]) is not int
+                or any(not isinstance(approval[key], str) or not DIGEST.fullmatch(approval[key])
+                       for key in ("receipt_sha256", "profile_sha256"))):
+            refuse("admission approval does not bind this exact attempt")
+        if time.time_ns() >= approval["expires_unix_ns"]:
+            refuse("admission approval expired")
+        receipt_path = directory / C04_TRANSFER
+        prepared_path = directory / C04_TRANSFER_PREPARED
+        receipt = read(receipt_path, approval["receipt_sha256"])
+        read_protected(prepared_path, approval["receipt_sha256"])
+        if not receipt_path.samefile(prepared_path):
+            refuse("transfer prepared and committed receipts are not the same inode")
+        if (type(receipt) is not dict or receipt.get("disposition") != "custody-only"
+                or set(receipt) != {"intent", "verified_evidence_sha256", "approval_sha256", "identity",
+                                    "disposition", "recorded_unix_ns"}):
+            refuse("invalid custody-only receipt")
+        intent = transfer_intent(directory, nonce, receipt["approval_sha256"])
+        if receipt["intent"] != intent or receipt["verified_evidence_sha256"] != intent["evidence_sha256"]:
+            refuse("custody receipt differs from verified transfer intent")
+        profile = read_protected(directory / f"c04-369-{attempt}-profile.json", approval["profile_sha256"])
+        if not profile:
+            refuse("admission profile is empty")
+        identity = transfer_identity(directory, backend, intent)
+        if identity != receipt["identity"]:
+            refuse("current retained identity differs from committed custody receipt")
+        capacity = backend.capacity(running=False)
+        fence = backend.fence()
+        backend.verify_off()
+        # Persist only within the approval and backend deadlines after fresh reads.
+        backend.limit(1)
+        recorded = time.time_ns()
+        if recorded >= approval["expires_unix_ns"]:
+            refuse("admission approval expired during verification")
+        admission = dict(binding, disposition="reserved-no-dispatch", approval_sha256=approval_pin,
+                         receipt_sha256=approval["receipt_sha256"], profile_sha256=approval["profile_sha256"],
+                         proof_sha256=intent["proof_sha256"], evidence_sha256=intent["evidence_sha256"],
+                         identity=identity, capacity=capacity, fence=fence, recorded_unix_ns=recorded)
+        prepared = directory / C04_ADMISSION_PREPARED
+        record(prepared, admission)
+        os.link(prepared, directory / C04_ADMISSION, follow_symlinks=False)
+        sync(directory)
+        return admission
+
+
 def main():
     # SSH supplies only its fixed role. The host operator uses a separate
     # entry through the same verified launcher; neither supplies a root path.
     operator_transfer = len(sys.argv) == 5 and sys.argv[1] == "custody-transfer"
-    if (sys.argv[1:] not in (["G04"], ["G04-proof"]) and not operator_transfer) or os.geteuid() != 0:
+    operator_admission = len(sys.argv) == 5 and sys.argv[1] == "consume-369-admission"
+    if (os.geteuid() != 0 or
+            (sys.argv[1:] not in (["G04"], ["G04-proof"]) and not (operator_transfer or operator_admission))):
         refuse("broker is reserved for the installed G04 forced command")
     os.umask(0o077)
     os.environ.clear()
     os.environ.update(PATH="/usr/bin:/bin", LC_ALL="C", TMPDIR=str(ROOT / ".admission"))
+    if operator_admission:
+        backend = LinuxBackend(ROOT, time.monotonic() + 40)
+        admission = consume_c04_admission(ROOT, backend, *sys.argv[2:])
+        print(json.dumps(admission, sort_keys=True), flush=True)
+        return
     if operator_transfer:
         backend = LinuxBackend(ROOT, time.monotonic() + 40)
         receipt = transfer_c04(ROOT, backend, sys.argv[2], sys.argv[3:])
