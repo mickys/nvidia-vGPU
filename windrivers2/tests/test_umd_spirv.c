@@ -8,9 +8,12 @@
 #include <string.h>
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/umd_protocol.h"
+#undef OSVGPU_INTERNAL_SPIRV_SUBMIT
+#define OSVGPU_INTERNAL_SPIRV_SUBMIT 1
+#include "../src/um/osvgpu_umd_stub.c"
 
 enum scenario { unpaired, no_opt_in, invalid_module, fail_allocate, fail_resident, fail_render, success };
-enum { TARGET = 1, VERTICES, STAGING, VS, FS };
+enum { TARGET = 1, VERTICES, STAGING, VS, FS, UPLOAD };
 static const float triangle[3][4] = {{-1,-1,0.5,1}, {1,-1,0.5,1}, {1,1,0.5,1}};
 static const BYTE marker[4] = {17, 42, 71, 255};
 struct allocation {
@@ -22,7 +25,7 @@ struct fixture {
     HANDLE runtime;
     D3D10DDI_HADAPTER adapter;
     PFND3D10DDI_CLOSEADAPTER close_adapter;
-    struct allocation allocations[FS + 1];
+    struct allocation allocations[UPLOAD + 1];
     struct osvgpu_wddm_spirv_draw packet;
     D3DDDI_ALLOCATIONLIST refs[4];
     D3DDDI_PATCHLOCATIONLIST patches[1];
@@ -47,6 +50,7 @@ static HRESULT APIENTRY query_adapter(HANDLE adapter, const D3DDDICB_QUERYADAPTE
         .size = sizeof(*info), .device_id = 0x26b1,
         .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
             (scenario != unpaired ? OSVGPU_UMD_FEATURE_SPIRV_SUBMIT : 0),
+        .features3 = OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY,
     };
     return S_OK;
 }
@@ -91,7 +95,7 @@ static HRESULT APIENTRY allocate(HANDLE runtime, D3DDDICB_ALLOCATE *args)
     assert(runtime == active->runtime && args->NumAllocations == 1);
     D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
     const UINT index = ++active->allocates;
-    assert(index <= FS && info->PrivateDriverDataSize == sizeof(active->allocations[0].desc));
+    assert(index <= UPLOAD && info->PrivateDriverDataSize == sizeof(active->allocations[0].desc));
     assert((ULONG_PTR)args->hResource == (index <= STAGING ? index : 0));
     struct allocation *allocation = &active->allocations[index];
     memcpy(&allocation->desc, info->pPrivateDriverData, sizeof(allocation->desc));
@@ -109,7 +113,7 @@ static HRESULT APIENTRY deallocate(HANDLE runtime, const D3DDDICB_DEALLOCATE *ar
 {
     assert(runtime == active->runtime);
     const UINT index = args->hResource ? (UINT)(ULONG_PTR)args->hResource : *args->HandleList;
-    assert(index >= TARGET && index <= FS);
+    assert(index >= TARGET && index <= UPLOAD);
     assert(active->allocations[index].live);
     active->allocations[index].resident = FALSE; /* ended by destruction */
     assert((index <= STAGING && args->hResource) ||
@@ -122,7 +126,7 @@ static HRESULT APIENTRY resident(HANDLE runtime, D3DDDI_MAKERESIDENT *args)
 {
     assert(runtime == active->runtime && args->hPagingQueue == 8 && args->NumAllocations == 1);
     const UINT index = *args->AllocationList;
-    assert(index >= TARGET && index <= FS && active->allocations[index].live && !active->allocations[index].resident);
+    assert(index >= TARGET && index <= UPLOAD && active->allocations[index].live && !active->allocations[index].resident);
     active->allocations[index].resident = TRUE;
     args->PagingFenceValue = index;
     return E_PENDING;
@@ -132,7 +136,7 @@ static HRESULT APIENTRY wait_paging(HANDLE runtime, const D3DDDICB_WAITFORSYNCHR
 {
     assert(runtime == active->runtime && args->ObjectCount == 1 && *args->ObjectHandleArray == 9);
     const UINT64 index = *args->FenceValueArray;
-    assert(index >= TARGET && index <= FS && active->allocations[index].resident);
+    assert(index >= TARGET && index <= UPLOAD && active->allocations[index].resident);
     return scenario == fail_resident && index == FS ? E_FAIL : S_OK;
 }
 
@@ -147,8 +151,18 @@ static HRESULT APIENTRY evict(HANDLE runtime, D3DDDICB_EVICT *args)
 static HRESULT APIENTRY render(HANDLE runtime, D3DDDICB_RENDER *args)
 {
     assert(runtime == active->runtime && args->hContext == active->runtime && !args->NumPatchLocations);
+    ++active->renders;
+    if (args->CommandLength == sizeof(osvgpu_wddm_color_copy)) {
+        const osvgpu_wddm_color_copy *copy = (const void *)&active->packet;
+        assert(active->renders == 2 && args->NumAllocations == 2 && !args->CommandOffset &&
+            copy->operation == OSVGPU_WDDM_COMMAND_COPY_COLOR && !copy->source_x && !copy->source_y &&
+            !copy->destination_x && !copy->destination_y && copy->width == 4 && copy->height == 1 &&
+            active->refs[0].hAllocation == UPLOAD && active->refs[1].hAllocation == TARGET &&
+            !active->refs[0].WriteOperation && active->refs[1].WriteOperation);
+        return S_OK;
+    }
     assert(args->CommandLength == sizeof(active->packet) && args->NumAllocations == 4 && !args->CommandOffset);
-    assert(++active->renders == 1);
+    assert(active->renders == 1);
     assert(active->refs[0].hAllocation == TARGET && active->refs[1].hAllocation == VS &&
            active->refs[2].hAllocation == FS && active->refs[3].hAllocation == VERTICES);
     struct osvgpu_draw_allocation views[4];
@@ -179,6 +193,15 @@ static HRESULT APIENTRY render(HANDLE runtime, D3DDDICB_RENDER *args)
     return S_OK;
 }
 
+static HRESULT APIENTRY signal_upload(HANDLE runtime,
+    const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *signal)
+{
+    assert(runtime == active->runtime && signal->hContext == active->runtime &&
+        signal->Flags.EnqueueCpuEvent && signal->CpuEventHandle && !signal->ObjectCount);
+    assert(SetEvent(signal->CpuEventHandle));
+    return S_OK;
+}
+
 static HRESULT APIENTRY lock(HANDLE runtime, D3DDDICB_LOCK *args)
 {
     assert(runtime == active->runtime && !args->Flags.DonotWait && args->Flags.LockEntire);
@@ -191,7 +214,7 @@ static HRESULT APIENTRY lock(HANDLE runtime, D3DDDICB_LOCK *args)
         active->retired = TRUE;
     } else {
         assert(active->retired && args->hAllocation == STAGING);
-        assert(active->locks == 2 ? args->Flags.WriteOnly : args->Flags.ReadOnly);
+        assert(args->Flags.ReadOnly || args->Flags.WriteOnly);
     }
     args->pData = active->allocations[args->hAllocation].data;
     return S_OK;
@@ -200,8 +223,10 @@ static HRESULT APIENTRY lock(HANDLE runtime, D3DDDICB_LOCK *args)
 static HRESULT APIENTRY unlock(HANDLE runtime, const D3DDDICB_UNLOCK *args)
 {
     assert(runtime == active->runtime && active->retired);
-    assert(args->NumAllocations == (++active->unlocks == 1 ? 2 : 1));
-    assert(args->phAllocations[0] == (active->unlocks == 1 ? TARGET : STAGING));
+    assert(args->NumAllocations == 1);
+    assert(args->phAllocations[0] == TARGET || args->phAllocations[0] == STAGING ||
+           args->phAllocations[0] == UPLOAD);
+    ++active->unlocks;
     return S_OK;
 }
 
@@ -264,6 +289,7 @@ static void setup_fixture(struct fixture *fixture, PFND3D10DDI_OPENADAPTER open_
     static const D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = allocate, .pfnDeallocateCb = deallocate, .pfnRenderCb = render,
         .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnEscapeCb = escape,
+        .pfnSignalSynchronizationObject2Cb = signal_upload,
         .pfnMakeResidentCb = resident, .pfnEvictCb = evict,
         .pfnWaitForSynchronizationObjectFromCpuCb = wait_paging,
         .pfnCreateContextCb = create_context, .pfnDestroyContextCb = destroy_context,
@@ -434,6 +460,16 @@ static void run_case(PFND3D10DDI_OPENADAPTER open_adapter, receipt_fn receipt, q
     assert(active->allocations[VS].live == (scenario >= fail_render));
     assert(active->allocations[FS].live == (scenario >= fail_render));
     if (scenario == success) {
+        /* Both resources were handed to the GPU. The target update queues a
+         * ring copy instead of taking LockCb. */
+        static const BYTE changed[16] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+        const D3D10_DDI_BOX part = {0, 0, 0, 4, 1, 1};
+        active->ddi.pfnResourceUpdateSubresourceUP(active->device, active->target, 0,
+            &part, changed, sizeof(changed), 0);
+        assert(!active->reported && active->renders == 2 && !active->locks);
+        assert(((osvgpu_umd_resource *)active->target.pDrvPrivate)->gpu_referenced &&
+               ((osvgpu_umd_resource *)active->vertices.pDrvPrivate)->gpu_referenced);
+        puts("PASS: SPIR-V draw re-marks its target and vertex buffer");
         active->ddi.pfnSetRenderTargets(active->device, NULL, 0, 1, (D3D10DDI_HDEPTHSTENCILVIEW){0});
         active->ddi.pfnResourceCopy(active->device, active->staging, active->target);
         D3D10DDI_MAPPED_SUBRESOURCE map = {0};
@@ -441,7 +477,8 @@ static void run_case(PFND3D10DDI_OPENADAPTER open_adapter, receipt_fn receipt, q
         assert(!active->reported && map.pData && map.RowPitch >= 32 * 4);
         assert(!memcmp(map.pData, marker, sizeof(marker)));
         active->ddi.pfnStagingResourceUnmap(active->device, active->staging, 0);
-        assert(active->locks == 3 && active->unlocks == 2);
+        fprintf(stderr, "SPIR-V ownership locks=%u unlocks=%u\n", active->locks, active->unlocks);
+        assert(active->locks == 2 && active->unlocks == 2);
     }
     for (UINT i = VS; i <= FS; ++i)
         if (scenario >= fail_render) assert(active->allocations[i].resident);

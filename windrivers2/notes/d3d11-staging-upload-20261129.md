@@ -896,3 +896,21 @@ or GPU run. Evidence: `tmp/runs/G05/goal7-card367-next/a8-rework`.
 
 **Still (card #367):** other one-byte shapes, block-compressed and other formats through the ring, `GenerateMips`, the
 SPIR-V paths, and the guest checks.
+
+## SPIR-V target and vertex re-mark coverage (card #367, 2026-12-02)
+
+**Test only; no production change.** `test_umd_spirv` now checks the loaded UMD resource objects directly after the
+successful SPIR-V draw: both the render target and vertex buffer have `gpu_referenced` set. It then updates the target
+and observes a queued color-copy render with no `LockCb`. The fixture models the internal upload allocation and
+completes retirement immediately by signalling its CPU event, rather than leaving deferred backing until the
+production timeout, while keeping the existing real compiler and callback scenarios. With `OSVGPU_INTERNAL_SPIRV_SUBMIT=1`,
+all seven production scenarios pass, including the new re-mark line. A default build still omits the qualification
+exports.
+
+Two special-gate mutants preserve residency but clear one flag each. Clearing the target's flag makes the target
+update miss its second render; clearing the vertex buffer's flag fails the direct target/vertex assertion. Both exit 3
+at the intended new checks. Both UMD sweeps pass 38 of 38 with the D3D9 HAL off and on, and `make test` passes in both
+modes plus `test_wire`. No guest or hardware execution. Evidence: `tmp/runs/G05/goal7-card387-rework`.
+
+**Still (card #367):** other one-byte shapes, block-compressed and other formats through the ring, `GenerateMips`, and
+the guest checks. The A8 handoff is merged in #385 and is included in this patch's base.

@@ -1179,7 +1179,7 @@ $(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphic
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -o $@ $< src/draw.c src/wire.c src/shader.c
+	  -o $@ $< src/draw.c src/wire.c src/shader.c -ld3dcompiler_47 -ladvapi32
 
 # Surface and debug extension checks. These add prerequisites without editing
 # the other Vulkan rules' prerequisite lines.
