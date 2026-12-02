@@ -10,6 +10,8 @@ import stat
 EDI_SLICE = "machine-vgpuwork.slice"
 EDI_CGROUP = "/machine.slice/" + EDI_SLICE
 LIBVIRT_PARTITION = "/machine/vgpuwork"
+C04_TRANSFER = "c04-custody-transfer.json"
+C04_TRANSFER_PREPARED = "c04-custody-transfer.prepared.json"
 
 
 class AdmissionRefused(RuntimeError):
@@ -53,7 +55,7 @@ def manager_mutation(root, operation=None):
         return
     with common_lock(root):
         if any(os.path.lexists(directory / name) for name in (
-            "c04-custody.json", "project-start-uncertain.json", "mutation-uncertain.json", "transport-uncertain.json"
+            "c04-custody.json", C04_TRANSFER, C04_TRANSFER_PREPARED, "project-start-uncertain.json", "mutation-uncertain.json", "transport-uncertain.json"
         )):
             raise AdmissionRefused("canonical custody or unresolved mutation blocks manager CLI")
         # Record before dispatch. Timeout, exception and owner loss leave

@@ -10,6 +10,7 @@ import re
 import resource
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,8 +18,8 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-from vgpu_admission_lock import (AdmissionRefused, EDI_CGROUP, EDI_SLICE, LIBVIRT_PARTITION,
-                                 common_lock, private)
+from vgpu_admission_lock import (AdmissionRefused, C04_TRANSFER, C04_TRANSFER_PREPARED, EDI_CGROUP,
+                                 EDI_SLICE, LIBVIRT_PARTITION, common_lock, private)
 from vgpu_rounds import Rounds
 
 ROOT = Path("/mnt/vgpu")
@@ -46,13 +47,22 @@ def refuse(reason):
     raise AdmissionRefused(reason)
 
 
-def read(path):
-    private(path)
-    with path.open("rb") as stream:
+def read_protected(path, expected_digest=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            refuse(f"untrusted admission record: {path.name}")
         data = stream.read(CAP + 1)
     if len(data) > CAP:
         refuse("oversize admission record")
-    return json.loads(data)
+    if expected_digest is not None and hashlib.sha256(data).hexdigest() != expected_digest:
+        refuse(f"approval or evidence digest mismatch: {path.name}")
+    return data
+
+
+def read(path, expected_digest=None):
+    return json.loads(read_protected(path, expected_digest))
 
 
 def sync(path):
@@ -145,6 +155,8 @@ class Broker:
                              "destroy", "tpm-stop", "inspect", "drain", "close"}:
             refuse("operation outside broker contract")
         with common_lock(self.root) as directory:
+            if any(os.path.lexists(directory / name) for name in (C04_TRANSFER, C04_TRANSFER_PREPARED)):
+                refuse("#369 custody transfer fence blocks the #379 broker")
             release = read(directory / "goal7-c04-release.json")
             binding = dict(attempt=request["attempt"], principal=principal, released_card=366,
                            card=379, owner="G04", uuid=UUID, child=CHILD, base=BASE, mdev=MDEV)
@@ -504,8 +516,11 @@ class LinuxBackend:
             refuse("process identity or aggregate cgroup placement changed")
         return dict(pid=pid, start=after[19], cgroup=group[0])
 
-    def domain(self, name):
-        return ET.fromstring(self.run(["virsh", "dumpxml", name]).stdout)
+    def domain(self, name, *, inactive=False):
+        args = ["virsh", "dumpxml", name]
+        if inactive:
+            args.append("--inactive")
+        return ET.fromstring(self.run(args).stdout)
 
     def tpm(self, name):
         unit = name + "-tpm.service"
@@ -589,14 +604,14 @@ class LinuxBackend:
             refuse("libvirt PID does not identify the expected guest")
         return dict(qemu=qemu, tpm=self.tpm(name))
 
-    def identity(self, required=None):
+    def identity(self, required=None, *, retained=False):
         private(self.root / "ledger.lock")
         private(self.root / "ledger.jsonl")
         with (self.root / "ledger.lock").open("rb") as ledger_lock:
             fcntl.flock(ledger_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             current_round, child = self.rounds._child("c04")
             cfg = self.rounds.cfg
-        xml = self.domain(UUID)
+        xml = self.domain(UUID, inactive=True) if retained else self.domain(UUID)
         devices = xml.findall("devices/hostdev[@type='mdev']/source/address")
         if (current_round["id"] != ROUND or child["id"] != CHILD or child["base"] != BASE
                 or current_round["base"] != BASE or xml.findtext("uuid") != UUID
@@ -609,9 +624,63 @@ class LinuxBackend:
             refuse("exact c04 state not established")
         info = dict(uuid=UUID, child=CHILD, base=BASE, mdev=MDEV, state=state,
                     child_sequence=child["seq"])
+        if retained:
+            info["retained_paths"] = self.retained_sources(child, xml)
         if state == "running":
             info["processes"] = self.processes(DOMAIN)
         return info
+
+    def retained_sources(self, child, xml):
+        slot = self.rounds.slot_dir("c04")
+        names = ("disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2")
+        paths = {name: slot / name for name in names}
+        if child.get("paths") != [str(path) for path in paths.values()]:
+            refuse("ledger-recorded c04 child paths differ from the managed slot")
+        observed = {}
+        for name, path in paths.items():
+            try:
+                metadata = path.lstat()
+                canonical = path.resolve(strict=True)
+            except OSError:
+                refuse(f"retained child path missing or inaccessible: {name}")
+            is_kind = stat.S_ISDIR if name == "tpm-state" else stat.S_ISREG
+            if (canonical != path or not is_kind(metadata.st_mode) or
+                    (name != "tpm-state" and metadata.st_nlink != 1)):
+                refuse(f"retained child path is aliased or has wrong type: {name}")
+            observed[name] = [metadata.st_dev, metadata.st_ino]
+        if len({tuple(value) for value in observed.values()}) != len(observed):
+            refuse("retained child paths share an inode")
+
+        expected_disks = {"sda": str(paths["disk.qcow2"]), "sdc": str(paths["work.qcow2"])}
+        disks = {}
+        for disk in xml.findall("devices/disk"):
+            if disk.get("device") == "cdrom":
+                continue
+            targets = disk.findall("target")
+            sources = disk.findall("source")
+            if (disk.get("type") != "file" or disk.get("device") != "disk"
+                    or len(targets) != 1 or len(sources) != 1
+                    or targets[0].get("dev") in disks):
+                refuse("ambiguous persistent c04 disk sources")
+            disks[targets[0].get("dev")] = sources[0].get("file")
+        if disks != expected_disks:
+            refuse("persistent c04 disk sources differ from retained child")
+        nvram = xml.findall("os/nvram")
+        if len(nvram) != 1 or len(nvram[0]) or nvram[0].text != str(paths["nvram.fd"]):
+            refuse("persistent c04 NVRAM source differs from retained child")
+        args = [node.get("value", "") for node in xml.findall(
+            "{http://libvirt.org/schemas/domain/qemu/1.0}commandline/"
+            "{http://libvirt.org/schemas/domain/qemu/1.0}arg")]
+        tpm_args = ["-chardev", f"socket,id=chrtpm,path=/run/{DOMAIN}-tpm/swtpm.sock",
+                    "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                    "-device", "tpm-crb,tpmdev=tpm0"]
+        index = args.index("-tpmdev") - 2 if "-tpmdev" in args else -1
+        if (index < 0 or args[index:index + len(tpm_args)] != tpm_args
+                or args.count("-tpmdev") != 1 or xml.findall("devices/tpm")
+                or any("chrtpm" in arg or "tpmdev" in arg or "swtpm.sock" in arg
+                       for arg in args[:index] + args[index + len(tpm_args):])):
+            refuse("persistent c04 TPM source differs from the managed socket")
+        return observed
 
     def verify_off(self):
         self.identity("shut off")
@@ -800,14 +869,75 @@ def serve_connection(root, receive, send, backend_factory, session):
             return
 
 
+def transfer_c04(root, backend, nonce, approval_pins):
+    """Record custody only, using the common lock and immutable approvals."""
+    if not NONCE.fullmatch(nonce) or len(approval_pins) != 2 or not all(
+            DIGEST.fullmatch(pin) for pin in approval_pins):
+        refuse("invalid transfer nonce or approval pins")
+    with common_lock(root) as directory:
+        if any(os.path.lexists(directory / name) for name in (
+                C04_TRANSFER, C04_TRANSFER_PREPARED, LEASE, FENCE, PENDING, IN_FLIGHT
+        )):
+            refuse("existing custody, transfer or unresolved operation")
+        target = dict(slot="c04", uuid=UUID, round=ROUND, child=CHILD, base=BASE, mdev=MDEV)
+        approvals = []
+        for role, pin in zip(("custodian", "host-owner"), approval_pins):
+            path = directory / f"c04-transfer-{nonce}-{role}.json"
+            approval = read(path, pin)
+            if (type(approval) is not dict or set(approval) != {"role", "intent"}
+                    or approval["role"] != role):
+                refuse("transfer approval digest or role mismatch")
+            approvals.append(approval["intent"])
+        intent = approvals[0]
+        evidence_name = f"c04-transfer-{nonce}-evidence.manifest"
+        if (intent != approvals[1] or type(intent) is not dict or set(intent) != {
+                "released_card", "card", "owner", "nonce", "target", "child_sequence",
+                "retained_paths", "evidence_ref", "evidence_sha256", "proof_sha256"
+                } or type(intent["released_card"]) is not int or intent["released_card"] != 366
+                or type(intent["card"]) is not int or intent["card"] != 369 or intent["owner"] != "G04"
+                or intent["nonce"] != nonce or intent["target"] != target
+                or type(intent["child_sequence"]) is not int or intent["child_sequence"] < 1
+                or intent["evidence_ref"] != evidence_name
+                or any(not isinstance(intent[key], str) or not DIGEST.fullmatch(intent[key])
+                       for key in ("evidence_sha256", "proof_sha256"))):
+            refuse("approvals do not concur on exact transfer, target and evidence")
+        evidence = read_protected(directory / evidence_name, intent["evidence_sha256"])
+        if not evidence:
+            refuse("retained evidence manifest is empty")
+        proof_path = directory / "proof-deployment.json"
+        deployment = read(proof_path, intent["proof_sha256"])
+        backend.bind(deployment["manager_sha256"], deployment["deployment"])
+        backend.verify_off()
+        identity = backend.identity("shut off", retained=True)
+        if identity["child_sequence"] != intent["child_sequence"]:
+            refuse("c04 child ledger sequence changed")
+        if identity["retained_paths"] != intent["retained_paths"]:
+            refuse("retained child inode identity changed")
+        receipt = dict(intent=intent, verified_evidence_sha256=hashlib.sha256(evidence).hexdigest(), approval_sha256=list(approval_pins), identity=identity,
+                       disposition="custody-only", recorded_unix_ns=time.time_ns())
+        # Publish complete bytes under an exclusive name. The receipt is also
+        # the persistent fence. No retry may replace it or use the staging file.
+        staged = directory / C04_TRANSFER_PREPARED
+        record(staged, receipt)
+        os.link(staged, directory / C04_TRANSFER, follow_symlinks=False)
+        sync(directory)
+        return receipt
+
+
 def main():
-    # The reviewed SSH forced command supplies this constant argument.
-    # No principal or path is accepted from request data or environment.
-    if sys.argv[1:] not in (["G04"], ["G04-proof"]) or os.geteuid() != 0:
+    # SSH supplies only its fixed role. The host operator uses a separate
+    # entry through the same verified launcher; neither supplies a root path.
+    operator_transfer = len(sys.argv) == 5 and sys.argv[1] == "custody-transfer"
+    if (sys.argv[1:] not in (["G04"], ["G04-proof"]) and not operator_transfer) or os.geteuid() != 0:
         refuse("broker is reserved for the installed G04 forced command")
     os.umask(0o077)
     os.environ.clear()
     os.environ.update(PATH="/usr/bin:/bin", LC_ALL="C", TMPDIR=str(ROOT / ".admission"))
+    if operator_transfer:
+        backend = LinuxBackend(ROOT, time.monotonic() + 40)
+        receipt = transfer_c04(ROOT, backend, sys.argv[2], sys.argv[3:])
+        print(json.dumps(receipt, sort_keys=True), flush=True)
+        return
     if sys.argv[1:] == ["G04-proof"]:
         backend = LinuxBackend(ROOT, time.monotonic() + 40)
         with common_lock(ROOT):
