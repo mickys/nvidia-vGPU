@@ -143,3 +143,15 @@ Three starts (host time): 18:11:53 release driver, the domain shut itself off (s
 driver, 6335 installed, clean stop, off by 18:13:17; 18:13:27 trial 6335, the one test boot, clean stop, off by
 18:18:37. Child reset 63 at 18:11:53, 64 at 18:19:01. No memory pressure. c03 was left shut off and reset
 to `b0004`.
+
+## Final two c02 trials (card #359, 2026-12-01)
+
+**No black strip was detected in the retained images.** Trials 2026.11.30.6245 (HAL only) and 6246 (HAL + DDI trace) were built from the same source, `5fdb003a378401bcd92939184c46f668af21311b`, with the same `test_d3d9_window_ops.exe` (SHA-256 `2ae7476d310c19eaedf9dd84f0a803a5ef6007c7218b8cac4cb3a3e36383ef05`). Both runs passed `ex`; retained guest health checks report zero bugchecks, dumps, application errors and display/TDR events.
+
+| trial | start condition | test result and retained images |
+| --- | --- | --- |
+| 6245, HAL only | **Missed #269 timing.** Taskbar visible in first 10.3 s image and at 35.5 s test start. | `PASS ex failures=0`; no strip in images, with taskbar already drawn. Timing criterion not satisfied. |
+| 6246, HAL + DDI trace | **Met start timing.** Taskbar-less desktop at 16.5 s; test start logged at 42.0 s, before the 43 s limit. | `PASS ex failures=0`; no strip detected in retained images. The 42.0 s pre-start, 46.3 s during and 56.8 s after captures are byte-identical, so they do not establish that console pixels were updating during the test. Taskbar absent at 102.8 s and drawn by 118.9 s. |
+
+This one-run-per-configuration pair does not establish that DDI trace caused the difference in taskbar timing. The trace directory and per-process Explorer/DWM logs were present in 6246. No release-driver or no-HAL D3D9 test control was run. The card's done criterion requires both builds to run at the specified timing and remains unmet because 6245 missed timing. #359's explicit last-attempt constraint still applies; no further boot is authorized by this result. See the card's attached evidence note for artifact links and hash/timestamp detail.
+
