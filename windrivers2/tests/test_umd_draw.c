@@ -5692,8 +5692,11 @@ int main(int argc, char **argv)
     const BOOL subresources = array_sampling || subresources_10_1 ||
         (argc == 3 && !strcmp(argv[1], "--staging-subresources-10.0"));
     const BOOL off_10_1 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-off-10.1");
-    const BOOL compiled_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-compiled-10.0");
-    const BOOL compiled_bgra8 = argc == 3 && !strcmp(argv[1], "--bgra8-4x-compiled");
+    const BOOL compiled_bgra8_10_0 = argc == 3 && !strcmp(argv[1], "--bgra8-4x-compiled-10.0");
+    const BOOL compiled_10_0 = compiled_bgra8_10_0 ||
+        (argc == 3 && !strcmp(argv[1], "--rgba8-4x-compiled-10.0"));
+    const BOOL compiled_bgra8 = compiled_bgra8_10_0 ||
+        (argc == 3 && !strcmp(argv[1], "--bgra8-4x-compiled"));
     const BOOL release_10_1 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-release-10.1");
     const BOOL production_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-production-10.0");
     const BOOL shared_format = argc == 3 && !strcmp(argv[1], "--shared-format-parity");
@@ -5741,7 +5744,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--shared-format-parity|--dxgi-flip-table|--bgra8-4x-compiled|--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1|--array-sample-10.0|--array-sample-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--shared-format-parity|--dxgi-flip-table|--bgra8-4x-compiled|--bgra8-4x-compiled-10.0|--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1|--array-sample-10.0|--array-sample-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
