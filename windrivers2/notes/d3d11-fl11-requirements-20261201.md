@@ -506,6 +506,31 @@ evidence required before counting a format as working. [Format flags](https://le
 The ten typed buffer view gaps in the earlier section are implementation work outside this
 investigation. Keep them separate from the UAV results.
 
+### Multisample requirements across feature levels
+
+The pinned format pages mark the following numbers of cells required. Conditional cells are
+excluded from these totals.
+
+| Format requirement | 10_0 | 10_1 | 11_0 |
+| --- | ---: | ---: | ---: |
+| 4x multisample render target | 0 | 38 | 50 |
+| 8x multisample render target | 0 | 1 | 47 |
+| Other multisample render-target count | 0 | 1 | 1 |
+| Multisample load | 2 | 51 | 53 |
+| Multisample resolve | 30 | 30 | 30 |
+
+At all three levels, the 4x and 8x cells for the three R32G32B32 formats (IDs 6–8) are
+conditional. The sole required 8x cell at 10_1 and the sole required other-count cell at
+both 10_1 and 11_0 are B5G6R5_UNORM (85). The other-count row is distinct from 4x and 8x
+and the cell supplies no exact count. The two required load cells at 10_0 are
+B8G8R8A8_UNORM_SRGB (91) and B8G8R8X8_UNORM_SRGB (93).
+
+The #386 format flags can be matched to the multisample render-target, load and resolve
+bits after a successful query. Qualifying a specific sample count also needs its own
+quality-level query and resource creation. Load and resolve need separate functional
+readbacks. The retained 1x alpha-to-coverage comparison on #391 belongs to its own
+qualified path. The FL11_0 and ps_5_0 native gates below still apply.
+
 ### Remaining level rows and limits
 
 - **Texture repeat 16384.** The driver can encode wrap address modes, but sampler creation has no
