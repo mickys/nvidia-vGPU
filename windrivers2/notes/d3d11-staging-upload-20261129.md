@@ -801,3 +801,26 @@ nothing.
 
 **Still (card #367):** arrays, one-byte, block-compressed and other formats through the ring, `GenerateMips`, the
 SPIR-V paths, and the guest check.
+
+## The ring-copy controls completed: the update's clearing and the later copy (card #367, 2026-12-02)
+
+**Note only; the driver and the tests are unchanged.** Offline: no GPU, guest or Windows runtime. #352's control
+broke only the ring branch's own `osvgpu_cpu_owned(src)`; its review left the update's clearing of the mark and the
+later ring copy unbroken. Broken separately now, each fails the default sweep 37 of 38 (`test_umd_draw
+--dxgi-flip-table` exits 3), and each is caught by an assertion older than #352's section, so none had to be added:
+
+- The DLL built without the clearing after the update's lock (the line `resource->gpu_referenced = FALSE;` removed
+  from `src/um/osvgpu_umd_stub.c`) keeps every updated resource marked. Both the earlier test program (the tree at
+  `746c2106`) and the current one fail at the rename test's "the lock waited, so the next update needs none"
+  (`tests/test_umd_draw.c`, `discard_locks == 1` on the second update): the next update locks again.
+- The DLL built with each ring piece's rows read from the mirrored source row (the piece copy in
+  `src/um/osvgpu_umd_upload_ring.inc`) fails both test programs at the first ring upload's `upload_expect`
+  (`tests/test_umd_upload_ring.inc`, `texel == first + row * 1000u + column`): the surface does not hold the
+  source's rows.
+
+The unchanged DLL passes both programs (exit 0; the four "Upload ring ... PASS" lines). Each break's sweep fails
+only the flip-table run. This adds no coverage; it completes the record of what #352's section pins. Evidence:
+`tmp/qualification-queue/goal6/card367/`.
+
+**Still (card #367):** arrays, one-byte, block-compressed and other formats through the ring, `GenerateMips`, the
+SPIR-V paths, and the guest check.
