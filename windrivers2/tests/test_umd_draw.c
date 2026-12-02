@@ -3353,12 +3353,70 @@ enum {
 
 static BOOL cube_empty_t0;
 static unsigned cube_empty_submits;
+/* Set: the draw samples this FP16 cube through the cube view (card #360), at
+ * pixel t0 and, with cube_bound_at_127, at t127 too. */
+static const osvgpu_umd_resource *cube_bound;
+static BOOL cube_bound_at_127;
+static unsigned cube_bound_submits;
+/* Set for a draw that must not go out: a packet is then only counted. */
+static BOOL cube_bound_refused;
+
+static void check_bound_cube_packet(const osvgpu_umd_device *device,
+    const D3DDDICB_RENDER *render, const struct osvgpu_wddm_indexed_draw *packet)
+{
+    const struct osvgpu_draw_textures *textures = &packet->textures;
+    assert(render->CommandLength == sizeof(*packet) && render->NumAllocations == CUBE_REFS);
+    const uint32_t srv_masks[2][4] = {{0}, {1, 0, 0, cube_bound_at_127 ? 1u << 31 : 0}};
+    assert(!memcmp(textures->srv_mask, srv_masks, sizeof(srv_masks)));
+    for (unsigned i = 0; i < (cube_bound_at_127 ? 2u : 1u); ++i) {
+        const unsigned slot = i ? 127u : 0u;
+        const struct osvgpu_buffer_view *view = &textures->views[1][slot];
+        assert(view->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW && view->first == 1 &&
+               view->count == 3);
+        assert(textures->allocations[1][slot] == CUBE_TEXTURE);
+    }
+    /* The cube is in the list where the 2D texture was, and is only read. */
+    assert(device->allocation_list[CUBE_TEXTURE].hAllocation == cube_bound->allocation &&
+           !device->allocation_list[CUBE_TEXTURE].WriteOperation);
+    /* The shared preparation the miniport runs on the packet. Only a build with
+     * the FP16 cube switch has a header for the view. */
+    const struct osvgpu_draw_allocation views[] = {
+        {0x100000, 147456, OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            192, 192, 768, DXGI_FORMAT_R8G8B8A8_UNORM},
+        {0x200000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 240, 1, 240, 0},
+        {0x300000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 384, 1, 384, 0},
+        {0x400000, 147456, OSVGPU_UMD_RESOURCE_DEPTH, 192, 192, 768, DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x500000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 480, 1, 480, 0},
+        {0x600000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 64, 1, 64, 0},
+        {0x700000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 64, 1, 64, 0},
+        {0x800000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 80, 1, 80, 0},
+        {0x900000, cube_bound->desc.allocation_bytes, cube_bound->desc.flags,
+            cube_bound->desc.width, cube_bound->desc.height, cube_bound->desc.pitch,
+            cube_bound->desc.format},
+        {0xa00000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 72, 1, 72, 0},
+    };
+    struct osvgpu_wddm_indexed_draw indexed = *packet;
+    indexed.draw.flags &= ~OSVGPU_DRAW_BATCHED_BACKING;
+    static struct osvgpu_texture_pools pools;
+    static uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
+    uint32_t reason = 0;
+    size_t words = 0;
+    const int result = osvgpu_indexed_draw_prepare(&indexed, sizeof(indexed), views,
+        ARRAYSIZE(views), 0xb00000, &pools, push, ARRAYSIZE(push), &words, &reason);
+    assert(OSVGPU_INTERNAL_FP16_CUBE_STORAGE ? !result && words : result != 0);
+    ++cube_bound_submits;
+}
 
 static HRESULT APIENTRY capture_cube_draw(HANDLE handle, D3DDDICB_RENDER *render)
 {
     const osvgpu_umd_device *device = handle;
     const struct osvgpu_wddm_indexed_draw *packet = device->command_buffer;
     const struct osvgpu_wddm_draw *draw = &packet->draw;
+    if (cube_bound) {
+        if (cube_bound_refused) ++cube_bound_submits;
+        else check_bound_cube_packet(device, render, packet);
+        return S_OK;
+    }
     if (cube_empty_t0) {
         /* The same draw without its texture: one reference fewer, no view. */
         assert(render->CommandLength == sizeof(*packet) &&
@@ -3678,7 +3736,152 @@ static void test_tutorial07_draw(void)
     device.shader_resources[1][0] = NULL;
     assert(FAILED(device.last_error) && !color->gpu_copy_written && !device.render_pending);
     assert(packet.draw.size == 0);
+    device.last_error = S_OK;
     puts("Tutorial07 indexed draw state, empty-t0 draw and foreign-view control passed");
+
+    /* A bound FP16 cube with a miniport that stores them (card #360). An 8x8
+     * cube of four mips, viewed from its second mip. */
+    osvgpu_umd_adapter adapter = {0};
+    adapter.adapter_info.size = sizeof(adapter.adapter_info);
+    adapter.adapter_info.features = OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE;
+    device.adapter = &adapter;
+    struct osvgpu_mip_layout layout_of_cube;
+    UINT cube_bytes = 0;
+    assert(!osvgpu_color_array_layout_make(DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 8, 4, 6,
+        &layout_of_cube, &cube_bytes));
+    osvgpu_umd_resource cube_resource = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device, .allocated = TRUE,
+        .resident = TRUE, .allocation = 600 + CUBE_REFS,
+        .bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE,
+        .format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+        .desc = {.magic = OSVGPU_UMD_RESOURCE_MAGIC, .size = sizeof(osvgpu_umd_resource_desc),
+            .version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION,
+            .format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+            .flags = OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                (4u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT),
+            .width = 8, .height = 8, .pitch = layout_of_cube.levels[0].row_bytes,
+            .allocation_bytes = cube_bytes},
+    };
+    osvgpu_umd_srv cube_srv;
+    const D3D10DDI_HSHADERRESOURCEVIEW cube_handle = {&cube_srv};
+    const D3D10DDIARG_CREATESHADERRESOURCEVIEW cube_args = {
+        .hDrvResource = {&cube_resource}, .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURECUBE,
+        .TexCube = {.MostDetailedMip = 1, .MipLevels = 3},
+    };
+    osvgpu_create_srv(h, &cube_args, cube_handle, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    assert(device.last_error == S_OK && cube_srv.resource == &cube_resource);
+    ps.cube_mask[0] = 1;
+    osvgpu_set_resources(h, 0, 1, &cube_handle);
+    assert(device.last_error == S_OK && device.shader_resources[1][0] == &cube_srv);
+
+    /* The draw goes out with the cube view, at t0 alone and at t0 and t127. */
+    for (UINT both = 0; both < 2; ++both) {
+        if (both) {
+            ps.cube_mask[3] = ps.program.srv_mask[3] = 1u << 31;
+            device.shader_resources[1][127] = &cube_srv;
+        }
+        memset(&packet, 0, sizeof(packet));
+        color->gpu_copy_written = FALSE;
+        cube_bound = &cube_resource;
+        cube_bound_at_127 = both;
+        cube_bound_submits = 0;
+        osvgpu_draw_indexed(h, 36, 0, 0);
+        cube_bound = NULL;
+        assert(device.last_error == S_OK && cube_bound_submits == 1 &&
+            color->gpu_copy_written && !device.render_pending);
+        assert(cube_resource.gpu_referenced);
+    }
+
+    /* Dropped, with nothing submitted: what the view cannot say. */
+    osvgpu_umd_srv long_range = cube_srv, plain_in_cube_slot = srv;
+    long_range.mip_count = 4; /* mips 1 to 4 of four */
+    /* The same pixel shader with a ps_5_0 version token behind it. */
+    cube_bound_refused = TRUE;
+    static union {
+        osvgpu_umd_shader shader;
+        unsigned char room[sizeof(osvgpu_umd_shader) + sizeof(uint32_t)];
+    } shader_model_5;
+    shader_model_5.shader = ps;
+    shader_model_5.shader.dwords = 1;
+    shader_model_5.shader.code[0] = 0x50u;
+    for (UINT bad = 0; bad < 6; ++bad) {
+        device.shaders[0] = &ps;
+        ps.cube_mask[0] = 1;
+        ps.cube_mask[3] = ps.program.srv_mask[3] = 0;
+        device.shader_resources[1][127] = NULL;
+        device.shader_resources[1][0] = &cube_srv;
+        cube_resource.resource_min_lod = 0.0f;
+        vs.cube_mask[0] = vs.program.srv_mask[0] = 0;
+        device.shader_resources[0][0] = NULL;
+        switch (bad) {
+        case 0: /* a 2D view in a cube slot */
+            device.shader_resources[1][0] = &plain_in_cube_slot;
+            break;
+        case 1: /* a cube in a slot the shader does not sample as one */
+            ps.cube_mask[0] = 0;
+            break;
+        case 2: /* a minimum LOD above the view's first mip, with a ps_5_0
+                   * shader, whose 2D views the driver would clamp */
+            cube_resource.resource_min_lod = 1.5f;
+            shader_model_5.shader.cube_mask[0] = 1;
+            shader_model_5.shader.cube_mask[3] = shader_model_5.shader.program.srv_mask[3] = 0;
+            device.shaders[0] = &shader_model_5.shader;
+            break;
+        case 3: /* a mip range the cube does not have */
+            device.shader_resources[1][0] = &long_range;
+            break;
+        case 4: /* a second cube slot whose view is not a cube's */
+            ps.cube_mask[3] = ps.program.srv_mask[3] = 1u << 31;
+            device.shader_resources[1][127] = &plain_in_cube_slot;
+            break;
+        case 5: /* the vertex stage: the view is the pixel stage's alone */
+            vs.cube_mask[0] = vs.program.srv_mask[0] = 1;
+            device.shader_resources[0][0] = &cube_srv;
+            break;
+        }
+        memset(&packet, 0, sizeof(packet));
+        color->gpu_copy_written = FALSE;
+        cube_bound = &cube_resource;
+        cube_bound_submits = 0;
+        osvgpu_draw_indexed(h, 36, 0, 0);
+        cube_bound = NULL;
+        if (!(FAILED(device.last_error) && !cube_bound_submits && !color->gpu_copy_written &&
+              !device.render_pending && !packet.draw.size)) {
+            printf("bound cube refusal %u: %08lx, %u submitted\n", bad,
+                   (unsigned long)device.last_error, cube_bound_submits);
+            assert(0);
+        }
+        device.last_error = S_OK;
+    }
+    vs.cube_mask[0] = vs.program.srv_mask[0] = 0;
+    device.shader_resources[0][0] = NULL;
+    device.shaders[0] = &ps;
+    ps.cube_mask[0] = 1;
+    ps.cube_mask[3] = ps.program.srv_mask[3] = 0;
+    device.shader_resources[1][127] = NULL;
+    cube_resource.resource_min_lod = 0.0f;
+
+    /* The same cube with a miniport that does not store FP16 cubes: dropped. */
+    device.shader_resources[1][0] = &cube_srv;
+    adapter.adapter_info.features = 0;
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    cube_bound = &cube_resource;
+    cube_bound_submits = 0;
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    cube_bound = NULL;
+    assert(FAILED(device.last_error) && !cube_bound_submits && !color->gpu_copy_written &&
+        !packet.draw.size);
+    device.last_error = S_OK;
+    cube_bound_refused = FALSE;
+    device.shader_resources[1][0] = NULL;
+    ps.cube_mask[0] = 0;
+    osvgpu_destroy_srv(h, cube_handle);
+    device.adapter = NULL;
+    printf("Bound FP16 cube draws: the cube view at one and two pixel slots, six shapes and a "
+           "miniport without the feature dropped, with FP16 cube storage %d passed\n",
+           (int)OSVGPU_INTERNAL_FP16_CUBE_STORAGE);
 }
 
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW

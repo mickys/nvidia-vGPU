@@ -84,6 +84,22 @@ static BOOL osvgpu_draw_border(struct osvgpu_draw_textures *textures,
     return TRUE;
 }
 
+/* Whether the draw packet's cube view can say what a view in a cube slot is: the
+ * pixel stage's view of an FP16 cube and a range of its mips, as the miniport's
+ * header rule takes them (asked here at a stand-in address; any other resource
+ * fails it). The view holds no minimum LOD of the resource. The draw cannot also
+ * write the cube: a view of one is only made where shader resource is the
+ * resource's one bind. */
+static BOOL osvgpu_cube_view_supported(UINT stage, const osvgpu_umd_srv *view)
+{
+    const osvgpu_umd_resource *r = view->resource;
+    const struct osvgpu_draw_allocation described = {0x200u, r->desc.allocation_bytes,
+        r->desc.flags, r->desc.width, r->desc.height, r->desc.pitch, r->desc.format};
+    uint32_t header[8];
+    return stage == 1 && !(r->resource_min_lod > (FLOAT)view->first_mip) &&
+        !osvgpu_fp16_cube_texture_header(&described, view->first_mip, view->mip_count, header);
+}
+
 static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
     struct osvgpu_draw_textures *textures,osvgpu_umd_resource **resources,
     UINT *references,osvgpu_umd_resource *target,UINT target_mip,BOOL *active)
@@ -150,6 +166,12 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                         v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
                 return OSVGPU_DRAW_REJECTION();
             const BOOL array = (shader->array_mask[slot/32] & (1u << (slot%32))) != 0;
+            /* The miniport does not know how the shader samples a slot, so a cube
+             * view goes to a cube slot and nothing else does (card #360). */
+            const BOOL cube = (shader->cube_mask[slot/32] & (1u << (slot%32))) != 0;
+            if (cube && !osvgpu_cube_view_supported(stage, v))
+                return OSVGPU_DRAW_REJECTION_BECAUSE(
+                    "a cube slot holds a view the packet cannot describe");
             const BOOL vertical = array && stage == 1 &&
                 slot == OSVGPU_RG32_HORIZONTAL_BLUR_SLOT &&
                 p->sampler_mask == OSVGPU_RG32_HORIZONTAL_BLUR_MASK &&
@@ -161,7 +183,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     r->desc.height, r->desc.flags) &&
                 osvgpu_scene_shadow_resource(target->desc.format, target->desc.width,
                     target->desc.height, target->desc.flags);
-            if (!vertical && array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
+            if (!vertical && !cube &&
+                array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
                 return OSVGPU_DRAW_REJECTION();
             if (vertical) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
@@ -243,6 +266,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             } else if (bc1 || bc3) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
                     v->format, v->first_mip, v->mip_count};
+            } else if (cube) {
+                textures->views[stage][slot] = (struct osvgpu_buffer_view){
+                    OSVGPU_TEXTURE_FP16_CUBE_VIEW, v->first_mip, v->mip_count};
             } else if (!array) {
                 struct osvgpu_buffer_view *view = &textures->views[stage][slot];
                 if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;
@@ -372,12 +398,16 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
     return S_OK;
 }
 
-/* The draw packet cannot describe a bound cube. An empty cube slot has nothing
- * to describe: it leaves the SRV mask like any empty slot, and its samples read
- * the null header (card #293). */
+/* A bound cube can be described only to a miniport that stores FP16 cubes,
+ * whose draw packet has a view for one (cards #335 and #360); otherwise the draw
+ * is dropped here. An empty cube slot has nothing to describe: it leaves the SRV
+ * mask like any empty slot, and its samples read the null header (card #293). */
 static BOOL osvgpu_draw_bound_cube(const osvgpu_umd_device *device,
     const osvgpu_umd_shader *ps)
 {
+    if (device->adapter && (device->adapter->adapter_info.features &
+                            OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE))
+        return FALSE;
     for (UINT slot = 0; slot < 128; ++slot)
         if ((ps->cube_mask[slot / 32] & (1u << (slot % 32))) &&
             device->shader_resources[1][slot])

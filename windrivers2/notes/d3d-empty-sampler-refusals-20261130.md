@@ -559,7 +559,8 @@ bugcheck, minidump or display event; the host journal showed no Xid. Not run nat
 gradient and `CalculateLevelOfDetail` on a 1D slot, a vertex shader's reads, and Direct3D 10.
 
 **Still (card #360):** drawing with a bound 1D view; 1D arrays and comparisons; 1D reads in compute and geometry shaders; draws
-with a bound cube (#335's validator side is merged as `49c9405f`; the user-mode driver's side is #360) and the other
+with a bound cube (#335's validator side is merged as `49c9405f`; the user-mode driver's side, for FP16 cubes behind
+the storage switch, is card #360's first piece, `d3d11-fl11-requirements-20261201.md`, last section) and the other
 cube reads. #171's two array limits were looked at and
 not changed. The first cannot be narrowed in the validator as the packet stands (above). For the second, narrowing it
 in the user-mode driver alone would not draw: the miniport (`osvgpu_wddm_render_textured_private`) admits a tiled

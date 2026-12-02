@@ -224,7 +224,8 @@ base, `fbcfa67d`):
   headers for `R8G8B8A8_UNORM` cubes and volumes, with `osvgpu_spatial_mip_texture_header`; the Direct3D draw's
   texture table does not go through it, and it takes no FP16 allocation.)
 - Read: the user-mode driver drops a draw when any view is bound in a slot the pixel shader samples as a cube
-  (`osvgpu_draw_bound_cube`, `osvgpu_umd_draw.inc`; `test_umd_draw` has cases).
+  (`osvgpu_draw_bound_cube`, `osvgpu_umd_draw.inc`; `test_umd_draw` has cases). Since card #360 it does so only with
+  a miniport that does not store FP16 cubes (last section).
 
 **What a drawn cube needs, from reading the code** (not a design, and not tried):
 
@@ -430,6 +431,39 @@ the measurement boot's one start at 18:50:28 came up. c04 was reset before and a
 Not run: indexed or instanced draws, element offsets other than 0 and 8, nonzero stream offsets, a stream that ends on a
 page boundary or past the buffer (the probe's own-stream buffer is not a whole number of pages), stream output, and
 feature level 11_0. A right picture does not show how many bytes the hardware fetched for the `X` format's element.
+
+
+## The user-mode driver sends the cube view (card #360, one piece, 2026-12-01)
+
+**Offline only: no GPU, guest or Windows runtime.** Item 2 of "what a drawn cube needs", the user-mode driver's side.
+
+**In effect only with a miniport that reports `OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE`**, which one built with
+`OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1` does (the default is 0). The user-mode driver has no switch of its own. With any
+other miniport a bound cube still drops the draw, as before.
+
+**Change** (`osvgpu_umd_draw.inc`). With that bit, a view bound in a slot the pixel shader samples as a cube no longer
+drops the draw at once. The texture table sends `OSVGPU_TEXTURE_FP16_CUBE_VIEW` with the view's mip range for it, if
+`osvgpu_fp16_cube_texture_header`, the header rule the miniport uses, takes the resource and that range
+(`osvgpu_cube_view_supported`, asked at a stand-in address). Otherwise the draw is dropped, as it is for a view in a
+cube slot of the vertex stage, and for a resource whose minimum LOD is above the view's first mip, which the cube view
+cannot say. A cube bound in a slot the shader does not sample as a cube is dropped as before, by the array rule. So a
+cube view goes to cube slots only, which neither the packet nor the miniport can check (#335, above). The draw cannot
+write the cube it samples: the driver makes a view of an FP16 tiled array only where shader resource is the resource's
+one bind.
+
+**Checks** (`tests/test_umd_draw.c`, `test_tutorial07_draw`; compiled shader metadata is given, not compiled). An 8x8
+cube of four mips viewed from its second: the indexed draw goes out with the cube view at pixel `t0`, and at `t0` and
+`t127`, the cube listed once as read only. Dropped, with nothing submitted: a 2D view in a cube slot; the cube in a
+slot not sampled as a cube; a minimum LOD above the first mip (with a `ps_5_0` token, for which the driver clamps 2D
+views); a mip range past the cube's; a second cube slot with a 2D view; the cube in a vertex shader's cube slot; and
+the same cube with a miniport without the bit. The test is also built with the switch
+(`OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1`, which its rule now passes on): there the shared draw preparation the miniport
+runs accepts the packet, and in the default build it refuses it.
+
+**Not shown:** any pixel, so also not that the header samples the right texels (as under #335); uploads into the cube;
+which cube reads the compiler takes (unchanged: #331, and card #360's item 3); the miniport's own checks on this packet
+(`test-wddm-c6-callbacks` builds its own packets); textured MRT and non-indexed draws with a cube, which go through
+the same table but were not run; a geometry shader beside a cube (a default build drops geometry draws).
 
 ## Remaining requirements and native measurement plan (card #375)
 
