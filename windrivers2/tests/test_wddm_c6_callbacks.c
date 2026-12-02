@@ -1933,6 +1933,13 @@ static void cube_view_draws(void)
         args.pDmaBuffer = packets[1].dma;
         CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_INVALID_PARAMETER);
     }
+    /* In a batched draw the last allocation is the miniport's copy target, not
+     * one of the draw's. The rule itself refuses a cube there; the validator
+     * behind it would answer STATUS_INVALID_PARAMETER (card #353). */
+    bc_packet.draw.flags |= OSVGPU_DRAW_BATCHED_BACKING;
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    bc_packet.draw.flags &= ~OSVGPU_DRAW_BATCHED_BACKING;
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_SUCCESS);
     /* A cube view names nothing but the FP16 cube: not a 2D texture, and not
      * six faces of RGBA8. */
     counted_setup(4, 0x130040000ULL, 4096, 0, 32, 32, 128, 28, FALSE);
@@ -1956,6 +1963,75 @@ static void cube_view_draws(void)
     CHECK(cube_render(&args, 1, 0, 4, (struct osvgpu_buffer_view){0}, 0) == STATUS_SUCCESS);
     CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_INVALID_PARAMETER);
     puts("FP16 cube view miniport draws: refused without the storage switch");
+#endif
+}
+
+/* Card #353: the miniport's rule for a BGRA8 tiled array in a textured draw.
+ * Without both array switches it refuses the allocation. With them the draw may
+ * only read it, as the array view in pixel slot 0, the one pixel binding. */
+static void bgra_array_draws(void)
+{
+    /* bc_draws has left bc_packet's draw and allocations 0 to 3 set up. */
+    DXGKARG_RENDER args = {
+        .pCommand = &bc_packet, .CommandLength = sizeof(bc_packet),
+        .DmaSize = sizeof(packets[1].dma),
+        .pDmaBufferPrivateData = &packets[1].private,
+        .DmaBufferPrivateDataSize = sizeof(packets[1].private),
+        .pAllocationList = refs, .AllocationListSize = 5,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    struct osvgpu_mip_layout layout;
+    uint32_t bytes = 0;
+    CHECK(!osvgpu_color_array_layout_make(OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, 64, 64, 1, 2,
+        &layout, &bytes));
+    counted_setup(4, 0x130040000ULL, bytes, OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        OSVGPU_UMD_RESOURCE_TILED_ARRAY | (2u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT), 64, 64, layout.levels[0].row_bytes,
+        OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, FALSE);
+    backing[4].desc.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
+    /* In the list and bound by no slot, read or written: only this rule looks
+     * at such an allocation. */
+    for (UINT write = 0; write < 2; ++write) {
+        memset(&bc_packet.textures, 0, sizeof(bc_packet.textures));
+        memset(&packets[1].private, 0, sizeof(packets[1].private));
+        args.pDmaBuffer = packets[1].dma;
+        refs[4].WriteOperation = write;
+        CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_NOT_SUPPORTED);
+    }
+    refs[4].WriteOperation = 0;
+    const struct osvgpu_buffer_view whole = osvgpu_array_view(0, 2, 0, 1);
+#if OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_SUCCESS);
+    CHECK(packets[1].private.has_textures == 1 &&
+          packets[1].private.textures.textures[128][1] ==
+              (ULONG)backing[4].gpu_virtual_address);
+    refs[4].WriteOperation = 1;
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    refs[4].WriteOperation = 0;
+    CHECK(cube_render(&args, 1, 7, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(cube_render(&args, 0, 0, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(cube_render(&args, 1, 0, 4, (struct osvgpu_buffer_view){0}, 0) ==
+          STATUS_NOT_SUPPORTED);
+    /* The binding names another allocation: the listed array is unread. */
+    CHECK(cube_render(&args, 1, 0, 1, whole, 0) == STATUS_NOT_SUPPORTED);
+    /* The right slot 0 beside a second pixel binding. */
+    (void)cube_render(&args, 1, 0, 4, whole, 0);
+    bc_packet.textures.srv_mask[1][0] |= 1u << 7;
+    bc_packet.textures.allocations[1][7] = 1;
+    memset(&packets[1].private, 0, sizeof(packets[1].private));
+    args.pDmaBuffer = packets[1].dma;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_NOT_SUPPORTED);
+    /* As for the cube: the rule itself refuses a batched draw's copy target. */
+    bc_packet.draw.flags |= OSVGPU_DRAW_BATCHED_BACKING;
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    bc_packet.draw.flags &= ~OSVGPU_DRAW_BATCHED_BACKING;
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_SUCCESS);
+    puts("BGRA8 array miniport draws: the one-pixel-binding array view accepted; unbound "
+         "listing, writes, other slots, a second pixel binding, the vertex stage, a plain view "
+         "and a batched copy target refused");
+#else
+    CHECK(cube_render(&args, 1, 0, 4, whole, 0) == STATUS_NOT_SUPPORTED);
+    puts("BGRA8 array miniport draws: refused without the array switches");
 #endif
 }
 
@@ -4705,6 +4781,7 @@ void mainCRTStartup(void)
     bc_draws();
     byte_aniso_draws();
     cube_view_draws();
+    bgra_array_draws();
     level_view_draws();
     spirv_draw();
     timestamp_packet();
