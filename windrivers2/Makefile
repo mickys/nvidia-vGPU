@@ -649,7 +649,7 @@ wddm-release:
 
 # Raw compiler flag overrides bypass the named SYS configuration.
 .PHONY: release-build-flags
-release-build-flags: $(BUILD)/kmd-symbols.config $(BUILD)/umd-trace.config
+release-build-flags: $(BUILD)/kmd-symbols.config $(BUILD)/umd-trace.config $(BUILD)/vulkan-icd-argv.record
 	@test "$(origin WDDM_CFLAGS)" = file -a \
 	  -z "$(filter-out file undefined,$(origin WDDM_DEBUG_CFLAGS) $(origin WDDM_DEBUG_LINK))" \
 	  || { echo 'Release provenance requires the named SYS feature switches'; exit 1; }
@@ -659,11 +659,12 @@ release-build-flags: $(BUILD)/kmd-symbols.config $(BUILD)/umd-trace.config
 # Prepare PLAN6 trial media through the same signing and version guard as releases.
 # Use a fresh media directory. Receipts and the selector sit beside the package.
 .PHONY: wddm-trial-package
-wddm-trial-package: wddm-package $(BUILD)/select.exe
+wddm-trial-package: wddm-package $(BUILD)/select.exe $(BUILD)/vulkan-icd-argv.record
 	cd "$(dir $(abspath $(OSVGPU_PACKAGE_DIR)))" && \
 	  package="$(notdir $(abspath $(OSVGPU_PACKAGE_DIR)))" && \
 	  cp "$(abspath $(BUILD)/select.exe)" select.exe && \
 	  sed -n 's/^DriverVer=//p' "$$package/osvgpu-wddm.inf" > DRIVER-VER && \
+	  cp "$(abspath $(BUILD)/vulkan-icd-argv.record)" "$$package/VULKAN-ICD-ARGV" && \
 	  sha256sum DRIVER-VER select.exe "$$package"/* > SHA256SUMS
 
 $(BUILD)/select.exe: tools/select_wddm_deferred.c
@@ -672,6 +673,7 @@ $(BUILD)/select.exe: tools/select_wddm_deferred.c
 
 wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
 	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys
+	python3 tools/verify_vulkan_argv_record.py $(BUILD)/vulkan-icd-argv.record
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
@@ -1213,21 +1215,29 @@ $(BUILD)/vulkan-idle-faults.config: FORCE
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 
-$(BUILD)/vulkan-gdi-present.config: FORCE
-	@mkdir -p "$(BUILD)"
-	@printf '%s\n' '$(OSVGPU_INTERNAL_VULKAN_GDI_PRESENT)' > "$@.new"
-	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
-
-$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config $(BUILD)/vulkan-idle-faults.config src/um/vulkan/idle_faults_trial.inc $(BUILD)/vulkan-gdi-present.config
-	mkdir -p "$(BUILD)"
-	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
+# Use the same shell arguments for the compiler and its UTF-8 argv record.
+vulkan_icd_compile_args = -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ -DOSVGPU_VULKAN_TEST_COMPUTE=$(OSVGPU_INTERNAL_SPIRV_COMPUTE) \
 	  $(VULKAN_ICD_TRIAL_FLAGS) \
 	  $(VULKAN_ICD_SUBGROUP_FLAGS) \
 	  $(VULKAN_ICD_PRESENT_FLAGS) \
 	  $(VULKAN_ICD_POINT_FLAGS) \
 	  $(VULKAN_ICD_STORAGE_FLAGS) \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid $(VULKAN_ICD_PRESENT_LIBS)
+	  -Wl,--no-insert-timestamp -o "$(BUILD)/osvgpu-vulkan-icd.dll" src/um/osvgpu_vulkan_icd.cpp -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid $(VULKAN_ICD_PRESENT_LIBS)
+
+$(BUILD)/vulkan-icd-argv.record: FORCE
+	@mkdir -p "$(BUILD)"
+	@python3 tools/record_vulkan_argv.py --output "$@.new" -- $(vulkan_icd_compile_args)
+	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
+
+$(BUILD)/vulkan-gdi-present.config: FORCE
+	@mkdir -p "$(BUILD)"
+	@printf '%s\n' '$(OSVGPU_INTERNAL_VULKAN_GDI_PRESENT)' > "$@.new"
+	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
+
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile src/shader.c $(BUILD)/kmd-symbols.config $(BUILD)/vulkan-idle-faults.config src/um/vulkan/idle_faults_trial.inc $(BUILD)/vulkan-gdi-present.config $(BUILD)/vulkan-icd-argv.record
+	mkdir -p "$(BUILD)"
+	$(WINCXX) $(vulkan_icd_compile_args)
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
 	mkdir -p "$(BUILD)"

@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from package_wddm_release import release_build_option, write_build_flags
+from package_wddm_release import (encode_flag_tokens, read_flag_tokens, release_build_option, write_build_flags)
 
 STAGE = 'OSVGPU_COMPILER_STAGE_ARGS'
 
@@ -97,6 +97,62 @@ class ReleaseBuildFlags(unittest.TestCase):
                 (root / 'umd-trace.config').write_text(invalid)
                 with self.assertRaises(ValueError):
                     write_build_flags(root, output)
+
+
+class VulkanArgvRecord(unittest.TestCase):
+    def test_round_trip_repeated_whitespace_and_utf8_path(self):
+        tokens = ['-DOSVGPU_REVIEW_PROBE=one  two   three', '-I/tmp/路径 with spaces', '']
+        encoded = encode_flag_tokens(tokens)
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / 'record'
+            record.write_bytes(encoded)
+            self.assertEqual(read_flag_tokens(record), tokens)
+
+    def test_actual_make_producer_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = root / 'vulkan-icd-argv.record'
+            spaced = '-DOSVGPU_REVIEW_PROBE=one  two   three'
+            unicode = '-I/tmp/路径 with spaces'
+            compiler = root / 'capture-compiler.py'
+            capture = root / 'compiler-argv.json'
+            compiler.write_text(
+                'import json, sys\n'
+                'from pathlib import Path\n'
+                'Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))\n'
+            )
+            dll = root / 'osvgpu-vulkan-icd.dll'
+            subprocess.run(
+                ['make', '-s', f'BUILD={root}',
+                 f'WINCXX={shlex.join([sys.executable, str(compiler), str(capture)])}',
+                 str(dll), str(record)],
+                cwd=ROOT, check=True, env={
+                    **os.environ,
+                    'VULKAN_ICD_TRIAL_FLAGS': shlex.quote(spaced),
+                    'VULKAN_ICD_SUBGROUP_FLAGS': shlex.quote(unicode),
+                },
+            )
+            actual = json.loads(capture.read_text())
+            self.assertIn(spaced, actual)
+            self.assertIn(unicode, actual)
+            self.assertEqual(read_flag_tokens(record), actual)
+
+    def test_release_stamp_includes_actual_tokens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(['make', '-s', 'release-build-flags', f'BUILD={root}',
+                            'OSVGPU_KMD_SYMBOLS=0',
+                            'VULKAN_ICD_TRIAL_FLAGS=' + shlex.quote('-DNAME=a  b'),
+                            'VULKAN_ICD_SUBGROUP_FLAGS=' + shlex.quote('-I/tmp/路径')],
+                           cwd=ROOT, check=True)
+            output = root / 'BUILD-FLAGS'
+            write_build_flags(root, output)
+            self.assertIn(b'[UMD]', output.read_bytes())
+            argv = root / 'VULKAN-ICD-ARGV'
+            self.assertEqual(argv.read_bytes(), (root / 'vulkan-icd-argv.record').read_bytes())
+            self.assertIn(b'-DNAME=a  b'.hex().encode(), argv.read_bytes())
+            self.assertIn('-DNAME=a  b', read_flag_tokens(root / 'vulkan-icd-argv.record'))
+            self.assertIn('-I/tmp/路径', read_flag_tokens(root / 'vulkan-icd-argv.record'))
 
 
 if __name__ == '__main__':

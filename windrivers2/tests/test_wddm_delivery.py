@@ -203,5 +203,15 @@ class DeliveryTest(unittest.TestCase):
         self.assert_rejected("expected a regular media file")
 
 
+class VulkanTrialRecord(unittest.TestCase):
+    def test_trial_recipe_copies_and_checksums_record(self):
+        makefile = (Path(__file__).resolve().parents[1] / 'Makefile').read_text()
+        recipe = makefile.split('wddm-trial-package:', 1)[1].split('$(BUILD)/select.exe:', 1)[0]
+        target = makefile.split('wddm-trial-package:', 1)[1].split('\n', 1)[0]
+        self.assertIn('$(BUILD)/vulkan-icd-argv.record', target)
+        self.assertIn('VULKAN-ICD-ARGV', recipe)
+        self.assertIn('sha256sum DRIVER-VER select.exe "$$package"/*', recipe)
+
+
 if __name__ == "__main__":
     unittest.main()

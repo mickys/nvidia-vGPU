@@ -78,6 +78,36 @@ def release_build_option(option):
     return name + '=' + shlex.join(options).replace('$', '$$')
 
 
+def encode_flag_tokens(tokens):
+    """Encode compiler argv tokens losslessly as UTF-8 byte lengths and hex."""
+    lines = ['[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n']
+    for token in tokens:
+        data = token.encode('utf-8', errors='strict')
+        lines.append(f'{len(data)}:{data.hex()}\n')
+    return ''.join(lines).encode('ascii')
+
+
+def read_flag_tokens(path):
+    raw = path.read_bytes()
+    prefix = b'[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n'
+    if not raw.startswith(prefix) or not raw.endswith(b'\n'):
+        raise ValueError('invalid Vulkan driver flag record header')
+    tokens = []
+    for line in raw[len(prefix):].splitlines():
+        length, separator, encoded = line.partition(b':')
+        if not separator or not length.isdigit() or len(encoded) % 2:
+            raise ValueError('invalid Vulkan driver flag record')
+        try:
+            data = bytes.fromhex(encoded.decode('ascii'))
+            token = data.decode('utf-8', errors='strict')
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ValueError('invalid Vulkan driver flag record encoding') from error
+        if len(data) != int(length):
+            raise ValueError('invalid Vulkan driver flag record length')
+        tokens.append(token)
+    return tokens
+
+
 def write_build_flags(build, output):
     sections = []
     recorded = {}
@@ -107,6 +137,8 @@ def write_build_flags(build, output):
         sections.append(f'[{component}]\n' + ''.join(
             f'{name}={value}\n' for name, value in sorted(flags.items())))
     output.write_text(''.join(sections), encoding='ascii')
+    output.with_name('VULKAN-ICD-ARGV').write_bytes(encode_flag_tokens(
+        read_flag_tokens(build / 'vulkan-icd-argv.record')))
 
 
 def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der, ca_der,
@@ -144,11 +176,15 @@ def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der,
         flags = archive / 'BUILD-FLAGS'
         write_build_flags(build, flags)
         validated_flags = flags.read_bytes()
+        argv_record = archive / 'VULKAN-ICD-ARGV'
+        validated_argv = argv_record.read_bytes()
         subprocess.run([make, 'wddm-package', *options], cwd=source,
                        check=True, close_fds=False)
         write_build_flags(build, flags)
         if flags.read_bytes() != validated_flags:
             raise ValueError('build flags changed during packaging')
+        if argv_record.read_bytes() != validated_argv:
+            raise ValueError('Vulkan compiler arguments changed during packaging')
 
         inf = package / 'osvgpu-wddm.inf'
         if inf.read_bytes() != expected_inf:
@@ -161,7 +197,7 @@ def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der,
         (archive / 'DRIVER-VER').write_text(versions[0].strip() + '\n')
         manifest = archive / 'SHA256SUMS'
         files = sorted([*package.iterdir(), archive / 'SOURCE-REVISION',
-                        archive / 'DRIVER-VER', flags])
+                        archive / 'DRIVER-VER', flags, argv_record])
         with manifest.open('w') as output:
             for path in files:
                 if path.is_symlink() or not path.is_file():
