@@ -480,7 +480,12 @@ driver exposes a video device. [10_0 format table](https://learn.microsoft.com/e
 
 The probe's `--formats-10-0`, `--formats-10-1` and `--formats-11-0` modes request one exact feature
 level and emit both HRESULTs and raw bit fields for IDs 0–132. Run with the selected vGPU and again
-with `--warp`. Only successful queries yield countable flags. The runtime can synthesize support
+with `--warp`. `ID3D11Device::CheckFormatSupport` returns the `D3D11_FORMAT_SUPPORT_*` mask.
+For the support2 rows use `ID3D11Device::CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2)`
+with `D3D11_FEATURE_DATA_FORMAT_SUPPORT2::InFormat` set and read `OutFormatSupport2`.
+Count each mask only on its own successful HRESULT. A clear bit on success is unadvertised.
+A failed query leaves its mask unavailable. The retained #386 comparison lacks absolute
+support2 masks, so those cells still need the original successful masks or a new capture. The runtime can synthesize support
 from feature level and other inputs. In current source `osvgpu_check_format_support` writes only
 sample, render target, blendable and qualification-only multisample render-target bits. Its
 output alone cannot answer the columns below. The functional checks describe the separate
@@ -493,15 +498,49 @@ evidence required before counting a format as working. [Format flags](https://le
 | Gather and comparison gather | 0 / 18 / 58 and 0 / 0 / 4 | `SHADER_GATHER` and `SHADER_GATHER_COMPARISON`. Verify four lanes against four distinct texels or depth comparisons. A successful ordinary sample supplies no gather evidence. |
 | Mip and autogen | 94 / 94 / 100 and 28 / 28 / 28 | `MIP` and `MIP_AUTOGEN`. Upload a different pattern per level and read explicit LODs, then run autogen with legal SRV and render-target bindings and compare generated lower levels. `osvgpu_generate_mips_untimed` is restricted to eligible RGBA8 storage and layout. |
 | Typed UAV view, load and store | 0 / 0 / 50, 0 / 0 / 3, 0 / 0 / 50 | `TYPED_UNORDERED_ACCESS_VIEW` plus support2 `UAV_TYPED_LOAD` and `UAV_TYPED_STORE`. Prove view creation, bind, and independent read/write results. The output-merger callback rejects UAV binds, and the compute path is qualification-gated. |
-| Raw and structured UAV/SRV | 0 / 0 / 1 each | At 11_0 the raw requirement is on `DXGI_FORMAT_R32_TYPELESS` (39) and the structured requirement is on `DXGI_FORMAT_UNKNOWN` (0). The raw cell at 0 is disallowed. Query 10.x raw/structured compute options separately. Create the raw or structured buffer with appropriate misc, stride and view descriptors, then execute a write/readback and a neighboring-element control. |
-| UAV atomic add, bitwise, compare store/exchange, exchange, signed and unsigned min/max | 0 / 0 / 2 each except exchange 0 / 0 / 3 | Six independent support2 atomic bits. Check the original value returned where the intrinsic returns one and the final memory value. Use negative operands for the signed/unsigned distinction and match/mismatch controls for comparison. |
+| Raw and structured UAV/SRV | 0 / 0 / 1 each | At 11_0 the raw requirement is on `DXGI_FORMAT_R32_TYPELESS` (39) and the structured requirement is on `DXGI_FORMAT_UNKNOWN` (0). The raw cell at 0 is disallowed. There is no dedicated format bit for either row. Use the buffer probes below. |
+| UAV atomic add, bitwise, compare store/exchange, exchange, signed and unsigned min/max | 0 / 0 / 2 each except exchange 0 / 0 / 3 | `UAV_ATOMIC_ADD`, `UAV_ATOMIC_BITWISE_OPS`, `UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE`, `UAV_ATOMIC_EXCHANGE`, `UAV_ATOMIC_SIGNED_MIN_OR_MAX` and `UAV_ATOMIC_UNSIGNED_MIN_OR_MAX` in support2, scored independently. Check the original value returned where the intrinsic returns one and the final memory value. Use negative operands for the signed/unsigned distinction and match/mismatch controls for comparison. |
 | CPU locking | 108 / 108 / 114 | `CPU_LOCKABLE`. Map and unmap legal staging or dynamic resources with the appropriate CPU flags, check row pitch and known bytes. A staging map does not prove a default allocation can be mapped. |
 | MSAA resolve | 30 / 30 / 30 | `MULTISAMPLE_RESOLVE` and nonzero quality for the queried count. Resolve distinguishable samples and read back color. The UMD resolve callback needs the private 4x qualification and matching restricted source/destination shapes. |
 | Display scan-out | 7 / 7 / 7 | `DISPLAY`, output mode enumeration and real presentation with displayed pixels. Match the output to the adapter and record mode, swap chain and desktop format. Scan-out is not equivalent to render-target creation. |
-| Cast within layout and fully typed back-buffer cast | 85 / 85 / 91 and 0 / 0 / 6 | `CAST_WITHIN_BIT_LAYOUT` and `BACK_BUFFER_CAST`. Verify legal typed views of typeless storage and the separate fully typed swap-chain case. Compare interpreted bytes and include an incompatible family. |
-| Video decoder, processor in and processor out | 2 / 2 / 2, 8 / 8 / 8 and 6 / 6 / 9 | `DECODER_OUTPUT` and the processor input/output bits. Check the decoder profile or processor format first, then execute a compatible decode or conversion and inspect pixels. |
+| Cast within layout and fully typed back-buffer cast | 85 / 85 / 91 and 0 / 0 / 6 | `CAST_WITHIN_BIT_LAYOUT` covers the typeless family case. Upload known bits to typeless storage and verify legal typed views interpret them as expected. For fully typed back buffers there is no D3D11 per-format API flag. Obtain the actual swap-chain buffer with `GetBuffer`, create a permitted alternate typed view such as an sRGB RTV on an RGBA8 UNORM back buffer, and verify the conversion in pixels. Control with the original typed RTV and an incompatible family. [API mapping](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/checking-hardware-feature-support) · [Back-buffer casting DDI](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/fully-typed-back-buffers-casting) |
+| Video decoder, processor in and processor out | 2 / 2 / 2, 8 / 8 / 8 and 6 / 6 / 9 | `DECODER_OUTPUT`, `VIDEO_PROCESSOR_INPUT` and `VIDEO_PROCESSOR_OUTPUT` are separate announcements. Use the video probes below. |
 | Sharing | 65 / 65 / 65 | support2 `SHAREABLE` where available. Open the appropriate handle in a second device/process and verify synchronized changes. The current `osvgpu_open_resource` path restricts descriptors and allocation count. Test the applicable legacy and NT handle models separately. |
-| Mono filtering, logic op, tiled | 0 / 0 / 0 each | These rows contain no unconditional requirements. Probe `SHADER_SAMPLE_MONO_TEXT`, support2 `OUTPUT_MERGER_LOGIC_OP` and `TILED` as applicable. Functional checks are a one-bit filtering pattern, known source/destination logic-op values, and mapping then accessing a known tile. |
+| Mono filtering, logic op, tiled | 0 / 0 / 0 each | These rows contain no unconditional requirements. D3D11 mono filtering is unscored because `D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_MONO_TEXT` is reserved. Probe support2 `OUTPUT_MERGER_LOGIC_OP` and `TILED` as applicable. See the optional probes below. |
+
+**Raw and structured buffer probes.** On 10.x query
+`D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS` and record
+`ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x` alongside its HRESULT.
+This is a device option. For raw, create a buffer with `BUFFER_ALLOW_RAW_VIEWS` and both
+SRV/UAV binds, a `BUFFEREX` SRV with `D3D11_BUFFEREX_SRV_FLAG_RAW`, and a buffer UAV with
+`D3D11_BUFFER_UAV_FLAG_RAW`, both views in `R32_TYPELESS`. For structured, use
+`BUFFER_STRUCTURED`, a nonzero `StructureByteStride` matching the shader record, and
+`UNKNOWN` buffer views. For each, run a UAV write and a separate SRV read after unbinding
+the UAV. Compare the selected byte offset or structure field and preserve a neighboring
+element as a control. Record creation, dispatch and readback separately. #371 carries the
+10.x raw/structured execution scope. [Buffer view rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-intro)
+
+**Video probes.** With an available video device, use
+`ID3D11VideoDevice::CheckVideoDecoderFormat` for the chosen decoder profile GUID and format.
+Use `ID3D11VideoProcessorEnumerator::CheckVideoProcessorFormat` for the chosen content
+descriptor and record its input and output flags independently. For decode, create the
+matching decoder and output view and compare a known decoded frame. For processing, hold a
+known-good format fixed at one end and vary the candidate input or output at the other.
+Create both processor views, call `VideoProcessorBlt`, and compare the resulting pixels.
+Record unavailable video interfaces and failed queries separately from successful queries
+with a clear flag. [Video DDI queries](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3d10umddi/ns-d3d10umddi-d3d11_1ddi_videodevicefuncs)
+
+**Optional probes.** The [D3D11 mono-text flag](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_format_support) is reserved and cannot be scored as D3D11 support.
+If a separate legacy D3D10 path is exposed, exercise it with an `R1_UNORM` texture,
+`D3D10_FILTER_TEXT_1BIT`, a known bit pattern and a separate reference. Report that
+result under D3D10. For logic ops, create a blend state with
+`ID3D11Device1::CreateBlendState1`, enable a logic op such as XOR with blending disabled,
+and compare known source and destination bits against a logic-op-disabled draw. For tiled
+resources, record `D3D11_FEATURE_DATA_D3D11_OPTIONS1::TiledResourcesTier` from
+`CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1)`. Use
+`ID3D11Device2::GetResourceTiling` to select a tile, map it with
+`ID3D11DeviceContext2::UpdateTileMappings`, write a known pattern and verify readback.
+[Legacy mono filter](https://learn.microsoft.com/en-us/windows/win32/api/d3d10/ne-d3d10-d3d10_filter)
 
 The ten typed buffer view gaps in the earlier section are implementation work outside this
 investigation. Keep them separate from the UAV results.
