@@ -57,7 +57,8 @@ assert len(releases) == 1 and releases[0][0] == "wddm.c" and \
     first_line < releases[0][1] <= first_line + unlock[0].count("\n"), \
     f"release escape_mutex with osvgpu_wddm_escape_unlock: {releases}"
 
-types = (block("typedef struct osvgpu_wddm_rpc_waiter {", "} osvgpu_wddm_rpc_waiter;") + "\n" +
+types = (block("#define OSVGPU_CAPTURE_RPC_COUNT ", "} osvgpu_capture_probe_result;") + "\n" +
+         block("typedef struct osvgpu_wddm_rpc_waiter {", "} osvgpu_wddm_rpc_waiter;") + "\n" +
          block("enum {\n    OSVGPU_RPC_FAILED_DESCRIPTOR", "\n};") + "\n" +
          block("typedef struct osvgpu_wddm_rpc_failure {", "} osvgpu_wddm_rpc_failure;") + "\n" +
          block("typedef struct osvgpu_wddm_ce_token_refusal {", "} osvgpu_wddm_ce_token_refusal;"))
@@ -95,6 +96,7 @@ fixture = r"""
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#define OSVGPU_INTERNAL_SCREEN_CAPTURE 1
 #include "osvgpu/compute_qmd.h"
 #include "osvgpu/rpc_poll.h"
 #include "osvgpu/wire.h"
@@ -128,6 +130,7 @@ typedef struct { int64_t QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 #define VOID void
 #define KernelMode 0
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
+#define RtlCopyMemory(to, from, bytes) memcpy(to, from, bytes)
 #define RtlZeroMemory(to, bytes) memset(to, 0, bytes)
 #define RtlFillMemory(to, bytes, value) memset(to, value, bytes)
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
@@ -243,7 +246,11 @@ static NTSTATUS osvgpu_wddm_ack_rpc_reply(osvgpu_wddm_adapter *adapter, ULONG pu
 """
 
 adapter_type = r"""
+static int rpc_thread;
+#define PsGetCurrentThread() (&rpc_thread)
 struct osvgpu_wddm_adapter {
+    void *capture_rpc_thread;
+    osvgpu_capture_probe_result *capture_result;
     int rpc_mutex, escape_mutex, other_mutex;
     osvgpu_wddm_rpc_failure rpc_failure;
     volatile BOOLEAN rpc_failure_waiting;
@@ -697,8 +704,40 @@ static void check_under_escape_mutex(void)
     nothing_more(1);
 }
 
+static void check_capture_reply(void)
+{
+    osvgpu_capture_probe_result result;
+    for (unsigned scenario = 0; scenario < 5; ++scenario) {
+        reset();
+        memset(&result, 0, sizeof(result));
+        adapter.capture_result = &result;
+        adapter.capture_rpc_thread = scenario == 4 ? NULL : PsGetCurrentThread();
+        reply_result = 0x1a;
+        if (scenario == 1) replies = 0;
+        if (scenario == 2) reply_sequence += 1;
+        if (scenario == 3) acks = 0;
+        assert(exchange() == (scenario >= 1 && scenario <= 3 ?
+            STATUS_DEVICE_PROTOCOL_ERROR : STATUS_UNSUCCESSFUL));
+        if (scenario == 4) {
+            assert(!result.rpc_count);
+            continue;
+        }
+        assert(result.rpc_count == 1 && result.rpc[0].function == sent_function &&
+            result.rpc[0].sequence == sent_sequence);
+        assert(result.rpc[0].failure_step == (scenario == 1 ? OSVGPU_RPC_FAILED_NO_REPLY :
+            scenario == 2 ? OSVGPU_RPC_FAILED_REPLY_HEADER :
+            scenario == 3 ? OSVGPU_RPC_FAILED_ACK : 0));
+        assert(result.rpc[0].sampled == (scenario != 1));
+        assert(result.rpc[0].header[4] == (scenario == 1 ? 0 : reply_result));
+        if (result.rpc[0].sampled)
+            assert(result.rpc[0].header[6] == reply_sequence);
+    }
+    puts("Capture RPC receipt: raw refusal, missing/malformed/unacknowledged reply and thread isolation passed");
+}
+
 int main(void)
 {
+    check_capture_reply();
     reset();
     assert(exchange() == STATUS_SUCCESS && !records && !adapter.rpc_poisoned);
 
@@ -783,7 +822,7 @@ int main(void)
 """
 
 source = "\n".join([fixture, defines, types, adapter_type, mocks, writer, site_mocks,
-                    stamp, refusal, helpers, body, after, sites, step, driver])
+                    stamp, refusal, helpers, function("osvgpu_wddm_capture_rpc_note"), body, after, sites, step, driver])
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "rpc_failure.c"
     binary = Path(directory) / "rpc_failure"

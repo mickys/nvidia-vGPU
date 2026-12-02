@@ -344,6 +344,21 @@ typedef struct osvgpu_wddm_resolve_dma {
 #include "osvgpu_wddm_display_log.inc"
 #endif
 
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+#define OSVGPU_CAPTURE_RPC_COUNT 12u
+typedef struct osvgpu_capture_probe_result {
+    NTSTATUS setup_status;
+    ULONG setup_stage;
+    BOOLEAN transport_poisoned;
+    ULONG rpc_count;
+    struct {
+        ULONG function, sequence, failure_step;
+        BOOLEAN sampled;
+        ULONG header[8];
+    } rpc[OSVGPU_CAPTURE_RPC_COUNT];
+} osvgpu_capture_probe_result;
+#endif
+
 typedef struct osvgpu_wddm_compute_channel {
     ULONG vas_handle;
     ULONG tsg_handle;
@@ -601,6 +616,12 @@ typedef struct osvgpu_wddm_adapter {
     /* The screen capture's compute channel (card #324). */
     osvgpu_wddm_compute_channel capture_compute;
     BOOLEAN capture_probe_attempted;
+    EX_RUNDOWN_REF capture_rundown;
+    KEVENT capture_drained;
+    volatile LONG capture_closed, capture_started;
+    /* Set and read under rpc_mutex. Only the invoking thread contributes. */
+    PVOID capture_rpc_thread;
+    osvgpu_capture_probe_result *capture_result;
 #endif
     LIST_ENTRY allocations;
 #ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
@@ -2205,6 +2226,24 @@ static const osvgpu_rpc_wait_ops osvgpu_wddm_rpc_reply_ops = {
  * once the caller is at PASSIVE_LEVEL (card #251). Only the exchange that
  * poisons the channel makes one; later calls return before they get that
  * far. */
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+static void osvgpu_wddm_capture_rpc_note(osvgpu_wddm_adapter *adapter,
+    ULONG function, ULONG sequence, ULONG step, const uint32_t *header)
+{
+    osvgpu_capture_probe_result *result = adapter->capture_result;
+    if (!result || adapter->capture_rpc_thread != PsGetCurrentThread() ||
+        result->rpc_count >= RTL_NUMBER_OF(result->rpc))
+        return;
+    const ULONG index = result->rpc_count++;
+    result->rpc[index].function = function;
+    result->rpc[index].sequence = sequence;
+    result->rpc[index].failure_step = step;
+    result->rpc[index].sampled = header != NULL;
+    if (header)
+        RtlCopyMemory(result->rpc[index].header, header, sizeof(result->rpc[index].header));
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
                                          ULONG sequence)
@@ -2212,6 +2251,9 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     osvgpu_store stores[5];
     uint32_t message_hi, message_lo, put = 0, get = 0, put_after;
     uint32_t header[8];
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    BOOLEAN header_sampled = FALSE;
+#endif
     size_t count = 0;
     size_t i;
     osvgpu_wddm_rpc_waiter waiter = {0};
@@ -2286,6 +2328,9 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
         adapter->rpc_latency_max_us = (ULONG)waited_us;
     for (i = 0; i < RTL_NUMBER_OF(header); ++i)
         header[i] = *(volatile ULONG *)((PUCHAR)adapter->message_page + i * 4);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    header_sampled = TRUE;
+#endif
     /* R535 leaves the optional private-result dword at its request sentinel
      * for ordinary RPC replies; only the primary result dword is completed. */
     if (header[0] != OSVGPU_RPC_VERSION_V03_00 ||
@@ -2299,6 +2344,9 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     step = OSVGPU_RPC_FAILED_ACK;
     if (!NT_SUCCESS(osvgpu_wddm_ack_rpc_reply(adapter, put_after)))
         goto fail;
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    osvgpu_wddm_capture_rpc_note(adapter, function, sequence, 0, header);
+#endif
     if (header[4] != 0) {
         ExReleaseFastMutex(&adapter->rpc_mutex);
         return STATUS_UNSUCCESSFUL;
@@ -2307,6 +2355,10 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     return STATUS_SUCCESS;
 
 fail:
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    osvgpu_wddm_capture_rpc_note(adapter, function, sequence, step,
+        header_sampled ? header : NULL);
+#endif
     adapter->rpc_poisoned = TRUE;
     osvgpu_wddm_fill_rpc_failure(adapter, &failure, step, function, length,
                                  sequence);
@@ -3324,41 +3376,92 @@ static NTSTATUS osvgpu_wddm_setup_capture_channel(osvgpu_wddm_adapter *adapter)
     return osvgpu_wddm_setup_compute_state(adapter, state);
 }
 
-/* Setup-only qualification. A future private caller must provide its own
- * authorization. No DDI or escape invokes this helper. */
+/* Permanently close this diagnostic for the adapter object on its first
+ * teardown or adapter power-down. The caller holds no probe mutex or ref. */
+static void osvgpu_wddm_drain_capture_probe(osvgpu_wddm_adapter *adapter)
+{
+    if (InterlockedExchange(&adapter->capture_closed, 1) == 0) {
+        ExWaitForRundownProtectionRelease(&adapter->capture_rundown);
+        KeSetEvent(&adapter->capture_drained, IO_NO_INCREMENT, FALSE);
+    } else {
+        KeWaitForSingleObject(&adapter->capture_drained, Executive, KernelMode, FALSE, NULL);
+    }
+}
+
+/* Setup-only qualification. The private caller must own a live DXGK adapter
+ * reference throughout the call and supply trusted kernel output storage.
+ * Its admission binds exact candidate media separately. No DDI or escape
+ * invokes this helper. Enter at PASSIVE_LEVEL, without either mutex. */
 __attribute__((unused))
 static NTSTATUS osvgpu_wddm_probe_capture_channel(osvgpu_wddm_adapter *adapter,
-    NTSTATUS *setup_status, ULONG *setup_stage, BOOLEAN *transport_poisoned)
+    LONG64 expected_start, osvgpu_capture_probe_result *result)
 {
-    if (!adapter || !setup_status || !setup_stage || !transport_poisoned)
+    if (!adapter || !result || !expected_start)
         return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
 
+    KeEnterCriticalRegion();
+    if (!ExAcquireRundownProtection(&adapter->capture_rundown)) {
+        KeLeaveCriticalRegion();
+        return STATUS_DEVICE_NOT_READY;
+    }
     ExAcquireFastMutex(&adapter->escape_mutex);
     NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
-    if (!adapter->capture_probe_attempted) {
-        adapter->capture_probe_attempted = TRUE;
-        osvgpu_wddm_compute_channel *state = &adapter->capture_compute;
-        status = osvgpu_wddm_setup_capture_channel(adapter);
-        *setup_status = status;
-        *setup_stage = state->stage;
+    if (adapter->capture_probe_attempted)
+        goto done;
+    status = STATUS_DEVICE_NOT_READY;
+    osvgpu_wddm_compute_channel *state = &adapter->capture_compute;
+    KIRQL old_irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    const BOOLEAN graphics_ready = adapter->graphics_accepting_submissions;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+    if (!graphics_ready || InterlockedCompareExchange(&adapter->capture_closed, 0, 0) ||
+        !InterlockedCompareExchange(&adapter->capture_started, 0, 0) ||
+        InterlockedCompareExchange64(&adapter->source_identity_start, 0, 0) != expected_start ||
+        adapter->rpc_poisoned || !adapter->bar0 || !adapter->message_page ||
+        !adapter->send_page || !adapter->recv_page || adapter->memory_stage < 3 ||
+        (adapter->graphics_stage != 12 && adapter->graphics_stage != 13))
+        goto done;
+    status = STATUS_INVALID_DEVICE_STATE;
+    if (state->stage ||
+        state->userd_page || state->gpfifo_page || state->push_page)
+        goto done;
+
+    adapter->capture_probe_attempted = TRUE;
+    RtlZeroMemory(result, sizeof(*result));
+    ExAcquireFastMutex(&adapter->rpc_mutex);
+    adapter->capture_rpc_thread = PsGetCurrentThread();
+    adapter->capture_result = result;
+    ExReleaseFastMutex(&adapter->rpc_mutex);
+
+    status = osvgpu_wddm_setup_capture_channel(adapter);
+    result->setup_status = status;
+    result->setup_stage = state->stage;
+    if (NT_SUCCESS(status)) {
+        status = osvgpu_wddm_free_rm_object(adapter, state->tsg_handle,
+            state->channel_handle);
         if (NT_SUCCESS(status)) {
-            status = osvgpu_wddm_free_rm_object(adapter, state->tsg_handle,
-                state->channel_handle);
-            if (NT_SUCCESS(status)) {
-                RtlZeroMemory(state->userd_page, PAGE_SIZE);
-                RtlZeroMemory(state->gpfifo_page, PAGE_SIZE);
-                RtlZeroMemory(state->push_page, PAGE_SIZE);
-                state->work_token = 0;
-                state->stage = 5; /* Mapped pages and their handles remain owned. */
-            }
+            RtlZeroMemory(state->userd_page, PAGE_SIZE);
+            RtlZeroMemory(state->gpfifo_page, PAGE_SIZE);
+            RtlZeroMemory(state->push_page, PAGE_SIZE);
+            state->work_token = 0;
+            state->stage = 5; /* Mapped pages and their handles remain owned. */
         }
-        *transport_poisoned = adapter->rpc_poisoned;
-        /* An unsuccessful setup or FREE leaves all partial state untouched.
-         * The one-shot latch forbids resuming setup or retrying FREE. */
     }
+    ExAcquireFastMutex(&adapter->rpc_mutex);
+    result->transport_poisoned = adapter->rpc_poisoned;
+    adapter->capture_result = NULL;
+    adapter->capture_rpc_thread = NULL;
+    ExReleaseFastMutex(&adapter->rpc_mutex);
+
+done:
     osvgpu_wddm_escape_unlock(adapter);
+    ExReleaseRundownProtection(&adapter->capture_rundown);
+    KeLeaveCriticalRegion();
     return status;
 }
+
 #endif
 
 
@@ -5166,6 +5269,10 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     KeInitializeSpinLock(&adapter->graphics_submit_lock);
     ExInitializeFastMutex(&adapter->rpc_mutex);
     ExInitializeFastMutex(&adapter->escape_mutex);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    ExInitializeRundownProtection(&adapter->capture_rundown);
+    KeInitializeEvent(&adapter->capture_drained, NotificationEvent, FALSE);
+#endif
     ExInitializeFastMutex(&adapter->post.mutex);
     adapter->graphics_snapshot_work_item = IoAllocateWorkItem(physical_device);
     if (adapter->graphics_snapshot_work_item != NULL)
@@ -5426,6 +5533,9 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
     osvgpu_wddm_record_start_trace(0, STATUS_SUCCESS);
     osvgpu_wddm_open_graphics_admission(adapter, device_info.PhysicalDeviceObject);
     osvgpu_wddm_post_start(adapter);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    InterlockedExchange(&adapter->capture_started, 1);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -5537,6 +5647,9 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
             L"StopDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    osvgpu_wddm_drain_capture_probe(adapter);
+#endif
     /* Stop source-identity observations before waiting on the VSync path. */
     InterlockedExchange(&adapter->preempt_capture.enabled, 0);
     InterlockedExchange(&adapter->preempt_capture.stopped, 1);
@@ -5577,6 +5690,9 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
             L"RemoveDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    osvgpu_wddm_drain_capture_probe(adapter);
+#endif
     /* Stop source-identity observations before waiting on the VSync path. */
     InterlockedExchange(&adapter->preempt_capture.enabled, 0);
     InterlockedExchange(&adapter->preempt_capture.stopped, 1);
@@ -7983,6 +8099,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_power_state(
                           action_type == PowerActionShutdownReset;
     const BOOLEAN resume = device_power_state == PowerDeviceD0;
     PCWSTR slot;
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    if (!resume && device_uid == (ULONG)-1 && miniport_context != NULL)
+        osvgpu_wddm_drain_capture_probe((osvgpu_wddm_adapter *)miniport_context);
+#endif
     if (resume && device_uid == (ULONG)-1 && miniport_context != NULL)
         osvgpu_wddm_post_resume((osvgpu_wddm_adapter *)miniport_context);
 #if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG

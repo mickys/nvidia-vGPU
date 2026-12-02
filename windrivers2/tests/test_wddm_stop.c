@@ -52,6 +52,16 @@ static void post_unlock(PFAST_MUTEX mutex);
 } while (0)
 
 __declspec(dllimport) void WINAPI ExitProcess(UINT code);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+__declspec(dllimport) HANDLE WINAPI CreateEventW(PVOID, BOOL, BOOL, PCWSTR);
+__declspec(dllimport) BOOL WINAPI SetEvent(HANDLE);
+__declspec(dllimport) ULONG WINAPI WaitForSingleObject(HANDLE, ULONG);
+__declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE);
+__declspec(dllimport) HANDLE WINAPI CreateThread(PVOID, SIZE_T, ULONG (WINAPI *)(PVOID),
+    PVOID, ULONG, PULONG);
+static BOOLEAN capture_held, overlap_capture_close;
+static HANDLE capture_wait_entered, capture_release_event, capture_closer;
+#endif
 
 #define OSVGPU_WDDM_TAG '2gvO'
 
@@ -110,6 +120,9 @@ static void osvgpu_wddm_record_value(PCWSTR name, ULONG type,
         ULONG version, status, uid, state, action, reserved;
     } record;
 
+    if (!wcscmp(name, L"AdapterPowerTransitionTrace") ||
+        !wcscmp(name, L"ChildPowerTransitionTrace"))
+        return;
     CHECK(!wcscmp(name, L"StopReleasePostDisplayTrace"));
     CHECK(type == REG_BINARY && bytes == sizeof(record));
     RtlCopyMemory(&record, data, sizeof(record));
@@ -236,6 +249,11 @@ static unsigned va_tags_saves;
 static ULONG va_tags_save_reason;
 #define osvgpu_wddm_va_tags_save(adapter, reason) \
     ((void)(adapter), ++va_tags_saves, va_tags_save_reason = (reason))
+#endif
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+static void capture_wait(PEX_RUNDOWN_REF rundown);
+#undef ExWaitForRundownProtectionRelease
+#define ExWaitForRundownProtectionRelease capture_wait
 #endif
 #include "stop_callbacks.inc"
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
@@ -484,6 +502,9 @@ static void unmap_bar(PVOID address, SIZE_T size)
         ++post_unmaps;
         return;
     }
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    CHECK(!capture_held);
+#endif
     CHECK(address == &bar && size == 1 && !unmaps && waits == 2);
     CHECK(adapter.dxgk.DeviceHandle == &adapter);
     ++unmaps;
@@ -1554,9 +1575,22 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
         CHECK(!timers && !flushes && !waits && !unmaps && !pages);
     }
 
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    capture_held = TRUE;
+    overlap_capture_close = !remove_without_stop && !post;
+#endif
     if (!remove_without_stop) {
         /* Model the documented fallback after a failed POST release. */
         CHECK(stop(&adapter) == STATUS_SUCCESS);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+        CHECK(!capture_held && adapter.capture_drained.Header.SignalState);
+        if (overlap_capture_close) {
+            CHECK(WaitForSingleObject(capture_closer, 5000) == 0);
+            CHECK(CloseHandle(capture_closer) && CloseHandle(capture_wait_entered) &&
+                CloseHandle(capture_release_event));
+            overlap_capture_close = FALSE;
+        }
+#endif
         CHECK(stop_preempt_records == 1);
         CHECK(stop_exports == stop_exports_before + 1);
         CHECK(timers == 2 && flushes == 1 && waits == 2 && unmaps == 1);
@@ -1570,6 +1604,9 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
         CHECK(timers == 2 && flushes == 2 && waits == 2 && unmaps == 1);
     }
     CHECK(remove(&adapter) == STATUS_SUCCESS);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    CHECK(!capture_held && adapter.capture_drained.Header.SignalState);
+#endif
     CHECK(stop_exports == stop_exports_before + (remove_without_stop ? 0u : 2u));
     CHECK(remove_exports == remove_exports_before + 1);
     CHECK(stop_preempt_records == (remove_without_stop ? 0u : 2u));
@@ -1698,8 +1735,51 @@ static void post_event_init(PRKEVENT event, EVENT_TYPE type, BOOLEAN state)
 {
     CHECK(event == &adapter.post.stop && type == NotificationEvent && !state);
 }
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+static ULONG WINAPI capture_second_closer(PVOID context)
+{
+    osvgpu_wddm_drain_capture_probe(context);
+    return 0;
+}
+
+static void capture_wait(PEX_RUNDOWN_REF rundown)
+{
+    CHECK(rundown == &adapter.capture_rundown && adapter.capture_closed &&
+        !adapter.capture_drained.Header.SignalState);
+    if (!capture_held)
+        return;
+
+    if (overlap_capture_close) {
+        capture_wait_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+        capture_release_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(capture_wait_entered && capture_release_event);
+        capture_closer = CreateThread(NULL, 0, capture_second_closer, &adapter, 0, NULL);
+        CHECK(capture_closer && WaitForSingleObject(capture_wait_entered, 5000) == 0);
+        /* The second closer reached the unsignaled wait and cannot return. */
+        CHECK(WaitForSingleObject(capture_closer, 0) == 258);
+    }
+
+    /* Model a held probe releasing its reference while the real callback is
+     * blocked in rundown. Its adapter identity and backing must still be live. */
+    CHECK(adapter.source_identity_start == 3 && adapter.bar0 == &bar &&
+        adapter.dxgk.DeviceHandle == &adapter && !unmaps && !timers && !flushes);
+    capture_held = FALSE;
+}
+
+#endif
+
 static LONG post_event_set(PRKEVENT event, KPRIORITY increment, BOOLEAN wait)
 {
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    if (event == &adapter.capture_drained) {
+        CHECK(adapter.capture_closed && !event->Header.SignalState && !increment && !wait);
+        CHECK(!capture_held);
+        event->Header.SignalState = 1;
+        if (overlap_capture_close)
+            CHECK(SetEvent(capture_release_event));
+        return 0;
+    }
+#endif
     CHECK(event == &adapter.post.stop && !increment && !wait);
     ++post_stop_sets;
     return 0;
@@ -1709,6 +1789,17 @@ static NTSTATUS post_wait(PVOID object, KWAIT_REASON reason, KPROCESSOR_MODE mod
     BOOLEAN alertable, PLARGE_INTEGER timeout)
 {
     CHECK(reason == Executive && mode == KernelMode && !alertable && !post_mutex_depth);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    if (object == &adapter.capture_drained) {
+        CHECK(!timeout);
+        if (overlap_capture_close && !adapter.capture_drained.Header.SignalState) {
+            CHECK(SetEvent(capture_wait_entered));
+            CHECK(WaitForSingleObject(capture_release_event, 5000) == 0);
+        }
+        CHECK(adapter.capture_drained.Header.SignalState);
+        return STATUS_SUCCESS;
+    }
+#endif
     if (object == &post_thread_object) {
         CHECK(!timeout && post_stop_sets == post_joins + 1);
         ++post_joins;
@@ -2933,6 +3024,27 @@ static void check_admission_identity(void)
     puts("WDDM admission identity and publication reset/freeze passed");
 }
 
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+static void check_capture_power_down(void)
+{
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    timers = flushes = unmaps = 0;
+    adapter.source_identity_start = 3;
+    adapter.bar0 = &bar;
+    adapter.dxgk.DeviceHandle = &adapter;
+    capture_held = TRUE;
+    CHECK(osvgpu_wddm_set_power_state(&adapter, 0, PowerDeviceD3,
+        PowerActionSleep) == STATUS_SUCCESS);
+    CHECK(capture_held && !adapter.capture_closed);
+    CHECK(osvgpu_wddm_set_power_state(&adapter, (ULONG)-1, PowerDeviceD3,
+        PowerActionSleep) == STATUS_SUCCESS);
+    CHECK(!capture_held && adapter.capture_closed && adapter.capture_drained.Header.SignalState);
+    CHECK(adapter.source_identity_start == 3 && adapter.bar0 == &bar &&
+        adapter.dxgk.DeviceHandle == &adapter && !unmaps);
+    puts("Capture rundown: adapter power-down waits; child power-down leaves admission open");
+}
+#endif
+
 void mainCRTStartup(void)
 {
     check_admission_identity();
@@ -2945,6 +3057,10 @@ void mainCRTStartup(void)
     check_stop(FALSE, FALSE);
     check_stop(TRUE, FALSE);
     check_stop(FALSE, TRUE);
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    puts("Capture rundown: StopDevice and RemoveDevice wait before identity/BAR/DXGK teardown; overlapping closer waits");
+    check_capture_power_down();
+#endif
     check_post_display();
     check_post_release();
     check_post_resize();

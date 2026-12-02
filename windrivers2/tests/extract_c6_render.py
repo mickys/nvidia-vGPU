@@ -20,6 +20,7 @@ for name in (
     "osvgpu_wddm_setup_compute_state",
     "osvgpu_wddm_setup_compute_channel",
     "osvgpu_wddm_setup_capture_channel",
+    "osvgpu_wddm_drain_capture_probe",
     "osvgpu_wddm_probe_capture_channel",
     "osvgpu_wddm_setup_isolated_channel",
     "osvgpu_wddm_setup_process_compute",
@@ -38,10 +39,12 @@ for name in (
         print("#endif")
         print('#include "osvgpu_wddm_gpuva_host.inc"')
         print("#endif")
-    if name in ("osvgpu_wddm_setup_capture_channel", "osvgpu_wddm_probe_capture_channel"):
+    if name in ("osvgpu_wddm_setup_capture_channel", "osvgpu_wddm_drain_capture_probe",
+                "osvgpu_wddm_probe_capture_channel"):
         print("#if OSVGPU_INTERNAL_SCREEN_CAPTURE")
     print(source[match.start():source.index("\n}", match.end()) + 2])
-    if name in ("osvgpu_wddm_setup_capture_channel", "osvgpu_wddm_probe_capture_channel"):
+    if name in ("osvgpu_wddm_setup_capture_channel", "osvgpu_wddm_drain_capture_probe",
+                "osvgpu_wddm_probe_capture_channel"):
         print("#endif")
 
 match = re.search(r"^static NTSTATUS osvgpu_wddm_setup_virtual_channel\([^;]+?\n\{",

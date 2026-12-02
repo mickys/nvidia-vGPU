@@ -46,6 +46,43 @@ static void *allocate_pool(SIZE_T bytes)
 #undef ExAcquireFastMutex
 #undef ExReleaseFastMutex
 static UINT mutex_depth;
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+/* Deterministic rundown model: an explicit callback completes the held
+ * reference while the closing path is waiting. */
+static UINT capture_refs, critical_depth;
+static BOOLEAN rundown_closed, drain_signaled;
+static void (*complete_capture_ref)(void);
+static void mock_wait_rundown(void)
+{
+    CHECK(!mutex_depth && !rundown_closed && !drain_signaled);
+    rundown_closed = TRUE;
+    if (complete_capture_ref)
+        complete_capture_ref();
+    CHECK(!capture_refs);
+}
+static BOOLEAN mock_acquire_rundown(void)
+{
+    if (rundown_closed) return FALSE;
+    ++capture_refs;
+    return TRUE;
+}
+#undef KeEnterCriticalRegion
+#undef KeLeaveCriticalRegion
+#undef ExAcquireRundownProtection
+#undef ExReleaseRundownProtection
+#undef ExWaitForRundownProtectionRelease
+#undef KeSetEvent
+#undef KeWaitForSingleObject
+#undef PsGetCurrentThread
+#define KeEnterCriticalRegion() ((void)++critical_depth)
+#define KeLeaveCriticalRegion() CHECK(critical_depth-- != 0)
+#define ExAcquireRundownProtection(ref) ((void)(ref), mock_acquire_rundown())
+#define ExReleaseRundownProtection(ref) do { (void)(ref); CHECK(capture_refs-- != 0); } while (0)
+#define ExWaitForRundownProtectionRelease(ref) ((void)(ref), mock_wait_rundown())
+#define KeSetEvent(event, increment, wait) do { (void)(event); CHECK(!capture_refs); drain_signaled = TRUE; } while (0)
+#define KeWaitForSingleObject(event, reason, mode, alert, timeout) do { (void)(event); CHECK(drain_signaled); } while (0)
+#define PsGetCurrentThread() ((PVOID)&capture_refs)
+#endif
 #define ExAcquireFastMutex(lock) ((void)(lock), (void)++mutex_depth)
 #define ExReleaseFastMutex(lock) \
     do { (void)(lock); CHECK(mutex_depth-- != 0); } while (0)
@@ -419,7 +456,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     ++compute_mock_calls;
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
     if (capture_probe_mock) {
-        CHECK(mutex_depth == 1 && !locks);
+        CHECK(mutex_depth == 1 && !locks && capture_refs == 1 && critical_depth == 1);
         if (function == OSVGPU_FN_FREE) {
             const UCHAR *payload = (const UCHAR *)a->message_page + OSVGPU_RPC_HEADER_BYTES;
             CHECK(length == OSVGPU_FREE_MESSAGE && compute_mock_u32(payload) == 0xc1d00001u &&
@@ -3888,6 +3925,12 @@ static void channel_handles_outside_resources(const osvgpu_wddm_compute_channel 
 }
 
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
+static void finish_capture_ref(void)
+{
+    CHECK(capture_refs == 1 && !drain_signaled && !mock_acquire_rundown());
+    --capture_refs;
+}
+
 static void capture_channel_probe(void)
 {
     static const ULONG stage_at_failure[] = {0, 1, 2, 2, 3, 4, 4, 5, 6, 7, 8, 9};
@@ -3897,26 +3940,28 @@ static void capture_channel_probe(void)
             memset(&probe, 0, sizeof(probe));
             probe.message_page = compute_mock_message;
             probe.memory_stage = 3;
+            probe.bar0 = probe.send_page = probe.recv_page = compute_mock_message;
+            probe.capture_started = TRUE;
+            probe.graphics_accepting_submissions = TRUE;
+            probe.graphics_stage = 12;
+            probe.source_identity_start = 42;
             compute_mock_calls = compute_mock_page_count = compute_mock_bad_va_at = 0;
             compute_mock_fail_at = loss ? failed : 0;
             compute_mock_reject_at = loss ? 0 : failed;
             compute_mock_enabled = capture_mock = capture_probe_mock = TRUE;
-            NTSTATUS setup_status = STATUS_INVALID_PARAMETER;
-            ULONG setup_stage = 99;
-            BOOLEAN transport_poisoned = FALSE;
-            const NTSTATUS result = osvgpu_wddm_probe_capture_channel(&probe,
-                &setup_status, &setup_stage, &transport_poisoned);
+            osvgpu_capture_probe_result receipt = {0};
+            const NTSTATUS result = osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt);
             const osvgpu_wddm_compute_channel *state = &probe.capture_compute;
             const BOOLEAN incomplete_setup = failed && failed < 12;
             CHECK(result == (failed ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS));
-            CHECK(setup_status == (incomplete_setup ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS));
-            CHECK(setup_stage == (failed ? stage_at_failure[failed - 1] : 9));
+            CHECK(receipt.setup_status == (incomplete_setup ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS));
+            CHECK(receipt.setup_stage == (failed ? stage_at_failure[failed - 1] : 9));
             CHECK(probe.capture_probe_attempted && !mutex_depth &&
                 compute_mock_calls == (incomplete_setup ? failed : 12));
             CHECK(probe.rpc_poisoned == !!(failed && (loss || failed == 4 || failed == 7)));
-            CHECK(transport_poisoned == probe.rpc_poisoned);
+            CHECK(receipt.transport_poisoned == probe.rpc_poisoned);
             CHECK(!probe.shared_compute.stage && !probe.graphics_restore_compute);
-            CHECK(state->stage == (failed ? setup_stage : 5));
+            CHECK(state->stage == (failed ? receipt.setup_stage : 5));
             if (!incomplete_setup) {
                 const UCHAR expected_byte = failed ? 0x5a : 0;
                 CHECK(state->work_token == (failed ? 0x5a : 0));
@@ -3930,15 +3975,46 @@ static void capture_channel_probe(void)
             }
             const osvgpu_wddm_compute_channel before = *state;
             const ULONG calls = compute_mock_calls;
-            setup_status = STATUS_INVALID_PARAMETER;
-            setup_stage = 99;
-            CHECK(osvgpu_wddm_probe_capture_channel(&probe, &setup_status, &setup_stage, &transport_poisoned)
+            const osvgpu_capture_probe_result preceding = receipt;
+            CHECK(osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt)
                 == STATUS_INVALID_DEVICE_STATE);
-            CHECK(compute_mock_calls == calls && !mutex_depth &&
+            CHECK(compute_mock_calls == calls && !mutex_depth && !capture_refs && !critical_depth &&
+                !probe.capture_result && !probe.capture_rpc_thread &&
                 !memcmp(&before, state, sizeof(before)) &&
-                setup_status == STATUS_INVALID_PARAMETER && setup_stage == 99);
+                !memcmp(&preceding, &receipt, sizeof(receipt)));
         }
     }
+    /* Rejected admission neither emits RPCs nor burns the one-shot. */
+    memset(&probe, 0, sizeof(probe));
+    osvgpu_capture_probe_result receipt = {.rpc_count = 99};
+    const ULONG calls = compute_mock_calls;
+    CHECK(osvgpu_wddm_probe_capture_channel(NULL, 42, &receipt) == STATUS_INVALID_PARAMETER);
+    locks = 1;
+    CHECK(osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt) == STATUS_INVALID_DEVICE_STATE);
+    locks = 0;
+    CHECK(osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt) == STATUS_DEVICE_NOT_READY);
+    probe.bar0 = probe.message_page = probe.send_page = probe.recv_page = compute_mock_message;
+    probe.memory_stage = 3;
+    probe.capture_started = probe.graphics_accepting_submissions = TRUE;
+    probe.graphics_stage = 11;
+    probe.source_identity_start = 42;
+    CHECK(osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt) == STATUS_DEVICE_NOT_READY);
+    probe.graphics_stage = 13;
+    CHECK(osvgpu_wddm_probe_capture_channel(&probe, 43, &receipt) == STATUS_DEVICE_NOT_READY);
+    probe.rpc_poisoned = TRUE;
+    CHECK(osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt) == STATUS_DEVICE_NOT_READY);
+    probe.rpc_poisoned = FALSE;
+    probe.capture_compute.stage = 5;
+    CHECK(osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt) == STATUS_INVALID_DEVICE_STATE);
+    probe.capture_compute.stage = 0;
+    CHECK(compute_mock_calls == calls && !probe.capture_probe_attempted && receipt.rpc_count == 99);
+    CHECK(mock_acquire_rundown());
+    complete_capture_ref = finish_capture_ref;
+    osvgpu_wddm_drain_capture_probe(&probe);
+    osvgpu_wddm_drain_capture_probe(&probe);
+    CHECK(drain_signaled && !capture_refs && !critical_depth);
+    CHECK(osvgpu_wddm_probe_capture_channel(&probe, 42, &receipt) == STATUS_DEVICE_NOT_READY);
+    CHECK(!critical_depth && compute_mock_calls == calls);
     compute_mock_fail_at = compute_mock_reject_at = 0;
     compute_mock_enabled = capture_mock = capture_probe_mock = FALSE;
     printf("Capture qualification: one-shot success/FREE, all setup refusals and losses, "

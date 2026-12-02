@@ -51,6 +51,12 @@ for name in ("release_resolve_images", "discard_resolves"):
     print(source[start:source.index("\n}", start) + 2])
 print("#endif")
 
+capture_drain = "static void osvgpu_wddm_drain_capture_probe("
+if capture_drain in source:
+    start = source.index(capture_drain)
+    print("#if OSVGPU_INTERNAL_SCREEN_CAPTURE")
+    print(source[start:source.index("\n}", start) + 2])
+    print("#endif")
 for signature in (
     "static const osvgpu_wddm_display_mode *osvgpu_wddm_preferred_mode(",
     "static ULONGLONG osvgpu_wddm_edid_pixel_rate(",
@@ -97,6 +103,7 @@ for signature in (
     "static NTSTATUS NTAPI osvgpu_wddm_stop_device(",
     "static NTSTATUS NTAPI osvgpu_wddm_remove_device(",
     "static void osvgpu_wddm_record_restart_callback(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_set_power_state(",
     "static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(",
     "static NTSTATUS APIENTRY osvgpu_wddm_system_display_enable(",
     "static VOID APIENTRY osvgpu_wddm_system_display_write(",
