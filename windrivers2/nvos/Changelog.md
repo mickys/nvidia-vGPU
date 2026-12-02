@@ -1,3 +1,27 @@
+## SPIR-V resource re-marking and retirement (card #387) · OFFLINE, merge `31f20a1f`
+
+Seven gated Wine scenarios passed. The two controls that cleared target or vertex ownership failed at their intended assertions. Signaling the retirement event released deferred backing. Offline test coverage for #367.
+
+## Pitch-linear A8 uploads through Y8 (card #385) · OFFLINE, merge `89a15373`
+
+Matching A8 surfaces use the raw-byte upload route when its capability is advertised. Host tests and both 38-run UMD sweeps passed. Existing lock fallback was verified offline.
+
+## Vulkan compiler flags in WDDM release records (card #378) · OFFLINE, merge `ce5017c0`
+
+The release record preserves compiler arguments with repeated spaces and UTF-8. All 26 focused tests passed. Signed default, environment override and trial packages were checked against their compiler arguments.
+
+## Pitch-linear R8 uploads through NV902D Y8 (card #384) · OFFLINE, merge `cd5e09db`
+
+Both 38-run UMD sweeps, host suites and focused Wine replays passed. Four controls failed at their intended R8 assertions. Offline coverage for #367.
+
+## Tiled-array upload ring (card #383) · OFFLINE, merge `7f792ca2`
+
+Adds subresource copies with kernel offsets and guardrails. Current-main build and Wine replay qualified the scoped offline change. Native qualification remains on #367.
+
+## D3D11 FL11_0 investigation disposition (card #365) · OFFLINE, superseded
+
+The release-record patch was superseded by #378. The remaining offline investigation is tracked in #375 and native format and functional evidence in #386.
+
 ## D3D11 BGRA8 tiled-array callback guardrails · OFFLINE, test only (card #380, merge `d565777b`)
 
 On the merged source, the default callback replay refused the BGRA8 array draw. With `OSVGPU_INTERNAL_BGRA_SRGB_ARRAY=1`, `OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE=1` and `OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1`, the replay accepted only the intended read-only pixel binding at slot 0; it refused writes, other slots, extra bindings, unbound listing, a plain view and a batched copy target. Both default and feature-enabled runs ended `PRESENT_FRAME_RETIRES=PASS`. Existing negative controls showed the new assertions fail when the BGRA whole/index/write/single-binding/allocation/view or FP16 cube backing-index guardrails are broken; default controls also cover the BGRA whole/build refusals. This is supplementary offline callback coverage only. It does not qualify GPU or guest behavior and does not complete #353: native FP16 cube sampling/readback against WARP remains open, with #353 item 1 gated on #360 item 2 merging. No feature catalog status changes.
