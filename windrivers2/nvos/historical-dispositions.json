@@ -1,0 +1,46 @@
+{
+  "purpose": "Historical board dispositions only; these entries are not driver capabilities, implementation results, or accepted source patches.",
+  "board": "vGPU Drivers",
+  "cards": [
+    {
+      "card": 35,
+      "disposition": "outage recovery",
+      "summary": "The host lost power in an outage unrelated to development. The vGPU host stack was restored and native testing resumed; the owner ruled out the development runs as the cause."
+    },
+    {
+      "card": 30,
+      "disposition": "split",
+      "summary": "The broad D3D12 work was split: root signatures, pipeline state, DXBC SM5.0/5.1 shaders and draws moved to #130; DXIL shader model 6 moved to #131. Card #30 delivered no implementation."
+    },
+    {
+      "card": 49,
+      "disposition": "owner decision",
+      "summary": "Edge's sandboxed GPU process refuses osvgpu-shader-compiler.dll with Code Integrity event 3033 because the package is test-signed. The owner closed the work for now; reopen when production signing is available."
+    },
+    {
+      "card": 50,
+      "disposition": "known limitation accepted by owner",
+      "summary": "Known limitation: after disabling the vGPU adapter, re-enabling it in the same running guest fails in StartDevice phase 5 with 0xC0000182 and Code 43 because the new instance rejects stale host ring descriptors. Re-enable requires a VM power cycle that starts a new QEMU process. The owner authorized no host reset or guest protocol experiment."
+    },
+    {
+      "card": 126,
+      "disposition": "external handoff",
+      "summary": "The guest-stream display integration was handed to the VM Watcher project, which owns that code. This vGPU board's related stream work ends at #125 and #127; #126 delivered no driver capability."
+    },
+    {
+      "card": 23,
+      "disposition": "withdrawn by owner decision",
+      "summary": "By owner decision, no 32-bit WoW64 user-mode driver is planned; the package remains 64-bit only. This is a withdrawn work item, not a 32-bit support claim."
+    },
+    {
+      "card": 134,
+      "disposition": "superseded and withdrawn without hand-in",
+      "summary": "The #134 draft was superseded and withdrawn without hand-in. Planner and mapping work belongs to #99; the remaining #28 blocker, including virtual submission, belongs to #100. No work or accepted patch is attributed to #134."
+    },
+    {
+      "card": 200,
+      "disposition": "premise withdrawn",
+      "summary": "The reported keyed-mutex and NT-handle refusal premise was withdrawn: the #162 test used a DXGI 1.0 factory. With DXGI 1.1, the tested keyed and NT-handle creation and lock paths passed. No driver change was needed."
+    }
+  ]
+}

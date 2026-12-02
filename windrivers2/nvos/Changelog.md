@@ -3476,3 +3476,18 @@ Current-source WDK `wddm-check` passed with 20 warnings; the extracted callback 
 VA publication, MDL operations and handle lookup are mocked. No real DxgKrnl marshalling, GPU mapping, UMD-to-KMD integration, shader address use, hardware/guest behavior or failed GPU publication is established. Public BDA exposure remains outside this verdict; catalog statuses are unchanged.
 
 Evidence: `./evidence.html#vulkan-bda-kmd-copyback-87d0f4f7`; logs: `../tmp/runs/merger/sprint-bda-kmd-copyback-merge-01/`.
+
+## Historical board dispositions · cards #35, #30, #49, #50, #126, #23, #134 and #200
+
+These are administrative, ownership or investigation outcomes. They are not driver capabilities, implementation results, or accepted patches. The feature catalog and its five-card accepted-row evidence payload are unchanged.
+
+- #35 — Outage recovery: the owner confirmed that the host power outage was unrelated to development, restored the vGPU host stack, and resumed native testing.
+- #30 — Split: root signatures, pipeline state, DXBC SM5.0/5.1 shaders and draws moved to #130; DXIL shader model 6 moved to #131. #30 delivered no implementation.
+- #49 — Owner decision: Edge's sandboxed GPU process refuses `osvgpu-shader-compiler.dll` with Code Integrity event 3033 because the package is test-signed. The owner closed the work for now; reopen when production signing is available.
+- #50 — Known limitation accepted by the owner: after disabling the vGPU adapter, re-enabling it in the same running guest fails in StartDevice phase 5 with `0xC0000182` and Code 43 because the new instance rejects stale host ring descriptors. Re-enable requires a VM power cycle that starts a new QEMU process. No host reset or guest protocol experiment was authorized.
+- #126 — External handoff: the guest-stream display integration was handed to the VM Watcher project, which owns that code. This vGPU board's related stream work ends at #125 and #127; #126 delivered no driver capability.
+- #23 — Withdrawn by owner decision: no 32-bit WoW64 user-mode driver is planned; the package remains 64-bit only.
+- #134 — Superseded and withdrawn without hand-in: #99 owns the planner and mapping work; the remaining #28 blocker, including virtual submission, belongs to #100. No work or accepted patch is attributed to #134.
+- #200 — Premise withdrawn: the #162 test used a DXGI 1.0 factory, causing the reported keyed-mutex and NT-handle refusal premise. With DXGI 1.1, the tested keyed and NT-handle creation and lock paths passed. No driver change was needed.
+
+The browser Changelog and the checklist's separate historical-dispositions section render these entries from `historical-dispositions.json`. Card #50 is also called out under checklist **Known limitations**. None of these entries changes a catalog status or claims a merged patch.
