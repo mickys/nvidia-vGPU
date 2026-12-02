@@ -181,16 +181,20 @@ static HRESULT APIENTRY wait_msaa(HANDLE handle,
 
 /* Independent fixture writer for this fixed 128-byte sample pitch.
  * Each GOB has eight rows and four 16-byte runs per row. */
-static void write_msaa_sample(unsigned x, unsigned y, unsigned sample, const uint8_t color[4])
+static unsigned fixture_msaa_offset(unsigned x, unsigned y, unsigned sample)
 {
     unsigned sx = 2 * x + sample % 2;
     unsigned sy = 2 * y + sample / 2;
     unsigned gob = 2 * (sy / 8) + sx / 16;
     unsigned run = (sx / 4) % 4;
     unsigned row = sy % 8;
-    unsigned offset = 512 * gob + 256 * (run / 2) + 128 * (row / 4) +
+    return 512 * gob + 256 * (run / 2) + 128 * (row / 4) +
         64 * (run % 2) + 16 * (row % 4) + 4 * (sx % 4);
-    memcpy(msaa_mappings[0] + offset, color, 4);
+}
+
+static void write_msaa_sample(unsigned x, unsigned y, unsigned sample, const uint8_t color[4])
+{
+    memcpy(msaa_mappings[0] + fixture_msaa_offset(x, y, sample), color, 4);
 }
 static BOOL msaa_fail_write;
 
@@ -783,6 +787,11 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
                         srgb_target_samples[y][x][sample][channel] = (uint8_t)(encoded * 255.0 + 0.5);
                     }
                 }
+                if (draw->format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                    uint8_t texel[4];
+                    msaa_texel((const uint8_t[]){64, 128, 191, 64}, texel);
+                    write_msaa_sample(x, y, sample, texel);
+                }
                 ++depth_draw_hits;
                 if (writes) *depth &= 0xff000000u;
             }
@@ -1368,6 +1377,34 @@ static void check_oversize_4x_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     device->last_error = S_OK;
 }
 
+/* Compare the complete sample backing, including the bytes outside the view. */
+static void check_bgra8_depth_samples(unsigned written_mask)
+{
+    uint8_t expected[sizeof(msaa_mappings[0])];
+    const uint8_t bgra[] = {191, 128, 64, 64};
+    memset(expected, 0xcd, sizeof(expected));
+    for (unsigned y = 0; y < 5; ++y)
+        for (unsigned x = 0; x <= 4; ++x)
+            for (unsigned sample = 0; sample < 4; ++sample)
+                if ((written_mask & (1u << sample)) && (x < 4 || !(sample & 1)))
+                    memcpy(expected + fixture_msaa_offset(x, y, sample), bgra, sizeof(bgra));
+    assert(!memcmp(msaa_mappings[0], expected, sizeof(expected)));
+}
+
+static void check_bgra8_depth_resolve(void)
+{
+    const uint8_t full[] = {191, 128, 64, 64};
+    const uint8_t edge[] = {198, 167, 135, 135};
+    for (unsigned i = 0; i < sizeof(msaa_mappings[1]); ++i) {
+        const unsigned y = i / OSVGPU_UMD_ROW_ALIGNMENT;
+        const unsigned x = (i % OSVGPU_UMD_ROW_ALIGNMENT) / 4;
+        const uint8_t expected = y >= 5 || x > 4 ? 0xcd :
+            (x == 4 ? edge : full)[i % 4];
+        assert(msaa_mappings[1][i] == expected);
+    }
+    puts("BGRA8 4x + D24S8: modeled sample and resolved color bytes and padding PASS");
+}
+
 static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
     D3D10DDI_HRENDERTARGETVIEW color, D3D10DDI_HRENDERTARGETVIEW single)
 {
@@ -1387,6 +1424,8 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
         .hDrvResource = zs, .Format = args.Format, .ResourceDimension = args.ResourceDimension,
         .Tex2D.ArraySize = 1,
     };
+    const BOOL check_bgra = !srgb_target_fixture && msaa_format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (check_bgra) memset(msaa_mappings[0], 0xcd, sizeof(msaa_mappings[0]));
     depth_draw_fixture = TRUE;
     funcs->pfnCreateResource(handle, &args, zs, (D3D10DDI_HRTRESOURCE){(HANDLE)8});
     assert(resource.allocated);
@@ -1447,6 +1486,7 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH, 0.0f, 0);
     funcs->pfnDraw(handle, 3, 0);
     assert(depth_draws == 1 && !depth_draw_hits && device->last_error == S_OK);
+    if (check_bgra) check_bgra8_depth_samples(0);
 
     const D3D10_DDI_DEPTH_STENCIL_DESC read_only = {
         .DepthEnable = TRUE, .DepthFunc = D3D10_DDI_COMPARISON_LESS,
@@ -1461,6 +1501,7 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
         funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, 1u << sample);
         funcs->pfnDraw(handle, 3, 0);
         assert(depth_draws == 2 + sample && depth_draw_hits == (sample & 1 ? 20u : 25u));
+        if (check_bgra) check_bgra8_depth_samples((2u << sample) - 1);
         if (srgb_target_fixture) {
             const uint8_t encoded[] = {137, 188, 225, 64};
             const uint8_t untouched[] = {0xcd, 0xcd, 0xcd, 0xcd};
@@ -2360,6 +2401,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         funcs.pfnSetRenderTargets(handle, views, 1, 0, no_depth);
         funcs.pfnResourceResolveSubresource(handle, dst, 0, src, 0, args.Format);
         assert(device.last_error == S_OK && msaa_locks == 4 && msaa_unlocks == 2);
+        if (msaa_format == DXGI_FORMAT_B8G8R8A8_UNORM) check_bgra8_depth_resolve();
         funcs.pfnSetRasterizerState(handle, (D3D10DDI_HRASTERIZERSTATE){0});
         funcs.pfnDestroyRasterizerState(handle, raster_handle);
         funcs.pfnDestroyShader(handle, vs_handle);
