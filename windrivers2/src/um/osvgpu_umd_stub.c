@@ -3635,6 +3635,16 @@ static void APIENTRY osvgpu_create_resource(D3D10DDI_HDEVICE device_handle,
         osvgpu_report_resource_error(device, status);
 }
 
+/* In a trace build each exit by which the 11.0 path refuses a resource before
+ * the 10.x size query writes its source line (card #354). That query writes its
+ * own line when it is the one that refuses. */
+#if OSVGPU_DDI_TRACE
+#define OSVGPU_11_REFUSED(result) \
+    (osvgpu_trace_status("Refused11 check line", (HRESULT)__LINE__), (result))
+#else
+#define OSVGPU_11_REFUSED(result) (result)
+#endif
+
 static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
     D3D10DDIARG_CREATERESOURCE *legacy)
 {
@@ -3655,7 +3665,7 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
         (args->MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK) || (args->MiscFlags & ~misc) ||
         !args->pMipInfoList || !args->MipLevels || args->MipLevels > OSVGPU_MAX_MIP_LEVELS ||
         !args->ArraySize)
-        return FALSE;
+        return OSVGPU_11_REFUSED(FALSE);
 
     /* Keep the legacy backing path independent of the D3D11-only flag. */
     if ((args->MiscFlags & clamp) &&
@@ -3664,28 +3674,28 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
          args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
          args->ArraySize != 1 || args->SampleDesc.Count != 1 || args->pPrimaryDesc ||
          !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(args->Format))))
-        return FALSE;
+        return OSVGPU_11_REFUSED(FALSE);
 
     const BOOL buffer = args->ResourceDimension == D3D10DDIRESOURCE_BUFFER;
     if (args->MiscFlags & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS) {
         if (!buffer || args->MiscFlags != D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS ||
             args->Usage != D3D10_DDI_USAGE_DEFAULT || args->BindFlags || args->MapFlags)
-            return FALSE;
+            return OSVGPU_11_REFUSED(FALSE);
     }
     switch (args->ResourceDimension) {
     case D3D10DDIRESOURCE_BUFFER:
         if (args->MipLevels != 1 || args->ArraySize != 1 || args->pPrimaryDesc ||
             (args->pInitialDataUP && !args->pInitialDataUP[0].pSysMem))
-            return FALSE;
+            return OSVGPU_11_REFUSED(FALSE);
         break;
     case D3D10DDIRESOURCE_TEXTURE1D:
     case D3D10DDIRESOURCE_TEXTURE2D:
     case D3D10DDIRESOURCE_TEXTURECUBE:
         if (!args->SampleDesc.Count)
-            return FALSE;
+            return OSVGPU_11_REFUSED(FALSE);
         break;
     default:
-        return FALSE;
+        return OSVGPU_11_REFUSED(FALSE);
     }
 
     if ((args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MapFlags) ||
@@ -3700,7 +3710,7 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
          !(args->BindFlags & D3D10_DDI_BIND_PRESENT)) ||
         (args->pPrimaryDesc &&
          (args->pPrimaryDesc->Flags & ~(DXGI_DDI_PRIMARY_OPTIONAL | DXGI_DDI_PRIMARY_NONPREROTATED))))
-        return FALSE;
+        return OSVGPU_11_REFUSED(FALSE);
 
     const BOOL bc = osvgpu_bc_block_bytes(args->Format) != 0;
     UINT width = args->pMipInfoList[0].TexelWidth;
@@ -3708,7 +3718,7 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
     if (!width || !height || (!buffer &&
         (width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)) ||
         ((buffer || args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) && height != 1))
-        return FALSE;
+        return OSVGPU_11_REFUSED(FALSE);
 
     for (UINT i = 0; i < args->MipLevels; ++i) {
         const D3D10DDI_MIPINFO *mip = &args->pMipInfoList[i];
@@ -3717,7 +3727,7 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
             (mip->PhysicalWidth != width && (!bc || mip->PhysicalWidth != ((width + 3u) & ~3u))) ||
             (mip->PhysicalHeight != height && (!bc || mip->PhysicalHeight != ((height + 3u) & ~3u))) ||
             (i + 1 < args->MipLevels && width == 1 && height == 1))
-            return FALSE;
+            return OSVGPU_11_REFUSED(FALSE);
         if (width > 1)
             width >>= 1;
         if (height > 1)
@@ -3747,17 +3757,17 @@ static HRESULT osvgpu_resource_11(D3D10DDI_HDEVICE handle,
 {
     D3D10DDIARG_CREATERESOURCE legacy;
     if (!osvgpu_translate_resource_11(args, &legacy))
-        return E_INVALIDARG;
+        return OSVGPU_11_REFUSED(E_INVALIDARG);
     D3D10DDIARG_CREATERESOURCE checked = legacy;
     if (legacy.BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) {
         if (legacy.ResourceDimension != D3D10DDIRESOURCE_BUFFER ||
             legacy.Usage != D3D10_DDI_USAGE_DEFAULT ||
             (legacy.BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER))
-            return E_INVALIDARG;
+            return OSVGPU_11_REFUSED(E_INVALIDARG);
         checked.BindFlags &= ~D3D11_DDI_BIND_UNORDERED_ACCESS;
     }
     if (osvgpu_calc_private_resource_size(handle, &checked) == (SIZE_T)-1)
-        return E_INVALIDARG;
+        return OSVGPU_11_REFUSED(E_INVALIDARG);
     HRESULT status = osvgpu_prepare_or_create_resource(osvgpu_device_from_handle(handle),
         &legacy, output, runtime, TRUE);
     if (SUCCEEDED(status) && output)
@@ -3768,8 +3778,22 @@ static HRESULT osvgpu_resource_11(D3D10DDI_HDEVICE handle,
 static SIZE_T APIENTRY osvgpu_calc_private_resource_size_11(D3D10DDI_HDEVICE handle,
     const D3D11DDIARG_CREATERESOURCE *args)
 {
-    return SUCCEEDED(osvgpu_resource_11(handle, args, NULL, (D3D10DDI_HRTRESOURCE){0})) ?
-        sizeof(osvgpu_umd_resource) : OSVGPU_REFUSED_SIZE;
+    if (SUCCEEDED(osvgpu_resource_11(handle, args, NULL, (D3D10DDI_HRTRESOURCE){0})))
+        return sizeof(osvgpu_umd_resource);
+#if OSVGPU_DDI_TRACE
+    if (args != NULL) {
+        /* What was refused (card #354): dimension, format, usage, bind, map,
+         * misc, samples, mips, array, byte stride, primary given, and the first
+         * level's width and height. */
+        const UINT words[] = {args->ResourceDimension, args->Format, args->Usage,
+            args->BindFlags, args->MapFlags, args->MiscFlags, args->SampleDesc.Count,
+            args->MipLevels, args->ArraySize, args->ByteStride, args->pPrimaryDesc != NULL,
+            args->pMipInfoList ? args->pMipInfoList[0].TexelWidth : 0,
+            args->pMipInfoList ? args->pMipInfoList[0].TexelHeight : 0};
+        osvgpu_trace_words("Refused11 resource", words, ARRAYSIZE(words));
+    }
+#endif
+    return OSVGPU_REFUSED_SIZE;
 }
 
 static void APIENTRY osvgpu_create_resource_11(D3D10DDI_HDEVICE handle,
