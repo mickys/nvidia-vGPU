@@ -1314,21 +1314,57 @@ static void check_msaa_attachments(D3D10DDI_DEVICEFUNCS *funcs,
         msaa_format_name());
 }
 
-/* Card #307: a 4x draw whose command the miniport's buffer cannot hold is
- * dropped by the driver, not sent. With a 4x D24S8 stencil state bound: an
- * indexed draw with a depth bias and a sample mask holds 26 declared constant
- * buffers and not 27. The fixture's command buffer holds only the plain packet,
- * so the draw with 26 stops at the later buffer check, which names no reason. */
-static void check_oversize_4x_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle)
+static struct osvgpu_wddm_indexed_draw large_msaa_command;
+static D3DDDI_ALLOCATIONLIST large_msaa_refs[6];
+static unsigned large_msaa_draws;
+
+static HRESULT APIENTRY render_large_msaa_draw(HANDLE handle, D3DDDICB_RENDER *args)
+{
+    const struct osvgpu_wddm_indexed_draw *packet = &large_msaa_command;
+    const struct osvgpu_wddm_draw *draw = &packet->draw;
+    assert(handle == (HANDLE)2 && args->hContext == (HANDLE)3);
+    assert(args->CommandLength == sizeof(*packet) && args->NumAllocations == 6);
+    assert(draw->operation == OSVGPU_WDDM_COMMAND_INDEXED_DRAW &&
+        draw->target == 0 && draw->vs == 1 && draw->ps == 2 &&
+        (draw->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK) == 4 &&
+        draw->cbufs[0][0].allocation == 4 && packet->index_allocation == 5);
+    assert(large_msaa_refs[0].hAllocation ==
+        (srgb_target_fixture ? SRGB_TARGET_ALLOCATION : 501) && large_msaa_refs[0].WriteOperation &&
+        large_msaa_refs[3].hAllocation == live_depth_allocation &&
+        large_msaa_refs[4].hAllocation == 525 && !large_msaa_refs[4].WriteOperation &&
+        large_msaa_refs[5].hAllocation == 526 && !large_msaa_refs[5].WriteOperation);
+    const struct osvgpu_draw_allocation alloc[] = {
+        {0x100000, 4096, OSVGPU_UMD_RESOURCE_RGBA8_4X, 9, 5, 128,
+            srgb_target_fixture ? DXGI_FORMAT_R8G8B8A8_UNORM : msaa_format},
+        {0x110000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 1024, 1, 1024, 0},
+        {0x120000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 1024, 1, 1024, 0},
+        {0x130000, depth_desc.allocation_bytes, depth_desc.flags, 9, 5,
+            depth_desc.pitch, depth_desc.format},
+        {0x140000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 256, 1, 256, 0},
+        {0x150000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 64, 1, 64, 0},
+    };
+    struct osvgpu_texture_pools pools;
+    uint32_t push[OSVGPU_C997_4X_DRAW_MAX_DWORDS];
+    size_t words = 0;
+    assert(!osvgpu_indexed_draw_prepare(packet, sizeof(*packet), alloc, ARRAYSIZE(alloc),
+        0x200000, &pools, push, ARRAYSIZE(push), &words, NULL));
+    assert(words == 771u + 4u * large_msaa_draws);
+    ++large_msaa_draws;
+    return S_OK;
+}
+
+/* Exercise submission of indexed 4x draws that exceeded the old 768-word
+ * encoder limit. The RenderCb mock encodes the packet without drawing pixels. */
+static void check_large_4x_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_shader *ps = device->shaders[0], *vs = device->shaders[1];
     const uint32_t ps_mask = ps->program.cb_mask, vs_mask = vs->program.cb_mask;
-    osvgpu_umd_resource constants = {.device = device, .allocated = TRUE,
-        .bind_flags = D3D10_DDI_BIND_CONSTANT_BUFFER,
+    osvgpu_umd_resource constants = {.device = device, .allocated = TRUE, .resident = TRUE,
+        .allocation = 525, .bind_flags = D3D10_DDI_BIND_CONSTANT_BUFFER,
         .desc = {.width = 256, .flags = OSVGPU_UMD_RESOURCE_BUFFER}};
-    osvgpu_umd_resource indices = {.device = device, .allocated = TRUE,
-        .bind_flags = D3D10_DDI_BIND_INDEX_BUFFER,
+    osvgpu_umd_resource indices = {.device = device, .allocated = TRUE, .resident = TRUE,
+        .allocation = 526, .bind_flags = D3D10_DDI_BIND_INDEX_BUFFER,
         .desc = {.width = 64, .flags = OSVGPU_UMD_RESOURCE_BUFFER}};
     osvgpu_umd_resource *bound[2][14];
     for (UINT stage = 0; stage < 2; ++stage)
@@ -1349,21 +1385,33 @@ static void check_oversize_4x_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     biased.desc.DepthBias = 1;
     device->raster_state = &biased;
     funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, 0x5);
-    const unsigned draws = depth_draws;
-    for (UINT buffers = 26; buffers <= 27; ++buffers) {
+    const D3DDDI_DEVICECALLBACKS *saved_callbacks = device->callbacks;
+    D3DDDI_DEVICECALLBACKS callbacks = *saved_callbacks;
+    callbacks.pfnRenderCb = render_large_msaa_draw;
+    void *saved_command = device->command_buffer;
+    const UINT saved_command_size = device->command_buffer_size;
+    D3DDDI_ALLOCATIONLIST *saved_list = device->allocation_list;
+    const UINT saved_list_size = device->allocation_list_size;
+    device->callbacks = &callbacks;
+    device->command_buffer = &large_msaa_command;
+    device->command_buffer_size = sizeof(large_msaa_command);
+    device->allocation_list = large_msaa_refs;
+    device->allocation_list_size = ARRAYSIZE(large_msaa_refs);
+    large_msaa_draws = 0;
+    for (UINT buffers = 27; buffers <= 28; ++buffers) {
         vs->program.cb_mask = 0x3fffu;
         ps->program.cb_mask = (1u << (buffers - 14)) - 1u;
         const UINT refused = device->refused_draws;
         funcs->pfnDrawIndexed(handle, 3, 0, 0);
-        assert(device->refused_draws == refused + 1 &&
-            device->last_error == DXGI_ERROR_UNSUPPORTED && !device->render_pending &&
-            depth_draws == draws);
-        if (buffers == 26)
-            assert(!device->refusal_reason);
-        else
-            assert(device->refusal_reason &&
-                !strcmp(device->refusal_reason, "4x draw command over the miniport's limit"));
+        assert(device->refused_draws == refused &&
+            device->last_error == S_OK && !device->render_pending &&
+            large_msaa_draws == buffers - 26u);
     }
+    device->callbacks = saved_callbacks;
+    device->command_buffer = saved_command;
+    device->command_buffer_size = saved_command_size;
+    device->allocation_list = saved_list;
+    device->allocation_list_size = saved_list_size;
     funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, UINT_MAX);
     device->raster_state = raster_state;
     device->index_buffer = index_buffer;
@@ -1374,7 +1422,6 @@ static void check_oversize_4x_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
             device->constant_buffers[stage][slot] = bound[stage][slot];
     vs->program.cb_mask = vs_mask;
     ps->program.cb_mask = ps_mask;
-    device->last_error = S_OK;
 }
 
 /* Compare the complete sample backing, including the bytes outside the view. */
@@ -1555,7 +1602,7 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, UINT_MAX);
     funcs->pfnDraw(handle, 3, 0);
     assert(depth_draws == 9 && depth_draw_hits == 45 && device->last_error == S_OK);
-    check_oversize_4x_draw(funcs, handle);
+    check_large_4x_draw(funcs, handle);
     for (UINT y = 0; y < 5; ++y)
         for (UINT x = 0; x < 9; ++x)
             for (UINT sample = 0; sample < 4; ++sample) {
@@ -1582,7 +1629,7 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     depth_draw_fixture = FALSE;
     funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
     printf("%s 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, "
-        "sample masks, depth writes, stencil per sample, oversize draw dropped and 1x recovery passed\n",
+        "sample masks, depth writes, stencil per sample, large indexed draw submitted and 1x follow-up passed\n",
         srgb_target_fixture ? "RGBA8 sRGB" : msaa_format_name());
 }
 

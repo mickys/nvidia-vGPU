@@ -232,11 +232,8 @@ static void test_stencil(void)
     assert(osvgpu_draw_validate(&d, a, 5, NULL) == OSVGPU_DRAW_INVALID);
 }
 
-/* The encoder counts the words after its fixed state before it writes them, and
- * the miniport's buffer is exactly OSVGPU_C997_DRAW_MAX_DWORDS long. An indexed
- * 4x stencil draw with blend, depth bias, a sample mask and a scissor fits with
- * 22 declared constant buffers and not with 23. A count that misses the two
- * stencil compression words writes past the buffer in the second case. */
+/* The same indexed stencil draw is refused by the legacy buffer and
+ * fits the 4x buffer. Keep canaries past each supplied capacity. */
 static void test_stencil_size(void)
 {
     const struct osvgpu_draw_allocation a[] = {
@@ -251,10 +248,13 @@ static void test_stencil_size(void)
         {0x160000, 4096, 1, 64, 1, 64, 0},   /* index buffer */
     };
     enum { GUARD = 64 };
-    for (unsigned buffers = 22; buffers <= 23; ++buffers) {
+    for (size_t capacity = OSVGPU_C997_DRAW_MAX_DWORDS;
+         capacity <= OSVGPU_C997_4X_DRAW_MAX_DWORDS;
+         capacity += OSVGPU_C997_4X_DRAW_MAX_DWORDS - OSVGPU_C997_DRAW_MAX_DWORDS)
+    for (unsigned buffers = 22; buffers <= 28; ++buffers) {
         static struct osvgpu_wddm_indexed_draw packet;
         static struct osvgpu_texture_pools pools;
-        static uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS + GUARD];
+        static uint32_t push[OSVGPU_C997_4X_DRAW_MAX_DWORDS + GUARD];
         memset(&packet, 0, sizeof(packet));
         struct osvgpu_wddm_draw *d = &packet.draw;
         *d = fixture(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM);
@@ -275,15 +275,15 @@ static void test_stencil_size(void)
             {1, 1, 3, 8}, {1, 1, 3, 8}, 1, 0xff, 0xff, 0};
         packet.index_allocation = 6;
         packet.index_format = 57; /* R16_UINT */
-        for (unsigned i = 0; i < OSVGPU_C997_DRAW_MAX_DWORDS + GUARD; ++i)
+        for (unsigned i = 0; i < OSVGPU_C997_4X_DRAW_MAX_DWORDS + GUARD; ++i)
             push[i] = 0xa5a5a5a5u;
         size_t words = 1;
         const int status = osvgpu_indexed_draw_prepare(&packet, sizeof(packet), a, 7,
-            0xa00000, &pools, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words, NULL);
-        for (unsigned i = 0; i < GUARD; ++i)
-            assert(push[OSVGPU_C997_DRAW_MAX_DWORDS + i] == 0xa5a5a5a5u);
-        if (buffers == 22)
-            assert(!status && words == 766);
+            0xa00000, &pools, push, capacity, &words, NULL);
+        for (size_t i = capacity; i < sizeof(push) / sizeof(push[0]); ++i)
+            assert(push[i] == 0xa5a5a5a5u);
+        if (capacity == OSVGPU_C997_4X_DRAW_MAX_DWORDS || buffers == 22)
+            assert(!status && words == 766u + 4u * (buffers - 22u));
         else
             assert(status == OSVGPU_DRAW_UNSUPPORTED && !words);
     }
@@ -316,8 +316,8 @@ static void test_size_predicate(void)
     static struct osvgpu_wddm_textured_draw textured;
     static struct osvgpu_wddm_indexed_draw indexed;
     static struct osvgpu_texture_pools pools;
-    static uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS + GUARD];
-    unsigned fitted = 0, refused = 0;
+    static uint32_t push[OSVGPU_C997_4X_DRAW_MAX_DWORDS + GUARD];
+    unsigned fitted = 0, previously_oversized = 0;
     for (unsigned form = PLAIN; form <= INDEXED; ++form)
     for (unsigned bound = 0; bound < (form == PLAIN ? 1u : 2u); ++bound)
     for (unsigned zs = 0; zs < 4; ++zs)
@@ -352,12 +352,12 @@ static void test_size_predicate(void)
         }
         const unsigned predicted =
             osvgpu_c997_4x_draw_words(&d, form == TEXTURED, form == INDEXED);
-        for (unsigned i = 0; i < OSVGPU_C997_DRAW_MAX_DWORDS + GUARD; ++i)
+        for (unsigned i = 0; i < OSVGPU_C997_4X_DRAW_MAX_DWORDS + GUARD; ++i)
             push[i] = 0xa5a5a5a5u;
         size_t words = 1;
         int status;
         if (form == PLAIN) {
-            status = osvgpu_encode_c997_draw(&d, a, 8, push, OSVGPU_C997_DRAW_MAX_DWORDS,
+            status = osvgpu_encode_c997_draw(&d, a, 8, push, OSVGPU_C997_4X_DRAW_MAX_DWORDS,
                 &words);
         } else if (form == TEXTURED) {
             memset(&textured, 0, sizeof(textured));
@@ -366,7 +366,7 @@ static void test_size_predicate(void)
             textured.draw.size = sizeof(textured);
             textured.draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
             status = osvgpu_textured_draw_prepare(&textured, sizeof(textured), a, 8,
-                0xa00000, &pools, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words, NULL);
+                0xa00000, &pools, push, OSVGPU_C997_4X_DRAW_MAX_DWORDS, &words, NULL);
         } else {
             memset(&indexed, 0, sizeof(indexed));
             indexed.draw = d;
@@ -376,21 +376,19 @@ static void test_size_predicate(void)
             indexed.index_allocation = 6;
             indexed.index_format = 57; /* R16_UINT */
             status = osvgpu_indexed_draw_prepare(&indexed, sizeof(indexed), a, 8,
-                0xa00000, &pools, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words, NULL);
+                0xa00000, &pools, push, OSVGPU_C997_4X_DRAW_MAX_DWORDS, &words, NULL);
         }
         for (unsigned i = 0; i < GUARD; ++i)
-            assert(push[OSVGPU_C997_DRAW_MAX_DWORDS + i] == 0xa5a5a5a5u);
-        if (predicted <= OSVGPU_C997_DRAW_MAX_DWORDS) {
-            assert(!status && words == predicted);
-            ++fitted;
-        } else {
-            assert(status == OSVGPU_DRAW_UNSUPPORTED);
-            ++refused;
-        }
+            assert(push[OSVGPU_C997_4X_DRAW_MAX_DWORDS + i] == 0xa5a5a5a5u);
+        assert(predicted <= OSVGPU_C997_4X_DRAW_MAX_DWORDS);
+        assert(!status && words == predicted);
+        if (words > OSVGPU_C997_DRAW_MAX_DWORDS)
+            ++previously_oversized;
+        ++fitted;
     }
-    assert(fitted && refused);
-    printf("4x draw size predicate: %u fitting packets match the encoder's count, %u refused by both PASS\n",
-        fitted, refused);
+    assert(previously_oversized);
+    printf("4x draw size predicate: %u packets match the encoder's count, %u exceed the old limit PASS\n",
+        fitted, previously_oversized);
 }
 
 int main(void)

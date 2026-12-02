@@ -249,11 +249,13 @@ int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *ta
  * Instancing is rejected until its fetch state is implemented. This encoder
  * is not a claim of GPU execution or general D3D pipeline support. */
 #define OSVGPU_C997_DRAW_MAX_DWORDS 768u
+/* Scheduler encoding capacity for plain, textured and indexed 4x color draws. */
+#define OSVGPU_C997_4X_DRAW_MAX_DWORDS 800u
 /* The words osvgpu_encode_c997_draw and its textured and indexed forms count for
  * a D3D draw into a 4x colour target (card #307): solid triangles, one target, a
  * pixel shader bound, no geometry or tessellation stage and no alpha coverage.
  * textured and indexed name the packet the draw goes in. More than
- * OSVGPU_C997_DRAW_MAX_DWORDS and the miniport refuses the draw, so the
+ * OSVGPU_C997_4X_DRAW_MAX_DWORDS and the miniport refuses the draw, so the
  * user-mode driver drops it first. tests/test_draw_bgra8_4x.c compares this
  * with the encoder; a change of what the encoder writes must change both. */
 static inline unsigned osvgpu_c997_4x_draw_words(const struct osvgpu_wddm_draw *d,

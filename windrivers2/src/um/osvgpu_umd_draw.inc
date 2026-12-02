@@ -933,7 +933,7 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
      * returns DXGI_ERROR_UNSUPPORTED; what it returns for that refusal was not
      * observed. Drop such a draw here instead (card #307). */
     if (msaa && osvgpu_c997_4x_draw_words(&command, textured_active, indexed) >
-            OSVGPU_C997_DRAW_MAX_DWORDS)
+            OSVGPU_C997_4X_DRAW_MAX_DWORDS)
         return OSVGPU_DRAW_REJECTION_BECAUSE("4x draw command over the miniport's limit");
     if(!encode && (!device->command_buffer || device->command_buffer_size<packet_bytes ||
         !device->allocation_list || device->allocation_list_size<references))return OSVGPU_DRAW_REJECTION();

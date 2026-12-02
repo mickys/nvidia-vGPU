@@ -11274,6 +11274,8 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     NTSTATUS status;
     osvgpu_wddm_adapter *adapter;
     osvgpu_wddm_dma_private *dma_private;
+    C_ASSERT((OSVGPU_C997_4X_DRAW_MAX_DWORDS + OSVGPU_C997_SAMPLE_DWORDS) *
+        sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     C_ASSERT(OSVGPU_C997_BACKED_DRAW_MAX_DWORDS * sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     C_ASSERT(OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u + OSVGPU_HOST_SEMA_DWORDS * sizeof(ULONG) <= PAGE_SIZE);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
@@ -11352,8 +11354,11 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", 10u);
         return STATUS_INVALID_PARAMETER;
     }
+    const size_t capacity = operation == OSVGPU_WDDM_COMMAND_DRAW &&
+        views[command.target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ?
+        OSVGPU_C997_4X_DRAW_MAX_DWORDS : OSVGPU_C997_DRAW_MAX_DWORDS;
     push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
-        OSVGPU_C997_DRAW_MAX_DWORDS * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
+        capacity * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
 #if OSVGPU_INTERNAL_TESSELLATION_DRAW
     if (tessellation) {
@@ -11373,8 +11378,8 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         osvgpu_encode_c997_mrt_draw(&packet.indexed.mrt, packet_bytes, views, draw_allocations,
             push, OSVGPU_C997_DRAW_MAX_DWORDS, &words) :
         osvgpu_encode_c997_draw(&command, views, draw_allocations,
-            push, OSVGPU_C997_DRAW_MAX_DWORDS, &words);
-    if (result || !words || words > OSVGPU_C997_DRAW_MAX_DWORDS) {
+            push, capacity, &words);
+    if (result || !words || words > capacity) {
         ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
         return result == OSVGPU_DRAW_UNSUPPORTED ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
     }
@@ -11688,8 +11693,10 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             }
         }
     }
+    const size_t capacity = !mrt && views[draw->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ?
+        OSVGPU_C997_4X_DRAW_MAX_DWORDS : OSVGPU_C997_DRAW_MAX_DWORDS;
     push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
-        OSVGPU_C997_DRAW_MAX_DWORDS * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
+        capacity * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
     adapter = context->device->adapter;
     ExAcquireFastMutex(&adapter->escape_mutex);
@@ -11705,16 +11712,16 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     if(mrt)
         result=osvgpu_textured_mrt_draw_prepare(mrt_packet,packet_bytes,views,draw_allocations,
             adapter->texture_backing->gpu_virtual_address,&dma_private->textures,
-            push,OSVGPU_C997_DRAW_MAX_DWORDS,&words,&reason);
+            push,capacity,&words,&reason);
     else if(indexed)
         result=osvgpu_indexed_draw_prepare(index_packet,packet_bytes,views,draw_allocations,
             adapter->texture_backing->gpu_virtual_address,&dma_private->textures,
-            push,OSVGPU_C997_DRAW_MAX_DWORDS,&words,&reason);
+            push,capacity,&words,&reason);
     else
         result=osvgpu_textured_draw_prepare(packet,packet_bytes,views,draw_allocations,
             adapter->texture_backing->gpu_virtual_address,&dma_private->textures,
-            push,OSVGPU_C997_DRAW_MAX_DWORDS,&words,&reason);
-    if (result || !words || words > OSVGPU_C997_DRAW_MAX_DWORDS) {
+            push,capacity,&words,&reason);
+    if (result || !words || words > capacity) {
         ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
         return result == OSVGPU_DRAW_UNSUPPORTED ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
     }
