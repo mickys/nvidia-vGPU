@@ -1142,7 +1142,8 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                            UINT window_first, UINT window_count);
 
 /* The `count` vertices of a draw as several draws of at most `capacity` each,
- * in order, so that together they draw its primitives once each (card #308).
+ * in order, so that together they draw its primitives once each (card #308;
+ * any draw too large for one, card #356).
  * `count` counts the vertices as submitted: a fan is a list by then. A part of a
  * list ends between primitives. A part of a strip repeats the vertices the next
  * primitive shares, and a part of a triangle strip starts at an even vertex, so
@@ -1263,7 +1264,8 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     const UINT vertex_bytes = plain_bytes + (alpha_test ? 4u * sizeof(float) : 0u);
     const UINT submitted = window_count ? window_count : count;
     if (submitted > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) {
-        if (!untextured_read || !general || window_count) return D3DERR_NOTAVAILABLE;
+        /* A part is never larger than the capacity it was cut for. */
+        if (window_count) return D3DERR_NOTAVAILABLE;
         return draw_parts(device, type, primitives, vertex_zero, indices, index_size,
                           count, OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes);
     }

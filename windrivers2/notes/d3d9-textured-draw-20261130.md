@@ -31,7 +31,8 @@ bound to pixel-shader slot 0; the miniport is unchanged. One pair of Shader
 Model 4 shaders covers every supported combiner: each channel takes the texel or
 one, times the vertex colour, which the driver sets to white where the diffuse
 colour is left out. A textured vertex is 48 bytes in the driver's buffer, so one
-draw takes at most 1365 of them.
+draw takes at most 1365 of them (a larger draw is drawn in parts since card #356:
+`d3d9-combiners-20261130.md`).
 
 The caps add one blend stage, one simultaneous texture, those four operations,
 those filters and address modes. `d3d9.dll` still gave a HAL device.

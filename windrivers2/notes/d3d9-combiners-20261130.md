@@ -389,7 +389,7 @@ ordinary draw path:
 
 **Unchanged:** a vertex that does not hold the second colour is still drawn as the plain diffuse colour, in one draw of
 up to 2048 (1365) vertices. With the specular add on, or a texture bound, more vertices than one draw holds are still
-refused. Past 2048 vertices every draw is refused.
+refused (until card #356, the last section). Past 2048 vertices every draw is refused.
 
 **Costs and limits, by the code, none measured:** each part is its own submission. Locking the one vertex buffer waits
 for the part before it. With a depth or stencil test each part copies its rectangle into the tiled target first. A
@@ -473,3 +473,39 @@ Test only; no driver source changed. Nothing ran on a GPU or guest.
 **Since card #345:** its cases submit 20 more packets, all textured (21 draws of converted chains and one after the new
 refused bias, less the two of the refusal case it replaces). The pin is 12,464 packets, 69 textured, 6 with a tiled
 backing.
+
+## Every draw past one draw's capacity is drawn in parts (card #356, one piece, 2026-12-01)
+
+Behind `OSVGPU_INTERNAL_D3D9_HAL=1`, offline only: **no pixel of it has been drawn by a GPU.**
+
+**Before.** Only #308's case, the untextured stage that reads the second colour with the add off, was split. Any other
+draw with more vertices than the 64 KiB vertex buffer holds was refused. A vertex is 48 bytes for the textured product
+draw and for the untextured alpha test, 64 for the textured product with the alpha test and for a combiner, 80 for a
+combiner with the alpha test or with the second colour, and 96 with both: at most 1365, 1024, 819 and 682 vertices.
+
+**Change** (user-mode driver only). `draw_window` now gives every such draw to `draw_parts` (#308's table above), not
+that case alone. This takes in the textured product draw and the untextured alpha test, which the card's item, "other
+combiner draws", may not have meant: the same code path decides them. Which states, textures and topologies a draw
+takes is unchanged, and so is the limit of 2048 vertices.
+
+**What follows, by the code:** each part is checked and submitted as an ordinary draw. Before the first part, every
+vertex of the whole draw is checked against the stream. With a mip filter, each part first makes the chain's
+block-linear copy again (one copy per level). The other costs and the partial failure are those of #308's section.
+
+**Checks** (`tests/test_umd_d3d9_context.c`, HAL build). Nineteen cases over the vertex sizes above (a size that fits
+one draw among them): the textured product and a combiner (`ADD` of texture and diffuse), with and without the alpha
+test and the specular add, and with no texture the add (points, line lists, line strips and a triangle list) and the
+alpha test; triangle lists, strips and fans, some indexed backwards. For each, #308's rebuilding of the primitives
+from the parts, the number of parts and the stride; the second colour beside the diffuse one where the vertex carries
+it; with a texture, every part samples it and each vertex keeps its coordinate. Also: 2049 vertices stay refused; an
+indexed draw whose last vertex alone lies before the stream is refused with nothing submitted; a part that fails ends
+the draw; a counted draw with depth in three parts (three reports, three copies, the query's sum); and a mip-filtered
+draw in two parts, each after its own four level copies. Earlier cases that expected a refusal past one draw now expect
+parts. The mock's own allocations went from 32 to 56: these cases' programs filled the 32.
+
+**The packet pin** (#346): 59 more packets, 39 of them textured and 3 with a tiled backing. It is now 12,523 packets,
+108 textured, 9 with a tiled backing.
+
+**Not covered:** a GPU or guest; any comparison with Direct3D 9; speed; whether parts of a blended draw give the pixels
+of one draw (they are submitted in order). X8R8G8B8, widened and block-compressed textures were not in the split
+cases, and the textured draws stay triangles only.

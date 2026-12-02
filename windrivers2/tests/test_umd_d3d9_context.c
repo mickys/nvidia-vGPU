@@ -3633,7 +3633,7 @@ static int check_resources(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
  * room for draw packets, takes the driver's own allocations (shader programs,
  * the vertex buffer, the report ring) and loads the shader compiler beside the
  * driver. The "GPU" writes each counted draw's report as it is submitted. */
-enum { OWN_ALLOCATIONS = 32, OWN_FIRST = 100 };
+enum { OWN_ALLOCATIONS = 56, OWN_FIRST = 100 };
 static struct { void *pages; UINT bytes; BOOL live; osvgpu_umd_resource_desc desc; }
     own[OWN_ALLOCATIONS];
 /* The level copies submitted, each with its two allocations and the number of
@@ -3760,6 +3760,10 @@ static BOOL capturing;
 static UINT parts, part_vertices[CAPTURED_PARTS], part_topology[CAPTURED_PARTS],
     part_stride[CAPTURED_PARTS], captured;
 static UINT captured_diffuse[CAPTURED_VERTICES], captured_second[CAPTURED_VERTICES];
+/* The first float of the third attribute (a textured or combiner vertex's u), and
+ * the handle a textured part samples, 0 for an untextured one. */
+static float captured_u[CAPTURED_VERTICES];
+static UINT part_texture[CAPTURED_PARTS];
 
 static UINT colour_number(const float *colour)
 {
@@ -3777,6 +3781,9 @@ static void capture_part(const struct osvgpu_wddm_draw *sent)
         unexpected_callback = TRUE;
         return;
     }
+    const struct osvgpu_wddm_textured_draw *textured = (const void *)sent;
+    part_texture[parts] = sent->operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW ?
+        draw_list[textured->textures.allocations[1][0]].hAllocation : 0;
     part_vertices[parts] = sent->count;
     part_topology[parts] = sent->topology;
     part_stride[parts++] = stride;
@@ -3785,6 +3792,8 @@ static void capture_part(const struct osvgpu_wddm_draw *sent)
         captured_diffuse[captured] = colour_number((const float *)(vertex + 16));
         captured_second[captured] = stride >= 80 ?
             colour_number((const float *)(vertex + 64)) : 0;
+        if (stride >= 48)
+            memcpy(&captured_u[captured], vertex + 32, sizeof(float));
     }
 }
 
@@ -4083,14 +4092,21 @@ static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
         }
     }
     /* A second colour past the stride is still drawn as the diffuse colour, in
-     * one draw of up to 2048 vertices (1365 with an alpha test). */
+     * one draw of up to 2048 vertices (1365 with an alpha test, in parts past
+     * that since card #356). */
     source.Stride = 22;
     CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
     draw.PrimitiveCount = 455;
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
     CHECK(plain_diffuse_draw(sent, 48) && sent->count == 1365);
     draw.PrimitiveCount = 456;
-    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+    const unsigned fallback_before = plain_draws;
+    CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK &&
+          plain_draws == fallback_before + 2);
+    /* At this stride a later vertex's bytes are not the pattern's diffuse
+     * colour, so only the last part's shape is looked at. */
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW &&
+          sent->attribute_count == 3 && sent->buffers[0].stride == 48 && sent->count == 3);
     CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
     draw.PrimitiveCount = 682;
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
@@ -4098,8 +4114,9 @@ static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     source.Stride = 32;
     CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
     CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
-    /* No fallback where the draw was refused before: with the add on, and with
-     * a texture bound, whether or not the stage samples it. */
+    /* With the add on, and with a texture bound, whether or not the stage
+     * samples it, a draw past one draw's capacity is drawn in parts too (card
+     * #356; refused until then). */
     for (UINT bound = 0; bound < 2; ++bound) {
         CHECK(funcs->pfnSetTexture(device, 0, bound ? texture : NULL) == S_OK);
         CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, !bound) == 0);
@@ -4107,7 +4124,10 @@ static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
         CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
         CHECK(second_colour_draw(sent, 80));
         draw.PrimitiveCount = 274;
-        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+        const unsigned bound_before = plain_draws;
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK &&
+              plain_draws == bound_before + 2);
+        CHECK(second_colour_draw(sent, 80) && sent->count == 3);
     }
     CHECK(funcs->pfnSetTexture(device, 0, NULL) == S_OK);
     CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
@@ -4620,6 +4640,10 @@ static UINT primitives_of(UINT topology, const UINT *v, UINT n, UINT (*out)[3])
     return count;
 }
 
+/* Whether the vertices check_parts looks at carry the second colour, which a
+ * stride does not tell: a combiner's with an alpha test is as long without it. */
+static BOOL parts_carry_second = TRUE;
+
 /* Draws and checks that the submitted parts hold the primitives of the whole
  * draw, each once, in order and wound the same way, with each vertex's second
  * colour still beside it. `index` is the list of an indexed draw, or NULL. */
@@ -4665,8 +4689,152 @@ static int check_parts(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device,
         at += part_vertices[p];
     }
     CHECK(got == wanted && !memcmp(expected, drawn_primitives, wanted * sizeof(expected[0])));
-    for (UINT i = 0; i < captured; ++i)
+    for (UINT i = 0; parts_carry_second && i < captured; ++i)
         CHECK(captured_second[i] == captured_diffuse[i]);
+    return 0;
+}
+
+/* Draws past one draw's capacity with a texture bound or the specular add on
+ * (card #356): each vertex layout, in parts that each sample the same texture
+ * where the stage does, with every vertex's colours and coordinate kept
+ * together. Called after check_split_draws, with a depth buffer bound; it leaves
+ * the device's state changed. */
+static int check_bound_split_draws(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device,
+    HANDLE query, HANDLE zbuffer, HANDLE texture)
+{
+    static UINT tagged[2048 * 8];
+    for (UINT i = 0; i < 2048; ++i) {
+        const float u = (float)i;
+        tagged[8 * i + 4] = 0x80000000u | i; /* diffuse */
+        tagged[8 * i + 5] = 0x01000000u | i; /* the second colour */
+        memcpy(&tagged[8 * i + 6], &u, sizeof(u));
+        tagged[8 * i + 7] = 0;
+    }
+    const D3DDDIVERTEXELEMENT elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
+        {0, 16, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+        {0, 20, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 1},
+        {0, 24, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = 4};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &decl, elements) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+    const D3DDDIARG_SETSTREAMSOURCEUM source = {.Stride = 32};
+    CHECK(funcs->pfnSetStreamSourceUm(device, &source, tagged) == S_OK);
+    const D3DDDIARG_SETDEPTHSTENCIL no_depth = {0};
+    CHECK(funcs->pfnSetDepthStencil(device, &no_depth) == S_OK);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHAFUNC, D3DCMP_GREATER) == 0);
+    CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_DISABLE) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG2, D3DTA_DIFFUSE) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_ALPHAOP, D3DTOP_SELECTARG1) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_ALPHAARG1, D3DTA_DIFFUSE) == 0);
+
+    static WORD backwards[2048];
+    for (UINT i = 0; i < 2048; ++i)
+        backwards[i] = (WORD)(2047 - i);
+    /* Stage 0's colour operation and first argument, the texture, the add and
+     * the alpha test; then the draw, the vertex's bytes and the parts expected.
+     * MODULATE of texture and diffuse is the textured draw's own program; ADD of
+     * them takes the combiner's. */
+    enum { plain, textured_stage, combined };
+    static const struct {
+        UINT kind, added, alpha, type, primitives, indexed, stride, parts;
+    } cases[] = {
+        {textured_stage, 0, 0, D3DPT_TRIANGLELIST, 455, 0, 48, 1},  /* 1365 fit */
+        {textured_stage, 0, 0, D3DPT_TRIANGLELIST, 682, 0, 48, 2},
+        {textured_stage, 0, 0, D3DPT_TRIANGLESTRIP, 1998, 0, 48, 2},
+        {textured_stage, 0, 0, D3DPT_TRIANGLEFAN, 600, 1, 48, 2},
+        {textured_stage, 0, 1, D3DPT_TRIANGLELIST, 682, 0, 64, 2},
+        {combined, 0, 0, D3DPT_TRIANGLELIST, 341, 0, 64, 1},        /* 1024 fit */
+        {combined, 0, 0, D3DPT_TRIANGLELIST, 342, 0, 64, 2},
+        {combined, 0, 0, D3DPT_TRIANGLESTRIP, 1998, 1, 64, 2},
+        {combined, 0, 1, D3DPT_TRIANGLELIST, 682, 0, 80, 3},        /* 819 */
+        {combined, 1, 0, D3DPT_TRIANGLELIST, 682, 0, 80, 3},
+        {combined, 1, 0, D3DPT_TRIANGLESTRIP, 1998, 1, 80, 3},
+        {combined, 1, 1, D3DPT_TRIANGLELIST, 682, 0, 96, 4},        /* 682 */
+        {combined, 1, 1, D3DPT_TRIANGLEFAN, 600, 1, 96, 3},
+        {textured_stage, 1, 0, D3DPT_TRIANGLELIST, 682, 0, 80, 3},
+        /* The add with no texture, with points and lines too. */
+        {plain, 1, 0, D3DPT_TRIANGLELIST, 682, 0, 80, 3},
+        {plain, 1, 0, D3DPT_POINTLIST, 2000, 0, 80, 3},
+        {plain, 1, 0, D3DPT_LINELIST, 900, 0, 80, 3},
+        {plain, 1, 0, D3DPT_LINESTRIP, 2000, 1, 80, 3},
+        /* No texture and no add: the diffuse program with the alpha test. */
+        {plain, 0, 1, D3DPT_TRIANGLELIST, 682, 0, 48, 2},
+    };
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        const BOOL sampling = cases[i].kind != plain;
+        CHECK(funcs->pfnSetTexture(device, 0, sampling ? texture : NULL) == S_OK);
+        CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP,
+            cases[i].kind == combined ? D3DTOP_ADD :
+            sampling ? D3DTOP_MODULATE : D3DTOP_SELECTARG1) == 0);
+        CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1,
+            sampling ? D3DTA_TEXTURE : D3DTA_DIFFUSE) == 0);
+        CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, cases[i].added) == 0);
+        CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, cases[i].alpha) == 0);
+        parts_carry_second = cases[i].added;
+        if (check_parts(funcs, device, cases[i].type, cases[i].primitives,
+                        cases[i].indexed ? backwards : NULL, cases[i].parts,
+                        cases[i].stride)) {
+            printf("bound split case %u: %u parts\n", i, parts);
+            return 1;
+        }
+        for (UINT p = 0; p < parts; ++p)
+            CHECK(part_texture[p] == (sampling ? 4u : 0u));
+        /* Each vertex's coordinate is still its own. */
+        for (UINT v = 0; sampling && v < captured; ++v)
+            CHECK(captured_u[v] == (float)(captured_diffuse[v] & 0xffffffu));
+    }
+
+    parts_carry_second = TRUE;
+
+    /* More than 2048 vertices stay refused, with nothing submitted. */
+    CHECK(funcs->pfnSetTexture(device, 0, texture) == S_OK);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP, D3DTOP_ADD) == 0);
+    CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE) == 0);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 1) == 0);
+    CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
+    unsigned before = plain_draws;
+    D3DDDIARG_DRAWPRIMITIVE2 large = {
+        .PrimitiveType = D3DPT_TRIANGLELIST, .PrimitiveCount = 683};
+    CHECK(funcs->pfnDrawPrimitive2(device, &large) == D3DERR_NOTAVAILABLE &&
+          plain_draws == before);
+
+    /* Every vertex is checked before the first part: with the indices running
+     * backwards, a base one vertex before the stream puts only the last vertex
+     * outside it, and nothing is drawn. */
+    const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 early = {
+        .PrimitiveType = D3DPT_TRIANGLESTRIP, .BaseVertexOffset = -32,
+        .NumVertices = 2048, .PrimitiveCount = 2046};
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &early, 2, backwards, NULL) ==
+          E_INVALIDARG && plain_draws == before);
+
+    /* A part that fails ends the draw: no later part is submitted. */
+    large.PrimitiveCount = 682;
+    draw_status = E_OUTOFMEMORY;
+    CHECK(funcs->pfnDrawPrimitive2(device, &large) == E_OUTOFMEMORY &&
+          plain_draws == before + 1);
+    draw_status = S_OK;
+
+    /* With a depth buffer each textured part is copied into the tiled target
+     * first, and a counted draw's query sums its parts' reports. */
+    const D3DDDIARG_SETDEPTHSTENCIL depth = {.hZBuffer = zbuffer};
+    CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+    CHECK(issue(funcs, device, query, TRUE) == S_OK);
+    const unsigned counted = counted_draws, copied = copies;
+    next_samples = 7;
+    CHECK(check_parts(funcs, device, D3DPT_TRIANGLELIST, 682, NULL, 3, 80) == 0);
+    CHECK(counted_draws == counted + 3 && copies == copied + 3);
+    for (UINT p = 0; p < parts; ++p)
+        CHECK(part_texture[p] == 4u);
+    CHECK(issue(funcs, device, query, FALSE) == S_OK &&
+          samples_of(funcs, device, query) == 21);
+
+    CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, 0) == 0);
+    CHECK(funcs->pfnSetTexture(device, 0, NULL) == S_OK);
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+    puts("D3D9 split draws with a texture or the specular add: every vertex layout, "
+         "bounds before the first part, a failing part and a counted draw passed");
     return 0;
 }
 
@@ -4952,6 +5120,8 @@ static int check_occlusion(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     const unsigned counted_end = counted_draws;
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK && counted_draws == counted_end);
     CHECK(check_split_draws(funcs, device, first, zbuffer.hResource) == 0);
+    CHECK(check_bound_split_draws(funcs, device, first, zbuffer.hResource,
+                                  texture.hResource) == 0);
 
     /* A device destroyed with a query counting frees the ring. */
     CHECK(issue(funcs, device, first, TRUE) == S_OK);
@@ -5662,6 +5832,40 @@ static int check_mip_filter(PFND3DDDI_OPENADAPTER open,
               !sent->textures.views[1][0].format &&
               draw_list[sent->textures.allocations[1][0]].hAllocation == 4);
         CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
+
+        /* A mip-filtered draw past one draw's capacity (card #356): 1026 vertices
+         * of the combiner's 64 bytes are two parts, each behind its own four
+         * copies of the chain. */
+        chain.hResource = &runtime_texture;
+        chain.pSurfList = chain_surfaces;
+        chain.SurfCount = chain.MipLevels = 4;
+        CHECK(create_resource(funcs, device, &chain) == S_OK);
+        CHECK(funcs->pfnSetTexture(device, 0, chain.hResource) == S_OK);
+        static const D3DDDIARG_TEXTURESTAGESTATE added[] = {
+            {0, D3DDDITSS_COLOROP, D3DTOP_ADD}, {0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE},
+            {0, D3DDDITSS_COLORARG2, D3DTA_DIFFUSE}, {0, D3DDDITSS_MIPFILTER, D3DTEXF_LINEAR},
+            {0, D3DDDITSS_MAXMIPLEVEL, 0}, {0, D3DDDITSS_MIPMAPLODBIAS, 0},
+        };
+        for (UINT i = 0; i < ARRAYSIZE(added); ++i)
+            CHECK(funcs->pfnSetTextureStageState(device, &added[i]) == S_OK);
+        static const BYTE many[1026 * 28];
+        CHECK(funcs->pfnSetStreamSourceUm(device, &source, many) == S_OK);
+        const D3DDDIARG_DRAWPRIMITIVE2 large = {.PrimitiveType = D3DPT_TRIANGLELIST,
+                                                .PrimitiveCount = 342};
+        level_copy_count = 0;
+        const unsigned parts_before = plain_draws, draws_made = plain_draws + counted_draws;
+        CHECK(funcs->pfnDrawPrimitive2(device, &large) == S_OK);
+        CHECK(plain_draws == parts_before + 2u && level_copy_count == 8);
+        for (UINT i = 0; i < 8; ++i)
+            CHECK(level_copy[i].draws_before == draws_made + i / 4u &&
+                  level_copy[i].packet.level.destination_level == i % 4u);
+        CHECK(sent->draw.operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW &&
+              sent->draw.count == 3 && sent->draw.buffers[0].stride == 64 &&
+              sent->textures.samplers[1][0].mip_filter == 2 &&
+              draw_list[sent->textures.allocations[1][0]].hAllocation ==
+                  level_copy[7].to.hAllocation);
+        level_copy_count = 0;
+        CHECK(funcs->pfnDestroyResource(device, chain.hResource) == S_OK);
         CHECK(funcs->pfnDestroyResource(device, zbuffer.hResource) == S_OK);
         CHECK(funcs->pfnDestroyDevice(device) == S_OK);
         CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
@@ -5857,8 +6061,8 @@ int main(void)
      * removes a draw in these tests changes them: update them here. */
     printf("D3D9 draw packets: the shared validator accepted all %u, %u of them textured, "
            "%u with a tiled backing\n", validated_draws, textured_validated, backed_draws);
-    CHECK(!refused_draws && validated_draws == 12464 && textured_validated == 69 &&
-          backed_draws == 6);
+    CHECK(!refused_draws && validated_draws == 12523 && textured_validated == 108 &&
+          backed_draws == 9);
     CHECK(queue_creates && queue_destroys);
 #endif
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
