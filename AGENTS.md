@@ -7,7 +7,7 @@ Use exactly two top-level directories under `~/.t3/worktrees/vgpu-drivers/` on t
 
 Apply this layout to every delegated build, replay, review, and merge. Check the actual output paths of tools and scripts before running them. Use a shared read-only Wine base with private per-run changes. Remove disposable files when the run finishes or is interrupted.
 
-Keep the combined resource use of all project jobs within 50% of the machine. Apply the CPU and memory limits to the jobs together. Check disk space before large runs and clean up after them.
+Keep combined project CPU and memory use at or below 85% of each machine. Count all active and planned project guests, QEMU/TPM overhead, builds, and helpers on that machine. Before adding a workload, check its configured bounds, the current host load, and the headroom needed by unrelated workloads. Use measured load and available memory for that headroom check. Configured vCPUs on unrelated VMs are not project usage or a reservation of physical cores. Record the numbers. Use existing VM allocations, bounded build parallelism, or existing resource controls where they suffice. A new systemd slice or cgroup is optional. Its absence is not a reason to idle lanes. If the next workload would exceed the budget or available headroom, reduce concurrency or the workload and continue with what fits.
 
 ## Active plan
 
@@ -21,14 +21,15 @@ The vGPU passthrough pins all guest memory, so the balloon cannot reclaim memory
 
 ## Operating safeguards
 
-- Treat paths outside `~/.t3/worktrees/vgpu-drivers/` as read-only unless the user reviews the exact operation first.
+- The owner grants standing permission for routine project operations on Edi and its managed disposable vGPU guests, including resource controls, round lifecycle, trial installation, testing, and evidence collection. Use `vgpu-rounds` for managed lifecycle. Assign one owner to shared host changes and one writer per guest. Keep unrelated workloads healthy, preserve retained evidence, and stop affected work on a new NVIDIA Xid, host instability, or uncertain guest state.
+- Treat other paths outside `~/.t3/worktrees/vgpu-drivers/` as read-only unless the user has authorized the operation. Standing Edi permission covers the project paths and services needed for managed vGPU work.
 - Resolve and print every output path before a build or replay. Stop if any generated output would be written outside `tmp/`.
-- Lanes may run in parallel. Run every project process within the shared 50% CPU and memory limit.
+- Run eligible lanes in parallel within the shared 85% CPU and memory budget. Recheck admission as workloads start and stop. Record any idle lane's actual blocker and give it the next eligible card when available.
 - Give each run a directory under `tmp/runs/<lane>/<run-id>/`. Set `TMPDIR`, `TMP`, `TEMP`, `WINEPREFIX`, compiler caches, build directories, logs, captures, and evidence paths inside that run directory.
-- Before each run, record available disk space and the size of `tmp/`. Stop if the run exceeds 10 GiB or available space falls below 100 GiB, unless the user reviews a different limit first.
+- Before each run, record available disk space and the size of `tmp/`. The 10 GiB limit applies only to that run's private directory, not the shared `tmp/` tree. Stop if that private run exceeds 10 GiB or available space falls below 100 GiB, unless the user reviews a different limit first. Report the shared total for visibility and leave other runs' evidence alone.
 - Cleanup may remove only the exact run directory created for that run. Do not use broad globs, filesystem-wide deletion, shared-directory cleanup, hard-link deduplication, or mass worktree removal.
-- Before a reset or cleanup, show the user the exact target, `git status`, and the `git clean -ndx` preview. Wait for review before running the destructive command.
-- Before moving the repository, changing system services or resource controls, or touching a guest, describe the exact operation and wait for user review.
+- Before a Git reset or workspace cleanup, show the user the exact target, `git status`, and the `git clean -ndx` preview. Wait for review before running the destructive command. Managed disposable guest resets are covered by standing permission once required evidence is preserved.
+- Ask for review before moving the repository or taking actions outside the standing authorization, including destructive changes to unrelated systems, data, or retained evidence. Routine covered Edi or guest operations do not require a separate approval.
 - Give delegated tasks these paths and limits explicitly. Do not start delegated work until its reusable lane checkout and run directory are identified.
 
 ## Lane checkout and patch handoff
