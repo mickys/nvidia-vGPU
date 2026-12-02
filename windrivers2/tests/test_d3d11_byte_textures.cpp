@@ -35,6 +35,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <wrl/client.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -693,6 +694,282 @@ static int mip_chains(bool warp)
     return failures ? 1 : 0;
 }
 
+static const char array_shader[] = R"(
+Texture2DArray source : register(t0);
+SamplerState point_sampler : register(s0);
+cbuffer constants : register(b0) { float2 extent; float slice; float unused; };
+float4 ps(float4 position : SV_Position) : SV_Target
+{
+    return source.SampleLevel(point_sampler, float3(position.xy / extent, slice), 0);
+}
+)";
+
+static HRESULT array_hr(const char *operation, HRESULT hr)
+{
+    printf("%s hr=0x%08lx\n", operation, static_cast<unsigned long>(hr));
+    return hr;
+}
+
+static void array_void(gpu &g, const char *operation)
+{
+    printf("%s returns void\n", operation);
+    ok(array_hr("GetDeviceRemovedReason", g.device->GetDeviceRemovedReason()), operation);
+}
+
+static HRESULT array_create(gpu &g, const char *name, const D3D11_TEXTURE2D_DESC &d,
+                           const D3D11_SUBRESOURCE_DATA *data, ID3D11Texture2D **texture)
+{
+    printf("%s format=%u width=%u height=%u mips=%u slices=%u samples=%u quality=%u "
+           "usage=%u bind=0x%x cpu=0x%x misc=0x%x initial=%u\n",
+           name, unsigned(d.Format), d.Width, d.Height, d.MipLevels, d.ArraySize,
+           d.SampleDesc.Count, d.SampleDesc.Quality, unsigned(d.Usage), d.BindFlags,
+           d.CPUAccessFlags, d.MiscFlags, data ? d.ArraySize : 0);
+    if (data)
+        for (UINT i = 0; i < d.ArraySize; ++i)
+            printf("initial subresource=%u row_pitch=%u slice_pitch=%u\n",
+                   i, data[i].SysMemPitch, data[i].SysMemSlicePitch);
+    return array_hr("CreateTexture2D", g.device->CreateTexture2D(&d, data, texture));
+}
+
+static size_t array_wrong_bytes(const BYTE *data, UINT pitch, const image &want,
+                               UINT slice, UINT channels, bool red)
+{
+    size_t wrong = 0;
+    for (UINT y = 0; y < want.height; ++y) {
+        const BYTE *row = data + size_t(y) * pitch;
+        for (UINT x = 0; x < want.width; ++x) {
+            const BYTE texel = want.texels[size_t(y) * want.width + x];
+            const BYTE rgba[] = {BYTE(red ? texel : 0), 0, 0, BYTE(red ? 255 : texel)};
+            const BYTE *expected = channels == 1 ? &texel : rgba;
+            for (UINT channel = 0; channel < channels; ++channel) {
+                const BYTE actual = row[size_t(x) * channels + channel];
+                if (actual == expected[channel]) continue;
+                printf("mismatch slice=%u x=%u y=%u channel=%u expected=%u actual=%u\n",
+                       slice, x, y, channel, expected[channel], actual);
+                ++wrong;
+            }
+        }
+    }
+    return wrong;
+}
+
+static bool array_map(gpu &g, ID3D11Texture2D *texture, UINT subresource, D3D11_MAP mode,
+                      D3D11_MAPPED_SUBRESOURCE &mapped)
+{
+    printf("Map subresource=%u mode=%u\n", subresource, unsigned(mode));
+    const HRESULT hr = array_hr("Map", g.context->Map(texture, subresource, mode, 0, &mapped));
+    if (FAILED(hr)) return ok(hr, "Map");
+    printf("Map row_pitch=%u depth_pitch=%u\n", mapped.RowPitch, mapped.DepthPitch);
+    return true;
+}
+
+static bool array_write(gpu &g, ID3D11Texture2D *texture, UINT subresource, D3D11_MAP mode,
+                        const image &want)
+{
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (!array_map(g, texture, subresource, mode, mapped)) return false;
+    for (UINT y = 0; y < want.height; ++y)
+        memcpy(static_cast<BYTE *>(mapped.pData) + size_t(y) * mapped.RowPitch,
+               &want.texels[size_t(y) * want.width], want.width);
+    g.context->Unmap(texture, subresource);
+    return true;
+}
+
+static void array_read(gpu &g, ID3D11Texture2D *texture, UINT subresource, UINT slice,
+                       const image &want, UINT channels, bool red)
+{
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (!array_map(g, texture, subresource, D3D11_MAP_READ, mapped)) return;
+    printf("readback slice=%u channels=%u\n", slice, channels);
+    const size_t wrong = array_wrong_bytes(static_cast<const BYTE *>(mapped.pData),
+        mapped.RowPitch, want, slice, channels, red);
+    g.context->Unmap(texture, subresource);
+    report("array byte readback", wrong, want.texels.size() * channels);
+}
+
+using Microsoft::WRL::ComPtr;
+
+static void array_sample(gpu &g, ID3D11Texture2D *texture, DXGI_FORMAT format,
+                         const image *want, UINT first, UINT count, ID3D11PixelShader *array_ps)
+{
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+    desc.Format = format;
+    if (array_ps) {
+        desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        desc.Texture2DArray = {0, 1, first, count};
+    } else {
+        desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        desc.Texture2D = {0, 1};
+    }
+    printf("SRV format=%u dimension=%u mip_first=0 mip_count=1 slice_first=%u slice_count=%u\n",
+           unsigned(format), unsigned(desc.ViewDimension), first, count);
+    ComPtr<ID3D11ShaderResourceView> source;
+    if (!ok(array_hr("CreateShaderResourceView",
+        g.device->CreateShaderResourceView(texture, &desc, source.GetAddressOf())), "Create SRV"))
+        return;
+
+    D3D11_TEXTURE2D_DESC output = {64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+        D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    ComPtr<ID3D11Texture2D> target, staging;
+    ComPtr<ID3D11RenderTargetView> view;
+    if (!ok(array_create(g, "RGBA8 draw target", output, nullptr, target.GetAddressOf()),
+            "Create draw target") ||
+        !ok(array_hr("CreateRenderTargetView",
+            g.device->CreateRenderTargetView(target.Get(), nullptr, view.GetAddressOf())),
+            "Create RTV"))
+        return;
+    output.Usage = D3D11_USAGE_STAGING;
+    output.BindFlags = 0;
+    output.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (!ok(array_create(g, "RGBA8 readback", output, nullptr, staging.GetAddressOf()),
+            "Create draw readback"))
+        return;
+
+    const D3D11_VIEWPORT viewport = {0, 0, 64, 64, 0, 1};
+    g.context->RSSetViewports(1, &viewport);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(g.vertex, nullptr, 0);
+    g.context->PSSetShader(array_ps ? array_ps : g.pixel, nullptr, 0);
+    g.context->PSSetSamplers(0, 1, &g.sampler);
+    g.context->PSSetConstantBuffers(0, 1, &g.constants);
+    g.context->PSSetShaderResources(0, 1, source.GetAddressOf());
+    for (UINT i = 0; i < count; ++i) {
+        printf("Draw vertices=3 resource_slice=%u view_slice=%u\n", first + i, i);
+        const float clear[] = {0.2f, 0.4f, 0.6f, 0.8f};
+        g.context->ClearRenderTargetView(view.Get(), clear);
+        const float constants[] = {64, 64, float(i), 0};
+        g.context->UpdateSubresource(g.constants, 0, nullptr, constants, 0, 0);
+        g.context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+        g.context->Draw(3, 0);
+        array_void(g, "Draw");
+        g.context->OMSetRenderTargets(0, nullptr, nullptr);
+        g.context->CopyResource(staging.Get(), target.Get());
+        array_void(g, "CopyResource RGBA8 draw readback");
+        array_read(g, staging.Get(), 0, first + i, want[first + i], 4,
+                   format == DXGI_FORMAT_R8_UNORM);
+    }
+    ID3D11ShaderResourceView *none = nullptr;
+    g.context->PSSetShaderResources(0, 1, &none);
+}
+
+static void array_srv_case(gpu &g, DXGI_FORMAT format, D3D11_USAGE usage,
+                           ID3D11PixelShader *array_ps)
+{
+    image want[] = {{64, 64, 17}, {64, 64, 139}};
+    const auto first = want[0].rows(80), second = want[1].rows(96);
+    const D3D11_SUBRESOURCE_DATA data[] = {{first.data(), 80, 0}, {second.data(), 96, 0}};
+    const D3D11_TEXTURE2D_DESC desc = {64, 64, 1, 2, format, {1, 0}, usage,
+        D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ComPtr<ID3D11Texture2D> texture;
+    if (!ok(array_create(g, "legal array SRV source", desc, data, texture.GetAddressOf()),
+            "Create legal SRV array"))
+        return;
+    if (usage == D3D11_USAGE_DEFAULT) {
+        const D3D11_BOX box = {11, 19, 0, 34, 36, 1};
+        const image rectangle(box.right - box.left, box.bottom - box.top, 203);
+        const auto upload = rectangle.rows(32);
+        const UINT subresource = D3D11CalcSubresource(0, 0, desc.MipLevels);
+        printf("UpdateSubresource index=%u box=%u,%u,%u,%u,%u,%u row_pitch=32 depth_pitch=0\n",
+               subresource, box.left, box.top, box.front, box.right, box.bottom, box.back);
+        g.context->UpdateSubresource(texture.Get(), subresource, &box, upload.data(), 32, 0);
+        array_void(g, "UpdateSubresource rectangle");
+        paste(want[0], rectangle, box.left, box.top);
+    }
+    if (!array_ps) {
+        puts("array sampling unavailable after array pixel shader setup failure");
+        return;
+    }
+    array_sample(g, texture.Get(), format, want, 0, 2, array_ps);
+    array_sample(g, texture.Get(), format, want, 1, 1, array_ps);
+}
+
+static void array_staging_case(gpu &g, DXGI_FORMAT format)
+{
+    const image want[] = {{64, 64, 31}, {64, 64, 151}};
+    D3D11_TEXTURE2D_DESC desc = {64, 64, 1, 2, format, {1, 0}, D3D11_USAGE_STAGING,
+        0, D3D11_CPU_ACCESS_WRITE, 0};
+    ComPtr<ID3D11Texture2D> source, readback;
+    if (!ok(array_create(g, "legal staging upload array", desc, nullptr, source.GetAddressOf()),
+            "Create staging upload array"))
+        return;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (!ok(array_create(g, "legal staging readback array", desc, nullptr, readback.GetAddressOf()),
+            "Create staging readback array"))
+        return;
+    for (UINT i = 0; i < desc.ArraySize; ++i)
+        if (!array_write(g, source.Get(), i, D3D11_MAP_WRITE, want[i])) return;
+    g.context->CopyResource(readback.Get(), source.Get());
+    array_void(g, "CopyResource staging array");
+    for (UINT i = 0; i < desc.ArraySize; ++i)
+        array_read(g, readback.Get(), i, i, want[i], 1, false);
+}
+
+static void array_dynamic_case(gpu &g, DXGI_FORMAT format)
+{
+    // D3D11_USAGE_DYNAMIC shader inputs are limited to a single subresource.
+    D3D11_TEXTURE2D_DESC desc = {64, 64, 1, 2, format, {1, 0}, D3D11_USAGE_DYNAMIC,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0};
+    ComPtr<ID3D11Texture2D> rejected, texture;
+    const HRESULT hr = array_create(g, "illegal dynamic SRV array", desc, nullptr,
+                                   rejected.GetAddressOf());
+    printf("descriptor_control result=%s\n", FAILED(hr) ? "refused" : "unexpected_acceptance");
+    if (SUCCEEDED(hr)) ++failures;
+
+    desc.ArraySize = 1;
+    const image want(64, 64, 73);
+    if (ok(array_create(g, "legal single-slice dynamic control", desc, nullptr,
+                        texture.GetAddressOf()), "Create dynamic control") &&
+        array_write(g, texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, want))
+        array_sample(g, texture.Get(), format, &want, 0, 1, nullptr);
+}
+
+static int array_usage(bool warp)
+{
+    printf("array_usage backend=%s\n", warp ? "WARP" : "NVIDIA Open Source vGPU");
+    gpu g = create_gpu(warp);
+    if (warp) {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        need(g.device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf())), "Query DXGI device");
+        need(dxgi->GetAdapter(adapter.GetAddressOf()), "Get WARP adapter");
+        need(osvgpu_test_adapter_identity(g.device, adapter.Get(), false) ? S_OK : E_FAIL,
+             "WARP adapter identity");
+        WCHAR path[MAX_PATH + 1] = {};
+        const HMODULE module = GetModuleHandleW(L"d3d10warp.dll");
+        const DWORD length = module ? GetModuleFileNameW(module, path, MAX_PATH) : 0;
+        printf("LoadedWarpModule=%ls\n", length && length < MAX_PATH ? path : L"<unavailable>");
+    }
+
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3D11PixelShader> pixel;
+    if (ok(array_hr("D3DCompile array PS", D3DCompile(array_shader, sizeof(array_shader) - 1,
+            nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, code.GetAddressOf(), nullptr)),
+            "Compile array PS"))
+        ok(array_hr("CreatePixelShader array PS", g.device->CreatePixelShader(
+            code->GetBufferPointer(), code->GetBufferSize(), nullptr, pixel.GetAddressOf())),
+            "Create array PS");
+
+    unsigned cases = 0;
+    for (const DXGI_FORMAT format : {DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R8_UNORM}) {
+        UINT flags = 0;
+        const HRESULT hr = g.device->CheckFormatSupport(format, &flags);
+        printf("CheckFormatSupport format=%u flags=0x%08x hr=0x%08lx\n",
+               unsigned(format), flags, static_cast<unsigned long>(hr));
+        ok(hr, "CheckFormatSupport");
+        array_srv_case(g, format, D3D11_USAGE_IMMUTABLE, pixel.Get());
+        array_srv_case(g, format, D3D11_USAGE_DEFAULT, pixel.Get());
+        array_staging_case(g, format);
+        array_dynamic_case(g, format);
+        cases += 5;
+    }
+    ok(array_hr("GetDeviceRemovedReason", g.device->GetDeviceRemovedReason()), "Device at end");
+    const int result = failures ? 1 : 0;
+    printf("%s array_usage cases_attempted=%u legal_arrays=6 legal_dynamic_controls=2 "
+           "illegal_descriptor_controls=2 byte_checks=%u failures=%u exit=%d\n",
+           result ? "FAIL" : "PASS", cases, checks, failures, result);
+    return result;
+}
+
 static const char filter_shader[] = R"(
 Texture2D source : register(t0);
 SamplerState filter_sampler : register(s0);
@@ -1057,14 +1334,16 @@ static int filtering()
 
 int main(int argc, char **argv)
 {
-    bool warp = false, mips = false, filter = false;
+    bool warp = false, mips = false, filter = false, arrays = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--warp")) warp = true;
         else if (!strcmp(argv[i], "--mips")) mips = true;
         else if (!strcmp(argv[i], "--filter")) filter = true;
+        else if (!strcmp(argv[i], "--array-usage")) arrays = true;
         else return 2;
     }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (arrays) return mips || filter ? 2 : array_usage(warp);
     if (filter) return warp || mips ? 2 : filtering();
     if (mips) return mip_chains(warp);
     gpu g = create_gpu(warp);
