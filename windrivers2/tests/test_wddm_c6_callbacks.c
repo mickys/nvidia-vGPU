@@ -297,7 +297,7 @@ static ULONG compute_mock_page_count, compute_mock_calls;
 static ULONG compute_mock_fail_at, compute_mock_reject_at, compute_mock_bad_va_at;
 static BOOLEAN compute_mock_enabled;
 /* The setup being replayed is the screen capture channel's (card #324). */
-static BOOLEAN capture_mock;
+static BOOLEAN capture_mock, capture_probe_mock;
 
 static PVOID osvgpu_wddm_alloc_page(void)
 {
@@ -417,6 +417,22 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     CHECK(function == expected[compute_mock_calls]);
     CHECK(compute_mock_u32((const UCHAR *)a->message_page + 24) == sequence);
     ++compute_mock_calls;
+#if OSVGPU_INTERNAL_SCREEN_CAPTURE
+    if (capture_probe_mock) {
+        CHECK(mutex_depth == 1 && !locks);
+        if (function == OSVGPU_FN_FREE) {
+            const UCHAR *payload = (const UCHAR *)a->message_page + OSVGPU_RPC_HEADER_BYTES;
+            CHECK(length == OSVGPU_FREE_MESSAGE && compute_mock_u32(payload) == 0xc1d00001u &&
+                compute_mock_u32(payload + 4) == OSVGPU_TSG_H_OBJECT &&
+                compute_mock_u32(payload + 8) == channel_handle);
+            memset(a->capture_compute.userd_page, 0x5a, PAGE_SIZE);
+            memset(a->capture_compute.gpfifo_page, 0x5a, PAGE_SIZE);
+            memset(a->capture_compute.push_page, 0x5a, PAGE_SIZE);
+        }
+    }
+#else
+    CHECK(!capture_probe_mock);
+#endif
     if (compute_mock_fail_at == compute_mock_calls) {
         a->rpc_poisoned = TRUE;
         return STATUS_UNSUCCESSFUL;
@@ -454,7 +470,7 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         break;
     case OSVGPU_FN_FREE:
         CHECK(!locks && length == OSVGPU_FREE_MESSAGE &&
-              compute_mock_u32(payload + 8) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT);
+              compute_mock_u32(payload + 8) == channel_handle);
         break;
     case OSVGPU_FN_ALLOC_CHANNEL_DMA:
         CHECK(length == OSVGPU_CHANNEL_MESSAGE);
@@ -3872,6 +3888,63 @@ static void channel_handles_outside_resources(const osvgpu_wddm_compute_channel 
 }
 
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
+static void capture_channel_probe(void)
+{
+    static const ULONG stage_at_failure[] = {0, 1, 2, 2, 3, 4, 4, 5, 6, 7, 8, 9};
+    static osvgpu_wddm_adapter probe;
+    for (ULONG loss = 0; loss <= 1; ++loss) {
+        for (ULONG failed = 0; failed <= RTL_NUMBER_OF(stage_at_failure); ++failed) {
+            memset(&probe, 0, sizeof(probe));
+            probe.message_page = compute_mock_message;
+            probe.memory_stage = 3;
+            compute_mock_calls = compute_mock_page_count = compute_mock_bad_va_at = 0;
+            compute_mock_fail_at = loss ? failed : 0;
+            compute_mock_reject_at = loss ? 0 : failed;
+            compute_mock_enabled = capture_mock = capture_probe_mock = TRUE;
+            NTSTATUS setup_status = STATUS_INVALID_PARAMETER;
+            ULONG setup_stage = 99;
+            BOOLEAN transport_poisoned = FALSE;
+            const NTSTATUS result = osvgpu_wddm_probe_capture_channel(&probe,
+                &setup_status, &setup_stage, &transport_poisoned);
+            const osvgpu_wddm_compute_channel *state = &probe.capture_compute;
+            const BOOLEAN incomplete_setup = failed && failed < 12;
+            CHECK(result == (failed ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS));
+            CHECK(setup_status == (incomplete_setup ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS));
+            CHECK(setup_stage == (failed ? stage_at_failure[failed - 1] : 9));
+            CHECK(probe.capture_probe_attempted && !mutex_depth &&
+                compute_mock_calls == (incomplete_setup ? failed : 12));
+            CHECK(probe.rpc_poisoned == !!(failed && (loss || failed == 4 || failed == 7)));
+            CHECK(transport_poisoned == probe.rpc_poisoned);
+            CHECK(!probe.shared_compute.stage && !probe.graphics_restore_compute);
+            CHECK(state->stage == (failed ? setup_stage : 5));
+            if (!incomplete_setup) {
+                const UCHAR expected_byte = failed ? 0x5a : 0;
+                CHECK(state->work_token == (failed ? 0x5a : 0));
+                CHECK(state->gpfifo_gpu_va == 0x2200000000ull &&
+                    state->push_gpu_va == 0x2200001000ull);
+                for (ULONG offset = 0; offset < PAGE_SIZE; ++offset) {
+                    CHECK(((const UCHAR *)state->userd_page)[offset] == expected_byte);
+                    CHECK(((const UCHAR *)state->gpfifo_page)[offset] == expected_byte);
+                    CHECK(((const UCHAR *)state->push_page)[offset] == expected_byte);
+                }
+            }
+            const osvgpu_wddm_compute_channel before = *state;
+            const ULONG calls = compute_mock_calls;
+            setup_status = STATUS_INVALID_PARAMETER;
+            setup_stage = 99;
+            CHECK(osvgpu_wddm_probe_capture_channel(&probe, &setup_status, &setup_stage, &transport_poisoned)
+                == STATUS_INVALID_DEVICE_STATE);
+            CHECK(compute_mock_calls == calls && !mutex_depth &&
+                !memcmp(&before, state, sizeof(before)) &&
+                setup_status == STATUS_INVALID_PARAMETER && setup_stage == 99);
+        }
+    }
+    compute_mock_fail_at = compute_mock_reject_at = 0;
+    compute_mock_enabled = capture_mock = capture_probe_mock = FALSE;
+    printf("Capture qualification: one-shot success/FREE, all setup refusals and losses, "
+        "FREE refusal/loss and page custody passed\n");
+}
+
 /* Card #324: the screen capture channel's setup through the real encoders, then
  * the shared channel's on the same adapter; neither touches the other. The mock
  * takes the eleven calls of a compute channel setup with the capture handles. */
@@ -4913,6 +4986,7 @@ void mainCRTStartup(void)
     compute_submission();
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
     capture_channel_setup(); /* in every build: compute_submission may end early */
+    capture_channel_probe();
 #endif
     osvgpu_umd_adapter_info info;
     memset(&info, 0xa5, sizeof(info));

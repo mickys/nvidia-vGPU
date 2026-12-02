@@ -600,6 +600,7 @@ typedef struct osvgpu_wddm_adapter {
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
     /* The screen capture's compute channel (card #324). */
     osvgpu_wddm_compute_channel capture_compute;
+    BOOLEAN capture_probe_attempted;
 #endif
     LIST_ENTRY allocations;
 #ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
@@ -3305,9 +3306,7 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(osvgpu_wddm_adapter *adapter)
  * the graphics TSG, context share and address space (OSVGPU_VAS_H_OBJECT), with
  * objects and pages of its own, so that a capture can submit to it without
  * moving the graphics or compute channel's GPFIFO or completion semaphore under
- * the scheduler. The caller holds escape_mutex. Nothing calls it yet: there is
- * no capture escape, and the engine reset path does not know this channel. */
-__attribute__((unused))
+ * the scheduler. The caller holds escape_mutex. */
 static NTSTATUS osvgpu_wddm_setup_capture_channel(osvgpu_wddm_adapter *adapter)
 {
     if (!adapter)
@@ -3323,6 +3322,42 @@ static NTSTATUS osvgpu_wddm_setup_capture_channel(osvgpu_wddm_adapter *adapter)
     state->gpfifo_virtual_handle = OSVGPU_CAPTURE_GPFIFO_VIRT_H_MEMORY;
     state->push_virtual_handle = OSVGPU_CAPTURE_PUSH_VIRT_H_MEMORY;
     return osvgpu_wddm_setup_compute_state(adapter, state);
+}
+
+/* Setup-only qualification. A future private caller must provide its own
+ * authorization. No DDI or escape invokes this helper. */
+__attribute__((unused))
+static NTSTATUS osvgpu_wddm_probe_capture_channel(osvgpu_wddm_adapter *adapter,
+    NTSTATUS *setup_status, ULONG *setup_stage, BOOLEAN *transport_poisoned)
+{
+    if (!adapter || !setup_status || !setup_stage || !transport_poisoned)
+        return STATUS_INVALID_PARAMETER;
+
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
+    if (!adapter->capture_probe_attempted) {
+        adapter->capture_probe_attempted = TRUE;
+        osvgpu_wddm_compute_channel *state = &adapter->capture_compute;
+        status = osvgpu_wddm_setup_capture_channel(adapter);
+        *setup_status = status;
+        *setup_stage = state->stage;
+        if (NT_SUCCESS(status)) {
+            status = osvgpu_wddm_free_rm_object(adapter, state->tsg_handle,
+                state->channel_handle);
+            if (NT_SUCCESS(status)) {
+                RtlZeroMemory(state->userd_page, PAGE_SIZE);
+                RtlZeroMemory(state->gpfifo_page, PAGE_SIZE);
+                RtlZeroMemory(state->push_page, PAGE_SIZE);
+                state->work_token = 0;
+                state->stage = 5; /* Mapped pages and their handles remain owned. */
+            }
+        }
+        *transport_poisoned = adapter->rpc_poisoned;
+        /* An unsuccessful setup or FREE leaves all partial state untouched.
+         * The one-shot latch forbids resuming setup or retrying FREE. */
+    }
+    osvgpu_wddm_escape_unlock(adapter);
+    return status;
 }
 #endif
 
