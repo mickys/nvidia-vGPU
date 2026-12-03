@@ -1,3 +1,39 @@
+## Driver unload leak and shutdown fault found with Driver Verifier (card #397, merge `65094528`, 2026-12-03T08:21:05+02:00) · NATIVE
+
+With Driver Verifier enabled, release 2026.11.30.6000 and earlier builds stop Windows with 0xC4/0x62 when the display adapter is disabled: private texture buffers were never freed at unload. Without Verifier the leak is silent. The same builds read a pageable handle list while holding a spinlock in DestroyAllocation; with Verifier on, default build 3400 stopped with 0xD1 on 3 of 7 shutdowns (two Verifier shutdowns on release 6000 were clean). The fix is merged. Trials 3970 (default) and 6398 passed 8 adapter disables and 6 shutdowns under Verifier on c01 with no stop; the pool count after unload was not recorded. The fix is not in a release yet.
+
+## Same-boot driver restart and in-boot update (cards #393 and #396, merge `ac860efb`, 2026-12-03T07:42:51+02:00) · NATIVE, default-off
+
+With the internal switch on, the driver frees its host session at stop and adopts the old RPC rings at the next start. Trial 6396 returned to Code 0 on 60 of 60 disable/enable cycles on c04. Updates 6396→6397 and back completed without a reboot on c02 and c03, and the loaded image hash matched each package. A record written by an older layout is refused by design (Code 43 until reboot). Open: the desktop compositor's working set grew from 86 MiB to 1,647 MiB over the 60 cycles, and 2 of 1,920 short draws started during an update failed. Default builds do not contain this.
+
+## GPU virtual address overlap probe (card #175, merge `7e7cdbf0`, 2026-12-03T07:28:18+02:00) · NATIVE, default-off
+
+Before a per-process channel is created, the probe maps control pages and overlapping pages and records the host's answers. On c03 it reported verdict 1 (controls accepted, overlaps refused) on four cold boots. It covers single 4 KiB pages only.
+
+## D3D12 buffer copy through a per-process channel (card #264, merge `434e0499`, 2026-12-03T08:02:53+02:00) · NATIVE, default-off
+
+Trial 2026.12.3.2640 copied 300 bytes between buffers on two cold boots on c03: zero wrong bytes, guards intact, bytes visible when the release landed and after the fence, device Code 0 afterwards. The channel is created only after the overlap probe's verdict. Clears and ordered multi-list submissions are untested.
+
+## D3D12 heaps, queues and command lists (card #29, merge `3b2c58aa`, 2026-12-03T09:13:32+02:00) · OFFLINE, default-off; native gate open
+
+Heap and resource creation, command queue creation and command-list table selection are merged behind the D3D12 switch with offline tests. On Windows (trial 2908, c03) device, queue, allocator and list creation succeed and the runtime's pipeline state is accepted; closing an empty list still fails, because the runtime replays its default state through entries the driver refuses. A fix is in progress.
+
+## A8, R8 and RGBA8 16×16 texture creation test (card #340, merge `747908f9`, 2026-12-03T07:26:10+02:00) · NATIVE
+
+The new probe passed 6 of 6 cases on trial 2026.12.3.3400 on c01 and on a default build of main (2026.12.3.4000) on c02. Release 2026.11.30.6000 predates R8 storage. Arrays, render-target chains and generated mips for these formats are still refused.
+
+## D3D9 mip-filter probe mode (card #370, merge `d0eca750`, 2026-12-03T06:13:19+02:00) · NATIVE
+
+Test only. Trial 2026.12.2.1370 with the internal D3D9 HAL switch on c01 passed 28 of 28 mip-filter cases and both 4-case sets, identical to the Wine reference, with Code 0 and no Xid.
+
+## D3D10/11 update and copy route trace points (card #379, merge `d94ccb53`, 2026-12-03T07:25:52+02:00) · OFFLINE, trace builds only
+
+Trace builds now record which route each texture update and copy took. With tracing off the user-mode driver differs only in four line-number constants.
+
+## D3D11 hull and domain shader object lifecycle (card #280, merge `db4e06d8`, 2026-12-03T07:16:14+02:00) · OFFLINE
+
+Creation, failure unwinding and destruction of hull and domain shader objects are implemented and tested offline. They are unreachable in default builds; binding, draws and feature-level reporting are unchanged. No guest run.
+
 ## FP16 cube sampling comparison (card #381) · NATIVE, evidence only
 
 Trial 2026.12.3.6381 on c01 matched WARP on all 384 pixels across six solid-colour faces in three runs. The signed loaded driver reported Code 0; one 4×4 cube, one mip, face-centre point samples at FL10_0 were covered. Other cube sizes, filtering, mip levels, directions and stages remain untested.
