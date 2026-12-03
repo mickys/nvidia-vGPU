@@ -147,6 +147,12 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #ifndef OSVGPU_INTERNAL_GPUMMU
 #define OSVGPU_INTERNAL_GPUMMU 0
 #endif
+#ifndef OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+#define OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE 0
+#endif
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE && !OSVGPU_INTERNAL_GPUMMU
+#error OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE needs OSVGPU_INTERNAL_GPUMMU
+#endif
 #if OSVGPU_INTERNAL_GPUMMU
 #include "osvgpu_wddm_gpummu.inc"
 #include "osvgpu_wddm_gpuva.inc"
@@ -759,6 +765,9 @@ typedef struct osvgpu_wddm_adapter {
     /* The first host call of the layer that failed, frees included, and the
      * host's result code for it (0 if the host gave none). */
     ULONG gpuva_refused_function, gpuva_refused_result;
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+    ULONG gpuva_overlap_verdict; /* 0 until the probe settles it */
+#endif
     /* SubmitCommandVirtual, under graphics_submit_lock. */
     ULONG gpuva_virtual_submits, gpuva_virtual_refusals;
     ULONG gpuva_virtual_refusal; /* the last refusal's reason */
@@ -3610,6 +3619,9 @@ static ULONG osvgpu_wddm_reserve_resource_handle(
 static VOID osvgpu_wddm_release_resource_handle(
     osvgpu_wddm_resource_handles *handles, ULONG suffix);
 #include "osvgpu_wddm_gpuva_host.inc"
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+#include "osvgpu_wddm_gpuva_overlap.inc"
+#endif
 #endif
 
 static NTSTATUS osvgpu_wddm_setup_compute_state(
@@ -11337,14 +11349,53 @@ static NTSTATUS osvgpu_wddm_open_virtual_context(osvgpu_wddm_context *context)
     NTSTATUS status = STATUS_SUCCESS, space = STATUS_SUCCESS;
     BOOLEAN asked = FALSE, followed;
     ULONG stage, refused_function, refused_result;
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+    osvgpu_wddm_overlap_report overlap;
+    BOOLEAN probed = FALSE, later = FALSE;
+    ULONGLONG later_gpfifo = 0, later_push = 0;
+#endif
 
     ExAcquireFastMutex(&adapter->escape_mutex);
     followed = process->gpuva_listed;
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+    /* Card #175: no channel in a space until the probe has found, once this
+     * boot, both controls taken, both overlaps refused and the host's
+     * placement clear of VidMm's pages. Once it has asked the host anything
+     * its verdict holds for the boot; a space it asked nothing in (not the
+     * test's) leaves the next context to probe. */
+    if (followed && process->virtual_channel.stage == 0 &&
+        adapter->gpuva_overlap_verdict != OSVGPU_OVERLAP_CLEAR) {
+        status = STATUS_CONFLICTING_ADDRESSES;
+        if (adapter->gpuva_overlap_verdict == 0) {
+            probed = TRUE;
+            if (osvgpu_wddm_overlap_probe(process, &overlap))
+                status = STATUS_SUCCESS;
+            if (overlap.done & OSVGPU_OVERLAP_CONTROL)
+                adapter->gpuva_overlap_verdict = overlap.verdict;
+        }
+    }
+    if (followed && NT_SUCCESS(status)) {
+        const BOOLEAN fresh = process->virtual_channel.stage == 0;
+        status = osvgpu_wddm_setup_virtual_channel(process, &asked, &space);
+        if (NT_SUCCESS(status))
+            context->virtual_process = process;
+        if (probed && NT_SUCCESS(status))
+            osvgpu_wddm_overlap_channel(process, &overlap);
+        /* The placement control: where the host puts the first pages of a
+         * later space, one the probe did not put VidMm's page in. */
+        if (!probed && fresh && NT_SUCCESS(status)) {
+            later = TRUE;
+            later_gpfifo = process->virtual_channel.gpfifo_gpu_va;
+            later_push = process->virtual_channel.push_gpu_va;
+        }
+    }
+#else
     if (followed) {
         status = osvgpu_wddm_setup_virtual_channel(process, &asked, &space);
         if (NT_SUCCESS(status))
             context->virtual_process = process;
     }
+#endif
     stage = process->virtual_channel.stage;
     refused_function = adapter->gpuva_refused_function;
     refused_result = adapter->gpuva_refused_result;
@@ -11361,6 +11412,15 @@ static NTSTATUS osvgpu_wddm_open_virtual_context(osvgpu_wddm_context *context)
                                  (ULONG)status);
         osvgpu_wddm_record_qword(L"GpuVaVirtualChannelStageTrace", stage);
     }
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+    if (probed)
+        osvgpu_wddm_overlap_record(&overlap);
+    if (later) {
+        osvgpu_wddm_record_qword(L"GpuVaOverlapLaterGpfifoVaTrace",
+                                 later_gpfifo);
+        osvgpu_wddm_record_qword(L"GpuVaOverlapLaterPushVaTrace", later_push);
+    }
+#endif
     return status;
 }
 #endif

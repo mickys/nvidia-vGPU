@@ -248,6 +248,9 @@ OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS ?= 0
 OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?= 0
 OSVGPU_INTERNAL_GPUMMU ?= 0
+# Test-only (card #175): ask the host about overlaps before the first virtual
+# channel; needs OSVGPU_INTERNAL_GPUMMU=1.
+OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE ?= 0
 OSVGPU_INTERNAL_FULL_CUBE_BACKING ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_RGBA8_TARGET ?= 0
@@ -305,6 +308,7 @@ override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_PROCESS_COMPUTE
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VA_REMAP_PROBE
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_LARGE_IMAGE_BACKING
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_GPUMMU
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_SAMPLED
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D16_MSAA4
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_RGBA8_MSAA4
@@ -516,11 +520,27 @@ test-wddm-virtual: $(BUILD)/test_wddm_virtual.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
 C6_VIRTUAL_CFLAGS = $(C6_WDDM_CFLAGS) -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1
-$(BUILD)/test_wddm_virtual.exe: $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/wire.h
+C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/wire.h
+$(BUILD)/test_wddm_virtual.exe: $(C6_VIRTUAL_INPUTS)
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual.obj tests/test_wddm_c6_callbacks.c
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-virtual-wire.obj src/wire.c
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/c6-virtual.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# The same suite with the card #175 overlap probe built in (test-only switch
+# OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE): every case above, then the probe
+# against stand-in hosts that answer overlaps in different ways
+# (tests/test_wddm_virtual_probe_cases.inc).
+.PHONY: test-wddm-virtual-probe
+test-wddm-virtual-probe: $(BUILD)/test_wddm_virtual_probe.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+C6_VIRTUAL_PROBE_CFLAGS = $(C6_VIRTUAL_CFLAGS) -UOSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE -DOSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE=1
+$(BUILD)/test_wddm_virtual_probe.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_PROBE_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-probe.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-probe.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
 # Link a real WDDM miniport image. The WDK display support library requires
@@ -565,7 +585,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_virtual.inc src/kmd/osvgpu_wddm_shared_trace.inc src/kmd/osvgpu_wddm_display_log.inc src/kmd/osvgpu_wddm_va_tags.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_va_history.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc src/kmd/osvgpu_wddm_shared_trace.inc src/kmd/osvgpu_wddm_display_log.inc src/kmd/osvgpu_wddm_va_tags.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_va_history.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

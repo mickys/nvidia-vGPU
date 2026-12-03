@@ -38,6 +38,23 @@ static struct { ULONG live, dma, memory; ULONGLONG at, bytes; }
     host_maps[HOST_MAPS];
 static ULONGLONG host_next_va;
 static ULONG host_next_token, host_calls, host_refuse_function;
+/* Card #175's probe cases (test_wddm_virtual_probe_cases.inc) let this host
+ * answer an overlap instead of failing the test on it, in one of the ways a
+ * real host might. Every other case leaves host_overlap_rules FALSE. */
+static BOOLEAN host_overlap_rules;
+enum {
+    HOST_TAKE_RESERVE_OVERLAP = 0x1, /* a fixed reservation over a mapping */
+    HOST_TAKE_MAP_OVERLAP = 0x2,     /* a fixed map over a mapping or a
+                                        reservation */
+    HOST_PLACE_BLIND = 0x4,          /* placement ignores mappings */
+};
+static ULONG host_overlap_takes;
+/* Fixed reservations and fixed maps starting below this are refused,
+ * whatever is there (as card #182 saw below 1 MiB). */
+static ULONGLONG host_refuse_fixed_below;
+/* The free of the reservation at this address is refused. */
+static ULONGLONG host_refuse_free_va;
+
 /* Every message in order, for checking the order of a teardown. */
 static struct { ULONG function, handle; } host_log[512];
 
@@ -114,6 +131,34 @@ static BOOLEAN host_in_use(ULONG handle)
     return FALSE;
 }
 
+/* A refusal with the host's result code, as the real host replies. */
+static NTSTATUS host_refuse(UCHAR *message, ULONG result)
+{
+    memcpy(message + 16, &result, sizeof(result));
+    return STATUS_UNSUCCESSFUL;
+}
+
+/* Whether [at, at + bytes) in `vas` meets a mapping or a reservation. */
+static BOOLEAN host_occupied(ULONG vas, ULONGLONG at, ULONGLONG bytes,
+    ULONG except)
+{
+    for (ULONG m = 0; m < HOST_MAPS; ++m) {
+        if (!host_maps[m].live)
+            continue;
+        const ULONG r = host_find(host_maps[m].dma);
+        if (r < HOST_OBJECTS && host_objects[r].vas == vas &&
+            at < host_maps[m].at + host_maps[m].bytes &&
+            host_maps[m].at < at + bytes)
+            return TRUE;
+    }
+    for (ULONG o = 0; o < HOST_OBJECTS; ++o)
+        if (o != except && host_objects[o].kind == HOST_VIRTUAL &&
+            host_objects[o].vas == vas &&
+            at < host_objects[o].base + host_objects[o].bytes &&
+            host_objects[o].base < at + bytes)
+            return TRUE;
+    return FALSE;
+}
 /* The CPU address of a byte at `va` in address space `vas`, or NULL where
  * the GPU would fault. */
 static PUCHAR host_translate(ULONG vas, ULONGLONG va)
@@ -249,6 +294,26 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         const ULONGLONG bytes = host_u64(p + 0x30);
         ULONGLONG base = host_u64(p + 0x40);
         (void)host_expect(vas, HOST_VAS);
+        if (host_overlap_rules) {
+            if (base != 0 && base < host_refuse_fixed_below)
+                return host_refuse(message, 0x1a);
+            if (base != 0 && host_occupied(vas, base, bytes, HOST_OBJECTS) &&
+                !(host_overlap_takes & HOST_TAKE_RESERVE_OVERLAP))
+                return host_refuse(message, 0x1a);
+            if (base == 0 && !(host_overlap_takes & HOST_PLACE_BLIND))
+                while (host_occupied(vas, host_next_va, bytes, HOST_OBJECTS))
+                    host_next_va += PAGE_SIZE;
+            if (base == 0) {
+                base = host_next_va;
+                host_next_va += PAGE_SIZE;
+                memcpy(p + 0x40, &base, sizeof(base));
+            }
+            const ULONG i = host_add(HOST_VIRTUAL, handle, 0);
+            host_objects[i].vas = vas;
+            host_objects[i].base = base;
+            host_objects[i].bytes = bytes;
+            break;
+        }
         const ULONG i = host_add(HOST_VIRTUAL, handle, 0);
         if (base == 0) {
             /* The host's own choice. */
@@ -277,6 +342,13 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         const ULONGLONG bytes = host_u64(p + 0x18), at = host_u64(p + 0x28);
         const ULONG r = host_dma(dma);
         (void)host_expect(memory, HOST_MEMORY);
+        if (host_overlap_rules && host_objects[r].kind == HOST_RANGE) {
+            if (at < host_refuse_fixed_below)
+                return host_refuse(message, 0x1f);
+            if (host_occupied(host_objects[r].vas, at, bytes, HOST_OBJECTS) &&
+                !(host_overlap_takes & HOST_TAKE_MAP_OVERLAP))
+                return host_refuse(message, 0x51);
+        }
         CHECK(at >= host_objects[r].base);
         /* A space made without a base takes no mapping below 1 MiB (card
          * #182's trials on the real host). */
@@ -284,6 +356,8 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         CHECK(at >= (host_objects[space].base ? host_objects[space].base : 0x100000u));
         if (host_objects[r].kind == HOST_VIRTUAL) {
             CHECK(at + bytes <= host_objects[r].base + host_objects[r].bytes);
+        } else if (host_overlap_rules) {
+            goto map;
         } else {
             for (ULONG o = 0; o < HOST_OBJECTS; ++o)
                 CHECK(host_objects[o].kind != HOST_VIRTUAL ||
@@ -293,6 +367,7 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         }
         for (ULONG b = 0; b < bytes; b += PAGE_SIZE)
             CHECK(host_translate(host_objects[r].vas, at + b) == NULL);
+    map:;
         ULONG i = 0;
         while (i < HOST_MAPS && host_maps[i].live)
             ++i;
@@ -340,6 +415,14 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         const ULONG i = host_find(handle);
         CHECK(i < HOST_OBJECTS);
         host_log[host_calls - 1].handle = handle;
+        if (host_overlap_rules && host_objects[i].kind == HOST_VIRTUAL &&
+            host_refuse_free_va != 0 &&
+            host_objects[i].base == host_refuse_free_va)
+            return host_refuse(message, 0x1f);
+        /* Memory still mapped through a reservation stays. */
+        if (host_overlap_rules && host_objects[i].kind == HOST_MEMORY &&
+            host_in_use(handle))
+            return host_refuse(message, 0x1f);
         if (host_objects[i].kind == HOST_CHANNEL) {
             for (ULONG c = 0; c < HOST_OBJECTS; ++c)
                 if (host_objects[c].kind == HOST_CLASS &&
@@ -375,4 +458,8 @@ static void host_reset(void)
     host_next_token = 0x30u;
     host_calls = 0;
     host_refuse_function = 0;
+    host_overlap_rules = FALSE;
+    host_overlap_takes = 0;
+    host_refuse_fixed_below = 0;
+    host_refuse_free_va = 0;
 }

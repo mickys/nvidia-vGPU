@@ -686,3 +686,26 @@ layer behaves near its handle budget.
 `make test-wddm-gpuva-host` (VidMm's first page, one object per space and its order of release, a refused object, a
 refused free, a misplaced map, device stop), `make test-wddm-virtual` (its stand-in host refuses a map below a space's
 base or over a reservation, and a free of the object while it has maps), and `test_wire` for the two encoders.
+
+## Overlap probe with controls (card #175, 2026-12-03)
+
+Test-only, behind `OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE` (needs `OSVGPU_INTERNAL_GPUMMU=1`, default 0; default builds are
+unchanged): `src/kmd/osvgpu_wddm_gpuva_overlap.inc`. The first version (trials 1751 and 1754) reserved over VidMm's page
+at `0x40000` and got `0x1a`, which is what #182 measured there with nothing mapped, and its fixed-map refusal (`0x51`)
+had no control. This version asks only where a control in the same space and boot can tell an overlap refusal from a
+refusal of the address. `test_wddm_virtual_native --context-only` maps VidMm pages at `0x700080000` and `0x100000000`
+(the host's first placement in both trials); in a space without both pages the probe asks nothing. Then, before any
+channel:
+
+| Question | Request | Control |
+| --- | --- | --- |
+| Reservation over a VidMm page | 256 KiB fixed at `0x700080000` | 256 KiB fixed at `0x700040000`, nothing mapped |
+| Host placement | a host-placed page | not in the same space (the bait holds the host's first choice); nearest: the first pages of the next space's channel in the same boot (`GpuVaOverlapLater*`, the `--no-unmapped` run) |
+| Fixed map over a placed page | map through the space's `NV01_MEMORY_VIRTUAL` at the placed address | the same map at the placed address + 256 KiB |
+
+The context gets a channel only if both controls are taken, both overlaps refused, the placed page lies off every page
+VidMm maps, and every free is taken (verdict 1). An accepted overlap is verdict 2 and holds for the boot; the probe never
+maps over VidMm's page, but it cannot check that VidMm's host mapping survived an accepted reservation or placement
+(`GpuVaOverlapVidMmTrace` bit `0x100`). Anything else is verdict 3. `make test-wddm-virtual-probe` runs the probe on
+the stand-in host set to refuse overlaps (1), to take each kind of overlap (2), and to refuse every fixed request in the
+probe's range (3), plus refused frees. It does not show what the real host answers.

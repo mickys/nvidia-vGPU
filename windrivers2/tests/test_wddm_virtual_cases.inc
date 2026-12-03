@@ -111,6 +111,11 @@ static void virtual_adapter(void)
     allocations = 0;
     host_trace_count = 0;
     memset(&adapter, 0, sizeof(adapter));
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+    /* These cases are not the probe's (test_wddm_virtual_probe_cases.inc):
+     * as if it had found the host clear earlier in the boot. */
+    adapter.gpuva_overlap_verdict = OSVGPU_OVERLAP_CLEAR;
+#endif
     adapter.graphics_completion_timer = timer;
     adapter.graphics_accepting_submissions = TRUE;
     adapter.graphics_push_page = push;
@@ -509,6 +514,10 @@ static void virtual_running_counts(void)
     CHECK(!adapter.graphics_queue_count &&
           !osvgpu_wddm_dma_may_be_queued(&adapter, 1));
 }
+
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+#include "test_wddm_virtual_probe_cases.inc"
+#endif
 
 static void virtual_submission(void)
 {
@@ -936,6 +945,9 @@ static void virtual_submission(void)
          "record stays only with a virtual channel");
 
     virtual_running_counts();
+#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
+    virtual_overlap_probe();
+#endif
     virtual_host = FALSE;
     puts("WDDM virtual submission: a running virtual packet still counts for "
          "the free wait passed");

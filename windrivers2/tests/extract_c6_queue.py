@@ -39,6 +39,10 @@ for name in ('PATCH_LIST_SIZE', 'ALLOCATION_LIST_SIZE'):
     print('#endif')
 print('static NTSTATUS osvgpu_wddm_destroy_virtual_channel(osvgpu_wddm_process *process);')
 print('static NTSTATUS osvgpu_wddm_destroy_process_compute(osvgpu_wddm_process *process);')
+# Card #175's test-only probe, which open_virtual_context calls.
+print('#if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE')
+print('#include "osvgpu_wddm_gpuva_overlap.inc"')
+print('#endif')
 for name in ('destroy_channel', 'destroy_process_compute', 'destroy_virtual_channel',
              'release_process', 'open_virtual_context', 'create_context',
              'destroy_context', 'create_process', 'destroy_process'):

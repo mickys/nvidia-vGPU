@@ -7,4 +7,4 @@ $(BUILD)/test_wddm_virtual_native.exe: tests/test_wddm_virtual_native.cpp src/um
     include/osvgpu/wire.h Makefile mk/tests/wddm-virtual-native-test.mk
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -static -Wl,--no-insert-timestamp -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY \
-	  -Iinclude -Isrc/um -idirafter "$(SDK_SHARED)" -o "$@" tests/test_wddm_virtual_native.cpp -lgdi32 -ldxgi -ldxguid
+	  -Iinclude -Isrc/um -idirafter "$(SDK_SHARED)" -o "$@" tests/test_wddm_virtual_native.cpp -lgdi32 -ldxgi -ldxguid -ladvapi32 -lbcrypt
