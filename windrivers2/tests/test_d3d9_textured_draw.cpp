@@ -5,23 +5,11 @@
 // texture, a dynamic one and textures that are drawn into. Each case reads the whole 64x64 target back and compares every pixel
 // with a value computed here.
 //
-// Usage: test_d3d9_textured_draw [--dynamic-narrow | --dynamic-dxt] [--warp-reference]
-// --dynamic-narrow runs only the D3DUSAGE_DYNAMIC textures of the 8 and 16 bit
-// formats: whole and partial locks between draws.
-// --dynamic-dxt runs only the lockable DXT1/3/5 cases: creation by pool and
-// usage, locks of every level, level 0 draws, and copies by UpdateSurface and
-// UpdateTexture. Its "probe" and "result" lines record calls without judging
-// them: this HAL samples level 0 only. It ends with UpdateTexture from a 128
-// chain into a 64 chain, which is judged (cards #204 and #232): the HRESULT,
-// the blocks that locks of all seven levels return, level 0 draws and the device.
-// Draws of the lower levels there are judged on the reference only.
-// --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
-// itself against another implementation. It prints that adapter's name. Where
-// adapter 0 loads our driver, as on a guest whose only display is the vGPU,
-// nothing could be compared: it says so and exits 2 without running a case.
-// Wine's own d3d9 (wined3d) has served as the other implementation.
-// Exit 0: every call succeeded and every pixel was within the case's tolerance.
-// 1: a call failed or a pixel differed. 2: no device, or no reference.
+// Usage: test_d3d9_textured_draw [--dynamic-narrow | --dynamic-dxt]
+// Use --capture-reference FILE or --compare-reference FILE with --dynamic-dxt.
+// Exit 0: pass. 1: a check failed. 2: invalid arguments, device or reference.
+#include "d3d9_reference.h"
+
 #include <windows.h>
 #include <d3d9.h>
 #include <cmath>
@@ -1006,11 +994,31 @@ static std::vector<DWORD> read_target()
 
 // Not a check: what a draw shows when it asks for a lower level. The HAL binds
 // level 0 only, so this is recorded and judged by hand.
+static d3d9_reference::Session reference;
+static constexpr DWORD dxt_schema = 1;
+static constexpr DWORD dxt_values = 3 * 6 * extent * extent;
+
+// The managed chain was filled through LockRect at each level, with no
+// AUTOGENMIPMAP usage. Later rectangle writes replace only their own blocks.
+static bool dxt_pixel_differs(DWORD got, DWORD want)
+{
+    // Allow one 8-bit code for RGB565 expansion/render-target rounding.
+    // These blocks select an endpoint, so no interpolation error is expected.
+    for (UINT channel_index = 0; channel_index < 4; ++channel_index)
+        if (abs(static_cast<int>(channel(got, channel_index)) -
+                static_cast<int>(channel(want, channel_index))) > 1)
+            return true;
+    return false;
+}
+
 static void dxt_probe_level(const char *what, IDirect3DTexture9 *texture, UINT top,
-                            const dxt_model &model, UINT level)
+                            const dxt_model &model, UINT level, bool managed, UINT format_index)
 {
     texture_only();
-    CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
+    // Use point mip filtering for the judged draw so MAXMIPLEVEL clamps
+    // sampling to the requested level even on a runtime that ignores the
+    // clamp when mip filtering is disabled.
+    CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, managed ? D3DTEXF_POINT : D3DTEXF_NONE));
     CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, level));
     begin(texture);
     const float a = -0.5f, b = extent - 0.5f;
@@ -1023,26 +1031,36 @@ static void dxt_probe_level(const char *what, IDirect3DTexture9 *texture, UINT t
                                                   sizeof(vertex));
     CALL(device->EndScene());
     const std::vector<DWORD> pixels = read_target();
-    unsigned not_level = 0, not_zero = 0, background_pixels = 0;
+    unsigned not_level = 0, not_zero = 0, background_pixels = 0, not_reference = 0;
+    const size_t offset = (format_index * 6 + level - 1) * extent * extent;
     const UINT side = dxt_side(top, level);
-    for (UINT y = 0; y < extent && !pixels.empty(); ++y)
+    for (UINT y = 0; y < extent && pixels.size() == extent * extent; ++y)
         for (UINT x = 0; x < extent; ++x) {
             const DWORD got = pixels[y * extent + x];
-            const auto far_from = [got](DWORD want) {
-                for (UINT i = 0; i < 4; ++i)
-                    if (abs(static_cast<int>(channel(got, i)) -
-                            static_cast<int>(channel(want, i))) > 1) return true;
-                return false;
-            };
-            not_level += far_from(dxt_texel(model, top, level, x * side / extent,
-                                            y * side / extent));
-            not_zero += far_from(dxt_texel(model, top, 0, x, y));
+            not_level += dxt_pixel_differs(got, dxt_texel(model, top, level,
+                x * side / extent, y * side / extent));
+            not_zero += dxt_pixel_differs(got, dxt_texel(model, top, 0, x, y));
+            if (managed && reference.compare)
+                not_reference += dxt_pixel_differs(got, reference.expected[offset + y * extent + x]);
             background_pixels += got == background;
         }
-    printf("probe %s MAXMIPLEVEL=%u draw=0x%08lx: pixels unlike level %u=%u, unlike level 0=%u, "
-           "background=%u of %u\n", what, level, static_cast<unsigned long>(drawn), level,
+    printf("%s %s MAXMIPLEVEL=%u draw=0x%08lx: pixels unlike level %u=%u, unlike level 0=%u, "
+           "background=%u of %u\n", managed ? "check" : "probe", what, level, static_cast<unsigned long>(drawn), level,
            not_level, not_zero, background_pixels, extent * extent);
+    if (managed) {
+        const bool ok = SUCCEEDED(drawn) && pixels.size() == extent * extent && !not_level;
+        printf("managed mip oracle %s %s level %u tolerance=1 per channel\n",
+               ok ? "PASS" : "FAIL", what, level);
+        if (!ok) ++failures;
+        if (reference.capture && ok)
+            reference.observed.insert(reference.observed.end(), pixels.begin(), pixels.end());
+        if (reference.compare) {
+            printf("reference %s level %u differing pixels=%u\n", what, level, not_reference);
+            if (not_reference) ++failures;
+        }
+    }
     CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0));
+    CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
     CALL(device->SetTexture(0, nullptr));
 }
 
@@ -1109,12 +1127,8 @@ static void dxt_changed(const char *what, IDirect3DTexture9 *texture, D3DFORMAT 
     if (!as_predicted) ++failures;
 }
 
-static bool reference_adapter; // --warp-reference
-
 // The whole texture over as many pixels a side as the level is wide, with point
-// filtering between levels too, so that Direct3D 9 samples that level. This HAL
-// samples level 0 only (card #217), so there it is recorded; on the reference
-// it is judged, which checks the expected pixels.
+// filtering between levels too, so that Direct3D 9 samples that level.
 static void dxt_minified_draw(const char *what, IDirect3DTexture9 *texture, UINT top,
                               const dxt_model &model, UINT level)
 {
@@ -1151,13 +1165,11 @@ static void dxt_minified_draw(const char *what, IDirect3DTexture9 *texture, UINT
             unlike_zero += far_from(dxt_texel(model, top, 0, (2 * x + 1) * top / (2 * side),
                                               (2 * y + 1) * top / (2 * side)));
         }
-    printf("%s %s minified draw of level %u over %ux%u pixels: draw=0x%08lx read=%u pixels unlike "
+    printf("probe %s minified draw of level %u over %ux%u pixels: draw=0x%08lx read=%u pixels unlike "
            "level %u=%u, unlike level 0=%u of %u, outside not background=%u\n",
-           reference_adapter ? "check" : "probe", what, level, side, side,
+           what, level, side, side,
            static_cast<unsigned long>(drawn), !pixels.empty(), level, unlike_level, unlike_zero,
            side * side, outside);
-    if (reference_adapter && (FAILED(drawn) || pixels.empty() || unlike_level || outside))
-        ++failures;
     CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
     CALL(device->SetTexture(0, nullptr));
 }
@@ -1218,46 +1230,56 @@ static void dynamic_dxt()
     const struct { const char *name; D3DFORMAT format; } formats[] = {
         {"DXT1", D3DFMT_DXT1}, {"DXT3", D3DFMT_DXT3}, {"DXT5", D3DFMT_DXT5},
     };
+    const bool managed_only = reference.capture || reference.compare;
     for (const auto &f : formats) {
         const D3DFORMAT format = f.format;
         char what[96];
-        printf("=== %s creation by pool and usage\n", f.name);
-        const struct { const char *name; D3DPOOL pool; DWORD usage; bool must; } kinds[] = {
-            {"default, no usage", D3DPOOL_DEFAULT, 0, true},
-            {"default, dynamic", D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC, true},
-            {"managed", D3DPOOL_MANAGED, 0, true},
-            {"managed, dynamic", D3DPOOL_MANAGED, D3DUSAGE_DYNAMIC, false},
-            {"systemmem", D3DPOOL_SYSTEMMEM, 0, true},
-            {"systemmem, dynamic", D3DPOOL_SYSTEMMEM, D3DUSAGE_DYNAMIC, false},
-            {"default, dynamic, writeonly", D3DPOOL_DEFAULT,
-             D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, false},
-        };
-        for (const auto &k : kinds) {
-            printf("--- create %s %s\n", f.name, k.name);
-            IDirect3DTexture9 *texture = nullptr;
-            const HRESULT created = device->CreateTexture(extent, extent, 0, k.usage, format,
-                k.pool, &texture, nullptr);
-            snprintf(what, sizeof(what), "create %s %s", f.name, k.name);
-            result(what, created);
-            if (FAILED(created)) {
-                if (k.must) ++failures;
-                continue;
+        if (!managed_only) {
+            printf("=== %s creation by pool and usage\n", f.name);
+            const struct { const char *name; D3DPOOL pool; DWORD usage; bool must; } kinds[] = {
+                {"default, no usage", D3DPOOL_DEFAULT, 0, true},
+                {"default, dynamic", D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC, true},
+                {"managed", D3DPOOL_MANAGED, 0, true},
+                {"managed, dynamic", D3DPOOL_MANAGED, D3DUSAGE_DYNAMIC, false},
+                {"systemmem", D3DPOOL_SYSTEMMEM, 0, true},
+                {"systemmem, dynamic", D3DPOOL_SYSTEMMEM, D3DUSAGE_DYNAMIC, false},
+                {"default, dynamic, writeonly", D3DPOOL_DEFAULT,
+                 D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, false},
+            };
+            for (const auto &k : kinds) {
+                printf("--- create %s %s\n", f.name, k.name);
+                IDirect3DTexture9 *texture = nullptr;
+                const HRESULT created = device->CreateTexture(extent, extent, 0, k.usage, format,
+                    k.pool, &texture, nullptr);
+                snprintf(what, sizeof(what), "create %s %s", f.name, k.name);
+                result(what, created);
+                if (FAILED(created)) {
+                    if (k.must) ++failures;
+                    continue;
+                }
+                D3DLOCKED_RECT lock = {};
+                const HRESULT locked = texture->LockRect(0, &lock, nullptr, 0);
+                printf("levels=%lu lock level 0=0x%08lx\n", texture->GetLevelCount(),
+                       static_cast<unsigned long>(locked));
+                if (SUCCEEDED(locked)) CALL(texture->UnlockRect(0));
+                texture->Release();
             }
-            D3DLOCKED_RECT lock = {};
-            const HRESULT locked = texture->LockRect(0, &lock, nullptr, 0);
-            printf("levels=%lu lock level 0=0x%08lx\n", texture->GetLevelCount(),
-                   static_cast<unsigned long>(locked));
-            if (SUCCEEDED(locked)) CALL(texture->UnlockRect(0));
-            texture->Release();
         }
 
         const struct { const char *name; D3DPOOL pool; DWORD usage; } lockable[] = {
             {"dynamic", D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC}, {"managed", D3DPOOL_MANAGED, 0},
         };
         for (const auto &k : lockable) {
+            if (managed_only && k.pool != D3DPOOL_MANAGED) continue;
             printf("=== %s %s: locks of every level, then draws\n", f.name, k.name);
             IDirect3DTexture9 *texture = dxt_create(extent, k.usage, format, k.pool);
             if (!texture) continue;
+            if (texture->GetLevelCount() != 7) {
+                puts("expected seven DXT mip levels");
+                ++failures;
+                texture->Release();
+                continue;
+            }
             dxt_model model = dxt_fresh(extent, texture->GetLevelCount());
             snprintf(what, sizeof(what), "%s %s whole locks", f.name, k.name);
             if (dxt_write_chain(texture, format, extent, 0, 0, model)) {
@@ -1272,6 +1294,11 @@ static void dynamic_dxt()
                 const RECT rect = {4, 4, side >= 16 ? 12 : 8, 8};
                 dxt_write(texture, format, extent, level, &rect, 0, 1, model);
             }
+            // D3D9 records dirty regions at level zero. The rectangles just
+            // rewritten in the smaller levels extend beyond the projection
+            // of the top-level rectangle. Advertise the full managed chain.
+            if (k.pool == D3DPOOL_MANAGED)
+                CALL(texture->AddDirtyRect(nullptr));
             dxt_locks(what, texture, format, extent, model);
             dxt_draw(what, texture, extent, model);
             if (k.usage & D3DUSAGE_DYNAMIC) {
@@ -1289,7 +1316,12 @@ static void dynamic_dxt()
             }
             for (UINT level = 1; level < model.size(); ++level) {
                 snprintf(what, sizeof(what), "%s %s", f.name, k.name);
-                dxt_probe_level(what, texture, extent, model, level);
+                dxt_probe_level(what, texture, extent, model, level,
+                                k.pool == D3DPOOL_MANAGED, &f - formats);
+            }
+            if (managed_only) {
+                texture->Release();
+                continue;
             }
             IDirect3DSurface9 *level_one = nullptr, *small_target = nullptr;
             if (CALL(texture->GetSurfaceLevel(1, &level_one)) &&
@@ -1307,6 +1339,7 @@ static void dynamic_dxt()
             texture->Release();
         }
 
+        if (managed_only) continue;
         printf("=== %s copies that end partway through a block\n", f.name);
         IDirect3DTexture9 *dst = dxt_create(extent, D3DUSAGE_DYNAMIC, format, D3DPOOL_DEFAULT);
         IDirect3DTexture9 *src = dxt_create(extent, 0, format, D3DPOOL_SYSTEMMEM);
@@ -1416,6 +1449,7 @@ static void dynamic_dxt()
         dst->Release();
         src->Release();
     }
+    if (managed_only) return;
     for (const auto &f : formats)
         dxt_larger_source(f.format, f.name);
 }
@@ -1625,34 +1659,34 @@ static void run()
     argb->Release();
 }
 
-int main(int argc, char **argv)
+static int run_program(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0); /* keep what came before a crash */
-    bool reference = false;
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--warp-reference"))
-            reference = true;
+        if (!strcmp(argv[i], "--capture-reference") && i + 1 < argc && !reference.capture)
+            reference.capture = argv[++i];
+        else if (!strcmp(argv[i], "--compare-reference") && i + 1 < argc && !reference.compare)
+            reference.compare = argv[++i];
         else if (!strcmp(argv[i], "--dynamic-narrow"))
             narrow_only = true;
         else if (!strcmp(argv[i], "--dynamic-dxt"))
             dxt_only = true;
-        else
+        else {
+            puts("use --dynamic-dxt with --capture-reference FILE or --compare-reference FILE");
             return 2;
-    }
-    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) return 2;
-    UINT ordinal = reference ? 0 : D3DADAPTER_DEFAULT;
-    bool found = reference;
-    for (UINT i = 0; !reference && i < d3d->GetAdapterCount(); ++i) {
-        D3DADAPTER_IDENTIFIER9 id = {};
-        if (SUCCEEDED(d3d->GetAdapterIdentifier(i, 0, &id)) && id.VendorId == 0x10de) {
-            printf("adapter %u \"%s\"\n", i, id.Description);
-            ordinal = i;
-            found = true;
-            break;
         }
     }
-    if (!found) { puts("no NVIDIA Direct3D 9 adapter"); return 2; }
+    if ((reference.capture || reference.compare) && (!dxt_only || narrow_only ||
+            (reference.capture && reference.compare))) return 2;
+    if (!reference.load(dxt_schema, dxt_values)) return 2;
+    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!d3d) { puts("Direct3DCreate9 failed"); return 2; }
+    UINT ordinal;
+    if (!d3d9_reference::select(d3d, reference.capture, ordinal, reference.identity)) {
+        d3d->Release();
+        return 2;
+    }
+    d3d9_reference::print_caps(d3d, ordinal);
     HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                 nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -1664,26 +1698,22 @@ int main(int argc, char **argv)
     const HRESULT created = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
         D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
     if (FAILED(created)) {
-        printf("CreateDevice=0x%08lx\n", static_cast<unsigned long>(created));
+        d3d9_reference::print_identity(reference.identity);
+        printf("D3D9 HAL CreateDevice unavailable: 0x%08lx\n",
+               static_cast<unsigned long>(created));
+        d3d->Release();
+        DestroyWindow(window);
         return 2;
     }
-    if (!reference) {
-        const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
-        printf("osvgpu-wddm-umd.dll loaded=%u\n", ours);
-        if (!ours) ++failures;
+    const bool verified = d3d9_reference::check_device(reference.identity, reference.capture);
+    if (!verified && (reference.capture || reference.compare)) {
+        puts("device identity verification failed");
+        device->Release();
+        d3d->Release();
+        DestroyWindow(window);
+        return 2;
     }
-    reference_adapter = reference;
-    if (reference) {
-        const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
-        D3DADAPTER_IDENTIFIER9 id = {};
-        if (SUCCEEDED(d3d->GetAdapterIdentifier(ordinal, 0, &id)))
-            printf("reference adapter \"%s\" driver %s, osvgpu-wddm-umd.dll loaded=%u\n",
-                   id.Description, id.Driver, ours);
-        if (ours) {
-            puts("NO REFERENCE: adapter 0 is our own driver, so there is nothing to compare it with");
-            return 2;
-        }
-    }
+    if (!verified) ++failures;
     D3DCAPS9 caps = {};
     if (CALL(device->GetDeviceCaps(&caps)))
         printf("TextureOpCaps=0x%08lx MaxTextureBlendStages=%lu MaxSimultaneousTextures=%lu\n",
@@ -1711,6 +1741,12 @@ int main(int argc, char **argv)
     printf("device references left=%lu\n", left);
     d3d->Release();
     DestroyWindow(window);
+    if (!failures && !left && !reference.save(dxt_schema, dxt_values)) return 2;
     printf("%s failures=%u\n", failures || left ? "FAIL" : "PASS", failures);
     return failures || left ? 1 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    return d3d9_reference::exit_line(run_program(argc, argv));
 }

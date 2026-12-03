@@ -5,14 +5,15 @@
 // D3D9Ex. What a window shows is read back from the screen. Run as the
 // logged-on user.
 //
-// Usage: test_d3d9_window_ops <step> [--warp-reference]
+// Usage: test_d3d9_window_ops <step>
 // Steps: draw reset swapchain backbuffers interval stretch stretchmap query
 // event occlusion timestamp ex flipex flipex-argb ex-alpha flipex-alpha
 // present-stats
-// --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
-// itself against another implementation.
+// present-stats accepts --capture-reference FILE or --compare-reference FILE.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
 // adapter or device.
+#include "d3d9_reference.h"
+
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdio>
@@ -21,7 +22,11 @@
 static unsigned failures;
 static UINT ordinal;
 static POINT desktop; // the adapter's monitor origin
-static bool reference;
+static d3d9_reference::Session reference;
+static constexpr DWORD stats_schema = 2;
+static constexpr DWORD stats_values = 12 * (1 + 3 * 4);
+static bool reference_unavailable;
+
 
 static bool call(const char *what, HRESULT status)
 {
@@ -961,10 +966,32 @@ static void step_alpha(bool flip)
 // FLIPEX made with it (card #364). A measurement: it judges only that the calls
 // that make and present the chain succeed and that a last colour reaches the
 // screen.
+// Present IDs of submitted frames are deterministic. Display-side counters
+// and timestamps are asynchronous, so compare only zero, sentinel or
+// populated status for each field of a successful flagged statistics read.
+static DWORD stat_class(ULONGLONG value, ULONGLONG sentinel)
+{
+    return !value ? 0 : value == sentinel ? 1 : 2;
+}
+
 static void step_present_stats()
 {
     IDirect3D9Ex *d3d = nullptr;
-    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return;
+    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) {
+        reference_unavailable = true;
+        return;
+    }
+    D3DADAPTER_IDENTIFIER9 ex_id = {};
+    if (FAILED(d3d->GetAdapterIdentifier(ordinal, 0, &ex_id)) ||
+        strcmp(ex_id.Driver, reference.identity.driver) ||
+        strcmp(ex_id.Description, reference.identity.description) ||
+        ex_id.VendorId != reference.identity.vendor || ex_id.DeviceId != reference.identity.device) {
+        puts("D3D9Ex adapter identity differs from D3D9 selection");
+        reference_unavailable = true;
+        d3d->Release();
+        return;
+    }
+    bool printed_identity = false;
     D3DDISPLAYMODE mode = {};
     call("GetAdapterDisplayMode", d3d->GetAdapterDisplayMode(ordinal, &mode));
     printf("display %ux%u refresh=%u Hz\n", mode.Width, mode.Height, mode.RefreshRate);
@@ -1003,10 +1030,29 @@ static void step_present_stats()
                 behaviour, &pp, nullptr, &device);
             printf("create %s: CreateDeviceEx=0x%08lx\n", name,
                    static_cast<unsigned long>(made));
+            const size_t record = reference.observed.size();
+            reference.observed.resize(record + 13);
+            reference.observed[record] = made;
             if (FAILED(made)) {
-                if (interval < 2) ++failures;
+                if (interval < 2) {
+                    puts("windowed D3D9Ex HAL device unavailable for required case");
+                    reference_unavailable = true;
+                    ++failures;
+                }
                 DestroyWindow(window);
                 continue;
+            }
+            if (!printed_identity || reference.capture || reference.compare) {
+                const bool verified = d3d9_reference::check_device(reference.identity, reference.capture);
+                printed_identity = true;
+                if (!verified && (reference.capture || reference.compare)) {
+                    puts("device identity verification failed");
+                    reference_unavailable = true;
+                    release_device(device);
+                    DestroyWindow(window);
+                    d3d->Release();
+                    return;
+                }
             }
             IDirect3DSwapChain9 *chain = nullptr;
             IDirect3DSwapChain9Ex *chain_ex = nullptr;
@@ -1044,6 +1090,20 @@ static void step_present_stats()
                 D3DPRESENTSTATS stats;
                 memset(&stats, 0xa5, sizeof(stats));
                 const HRESULT read = chain_ex->GetPresentStats(&stats);
+                if (kind) {
+                    const size_t offset = record + 1 + reading * 4;
+                    reference.observed[offset] = counted;
+                    reference.observed[offset + 1] = counted == S_OK ? last : 0;
+                    reference.observed[offset + 2] = read;
+                    if (read == S_OK) {
+                        reference.observed[offset + 3] =
+                            stat_class(stats.PresentCount, 0xa5a5a5a5u) |
+                            stat_class(stats.PresentRefreshCount, 0xa5a5a5a5u) << 2 |
+                            stat_class(stats.SyncRefreshCount, 0xa5a5a5a5u) << 4 |
+                            stat_class(stats.SyncQPCTime.QuadPart, 0xa5a5a5a5a5a5a5a5ull) << 6 |
+                            stat_class(stats.SyncGPUTime.QuadPart, 0xa5a5a5a5a5a5a5a5ull) << 8;
+                    }
+                }
                 printf("stats %s %s: GetLastPresentCount=0x%08lx %u GetPresentStats=0x%08lx "
                        "PresentCount=0x%08x PresentRefreshCount=0x%08x SyncRefreshCount=0x%08x "
                        "SyncQPCTime=0x%016llx SyncGPUTime=0x%016llx\n", name, when[reading],
@@ -1064,27 +1124,38 @@ static void step_present_stats()
             release_device(device);
             DestroyWindow(window);
         }
+    if (!printed_identity) d3d9_reference::print_identity(reference.identity);
     d3d->Release();
 }
 
-int main(int argc, char **argv)
+static int run_program(int argc, char **argv)
 {
-    reference = argc == 3 && !strcmp(argv[2], "--warp-reference");
-    if (argc != 2 && !reference) return 2;
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc != 2 && argc != 4) {
+        puts("use present-stats with --capture-reference FILE or --compare-reference FILE");
+        return 2;
+    }
     const char *step = argv[1];
+    if (argc == 4) {
+        if (strcmp(step, "present-stats")) return 2;
+        if (!strcmp(argv[2], "--capture-reference")) reference.capture = argv[3];
+        else if (!strcmp(argv[2], "--compare-reference")) reference.compare = argv[3];
+        else return 2;
+    }
+    if (!reference.load(stats_schema, stats_values)) return 2;
     SetProcessDPIAware();
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) return 2;
-    ordinal = reference ? 0 : UINT_MAX;
-    for (UINT i = 0; !reference && i < d3d->GetAdapterCount(); ++i) {
-        D3DADAPTER_IDENTIFIER9 id = {};
-        if (SUCCEEDED(d3d->GetAdapterIdentifier(i, 0, &id)) && id.VendorId == 0x10de)
-            ordinal = i;
+    if (!d3d) { puts("Direct3DCreate9 failed"); return 2; }
+    if (!d3d9_reference::select(d3d, reference.capture, ordinal, reference.identity)) {
+        d3d->Release();
+        return 2;
     }
+    d3d9_reference::print_caps(d3d, ordinal);
     MONITORINFO monitor = {};
     monitor.cbSize = sizeof(monitor);
     if (ordinal == UINT_MAX || !GetMonitorInfoW(d3d->GetAdapterMonitor(ordinal), &monitor)) {
-        puts("no adapter");
+        puts("selected adapter has no usable display monitor");
+        d3d->Release();
         return 2;
     }
     desktop = {monitor.rcMonitor.left, monitor.rcMonitor.top};
@@ -1105,11 +1176,28 @@ int main(int argc, char **argv)
     else if (!strcmp(step, "ex-alpha")) step_alpha(false);
     else if (!strcmp(step, "flipex-alpha")) step_alpha(true);
     else if (!strcmp(step, "present-stats")) step_present_stats();
-    else return 2;
-    if (!reference)
-        printf("osvgpu-wddm-umd.dll loaded=%u\n",
-               GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr);
+    else {
+        d3d->Release();
+        return 2;
+    }
+    if (strcmp(step, "present-stats"))
+        d3d9_reference::check_device(reference.identity, false);
     d3d->Release();
+    if (reference_unavailable && (reference.capture || reference.compare)) return 2;
+    if (reference.compare) {
+        for (size_t i = 0; i < reference.expected.size(); ++i) {
+            if (reference.observed[i] == reference.expected[i]) continue;
+            printf("reference mismatch chain=%zu slot=%zu expected=0x%08lx got=0x%08lx\n",
+                   i / 13, i % 13, reference.expected[i], reference.observed[i]);
+            ++failures;
+        }
+    }
+    if (!failures && !reference.save(stats_schema, stats_values)) return 2;
     printf("%s %s failures=%u\n", failures ? "FAIL" : "PASS", step, failures);
     return failures ? 1 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    return d3d9_reference::exit_line(run_program(argc, argv));
 }
