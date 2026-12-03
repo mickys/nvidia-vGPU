@@ -14,7 +14,7 @@ For Plan 8, the owner authorizes the orchestrator and its lane workers to perfor
 | Publisher (changelog and NVOS live) | 1 | GPT-Luna (`gpt-6-luna`) | low | auto |
 | Fixers | 2 | GPT-6.2-Sol (`gpt-6.2-sol`) | low | auto |
 
-Role models set by the owner on 2026-12-03 to balance usage. Fixers changed from Claude Opus 5.5 medium to GPT-6.2-Sol low for every fixer spawned after the owner's instruction of 2026-12-03; fixers already running on Opus (#340, #29) finish there. GPT roles use provider `codex`; Claude roles use `claudeAgent_claudetwo`.
+Role models set by the owner on 2026-12-03 to balance usage. Fixers changed from Claude Opus 5.5 medium to GPT-6.2-Sol low for every fixer spawned after the owner's instruction of 2026-12-03; fixers already running on Opus (#340, #29) finish there. Exception decided by the owner on 2026-12-03: a fixer task that GPT-6.2-Sol's provider rejects with its safety filter ("flagged for possible cybersecurity risk"; #264 r3 was rejected twice) goes to Claude Opus 5.5 medium, and the owner is told each time. Codex sessions other than Terra have only `src`, the board directory and `/tmp` as writable roots: briefs for Sol must tell the worker to rerun writes under `tmp/` with escalated execution; a Luna merger could not write at all, so the coordinator merges accepted patches itself. GPT roles use provider `codex`; Claude roles use `claudeAgent_claudetwo`.
 
 The orchestrator owns triage and dispatch. Run up to four lane workers, two reviewers, one merger, one publisher, and two fixers concurrently as work becomes available. Fixers are separate from the four lanes.
 
