@@ -30,6 +30,9 @@ enum { FAKE_EVENT = 0x45564e54, FAKE_MUTEX = 0x4d555458, FAKE_FAST_MUTEX = 0x465
 
 /* ---- Clock ---------------------------------------------------------------- */
 static ULONGLONG clock_100ns;
+static NTSTATUS (*delay_hook)(void);
+
+void fake_set_delay_hook(NTSTATUS (*hook)(void)) { delay_hook = hook; }
 ULONGLONG fake_clock_100ns(void) { return clock_100ns; }
 void fake_clock_advance_100ns(ULONGLONG ticks) { clock_100ns += ticks; }
 
@@ -59,7 +62,7 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_
     (void)alertable;
     if (interval->QuadPart < 0)
         clock_100ns += (ULONGLONG)-interval->QuadPart;
-    return STATUS_SUCCESS;
+    return delay_hook ? delay_hook() : STATUS_SUCCESS;
 }
 
 /* ---- Fault injection ------------------------------------------------------ */
@@ -163,10 +166,20 @@ void ExFreePool(PVOID p) { ExFreePoolWithTag(p, 0); }
 /* Guest physical address == host virtual address, so the RM fake can follow a
  * page frame number the driver hands it. */
 PVOID MmSystemRangeStart = (PVOID)0x1000;
+static PVOID physical_override_address;
+static LONGLONG physical_override_value;
+
+void fake_override_physical_address(PVOID address, LONGLONG value)
+{
+    physical_override_address = address;
+    physical_override_value = value;
+}
+
 PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID address)
 {
     PHYSICAL_ADDRESS physical;
-    physical.QuadPart = (LONGLONG)(ULONG_PTR)address;
+    physical.QuadPart = physical_override_address && address == physical_override_address
+        ? physical_override_value : (LONGLONG)(ULONG_PTR)address;
     return physical;
 }
 BOOLEAN MmIsAddressValid(PVOID address) { return address != NULL; }
@@ -843,6 +856,7 @@ static fake_key the_key = {FAKE_KEY};
 typedef struct registry_value {
     char name[96];
     ULONG type, size;
+    unsigned long writes;
     UCHAR *data;
 } registry_value;
 static registry_value *registry;
@@ -864,7 +878,12 @@ static registry_value *registry_find(const char *name)
             return &registry[i];
     return NULL;
 }
-static void registry_store(const char *name, ULONG type, const void *data, ULONG size)
+unsigned long fake_registry_value_writes(const char *name)
+{
+    const registry_value *value = registry_find(name);
+    return value ? value->writes : 0;
+}
+static registry_value *registry_store(const char *name, ULONG type, const void *data, ULONG size)
 {
     registry_value *value = registry_find(name);
     if (!value) {
@@ -887,6 +906,7 @@ static void registry_store(const char *name, ULONG type, const void *data, ULONG
     memcpy(value->data, data, size);
     value->type = type;
     value->size = size;
+    return value;
 }
 void fake_registry_seed(const char *name, ULONG type, const void *data, ULONG size)
 {
@@ -940,7 +960,9 @@ NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type
     if (fault_hit(FAKE_FAULT_REGISTRY_SET))
         return STATUS_ACCESS_DENIED;
     ascii_name(name, ascii, sizeof(ascii));
-    registry_store(ascii, type, data, size);
+    if (irql != PASSIVE_LEVEL)
+        fake_fatal("ZwSetValueKey above PASSIVE_LEVEL");
+    ++registry_store(ascii, type, data, size)->writes;
     ++registry_writes;
     return STATUS_SUCCESS;
 }
@@ -1237,4 +1259,6 @@ void fake_reset(void)
     irql = PASSIVE_LEVEL;
     locks_held = critical_regions = 0;
     clock_100ns = 0;
+    delay_hook = NULL;
+    physical_override_address = NULL;
 }

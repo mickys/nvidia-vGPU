@@ -25,6 +25,8 @@ void fake_fatal(const char *format, ...) __attribute__((format(printf, 1, 2), no
  * when a test advances it. The performance counter runs at 10 MHz. */
 ULONGLONG fake_clock_100ns(void);
 void fake_clock_advance_100ns(ULONGLONG ticks);
+/* Run a test callback after advancing time for KeDelayExecutionThread. */
+void fake_set_delay_hook(NTSTATUS (*hook)(void));
 
 /* ---- Fault injection ------------------------------------------------------ */
 typedef enum fake_fault {
@@ -52,6 +54,8 @@ unsigned long fake_calls(fake_fault fault);
 size_t fake_pool_live(void);
 size_t fake_contiguous_live(void);
 size_t fake_mdl_live(void);
+/* Override the physical translation of one address until fake_reset. */
+void fake_override_physical_address(PVOID address, LONGLONG value);
 
 /* ---- Locks and IRQL -------------------------------------------------------- */
 KIRQL fake_irql(void);
@@ -73,6 +77,7 @@ unsigned fake_system_threads(void);
 int fake_registry_value(const char *name, ULONG *type, void *data, ULONG capacity,
                         ULONG *size);
 unsigned long fake_registry_writes(void);
+unsigned long fake_registry_value_writes(const char *name);
 /* Seed a value that ZwQueryValueKey will return. */
 void fake_registry_seed(const char *name, ULONG type, const void *data, ULONG size);
 

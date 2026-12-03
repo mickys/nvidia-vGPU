@@ -172,25 +172,34 @@ static int ctest_run_case(const ctest_case *test)
     /* Establish the group even if the child has not yet been scheduled. The
      * child also establishes it before running any test code. */
     (void)setpgid(child, child);
-    do {
-        waited = waitpid(child, &status, WNOHANG);
-        if (waited == child || (waited < 0 && errno != EINTR))
+    for (;;) {
+        siginfo_t info = {0};
+        if (waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT) < 0) {
+            if (errno == EINTR)
+                continue;
+            waited = -1;
             break;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0 ||
-            now.tv_sec > deadline.tv_sec ||
-            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+        }
+        if (info.si_pid == 0 &&
+            (clock_gettime(CLOCK_MONOTONIC, &now) < 0 ||
+             now.tv_sec > deadline.tv_sec ||
+             (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))) {
             timed_out = 1;
-            /* The leader is still unreaped, so its group ID cannot be reused.
-             * Also kill the leader directly if group setup never completed. */
+        }
+        if (info.si_pid != 0 || timed_out) {
+            /* Keep the leader unreaped until after killing its group. The
+             * descendants can otherwise outlive a successful case and keep
+             * the suite's output pipes open. The pinned PID prevents reuse. */
             (void)kill(-child, SIGKILL);
-            (void)kill(child, SIGKILL);
+            if (timed_out)
+                (void)kill(child, SIGKILL); /* Covers failed group setup. */
             do {
                 waited = waitpid(child, &status, 0);
             } while (waited < 0 && errno == EINTR);
             break;
         }
         nanosleep(&(const struct timespec){.tv_nsec = 10000000}, NULL);
-    } while (1);
+    }
 
     /* Each failure report fits in an atomic pipe write. Never wait for EOF:
      * a descendant may still hold the writing end. */

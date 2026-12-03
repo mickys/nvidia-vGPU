@@ -138,7 +138,10 @@ Compile `ctest_deadline_probe.c` with `cc -std=gnu11 -Wall -Wextra -Werror`
 and an output path in the run directory. Run it under a four-second outer
 `timeout`. Expect exit 1, a one-second timeout for the case that blocks
 SIGALRM and forks a descendant, a passing following case, and the final
-`SUITE deadline_probe total=2 passed=1 failed=1` line.
+`SUITE deadline_probe total=3 passed=2 failed=1` line. On Linux, also run
+`timeout 5 <probe> --check-cleanup`. It must exit 0 after the successful case
+leaves a sleeping descendant. The probe checks that the stderr pipe closes
+promptly and reaps the descendant to verify that the runner killed it.
 
 ## Adding a suite
 
@@ -180,3 +183,49 @@ suite reads the fixed handles from the headers when it runs. In the Python
 suite, the GPU address events are counted by a macro that replaces
 `osvgpu_wddm_va_event`. The C suite runs the real `osvgpu_wddm_va_event` and
 reads `adapter->va_history`.
+
+## RPC failure and adapter capability bits
+
+The adapter-bits suite scans the driver ABI header at runtime, as the Python
+script does. It checks single-bit masks, uniqueness within each of the three
+words, a full primary word and the fixed copy and compute assignments.
+
+The RPC suite uses the real miniport and wire encoder with capture enabled
+to exercise the capture receipt. Its host supplies replies through the fake
+RM ring. Registry checks sample the actual value and its write count by name.
+The fake delay hook can simulate a failed bootstrap sleep or complete a copy
+at a deterministic poll. A per-address physical translation override drives
+the descriptor failure without making the message page unreadable.
+
+| C case | Python section |
+| --- | --- |
+| `test_escape_mutex_release` | `releases` source scan: only the unlock helper releases the mutex |
+| `check_capture_reply` | Refused, missing, malformed and unacknowledged replies, and thread isolation |
+| `test_success_refusal_unmapped` | Main's success, host refusal and unmapped BAR paths |
+| `test_poisoned_once` | All seven exchange failures and the different start attempt |
+| `test_token_refusal` | Copy-channel token step with 0, 256 and 24 |
+| `check_guest_info` | Bootstrap publication latch and failure steps |
+| `check_dynamic_map` | Dynamic map success, refusal and poisoning |
+| `check_alias_free` | Alias cleanup after a refused map, including a failed free |
+| `check_copy` | Copy completion and timeout poisoning |
+| `check_under_escape_mutex` | Deferred records, preserved snapshots, and raised-IRQL release |
+
+The real transport requires send put/get to match before validating their
+alignment, so the invalid send-ring fixture supplies matching misaligned
+indices. A misaligned receive index reaches the real acknowledgement failure.
+The full alias-free exchange writes its own trace on transport failure. To
+observe the valid token at stage 7, the suite fails the next contiguous
+allocation. These inputs let the suite check the same driver decisions with
+the complete driver functions linked.
+
+The debug snapshot port exercises the complete miniport callback and packet
+packer. The case checks the little-endian v1–v3 wire layouts that the legacy
+reader consumed, including the exact size cutoffs, untouched bytes beyond the
+requested buffer, and the difference between fence zero and an unobserved
+completion. The legacy Python suite separately runs its Python reader.
+
+The DDI-table port checks the actual Render and Present pointers captured by
+the fake kernel at registration. It compiles the miniport twice with shared-map
+tracing forced off and on. Host-only compiler instrumentation checks the order
+of DMA tracking and the inner callbacks for both variants. A source check also
+rejects redundant slot assignments that leave the registered pointer unchanged.

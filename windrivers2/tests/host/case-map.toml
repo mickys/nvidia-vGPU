@@ -11,3 +11,30 @@ c = [
     "c-tests::test_wddm_resource_handles::test_refused_free_keeps_suffix",
     "c-tests::test_wddm_resource_handles::test_uncertain_reply_poisons_channel",
 ]
+
+[[map]]
+python = "python-tests::test_wddm_adapter_bits::test_wddm_adapter_bits"
+c = ["c-tests::test_wddm_adapter_bits::test_wddm_adapter_bits"]
+
+[[map]]
+python = "python-tests::test_wddm_rpc_failure::test_wddm_rpc_failure"
+c = [
+    "c-tests::test_wddm_rpc_failure::test_escape_mutex_release",
+    "c-tests::test_wddm_rpc_failure::check_capture_reply",
+    "c-tests::test_wddm_rpc_failure::test_success_refusal_unmapped",
+    "c-tests::test_wddm_rpc_failure::test_poisoned_once",
+    "c-tests::test_wddm_rpc_failure::test_token_refusal",
+    "c-tests::test_wddm_rpc_failure::check_guest_info",
+    "c-tests::test_wddm_rpc_failure::check_dynamic_map",
+    "c-tests::test_wddm_rpc_failure::check_alias_free",
+    "c-tests::test_wddm_rpc_failure::check_copy",
+    "c-tests::test_wddm_rpc_failure::check_under_escape_mutex",
+]
+
+[[map]]
+python = "python-tests::test_wddm_debug_snapshot::test_wddm_debug_snapshot"
+c = ["c-tests::test_wddm_debug_snapshot::test_wddm_debug_snapshot"]
+
+[[map]]
+python = "python-tests::test_wddm_ddi_table::test_wddm_ddi_table"
+c = ["c-tests::test_wddm_ddi_table::test_wddm_ddi_table"]
