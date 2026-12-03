@@ -7,26 +7,7 @@ use std::{fs, io};
 pub fn run(args: &[OsString], json_mode: bool) -> u8 {
     let root = Path::new("/mnt/vgpu");
     let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or_default()).collect();
-    let result: io::Result<(u8, Value)> = match args.as_slice() {
-        ["custody", "check"] => host::custody_check(root, &mut Live)
-            .map(|findings| (if findings.is_empty() { 0 } else { 2 }, json!({"findings": findings}))),
-        ["child", "status", slot] if host::SLOTS.contains(slot) => fs::read_to_string(root.join("ledger.jsonl"))
-            .and_then(|contents| host::ledger(&contents))
-            .and_then(|state| host::status(&mut Live, &state, slot))
-            .map(|status| (0, json!(status))),
-        ["status"] => fs::read_to_string(root.join("ledger.jsonl"))
-            .and_then(|contents| host::ledger(&contents))
-            .and_then(|state| {
-                host::SLOTS
-                    .into_iter()
-                    .map(|slot| host::status(&mut Live, &state, slot))
-                    .collect::<io::Result<Vec<_>>>()
-            })
-            .map(|slots| (0, json!({"slots": slots}))),
-        ["child", "reset" | "start" | "stop", slot, ..] if host::SLOTS[1..].contains(slot) => mutation_preflight(root),
-        ["base", "build" | "publish", ..] => mutation_preflight(root),
-        _ => Err(io::Error::other("unsupported host command")),
-    };
+    let result = dispatch(root, &args, &mut Live);
     let (exit, data, error) = match result {
         Ok((exit, data)) => (exit, data, None),
         Err(error) => (1, Value::Null, Some(error.to_string())),
@@ -51,6 +32,29 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
     exit
 }
 
+fn dispatch(root: &Path, args: &[&str], commands: &mut impl host::Commands) -> io::Result<(u8, Value)> {
+    match args {
+        ["custody", "check"] => host::custody_check(root, commands)
+            .map(|findings| (if findings.is_empty() { 0 } else { 2 }, json!({"findings": findings}))),
+        ["child", "status", slot] if host::SLOTS.contains(slot) => fs::read_to_string(root.join("ledger.jsonl"))
+            .and_then(|contents| host::ledger(&contents))
+            .and_then(|state| host::status(commands, &state, slot))
+            .map(|status| (0, json!(status))),
+        ["status"] => fs::read_to_string(root.join("ledger.jsonl"))
+            .and_then(|contents| host::ledger(&contents))
+            .and_then(|state| {
+                host::SLOTS
+                    .into_iter()
+                    .map(|slot| host::status(commands, &state, slot))
+                    .collect::<io::Result<Vec<_>>>()
+            })
+            .map(|slots| (0, json!({"slots": slots}))),
+        ["child", "reset" | "start" | "stop", slot, ..] if host::SLOTS[1..].contains(slot) => mutation_preflight(root),
+        ["base", "build" | "publish", ..] => mutation_preflight(root),
+        _ => Err(io::Error::other("unsupported host command")),
+    }
+}
+
 // The state-changing port waits for the deployed tool's lifecycle recordings.
 fn mutation_preflight(root: &Path) -> io::Result<(u8, Value)> {
     let state = host::ledger(&fs::read_to_string(root.join("ledger.jsonl"))?)?;
@@ -58,4 +62,49 @@ fn mutation_preflight(root: &Path) -> io::Result<(u8, Value)> {
         return Ok((2, json!({"refused_reason":"custody not taken (10.2)"})));
     }
     Err(io::Error::other("host lifecycle mutation requires the lifecycle port"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rounds_core::exchange::Exchange;
+
+    struct Domains;
+
+    impl host::Commands for Domains {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            assert_eq!(argv[..2], ["virsh", "domstate"]);
+            Ok(Exchange {
+                argv: argv.iter().map(|arg| (*arg).into()).collect(),
+                exit: Some(0),
+                stdout: Some("shut off\n".into()),
+                ..Exchange::default()
+            })
+        }
+    }
+
+    #[test]
+    fn host_cli_status_and_mutation_refusal() {
+        let root = std::env::temp_dir().join(format!("pt18-host-cli-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("ledger.jsonl"),
+            r#"{"id":"child/r0010/c04","kind":"child","op":"created"}"#,
+        )
+        .unwrap();
+        let mut domains = Domains;
+        let child = dispatch(&root, &["child", "status", "c04"], &mut domains).unwrap();
+        let status = dispatch(&root, &["status"], &mut domains).unwrap();
+        let refusal = dispatch(&root, &["child", "start", "c04"], &mut domains).unwrap();
+        let unknown = dispatch(&root, &["child", "status", "c99"], &mut domains);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(child.0, 0);
+        assert_eq!(child.1["child"]["id"], "child/r0010/c04");
+        assert_eq!(child.1["domain_state"], "shut off");
+        assert_eq!(status.0, 0);
+        assert_eq!(status.1["slots"].as_array().unwrap().len(), 5);
+        assert_eq!(status.1["slots"][4], child.1);
+        assert_eq!(refusal, (2, json!({"refused_reason":"custody not taken (10.2)"})));
+        assert!(unknown.is_err());
+    }
 }

@@ -67,6 +67,8 @@ pub mod admission;
 pub mod recovery;
 
 pub mod exchange;
+#[cfg(unix)]
+pub mod record;
 
 #[cfg(unix)]
 pub mod host;

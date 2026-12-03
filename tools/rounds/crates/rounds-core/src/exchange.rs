@@ -1,7 +1,12 @@
 //! External command recordings and ordered, fail-closed replay.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+
+mod payload;
+pub use payload::Payload;
+#[cfg(unix)]
+pub(crate) use payload::{rewrite_pull, rewrite_push};
 use std::io::{self, BufRead};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -12,14 +17,49 @@ pub struct Header {
     pub command: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Exchange {
+    pub call: Option<String>,
     pub argv: Vec<String>,
-    pub stdin_sha256: String,
-    pub exit: i32,
-    pub stdout: String,
-    pub stderr: String,
+    pub stdin_sha256: Option<String>,
+    pub exit: Option<i32>,
+    pub signal: Option<i32>,
+    pub cancelled: Option<Cancellation>,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payloads: Vec<Payload>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Cancellation {
+    pub cause: String,
+    pub pgid: Option<i32>,
+    pub term_sent: bool,
+    pub kill_sent: bool,
+    pub survivors: Vec<i32>,
+    pub units: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum ReplayEnd<'a> {
+    Exit(i32),
+    Signal(i32),
+    Cancelled(&'a Cancellation),
+}
+
+impl Exchange {
+    pub fn end(&self) -> io::Result<ReplayEnd<'_>> {
+        match (self.exit, self.signal, &self.cancelled) {
+            (Some(exit), None, None) => Ok(ReplayEnd::Exit(exit)),
+            (None, Some(signal), None) => Ok(ReplayEnd::Signal(signal)),
+            (None, None, Some(cancelled)) => Ok(ReplayEnd::Cancelled(cancelled)),
+            _ => Err(io::Error::other("expected exactly one exchange outcome")),
+        }
+    }
 }
 
 pub fn stdin_digest(stdin: &[u8]) -> String {
@@ -29,6 +69,8 @@ pub fn stdin_digest(stdin: &[u8]) -> String {
 pub struct Replay {
     pub header: Header,
     exchanges: VecDeque<Exchange>,
+    nested: Vec<Exchange>,
+    payloads: BTreeMap<String, Vec<u8>>,
 }
 
 impl Replay {
@@ -37,12 +79,30 @@ impl Replay {
         let header = lines
             .next()
             .ok_or_else(|| io::Error::other("missing fixture header"))??;
-        Ok(Self {
+        let mut replay = Self {
             header: serde_json::from_str(&header)?,
-            exchanges: lines
-                .map(|line| Ok(serde_json::from_str(&line?)?))
-                .collect::<io::Result<_>>()?,
-        })
+            exchanges: VecDeque::new(),
+            nested: Vec::new(),
+            payloads: BTreeMap::new(),
+        };
+        for line in lines {
+            let exchange: Exchange = serde_json::from_str(&line?)?;
+            exchange.end()?;
+            if exchange.depth == 0 {
+                replay.exchanges.push_back(exchange);
+            } else {
+                replay.nested.push(exchange);
+            }
+        }
+        Ok(replay)
+    }
+
+    pub fn nested(&self) -> &[Exchange] {
+        &self.nested
+    }
+
+    pub fn supply_payload(&mut self, bytes: Vec<u8>) {
+        self.payloads.insert(stdin_digest(&bytes), bytes);
     }
 
     pub fn run(&mut self, argv: &[String], stdin: &[u8]) -> io::Result<Exchange> {
@@ -50,13 +110,18 @@ impl Replay {
             .exchanges
             .front()
             .ok_or_else(|| io::Error::other("fixture exhausted"))?;
-        if next.argv != argv {
+        if !payload::matches_argv(next, argv)? {
             return Err(io::Error::other(format!("expected {:?}, got {argv:?}", next.argv)));
         }
-        if next.stdin_sha256 != stdin_digest(stdin) {
+        if let Some(expected) = &next.stdin_sha256
+            && *expected != stdin_digest(stdin)
+        {
             return Err(io::Error::other(format!("stdin digest mismatch for {argv:?}")));
         }
-        Ok(self.exchanges.pop_front().expect("checked above"))
+        let stdout = payload::replay_stdout(next, &self.payloads)?;
+        let mut next = self.exchanges.pop_front().expect("checked above");
+        next.stdout = stdout;
+        Ok(next)
     }
 
     pub fn finish(self) -> io::Result<()> {
@@ -127,15 +192,41 @@ pub mod process {
         }
         Ok(Exchange {
             argv,
-            stdin_sha256: stdin_digest(stdin),
-            exit: status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-            stdout: stdout
-                .join()
-                .map_err(|_| io::Error::other("stdout worker panicked"))??,
-            stderr: stderr
-                .join()
-                .map_err(|_| io::Error::other("stderr worker panicked"))??,
+            stdin_sha256: Some(stdin_digest(stdin)),
+            exit: status.code(),
+            signal: status.signal(),
+            stdout: Some(
+                stdout
+                    .join()
+                    .map_err(|_| io::Error::other("stdout worker panicked"))??,
+            ),
+            stderr: Some(
+                stderr
+                    .join()
+                    .map_err(|_| io::Error::other("stderr worker panicked"))??,
+            ),
             duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ..Exchange::default()
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn timed_out_command_kills_descendants_holding_capture_pipes() {
+        let marker = std::env::temp_dir().join(format!("pt18-timeout-{}", std::process::id()));
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "(sleep 1; printf leaked > \"$1\") & wait", "fixture"])
+            .arg(&marker);
+        let error = process::run(command, vec!["fixture".into()], b"", Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!marker.exists(), "descendant survived the command timeout");
     }
 }

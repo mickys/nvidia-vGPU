@@ -34,13 +34,23 @@ pub fn kill_group(pgid: i32, signal: i32) -> io::Result<()> {
     }
 }
 
+pub fn raise_self(signal: i32) -> io::Result<()> {
+    let pid = i32::try_from(std::process::id()).map_err(io::Error::other)?;
+    // SAFETY: this PID identifies the current process, so kill cannot target another process or group.
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn rejects_special_process_groups() {
         for pgid in [1, 0, -5] {
             assert_eq!(
-                super::kill_group(pgid, 0).unwrap_err().kind(),
+                super::kill_group(pgid, libc::SIGTERM).unwrap_err().kind(),
                 std::io::ErrorKind::InvalidInput
             );
         }

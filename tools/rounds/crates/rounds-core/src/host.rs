@@ -1,4 +1,4 @@
-use crate::exchange::{Exchange, Replay, process};
+use crate::exchange::{Exchange, Replay, ReplayEnd, process};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,16 +109,25 @@ impl Commands for Live {
     }
 }
 
+fn command_exit(result: &Exchange, argv: &[&str]) -> io::Result<i32> {
+    match result.end()? {
+        ReplayEnd::Exit(exit) => Ok(exit),
+        ReplayEnd::Signal(signal) => Err(io::Error::other(format!("{argv:?} died from signal {signal}"))),
+        ReplayEnd::Cancelled(cancelled) => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("{argv:?} cancelled: {}", cancelled.cause),
+        )),
+    }
+}
+
 fn output(commands: &mut impl Commands, argv: &[&str]) -> io::Result<String> {
     let result = commands.run(argv)?;
-    if result.exit == 0 {
-        Ok(result.stdout)
-    } else {
-        Err(io::Error::other(format!(
-            "{argv:?} exited {}: {}",
-            result.exit,
-            result.stderr.trim()
-        )))
+    match command_exit(&result, argv)? {
+        0 => Ok(result.stdout.unwrap_or_default()),
+        exit => Err(io::Error::other(format!(
+            "{argv:?} exited {exit}: {}",
+            result.stderr.as_deref().unwrap_or_default().trim()
+        ))),
     }
 }
 
@@ -272,9 +281,10 @@ pub fn trigger_findings(keys: &str, units: &[(String, String)]) -> BTreeSet<Stri
         }
     }
     for (unit, text) in units {
-        if text
-            .lines()
-            .any(|line| !line.trim_start().starts_with(['#', ';']) && old_trigger(line))
+        if old_trigger(unit)
+            || text
+                .lines()
+                .any(|line| !line.trim_start().starts_with(['#', ';']) && old_trigger(line))
         {
             findings.insert(format!("enabled old-route trigger: {unit}"));
         }
@@ -310,6 +320,7 @@ pub fn custody_check(root: &Path, commands: &mut impl Commands) -> io::Result<BT
         root,
         Path::new("/proc"),
         Path::new("/root/.ssh/authorized_keys"),
+        Path::new("/etc"),
         commands,
     )
 }
@@ -318,7 +329,19 @@ fn custody_check_with(
     root: &Path,
     proc_root: &Path,
     keys_path: &Path,
+    etc: &Path,
     commands: &mut impl Commands,
+) -> io::Result<BTreeSet<String>> {
+    custody_check_with_proc_reader(root, proc_root, keys_path, etc, commands, |path| fs::read(path))
+}
+
+fn custody_check_with_proc_reader(
+    root: &Path,
+    proc_root: &Path,
+    keys_path: &Path,
+    etc: &Path,
+    commands: &mut impl Commands,
+    read_cmdline: impl Fn(&Path) -> io::Result<Vec<u8>>,
 ) -> io::Result<BTreeSet<String>> {
     let lock = File::open(root.join("ledger.lock"))?;
     let held = match lock.try_lock() {
@@ -326,7 +349,9 @@ fn custody_check_with(
         Err(TryLockError::WouldBlock) => true,
         Err(TryLockError::Error(err)) => return Err(err),
     };
-    let state = ledger(&fs::read_to_string(root.join("ledger.jsonl"))?)?;
+    let contents = fs::read_to_string(root.join("ledger.jsonl"))?;
+    drop(lock);
+    let state = ledger(&contents)?;
     let mut findings = ledger_findings(&state);
     if held {
         findings.insert("ledger.lock is held".into());
@@ -384,9 +409,9 @@ fn custody_check_with(
         path.file_name()
             .is_some_and(|name| name.to_str().is_some_and(|name| name.parse::<u32>().is_ok()))
     }) {
-        let cmdline = match fs::read(path.join("cmdline")) {
+        let cmdline = match read_cmdline(&path.join("cmdline")) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).replace('\0', " "),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) => continue,
             Err(err) => return Err(err),
         };
         if let Some(name) = OLD_PROCESSES.iter().find(|name| cmdline.contains(**name)) {
@@ -417,12 +442,75 @@ fn custody_check_with(
             "--no-pager",
         ],
     )?;
-    let mut units = Vec::new();
+    let mut unit_names = BTreeSet::new();
     for unit in files.lines().filter_map(|line| line.split_whitespace().next()) {
-        units.push((unit.to_owned(), output(commands, &["systemctl", "cat", "--", unit])?));
+        unit_names.insert(unit.to_owned());
+        if [".timer", ".path", ".socket"]
+            .iter()
+            .any(|suffix| unit.ends_with(suffix))
+        {
+            let targets = output(
+                commands,
+                &["systemctl", "show", "--property=Triggers", "--value", "--", unit],
+            )?;
+            unit_names.extend(targets.split_whitespace().map(str::to_owned));
+        }
     }
+    let units = unit_names
+        .into_iter()
+        .map(|unit| {
+            let text = output(commands, &["systemctl", "cat", "--", &unit])?;
+            Ok((unit, text))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     findings.extend(trigger_findings(&keys, &units));
+    cron_findings(etc, commands, &mut findings)?;
     Ok(findings)
+}
+
+fn cron_findings(etc: &Path, commands: &mut impl Commands, findings: &mut BTreeSet<String>) -> io::Result<()> {
+    fn check(text: &str, source: &str, findings: &mut BTreeSet<String>) {
+        for (index, line) in text.lines().enumerate() {
+            if !line.trim_start().starts_with('#') && old_trigger(line) {
+                findings.insert(format!("old-route cron trigger: {source}:{}", index + 1));
+            }
+        }
+    }
+
+    let argv = ["crontab", "-u", "root", "-l"];
+    let cron = commands.run(&argv)?;
+    let stderr = cron.stderr.as_deref().unwrap_or_default().trim();
+    match command_exit(&cron, &argv)? {
+        0 => check(cron.stdout.as_deref().unwrap_or_default(), "root crontab", findings),
+        1 if stderr == "no crontab for root" => (),
+        _ => {
+            return Err(io::Error::other(format!("unable to list root crontab: {}", stderr)));
+        }
+    }
+
+    for path in optional_entries(etc)? {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if name == "crontab" {
+            check(&fs::read_to_string(&path)?, &path.display().to_string(), findings);
+        } else if name.starts_with("cron.") && path.is_dir() {
+            for entry in entries(&path)? {
+                let metadata = match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        findings.insert(format!("missing cron target: {}", entry.display()));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if metadata.is_file() {
+                    let source = entry.display().to_string();
+                    let text = String::from_utf8_lossy(&fs::read(&entry)?).into_owned();
+                    check(&text, &source, findings);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -454,21 +542,24 @@ mod tests {
         assert!(replay.run(&["wrong".into()], b"").is_err());
         let reply = replay.run(&first, b"").unwrap();
         for slot in SLOTS {
-            assert!(reply.stdout.lines().any(|name| name == format!("vgpu-round-{slot}")));
+            assert!(
+                reply
+                    .stdout
+                    .as_deref()
+                    .unwrap()
+                    .lines()
+                    .any(|name| name == format!("vgpu-round-{slot}"))
+            );
         }
         let mut xml_count = 0;
         for line in INVENTORY.lines().skip(2) {
             let expected: Exchange = serde_json::from_str(line).unwrap();
             let reply = replay.run(&expected.argv, b"").unwrap();
             if reply.argv[1] == "dumpxml" {
-                assert!(
-                    reply
-                        .stdout
-                        .contains("<currentMemory unit='KiB'>8388608</currentMemory>")
-                );
-                assert!(reply.stdout.contains("<memory unit='KiB'>8388608</memory>"));
-                let balloon = reply
-                    .stdout
+                let stdout = reply.stdout.as_deref().unwrap();
+                assert!(stdout.contains("<currentMemory unit='KiB'>8388608</currentMemory>"));
+                assert!(stdout.contains("<memory unit='KiB'>8388608</memory>"));
+                let balloon = stdout
                     .split_once("<memballoon model='virtio'>")
                     .unwrap()
                     .1
@@ -484,17 +575,67 @@ mod tests {
         replay.finish().unwrap();
     }
 
+    #[test]
+    fn host_replay_maps_cancellation_to_interrupted_command() {
+        let header = INVENTORY.lines().next().unwrap();
+        let line = json!({
+            "argv":["virsh", "domstate", "vgpu-round-c04"],
+            "call":"1234567890abcdef",
+            "stdin_sha256":null,
+            "exit":null,
+            "signal":null,
+            "cancelled":{"cause":"wrapper-ended","pgid":2048,"term_sent":true,
+                "kill_sent":false,"survivors":[],"units":[]},
+            "stdout":null,
+            "stderr":null,
+            "duration_ms":100,
+            "depth":0
+        });
+        let mut replay = Replay::read(Cursor::new(format!("{header}\n{line}\n"))).unwrap();
+        let error = output(&mut replay, &["virsh", "domstate", "vgpu-round-c04"]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(error.to_string().contains("cancelled: wrapper-ended"));
+        replay.finish().unwrap();
+    }
+
+    #[test]
+    fn trigger_unit_name_counts_even_without_matching_contents() {
+        let findings = trigger_findings("", &[("vgpu-rounds.service".into(), "ExecStart=/bin/true".into())]);
+        assert_eq!(
+            findings,
+            BTreeSet::from(["enabled old-route trigger: vgpu-rounds.service".into()])
+        );
+    }
+
     #[derive(Default)]
     struct Fake {
         busy: bool,
         builder_running: bool,
         domstate_fails: bool,
+        crontab_fails: bool,
+        probe_lock: Option<PathBuf>,
     }
 
     impl Commands for Fake {
         fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            if let Some(path) = &self.probe_lock {
+                // A child forked by a concurrent test can briefly inherit a locked open file
+                // description; only a lock that stays held for the bound means the check kept it.
+                let probe = File::open(path)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    match probe.try_lock() {
+                        Ok(()) => break,
+                        Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("ledger lock held during external command: {error:?}"),
+                    }
+                }
+            }
             let (exit, stderr) = match argv {
                 ["virsh", "domstate", "vgpu-round-c02"] if self.domstate_fails => (1, "domain unavailable"),
+                ["crontab", "-u", "root", "-l"] if self.crontab_fails => (1, "permission denied"),
                 _ => (0, ""),
             };
             let stdout = match argv {
@@ -504,19 +645,33 @@ mod tests {
                 ["virsh", "domstate", _] => "shut off\n".into(),
                 ["virsh", "list", "--all", "--name"] => SLOTS.map(|s| format!("vgpu-round-{s}\n")).concat(),
                 ["virsh", "list", "--state-running", "--name"] => String::new(),
-                ["systemctl", "list-unit-files", ..] if self.busy => "old.timer enabled enabled\n".into(),
+                ["systemctl", "list-unit-files", ..] if self.busy => {
+                    "old.timer enabled enabled\nold.path enabled enabled\nold.socket enabled enabled\n".into()
+                }
                 ["systemctl", "list-unit-files", ..] => String::new(),
-                ["systemctl", "cat", "--", "old.timer"] => "ExecStart=/usr/local/sbin/vgpu-rounds status\n".into(),
+                ["systemctl", "show", .., "old.timer"] => "legacy.service\n".into(),
+                ["systemctl", "show", .., "old.path"] => "path-target.service\n".into(),
+                ["systemctl", "show", .., "old.socket"] => "socket-target.service\n".into(),
+                ["systemctl", "cat", "--", "old.path" | "old.socket"] => String::new(),
+                ["systemctl", "cat", "--", "old.timer"] => "[Timer]\nUnit=legacy.service\n".into(),
+                [
+                    "systemctl",
+                    "cat",
+                    "--",
+                    "legacy.service" | "path-target.service" | "socket-target.service",
+                ] => "ExecStart=/usr/local/sbin/vgpu-rounds status\n".into(),
+                ["crontab", "-u", "root", "-l"] if self.busy => "@reboot /usr/local/sbin/vgpu-rounds status\n".into(),
+                ["crontab", "-u", "root", "-l"] => String::new(),
                 ["qemu-img", "info", "-U", "--output=json", _] => "{}".into(),
                 _ => panic!("unexpected command: {argv:?}"),
             };
             Ok(Exchange {
                 argv: argv.iter().map(|arg| (*arg).into()).collect(),
-                stdin_sha256: crate::exchange::stdin_digest(b""),
-                exit,
-                stdout,
-                stderr: stderr.into(),
-                duration_ms: 0,
+                stdin_sha256: Some(crate::exchange::stdin_digest(b"")),
+                exit: Some(exit),
+                stdout: Some(stdout),
+                stderr: Some(stderr.into()),
+                ..Exchange::default()
             })
         }
     }
@@ -564,6 +719,7 @@ mod tests {
             &sandbox.0.join("vgpu"),
             &sandbox.0.join("proc"),
             &sandbox.0.join("authorized_keys"),
+            &sandbox.0.join("etc"),
             &mut fake,
         )
         .unwrap();
@@ -581,6 +737,7 @@ mod tests {
             &sandbox.0.join("vgpu"),
             &sandbox.0.join("proc"),
             &sandbox.0.join("authorized_keys"),
+            &sandbox.0.join("etc"),
             &mut fake,
         )
         .unwrap();
@@ -594,6 +751,54 @@ mod tests {
     }
 
     #[test]
+    fn custody_fails_when_root_crontab_is_unreadable() {
+        let (sandbox, _) = clean_custody_sandbox();
+        let error = custody_check_with(
+            &sandbox.0.join("vgpu"),
+            &sandbox.0.join("proc"),
+            &sandbox.0.join("authorized_keys"),
+            &sandbox.0.join("etc"),
+            &mut Fake {
+                crontab_fails: true,
+                ..Fake::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "unable to list root crontab: permission denied");
+    }
+
+    #[test]
+    fn custody_tolerates_process_exiting_during_cmdline_read() {
+        let (sandbox, _) = clean_custody_sandbox();
+        let proc = sandbox.0.join("proc");
+        fs::create_dir(proc.join("42")).unwrap();
+        fs::create_dir(proc.join("43")).unwrap();
+        let findings = custody_check_with_proc_reader(
+            &sandbox.0.join("vgpu"),
+            &proc,
+            &sandbox.0.join("authorized_keys"),
+            &sandbox.0.join("etc"),
+            &mut Fake::default(),
+            |path| {
+                if path == proc.join("42/cmdline") {
+                    Err(io::Error::from_raw_os_error(libc::ESRCH))
+                } else {
+                    assert_eq!(path, proc.join("43/cmdline"));
+                    Ok(b"vgpu_c04_broker".to_vec())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            findings,
+            BTreeSet::from([format!(
+                "old-route process {}: vgpu_c04_broker",
+                proc.join("43").display()
+            )])
+        );
+    }
+
+    #[test]
     fn custody_reports_all_blockers_and_accepts_clean_host() {
         let (sandbox, mut input) = clean_custody_sandbox();
         let root = sandbox.0.join("vgpu");
@@ -601,8 +806,16 @@ mod tests {
         let keys = sandbox.0.join("authorized_keys");
         let lock_path = root.join("ledger.lock");
         let ledger_path = root.join("ledger.jsonl");
-        let mut fake = Fake::default();
-        assert!(custody_check_with(&root, &proc, &keys, &mut fake).unwrap().is_empty());
+        let mut fake = Fake {
+            probe_lock: Some(lock_path.clone()),
+            ..Fake::default()
+        };
+        fs::create_dir_all(proc.join("42")).unwrap();
+        assert!(
+            custody_check_with(&root, &proc, &keys, &sandbox.0.join("etc"), &mut fake)
+                .unwrap()
+                .is_empty()
+        );
 
         for event in [
             json!({"id":"round/r1","kind":"round","op":"created"}),
@@ -620,7 +833,19 @@ mod tests {
         fs::write(root.join("slots/c04/disk.qcow2"), "").unwrap();
         fs::create_dir(root.join(".admission")).unwrap();
         fs::write(root.join(".admission/fence"), "").unwrap();
-        fs::create_dir(proc.join("42")).unwrap();
+        fs::create_dir_all(sandbox.0.join("etc/cron.d")).unwrap();
+        fs::write(
+            sandbox.0.join("etc/cron.d/legacy"),
+            "@reboot root /usr/local/sbin/vgpu-rounds audit\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("missing", sandbox.0.join("etc/cron.d/dangling")).unwrap();
+        fs::create_dir_all(sandbox.0.join("etc/cron.daily")).unwrap();
+        fs::write(
+            sandbox.0.join("etc/cron.daily/legacy"),
+            "/usr/local/bin/vgpu_c04_broker\n",
+        )
+        .unwrap();
         fs::write(proc.join("42/cmdline"), b"python3\0/usr/local/sbin/vgpu-rounds\0status").unwrap();
         fs::write(
             &keys,
@@ -640,8 +865,9 @@ mod tests {
                 Err(error) => panic!("ledger.lock: {error:?}"),
             }
         }
+        fake.probe_lock = None;
         fake.busy = true;
-        let findings = custody_check_with(&root, &proc, &keys, &mut fake).unwrap();
+        let findings = custody_check_with(&root, &proc, &keys, &sandbox.0.join("etc"), &mut fake).unwrap();
         for expected in [
             "live ledger entry: round/r1",
             "live ledger entry: child/r1/c04",
@@ -654,7 +880,13 @@ mod tests {
             "admission fence:",
             "old-route process:",
             "authorized_keys",
-            "enabled old-route trigger: old.timer",
+            "enabled old-route trigger: legacy.service",
+            "enabled old-route trigger: path-target.service",
+            "enabled old-route trigger: socket-target.service",
+            "cron.d/dangling",
+            "old-route cron trigger: root crontab",
+            "cron.d/legacy:1",
+            "cron.daily/legacy:1",
             "missing:",
             "bad backing:",
             "orphan:",

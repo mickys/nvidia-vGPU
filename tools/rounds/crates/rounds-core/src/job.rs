@@ -1058,14 +1058,14 @@ fn vanished(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
-struct ProcStat {
-    pid: i32,
-    pgid: i32,
-    zombie: bool,
-    starttime: u64,
+pub(crate) struct ProcStat {
+    pub(crate) pid: i32,
+    pub(crate) pgid: i32,
+    pub(crate) zombie: bool,
+    pub(crate) starttime: u64,
 }
 
-fn proc_stat(pid: i32) -> io::Result<Option<ProcStat>> {
+pub(crate) fn proc_stat(pid: i32) -> io::Result<Option<ProcStat>> {
     let stat = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(error) if vanished(&error) || error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
@@ -1094,7 +1094,7 @@ fn proc_starttime(pid: i32) -> io::Result<Option<u64>> {
     Ok(proc_stat(pid)?.map(|stat| stat.starttime))
 }
 
-fn processes() -> io::Result<Vec<ProcStat>> {
+pub(crate) fn processes() -> io::Result<Vec<ProcStat>> {
     let mut processes = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -1107,7 +1107,7 @@ fn processes() -> io::Result<Vec<ProcStat>> {
     Ok(processes)
 }
 
-fn signal_group(pgid: i32, signal: i32) -> io::Result<bool> {
+pub(crate) fn signal_group(pgid: i32, signal: i32) -> io::Result<bool> {
     match kill_group(pgid, signal) {
         Ok(()) => Ok(true),
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),

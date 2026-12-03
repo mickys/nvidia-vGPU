@@ -11,7 +11,7 @@ mod host;
 #[cfg(unix)]
 mod local;
 #[cfg(unix)]
-mod record;
+use rounds_core::record;
 #[cfg(target_os = "linux")]
 mod toolchain;
 
@@ -49,6 +49,12 @@ fn main() -> ExitCode {
     }
     #[cfg(not(unix))]
     let _ = executable;
+    #[cfg(unix)]
+    if let [command, rest @ ..] = args.as_slice()
+        && command == "record-reaper"
+    {
+        return ExitCode::from(record::reaper_entry(rest));
+    }
     match args.as_slice() {
         [arg] if arg == OsStr::new("--version") => println!("{VERSION}"),
         [arg] if arg == OsStr::new("--help") => {
