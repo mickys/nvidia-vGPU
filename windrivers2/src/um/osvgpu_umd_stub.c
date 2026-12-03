@@ -160,9 +160,9 @@ static void osvgpu_trace_ddi(const char *message, DWORD length)
                 return;
         }
     }
-    /* Keep the legacy log available when ETW is unavailable. If the trace
-     * directory exists, each process writes <exe>-<pid>.log there instead, so
-     * that every line has an owner (tools/logon_ddi_trace.py). */
+    /* The legacy log when ETW is off, its folder made if missing (card #29). With
+     * osvgpu\trace there, a process writes <exe>-<pid>.log (logon_ddi_trace.py). */
+    (void)CreateDirectoryA("C:\\ProgramData\\osvgpu", NULL);
     char path[MAX_PATH * 2] = "C:\\ProgramData\\osvgpu\\umd-ddi-trace.txt";
     const DWORD directory = GetFileAttributesA("C:\\ProgramData\\osvgpu\\trace");
     if (directory != INVALID_FILE_ATTRIBUTES && (directory & FILE_ATTRIBUTE_DIRECTORY)) {

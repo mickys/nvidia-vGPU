@@ -32,6 +32,20 @@
 #define OSVGPU_D3D12_QUEUE_MAGIC 0x51323144u
 #define OSVGPU_D3D12_LIST_MAGIC 0x4c323144u
 
+/* Queue creation leaves a line per step and per refusal in a build with
+ * OSVGPU_DDI_TRACE (osvgpu_trace_status in osvgpu_umd_stub.c); a test may
+ * supply its own. */
+#ifndef OSVGPU_D3D12_TRACE
+#if defined(OSVGPU_DDI_TRACE) && OSVGPU_DDI_TRACE
+#define OSVGPU_D3D12_TRACE(label, value) osvgpu_trace_status((label), (HRESULT)(value))
+#else
+#define OSVGPU_D3D12_TRACE(label, value) ((void)0)
+#endif
+#endif
+
+/* A paging operation that did not finish in osvgpu_d3d12_wait_ms. */
+#define OSVGPU_D3D12_E_PAGING_TIMEOUT HRESULT_FROM_WIN32(ERROR_TIMEOUT)
+
 #define OSVGPU_D3D12_SLOTS 8u /* in a command buffer */
 #define OSVGPU_D3D12_BUFFERS 32u /* at most, in a queue */
 #define OSVGPU_D3D12_SLOT_BYTES 16384u
@@ -62,6 +76,8 @@ struct osvgpu_d3d12_queue {
     SRWLOCK lock;
     HANDLE context;
     D3DKMT_HANDLE paging_queue;
+    BOOL kernel_paging; /* the paging queue is the device's kernel callbacks' */
+    HRESULT failure;    /* why the queue could not be made */
     const volatile UINT64 *paging_fence;
     UINT buffer_count;
     struct osvgpu_d3d12_buffer buffers[OSVGPU_D3D12_BUFFERS];
@@ -176,13 +192,29 @@ static BOOL osvgpu_d3d12_free_buffer(struct osvgpu_d3d12_device *device,
     return TRUE;
 }
 
+/* Records why the queue is not made: a callback's own failure, or
+ * E_UNEXPECTED where it succeeded without what it should have given. */
+static BOOL osvgpu_d3d12_refuse(struct osvgpu_d3d12_queue *queue, HRESULT status)
+{
+    queue->failure = FAILED(status) ? status : E_UNEXPECTED;
+    return FALSE;
+}
+
+/* The command buffer test below, for the reason it gives when it fails. */
+static BOOL osvgpu_d3d12_usable_address(D3DGPU_VIRTUAL_ADDRESS address)
+{
+    return address && !(address % 4096u) && address < OSVGPU_GPFIFO_GPU_VA_LIMIT &&
+        OSVGPU_D3D12_BUFFER_BYTES <= OSVGPU_GPFIFO_GPU_VA_LIMIT - address;
+}
+
 /* Fills the empty `buffer`; a failure leaves what was made for the caller to
- * free. */
+ * free and its reason in queue->failure. */
 static BOOL osvgpu_d3d12_make_buffer(struct osvgpu_d3d12_queue *queue,
     struct osvgpu_d3d12_buffer *buffer)
 {
     struct osvgpu_d3d12_device *device = queue->device;
 
+    queue->failure = E_OUTOFMEMORY;
     buffer->memory = VirtualAlloc(NULL, OSVGPU_D3D12_BUFFER_BYTES,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!buffer->memory)
@@ -206,10 +238,11 @@ static BOOL osvgpu_d3d12_make_buffer(struct osvgpu_d3d12_queue *queue,
         .PrivateDriverDataSize = sizeof(desc),
     };
     D3D12DDICB_ALLOCATE_0022 allocate = {.NumAllocations = 1, .pAllocationInfo = &info};
-    if (FAILED(device->core->pfnAllocateCb(
-            (D3D12DDI_HRTDEVICE){device->runtime_device}, &allocate)) ||
-        !info.hAllocation)
-        return FALSE;
+    HRESULT status = device->core->pfnAllocateCb(
+        (D3D12DDI_HRTDEVICE){device->runtime_device}, &allocate);
+    OSVGPU_D3D12_TRACE("D3D12 queue AllocateCb", status);
+    if (FAILED(status) || !info.hAllocation)
+        return osvgpu_d3d12_refuse(queue, status);
     buffer->allocation = info.hAllocation;
 
     D3DDDI_MAPGPUVIRTUALADDRESS map = {
@@ -218,10 +251,15 @@ static BOOL osvgpu_d3d12_make_buffer(struct osvgpu_d3d12_queue *queue,
         .SizeInPages = OSVGPU_D3D12_BUFFER_BYTES / 4096u,
     };
     map.Protection.Write = 1;
-    HRESULT status = device->kernel->pfnMapGpuVirtualAddressCb(device->runtime_device, &map);
+    status = device->kernel->pfnMapGpuVirtualAddressCb(device->runtime_device, &map);
+    OSVGPU_D3D12_TRACE("D3D12 queue MapGpuVirtualAddressCb", status);
     if (FAILED(status) && status != E_PENDING)
-        return FALSE;
+        return osvgpu_d3d12_refuse(queue, status);
     buffer->address = map.VirtualAddress;
+    OSVGPU_D3D12_TRACE("D3D12 queue buffer GPU VA high", buffer->address >> 32);
+    OSVGPU_D3D12_TRACE("D3D12 queue buffer GPU VA low", (UINT32)buffer->address);
+    queue->failure = osvgpu_d3d12_usable_address(buffer->address) ?
+        OSVGPU_D3D12_E_PAGING_TIMEOUT : E_UNEXPECTED;
     /* Host semaphore methods carry 40 address bits. */
     if (!buffer->address || buffer->address % 4096u ||
         buffer->address >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
@@ -235,6 +273,8 @@ static BOOL osvgpu_d3d12_make_buffer(struct osvgpu_d3d12_queue *queue,
         .AllocationList = &buffer->allocation,
     };
     status = device->kernel->pfnMakeResidentCb(device->runtime_device, &resident);
+    OSVGPU_D3D12_TRACE("D3D12 queue MakeResidentCb", status);
+    queue->failure = status == E_PENDING ? OSVGPU_D3D12_E_PAGING_TIMEOUT : status;
     if (FAILED(status) && status != E_PENDING)
         return FALSE;
     return status != E_PENDING ||
@@ -263,7 +303,8 @@ static void osvgpu_d3d12_close_queue(struct osvgpu_d3d12_queue *queue)
         (void)osvgpu_d3d12_free_buffer(device, &queue->buffers[i - 1u]);
     if (queue->paging_queue) {
         const D3DDDI_DESTROYPAGINGQUEUE destroy = {.hPagingQueue = queue->paging_queue};
-        const HRESULT destroyed =
+        const HRESULT destroyed = queue->kernel_paging ?
+            device->kernel->pfnDestroyPagingQueueCb(device->runtime_device, &destroy) :
             device->core->pfnDestroyPagingQueueCb(queue->runtime, &destroy);
         (void)destroyed; /* nothing depends on it */
     }
@@ -275,20 +316,29 @@ static BOOL osvgpu_d3d12_build_queue(struct osvgpu_d3d12_queue *queue)
     struct osvgpu_d3d12_device *device = queue->device;
 
     D3DDDICB_CREATECONTEXTVIRTUAL context = {.NodeOrdinal = 0};
-    if (FAILED(device->core->pfnCreateContextVirtualCb(queue->runtime, &context)) ||
-        !context.hContext)
-        return FALSE;
+    HRESULT status = device->core->pfnCreateContextVirtualCb(queue->runtime, &context);
+    OSVGPU_D3D12_TRACE("D3D12 queue CreateContextVirtualCb", status);
+    if (FAILED(status) || !context.hContext)
+        return osvgpu_d3d12_refuse(queue, status);
     queue->context = context.hContext;
 
+    /* The paging queue is the device's: through the kernel callbacks when the
+     * runtime leaves the core-layer pair out, as D3D12Core does (card #29). */
     D3DDDICB_CREATEPAGINGQUEUE paging = {.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL};
-    if (FAILED(device->core->pfnCreatePagingQueueCb(queue->runtime, &paging)) ||
-        !paging.hPagingQueue)
-        return FALSE;
+    status = queue->kernel_paging ?
+        device->kernel->pfnCreatePagingQueueCb(device->runtime_device, &paging) :
+        device->core->pfnCreatePagingQueueCb(queue->runtime, &paging);
+    OSVGPU_D3D12_TRACE(queue->kernel_paging ? "D3D12 queue kernel CreatePagingQueueCb" :
+        "D3D12 queue core CreatePagingQueueCb", status);
+    if (FAILED(status) || !paging.hPagingQueue)
+        return osvgpu_d3d12_refuse(queue, status);
     queue->paging_queue = paging.hPagingQueue;
     queue->paging_fence = paging.FenceValueCPUVirtualAddress;
-    if (!queue->paging_fence ||
-        !osvgpu_d3d12_make_buffer(queue, &queue->buffers[0]))
+    if (!queue->paging_fence)
+        return osvgpu_d3d12_refuse(queue, E_UNEXPECTED);
+    if (!osvgpu_d3d12_make_buffer(queue, &queue->buffers[0]))
         return FALSE;
+    OSVGPU_D3D12_TRACE("D3D12 queue made", 0);
     queue->buffer_count = 1;
     return TRUE;
 }
@@ -382,10 +432,61 @@ static void osvgpu_d3d12_bind_copy(struct osvgpu_d3d12_queue *queue)
 /* One direct queue (3D, with or without compute and copy) or a copy queue. */
 static BOOL osvgpu_d3d12_queue_kind(D3D12DDI_COMMAND_QUEUE_FLAGS flags)
 {
-    return flags == D3D12DDI_COMMAND_QUEUE_FLAG_COPY ||
-        ((flags & D3D12DDI_COMMAND_QUEUE_FLAG_3D) &&
-         !(flags & ~(D3D12DDI_COMMAND_QUEUE_FLAG_3D |
-            D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY)));
+    /* And a compute queue (card #29). The flags name every engine a queue's
+     * lists may use: the runtime gives 3D|COMPUTE|COPY (7) for a direct queue,
+     * COMPUTE|COPY (6) for a compute queue and COPY (4) for a copy queue. All
+     * run on the one virtual context; nothing recorded depends on the kind. */
+    const UINT engines = D3D12DDI_COMMAND_QUEUE_FLAG_3D |
+        D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
+    return flags && !((UINT)flags & ~engines);
+}
+
+/* The label of the first callback a queue needs that the runtime left out, or
+ * NULL. Sets *kernel_paging where only the kernel callbacks have the paging
+ * queue pair. */
+static const char *osvgpu_d3d12_missing_callback(const struct osvgpu_d3d12_device *device,
+    BOOL *kernel_paging)
+{
+    const D3DDDI_DEVICECALLBACKS *kernel = device->kernel;
+    const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *core = device->core;
+    if (!kernel)
+        return "D3D12 queue refused: no kernel callbacks";
+    if (!core)
+        return "D3D12 queue refused: no core-layer callbacks";
+    OSVGPU_D3D12_TRACE("D3D12 queue paging callbacks (1,2 core; 4,8 kernel)",
+        (core->pfnCreatePagingQueueCb ? 1u : 0u) | (core->pfnDestroyPagingQueueCb ? 2u : 0u) |
+        (kernel->pfnCreatePagingQueueCb ? 4u : 0u) |
+        (kernel->pfnDestroyPagingQueueCb ? 8u : 0u));
+    if (!kernel->pfnMapGpuVirtualAddressCb)
+        return "D3D12 queue refused: no MapGpuVirtualAddressCb";
+    if (!kernel->pfnFreeGpuVirtualAddressCb)
+        return "D3D12 queue refused: no FreeGpuVirtualAddressCb";
+    if (!kernel->pfnMakeResidentCb)
+        return "D3D12 queue refused: no kernel MakeResidentCb";
+    if (!kernel->pfnSubmitCommandCb)
+        return "D3D12 queue refused: no SubmitCommandCb";
+    if (!core->pfnSetErrorCb)
+        return "D3D12 queue refused: no SetErrorCb";
+    if (!core->pfnCreateContextVirtualCb)
+        return "D3D12 queue refused: no CreateContextVirtualCb";
+    if (!core->pfnDestroyContextCb)
+        return "D3D12 queue refused: no DestroyContextCb";
+    if (!core->pfnAllocateCb)
+        return "D3D12 queue refused: no AllocateCb";
+    if (!core->pfnDeallocateCb)
+        return "D3D12 queue refused: no DeallocateCb";
+    *kernel_paging = !core->pfnCreatePagingQueueCb || !core->pfnDestroyPagingQueueCb;
+    if (*kernel_paging &&
+        (!kernel->pfnCreatePagingQueueCb || !kernel->pfnDestroyPagingQueueCb))
+        return "D3D12 queue refused: no paging queue callbacks";
+    return NULL;
+}
+
+static HRESULT osvgpu_d3d12_queue_refused(const char *reason, HRESULT status)
+{
+    OSVGPU_D3D12_TRACE(reason, status);
+    (void)reason;
+    return status;
 }
 
 static SIZE_T APIENTRY osvgpu_d3d12_queue_size(D3D12DDI_HDEVICE device,
@@ -396,7 +497,12 @@ static SIZE_T APIENTRY osvgpu_d3d12_queue_size(D3D12DDI_HDEVICE device,
     return sizeof(struct osvgpu_d3d12_queue);
 }
 
-/* A DDI create call may fail only with E_OUTOFMEMORY or device removed. */
+/* Each refusal has its own trace line, and its kind shows in the result
+ * (card #29): E_INVALIDARG for arguments no queue can have, DXGI_ERROR_UNSUPPORTED
+ * for a queue this driver does not make, E_NOTIMPL for a callback the runtime
+ * did not give, and otherwise the failing callback's own result, E_OUTOFMEMORY
+ * for this process's memory, E_UNEXPECTED for an answer that cannot be used or
+ * HRESULT_FROM_WIN32(ERROR_TIMEOUT) for paging that did not finish. */
 static HRESULT APIENTRY osvgpu_d3d12_create_queue(D3D12DDI_HDEVICE device_handle,
     const D3D12DDIARG_CREATECOMMANDQUEUE_0050 *args, D3D12DDI_HCOMMANDQUEUE handle,
     D3D12DDI_HRTCOMMANDQUEUE runtime)
@@ -404,27 +510,37 @@ static HRESULT APIENTRY osvgpu_d3d12_create_queue(D3D12DDI_HDEVICE device_handle
     struct osvgpu_d3d12_device *device = osvgpu_d3d12_device_from(device_handle);
     struct osvgpu_d3d12_queue *queue = handle.pDrvPrivate;
     if (!args || !queue)
-        return E_OUTOFMEMORY;
+        return osvgpu_d3d12_queue_refused("D3D12 queue refused: no arguments or storage",
+            E_INVALIDARG);
     memset(queue, 0, sizeof(*queue));
-    if (!device || !osvgpu_d3d12_queue_kind(args->QueueFlags) || args->NodeMask > 1 ||
-        args->QueueCreationFlags || args->SchedulingGroup.pDrvPrivate)
-        return E_OUTOFMEMORY;
-    const D3DDDI_DEVICECALLBACKS *kernel = device->kernel;
-    const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *core = device->core;
-    if (!kernel || !core || !kernel->pfnMapGpuVirtualAddressCb ||
-        !kernel->pfnFreeGpuVirtualAddressCb || !kernel->pfnMakeResidentCb ||
-        !kernel->pfnSubmitCommandCb || !core->pfnSetErrorCb ||
-        !core->pfnCreateContextVirtualCb || !core->pfnDestroyContextCb ||
-        !core->pfnCreatePagingQueueCb || !core->pfnDestroyPagingQueueCb ||
-        !core->pfnAllocateCb || !core->pfnDeallocateCb)
-        return E_OUTOFMEMORY;
+    OSVGPU_D3D12_TRACE("D3D12 CreateCommandQueue flags", args->QueueFlags);
+    OSVGPU_D3D12_TRACE("D3D12 CreateCommandQueue node mask", args->NodeMask);
+    if (!device)
+        return osvgpu_d3d12_queue_refused("D3D12 queue refused: not our device", E_INVALIDARG);
+    if (args->NodeMask > 1)
+        return osvgpu_d3d12_queue_refused("D3D12 queue refused: node mask", E_INVALIDARG);
+    if (!osvgpu_d3d12_queue_kind(args->QueueFlags))
+        return osvgpu_d3d12_queue_refused("D3D12 queue refused: queue flags",
+            DXGI_ERROR_UNSUPPORTED);
+    if (args->QueueCreationFlags)
+        return osvgpu_d3d12_queue_refused("D3D12 queue refused: creation flags",
+            DXGI_ERROR_UNSUPPORTED);
+    if (args->SchedulingGroup.pDrvPrivate)
+        return osvgpu_d3d12_queue_refused("D3D12 queue refused: scheduling group",
+            DXGI_ERROR_UNSUPPORTED);
+    BOOL kernel_paging = FALSE;
+    const char *missing = osvgpu_d3d12_missing_callback(device, &kernel_paging);
+    if (missing)
+        return osvgpu_d3d12_queue_refused(missing, E_NOTIMPL);
     queue->magic = OSVGPU_D3D12_QUEUE_MAGIC;
     queue->device = device;
     queue->runtime = runtime;
+    queue->kernel_paging = kernel_paging;
     InitializeSRWLock(&queue->lock);
     if (!osvgpu_d3d12_build_queue(queue)) {
+        const HRESULT failure = queue->failure;
         osvgpu_d3d12_close_queue(queue);
-        return E_OUTOFMEMORY;
+        return osvgpu_d3d12_queue_refused("D3D12 queue refused: not made", failure);
     }
     osvgpu_d3d12_bind_copy(queue);
     return S_OK;

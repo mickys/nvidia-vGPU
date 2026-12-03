@@ -13,6 +13,18 @@
 #include "osvgpu/wire.h"
 #include "osvgpu/escape.h"
 
+/* The queue's trace lines (card #29): how many, and the last refusal. */
+static int trace_lines;
+static char trace_refusal[96];
+static void test_trace(const char *label, HRESULT value)
+{
+    (void)value;
+    ++trace_lines;
+    if (!strncmp(label, "D3D12 queue refused", 19))
+        snprintf(trace_refusal, sizeof(trace_refusal), "%s", label);
+}
+#define OSVGPU_D3D12_TRACE(label, value) test_trace((label), (HRESULT)(value))
+
 #define OSVGPU_INTERNAL_D3D12 1
 /* The queue tests name buffers of their own (card #264), as card #29's
  * resources will. */
@@ -145,7 +157,7 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     /* ...a queue or list asked for with no arguments is refused, as is what is
      * not made yet. */
     CHECK(core.pfnCreateCommandQueue(device, NULL, (D3D12DDI_HCOMMANDQUEUE){0},
-        (D3D12DDI_HRTCOMMANDQUEUE){0}) == E_OUTOFMEMORY);
+        (D3D12DDI_HRTCOMMANDQUEUE){0}) == E_INVALIDARG);
     CHECK(core.pfnCreateCommandList(device, NULL, (D3D12DDI_HCOMMANDLIST){0},
         (D3D12DDI_HRTCOMMANDLIST){0}) == E_OUTOFMEMORY);
     CHECK(core.pfnCreateDescriptorHeap(device, NULL, (D3D12DDI_HDESCRIPTORHEAP){0}) == E_OUTOFMEMORY);
@@ -213,7 +225,7 @@ int main(void)
         check_submissions_ahead(&funcs, args.hAdapter) ||
         check_slow_gpu(&funcs, args.hAdapter) ||
         check_device_removed(&funcs, args.hAdapter) || check_lists(&funcs, args.hAdapter) ||
-        check_copies(&funcs, args.hAdapter))
+        check_copies(&funcs, args.hAdapter) || check_guest_callbacks(&funcs, args.hAdapter))
         return 1;
     CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
     puts("D3D12 switched-on adapter, caps and device tables passed");
@@ -221,5 +233,7 @@ int main(void)
     puts("D3D12 CopyBufferRegion on a direct list (card #264): the copy object asked "
          "for once per device, exact bytes in pieces before the release, refusals "
          "that fail only the list passed");
+    puts("D3D12 queues with the guest runtime's callbacks (card #29): the paging queue "
+         "through the kernel callbacks, compute queues and distinct refusals passed");
     return 0;
 }

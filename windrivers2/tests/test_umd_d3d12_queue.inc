@@ -46,6 +46,7 @@ static struct {
     int paging_pending, fail_submit_at; /* 1 is the first submission */
     struct mock_buffer buffers[MOCK_BUFFERS];
     int contexts, paging_queues, allocations, mappings;
+    int kernel_paging_calls; /* paging queues made through the kernel callbacks */
     int context_calls, submit_calls, deallocate_calls, unmap_calls;
     volatile UINT64 paging_fence;
     UINT64 paging_wanted;
@@ -197,6 +198,32 @@ static HRESULT APIENTRY mock_destroy_paging_queue(D3D12DDI_HRTCOMMANDQUEUE queue
     const D3DDDI_DESTROYPAGINGQUEUE *args)
 {
     if (queue.handle != MOCK_RT_QUEUE || args->hPagingQueue != 0x6000)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    --mock.paging_queues;
+    return S_OK;
+}
+
+/* The device's paging queue pair in the kernel callbacks, which D3D12Core
+ * gives where it leaves the core-layer pair NULL (card #29). */
+static HRESULT APIENTRY mock_kernel_create_paging_queue(HANDLE device,
+    D3DDDICB_CREATEPAGINGQUEUE *args)
+{
+    ++mock.kernel_paging_calls;
+    if (device != MOCK_RT_DEVICE || args->Priority != D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL)
+        InterlockedExchange(&mock.bad_call, __LINE__);
+    if (mock.fail == MOCK_FAIL_PAGING_QUEUE)
+        return E_OUTOFMEMORY;
+    args->hPagingQueue = 0x6000;
+    args->hSyncObject = 0x6001;
+    args->FenceValueCPUVirtualAddress = (void *)&mock.paging_fence;
+    ++mock.paging_queues;
+    return S_OK;
+}
+
+static HRESULT APIENTRY mock_kernel_destroy_paging_queue(HANDLE device,
+    const D3DDDI_DESTROYPAGINGQUEUE *args)
+{
+    if (device != MOCK_RT_DEVICE || args->hPagingQueue != 0x6000)
         InterlockedExchange(&mock.bad_call, __LINE__);
     --mock.paging_queues;
     return S_OK;
@@ -433,6 +460,17 @@ static const D3DDDI_DEVICECALLBACKS mock_kernel_no_escape = {
     .pfnSubmitCommandCb = mock_submit,
 };
 
+/* The kernel callbacks with the device's paging queue pair. */
+static const D3DDDI_DEVICECALLBACKS mock_kernel_paging = {
+    .pfnMapGpuVirtualAddressCb = mock_map,
+    .pfnFreeGpuVirtualAddressCb = mock_unmap,
+    .pfnMakeResidentCb = mock_make_resident,
+    .pfnSubmitCommandCb = mock_submit,
+    .pfnCreatePagingQueueCb = mock_kernel_create_paging_queue,
+    .pfnDestroyPagingQueueCb = mock_kernel_destroy_paging_queue,
+    .pfnEscapeCb = mock_escape,
+};
+
 static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 mock_core = {
     .pfnSetErrorCb = mock_set_error,
     .pfnSetCommandListErrorCb = mock_set_list_error,
@@ -442,6 +480,26 @@ static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 mock_core = {
     .pfnDestroyPagingQueueCb = mock_destroy_paging_queue,
     .pfnAllocateCb = mock_allocate,
     .pfnDeallocateCb = mock_deallocate,
+};
+
+/* The core-layer callbacks as D3D12Core 10.0.26100 gave them on the guest
+ * (G02, trial 2026.12.3.2903): every one the queue checks except the paging
+ * queue pair, which is NULL. */
+static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 mock_core_guest = {
+    .pfnSetErrorCb = mock_set_error,
+    .pfnSetCommandListErrorCb = mock_set_list_error,
+    .pfnCreateContextVirtualCb = mock_create_context,
+    .pfnDestroyContextCb = mock_destroy_context,
+    .pfnAllocateCb = mock_allocate,
+    .pfnDeallocateCb = mock_deallocate,
+};
+
+enum mock_callbacks {
+    MOCK_NO_CALLBACKS,    /* none at all */
+    MOCK_CALLBACKS,       /* the core-layer paging queue pair */
+    MOCK_GUEST_CALLBACKS, /* the guest's core layer, the kernel paging pair */
+    MOCK_GUEST_NO_PAGING, /* the guest's core layer, no kernel paging pair */
+    MOCK_BOTH_PAGING,     /* both pairs: the core layer's is used */
 };
 
 static D3D12DDI_DEVICE_FUNCS_CORE_0062 device_funcs;
@@ -463,8 +521,12 @@ static void mock_reset(enum mock_gpu gpu)
 /* A new device, as the runtime makes one: its own tables, a pool and a
  * recorder that targets it. */
 static int open_test_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter,
-    int with_callbacks)
+    enum mock_callbacks with_callbacks)
 {
+    static const D3DDDI_DEVICECALLBACKS *const kernels[] = {
+        NULL, &mock_kernel, &mock_kernel_paging, &mock_kernel, &mock_kernel_paging};
+    static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *const cores[] = {
+        NULL, &mock_core, &mock_core_guest, &mock_core_guest, &mock_core};
     const D3D12DDIARG_CALCPRIVATEDEVICESIZE size_args = {0};
     void *storage = calloc(1, funcs->pfnCalcPrivateDeviceSize(adapter, &size_args));
     CHECK(storage);
@@ -472,10 +534,10 @@ static int open_test_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTE
         .hRTDevice = {MOCK_RT_DEVICE},
         .Interface = (UINT)(D3D12DDI_SUPPORTED_0062 >> 32),
         .Version = 0x00020000,
-        .pKTCallbacks = !with_callbacks ? NULL :
-            mock.copy == MOCK_COPY_NO_CALLBACK ? &mock_kernel_no_escape : &mock_kernel,
+        .pKTCallbacks = with_callbacks && mock.copy == MOCK_COPY_NO_CALLBACK ?
+            &mock_kernel_no_escape : kernels[with_callbacks],
         .hDrvDevice = {storage},
-        .p12UMCallbacks_0062 = with_callbacks ? &mock_core : NULL,
+        .p12UMCallbacks_0062 = cores[with_callbacks],
     };
     CHECK(funcs->pfnCreateDevice(adapter, &create) == S_OK);
     test_device = create.hDrvDevice;
@@ -583,7 +645,9 @@ static int check_queue_creation(const D3D12DDI_ADAPTERFUNCS *funcs,
     D3D12DDI_HCOMMANDQUEUE queue, copy;
     mock_reset(MOCK_GPU_AT_ONCE);
     CHECK(!open_test_device(funcs, adapter, 0));
-    CHECK(make_queue(&queue) == E_OUTOFMEMORY && !mock.context_calls);
+    trace_refusal[0] = 0;
+    CHECK(make_queue(&queue) == E_NOTIMPL && !mock.context_calls);
+    CHECK(!strcmp(trace_refusal, "D3D12 queue refused: no kernel callbacks"));
 
     CHECK(!open_test_device(funcs, adapter, 1));
     CHECK(make_queue(&queue) == S_OK);
@@ -600,37 +664,66 @@ static int check_queue_creation(const D3D12DDI_ADAPTERFUNCS *funcs,
     CHECK(make_queue_with(&args, &queue) == S_OK);
     drop_queue(queue);
 
-    /* Compute, paging and video queues, other nodes, priority and hardware
-     * scheduling are refused before anything is asked of the kernel. */
+    /* Compute queues, as the runtime names them (card #29), are made. */
+    const UINT compute[] = {D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE,
+        D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY};
+    for (unsigned i = 0; i < sizeof(compute) / sizeof(*compute); ++i) {
+        args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){
+            .QueueFlags = (D3D12DDI_COMMAND_QUEUE_FLAGS)compute[i]};
+        CHECK(make_queue_with(&args, &queue) == S_OK);
+        drop_queue(queue);
+    }
+    CHECK(nothing_left() && !mock.errors && !mock.bad_call);
+
+    /* Paging and video queues, other nodes, priority and hardware scheduling
+     * are refused before anything is asked of the kernel, each with its own
+     * trace line. */
     const int asked = mock.context_calls;
-    const UINT refused[] = {0, D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE,
-        D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
+    const UINT refused[] = {0, D3D12DDI_COMMAND_QUEUE_FLAG_PAGING,
         D3D12DDI_COMMAND_QUEUE_FLAG_3D | D3D12DDI_COMMAND_QUEUE_FLAG_PAGING,
         D3D12DDI_COMMAND_QUEUE_FLAG_0022_VIDEO_DECODE};
     for (unsigned i = 0; i < sizeof(refused) / sizeof(*refused); ++i) {
         args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){
             .QueueFlags = (D3D12DDI_COMMAND_QUEUE_FLAGS)refused[i]};
-        CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+        CHECK(make_queue_with(&args, &queue) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(!strcmp(trace_refusal, "D3D12 queue refused: queue flags"));
         drop_queue(queue);
     }
     args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){.QueueFlags = DIRECT_FLAGS, .NodeMask = 2};
-    CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+    CHECK(make_queue_with(&args, &queue) == E_INVALIDARG);
+    CHECK(!strcmp(trace_refusal, "D3D12 queue refused: node mask"));
+    drop_queue(queue);
     args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){.QueueFlags = DIRECT_FLAGS,
         .QueueCreationFlags = D3D12DDI_COMMAND_QUEUE_CREATION_FLAG_GLOBAL_REALTIME_PRIORITY};
-    CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+    CHECK(make_queue_with(&args, &queue) == DXGI_ERROR_UNSUPPORTED);
+    CHECK(!strcmp(trace_refusal, "D3D12 queue refused: creation flags"));
+    drop_queue(queue);
     args = (D3D12DDIARG_CREATECOMMANDQUEUE_0050){.QueueFlags = DIRECT_FLAGS,
         .SchedulingGroup = {&args}};
-    CHECK(make_queue_with(&args, &queue) == E_OUTOFMEMORY);
+    CHECK(make_queue_with(&args, &queue) == DXGI_ERROR_UNSUPPORTED);
+    CHECK(!strcmp(trace_refusal, "D3D12 queue refused: scheduling group"));
+    drop_queue(queue);
     CHECK(mock.context_calls == asked && nothing_left() && !mock.errors);
 
     /* A failure at any step leaves nothing behind and does not remove the
-     * device. A paging operation that never ends is given up. */
+     * device. A paging operation that never ends is given up. The result is
+     * the failing callback's, or says what went wrong (card #29). */
+    const HRESULT timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    const HRESULT expected[MOCK_FAIL_STEPS] = {
+        [MOCK_FAIL_CONTEXT] = E_OUTOFMEMORY, [MOCK_FAIL_PAGING_QUEUE] = E_OUTOFMEMORY,
+        [MOCK_FAIL_ALLOCATE] = E_OUTOFMEMORY, [MOCK_FAIL_MAP] = E_OUTOFMEMORY,
+        [MOCK_FAIL_ADDRESS_ZERO] = E_UNEXPECTED, [MOCK_FAIL_ADDRESS_HIGH] = E_UNEXPECTED,
+        [MOCK_FAIL_MAP_FENCE] = timeout, [MOCK_FAIL_RESIDENT] = E_OUTOFMEMORY,
+        [MOCK_FAIL_RESIDENT_FENCE] = timeout,
+    };
     for (int step = MOCK_FAIL_CONTEXT; step < MOCK_FAIL_STEPS; ++step) {
         mock_reset(MOCK_GPU_AT_ONCE);
         mock.fail = (enum mock_fail)step;
         osvgpu_d3d12_wait_ms = 100;
         const ULONGLONG start = GetTickCount64();
-        CHECK(make_queue(&queue) == E_OUTOFMEMORY);
+        trace_refusal[0] = 0;
+        CHECK(make_queue(&queue) == expected[step]);
+        CHECK(!strcmp(trace_refusal, "D3D12 queue refused: not made"));
         CHECK(GetTickCount64() - start < 5000);
         CHECK(nothing_left() && !mock.errors && !mock.bad_call);
         CHECK(step <= MOCK_FAIL_PAGING_QUEUE || memory_is_free(mock.leaked));
@@ -907,8 +1000,7 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
         .Type = D3D12DDI_COMMAND_LIST_TYPE_BUNDLE, .QueueFlags = DIRECT_FLAGS};
     CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
     free(list.pDrvPrivate);
-    args = (D3D12DDIARG_CREATE_COMMAND_LIST_0040){
-        .QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE};
+    args = (D3D12DDIARG_CREATE_COMMAND_LIST_0040){.QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_PAGING};
     CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
     free(list.pDrvPrivate);
     args = (D3D12DDIARG_CREATE_COMMAND_LIST_0040){.QueueFlags = DIRECT_FLAGS, .NodeMask = 2};
@@ -1300,5 +1392,87 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     drop_queue(queue);
     CHECK(nothing_left() && !mock.bad_call);
     free(list.pDrvPrivate);
+    return 0;
+}
+
+/* Card #29: the callbacks D3D12Core gave on the guest, where the core-layer
+ * paging queue pair is NULL, and the queue flags it passed: 7 for a direct
+ * queue, 6 for a compute queue and 4 for a copy queue. Each queue takes the
+ * device's paging queue through the kernel callbacks, runs a list and an empty
+ * list, and leaves nothing behind. */
+static int check_guest_callbacks(const D3D12DDI_ADAPTERFUNCS *funcs,
+    D3D12DDI_HADAPTER adapter)
+{
+    static const UINT kinds[3] = {
+        D3D12DDI_COMMAND_QUEUE_FLAG_3D | D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
+            D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
+        D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
+        D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
+    };
+    D3D12DDI_HCOMMANDQUEUE queues[3];
+    D3D12DDI_HCOMMANDLIST lists[3], empty;
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_CALLBACKS));
+    trace_refusal[0] = 0;
+    for (int i = 0; i < 3; ++i) {
+        const D3D12DDIARG_CREATECOMMANDQUEUE_0050 args = {
+            .QueueFlags = (D3D12DDI_COMMAND_QUEUE_FLAGS)kinds[i], .NodeMask = 1};
+        CHECK(make_queue_with(&args, &queues[i]) == S_OK);
+        const D3D12DDIARG_CREATE_COMMAND_LIST_0040 list_args = {
+            .Type = D3D12DDI_COMMAND_LIST_TYPE_DIRECT,
+            .QueueFlags = (D3D12DDI_COMMAND_QUEUE_FLAGS)kinds[i], .NodeMask = 1};
+        CHECK(make_list_with(&list_args, &lists[i]) == S_OK);
+    }
+    CHECK(!trace_refusal[0] && mock.kernel_paging_calls == 3 && mock.paging_queues == 3 &&
+          mock.contexts == 3 && mock.allocations == 3 && mock.mappings == 3 && !mock.bad_call);
+    CHECK(make_list(&empty) == S_OK);
+    reset_list(empty);
+    list_funcs.pfnCloseCommandList(empty);
+    for (int i = 0; i < 3; ++i) {
+        reset_list(lists[i]);
+        write_word(lists[i], (UINT)i, 0x290 + (UINT32)i);
+        list_funcs.pfnCloseCommandList(lists[i]);
+        execute_one(queues[i], lists[i]);
+        execute_one(queues[i], empty);
+        CHECK(mock.target[i] == 0x290 + (UINT32)i);
+    }
+    CHECK(mock.submitted == 6 && !mock.fault && !mock.bad_call && !mock.errors &&
+          !mock.list_errors);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(mock.submissions[2 * i].context == mock.submissions[2 * i + 1].context);
+        device_funcs.pfnDestroyCommandList(test_device, lists[i]);
+        free(lists[i].pDrvPrivate);
+        drop_queue(queues[i]);
+    }
+    device_funcs.pfnDestroyCommandList(test_device, empty);
+    free(empty.pDrvPrivate);
+    CHECK(nothing_left() && !mock.bad_call && !mock.errors);
+
+    /* A failed kernel paging queue is reported as the callback's failure and
+     * leaves nothing behind. */
+    mock_reset(MOCK_GPU_AT_ONCE);
+    mock.fail = MOCK_FAIL_PAGING_QUEUE;
+    trace_refusal[0] = 0;
+    CHECK(make_queue(&queues[0]) == E_OUTOFMEMORY && mock.kernel_paging_calls == 1);
+    CHECK(!strcmp(trace_refusal, "D3D12 queue refused: not made"));
+    CHECK(nothing_left() && !mock.bad_call && !mock.errors);
+    drop_queue(queues[0]);
+
+    /* With neither pair the queue is refused before the kernel is asked, as a
+     * callback that is not there. */
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_NO_PAGING));
+    trace_refusal[0] = 0;
+    CHECK(make_queue(&queues[0]) == E_NOTIMPL && !mock.context_calls);
+    CHECK(!strcmp(trace_refusal, "D3D12 queue refused: no paging queue callbacks"));
+    drop_queue(queues[0]);
+
+    /* Where the runtime gives both pairs the core layer's is used. */
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, MOCK_BOTH_PAGING));
+    CHECK(make_queue(&queues[0]) == S_OK && !mock.kernel_paging_calls &&
+          mock.paging_queues == 1);
+    drop_queue(queues[0]);
+    CHECK(nothing_left() && !mock.bad_call && !mock.errors && trace_lines > 0);
     return 0;
 }
