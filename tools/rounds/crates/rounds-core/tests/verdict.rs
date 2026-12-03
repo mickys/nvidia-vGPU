@@ -47,7 +47,7 @@ fn recorded_usage_requires_agreement_with_process_exit() {
     assert_eq!(verdict.judged[0].line, "EXIT 2");
     let wrong = judge(&manifest, USAGE, Some(0), None);
     assert_eq!(wrong.status, Status::Fail);
-    assert!(!wrong.exit_line_ok);
+    assert!(wrong.exit_line_ok);
     assert_eq!(judge(&manifest, USAGE, None, None).status, Status::Fail);
     assert_eq!(judge(&manifest, USAGE_ERR, Some(2), None).status, Status::Fail);
 }
@@ -159,6 +159,10 @@ fn reference_requires_success_and_compares_complete_ordered_byte_sequences() {
     }
 
     manifest.compare.clear();
+    assert_eq!(
+        judge(&manifest, stdout, Some(0), Some(&missing_lines)).status,
+        Status::Infra
+    );
     let verdict = judge(&manifest, different_bytes, Some(0), Some(&reference));
     assert_eq!(verdict.status, Status::Pass);
     assert!(

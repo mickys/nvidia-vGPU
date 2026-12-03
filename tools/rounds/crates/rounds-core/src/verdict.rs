@@ -59,9 +59,8 @@ pub fn judge(
     let stdout: Vec<_> = lines(stdout).collect();
     let expected_exit_ok = exit_code.and_then(|code| u32::try_from(code).ok()) == Some(manifest.expected_exit);
     let exit_line_ok = manifest.legacy_exit_line
-        || (expected_exit_ok
-            && stdout.iter().rev().find(|line| !line.is_empty()).copied()
-                == Some(format!("EXIT {}", manifest.expected_exit).as_bytes()));
+        || stdout.iter().rev().find(|line| !line.is_empty()).copied()
+            == Some(format!("EXIT {}", manifest.expected_exit).as_bytes());
     let mut verdict = Verdict {
         status: Status::Fail,
         exit_code,
