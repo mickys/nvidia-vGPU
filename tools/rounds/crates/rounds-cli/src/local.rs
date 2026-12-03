@@ -1,0 +1,268 @@
+use rounds_core::recovery::Registry;
+use rounds_core::result::{Caller, Role};
+use rounds_core::state::State;
+use rounds_core::work::{self, Error};
+use serde::Serialize;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]";
+
+#[derive(Serialize)]
+struct ErrorDocument<'a> {
+    schema: &'static str,
+    exit_code: u8,
+    name: &'static str,
+    reason: &'a str,
+    usage: Option<&'static str>,
+    job_id: Option<&'static str>,
+    detail: Option<&'a work::ErrorDetail>,
+}
+
+#[derive(Serialize)]
+struct Version {
+    schema: &'static str,
+    binary: &'static str,
+    crate_version: &'static str,
+    tool_id: Option<&'static str>,
+    commit: Option<&'static str>,
+    rust_toolchain: Option<&'static str>,
+}
+
+enum Work<'a> {
+    Start(u32, Option<&'a str>),
+    Status(Option<&'a OsStr>),
+    List,
+    Drop(&'a OsStr, bool),
+}
+
+fn error(code: u8, reason: impl Into<String>) -> Error {
+    Error {
+        code,
+        reason: reason.into(),
+        detail: None,
+    }
+}
+
+pub fn run(args: &[OsString]) -> u8 {
+    let mut args_left = args;
+    let json = args_left.first().is_some_and(|s| s == "--json");
+    if json {
+        args_left = &args_left[1..];
+    }
+    if json && args_left == ["--version"] {
+        return match emit(&Version {
+            schema: "rounds.version/1",
+            binary: "rounds",
+            crate_version: env!("CARGO_PKG_VERSION"),
+            tool_id: None,
+            commit: None,
+            rust_toolchain: None,
+        }) {
+            Ok(()) => 0,
+            Err(error) => report(json, &error),
+        };
+    }
+    let root = match args_left {
+        [flag, path, tail @ ..] if flag == "--root" => {
+            args_left = tail;
+            Some(Path::new(path))
+        }
+        _ => None,
+    };
+    let result = (|| {
+        let work = parse(args_left)?;
+        let root = resolve_root(root)?;
+        let state = State::open_with_registry(&root, Registry::new(vec![]))?;
+        let caller = caller()?;
+        let result = execute(&state, &caller, work, json);
+        let argv = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let code = result.as_ref().map_or_else(|error| error.code, |_| 0);
+        state.audit(&caller, None, &argv, code)?;
+        result
+    })();
+    match result {
+        Ok(output) => {
+            print!("{output}");
+            0
+        }
+        Err(error) => report(json, &error),
+    }
+}
+
+fn report(json: bool, error: &Error) -> u8 {
+    let name = match error.code {
+        2 => "refused",
+        4 => "infra",
+        6 => "conflict",
+        64 => "usage",
+        _ => "internal",
+    };
+    if json {
+        let doc = ErrorDocument {
+            schema: "rounds.error/1",
+            exit_code: error.code,
+            name,
+            reason: &error.reason,
+            usage: (error.code == 64).then_some(USAGE),
+            job_id: None,
+            detail: error.detail.as_ref(),
+        };
+        match emit(&doc) {
+            Ok(()) => error.code,
+            Err(error) => {
+                eprintln!("internal: {}", error.reason);
+                70
+            }
+        }
+    } else {
+        if error.code == 64 {
+            eprintln!("usage: {USAGE}");
+        } else {
+            let prefix = if matches!(error.code, 4 | 6) { "error" } else { name };
+            eprintln!("{prefix}: {}", error.reason);
+        }
+        error.code
+    }
+}
+
+fn emit(value: &impl Serialize) -> Result<(), Error> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| error(70, e.to_string()))?;
+    println!("{json}");
+    Ok(())
+}
+
+fn parse(args: &[OsString]) -> Result<Work<'_>, Error> {
+    let [command, sub, tail @ ..] = args else {
+        return Err(error(64, "expected work subcommand"));
+    };
+    if command != "work" {
+        return Err(error(64, "expected work command"));
+    }
+    match (sub.to_str(), tail) {
+        (Some("start"), [card]) => start_args(card, None),
+        (Some("start"), [card, flag, reference]) if flag == "--ref" => {
+            let reference = reference
+                .to_str()
+                .filter(|s| work::valid_queue_ref(s))
+                .ok_or_else(|| error(64, "invalid queue ref"))?;
+            start_args(card, Some(reference))
+        }
+        (Some("list"), []) => Ok(Work::List),
+        (Some("status"), []) => Ok(Work::Status(None)),
+        (Some("status"), [path]) if is_path(path) => Ok(Work::Status(Some(path))),
+        (Some("drop"), [path]) if is_path(path) => Ok(Work::Drop(path, false)),
+        (Some("drop"), [path, flag]) if is_path(path) && flag == "--discard" => Ok(Work::Drop(path, true)),
+        _ => Err(error(64, "invalid work arguments")),
+    }
+}
+
+fn is_path(path: &OsStr) -> bool {
+    !path.is_empty() && !path.as_encoded_bytes().starts_with(b"-")
+}
+
+fn start_args<'a>(card: &OsStr, reference: Option<&'a str>) -> Result<Work<'a>, Error> {
+    card.to_str()
+        .and_then(work::parse_card)
+        .map(|card| Work::Start(card, reference))
+        .ok_or_else(|| error(64, "invalid card"))
+}
+
+fn resolve_root(explicit: Option<&Path>) -> Result<PathBuf, Error> {
+    let here = std::env::current_exe()?.canonicalize()?;
+    let installed = here.parent().and_then(|id| {
+        let tool = id.parent()?;
+        let tmp = tool.parent()?;
+        (tool.file_name()? == "tool" && tmp.file_name()? == "tmp")
+            .then(|| tmp.parent())
+            .flatten()
+    });
+    let env = std::env::var_os("ROUNDS_ROOT");
+    let requested = explicit
+        .or_else(|| env.as_deref().map(Path::new))
+        .or(installed)
+        .ok_or_else(|| error(2, "workspace root is required"))?;
+    let root = requested.canonicalize()?;
+    if let Some(installed) = installed
+        && root != installed
+    {
+        let rehearsals = installed.join("tmp/rehearsal");
+        if !root.starts_with(&rehearsals) || root == rehearsals {
+            return Err(error(2, "workspace is outside the rehearsal root"));
+        }
+    }
+    Ok(root)
+}
+
+fn caller() -> Result<Caller, Error> {
+    let role = match std::env::var("ROUNDS_ROLE").as_deref() {
+        Ok("worker") => Role::Worker,
+        Ok("fixer") => Role::Fixer,
+        Ok("reviewer") => Role::Reviewer,
+        Ok("coordinator") => Role::Coordinator,
+        Ok("publisher") => Role::Publisher,
+        Ok("owner") => Role::Owner,
+        _ => return Err(error(2, "valid ROUNDS_ROLE is required")),
+    };
+    let agent = std::env::var("ROUNDS_AGENT").map_err(|_| error(2, "ROUNDS_AGENT is required"))?;
+    let card = std::env::var_os("ROUNDS_CARD")
+        .map(|card| {
+            card.to_str()
+                .and_then(work::parse_card)
+                .ok_or_else(|| error(2, "invalid ROUNDS_CARD"))
+        })
+        .transpose()?;
+    Ok(Caller { role, agent, card })
+}
+
+fn json_output(value: &impl Serialize) -> Result<String, Error> {
+    let mut output = serde_json::to_string_pretty(value).map_err(|e| error(70, e.to_string()))?;
+    output.push('\n');
+    Ok(output)
+}
+
+fn execute(state: &State, caller: &Caller, work: Work<'_>, json: bool) -> Result<String, Error> {
+    match work {
+        Work::Start(card, reference) => {
+            let result = work::start(state, caller, card, reference)?;
+            if json {
+                json_output(&result)
+            } else {
+                Ok(format!("{}\n", result.path.display()))
+            }
+        }
+        Work::Status(path) => {
+            let path = work::absolute(path.unwrap_or_else(|| OsStr::new(".")))?;
+            let result = work::status(state, caller, &path)?;
+            if json {
+                json_output(&result)
+            } else {
+                Ok(format!("{}\n", result.summary()))
+            }
+        }
+        Work::List => {
+            let result = work::list(state, caller)?;
+            if json {
+                json_output(&result)
+            } else {
+                Ok(result
+                    .clones
+                    .into_iter()
+                    .map(|clone| format!("{}\n", clone.path.display()))
+                    .collect())
+            }
+        }
+        Work::Drop(path, discard) => {
+            let path = work::absolute(path)?;
+            let result = work::drop_clone(state, caller, &path, discard)?;
+            if json {
+                json_output(&result)
+            } else {
+                Ok(format!("dropped {}\n", result.path.display()))
+            }
+        }
+    }
+}

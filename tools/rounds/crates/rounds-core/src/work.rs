@@ -1,0 +1,666 @@
+//! Private Git clones backed by the local bare mirror.
+
+use crate::result::{Caller, Role};
+use crate::state::{Event, Ledger, Op, State};
+use crate::sys_unix::kill_group;
+use serde::Serialize;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const GIT_WAIT: Duration = Duration::from_secs(300);
+const MIRROR: &str = "mirror/vgpu-drivers.git";
+
+#[derive(Debug)]
+pub struct Error {
+    pub code: u8,
+    pub reason: String,
+    pub detail: Option<ErrorDetail>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ErrorDetail {
+    External {
+        step: String,
+        timeout_s: Option<u64>,
+    },
+    Conflict {
+        staged: Vec<String>,
+        unstaged: Vec<String>,
+        untracked: Vec<String>,
+    },
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self {
+            code: match error.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => 2,
+                io::ErrorKind::TimedOut => 4,
+                _ => 70,
+            },
+            reason: error.to_string(),
+            detail: (error.kind() == io::ErrorKind::TimedOut).then(|| ErrorDetail::External {
+                step: "lock".into(),
+                timeout_s: None,
+            }),
+        }
+    }
+}
+
+impl Error {
+    fn new(code: u8, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+            detail: None,
+        }
+    }
+    fn external(step: &str, reason: impl Into<String>, timeout_s: Option<u64>) -> Self {
+        Self {
+            detail: Some(ErrorDetail::External {
+                step: step.into(),
+                timeout_s,
+            }),
+            ..Self::new(4, reason)
+        }
+    }
+
+    fn conflict(status: WorkStatus, reason: &str) -> Self {
+        Self {
+            detail: Some(ErrorDetail::Conflict {
+                staged: status.staged,
+                unstaged: status.unstaged,
+                untracked: status.untracked,
+            }),
+            ..Self::new(6, reason)
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Serialize)]
+pub struct Started {
+    schema: &'static str,
+    pub path: PathBuf,
+    card: u32,
+    n: u32,
+    base_commit: String,
+    base_tree: String,
+    exit_code: u8,
+}
+
+#[derive(Serialize)]
+pub struct WorkStatus {
+    schema: &'static str,
+    pub path: PathBuf,
+    base_commit: String,
+    head: String,
+    staged: Vec<String>,
+    unstaged: Vec<String>,
+    untracked: Vec<String>,
+    exit_code: u8,
+}
+
+#[derive(Serialize)]
+pub struct Listed {
+    schema: &'static str,
+    pub clones: Vec<CloneInfo>,
+    exit_code: u8,
+}
+
+#[derive(Serialize)]
+pub struct CloneInfo {
+    pub path: PathBuf,
+    card: u32,
+    owner: String,
+    created_utc: String,
+}
+
+pub fn parse_card(value: &str) -> Option<u32> {
+    if value.starts_with('0') || value.len() > 6 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+pub fn valid_queue_ref(value: &str) -> bool {
+    value
+        .strip_prefix("refs/queue/")
+        .and_then(|tail| tail.split_once('/'))
+        .is_some_and(|(card, n)| parse_card(card).is_some() && n.len() <= 4 && parse_card(n).is_some())
+}
+
+pub fn authorize(caller: &Caller, subcommand: &str) -> Result<()> {
+    if caller.role == Role::Publisher {
+        return Err(Error::new(2, format!("role publisher may not call work {subcommand}")));
+    }
+    if caller.agent.trim().is_empty() {
+        return Err(Error::new(2, "ROUNDS_AGENT is required"));
+    }
+    Ok(())
+}
+
+pub fn start(state: &State, caller: &Caller, card: u32, queue_ref: Option<&str>) -> Result<Started> {
+    authorize(caller, "start")?;
+    if parse_card(&card.to_string()).is_none() || queue_ref.is_some_and(|reference| !valid_queue_ref(reference)) {
+        return Err(Error::new(64, "invalid card or queue ref"));
+    }
+    let scheduler = state.scheduler()?;
+    let _mirror_lock = state.lock("mirror", GIT_WAIT)?;
+    let _src_lock = state.lock("src-main", GIT_WAIT)?;
+    let source = state.tmp().with_file_name("src");
+    let email = git_text(&source, ["config", "--local", "--get", "user.email"])?;
+    if email.is_empty() || email.contains(['\n', '\r']) {
+        return Err(Error::new(2, "src user.email must be configured"));
+    }
+    let mirror = initialize_mirror(state)?;
+    git(
+        &mirror,
+        [
+            OsStr::new("fetch"),
+            OsStr::new("--no-write-fetch-head"),
+            OsStr::new("--no-tags"),
+            OsStr::new("--"),
+            source.as_os_str(),
+            OsStr::new("refs/heads/main:refs/heads/main"),
+        ],
+    )?;
+    let reference = queue_ref.unwrap_or("refs/heads/main");
+    let base_commit = git_text(&mirror, ["rev-parse", "--verify", &format!("{reference}^{{commit}}")])?;
+    let base_tree = git_text(&mirror, ["rev-parse", "--verify", &format!("{base_commit}^{{tree}}")])?;
+    let mut next = None;
+    for n in 1..=9999 {
+        let id = format!("{card}-{n}");
+        let path = state.path(format!("work/{id}"))?;
+        if !path.try_exists()? {
+            next = Some((id, n, path));
+            break;
+        }
+    }
+    let (id, n, path) = next.ok_or_else(|| Error::new(2, "no free work clone number"))?;
+    eprintln!("{}", path.display());
+    fs::create_dir_all(state.path("work")?)?;
+    let mut event = Event::path("work", &id, &path);
+    event.card = Some(card);
+    event.owner = Some(caller.agent.clone());
+    state.ledger()?.record(&mut event, Op::Intent)?;
+    fs::create_dir(&path)?;
+    // The mirror lock protects the reservation from recovery and keeps the
+    // checkout objects stable. Listing only needs the ledger.
+    drop(_src_lock);
+    drop(scheduler);
+    crate::job::checkpoint("work-reserved");
+    let cloned = (|| {
+        git(
+            state.tmp(),
+            [
+                OsStr::new("clone"),
+                OsStr::new("--no-hardlinks"),
+                OsStr::new("--no-checkout"),
+                OsStr::new("--"),
+                mirror.as_os_str(),
+                path.as_os_str(),
+            ],
+        )?;
+        for (key, value) in [
+            ("user.name", "mickys"),
+            ("user.email", &email),
+            ("gc.auto", "0"),
+            ("remote.origin.pushurl", "rounds-no-push://"),
+            ("rounds.baseCommit", &base_commit),
+        ] {
+            git(&path, ["config", "--local", key, value])?;
+        }
+        git(&path, ["checkout", "--detach", &base_commit])?;
+        Ok::<(), Error>(())
+    })();
+    if let Err(error) = cloned {
+        event.keep = Some(true);
+        state.ledger()?.record(&mut event, Op::Failed)?;
+        return Err(error);
+    }
+    crate::state::sync_tree(&path)?;
+    event.bytes = Some(crate::job::directory_size(&path)?);
+    state.ledger()?.record(&mut event, Op::Created)?;
+    Ok(Started {
+        schema: "rounds.work/1",
+        path,
+        card,
+        n,
+        base_commit,
+        base_tree,
+        exit_code: 0,
+    })
+}
+
+fn initialize_mirror(state: &State) -> Result<PathBuf> {
+    let path = state.path(MIRROR)?;
+    let recorded = state
+        .ledger()?
+        .events()
+        .iter()
+        .rev()
+        .find(|e| e.kind == "mirror" && e.id == "vgpu-drivers")
+        .is_some_and(|e| e.op == Op::Created);
+    if recorded {
+        if git_text(&path, ["rev-parse", "--is-bare-repository"])? != "true" {
+            return Err(Error::new(70, "recorded mirror is not bare"));
+        }
+        return Ok(path);
+    }
+    if path.try_exists()? {
+        return Err(Error::new(2, "unpublished mirror needs coordinator recovery"));
+    }
+    fs::create_dir_all(state.path("mirror")?)?;
+    let mut event = Event::path("mirror", "vgpu-drivers", &path);
+    state.ledger()?.record(&mut event, Op::Intent)?;
+    git(
+        state.tmp(),
+        [
+            OsStr::new("init"),
+            OsStr::new("--bare"),
+            OsStr::new("--initial-branch=main"),
+            OsStr::new("--"),
+            path.as_os_str(),
+        ],
+    )?;
+    git(&path, ["config", "--local", "gc.auto", "0"])?;
+    crate::state::sync_tree(&path)?;
+    event.bytes = Some(crate::job::directory_size(&path)?);
+    state.ledger()?.record(&mut event, Op::Created)?;
+    Ok(path)
+}
+
+fn work_event(state: &State, ledger: &Ledger<'_>, path: &Path) -> Result<Event> {
+    let path = state.path(path)?;
+    if path.parent() != Some(state.path("work")?.as_path()) {
+        return Err(Error::new(2, "path is not an exact work clone"));
+    }
+    let mut events = ledger.events().iter().rev();
+    let event = events
+        .find(|e| e.kind == "work" && e.path.as_ref() == Some(&path))
+        .filter(|e| e.op == Op::Created)
+        .ok_or_else(|| Error::new(2, "path is not a recorded work clone"))?;
+    Ok(event.clone())
+}
+
+fn checkout(state: &State, path: &Path) -> Result<()> {
+    if !state.path(path.join(".git"))?.is_dir() {
+        return Err(Error::new(2, "work clone requires a private .git directory"));
+    }
+    Ok(())
+}
+
+pub fn status(state: &State, caller: &Caller, path: &Path) -> Result<WorkStatus> {
+    authorize(caller, "status")?;
+    let ledger = state.ledger()?;
+    let event = work_event(state, &ledger, path)?;
+    let path = event.path.unwrap();
+    checkout(state, &path)?;
+    inspect(&path)
+}
+
+fn inspect(path: &Path) -> Result<WorkStatus> {
+    let mut status = WorkStatus {
+        schema: "rounds.work-status/1",
+        path: path.into(),
+        base_commit: git_text(path, ["config", "--local", "--get", "rounds.baseCommit"])?,
+        head: git_text(path, ["rev-parse", "HEAD"])?,
+        staged: Vec::new(),
+        unstaged: Vec::new(),
+        untracked: Vec::new(),
+        exit_code: 0,
+    };
+    let output = git(
+        path,
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "--untracked-files=all",
+            "-z",
+        ],
+    )?;
+    for item in output.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        if item.len() < 4 || item[2] != b' ' {
+            return Err(Error::new(70, "invalid porcelain status record"));
+        }
+        let name = String::from_utf8_lossy(&item[3..]);
+        if &item[..2] == b"??" {
+            status.untracked.push(name.into_owned());
+        } else {
+            if item[0] != b' ' {
+                status.staged.push(name.to_string());
+            }
+            if item[1] != b' ' {
+                status.unstaged.push(name.into_owned());
+            }
+        }
+    }
+    Ok(status)
+}
+
+pub fn list(state: &State, caller: &Caller) -> Result<Listed> {
+    authorize(caller, "list")?;
+    let ledger = state.ledger()?;
+    let mut clones = Vec::new();
+    for (_, event) in ledger
+        .latest()
+        .into_iter()
+        .filter(|(_, e)| e.kind == "work" && e.op == Op::Created)
+    {
+        let path = event
+            .path
+            .ok_or_else(|| Error::new(70, "work path missing from ledger"))?;
+        state.path(&path)?;
+        clones.push(CloneInfo {
+            path,
+            card: event
+                .card
+                .ok_or_else(|| Error::new(70, "work card missing from ledger"))?,
+            owner: event
+                .owner
+                .ok_or_else(|| Error::new(70, "work owner missing from ledger"))?,
+            created_utc: event.ts,
+        });
+    }
+    Ok(Listed {
+        schema: "rounds.work-list/1",
+        clones,
+        exit_code: 0,
+    })
+}
+
+#[derive(Serialize)]
+pub struct Dropped {
+    schema: &'static str,
+    pub path: PathBuf,
+    card: u32,
+    n: u32,
+    discarded: bool,
+    removed_bytes: u64,
+    exit_code: u8,
+}
+
+pub fn drop_clone(state: &State, caller: &Caller, path: &Path, discard: bool) -> Result<Dropped> {
+    authorize(caller, "drop")?;
+    let _scheduler = state.scheduler()?;
+    let _mirror_lock = state.lock("mirror", GIT_WAIT)?;
+    let mut ledger = state.ledger()?;
+    let mut event = work_event(state, &ledger, path)?;
+    if event.owner.as_deref() != Some(&caller.agent) && caller.role != Role::Coordinator {
+        return Err(Error::new(2, "only the clone owner or coordinator may drop it"));
+    }
+    let path = event.path.clone().unwrap();
+    let (card, n) = event
+        .id
+        .split_once('-')
+        .and_then(|(card, n)| Some((parse_card(card)?, parse_card(n)?)))
+        .ok_or_else(|| Error::new(70, "invalid work clone ledger ID"))?;
+    let conflict = drop_conflict(state, &path, card);
+    let discarded = match conflict {
+        Ok(()) => false,
+        Err(error) if discard && error.code == 6 => true,
+        Err(error) => return Err(error),
+    };
+    let bytes = crate::job::directory_size(&path)?;
+    ledger.record(&mut event, Op::Removing)?;
+    state.remove(&path)?;
+    event.bytes = Some(bytes);
+    ledger.record(&mut event, Op::Removed)?;
+    Ok(Dropped {
+        schema: "rounds.work-drop/1",
+        path,
+        card,
+        n,
+        discarded,
+        removed_bytes: bytes,
+        exit_code: 0,
+    })
+}
+
+fn drop_conflict(state: &State, path: &Path, card: u32) -> Result<()> {
+    checkout(state, path)?;
+    let status = inspect(path)?;
+    if !status.unstaged.is_empty() || !status.untracked.is_empty() {
+        return Err(Error::conflict(status, "work clone contains unsubmitted changes"));
+    }
+    if status.head != status.base_commit || !status.staged.is_empty() {
+        let tree = git_text(path, ["write-tree"])?;
+        let mirror = state.path(MIRROR)?;
+        let refs = git_text(
+            &mirror,
+            [
+                "for-each-ref",
+                "--format=%(refname) %(*tree) %(tree)",
+                &format!("refs/queue/{card}/"),
+            ],
+        )?;
+        let submitted = refs.lines().any(|line| {
+            let mut fields = line.split(' ');
+            fields.next().is_some_and(valid_queue_ref) && fields.any(|field| field == tree)
+        });
+        if !submitted {
+            return Err(Error::conflict(status, "work clone contains an unsubmitted tree"));
+        }
+    }
+    Ok(())
+}
+
+fn git_text<I, S>(cwd: &Path, args: I) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    String::from_utf8(git(cwd, args)?)
+        .map(|s| s.trim_end_matches('\n').to_owned())
+        .map_err(|error| Error::new(70, error.to_string()))
+}
+
+fn reader<T: Read>(mut pipe: T) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    pipe.read_to_end(&mut output)?;
+    Ok(output)
+}
+
+fn git<I, S>(cwd: &Path, args: I) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<_> = args.into_iter().collect();
+    let step = args
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+        .map_or_else(|| "git".into(), |arg| format!("git {}", arg.to_string_lossy()));
+    let mut child = Command::new("/usr/bin/git")
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "init.templateDir=",
+        ])
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| Error::external(&step, format!("start git: {error}"), None))?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || reader(stdout));
+    let err = std::thread::spawn(move || reader(stderr));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= GIT_WAIT {
+            crate::job::stop_child(&mut child, true)?;
+            return Err(Error::external(&step, "git timed out", Some(GIT_WAIT.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let group = i32::try_from(child.id()).map_err(io::Error::other)?;
+    match kill_group(group, libc::SIGKILL) {
+        Ok(()) => return Err(Error::external(&step, "git left child processes behind", None)),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let stderr = err.join().map_err(|_| Error::new(70, "git stderr reader panicked"))??;
+    let stdout = out.join().map_err(|_| Error::new(70, "git stdout reader panicked"))??;
+    if status.success() {
+        Ok(stdout)
+    } else {
+        Err(Error::external(
+            &step,
+            format!("git failed: {}", String::from_utf8_lossy(&stderr).trim()),
+            None,
+        ))
+    }
+}
+
+// Use an absolute path for user selections, even if they were typed relative to the work clone.
+pub fn absolute(path: &OsStr) -> io::Result<PathBuf> {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        Ok(path)
+    } else if path == OsString::from(".").as_os_str() {
+        std::env::current_dir()
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+impl WorkStatus {
+    pub fn summary(&self) -> String {
+        format!(
+            "{}: HEAD {}, {} staged, {} unstaged, {} untracked",
+            self.path.display(),
+            self.head,
+            self.staged.len(),
+            self.unstaged.len(),
+            self.untracked.len()
+        )
+    }
+}
+
+pub(crate) fn recover_ref(state: &State, reference: &str, remove: bool) -> io::Result<bool> {
+    let wip = reference
+        .strip_prefix("refs/wip/")
+        .and_then(|tail| tail.split_once('/'))
+        .and_then(|(clone, tree)| clone.split_once('-').map(|(card, n)| (card, n, tree)))
+        .is_some_and(|(card, n, tree)| {
+            parse_card(card).is_some()
+                && n.len() <= 4
+                && parse_card(n).is_some()
+                && tree.len() == 40
+                && tree.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    if !valid_queue_ref(reference) && !wip {
+        return Err(crate::state::invalid("invalid ledger ref"));
+    }
+    let mirror = state.path(MIRROR)?;
+    if !mirror.try_exists()? {
+        return Ok(false);
+    }
+    let refs = git_text(&mirror, ["for-each-ref", "--format=%(refname)", reference])
+        .map_err(|error| io::Error::other(error.reason))?;
+    let exists = refs.lines().any(|name| name == reference);
+    if exists && remove {
+        git(&mirror, ["update-ref", "-d", reference]).map_err(|error| io::Error::other(error.reason))?;
+    }
+    Ok(exists)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_completes_while_start_holds_mirror_reservation() {
+        let root = std::env::temp_dir().join(format!("rounds-work-lock-{}", std::process::id()));
+        if std::env::var_os("ROUNDS_TEST_WORK_CHILD").is_some() {
+            let root = std::env::var_os("ROUNDS_TEST_WORK_ROOT").unwrap();
+            let state = State::open(Path::new(&root)).unwrap();
+            let _ = start(&state, &caller(), 457, None);
+            return;
+        }
+        fs::create_dir(&root).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(root);
+        fs::create_dir(fixture.0.join("tmp")).unwrap();
+        let source = fixture.0.join("src");
+        fs::create_dir(&source).unwrap();
+        git(&source, ["init", "-b", "main"]).unwrap();
+        git(&source, ["config", "user.name", "test"]).unwrap();
+        git(&source, ["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&source, ["commit", "--allow-empty", "-m", "fixture"]).unwrap();
+
+        let state = State::open(&fixture.0).unwrap();
+        let marker = state.path("reserved").unwrap();
+        let mut starter = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "work::tests::list_completes_while_start_holds_mirror_reservation",
+            ])
+            .env("ROUNDS_TEST_WORK_CHILD", "1")
+            .env("ROUNDS_TEST_WORK_ROOT", &fixture.0)
+            .env("ROUNDS_TEST_CHECKPOINT", "work-reserved")
+            .env("ROUNDS_TEST_MARKER", &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !marker.is_file() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reached = marker.is_file();
+        // Inspect the exact lock list needs, then call list while start is paused.
+        let unlocked = state.lock("ledger", Duration::ZERO).is_ok();
+        let listed = (reached && unlocked).then(|| list(&state, &caller()));
+        let _ = starter.kill();
+        starter.wait().unwrap();
+        assert!(reached);
+        assert!(unlocked, "work start held the ledger across clone reservation");
+        assert!(listed.unwrap().unwrap().clones.is_empty());
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            role: Role::Worker,
+            agent: "fixture".into(),
+            card: Some(457),
+        }
+    }
+}

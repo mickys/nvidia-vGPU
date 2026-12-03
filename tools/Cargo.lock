@@ -121,11 +121,17 @@ dependencies = [
 [[package]]
 name = "rounds-cli"
 version = "0.1.0"
+dependencies = [
+ "rounds-core",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "rounds-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "sha2",

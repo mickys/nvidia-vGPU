@@ -1,0 +1,378 @@
+//! Durable local state and confined output paths.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+pub fn utc_now() -> String {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Convert days since the Unix epoch to a proleptic Gregorian date.
+    let days = unix / 86400 + 719468;
+    let era = days / 146097;
+    let day = days % 146097;
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let ordinal = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * ordinal + 2) / 153;
+    let date = ordinal - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = era * 400 + year + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}Z",
+        unix / 3600 % 24,
+        unix / 60 % 60,
+        unix % 60
+    )
+}
+
+pub fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+pub struct State {
+    tmp: PathBuf,
+    pub(crate) recovery: crate::recovery::Registry,
+}
+
+impl State {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_registry(root, crate::recovery::Registry::default())
+    }
+
+    pub fn open_with_registry(root: &Path, recovery: crate::recovery::Registry) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let tmp = root.join("tmp");
+        if !root.join("src/.git").exists() || !tmp.is_dir() || tmp.canonicalize()? != tmp {
+            return Err(invalid("workspace requires src/.git and a real tmp directory"));
+        }
+        Ok(Self { tmp, recovery })
+    }
+
+    pub fn tmp(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// Reject traversal and symlinks, including dangling links and links to another job.
+    /// Under the cooperating-writers model, callers must keep validated directory components
+    /// stable until the operation completes. A concurrent symlink swap between validation
+    /// and use can escape this guard. PT-32 owns enforcement against untrusted writers.
+    pub fn path(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
+        let path = path.as_ref();
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.tmp)
+                .map_err(|_| invalid("output is outside tmp"))?
+        } else {
+            path
+        };
+        let mut resolved = self.tmp.clone();
+        for part in relative.components() {
+            let Component::Normal(part) = part else {
+                return Err(invalid("invalid output path component"));
+            };
+            resolved.push(part);
+            match fs::symlink_metadata(&resolved) {
+                Ok(metadata) if metadata.is_symlink() => return Err(invalid("symlink in output path")),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if resolved == self.tmp {
+            return Err(invalid("output cannot be the tmp root"));
+        }
+        Ok(resolved)
+    }
+
+    pub fn lock(&self, name: &str, wait: Duration) -> io::Result<File> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(invalid("invalid lock name"));
+        }
+        self.lock_path(&self.path(format!("state/locks/{name}.lock"))?, wait)
+    }
+
+    pub fn lock_path(&self, path: &Path, wait: Duration) -> io::Result<File> {
+        let path = self.path(path)?;
+        fs::create_dir_all(parent(&path)?)?;
+        let file = open_state(&path)?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("lock {}", path.display()),
+                    ));
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
+    pub fn write(&self, path: impl AsRef<Path>, data: &[u8]) -> io::Result<()> {
+        let path = self.path(path)?;
+        let parent = parent(&path)?;
+        let name = path.file_name().unwrap().to_string_lossy();
+        let pid = std::process::id();
+        fs::create_dir_all(parent)?;
+        let (temp, mut file) = loop {
+            let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let temp = parent.join(format!("{name}.tmp.{pid}.{nonce:08x}"));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        };
+        file.write_all(data)?;
+        file.sync_all()?;
+        crate::job::checkpoint("atomic-before-rename");
+        fs::rename(temp, &path)?;
+        crate::job::checkpoint("atomic-after-rename");
+        File::open(parent)?.sync_all()
+    }
+
+    pub fn json(&self, path: impl AsRef<Path>, value: &impl Serialize) -> io::Result<()> {
+        let mut data = serde_json::to_vec_pretty(value)?;
+        data.push(b'\n');
+        self.write(path, &data)
+    }
+
+    pub fn remove(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = self.path(path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&path)?,
+            Ok(_) => fs::remove_file(&path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        File::open(parent(&path)?)?.sync_all()
+    }
+
+    pub fn publish(&self, partial: &Path, destination: &Path, lock: &File) -> io::Result<bool> {
+        let _publication_lock = lock;
+        let partial = self.path(partial)?;
+        let destination = self.path(destination)?;
+        if destination.try_exists()? {
+            self.remove(partial)?;
+            return Ok(false);
+        }
+        sync_tree(&partial)?;
+        fs::rename(&partial, &destination)?;
+        File::open(parent(&destination)?)?.sync_all()?;
+        if parent(&partial)? != parent(&destination)? {
+            File::open(parent(&partial)?)?.sync_all()?;
+        }
+        Ok(true)
+    }
+
+    pub fn ledger(&self) -> io::Result<Ledger<'_>> {
+        let lock = self.lock("ledger", Duration::from_secs(30))?;
+        let path = self.path("state/ledger.jsonl")?;
+        let events = read_lines(&path)?;
+        Ok(Ledger {
+            path,
+            events,
+            _lock: lock,
+            state: self,
+        })
+    }
+
+    pub fn audit(
+        &self,
+        caller: &crate::result::Caller,
+        job_id: Option<&str>,
+        argv: &[String],
+        exit_code: u8,
+    ) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct Audit<'a> {
+            ts: String,
+            role: crate::result::Role,
+            agent: &'a str,
+            card: Option<u32>,
+            job_id: Option<&'a str>,
+            argv: &'a [String],
+            exit_code: u8,
+        }
+        let _lock = self.lock("ledger", Duration::from_secs(30))?;
+        append(
+            &self.path("state/audit.jsonl")?,
+            &Audit {
+                ts: utc_now(),
+                role: caller.role,
+                agent: &caller.agent,
+                card: caller.card,
+                job_id,
+                argv,
+                exit_code,
+            },
+        )
+    }
+}
+
+fn parent(path: &Path) -> io::Result<&Path> {
+    path.parent().ok_or_else(|| invalid("path has no parent"))
+}
+
+pub(crate) fn sync_tree(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            sync_tree(&entry?.path())?;
+        }
+    } else if !metadata.is_file() {
+        return Ok(());
+    }
+    File::open(path)?.sync_all()
+}
+
+fn open_state(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+pub fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    data.split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .map(|line| serde_json::from_slice(line).map_err(io::Error::from))
+        .collect()
+}
+
+/// Call while holding the corresponding append lock.
+pub fn append(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    let mut file = open_state(path)?;
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    let complete = old.iter().rposition(|&byte| byte == b'\n').map_or(0, |index| index + 1);
+    if complete != old.len() {
+        file.set_len(complete as u64)?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(complete as u64))?;
+    }
+    if file.write(&line)? != line.len() {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "incomplete JSONL write"));
+    }
+    file.sync_all()?;
+    File::open(parent(path)?)?.sync_all()
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Op {
+    Intent,
+    Created,
+    Removing,
+    Removed,
+    Failed,
+    CardDone,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Event {
+    pub seq: u64,
+    pub ts: String,
+    pub op: Op,
+    pub kind: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+impl Event {
+    /// Under the cooperating-writers model, callers must keep validated directory components
+    /// stable until the operation completes. A concurrent symlink swap between validation
+    /// and use can escape this guard. PT-32 owns enforcement against untrusted writers.
+    pub fn path(kind: &str, id: &str, path: &Path) -> Self {
+        Self {
+            seq: 0,
+            ts: String::new(),
+            op: Op::Intent,
+            kind: kind.into(),
+            id: id.into(),
+            path: Some(path.into()),
+            git_ref: None,
+            spec: None,
+            keep: None,
+            bytes: None,
+            card: None,
+            owner: None,
+        }
+    }
+}
+
+pub struct Ledger<'a> {
+    path: PathBuf,
+    events: Vec<Event>,
+    _lock: File,
+    state: &'a State,
+}
+
+impl Ledger<'_> {
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    pub fn latest(&self) -> BTreeMap<(String, String), Event> {
+        self.events
+            .iter()
+            .map(|event| ((event.kind.clone(), event.id.clone()), event.clone()))
+            .collect()
+    }
+
+    pub fn record(&mut self, event: &mut Event, op: Op) -> io::Result<()> {
+        if let Some(path) = &event.path {
+            self.state.path(path)?;
+        }
+        event.seq = self.events.last().map_or(1, |last| last.seq + 1);
+        event.ts = utc_now();
+        event.op = op;
+        if op != Op::Intent {
+            event.spec = None;
+        }
+        if op != Op::Failed {
+            event.keep = None;
+        }
+        if !matches!(op, Op::Created | Op::Removed) {
+            event.bytes = None;
+        }
+        append(&self.path, event)?;
+        self.events.push(event.clone());
+        Ok(())
+    }
+}
