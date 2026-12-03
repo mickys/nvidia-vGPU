@@ -1,0 +1,39 @@
+# The unmodified miniport sources built for the host against the fake kernel
+# in tests/host (card PT-37; see tests/host/README.md). Later C suites reuse
+# FAKE_WDK_CFLAGS and FAKE_WDK_OBJECTS. Each binary prints CASE/SUITE lines.
+FAKE_WDK_CFLAGS := -std=gnu11 -fshort-wchar -fms-extensions -Wall -Wextra -Werror \
+	-Wno-multichar -Iinclude -Itests/host -Itests/host/fake -Itests/host/fake/include \
+	-DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_9 -DOSVGPU_WDDM_MINIPORT \
+	$(call feature_defines,$(SYS_FEATURE_SWITCHES))
+FAKE_WDK_OBJECTS := $(BUILD)/fake-wdk/fakewdk.o $(BUILD)/fake-wdk/wire.o \
+	$(BUILD)/fake-wdk/draw.o $(BUILD)/fake-wdk/osvgpu_wddm_stretch.o
+fake-wdk-compile = mkdir -p $(BUILD)/fake-wdk && $(CC) $(FAKE_WDK_CFLAGS) -MMD -MP -c -o $@ $<
+
+# Rebuild when a driver feature switch changes value.
+$(BUILD)/fake-wdk/switch.config: FORCE
+	mkdir -p $(BUILD)/fake-wdk
+	@set -e; tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' 0; \
+	  printf '%s\n' '$(call feature_defines,$(SYS_FEATURE_SWITCHES))' > "$$tmp"; \
+	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
+
+$(BUILD)/fake-wdk/fakewdk.o: tests/host/fake/fakewdk.c $(BUILD)/fake-wdk/switch.config
+	$(fake-wdk-compile)
+$(BUILD)/fake-wdk/wire.o: src/wire.c $(BUILD)/fake-wdk/switch.config
+	$(fake-wdk-compile)
+$(BUILD)/fake-wdk/draw.o: src/draw.c $(BUILD)/fake-wdk/switch.config
+	$(fake-wdk-compile)
+$(BUILD)/fake-wdk/osvgpu_wddm_stretch.o: src/kmd/osvgpu_wddm_stretch.c $(BUILD)/fake-wdk/switch.config
+	$(fake-wdk-compile)
+$(BUILD)/fake-wdk/test_wddm_resource_handles.o: tests/host/test_wddm_resource_handles.c \
+		$(BUILD)/fake-wdk/switch.config
+	$(fake-wdk-compile)
+
+$(BUILD)/c_test_wddm_resource_handles: $(BUILD)/fake-wdk/test_wddm_resource_handles.o \
+		$(FAKE_WDK_OBJECTS)
+	$(CC) -o $@ $^
+
+-include $(wildcard $(BUILD)/fake-wdk/*.d)
+
+test: $(BUILD)/c_test_wddm_resource_handles
+HOST_TEST_CASES += c_test_wddm_resource_handles
+host-test-c_test_wddm_resource_handles = $(BUILD)/c_test_wddm_resource_handles
