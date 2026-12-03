@@ -1,3 +1,31 @@
+## FP16 cube sampling comparison (card #381) · NATIVE, evidence only
+
+Trial 2026.12.3.6381 on c01 matched WARP on all 384 pixels across six solid-colour faces in three runs. The signed loaded driver reported Code 0; one 4×4 cube, one mip, face-centre point samples at FL10_0 were covered. Other cube sizes, filtering, mip levels, directions and stages remain untested.
+
+## Displayable-surface admission and DWM (card #371) · NATIVE, evidence only
+
+With admission enabled, trial 3711 rendered the desktop and DWM remained stable for the measured boot. With admission disabled in trial 3710 from the same source, the desktop was black and DWM crash-looped. One measured cold boot per arm; the candidate patch is not merged, and longer or interactive use and application workloads remain untested.
+
+## Opaque D3D9 FLIPEX case (card #376) · NATIVE, evidence only
+
+Trial 2026.11.30.6144 passed the opaque FLIPEX case on c01 with the loaded KMD and UMD identities verified in the same boot, Code 0 and no Xid. This closes the identity gap for this case only; the remaining native cases are open.
+
+## 4x MSAA depth and stencil sequence (card #326) · NATIVE, evidence only
+
+Trial 2026.12.2.1326 on c03 matched WARP on all 45 rows, including the combined depth-and-stencil case. The added case was BGRA8, LESS depth and EQUAL stencil at 9×5 with D24S8. One boot and one run per backend; other formats, stencil states and oversize draws remain open.
+
+## Bound Texture1D.GetDimensions readback (card #216) · NATIVE, evidence only
+
+Trial 2026.12.3.1216 on c02 matched WARP on all 4,096 bound readback pixels. This covers one bound Texture1D size-query case; the accepted compiler patch is awaiting merge and has no offline test yet.
+
+## Texture1D sample comparison (card #360) · NATIVE, evidence only
+
+Trial 2026.12.3.360 on c03 matched WARP on all 512 pixels for one 8-texel RGBA32_FLOAT Texture1D pixel-shader Sample case at FL10_0. Other read shapes, formats and stages were not tested.
+
+## Same-boot driver restart ring refusal (card #197, note commit `80cfc82d`, 2026-12-03T05:31:23+02:00) · NATIVE, evidence only
+
+After an accepted unload, the host refused new RPC rings with “Ring ... is already valid”; the device reached Code 43, with no Xid. One disable/enable was run; the patch is not merged. Follow-up is tracked in #393.
+
 ## Single-sample alpha-to-coverage comparison (card #391) · NATIVE, evidence only
 
 Trial 2026.12.2.1386 on c03 matched WARP on all 405 coverage decisions, including 23 covered and 22 clear pixels for half alpha with alpha-to-coverage enabled. At half alpha, 113 covered samples stored alpha 0x7f on vGPU and 0x80 on WARP. The signed loaded driver reported Code 0, and c03 stopped cleanly with no NVIDIA Xid in the recorded interval. This covers the A2C arm of #386.
