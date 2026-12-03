@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-format-upload"
+program = "test_d3d11_format_upload.exe"
+profile = "default"
+session = "interactive"
+reference = "warp"
+reference_args = []
+compare = ["^PASS checks=40 failures=0 removed_reason=0x00000000$"]
+legacy_exit_line = false
+precondition = "driver-code0"
+args = []
+expected_exit = 0
+timeout_s = 240
+risk = "user-mode"
+judged = ["^PASS checks=40 failures=0 removed_reason=0x00000000$", "^RESULT format upload PASS$"]
+cards = [180]
+cold = false
+steps = []
+collectors = []

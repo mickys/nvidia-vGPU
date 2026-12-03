@@ -45,7 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char shader[] = R"(
 Texture2D image : register(t0);
@@ -74,7 +74,8 @@ static void check(HRESULT status, const char *what)
 {
     if (SUCCEEDED(status)) return;
     printf("%s failed hr=0x%08lx\n", what, static_cast<unsigned long>(status));
-    std::exit(2);
+    probe_result(stdout, "setup", false);
+    std::exit(probe_finish(stdout, 2));
 }
 
 static double decode(double s)
@@ -101,15 +102,16 @@ struct gpu {
 
 static DXGI_FORMAT target_format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
-static gpu open_gpu(IDXGIAdapter *adapter, bool warp)
+static gpu open_gpu(probe_adapter adapter)
 {
     gpu g;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, 0, &level, 1, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
+    const HRESULT status = probe_d3d11_create(adapter, 0, &level, 1, &g.device, &g.context);
+    if (FAILED(status)) {
+        fprintf(stderr, "D3D11CreateDevice failed hr=0x%08lx\n", static_cast<unsigned long>(status));
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
     const char *const entries[] = {"vs", "ps"};
     ID3DBlob *code[2] = {};
     for (UINT i = 0; i < 2; ++i)
@@ -123,7 +125,7 @@ static gpu open_gpu(IDXGIAdapter *adapter, bool warp)
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
     HRESULT made = g.device->CreateTexture2D(&desc, nullptr, &g.target);
     if (SUCCEEDED(made)) made = g.device->CreateRenderTargetView(g.target, nullptr, &g.view);
-    if (FAILED(made) && !warp && target_format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+    if (FAILED(made) && adapter == PROBE_OURS && target_format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
         printf("R32G32B32A32_FLOAT target refused hr=0x%08lx, using R16G16B16A16_FLOAT\n",
             static_cast<unsigned long>(made));
         if (g.target) g.target->Release();
@@ -333,29 +335,33 @@ static picture readback(gpu &g)
     return out;
 }
 
+static int parse_mode(int, char *const argv[], void *data)
+{
+    auto &roundtrip = *static_cast<bool *>(data);
+    if (roundtrip || strcmp(argv[0], "--roundtrip")) return 0;
+    roundtrip = true;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
-    const bool only_roundtrip = argc == 2 && !strcmp(argv[1], "--roundtrip");
-    if (argc != 1 && !only_roundtrip) { puts("usage: [--roundtrip]"); return 2; }
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIFactory *factory = nullptr;
-    check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-        "CreateDXGIFactory");
-    IDXGIAdapter *adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
+    bool only_roundtrip = false;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_mode, &only_roundtrip, &options) ||
+        options.adapter != PROBE_OURS) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
-    if (!adapter) { puts("Open Source vGPU adapter not found"); return 2; }
-    gpu ours = open_gpu(adapter, false);
-    gpu warp = open_gpu(nullptr, true);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    gpu ours = open_gpu(PROBE_OURS);
+    gpu warp = open_gpu(PROBE_WARP);
     if (only_roundtrip) {
         roundtrip(ours, warp);
+        check(probe_d3d11_drain(ours.device, ours.context, 5000), "vGPU drain");
+        check(probe_d3d11_drain(warp.device, warp.context, 5000), "WARP drain");
         puts("DONE");
-        return 0;
+        probe_result(stdout, "measurements", true);
+        return probe_finish(stdout, 0);
     }
     printf("target format %u\n", static_cast<unsigned>(target_format));
 
@@ -436,6 +442,9 @@ int main(int argc, char **argv)
             "unlike the linear ones: vgpu %u of 512, warp %u of 512\n", max_ow * 255,
             ours_differ, warp_differ);
     }
+    check(probe_d3d11_drain(ours.device, ours.context, 5000), "vGPU drain");
+    check(probe_d3d11_drain(warp.device, warp.context, 5000), "WARP drain");
     puts("DONE");
-    return 0;
+    probe_result(stdout, "measurements", true);
+    return probe_finish(stdout, 0);
 }

@@ -23,7 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const UINT WIDTH = 256, HEIGHT = 128, LOAD_SIZE = 2048;
 // The rectangle: not at the origin, not a whole tile, wider source pitch.
@@ -61,7 +61,8 @@ static void need(HRESULT status, const char *what)
     printf("%s failed hr=0x%08lx removed_reason=0x%08lx\n", what,
         static_cast<unsigned long>(status),
         static_cast<unsigned long>(device ? device->GetDeviceRemovedReason() : S_OK));
-    std::exit(2);
+    probe_result(stdout, "setup", false);
+    std::exit(probe_finish(stdout, 2));
 }
 
 static bool ok(HRESULT status, const char *what)
@@ -282,35 +283,36 @@ static void run(const format_case &format, bool render_target)
     texture->Release();
 }
 
+static int parse_warp(int, char *const argv[], void *data)
+{
+    auto &warp = *static_cast<bool *>(data);
+    if (warp || strcmp(argv[0], "--warp")) return 0;
+    warp = true;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
-    bool warp = false;
-    if (argc == 2 && !strcmp(argv[1], "--warp")) warp = true;
-    else if (argc != 1) return 2;
+    bool warp_alias = false;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_warp, &warp_alias, &options) ||
+        (warp_alias && options.adapter != PROBE_OURS)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
+    }
+    if (warp_alias) options.adapter = PROBE_WARP;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp) {
-        IDXGIFactory *factory = nullptr;
-        need(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { puts("Open Source vGPU adapter not found"); return 2; }
-    }
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0};
-    D3D_FEATURE_LEVEL selected;
-    need(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 3, D3D11_SDK_VERSION, &device,
-        &selected, &context), "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return 2;
-    printf("feature level 0x%x\n", selected);
+    const HRESULT status = probe_d3d11_create(options.adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, ARRAYSIZE(levels), &device, &context);
+    if (FAILED(status)) {
+        fprintf(stderr, "D3D11CreateDevice failed hr=0x%08lx\n", static_cast<unsigned long>(status));
+        probe_result(stdout, "device creation", false);
+        return probe_finish(stdout, 2);
+    }
+    printf("feature level 0x%x\n", device->GetFeatureLevel());
 
     const char *const entries[] = {"vs", "load", "witness"};
     ID3DBlob *code[3] = {};
@@ -356,7 +358,7 @@ int main(int argc, char **argv)
     draw(load_view, LOAD_SIZE, load_shader, probe_view, 64, additive);
     wait_idle();
     const double sample_ms = now_ms() - start;
-    load_instances = warp ? 8 : static_cast<UINT>(std::min(8192.0,
+    load_instances = options.adapter != PROBE_OURS ? 8 : static_cast<UINT>(std::min(8192.0,
         std::max(64.0, 64.0 * 80.0 / std::max(sample_ms, 0.5))));
     printf("load instances=%u sample_64_ms=%.2f\n", load_instances, sample_ms);
 
@@ -376,5 +378,8 @@ int main(int argc, char **argv)
     printf("%s checks=%u failures=%u removed_reason=0x%08lx\n",
         failures || removed != S_OK ? "FAIL" : "PASS", checks, failures,
         static_cast<unsigned long>(removed));
-    return failures || removed != S_OK ? 1 : 0;
+    if (SUCCEEDED(removed)) need(probe_d3d11_drain(device, context, 5000), "drain");
+    const bool passed = !failures && removed == S_OK;
+    probe_result(stdout, "format upload", passed);
+    return probe_finish(stdout, passed ? 0 : 1);
 }

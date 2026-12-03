@@ -33,9 +33,6 @@ fn rejects_invalid_fields() {
         ("timeout_s = 600", "timeout_s = 0", "timeout_s"),
         ("timeout_s = 600", "timeout_s = 3601", "timeout_s"),
         ("^PASS: pictures=6 of 6 failures=0$", "[", "invalid judged pattern"),
-        ("^PASS: pictures=6 of 6 failures=0$", "^EXIT ", "legacy_exit_line"),
-        ("^PASS: pictures=6 of 6 failures=0$", "^EXIT 0$", "legacy_exit_line"),
-        ("^PASS: pictures=6 of 6 failures=0$", "^EXIT", "legacy_exit_line"),
         (
             "reference_args = []",
             "reference_args = [\"--warp\"]",
@@ -52,6 +49,13 @@ fn rejects_invalid_fields() {
         let broken = REAL_MANIFEST.replace(from, to);
         let error = TestManifest::parse(path, &broken, &profiles).unwrap_err();
         assert!(error.to_string().contains(expected), "{to:?}: {error}");
+    }
+
+    let legacy = REAL_MANIFEST.replace("legacy_exit_line = false", "legacy_exit_line = true");
+    for pattern in ["^EXIT ", "^EXIT 0$", "^EXIT"] {
+        let broken = legacy.replace("^PASS: pictures=6 of 6 failures=0$", pattern);
+        let error = TestManifest::parse(path, &broken, &profiles).unwrap_err();
+        assert!(error.to_string().contains("legacy_exit_line"), "{pattern}: {error}");
     }
 
     let warp = REAL_MANIFEST.replace("reference = \"none\"", "reference = \"warp\"");

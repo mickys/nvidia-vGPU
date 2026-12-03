@@ -1,0 +1,3 @@
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e4a MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_d34fdc526f7f33e1\osvgpu-wddm-umd.dll
+PASS: WARP expected mismatches=0 vGPU differences=0 pixels=384

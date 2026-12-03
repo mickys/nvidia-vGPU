@@ -3,8 +3,8 @@
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <stdio.h>
-#include <wchar.h>
-#include "osvgpu_test_adapter.hpp"
+#include <string.h>
+#include "native_harness/d3d.h"
 
 static bool check(const char *name, HRESULT result)
 {
@@ -206,36 +206,83 @@ cleanup:
     return success;
 }
 
-int wmain(int argc, wchar_t **argv)
+enum class mode {
+    clear, budget, fractional, viewport, sample_mip, mip, typeless, d24s8, d32s8,
+    depth, indexed_mrt, mixed_mrt, srgb_mrt, textured_mrt, mrt, indexed, draw
+};
+
+struct arguments {
+    mode selected = mode::clear;
+    bool warp_alias = false;
+};
+
+static int parse_mode(int, char *const argv[], void *data)
 {
-    const bool budget_mrt = argc >= 2 && wcscmp(argv[1], L"--mrt-word-budget") == 0;
-    const bool warp = argc == 3 && wcscmp(argv[2], L"--warp") == 0;
-    const bool fractional = argc >= 2 && wcscmp(argv[1], L"--draw-mip-fractional") == 0;
-    const bool viewport_only = fractional || (argc >= 2 && wcscmp(argv[1], L"--draw-mip-viewport") == 0);
-    const bool sample_mip = argc >= 2 && wcscmp(argv[1], L"--sample-mip") == 0;
-    const bool mip_draw = sample_mip || viewport_only || (argc >= 2 && wcscmp(argv[1], L"--draw-mip") == 0);
-    // The same checks on a typeless 24/8 depth buffer with the shader-resource
-    // flag, the way ANGLE creates a WebGL depth buffer.
-    const bool typeless = argc >= 2 && wcscmp(argv[1], L"--copy-d24s8-typeless") == 0;
-    const bool d24s8 = typeless || (argc >= 2 && wcscmp(argv[1], L"--copy-d24s8") == 0);
-    const bool d32s8 = argc >= 2 && wcscmp(argv[1], L"--copy-d32s8") == 0;
+    auto &args = *static_cast<arguments *>(data);
+    if (!strcmp(argv[0], "--warp") && !args.warp_alias) {
+        args.warp_alias = true;
+        return 1;
+    }
+    if (args.selected != mode::clear) return 0;
+    static const struct { const char *flag; mode value; } modes[] = {
+        {"--mrt-word-budget", mode::budget},
+        {"--draw-mip-fractional", mode::fractional},
+        {"--draw-mip-viewport", mode::viewport},
+        {"--sample-mip", mode::sample_mip},
+        {"--draw-mip", mode::mip},
+        {"--copy-d24s8-typeless", mode::typeless},
+        {"--copy-d24s8", mode::d24s8},
+        {"--copy-d32s8", mode::d32s8},
+        {"--copy-depth", mode::depth},
+        {"--draw-indexed-mrt", mode::indexed_mrt},
+        {"--draw-textured-mrt-rgb10a2", mode::mixed_mrt},
+        {"--draw-textured-mrt-srgb", mode::srgb_mrt},
+        {"--draw-textured-mrt", mode::textured_mrt},
+        {"--draw-mrt", mode::mrt},
+        {"--draw-indexed", mode::indexed},
+        {"--draw", mode::draw},
+    };
+    for (const auto &entry : modes) {
+        if (!strcmp(argv[0], entry.flag)) {
+            args.selected = entry.value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    arguments args;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_mode, &args, &options) ||
+        (args.warp_alias && options.adapter != PROBE_OURS)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
+    }
+    if (args.warp_alias) options.adapter = PROBE_WARP;
+    const bool budget_mrt = args.selected == mode::budget;
+    const bool fractional = args.selected == mode::fractional;
+    const bool viewport_only = fractional || args.selected == mode::viewport;
+    const bool sample_mip = args.selected == mode::sample_mip;
+    const bool mip_draw = sample_mip || viewport_only || args.selected == mode::mip;
+    const bool typeless = args.selected == mode::typeless;
+    const bool d24s8 = typeless || args.selected == mode::d24s8;
+    const bool d32s8 = args.selected == mode::d32s8;
     const bool packed = d24s8 || d32s8;
-    const bool depth_copy = packed || (argc >= 2 && wcscmp(argv[1], L"--copy-depth") == 0);
-    const bool indexed_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-indexed-mrt") == 0;
-    const bool mixed_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt-rgb10a2") == 0;
-    const bool srgb_mrt = mixed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt-srgb") == 0);
-    const bool textured_mrt = srgb_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt") == 0);
-    const bool mrt = textured_mrt || indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0);
-    const bool indexed = indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-indexed") == 0);
-    const bool draw = indexed || mrt || depth_copy || mip_draw || (argc >= 2 && wcscmp(argv[1], L"--draw") == 0);
-    if (argc > 3 || (argc == 3 && !warp) || (argc != 1 && !draw)) return 2;
+    const bool depth_copy = packed || args.selected == mode::depth;
+    const bool indexed_mrt = args.selected == mode::indexed_mrt;
+    const bool mixed_mrt = args.selected == mode::mixed_mrt;
+    const bool srgb_mrt = mixed_mrt || args.selected == mode::srgb_mrt;
+    const bool textured_mrt = srgb_mrt || args.selected == mode::textured_mrt;
+    const bool mrt = textured_mrt || indexed_mrt || args.selected == mode::mrt;
+    const bool indexed = indexed_mrt || args.selected == mode::indexed;
+    const bool draw = args.selected != mode::clear;
     const D3D11_VIEWPORT viewport = fractional ?
         D3D11_VIEWPORT{8.75f,4.25f,23.5f,19.5f,0,1} :
         D3D11_VIEWPORT{0,0,mip_draw ? 32.0f : 64.0f,32,0,1};
     D3D11_RENDER_TARGET_VIEW_DESC rtv = {};
     setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIFactory *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
     ID3D11Texture2D *target = nullptr, *staging = nullptr;
@@ -252,31 +299,18 @@ int wmain(int argc, wchar_t **argv)
     ID3D11DepthStencilState *depth_equal = nullptr;
     D3D11_TEXTURE2D_DESC desc = {};
     const D3D_FEATURE_LEVEL levels[] = {depth_copy || mrt || budget_mrt ? D3D_FEATURE_LEVEL_10_1 : D3D_FEATURE_LEVEL_10_0};
-    D3D_FEATURE_LEVEL selected = static_cast<D3D_FEATURE_LEVEL>(0);
     int result = 1;
-    if (!warp) {
-        if (!check("CreateDXGIFactory", CreateDXGIFactory(__uuidof(IDXGIFactory),
-                reinterpret_cast<void **>(&factory)))) return 1;
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && info.DeviceId == 0x26b1 &&
-                wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release(); adapter = nullptr;
-        }
-        if (!adapter) {
-            fputs("Open Source vGPU adapter 10de:26b1 was not enumerated\n", stderr);
-            goto cleanup;
-        }
+    const HRESULT status = probe_d3d11_create(options.adapter,
+        D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, 1, &device, &context);
+    if (FAILED(status)) {
+        fprintf(stderr, "D3D11CreateDevice failed hr=0x%08lx\n", static_cast<unsigned long>(status));
+        probe_result(stdout, "device creation", false);
+        return probe_finish(stdout, 2);
     }
-    if (!check("D3D11CreateDevice", D3D11CreateDevice(adapter,
-            warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_SINGLETHREADED |
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
-            &device, &selected, &context))) goto cleanup;
-    printf("FeatureLevel=0x%x\n", static_cast<UINT>(selected));
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) goto cleanup;
+    printf("FeatureLevel=0x%x\n", static_cast<UINT>(device->GetFeatureLevel()));
     if (budget_mrt) {
-        result = test_mrt_word_budget(device, context, warp) ? 0 : 1;
+        result = test_mrt_word_budget(device, context, options.adapter != PROBE_OURS) ? 0 : 1;
         goto cleanup;
     }
     desc.Width = 64; desc.Height = 32; desc.MipLevels = 1; desc.ArraySize = 1;
@@ -522,6 +556,11 @@ int wmain(int argc, wchar_t **argv)
         "PASS: D3D11 32 frames, 64 vGPU clears, exact runtime-map readback");
     result = 0;
 cleanup:
+    if (SUCCEEDED(device->GetDeviceRemovedReason()) &&
+        !check("drain", probe_d3d11_drain(device, context, 5000))) {
+        probe_result(stdout, "drain", false);
+        return probe_finish(stdout, 2);
+    }
     if (mrt_blend) mrt_blend->Release();
     if (second_view) second_view->Release();
     if (second_target) second_target->Release();
@@ -541,7 +580,6 @@ cleanup:
     if (target) target->Release();
     if (context) context->Release();
     if (device) device->Release();
-    if (adapter) adapter->Release();
-    if (factory) factory->Release();
-    return result;
+    probe_result(stdout, budget_mrt ? "mrt word budget" : "clear and draw", result == 0);
+    return probe_finish(stdout, result);
 }

@@ -10,6 +10,7 @@
 //                                    --empty-slots [--warp] | --empty-rest [--warp] |
 //                                    --array-size [--warp] | --vertex-bc | --bc-values |
 //                                    --bc3-alpha]
+// Reference-capable modes also accept --reference warp or --reference basic-render.
 // --vertex-bc draws, on the vGPU and on WARP in one process, what a vs_4_0
 // shader reads from one-level RGBA8 (control), BC1_UNORM, BC1_UNORM_SRGB and
 // BC3_UNORM views with Load and with point and linear SampleLevel, and the same
@@ -63,7 +64,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char shader[] = R"(
 Texture2D image : register(t0);
@@ -138,11 +139,13 @@ static const UINT EXTENT = 64, TEXELS = 4, MIP_EXTENT = 64, MIP_LEVELS = 7;
 static ID3D11Device *device;
 static ID3D11DeviceContext *context;
 
+struct ProbeError { const char *operation; };
+
 static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
-        std::printf("%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        std::fprintf(stderr, "%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
+        throw ProbeError{operation};
     }
 }
 
@@ -322,13 +325,10 @@ struct BorderPicture {
 };
 
 // A new device with the quad's vertex shader, layout and a 64x64 target.
-static void open_scene(IDXGIAdapter *adapter, bool warp, Canvas &canvas, ID3D11Buffer *&vertices,
+static void open_scene(probe_adapter adapter, Canvas &canvas, ID3D11Buffer *&vertices,
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0)
 {
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        0, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context), "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) std::exit(2);
+    check(probe_d3d11_create(adapter, 0, &level, 1, &device, &context), "device creation");
     ID3DBlob *vs_code = nullptr;
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
         &vs_code, nullptr), "CompileVS");
@@ -366,11 +366,11 @@ static void open_scene(IDXGIAdapter *adapter, bool warp, Canvas &canvas, ID3D11B
 }
 
 // All cases on one new device, in a fixed order.
-static std::vector<BorderPicture> border_pictures(IDXGIAdapter *adapter, bool warp)
+static std::vector<BorderPicture> border_pictures(probe_adapter adapter)
 {
     Canvas canvas;
     ID3D11Buffer *vertices;
-    open_scene(adapter, warp, canvas, vertices);
+    open_scene(adapter, canvas, vertices);
     ID3DBlob *ps_code = nullptr, *scaled_code = nullptr;
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
         &ps_code, nullptr), "CompilePS");
@@ -411,13 +411,15 @@ static std::vector<BorderPicture> border_pictures(IDXGIAdapter *adapter, bool wa
         if (view) view->Release();
     }
     if (device->GetDeviceRemovedReason() != S_OK) {
-        std::printf("%s device removed 0x%08lx\n", warp ? "warp" : "vgpu",
+        std::printf("%s device removed 0x%08lx\n", adapter != PROBE_OURS ? "warp" : "vgpu",
             static_cast<unsigned long>(device->GetDeviceRemovedReason()));
         ++failures;
     }
+    check(probe_d3d11_drain(device, context, 5000), "device drain");
     context->ClearState();
     context->Release();
     device->Release();
+    device = nullptr;
     return out;
 }
 
@@ -448,13 +450,13 @@ static ID3D11ShaderResourceView *line_view()
 // One empty-slot case on a new device. Returns the picture, or nothing when the
 // shader is rejected. With bound set, a 4x4 view is drawn first and then removed:
 // the first picture goes to *with_view, the returned one is drawn empty.
-static std::vector<UINT> empty_picture(IDXGIAdapter *adapter, bool warp, UINT shape,
+static std::vector<UINT> empty_picture(probe_adapter adapter, UINT shape,
     const char *entry, UINT mode, std::vector<UINT> *with_view)
 {
     const bool newer = !std::strcmp(entry, "lod");
     Canvas canvas;
     ID3D11Buffer *vertices;
-    open_scene(adapter, warp, canvas, vertices,
+    open_scene(adapter, canvas, vertices,
         newer ? D3D_FEATURE_LEVEL_10_1 : D3D_FEATURE_LEVEL_10_0);
     std::vector<UINT> pixels;
     const char digit[2] = {static_cast<char>('0' + shape), 0};
@@ -492,9 +494,11 @@ static std::vector<UINT> empty_picture(IDXGIAdapter *adapter, bool warp, UINT sh
         state->Release();
         pixel->Release();
     }
+    check(probe_d3d11_drain(device, context, 5000), "device drain");
     context->ClearState();
     context->Release();
     device->Release();
+    device = nullptr;
     return pixels;
 }
 
@@ -509,11 +513,11 @@ float4 ps(float4 position : SV_Position) : SV_Target {
 }
 )";
 
-static int array_size(IDXGIAdapter *adapter, bool warp)
+static int array_size(probe_adapter adapter)
 {
     Canvas canvas;
     ID3D11Buffer *vertices;
-    open_scene(adapter, warp, canvas, vertices);
+    open_scene(adapter, canvas, vertices);
     ID3DBlob *code = nullptr;
     check(D3DCompile(array_size_shader, sizeof(array_size_shader) - 1, nullptr, nullptr, nullptr,
         "ps", "ps_4_0", 0, 0, &code, nullptr), "CompileArraySize");
@@ -556,14 +560,16 @@ static int array_size(IDXGIAdapter *adapter, bool warp)
     expect(device->GetDeviceRemovedReason() == S_OK, "the device is not removed");
     source->Release();
     pixel->Release();
+    check(probe_d3d11_drain(device, context, 5000), "device drain");
     context->ClearState();
     context->Release();
     device->Release();
+    device = nullptr;
     std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }
 
-static int empty_slots(IDXGIAdapter *adapter, bool warp)
+static int empty_slots(probe_adapter adapter)
 {
     const UINT magenta = 0xffff00ffu;
     UINT drawn = 0, not_drawn = 0;
@@ -585,17 +591,17 @@ static int empty_slots(IDXGIAdapter *adapter, bool warp)
     for (UINT shape = 0; shape <= EMPTY_BUFFER; ++shape)
         for (const char *entry : {"read", "size"})
             if (shape != EMPTY_BUFFER || entry[0] == 'r')
-                judge(empty_picture(adapter, warp, shape, entry, 0, nullptr), empty_shapes[shape],
+                judge(empty_picture(adapter, shape, entry, 0, nullptr), empty_shapes[shape],
                     entry, 0);
     for (const char *entry : volume_reads)
-        judge(empty_picture(adapter, warp, 3, entry, 0, nullptr), empty_shapes[3], entry, 0);
+        judge(empty_picture(adapter, 3, entry, 0, nullptr), empty_shapes[3], entry, 0);
     for (UINT mode = 1; mode <= 2; ++mode)
         for (UINT shape : {0u, 2u}) // Texture2D, and TextureCube (card #293)
-            judge(empty_picture(adapter, warp, shape, "read", mode, nullptr),
+            judge(empty_picture(adapter, shape, "read", mode, nullptr),
                 empty_shapes[shape], "read", mode);
     // 4x4 with one level while the view is bound, zero after it is removed.
     std::vector<UINT> bound;
-    const auto after = empty_picture(adapter, warp, 0, "size", 0, &bound);
+    const auto after = empty_picture(adapter, 0, "size", 0, &bound);
     std::printf("bound Texture2D size=%08x, then empty=%08x\n", bound.empty() ? magenta : bound[0],
         after.empty() ? magenta : after[0]);
     expect(!bound.empty() && bound[0] == 0x01040400u, "a bound view reports its size");
@@ -603,7 +609,7 @@ static int empty_slots(IDXGIAdapter *adapter, bool warp)
     // The vGPU's shader reads zero from a Texture1D slot whatever is bound there, so
     // its driver drops a draw with a view bound; WARP reads the texels (card #343).
     std::vector<UINT> bound_line;
-    const auto after_line = empty_picture(adapter, warp, 4, "read", 0, &bound_line);
+    const auto after_line = empty_picture(adapter, 4, "read", 0, &bound_line);
     UINT line_cleared = 0, line_read = 0, line_zero = 0;
     for (UINT value : bound_line) {
         line_cleared += value == magenta;
@@ -613,7 +619,7 @@ static int empty_slots(IDXGIAdapter *adapter, bool warp)
     std::printf("bound Texture1D read: first=%08x dropped=%u read=%u, then empty zero=%u of %zu\n",
         bound_line.empty() ? 0 : bound_line[0], line_cleared, line_read, line_zero,
         after_line.size());
-    expect(!bound_line.empty() && (warp ? line_read == bound_line.size() :
+    expect(!bound_line.empty() && (adapter != PROBE_OURS ? line_read == bound_line.size() :
         line_cleared == bound_line.size()),
         "a bound Texture1D is read by WARP and its draw dropped by the vGPU");
     expect(!after_line.empty() && line_zero == after_line.size(),
@@ -788,20 +794,20 @@ static void rest_line(const RestCase &c, bool bound, const char *what, unsigned 
 }
 
 // One case on a new device, with the control's view bound or the slot empty.
-static void rest_run(IDXGIAdapter *adapter, bool warp, const RestCase &c, bool bound)
+static void rest_run(probe_adapter adapter, const RestCase &c, bool bound)
 {
     ID3D11Device *probe = nullptr;
-    D3D_FEATURE_LEVEL selected;
-    HRESULT hr = D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, 0, &c.level, 1, D3D11_SDK_VERSION, &probe, &selected, nullptr);
+    ID3D11DeviceContext *probe_context = nullptr;
+    HRESULT hr = probe_d3d11_create(adapter, 0, &c.level, 1, &probe, &probe_context);
     if (FAILED(hr)) {
         rest_line(c, bound, "no device at the feature level", hr);
         return;
     }
+    probe_context->Release();
     probe->Release();
     Canvas canvas;
     ID3D11Buffer *vertices;
-    open_scene(adapter, warp, canvas, vertices, c.level);
+    open_scene(adapter, canvas, vertices, c.level);
     const bool compute = c.profile[0] == 'c';
     const bool vertex = c.number == 5 || c.number == 6;
     ID3DBlob *code = nullptr, *vs_code = nullptr;
@@ -893,8 +899,11 @@ static void rest_run(IDXGIAdapter *adapter, bool warp, const RestCase &c, bool b
         }
         if (view) view->Release();
     }
-    if (device->GetDeviceRemovedReason() != S_OK)
-        rest_line(c, bound, "device removed", device->GetDeviceRemovedReason());
+    const HRESULT removed = device->GetDeviceRemovedReason();
+    if (removed != S_OK)
+        rest_line(c, bound, "device removed", removed);
+    else
+        check(probe_d3d11_drain(device, context, 5000), "device drain");
     if (pixel) pixel->Release();
     if (reader) reader->Release();
     if (kernel) kernel->Release();
@@ -903,27 +912,26 @@ static void rest_run(IDXGIAdapter *adapter, bool warp, const RestCase &c, bool b
     context->ClearState();
     context->Release();
     device->Release();
+    device = nullptr;
 }
 
-static int empty_rest(IDXGIAdapter *adapter, bool warp)
+static int empty_rest(probe_adapter adapter)
 {
     const D3D_FEATURE_LEVEL ten = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
     ID3D11Device *probe = nullptr;
-    if (SUCCEEDED(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP :
-            D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &ten, 1, D3D11_SDK_VERSION, &probe, &selected,
-            nullptr))) {
-        D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS options = {};
-        const HRESULT hr = probe->CheckFeatureSupport(D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,
-            &options, sizeof(options));
-        std::printf("feature level 10_0: ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x=%d "
-            "(0x%08lx)\n", options.ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x,
-            static_cast<unsigned long>(hr));
-        probe->Release();
-    }
+    ID3D11DeviceContext *probe_context = nullptr;
+    check(probe_d3d11_create(adapter, 0, &ten, 1, &probe, &probe_context), "device creation");
+    D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS options = {};
+    const HRESULT hr = probe->CheckFeatureSupport(D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,
+        &options, sizeof(options));
+    std::printf("feature level 10_0: ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x=%d "
+        "(0x%08lx)\n", options.ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x,
+        static_cast<unsigned long>(hr));
+    probe_context->Release();
+    probe->Release();
     for (const RestCase &c : rest_cases) {
-        if (c.view != VIEW_NONE) rest_run(adapter, warp, c, true);
-        rest_run(adapter, warp, c, false);
+        if (c.view != VIEW_NONE) rest_run(adapter, c, true);
+        rest_run(adapter, c, false);
     }
     puts("empty rest: done");
     return 0;
@@ -938,10 +946,10 @@ static void print_picture(const char *side, const char *format, const char *name
     std::printf("\n");
 }
 
-static int compare_borders(IDXGIAdapter *adapter, bool dump)
+static int compare_borders(bool dump)
 {
-    const auto vgpu = border_pictures(adapter, false);
-    const auto reference = border_pictures(nullptr, true);
+    const auto vgpu = border_pictures(PROBE_OURS);
+    const auto reference = border_pictures(PROBE_WARP);
     size_t at = 0;
     unsigned matched = 0, differing = 0, dropped = 0, not_admitted = 0;
     for (const auto &format : border_formats) {
@@ -1020,13 +1028,13 @@ static int compare_borders(IDXGIAdapter *adapter, bool dump)
 // --bc-dump: the point and linear CLAMP pictures of each BC UNORM format on
 // the vGPU and on WARP, printed in full, so the source of a difference can be
 // read per pixel (card #195).
-static int bc_dump(IDXGIAdapter *adapter)
+static int bc_dump()
 {
     for (int w = 0; w < 2; ++w) {
         const bool warp = w == 1;
         Canvas canvas;
         ID3D11Buffer *vertices;
-        open_scene(warp ? nullptr : adapter, warp, canvas, vertices);
+        open_scene(warp ? PROBE_WARP : PROBE_OURS, canvas, vertices);
         ID3DBlob *ps_code = nullptr;
         check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0",
             0, 0, &ps_code, nullptr), "CompilePS");
@@ -1062,9 +1070,11 @@ static int bc_dump(IDXGIAdapter *adapter)
                 static_cast<unsigned long>(device->GetDeviceRemovedReason()));
             ++failures;
         }
+        check(probe_d3d11_drain(device, context, 5000), "device drain");
         context->ClearState();
         context->Release();
         device->Release();
+        device = nullptr;
     }
     std::printf("bc-dump: done\n");
     std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
@@ -1158,11 +1168,11 @@ static const char *const vertex_reads[3] = {"Load", "point SampleLevel", "linear
 
 // On one adapter, for each format and read: the vertex shader's picture, then
 // the pixel shader's.
-static std::vector<std::vector<UINT>> vertex_bc_pictures(IDXGIAdapter *adapter, bool warp)
+static std::vector<std::vector<UINT>> vertex_bc_pictures(probe_adapter adapter)
 {
     Canvas canvas;
     ID3D11Buffer *unused;
-    open_scene(adapter, warp, canvas, unused);
+    open_scene(adapter, canvas, unused);
     float quads[64 * 6][4];
     static const float corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
     for (UINT quad = 0; quad < 64; ++quad)
@@ -1245,10 +1255,12 @@ static std::vector<std::vector<UINT>> vertex_bc_pictures(IDXGIAdapter *adapter, 
         view->Release();
     }
     expect(device->GetDeviceRemovedReason() == S_OK,
-        warp ? "WARP's device is not removed" : "the vGPU's device is not removed");
+        adapter != PROBE_OURS ? "WARP's device is not removed" : "the vGPU's device is not removed");
+    check(probe_d3d11_drain(device, context, 5000), "device drain");
     context->ClearState();
     context->Release();
     device->Release();
+    device = nullptr;
     return pictures;
 }
 
@@ -1257,12 +1269,12 @@ static std::vector<std::vector<UINT>> vertex_bc_pictures(IDXGIAdapter *adapter, 
 // D3D11.3 spec's reference decode. Each is drawn into an RGBA8 target and into
 // an RGBA8 sRGB one, which puts an sRGB view's linear result back into sRGB
 // space. A value is printed as the target's bytes, alpha first (AABBGGRR).
-static void bc_values_on(IDXGIAdapter *adapter, bool warp)
+static void bc_values_on(probe_adapter adapter)
 {
-    const char *const who = warp ? "warp" : "vgpu";
+    const char *const who = adapter != PROBE_OURS ? "warp" : "vgpu";
     Canvas canvas;
     ID3D11Buffer *unused;
-    open_scene(adapter, warp, canvas, unused);
+    open_scene(adapter, canvas, unused);
     float quads[64 * 6][4];
     static const float corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
     for (UINT quad = 0; quad < 64; ++quad)
@@ -1369,16 +1381,18 @@ static void bc_values_on(IDXGIAdapter *adapter, bool warp)
         image->Release();
     }
     expect(device->GetDeviceRemovedReason() == S_OK,
-        warp ? "WARP's device is not removed" : "the vGPU's device is not removed");
+        adapter != PROBE_OURS ? "WARP's device is not removed" : "the vGPU's device is not removed");
+    check(probe_d3d11_drain(device, context, 5000), "device drain");
     context->ClearState();
     context->Release();
     device->Release();
+    device = nullptr;
 }
 
-static int bc_values(IDXGIAdapter *adapter)
+static int bc_values()
 {
-    bc_values_on(adapter, false);
-    bc_values_on(nullptr, true);
+    bc_values_on(PROBE_OURS);
+    bc_values_on(PROBE_WARP);
     std::printf("bc-values: done\n");
     std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
@@ -1390,12 +1404,12 @@ static int bc_values(IDXGIAdapter *adapter)
 // WARP. One step of the green byte is about 0.001/255 of the loaded alpha, where
 // the plain RGBA8 target of --bc-values resolves 1/255. The control is an RGBA8
 // texture whose alphas run 126 to 129 along each row.
-static void bc3_alpha_on(IDXGIAdapter *adapter, bool warp)
+static void bc3_alpha_on(probe_adapter adapter)
 {
-    const char *const who = warp ? "warp" : "vgpu";
+    const char *const who = adapter != PROBE_OURS ? "warp" : "vgpu";
     Canvas canvas;
     ID3D11Buffer *unused;
-    open_scene(adapter, warp, canvas, unused);
+    open_scene(adapter, canvas, unused);
     float quads[64 * 6][4];
     static const float corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
     for (UINT quad = 0; quad < 64; ++quad)
@@ -1491,16 +1505,18 @@ static void bc3_alpha_on(IDXGIAdapter *adapter, bool warp)
         view->Release();
     }
     expect(device->GetDeviceRemovedReason() == S_OK,
-        warp ? "WARP's device is not removed" : "the vGPU's device is not removed");
+        adapter != PROBE_OURS ? "WARP's device is not removed" : "the vGPU's device is not removed");
+    check(probe_d3d11_drain(device, context, 5000), "device drain");
     context->ClearState();
     context->Release();
     device->Release();
+    device = nullptr;
 }
 
-static int bc3_alpha(IDXGIAdapter *adapter)
+static int bc3_alpha()
 {
-    bc3_alpha_on(adapter, false);
-    bc3_alpha_on(nullptr, true);
+    bc3_alpha_on(PROBE_OURS);
+    bc3_alpha_on(PROBE_WARP);
     std::printf("bc3-alpha: done\n");
     std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
@@ -1525,10 +1541,10 @@ static unsigned apart(const std::vector<UINT> &a, const std::vector<UINT> &b, un
     return largest;
 }
 
-static int vertex_bc(IDXGIAdapter *adapter)
+static int vertex_bc()
 {
-    const auto ours = vertex_bc_pictures(adapter, false);
-    const auto theirs = vertex_bc_pictures(nullptr, true);
+    const auto ours = vertex_bc_pictures(PROBE_OURS);
+    const auto theirs = vertex_bc_pictures(PROBE_WARP);
     size_t at = 0;
     for (const auto &format : vertex_formats)
         for (UINT read = 0; read < 3; ++read, at += 2) {
@@ -1560,18 +1576,18 @@ static int vertex_bc(IDXGIAdapter *adapter)
 }
 
 // Record runtime announcements separately from the functional shader cases.
-static int format_support(IDXGIAdapter *adapter, bool warp, D3D_FEATURE_LEVEL level)
+static int format_support(probe_adapter adapter, D3D_FEATURE_LEVEL level)
 {
     ID3D11Device *query = nullptr;
-    D3D_FEATURE_LEVEL selected = {};
-    const HRESULT created = D3D11CreateDevice(adapter,
-        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
-        &level, 1, D3D11_SDK_VERSION, &query, &selected, nullptr);
+    ID3D11DeviceContext *query_context = nullptr;
+    const HRESULT created = probe_d3d11_create(adapter, 0, &level, 1, &query, &query_context);
+    const auto selected = query ? query->GetFeatureLevel() : D3D_FEATURE_LEVEL{};
     std::printf("format-query: requested=%04x selected=%04x warp=%u hr=%08lx\n",
         static_cast<unsigned>(level), static_cast<unsigned>(selected),
-        static_cast<unsigned>(warp), static_cast<unsigned long>(created));
+        static_cast<unsigned>(adapter == PROBE_WARP), static_cast<unsigned long>(created));
     if (FAILED(created)) return 3;
-    if (selected != level || (!warp && !osvgpu_test_adapter_identity(query, adapter))) {
+    query_context->Release();
+    if (selected != level) {
         query->Release();
         return 2;
     }
@@ -1608,63 +1624,94 @@ static int format_support(IDXGIAdapter *adapter, bool warp, D3D_FEATURE_LEVEL le
     return FAILED(removed) ? 4 : 0;
 }
 
-int main(int argc, char **argv)
-{
-    const bool mirrored = argc >= 2 && !std::strcmp(argv[1], "--mirror-once");
-    const bool unbound = argc >= 2 && !std::strcmp(argv[1], "--unbound-texture");
-    const bool unbound_buffer = argc >= 2 && !std::strcmp(argv[1], "--unbound-buffer");
-    const bool bordered = argc >= 2 && !std::strcmp(argv[1], "--border");
-    const bool border_dump = argc == 2 && !std::strcmp(argv[1], "--border-dump");
-    const bool compared = border_dump || (argc == 2 && !std::strcmp(argv[1], "--border-compare"));
-    const bool bcdump = argc == 2 && !std::strcmp(argv[1], "--bc-dump");
-    const bool vertexbc = argc == 2 && !std::strcmp(argv[1], "--vertex-bc");
-    const bool bcvalues = argc == 2 && !std::strcmp(argv[1], "--bc-values");
-    const bool bc3alpha = argc == 2 && !std::strcmp(argv[1], "--bc3-alpha");
-    const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slots");
-    const bool rest = argc >= 2 && !std::strcmp(argv[1], "--empty-rest");
-    const bool array_sizes = argc >= 2 && !std::strcmp(argv[1], "--array-size");
-    D3D_FEATURE_LEVEL format_level = {};
-    if (argc >= 2 && !std::strcmp(argv[1], "--formats-10-0")) format_level = D3D_FEATURE_LEVEL_10_0;
-    if (argc >= 2 && !std::strcmp(argv[1], "--formats-10-1")) format_level = D3D_FEATURE_LEVEL_10_1;
-    if (argc >= 2 && !std::strcmp(argv[1], "--formats-11-0")) format_level = D3D_FEATURE_LEVEL_11_0;
-    const bool with_mode = format_level || mirrored || unbound || unbound_buffer || bordered || empties || rest ||
-        array_sizes;
-    const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
-        (with_mode && argc == 3 && !std::strcmp(argv[2], "--warp"));
-    const bool dropped = argc == 2 && !std::strcmp(argv[1], "--dropped-draw");
-    if (argc != 1 && !warp && !dropped && !compared && !bcdump && !vertexbc && !bcvalues &&
-        !bc3alpha &&
-        !(with_mode && argc == 2)) return 2;
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
+enum class SamplerMode {
+    defaults,
+    mirror_once,
+    unbound_texture,
+    unbound_buffer,
+    border,
+    border_compare,
+    border_dump,
+    bc_dump,
+    vertex_bc,
+    bc_values,
+    bc3_alpha,
+    empty_slots,
+    empty_rest,
+    array_size,
+    formats_10_0,
+    formats_10_1,
+    formats_11_0,
+    dropped_draw,
+};
 
-    IDXGIFactory *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp) {
-        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
+struct SamplerArgs {
+    SamplerMode mode = SamplerMode::defaults;
+    bool allows_reference = true;
+    bool warp_alias = false;
+};
+
+static int parse_sampler_arg(int, char *const argv[], void *data)
+{
+    auto &args = *static_cast<SamplerArgs *>(data);
+    if (!args.warp_alias && !std::strcmp(argv[0], "--warp")) {
+        args.warp_alias = true;
+        return 1;
     }
-    if (format_level) return format_support(adapter, warp, format_level);
-    if (compared) return compare_borders(adapter, border_dump);
-    if (bcdump) return bc_dump(adapter);
-    if (vertexbc) return vertex_bc(adapter);
-    if (bcvalues) return bc_values(adapter);
-    if (bc3alpha) return bc3_alpha(adapter);
-    if (empties) return empty_slots(adapter, warp);
-    if (rest) return empty_rest(adapter, warp);
-    if (array_sizes) return array_size(adapter, warp);
+    if (args.mode != SamplerMode::defaults) return 0;
+    static const struct {
+        const char *flag;
+        SamplerMode mode;
+        bool allows_reference;
+    } modes[] = {
+        {"--mirror-once", SamplerMode::mirror_once, true},
+        {"--unbound-texture", SamplerMode::unbound_texture, true},
+        {"--unbound-buffer", SamplerMode::unbound_buffer, true},
+        {"--border", SamplerMode::border, true},
+        {"--border-compare", SamplerMode::border_compare, false},
+        {"--border-dump", SamplerMode::border_dump, false},
+        {"--bc-dump", SamplerMode::bc_dump, false},
+        {"--vertex-bc", SamplerMode::vertex_bc, false},
+        {"--bc-values", SamplerMode::bc_values, false},
+        {"--bc3-alpha", SamplerMode::bc3_alpha, false},
+        {"--empty-slots", SamplerMode::empty_slots, true},
+        {"--empty-rest", SamplerMode::empty_rest, true},
+        {"--array-size", SamplerMode::array_size, true},
+        {"--formats-10-0", SamplerMode::formats_10_0, true},
+        {"--formats-10-1", SamplerMode::formats_10_1, true},
+        {"--formats-11-0", SamplerMode::formats_11_0, true},
+        {"--dropped-draw", SamplerMode::dropped_draw, false},
+    };
+    for (const auto &mode : modes) {
+        if (!std::strcmp(argv[0], mode.flag)) {
+            args.mode = mode.mode;
+            args.allows_reference = mode.allows_reference;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int run_sampler(probe_adapter adapter, SamplerMode mode)
+{
+    switch (mode) {
+    case SamplerMode::formats_10_0: return format_support(adapter, D3D_FEATURE_LEVEL_10_0);
+    case SamplerMode::formats_10_1: return format_support(adapter, D3D_FEATURE_LEVEL_10_1);
+    case SamplerMode::formats_11_0: return format_support(adapter, D3D_FEATURE_LEVEL_11_0);
+    case SamplerMode::border_compare: return compare_borders(false);
+    case SamplerMode::border_dump: return compare_borders(true);
+    case SamplerMode::bc_dump: return bc_dump();
+    case SamplerMode::vertex_bc: return vertex_bc();
+    case SamplerMode::bc_values: return bc_values();
+    case SamplerMode::bc3_alpha: return bc3_alpha();
+    case SamplerMode::empty_slots: return empty_slots(adapter);
+    case SamplerMode::empty_rest: return empty_rest(adapter);
+    case SamplerMode::array_size: return array_size(adapter);
+    default: break;
+    }
+
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        0, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context), "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return 2;
+    check(probe_d3d11_create(adapter, 0, &level, 1, &device, &context), "device creation");
 
     ID3DBlob *vs_code = nullptr, *ps_code = nullptr;
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
@@ -1717,7 +1764,7 @@ int main(int argc, char **argv)
         sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_WRAP);
     ID3D11ShaderResourceView *colors = texture(TEXELS, 1, false);
 
-    if (unbound) {
+    if (mode == SamplerMode::unbound_texture) {
         ID3D11SamplerState *linear =
             sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP);
         const auto bound = draw(canvas, vertices, colors, linear, EXTENT, -0.5f, 1.5f);
@@ -1734,7 +1781,7 @@ int main(int argc, char **argv)
         return failures ? 1 : 0;
     }
 
-    if (unbound_buffer) {
+    if (mode == SamplerMode::unbound_buffer) {
         ID3DBlob *code = nullptr;
         check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps_buffer",
             "ps_4_0", 0, 0, &code, nullptr), "CompileBufferPS");
@@ -1774,7 +1821,7 @@ int main(int argc, char **argv)
         return failures ? 1 : 0;
     }
 
-    if (bordered) {
+    if (mode == SamplerMode::border) {
         static const struct { float rgba[4]; UINT pixel; const char *name; } colours[] = {
             {{0, 0, 0, 0}, 0x00000000u, "transparent black"},
             {{0, 0, 0, 1}, 0xff000000u, "opaque black"},
@@ -1828,7 +1875,7 @@ int main(int argc, char **argv)
         return failures ? 1 : 0;
     }
 
-    if (mirrored) {
+    if (mode == SamplerMode::mirror_once) {
         ID3D11SamplerState *mirror_once =
             sampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_MIRROR_ONCE);
         const auto pixels = draw(canvas, vertices, colors, mirror_once, EXTENT, -2.0f, 2.0f);
@@ -1851,7 +1898,7 @@ int main(int argc, char **argv)
         return failures ? 1 : 0;
     }
 
-    if (dropped) {
+    if (mode == SamplerMode::dropped_draw) {
         ID3D11SamplerState *refused =
             sampler(D3D11_FILTER_ANISOTROPIC, D3D11_TEXTURE_ADDRESS_CLAMP, nullptr, 4, 1.0f);
         bool cleared_only = true;
@@ -1919,4 +1966,28 @@ int main(int argc, char **argv)
     expect(removed == S_OK, "the device is still present");
     std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
+}
+
+
+int main(int argc, char **argv)
+{
+    SamplerArgs args;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_sampler_arg, &args, &options) ||
+        (args.warp_alias && options.adapter != PROBE_OURS) ||
+        (!args.allows_reference && (args.warp_alias || options.adapter != PROBE_OURS))) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
+    }
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const auto adapter = args.warp_alias ? PROBE_WARP : options.adapter;
+    try {
+        const int code = run_sampler(adapter, args.mode);
+        if (device) check(probe_d3d11_drain(device, context, 5000), "device drain");
+        probe_result(stdout, "sampler", code == 0);
+        return probe_finish(stdout, code);
+    } catch (const ProbeError &error) {
+        probe_result(stdout, error.operation, false);
+        return probe_finish(stdout, 2);
+    }
 }

@@ -1,0 +1,5 @@
+case D3D10 Texture2D sample [bound]: drawn picture=33da6c016b792f83 nonzero=4096 first=ff281414
+case D3D10 Texture2D sample [empty]: drawn picture=b43a063055adc383 nonzero=0 first=00000000
+case D3D10 Texture2D size [bound]: drawn picture=ccb5749d87f5c383 nonzero=4096 first=01040400
+case D3D10 Texture2D size [empty]: drawn picture=b43a063055adc383 nonzero=0 first=00000000
+case D3D10 device removed reason: 0x00000000

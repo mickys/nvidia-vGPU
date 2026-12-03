@@ -1,0 +1,27 @@
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006def MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_7f78c287ed8f0c92\osvgpu-wddm-umd.dll
+R32G32B32A32_FLOAT target refused hr=0x8007000e, using R16G16B16A16_FLOAT
+target format 10
+raw srgb-anchor255 code=0 k=0 vgpu=1.00000000 warp=1.00000000 exact=1.00000000
+raw srgb-anchor255 code=0 k=1 vgpu=0.93750000 warp=0.93750000 exact=0.93750000
+raw srgb-anchor255 code=0 k=2 vgpu=0.87500000 warp=0.87500000 exact=0.87500000
+raw srgb-anchor255 code=0 k=3 vgpu=0.81250000 warp=0.81250000 exact=0.81250000
+raw srgb-anchor255 code=0 k=4 vgpu=0.75000000 warp=0.75000000 exact=0.75000000
+raw srgb-anchor255 code=0 k=5 vgpu=0.68750000 warp=0.68750000 exact=0.68750000
+raw srgb-anchor255 code=0 k=6 vgpu=0.62500000 warp=0.62500000 exact=0.62500000
+raw srgb-anchor255 code=0 k=7 vgpu=0.56250000 warp=0.56250000 exact=0.56250000
+raw unorm-anchor128 code=255 k=6 vgpu=0.68847656 warp=0.68847656 exact=0.68872549
+raw unorm-anchor128 code=255 k=7 vgpu=0.71972656 warp=0.71972656 exact=0.71985294
+raw unorm-anchor128 code=255 k=8 vgpu=0.75097656 warp=0.75097656 exact=0.75098039
+raw unorm-anchor128 code=255 k=9 vgpu=0.78173828 warp=0.78173828 exact=0.78210784
+raw unorm-anchor128 code=255 k=10 vgpu=0.81298828 warp=0.81298828 exact=0.81323529
+raw unorm-anchor128 code=255 k=11 vgpu=0.84423828 warp=0.84423828 exact=0.84436275
+raw unorm-anchor128 code=255 k=12 vgpu=0.87500000 warp=0.87548828 exact=0.87549020
+raw unorm-anchor128 code=255 k=13 vgpu=0.90625000 warp=0.90625000 exact=0.90661765
+raw unorm-anchor128 code=255 k=14 vgpu=0.93750000 warp=0.93750000 exact=0.93774510
+raw unorm-anchor128 code=255 k=15 vgpu=0.96875000 warp=0.96875000 exact=0.96887255
+raw unorm-anchor128 code=255 k=16 vgpu=1.00000000 warp=1.00000000 exact=1.00000000
+case unorm-anchor128: vgpu vs exact max_levels=0.1255 warp vs exact max_levels=0.1240 vgpu vs warp max_levels=0.1245
+summary: vgpu vs exact max_levels=1.8175 warp vs exact max_levels=0.1244 vgpu vs warp max_levels=1.8054
+DONE
+exit=0

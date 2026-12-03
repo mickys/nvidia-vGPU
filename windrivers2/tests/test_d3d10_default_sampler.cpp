@@ -2,7 +2,8 @@
 // test_d3d11_default_sampler.cpp through the Direct3D 10 runtime: a shader that
 // samples through an empty sampler slot must get Direct3D's default state.
 //
-// Usage: test_d3d10_default_sampler [--empty-slot] [--warp]
+// Usage: test_d3d10_default_sampler [--empty-slot] [--reference warp|basic-render]
+// --warp is a compatibility alias for --reference warp.
 // --empty-slot draws with nothing bound to the sampled Texture2D slot, once
 // sampling and once asking for its size, and prints what each drew; it judges
 // nothing. Run it on the vGPU and with --warp and compare the lines.
@@ -16,7 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char shader[] = R"(
 Texture2D image : register(t0);
@@ -41,11 +42,13 @@ float4 ps_size(Vertex v) : SV_Target
 static const UINT EXTENT = 64, TEXELS = 4, MIP_EXTENT = 64, MIP_LEVELS = 7;
 static ID3D10Device *device;
 
+struct ProbeError { const char *operation; };
+
 static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
-        std::printf("%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        std::fprintf(stderr, "%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
+        throw ProbeError{operation};
     }
 }
 
@@ -144,31 +147,9 @@ static void expect(bool condition, const char *what)
     failures += !condition;
 }
 
-int main(int argc, char **argv)
+static int run_sampler(probe_adapter adapter, bool empties)
 {
-    const bool empties = argc >= 2 && !std::strcmp(argv[1], "--empty-slot");
-    const bool warp = (argc == 2 && !std::strcmp(argv[1], "--warp")) ||
-        (empties && argc == 3 && !std::strcmp(argv[2], "--warp"));
-    if (argc != 1 && !warp && !(empties && argc == 2)) return 2;
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-
-    IDXGIFactory *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp) {
-        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
-    }
-    check(D3D10CreateDevice(adapter, warp ? D3D10_DRIVER_TYPE_WARP : D3D10_DRIVER_TYPE_HARDWARE,
-        nullptr, 0, D3D10_SDK_VERSION, &device), "D3D10CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return 2;
+    check(probe_d3d10_create(adapter, 0, &device), "device creation");
 
     ID3DBlob *vs_code = nullptr, *ps_code = nullptr;
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
@@ -304,4 +285,45 @@ int main(int argc, char **argv)
     expect(removed == S_OK, "the device is still present");
     std::printf("%s: %d check(s) failed\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
+}
+
+struct SamplerArgs {
+    bool empty_slot = false;
+    bool warp_alias = false;
+};
+
+static int parse_sampler_arg(int, char *const argv[], void *data)
+{
+    auto &args = *static_cast<SamplerArgs *>(data);
+    if (!args.warp_alias && !std::strcmp(argv[0], "--warp")) {
+        args.warp_alias = true;
+        return 1;
+    }
+    if (!args.empty_slot && !std::strcmp(argv[0], "--empty-slot")) {
+        args.empty_slot = true;
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    SamplerArgs args;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_sampler_arg, &args, &options) ||
+        (args.warp_alias && options.adapter != PROBE_OURS)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
+    }
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const auto adapter = args.warp_alias ? PROBE_WARP : options.adapter;
+    try {
+        const int code = run_sampler(adapter, args.empty_slot);
+        check(probe_d3d10_drain(device, 5000), "device drain");
+        probe_result(stdout, "sampler", code == 0);
+        return probe_finish(stdout, code);
+    } catch (const ProbeError &error) {
+        probe_result(stdout, error.operation, false);
+        return probe_finish(stdout, 2);
+    }
 }

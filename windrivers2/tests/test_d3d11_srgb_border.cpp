@@ -26,7 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char shader[] = R"(
 Texture2D image : register(t0);
@@ -56,7 +56,8 @@ static void check(HRESULT status, const char *what)
 {
     if (SUCCEEDED(status)) return;
     printf("%s failed hr=0x%08lx\n", what, static_cast<unsigned long>(status));
-    std::exit(2);
+    probe_result(stdout, "setup", false);
+    std::exit(probe_finish(stdout, 2));
 }
 
 static double decode(double s)
@@ -95,15 +96,16 @@ struct gpu {
 
 static DXGI_FORMAT target_format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
-static gpu open_gpu(IDXGIAdapter *adapter, bool warp)
+static gpu open_gpu(probe_adapter adapter)
 {
     gpu g;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, 0, &level, 1, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
+    const HRESULT status = probe_d3d11_create(adapter, 0, &level, 1, &g.device, &g.context);
+    if (FAILED(status)) {
+        fprintf(stderr, "D3D11CreateDevice failed hr=0x%08lx\n", static_cast<unsigned long>(status));
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
     const char *const entries[] = {"vs", "ps", "ps_padded"};
     ID3DBlob *code[3] = {};
     for (UINT i = 0; i < 3; ++i)
@@ -119,7 +121,7 @@ static gpu open_gpu(IDXGIAdapter *adapter, bool warp)
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
     HRESULT made = g.device->CreateTexture2D(&desc, nullptr, &g.target);
     if (SUCCEEDED(made)) made = g.device->CreateRenderTargetView(g.target, nullptr, &g.view);
-    if (FAILED(made) && !warp && target_format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+    if (FAILED(made) && adapter == PROBE_OURS && target_format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
         printf("R32G32B32A32_FLOAT target refused hr=0x%08lx, using R16G16B16A16_FLOAT\n",
             static_cast<unsigned long>(made));
         if (g.target) g.target->Release();
@@ -212,7 +214,11 @@ static picture draw(gpu &g, bool bgra, const float *border, bool linear)
     check(g.device->GetDeviceRemovedReason(), "DeviceRemovedReason");
     bool untouched = true;
     for (size_t i = 0; i < out.size() && untouched; ++i) untouched = out[i] == clear[i % 4];
-    if (untouched) { puts("a draw changed nothing"); std::exit(2); }
+    if (untouched) {
+        puts("a draw changed nothing");
+        probe_result(stdout, "draw", false);
+        std::exit(probe_finish(stdout, 2));
+    }
     ID3D11ShaderResourceView *none = nullptr;
     g.context->PSSetShaderResources(0, 1, &none);
     sampler->Release();
@@ -264,10 +270,16 @@ static bool blends_outside(UINT px, UINT py)
 static void compare(const char *name, const picture &a, const picture &b)
 {
     double most_linear = 0, most_code = 0, inner_linear = 0;
-    unsigned unorm_over_one = 0, unorm_over_one_inner = 0, unorm_worst = 0;
+    struct region { unsigned pixels = 0, over_one = 0, max_delta = 0; };
+    region edge, interior;
     UINT worst_pixel = 0, worst_channel = 0;
     for (UINT py = 0; py < EXTENT; ++py)
         for (UINT px = 0; px < EXTENT; ++px) {
+            // Classify by the texture footprint. The edge region includes
+            // all samples whose footprint extends into the border colour.
+            const bool outside = blends_outside(px, py);
+            region &stats = outside ? edge : interior;
+            ++stats.pixels;
             bool over = false;
             for (UINT c = 0; c < 4; ++c) {
                 const size_t at = (py * EXTENT + px) * 4 + c;
@@ -277,7 +289,7 @@ static void compare(const char *name, const picture &a, const picture &b)
                     worst_pixel = py * EXTENT + px;
                     worst_channel = c;
                 }
-                if (!blends_outside(px, py)) inner_linear = std::max(inner_linear, levels);
+                if (!outside) inner_linear = std::max(inner_linear, levels);
                 if (c < 3)
                     most_code = std::max(most_code,
                         std::fabs(encode(a[at]) - encode(b[at])) * 255.0);
@@ -285,37 +297,34 @@ static void compare(const char *name, const picture &a, const picture &b)
                 const int ia = static_cast<int>(std::min(1.f, std::max(0.f, a[at])) * 255.f + 0.5f);
                 const int ib = static_cast<int>(std::min(1.f, std::max(0.f, b[at])) * 255.f + 0.5f);
                 const unsigned d = static_cast<unsigned>(std::abs(ia - ib));
-                unorm_worst = std::max(unorm_worst, d);
+                stats.max_delta = std::max(stats.max_delta, d);
                 over |= d > 1;
             }
-            unorm_over_one += over;
-            unorm_over_one_inner += over && !blends_outside(px, py);
+            stats.over_one += over;
         }
     const size_t at = worst_pixel * 4;
     printf("compare %s: max_levels=%.4f max_srgb_codes=%.4f texel_only_max_levels=%.4f "
         "unorm8_max=%u unorm8_pixels_over_1=%u (texels only %u) worst pixel=(%u,%u) channel=%u "
-        "a=%.6f b=%.6f\n", name, most_linear, most_code, inner_linear, unorm_worst,
-        unorm_over_one, unorm_over_one_inner, worst_pixel % EXTENT, worst_pixel / EXTENT,
+        "a=%.6f b=%.6f\n", name, most_linear, most_code, inner_linear,
+        std::max(edge.max_delta, interior.max_delta), edge.over_one + interior.over_one,
+        interior.over_one, worst_pixel % EXTENT, worst_pixel / EXTENT,
         worst_channel, a[at + worst_channel], b[at + worst_channel]);
+    printf("regions %s: edge pixels=%u over_1=%u max=%u; interior pixels=%u over_1=%u max=%u\n",
+        name, edge.pixels, edge.over_one, edge.max_delta,
+        interior.pixels, interior.over_one, interior.max_delta);
 }
 
-int main()
+int main(int argc, char **argv)
 {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIFactory *factory = nullptr;
-    check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-        "CreateDXGIFactory");
-    IDXGIAdapter *adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
+    probe_options options;
+    if (!probe_parse(argc, argv, nullptr, nullptr, &options) ||
+        options.adapter != PROBE_OURS) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
-    if (!adapter) { puts("Open Source vGPU adapter not found"); return 2; }
-    gpu ours = open_gpu(adapter, false);
-    gpu warp = open_gpu(nullptr, true);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    gpu ours = open_gpu(PROBE_OURS);
+    gpu warp = open_gpu(PROBE_WARP);
     printf("target format %u\n", static_cast<unsigned>(target_format));
 
     const float orange[4] = {1, 0.25f, 0, 0.5f};
@@ -358,6 +367,9 @@ int main()
                     (*all[i])[at] * 255, (*all[i])[at + 1] * 255, (*all[i])[at + 2] * 255,
                     (*all[i])[at + 3] * 255);
         }
+    check(probe_d3d11_drain(ours.device, ours.context, 5000), "vGPU drain");
+    check(probe_d3d11_drain(warp.device, warp.context, 5000), "WARP drain");
     puts("DONE");
-    return 0;
+    probe_result(stdout, "measurements", true);
+    return probe_finish(stdout, 0);
 }

@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-byte-textures"
+program = "test_d3d11_byte_textures.exe"
+profile = "default"
+session = "interactive"
+reference = "warp"
+reference_args = []
+compare = ['^PASS checks=43 failures=0 \(of them before the zero-pitch cases: 0\)$']
+legacy_exit_line = false
+precondition = "driver-code0"
+args = []
+expected_exit = 0
+timeout_s = 240
+risk = "user-mode"
+judged = ['^PASS checks=43 failures=0 \(of them before the zero-pitch cases: 0\)$', "^RESULT byte textures PASS$"]
+cards = [183]
+cold = false
+steps = []
+collectors = []

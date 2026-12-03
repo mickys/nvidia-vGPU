@@ -1,0 +1,84 @@
+feature level 0xb000
+load instances=8 sample_64_ms=246.83
+timing RGBA8_UNORM-control SRV update_call_ms=41.319 gpu_work_ms=42.8 waited
+witness RGBA8_UNORM-control SRV draw-before got=117,254,7,42 want=117.0,254.0,7.0,42.0
+check RGBA8_UNORM-control SRV, draw queued before the update sees the old texel wrong=0 of 4
+witness RGBA8_UNORM-control SRV draw-after got=140,165,190,215 want=140.0,165.0,190.0,215.0
+check RGBA8_UNORM-control SRV, draw queued after the update sees the new texel wrong=0 of 4
+check RGBA8_UNORM-control SRV, bytes after the update, readback wrong=0 of 131072
+removed_reason RGBA8_UNORM-control SRV 0x00000000
+check RGBA8_UNORM-control SRV, device still there wrong=0 of 1
+timing RGBA8_UNORM-control SRV+RT update_call_ms=116.538 gpu_work_ms=117.5 waited
+witness RGBA8_UNORM-control SRV+RT draw-before got=117,254,7,42 want=117.0,254.0,7.0,42.0
+check RGBA8_UNORM-control SRV+RT, draw queued before the update sees the old texel wrong=0 of 4
+witness RGBA8_UNORM-control SRV+RT draw-after got=140,165,190,215 want=140.0,165.0,190.0,215.0
+check RGBA8_UNORM-control SRV+RT, draw queued after the update sees the new texel wrong=0 of 4
+check RGBA8_UNORM-control SRV+RT, bytes after the update, readback wrong=0 of 131072
+removed_reason RGBA8_UNORM-control SRV+RT 0x00000000
+check RGBA8_UNORM-control SRV+RT, device still there wrong=0 of 1
+timing RGBA8_SRGB SRV update_call_ms=42.001 gpu_work_ms=43.5 waited
+witness RGBA8_SRGB SRV draw-before got=45,253,1,42 want=45.4,252.7,0.5,42.0
+check RGBA8_SRGB SRV, draw queued before the update sees the old texel wrong=0 of 4
+witness RGBA8_SRGB SRV draw-after got=67,96,131,215 want=66.9,95.9,131.3,215.0
+check RGBA8_SRGB SRV, draw queued after the update sees the new texel wrong=0 of 4
+check RGBA8_SRGB SRV, bytes after the update, readback wrong=0 of 131072
+removed_reason RGBA8_SRGB SRV 0x00000000
+check RGBA8_SRGB SRV, device still there wrong=0 of 1
+timing RGBA8_SRGB SRV+RT update_call_ms=39.809 gpu_work_ms=48.3 waited
+witness RGBA8_SRGB SRV+RT draw-before got=45,253,1,42 want=45.4,252.7,0.5,42.0
+check RGBA8_SRGB SRV+RT, draw queued before the update sees the old texel wrong=0 of 4
+witness RGBA8_SRGB SRV+RT draw-after got=67,96,131,215 want=66.9,95.9,131.3,215.0
+check RGBA8_SRGB SRV+RT, draw queued after the update sees the new texel wrong=0 of 4
+check RGBA8_SRGB SRV+RT, bytes after the update, readback wrong=0 of 131072
+removed_reason RGBA8_SRGB SRV+RT 0x00000000
+check RGBA8_SRGB SRV+RT, device still there wrong=0 of 1
+timing RGBA8_TYPELESS(sRGB view) SRV update_call_ms=29.734 gpu_work_ms=46.2 waited
+witness RGBA8_TYPELESS(sRGB view) SRV draw-before got=45,253,1,42 want=45.4,252.7,0.5,42.0
+check RGBA8_TYPELESS(sRGB view) SRV, draw queued before the update sees the old texel wrong=0 of 4
+witness RGBA8_TYPELESS(sRGB view) SRV draw-after got=67,96,131,215 want=66.9,95.9,131.3,215.0
+check RGBA8_TYPELESS(sRGB view) SRV, draw queued after the update sees the new texel wrong=0 of 4
+check RGBA8_TYPELESS(sRGB view) SRV, bytes after the update, readback wrong=0 of 131072
+removed_reason RGBA8_TYPELESS(sRGB view) SRV 0x00000000
+check RGBA8_TYPELESS(sRGB view) SRV, device still there wrong=0 of 1
+timing RGBA8_TYPELESS(sRGB view) SRV+RT update_call_ms=32.258 gpu_work_ms=46.8 waited
+witness RGBA8_TYPELESS(sRGB view) SRV+RT draw-before got=45,253,1,42 want=45.4,252.7,0.5,42.0
+check RGBA8_TYPELESS(sRGB view) SRV+RT, draw queued before the update sees the old texel wrong=0 of 4
+witness RGBA8_TYPELESS(sRGB view) SRV+RT draw-after got=67,96,131,215 want=66.9,95.9,131.3,215.0
+check RGBA8_TYPELESS(sRGB view) SRV+RT, draw queued after the update sees the new texel wrong=0 of 4
+check RGBA8_TYPELESS(sRGB view) SRV+RT, bytes after the update, readback wrong=0 of 131072
+removed_reason RGBA8_TYPELESS(sRGB view) SRV+RT 0x00000000
+check RGBA8_TYPELESS(sRGB view) SRV+RT, device still there wrong=0 of 1
+timing BGRA8_SRGB SRV update_call_ms=38.060 gpu_work_ms=47.0 waited
+witness BGRA8_SRGB SRV draw-before got=1,253,45,42 want=0.5,252.7,45.4,42.0
+check BGRA8_SRGB SRV, draw queued before the update sees the old texel wrong=0 of 4
+witness BGRA8_SRGB SRV draw-after got=131,96,67,215 want=131.3,95.9,66.9,215.0
+check BGRA8_SRGB SRV, draw queued after the update sees the new texel wrong=0 of 4
+check BGRA8_SRGB SRV, bytes after the update, readback wrong=0 of 131072
+removed_reason BGRA8_SRGB SRV 0x00000000
+check BGRA8_SRGB SRV, device still there wrong=0 of 1
+timing BGRA8_SRGB SRV+RT update_call_ms=31.369 gpu_work_ms=31.9 waited
+witness BGRA8_SRGB SRV+RT draw-before got=1,253,45,42 want=0.5,252.7,45.4,42.0
+check BGRA8_SRGB SRV+RT, draw queued before the update sees the old texel wrong=0 of 4
+witness BGRA8_SRGB SRV+RT draw-after got=131,96,67,215 want=131.3,95.9,66.9,215.0
+check BGRA8_SRGB SRV+RT, draw queued after the update sees the new texel wrong=0 of 4
+check BGRA8_SRGB SRV+RT, bytes after the update, readback wrong=0 of 131072
+removed_reason BGRA8_SRGB SRV+RT 0x00000000
+check BGRA8_SRGB SRV+RT, device still there wrong=0 of 1
+timing BGRA8_TYPELESS(UNORM view) SRV update_call_ms=37.964 gpu_work_ms=39.0 waited
+witness BGRA8_TYPELESS(UNORM view) SRV draw-before got=7,254,117,42 want=7.0,254.0,117.0,42.0
+check BGRA8_TYPELESS(UNORM view) SRV, draw queued before the update sees the old texel wrong=0 of 4
+witness BGRA8_TYPELESS(UNORM view) SRV draw-after got=190,165,140,215 want=190.0,165.0,140.0,215.0
+check BGRA8_TYPELESS(UNORM view) SRV, draw queued after the update sees the new texel wrong=0 of 4
+check BGRA8_TYPELESS(UNORM view) SRV, bytes after the update, readback wrong=0 of 131072
+removed_reason BGRA8_TYPELESS(UNORM view) SRV 0x00000000
+check BGRA8_TYPELESS(UNORM view) SRV, device still there wrong=0 of 1
+timing BGRA8_TYPELESS(UNORM view) SRV+RT update_call_ms=36.319 gpu_work_ms=46.9 waited
+witness BGRA8_TYPELESS(UNORM view) SRV+RT draw-before got=7,254,117,42 want=7.0,254.0,117.0,42.0
+check BGRA8_TYPELESS(UNORM view) SRV+RT, draw queued before the update sees the old texel wrong=0 of 4
+witness BGRA8_TYPELESS(UNORM view) SRV+RT draw-after got=190,165,140,215 want=190.0,165.0,140.0,215.0
+check BGRA8_TYPELESS(UNORM view) SRV+RT, draw queued after the update sees the new texel wrong=0 of 4
+check BGRA8_TYPELESS(UNORM view) SRV+RT, bytes after the update, readback wrong=0 of 131072
+removed_reason BGRA8_TYPELESS(UNORM view) SRV+RT 0x00000000
+check BGRA8_TYPELESS(UNORM view) SRV+RT, device still there wrong=0 of 1
+PASS checks=40 failures=0 removed_reason=0x00000000
+exit=0

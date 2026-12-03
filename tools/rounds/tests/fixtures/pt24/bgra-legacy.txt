@@ -1,0 +1,24 @@
+start=2026-12-03T06:20:16+0200
+cmd=C:\osvgpu-test\test_d3d11_bgra_vertex.exe
+exit=0
+--stdout--
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e6c MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_c5e43d797ee1712f\osvgpu-wddm-umd.dll
+R8G8B8A8_UNORM IA_VERTEX_BUFFER: warp hr=0x00000000 bit=1 vgpu hr=0x00000000 bit=1
+B8G8R8A8_UNORM IA_VERTEX_BUFFER: warp hr=0x00000000 bit=1 vgpu hr=0x00000000 bit=1
+B8G8R8X8_UNORM IA_VERTEX_BUFFER: warp hr=0x00000000 bit=1 vgpu hr=0x00000000 bit=1
+  triangle 0 bytes 0b 54 c9 93 read 93c9540b
+  triangle 3 bytes 7a 65 88 44 read 4488657a
+R8G8B8A8_UNORM own-stream-stride-4 colour_buffer=1536 bytes: pixels=4096 clear=0 checked=3584 wrong=0 differ_from_warp=0 ok
+R8G8B8A8_UNORM interleaved-stride-12 colour_buffer=4608 bytes: pixels=4096 clear=0 checked=3584 wrong=0 differ_from_warp=0 ok
+  triangle 0 bytes 0b 54 c9 93 read 930b54c9
+  triangle 3 bytes 7a 65 88 44 read 447a6588
+B8G8R8A8_UNORM own-stream-stride-4 colour_buffer=1536 bytes: pixels=4096 clear=0 checked=3584 wrong=0 differ_from_warp=0 ok
+B8G8R8A8_UNORM interleaved-stride-12 colour_buffer=4608 bytes: pixels=4096 clear=0 checked=3584 wrong=0 differ_from_warp=0 ok
+  triangle 0 bytes 0b 54 c9 00 read ff0b54c9
+  triangle 3 bytes 7a 65 88 40 read ff7a6588
+B8G8R8X8_UNORM own-stream-stride-4 colour_buffer=1536 bytes: pixels=4096 clear=0 checked=3584 wrong=0 alpha_not_255=0 differ_from_warp=0 ok
+B8G8R8X8_UNORM interleaved-stride-12 colour_buffer=4608 bytes: pixels=4096 clear=0 checked=3584 wrong=0 alpha_not_255=0 differ_from_warp=0 ok
+PASS: pictures=6 of 6 failures=0
+
+--stderr--

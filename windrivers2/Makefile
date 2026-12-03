@@ -736,11 +736,6 @@ $(BUILD)/wow64/osvgpu-wow64-probe.exe: src/um/osvgpu_api_probe.cpp src/um/osvgpu
 	$(WIN32CXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -municode -DOSVGPU_WOW64_PROBE -o $@ $< -ld3d9 -ld3d10 -ldxgi -lbcrypt -luser32
 
-$(BUILD)/osvgpu-d3d11-clear-test.exe: src/um/osvgpu_d3d11_clear_test.cpp src/um/osvgpu_test_adapter.hpp
-	mkdir -p $(BUILD)
-	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
-	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
-
 $(BUILD)/osvgpu-d3d11-buffers-test.exe: src/um/osvgpu_d3d11_device_test.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_buffers.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \

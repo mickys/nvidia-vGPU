@@ -1,0 +1,98 @@
+D3D11CreateDevice=0x00000000
+FeatureLevel=0xa100
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create MRT texture=0x00000000
+Create RTV=0x00000000
+Create readback=0x00000000
+Create D24S8=0x00000000
+Create DSV=0x00000000
+Create stencil state=0x00000000
+Create blend state=0x00000000
+CompileVS=0x00000000
+CompilePS=0x00000000
+CreateVS=0x00000000
+CreatePS=0x00000000
+CreateInputLayout=0x00000000
+CreateVertexBuffer=0x00000000
+Map MRT readback=0x00000000
+MRT=5 slot=0 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=1 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=2 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=3 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=4 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=5 expected=ffff0000 mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=6 expected=ffff0000 mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=7 expected=ffff0000 mismatches=0/2048
+GetDeviceRemovedReason=0x00000000
+Map MRT readback=0x00000000
+MRT=6 slot=0 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=6 slot=1 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=6 slot=2 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=6 slot=3 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=6 slot=4 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=6 slot=5 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=6 slot=6 expected=ffff0000 mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=6 slot=7 expected=ffff0000 mismatches=0/2048
+GetDeviceRemovedReason=0x00000000
+Map MRT readback=0x00000000
+MRT=8 slot=0 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=8 slot=1 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=8 slot=2 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=8 slot=3 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=8 slot=4 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=8 slot=5 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=8 slot=6 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=8 slot=7 expected=ffff00ff mismatches=0/2048
+GetDeviceRemovedReason=0x00000000
+Map MRT readback=0x00000000
+MRT=5 slot=0 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=1 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=2 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=3 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=4 expected=ffff00ff mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=5 expected=ffff0000 mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=6 expected=ffff0000 mismatches=0/2048
+Map MRT readback=0x00000000
+MRT=5 slot=7 expected=ffff0000 mismatches=0/2048
+GetDeviceRemovedReason=0x00000000
+PASS: blended 1x MRT word-budget and same-device recovery

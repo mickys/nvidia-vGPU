@@ -8,13 +8,13 @@ session = "interactive"
 reference = "none"
 reference_args = []
 compare = []
-legacy_exit_line = true
+legacy_exit_line = false
 precondition = "desktop"
 args = []
 expected_exit = 0
 timeout_s = 240
 risk = "memory-management"
-judged = ["^PASS: WARP expected mismatches=0 vGPU differences=0 pixels=384$"]
+judged = ["^PASS: WARP expected mismatches=0 vGPU differences=0 pixels=384$", "^RESULT cube pixels PASS$"]
 cards = [381]
 cold = false
 steps = []

@@ -1,0 +1,83 @@
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e12 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_03039ed11acaf086\osvgpu-wddm-umd.dll
+feature level 0xa100
+=== A8 64x16
+check A8 64x16 initial data, readback wrong=0 of 1024
+check A8 64x16 initial data, sampled wrong=0 of 1024
+check A8 64x16 whole update, source pitch width+20, readback wrong=0 of 1024
+check A8 64x16 whole update, source pitch width+20, sampled wrong=0 of 1024
+check A8 64x16 rectangle update from a wider source, readback wrong=0 of 1024
+check A8 64x16 rectangle update from a wider source, sampled wrong=0 of 1024
+check A8 64x16 copy from staging, readback wrong=0 of 1024
+check A8 64x16 copy from staging, sampled wrong=0 of 1024
+check A8 64x16 rectangle copy from staging, readback wrong=0 of 1024
+check A8 64x16 rectangle copy from staging, sampled wrong=0 of 1024
+=== A8 2048x2048
+check A8 2048x2048 initial data, readback wrong=0 of 4194304
+check A8 2048x2048 initial data, sampled wrong=0 of 4194304
+check A8 2048x2048 whole update, source pitch width+20, readback wrong=0 of 4194304
+check A8 2048x2048 whole update, source pitch width+20, sampled wrong=0 of 4194304
+check A8 2048x2048 rectangle update from a wider source, readback wrong=0 of 4194304
+check A8 2048x2048 rectangle update from a wider source, sampled wrong=0 of 4194304
+check A8 2048x2048 copy from staging, readback wrong=0 of 4194304
+check A8 2048x2048 copy from staging, sampled wrong=0 of 4194304
+check A8 2048x2048 rectangle copy from staging, readback wrong=0 of 4194304
+check A8 2048x2048 rectangle copy from staging, sampled wrong=0 of 4194304
+=== R8 64x16
+check R8 64x16 initial data, readback wrong=0 of 1024
+check R8 64x16 initial data, sampled wrong=0 of 1024
+check R8 64x16 whole update, source pitch width+20, readback wrong=0 of 1024
+check R8 64x16 whole update, source pitch width+20, sampled wrong=0 of 1024
+check R8 64x16 rectangle update from a wider source, readback wrong=0 of 1024
+check R8 64x16 rectangle update from a wider source, sampled wrong=0 of 1024
+check R8 64x16 copy from staging, readback wrong=0 of 1024
+check R8 64x16 copy from staging, sampled wrong=0 of 1024
+check R8 64x16 rectangle copy from staging, readback wrong=0 of 1024
+check R8 64x16 rectangle copy from staging, sampled wrong=0 of 1024
+=== R8 2048x2048
+check R8 2048x2048 initial data, readback wrong=0 of 4194304
+check R8 2048x2048 initial data, sampled wrong=0 of 4194304
+check R8 2048x2048 whole update, source pitch width+20, readback wrong=0 of 4194304
+check R8 2048x2048 whole update, source pitch width+20, sampled wrong=0 of 4194304
+check R8 2048x2048 rectangle update from a wider source, readback wrong=0 of 4194304
+check R8 2048x2048 rectangle update from a wider source, sampled wrong=0 of 4194304
+check R8 2048x2048 copy from staging, readback wrong=0 of 4194304
+check R8 2048x2048 copy from staging, sampled wrong=0 of 4194304
+check R8 2048x2048 rectangle copy from staging, readback wrong=0 of 4194304
+check R8 2048x2048 rectangle copy from staging, sampled wrong=0 of 4194304
+format A8 CheckFormatSupport hr=0x00000000 support=0x0046f3f0 texture2d=1 sample=1 render_target=1
+format A8 create_with_render_target hr=0x8007000e removed_reason=0x00000000
+format R8 CheckFormatSupport hr=0x00000000 support=0x00d6f3f3 texture2d=1 sample=1 render_target=1
+format R8 create_with_render_target hr=0x8007000e removed_reason=0x00000000
+=== zero pitch RGBA8-control
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e12 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_03039ed11acaf086\osvgpu-wddm-umd.dll
+feature level 0xa100
+zero_pitch RGBA8-control removed_reason_before_update=0x00000000
+zero_pitch RGBA8-control removed_reason_before_flush=0x00000000
+zero_pitch RGBA8-control removed_reason_after_update=0x00000000
+zero_pitch RGBA8-control row_bytes_updated=256 unchanged=0 of 256 other_bytes_changed=0
+zero_pitch RGBA8-control removed_reason_at_end=0x00000000
+check RGBA8-control zero pitch one-row update wrong=0 of 1
+=== zero pitch A8
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e12 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_03039ed11acaf086\osvgpu-wddm-umd.dll
+feature level 0xa100
+zero_pitch A8 removed_reason_before_update=0x00000000
+zero_pitch A8 removed_reason_before_flush=0x00000000
+zero_pitch A8 removed_reason_after_update=0x00000000
+zero_pitch A8 row_bytes_updated=64 unchanged=0 of 64 other_bytes_changed=0
+zero_pitch A8 removed_reason_at_end=0x00000000
+check A8 zero pitch one-row update wrong=0 of 1
+=== zero pitch R8
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e12 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_03039ed11acaf086\osvgpu-wddm-umd.dll
+feature level 0xa100
+zero_pitch R8 removed_reason_before_update=0x00000000
+zero_pitch R8 removed_reason_before_flush=0x00000000
+zero_pitch R8 removed_reason_after_update=0x00000000
+zero_pitch R8 row_bytes_updated=64 unchanged=0 of 64 other_bytes_changed=0
+zero_pitch R8 removed_reason_at_end=0x00000000
+check R8 zero pitch one-row update wrong=0 of 1
+PASS checks=43 failures=0 (of them before the zero-pitch cases: 0)
+exit=0

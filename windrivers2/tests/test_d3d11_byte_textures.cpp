@@ -40,7 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char shader[] = R"(
 Texture2D source : register(t0);
@@ -68,7 +68,10 @@ static bool ok(HRESULT status, const char *what)
 
 static void need(HRESULT status, const char *what)
 {
-    if (!ok(status, what)) std::exit(2);
+    if (!ok(status, what)) {
+        probe_result(stdout, "setup", false);
+        std::exit(probe_finish(stdout, 2));
+    }
 }
 
 struct gpu {
@@ -80,35 +83,19 @@ struct gpu {
     ID3D11Buffer *constants = nullptr;
 };
 
-static IDXGIAdapter *our_adapter()
-{
-    IDXGIFactory *factory = nullptr;
-    need(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-         "CreateDXGIFactory");
-    IDXGIAdapter *adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU"))
-            return adapter;
-        adapter->Release();
-    }
-    puts("Open Source vGPU adapter not found");
-    std::exit(2);
-}
-
-static gpu create_gpu(bool warp)
+static gpu create_gpu(probe_adapter adapter)
 {
     gpu g;
-    IDXGIAdapter *adapter = warp ? nullptr : our_adapter();
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0};
-    D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_10_0;
-    need(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, 0, levels, 3, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
-    printf("feature level 0x%x\n", selected);
+    const HRESULT status = probe_d3d11_create(adapter, 0, levels, ARRAYSIZE(levels),
+        &g.device, &g.context);
+    if (FAILED(status)) {
+        fprintf(stderr, "D3D11CreateDevice failed hr=0x%08lx\n", static_cast<unsigned long>(status));
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
+    printf("feature level 0x%x\n", g.device->GetFeatureLevel());
     const char *const entries[] = {"vs", "ps"};
     ID3DBlob *code[2] = {};
     for (UINT i = 0; i < 2; ++i)
@@ -126,6 +113,12 @@ static gpu create_gpu(bool warp)
         0, 0, 0};
     need(g.device->CreateBuffer(&constants, nullptr, &g.constants), "CreateBuffer");
     return g;
+}
+
+static void drain(const gpu &g)
+{
+    if (SUCCEEDED(g.device->GetDeviceRemovedReason()))
+        need(probe_d3d11_drain(g.device, g.context, 5000), "drain");
 }
 
 // Neighbouring texels, rows and writes differ.
@@ -320,10 +313,10 @@ static void run(gpu &g, DXGI_FORMAT format, const char *name, UINT width, UINT h
 // gets back may remove it. One check per format: the device is there after the
 // update and at the end, the readback works, every byte of the row arrived and
 // no other byte changed. A failed create counts too.
-static void zero_pitch(bool warp, DXGI_FORMAT format, const char *name, UINT texel_bytes)
+static void zero_pitch(probe_adapter adapter, DXGI_FORMAT format, const char *name, UINT texel_bytes)
 {
     printf("=== zero pitch %s\n", name);
-    gpu g = create_gpu(warp);
+    gpu g = create_gpu(adapter);
     const UINT width = 64, height = 16;
     std::vector<BYTE> before(width * height * texel_bytes, 0x11);
     std::vector<BYTE> row(width * texel_bytes);
@@ -381,6 +374,7 @@ static void zero_pitch(bool warp, DXGI_FORMAT format, const char *name, UINT tex
     const HRESULT at_end = removed("at_end");
     char label[64];
     snprintf(label, sizeof(label), "%s zero pitch one-row update", name);
+    drain(g);
     report(label, after_update == S_OK && at_end == S_OK && row_correct ? 0 : 1, 1);
 }
 
@@ -673,9 +667,9 @@ static void run_chain(gpu &g, DXGI_FORMAT format, const char *name, UINT width, 
     ok(g.device->GetDeviceRemovedReason(), say("device still there"));
 }
 
-static int mip_chains(bool warp)
+static int mip_chains(probe_adapter adapter)
 {
-    gpu g = create_gpu(warp);
+    gpu g = create_gpu(adapter);
     ID3DBlob *code = nullptr;
     need(D3DCompile(level_shader, sizeof(level_shader) - 1, nullptr, nullptr, nullptr, "ps",
         "ps_4_0", 0, 0, &code, nullptr), "D3DCompile");
@@ -689,6 +683,7 @@ static int mip_chains(bool warp)
     for (const auto &f : formats)
         for (const auto &size : sizes)
             run_chain(g, f.format, f.name, size[0], size[1], shader_level);
+    drain(g);
     ok(g.device->GetDeviceRemovedReason(), "device still there at the end");
     printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
@@ -713,6 +708,7 @@ static HRESULT array_hr(const char *operation, HRESULT hr)
 static void array_void(gpu &g, const char *operation)
 {
     printf("%s returns void\n", operation);
+    drain(g);
     ok(array_hr("GetDeviceRemovedReason", g.device->GetDeviceRemovedReason()), operation);
 }
 
@@ -923,17 +919,13 @@ static void array_dynamic_case(gpu &g, DXGI_FORMAT format)
         array_sample(g, texture.Get(), format, &want, 0, 1, nullptr);
 }
 
-static int array_usage(bool warp)
+static int array_usage(probe_adapter adapter)
 {
-    printf("array_usage backend=%s\n", warp ? "WARP" : "NVIDIA Open Source vGPU");
-    gpu g = create_gpu(warp);
-    if (warp) {
-        ComPtr<IDXGIDevice> dxgi;
-        ComPtr<IDXGIAdapter> adapter;
-        need(g.device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf())), "Query DXGI device");
-        need(dxgi->GetAdapter(adapter.GetAddressOf()), "Get WARP adapter");
-        need(osvgpu_test_adapter_identity(g.device, adapter.Get(), false) ? S_OK : E_FAIL,
-             "WARP adapter identity");
+    const char *backend = adapter == PROBE_OURS ? "NVIDIA Open Source vGPU" :
+        adapter == PROBE_WARP ? "WARP" : "Microsoft Basic Render Driver";
+    gpu g = create_gpu(adapter);
+    printf("array_usage backend=%s\n", backend);
+    if (adapter != PROBE_OURS) {
         WCHAR path[MAX_PATH + 1] = {};
         const HMODULE module = GetModuleHandleW(L"d3d10warp.dll");
         const DWORD length = module ? GetModuleFileNameW(module, path, MAX_PATH) : 0;
@@ -962,6 +954,7 @@ static int array_usage(bool warp)
         array_dynamic_case(g, format);
         cases += 5;
     }
+    drain(g);
     ok(array_hr("GetDeviceRemovedReason", g.device->GetDeviceRemovedReason()), "Device at end");
     const int result = failures ? 1 : 0;
     printf("%s array_usage cases_attempted=%u legal_arrays=6 legal_dynamic_controls=2 "
@@ -1262,7 +1255,7 @@ static void anisotropic(gpu &ours, gpu &reference, ID3D11PixelShader *const pixe
 
 static int filtering()
 {
-    gpu ours = create_gpu(false), reference = create_gpu(true);
+    gpu ours = create_gpu(PROBE_OURS), reference = create_gpu(PROBE_WARP);
     gpu *both[2] = {&ours, &reference};
     ID3D11PixelShader *pixel[2] = {};
     for (UINT i = 0; i < 2; ++i) {
@@ -1328,25 +1321,37 @@ static int filtering()
         report(label, total ? wrong : 1, total ? total : 1);
         ok(ours.device->GetDeviceRemovedReason(), "vGPU device still there after copies");
     }
+    drain(ours);
+    drain(reference);
     printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
 
-int main(int argc, char **argv)
+enum class mode { base, mips, filter, arrays };
+
+struct arguments {
+    mode selected = mode::base;
+    bool warp_alias = false;
+};
+
+static int parse_mode(int, char *const argv[], void *data)
 {
-    bool warp = false, mips = false, filter = false, arrays = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--warp")) warp = true;
-        else if (!strcmp(argv[i], "--mips")) mips = true;
-        else if (!strcmp(argv[i], "--filter")) filter = true;
-        else if (!strcmp(argv[i], "--array-usage")) arrays = true;
-        else return 2;
+    auto &args = *static_cast<arguments *>(data);
+    if (!strcmp(argv[0], "--warp") && !args.warp_alias) {
+        args.warp_alias = true;
+        return 1;
     }
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (arrays) return mips || filter ? 2 : array_usage(warp);
-    if (filter) return warp || mips ? 2 : filtering();
-    if (mips) return mip_chains(warp);
-    gpu g = create_gpu(warp);
+    if (args.selected != mode::base) return 0;
+    if (!strcmp(argv[0], "--mips")) args.selected = mode::mips;
+    else if (!strcmp(argv[0], "--filter")) args.selected = mode::filter;
+    else if (!strcmp(argv[0], "--array-usage")) args.selected = mode::arrays;
+    else return 0;
+    return 1;
+}
+
+static int base_cases(probe_adapter adapter)
+{
+    gpu g = create_gpu(adapter);
     const struct { DXGI_FORMAT format; const char *name; } formats[] = {
         {DXGI_FORMAT_A8_UNORM, "A8"}, {DXGI_FORMAT_R8_UNORM, "R8"}};
     for (const auto &f : formats) {
@@ -1355,11 +1360,35 @@ int main(int argc, char **argv)
     }
     const unsigned judged = failures;
     render_target_answers(g);
-    zero_pitch(warp, DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8-control", 4);
-    zero_pitch(warp, DXGI_FORMAT_A8_UNORM, "A8", 1);
-    zero_pitch(warp, DXGI_FORMAT_R8_UNORM, "R8", 1);
+    drain(g);
+    zero_pitch(adapter, DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8-control", 4);
+    zero_pitch(adapter, DXGI_FORMAT_A8_UNORM, "A8", 1);
+    zero_pitch(adapter, DXGI_FORMAT_R8_UNORM, "R8", 1);
     // render_target_answers() counts nothing: its lines are only recorded.
     printf("%s checks=%u failures=%u (of them before the zero-pitch cases: %u)\n",
            failures ? "FAIL" : "PASS", checks, failures, judged);
     return failures ? 1 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    arguments args;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_mode, &args, &options) ||
+        (args.warp_alias && options.adapter != PROBE_OURS) ||
+        (args.selected == mode::filter && (args.warp_alias || options.adapter != PROBE_OURS))) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
+    }
+    if (args.warp_alias) options.adapter = PROBE_WARP;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    int status = 2;
+    switch (args.selected) {
+    case mode::arrays: status = array_usage(options.adapter); break;
+    case mode::filter: status = filtering(); break;
+    case mode::mips: status = mip_chains(options.adapter); break;
+    case mode::base: status = base_cases(options.adapter); break;
+    }
+    probe_result(stdout, "byte textures", status == 0);
+    return probe_finish(stdout, status);
 }

@@ -16,7 +16,7 @@ osvgpu-d3d10-raster-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_draw_test.cp
 osvgpu-d3d10-sequence-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_clear_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d10-texture-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_texture_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-buffers-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
-osvgpu-d3d11-clear-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_clear_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-clear-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_clear_test.cpp; record c04 session and deadline for the #265 MRT word-budget mode and qualify any additional modes.
 osvgpu-d3d11-d2d-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-device-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-flags-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
@@ -41,17 +41,14 @@ probe29e.exe	unresolved; PT-21: trial 2913 ran standard and --custom interactive
 test_active_display_paths.exe	offline; test-active-display-paths runs this program. executes the collector with stub display-config calls and explicit scenarios.
 test_capture_program_compile.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_compiler_null_multisample.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. shader compiler unit program with local inputs.
-test_d3d10_default_sampler.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d10_present_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_aperture_pressure.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_array_sample.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_bc1_srgb_slots.exe	unresolved; PT-21:  trial 6321 is the default WARP match but lacks a session/deadline receipt. The 300 s interactive receipt used trial 1386 from a different branch and profile.
 test_d3d11_bc_mips.exe	unresolved; PT-21:  #366 decode invocation needs a guest fixture path; qualify an independent mode or declare fixture staging.
 test_d3d11_byte_targets.exe	unresolved; PT-21:  #212 trial 1386 produced a WARP match but predates changes to byte-target update/copy routes. Requalify current cases.
-test_d3d11_byte_textures.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_device_cycle.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_dynamic_buffers.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_format_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_fp16_hdr.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_large_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_mip_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
@@ -60,8 +57,8 @@ test_d3d11_opened_surfaces.exe	unresolved; PT-21:  record the current native pro
 test_d3d11_rgba32f_staging.exe	unresolved; PT-21:  retained #257 PASS on trial 6320 or 1386 predates the current creation/copy/update routes. Requalify and record the deadline.
 test_d3d11_shared_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_short_update.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_srgb_border.exe	unresolved; PT-21:  add a verdict for the in-process WARP comparison. The present probe exits 0 after printing divergences.
-test_d3d11_srgb_precision.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_srgb_border.exe	unresolved; PT-21:  qualify a verdict for the in-process WARP comparison; the harness port retains diagnostic measurements and exit behavior.
+test_d3d11_srgb_precision.exe	unresolved; PT-21:  qualify the current float precision and roundtrip modes; the harness port retains diagnostic measurements and exit behavior.
 test_d3d11_texarray_read.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_unorm_clear.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
 test_d3d11_upload_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.

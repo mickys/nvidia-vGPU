@@ -1,0 +1,17 @@
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e3c MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a139c6bc96420fbd\osvgpu-wddm-umd.dll
+magnified bound=a0cfa4807972bd83 empty=a0cfa4807972bd83 point_wrap=aeda14babf2fa383 empty_again=a0cfa4807972bd83 never_set=a0cfa4807972bd83 after_clear_state=a0cfa4807972bd83
+ok   slot never set draws the default picture
+ok   slot reset by ClearState draws the default picture
+ok   empty slot draws the same picture as the default state bound
+ok   slot emptied after another sampler draws the default picture
+ok   the sampler state changes the picture (control)
+ok   corners hold the edge texels (clamp)
+magnified pixels between texel colours: 2496 of 4096
+ok   pixels between texel centres are blends (linear)
+minified bound=f4330da797c72a43 empty=f4330da797c72a43 first=ff969173 expected=ff969173
+ok   minified: empty slot matches the default state bound
+ok   minified: every pixel comes from mip level 3 (full level range)
+device_removed_reason=0x00000000
+ok   the device is still present
+PASS: 0 check(s) failed

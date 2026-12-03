@@ -11,7 +11,7 @@
 // in a stream of their own with stride 4, whose buffer ends on the last
 // element's last byte, and interleaved after the position with stride 12.
 //
-// Usage: test_d3d11_bgra_vertex [--warp-only]
+// Usage: test_d3d11_bgra_vertex [--reference warp|basic-render | --warp-only]
 // --warp-only judges WARP against the expected colours alone, to check the test.
 // Exit 0: every picture drawn, equal to WARP's in every pixel and to the
 // expected colour in every pixel off the quads' diagonals. 1: otherwise. 2: setup.
@@ -23,7 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_picture_probe.hpp"
 
 static const char shaders[] = R"(
 struct Out { float4 position : SV_Position; float4 colour : COLOR; };
@@ -53,8 +53,8 @@ static const Format formats[] = {
 static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
-        std::printf("%s failed: 0x%08lx\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        std::fprintf(stderr, "%s failed: 0x%08lx\n", operation, static_cast<unsigned long>(hr));
+        std::exit(probe_finish(stdout, 2));
     }
 }
 
@@ -105,14 +105,13 @@ struct Side {
     ID3DBlob *vs_code = nullptr;
 };
 
-static Side open_side(IDXGIAdapter *adapter, bool warp)
+static Side open_side(probe_adapter adapter)
 {
     Side s;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        0, &level, 1, D3D11_SDK_VERSION, &s.device, &selected, &s.context), "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(s.device, adapter)) std::exit(2);
+    const HRESULT created = probe_d3d11_create(adapter, 0, &level, 1, &s.device, &s.context);
+    probe_result(stdout, "device creation", SUCCEEDED(created));
+    check(created, "D3D11CreateDevice");
     D3D11_TEXTURE2D_DESC desc = {TARGET, TARGET, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
     check(s.device->CreateTexture2D(&desc, nullptr, &s.target), "CreateTarget");
@@ -137,6 +136,19 @@ static Side open_side(IDXGIAdapter *adapter, bool warp)
     raster.DepthClipEnable = TRUE;
     check(s.device->CreateRasterizerState(&raster, &s.raster), "CreateRasterizer");
     return s;
+}
+
+static void release_side(Side &s)
+{
+    s.vs_code->Release();
+    s.raster->Release();
+    s.ps->Release();
+    s.vs->Release();
+    s.copy->Release();
+    s.rtv->Release();
+    s.target->Release();
+    s.context->Release();
+    s.device->Release();
 }
 
 static ID3D11Buffer *vertex_buffer(Side &s, const std::vector<BYTE> &data)
@@ -202,6 +214,13 @@ static std::vector<UINT> draw(Side &s, const Format &f, bool interleaved, HRESUL
                 static_cast<const BYTE *>(mapped.pData) + y * mapped.RowPitch, TARGET * 4);
         s.context->Unmap(s.copy, 0);
     }
+    const HRESULT drained = probe_d3d11_drain(s.device, s.context, 5000);
+    if (FAILED(drained)) {
+        std::fprintf(stderr, "D3D11 drain failed: 0x%08lx\n", static_cast<unsigned long>(drained));
+        probe_result(stdout, "bgra pictures", false);
+        std::exit(probe_finish(stdout, 1));
+    }
+    s.context->ClearState();
     for (ID3D11Buffer *buffer : buffers)
         if (buffer) buffer->Release();
     layout->Release();
@@ -266,37 +285,28 @@ static void judge(const Format &f, const char *how, UINT colour_bytes,
 
 int main(int argc, char **argv)
 {
-    const bool warp_only = argc == 2 && !std::strcmp(argv[1], "--warp-only");
-    if (argc != 1 && !warp_only) return 2;
+    probe_options options;
+    if (!parse_picture_probe(argc, argv, options))
+        return probe_finish(stdout, 2);
+    const bool reference_only = options.adapter != PROBE_OURS;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     for (const Format &f : formats)
         for (UINT t = 0; t < TRIANGLES; ++t)
-            if (expected(f, t) == CLEARED) { std::puts("an expected colour equals the clear colour"); return 2; }
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp_only) {
-        IDXGIFactory *factory = nullptr;
-        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
-    }
-    Side reference = open_side(nullptr, true);
+            if (expected(f, t) == CLEARED) {
+                std::fputs("an expected colour equals the clear colour\n", stderr);
+                return probe_finish(stdout, 2);
+            }
+    Side reference = open_side(reference_only ? options.adapter : PROBE_WARP);
     Side ours;
-    if (!warp_only) ours = open_side(adapter, false);
+    if (!reference_only) ours = open_side(PROBE_OURS);
     for (const Format &f : formats) {
         UINT reference_support = 0, support = 0;
         const HRESULT reference_asked = reference.device->CheckFormatSupport(f.format, &reference_support);
-        const HRESULT asked = warp_only ? S_OK : ours.device->CheckFormatSupport(f.format, &support);
+        const HRESULT asked = reference_only ? S_OK : ours.device->CheckFormatSupport(f.format, &support);
         std::printf("%s IA_VERTEX_BUFFER: warp hr=0x%08lx bit=%u", f.name,
             static_cast<unsigned long>(reference_asked),
             (reference_support & D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER) != 0);
-        if (!warp_only)
+        if (!reference_only)
             std::printf(" vgpu hr=0x%08lx bit=%u", static_cast<unsigned long>(asked),
                 (support & D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER) != 0);
         std::printf("\n");
@@ -314,8 +324,8 @@ int main(int argc, char **argv)
                 std::printf("%s %s: WARP did not draw it (CreateInputLayout 0x%08lx) BAD\n", f.name, how,
                     static_cast<unsigned long>(reference_layout));
                 ++failures;
-                if (warp_only) continue;
-            } else if (warp_only) {
+                if (reference_only) continue;
+            } else if (reference_only) {
                 ++drawn;
                 judge(f, how, reference_bytes, theirs, nullptr, !interleaved);
                 continue;
@@ -335,11 +345,16 @@ int main(int argc, char **argv)
             if (FAILED(removed)) {
                 std::printf("vGPU device removed: 0x%08lx\n", static_cast<unsigned long>(removed));
                 std::printf("FAIL: pictures=%u of 6 failures=%d\n", drawn, failures + 1);
-                return 1;
+                probe_result(stdout, "bgra pictures", false);
+                return probe_finish(stdout, 1);
             }
         }
     }
-    std::printf("%s: pictures=%u of %u failures=%d%s\n", failures || drawn != wanted ? "FAIL" : "PASS",
-        drawn, wanted, failures, warp_only ? " (WARP against the expected colours)" : "");
-    return failures || drawn != wanted ? 1 : 0;
+    release_side(reference);
+    if (!reference_only) release_side(ours);
+    const bool pass = failures == 0 && drawn == wanted;
+    std::printf("%s: pictures=%u of %u failures=%d%s\n", pass ? "PASS" : "FAIL",
+        drawn, wanted, failures, reference_only ? (options.adapter == PROBE_WARP ? " (WARP against the expected colours)" : " (Basic Render against the expected colours)") : "");
+    probe_result(stdout, "bgra pictures", pass);
+    return probe_finish(stdout, pass ? 0 : 1);
 }
