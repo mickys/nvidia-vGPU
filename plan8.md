@@ -12,9 +12,9 @@ For Plan 8, the owner authorizes the orchestrator and its lane workers to perfor
 | Reviewers | 2 | Claude Sonnet 5.5 (`claude-sonnet-5-5`) | high | auto |
 | Merger | 1 | GPT-Luna (`gpt-6-luna`) | low | auto |
 | Publisher (changelog and NVOS live) | 1 | GPT-Luna (`gpt-6-luna`) | low | auto |
-| Fixers | 2 | Claude Opus 5.5 (`claude-opus-5-5`) | medium | auto |
+| Fixers | 2 | GPT-6.2-Sol (`gpt-6.2-sol`) | low | auto |
 
-Role models set by the owner on 2026-12-03 to balance usage. GPT roles use provider `codex`; Claude roles use `claudeAgent_claudetwo`.
+Role models set by the owner on 2026-12-03 to balance usage. Fixers changed from Claude Opus 5.5 medium to GPT-6.2-Sol low for every fixer spawned after the owner's instruction of 2026-12-03; fixers already running on Opus (#340, #29) finish there. GPT roles use provider `codex`; Claude roles use `claudeAgent_claudetwo`.
 
 The orchestrator owns triage and dispatch. Run up to four lane workers, two reviewers, one merger, one publisher, and two fixers concurrently as work becomes available. Fixers are separate from the four lanes.
 
