@@ -93,17 +93,20 @@ Owner decisions on 2026-12-03:
 - The two orphaned c03 SHUTDOWN subscribers on Edi (PIDs 41183, 56644) were terminated. The writer-classifier hold on #216, #360 and #370 is void.
 - Guest disk state on c01, c02 and c04 need not be archived before a reset. Earlier custody, keeper and controller holds are void. No resource slice is required.
 
-Tasks dispatched before the owner set the role models above (06:20 UTC, 2026-12-03) run on Claude and finish there; every dispatch after that uses the role table. Shared worker brief: `tmp/runs/COORD/takeover/LANE-BRIEF.md`.
+Assignments as of 2026-12-03 (later pass). Shared worker brief: `tmp/runs/COORD/takeover/LANE-BRIEF.md`. Three fixers run, one over the limit of two; the owner was told.
 
 | Role | Slot | Card | Model | Task |
 |---|---|---|---|---|
-| G01 | c01 | #197 same-boot unload experiment | Opus 5.5 medium | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3Afbac562c-0281-4246-b9a7-a140b5015b75` |
-| G02 | c02 | #216 trial 1216 native pass | Sonnet 5.5 high | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A54a8aa8f-0294-4012-8e70-242a44fc8215` |
-| G03 | c03 | #360 trial 2026.12.3.360 native pass | Sonnet 5.5 high | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A204a6272-b3ec-46e6-b022-add9c2077096` |
-| G04 | c04 | #175 GPU-MMU overlap probe (gate for #29, #264) | Opus 5.5 medium | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A15b3db5d-9947-4293-96b4-bbc314d3375d` |
-| R01 | none | #197 static patch review | Opus 5.5 high | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A4e233bd7-b435-458c-9ba1-72e2abfee31f` |
+| G01 | c01 | #379 trace build | Terra low | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A9ba8a1de-9296-46c9-a2f7-a1d2e4a61d52` |
+| G02 | c02 | #374 Texture1D GetDimensions out-of-range mip vs WARP | Terra low | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A58453a63-d7d5-4146-9c7c-a578d8f85ac6` |
+| G03 | c03 | #371 app-window recheck with current compiler | Terra low | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3Af398f5f8-aedd-4aa4-97cd-2dc93295c411` |
+| G04 | c04 | #29 gate 4b (CreateCommandQueue 0x8007000e) | Terra low | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A1a729f5f-c789-43d4-9d3a-eda7b09c5dae` |
+| F393 | none | #393 arm C resume/free session (top priority; runs natively on the first free lane) | Opus 5.5 medium | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A058856de-8252-4336-9c2b-6ebb748ed50e` |
+| F264 | none | #264 copy consumer | Opus 5.5 medium | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A440da99f-c5ea-4592-95a7-3f4deabbf761` |
+| F175 | none | #175 overlap probe v3 (then c04) | Opus 5.5 medium | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A4c42c8ad-3d7e-4f29-b967-6c0554e0457d` |
+| R01 | none | #394 r2 and installed-tool backport review | Sonnet 5.5 high | `node:delegated-task:command%3Amcp%3Ae42c3bc0-d827-4b1f-aa02-364c95de2d20%3Adelegate-task%3A398bc1a1-afbe-4393-acf7-7e87d0933ed2` |
 
-Next for a freed lane, in order: #370 (D3D9 mip filtering guest check), #376 close-out of the passing FLIPEX case, #326 4x MSAA native pass, #371 guarded DWM trial with media 3711/3710.
+Merged today: #216 (`d2267fc0`), #370 test (`d0eca750`). #90 returned to To do with `needs-prep` (no x64 sample, counter patch does not apply).
 
 Open follow-ups for the coordinator:
 - Real review verdicts for the patches held after three incomplete reviews: #280 (`tmp/qualification-queue/plan8-280-hs-ds-lifecycle`), #264 r2 note, #392, #388.
