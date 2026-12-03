@@ -1,3 +1,5 @@
+pub mod runner_wire;
+
 // These dependencies seed the locked offline workspace for the upcoming schema code.
 use serde as _;
 use serde_json as _;
