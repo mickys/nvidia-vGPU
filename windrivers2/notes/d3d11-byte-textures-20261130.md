@@ -636,3 +636,41 @@ are correct.
 before. By the code, `CheckFormatSupport` answers sample, render target and blendable for both formats, while a chain
 with a render-target bind is refused; what an application meets there was not run. And the anisotropic difference
 from WARP is still not explained, nor shown to meet 7.18.11's ratio, direction and LOD or 7.18.16.3's range rule.
+
+## The 16x16 R8 texture refused on release 6000 (card #340, offline, 2026-12-03)
+
+G01's guest probe on release 2026.11.30.6000 (card #340, 2026-12-03) had a single 16x16 `R8_UNORM` sampled texture
+refused with `0x8007000e` while the same `A8_UNORM` texture was created. **The cause is the release's age, not the
+size.** Release 6000 was built from `46ba44cd` (on `main`: `213b3268`, 2026-11-30 13:59), before #141 (`71c6eb5a`, 16:51 the same day) gave
+R8 storage. In that tree `osvgpu_color_texel_bytes` (`include/osvgpu/escape.h:86-92`) returns 1 for A8 only, so
+`osvgpu_resource_admission` refuses R8 as an unknown format (`src/um/osvgpu_umd_stub.c:2795-2801` there). A refused
+`CalcPrivateResourceSize` reaches the application as `E_OUTOFMEMORY`. In this tree the same texture is admitted and
+created (`escape.h:87-100`, `osvgpu_byte_color_format`). The earlier R8 guest results (64x16 and 2048x2048 in #163,
+render targets in #206, chains in #248) ran on trials built after #141, so they agree with this.
+
+**Why the application sees support that the driver refuses.** The runtime reports the feature level's required support
+for a format, whatever the driver says. Release 6000's driver said sample-only for A8 and nothing for R8_UINT, yet the
+application read `0x0006f3f0` (render target, blend, mip, mip autogen among them) and `0x005251f3` (#340, #386). This
+tree's `osvgpu_check_format_support` (`osvgpu_umd_stub.c:4816-4820`) says sample, render target and blend for A8 and R8,
+and 0 for the formats below. **The driver cannot withdraw those bits**, and a D3D10/11 driver can refuse a creation only
+with a size of -1 (or `E_OUTOFMEMORY` through `pfnSetErrorCb`), which the runtime reports as `E_OUTOFMEMORY`.
+`E_INVALIDARG` comes only from the runtime's own checks.
+
+**Still refused in this tree, and why (follow-up of #340):**
+
+- A8 and R8 **arrays**, any usage, staging too (`osvgpu_umd_stub.c:2984-2994`, `ArraySize != 1`). Tiled arrays
+  (`osvgpu_color_array_layout_make`, the miniport's `TILED_ARRAY` check and the array texture header) take four-byte
+  formats only.
+- A8 and R8 **chains with a render-target bind**, with or without `GENERATE_MIPS` (`:2984-2994` for the misc flag,
+  `:3071-3080` for the bind). An RGBA8 chain with a render-target bind is refused too, unless it has
+  `GENERATE_MIPS`. `osvgpu_generate_mips_untimed` (`osvgpu_umd_mip.inc:203-205`) takes RGBA8 and BGRA8 only, and a draw
+  into a chain level goes through a single-level backing and two copies. The miniport takes one-byte copies only between
+  pitch-linear single-level surfaces (`osvgpu_wddm_byte_copy_surface`).
+- **`R8_UINT`, `R8_SNORM`, `R8_SINT`, the four `R8G8` formats and the five `R16` formats** have no storage
+  (`osvgpu_color_texel_bytes` gives 0), so every texture of them is refused. Supporting them needs storage, upload,
+  copy, texture-header and draw-admission work in the driver and the miniport. A typed-buffer table exists
+  (`osvgpu_texel_formats`, `texture.h`), but no texture path.
+
+`test_umd_draw` (`tests/test_umd_card340.inc`) creates the probe's 16x16 A8, R8 and RGBA8 textures, sampled with and
+without data and staging, and checks the rows. It keeps the shapes above refused and the driver's answer 0 for the
+twelve formats. Built against `46ba44cd`, the same test stops at the R8 texture.

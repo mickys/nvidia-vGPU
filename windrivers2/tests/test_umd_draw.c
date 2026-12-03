@@ -1680,6 +1680,7 @@ static void test_index_binding(void)
 
 #include "test_umd_copy.inc"
 #include "test_umd_mip.inc"
+#include "test_umd_card340.inc"
 #include "test_umd_blend.inc"
 #include "test_umd_dwm_resources.inc"
 #include "test_umd_hazard.inc"
@@ -6186,6 +6187,7 @@ int main(int argc, char **argv)
     test_bc_mip_creation_defaults();
     test_staging_1d();
     test_byte_mip_chains();
+    test_card340_probe_shapes();
     test_staging_1d_writes();
     test_staging_rgba32f_2d();
     test_one_row_bc_mip_updates();
