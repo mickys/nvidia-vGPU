@@ -1,9 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Runs `make umd-sweep` for a source tree: builds its shader compiler, and the
-# copy with the private tessellation export, then runs the sweep inside a
-# private mount namespace over a read-only Wine tree. Nothing is written outside
-# the work directory. See mk/tests/README.md.
+# Runs `make umd-sweep` for a source tree: builds its shader compiler and
+# runs the sweep in a private mount namespace over a read-only Wine tree.
+# Nothing is written outside the work directory. See mk/tests/README.md.
 set -Eeuo pipefail
 
 usage() {
@@ -106,7 +105,7 @@ case $work/ in
 esac
 [ ! -e "$work" ] || [ -z "$(ls -A "$work")" ] || { echo "work directory is not empty: $work" >&2; exit 2; }
 echo "outputs only under: $work"
-mkdir -p "$work"/{temp,home,cache,compiler,tess-compiler,tess-source,compiler-input,mem,logs}
+mkdir -p "$work"/{temp,home,cache,compiler,compiler-input,mem,logs}
 export TMPDIR=$work/temp TMP=$work/temp TEMP=$work/temp HOME=$work/home XDG_CACHE_HOME=$work/cache
 export CCACHE_DISABLE=1 PYTHONDONTWRITEBYTECODE=1
 
@@ -118,13 +117,8 @@ compile() { # source tree, output directory, log
         { tail -20 "$3" >&2; echo "shader compiler build failed; see $3" >&2; exit 2; }
 }
 compile "$source_dir" "$work/compiler" "$work/logs/compiler.log"
-cp -a "$source_dir/." "$work/tess-source/"
-printf '    osvgpu_compile_tessellation_pair\n' >> "$work/tess-source/src/compiler/compiler.def"
-compile "$work/tess-source" "$work/tess-compiler" "$work/logs/tess-compiler.log"
 x86_64-w64-mingw32-strip --strip-debug -o "$work/compiler-input/osvgpu-shader-compiler.dll" \
     "$work/compiler/osvgpu-shader-compiler.dll"
-x86_64-w64-mingw32-strip --strip-debug -o "$work/tess-compiler.dll" \
-    "$work/tess-compiler/osvgpu-shader-compiler.dll"
 cp "${runtime_dlls[@]/#/$runtime/}" "$work/compiler-input/"
 
 # The posix-threads MinGW compilers, and a windres that preprocesses with them.
@@ -137,7 +131,7 @@ status=0
     make -j2 -C "$source_dir" umd-sweep BUILD="$work/build" \
     WINCC=x86_64-w64-mingw32-gcc-posix WINCXX=x86_64-w64-mingw32-g++-posix WINRC="$work/windres" \
     "$@" UMD_SWEEP_DIR="$work/build/umd-sweep" \
-    UMD_SWEEP_COMPILER="$work/compiler-input" UMD_SWEEP_TESS_COMPILER="$work/tess-compiler.dll" \
+    UMD_SWEEP_COMPILER="$work/compiler-input" UMD_SWEEP_TESS_COMPILER="$work/compiler-input/osvgpu-shader-compiler.dll" \
     UMD_SWEEP_D3DCOMPILER="$(realpath "$d3dcompiler")" || status=$?
 # make reports every failure as 2, so take the verdict the runner recorded.
 verdict=""

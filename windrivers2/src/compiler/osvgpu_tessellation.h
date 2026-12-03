@@ -20,7 +20,7 @@ struct osvgpu_tessellation_pair {
     uint32_t tessellator_domain, partitioning, output_primitive;
 };
 
-/* Offline compiler entry for complete hs_5_0 and ds_5_0 DXBC containers.
+/* DLL entry for complete hs_5_0 and ds_5_0 DXBC containers.
  * Initialize both output programs' size and abi, with all other fields zero.
  * Success transfers both programs. Free each with osvgpu_compiler_free().
  * This profile has no resource bindings and no custom patch constants. */

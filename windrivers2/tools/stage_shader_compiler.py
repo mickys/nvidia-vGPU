@@ -12,7 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SYSTEM = {'kernel32.dll', 'msvcrt.dll', 'ntdll.dll', 'userenv.dll',
           'ws2_32.dll', 'bcryptprimitives.dll'}
 REQUIRED_EXPORTS = {
-    'osvgpu-shader-compiler.dll': {'osvgpu_compiler_compile', 'osvgpu_compiler_free'},
+    'osvgpu-shader-compiler.dll': {
+        'osvgpu_compiler_compile', 'osvgpu_compiler_free',
+        'osvgpu_compile_tessellation_pair',
+    },
     'libvkd3d-shader-1.dll': {
         'vkd3d_shader_compile', 'vkd3d_shader_serialize_dxbc',
         'vkd3d_shader_free_messages', 'vkd3d_shader_free_shader_code',

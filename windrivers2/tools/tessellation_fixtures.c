@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Compile a hull and domain DXBC pair and write each stage's shader program
  * header and code, for test_umd_tessellation. The compiler DLL must export
- * osvgpu_compile_tessellation_pair, which the shipped export list leaves out.
+ * osvgpu_compile_tessellation_pair.
  * Usage: tessellation_fixtures <compiler.dll> <hull.dxbc> <domain.dxbc>
  * Writes hull.sph, hull.code, domain.sph and domain.code to the current
  * directory. */

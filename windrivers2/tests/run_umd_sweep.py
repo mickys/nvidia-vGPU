@@ -10,9 +10,8 @@ compiler under test. Three inputs are not in the repository:
   --compiler       directory with osvgpu-shader-compiler.dll built from the tree
                    under test, libvkd3d-shader-1.dll, libgcc_s_seh-1.dll and
                    libwinpthread-1.dll
-  --tess-compiler  the same compiler linked with one more export,
-                   osvgpu_compile_tessellation_pair; the shipped export list
-                   leaves it out
+  --tess-compiler  the compiler DLL used for tessellation fixtures and replay.
+                   The sweep wrapper uses the same DLL from --compiler.
 """
 import argparse
 import hashlib
