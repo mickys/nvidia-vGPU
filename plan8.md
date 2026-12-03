@@ -9,7 +9,7 @@ For Plan 8, the owner authorizes the orchestrator and its lane workers to perfor
 |---|---:|---|---|---|
 | Orchestrator | 1 | Claude Fable 5.2 (`claude-fable-5-2`) | default | auto |
 | Native lane workers and other coding | 4 | GPT-6.1-Terra (`gpt-6.1-terra`) | low | auto |
-| Reviewers | 2 | GPT-6.2-Sol (`gpt-6.2-sol`) | low | auto |
+| Reviewers | 2 | Claude Sonnet 5.5 (`claude-sonnet-5-5`) | high | auto |
 | Merger | 1 | GPT-Luna (`gpt-6-luna`) | low | auto |
 | Publisher (changelog and NVOS live) | 1 | GPT-Luna (`gpt-6-luna`) | low | auto |
 | Fixers | 2 | Claude Opus 5.5 (`claude-opus-5-5`) | medium | auto |
