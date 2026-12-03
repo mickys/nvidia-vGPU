@@ -342,6 +342,17 @@ typedef struct osvgpu_umd_upload_ring {
     UINT next; /* The oldest copy: slots are used in turn. */
 } osvgpu_umd_upload_ring;
 
+/* Keep compute's native stage ID reserved. Compute has its own program and UAV state. */
+#if OSVGPU_INTERNAL_D3D11_DDI
+enum {
+    OSVGPU_UMD_STAGE_HULL = OSVGPU_SHADER_COMPUTE + 1,
+    OSVGPU_UMD_STAGE_DOMAIN,
+    OSVGPU_UMD_GRAPHICS_STAGE_SLOTS
+};
+#else
+#define OSVGPU_UMD_GRAPHICS_STAGE_SLOTS 3
+#endif
+
 typedef struct osvgpu_umd_device {
     ULONG magic;
     osvgpu_umd_adapter *adapter;
@@ -384,8 +395,8 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_uav *cs_uav;
     osvgpu_umd_compute_program *cs_program;
     BOOL qualify_compute_prepare;
-    osvgpu_umd_srv *shader_resources[3][128];
-    osvgpu_umd_sampler *samplers[3][16];
+    osvgpu_umd_srv *shader_resources[OSVGPU_UMD_GRAPHICS_STAGE_SLOTS][128];
+    osvgpu_umd_sampler *samplers[OSVGPU_UMD_GRAPHICS_STAGE_SLOTS][16];
     osvgpu_umd_resource *stream_outputs[4];
     UINT stream_output_offsets[4];
     osvgpu_umd_resource *vertex_buffers[32];
@@ -393,7 +404,7 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_resource *index_buffer;
     DXGI_FORMAT index_format;
     UINT index_offset;
-    osvgpu_umd_resource *constant_buffers[3][OSVGPU_DRAW_CBUF_SLOTS];
+    osvgpu_umd_resource *constant_buffers[OSVGPU_UMD_GRAPHICS_STAGE_SLOTS][OSVGPU_DRAW_CBUF_SLOTS];
     osvgpu_umd_resource *zero_cbuf;
     HRESULT zero_cbuf_status;
     osvgpu_umd_upload_ring upload_rings[3];
@@ -419,7 +430,7 @@ typedef struct osvgpu_umd_device {
     SIZE_T deferred_bytes;
     DWORD deferred_drain_ms; /* Zero: the default. */
     BOOL retirement_lost; /* A retirement event could not be queued. */
-    osvgpu_umd_shader *shaders[3];
+    osvgpu_umd_shader *shaders[OSVGPU_UMD_GRAPHICS_STAGE_SLOTS];
     osvgpu_umd_shader *shader_list;
     BOOL qualify_rgba8_4x;
 #ifdef OSVGPU_WOW64_UMD
@@ -691,6 +702,10 @@ static void APIENTRY osvgpu_create_rasterizer_state(
 static void APIENTRY osvgpu_destroy_rasterizer_state(
     D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE);
 static void APIENTRY osvgpu_vs_samplers(D3D10DDI_HDEVICE,UINT,UINT,CONST D3D10DDI_HSAMPLER *);
+#if OSVGPU_INTERNAL_D3D11_DDI
+static void APIENTRY osvgpu_hs_samplers(D3D10DDI_HDEVICE,UINT,UINT,CONST D3D10DDI_HSAMPLER *);
+static void APIENTRY osvgpu_ds_samplers(D3D10DDI_HDEVICE,UINT,UINT,CONST D3D10DDI_HSAMPLER *);
+#endif
 static void APIENTRY osvgpu_gs_samplers(D3D10DDI_HDEVICE,UINT,UINT,CONST D3D10DDI_HSAMPLER *);
 static SIZE_T APIENTRY osvgpu_calc_private_sampler_size(
     D3D10DDI_HDEVICE, CONST D3D10_DDI_SAMPLER_DESC *);
@@ -2191,6 +2206,14 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     functions->pfnCalcPrivateTessellationShaderSize = osvgpu_11_calc_tessellation_shader_size;
     functions->pfnCreateHullShader = osvgpu_11_create_hull_shader;
     functions->pfnCreateDomainShader = osvgpu_11_create_domain_shader;
+    functions->pfnHsSetShader = osvgpu_bind_hs;
+    functions->pfnHsSetShaderResources = osvgpu_hs_resources;
+    functions->pfnHsSetSamplers = osvgpu_hs_samplers;
+    functions->pfnHsSetConstantBuffers = osvgpu_hs_cbufs;
+    functions->pfnDsSetShader = osvgpu_bind_ds;
+    functions->pfnDsSetShaderResources = osvgpu_ds_resources;
+    functions->pfnDsSetSamplers = osvgpu_ds_samplers;
+    functions->pfnDsSetConstantBuffers = osvgpu_ds_cbufs;
     osvgpu_fill_11_stubs(functions); /* last: only what is still empty */
     /* Over the 10.x size query, which refuses compute (card #316). */
     functions->pfnCalcPrivateShaderSize = osvgpu_11_calc_shader_size;
@@ -3965,7 +3988,7 @@ static void APIENTRY osvgpu_destroy_resource(
     }
     for(osvgpu_umd_srv *v=device->srv_list;v;v=v->next)
         if(v->resource==resource){
-            for(UINT stage=0;stage<3;stage++)for(UINT slot=0;slot<128;slot++)
+            for(UINT stage=0;stage<OSVGPU_UMD_GRAPHICS_STAGE_SLOTS;stage++)for(UINT slot=0;slot<128;slot++)
                 if(device->shader_resources[stage][slot]==v)device->shader_resources[stage][slot]=NULL;
             v->resource=NULL;
         }
@@ -3983,7 +4006,7 @@ static void APIENTRY osvgpu_destroy_resource(
         device->index_format = DXGI_FORMAT_UNKNOWN;
         device->index_offset = 0;
     }
-    for (UINT stage=0;stage<3;stage++)for(UINT slot=0;slot<OSVGPU_DRAW_CBUF_SLOTS;slot++)
+    for (UINT stage=0;stage<OSVGPU_UMD_GRAPHICS_STAGE_SLOTS;stage++)for(UINT slot=0;slot<OSVGPU_DRAW_CBUF_SLOTS;slot++)
         if(device->constant_buffers[stage][slot]==resource)device->constant_buffers[stage][slot]=NULL;
     for (UINT mip = 0; mip < OSVGPU_MAX_MIP_LEVELS; mip++) {
         osvgpu_umd_resource *backing = resource->tiled_render_backing[mip];
@@ -5033,7 +5056,7 @@ static void APIENTRY osvgpu_destroy_sampler(D3D10DDI_HDEVICE h,D3D10DDI_HSAMPLER
     osvgpu_umd_sampler *s=handle.pDrvPrivate;
     if(!d || !s)return;
     if(s->device!=d){osvgpu_shader_error(d);return;}
-    for(UINT stage=0;stage<3;stage++)for(UINT i=0;i<16;i++)
+    for(UINT stage=0;stage<OSVGPU_UMD_GRAPHICS_STAGE_SLOTS;stage++)for(UINT i=0;i<16;i++)
         if(d->samplers[stage][i]==s)d->samplers[stage][i]=NULL;
     memset(s,0,sizeof(*s));
 }
@@ -5043,7 +5066,7 @@ static void osvgpu_bind_samplers(D3D10DDI_HDEVICE h,UINT stage,UINT first,
     osvgpu_umd_device *d=osvgpu_device_from_handle(h);
     osvgpu_umd_sampler *resolved[16];
     if(!d)return;
-    if(stage>=3 || first>16 || count>16-first || (count && !handles)){
+    if(stage>=ARRAYSIZE(d->samplers) || first>16 || count>16-first || (count && !handles)){
         osvgpu_shader_error(d);return;
     }
     for(UINT i=0;i<count;i++){
@@ -5058,6 +5081,20 @@ static void APIENTRY osvgpu_vs_samplers(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D
 {osvgpu_bind_samplers(h,0,f,n,s);}
 static void APIENTRY osvgpu_gs_samplers(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSAMPLER *s)
 {osvgpu_bind_samplers(h,2,f,n,s);}
+
+#if OSVGPU_INTERNAL_D3D11_DDI
+static void APIENTRY osvgpu_hs_samplers(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HSAMPLER *samplers)
+{
+    osvgpu_bind_samplers(h, OSVGPU_UMD_STAGE_HULL, first, count, samplers);
+}
+
+static void APIENTRY osvgpu_ds_samplers(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HSAMPLER *samplers)
+{
+    osvgpu_bind_samplers(h, OSVGPU_UMD_STAGE_DOMAIN, first, count, samplers);
+}
+#endif
 
 static void APIENTRY osvgpu_flush(D3D10DDI_HDEVICE device_handle)
 {

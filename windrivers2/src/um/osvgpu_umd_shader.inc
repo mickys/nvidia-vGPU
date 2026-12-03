@@ -585,11 +585,11 @@ static D3D10DDIARG_SIGNATURE_ENTRY *osvgpu_copy_tessellation_signature(
 
 static void osvgpu_11_create_tessellation_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
     D3D10DDI_HSHADER shader_handle, D3D10DDI_HRTSHADER runtime_shader,
-    CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io, UINT stage)
+    CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io, UINT token_type, UINT stage)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_shader *shader = shader_handle.pDrvPrivate;
-    if (!shader || !code || (code[0] >> 16) != stage) {
+    if (!shader || !code || (code[0] >> 16) != token_type) {
         osvgpu_shader_error(device);
         return;
     }
@@ -630,14 +630,16 @@ static void APIENTRY osvgpu_11_create_hull_shader(D3D10DDI_HDEVICE handle, CONST
     D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime,
     CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io)
 {
-    osvgpu_11_create_tessellation_shader(handle, code, shader, runtime, io, OSVGPU_DDI_SHADER_HULL);
+    osvgpu_11_create_tessellation_shader(handle, code, shader, runtime, io,
+        OSVGPU_DDI_SHADER_HULL, OSVGPU_UMD_STAGE_HULL);
 }
 
 static void APIENTRY osvgpu_11_create_domain_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
     D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime,
     CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io)
 {
-    osvgpu_11_create_tessellation_shader(handle, code, shader, runtime, io, OSVGPU_DDI_SHADER_DOMAIN);
+    osvgpu_11_create_tessellation_shader(handle, code, shader, runtime, io,
+        OSVGPU_DDI_SHADER_DOMAIN, OSVGPU_UMD_STAGE_DOMAIN);
 }
 #endif
 
@@ -776,6 +778,10 @@ static void APIENTRY name(D3D10DDI_HDEVICE device, D3D10DDI_HSHADER shader) \
 OSVGPU_BIND_SHADER(osvgpu_bind_vs, OSVGPU_SHADER_VERTEX)
 OSVGPU_BIND_SHADER(osvgpu_bind_ps, OSVGPU_SHADER_PIXEL)
 OSVGPU_BIND_SHADER(osvgpu_bind_gs, OSVGPU_SHADER_GEOMETRY)
+#if OSVGPU_INTERNAL_D3D11_DDI
+OSVGPU_BIND_SHADER(osvgpu_bind_hs, OSVGPU_UMD_STAGE_HULL)
+OSVGPU_BIND_SHADER(osvgpu_bind_ds, OSVGPU_UMD_STAGE_DOMAIN)
+#endif
 #undef OSVGPU_BIND_SHADER
 
 static void APIENTRY osvgpu_destroy_shader(D3D10DDI_HDEVICE handle,

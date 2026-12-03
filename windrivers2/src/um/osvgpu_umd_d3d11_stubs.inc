@@ -307,14 +307,6 @@ static void osvgpu_fill_11_stubs(D3D11DDI_DEVICEFUNCS *functions)
     OSVGPU_11_STUB(pfnCreateGeometryShaderWithStreamOutput, osvgpu_11_create_gs_stream_output);
     OSVGPU_11_STUB(pfnSetTextFilterSize, osvgpu_11_set_text_filter_size);
     OSVGPU_11_STUB(pfnCommandListExecute, osvgpu_11_command_list_execute);
-    OSVGPU_11_STUB(pfnHsSetShaderResources, osvgpu_11_set_srvs);
-    OSVGPU_11_STUB(pfnHsSetShader, osvgpu_11_set_shader);
-    OSVGPU_11_STUB(pfnHsSetSamplers, osvgpu_11_set_samplers);
-    OSVGPU_11_STUB(pfnHsSetConstantBuffers, osvgpu_11_set_constant_buffers);
-    OSVGPU_11_STUB(pfnDsSetShaderResources, osvgpu_11_set_srvs);
-    OSVGPU_11_STUB(pfnDsSetShader, osvgpu_11_set_shader);
-    OSVGPU_11_STUB(pfnDsSetSamplers, osvgpu_11_set_samplers);
-    OSVGPU_11_STUB(pfnDsSetConstantBuffers, osvgpu_11_set_constant_buffers);
     OSVGPU_11_STUB(pfnCheckDeferredContextHandleSizes, osvgpu_11_check_deferred_handle_sizes);
     OSVGPU_11_STUB(pfnCalcDeferredContextHandleSize, osvgpu_11_calc_deferred_handle_size);
     OSVGPU_11_STUB(pfnCalcPrivateDeferredContextSize, osvgpu_11_calc_deferred_context_size);

@@ -169,6 +169,20 @@ static void tessellation_shader_lifecycle(const D3D11DDI_DEVICEFUNCS *t, D3D10DD
 {
     osvgpu_umd_device *device = h.pDrvPrivate;
     osvgpu_umd_shader *previous = device->shader_list;
+    D3D11DDI_DEVICEFUNCS compute_table;
+    device->qualify_compute_prepare = TRUE;
+    osvgpu_init_11_table(&compute_table, device);
+    osvgpu_umd_compute_program compute = {.magic = OSVGPU_COMPUTE_PROGRAM_MAGIC, .device = device};
+    QUIET(compute_table.pfnCsSetShader(h, (D3D10DDI_HSHADER){&compute}));
+    check(device->cs_program == &compute, "compute binding active before tessellation");
+
+    device->sample_mask = 1;
+    device->topology = (D3D10_DDI_PRIMITIVE_TOPOLOGY)35;
+    check(FAILED(osvgpu_prepare_draw(device, 3, 0, FALSE, 0, 1, 0, NULL, NULL)) &&
+        device->refusal_reason &&
+        !strcmp(device->refusal_reason, "patch draw requires both hull and domain shaders"),
+        "patch draw without hull or domain is refused");
+    const D3D10DDI_HSHADER none = {0};
     for (UINT stage = 3; stage <= 4; ++stage) {
         UINT code[] = {(stage << 16) | 0x50, 3, 0x0100003e};
         D3D10DDIARG_SIGNATURE_ENTRY entries[] = {
@@ -200,7 +214,7 @@ static void tessellation_shader_lifecycle(const D3D11DDI_DEVICEFUNCS *t, D3D10DD
         memset(code, 0, sizeof(code));
         memset(entries, 0, sizeof(entries));
         check(device->shader_list == shader && shader->next == previous &&
-            shader->stage == stage && shader->dwords == 3 && shader->native_status == E_PENDING &&
+            shader->dwords == 3 && shader->native_status == E_PENDING &&
             !memcmp(&shader->runtime_shader, &runtime, sizeof(runtime)) &&
             shader->code[0] == ((stage << 16) | 0x50) && shader->code[2] == 0x0100003e,
             "tessellation shader linked with owned tokens");
@@ -212,13 +226,104 @@ static void tessellation_shader_lifecycle(const D3D11DDI_DEVICEFUNCS *t, D3D10DD
             owned->pPatchConstantSignature[0].Register == 3 &&
             owned->pPatchConstantSignature[0].Mask == 1, "all signature entries are owned");
         check(storage[size] == 0xa5, "creation stops at the runtime allocation boundary");
+        if (stage == 3) {
+            QUIET(t->pfnHsSetShader(h, handle));
+            REFUSED(t->pfnDsSetShader(h, handle));
+            check(FAILED(osvgpu_prepare_draw(device, 3, 0, FALSE, 0, 1, 0, NULL, NULL)) &&
+                device->refusal_reason &&
+                !strcmp(device->refusal_reason, "patch draw requires both hull and domain shaders"),
+                "patch draw with hull alone is refused");
+        } else {
+            QUIET(t->pfnDsSetShader(h, handle));
+            REFUSED(t->pfnHsSetShader(h, handle));
+        }
+        check(shader->stage > OSVGPU_SHADER_COMPUTE &&
+            shader->stage < ARRAYSIZE(device->shaders) &&
+            device->shaders[shader->stage] == shader && device->cs_program == &compute,
+            "tessellation and compute bindings occupy distinct stages");
+        const UINT slot = shader->stage;
+        osvgpu_umd_resource resource = {
+            .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
+            .bind_flags = D3D10_DDI_BIND_CONSTANT_BUFFER,
+            .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .width = 16},
+        };
+        osvgpu_umd_srv srv = {.resource = &resource, .next = device->srv_list};
+        osvgpu_umd_sampler sampler = {.device = device};
+        device->srv_list = &srv;
+        const D3D10DDI_HRESOURCE cb = {&resource}, no_cb = {0};
+        const D3D10DDI_HSAMPLER smp = {&sampler};
+        const D3D10DDI_HSHADERRESOURCEVIEW view = {&srv};
+        if (stage == 3) {
+            QUIET(t->pfnHsSetConstantBuffers(h, 1, 1, &cb));
+            QUIET(t->pfnHsSetSamplers(h, 2, 1, &smp));
+            QUIET(t->pfnHsSetShaderResources(h, 3, 1, &view));
+        } else {
+            QUIET(t->pfnDsSetConstantBuffers(h, 1, 1, &cb));
+            QUIET(t->pfnDsSetSamplers(h, 2, 1, &smp));
+            QUIET(t->pfnDsSetShaderResources(h, 3, 1, &view));
+        }
+        check(device->constant_buffers[slot][1] == &resource &&
+            device->samplers[slot][2] == &sampler && device->shader_resources[slot][3] == &srv,
+            "each tessellation stage retains its resource bindings");
+        QUIET(t->pfnDestroySampler(h, smp));
+        QUIET(t->pfnDestroyShaderResourceView(h, view));
+        if (stage == 3) {
+            QUIET(t->pfnHsSetConstantBuffers(h, 1, 1, &no_cb));
+        } else {
+            QUIET(t->pfnDsSetConstantBuffers(h, 1, 1, &no_cb));
+        }
+        check(!device->constant_buffers[slot][1] && !device->samplers[slot][2] &&
+            !device->shader_resources[slot][3], "tessellation resource bindings clear");
+        if (stage == 3) {
+            QUIET(t->pfnHsSetShader(h, none));
+            check(!device->shaders[slot] && device->cs_program == &compute,
+                "hull unbind preserves compute");
+            QUIET(t->pfnHsSetShader(h, handle));
+        } else {
+            QUIET(t->pfnDsSetShader(h, none));
+            check(!device->shaders[slot], "domain unbind clears its slot");
+            QUIET(t->pfnDsSetShader(h, handle));
+        }
         QUIET(t->pfnDestroyShader(h, handle));
+        check(!device->shaders[slot] && device->cs_program == &compute,
+            "destroy clears only the tessellation shader binding");
         for (SIZE_T i = 0; i < size; ++i)
             check(storage[i] == 0, "destroy clears private shader storage");
         check(device->shader_list == previous && storage[size] == 0xa5,
             "destroy unlinks and stays within the allocation");
         free(storage);
     }
+
+    UINT hs_tokens[] = {0x30050, 5, 0x01001893, 0x01001894, 0x0100003e};
+    UINT ds_tokens[] = {0x40050, 4, 0x01001093, 0x0100003e};
+    D3D10DDI_HSHADER hs = {malloc(t->pfnCalcPrivateTessellationShaderSize(h, hs_tokens, NULL))};
+    D3D10DDI_HSHADER ds = {malloc(t->pfnCalcPrivateTessellationShaderSize(h, ds_tokens, NULL))};
+    check(hs.pDrvPrivate && ds.pDrvPrivate, "allocate patch validation shaders");
+    const D3D10DDI_HRTSHADER no_runtime = {0};
+    QUIET(t->pfnCreateHullShader(h, hs_tokens, hs, no_runtime, NULL));
+    QUIET(t->pfnCreateDomainShader(h, ds_tokens, ds, no_runtime, NULL));
+    QUIET(t->pfnHsSetShader(h, hs));
+    QUIET(t->pfnDsSetShader(h, ds));
+    check(FAILED(osvgpu_prepare_draw(device, 3, 0, FALSE, 0, 1, 0, NULL, NULL)) &&
+        device->refusal_reason &&
+        !strcmp(device->refusal_reason, "tessellation control-point declarations must match three"),
+        "patch draw with a mismatched domain input count is refused");
+    QUIET(t->pfnDestroyShader(h, ds));
+    ds_tokens[2] = 0x01001893;
+    QUIET(t->pfnCreateDomainShader(h, ds_tokens, ds, no_runtime, NULL));
+    QUIET(t->pfnDsSetShader(h, ds));
+    check(FAILED(osvgpu_prepare_draw(device, 3, 0, FALSE, 0, 1, 0, NULL, NULL)) &&
+        device->refusal_reason &&
+        !strcmp(device->refusal_reason, "tessellation submission unavailable"),
+        "matched three-point patch reaches the submission boundary");
+    QUIET(t->pfnDestroyShader(h, hs));
+    QUIET(t->pfnDestroyShader(h, ds));
+    free(hs.pDrvPrivate);
+    free(ds.pDrvPrivate);
+
+    device->topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    QUIET(compute_table.pfnCsSetShader(h, none));
+    device->qualify_compute_prepare = FALSE;
 
     const UINT bad_tokens[] = {0x30050, 3, 0x0200003e};
     const UINT hull[] = {0x30050, 3, 0x0100003e};
@@ -270,8 +375,6 @@ static void stubs_behave(const D3D11DDI_DEVICEFUNCS *t, D3D10DDI_HDEVICE h)
     REFUSED(t->pfn##stage##SetSamplers(h, 0, 2, samplers)); \
     QUIET(t->pfn##stage##SetConstantBuffers(h, 0, 2, no_buffers)); \
     REFUSED(t->pfn##stage##SetConstantBuffers(h, 0, 2, buffers))
-    SET_STAGE(Hs);
-    SET_STAGE(Ds);
     SET_STAGE(Cs);
 #undef SET_STAGE
     QUIET(t->pfnCsSetUnorderedAccessViews(h, 0, 2, no_uavs, counts));

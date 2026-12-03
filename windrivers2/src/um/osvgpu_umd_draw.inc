@@ -544,12 +544,55 @@ static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
 typedef HRESULT (*osvgpu_encode_prepared_draw_fn)(void *, struct osvgpu_wddm_draw *,
     osvgpu_umd_resource *const *, UINT);
 
+#if OSVGPU_INTERNAL_D3D11_DDI
+/* The shader's owned token stream passed osvgpu_shader_validate_framing. */
+static UINT osvgpu_tessellation_control_points(const osvgpu_umd_shader *shader, UINT declaration)
+{
+    UINT points = 0;
+    for (UINT i = 2; i < shader->dwords;) {
+        const UINT token = shader->code[i];
+        const UINT opcode = token & 0x7ffu;
+        const UINT length = opcode == 53u ? shader->code[i + 1] : (token >> 24) & 0x7fu;
+        if (opcode == declaration) {
+            if (points || length != 1 || (token & 0x80000000u))
+                return 0;
+            points = (token >> 11) & 0xffu;
+            if (!points || points > 32)
+                return 0;
+        }
+        i += length;
+    }
+    return points;
+}
+#endif
+
 static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT first,
     BOOL indexed,INT base_vertex,UINT instances,UINT first_instance,
     osvgpu_encode_prepared_draw_fn encode, void *opaque)
 {
     device->refusal_line = 0;
     device->refusal_reason = NULL;
+#if OSVGPU_INTERNAL_D3D11_DDI
+    /* D3D11 patch-list topology values 33–64 encode 1–32 control points. */
+    const UINT topology = device->topology;
+    const BOOL patch = topology >= 33 && topology <= 64;
+    const osvgpu_umd_shader *hull = device->shaders[OSVGPU_UMD_STAGE_HULL];
+    const osvgpu_umd_shader *domain = device->shaders[OSVGPU_UMD_STAGE_DOMAIN];
+    if (patch || hull || domain) {
+        enum { INPUT_CONTROL_POINT_COUNT = 0x93, OUTPUT_CONTROL_POINT_COUNT = 0x94 };
+        if (!patch)
+            return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation requires patch topology");
+        if (!hull || !domain)
+            return OSVGPU_DRAW_REJECTION_BECAUSE("patch draw requires both hull and domain shaders");
+        if (topology != 35)
+            return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation requires three-point patch topology");
+        if (osvgpu_tessellation_control_points(hull, INPUT_CONTROL_POINT_COUNT) != 3 ||
+            osvgpu_tessellation_control_points(hull, OUTPUT_CONTROL_POINT_COUNT) != 3 ||
+            osvgpu_tessellation_control_points(domain, INPUT_CONTROL_POINT_COUNT) != 3)
+            return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation control-point declarations must match three");
+        return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation submission unavailable");
+    }
+#endif
     if (device->depth_4x_bind_rejected) return OSVGPU_DRAW_REJECTION();
     const osvgpu_umd_rtv *view = device->render_targets[0];
     const BOOL msaa = device->render_target_count && view && view->resource &&

@@ -149,7 +149,7 @@ static void osvgpu_set_cbufs(D3D10DDI_HDEVICE handle,UINT stage,UINT first,UINT 
     osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
     osvgpu_umd_resource *resolved[OSVGPU_DRAW_CBUF_SLOTS];
     if(!device)return;
-    if(stage>=3 || first>OSVGPU_DRAW_CBUF_SLOTS || count>OSVGPU_DRAW_CBUF_SLOTS-first ||
+    if(stage>=ARRAYSIZE(device->constant_buffers) || first>OSVGPU_DRAW_CBUF_SLOTS || count>OSVGPU_DRAW_CBUF_SLOTS-first ||
         (count && !buffers)){osvgpu_shader_error(device);return;}
     for(UINT i=0;i<count;i++){
         resolved[i]=osvgpu_resource_from_handle(buffers[i]);
@@ -167,6 +167,20 @@ static void APIENTRY osvgpu_ps_cbufs(D3D10DDI_HDEVICE h,UINT first,UINT count,CO
 {osvgpu_set_cbufs(h,1,first,count,buffers);}
 static void APIENTRY osvgpu_gs_cbufs(D3D10DDI_HDEVICE h,UINT first,UINT count,CONST D3D10DDI_HRESOURCE *buffers)
 {osvgpu_set_cbufs(h,2,first,count,buffers);}
+
+#if OSVGPU_INTERNAL_D3D11_DDI
+static void APIENTRY osvgpu_hs_cbufs(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HRESOURCE *buffers)
+{
+    osvgpu_set_cbufs(h, OSVGPU_UMD_STAGE_HULL, first, count, buffers);
+}
+
+static void APIENTRY osvgpu_ds_cbufs(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HRESOURCE *buffers)
+{
+    osvgpu_set_cbufs(h, OSVGPU_UMD_STAGE_DOMAIN, first, count, buffers);
+}
+#endif
 
 /* Retain SO bindings atomically; native capture is not yet encoded. */
 static void APIENTRY osvgpu_so_targets(D3D10DDI_HDEVICE handle,UINT count,
@@ -209,7 +223,7 @@ static void osvgpu_bind_resources(D3D10DDI_HDEVICE handle,UINT stage,
     osvgpu_umd_device *d=osvgpu_device_from_handle(handle);
     osvgpu_umd_srv *resolved[128];
     if(!d)return;
-    if(stage>=3 || first>128 || count>128-first || (count && !views)){
+    if(stage>=ARRAYSIZE(d->shader_resources) || first>128 || count>128-first || (count && !views)){
         osvgpu_shader_error(d);return;
     }
     for(UINT i=0;i<count;i++){
@@ -228,6 +242,20 @@ static void APIENTRY osvgpu_vs_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST 
 {osvgpu_bind_resources(h,0,f,n,v);}
 static void APIENTRY osvgpu_gs_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSHADERRESOURCEVIEW *v)
 {osvgpu_bind_resources(h,2,f,n,v);}
+
+#if OSVGPU_INTERNAL_D3D11_DDI
+static void APIENTRY osvgpu_hs_resources(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HSHADERRESOURCEVIEW *views)
+{
+    osvgpu_bind_resources(h, OSVGPU_UMD_STAGE_HULL, first, count, views);
+}
+
+static void APIENTRY osvgpu_ds_resources(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HSHADERRESOURCEVIEW *views)
+{
+    osvgpu_bind_resources(h, OSVGPU_UMD_STAGE_DOMAIN, first, count, views);
+}
+#endif
 
 /* Size valid array views even when Create must report unsupported. */
 static HRESULT osvgpu_array_srv_status(const osvgpu_umd_resource *r,
@@ -787,7 +815,7 @@ static void APIENTRY osvgpu_destroy_srv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOU
     osvgpu_umd_srv **link=&d->srv_list;
     while(*link && *link!=v)link=&(*link)->next;
     if(!*link){osvgpu_shader_error(d);return;}
-    for(UINT stage=0;stage<3;stage++)for(UINT slot=0;slot<128;slot++)
+    for(UINT stage=0;stage<ARRAYSIZE(d->shader_resources);stage++)for(UINT slot=0;slot<128;slot++)
         if(d->shader_resources[stage][slot]==v)d->shader_resources[stage][slot]=NULL;
     *link=v->next;memset(v,0,sizeof(*v));
 }
