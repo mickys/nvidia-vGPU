@@ -32,6 +32,15 @@ PREFIX = "vgpu-round-"
 CONTROL = {"ledger.jsonl", "ledger.jsonl.1", "ledger.lock", "config.json", "bases", "slots", "evidence", "dumps", ".admission"}
 LIVE_OPS = {"created", "published"}
 GIB = 1 << 30
+QEMU_LOG_DIR = "/var/log/libvirt/qemu"
+# `virsh domstate` for a domain whose guest is executing ("idle" is libvirt's
+# blocked state). Any other answer while waiting for the agent ends the wait.
+ALIVE = ("running", "idle")
+START_STATE_TIMEOUT_S = 10
+START_SHUTDOWN_GRACE_S = 30
+# Exit status of `vgpu-rounds` when a started domain shut down or reset itself
+# before the guest agent answered (card #394). See `main` and the help epilog.
+EXIT_DOMAIN_ENDED = 3
 
 DEFAULT_CONFIG = {
     "mdev_parent": "0000:0e:00.0",
@@ -67,6 +76,23 @@ DEFAULT_CONFIG = {
 
 class Refused(Exception):
     """The operation would break a rule; nothing was changed."""
+
+
+class StartFailed(RuntimeError):
+    """A domain start did not reach the guest agent. The domain and its TPM
+    unit have already been brought to the end the message names."""
+
+    def __init__(self, summary, tail=()):
+        self.summary = summary
+        self.tail = list(tail)
+        super().__init__(summary + ("; QEMU log tail:\n  " + "\n  ".join(self.tail) if self.tail else ""))
+
+
+class DomainEnded(StartFailed):
+    """The domain shut down by itself (`shut off (shutdown)`: a guest reset or
+    shutdown, which <on_reboot>destroy</on_reboot> turns into the end of QEMU)
+    before the guest agent answered. The TPM unit is stopped and the domain is
+    shut off, so the same start can be run again."""
 
 
 # --------------------------------------------------------------------------- host access
@@ -113,6 +139,23 @@ class Host:
         p = self.run(["virsh", "domstate", name], check=False, timeout=timeout)
         return p.stdout.strip() if p.returncode == 0 else None
 
+    def domstate_reason(self, name):
+        """`virsh domstate --reason`, e.g. "shut off (shutdown)"; None if virsh fails."""
+        try:
+            p = self.run(["virsh", "domstate", name, "--reason"], check=False, timeout=START_STATE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return None
+        return p.stdout.strip() if p.returncode == 0 else None
+
+    def qemu_log_tail(self, name, lines=12):
+        """The last lines of libvirt's per-domain QEMU log for the latest start."""
+        try:
+            text = (Path(QEMU_LOG_DIR) / f"{name}.log").read_text(errors="replace").splitlines()
+        except OSError as error:
+            return [f"(QEMU log unreadable: {error})"]
+        starts = [i for i, line in enumerate(text) if "starting up libvirt" in line]
+        return [line[:300] for line in text[starts[-1] if starts else 0:][-lines:]]
+
     def domain_mdevs(self, name):
         xml = self.run(["virsh", "dumpxml", name], check=False).stdout
         return set(re.findall(r"<address uuid='([0-9a-f-]+)'", xml))
@@ -131,7 +174,7 @@ class Host:
         if arguments is not None:
             req["arguments"] = arguments
         p = self.run(["virsh", "qemu-agent-command", domain, "--timeout", str(timeout), json.dumps(req)],
-                     check=False, timeout=timeout + 30)
+                     check=False, timeout=timeout if command == "guest-ping" else timeout + 30)
         if p.returncode != 0:
             return None
         return json.loads(p.stdout).get("return")
@@ -940,25 +983,152 @@ class Rounds:
         self.host.run(["systemctl", "stop", unit], check=False)
         self.host.run(["systemctl", "reset-failed", unit], check=False)
 
+    def _poll_start_state(self, dom):
+        try:
+            return self.host.domstate(dom, timeout=START_STATE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def _read_state(self, dom, tries=3):
+        """Retry failed reads of a persistent slot or builder domain."""
+        for attempt in range(tries):
+            if attempt:
+                self.host.sleep(2)
+            state = self._poll_start_state(dom)
+            if state:
+                return state
+        return None
+
+    def _wait_start_transition(self, dom, state, shutdown_deadline=None):
+        """Give a transient pause time to clear and a shutdown time to finish."""
+        deadline = self.host.monotonic() + 2
+        while state != "shut off" and state not in ALIVE:
+            if state == "in shutdown":
+                if shutdown_deadline is None:
+                    shutdown_deadline = self.host.monotonic() + START_SHUTDOWN_GRACE_S
+                deadline = shutdown_deadline
+            remaining = deadline - self.host.monotonic()
+            if remaining <= 0:
+                break
+            self.host.sleep(min(2, remaining))
+            observed = self._poll_start_state(dom)
+            if observed:
+                state = observed
+                if state != "in shutdown":
+                    break
+        return state, shutdown_deadline
+
+    def _end_failed_start(self, dom, shutdown_deadline=None):
+        """Confirm the state before cleanup and stop TPM only with the VM off."""
+        state = None
+        try:
+            state = self._read_state(dom)
+            if state == "in shutdown" and (shutdown_deadline is None or
+                                           self.host.monotonic() < shutdown_deadline):
+                state, _ = self._wait_start_transition(dom, state, shutdown_deadline)
+                state = self._read_state(dom)
+            if state is None:
+                return None, None, "domain state unknown (virsh failed); domain and TPM unit left as they are"
+            if state in ALIVE:
+                return state, state, f"domain still {state}; TPM unit kept for it"
+            reason = self.host.domstate_reason(dom)
+            if state != "shut off" and reason and reason.startswith("shut off ("):
+                # QEMU may have exited between the state and reason reads.
+                if self._poll_start_state(dom) == "shut off":
+                    state = "shut off"
+            if state == "paused":
+                if not reason:
+                    return state, "paused (reason unreadable)", "domain and TPM unit left as they are"
+                if reason not in ("paused (I/O error)", "paused (crashed)", "paused (unknown)"):
+                    return state, reason, "domain and TPM unit left as they are"
+            elif reason and not reason.startswith(f"{state} ("):
+                # The state changed between reads. Leave it for the operator.
+                return state, reason, "domain changed state; domain and TPM unit left as they are"
+            reason = reason or state
+            done = "TPM unit stopped"
+            if state != "shut off":
+                self.host.run(["virsh", "destroy", dom], check=False)
+                after = self._read_state(dom)
+                if after != "shut off":
+                    return after, reason, (f"domain was {state}, still {after or 'unknown'} after destroy; "
+                                           "TPM unit left as it is")
+                done = f"domain was {state}, destroyed; TPM unit stopped"
+            self._stop_tpm(dom)
+            return "shut off", reason, done
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            return None, state, f"cleanup failed ({error}); check the domain and its TPM unit"
+
     def _cold_start(self, dom, state_dir: Path, check_tpm=None):
-        if self.host.domstate(dom) == "running":
-            raise Refused(f"{dom} is already running")
+        """Start a shut-off domain and wait for its guest agent. On any
+        failure after the TPM unit started, `_end_failed_start` leaves either a
+        shut-off domain with no TPM unit, or a domain that is still running
+        with its TPM unit (agent timeout), or, when virsh cannot read the
+        state, both untouched; the error says which."""
+        state = self._read_state(dom)
+        if state in ALIVE:
+            raise Refused(f"{dom} is already {state}")
+        if state != "shut off":
+            raise Refused(f"{dom} is {state or 'in an unknown state (virsh domstate failed)'}; "
+                          "it must be shut off to start (child stop --hard ends a paused or stuck domain)")
         self._start_tpm(dom, state_dir)
-        if check_tpm is not None:
-            check_tpm()
-        self.host.run(["virsh", "start", dom])
+        try:
+            if check_tpm is not None:
+                check_tpm()
+            self.host.run(["virsh", "start", dom])
+            self._await_agent(dom)
+        except StartFailed:
+            raise
+        except BaseException:
+            _, _, done = self._end_failed_start(dom)
+            self.say(f"{dom}: start failed; {done}")
+            raise
+
+    def _await_agent(self, dom):
         limit = self.cfg["agent_timeout_s"]
-        waited = 0
-        while waited < limit:
-            if self.host.agent(dom, "guest-ping", timeout=5) is not None:
-                self.say(f"{dom}: agent up after {waited}s")
-                return
-            # A domain that has ended (a guest reset ends these) will not answer.
-            if self.host.domstate(dom) == "shut off":
-                raise RuntimeError(f"{dom}: shut off after {waited}s, before the guest agent came up")
-            self.host.sleep(2)
-            waited += 2
-        raise RuntimeError(f"{dom}: guest agent not up after {limit}s")
+        started = self.host.monotonic()
+        deadline = started + limit
+        while self.host.monotonic() < deadline:
+            remaining = deadline - self.host.monotonic()
+            if remaining < 1:
+                if remaining > 0:
+                    self.host.sleep(remaining)
+                break
+            try:
+                reply = self.host.agent(dom, "guest-ping", timeout=min(5, int(remaining)))
+                if reply is not None and self.host.monotonic() <= deadline:
+                    waited = int(self.host.monotonic() - started)
+                    self.say(f"{dom}: agent up after {waited}s")
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            if self.host.monotonic() >= deadline:
+                break
+            # A failed state read says nothing about a persistent domain.
+            state = self._poll_start_state(dom)
+            if state is not None and state not in ALIVE:
+                self._domain_stopped_executing(dom, state, started)
+            remaining = deadline - self.host.monotonic()
+            if remaining > 0:
+                self.host.sleep(min(2, remaining))
+        settled, reason, done = self._end_failed_start(dom)
+        if reason and reason not in ALIVE:
+            self._raise_failed_start(dom, reason, settled, done, started)
+        raise StartFailed(f"{dom}: guest agent not up after {limit}s; {done}")
+
+    def _domain_stopped_executing(self, dom, state, started):
+        state, shutdown_deadline = self._wait_start_transition(dom, state)
+        if state in ALIVE:
+            return
+        settled, reason, done = self._end_failed_start(dom, shutdown_deadline)
+        self._raise_failed_start(dom, reason or state, settled, done, started)
+
+    def _raise_failed_start(self, dom, reason, settled, done, started):
+        waited = int(self.host.monotonic() - started)
+        summary = f"{dom}: {reason} after {waited}s, before the guest agent came up; {done}"
+        tail = self.host.qemu_log_tail(dom)
+        if settled == "shut off" and reason == "shut off (shutdown)":
+            raise DomainEnded(summary, tail)
+        raise StartFailed(summary, tail)
 
     def _clean_install_shutdown(self, dom):
         deadline = self.host.monotonic() + self.cfg["shutdown_timeout_s"]
@@ -1382,7 +1552,18 @@ class Rounds:
 # --------------------------------------------------------------------------- CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="vgpu-rounds", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(
+        prog="vgpu-rounds", description=__doc__.split("\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""exit status:
+  0  done
+  1  error (a start that failed prints one 'error:' line, then the QEMU log tail)
+  2  refused: a rule or the admission lock forbade it; nothing was changed
+  {EXIT_DOMAIN_ENDED}  the domain shut down or reset itself before the guest agent answered
+     (`virsh domstate --reason` read 'shut off (shutdown)'): child start, child
+     reset --start, base build. The domain is shut off and its TPM unit stopped;
+     `child start` may be run again (once), only after the first command has exited;
+     never overlap the commands. After base build, run gc --apply first.""")
     ap.add_argument("--root", default=os.environ.get("VGPU_ROUNDS_ROOT", DEFAULT_ROOT))
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
@@ -1444,6 +1625,11 @@ def main(argv=None):
     except (Refused, AdmissionRefused) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
+    except StartFailed as e:
+        print(f"error: {e.summary}", file=sys.stderr)
+        for line in e.tail:
+            print(f"  {line}", file=sys.stderr)
+        return EXIT_DOMAIN_ENDED if isinstance(e, DomainEnded) else 1
     return 0
 
 

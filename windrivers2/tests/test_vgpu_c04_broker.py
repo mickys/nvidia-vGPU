@@ -434,7 +434,8 @@ class BrokerTest(unittest.TestCase):
     def test_tpm_callback_precedes_virsh_start_and_can_refuse_it(self):
         manager = vgpu_rounds.Rounds(self.root)
         ops = []
-        manager.host.domstate = lambda _: "shut off"
+        manager.host.domstate = lambda _, timeout=600: "shut off"
+        manager.host.domstate_reason = lambda _: "shut off (unknown)"
         manager.host.run = lambda argv, **_: ops.append(argv)
         manager._start_tpm = lambda dom, _: ops.append(["TPM", dom])
         def rejected_tpm():
@@ -442,7 +443,11 @@ class BrokerTest(unittest.TestCase):
             raise AdmissionRefused("wrong slice")
         with self.assertRaises(AdmissionRefused):
             manager._cold_start(c04.DOMAIN, self.root, rejected_tpm)
-        self.assertEqual(ops, [["TPM", c04.DOMAIN], ["check-tpm"]])
+        # No `virsh start`. The refused TPM serves no domain (shut off) and is
+        # stopped (card #394); the broker's tpm-stop reads it as already inactive.
+        self.assertEqual(ops, [["TPM", c04.DOMAIN], ["check-tpm"],
+                               ["systemctl", "stop", c04.DOMAIN + "-tpm"],
+                               ["systemctl", "reset-failed", c04.DOMAIN + "-tpm"]])
 
     def test_tpm_unit_runs_in_project_slice_on_provisioned_root(self):
         manager = vgpu_rounds.Rounds(self.root)

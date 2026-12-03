@@ -35,6 +35,11 @@ class FakeHost:
         self.gate = dict(GATE_OK)
         self.procs = []
         self.clock = 0
+        self.virsh_latency = 0.012
+        self.qemu_logs = {}         # domain -> lines of its latest start
+        self.domstate_fails = []    # per domstate call: None = virsh fails, "timeout" = raises, else a real read
+        self.start_fails = False    # `virsh start` exits non-zero
+        self.destroy_sticks = False  # `virsh destroy` leaves the state alone
 
     # Host interface
     def sleep(self, s):
@@ -55,9 +60,31 @@ class FakeHost:
     def domains(self):
         return {n: self.domstate(n) for n in self.doms}
 
+    def virsh_call(self, argv, timeout):
+        self.clock += min(self.virsh_latency, timeout)
+        if timeout < self.virsh_latency:
+            raise subprocess.TimeoutExpired(argv, timeout)
+
     def domstate(self, name, timeout=600):
+        argv = ["virsh", "domstate", name]
+        self.virsh_call(argv, timeout)
+        if self.domstate_fails:
+            how = self.domstate_fails.pop(0)
+            if how == "timeout":
+                self.clock += timeout - self.virsh_latency
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if how is None:
+                return None
         d = self.doms.get(name)
         return d["state"] if d else None
+
+    def domstate_reason(self, name):
+        self.virsh_call(["virsh", "domstate", name, "--reason"], 10)
+        d = self.doms.get(name)
+        return f"{d['state']} ({d.get('reason', 'unknown')})" if d else None
+
+    def qemu_log_tail(self, name, lines=12):
+        return self.qemu_logs.get(name, [])[-lines:]
 
     def domain_mdevs(self, name):
         return set(self.doms[name]["mdevs"])
@@ -69,7 +96,8 @@ class FakeHost:
         return unit in self.units
 
     def agent(self, domain, command, arguments=None, timeout=30):
-        if self.domstate(domain) != "running":
+        self.virsh_call(["virsh", "qemu-agent-command", domain], timeout)
+        if self.doms.get(domain, {}).get("state") != "running":
             return None
         if command == "guest-ping":
             return {}
@@ -133,10 +161,16 @@ class FakeHost:
                 mdev = xml.split("<address uuid='")[1].split("'")[0]
                 self.doms[name] = {"state": "running", "mdevs": [mdev], "persistent": False}
             elif sub == "start":
-                self.doms[argv[2]]["state"] = "running"
+                if self.start_fails:
+                    p.returncode = 1
+                    if check:
+                        raise RuntimeError("virsh failed (1): error: Failed to start domain")
+                else:
+                    self.doms[argv[2]].update(state="running", reason="booted")
             elif sub in ("shutdown", "destroy"):
                 d = self.doms.get(argv[2])
-                if d:
+                if d and not (sub == "destroy" and self.destroy_sticks):
+                    d["reason"] = "destroyed" if sub == "destroy" else "shutdown"
                     if d["persistent"]:
                         d["state"] = "shut off"
                     else:
@@ -439,7 +473,7 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(self.host.domstate("vgpu-round-c01"), "shut off")
         self.assertIn(["virsh", "destroy", "vgpu-round-c01"], self.host.log)
         self.assertNotIn(["virsh", "shutdown", "vgpu-round-c01"], self.host.log)
-        self.assertEqual(self.host.clock, clock)  # nothing was waited for
+        self.assertLess(self.host.clock - clock, 0.1)  # only command latency
         unit = self.t._tpm_unit("vgpu-round-c01")
         self.assertIn(["systemctl", "stop", unit], self.host.log)
         self.assertEqual(sorted(p.name for p in child.iterdir()), kept)
@@ -448,21 +482,423 @@ class RoundsTest(unittest.TestCase):
         self.t.child_stop("c01", hard=True)
         self.assertNotIn(["virsh", "destroy", "vgpu-round-c01"], self.host.log)
 
-    def test_cold_start_gives_up_when_the_domain_ends(self):
+    # ---- card #394: a start that does not reach the guest agent
+    def open_c01(self):
         seed_base(self.t, self.root)
         self.t.slot_define(1)
         self.t.round_open()
-        dom = "vgpu-round-c01"
+        return "vgpu-round-c01"
+
+    def after(self, seconds, change):
+        """From `seconds` after the start on, apply `change` at each agent ping."""
+        start = self.host.clock
 
         def agent(domain, command, arguments=None, timeout=30):
-            if self.host.clock - start >= 6:
-                self.host.doms[dom]["state"] = "shut off"  # the guest reset
+            if self.host.clock - start >= seconds:
+                change()
             return None
         self.host.agent = agent
+
+    def tpm_stopped(self, dom):
+        unit = self.t._tpm_unit(dom)
+        return ["systemctl", "stop", unit] in self.host.log and unit not in self.host.units
+
+    def guest_reset(self, dom):
+        # The guest reset: with <on_reboot>destroy</on_reboot> QEMU exits.
+        self.host.doms[dom].update(state="shut off", reason="shutdown")
+        self.host.qemu_logs[dom] = ["2026-12-03 03:55:21.043+0000: starting up libvirt version: 7.0.0",
+                                    "2026-12-03 03:55:23.841+0000: shutting down, reason=shutdown"]
+
+    def test_cold_start_gives_up_when_the_domain_ends(self):
+        dom = self.open_c01()
         start = self.host.clock
-        with self.assertRaisesRegex(RuntimeError, "shut off after"):
+        self.after(6, lambda: self.guest_reset(dom))
+        with self.assertRaises(vr.DomainEnded) as caught:
             self.t.child_start("c01")
+        message = str(caught.exception)
+        self.assertEqual(caught.exception.summary,
+                         f"{dom}: shut off (shutdown) after 6s, before the guest agent came up; TPM unit stopped")
+        self.assertIn("shutting down, reason=shutdown", message)
         self.assertLess(self.host.clock - start, 15)
+        self.assertTrue(self.tpm_stopped(dom))
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+        # The same start can simply be run again.
+        self.host.agent = FakeHost.agent.__get__(self.host)
+        self.t.child_start("c01")
+        self.assertEqual(self.host.domstate(dom), "running")
+        self.assertIn(self.t._tpm_unit(dom), self.host.units)
+
+    def test_other_shut_off_reasons_fail_without_the_retry_code(self):
+        dom = self.open_c01()
+        for reason in ("crashed", "destroyed", "failed"):
+            with self.subTest(reason=reason):
+                self.host.log.clear()
+                self.after(4, lambda: self.host.doms[dom].update(state="shut off", reason=reason))
+                with self.assertRaises(vr.StartFailed) as caught:
+                    self.t.child_start("c01")
+                self.assertNotIsInstance(caught.exception, vr.DomainEnded)
+                self.assertIn(f"shut off ({reason}) after 4s", caught.exception.summary)
+                self.assertTrue(self.tpm_stopped(dom))
+
+    def test_virsh_failure_while_running_keeps_waiting_and_keeps_the_tpm(self):
+        """F1: a failed `virsh domstate` (None, or a timeout) says nothing about
+        the domain; it must neither end the wait nor stop the swtpm."""
+        dom = self.open_c01()
+        pings = []
+
+        def agent(domain, command, arguments=None, timeout=30):
+            if not pings:  # from the first ping on, while the domain runs
+                self.host.domstate_fails = [None, None, "timeout", None, None, None]
+            pings.append(self.host.clock)
+            return {} if len(pings) > 6 else None
+        self.host.agent = agent
+        self.t.child_start("c01")
+        self.assertEqual(self.host.domstate_fails, [])  # every failure was met
+        self.assertEqual(self.host.domstate(dom), "running")
+        unit = self.t._tpm_unit(dom)
+        self.assertIn(unit, self.host.units)
+        self.assertNotIn(["systemctl", "stop", unit], self.host.log)
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+
+    def test_agent_timeout_with_virsh_failing_leaves_the_running_domain_its_tpm(self):
+        dom = self.open_c01()
+        cfg = json.loads((self.root / "config.json").read_text())
+        cfg["agent_timeout_s"] = 20
+        (self.root / "config.json").write_text(json.dumps(cfg))
+        self.after(0, lambda: self.host.domstate_fails or self.host.domstate_fails.extend([None] * 10))
+        with self.assertRaises(vr.StartFailed) as caught:
+            self.t.child_start("c01")
+        self.assertIn("guest agent not up after 20s; domain still running; TPM unit kept for it",
+                      caught.exception.summary)
+        unit = self.t._tpm_unit(dom)
+        self.assertIn(unit, self.host.units)
+        self.assertNotIn(["systemctl", "stop", unit], self.host.log)
+        self.assertEqual(self.host.domstate(dom), "running")
+
+    def test_unreadable_state_after_the_domain_left_running_touches_nothing(self):
+        dom = self.open_c01()
+        cfg = json.loads((self.root / "config.json").read_text())
+        cfg["agent_timeout_s"] = 10
+        (self.root / "config.json").write_text(json.dumps(cfg))
+        self.after(0, lambda: self.host.domstate_fails or self.host.domstate_fails.extend([None] * 50))
+        with self.assertRaises(vr.StartFailed) as caught:
+            self.t.child_start("c01")
+        self.assertIn("domain state unknown (virsh failed); domain and TPM unit left as they are",
+                      caught.exception.summary)
+        self.assertIn(self.t._tpm_unit(dom), self.host.units)
+
+    def test_active_states_but_running_are_destroyed_then_the_tpm_stopped(self):
+        """F2: a paused (I/O error), pmsuspended, in-shutdown or preserved
+        crashed domain still holds the mdev. It is destroyed, then its TPM
+        stopped, so the next start works."""
+        dom = self.open_c01()
+        for state, reason in (("paused", "I/O error"), ("paused", "crashed"),
+                              ("paused", "unknown"), ("pmsuspended", "unknown"),
+                              ("in shutdown", "unknown"), ("crashed", "panicked")):
+            with self.subTest(state=state):
+                self.host.log.clear()
+                started = self.host.clock
+                self.after(4, lambda: self.host.doms[dom].update(state=state, reason=reason))
+                with self.assertRaises(vr.StartFailed) as caught:
+                    self.t.child_start("c01")
+                self.assertNotIsInstance(caught.exception, vr.DomainEnded)
+                expected = 34 if state == "in shutdown" else 6
+                self.assertIn(f"{state} ({reason}) after {expected}s", caught.exception.summary)
+                self.assertAlmostEqual(self.host.clock - started, expected, delta=0.5)
+                self.assertIn(f"domain was {state}, destroyed; TPM unit stopped", caught.exception.summary)
+                self.assertIn(["virsh", "destroy", dom], self.host.log)
+                self.assertEqual(self.host.domstate(dom), "shut off")
+                self.assertTrue(self.tpm_stopped(dom))
+                # The next start is not blocked by what the failed one left.
+                self.host.agent = FakeHost.agent.__get__(self.host)
+                self.t.child_start("c01")
+                self.assertEqual(self.host.domstate(dom), "running")
+                self.t.child_stop("c01", hard=True)
+
+    def test_shutdown_completes_after_five_seconds(self):
+        dom = self.open_c01()
+        self.after(0, lambda: self.host.doms[dom].update(state="in shutdown", reason="unknown"))
+        real = self.host.domstate
+        def state(name, timeout=600):
+            if self.host.clock >= 5:
+                self.guest_reset(dom)
+            return real(name, timeout)
+        self.host.domstate = state
+        with self.assertRaises(vr.DomainEnded):
+            self.t.child_start("c01")
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+        self.assertTrue(self.tpm_stopped(dom))
+
+    def assert_paused_start_preserved(self, dom, message):
+        err = io.StringIO()
+        with patch.object(vr, "Host", lambda: self.host), patch("sys.stderr", err), patch("sys.stdout", io.StringIO()):
+            self.assertEqual(vr.main(["--root", str(self.root), "child", "start", "c01"]), 1)
+        self.assertEqual(sum(line.startswith("error:") for line in err.getvalue().splitlines()), 1)
+        self.assertIn(message, err.getvalue())
+        self.assertEqual(self.host.doms[dom]["state"], "paused")
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+        self.assertIn(self.t._tpm_unit(dom), self.host.units)
+        self.assertNotIn(["systemctl", "stop", self.t._tpm_unit(dom)], self.host.log)
+
+    def test_operator_and_libvirt_paused_reasons_are_left_untouched(self):
+        dom = self.open_c01()
+        for reason in ("user", "migrating", "saving", "dumping", "watchdog", "from snapshot",
+                       "shutting down", "creating snapshot", "starting up", "post-copy",
+                       "post-copy error", "future reason"):
+            with self.subTest(reason=reason):
+                self.guest_reset(dom)
+                self.after(0, lambda: self.host.doms[dom].update(state="paused", reason=reason))
+                self.assert_paused_start_preserved(dom, f"paused ({reason})")
+
+    def test_paused_reason_failure_or_timeout_leaves_domain_and_tpm(self):
+        dom = self.open_c01()
+        reason_host = vr.Host()
+        self.host.domstate_reason = reason_host.domstate_reason
+        for times_out in (False, True):
+            with self.subTest(times_out=times_out):
+                def run(argv, check=True, timeout=600):
+                    self.assertEqual(argv, ["virsh", "domstate", dom, "--reason"])
+                    if times_out:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return subprocess.CompletedProcess(argv, 1, stdout="")
+
+                reason_host.run = run
+                self.guest_reset(dom)
+                self.after(0, lambda: self.host.doms[dom].update(state="paused", reason="user"))
+                self.assert_paused_start_preserved(dom, "paused (reason unreadable)")
+
+    def test_shutdown_after_pause_gets_a_full_grace_period(self):
+        dom = self.open_c01()
+        self.after(0, lambda: self.host.doms[dom].update(state="paused", reason="I/O error"))
+        real = self.host.domstate
+
+        def state(name, timeout=600):
+            if self.host.clock >= 27:
+                self.guest_reset(dom)
+            elif self.host.clock >= 1:
+                self.host.doms[dom].update(state="in shutdown", reason="unknown")
+            return real(name, timeout)
+
+        self.host.domstate = state
+        with self.assertRaises(vr.DomainEnded):
+            self.t.child_start("c01")
+        self.assertTrue(self.tpm_stopped(dom))
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+
+    def test_shutdown_read_failures_do_not_restart_grace_period(self):
+        dom = self.open_c01()
+        self.after(0, lambda: self.host.doms[dom].update(state="in shutdown", reason="unknown"))
+        failures = iter((False, "timeout", None, False, None, False))
+        timeouts = []
+        real = self.host.domstate
+
+        def state(name, timeout=600):
+            if self.host.doms[dom]["state"] == "in shutdown":
+                timeouts.append(timeout)
+                self.host.domstate_fails = [next(failures, False)]
+            return real(name, timeout)
+
+        self.host.domstate = state
+        with self.assertRaisesRegex(vr.StartFailed, "domain was in shutdown, destroyed"):
+            self.t.child_start("c01")
+        self.assertGreater(len(timeouts), 6)
+        self.assertTrue(all(type(timeout) is int and timeout == 10 for timeout in timeouts))
+        self.assertAlmostEqual(self.host.clock, 30, delta=0.5)
+        self.assertTrue(self.tpm_stopped(dom))
+
+    def test_fake_virsh_timeout_is_enforced(self):
+        dom = self.open_c01()
+        started = self.host.clock
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.host.domstate(dom, timeout=0.001)
+        self.assertAlmostEqual(self.host.clock - started, 0.001)
+        self.assertEqual(self.host.domstate(dom, timeout=1), "shut off")
+
+    def test_shutdown_completing_at_reason_read_stops_tpm(self):
+        dom = self.open_c01()
+        self.after(0, lambda: self.host.doms[dom].update(state="in shutdown", reason="unknown"))
+        real = self.host.domstate_reason
+
+        def reason(name):
+            self.guest_reset(dom)
+            return real(name)
+
+        self.host.domstate_reason = reason
+        with self.assertRaises(vr.DomainEnded):
+            self.t.child_start("c01")
+        self.assertTrue(self.tpm_stopped(dom))
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+
+    def test_agent_ping_subprocess_respects_integer_timeout(self):
+        host = vr.Host()
+        with patch.object(host, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout='{"return": {}}')) as run:
+            self.assertEqual(host.agent("slot", "guest-ping", timeout=1), {})
+        self.assertEqual(run.call_args.args[0][3:5], ["--timeout", "1"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 1)
+
+    def test_agent_wait_counts_call_time(self):
+        dom = self.open_c01()
+        timeouts = []
+
+        def agent(domain, command, arguments=None, timeout=30):
+            self.assertIs(type(timeout), int)
+            self.assertGreaterEqual(timeout, 1)
+            timeouts.append(timeout)
+            self.host.clock += timeout
+            raise subprocess.TimeoutExpired(["virsh"], timeout)
+
+        self.host.agent = agent
+        start = self.host.clock
+        with self.assertRaisesRegex(vr.StartFailed, "guest agent not up after 900s"):
+            self.t.child_start("c01")
+        self.assertAlmostEqual(self.host.clock - start, 900, delta=1)
+        self.assertLess(timeouts[-1], 5)
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+
+    def test_a_brief_pause_is_read_again_before_destroying(self):
+        dom = self.open_c01()
+        pings, reads = [], []
+
+        def agent(domain, command, arguments=None, timeout=30):
+            pings.append(self.host.clock)
+            if len(pings) == 2:
+                self.host.doms[dom]["state"] = "paused"
+            return {} if len(pings) == 3 else None
+        real = self.host.domstate
+
+        def domstate(name, timeout=600):
+            state = real(name, timeout)
+            reads.append(state)
+            if state == "paused":  # back to running by the second look
+                self.host.doms[dom]["state"] = "running"
+            return state
+        self.host.agent = agent
+        self.host.domstate = domstate
+        self.t.child_start("c01")
+        self.assertEqual(reads[-2:], ["paused", "running"])
+        self.assertNotIn(["virsh", "destroy", dom], self.host.log)
+        self.assertIn(self.t._tpm_unit(dom), self.host.units)
+
+    def test_destroy_that_does_not_confirm_leaves_the_tpm(self):
+        dom = self.open_c01()
+        self.host.destroy_sticks = True
+        self.after(2, lambda: self.host.doms[dom].update(state="paused", reason="I/O error"))
+        with self.assertRaises(vr.StartFailed) as caught:
+            self.t.child_start("c01")
+        self.assertIn("domain was paused, still paused after destroy; TPM unit left as it is",
+                      caught.exception.summary)
+        self.assertIn(self.t._tpm_unit(dom), self.host.units)
+
+    def test_no_failed_launch_leaves_the_tpm_behind(self):
+        """F3: `virsh start` failing, or the TPM check refusing, stop the unit."""
+        dom = self.open_c01()
+        self.host.start_fails = True
+        with self.assertRaisesRegex(RuntimeError, "Failed to start domain"):
+            self.t.child_start("c01")
+        self.assertTrue(self.tpm_stopped(dom))
+        self.host.start_fails = False
+        self.host.log.clear()
+
+        def refuse():
+            raise vr.Refused("wrong slice")
+        with self.assertRaises(vr.Refused):
+            self.t._cold_start(dom, self.root / "slots/c01", check_tpm=refuse)
+        self.assertNotIn(["virsh", "start", dom], self.host.log)
+        self.assertTrue(self.tpm_stopped(dom))
+        self.assertEqual(self.host.domstate(dom), "shut off")
+
+    def test_start_refuses_a_domain_that_is_not_shut_off_before_any_tpm(self):
+        dom = self.open_c01()
+        for state, expect in (("paused", "is paused; it must be shut off"), ("running", "already running")):
+            with self.subTest(state=state):
+                self.host.doms[dom]["state"] = state
+                self.host.log.clear()
+                with self.assertRaisesRegex(vr.Refused, expect):
+                    self.t.child_start("c01")
+                self.assertFalse(any(a[0] == "systemd-run" for a in self.host.log))
+        self.host.doms[dom]["state"] = "shut off"
+        self.host.domstate_fails = [None] * 4  # `domains()`, then three reads
+        with self.assertRaisesRegex(vr.Refused, "unknown state"):
+            self.t.child_start("c01")
+
+    def test_reason_timeout_still_stops_the_tpm(self):
+        """F3: `virsh domstate --reason` timing out must not skip the cleanup."""
+        host = vr.Host()
+
+        def run(argv, check=True, timeout=600):
+            raise subprocess.TimeoutExpired(argv, timeout)
+        host.run = run
+        self.assertIsNone(host.domstate_reason("vgpu-round-c01"))
+        dom = self.open_c01()
+        self.host.domstate_reason = host.domstate_reason
+        self.after(4, lambda: self.guest_reset(dom))
+        with self.assertRaises(vr.StartFailed) as caught:
+            self.t.child_start("c01")
+        # Without the reason it is not known to be a guest reset: no retry code.
+        self.assertNotIsInstance(caught.exception, vr.DomainEnded)
+        self.assertIn("shut off after 4s", caught.exception.summary)
+        self.assertTrue(self.tpm_stopped(dom))
+
+    def test_cli_exit_codes_for_a_failed_start(self):
+        """F4: exit 3 and one `error:` line for "ended before the agent came
+        up", exit 1 for other start failures; documented in --help."""
+        dom = self.open_c01()
+        argv = ["--root", str(self.root), "child", "start", "c01"]
+        self.after(4, lambda: self.guest_reset(dom))
+        err = io.StringIO()
+        with patch.object(vr, "Host", lambda: self.host), patch("sys.stderr", err), patch("sys.stdout", io.StringIO()):
+            self.assertEqual(vr.main(argv), vr.EXIT_DOMAIN_ENDED)
+        lines = err.getvalue().splitlines()
+        self.assertEqual(lines[0], f"error: {dom}: shut off (shutdown) after 4s, before the guest agent came up; "
+                                   "TPM unit stopped")
+        self.assertEqual(lines[1:], ["  " + x for x in self.host.qemu_logs[dom]])
+        self.assertNotIn("Traceback", err.getvalue())
+        self.after(4, lambda: self.host.doms[dom].update(state="paused", reason="I/O error"))
+        err = io.StringIO()
+        with patch.object(vr, "Host", lambda: self.host), patch("sys.stderr", err), patch("sys.stdout", io.StringIO()):
+            self.assertEqual(vr.main(argv), 1)
+        self.assertTrue(err.getvalue().startswith(f"error: {dom}: paused (I/O error) after 6s"))
+        out = io.StringIO()
+        with patch("sys.stdout", out), self.assertRaises(SystemExit):
+            vr.main(["--help"])
+        self.assertIn("3  the domain shut down or reset itself before the guest agent answered", out.getvalue())
+
+    def test_failed_builder_start_is_cleaned_up_and_keeps_its_exit(self):
+        """`base build` goes through the same start: a guest reset there ends
+        with DomainEnded (exit 3) and the builder off with no TPM."""
+        seed_base(self.t, self.root)
+        builder = "vgpu-round-c00"
+        orig = self.host.run
+
+        def run(argv, check=True, timeout=600):
+            p = orig(argv, check, timeout)
+            if argv[:3] == ["virsh", "start", builder]:
+                self.guest_reset(builder)
+            return p
+        self.host.run = run
+        with self.assertRaises(vr.DomainEnded):
+            self.t.base_build()
+        self.assertEqual(self.host.domstate(builder), "shut off")
+        self.assertTrue(self.tpm_stopped(builder))
+
+    def test_qemu_log_tail_reads_the_latest_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "vgpu-round-c02.log"
+            log.write_text("2026-12-01 16:57:00.000+0000: starting up libvirt version: 7.0.0\n"
+                           "old session line\n"
+                           "2026-12-01 16:57:45.469+0000: shutting down, reason=shutdown\n"
+                           "2026-12-03 03:55:21.043+0000: starting up libvirt version: 7.0.0\n"
+                           "LC_ALL=C \\\n"
+                           "2026-12-03 03:55:23.841+0000: shutting down, reason=shutdown\n")
+            with patch.object(vr, "QEMU_LOG_DIR", d):
+                tail = vr.Host().qemu_log_tail("vgpu-round-c02")
+                self.assertEqual(tail[0], "2026-12-03 03:55:21.043+0000: starting up libvirt version: 7.0.0")
+                self.assertEqual(tail[-1], "2026-12-03 03:55:23.841+0000: shutting down, reason=shutdown")
+                self.assertNotIn("old session line", tail)
+                self.assertEqual(vr.Host().qemu_log_tail("vgpu-round-c02", lines=1),
+                                 ["2026-12-03 03:55:23.841+0000: shutting down, reason=shutdown"])
+                self.assertIn("unreadable", vr.Host().qemu_log_tail("vgpu-round-c09")[0])
 
     def test_shutdown_deadline_includes_virsh_time(self):
         builder = "vgpu-round-c00"
