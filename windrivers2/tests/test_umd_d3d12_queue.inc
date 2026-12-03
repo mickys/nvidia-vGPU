@@ -1124,20 +1124,10 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
 }
 
 /* CopyBufferRegion (card #264). The buffers are pieces of mock_data at
- * MOCK_DATA_ADDRESS, named the way card #29's resources will be named. */
+ * MOCK_DATA_ADDRESS, represented as card #29 resources. */
 struct mock_resource { UINT64 address, bytes, mapped; };
-static struct mock_resource mock_resources[6];
-
-static BOOL osvgpu_d3d12_buffer_span(struct osvgpu_d3d12_device *device,
-    D3D12DDI_HRESOURCE handle, struct osvgpu_d3d12_span *span)
-{
-    const struct mock_resource *resource = handle.pDrvPrivate;
-    if (!device || !resource || resource < mock_resources ||
-        resource >= mock_resources + 6 || !resource->bytes)
-        return FALSE;
-    *span = (struct osvgpu_d3d12_span){resource->address, resource->bytes, resource->mapped};
-    return TRUE;
-}
+static struct osvgpu_d3d12_resource mock_resources[6];
+static struct osvgpu_d3d12_heap_backing mock_resource_backings[6];
 
 static D3D12DDIARG_BUFFER_PLACEMENT place(int resource, UINT64 offset)
 {
@@ -1157,7 +1147,7 @@ static void copy_region(D3D12DDI_HCOMMANDLIST list, int dst, UINT64 dst_offset, 
 
 static BYTE *resource_bytes(int resource)
 {
-    return mock_data + (mock_resources[resource].address - MOCK_DATA_ADDRESS);
+    return mock_data + (mock_resource_backings[resource].address - MOCK_DATA_ADDRESS);
 }
 
 static BYTE pattern(UINT64 i)
@@ -1177,6 +1167,20 @@ static int copy_refused(D3D12DDI_HCOMMANDLIST list, int dst, UINT64 dst_offset, 
     return 0;
 }
 
+static void mock_bind_resources(const struct mock_resource *layout)
+{
+    for (size_t i = 0; i < ARRAYSIZE(mock_resources); ++i) {
+        mock_resource_backings[i] = (struct osvgpu_d3d12_heap_backing){
+            .device = osvgpu_d3d12_device_from(test_device),
+            .address = layout[i].address, .bytes = layout[i].mapped,
+        };
+        mock_resources[i] = (struct osvgpu_d3d12_resource){
+            .backing = &mock_resource_backings[i], .bytes = layout[i].bytes,
+            .type = D3D12DDI_RT_BUFFER,
+        };
+    }
+}
+
 static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
 {
     D3D12DDI_HCOMMANDQUEUE queue, second;
@@ -1189,7 +1193,6 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
         {MOCK_DATA_ADDRESS + 0x73000, 100, 100},        /* 4: mapped short of 128 */
         {0, 0, 0},                                      /* 5: not a buffer */
     };
-    memcpy(mock_resources, layout, sizeof(layout));
     for (UINT i = 0; i < 0x40000; ++i)
         mock_data[i] = pattern(i);
     memset(mock_data + 0x40000, 0xee, MOCK_DATA_BYTES - 0x40000);
@@ -1198,6 +1201,7 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
      * and the device stays. */
     mock_reset(MOCK_GPU_AT_ONCE);
     CHECK(!open_test_device(funcs, adapter, 1));
+    mock_bind_resources(layout);
     CHECK(make_list(&list) == S_OK && make_list(&other) == S_OK);
     CHECK(!copy_refused(list, 1, 0, 0, 0, 64, E_OUTOFMEMORY) && !mock.escape_calls);
 
@@ -1322,6 +1326,7 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
         mock_reset(MOCK_GPU_AT_ONCE);
         mock.copy = refusals[k];
         CHECK(!open_test_device(funcs, adapter, 1));
+        mock_bind_resources(layout);
         CHECK(make_list(&list) == S_OK);
         CHECK(make_queue(&queue) == S_OK && make_queue(&second) == S_OK);
         CHECK(mock.escape_calls == (refusals[k] == MOCK_COPY_NO_CALLBACK ? 0 :
@@ -1374,6 +1379,7 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     mock_reset(MOCK_GPU_AT_ONCE);
     mock.copy = MOCK_COPY_RUNTIME_NULL_DEVICE;
     CHECK(!open_test_device(funcs, adapter, 1));
+    mock_bind_resources(layout);
     CHECK(make_list(&list) == S_OK && make_queue(&queue) == S_OK);
     CHECK(mock.escape_calls == 2 && !mock.escape_devices[0] &&
           mock.escape_devices[1] == MOCK_RT_DEVICE && mock.twod_bound && !mock.bad_call);

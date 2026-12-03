@@ -26,9 +26,6 @@ static void test_trace(const char *label, HRESULT value)
 #define OSVGPU_D3D12_TRACE(label, value) test_trace((label), (HRESULT)(value))
 
 #define OSVGPU_INTERNAL_D3D12 1
-/* The queue tests name buffers of their own (card #264), as card #29's
- * resources will. */
-#define OSVGPU_D3D12_BUFFER_SPAN_DEFINED 1
 /* The copy escape's trace lines (card #264), recorded by the queue tests. */
 static void test_copy_trace(const char *label, UINT value);
 #define OSVGPU_D3D12_COPY_TRACE(label, value) test_copy_trace((label), (UINT)(value))
@@ -195,6 +192,7 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
 }
 
 #include "test_umd_d3d12_queue.inc"
+#include "test_umd_d3d12_resource.inc"
 
 int main(void)
 {
@@ -220,7 +218,7 @@ int main(void)
           entries == 1 && versions[0] == D3D12DDI_SUPPORTED_0062 && versions[1] == 2);
 
     if (check_caps(&funcs, args.hAdapter) || check_device(&funcs, args.hAdapter) ||
-        check_queue_creation(&funcs, args.hAdapter) ||
+        check_resources() || check_queue_creation(&funcs, args.hAdapter) ||
         check_submission(&funcs, args.hAdapter) ||
         check_submissions_ahead(&funcs, args.hAdapter) ||
         check_slow_gpu(&funcs, args.hAdapter) ||

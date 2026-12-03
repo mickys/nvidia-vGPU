@@ -1036,7 +1036,7 @@ $(BUILD)/test_umd_d3d12_adapter.exe: tests/test_umd_d3d12_adapter.c $(BUILD)/osv
 	  -o $@ $<
 
 # The same adapter with OSVGPU_INTERNAL_D3D12 on, compiled into the test.
-$(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c tests/test_umd_d3d12_queue.inc src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc src/um/osvgpu_umd_d3d12_queue.inc src/um/osvgpu_umd_d3d12_resource.inc include/osvgpu/umd_protocol.h include/osvgpu/wire.h Makefile
+$(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c tests/test_umd_d3d12_queue.inc tests/test_umd_d3d12_resource.inc src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc src/um/osvgpu_umd_d3d12_queue.inc src/um/osvgpu_umd_d3d12_resource.inc include/osvgpu/umd_protocol.h include/osvgpu/wire.h Makefile
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \

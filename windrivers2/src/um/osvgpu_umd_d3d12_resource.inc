@@ -233,8 +233,10 @@ static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backin
         return status;
     if (!backing->paging_queue)
         return E_OUTOFMEMORY;
-    if (FAILED(status))
+    if (FAILED(status)) {
+        status = E_OUTOFMEMORY;
         goto done;
+    }
 
     status = E_OUTOFMEMORY;
     if (!paging.FenceValueCPUVirtualAddress)
@@ -243,10 +245,12 @@ static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backin
         .Size = backing->bytes, .MaximumAddress = OSVGPU_GPFIFO_GPU_VA_LIMIT,
     };
     const HRESULT reserved = kernel->pfnReserveGpuVirtualAddressCb(runtime, &reserve);
-    if (FAILED(reserved)) {
+    if (reserved == D3DDDIERR_DEVICEREMOVED) {
         status = reserved;
         goto done;
     }
+    if (FAILED(reserved))
+        goto done;
     backing->address = reserve.VirtualAddress;
     if (!backing->address || backing->address % OSVGPU_D3D12_RESOURCE_ALIGNMENT ||
         backing->address >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
@@ -270,7 +274,6 @@ static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backin
     if (map.VirtualAddress != backing->address) {
         /* Paging completed. Retire the queue and allocation, and free only
          * the separately reserved range that this backing owns. */
-        status = E_FAIL;
         goto done;
     }
 
