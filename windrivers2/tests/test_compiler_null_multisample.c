@@ -18,6 +18,13 @@
  * the slot stays claimed and no sampler is, in vertex and pixel shaders; 1D
  * arrays and comparisons stay refused.
  *
+ * And Texture1D's size query with a view bound (card #216), through the 1D
+ * entry point as the user-mode driver calls it when built with
+ * OSVGPU_INTERNAL_TILED_RGBA32_1D=1 (OSVGPU_COMPILE_SAMPLE_1D, no ZERO_1D): the
+ * query claims the slot as 1D, with no sampler, and is not the zero shader. The
+ * shapes that entry point already took or refused come out as before; each log
+ * line carries a hash of the SM89 code so that two compilers can be compared.
+ *
  * Checked, for each of the first two: without its flag each shader is refused as
  * unsupported; with it, it compiles, claims no such slot, and a shader whose
  * result comes only from such a slot gives the same SM89 bytes as one that
@@ -38,6 +45,7 @@
 static osvgpu_compiler_compile_fn compile;
 static osvgpu_compiler_free_fn release;
 static osvgpu_compiler_compile_cube_fn compile_cube;
+static osvgpu_compiler_compile_1d_fn compile_1d;
 static uint32_t stage = OSVGPU_SHADER_PIXEL;
 
 struct result {
@@ -45,6 +53,7 @@ struct result {
     struct osvgpu_compiled_program program;
     unsigned char code[4096];
     uint32_t cube_mask[4];
+    uint32_t texture_1d_mask[4];
 };
 
 static struct result run(const char *name, const char *source, const char *profile,
@@ -107,10 +116,20 @@ static struct result run(const char *name, const char *source, const char *profi
     char error[512] = {0};
     r.status = extra_flags & OSVGPU_COMPILE_CUBE_SAMPLE ?
         compile_cube(&request, &r.program, error, sizeof(error), r.cube_mask) :
+        extra_flags & OSVGPU_COMPILE_SAMPLE_1D ?
+        compile_1d(&request, &r.program, error, sizeof(error), r.texture_1d_mask) :
         compile(&request, &r.program, error, sizeof(error));
-    printf("%s %s flags=0x%x status=%d code=%u srv=%08x samplers=%08x %s\n", name, profile,
-        request.flags, r.status, r.status ? 0 : r.program.code_bytes,
-        r.status ? 0 : r.program.srv_mask[0], r.status ? 0 : r.program.sampler_mask, error);
+    uint32_t hash = 2166136261u; /* FNV-1a of the code, header and register count */
+    for (uint32_t i = 0; !r.status && i < r.program.code_bytes; ++i)
+        hash = (hash ^ ((const unsigned char *)r.program.code)[i]) * 16777619u;
+    for (uint32_t i = 0; !r.status && i < sizeof(r.program.sph); ++i)
+        hash = (hash ^ ((const unsigned char *)r.program.sph)[i]) * 16777619u;
+    if (!r.status)
+        hash = (hash ^ r.program.gprs) * 16777619u;
+    printf("%s %s flags=0x%x status=%d code=%u srv=%08x samplers=%08x 1d=%08x fnv=%08x %s\n",
+        name, profile, request.flags, r.status, r.status ? 0 : r.program.code_bytes,
+        r.status ? 0 : r.program.srv_mask[0], r.status ? 0 : r.program.sampler_mask,
+        r.status ? 0 : r.texture_1d_mask[0], r.status ? 0 : hash, error);
     if (!r.status) {
         CHECK(r.program.code_bytes && r.program.code_bytes <= sizeof(r.code));
         memcpy(r.code, r.program.code, r.program.code_bytes);
@@ -145,7 +164,9 @@ int main(int argc, char **argv)
     release = (osvgpu_compiler_free_fn)(void *)GetProcAddress(dll, "osvgpu_compiler_free");
     compile_cube = (osvgpu_compiler_compile_cube_fn)(void *)GetProcAddress(dll,
         "osvgpu_compiler_compile_cube");
-    CHECK(compile && release && compile_cube);
+    compile_1d = (osvgpu_compiler_compile_1d_fn)(void *)GetProcAddress(dll,
+        "osvgpu_compiler_compile_1d");
+    CHECK(compile && release && compile_cube && compile_1d);
 
     /* The two cases of the card, then the other shapes. Each returns only what
      * the empty slot gives. */
@@ -444,5 +465,111 @@ int main(int argc, char **argv)
     stage = OSVGPU_SHADER_PIXEL;
 #undef LINE
     puts("COMPILER_ZERO_1D=PASS");
+
+    /* Texture1D through the 1D entry point (card #216), with the flags the
+     * user-mode driver passes there: ZERO_1D taken out, SAMPLE_1D put in. First
+     * the shapes it took or refused before the size query was admitted. */
+    const uint32_t sample_1d = without_1d | OSVGPU_COMPILE_SAMPLE_1D;
+#define LINE "Texture1D<float4> t : register(t3); SamplerState s : register(s2);\n" \
+    "float4 main(float4 p : SV_Position) : SV_Target { float c = p.x / 64; "
+#define ONLY_T3(r) (!(r).status && (r).program.srv_mask[0] == 8u && \
+    !(r).program.srv_mask[1] && !(r).program.srv_mask[2] && !(r).program.srv_mask[3] && \
+    !(r).program.buffer_mask[0] && (r).texture_1d_mask[0] == 8u && !(r).texture_1d_mask[1] && \
+    !(r).texture_1d_mask[2] && !(r).texture_1d_mask[3])
+    /* Sample: the slot as 1D with its sampler; the bytes are compared across
+     * compilers by the fnv field of the log. */
+    const struct result sampled_1d = run("1d-sample", lines[0].source, "ps_4_0", sample_1d);
+    CHECK(ONLY_T3(sampled_1d) && sampled_1d.program.sampler_mask == 4u &&
+          !same_code(&sampled_1d, &zero40));
+    /* A 2D size query: the same bytes as through the plain entry point, and no
+     * slot taken as 1D. */
+    static const char size_2d[] =
+        "Texture2D t : register(t3);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  uint w, h, m; t.GetDimensions((uint)p.y, w, h, m); return float4(w, h, m, 0); }";
+    const struct result size_2d_plain = run("2d-size", size_2d, "ps_4_0", without_1d);
+    const struct result size_2d_1d = run("2d-size", size_2d, "ps_4_0", sample_1d);
+    CHECK(!size_2d_plain.status && size_2d_plain.program.srv_mask[0] == 8u &&
+          !size_2d_plain.program.sampler_mask && same_code(&size_2d_plain, &size_2d_1d) &&
+          size_2d_1d.program.srv_mask[0] == 8u && !size_2d_1d.texture_1d_mask[0] &&
+          !size_2d_1d.program.sampler_mask);
+    /* Still refused: the other 1D reads, a 1D array's size and a comparison. */
+    for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i)
+        if (strcmp(lines[i].name, "1d-sample") && strcmp(lines[i].name, "1d-size") &&
+            strcmp(lines[i].name, "1d-width"))
+            CHECK(run(lines[i].name, lines[i].source, lines[i].profile, sample_1d).status ==
+                  OSVGPU_COMPILE_UNSUPPORTED);
+    CHECK(run("1d-array-size",
+        "Texture1DArray t : register(t3);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  uint w, n, m; t.GetDimensions(0, w, n, m); return float4(w, n, m, 0); }",
+        "ps_4_0", sample_1d).status == OSVGPU_COMPILE_UNSUPPORTED);
+    CHECK(run("1d-compare-size",
+        "Texture1D<float> t : register(t3); SamplerComparisonState s : register(s2);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  uint w; t.GetDimensions(w); return t.SampleCmpLevelZero(s, p.x / 64, p.w) + w; }",
+        "ps_4_0", sample_1d).status == OSVGPU_COMPILE_UNSUPPORTED);
+    puts("COMPILER_SAMPLE_1D_UNCHANGED=PASS");
+
+    /* The size query with a view bound: the native probe's shader (G02 trial
+     * 1216), then the other forms. Through ZERO_1D, the driver's path when the
+     * 1D entry point is absent, each still compiles to zero; through the 1D
+     * entry point it reads the slot, so it must not be the zero shader. */
+#define VERTEX "struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };\n"
+    static const char probe[] =
+        "SamplerState state : register(s0);\n" VERTEX
+        "float4 size_of(uint a, uint b, uint c) { return float4(0, a / 255.0, b / 255.0, c / 255.0); }\n"
+        "Texture1D image : register(t0);\n"
+        "float4 main(Vertex v) : SV_Target { uint w, m; image.GetDimensions(0, w, m); return size_of(w, m, 0); }";
+    const struct result probe_zero = run("probe-zero",
+        VERTEX "float4 main(Vertex v) : SV_Target { return float4(0, 0, 0, 0); }", "ps_4_0",
+        without_1d);
+    const struct result probe_empty = run("card216-probe", probe, "ps_4_0", with_1d);
+    CHECK(!probe_empty.status && probe_empty.program.srv_mask[0] == 1u &&
+          !probe_empty.program.sampler_mask && same_code(&probe_empty, &probe_zero));
+    const struct result probe_bound = run("card216-probe", probe, "ps_4_0", sample_1d);
+    CHECK(!probe_bound.status && probe_bound.program.srv_mask[0] == 1u &&
+          !probe_bound.program.srv_mask[1] && !probe_bound.program.srv_mask[2] &&
+          !probe_bound.program.srv_mask[3] && probe_bound.texture_1d_mask[0] == 1u &&
+          !probe_bound.texture_1d_mask[1] && !probe_bound.texture_1d_mask[2] &&
+          !probe_bound.texture_1d_mask[3] && !probe_bound.program.sampler_mask &&
+          !same_code(&probe_bound, &probe_zero));
+    const struct { const char *name, *profile, *source; } sizes[] = {
+        {"1d-size", "ps_4_0", lines[7].source},
+        {"1d-width", "ps_4_0", lines[8].source},
+        {"1d-levels", "ps_4_1",
+         "Texture1D t : register(t3);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  uint w, m; t.GetDimensions(0, w, m); return float4(m, 0, 0, 0); }"},
+        {"1d-size-float", "ps_4_0",
+         "Texture1D t : register(t3);\n"
+         "float4 main(float4 p : SV_Position) : SV_Target {\n"
+         "  float w, m; t.GetDimensions(1, w, m); return float4(w, m, 0, 0); }"},
+    };
+    CHECK(!strcmp(lines[7].name, "1d-size") && !strcmp(lines[8].name, "1d-width"));
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        const struct result size = run(sizes[i].name, sizes[i].source, sizes[i].profile,
+                                       sample_1d);
+        CHECK(ONLY_T3(size) && !size.program.sampler_mask && !same_code(&size, &zero40) &&
+              !same_code(&size, &zero41));
+    }
+    /* With a sample of the same slot: one 1D slot, the sampler of the sample. */
+    const struct result sample_size = run("1d-sample-size",
+        LINE "uint w, m; t.GetDimensions(0, w, m); return t.Sample(s, c) + float4(w, m, 0, 0); }",
+        "ps_4_0", sample_1d);
+    CHECK(ONLY_T3(sample_size) && sample_size.program.sampler_mask == 4u);
+    /* Beside a 2D size query: only the 1D slot is marked 1D. */
+    const struct result beside_2d = run("1d-size-beside-2d",
+        "Texture1D a : register(t0); Texture2D b : register(t1);\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "  uint w, m, x, y, n; a.GetDimensions(0, w, m); b.GetDimensions(0, x, y, n);\n"
+        "  return float4(w, m, x, y + n); }",
+        "ps_4_0", sample_1d);
+    CHECK(!beside_2d.status && beside_2d.program.srv_mask[0] == 3u && beside_2d.texture_1d_mask[0] == 1u &&
+          !beside_2d.program.sampler_mask);
+#undef VERTEX
+#undef ONLY_T3
+#undef LINE
+    puts("COMPILER_BOUND_1D_SIZE=PASS");
     return 0;
 }

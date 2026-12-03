@@ -216,12 +216,14 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
         b->shader->info.stage == MESA_SHADER_FRAGMENT &&
         osvgpu_array_level_supported(tex);
-    /* Keep the scalar coordinate and ONE_D dimension for NAK. */
+    /* A size query reads the ONE_D header without a coordinate or sampler. */
+    const bool texture_1d_query = tex->op == nir_texop_txs || tex->op == nir_texop_query_levels;
     const bool texture_1d = tex->sampler_dim == GLSL_SAMPLER_DIM_1D && usage->sample_1d &&
         b->shader->info.stage == MESA_SHADER_FRAGMENT && !tex->is_array &&
-        tex->op == nir_texop_tex && tex->coord_components == 1 &&
-        nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
-        nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0;
+        (texture_1d_query ||
+         (tex->op == nir_texop_tex && tex->coord_components == 1 &&
+          nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+          nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0));
     if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !texture_1d && !buffer && !cube && !volume) ||
        (cube && !usage->sampled && (!usage->allow_cube_sample || tex->is_array ||
         (!cube_query && !osvgpu_sample_xyz_supported(b, tex, false)))) ||
