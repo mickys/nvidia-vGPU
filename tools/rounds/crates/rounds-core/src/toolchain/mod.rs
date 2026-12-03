@@ -16,7 +16,8 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MANIFEST: &str = "MANIFEST";
@@ -367,57 +368,132 @@ impl Verified {
                 relative.display()
             ))
         };
-        let mut pending = entry.clone();
-        // Follow at most the kernel's symlink limit, checking directory links too.
-        'resolve: for _ in 0..=40 {
-            let mut resolved = PathBuf::new();
-            let mut components = pending.components();
-            while let Some(component) = components.next() {
-                resolved.push(component.as_os_str());
-                let metadata = fs::symlink_metadata(&resolved).map_err(|error| {
-                    if error.kind() == io::ErrorKind::NotFound {
-                        mismatch()
-                    } else {
-                        error
-                    }
-                })?;
-                let local = resolved.strip_prefix(&self.root).ok();
-                let key = local.unwrap_or(&resolved);
-                if metadata.is_symlink() {
-                    let target = fs::read_link(&resolved)?;
-                    if !safe_path(&target)
-                        || !self
-                            .manifest
-                            .entries
-                            .get(&("link", key.to_owned()))
-                            .is_some_and(|expected| target.as_os_str() == expected.as_str())
-                    {
-                        return Err(mismatch());
-                    }
-                    pending = resolved
-                        .parent()
-                        .ok_or_else(mismatch)?
-                        .join(target)
-                        .join(components.as_path());
-                    continue 'resolve;
-                }
-                if components.as_path().as_os_str().is_empty() {
-                    let kind = if local.is_some() { "file" } else { "system" };
-                    if metadata.is_file()
-                        && mode(&metadata) & 0o111 != 0
-                        && self.manifest.entries.contains_key(&(kind, key.to_owned()))
-                    {
-                        return Ok(entry);
-                    }
-                    return Err(mismatch());
-                }
-            }
-        }
-        Err(mismatch())
+        resolve_program(&self.root, &self.manifest.entries, name).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData => mismatch(),
+            _ => error,
+        })?;
+        Ok(entry)
     }
 
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+}
+
+/// Walk physical prefixes, checking each link before it is followed and its
+/// destination before continuing with the caller's remaining components.
+fn resolve_path(
+    path: &Path,
+    root: Option<&Path>,
+    link: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+    destination: &impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    struct Walk<'a, L, D> {
+        root: Option<&'a Path>,
+        link: L,
+        destination: D,
+        hops: usize,
+    }
+
+    impl<L, D> Walk<'_, L, D>
+    where
+        L: FnMut(&Path, &Path) -> io::Result<()>,
+        D: Fn(&Path) -> io::Result<()>,
+    {
+        fn resolve(&mut self, mut prefix: PathBuf, path: &Path, confined: bool) -> io::Result<PathBuf> {
+            for component in path.components() {
+                if !matches!(component, Component::RootDir) && !fs::symlink_metadata(&prefix)?.is_dir() {
+                    return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                }
+                match component {
+                    Component::RootDir => prefix = PathBuf::from("/"),
+                    Component::CurDir => (),
+                    Component::ParentDir => {
+                        if confined && self.root == Some(prefix.as_path()) {
+                            return Err(invalid("relative link escapes toolchain root"));
+                        }
+                        prefix.pop();
+                    }
+                    Component::Normal(name) => {
+                        let child = prefix.join(name);
+                        if fs::symlink_metadata(&child)?.is_symlink() {
+                            self.hops += 1;
+                            if self.hops > 40 {
+                                return Err(invalid(format!("too many symlinks: {}", child.display())));
+                            }
+                            let target = fs::read_link(&child)?;
+                            (self.link)(&child, &target)?;
+                            let local_relative =
+                                !target.is_absolute() && self.root.is_some_and(|root| child.starts_with(root));
+                            prefix = self.resolve(prefix, &target, local_relative)?;
+                            (self.destination)(&prefix)?;
+                        } else {
+                            prefix = child;
+                        }
+                    }
+                    Component::Prefix(_) => return Err(invalid("unexpected path prefix")),
+                }
+            }
+            Ok(prefix)
+        }
+    }
+
+    Walk {
+        root,
+        link,
+        destination,
+        hops: 0,
+    }
+    .resolve(PathBuf::from("/"), path, false)
+}
+
+fn resolve_program(root: &Path, entries: &Entries, name: &str) -> io::Result<()> {
+    let path = root.join("bin").join(name);
+    let physical = resolve_path(
+        &path,
+        Some(root),
+        &mut |link, target| {
+            let key = link.strip_prefix(root).unwrap_or(link);
+            if entries
+                .get(&("link", key.into()))
+                .is_some_and(|record| target.as_os_str() == record.as_str())
+            {
+                Ok(())
+            } else {
+                Err(invalid(format!("unrecorded or changed link: {}", link.display())))
+            }
+        },
+        &|path| {
+            let system = ("system", path.to_path_buf());
+            if path.starts_with(root)
+                || entries.contains_key(&("link", path.into()))
+                || entries.contains_key(&system)
+                || (path.is_dir()
+                    && entries
+                        .range(system..)
+                        .next()
+                        .is_some_and(|((kind, key), _)| *kind == "system" && key.starts_with(path)))
+            {
+                Ok(())
+            } else {
+                Err(invalid(format!(
+                    "link destination outside allowed roots: {}",
+                    path.display()
+                )))
+            }
+        },
+    )?;
+    let (kind, key) = physical
+        .strip_prefix(root)
+        .map_or(("system", physical.as_path()), |key| ("file", key));
+    let metadata = fs::symlink_metadata(&physical)?;
+    if metadata.is_file() && mode(&metadata) & 0o111 != 0 && entries.contains_key(&(kind, key.into())) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "unrecorded or non-executable program: {}",
+            physical.display()
+        )))
     }
 }
 
@@ -594,12 +670,88 @@ fn sandbox(scratch: &Path, args: Vec<OsString>) -> io::Result<Command> {
     Ok(command)
 }
 
-fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
+pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(3600);
+// Allow 10 s for TERM, up to 30 s to observe the group stop after KILL,
+// and 5 s for polling and reaping before forcing the worker down.
+const IMPORT_SHUTDOWN_GRACE: Duration = Duration::from_secs(45);
+
+pub fn watch_import(command: &mut Command, timeout: Duration) -> io::Result<u8> {
     use std::os::unix::process::CommandExt as _;
-    let mut child = command.process_group(0).spawn()?;
     let start = Instant::now();
+    let mut shutdown = None;
+    let mut child = command.process_group(0).stdin(Stdio::piped()).spawn()?;
     loop {
         if let Some(status) = child.try_wait()? {
+            if shutdown.is_some() {
+                break;
+            }
+            return status
+                .code()
+                .and_then(|code| u8::try_from(code).ok())
+                .ok_or_else(|| io::Error::other(format!("toolchain import worker exited with {status}")));
+        }
+        let elapsed = start.elapsed();
+        if let Some(deadline) = shutdown {
+            if elapsed >= deadline {
+                crate::job::stop_empty_group(i32::try_from(child.id()).map_err(io::Error::other)?)?;
+                child.wait()?;
+                break;
+            }
+        } else if elapsed >= timeout {
+            // EOF lets the worker end any active step in its separate group.
+            drop(child.stdin.take());
+            shutdown = Some(elapsed + IMPORT_SHUTDOWN_GRACE);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "toolchain import timed out"))
+}
+
+// The import worker runs one step at a time. Share its child handle across
+// threads so either its caller or the EOF monitor can stop and reap it.
+static IMPORT_STEP: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+pub fn monitor_import_supervisor() {
+    let active = IMPORT_STEP.get_or_init(|| Mutex::new(None));
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let _ = std::io::stdin().read(&mut [0]);
+        let mut step = active.lock().expect("import step lock poisoned");
+        if let Some(child) = step.as_mut()
+            && let Err(error) = terminate_step(child)
+        {
+            eprintln!("stopping import step {}: {error}", child.id());
+        }
+        // Keep the lock through exit so no new step can start after EOF.
+        std::process::exit(4);
+    });
+}
+
+fn terminate_step(child: &mut Child) -> io::Result<()> {
+    let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
+    crate::job::terminate_group(pgid)?;
+    child.wait()?;
+    Ok(())
+}
+
+fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let local = Mutex::new(None);
+    let active = IMPORT_STEP.get().unwrap_or(&local);
+    let mut step = active.lock().expect("step lock poisoned");
+    assert!(step.is_none(), "import steps must run one at a time");
+    *step = Some(command.process_group(0).spawn()?);
+    drop(step);
+    wait_step(command, timeout, active)
+}
+
+fn wait_step(command: &Command, timeout: Duration, active: &Mutex<Option<Child>>) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        let mut step = active.lock().expect("step lock poisoned");
+        let child = step.as_mut().expect("missing active step");
+        if let Some(status) = child.try_wait()? {
+            *step = None;
             return if status.success() {
                 Ok(())
             } else {
@@ -607,9 +759,11 @@ fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
             };
         }
         if start.elapsed() >= timeout {
-            crate::job::stop_child(&mut child, true)?;
+            terminate_step(child)?;
+            *step = None;
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{command:?}")));
         }
+        drop(step);
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -738,6 +892,88 @@ mod tests {
     }
 
     #[test]
+    fn import_watchdog_stops_the_worker() {
+        assert_eq!(IMPORT_TIMEOUT, Duration::from_secs(3600));
+        let temp = Temporary::new();
+        let mut worker = Command::new("/bin/sh");
+        worker
+            .current_dir(&temp.0)
+            .args(["-c", "echo $$ > worker; exec /bin/sleep 60"]);
+        let start = Instant::now();
+        let error = watch_import(&mut worker, Duration::from_secs(1)).unwrap_err();
+        let pid = fs::read_to_string(temp.0.join("worker")).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists(), "worker was not reaped");
+        assert!(
+            start.elapsed() < Duration::from_secs(50),
+            "watchdog waited for worker to exit"
+        );
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "toolchain import timed out");
+    }
+
+    #[test]
+    fn import_step_worker() {
+        if std::env::var_os("ROUNDS_TEST_IMPORT_STEP").is_none() {
+            return;
+        }
+        monitor_import_supervisor();
+        let mut step = Command::new("/bin/sh");
+        step.args([
+            "-c",
+            r#"trap 'echo term > got; wait' TERM; (trap '' TERM; exec /bin/sleep 60) &
+               printf '%s %s\n' "$$" "$!" > step; wait"#,
+        ]);
+        // The monitor must see a step launched by another thread.
+        std::thread::spawn(move || run(&mut step, Duration::from_secs(60)).unwrap())
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn import_watchdog_ends_the_separate_step_group() {
+        let temp = Temporary::new();
+        let mut worker = Command::new(std::env::current_exe().unwrap());
+        worker
+            .current_dir(&temp.0)
+            .args(["--exact", "toolchain::tests::import_step_worker"])
+            .env("ROUNDS_TEST_IMPORT_STEP", "1")
+            .stdout(Stdio::null());
+        let error = watch_import(&mut worker, Duration::from_secs(2)).unwrap_err();
+        let recorded = fs::read_to_string(temp.0.join("step")).unwrap();
+        let mut pids = recorded.split_whitespace();
+        let leader = pids.next().unwrap();
+        let grandchild = pids.next().unwrap();
+        let alive = [leader, grandchild].iter().any(|pid| {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                let (_, rest) = stat.rsplit_once(") ").unwrap();
+                !rest.starts_with("Z ") && !rest.starts_with("X ")
+            })
+        });
+        if alive {
+            crate::sys_unix::kill_group(leader.parse().unwrap(), libc::SIGKILL).unwrap();
+        }
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!alive, "a member of the separate step group survived import timeout");
+        assert!(temp.0.join("got").exists(), "watchdog step did not receive SIGTERM");
+        assert!(
+            !Path::new("/proc").join(leader).exists(),
+            "watchdog did not reap step leader"
+        );
+    }
+
+    #[test]
+    fn step_timeout_sends_sigterm_before_sigkill() {
+        let temp = Temporary::new();
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(&temp.0)
+            .args(["-c", "trap 'echo term > got; exit 0' TERM; /bin/sleep 14 & wait"]);
+        let error = run(&mut command, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(temp.0.join("got").exists(), "step did not receive SIGTERM");
+    }
+
+    #[test]
     fn timeout_kills_grandchild_that_ignores_term() {
         let temp = Temporary::new();
         let mut command = Command::new("/bin/sh");
@@ -747,13 +983,14 @@ mod tests {
             echo $$ > leader
             /bin/sh -c '
                 trap "" TERM
-                /bin/sleep 60 &
+                /bin/sleep 15 &
                 echo $! > grandchild
                 wait
             ' &
             wait
         "#,
         ]);
+        let start = Instant::now();
         let result = run(&mut command, Duration::from_secs(1));
         let leader = fs::read_to_string(temp.0.join("leader")).unwrap();
         let grandchild = fs::read_to_string(temp.0.join("grandchild")).unwrap();
@@ -765,8 +1002,88 @@ mod tests {
         if alive {
             crate::sys_unix::kill_group(leader.trim().parse().unwrap(), libc::SIGKILL).unwrap();
         }
+        assert!(
+            start.elapsed() < Duration::from_secs(14),
+            "step waited for natural exit"
+        );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(!alive, "grandchild survived the timeout");
+    }
+
+    #[test]
+    fn program_resolves_recorded_parent_components_physically() {
+        let temp = Temporary::new();
+        let host = temp.0.join("host");
+        fs::create_dir_all(host.join("usr/bin")).unwrap();
+        fs::create_dir_all(host.join("usr/lib/llvm/bin")).unwrap();
+        let program = host.join("usr/lib/llvm/clang");
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let compiler = host.join("usr/bin/clang-21");
+        let directory_link = host.join("usr/lib/alias");
+        symlink("../lib/alias/../clang", &compiler).unwrap();
+        symlink("llvm/bin", &directory_link).unwrap();
+        let root = temp.0.join("toolchain");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let entry = root.join("bin/clang");
+        // A parent component at "/" stays at "/".
+        let target = Path::new("/..").join(compiler.strip_prefix("/").unwrap());
+        symlink(&target, &entry).unwrap();
+        let mut verified = Verified {
+            root,
+            digest: "fixture".into(),
+            manifest: Manifest {
+                entries: Entries::from([
+                    (("link", "bin/clang".into()), target.to_str().unwrap().into()),
+                    (("link", compiler.clone()), "../lib/alias/../clang".into()),
+                    (("link", directory_link), "llvm/bin".into()),
+                    (("system", program.clone()), hash_mode(&program).unwrap()),
+                    // Authorize the directory hop to llvm/bin.
+                    (("system", host.join("usr/lib/llvm/bin/another")), String::new()),
+                ]),
+            },
+        };
+        assert_eq!(verified.program("clang").unwrap(), entry);
+        assert_eq!(entry.canonicalize().unwrap(), program);
+
+        // A byte-different spelling of the same destination is a mismatch.
+        fs::remove_file(&compiler).unwrap();
+        symlink("../lib/./alias/../clang", &compiler).unwrap();
+        assert_eq!(entry.canonicalize().unwrap(), program);
+        assert_eq!(
+            verified.program("clang").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        verified.manifest.entries.remove(&("link", compiler));
+        assert_eq!(
+            verified.program("clang").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn program_refuses_relative_escape_even_to_recorded_system_file() {
+        let temp = Temporary::new();
+        let root = temp.0.join("toolchain");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let program = temp.0.join("escape");
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("../../escape", root.join("bin/escape")).unwrap();
+        let verified = Verified {
+            root,
+            digest: "fixture".into(),
+            manifest: Manifest {
+                entries: Entries::from([
+                    (("link", "bin/escape".into()), "../../escape".into()),
+                    (("system", program.clone()), hash_mode(&program).unwrap()),
+                ]),
+            },
+        };
+        assert_eq!(
+            verified.program("escape").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

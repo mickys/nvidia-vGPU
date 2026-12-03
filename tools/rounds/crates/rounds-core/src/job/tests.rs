@@ -1395,3 +1395,28 @@ fn simulated_owner_exit_waits_for_inherited_lock() {
     assert!(state.lock_existing_path(&job_dir.join("job.lock")).is_ok());
     releaser.join().unwrap();
 }
+
+#[test]
+fn toolchain_recovery_skips_settled_entries() {
+    let temp = Fixture::new();
+    let state = State::open(&temp.0).unwrap();
+    let mut ledger = state.ledger().unwrap();
+    for (kind, op) in [
+        ("toolchain", Op::Created),
+        ("toolchain", Op::Failed),
+        ("toolchain", Op::Removed),
+        ("toolchain-partial", Op::Failed),
+        ("toolchain-partial", Op::Removed),
+    ] {
+        let path = state.path(format!("toolchain/{kind}-{op:?}")).unwrap();
+        ledger
+            .record(&mut Event::path(kind, &format!("{op:?}"), &path), op)
+            .unwrap();
+    }
+    drop(ledger);
+    state.scheduler().unwrap();
+    assert!(
+        !state.path("state/locks/toolchain.lock").unwrap().exists(),
+        "recovery tried to take the toolchain lock for settled entries"
+    );
+}

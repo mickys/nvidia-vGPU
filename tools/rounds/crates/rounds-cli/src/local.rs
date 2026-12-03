@@ -55,13 +55,7 @@ pub(crate) const IMPORT_WORKER: &str = "--rounds-import-worker";
 
 #[cfg(target_os = "linux")]
 pub fn import_worker(args: &[OsString]) -> u8 {
-    // The supervisor owns the write end. Losing it stops the importer even
-    // when the supervisor itself is killed during copying or hashing.
-    std::thread::spawn(|| {
-        use std::io::Read as _;
-        let _ = std::io::stdin().read(&mut [0]);
-        std::process::exit(4);
-    });
+    rounds_core::toolchain::monitor_import_supervisor();
     run_inner(args, true)
 }
 
@@ -116,7 +110,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             use std::process::Command;
             let mut worker = Command::new(std::env::current_exe()?);
             worker.arg(IMPORT_WORKER).args(args);
-            match super::toolchain::watch_import(&mut worker, super::toolchain::IMPORT_TIMEOUT) {
+            match rounds_core::toolchain::watch_import(&mut worker, rounds_core::toolchain::IMPORT_TIMEOUT) {
                 Ok(code) => return Ok((String::new(), code)),
                 Err(error) => {
                     let argv = args

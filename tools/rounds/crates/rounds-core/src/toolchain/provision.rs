@@ -24,6 +24,7 @@ pub fn import(request: Import<'_>) -> io::Result<String> {
 
 fn import_with(state: &State, prepare: impl FnOnce(&Path) -> io::Result<(PathBuf, String)>) -> io::Result<String> {
     let scheduler = state.scheduler()?;
+    // DESIGN §4.4 step 2: acquire toolchain before releasing scheduler.
     let publication_lock = state
         .try_toolchain_lock()?
         .ok_or_else(|| invalid("refused: toolchain lock held (another import or gc)"))?;
@@ -117,6 +118,7 @@ fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<Strin
         }
         Ok(())
     })?;
+    check_manifest_requirements(root, &system.entries)?;
     let manifest = manifest_text(&system.entries)?;
     let digest = sha256(manifest.as_bytes())?;
     write_read_only(&root.join(MANIFEST), manifest.as_bytes())?;
@@ -314,35 +316,20 @@ impl System {
         Ok(system)
     }
 
-    fn resolve(&mut self, path: &Path, depth: u8) -> io::Result<PathBuf> {
-        if depth > 40 {
-            return Err(invalid(format!("too many symlinks: {}", path.display())));
-        }
-        let mut resolved = PathBuf::from("/");
-        for component in path.components() {
-            match component {
-                Component::RootDir | Component::CurDir => (),
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                Component::Normal(name) => {
-                    let child = resolved.join(name);
-                    if fs::symlink_metadata(&child)?.is_symlink() {
-                        let target = fs::read_link(&child)?;
-                        self.entries.insert(("link", child), path_field(&target)?.into());
-                        resolved = self.resolve(&resolved.join(target), depth + 1)?;
-                    } else {
-                        resolved = child;
-                    }
-                }
-                Component::Prefix(_) => return Err(invalid("unexpected path prefix")),
-            }
-        }
-        Ok(resolved)
+    fn resolve(&mut self, path: &Path) -> io::Result<PathBuf> {
+        resolve_path(
+            path,
+            None,
+            &mut |link, target| {
+                self.entries.insert(("link", link.into()), path_field(target)?.into());
+                Ok(())
+            },
+            &|_| Ok(()),
+        )
     }
 
     fn visit(&mut self, path: &Path, expand: bool) -> io::Result<()> {
-        let resolved = self.resolve(path, 0)?;
+        let resolved = self.resolve(path)?;
         let metadata = fs::metadata(&resolved)?;
         if metadata.is_dir() {
             if expand {
@@ -468,27 +455,18 @@ pub(super) fn check_manifest_requirements(root: &Path, entries: &Entries) -> io:
         entries: Entries::new(),
         programs: BTreeMap::new(),
     };
-    let programs = inputs::PROGRAMS
-        .split_whitespace()
-        .map(|name| Path::new("bin").join(name));
-    for program in programs {
-        if !entries.contains_key(&("link", program.clone())) {
-            return Err(invalid(program.display().to_string()));
+    for name in inputs::PROGRAMS.split_whitespace() {
+        let program = Path::new("bin").join(name);
+        if !entries.contains_key(&("link", program)) {
+            return Err(invalid(format!(
+                "refused: toolchain program {name} does not resolve: missing bin link"
+            )));
         }
-        let target = fs::read_link(root.join(&program))?;
-        let physical = system.resolve(&target, 0).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                invalid(target.display().to_string())
-            } else {
-                error
-            }
-        })?;
-        if !entries.contains_key(&("system", physical)) {
-            return Err(invalid(target.display().to_string()));
-        }
+        resolve_program(root, entries, name)
+            .map_err(|error| invalid(format!("refused: toolchain program {name} does not resolve: {error}")))?;
     }
     for path in inputs::SYSTEM_FILES {
-        let physical = system.resolve(Path::new(path), 0).map_err(|error| {
+        let physical = system.resolve(Path::new(path)).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 invalid(*path)
             } else {
@@ -558,6 +536,7 @@ fn supported_make(line: &str) -> bool {
 pub(super) fn clean_command(program: impl AsRef<Path>, scratch: &Path) -> Command {
     let mut command = Command::new(program.as_ref());
     command
+        .stdin(Stdio::null())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
@@ -843,22 +822,55 @@ mod requirements {
     }
 
     #[test]
-    fn import_system_list_requires_native_harness_archiver() {
-        let archiver = "x86_64-w64-mingw32-ar";
-        let paths = inputs::PROGRAMS
-            .split_whitespace()
-            .filter(|program| *program != archiver)
-            .map(|program| Path::new("/usr/bin").join(program))
-            .chain(
-                inputs::SYSTEM_ROOTS
-                    .iter()
-                    .chain(inputs::SYSTEM_FILES)
-                    .map(PathBuf::from),
-            )
+    fn import_requirements_refuse_a_recorded_program_chain_that_escapes() {
+        use crate::toolchain::tests::Temporary;
+        let temp = Temporary::new();
+        let root = temp.0.join("toolchain");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for directory in inputs::DIRECTORIES {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let mut entries: Entries = required_staging_files()
+            .chain(["SYSTEM-VERSIONS", "wine-base/system.reg"].map(PathBuf::from))
+            .map(|path| (("file", path), String::new()))
             .collect();
-        let error = required_system_paths(&paths).expect_err("archiver omission must be refused");
+        let name = inputs::PROGRAMS.split_whitespace().next().unwrap();
+        let target = temp.0.join("escape");
+        fs::write(&target, "").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let program = Path::new("bin").join(name);
+        symlink("../../escape", root.join(&program)).unwrap();
+        entries.insert(("link", program), "../../escape".into());
+        entries.insert(("system", target.clone()), hash_mode(&target).unwrap());
+        let error = check_manifest_requirements(&root, &entries).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("/usr/bin/x86_64-w64-mingw32-ar"), "{error}");
+        assert!(
+            error.to_string().contains(&format!(
+                "refused: toolchain program {name} does not resolve: relative link escapes toolchain root"
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn import_system_list_requires_recipe_programs() {
+        for program in ["x86_64-w64-mingw32-ar", "grep", "tail", "as", "spirv-as", "realpath"] {
+            let omitted = Path::new("/usr/bin").join(program);
+            let paths = inputs::PROGRAMS
+                .split_whitespace()
+                .map(|name| Path::new("/usr/bin").join(name))
+                .chain(
+                    inputs::SYSTEM_ROOTS
+                        .iter()
+                        .chain(inputs::SYSTEM_FILES)
+                        .map(PathBuf::from),
+                )
+                .filter(|path| *path != omitted)
+                .collect();
+            let error = required_system_paths(&paths).expect_err("recipe program omission must be refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(omitted.to_str().unwrap()), "{error}");
+        }
     }
 
     #[test]

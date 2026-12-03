@@ -36,29 +36,6 @@ struct ToolchainRow {
     wine_base_bytes: u64,
 }
 
-pub const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
-
-pub fn watch_import(command: &mut std::process::Command, timeout: std::time::Duration) -> io::Result<u8> {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
-    let mut child = command.stdin(std::process::Stdio::piped()).spawn()?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return status
-                .code()
-                .and_then(|code| u8::try_from(code).ok())
-                .ok_or_else(|| io::Error::other(format!("toolchain import worker exited with {status}")));
-        }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            child.kill()?;
-            child.wait()?;
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "toolchain import timed out"));
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(25)));
-    }
-}
-
 pub fn multicall(program: &OsStr, args: &[OsString]) -> Option<ExitCode> {
     use std::os::unix::process::CommandExt as _;
     use std::process::Command;
@@ -107,8 +84,7 @@ fn record_multicall(program: &OsStr, args: &[OsString]) -> io::Result<()> {
         cwd: &'a Path,
     }
 
-    // Build::make uses this as the scratch root for both build views.
-    let Some(scratch) = std::env::var_os("CCACHE_BASEDIR").map(PathBuf::from) else {
+    let Some(scratch) = std::env::var_os("ROUNDS_BUILD_SCRATCH").map(PathBuf::from) else {
         return Ok(());
     };
     let cwd = std::env::current_dir()?;
@@ -284,8 +260,6 @@ fn usage() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     #[test]
     fn excessive_view_arguments_are_internal_errors() {
@@ -294,25 +268,5 @@ mod tests {
             "bubblewrap view exceeds 8,000 arguments",
         );
         assert_eq!(command_error(cause, false).unwrap_err().code, 70);
-    }
-
-    #[test]
-    fn import_timeout_worker() {
-        if std::env::var_os("ROUNDS_TEST_IMPORT_TIMEOUT_WORKER").is_some() {
-            std::thread::sleep(Duration::from_secs(2));
-        }
-    }
-
-    #[test]
-    fn import_watchdog_stops_the_worker() {
-        assert_eq!(IMPORT_TIMEOUT, Duration::from_secs(3600));
-        let mut worker = Command::new(std::env::current_exe().unwrap());
-        worker
-            .args(["--exact", "toolchain::tests::import_timeout_worker"])
-            .env("ROUNDS_TEST_IMPORT_TIMEOUT_WORKER", "1")
-            .stdout(Stdio::null());
-        let error = watch_import(&mut worker, Duration::from_millis(100)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(error.to_string(), "toolchain import timed out");
     }
 }

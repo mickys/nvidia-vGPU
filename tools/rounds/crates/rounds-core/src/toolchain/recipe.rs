@@ -206,6 +206,7 @@ impl Build<'_> {
             .env("WINEDEBUG", "-all")
             .env("WINEDLLOVERRIDES", "mscoree,mshtml=d")
             .env("ROUNDS_DRIVER_TOOLCHAIN", toolchain.root)
+            .env("ROUNDS_BUILD_SCRATCH", &scratch)
             .env("CARGO_HOME", scratch.join("cargo-home"))
             .env("CARGO_TARGET_DIR", scratch.join("cargo-target"))
             .env("CCACHE_CONFIGPATH", "/dev/null")

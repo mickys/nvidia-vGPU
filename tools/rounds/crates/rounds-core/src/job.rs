@@ -345,10 +345,17 @@ impl<'a> Scheduler<'a> {
             .partition(|((kind, _), _)| matches!(kind.as_str(), "toolchain-partial" | "toolchain"));
         self.recover_entries(other, registry)?;
         // Keep partially published imports and their publication intents together.
-        if !toolchains.is_empty()
+        let pending: Vec<_> = toolchains
+            .into_iter()
+            .filter(|((kind, _), event)| {
+                matches!(event.op, Op::Intent | Op::Removing)
+                    || (kind == "toolchain-partial" && event.op == Op::Created)
+            })
+            .collect();
+        if !pending.is_empty()
             && let Some(_toolchain) = self.state.try_toolchain_lock()?
         {
-            self.recover_entries(toolchains, registry)?;
+            self.recover_entries(pending, registry)?;
         }
         for directory in ["state", "state/queue"] {
             clean_temps(self.state, &self.state.path(directory)?)?;
@@ -1128,24 +1135,35 @@ fn wait_empty(pgid: i32) -> io::Result<Vec<i32>> {
     }
 }
 
-fn stop_empty_group(pgid: i32) -> io::Result<Vec<i32>> {
+pub(crate) fn stop_empty_group(pgid: i32) -> io::Result<Vec<i32>> {
     signal_group(pgid, libc::SIGKILL)?;
     wait_empty(pgid)
 }
 
-pub(crate) fn stop_child(child: &mut Child, graceful: bool) -> io::Result<()> {
-    let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
-    if graceful && signal_group(pgid, libc::SIGTERM)? {
+pub(crate) const TERM_GRACE: Duration = Duration::from_secs(10);
+
+/// Stop a process group while its caller retains the unreaped leader.
+pub(crate) fn terminate_group(pgid: i32) -> io::Result<()> {
+    if signal_group(pgid, libc::SIGTERM)? {
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(10) {
+        while started.elapsed() < TERM_GRACE {
             if group_members(pgid)?.iter().all(|member| member.zombie) {
-                child.try_wait()?;
                 return Ok(());
             }
             std::thread::sleep(POLL);
         }
     }
     stop_empty_group(pgid)?;
+    Ok(())
+}
+
+pub(crate) fn stop_child(child: &mut Child, graceful: bool) -> io::Result<()> {
+    let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
+    if graceful {
+        terminate_group(pgid)?;
+    } else {
+        stop_empty_group(pgid)?;
+    }
     child.try_wait()?;
     Ok(())
 }

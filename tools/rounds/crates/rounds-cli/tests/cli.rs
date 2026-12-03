@@ -376,6 +376,109 @@ mod work {
         assert!(!test.0.join("tmp/toolchain").exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_worker_releases_toolchain_lock_when_supervisor_dies() {
+        use rounds_core::state::State;
+
+        let test = Fixture::new("import-supervisor-death");
+        let state = State::open(&test.0).unwrap();
+        let staging = test.0.join("staging");
+        let inputs = test.0.join("inputs");
+        fs::create_dir(&staging).unwrap();
+        assert!(Command::new("mkfifo").arg(&inputs).status().unwrap().success());
+        let mut supervisor = test
+            .command("alice")
+            .env("ROUNDS_ROLE", "coordinator")
+            .args(["toolchain", "import"])
+            .arg(staging)
+            .arg("--system-list")
+            .arg(inputs)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let toolchains = test.0.join("tmp/toolchain");
+        let start = Instant::now();
+        let worker = loop {
+            let worker = fs::read_dir(&toolchains)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .find_map(|dir| dir.file_name().to_str()?.strip_prefix(".import-")?.parse::<u32>().ok());
+            if let Some(worker) = worker {
+                break worker;
+            }
+            if start.elapsed() >= Duration::from_secs(5) {
+                supervisor.kill().unwrap();
+                supervisor.wait().unwrap();
+                panic!("worker did not create its import scratch directory");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(state.try_toolchain_lock().unwrap().is_none());
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+
+        let start = Instant::now();
+        let mut stopped = false;
+        while start.elapsed() < Duration::from_secs(5) {
+            let alive = fs::read_to_string(format!("/proc/{worker}/stat"))
+                .is_ok_and(|stat| !stat.rsplit_once(") ").unwrap().1.starts_with("Z "));
+            if !alive && state.try_toolchain_lock().unwrap().is_some() {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !stopped {
+            Command::new("kill")
+                .args(["-KILL", &worker.to_string()])
+                .status()
+                .unwrap();
+        }
+        assert!(
+            stopped,
+            "worker survived supervisor death or retained the toolchain lock"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catgen_matches_recorded_legacy_file_inputs() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/catgen/generate");
+        let test = Fixture::new("catgen");
+        let helper = test.0.join("osvgpu-catgen");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_rounds"), &helper).unwrap();
+        for directory in ["first", "second"] {
+            let output_dir = test.0.join(directory);
+            fs::create_dir(&output_dir).unwrap();
+            let output = Command::new(&helper)
+                .current_dir(&output_dir)
+                .env_clear()
+                .env("ROUNDS_DRIVER_TOOLCHAIN", &test.0)
+                .env("WDDM_DRIVER_VER", "12/03/2026,2026.12.3.20000")
+                .env("SOURCE_DATE_EPOCH", "1796256000")
+                .args([
+                    "-o",
+                    "osvgpu-wddm.cat.unsigned",
+                    "-h",
+                    "PNP0F13",
+                    "-O",
+                    "_v100_X64_24H2",
+                    "-A",
+                    "2:10.0",
+                ])
+                .args(["D-signed.dll", "C-not-pe.bin", "B-empty", "A-text.inf"].map(|name| fixture.join(name)))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let actual = fs::read(output_dir.join("osvgpu-wddm.cat.unsigned")).unwrap();
+            let expected = include_bytes!("../../../tests/fixtures/catgen/generate/osvgpu-wddm.cat.unsigned");
+            assert!(actual == expected, "catalogue differs from the legacy recording");
+        }
+    }
+
     #[test]
     fn work_recovery_leaves_an_active_import_partial_intact() {
         use rounds_core::state::{Event, Op, State};
@@ -430,7 +533,7 @@ mod work {
             let output = Command::new(helper)
                 .current_dir(&cwd)
                 .env_clear()
-                .env("CCACHE_BASEDIR", &scratch)
+                .env("ROUNDS_BUILD_SCRATCH", &scratch)
                 .env("ROUNDS_DRIVER_TOOLCHAIN", &scratch)
                 .args(["wrong flag", "path with spaces"])
                 .output()
