@@ -1,0 +1,12 @@
+Base 5c4ce6544d197b4e989b38c42cfc57003546208b
+Recorded with python3 -B from windrivers2/tools. Fixture paths below are relative to each case.
+zero: python3 -B record_vulkan_argv.py '--output' '@expected' '--' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+f4f068b3c2345614f46cd84b1097e84a805b348a0d1354c6c3e3a44ae3b4167c  zero/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  zero/expected.exit
+37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570  zero/tokens.json
+utf8: python3 -B record_vulkan_argv.py '--output' '@expected' '--' 'a é' '' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+236c3d9eef0a5a087313cb0639d348d9e8ee2b386ae0336986bdcd9940ef7092  utf8/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  utf8/expected.exit
+62ea29266c551eac4ff1020282be3a3d84c869b05690201c2290cc1f793a59ce  utf8/tokens.json

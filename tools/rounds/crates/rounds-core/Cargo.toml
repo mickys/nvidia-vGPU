@@ -10,12 +10,10 @@ workspace = true
 [dependencies]
 serde.workspace = true
 regex.workspace = true
+roxmltree.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 toml.workspace = true
-
-[dev-dependencies]
-roxmltree.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

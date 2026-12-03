@@ -1,0 +1,8 @@
+Legacy script from a51f420c2. Run in the fixture directory.
+python3 -B windrivers2/tools/gen_vulkan_catalog_sweep.py catalog.json vk.xml supplement.xml expected
+b1f519d26511a9124b038b7a0f5026e708140e2bd79c0867499b12c858aa040b  catalog.json
+642b777b7742ddf283eb35f8b475157ce4e6e073e2a0c3e8cee5e56e74ed9a7f  vk.xml
+378fe15e06bb8d08797e554a9fda8342f2e45d1c8ccfe684e04bb919ccec6969  supplement.xml
+8c0a4e503d0128e9a4040c6acf3d0fd1b54a3b97288941da35ab2045a4f01b66  expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  expected.exit
+stderr SHA-256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -

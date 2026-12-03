@@ -1,0 +1,1 @@
+static const char production_gl_shader[] = "cbuffer Fragment \u007f \ud83d\ude00 float4 blend_rgba_ps";

@@ -791,6 +791,31 @@ pub fn wine_base_bytes(prefix: &Path) -> io::Result<u64> {
     Ok(bytes)
 }
 
+/// Check a single absolute system dependency against the content-addressed manifest.
+pub fn verify_system_file(toolchains: &Path, digest: &str, path: &Path) -> io::Result<()> {
+    if !digest_field(digest) {
+        return Err(invalid("invalid toolchain digest"));
+    }
+    let mismatch = |name: &Path| invalid(format!("refused: toolchain {digest} modified: {}", name.display()));
+    let manifest = fs::read_to_string(toolchains.join(digest).join(MANIFEST))?;
+    if sha256(manifest.as_bytes())? != digest {
+        return Err(mismatch(Path::new(MANIFEST)));
+    }
+    let entries = parse_manifest(&manifest, false)?;
+    let expected = entries.get(&("system", path.into())).ok_or_else(|| mismatch(path))?;
+    let actual = sha256_file(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            mismatch(path)
+        } else {
+            error
+        }
+    })?;
+    if !expected.split_once("  ").is_some_and(|(hash, _)| hash == actual) {
+        return Err(mismatch(path));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +874,43 @@ mod tests {
         symlink("compiler", root.join("compiler-link")).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
         (digest, root)
+    }
+
+    #[test]
+    fn system_file_must_match_its_content_addressed_manifest() {
+        let temp = Temporary::new();
+        let system = temp.0.join("vk.xml");
+        fs::write(&system, b"registry").unwrap();
+        let hash = sha256_file(&system).unwrap();
+        let manifest = format!("system  {hash}  644  {}\n", system.display());
+        let digest = sha256(manifest.as_bytes()).unwrap();
+        let directory = temp.0.join(&digest);
+        fs::create_dir(&directory).unwrap();
+        let manifest_path = directory.join(MANIFEST);
+        fs::write(&manifest_path, &manifest).unwrap();
+
+        verify_system_file(&temp.0, &digest, &system).unwrap();
+        let refused = |path: &Path, name: &Path| {
+            assert_eq!(
+                verify_system_file(&temp.0, &digest, path).unwrap_err().to_string(),
+                format!("refused: toolchain {digest} modified: {}", name.display())
+            );
+        };
+        let unlisted = temp.0.join("unlisted.xml");
+        fs::write(&unlisted, b"registry").unwrap();
+        refused(&unlisted, &unlisted);
+        fs::write(&system, b"changed").unwrap();
+        refused(&system, &system);
+        fs::remove_file(&system).unwrap();
+        refused(&system, &system);
+        fs::write(&manifest_path, format!("{manifest}\n")).unwrap();
+        refused(&system, Path::new(MANIFEST));
+        assert_eq!(
+            verify_system_file(&temp.0, "../invalid", &system)
+                .unwrap_err()
+                .to_string(),
+            "invalid toolchain digest"
+        );
     }
 
     #[test]

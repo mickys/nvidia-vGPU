@@ -158,6 +158,125 @@ mod work {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gen_list_and_refusals() {
+        let test = Fixture::new("gen-list");
+        let run = |args: &[&str]| {
+            test.command("alice")
+                .arg("--json")
+                .arg("gen")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let list = document(run(&["list"]));
+        assert_eq!(list["schema"], "rounds.gen-list/1");
+        assert_eq!(list["exit_code"], 0);
+        let rows = list["generators"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            [
+                "vulkan-unsupported",
+                "vulkan-catalog-sweep",
+                "gl-fragment",
+                "vulkan-icd-argv"
+            ]
+        );
+        assert_eq!(rows[0]["kind"], "checked-in");
+        assert_eq!(rows[1]["kind"], "build");
+        for (args, reason) in [
+            (&["import"][..], "unknown generator import"),
+            (&["gl-fragment"][..], "writes a build output"),
+        ] {
+            let output = run(args);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains(reason), "{output:?}");
+        }
+        for (path, reason) in [
+            (test.0.join("src"), "outside tmp"),
+            (test.0.join("tmp/work/unrecorded"), "not a recorded work clone"),
+        ] {
+            let output = run(&["vulkan-unsupported", "--path", path.to_str().unwrap()]);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains(reason), "{output:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires host vk.xml"]
+    fn real_generator_suites_cli() {
+        use rounds_core::r#gen::{GENERATORS, VK_XML, digest};
+
+        let test = Fixture::new("gen-real");
+        let clone = document(test.start("alice").output().unwrap());
+        let clone = Path::new(clone["path"].as_str().unwrap());
+        let target = clone.join(GENERATORS[0].output);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let commands = target.with_file_name("vulkan_unsupported_commands.txt");
+        fs::write(&commands, "").unwrap();
+
+        let executable = test.0.join("rounds");
+        fs::copy(env!("CARGO_BIN_EXE_rounds"), &executable).unwrap();
+        fs::create_dir(test.0.join("config")).unwrap();
+        let config = test.0.join("config/rounds.toml");
+        let run = |check| {
+            let mut command = Command::new(&executable);
+            command
+                .current_dir(clone)
+                .arg("--root")
+                .arg(&test.0)
+                .env("ROUNDS_ROLE", "worker")
+                .env("ROUNDS_AGENT", "alice")
+                .env_remove("ROUNDS_CARD")
+                .arg("--json")
+                .args(["gen", "vulkan-unsupported"]);
+            if check {
+                command.arg("--check");
+            }
+            command.output().unwrap()
+        };
+        let observed = |check, code| {
+            let output = run(check);
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let install = |hash: &str| {
+            let manifest = format!("system  {hash}  644  {VK_XML}\n");
+            let id = digest(manifest.as_bytes());
+            let path = test.0.join("tmp/toolchain").join(&id);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("MANIFEST"), manifest).unwrap();
+            fs::write(&config, format!("[toolchain]\ndriver = {id:?}\n")).unwrap();
+            id
+        };
+
+        assert!(observed(false, 4).to_string().contains("rounds.toml"));
+        let wrong = install(&"0".repeat(64));
+        assert!(
+            observed(false, 2)
+                .to_string()
+                .contains(&format!("toolchain {wrong} modified: {VK_XML}"))
+        );
+        assert!(!target.exists());
+
+        install(&rounds_core::sha256_file(VK_XML).unwrap());
+        assert_eq!(observed(true, 1)["status"], "differs");
+        assert!(!target.exists());
+        let written = observed(false, 0);
+        assert_eq!(written["schema"], "rounds.gen/1");
+        assert_eq!(written["status"], "written");
+        let bytes = fs::read(&target).unwrap();
+        assert_eq!(written["sha256"], digest(&bytes));
+        assert_eq!(written["bytes"], bytes.len());
+        assert_eq!(observed(false, 0)["status"], "unchanged");
+        assert_eq!(observed(true, 0)["status"], "matches");
+        fs::write(commands, "vkRoundsMissingFixtureCommand\n").unwrap();
+        assert_eq!(observed(false, 1)["status"], "error");
+        assert_eq!(fs::read(target).unwrap(), bytes);
+    }
+
     #[test]
     fn concurrent_clones_keep_private_git_state_and_only_drop_submitted_work() {
         let test = Fixture::new("work");
@@ -619,5 +738,117 @@ mod work {
             .output()
             .unwrap();
         assert_eq!(status.status.code(), Some(4));
+    }
+}
+
+#[cfg(unix)]
+mod generator_multicall {
+    use std::{fs, os::unix::fs::symlink, path::PathBuf, process::Command};
+
+    #[test]
+    fn fixtures_are_byte_identical_from_two_working_directories() {
+        let scratch = std::env::temp_dir().join(format!("rounds-gen-multicall-{}", std::process::id()));
+        fs::create_dir(&scratch).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let scratch = Scratch(scratch);
+        let executable = scratch.0.join("osvgpu-gen");
+        symlink(env!("CARGO_BIN_EXE_rounds"), &executable).unwrap();
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/gen");
+
+        let cases: [(&str, &str, &[&str], &str); 4] = [
+            (
+                "vulkan-unsupported",
+                "dependency-order",
+                &["vk.xml", "commands.txt", "out"],
+                "out",
+            ),
+            (
+                "vulkan-catalog-sweep",
+                "core-fields",
+                &["catalog.json", "vk.xml", "supplement.xml", "out"],
+                "out",
+            ),
+            (
+                "gl-fragment",
+                "output",
+                &["--source", "fragment.cpp", "--output", "nested/out"],
+                "nested/out",
+            ),
+            ("vulkan-icd-argv", "utf8", &["--output", "out", "--"], "out"),
+        ];
+        for (name, case, args, output) in cases {
+            let fixture = fixtures.join(name).join(case);
+            let tokens: Vec<String> = if name == "vulkan-icd-argv" {
+                serde_json::from_slice(&fs::read(fixture.join("tokens.json")).unwrap()).unwrap()
+            } else {
+                Vec::new()
+            };
+            let run = |index| {
+                let cwd = scratch.0.join(format!("{name}-{index}"));
+                fs::create_dir(&cwd).unwrap();
+                for entry in fs::read_dir(&fixture).unwrap() {
+                    let entry = entry.unwrap();
+                    fs::copy(entry.path(), cwd.join(entry.file_name())).unwrap();
+                }
+                let mut command = Command::new(&executable);
+                let result = command
+                    .current_dir(&cwd)
+                    .arg(name)
+                    .args(args)
+                    .args(&tokens)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{name}: {result:?}");
+                (cwd.clone(), fs::read(cwd.join(output)).unwrap())
+            };
+            let (cwd, first) = run(1);
+            let (_, second) = run(2);
+            assert_eq!(first, second, "{name}");
+            assert_eq!(first, fs::read(fixture.join("expected")).unwrap(), "{name}");
+
+            if name == "vulkan-unsupported" {
+                let check = || {
+                    Command::new(&executable)
+                        .current_dir(&cwd)
+                        .args([name, "--check", "vk.xml", "commands.txt", output])
+                        .output()
+                        .unwrap()
+                };
+                assert_eq!(check().status.code(), Some(0));
+                fs::write(cwd.join(output), b"stale\r\n").unwrap();
+                let result = check();
+                assert_eq!(result.status.code(), Some(1));
+                assert!(String::from_utf8_lossy(&result.stderr).contains("out differs"));
+                assert_eq!(fs::read(cwd.join(output)).unwrap(), b"stale\r\n");
+            }
+        }
+
+        for args in [
+            &["unknown"][..],
+            &["gl-fragment", "--source=in", "--output", "out"][..],
+            &["vulkan-catalog-sweep", "--check", "registry", "supplement", "out"][..],
+            &["vulkan-icd-argv", "--output", "out"][..],
+        ] {
+            let result = Command::new(&executable)
+                .current_dir(&scratch.0)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(127), "{args:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("unexpected call"));
+        }
+        let result = Command::new(&executable)
+            .current_dir(&scratch.0)
+            .args(["vulkan-icd-argv", "--output", "missing/out", "--"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("missing/out"));
+        assert!(!scratch.0.join("missing").exists());
     }
 }

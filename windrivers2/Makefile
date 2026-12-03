@@ -1039,7 +1039,7 @@ vulkan_icd_compile_args = -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -
 
 $(BUILD)/vulkan-icd-argv.record: FORCE
 	@mkdir -p "$(BUILD)"
-	@python3 tools/record_vulkan_argv.py --output "$@.new" -- $(vulkan_icd_compile_args)
+	@$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-icd-argv,python3 tools/record_vulkan_argv.py) --output "$@.new" -- $(vulkan_icd_compile_args)
 	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
 
 $(BUILD)/vulkan-gdi-present.config: FORCE
@@ -1552,22 +1552,23 @@ $(OUTPUT_ENCODERS): $(BUILD)/test_vulkan_output_encoder_%: tests/test_vulkan_out
 # Commands the shipped ICD must not resolve: unadvertised extensions and core
 # 1.1-1.4 names, from a table generated from vk.xml. test_vulkan_transfer_commands
 # runs vkCmdPipelineBarrier and vkCmdExecuteCommands on the real transfer queue.
+OSVGPU_GEN ?=
 VK_REGISTRY ?= /usr/share/vulkan/registry/vk.xml
 VULKAN_UNSUPPORTED_TABLE := tests/vulkan_unsupported_table.inc
 
 .PHONY: vulkan-unsupported-table vulkan-unsupported-table-check vulkan-unsupported-test
 vulkan-unsupported-table:
-	python3 tools/gen_vulkan_unsupported.py "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-unsupported,python3 tools/gen_vulkan_unsupported.py) "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
 
 vulkan-unsupported-table-check:
-	python3 tools/gen_vulkan_unsupported.py --check "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-unsupported,python3 tools/gen_vulkan_unsupported.py) --check "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
 
 # Catalog absence is generated from the selected registry snapshot and row set.
 VK_CATALOG_REGISTRY ?= $(VK_REGISTRY)
 VULKAN_CATALOG_TABLE := $(BUILD)/vulkan_catalog_sweep.inc
 $(VULKAN_CATALOG_TABLE): nvos/catalog.json tools/gen_vulkan_catalog_sweep.py tools/gen_vulkan_unsupported.py tests/vulkan_registry_supplement.xml $(VK_CATALOG_REGISTRY)
 	@mkdir -p "$(@D)"
-	python3 -B tools/gen_vulkan_catalog_sweep.py nvos/catalog.json "$(VK_CATALOG_REGISTRY)" tests/vulkan_registry_supplement.xml "$@"
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-catalog-sweep,python3 -B tools/gen_vulkan_catalog_sweep.py) nvos/catalog.json "$(VK_CATALOG_REGISTRY)" tests/vulkan_registry_supplement.xml "$@"
 
 $(BUILD)/test_vulkan_catalog_sweep.exe: tests/test_vulkan_unsupported.cpp tests/vulkan_catalog_sweep.hpp $(VULKAN_CATALOG_TABLE) $(VULKAN_UNSUPPORTED_TABLE) Makefile
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" -I"$(BUILD)" -DOSVGPU_VULKAN_CATALOG_SWEEP \
@@ -1846,7 +1847,7 @@ opencl-unload-windows: opencl-discovery-windows
 
 # Compiler-only check of the actual ICD HLSL and constant-buffer layout.
 $(BUILD)/production_gl_fragment.h: tools/extract_gl_fragment.py src/um/osvgpu_gl_icd.cpp
-	python3 -B tools/extract_gl_fragment.py --source src/um/osvgpu_gl_icd.cpp --output $@
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) gl-fragment,python3 -B tools/extract_gl_fragment.py) --source src/um/osvgpu_gl_icd.cpp --output $@
 
 $(BUILD)/test_gl_texlevel_components.exe: tests/test_gl_texlevel_components.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"

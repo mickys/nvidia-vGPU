@@ -1,0 +1,45 @@
+Base 5c4ce6544d197b4e989b38c42cfc57003546208b
+Recorded with python3 -B from windrivers2/tools. Fixture paths below are relative to each case.
+ordered: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  ordered/commands.txt
+0b15c90051b9bdc1adcc781cead62e1a61cb37f3a9060d5fed9dd70cc158d8b8  ordered/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  ordered/expected.exit
+88a6ca2305708b6e0d85361b19d677db6188ed4858beb0d3a668718bd322d07e  ordered/vk.xml
+duplicate: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 0fa2d563a1a3f727479cf35de75f2ac031142660570646bdab1631c52a247f07
+5d3ef83bc912bf2d5f1e0371bb8fd297451d26658f026088662eaafc9b19b820  duplicate/commands.txt
+a2a869b8c87b143eea48819022834d54997030d8d5f558ac62328479585c002a  duplicate/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  duplicate/expected.exit
+5447205be473c03a119d70557268387ee767d5c2d555677939b404c874ef409b  duplicate/vk.xml
+unknown-command: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 e92b6dacf218cf6640ddf559463a1c87743457d42ce159bdf098b87652320d20
+fc8e1f94f6ff35561ad36f3b47e4f4fd286bc72961f69c8fec7a7bcf74bb9f42  unknown-command/commands.txt
+8bfe4f254b0141199567d8a669289d3a55199ecdc98ad7896111f5bda068f703  unknown-command/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  unknown-command/expected.exit
+5447205be473c03a119d70557268387ee767d5c2d555677939b404c874ef409b  unknown-command/vk.xml
+core-1.0: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 742a9fb040df51eeb0cdb15863373118d528a6f984799611121dcbe66076b5d8
+7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  core-1.0/commands.txt
+89a0959e6f222de9ea3cb68834c47299e42337ac82efe2b2081195a9d57c4eeb  core-1.0/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  core-1.0/expected.exit
+ff89bade7383eda7a2f05db5e3cc45c0c401611a44005b3028c81c77e3f23d08  core-1.0/vk.xml
+unknown-extension: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 1864da4db1d8883699ec9ceb1eb13c2fee2de2f79a949a57c1b5d1b4715ca1e3
+7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  unknown-extension/commands.txt
+f99a4972e8e404368c766f765bc8b8232c2ccf0940d7e1f1461338a8256d7fbe  unknown-extension/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  unknown-extension/expected.exit
+32c988244fc6a1e371380f5609123d9ab85ea6e62ebfddc839cdf8f8f8044385  unknown-extension/vk.xml
+too-many-providers: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 bbc80ae417d236366e83acde49fad2560a951fb2f377f27ffe658826c3480dd4
+7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  too-many-providers/commands.txt
+aa913ad5f958b110ffdf9f65495f77eb9746f1e4a05d2a1026f80fa26fdbf513  too-many-providers/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  too-many-providers/expected.exit
+85c8721a37f66a38be430d05b046ce5e3fa9ccf6fd0398a08b04ff8c71621102  too-many-providers/vk.xml
+supplemented: python3 -B gen_vulkan_unsupported.py @vk.xml @commands.txt @expected
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+88a6ca2305708b6e0d85361b19d677db6188ed4858beb0d3a668718bd322d07e  supplemented/vk.xml
+7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  supplemented/commands.txt
+6518cb689c0e1faf5104251153a9ba4e9b1b78692672722f82380b8d4530f657  supplemented/vulkan_registry_supplement.xml
+4fdad71dc465e9e5bfc1b4450b60a9df3883ef9235bfd6c4f84ce6de7ed86c0c  supplemented/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  supplemented/expected.exit

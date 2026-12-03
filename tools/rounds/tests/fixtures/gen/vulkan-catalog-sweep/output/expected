@@ -1,0 +1,7 @@
+// Generated from the catalog and vk.xml.
+static const CatalogExtension catalog_extensions[] = {
+    {"VK_DEMO", "device", {"vkDemo"}, {{{}, {}}}},
+};
+
+static const CatalogField catalog_fields[] = {
+};

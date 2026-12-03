@@ -1,0 +1,2 @@
+"cbuffer Fragment"
+        if (shader) {

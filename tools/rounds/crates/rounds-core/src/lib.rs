@@ -1,5 +1,6 @@
 #[cfg(any(target_os = "linux", test))]
 pub mod catgen;
+pub mod r#gen;
 pub mod png;
 pub mod runner_check;
 pub mod runner_client;

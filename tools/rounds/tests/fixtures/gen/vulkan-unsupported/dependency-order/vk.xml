@@ -1,0 +1,12 @@
+<registry>
+  <commands>
+    <command><proto><name>vkDemo</name></proto><param><type>VkDevice</type></param></command>
+  </commands>
+  <extensions>
+    <extension name="VK_Z" supported="vulkan" type="device"/>
+    <extension name="VK_A" supported="vulkan" type="device"/>
+    <extension name="VK_DEMO" supported="vulkan" type="device" depends="VK_Z,VK_A">
+      <require depends="VK_Z+VK_A"><command name="vkDemo"/></require>
+    </extension>
+  </extensions>
+</registry>

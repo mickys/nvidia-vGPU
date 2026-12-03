@@ -1,0 +1,22 @@
+Base 5c4ce6544d197b4e989b38c42cfc57003546208b
+Recorded with python3 -B from windrivers2/tools. Fixture paths below are relative to each case.
+output: python3 -B extract_gl_fragment.py '--source' '@fragment.cpp' '--output' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+4675a013d442dca8c91abef0050fbed6e40b83a128616da061d4f50b1fb2dddb  output/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  output/expected.exit
+4f4bf3eb36086e51d351d6628bb43e1b8c1824925fe5a1f6c0ea2c130ecb80fc  output/fragment.cpp
+missing-start: python3 -B extract_gl_fragment.py '--source' '@fragment.cpp' '--output' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 54bb5029f9f1afa3d5830140582d53aace27225f4cf7117f770122fbf9718775
+eb48aa2ea4a2bf3423c6a8f8718c51f87e30bcc58ec6c4c9363c3683c557d380  missing-start/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  missing-start/expected.exit
+784d4e6340be0870488be31ef44b0e98385d88884da51e80cfbbd3f3d782d96f  missing-start/fragment.cpp
+missing-end: python3 -B extract_gl_fragment.py '--source' '@fragment.cpp' '--output' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 3659c5d9491afa2461dfc52841646ee743f3f8b08a0bd87c3b15e849c6aa1dbd
+eb48aa2ea4a2bf3423c6a8f8718c51f87e30bcc58ec6c4c9363c3683c557d380  missing-end/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  missing-end/expected.exit
+28e6a25426d4a996a273780b3daf4ac545b4d4ad6d50a0518f55f8d57f495db8  missing-end/fragment.cpp
+missing-fragment: python3 -B extract_gl_fragment.py '--source' '@fragment.cpp' '--output' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 4f6bd621a586623cb56a5e8548986b2ea1d1e16595e32988fc6bd79213056817
+2623d08cd14259240f4d87ced52effaf7283e4c9450fb5945b263db2734d2a72  missing-fragment/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  missing-fragment/expected.exit
+8c5185dcc7f59efaa11461b4bb469a227c1cf86ee1645cdc2e2e8fa33283b998  missing-fragment/fragment.cpp

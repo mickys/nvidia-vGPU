@@ -1,0 +1,23 @@
+Base 5c4ce6544d197b4e989b38c42cfc57003546208b
+Recorded with python3 -B from windrivers2/tools. Fixture paths below are relative to each case.
+output: python3 -B gen_vulkan_catalog_sweep.py '@catalog.json' '@vk.xml' '@supplement.xml' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+23f2333ceee985c39812538c558e6a274ccd5ee3a3f79ab3f4f8de856f1afe7e  output/catalog.json
+a163cc5fcb7a0bdcdc9a7939f93a26996368e1e7c0ecee9b42abfeac8710a3b7  output/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  output/expected.exit
+378fe15e06bb8d08797e554a9fda8342f2e45d1c8ccfe684e04bb919ccec6969  output/supplement.xml
+9fa8650733cd14b77b3ea774714239be09dca58fd5897a7c9d6249161b8eeb66  output/vk.xml
+wrong-type: python3 -B gen_vulkan_catalog_sweep.py '@catalog.json' '@vk.xml' '@supplement.xml' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 978583b6228e13661a88a74589777b12ba06ad8ae0d3b9158bd2be882b02edc6
+23f2333ceee985c39812538c558e6a274ccd5ee3a3f79ab3f4f8de856f1afe7e  wrong-type/catalog.json
+f3c70f0d9be99875817a73acd561b092f42cf1d3673283a4c59c52a528898be8  wrong-type/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  wrong-type/expected.exit
+378fe15e06bb8d08797e554a9fda8342f2e45d1c8ccfe684e04bb919ccec6969  wrong-type/supplement.xml
+b76d09f58452c46742f91ad773e74867429c9e1156983ef4628fc2958ff2a449  wrong-type/vk.xml
+missing-type: python3 -B gen_vulkan_catalog_sweep.py '@catalog.json' '@vk.xml' '@supplement.xml' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 32a3db7f83b5a06351336c0e176563c89df7b4758b3c7f0446c5252fe6b2a291
+23f2333ceee985c39812538c558e6a274ccd5ee3a3f79ab3f4f8de856f1afe7e  missing-type/catalog.json
+8089435388a5c040d19eafaa08d0360541d511825f1c6b43bd32be00475af132  missing-type/expected.err
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  missing-type/expected.exit
+378fe15e06bb8d08797e554a9fda8342f2e45d1c8ccfe684e04bb919ccec6969  missing-type/supplement.xml
+ec74d04b37608a54c346077fca3b6e0790d56c8d6af6125c1bce0666a29bf901  missing-type/vk.xml

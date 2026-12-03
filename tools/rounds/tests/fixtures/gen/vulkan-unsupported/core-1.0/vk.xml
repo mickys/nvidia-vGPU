@@ -1,0 +1,1 @@
+<registry><types><type category="define">#define VK_HEADER_VERSION 7</type></types><commands><command><proto><name>vkDemo</name></proto><param><type>VkDevice</type></param></command></commands><feature number="1.0"><require><command name="vkDemo"/></require></feature><extensions></extensions></registry>

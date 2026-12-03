@@ -5,6 +5,8 @@ const VERSION: &str = concat!("rounds ", env!("CARGO_PKG_VERSION"), " (dev)");
 const USAGE: &str = "Usage: rounds [--help | --version]";
 
 #[cfg(unix)]
+mod r#gen;
+#[cfg(unix)]
 mod host;
 #[cfg(unix)]
 mod local;
@@ -22,6 +24,10 @@ fn main() -> ExitCode {
         .as_deref()
         .and_then(|path| std::path::Path::new(path).file_name())
         .and_then(OsStr::to_str);
+    #[cfg(unix)]
+    if name == Some("osvgpu-gen") {
+        return ExitCode::from(r#gen::multicall(&args));
+    }
     #[cfg(target_os = "linux")]
     if let Some(code) = executable
         .as_deref()
@@ -87,7 +93,8 @@ fn main() -> ExitCode {
         }
         #[cfg(unix)]
         [first, ..]
-            if ["--json", "--root", "work", "build", "toolchain"].contains(&first.to_str().unwrap_or_default()) =>
+            if ["--json", "--root", "work", "build", "toolchain", "gen"]
+                .contains(&first.to_str().unwrap_or_default()) =>
         {
             return ExitCode::from(local::run(&args));
         }

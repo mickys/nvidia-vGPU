@@ -1028,7 +1028,7 @@ callers = ["make:$(BUILD)/production_gl_fragment.h"]
 dest_kind = "tool-command"
 dest_detail = "GL fragment fixture build step"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/fixtures/verify_wgl_identity.py"
@@ -1061,7 +1061,7 @@ callers = ["make:$(VULKAN_CATALOG_TABLE)"]
 dest_kind = "tool-command"
 dest_detail = "Vulkan catalogue sweep table build step"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/gen_vulkan_unsupported.py"
@@ -1072,7 +1072,7 @@ callers = ["import:windrivers2/tools/gen_vulkan_catalog_sweep.py", "make:vulkan-
 dest_kind = "tool-command"
 dest_detail = "Vulkan unsupported table build and check"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/gen_windows_version.py"
@@ -1091,10 +1091,11 @@ kind = "py"
 lines = 18
 purpose = "Split registry-generated WSI cases into default and switched expectations."
 callers = []
-dest_kind = "tool-command"
-dest_detail = "WSI profile table build step"
+dest_kind = "obsolete"
+dest_detail = "no caller; filter of a registry sweep whose generator is not in the tree; its output windrivers2/tests/vulkan_unsupported_commands.inc is maintained as source"
 owner_card = "PT-39"
 status = "open"
+reason = "no caller; filter of a registry sweep whose generator is not in the tree; its output windrivers2/tests/vulkan_unsupported_commands.inc is maintained as source"
 
 [[script]]
 path = "windrivers2/tools/ingest-browser-etw.py"
@@ -1204,7 +1205,7 @@ callers = ["make:$(BUILD)/vulkan-icd-argv.record"]
 dest_kind = "tool-command"
 dest_detail = "Vulkan ICD build argument receipt"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/recover_desktop_paint.py"

@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>";
+pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds gen list | <name> [--check] [--path <work-clone>]";
 
 #[derive(Serialize)]
 struct ErrorDocument<'a> {
@@ -92,11 +92,11 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
     let result = (|| {
         #[cfg(target_os = "linux")]
         let toolchain = match args_left {
-            [command, rest @ ..] if command == "toolchain" => Some(rest),
+            [command, rest @ ..] if command == "toolchain" || command == "gen" => Some((command, rest)),
             _ => None,
         };
         #[cfg(not(target_os = "linux"))]
-        let toolchain: Option<&[OsString]> = None;
+        let toolchain: Option<(&OsString, &[OsString])> = None;
         let command = if toolchain.is_none() {
             Some(parse(args_left)?)
         } else {
@@ -106,7 +106,9 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         let state = State::open_with_registry(&root, Registry::new(vec![]))?;
         let caller = caller()?;
         #[cfg(target_os = "linux")]
-        if toolchain.is_some_and(|args| args.first().is_some_and(|arg| arg == "import")) && !_import_worker {
+        if toolchain.is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))
+            && !_import_worker
+        {
             use std::process::Command;
             let mut worker = Command::new(std::env::current_exe()?);
             worker.arg(IMPORT_WORKER).args(args);
@@ -123,13 +125,19 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             }
         }
         #[cfg(target_os = "linux")]
-        if _import_worker && !toolchain.is_some_and(|args| args.first().is_some_and(|arg| arg == "import")) {
+        if _import_worker
+            && !toolchain
+                .is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))
+        {
             return Err(error(64, "expected toolchain import"));
         }
         let result = match command {
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
-            None => super::toolchain::execute(&state, &root, &caller, toolchain.unwrap(), json),
+            None => match toolchain.unwrap() {
+                (name, rest) if name == "gen" => super::r#gen::execute(&state, &caller, rest),
+                (_, rest) => super::toolchain::execute(&state, &root, &caller, rest, json),
+            },
             #[cfg(not(target_os = "linux"))]
             None => unreachable!("toolchain commands are Linux-only"),
         };

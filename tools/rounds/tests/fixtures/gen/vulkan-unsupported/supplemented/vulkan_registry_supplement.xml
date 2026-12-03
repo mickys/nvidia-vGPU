@@ -1,0 +1,8 @@
+<registry>
+  <commands/>
+  <extensions>
+    <extension name="VK_0_SUPPLEMENT" supported="vulkan" type="device">
+      <require><command name="vkDemo"/></require>
+    </extension>
+  </extensions>
+</registry>
