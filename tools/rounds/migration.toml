@@ -112,9 +112,9 @@ lines = 284
 purpose = "Validate the UMD sweep list and run each replay with its required arguments and fixtures."
 callers = ["make:test", "make:umd-sweep"]
 dest_kind = "c-test"
-dest_detail = "registered and bounded UMD replay sweep"
+dest_detail = "C inventory suite via test-c and bounded C replay via umd-sweep"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_active_display_paths.py"

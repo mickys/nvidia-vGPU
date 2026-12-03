@@ -42,3 +42,11 @@ c = ["c-tests::test_wddm_debug_snapshot::test_wddm_debug_snapshot"]
 [[map]]
 python = "python-tests::test_wddm_ddi_table::test_wddm_ddi_table"
 c = ["c-tests::test_wddm_ddi_table::test_wddm_ddi_table"]
+
+[[map]]
+python = "python-tests::run_umd_sweep::run_umd_sweep"
+c = [
+    "c-tests::run_umd_sweep::test_binaries",
+    "c-tests::run_umd_sweep::test_sources",
+    "c-tests::run_umd_sweep::test_draw_modes",
+]

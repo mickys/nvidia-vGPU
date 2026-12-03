@@ -60,7 +60,7 @@ windrivers2/tools/umd_sweep.sh \
     WDK_KM_LIB=$T/G04/api-review-042/deps/wdk/c/Lib/10.0.26100.0/km/x64
 ```
 
-A clean run ends with `UMD sweep: N of N runs passed`. Exit status of
+A clean run ends with `SUITE run_umd_sweep total=40 passed=40 failed=0`. Exit status of
 `umd_sweep.sh`:
 
 | Status | Meaning |
@@ -70,5 +70,6 @@ A clean run ends with `UMD sweep: N of N runs passed`. Exit status of
 | 2 | the sweep could not run: wrong usage, a missing input, a compiler, test or fixture build that failed, or a runner error |
 
 Calling `make umd-sweep` directly gives make's status, which is 2 for both kinds
-of failure. Per-run logs are in `<work>/build/umd-sweep/run/logs/`. Those
+of failure. C replay logs are in `<work>/build/umd-sweep/run/logs/` and
+legacy Python logs are in `<work>/build/umd-sweep/run-python/logs/`. The
 toolchain directories are shared and must be kept.
