@@ -2,10 +2,11 @@
 mod elf;
 mod inputs;
 mod provision;
+pub(crate) use provision::remove_partial as remove_import_partial;
 mod recipe;
 
 pub use provision::{Import, import};
-pub use recipe::{Build, catalog_options, pthread_query, sign_arguments};
+pub use recipe::{Build, MAKE_STDIN_STEP, catalog_options, pthread_query, sign_arguments};
 
 use crate::{sha256, sha256_file};
 use std::collections::BTreeMap;
@@ -157,6 +158,25 @@ fn refresh_cache(path: &Path, entries: &StatCache) -> io::Result<()> {
     result
 }
 
+fn check_deadline(deadline: Instant, now: Instant) -> io::Result<()> {
+    if now >= deadline {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "toolchain verification"));
+    }
+    Ok(())
+}
+
+struct DeadlineReader<'a, F> {
+    file: &'a mut File,
+    check: &'a mut F,
+}
+
+impl<F: FnMut() -> io::Result<()>> io::Read for DeadlineReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (self.check)()?;
+        std::io::Read::read(self.file, buf)
+    }
+}
+
 #[derive(Debug)]
 pub struct Verified {
     root: PathBuf,
@@ -166,7 +186,9 @@ pub struct Verified {
 
 impl Verified {
     pub fn open(toolchains: &Path, name: &str) -> io::Result<Self> {
-        let verified = Self::open_inventory(toolchains, name)?;
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let now = Instant::now;
+        let verified = Self::open_inventory_until(toolchains, name, deadline, now)?;
         if !name.starts_with("rust-") {
             provision::check_manifest_requirements(&verified.root, &verified.manifest.entries).map_err(|error| {
                 if error.kind() == io::ErrorKind::InvalidData {
@@ -176,10 +198,26 @@ impl Verified {
                 }
             })?;
         }
+        check_deadline(deadline, now())?;
         Ok(verified)
     }
 
     pub(crate) fn open_inventory(toolchains: &Path, name: &str) -> io::Result<Self> {
+        Self::open_inventory_until(
+            toolchains,
+            name,
+            Instant::now() + Duration::from_secs(600),
+            Instant::now,
+        )
+    }
+
+    fn open_inventory_until(
+        toolchains: &Path,
+        name: &str,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+    ) -> io::Result<Self> {
+        let mut check = || check_deadline(deadline, now());
         let rust = name.strip_prefix("rust-").is_some_and(|version| {
             let components: Vec<_> = version.split('.').collect();
             components.len() == 3
@@ -208,11 +246,8 @@ impl Verified {
                 .unwrap_or_default()
         };
         let mut current = StatCache::new();
-        let start = Instant::now();
         for ((kind, path), expected) in &entries {
-            if start.elapsed() >= Duration::from_secs(600) {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "toolchain verification"));
-            }
+            check()?;
             let full = root.join(path);
             let actual = match *kind {
                 "file" | "system" => {
@@ -234,7 +269,11 @@ impl Verified {
                             last_hash.clone()
                         }
                         _ => {
-                            let hash = sha256_file(&full)?;
+                            let mut file = File::open(&full)?;
+                            let hash = sha256(DeadlineReader {
+                                file: &mut file,
+                                check: &mut check,
+                            })?;
                             if StatKey::from(&fs::symlink_metadata(&full)?) != stat {
                                 return Err(mismatch(path));
                             }
@@ -273,6 +312,7 @@ impl Verified {
             }
         }
         walk(&root, &mut |full, metadata| {
+            check()?;
             let relative = full.strip_prefix(&root).expect("walk stays within root");
             if rust && (relative.starts_with("rustup/tmp") || relative.starts_with("rustup/downloads")) {
                 return Ok(());
@@ -295,19 +335,15 @@ impl Verified {
             }
             Ok(())
         })?;
-        if !rust && current != previous {
-            let _ = refresh_cache(&cache_path, &current);
-        }
         if !rust {
             for root in included_roots(&entries) {
-                walk_system_root(root, &mut |path, metadata, masked| {
-                    let kind = if metadata.is_symlink() { "link" } else { "system" };
-                    if !masked && !metadata.is_dir() && !entries.contains_key(&(kind, path.to_owned())) {
-                        return Err(mismatch(path));
-                    }
-                    Ok(())
-                })?;
+                verify_system_root(root, &entries, &mut check, &mismatch)?;
             }
+        }
+        check()?;
+        if !rust && current != previous {
+            let _ = refresh_cache(&cache_path, &current);
+            check()?;
         }
         Ok(Self {
             root,
@@ -470,6 +506,22 @@ fn walk_system_root(
     Ok(())
 }
 
+fn verify_system_root(
+    root: &Path,
+    entries: &Entries,
+    check: &mut impl FnMut() -> io::Result<()>,
+    mismatch: &impl Fn(&Path) -> io::Error,
+) -> io::Result<()> {
+    walk_system_root(root, &mut |path, metadata, masked| {
+        check()?;
+        let kind = if metadata.is_symlink() { "link" } else { "system" };
+        if !masked && !metadata.is_dir() && !entries.contains_key(&(kind, path.to_owned())) {
+            return Err(mismatch(path));
+        }
+        Ok(())
+    })
+}
+
 fn system_view(entries: &Entries) -> io::Result<Vec<OsString>> {
     let mut args = [
         "--die-with-parent",
@@ -555,8 +607,7 @@ fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
             };
         }
         if start.elapsed() >= timeout {
-            child.kill()?;
-            child.wait()?;
+            crate::job::stop_child(&mut child, true)?;
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{command:?}")));
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -644,6 +695,88 @@ mod tests {
         symlink("compiler", root.join("compiler-link")).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
         (digest, root)
+    }
+
+    #[test]
+    fn verify_times_out_in_copied_tree_walk() {
+        let temp = Temporary::new();
+        let (digest, _) = fixture(&temp.0);
+        // Prime the stat cache so the two entries require no hash reads.
+        Verified::open_inventory(&temp.0, &digest).unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(600);
+        let mut calls = 0;
+        let error = Verified::open_inventory_until(&temp.0, &digest, deadline, || {
+            calls += 1;
+            if calls == 4 { deadline } else { start }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn verify_times_out_in_system_tree_walk() {
+        let temp = Temporary::new();
+        let file = temp.0.join("system-file");
+        fs::write(&file, b"fixture").unwrap();
+        let entries = Entries::from([(("system", file), String::new())]);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(600);
+        let mut now = start;
+        let error = verify_system_root(
+            &temp.0,
+            &entries,
+            &mut || {
+                let time = now;
+                now = deadline;
+                check_deadline(deadline, time)
+            },
+            &|_| invalid("unexpected mismatch"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn timeout_kills_grandchild_that_ignores_term() {
+        let temp = Temporary::new();
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&temp.0).args([
+            "-c",
+            r#"
+            echo $$ > leader
+            /bin/sh -c '
+                trap "" TERM
+                /bin/sleep 60 &
+                echo $! > grandchild
+                wait
+            ' &
+            wait
+        "#,
+        ]);
+        let result = run(&mut command, Duration::from_secs(1));
+        let leader = fs::read_to_string(temp.0.join("leader")).unwrap();
+        let grandchild = fs::read_to_string(temp.0.join("grandchild")).unwrap();
+        let stat = fs::read_to_string(format!("/proc/{}/stat", grandchild.trim()));
+        let alive = stat.is_ok_and(|stat| {
+            let (_, rest) = stat.rsplit_once(") ").unwrap();
+            !rest.starts_with("Z ") && !rest.starts_with("X ")
+        });
+        if alive {
+            crate::sys_unix::kill_group(leader.trim().parse().unwrap(), libc::SIGKILL).unwrap();
+        }
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!alive, "grandchild survived the timeout");
+    }
+
+    #[test]
+    fn view_argument_limit_is_checked_before_launch() {
+        let args = vec![OsString::new(); 8001];
+        assert!(check_view_limit(&args[..8000]).is_ok());
+        assert_eq!(
+            check_view_limit(&args).unwrap_err().kind(),
+            io::ErrorKind::ArgumentListTooLong
+        );
     }
 
     #[test]

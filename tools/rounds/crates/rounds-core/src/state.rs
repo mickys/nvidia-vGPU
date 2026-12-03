@@ -99,6 +99,16 @@ impl State {
         self.lock_path(&self.path(format!("state/locks/{name}.lock"))?, wait)
     }
 
+    /// One nonblocking attempt at the lock shared by import, recovery and GC.
+    /// A caller must keep the returned file open while accessing toolchain state.
+    pub fn try_toolchain_lock(&self) -> io::Result<Option<File>> {
+        match self.lock("toolchain", Duration::ZERO) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn lock_path(&self, path: &Path, wait: Duration) -> io::Result<File> {
         let path = self.path(path)?;
         fs::create_dir_all(parent(&path)?)?;

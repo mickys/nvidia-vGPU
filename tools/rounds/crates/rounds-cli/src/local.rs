@@ -47,6 +47,25 @@ pub(super) fn error(code: u8, reason: impl Into<String>) -> Error {
 }
 
 pub fn run(args: &[OsString]) -> u8 {
+    run_inner(args, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const IMPORT_WORKER: &str = "--rounds-import-worker";
+
+#[cfg(target_os = "linux")]
+pub fn import_worker(args: &[OsString]) -> u8 {
+    // The supervisor owns the write end. Losing it stops the importer even
+    // when the supervisor itself is killed during copying or hashing.
+    std::thread::spawn(|| {
+        use std::io::Read as _;
+        let _ = std::io::stdin().read(&mut [0]);
+        std::process::exit(4);
+    });
+    run_inner(args, true)
+}
+
+fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
     let mut args_left = args;
     let mut json = false;
     let mut root = None;
@@ -92,6 +111,27 @@ pub fn run(args: &[OsString]) -> u8 {
         let root = resolve_root(root)?;
         let state = State::open_with_registry(&root, Registry::new(vec![]))?;
         let caller = caller()?;
+        #[cfg(target_os = "linux")]
+        if toolchain.is_some_and(|args| args.first().is_some_and(|arg| arg == "import")) && !_import_worker {
+            use std::process::Command;
+            let mut worker = Command::new(std::env::current_exe()?);
+            worker.arg(IMPORT_WORKER).args(args);
+            match super::toolchain::watch_import(&mut worker, super::toolchain::IMPORT_TIMEOUT) {
+                Ok(code) => return Ok((String::new(), code)),
+                Err(error) => {
+                    let argv = args
+                        .iter()
+                        .map(|arg| arg.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>();
+                    state.audit(&caller, None, &argv, 4)?;
+                    return Err(self::error(4, error.to_string()));
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if _import_worker && !toolchain.is_some_and(|args| args.first().is_some_and(|arg| arg == "import")) {
+            return Err(error(64, "expected toolchain import"));
+        }
         let result = match command {
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]

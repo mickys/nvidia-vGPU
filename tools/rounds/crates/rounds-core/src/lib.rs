@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+pub mod catgen;
 pub mod runner_wire;
 #[cfg(target_os = "linux")]
 pub mod toolchain;

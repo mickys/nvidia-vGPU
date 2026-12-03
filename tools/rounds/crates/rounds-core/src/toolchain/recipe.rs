@@ -2,6 +2,8 @@ use super::*;
 use std::ffi::OsStr;
 use std::os::unix::fs::symlink;
 
+pub const MAKE_STDIN_STEP: &str = "__rounds-make-stdin";
+
 const MAKE_BUILD: &str = "../../build";
 const PTHREAD_DLL: &str = "shader-compiler/libwinpthread-1.dll";
 
@@ -76,7 +78,12 @@ impl Build<'_> {
         let binary = self.rounds.canonicalize()?;
         let helpers = scratch.join("bin");
         fs::create_dir_all(&helpers)?;
-        for name in ["osvgpu-catgen", "osvgpu-sign", "x86_64-w64-mingw32-gcc-posix"] {
+        for name in [
+            "osvgpu-catgen",
+            "osvgpu-sign",
+            "osvgpu-gen",
+            "x86_64-w64-mingw32-gcc-posix",
+        ] {
             let link = helpers.join(name);
             match fs::read_link(&link) {
                 Ok(target) if target == binary => (),
@@ -84,7 +91,15 @@ impl Build<'_> {
                 _ => return Err(invalid(format!("unexpected multicall link: {}", link.display()))),
             }
         }
-        for directory in ["home", "tmp", "cargo-home", "cargo-target", "build", "stage/wddm"] {
+        for directory in [
+            "home",
+            "tmp",
+            "cargo-home",
+            "cargo-target",
+            "build",
+            "stage/wddm",
+            "logs",
+        ] {
             fs::create_dir_all(scratch.join(directory))?;
         }
         if use_ccache {
@@ -122,6 +137,7 @@ impl Build<'_> {
             ("OSVGPU_PACKAGE_DIR", "stage/wddm"),
             ("OSVGPU_CATGEN", "bin/osvgpu-catgen"),
             ("OSVGPU_SIGN", "bin/osvgpu-sign"),
+            ("OSVGPU_GEN", "bin/osvgpu-gen"),
         ] {
             make_args.push(path_arg(name, scratch.join(path)).into());
         }
@@ -164,6 +180,7 @@ impl Build<'_> {
         let mut command = if let Some(manifest) = manifest {
             let mount_cache = use_ccache.then_some(cache.as_path());
             let mut args = view_args(manifest, &toolchain.root, &binary, &scratch, mount_cache, &cwd)?;
+            args.extend([binary.into_os_string(), MAKE_STDIN_STEP.into()]);
             args.extend(make_args);
             sandbox(&scratch, args)?
         } else {

@@ -2,7 +2,7 @@ pub const PROGRAMS: &str = "
 make dash sh bash basename cat cmp cp cut dirname env getopt mkdir mv rm sed sha1sum sha256sum
 sort tee tr wc test printf true false clang clang++ lld-link llvm-readobj gcc g++ cc ld
 x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-gcc-posix
-x86_64-w64-mingw32-g++-posix x86_64-w64-mingw32-as x86_64-w64-mingw32-ld
+x86_64-w64-mingw32-g++-posix x86_64-w64-mingw32-ar x86_64-w64-mingw32-as x86_64-w64-mingw32-ld
 x86_64-w64-mingw32-ld.bfd x86_64-w64-mingw32-objdump x86_64-w64-mingw32-strip
 x86_64-w64-mingw32-windres i686-w64-mingw32-gcc i686-w64-mingw32-g++
 i686-w64-mingw32-gcc-posix i686-w64-mingw32-g++-posix i686-w64-mingw32-as

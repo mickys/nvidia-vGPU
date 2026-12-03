@@ -23,7 +23,10 @@ fn main() -> ExitCode {
         .and_then(|path| std::path::Path::new(path).file_name())
         .and_then(OsStr::to_str);
     #[cfg(target_os = "linux")]
-    if let Some(code) = name.and_then(|name| toolchain::multicall(name, &args)) {
+    if let Some(code) = executable
+        .as_deref()
+        .and_then(|program| toolchain::multicall(program, &args))
+    {
         return code;
     }
     #[cfg(unix)]
@@ -46,6 +49,27 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             #[cfg(unix)]
             println!("{}", local::USAGE);
+        }
+        #[cfg(target_os = "linux")]
+        [arg, make, tail @ ..] if arg == rounds_core::toolchain::MAKE_STDIN_STEP => {
+            use std::os::unix::process::CommandExt as _;
+            use std::path::Path;
+            use std::process::{Command, Stdio};
+
+            // Bubblewrap consumes and closes the descriptor carrying its arguments.
+            // Replace the relay with make in the same process group, with fd 0 set.
+            if let Some(root) = std::env::var_os("ROUNDS_DRIVER_TOOLCHAIN")
+                && Path::new(make) == Path::new(&root).join("bin/make")
+            {
+                let error = Command::new(make).args(tail).stdin(Stdio::null()).exec();
+                eprintln!("make: {error}");
+                return ExitCode::from(127);
+            }
+            return ExitCode::from(64);
+        }
+        #[cfg(target_os = "linux")]
+        [arg, tail @ ..] if arg == OsStr::new(local::IMPORT_WORKER) => {
+            return ExitCode::from(local::import_worker(tail));
         }
         #[cfg(unix)]
         [arg, tail @ ..] if arg == OsStr::new(rounds_core::job::STEP_GATE) => {

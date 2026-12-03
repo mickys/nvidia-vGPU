@@ -15,41 +15,56 @@ pub struct Import<'a> {
 }
 
 pub fn import(request: Import<'_>) -> io::Result<String> {
-    let state = request.state;
-    // Recover previous intents before taking the reservation shared with recovery.
-    state.scheduler()?;
-    let publication_lock = state.lock("mirror", STEP)?;
+    import_with(request.state, |scratch| {
+        let root = scratch.join("toolchain-import");
+        let digest = prepare(request, scratch, &root)?;
+        Ok((root, digest))
+    })
+}
+
+fn import_with(state: &State, prepare: impl FnOnce(&Path) -> io::Result<(PathBuf, String)>) -> io::Result<String> {
+    let scheduler = state.scheduler()?;
+    let publication_lock = state
+        .try_toolchain_lock()?
+        .ok_or_else(|| invalid("refused: toolchain lock held (another import or gc)"))?;
+    drop(scheduler);
     let id = format!("import-{}", std::process::id());
     let scratch = state.path(format!("toolchain/.{id}"))?;
     let toolchains = state.path("toolchain")?;
     fs::create_dir_all(&toolchains)?;
     let mut scratch_event = Event::path("toolchain-partial", &id, &scratch);
+    checkpoint("before-intent");
     state.ledger()?.record(&mut scratch_event, Op::Intent)?;
+    checkpoint("after-intent");
     eprintln!(
         "toolchain import outputs: {}, {}",
         scratch.display(),
         toolchains.display()
     );
     fs::create_dir(&scratch)?;
-    let result = import_inner(request, &scratch, &toolchains, &publication_lock);
+    checkpoint("after-mkdir");
+    let result = prepare(&scratch)
+        .and_then(|(root, digest)| publish(state, &scratch, &toolchains, &publication_lock, &root, digest));
     state.ledger()?.record(&mut scratch_event, Op::Removing)?;
-    state.remove(scratch)?;
+    checkpoint("scratch-removing");
+    remove_partial(state, &scratch)?;
+    checkpoint("scratch-removed");
     scratch_event.bytes = Some(0);
     state.ledger()?.record(&mut scratch_event, Op::Removed)?;
+    checkpoint("scratch-recorded");
     result
 }
 
-fn import_inner(request: Import<'_>, scratch: &Path, toolchains: &Path, lock: &File) -> io::Result<String> {
-    let state = request.state;
+fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<String> {
     let staging = request.staging.canonicalize()?;
     let mut system = System::read(request.system_list)?;
     check_staging(&staging)?;
-    let root = scratch.join("toolchain-import");
     fs::create_dir_all(scratch.join("tmp"))?;
     fs::create_dir_all(scratch.join("home"))?;
-    fs::create_dir(&root)?;
+    fs::create_dir(root)?;
     fs::create_dir(root.join("bin"))?;
     copy_tree(&staging.join("sdk"), &root.join("sdk"), false)?;
+    checkpoint("during-copy");
     copy_tree(&staging.join("wdk"), &root.join("wdk"), false)?;
     for path in inputs::CATALOG_TOOLS {
         copy_file(&staging.join(path), &root.join(path), false)?;
@@ -77,8 +92,8 @@ fn import_inner(request: Import<'_>, scratch: &Path, toolchains: &Path, lock: &F
         )?;
     }
 
-    let versions = system.versions(scratch, &root)?;
-    system.add_libraries(&root)?;
+    let versions = system.versions(scratch, root)?;
+    system.add_libraries(root)?;
     fs::write(root.join("SYSTEM-VERSIONS"), versions)?;
     for host in inputs::HOST {
         let path = PathBuf::from(host);
@@ -87,12 +102,12 @@ fn import_inner(request: Import<'_>, scratch: &Path, toolchains: &Path, lock: &F
         }
         system.entries.insert(("host", path), "-  -".into());
     }
-    wine_base(&root, scratch, &system.entries)?;
+    wine_base(root, scratch, &system.entries)?;
     // The digest covers the final permissions. The manifest files themselves
     // are written after sealing the children.
-    seal(&root, false)?;
-    walk(&root, &mut |path, metadata| {
-        let relative = path.strip_prefix(&root).expect("walk stays within root");
+    seal(root, false)?;
+    walk(root, &mut |path, metadata| {
+        let relative = path.strip_prefix(root).expect("walk stays within root");
         if metadata.is_file() {
             system.entries.insert(("file", relative.into()), hash_mode(path)?);
         } else if metadata.is_symlink() {
@@ -106,8 +121,18 @@ fn import_inner(request: Import<'_>, scratch: &Path, toolchains: &Path, lock: &F
     let digest = sha256(manifest.as_bytes())?;
     write_read_only(&root.join(MANIFEST), manifest.as_bytes())?;
     write_read_only(&root.join(DIGEST), format!("{digest}\n").as_bytes())?;
-    set_mode(&root, mode(&fs::metadata(&root)?) & !0o222)?;
 
+    Ok(digest)
+}
+
+fn publish(
+    state: &State,
+    scratch: &Path,
+    toolchains: &Path,
+    lock: &File,
+    root: &Path,
+    digest: String,
+) -> io::Result<String> {
     let destination = state.path(toolchains.join(&digest))?;
     if destination.exists() {
         Verified::open(toolchains, &digest)?;
@@ -116,19 +141,61 @@ fn import_inner(request: Import<'_>, scratch: &Path, toolchains: &Path, lock: &F
     let id = scratch
         .file_name()
         .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_prefix('.'))
         .ok_or_else(|| invalid("missing import ID"))?;
     let partial = state.path(toolchains.join(format!("{digest}.partial.{id}")))?;
     let mut staged = Event::path("toolchain-partial", &format!("{digest}.{id}"), &partial);
     state.ledger()?.record(&mut staged, Op::Intent)?;
-    fs::rename(&root, &partial)?;
+    checkpoint("before-stage-rename");
+    fs::rename(root, &partial)?;
+    checkpoint("after-stage-rename");
+    // A cross-directory rename on Linux requires write permission on the
+    // moved directory to update its parent entry. Seal it in the final parent.
+    set_mode(&partial, mode(&fs::metadata(&partial)?) & !0o222)?;
     let mut published = Event::path("toolchain", &digest, &destination);
     state.ledger()?.record(&mut published, Op::Intent)?;
+    checkpoint("before-publish-rename");
     state.publish(&partial, &destination, lock)?;
+    checkpoint("after-publish-rename");
     published.bytes = Some(crate::job::directory_size(&destination)?);
     state.ledger()?.record(&mut published, Op::Created)?;
+    checkpoint("after-created");
     staged.bytes = published.bytes;
     state.ledger()?.record(&mut staged, Op::Removed)?;
+    checkpoint("after-staged-removed");
     Ok(digest)
+}
+
+pub(crate) fn remove_partial(state: &State, path: &Path) -> io::Result<()> {
+    // Imported trees are sealed before publication. Make only the private
+    // directories writable so an unprivileged coordinator can remove them.
+    fn unseal(path: &Path) -> io::Result<()> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if metadata.is_dir() {
+            set_mode(path, mode(&metadata) | 0o700)?;
+            for entry in fs::read_dir(path)? {
+                unseal(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+    let path = state.path(path)?;
+    unseal(&path)?;
+    state.remove(path)
+}
+
+fn checkpoint(_name: &str) {
+    #[cfg(test)]
+    if std::env::var("ROUNDS_TEST_IMPORT_CUT").as_deref() == Ok(_name) {
+        fs::write(std::env::var_os("ROUNDS_TEST_IMPORT_READY").unwrap(), _name).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
@@ -533,7 +600,206 @@ fn wine_base(root: &Path, scratch: &Path, entries: &Entries) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Temporary;
     use super::*;
+
+    #[test]
+    fn import_checkpoint_worker() {
+        let Some(workspace) = std::env::var_os("ROUNDS_TEST_IMPORT_WORKSPACE") else {
+            return;
+        };
+        let state = State::open(Path::new(&workspace)).unwrap();
+        import_with(&state, |scratch| {
+            let input = Path::new(&workspace).join("input");
+            let root = scratch.join("toolchain-import");
+            fs::create_dir(&root)?;
+            copy_file(&input, &root.join("payload"), false)?;
+            checkpoint("during-copy");
+            write_read_only(&root.join(MANIFEST), b"manifest fixture")?;
+            seal(&root, false)?;
+            Ok((root, sha256(b"manifest fixture".as_slice())?))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn recovery_removes_legacy_double_dot_partial() {
+        let temp = Temporary::new();
+        fs::create_dir_all(temp.0.join("src/.git")).unwrap();
+        fs::create_dir(temp.0.join("tmp")).unwrap();
+        let state = State::open(&temp.0).unwrap();
+        let digest = "a".repeat(64);
+        let id = format!("{digest}..import-123");
+        let path = state.path(format!("toolchain/{digest}.partial..import-123")).unwrap();
+        fs::create_dir_all(path.join("subdir")).unwrap();
+        fs::write(path.join("subdir/payload"), b"legacy partial").unwrap();
+        seal(&path, true).unwrap();
+        let mut event = Event::path("toolchain-partial", &id, &path);
+        state.ledger().unwrap().record(&mut event, Op::Intent).unwrap();
+
+        drop(state.scheduler().unwrap());
+        assert!(!path.exists());
+        assert_eq!(state.ledger().unwrap().events().last().unwrap().op, Op::Failed);
+    }
+
+    fn check_live_import(state: &State, pid: u32, cut: &str, workspace: &Path) -> io::Result<()> {
+        // Fail promptly if either unrelated lock is still held by the importer.
+        drop(state.lock("scheduler", Duration::ZERO)?);
+        drop(state.lock("mirror", Duration::ZERO)?);
+        let ledger = state.path("state/ledger.jsonl")?;
+        let before = fs::read(&ledger)?;
+        drop(state.scheduler()?);
+        let refused = import(Import {
+            staging: workspace,
+            system_list: &workspace.join("unused-system-list"),
+            state,
+            shader_compiler_note: None,
+        });
+        if !matches!(refused, Err(ref error) if error.kind() == io::ErrorKind::InvalidData
+            && error.to_string() == "refused: toolchain lock held (another import or gc)")
+        {
+            return Err(io::Error::other(format!("{cut}: second import returned {refused:?}")));
+        }
+        let scratch = state.path(format!("toolchain/.import-{pid}"))?;
+        if !scratch.is_dir() || fs::read(ledger)? != before {
+            return Err(io::Error::other(format!("{cut}: recovery changed live import state")));
+        }
+        let digest = sha256(b"manifest fixture".as_slice())?;
+        let entry = match cut {
+            "during-copy" => scratch.join("toolchain-import/payload"),
+            "after-stage-rename" => state.path(format!("toolchain/{digest}.partial.import-{pid}/payload"))?,
+            _ => state.path(format!("toolchain/{digest}/payload"))?,
+        };
+        if fs::read(&entry)? != b"import fixture" {
+            return Err(io::Error::other(format!("{cut}: live import payload changed")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_recovers_after_each_ledger_boundary() {
+        let cuts = [
+            "before-intent",
+            "after-intent",
+            "after-mkdir",
+            "during-copy",
+            "before-stage-rename",
+            "after-stage-rename",
+            "before-publish-rename",
+            "after-publish-rename",
+            "after-created",
+            "after-staged-removed",
+            "scratch-removing",
+            "scratch-removed",
+            "scratch-recorded",
+        ];
+        for (index, cut) in cuts.into_iter().enumerate() {
+            let temp = Temporary::new();
+            let workspace = &temp.0;
+            fs::create_dir_all(workspace.join("src/.git")).unwrap();
+            fs::create_dir(workspace.join("tmp")).unwrap();
+            fs::write(workspace.join("input"), b"import fixture").unwrap();
+            let ready = workspace.join("ready");
+            let mut worker = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "toolchain::provision::tests::import_checkpoint_worker",
+                    "--nocapture",
+                ])
+                .env("ROUNDS_TEST_IMPORT_WORKSPACE", workspace)
+                .env("ROUNDS_TEST_IMPORT_READY", &ready)
+                .env("ROUNDS_TEST_IMPORT_CUT", cut)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            let reached = loop {
+                if ready.exists() {
+                    break true;
+                }
+                if worker.try_wait().unwrap().is_some() || start.elapsed() >= Duration::from_secs(5) {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let worker_id = worker.id();
+            let state = State::open(workspace).unwrap();
+            let live_check = if reached
+                && matches!(
+                    cut,
+                    "during-copy" | "after-stage-rename" | "after-publish-rename" | "scratch-removing"
+                ) {
+                check_live_import(&state, worker_id, cut, workspace)
+            } else {
+                Ok(())
+            };
+            let _ = worker.kill();
+            worker.wait().unwrap();
+            assert!(reached, "{cut}: worker did not reach checkpoint");
+            live_check.unwrap();
+
+            drop(state.scheduler().unwrap());
+            let toolchains = state.path("toolchain").unwrap();
+            let entries: Vec<_> = fs::read_dir(&toolchains).unwrap().collect::<Result<_, _>>().unwrap();
+            let published = index >= 7;
+            assert_eq!(entries.len(), usize::from(published), "{cut}: stranded partial");
+            if published {
+                let root = entries[0].path();
+                assert_eq!(fs::read(root.join("payload")).unwrap(), b"import fixture", "{cut}");
+                assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), b"manifest fixture", "{cut}");
+                fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let ledger_path = state.path("state/ledger.jsonl").unwrap();
+            if index == 0 {
+                assert!(!ledger_path.exists(), "{cut}");
+                continue;
+            }
+            let events = crate::state::read_lines::<Event>(&ledger_path).unwrap();
+            let terminal = |kind, id: &str| {
+                events
+                    .iter()
+                    .rev()
+                    .find(|event| event.kind == kind && event.id == id)
+                    .unwrap_or_else(|| panic!("{cut}: missing {kind} {id} in {events:?}"))
+            };
+            let scratch = format!("import-{worker_id}");
+            assert_eq!(
+                terminal("toolchain-partial", &scratch).op,
+                if index >= 10 { Op::Removed } else { Op::Failed },
+                "{cut}: scratch ledger",
+            );
+            if index >= 4 {
+                let digest = sha256(b"manifest fixture".as_slice()).unwrap();
+                let staged = terminal("toolchain-partial", &format!("{digest}.{scratch}"));
+                assert_eq!(
+                    staged.path.as_deref().and_then(Path::file_name),
+                    Some(OsStr::new(&format!("{digest}.partial.{scratch}"))),
+                    "{cut}: staging path",
+                );
+                assert_eq!(
+                    staged.op,
+                    if index >= 9 { Op::Removed } else { Op::Failed },
+                    "{cut}: staging ledger",
+                );
+                if index >= 6 {
+                    let publication = terminal("toolchain", &digest);
+                    assert_eq!(
+                        publication.op,
+                        if index >= 8 { Op::Created } else { Op::Failed },
+                        "{cut}"
+                    );
+                    assert_eq!(publication.keep, (index == 7).then_some(true), "{cut}");
+                }
+            }
+            let ledger = fs::read(&ledger_path).unwrap();
+            drop(state.scheduler().unwrap());
+            assert_eq!(
+                fs::read(ledger_path).unwrap(),
+                ledger,
+                "{cut}: second recovery mutated ledger"
+            );
+        }
+    }
 
     #[test]
     fn rejects_make_without_shell_environment_propagation() {
@@ -574,6 +840,25 @@ mod requirements {
             assert!(error.to_string().ends_with(path.to_str().unwrap()), "{error}");
             fs::rename(&omitted, &original).unwrap();
         }
+    }
+
+    #[test]
+    fn import_system_list_requires_native_harness_archiver() {
+        let archiver = "x86_64-w64-mingw32-ar";
+        let paths = inputs::PROGRAMS
+            .split_whitespace()
+            .filter(|program| *program != archiver)
+            .map(|program| Path::new("/usr/bin").join(program))
+            .chain(
+                inputs::SYSTEM_ROOTS
+                    .iter()
+                    .chain(inputs::SYSTEM_FILES)
+                    .map(PathBuf::from),
+            )
+            .collect();
+        let error = required_system_paths(&paths).expect_err("archiver omission must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("/usr/bin/x86_64-w64-mingw32-ar"), "{error}");
     }
 
     #[test]

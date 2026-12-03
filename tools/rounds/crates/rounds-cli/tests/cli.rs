@@ -244,10 +244,7 @@ mod work {
             .output()
             .unwrap();
         assert_eq!(denied.status.code(), Some(2));
-        assert_eq!(
-            denied.stderr,
-            b"refused: toolchain import requires owner or coordinator role\n"
-        );
+        assert_eq!(denied.stderr, b"refused: role worker may not call toolchain import\n");
         assert!(!test.0.join("tmp/toolchain").exists());
 
         let missing = test
@@ -256,6 +253,7 @@ mod work {
             .output()
             .unwrap();
         assert_eq!(missing.status.code(), Some(2));
+        assert!(missing.stdout.ends_with(b"  \"exit_code\": 2\n}\n"));
         let result: Value = serde_json::from_slice(&missing.stdout).unwrap();
         assert_eq!(result["schema"], "rounds.toolchain/1");
         assert_eq!(result["mismatches"].as_array().unwrap().len(), 1);
@@ -350,6 +348,131 @@ mod work {
         drop(mirror);
         let restarted = document(test.start("alice").output().unwrap());
         assert_eq!(restarted["n"], 1);
+    }
+
+    #[test]
+    fn concurrent_toolchain_import_is_refused_before_staging() {
+        let test = Fixture::new("toolchain-busy");
+        let state = rounds_core::state::State::open(&test.0).unwrap();
+        let _import_lock = state.try_toolchain_lock().unwrap().unwrap();
+        let denied = test
+            .command("alice")
+            .env("ROUNDS_ROLE", "coordinator")
+            .args(["--json", "toolchain", "import", "staging", "--system-list", "inputs"])
+            .output()
+            .unwrap();
+        assert_eq!(denied.status.code(), Some(2));
+        let result: Value = serde_json::from_slice(&denied.stdout).unwrap();
+        assert_eq!(result["schema"], "rounds.error/1");
+        assert_eq!(result["reason"], "toolchain lock held (another import or gc)");
+        let text = test
+            .command("alice")
+            .env("ROUNDS_ROLE", "coordinator")
+            .args(["toolchain", "import", "staging", "--system-list", "inputs"])
+            .output()
+            .unwrap();
+        assert_eq!(text.status.code(), Some(2));
+        assert_eq!(text.stderr, b"refused: toolchain lock held (another import or gc)\n");
+        assert!(!test.0.join("tmp/toolchain").exists());
+    }
+
+    #[test]
+    fn work_recovery_leaves_an_active_import_partial_intact() {
+        use rounds_core::state::{Event, Op, State};
+
+        let test = Fixture::new("live-import");
+        let state = State::open(&test.0).unwrap();
+        let import = state.try_toolchain_lock().unwrap().unwrap();
+        let path = state
+            .path(format!("toolchain/{}.partial.import-1", "a".repeat(64)))
+            .unwrap();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("payload"), "in-progress import").unwrap();
+        let mut event = Event::path("toolchain-partial", "import-1", &path);
+        state.ledger().unwrap().record(&mut event, Op::Intent).unwrap();
+
+        let started = document(test.start("alice").output().unwrap());
+        assert_eq!(fs::read_to_string(path.join("payload")).unwrap(), "in-progress import");
+        let dropped = test
+            .command("alice")
+            .args(["work", "drop", started["path"].as_str().unwrap(), "--discard"])
+            .output()
+            .unwrap();
+        assert!(dropped.status.success(), "{dropped:?}");
+        assert_eq!(fs::read_to_string(path.join("payload")).unwrap(), "in-progress import");
+        assert_eq!(
+            state.ledger().unwrap().latest()[&(event.kind.clone(), event.id.clone())].op,
+            Op::Intent
+        );
+        drop(import);
+        let mut work = Event::path("work", "457-2", &state.path("work/457-2").unwrap());
+        state.ledger().unwrap().record(&mut work, Op::Intent).unwrap();
+        drop(state.scheduler().unwrap());
+        let latest = state.ledger().unwrap().latest();
+        assert!(latest[&(work.kind, work.id)].seq < latest[&(event.kind.clone(), event.id.clone())].seq);
+        assert!(!path.exists());
+        assert_eq!(
+            state.ledger().unwrap().latest()[&(event.kind.clone(), event.id.clone())].op,
+            Op::Failed
+        );
+    }
+
+    #[test]
+    fn build_multicalls_record_exact_arguments_and_relative_cwd() {
+        let test = Fixture::new("multicall-log");
+        let scratch = test.0.join("tmp/scratch");
+        let cwd = scratch.join("src/windrivers2/subdir");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(scratch.join("logs")).unwrap();
+        for name in ["osvgpu-catgen", "osvgpu-sign"] {
+            let helper = scratch.join(name);
+            std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_rounds"), &helper).unwrap();
+            let output = Command::new(helper)
+                .current_dir(&cwd)
+                .env_clear()
+                .env("CCACHE_BASEDIR", &scratch)
+                .env("ROUNDS_DRIVER_TOOLCHAIN", &scratch)
+                .args(["wrong flag", "path with spaces"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(127));
+        }
+        let log = fs::read_to_string(scratch.join("logs/multicall.jsonl")).unwrap();
+        let rows: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(
+            rows,
+            [
+                serde_json::json!({"argv": [scratch.join("osvgpu-catgen").to_str().unwrap(), "wrong flag", "path with spaces"], "cwd": "subdir"}),
+                serde_json::json!({"argv": [scratch.join("osvgpu-sign").to_str().unwrap(), "wrong flag", "path with spaces"], "cwd": "subdir"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn toolchain_list_contains_only_published_driver_digests() {
+        let test = Fixture::new("toolchain-list");
+        let digest = "a".repeat(64);
+        for name in [
+            &digest,
+            "rust-1.100.0",
+            &format!("{digest}.partial.import-1"),
+            &format!("{digest}.partial..import-1"),
+        ] {
+            let path = test.0.join("tmp/toolchain").join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("MANIFEST.sha256"), &digest).unwrap();
+        }
+        let output = test
+            .command("alice")
+            .args(["--json", "toolchain", "list"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.ends_with(b"  \"exit_code\": 0\n}\n"));
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = doc["toolchains"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], digest);
     }
 
     #[test]

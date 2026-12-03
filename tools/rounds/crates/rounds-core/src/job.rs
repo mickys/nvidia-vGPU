@@ -337,7 +337,41 @@ impl<'a> Scheduler<'a> {
     }
 
     fn recover(&mut self, registry: &Registry) -> io::Result<()> {
-        let events = self.state.ledger()?.latest();
+        let (toolchains, other): (Vec<_>, Vec<_>) = self
+            .state
+            .ledger()?
+            .latest()
+            .into_iter()
+            .partition(|((kind, _), _)| matches!(kind.as_str(), "toolchain-partial" | "toolchain"));
+        self.recover_entries(other, registry)?;
+        // Keep partially published imports and their publication intents together.
+        if !toolchains.is_empty()
+            && let Some(_toolchain) = self.state.try_toolchain_lock()?
+        {
+            self.recover_entries(toolchains, registry)?;
+        }
+        for directory in ["state", "state/queue"] {
+            clean_temps(self.state, &self.state.path(directory)?)?;
+        }
+        let queue = self.state.path("state/queue")?;
+        if queue.is_dir() {
+            for entry in fs::read_dir(queue)? {
+                let path = entry?.path();
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if path.extension().is_some_and(|s| s == "json") && job_id_kind(id).is_some() {
+                    let paths = JobPaths::new(self.state, id)?;
+                    if paths.job.try_exists()? || paths.run.join("result.json").try_exists()? {
+                        self.state.remove(path)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_entries(&mut self, events: Vec<((String, String), Event)>, registry: &Registry) -> io::Result<()> {
         for ((kind, id), mut event) in events {
             // Recovering a job can finish its run entry from this snapshot.
             if self
@@ -401,13 +435,13 @@ impl<'a> Scheduler<'a> {
                 let exists = path.try_exists()?;
                 match event.op {
                     Op::Removing => {
-                        self.state.remove(&path)?;
+                        self.remove_partial(&event.kind, &path)?;
                         event.bytes.get_or_insert(0);
                         self.state.ledger()?.record_removed(&mut event)?;
                     }
                     Op::Intent => {
                         if matches!(event.kind.as_str(), "artifact-partial" | "toolchain-partial") {
-                            self.state.remove(&path)?;
+                            self.remove_partial(&event.kind, &path)?;
                         } else if exists {
                             event.keep = Some(true);
                         }
@@ -456,25 +490,15 @@ impl<'a> Scheduler<'a> {
                 }
             }
         }
-        for directory in ["state", "state/queue"] {
-            clean_temps(self.state, &self.state.path(directory)?)?;
-        }
-        let queue = self.state.path("state/queue")?;
-        if queue.is_dir() {
-            for entry in fs::read_dir(queue)? {
-                let path = entry?.path();
-                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if path.extension().is_some_and(|s| s == "json") && job_id_kind(id).is_some() {
-                    let paths = JobPaths::new(self.state, id)?;
-                    if paths.job.try_exists()? || paths.run.join("result.json").try_exists()? {
-                        self.state.remove(path)?;
-                    }
-                }
-            }
-        }
         Ok(())
+    }
+
+    fn remove_partial(&self, _kind: &str, path: &Path) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if _kind == "toolchain-partial" {
+            return crate::toolchain::remove_import_partial(self.state, path);
+        }
+        self.state.remove(path)
     }
 
     fn work_start_is_live(&self) -> io::Result<bool> {
