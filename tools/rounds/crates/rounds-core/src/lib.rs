@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use toml as _;
+
+pub mod manifests;
+pub mod profile;
 
 /// Returns the lowercase SHA-256 digest of a file.
 pub fn sha256_file(path: impl AsRef<Path>) -> io::Result<String> {

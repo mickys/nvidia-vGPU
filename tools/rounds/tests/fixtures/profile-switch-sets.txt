@@ -1,0 +1,53 @@
+# Expected profile name|explicit make assignments, in byte order.
+# Switch arguments transcribed from preserved package scripts and build records.
+# Source paths are relative to the project tmp/ unless marked repository.
+# Excluded candidate-only switches lack a Makefile or mk/ ?= declaration on the base:
+# OSVGPU_INTERNAL_TESSELLATION_FL11_PROBE, OSVGPU_INTERNAL_D3D11_DISPLAYABLE,
+# OSVGPU_DIAGNOSTIC_RESTART_VA, OSVGPU_INTERNAL_SAME_BOOT_KEEP_SESSION,
+# OSVGPU_INTERNAL_SAME_BOOT_UNLOAD.
+# default: qualification-queue/card436-d3d9-reference-r2/HANDOFF.md:28
+default|
+# d3d12-probe: runs/F02/plan8-29-native-inputs/HANDOFF.md:8
+d3d12-probe|OSVGPU_INTERNAL_D3D12=1 OSVGPU_INTERNAL_GPUMMU=1
+# d3d12-trace: qualification-queue/card29-committed-buffer-r4/evidence/package.sh:56-62
+d3d12-trace|OSVGPU_DDI_TRACE=1 OSVGPU_INTERNAL_D3D12=1 OSVGPU_INTERNAL_GPUMMU=1
+# d3d12-overlap: qualification-queue/card29-committed-buffer-r3/HANDOFF.md:89
+d3d12-overlap|OSVGPU_INTERNAL_D3D12=1 OSVGPU_INTERNAL_GPUMMU=1 OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE=1
+# d3d12-overlap-trace: qualification-queue/card29-committed-buffer-r2/HANDOFF.md:92-98
+d3d12-overlap-trace|OSVGPU_DDI_TRACE=1 OSVGPU_INTERNAL_D3D12=1 OSVGPU_INTERNAL_GPUMMU=1 OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE=1
+# gpummu: qualification-queue/card265-mrt-word-limit/HANDOFF.md:22
+gpummu|OSVGPU_INTERNAL_GPUMMU=1
+# gpummu-off: qualification-queue/card265-mrt-word-limit/HANDOFF.md:22
+gpummu-off|OSVGPU_INTERNAL_GPUMMU=0
+# gpummu-overlap: qualification-queue/plan8-card175-gpuva-overlap-probe-c133978f/HANDOFF.md:6
+gpummu-overlap|OSVGPU_INTERNAL_GPUMMU=1 OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE=1
+# restart-adopt: qualification-queue/card397-unload-leak/scripts/package-6398.sh:41
+restart-adopt|OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1
+# restart-adopt-trace: qualification-queue/card399-umd-restart-leak/HANDOFF.md:71
+restart-adopt-trace|OSVGPU_DDI_TRACE=1 OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1
+# trace: qualification-queue/F01-plan8-300-route-telemetry/HANDOFF.md:16
+trace|OSVGPU_DDI_TRACE=1
+# trace-off: runs/G02/takeover-379-20261203T063000Z/package.sh:44
+trace-off|OSVGPU_DDI_TRACE=0
+# d3d9-hal: qualification-queue/card265-mrt-word-limit/HANDOFF.md:20-21
+d3d9-hal|OSVGPU_INTERNAL_D3D9_HAL=1
+# d3d9-hal-off: qualification-queue/card147-level-zero-probe-r3/HANDOFF.md:25
+d3d9-hal-off|OSVGPU_INTERNAL_D3D9_HAL=0
+# d3d9-hal-trace: runs/G01/376-20261203T101500Z/package.sh:42
+d3d9-hal-trace|OSVGPU_DDI_TRACE=1 OSVGPU_INTERNAL_D3D9_HAL=1
+# d3d11-ddi: qualification-queue/card280-hs-ds-bind-draw/HANDOFF.md:9-17
+d3d11-ddi|OSVGPU_INTERNAL_D3D11_DDI=1
+# d3d11-ddi-trace: windrivers2/notes/d3d11-fl11-survey-20261201.md:218–219 (repository, signed trial 6417)
+d3d11-ddi-trace|OSVGPU_DDI_TRACE=1 OSVGPU_INTERNAL_D3D11_DDI=1
+# alpha-coverage: qualification-queue/card147-level-zero-probe-r3/HANDOFF.md:34
+alpha-coverage|OSVGPU_INTERNAL_ALPHA_COVERAGE_1X=1
+# tessellation-draw: qualification-queue/card280-hs-ds-bind-draw/HANDOFF.md:20
+tessellation-draw|OSVGPU_INTERNAL_TESSELLATION_DRAW=1
+# alpha-coverage-upload-trace: qualification-queue/card147-level-zero-probe-r3b/HANDOFF.md:17
+alpha-coverage-upload-trace|OSVGPU_INTERNAL_ALPHA_COVERAGE_1X=1 OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE=1
+# rgba8-4x: qualification-queue/card147-level-zero-probe-r3/evidence/sweep-hal0.log:107
+rgba8-4x|OSVGPU_INTERNAL_RGBA8_4X=1
+# capture-setup: runs/G02/362-20261203T084352Z/package.sh:43
+capture-setup|OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE=1 OSVGPU_INTERNAL_SCREEN_CAPTURE=1
+# fp16-cube-storage: runs/G01/takeover-381-20261203T035438Z/comment.md:3
+fp16-cube-storage|OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1

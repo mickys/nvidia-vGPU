@@ -1,0 +1,116 @@
+schema = 1
+
+[profile.default]
+description = "Shipped configuration"
+risk = "user-mode"
+switches = {}
+
+[profile.d3d12-probe]
+description = "D3D12 probe with GPU MMU"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1 }
+
+[profile.d3d12-trace]
+description = "D3D12 GPU MMU trial with DDI tracing"
+risk = "kernel-submit"
+switches = { OSVGPU_DDI_TRACE = 1, OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1 }
+
+[profile.d3d12-overlap]
+description = "D3D12 GPU MMU trial with the GPU VA overlap probe"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1, OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE = 1 }
+
+[profile.d3d12-overlap-trace]
+description = "D3D12 overlap probe with DDI tracing"
+risk = "kernel-submit"
+switches = { OSVGPU_DDI_TRACE = 1, OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1, OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE = 1 }
+
+[profile.gpummu]
+description = "GPU MMU path"
+risk = "memory-management"
+switches = { OSVGPU_INTERNAL_GPUMMU = 1 }
+
+[profile.gpummu-off]
+description = "Explicitly disable the GPU MMU trial path"
+risk = "user-mode"
+switches = { OSVGPU_INTERNAL_GPUMMU = 0 }
+
+[profile.gpummu-overlap]
+description = "GPU MMU with GPU VA overlap diagnostics"
+risk = "memory-management"
+switches = { OSVGPU_INTERNAL_GPUMMU = 1, OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE = 1 }
+
+[profile.restart-adopt]
+description = "Adopt the same-boot session on restart"
+risk = "restart"
+switches = { OSVGPU_INTERNAL_SAME_BOOT_ADOPT = 1 }
+
+[profile.restart-adopt-trace]
+description = "Trace same-boot session adoption"
+risk = "restart"
+switches = { OSVGPU_DDI_TRACE = 1, OSVGPU_INTERNAL_SAME_BOOT_ADOPT = 1 }
+
+[profile.trace]
+description = "Enable DDI tracing"
+risk = "user-mode"
+switches = { OSVGPU_DDI_TRACE = 1 }
+
+[profile.trace-off]
+description = "Explicitly disable DDI tracing"
+risk = "user-mode"
+switches = { OSVGPU_DDI_TRACE = 0 }
+
+[profile.d3d9-hal]
+description = "Enable the internal D3D9 HAL"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_D3D9_HAL = 1 }
+
+[profile.d3d9-hal-off]
+description = "D3D9 sweep control with HAL explicitly disabled"
+risk = "user-mode"
+switches = { OSVGPU_INTERNAL_D3D9_HAL = 0 }
+
+[profile.d3d9-hal-trace]
+description = "Enable D3D9 HAL and DDI tracing"
+risk = "kernel-submit"
+switches = { OSVGPU_DDI_TRACE = 1, OSVGPU_INTERNAL_D3D9_HAL = 1 }
+
+[profile.d3d11-ddi]
+description = "Offer the internal D3D11 DDI table"
+risk = "user-mode"
+switches = { OSVGPU_INTERNAL_D3D11_DDI = 1 }
+
+[profile.d3d11-ddi-trace]
+description = "Trace the internal D3D11 DDI table"
+risk = "user-mode"
+switches = { OSVGPU_DDI_TRACE = 1, OSVGPU_INTERNAL_D3D11_DDI = 1 }
+
+[profile.alpha-coverage]
+description = "Enable single-sample alpha coverage"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_ALPHA_COVERAGE_1X = 1 }
+
+[profile.tessellation-draw]
+description = "Exercise the internal tessellation draw decoder"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_TESSELLATION_DRAW = 1 }
+
+[profile.alpha-coverage-upload-trace]
+description = "Enable single-sample alpha coverage and Level Zero upload diagnostics"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_ALPHA_COVERAGE_1X = 1, OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE = 1 }
+
+[profile.rgba8-4x]
+description = "Enable the internal RGBA8 four-sample path"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_RGBA8_4X = 1 }
+
+[profile.capture-setup]
+description = "Screen capture with setup diagnostics"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE = 1, OSVGPU_INTERNAL_SCREEN_CAPTURE = 1 }
+
+[profile.fp16-cube-storage]
+description = "Enable FP16 cube storage"
+risk = "memory-management"
+switches = { OSVGPU_INTERNAL_FP16_CUBE_STORAGE = 1 }
