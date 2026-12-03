@@ -7,12 +7,14 @@ For Plan 8, the owner authorizes the orchestrator and its lane workers to perfor
 
 | Role | Count | Model | Reasoning | Mode |
 |---|---:|---|---|---|
-| Orchestrator | 1 | GPT-SOL-6.2 (`gpt-6.2-sol`) | low | auto |
-| Native lane workers | 4 | GPT-6.1-Terra (`gpt-6.1-terra`) | low | auto |
-| Reviewers | 2 | GPT-Luna (`gpt-6-luna`) | medium | auto |
-| Merger | 1 | GPT-Luna (`gpt-6-luna`) | medium | auto |
-| Publisher | 1 | GPT-Luna (`gpt-6-luna`) | medium | auto |
-| Fixers | 2 | GPT-SOL-6.2 (`gpt-6.2-sol`) | low | auto |
+| Orchestrator | 1 | Claude Fable 5.2 (`claude-fable-5-2`) | default | auto |
+| Native lane workers and other coding | 4 | GPT-6.1-Terra (`gpt-6.1-terra`) | low | auto |
+| Reviewers | 2 | GPT-6.2-Sol (`gpt-6.2-sol`) | low | auto |
+| Merger | 1 | GPT-Luna (`gpt-6-luna`) | low | auto |
+| Publisher (changelog and NVOS live) | 1 | GPT-Luna (`gpt-6-luna`) | low | auto |
+| Fixers | 2 | Claude Opus 5.5 (`claude-opus-5-5`) | medium | auto |
+
+Role models set by the owner on 2026-12-03 to balance usage. GPT roles use provider `codex`; Claude roles use `claudeAgent_claudetwo`.
 
 The orchestrator owns triage and dispatch. Run up to four lane workers, two reviewers, one merger, one publisher, and two fixers concurrently as work becomes available. Fixers are separate from the four lanes.
 
@@ -91,7 +93,7 @@ Owner decisions on 2026-12-03:
 - The two orphaned c03 SHUTDOWN subscribers on Edi (PIDs 41183, 56644) were terminated. The writer-classifier hold on #216, #360 and #370 is void.
 - Guest disk state on c01, c02 and c04 need not be archived before a reset. Earlier custody, keeper and controller holds are void. No resource slice is required.
 
-Lane and review workers in this pass run on Claude (provider `claudeAgent_claudetwo`) instead of the role table above, because the previous workers stalled in review and custody loops and one #175 attempt was stopped by a provider flag. Shared worker brief: `tmp/runs/COORD/takeover/LANE-BRIEF.md`.
+Tasks dispatched before the owner set the role models above (06:20 UTC, 2026-12-03) run on Claude and finish there; every dispatch after that uses the role table. Shared worker brief: `tmp/runs/COORD/takeover/LANE-BRIEF.md`.
 
 | Role | Slot | Card | Model | Task |
 |---|---|---|---|---|
