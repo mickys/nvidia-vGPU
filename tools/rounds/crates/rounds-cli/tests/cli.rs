@@ -102,6 +102,39 @@ mod work {
         }
     }
 
+    #[test]
+    fn local_commands_refuse_empty_or_blank_agent() {
+        let fixture = Fixture::new("missing-agent");
+        let commands: &[&[&str]] = &[
+            &["build", "--which", "2026.12.3.20000"],
+            &["work", "start", "448"],
+            &["work", "status"],
+            &["work", "list"],
+            &["work", "drop", "unused"],
+            #[cfg(target_os = "linux")]
+            &["toolchain", "import", "unused", "--system-list", "unused"],
+            #[cfg(target_os = "linux")]
+            &["toolchain", "verify"],
+            #[cfg(target_os = "linux")]
+            &["toolchain", "list"],
+        ];
+        for agent in ["", " \t"] {
+            for args in commands {
+                let output = fixture
+                    .command(agent)
+                    .env("ROUNDS_ROLE", "owner")
+                    .args(*args)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    (output.status.code(), String::from_utf8_lossy(&output.stderr).as_ref()),
+                    (Some(2), "refused: ROUNDS_AGENT is required\n"),
+                    "args: {args:?}, agent: {agent:?}"
+                );
+            }
+        }
+    }
+
     fn git(cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("/usr/bin/git")
             .current_dir(cwd)

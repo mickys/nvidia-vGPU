@@ -37,6 +37,11 @@ impl std::error::Error for RegistryError {}
 impl From<RegistryError> for crate::work::Error {
     fn from(error: RegistryError) -> Self {
         match error {
+            RegistryError::Io(error) if error.kind() == io::ErrorKind::InvalidData => Self {
+                code: 4,
+                reason: error.to_string(),
+                detail: None,
+            },
             RegistryError::Io(error) => error.into(),
             refused => Self {
                 code: 2,
@@ -204,6 +209,10 @@ struct Registry {
     complete_bytes: usize,
 }
 
+fn is_lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 impl Registry {
     fn read(bytes: &[u8]) -> io::Result<Self> {
         let mut registry = Self::default();
@@ -214,6 +223,18 @@ impl Registry {
             }
             let record: Allocation = serde_json::from_slice(line).map_err(invalid)?;
             Date::parse(&record.date)?;
+            if !is_lower_hex(&record.key, 64) {
+                return Err(invalid("invalid artifact key in versions registry"));
+            }
+            if !is_lower_hex(&record.tree, 40) {
+                return Err(invalid("invalid tree ID in versions registry"));
+            }
+            if !crate::profile::valid_name(&record.profile) {
+                return Err(invalid("invalid profile name in versions registry"));
+            }
+            if registry.records.last().is_some_and(|last| record.date < last.date) {
+                return Err(invalid("date regressed in versions registry"));
+            }
             let previous = registry.counters.insert(record.date.clone(), record.n);
             let expected = previous.map_or(Some(FIRST_TRIAL), |n| n.checked_add(1));
             if record.seq != registry.records.len() as u64 + 1
@@ -243,12 +264,10 @@ fn allocate_with_clock(
     now: impl FnOnce() -> SystemTime,
     append: impl FnOnce(&mut File, &[u8]) -> io::Result<usize>,
 ) -> Result<AllocationResult, RegistryError> {
-    let is_hex =
-        |text: &str, len| text.len() == len && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !is_hex(key, 64) {
+    if !is_lower_hex(key, 64) {
         return Err(RegistryError::InvalidInput("artifact key"));
     }
-    if !is_hex(tree, 40) {
+    if !is_lower_hex(tree, 40) {
         return Err(RegistryError::InvalidInput("tree ID"));
     }
     if !crate::profile::valid_name(profile) {
@@ -411,7 +430,14 @@ mod tests {
             || UNIX_EPOCH + Duration::from_secs(epoch),
             File::write,
         )
-        .map(|result| result.registry)
+        .map(|result| {
+            assert!(
+                result.infra_event.is_none(),
+                "unexpected event: {:?}",
+                result.infra_event
+            );
+            result.registry
+        })
     }
 
     #[test]
@@ -554,6 +580,51 @@ mod tests {
         second.key = key("second");
         second.seq += 1;
         check(&second);
+    }
+
+    fn rejects_corrupt_record(change: impl FnOnce(&mut Allocation)) {
+        let root = TestRoot::new();
+        let state = root.state();
+        let first = at(&state, "first", DATE).unwrap();
+        let mut second = at(&state, "second", DATE + DAY).unwrap();
+        change(&mut second);
+
+        let mut bytes = serde_json::to_vec(&first).unwrap();
+        bytes.push(b'\n');
+        serde_json::to_writer(&mut bytes, &second).unwrap();
+        bytes.push(b'\n');
+        let path = state.path(REGISTRY_PATH).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let lookup = which(&state, &first.file_version().unwrap());
+        let allocation = allocate(&state, &key("third"), TREE, "default");
+        assert!(
+            matches!(&lookup, Err(error) if error.kind() == io::ErrorKind::InvalidData),
+            "lookup accepted a corrupt registry: {lookup:?}"
+        );
+        let error: crate::work::Error = allocation.unwrap_err().into();
+        assert_eq!(error.code, 4);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn rejects_invalid_registry_key() {
+        rejects_corrupt_record(|record| record.key = "A".repeat(64));
+    }
+
+    #[test]
+    fn rejects_invalid_registry_tree() {
+        rejects_corrupt_record(|record| record.tree = "b".repeat(39));
+    }
+
+    #[test]
+    fn rejects_invalid_registry_profile() {
+        rejects_corrupt_record(|record| record.profile = "1profile".to_owned());
+    }
+
+    #[test]
+    fn rejects_regressing_registry_date() {
+        rejects_corrupt_record(|record| record.date = "2026-12-02".to_owned());
     }
 
     #[test]
