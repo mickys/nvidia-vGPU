@@ -143,6 +143,27 @@ static D3DKMT_HANDLE APIENTRY osvgpu_d3d12_resource_allocation(
     return resource ? resource->backing->allocation : 0;
 }
 
+/* CopyBufferRegion's view of a buffer (card #264): its address, size and
+ * what of its heap lies mapped from it on. Tests may supply their own. */
+#ifndef OSVGPU_D3D12_BUFFER_SPAN_DEFINED
+#define OSVGPU_D3D12_BUFFER_SPAN_DEFINED 1
+static BOOL osvgpu_d3d12_buffer_span(struct osvgpu_d3d12_device *device,
+    D3D12DDI_HRESOURCE handle, struct osvgpu_d3d12_span *span)
+{
+    const struct osvgpu_d3d12_resource *resource = osvgpu_d3d12_resource_from(device, handle);
+    if (!resource || resource->type != D3D12DDI_RT_BUFFER || !resource->backing->address ||
+        resource->offset > resource->backing->bytes ||
+        resource->bytes > resource->backing->bytes - resource->offset)
+        return FALSE;
+    *span = (struct osvgpu_d3d12_span){
+        .address = resource->backing->address + resource->offset,
+        .bytes = resource->bytes,
+        .mapped = resource->backing->bytes - resource->offset,
+    };
+    return TRUE;
+}
+#endif
+
 /* VidMm owns unresolved handles until teardown. Keep the corresponding
  * process pages and bookkeeping until process exit, when the OS can reclaim
  * both. DestroyDevice is a UMD callback and does not prove VidMm has drained. */
