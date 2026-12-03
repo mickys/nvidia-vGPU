@@ -1,0 +1,1810 @@
+# Script paths are repository-relative. Helper paths record workspace-relative origins or absolute deployed paths on Edi.
+# Preserved locations are absolute paths to content-addressed workspace copies.
+# An empty callers array means no invocation, import or process instruction was identified.
+
+[ledger]
+schema = 1
+generated_from = "26ef745c664d16789f0046940d837f0737f2fe8e"
+
+[[script]]
+path = "windrivers2/nvos/catalog.py"
+kind = "py"
+lines = 427
+purpose = "Build the NVOS feature and evidence catalogue from SDK and registry snapshots."
+callers = ["doc:windrivers2/notes/d3d9-d3d12-device-creation-20261129.md"]
+dest_kind = "nvos"
+dest_detail = "nvos catalog generate"
+owner_card = "PT-40"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/browser/check_visible_canvas.py"
+kind = "py"
+lines = 302
+purpose = "Evaluate visible canvas evidence from desktop screenshots independently of browser readback."
+callers = ["doc:windrivers2/tests/browser/README.md"]
+dest_kind = "collector"
+dest_detail = "Firefox qualification visible canvas verdict"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/browser/run-firefox-qualification.ps1"
+kind = "ps1"
+lines = 600
+purpose = "Run stock-policy Firefox interactively and retain launch, module, frame and exit observations."
+callers = ["doc:windrivers2/tests/browser/README.md"]
+dest_kind = "guest-runner"
+dest_detail = "rounds run Firefox qualification plan using interactive exec and screenshot"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/decode_preempt_telemetry.py"
+kind = "py"
+lines = 91
+purpose = "Decode the sealed x64 PreemptTelemetryV1 registry payload."
+callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md", "script:windrivers2/tests/test_decode_preempt_telemetry.py", "script:windrivers2/tests/test_preempt_recorder.py"]
+dest_kind = "collector"
+dest_detail = "preempt_telemetry"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/extract_c6_queue.py"
+kind = "py"
+lines = 51
+purpose = "Extract context, process and queue callbacks for the C6 replay fixture."
+callers = ["make:test-wddm-c6-callbacks"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_c6_callbacks compiles the unmodified miniport sources against the fake WDK."
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/extract_c6_render.py"
+kind = "py"
+lines = 140
+purpose = "Extract render, submission and private adapter query code for C6 replay."
+callers = ["make:test-wddm-c6-callbacks"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_c6_callbacks compiles the unmodified miniport sources against the fake WDK."
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/extract_c6_types.py"
+kind = "py"
+lines = 23
+purpose = "Extract private types and constants for the C6 callback replay."
+callers = ["make:test-wddm-c6-callbacks"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_c6_callbacks compiles the unmodified miniport sources against the fake WDK."
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/extract_present_callbacks.py"
+kind = "py"
+lines = 80
+purpose = "Extract real miniport Present callbacks for the offline WDK fixture."
+callers = ["make:test-wddm-present-pitch"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_present_pitch compiles the unmodified miniport sources against the fake WDK."
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/extract_stop_callbacks.py"
+kind = "py"
+lines = 130
+purpose = "Extract production stop and synthetic-vblank callbacks for offline replay."
+callers = ["make:test-wddm-stop"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_stop compiles the unmodified miniport sources against the fake WDK."
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/run_umd_sweep.py"
+kind = "py"
+lines = 284
+purpose = "Validate the UMD sweep list and run each replay with its required arguments and fixtures."
+callers = ["make:test", "make:umd-sweep"]
+dest_kind = "c-test"
+dest_detail = "registered and bounded UMD replay sweep"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_active_display_paths.py"
+kind = "py"
+lines = 44
+purpose = "Check active display-path output against scripted Windows API responses."
+callers = ["make:test-active-display-paths"]
+dest_kind = "c-test"
+dest_detail = "test_active_display_paths"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_allocation_etw_ingest.py"
+kind = "py"
+lines = 105
+purpose = "Replay allocation ETW version, adapter scope and open/close pairing controls."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of the allocation ETW collector"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_browser_etw_ingest.py"
+kind = "py"
+lines = 247
+purpose = "Check browser XML ingestion under PID reuse, reordering and incomplete launch boundaries."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of browser_etw"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_browser_module_identity.py"
+kind = "py"
+lines = 228
+purpose = "Check distinct loaded-image and disk identity, path normalization and CI attribution."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of browser_module_identity"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_capture_wddm_pnp.ps1"
+kind = "ps1"
+lines = 78
+purpose = "Exercise the PnP collector's package and device matching with mocked Windows observations."
+callers = ["doc:windrivers2/README.md"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of WDDM device and driver-store receipts"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_check_flip_order.py"
+kind = "py"
+lines = 95
+purpose = "Check flip-order verdicts on ordered, early, retired, untrusted and empty captures."
+callers = ["make:flip-order-check-test"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of flip_order"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_correlate_present_phase.py"
+kind = "py"
+lines = 31
+purpose = "Reject ambiguous Present correlation across overlapping context lifetimes."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of present_phase"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_d3d11_centroid.py"
+kind = "py"
+lines = 86
+purpose = "Validate D3D11 centroid resolve readbacks, including center-fallback controls."
+callers = []
+dest_kind = "collector"
+dest_detail = "Judge centroid sampling from the guest probe CSV capture."
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_d3d11_interpolation.py"
+kind = "py"
+lines = 62
+purpose = "Validate D3D11 interpolation readback with exact rational expectations."
+callers = []
+dest_kind = "collector"
+dest_detail = "Judge interpolation from the guest probe CSV capture."
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_d3d11_mixed_interpolation.py"
+kind = "py"
+lines = 68
+purpose = "Check MRT mixed interpolation against exact pixel-center values and swapped controls."
+callers = []
+dest_kind = "collector"
+dest_detail = "Judge mixed interpolation from the guest probe CSV capture."
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_decode_preempt_telemetry.py"
+kind = "py"
+lines = 66
+purpose = "Check preemption decoding against native recorder layout and malformed inputs."
+callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of preempt_telemetry using native layout fixtures"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_desktop_paint_recovery.py"
+kind = "py"
+lines = 773
+purpose = "Test bounded paint evidence recovery and guest orchestration under partial writes and failures."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of desktop paint recovery and guest evidence"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_dwm_soak.py"
+kind = "py"
+lines = 134
+purpose = "Check DWM soak parsing and verdicts under clean use, process restart and PID reuse."
+callers = ["doc:windrivers2/notes/dwm-soak-20261129.md"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of the DWM soak verdict"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_fb_profile_pair.py"
+kind = "py"
+lines = 74
+purpose = "Replay valid and invalid Fn51/Fn80 receipt pairs, including stale boots and poison."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of framebuffer_profile_pair"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_firefox_gpu_activity.py"
+kind = "py"
+lines = 371
+purpose = "Test Firefox GPU activity attribution and reject mismatched or stale identities."
+callers = ["make:test"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of the Firefox qualification GPU activity verdict"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_firefox_launch_boundary.py"
+kind = "py"
+lines = 160
+purpose = "Replay serialized launch boundary fixtures and reject inconsistent ETL and CI receipts."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of the Firefox launch boundary verdict"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_flip_contract.py"
+kind = "py"
+lines = 168
+purpose = "Check miniport flip declarations and exercise the real Present entry guards."
+callers = []
+dest_kind = "c-test"
+dest_detail = "test_flip_contract"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_logon_ddi_trace.py"
+kind = "py"
+lines = 47
+purpose = "Check parsing of per-process logon DDI logs and adapter observations."
+callers = ["make:test"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of logon_ddi_trace"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_preempt_recorder.py"
+kind = "py"
+lines = 101
+purpose = "Exercise the native preemption recorder and its bounded append-only event sequence."
+callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
+dest_kind = "c-test"
+dest_detail = "test_preempt_recorder"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_publish_nvos.py"
+kind = "py"
+lines = 213
+purpose = "Exercise NVOS publishing, refusals and pruning against local build and transport substitutes."
+callers = ["doc:windrivers2/nvos/README.md", "make:test"]
+dest_kind = "nvos"
+dest_detail = "Rust integration tests of nvos release and asset operations"
+owner_card = "PT-40"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_sampler_lod.py"
+kind = "py"
+lines = 43
+purpose = "Exercise production DDI sampler LOD conversion through a minimal host shim."
+callers = ["doc:windrivers2/notes/make-test-hal-switch-20261201.md", "make:test"]
+dest_kind = "c-test"
+dest_detail = "test_sampler_lod"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_scissor_receipt.py"
+kind = "py"
+lines = 62
+purpose = "Verify the 64 by 64 RGBA8 scissor receipt and exercise oracle controls."
+callers = []
+dest_kind = "collector"
+dest_detail = "Judge scissor results from the guest probe RGBA readback and receipt."
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_timeout_snapshot.py"
+kind = "py"
+lines = 228
+purpose = "Exercise production timeout handling and work-item behavior with offline kernel stubs."
+callers = []
+dest_kind = "c-test"
+dest_detail = "test_timeout_snapshot"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_tutorial07_paired_frames.py"
+kind = "py"
+lines = 211
+purpose = "Exercise archive-derived control and DISPLAY2 comparisons on retained Tutorial07 frames."
+callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md", "doc:windrivers2/notes/g02-tutorial07-display2-pairs.md"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of tutorial07_paired_frames"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_va_history.py"
+kind = "py"
+lines = 66
+purpose = "Check VA history decoding and filtering against records in the miniport's layout."
+callers = ["make:test"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of va_history"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_verify_wow64_run.py"
+kind = "py"
+lines = 94
+purpose = "Exercise valid WoW64 receipts and reject wrong adapters, fallback and missing native draws."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of wow64_native_run_identity"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_vgpu_c04_admission.py"
+kind = "py"
+lines = 171
+purpose = "Replay consumption and refusal of scoped, one-use custody receipts."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of lifecycle mutation admission"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_vgpu_c04_broker.py"
+kind = "py"
+lines = 708
+purpose = "Test c04 mutation and custody protocol against simulated host observations."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of the child lifecycle broker and custody transport"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_vgpu_c04_placement.py"
+kind = "py"
+lines = 222
+purpose = "Test c04 placement apply and rollback with simulated libvirt and systemd failures."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of retained child placement"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_vgpu_c04_transfer.py"
+kind = "py"
+lines = 259
+purpose = "Test exact c04 custody transfer, evidence retention and admission refusals."
+callers = ["import:windrivers2/tests/test_vgpu_c04_admission.py"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of child custody transfer"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_vgpu_rounds.py"
+kind = "py"
+lines = 1243
+purpose = "Exercise round lifecycle and recovery against a temporary root and simulated host."
+callers = ["make:test"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of rounds host and rounds child/base"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_adapter_bits.py"
+kind = "py"
+lines = 28
+purpose = "Reject duplicate, multi-bit or incorrectly assigned WDDM adapter capabilities."
+callers = ["make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_adapter_bits"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_allocation_formats.py"
+kind = "py"
+lines = 977
+purpose = "Test production pre-MDL allocation-format guards and verified shader program staging."
+callers = ["doc:windrivers2/notes/d3d11-bc1-bc3-unorm-20261130.md", "make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_allocation_formats"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_ddi_table.py"
+kind = "py"
+lines = 117
+purpose = "Check DriverEntry Render and Present callback chains with shared map tracing off and on."
+callers = ["make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_ddi_table"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_debug_snapshot.py"
+kind = "py"
+lines = 113
+purpose = "Exercise the production crash-dump callback and v1 through v3 snapshot reader."
+callers = ["doc:windrivers2/notes/d3d-draw-completion-20261129.md", "make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_debug_snapshot with collector replay of native fixtures"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_delivery.py"
+kind = "py"
+lines = 217
+purpose = "Verify trial staging, safe paths and digest-checked transfer with a simulated guest."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Rust tests of WDDM trial staging and guest transfer"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_fence_notification.py"
+kind = "py"
+lines = 1066
+purpose = "Replay fence queries, timer races, preemption and publication failures."
+callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md", "make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_fence_notification"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_lifecycle.py"
+kind = "py"
+lines = 800
+purpose = "Exercise miniport startup and teardown using offline kernel API substitutes."
+callers = ["make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_lifecycle"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_release.py"
+kind = "py"
+lines = 159
+purpose = "Verify release packager compiler argument forwarding and staging refusals without signing."
+callers = ["make:test"]
+dest_kind = "tool-command"
+dest_detail = "Rust tests of rounds build WDDM release packaging"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_resource_handles.py"
+kind = "py"
+lines = 327
+purpose = "Stress production resource allocation and free paths past the 16-bit handle space."
+callers = ["doc:windrivers2/notes/kmd-resource-handle-reservation-20261201.md", "make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_resource_handles"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_rpc_failure.py"
+kind = "py"
+lines = 837
+purpose = "Exercise RPC exchange failure reporting, poison handling and lock-release ordering."
+callers = ["make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_rpc_failure"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tests/test_wddm_same_boot_adopt.py"
+kind = "py"
+lines = 970
+purpose = "Exercise same-boot restart adoption of old RPC rings and re-creation of the host RM session."
+callers = ["make:test"]
+dest_kind = "c-test"
+dest_detail = "test_wddm_same_boot_adopt"
+owner_card = "PT-38"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/attach_nak_probe.py"
+kind = "py"
+lines = 49
+purpose = "Attach the authored NAK probe to a scratch Mesa source tree."
+callers = ["doc:windrivers2/PLAN.md"]
+dest_kind = "tool-command"
+dest_detail = "NAK probe build fixture setup"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/bc_decode_check.py"
+kind = "py"
+lines = 329
+purpose = "Check BC texture texel readbacks against the D3D11 reference decode tolerances."
+callers = []
+dest_kind = "collector"
+dest_detail = "bc_decode"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/browser_capture_artifacts.py"
+kind = "py"
+lines = 20
+purpose = "Verify hashes before reading retained browser capture artifacts."
+callers = ["import:windrivers2/tools/check_firefox_gpu_activity.py", "import:windrivers2/tools/check_firefox_launch_boundary.py", "import:windrivers2/tools/ingest-browser-etw.py"]
+dest_kind = "collector"
+dest_detail = "browser_capture artifact integrity"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/build_tutorial07_paired_capture.sh"
+kind = "sh"
+lines = 112
+purpose = "Build paired Tutorial07 capture executables from pinned SDK and DirectXMath inputs."
+callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md", "doc:windrivers2/notes/g02-tutorial07-display2-pairs.md"]
+dest_kind = "tool-command"
+dest_detail = "Tutorial07 paired-capture probe build"
+owner_card = "PT-24"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/capture-browser-etw.ps1"
+kind = "ps1"
+lines = 164
+purpose = "Capture browser process, image-load and Code Integrity events with trace loss evidence."
+callers = ["doc:windrivers2/tests/browser/README.md", "doc:windrivers2/tests/browser/prelaunch-trace.md"]
+dest_kind = "guest-runner"
+dest_detail = "browser ETW capture"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/capture-firefox-module-receipt.ps1"
+kind = "ps1"
+lines = 92
+purpose = "Record an independent live Firefox process and module identity receipt."
+callers = ["script:windrivers2/tests/browser/run-firefox-qualification.ps1"]
+dest_kind = "guest-runner"
+dest_detail = "live process module receipt"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/capture-wddm-pnp.ps1"
+kind = "ps1"
+lines = 299
+purpose = "Capture WDDM PnP state and verify staged package and registered WGL identity."
+callers = ["doc:windrivers2/README.md", "doc:windrivers2/notes/wddm-startup-autologger.md", "script:windrivers2/tests/test_capture_wddm_pnp.ps1"]
+dest_kind = "guest-runner"
+dest_detail = "WDDM device and driver-store receipt"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/capture-wddm-restart.ps1"
+kind = "ps1"
+lines = 106
+purpose = "Snapshot or compare persistent miniport callback records across a restart."
+callers = []
+dest_kind = "guest-runner"
+dest_detail = "WDDM restart callback receipt"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/capture_registry_binary.ps1"
+kind = "ps1"
+lines = 19
+purpose = "Save a raw registry export and independently read its selected binary values."
+callers = []
+dest_kind = "guest-runner"
+dest_detail = "registry binary capture"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_browser_module_identity.py"
+kind = "py"
+lines = 406
+purpose = "Correlate browser image-load data and Code Integrity XML for module identity."
+callers = ["doc:windrivers2/tests/browser/module-identity.md", "doc:windrivers2/tests/browser/prelaunch-trace.md", "import:windrivers2/tests/test_browser_module_identity.py"]
+dest_kind = "collector"
+dest_detail = "browser_module_identity"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_compiler_bridge.py"
+kind = "py"
+lines = 235
+purpose = "Exercise the in-process shader compiler ABI and SM4 adapter without a GPU."
+callers = ["doc:windrivers2/notes/presentation-scheduler-20261116.md"]
+dest_kind = "c-test"
+dest_detail = "test_compiler_bridge"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_desktop_browser.ps1"
+kind = "ps1"
+lines = 124
+purpose = "Check Edge's GPU module identity and repeated visible WebGL pixel updates."
+callers = ["doc:windrivers2/notes/edge-skia-msaa-20261130.md", "doc:windrivers2/notes/g03-flip-modes-20261129.md"]
+dest_kind = "guest-runner"
+dest_detail = "Edge desktop qualification plan and interactive capture"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_desktop_updates.ps1"
+kind = "ps1"
+lines = 102
+purpose = "Check that incremental compositor updates persist in screen captures."
+callers = ["doc:windrivers2/notes/dwm-flip-copy-20261130.md", "script:windrivers2/tools/check_display_changes.ps1"]
+dest_kind = "guest-runner"
+dest_detail = "desktop incremental update qualification plan"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_display_changes.ps1"
+kind = "ps1"
+lines = 148
+purpose = "Switch Windows display topologies and check composed output after each change."
+callers = ["doc:windrivers2/notes/g03-display-modes-20261130.md", "doc:windrivers2/notes/g03-flip-soak-20261129.md"]
+dest_kind = "guest-runner"
+dest_detail = "desktop display topology qualification plan"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_firefox_gpu_activity.py"
+kind = "py"
+lines = 298
+purpose = "Join Firefox process and GPU Engine records to same-boot DXGI adapter identity."
+callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_firefox_gpu_activity.py"]
+dest_kind = "collector"
+dest_detail = "Firefox qualification GPU activity verdict"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_firefox_launch_boundary.py"
+kind = "py"
+lines = 159
+purpose = "Validate Firefox launch journal identity and retained ETL and Code Integrity boundaries."
+callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_firefox_gpu_activity.py", "import:windrivers2/tools/check_firefox_gpu_activity.py", "script:windrivers2/tests/test_firefox_launch_boundary.py"]
+dest_kind = "collector"
+dest_detail = "Firefox launch boundary verdict"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_flip_order.py"
+kind = "py"
+lines = 138
+purpose = "Check DxgKrnl captures for flips issued before earlier context packets complete."
+callers = ["doc:windrivers2/notes/dwm-flip-copy-20261130.md", "import:windrivers2/tests/test_check_flip_order.py", "make:flip-order-check-test"]
+dest_kind = "collector"
+dest_detail = "flip_order"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_miniport_sections.py"
+kind = "py"
+lines = 41
+purpose = "Require memory access flags on every nonempty miniport PE section."
+callers = ["make:wddm-package"]
+dest_kind = "tool-command"
+dest_detail = "WDDM package PE-section check"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_nvos_placeholders.sh"
+kind = "sh"
+lines = 20
+purpose = "Reject unresolved placeholders in generated NVOS site output."
+callers = ["doc:windrivers2/nvos/README.md", "script:windrivers2/tests/test_publish_nvos.py", "script:windrivers2/tools/publish_nvos.sh"]
+dest_kind = "nvos"
+dest_detail = "nvos release preview placeholder validation"
+owner_card = "PT-40"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_present_operands.py"
+kind = "py"
+lines = 365
+purpose = "Decode Present operands and identify synchronous candidates in retained payloads."
+callers = ["script:windrivers2/tests/test_allocation_etw_ingest.py"]
+dest_kind = "collector"
+dest_detail = "present_operands"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_shader_frontend.py"
+kind = "py"
+lines = 97
+purpose = "Check shader frontend results against real SM4 fixtures without drawing."
+callers = ["doc:windrivers2/notes/presentation-scheduler-20261116.md"]
+dest_kind = "c-test"
+dest_detail = "test_shader_frontend"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_sm5_texture_compiler.py"
+kind = "py"
+lines = 201
+purpose = "Replay FXC Texture2D fixtures through the compiler ABI and inspect SM89 output."
+callers = []
+dest_kind = "c-test"
+dest_detail = "test_sm5_texture_compiler"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_texture_compiler_windows.py"
+kind = "py"
+lines = 40
+purpose = "Compare Windows or Wine texture compiler output to the host bridge fixture."
+callers = ["doc:windrivers2/PLAN.md"]
+dest_kind = "c-test"
+dest_detail = "test_texture_compiler_parity"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_umd_exports.py"
+kind = "py"
+lines = 61
+purpose = "Verify required graphics-driver exports for UMD, WoW64 and ICD outputs."
+callers = ["import:windrivers2/tools/package_wddm_wow64.py", "make:wddm-package", "make:wddm-umd-wow64", "make:wgl-extension-package"]
+dest_kind = "tool-command"
+dest_detail = "driver package export validation"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_wddm_media.py"
+kind = "py"
+lines = 150
+purpose = "Validate amd64 package contents and integrity before creating install media."
+callers = ["import:windrivers2/tests/test_wddm_delivery.py", "import:windrivers2/tools/package_wddm_wow64.py", "import:windrivers2/tools/w11_guest.py", "make:wddm-package"]
+dest_kind = "tool-command"
+dest_detail = "WDDM media validation"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_wddm_version.py"
+kind = "py"
+lines = 48
+purpose = "Compare the packaged miniport's embedded file version with its INF."
+callers = ["import:windrivers2/tests/test_vgpu_rounds.py", "import:windrivers2/tools/package_wddm_wow64.py", "make:wddm-package"]
+dest_kind = "tool-command"
+dest_detail = "WDDM package version validation"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/check_window_drag.ps1"
+kind = "ps1"
+lines = 161
+purpose = "Exercise title-bar dragging and attribute failures to hit testing, input or move-loop state."
+callers = ["doc:windrivers2/notes/g03-flip-soak-20261129.md", "doc:windrivers2/notes/g03-only-display-drag-20261130.md"]
+dest_kind = "guest-runner"
+dest_detail = "desktop window drag qualification"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/compare_tutorial07_paired_frames.py"
+kind = "py"
+lines = 296
+purpose = "Verify Tutorial07 software controls and measure native paired DISPLAY2 frames."
+callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md", "doc:windrivers2/notes/g02-tutorial07-display2-pairs.md", "import:windrivers2/tests/test_tutorial07_paired_frames.py"]
+dest_kind = "collector"
+dest_detail = "tutorial07_paired_frames"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/configure_windows_compiler.py"
+kind = "py"
+lines = 168
+purpose = "Configure a dedicated Mesa cross build for the Windows shader compiler."
+callers = ["doc:windrivers2/PLAN.md", "doc:windrivers2/tests/browser/README.md"]
+dest_kind = "tool-command"
+dest_detail = "Windows Mesa compiler build configuration"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/correlate_present_phase.py"
+kind = "py"
+lines = 311
+purpose = "Correlate probe CPU phase windows with DxgKrnl scheduler records."
+callers = ["script:windrivers2/tests/test_correlate_present_phase.py"]
+dest_kind = "collector"
+dest_detail = "present_phase"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/decode_vgpu_plugin_dispatch.py"
+kind = "py"
+lines = 99
+purpose = "Identify guest RPC dispatch handlers in one specific archived NVIDIA plugin build."
+callers = ["doc:windrivers2/notes/d3d12-gpuva-host-interface-20261129.md"]
+dest_kind = "obsolete"
+dest_detail = "retain archived analysis notes"
+owner_card = "PT-35"
+status = "open"
+reason = "One-off analysis pinned to the historical 535.309.01 plugin layout; the result is recorded in the investigation note."
+
+[[script]]
+path = "windrivers2/tools/desktop_baseline/boot_gap.py"
+kind = "py"
+lines = 167
+purpose = "Measure cold-boot milestones with optional driver install and disabled-adapter control."
+callers = ["doc:windrivers2/notes/boot-gap-20261129.md"]
+dest_kind = "collector"
+dest_detail = "desktop cold-boot timing"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/desktop_baseline/boot_trace.py"
+kind = "py"
+lines = 177
+purpose = "Record and summarize a cold-boot ETW trace of driver load."
+callers = ["doc:windrivers2/notes/boot-gap-20261129.md"]
+dest_kind = "collector"
+dest_detail = "desktop boot ETW summary"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/desktop_baseline/desktop-probe.ps1"
+kind = "ps1"
+lines = 168
+purpose = "Measure responsive shell arrival and composition counters during scripted desktop load."
+callers = ["doc:windrivers2/notes/shell-hang-border-sampler-20261129.md", "script:windrivers2/tools/desktop_baseline/measure.py"]
+dest_kind = "guest-runner"
+dest_detail = "interactive desktop baseline probe"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/desktop_baseline/measure.py"
+kind = "py"
+lines = 530
+purpose = "Measure guest desktop load and composition across adapter configurations."
+callers = ["doc:windrivers2/notes/desktop-baseline-20261129.md", "import:windrivers2/tools/desktop_baseline/boot_gap.py", "import:windrivers2/tools/desktop_baseline/boot_trace.py", "import:windrivers2/tools/logon_ddi_trace.py"]
+dest_kind = "collector"
+dest_detail = "desktop_baseline"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/desktop_baseline/system-sampler.ps1"
+kind = "ps1"
+lines = 51
+purpose = "Sample process CPU, disk activity and DWM PIDs at intervals under SYSTEM."
+callers = ["script:windrivers2/tools/desktop_baseline/measure.py"]
+dest_kind = "guest-runner"
+dest_detail = "guest system performance sampler"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/dwm_soak.py"
+kind = "py"
+lines = 263
+purpose = "Repeat cold boots and interactive shell work, checking that hardware DWM remains stable."
+callers = ["doc:windrivers2/notes/dwm-soak-20261129.md", "doc:windrivers2/notes/g03-flip-soak-20261129.md", "import:windrivers2/tests/test_dwm_soak.py", "import:windrivers2/tools/flip_logon_loop.py"]
+dest_kind = "guest-runner"
+dest_detail = "rounds run DWM cold-boot soak qualification plan"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/dwm_soak_collect.ps1"
+kind = "ps1"
+lines = 68
+purpose = "Collect same-boot DWM processes, loaded modules and display adapter state."
+callers = ["script:windrivers2/tools/dwm_soak.py"]
+dest_kind = "guest-runner"
+dest_detail = "DWM state receipt"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/dwm_soak_shell.ps1"
+kind = "ps1"
+lines = 210
+purpose = "Drive Start, Search, Settings and window drag interactions and log their visible outcomes."
+callers = ["script:windrivers2/tools/dwm_soak.py"]
+dest_kind = "guest-runner"
+dest_detail = "DWM soak interactive workload"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/edge_gpu_info.ps1"
+kind = "ps1"
+lines = 49
+purpose = "Read Edge DevTools GPU information including ANGLE renderer and workarounds."
+callers = ["doc:windrivers2/notes/edge-skia-msaa-20261130.md"]
+dest_kind = "guest-runner"
+dest_detail = "Edge GPU information capture"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/extract_gl_fragment.py"
+kind = "py"
+lines = 20
+purpose = "Extract the production concatenated HLSL fragment for compiler-only fixtures."
+callers = ["make:$(BUILD)/production_gl_fragment.h"]
+dest_kind = "tool-command"
+dest_detail = "GL fragment fixture build step"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/fixtures/verify_wgl_identity.py"
+kind = "py"
+lines = 90
+purpose = "Check a native WGL fixture receipt against the pinned signed-manifest digest."
+callers = ["doc:windrivers2/tools/fixtures/README.md"]
+dest_kind = "collector"
+dest_detail = "native WGL fixture identity"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/flip_logon_loop.py"
+kind = "py"
+lines = 150
+purpose = "Compare interactive logon success across cold boots with desktop flipping on and off."
+callers = ["doc:windrivers2/notes/dwm-flip-logon-20261130.md"]
+dest_kind = "guest-runner"
+dest_detail = "desktop flip logon qualification plan"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/gen_vulkan_catalog_sweep.py"
+kind = "py"
+lines = 109
+purpose = "Generate frozen Vulkan sweep cases from catalogue rows and the registry."
+callers = ["make:$(VULKAN_CATALOG_TABLE)"]
+dest_kind = "tool-command"
+dest_detail = "Vulkan catalogue sweep table build step"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/gen_vulkan_unsupported.py"
+kind = "py"
+lines = 323
+purpose = "Generate the unsupported Vulkan command table from the registry and command list."
+callers = ["import:windrivers2/tools/gen_vulkan_catalog_sweep.py", "make:vulkan-unsupported-table", "make:vulkan-unsupported-table-check"]
+dest_kind = "tool-command"
+dest_detail = "Vulkan unsupported table build and check"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/gen_windows_version.py"
+kind = "py"
+lines = 99
+purpose = "Derive versioned INF and matching Windows VERSIONINFO resources from the authored INF."
+callers = ["import:windrivers2/tools/check_wddm_version.py", "make:$(BUILD)/%-version.rc", "make:$(BUILD)/wddm-version.inf", "make:$(BUILD)/wgl-version.rc"]
+dest_kind = "tool-command"
+dest_detail = "Derive INF DriverVer and VERSIONINFO from the release version inputs."
+owner_card = "PT-06"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/gen_wsi_profile_table.py"
+kind = "py"
+lines = 18
+purpose = "Split registry-generated WSI cases into default and switched expectations."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "WSI profile table build step"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/ingest-browser-etw.py"
+kind = "py"
+lines = 454
+purpose = "Normalize bounded Kernel-Process XML into browser process and image evidence."
+callers = ["doc:windrivers2/tests/browser/README.md", "doc:windrivers2/tests/browser/prelaunch-trace.md", "script:windrivers2/tests/test_browser_etw_ingest.py", "script:windrivers2/tests/test_firefox_gpu_activity.py", "script:windrivers2/tools/check_firefox_gpu_activity.py"]
+dest_kind = "collector"
+dest_detail = "browser_etw"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/logon_ddi_trace.py"
+kind = "py"
+lines = 201
+purpose = "Collect and summarize user-mode driver refusals during Windows logon."
+callers = ["doc:windrivers2/notes/logon-ddi-trace.md", "import:windrivers2/tests/test_logon_ddi_trace.py", "make:test"]
+dest_kind = "collector"
+dest_detail = "logon_ddi_trace"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/package_wddm_release.py"
+kind = "py"
+lines = 237
+purpose = "Build, sign and authenticate the final WDDM release bytes."
+callers = ["import:windrivers2/tests/test_wddm_release.py", "import:windrivers2/tools/package_wddm_wow64.py", "import:windrivers2/tools/verify_vulkan_argv_record.py", "make:wddm-release"]
+dest_kind = "tool-command"
+dest_detail = "Assemble and verify signed WDDM release media in the artifact pipeline."
+owner_card = "PT-09"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/package_wddm_wow64.py"
+kind = "py"
+lines = 156
+purpose = "Stage an unsigned dual-bitness WDDM package from prepared inputs."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "WoW64 WDDM package staging"
+owner_card = "PT-09"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/publish_nvos.sh"
+kind = "sh"
+lines = 235
+purpose = "Build and publish the NVOS site, verify deployed copies and retire unreferenced assets."
+callers = ["doc:plan8.md", "doc:windrivers2/nvos/README.md", "script:windrivers2/tests/test_publish_nvos.py"]
+dest_kind = "nvos"
+dest_detail = "nvos release prepare, release preview, release publish and assets prune --dry-run"
+owner_card = "PT-40"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/read_wddm_debug_snapshot.py"
+kind = "py"
+lines = 67
+purpose = "Find and decode OSVGPU submission snapshots in diagnostic dumps or buffers."
+callers = ["script:windrivers2/tests/test_wddm_debug_snapshot.py"]
+dest_kind = "collector"
+dest_detail = "wddm_debug_snapshot"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/reason14_launch.ps1"
+kind = "ps1"
+lines = 15
+purpose = "Repeatedly open and close a console window in the interactive session."
+callers = ["doc:windrivers2/notes/windows-terminal-reason14-20261130.md"]
+dest_kind = "guest-runner"
+dest_detail = "interactive console launch workload"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/reason14_report.ps1"
+kind = "ps1"
+lines = 42
+purpose = "Attribute terminal Direct3D devices to adapters and tally scheduler errors by reason."
+callers = ["doc:windrivers2/notes/windows-terminal-reason14-20261130.md"]
+dest_kind = "collector"
+dest_detail = "terminal DxgKrnl device and error summary"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/reason14_trace_start.ps1"
+kind = "ps1"
+lines = 6
+purpose = "Start the DxgKrnl trace used for the terminal device-error investigation."
+callers = ["doc:windrivers2/notes/windows-terminal-reason14-20261130.md"]
+dest_kind = "guest-runner"
+dest_detail = "DxgKrnl ETW session start"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/record_vulkan_argv.py"
+kind = "py"
+lines = 20
+purpose = "Serialize exact Vulkan ICD compiler argument tokens in a hex receipt."
+callers = ["make:$(BUILD)/vulkan-icd-argv.record"]
+dest_kind = "tool-command"
+dest_detail = "Vulkan ICD build argument receipt"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/recover_desktop_paint.py"
+kind = "py"
+lines = 66
+purpose = "Recover fully written desktop paint samples after the timed probe is reaped."
+callers = ["import:windrivers2/tests/test_desktop_paint_recovery.py", "import:windrivers2/tools/run_desktop_paint.py", "import:windrivers2/tools/run_desktop_paint_guest.py"]
+dest_kind = "collector"
+dest_detail = "desktop paint recovery verdict"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/replay_compiler_build.py"
+kind = "py"
+lines = 43
+purpose = "Relink a Windows shader compiler from candidate sources using existing Mesa build objects."
+callers = ["script:windrivers2/tools/umd_sweep.sh"]
+dest_kind = "tool-command"
+dest_detail = "UMD sweep compiler rebuild"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/replay_shader_capture.py"
+kind = "py"
+lines = 102
+purpose = "Replay bounded ShaderCapture trace inputs through the native compiler on CPU."
+callers = []
+dest_kind = "c-test"
+dest_detail = "test_shader_capture_replay"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/run-desktop-paint-probe.ps1"
+kind = "ps1"
+lines = 60
+purpose = "Verify and execute the staged paint probe with an interactive-session watchdog."
+callers = ["script:windrivers2/tools/run_desktop_paint_guest.py"]
+dest_kind = "guest-runner"
+dest_detail = "interactive desktop paint probe execution"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/run_desktop_paint.py"
+kind = "py"
+lines = 83
+purpose = "Run a paint probe on the current desktop and retain recoverable evidence."
+callers = []
+dest_kind = "guest-runner"
+dest_detail = "rounds run desktop paint qualification plan"
+owner_card = "PT-36"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/run_desktop_paint_guest.py"
+kind = "py"
+lines = 604
+purpose = "Stage and run the desktop paint probe interactively, then recover and verify guest evidence."
+callers = ["import:windrivers2/tests/test_desktop_paint_recovery.py"]
+dest_kind = "collector"
+dest_detail = "desktop paint guest evidence orchestration"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/select_wddm_offline.cmd"
+kind = "cmd"
+lines = 123
+purpose = "Verify offline driver inventories and select the staged WDDM package in WinPE."
+callers = ["doc:windrivers2/notes/cold-offline-driver-staging.md"]
+dest_kind = "tool-command"
+dest_detail = "WinPE offline WDDM package selection"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/stage_shader_compiler.py"
+kind = "py"
+lines = 134
+purpose = "Stage the Windows shader compiler while requiring a complete import closure."
+callers = ["import:windrivers2/tools/package_wddm_release.py", "import:windrivers2/tools/package_wddm_wow64.py", "make:wddm-package"]
+dest_kind = "tool-command"
+dest_detail = "WDDM package shader compiler staging"
+owner_card = "PT-09"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/stage_wddm_offline.cmd"
+kind = "cmd"
+lines = 47
+purpose = "Stage a driver in an offline Windows volume under guarded WinPE conditions."
+callers = ["doc:windrivers2/notes/cold-offline-driver-staging.md", "script:windrivers2/tools/select_wddm_offline.cmd"]
+dest_kind = "tool-command"
+dest_detail = "WinPE offline WDDM driver staging"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/trace_d3d_device_support.ps1"
+kind = "ps1"
+lines = 61
+purpose = "Run the Direct3D API probe interactively while attributing image loads and adapter capabilities."
+callers = ["doc:windrivers2/notes/d3d9-d3d12-device-creation-20261129.md"]
+dest_kind = "guest-runner"
+dest_detail = "Direct3D API probe manifest and image-load capture"
+owner_card = "PT-24"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/trace_dwm_blits.ps1"
+kind = "ps1"
+lines = 64
+purpose = "Capture and summarize DWM blit rectangles and subrectangles from DxgKrnl ETW."
+callers = ["doc:windrivers2/notes/g03-dwm-blt-present-20261129.md"]
+dest_kind = "collector"
+dest_detail = "dwm_blits"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/trace_umd_presents.ps1"
+kind = "ps1"
+lines = 73
+purpose = "Capture and tally traced OSVGPU Present and DXGI Blt callbacks by process."
+callers = ["doc:windrivers2/notes/g03-flip-model-20261129.md", "doc:windrivers2/notes/g03-present-copy-path-20261129.md"]
+dest_kind = "collector"
+dest_detail = "umd_present_callbacks"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/tutorial07_bmp.py"
+kind = "py"
+lines = 14
+purpose = "Validate and read fixed-size top-down 32-bit Tutorial07 BMP payloads."
+callers = ["import:windrivers2/tools/compare_tutorial07_paired_frames.py", "import:windrivers2/tools/verify_tutorial07_frames.py"]
+dest_kind = "collector"
+dest_detail = "shared Tutorial07 BMP reader"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/umd_resource_asks.py"
+kind = "py"
+lines = 79
+purpose = "Summarize resource and view creation requests and failures from per-process UMD logs."
+callers = ["doc:windrivers2/notes/dwm-resources-20261130.md"]
+dest_kind = "collector"
+dest_detail = "umd_resource_requests"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/umd_sweep.sh"
+kind = "sh"
+lines = 143
+purpose = "Build and replay the UMD sweep over a read-only Wine base with private writes."
+callers = ["doc:windrivers2/mk/tests/README.md", "doc:windrivers2/notes/d3d9-combiners-20261130.md", "make:umd-sweep"]
+dest_kind = "tool-command"
+dest_detail = "rounds gate UMD sweep and isolated Wine setup"
+owner_card = "PT-12"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/upload_trace_arm.ps1"
+kind = "ps1"
+lines = 22
+purpose = "Arm driver upload and map tracing for the next Windows boot."
+callers = ["doc:windrivers2/notes/d3d11-staging-upload-20261129.md", "script:windrivers2/tools/upload_trace_report.ps1"]
+dest_kind = "guest-runner"
+dest_detail = "boot-persistent upload ETW session"
+owner_card = "PT-19"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/upload_trace_report.ps1"
+kind = "ps1"
+lines = 52
+purpose = "Stop upload tracing and aggregate map and upload timing by process and operation."
+callers = ["doc:windrivers2/notes/d3d11-staging-upload-20261129.md", "doc:windrivers2/notes/dwm-present-wait-order-20261130.md", "script:windrivers2/tools/upload_trace_arm.ps1"]
+dest_kind = "collector"
+dest_detail = "upload_and_map_summary"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/va_history.py"
+kind = "py"
+lines = 74
+purpose = "Decode the miniport GPU virtual-address history from raw or hexadecimal registry data."
+callers = ["doc:windrivers2/notes/aperture-overcommit-20261130.md", "import:windrivers2/tests/test_va_history.py", "make:test"]
+dest_kind = "collector"
+dest_detail = "va_history"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/validate_fb_profile_pair.py"
+kind = "py"
+lines = 103
+purpose = "Validate that raw Fn51 and Fn80 values belong to the same StartDevice attempt."
+callers = ["doc:windrivers2/notes/fb-profile-pair-acquisition.md", "script:windrivers2/tests/test_fb_profile_pair.py"]
+dest_kind = "collector"
+dest_detail = "framebuffer_profile_pair"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/verify_native_receipt.py"
+kind = "py"
+lines = 86
+purpose = "Compare selected REG_BINARY exports to independently captured registry bytes."
+callers = []
+dest_kind = "collector"
+dest_detail = "registry binary receipt comparison"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/verify_tutorial07_frames.py"
+kind = "py"
+lines = 198
+purpose = "Compare archived Tutorial07 staging frames and classify desktop update bursts."
+callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md"]
+dest_kind = "collector"
+dest_detail = "tutorial07 archived frame verification"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/verify_vulkan_argv_record.py"
+kind = "py"
+lines = 5
+purpose = "Validate the build's Vulkan argument receipt with the release packager parser."
+callers = ["make:wddm-package"]
+dest_kind = "tool-command"
+dest_detail = "Vulkan ICD build argument receipt validation"
+owner_card = "PT-39"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/verify_wow64_run.py"
+kind = "py"
+lines = 92
+purpose = "Verify WoW64 evidence against pinned LUID and module digests and native D3D9/10 outcomes."
+callers = ["import:windrivers2/tests/test_verify_wow64_run.py"]
+dest_kind = "collector"
+dest_detail = "wow64_native_run_identity"
+owner_card = "PT-35"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/vgpu_admission_lock.py"
+kind = "py"
+lines = 81
+purpose = "Serialize Edi mutations and enforce c04 admission and custody fences."
+callers = ["import:windrivers2/tests/test_vgpu_c04_admission.py", "import:windrivers2/tests/test_vgpu_c04_broker.py", "import:windrivers2/tests/test_vgpu_c04_placement.py", "import:windrivers2/tests/test_vgpu_c04_transfer.py", "import:windrivers2/tools/vgpu_c04_broker.py", "import:windrivers2/tools/vgpu_c04_client.py", "import:windrivers2/tools/vgpu_c04_placement.py", "import:windrivers2/tools/vgpu_rounds.py"]
+dest_kind = "tool-command"
+dest_detail = "shared lifecycle mutation admission"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/vgpu_c04_broker.py"
+kind = "py"
+lines = 1073
+purpose = "Broker constrained c04 custody and host lifecycle mutations."
+callers = ["import:windrivers2/tests/test_vgpu_c04_broker.py", "import:windrivers2/tests/test_vgpu_c04_transfer.py", "import:windrivers2/tools/vgpu_c04_client.py", "import:windrivers2/tools/vgpu_c04_placement.py", "script:windrivers2/tools/vgpu_c04_forced.py"]
+dest_kind = "tool-command"
+dest_detail = "rounds child lifecycle broker"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/vgpu_c04_client.py"
+kind = "py"
+lines = 246
+purpose = "Submit bounded c04 custody requests and verify broker receipts."
+callers = ["import:windrivers2/tests/test_vgpu_c04_broker.py"]
+dest_kind = "tool-command"
+dest_detail = "rounds child custody transport"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/vgpu_c04_forced.py"
+kind = "py"
+lines = 64
+purpose = "Dispatch an allowlisted SSH command to the installed c04 broker."
+callers = ["doc:windrivers2/notes/vgpu-rounds-spec.md"]
+dest_kind = "tool-command"
+dest_detail = "host lifecycle authorization entry point"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/vgpu_c04_placement.py"
+kind = "py"
+lines = 235
+purpose = "Apply and roll back approved c04 placement while preserving retained child state."
+callers = ["doc:windrivers2/notes/vgpu-c04-placement.md", "import:windrivers2/tests/test_vgpu_c04_placement.py"]
+dest_kind = "tool-command"
+dest_detail = "retained child placement transaction"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/vgpu_rounds.py"
+kind = "py"
+lines = 1637
+purpose = "Manage base and disposable child resources on Edi with auditable lifecycle records."
+callers = ["doc:windrivers2/PLAN6.md", "doc:windrivers2/notes/vgpu-rounds-spec.md", "import:windrivers2/tests/test_vgpu_c04_broker.py", "import:windrivers2/tests/test_vgpu_c04_transfer.py", "import:windrivers2/tests/test_vgpu_rounds.py", "import:windrivers2/tools/vgpu_c04_broker.py", "import:windrivers2/tools/vgpu_c04_placement.py", "make:test", "script:windrivers2/tools/desktop_baseline/measure.py"]
+dest_kind = "tool-command"
+dest_detail = "rounds host lifecycle operations and rounds child and rounds base commands"
+owner_card = "PT-18"
+status = "open"
+
+[[script]]
+path = "windrivers2/tools/w11_guest.py"
+kind = "py"
+lines = 330
+purpose = "Verify guest identity and move, install or query WDDM artifacts through QGA."
+callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_wddm_delivery.py", "import:windrivers2/tools/run_desktop_paint_guest.py"]
+dest_kind = "tool-command"
+dest_detail = "rounds run trial install using runner adapters, put, get, hash and install"
+owner_card = "PT-18"
+status = "open"
+
+[[untracked_helper]]
+path = "/usr/local/libexec/vgpu-c04/run_broker.py"
+kind = "py"
+lines = 29
+purpose = "Verify the installed c04 broker payload and launch the broker."
+callers = ["script:windrivers2/tools/vgpu_c04_forced.py"]
+dest_kind = "tool-command"
+dest_detail = "PT-18 replaces the broker launcher and records the deployed Edi bytes. This archived copy awaits deployed-byte comparison. PT-32 owns the access path."
+owner_card = "PT-18"
+status = "open"
+sha256 = "003cd4172377a8b948a2bd5622fe5828845316bebf44b61213df30057b651cf6"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/003cd4172377a8b948a2bd5622fe5828845316bebf44b61213df30057b651cf6/run_broker.py"
+
+[[untracked_helper]]
+path = "/usr/local/libexec/vgpu-c04/trusted_install.py"
+kind = "py"
+lines = 56
+purpose = "Verify installed c04 payload ownership, permissions and integrity."
+callers = ["import:/usr/local/libexec/vgpu-c04/run_broker.py"]
+dest_kind = "tool-command"
+dest_detail = "PT-18 replaces the installed payload integrity checks and records the deployed Edi bytes. This archived copy awaits deployed-byte comparison. PT-32 owns the access path."
+owner_card = "PT-18"
+status = "open"
+sha256 = "a5ce350b54b487cfb59dce4cc0fa2900799f9b6e0ed612b95f5ee68d39572c9d"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/a5ce350b54b487cfb59dce4cc0fa2900799f9b6e0ed612b95f5ee68d39572c9d/trusted_install.py"
+
+[[untracked_helper]]
+path = "tmp/runs/F02/plan8-326-integrated-observer/bundle/controller.py"
+kind = "py"
+lines = 468
+purpose = "Coordinate the managed native run and collect its results."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "rounds run managed native orchestration"
+owner_card = "PT-21"
+status = "open"
+sha256 = "7bb77bfb73b0decc736d395887c2c84b0289c51d918f1af959a1fec92d486156"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/7bb77bfb73b0decc736d395887c2c84b0289c51d918f1af959a1fec92d486156/controller.py"
+
+[[untracked_helper]]
+path = "tmp/runs/F13/plan8-card340-lifecycle/keeper/headroom.py"
+kind = "py"
+lines = 41
+purpose = "Calculate host resource headroom from measured usage and guest allocations."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Resource headroom accounting for retention and reclamation."
+owner_card = "PT-33"
+status = "open"
+sha256 = "8510e5bd36c0f5387b5f433706d888acd478aa7b447b5384032fd845348e68fa"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/8510e5bd36c0f5387b5f433706d888acd478aa7b447b5384032fd845348e68fa/headroom.py"
+
+[[untracked_helper]]
+path = "tmp/runs/F13/plan8-card340-lifecycle/keeper/observe-domain.py"
+kind = "py"
+lines = 69
+purpose = "Observe a managed domain and record status during a native run."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Host and domain observation for native-run safeguards."
+owner_card = "PT-30"
+status = "open"
+sha256 = "661569e2d9d39875d16295968f4af76e6f4abcbd707fad008ee4448b77dd6c86"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/661569e2d9d39875d16295968f4af76e6f4abcbd707fad008ee4448b77dd6c86/observe-domain.py"
+
+[[untracked_helper]]
+path = "tmp/runs/F13/plan8-card340-lifecycle/keeper/resources.sh"
+kind = "sh"
+lines = 25
+purpose = "Gather host and guest resource usage for admission."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "Host resource accounting for workload admission."
+owner_card = "PT-22"
+status = "open"
+sha256 = "cd3b4f52e4ce70287e1b51b8eb334d955d2ffd149743fcdc504918e2106154de"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/cd3b4f52e4ce70287e1b51b8eb334d955d2ffd149743fcdc504918e2106154de/resources.sh"
+
+[[untracked_helper]]
+path = "tmp/runs/F264r3/20261203T053130Z/scripts/env.sh"
+kind = "sh"
+lines = 17
+purpose = "Set private scratch, cache and Wine paths and pin compiler and SDK inputs for a lane build."
+callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/checks.sh", "script:tmp/runs/F264r3/20261203T053130Z/scripts/mutants.sh"]
+dest_kind = "tool-command"
+dest_detail = "rounds build environment and private scratch setup"
+owner_card = "PT-07"
+status = "open"
+sha256 = "6d7bbca3ad01080f60fdbe203bec23f3b3af053e21ac43d0b7f31dbf9331c0d9"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/6d7bbca3ad01080f60fdbe203bec23f3b3af053e21ac43d0b7f31dbf9331c0d9/env.sh"
+
+[[untracked_helper]]
+path = "tmp/runs/F264r3/20261203T053130Z/scripts/extra.mk"
+kind = "mk"
+lines = 2
+purpose = "Provide packaging-specific build overrides."
+callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"]
+dest_kind = "tool-command"
+dest_detail = "Typed build environment and packaging input configuration."
+owner_card = "PT-07"
+status = "open"
+sha256 = "6e8ba4b9ec7fc5fd825347f64b04ef16097aa369c7760ab6f683b5ece9fae7d8"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/6e8ba4b9ec7fc5fd825347f64b04ef16097aa369c7760ab6f683b5ece9fae7d8/extra.mk"
+
+[[untracked_helper]]
+path = "tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"
+kind = "sh"
+lines = 87
+purpose = "Build and sign trial media for a pinned source tree, feature set and version."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "rounds build profile and signed artifact pipeline"
+owner_card = "PT-09"
+status = "open"
+sha256 = "0ee9798a112029e53635b6f28cc558b4d6517098a5d2f2794531fa4aae9c8ff2"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/0ee9798a112029e53635b6f28cc558b4d6517098a5d2f2794531fa4aae9c8ff2/package.sh"
+
+[[untracked_helper]]
+path = "tmp/runs/G01/369-20261203T083211Z/job1.cmd"
+kind = "cmd"
+lines = 4
+purpose = "Launch the first fullscreen present workload and record its output and exit code."
+callers = []
+dest_kind = "collector"
+dest_detail = "Run the first present-ratio observation window with its workload receipt."
+owner_card = "PT-35"
+status = "open"
+sha256 = "8938e13ff02741ca8cbe71e747f119a11903c780f450b9fa683616ad6de27b18"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/8938e13ff02741ca8cbe71e747f119a11903c780f450b9fa683616ad6de27b18/job1.cmd"
+
+[[untracked_helper]]
+path = "tmp/runs/G01/369-20261203T083211Z/job2.cmd"
+kind = "cmd"
+lines = 4
+purpose = "Launch the second fullscreen present workload and record its output and exit code."
+callers = []
+dest_kind = "collector"
+dest_detail = "Run the second present-ratio observation window with its workload receipt."
+owner_card = "PT-35"
+status = "open"
+sha256 = "ff75f2ccf6f4bc5eea08b8c8aed7bed8116a827bc90282e7b6d11092a0e3873c"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/ff75f2ccf6f4bc5eea08b8c8aed7bed8116a827bc90282e7b6d11092a0e3873c/job2.cmd"
+
+[[untracked_helper]]
+path = "tmp/runs/G01/369-20261203T083211Z/reader.ps1"
+kind = "ps1"
+lines = 16
+purpose = "Read the guest present counter and record timestamps and value types around each read."
+callers = []
+dest_kind = "collector"
+dest_detail = "Present-ratio counter collector with timestamped reads."
+owner_card = "PT-35"
+status = "open"
+sha256 = "971083f5e1283f2eb0c636c963b5e41ffa791b807cefec7fa0b04f97f7e9cb0f"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/971083f5e1283f2eb0c636c963b5e41ffa791b807cefec7fa0b04f97f7e9cb0f/reader.ps1"
+
+[[untracked_helper]]
+path = "tmp/runs/G02/29m-20261203T105300Z/scripts/session.py"
+kind = "py"
+lines = 148
+purpose = "Install trial media, run interactive probes, and retrieve screenshots and traces for a managed child."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "rounds run orchestration with runner exec, install, screenshot and file transfer"
+owner_card = "PT-21"
+status = "open"
+sha256 = "52ad0237864cd281f0cee29708e898159cc5bc30e7de9e1f8eb3df9fad050586"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/52ad0237864cd281f0cee29708e898159cc5bc30e7de9e1f8eb3df9fad050586/session.py"
+
+[[untracked_helper]]
+path = "tmp/runs/G02/362-20261203T084352Z/install.ps1"
+kind = "ps1"
+lines = 33
+purpose = "Verify trial-media digests and install the driver in the guest."
+callers = []
+dest_kind = "guest-runner"
+dest_detail = "Runner install with the PT-11 media binding verified before installation."
+owner_card = "PT-19"
+status = "open"
+sha256 = "3b8cfd0dd0c1c46d21dffb9a43d315c4f2e5a2f136c5f32ba7d8ad3e87fe610e"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/3b8cfd0dd0c1c46d21dffb9a43d315c4f2e5a2f136c5f32ba7d8ad3e87fe610e/install.ps1"
+
+[[untracked_helper]]
+path = "tmp/runs/G02/401-20261203T083110Z/session/session-armC.py"
+kind = "py"
+lines = 411
+purpose = "Run the installed control and same-boot device restart sequence while retaining per-step native evidence."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "rounds run lifecycle plan using runner device and exec"
+owner_card = "PT-21"
+status = "open"
+sha256 = "08425468f79d4fb6197cfb7c1cb584ec1fbfcf09dd304a9b677a9511b10bdb0c"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/08425468f79d4fb6197cfb7c1cb584ec1fbfcf09dd304a9b677a9511b10bdb0c/session-armC.py"
+
+[[untracked_helper]]
+path = "tmp/runs/G02/401-20261203T083110Z/soak.py"
+kind = "py"
+lines = 74
+purpose = "Repeat native workload phases and retain kernel logs with a stop on a new NVIDIA Xid."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "rounds host journal follow and Xid stop and quarantine"
+owner_card = "PT-30"
+status = "open"
+sha256 = "b0ad3a3cdd7acb9744b2b89443172e9e080a1b3ec079939df6453a2fe6e85f35"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/b0ad3a3cdd7acb9744b2b89443172e9e080a1b3ec079939df6453a2fe6e85f35/soak.py"
+
+[[untracked_helper]]
+path = "tmp/runs/G02/goal7-card372-media/source/windres"
+kind = "sh"
+lines = 2
+purpose = "Wrap windres for the trial package build."
+callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"]
+dest_kind = "tool-command"
+dest_detail = "Resource compiler invocation in the signed artifact pipeline."
+owner_card = "PT-09"
+status = "open"
+sha256 = "7c83863841849f6e3c7556e2bc5708ef2b150c257704f5a4e5731d18d70ddc62"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/7c83863841849f6e3c7556e2bc5708ef2b150c257704f5a4e5731d18d70ddc62/windres"
+
+[[untracked_helper]]
+path = "tmp/runs/G02/takeover-374-20261203T064300Z/bin/health.ps1"
+kind = "ps1"
+lines = 8
+purpose = "Capture guest PnP problem codes, events and crash dumps."
+callers = []
+dest_kind = "guest-runner"
+dest_detail = "Runner health collection for PnP status, events and crash dumps."
+owner_card = "PT-19"
+status = "open"
+sha256 = "fc73a331bf14d4a85fc5f4d55331e60e943e84d7b6bb2f9a306a5b8534208354"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/fc73a331bf14d4a85fc5f4d55331e60e943e84d7b6bb2f9a306a5b8534208354/health.ps1"
+
+[[untracked_helper]]
+path = "tmp/runs/G04/399b-20261203T084022Z/run.py"
+kind = "py"
+lines = 113
+purpose = "Sample guest DWM memory and pools into samples.csv."
+callers = []
+dest_kind = "collector"
+dest_detail = "DWM memory and pool sampling collector."
+owner_card = "PT-35"
+status = "open"
+sha256 = "faba5eb686f9c7a30c99ad69156c8069dbd915cf5c820d863ed794b48bbad554"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/faba5eb686f9c7a30c99ad69156c8069dbd915cf5c820d863ed794b48bbad554/run.py"
+
+[[untracked_helper]]
+path = "tmp/runs/R388/20261203T0844Z/replay.sh"
+kind = "sh"
+lines = 12
+purpose = "Replay offline qualification checks for a staged patch."
+callers = []
+dest_kind = "tool-command"
+dest_detail = "rounds gate offline qualification replay"
+owner_card = "PT-12"
+status = "open"
+sha256 = "b4e48ee8f4bd6d58ed63b086b041970c369b08ddf677cab85dbaafeac70ad203"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/b4e48ee8f4bd6d58ed63b086b041970c369b08ddf677cab85dbaafeac70ad203/replay.sh"
+
+[[untracked_helper]]
+path = "tmp/runs/X01/plan8-card390-fixer/qualify.sh"
+kind = "sh"
+lines = 38
+purpose = "Verify the queued patch digest, replay it against main and rerun qualification checks."
+callers = ["script:tmp/runs/X01/plan8-card390-fixer/run.sh"]
+dest_kind = "tool-command"
+dest_detail = "Merge train patch verification, replay and checks."
+owner_card = "PT-17"
+status = "open"
+sha256 = "6f5d21b2089f5593af79a7f2b6d1698e08115f96f2815b9642a40d651031536a"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/6f5d21b2089f5593af79a7f2b6d1698e08115f96f2815b9642a40d651031536a/qualify.sh"
