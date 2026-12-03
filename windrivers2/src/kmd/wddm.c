@@ -6340,6 +6340,9 @@ done:
 }
 #endif
 
+static VOID osvgpu_wddm_release_private_backings(osvgpu_wddm_adapter *adapter,
+    BOOLEAN remove);
+
 static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter = miniport_context;
@@ -6377,6 +6380,7 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
     osvgpu_wddm_record_adopt_state(adapter);
 #endif
+    osvgpu_wddm_release_private_backings(adapter, FALSE);
     osvgpu_wddm_unmap_bar(adapter);
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
@@ -6443,6 +6447,7 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
         L"RemoveDevicePreemptTelemetryV1");
     osvgpu_wddm_record_qword(L"RemoveDevicePreemptTelemetryStatus",
         (ULONG)export_status);
+    osvgpu_wddm_release_private_backings(adapter, TRUE);
     osvgpu_wddm_unmap_bar(adapter);
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
@@ -10454,6 +10459,57 @@ static VOID osvgpu_wddm_release_allocation_backing(
     allocation->backing_system_address = NULL;
 }
 
+/* Stop has drained CPU consumers. Reclaim private backing after a root FREE
+ * or an individually acknowledged unmap. An active/uncertain submission can
+ * still reference these pages, even after its OS fence has been dropped.
+ * Remove abandons what remains: the pages, MDL and PFN tables stay
+ * allocated like other host-visible pages; only the descriptor goes. */
+static ULONG osvgpu_wddm_release_private_backing(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_allocation **slot, BOOLEAN client_freed, BOOLEAN remove)
+{
+    osvgpu_wddm_allocation *allocation = *slot;
+    BOOLEAN abandoned = FALSE;
+    if (allocation == NULL)
+        return 0;
+    if (!client_freed &&
+        (adapter->graphics_restart_blocked || adapter->bar0 == NULL ||
+         adapter->message_page == NULL ||
+         !NT_SUCCESS(osvgpu_wddm_free_gpu_backing(adapter, allocation)))) {
+        if (!remove)
+            return 0;
+        abandoned = TRUE;
+    }
+    *slot = NULL;
+    if (!abandoned)
+        osvgpu_wddm_release_allocation_backing(allocation);
+    allocation->magic = 0;
+    ExFreePoolWithTag(allocation, OSVGPU_WDDM_ALLOCATION_TAG);
+    return abandoned;
+}
+
+static VOID osvgpu_wddm_release_private_backings(osvgpu_wddm_adapter *adapter,
+    BOOLEAN remove)
+{
+    BOOLEAN client_freed = FALSE;
+    ULONG abandoned = 0;
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    client_freed = adapter->adopt_client_freed;
+#endif
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    abandoned += osvgpu_wddm_release_private_backing(adapter,
+        &adapter->texture_backing, client_freed, remove);
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    abandoned += osvgpu_wddm_release_private_backing(adapter,
+        &adapter->resolve_backing, client_freed, remove);
+#endif
+    for (ULONG i = 0; i < RTL_NUMBER_OF(adapter->nvenc_buffers); ++i)
+        abandoned += osvgpu_wddm_release_private_backing(adapter,
+            &adapter->nvenc_buffers[i], client_freed, remove);
+    osvgpu_wddm_escape_unlock(adapter);
+    if (abandoned)
+        osvgpu_wddm_record_qword(L"PrivateBackingAbandonedTrace", abandoned);
+}
+
 /* Caller holds escape_mutex at PASSIVE_LEVEL. Failed published backing is
  * retained and never replayed: a timed-out host RPC may still own its PFNs. */
 static NTSTATUS osvgpu_wddm_prepare_internal_backing(osvgpu_wddm_adapter *adapter,
@@ -11143,6 +11199,50 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
     return status;
 }
 
+/* Dxgkrnl owns the input list and can supply pageable storage. Capture
+ * it before raising IRQL, then check and mark the whole batch atomically. */
+static NTSTATUS osvgpu_wddm_mark_allocations_destroying(osvgpu_wddm_adapter *adapter,
+    UINT count, const HANDLE *handles)
+{
+    HANDLE local[8];
+    const SIZE_T bytes = (SIZE_T)count * sizeof(*handles);
+    HANDLE *resident = local;
+    if (count > RTL_NUMBER_OF(local)) {
+        resident = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, OSVGPU_WDDM_ALLOCATION_TAG);
+        if (resident == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(resident, handles, bytes);
+
+    NTSTATUS status = STATUS_SUCCESS;
+    KIRQL old_irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    for (UINT i = 0; i < count; ++i) {
+        const osvgpu_wddm_allocation *allocation = resident[i];
+        if (allocation == adapter->d16_active_source ||
+            allocation == adapter->d16_active_destination
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+            || allocation->resolve_pins
+#endif
+        ) {
+            status = STATUS_DEVICE_BUSY;
+            break;
+        }
+    }
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    if (NT_SUCCESS(status)) {
+        for (UINT i = 0; i < count; ++i) {
+            osvgpu_wddm_allocation *allocation = resident[i];
+            allocation->resolve_destroying = TRUE;
+        }
+    }
+#endif
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+    if (resident != local)
+        ExFreePoolWithTag(resident, OSVGPU_WDDM_ALLOCATION_TAG);
+    return status;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
     HANDLE adapter_handle, IN_CONST_PDXGKARG_DESTROYALLOCATION args)
 {
@@ -11186,28 +11286,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
     }
     osvgpu_wddm_drain_va_users(adapter, (ULONGLONG)last_use);
     ExAcquireFastMutex(&adapter->escape_mutex);
+    NTSTATUS pin_status = osvgpu_wddm_mark_allocations_destroying(adapter,
+        args->NumAllocations, args->pAllocationList);
+    if (!NT_SUCCESS(pin_status)) {
+        osvgpu_wddm_escape_unlock(adapter);
+        return pin_status;
+    }
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
     KIRQL resolve_irql;
-    KeAcquireSpinLock(&adapter->graphics_submit_lock, &resolve_irql);
-    for (i = 0; i < args->NumAllocations; ++i) {
-        const osvgpu_wddm_allocation *allocation = args->pAllocationList[i];
-        if (allocation == adapter->d16_active_source ||
-            allocation == adapter->d16_active_destination
-#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
-            || allocation->resolve_pins
 #endif
-        ) {
-            KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
-            osvgpu_wddm_escape_unlock(adapter);
-            return STATUS_DEVICE_BUSY;
-        }
-    }
-#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
-    for (i = 0; i < args->NumAllocations; ++i) {
-        osvgpu_wddm_allocation *allocation = args->pAllocationList[i];
-        allocation->resolve_destroying = TRUE;
-    }
-#endif
-    KeReleaseSpinLock(&adapter->graphics_submit_lock, resolve_irql);
     for (i = 0; i < args->NumAllocations; ++i) {
         osvgpu_wddm_allocation *allocation =
             (osvgpu_wddm_allocation *)args->pAllocationList[i];

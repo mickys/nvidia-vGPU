@@ -32,6 +32,8 @@ for name in ("PERIOD_100NS", "CACHED_PERIOD_100NS", "MIN_WAIT_100NS",
              "IDLE_TICKS", "STATIC_TICKS"):
     start = source.index(f"#define OSVGPU_WDDM_POST_{name} ")
     print(source[start:source.index("\n", start)])
+start = source.index("#define OSVGPU_WDDM_ALLOCATION_TAG ")
+print(source[start:source.index("\n", start)])
 print("static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *, PCWSTR);")
 
 print("typedef struct osvgpu_wddm_process osvgpu_wddm_process;")
@@ -106,6 +108,9 @@ for signature in (
     "static void osvgpu_wddm_open_graphics_admission(",
     "static VOID osvgpu_wddm_stop_graphics_completion(",
     "static void osvgpu_wddm_record_teardown_status(",
+    "static ULONG osvgpu_wddm_release_private_backing(",
+    "static VOID osvgpu_wddm_release_private_backings(",
+    "static NTSTATUS osvgpu_wddm_mark_allocations_destroying(",
     "static NTSTATUS NTAPI osvgpu_wddm_stop_device(",
     "static NTSTATUS NTAPI osvgpu_wddm_remove_device(",
     "static void osvgpu_wddm_record_restart_callback(",
@@ -119,4 +124,7 @@ for signature in (
             signature not in source:
         continue  # Allow the same fixture to run against the prior candidate.
     start = source.index(signature)
+    # Skip forward declarations: a definition reaches "{" before ";".
+    while source.index(";", start) < source.index("{", start):
+        start = source.index(signature, start + 1)
     print(source[start:source.index("\n}", start) + 2])

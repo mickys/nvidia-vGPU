@@ -96,8 +96,13 @@ static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
     return status;
 }
 
+static ULONGLONG private_abandoned_trace;
 static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG value)
 {
+    if (!wcscmp(name, L"PrivateBackingAbandonedTrace")) {
+        CHECK(!lock_depth);
+        private_abandoned_trace = value;
+    }
     if (!wcscmp(name, L"StopDevicePreemptTelemetryStatus") ||
         !wcscmp(name, L"RemoveDevicePreemptTelemetryStatus")) {
         CHECK(value == STATUS_SUCCESS);
@@ -149,10 +154,17 @@ static void osvgpu_wddm_record_descriptor(ULONG sequence, PCWSTR name,
 #define KeAcquireSpinLock(lock, irql) (check_lock_acquire(), *(irql) = PASSIVE_LEVEL)
 #define KeReleaseSpinLock(lock, irql) do { CHECK(lock_depth-- == 1); (void)(irql); } while (0)
 
+/* Simulate the OS paging out the input at DISPATCH_LEVEL. */
+static HANDLE *pageable_handle;
+static HANDLE pageable_handle_value;
 static void check_lock_acquire(void)
 {
     CHECK(lock_depth++ == 0);
     ++lock_acquires;
+    if (pageable_handle != NULL) {
+        pageable_handle_value = *pageable_handle;
+        *pageable_handle = NULL;
+    }
 }
 
 #define ExSetTimer set_timer
@@ -261,6 +273,11 @@ static void capture_wait(PEX_RUNDOWN_REF rundown);
 #undef ExWaitForRundownProtectionRelease
 #define ExWaitForRundownProtectionRelease capture_wait
 #endif
+static NTSTATUS mock_free_gpu_backing(void *context, void *allocation);
+static void mock_release_backing(void *allocation);
+#define osvgpu_wddm_free_gpu_backing mock_free_gpu_backing
+#define osvgpu_wddm_release_allocation_backing mock_release_backing
+#define osvgpu_wddm_escape_unlock(adapter) ExReleaseFastMutex(&(adapter)->escape_mutex)
 #include "stop_callbacks.inc"
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
 
@@ -565,8 +582,37 @@ static void free_item(PIO_WORKITEM item)
     ++items;
 }
 
+static osvgpu_wddm_allocation private_backing;
+static HANDLE resident_handles[16];
+static unsigned allocation_count, allocation_frees;
+static BOOLEAN private_backing_live, resident_handles_live;
+static BOOLEAN remote_backing_live;
+
+static NTSTATUS mock_free_gpu_backing(void *context, void *allocation)
+{
+    CHECK(context == &adapter && allocation == &private_backing);
+    CHECK(adapter.bar0 != NULL && !lock_depth && private_backing_live);
+    CHECK(remote_backing_live);
+    remote_backing_live = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static void mock_release_backing(void *allocation)
+{
+    CHECK(allocation == &private_backing && private_backing_live);
+    CHECK(!remote_backing_live && !lock_depth);
+}
+
 static void free_context(PVOID context, ULONG tag)
 {
+    if (context == &private_backing || context == resident_handles) {
+        BOOLEAN *live = context == &private_backing ?
+            &private_backing_live : &resident_handles_live;
+        CHECK(tag == OSVGPU_WDDM_ALLOCATION_TAG && *live && !lock_depth);
+        *live = FALSE;
+        ++allocation_frees;
+        return;
+    }
     if (context == post_scratch) {
         CHECK(tag == OSVGPU_WDDM_TAG);
         ++post_line_frees;
@@ -1695,6 +1741,18 @@ static void post_free_ranges(PVOID ranges)
 }
 static PVOID post_allocate(ULONG64 flags, SIZE_T bytes, ULONG tag)
 {
+    if (tag == OSVGPU_WDDM_ALLOCATION_TAG) {
+        CHECK(flags == POOL_FLAG_NON_PAGED && !lock_depth);
+        ++allocation_count;
+        if (bytes == sizeof(private_backing)) {
+            CHECK(!private_backing_live);
+            private_backing_live = TRUE;
+            return &private_backing;
+        }
+        CHECK(bytes <= sizeof(resident_handles) && !resident_handles_live);
+        resident_handles_live = TRUE;
+        return resident_handles;
+    }
     CHECK(flags == POOL_FLAG_NON_PAGED && tag == OSVGPU_WDDM_TAG &&
           bytes == osvgpu_wddm_post_scratch_bytes(adapter.post.info.Width) &&
           bytes <= sizeof(post_scratch));
@@ -1881,8 +1939,10 @@ static void check_post_display(void)
     osvgpu_wddm_post_start(&adapter);
     CHECK(!post_maps && !post_threads && !adapter.post.view && !adapter.post.thread &&
           !adapter.post.info.Width);
+    /* Stop/Remove take escape_mutex through the same mock; count from here. */
+    const unsigned acquires_before_refresh = post_mutex_acquires;
     osvgpu_wddm_post_refresh(&adapter);
-    CHECK(!post_mutex_acquires);
+    CHECK(post_mutex_acquires == acquires_before_refresh);
     CHECK(enable(&adapter, 0, NULL, &width, &height, &format) == STATUS_NOT_SUPPORTED);
     CHECK(width == 123 && height == 456 && format == D3DDDIFMT_UNKNOWN);
     /* A description that cannot be a 32-bit framebuffer is not used. */
@@ -3051,9 +3111,103 @@ static void check_capture_power_down(void)
 }
 #endif
 
+static void check_destroy_pageable_batch(void)
+{
+    HANDLE handles[9];
+    for (UINT i = 0; i < RTL_NUMBER_OF(handles); ++i)
+        handles[i] = &private_backing;
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.d16_active_source = &private_backing;
+    /* Distinct from NULL, so a handle read after the raise cannot match. */
+    adapter.d16_active_destination = (osvgpu_wddm_allocation *)&message;
+    for (UINT count = 1; count <= RTL_NUMBER_OF(handles); count += 8) {
+        pageable_handle = &handles[0];
+        CHECK(osvgpu_wddm_mark_allocations_destroying(&adapter, count, handles) ==
+            STATUS_DEVICE_BUSY);
+        CHECK(handles[0] == NULL && pageable_handle_value == &private_backing);
+        handles[0] = pageable_handle_value;
+        pageable_handle = NULL;
+        CHECK(allocation_count == allocation_frees);
+    }
+}
+
+static void arm_private_backing(BOOLEAN remote)
+{
+    adapter.texture_backing = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(private_backing), OSVGPU_WDDM_ALLOCATION_TAG);
+    CHECK(adapter.texture_backing == &private_backing);
+    remote_backing_live = remote;
+}
+
+/* Stop releases an idle adapter's private backing: after its own acknowledged
+ * unmap, or (adopt) after the root FREE without a per-object RPC. */
+static void check_private_backing_cycles(void)
+{
+    for (UINT cycle = 0; cycle != 5; ++cycle) {
+        RtlZeroMemory(&adapter, sizeof(adapter));
+        adapter.bar0 = &bar;
+        adapter.bar0_length = 1;
+        adapter.message_page = &message;
+        adapter.message_published = TRUE;
+        arm_private_backing(TRUE);
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+        if (cycle != 0) {
+            /* The adopt fixture verifies the corresponding root FREE. */
+            adapter.adopt_client_freed = TRUE;
+            remote_backing_live = FALSE;
+        }
+#endif
+        private_abandoned_trace = 0;
+        osvgpu_wddm_release_private_backings(&adapter, FALSE);
+        CHECK(!adapter.texture_backing && !private_backing_live);
+        CHECK(!remote_backing_live && !private_abandoned_trace);
+        osvgpu_wddm_release_private_backings(&adapter, TRUE);
+        CHECK(!private_abandoned_trace && !lock_depth);
+        CHECK(allocation_count == allocation_frees);
+    }
+}
+
+/* Unproven host release: Stop keeps the backing; Remove frees only the
+ * descriptor and keeps its pages, so no driver pool outlives the image. */
+static void check_private_backing_abandon(void)
+{
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify_interrupt;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+    adapter.graphics_snapshot_work_item = (PIO_WORKITEM)&snapshot;
+    adapter.graphics_timeout_work_item = (PIO_WORKITEM)&timeout;
+    arm_stop_device();
+    adapter.message_page = &message;
+    adapter.message_published = TRUE;
+    arm_private_backing(TRUE);
+    private_abandoned_trace = 0;
+    /* An active submission at Stop blocks restart: no unmap RPC is sent. */
+    CHECK(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
+    CHECK(adapter.graphics_restart_blocked);
+    CHECK(adapter.texture_backing == &private_backing && private_backing_live);
+    CHECK(remote_backing_live && !private_abandoned_trace);
+    /* The fixture's documented Stop, Stop, Remove sequence. */
+    CHECK(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
+    CHECK(adapter.texture_backing == &private_backing && !private_abandoned_trace);
+    CHECK(osvgpu_wddm_remove_device(&adapter) == STATUS_SUCCESS);
+    CHECK(!private_backing_live && remote_backing_live);
+    CHECK(private_abandoned_trace == 1);
+    CHECK(allocation_count == allocation_frees);
+    remote_backing_live = FALSE;
+    timers = flushes = waits = unmaps = pages = items = contexts = 0;
+    CHECK(!post_mutex_depth);
+    puts("private backing: released when the host release is proven, descriptor "
+         "freed and pages kept otherwise passed");
+}
+
 void mainCRTStartup(void)
 {
     check_admission_identity();
+    check_destroy_pageable_batch();
+    check_private_backing_cycles();
+    check_private_backing_abandon();
     check_primary_interleave();
     check_segment0_primary();
     check_system_display_enable();

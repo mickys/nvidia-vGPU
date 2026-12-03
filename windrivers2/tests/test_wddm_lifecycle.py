@@ -260,6 +260,13 @@ static void osvgpu_wddm_post_black(const void *post)
     (void)post;
     assert(!"no POST framebuffer to hand back");
 }
+/* Private backings are covered by test_wddm_stop. */
+static void osvgpu_wddm_release_private_backings(osvgpu_wddm_adapter *adapter,
+    BOOLEAN remove)
+{
+    (void)adapter;
+    (void)remove;
+}
 static NTSTATUS osvgpu_wddm_stop_device(PVOID context);
 static const wchar_t *restart_name;
 static uint32_t restart_words[8];
