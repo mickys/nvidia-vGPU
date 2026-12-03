@@ -193,21 +193,23 @@ static int check_committed_buffers(void)
         D3D12DDIARG_CREATERESOURCE_0003 buffer = buffer_args(65536);
         buffer.Flags = D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE |
             D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
-        D3D12DDIARG_CREATEHEAP_0001 heap = heap_args(65536, properties[i]);
+        D3D12DDIARG_CREATEHEAP_0001 heap = heap_args(UINT64_MAX, properties[i]);
         heap.Flags = D3D12DDI_HEAP_FLAG_BUFFERS;
+        if (heap.MemoryPool == D3D12DDI_MEMORY_POOL_L0)
+            heap.Flags |= D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE;
         for (UINT j = 0; j < ARRAYSIZE(cases); j++) {
             const int before = retained_count();
             reset_resource_mock(cases[j].failure);
             D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 info;
             for (UINT query = 0; query < 2; query++) {
+                memset(&info, 0xff, sizeof(info));
                 table.pfnCheckResourceAllocationInfo(resource_handle, &buffer,
                     D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_SHADER_RESOURCE |
                     D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_UNORDERED_ACCESS |
                     D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_DETERMINISTIC, 65536, 1, &info);
                 CHECK(info.ResourceDataSize == 65536 && info.ResourceDataAlignment == 65536 &&
                     info.Layout == D3D12DDI_TL_ROW_MAJOR && !info.AdditionalDataSize &&
-                    !info.AdditionalDataAlignment && !info.AdditionalDataHeaderSize &&
-                    !info.AdditionalDataHeaderAlignment);
+                    !info.AdditionalDataHeaderSize);
             }
             const D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session = {0};
             const D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes =
@@ -220,6 +222,13 @@ static int check_committed_buffers(void)
                 (D3D12DDI_HRTRESOURCE){0}, &buffer, NULL, session, r);
             CHECK(result == cases[j].status);
             if (result == S_OK) {
+                /* CORE_0062 reads INFO_0022 in this little-endian wire order. */
+                static const BYTE expected_info[48] = {
+                    [2] = 1, [26] = 1, [28] = 1, [32] = 1, [36] = 1,
+                };
+                CHECK(sizeof(info) == sizeof(expected_info));
+                CHECK(!memcmp(&info, expected_info, sizeof(expected_info)));
+                CHECK(((struct osvgpu_d3d12_heap *)h.pDrvPrivate)->backing->bytes == 65536);
                 CHECK(resource_mock.fence == 2 && !resource_mock.pq_live);
                 MEMORY_BASIC_INFORMATION memory;
                 CHECK(VirtualQuery(resource_mock.pages, &memory, sizeof(memory)) == sizeof(memory));
@@ -400,6 +409,14 @@ static int check_resources(void)
     CHECK(resource_mock.deallocs == 1 && resource_mock.frees == 1);
     h = heap_args(0x100000000ull + 65536, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
     CHECK(create_resource(&h, &heap, NULL, NULL) == E_OUTOFMEMORY && resource_mock.allocs == 1);
+    h = heap_args(UINT64_MAX, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+    r = buffer_args((UINT64)OSVGPU_RESOURCE_MAX_BYTES + 1);
+    CHECK(create_resource(&h, &heap, &r, &res) == E_OUTOFMEMORY && resource_mock.allocs == 1);
+    CHECK(create_resource(&h, &heap, NULL, NULL) == E_OUTOFMEMORY && resource_mock.allocs == 1);
+    r = buffer_args(100000);
+    CHECK(create_resource(&h, &heap, &r, &res) == S_OK);
+    CHECK(heap.backing->bytes == 131072 && res.bytes == 100000);
+    destroy_resource(&heap, &res);
     /* allocation info */
     D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 info;
     r = buffer_args(100000);

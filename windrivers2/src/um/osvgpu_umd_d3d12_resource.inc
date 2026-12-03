@@ -103,6 +103,17 @@ static const char *osvgpu_d3d12_resource_layout(const D3D12DDIARG_CREATERESOURCE
     return NULL;
 }
 
+/* The runtime can supply an implicit heap size with a committed resource.
+ * Only a validated resource layout can resolve that size. */
+static UINT64 osvgpu_d3d12_heap_byte_size(const D3D12DDIARG_CREATEHEAP_0001 *heap,
+    const struct osvgpu_d3d12_resource *layout)
+{
+    if (heap->ByteSize != UINT64_MAX)
+        return heap->ByteSize;
+    return layout ? osvgpu_d3d12_align_bytes(layout->bytes,
+        OSVGPU_D3D12_RESOURCE_ALIGNMENT) : 0;
+}
+
 #if OSVGPU_D3D12_TRACE_ENABLED
 static void osvgpu_d3d12_trace_resource_args(const char *entry,
     const D3D12DDIARG_CREATEHEAP_0001 *heap, const D3D12DDIARG_CREATERESOURCE_0003 *resource)
@@ -126,6 +137,16 @@ static void osvgpu_d3d12_trace_resource_args(const char *entry,
             resource->SampleDesc.Count, resource->SampleDesc.Quality,
             resource->pRowMajorLayout != NULL, (UINT)resource->InitialResourceState);
         OSVGPU_D3D12_TRACE(label, S_OK);
+        const D3D12DDIARG_HRESOURCE_PLACEMENT *placement =
+            &resource->ReuseBufferGPUVA.BaseAddress.UMD;
+        snprintf(label, sizeof(label), "D3D12 resource reuse=%p offset=%llu",
+            placement->hResource.pDrvPrivate, (unsigned long long)placement->Offset);
+        OSVGPU_D3D12_TRACE(label, S_OK);
+        if (resource->Layout == D3D12DDI_TL_ROW_MAJOR && resource->pRowMajorLayout) {
+            snprintf(label, sizeof(label), "D3D12 resource row_pitch=%u slice_pitch=%u",
+                resource->pRowMajorLayout->RowPitch, resource->pRowMajorLayout->SlicePitch);
+            OSVGPU_D3D12_TRACE(label, S_OK);
+        }
     }
 }
 
@@ -144,6 +165,18 @@ static void osvgpu_d3d12_trace_allocation_info(const char *entry,
         (unsigned long long)info->AdditionalDataSize, info->AdditionalDataAlignment,
         (UINT)info->Layout, reason ? reason : "ok");
     OSVGPU_D3D12_TRACE(label, S_OK);
+
+    static const char digits[] = "0123456789abcdef";
+    const unsigned char *raw = (const unsigned char *)info;
+    char hex[2 * sizeof(*info) + 1];
+    for (size_t i = 0; i < sizeof(*info); ++i) {
+        hex[2 * i] = digits[raw[i] >> 4];
+        hex[2 * i + 1] = digits[raw[i] & 15];
+    }
+    hex[sizeof(hex) - 1] = '\0';
+    snprintf(label, sizeof(label), "%s CORE_0062 INFO_0022 size=%zu raw=%s",
+        entry, sizeof(*info), hex);
+    OSVGPU_D3D12_TRACE(label, S_OK);
 }
 #else
 #define osvgpu_d3d12_trace_resource_args(entry, heap, resource) ((void)0)
@@ -153,12 +186,14 @@ static void osvgpu_d3d12_trace_allocation_info(const char *entry,
 static void osvgpu_d3d12_allocation_info(const struct osvgpu_d3d12_resource *layout,
     D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *info)
 {
-    *info = (D3D12DDI_RESOURCE_ALLOCATION_INFO_0022){
-        .ResourceDataSize = layout ? osvgpu_d3d12_align_bytes(
-            layout->bytes, OSVGPU_D3D12_RESOURCE_ALIGNMENT) : ~(UINT64)0,
-        .ResourceDataAlignment = OSVGPU_D3D12_RESOURCE_ALIGNMENT,
-        .Layout = D3D12DDI_TL_ROW_MAJOR,
-    };
+    memset(info, 0, sizeof(*info));
+    info->ResourceDataSize = layout ? osvgpu_d3d12_align_bytes(
+        layout->bytes, OSVGPU_D3D12_RESOURCE_ALIGNMENT) : UINT64_MAX;
+    info->ResourceDataAlignment = OSVGPU_D3D12_RESOURCE_ALIGNMENT;
+    /* Empty segments require no padding. Report the identity alignment. */
+    info->AdditionalDataHeaderAlignment = 1;
+    info->AdditionalDataAlignment = 1;
+    info->Layout = D3D12DDI_TL_ROW_MAJOR;
 }
 
 static void APIENTRY osvgpu_d3d12_check_allocation_info(D3D12DDI_HDEVICE device,
@@ -397,7 +432,8 @@ done:;
 }
 
 static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
-    const D3D12DDIARG_CREATEHEAP_0001 *args, struct osvgpu_d3d12_heap_backing **out)
+    const D3D12DDIARG_CREATEHEAP_0001 *args, UINT64 heap_bytes,
+    struct osvgpu_d3d12_heap_backing **out)
 {
     const D3DDDI_DEVICECALLBACKS *kernel = device->kernel;
     const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *core = device->core;
@@ -408,7 +444,7 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
         !kernel->pfnMakeResidentCb)
         return E_OUTOFMEMORY;
 
-    const UINT64 bytes = osvgpu_d3d12_align_bytes((UINT)args->ByteSize,
+    const UINT64 bytes = osvgpu_d3d12_align_bytes((UINT)heap_bytes,
         OSVGPU_D3D12_RESOURCE_ALIGNMENT);
     if (bytes > OSVGPU_RESOURCE_MAX_BYTES)
         return E_OUTOFMEMORY;
@@ -480,6 +516,14 @@ static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY osvgpu_d3d12_heap_sizes(
     (void)device;
     (void)session;
     osvgpu_d3d12_trace_resource_args("D3D12 CalcPrivateHeapAndResourceSizes enter", heap, resource);
+#if OSVGPU_D3D12_TRACE_ENABLED
+    if (heap && heap->ByteSize == UINT64_MAX) {
+        struct osvgpu_d3d12_resource layout;
+        const char *reason = osvgpu_d3d12_resource_layout(resource, &layout);
+        OSVGPU_D3D12_TRACE("D3D12 CalcPrivateHeapAndResourceSizes implicit heap bytes",
+            osvgpu_d3d12_heap_byte_size(heap, reason ? NULL : &layout));
+    }
+#endif
     const D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes = {
         .Heap = heap ? sizeof(struct osvgpu_d3d12_heap) : 0,
         .Resource = resource ? sizeof(struct osvgpu_d3d12_resource) : 0,
@@ -519,10 +563,18 @@ static HRESULT osvgpu_d3d12_create_heap_resource_impl(D3D12DDI_HDEVICE handle,
 
     struct osvgpu_d3d12_heap_backing *backing;
     if (heap_args) {
+        const UINT64 heap_bytes = osvgpu_d3d12_heap_byte_size(heap_args, args ? &layout : NULL);
+        /* L0 buffer backing uses system pages in the selected CPU cache mode. */
+        const UINT coherent = args && layout.type == D3D12DDI_RT_BUFFER &&
+            heap_args->MemoryPool == D3D12DDI_MEMORY_POOL_L0 ?
+            D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE : 0;
         const UINT supported_flags = D3D12DDI_HEAP_FLAG_BUFFERS |
-            D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES | D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES;
-        if (!heap_args->ByteSize || heap_args->ByteSize > OSVGPU_RESOURCE_MAX_BYTES ||
-            layout.bytes > heap_args->ByteSize ||
+            D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES | D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES |
+            coherent;
+        OSVGPU_D3D12_TRACE("D3D12 CreateHeapAndResource effective heap bytes",
+            heap_bytes <= OSVGPU_RESOURCE_MAX_BYTES ? heap_bytes : 0);
+        if (!heap_bytes || heap_bytes > OSVGPU_RESOURCE_MAX_BYTES ||
+            layout.bytes > heap_bytes ||
             (heap_args->Alignment && heap_args->Alignment != OSVGPU_D3D12_RESOURCE_ALIGNMENT) ||
             heap_args->CreationNodeMask > 1 || heap_args->VisibleNodeMask > 1 ||
             (heap_args->Flags & ~supported_flags) ||
@@ -537,7 +589,7 @@ static HRESULT osvgpu_d3d12_create_heap_resource_impl(D3D12DDI_HDEVICE handle,
                       args->ReuseBufferGPUVA.BaseAddress.UMD.Offset)))
             return E_OUTOFMEMORY;
 
-        const HRESULT status = osvgpu_d3d12_new_backing(device, heap_args, &backing);
+        const HRESULT status = osvgpu_d3d12_new_backing(device, heap_args, heap_bytes, &backing);
         if (FAILED(status))
             return status;
         heap->backing = backing;
@@ -574,6 +626,16 @@ static HRESULT APIENTRY osvgpu_d3d12_create_heap_resource(D3D12DDI_HDEVICE handl
     D3D12DDI_HRESOURCE resource_handle)
 {
     osvgpu_d3d12_trace_resource_args("D3D12 CreateHeapAndResource enter", heap_args, args);
+#if OSVGPU_D3D12_TRACE_ENABLED
+    char label[320];
+    snprintf(label, sizeof(label),
+        "D3D12 create device=%p heap=%p runtime_resource=%p resource=%p session=%p clear=%u",
+        handle.pDrvPrivate, heap_handle.pDrvPrivate, runtime.handle,
+        resource_handle.pDrvPrivate, session.pDrvPrivate, clear != NULL);
+    OSVGPU_D3D12_TRACE(label, S_OK);
+    if (clear)
+        OSVGPU_D3D12_TRACE("D3D12 create clear format", clear->Format);
+#endif
     const HRESULT status = osvgpu_d3d12_create_heap_resource_impl(handle, heap_args,
         heap_handle, runtime, args, clear, session, resource_handle);
     OSVGPU_D3D12_TRACE("D3D12 CreateHeapAndResource exit", status);

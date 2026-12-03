@@ -148,6 +148,8 @@ static HRESULT APIENTRY osvgpu_d3d12_create_device(D3D12DDI_HADAPTER adapter,
         args->Interface != (UINT)(OSVGPU_D3D12_VERSION >> 32) ||
         (args->Version & 0xffff0000u) != (UINT)OSVGPU_D3D12_VERSION)
         return E_INVALIDARG;
+    OSVGPU_D3D12_TRACE("D3D12 CreateDevice negotiated interface", args->Interface);
+    OSVGPU_D3D12_TRACE("D3D12 CreateDevice negotiated version", args->Version);
     /* The callbacks are checked where they are needed, by queue and list
      * creation: the device itself calls none. */
     struct osvgpu_d3d12_device *device = args->hDrvDevice.pDrvPrivate;
