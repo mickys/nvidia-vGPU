@@ -15,8 +15,11 @@
 // A pixel whose coordinate is within 1/64 of a texel of a point-sampled texel
 // edge is not compared; the line says how many were.
 //
-// Usage: test_d3d9_max_mip_level [--adapter0 | --warp-on12] [--setlod-only]
+// Usage: test_d3d9_max_mip_level [--adapter0 | --warp-on12] [--setlod-only | --point-mip-only | --mip-filter-only]
 // --setlod-only changes the LOD of one bound managed texture and reads each draw.
+// --point-mip-only judges minified POINT mip selection and MAXMIPLEVEL.
+// --mip-filter-only adds POINT and LINEAR mip filters with MAXMIPLEVEL, the LOD
+// bias, a level rewritten between draws, and R5G6B5 and DXT1 chains.
 // By default the NVIDIA adapter is used, and our driver must be loaded.
 // --adapter0 uses adapter 0 as a reference: where it loads our driver, as on a
 // guest whose only display is the vGPU, it says so and exits 2.
@@ -58,7 +61,13 @@ static DWORD texel(UINT level, UINT x, UINT y)
 struct chain {
     UINT width, height, levels;
     IDirect3DTexture9 *texture;
+    bool solid_levels = false;
 };
+
+static DWORD chain_texel(const chain &c, UINT level, UINT x, UINT y)
+{
+    return c.solid_levels ? texel(level, 0, 0) : texel(level, x, y);
+}
 
 static bool fill_levels(IDirect3DTexture9 *texture, const chain &c)
 {
@@ -67,7 +76,7 @@ static bool fill_levels(IDirect3DTexture9 *texture, const chain &c)
         if (!CALL(texture->LockRect(level, &lock, nullptr, 0))) return false;
         for (UINT y = 0; y < side(c.height, level); ++y) {
             DWORD *row = reinterpret_cast<DWORD *>(static_cast<BYTE *>(lock.pBits) + y * lock.Pitch);
-            for (UINT x = 0; x < side(c.width, level); ++x) row[x] = texel(level, x, y);
+            for (UINT x = 0; x < side(c.width, level); ++x) row[x] = chain_texel(c, level, x, y);
         }
         if (!CALL(texture->UnlockRect(level))) return false;
     }
@@ -114,6 +123,10 @@ static const view inside = {0.0f, 1.0f, D3DTADDRESS_CLAMP, D3DTEXF_POINT};
 // The expected pixel, or false where a point sample is too close to a texel edge.
 static bool expected(const chain &c, UINT level, const view &v, UINT px, UINT py, DWORD *out)
 {
+    if (c.solid_levels) {
+        *out = chain_texel(c, level, 0, 0);
+        return true;
+    }
     const int w = static_cast<int>(side(c.width, level));
     const int h = static_cast<int>(side(c.height, level));
     const double u = v.low + (px + 0.5) * (v.high - v.low) / extent;
@@ -245,6 +258,257 @@ static void run_setlod_cases()
     if (managed.texture) managed.texture->Release();
 }
 
+static void run_point_mip_cases(const D3DCAPS9 &caps)
+{
+    if (!(caps.TextureFilterCaps & D3DPTFILTERCAPS_MIPFPOINT)) {
+        puts("FAIL: POINT mip filtering is absent from TextureFilterCaps");
+        ++failures;
+        return;
+    }
+    chain c = {128, 128, 0, nullptr, true};
+    if (make_chain(c, D3DPOOL_MANAGED)) {
+        // The 128x128 texture over a 64x64 quad gives rho=2 and LOD=1.
+        // Solid levels isolate mip selection from within-level addressing.
+        const struct {
+            const char *name;
+            D3DTEXTUREFILTERTYPE filter;
+            DWORD clamp;
+            UINT expected_level;
+        } cases[] = {
+            {"mip NONE max 0: level 0 ff0a0102", D3DTEXF_NONE, 0, 0},
+            {"mip POINT max 0: level 1 ff2e0102", D3DTEXF_POINT, 0, 1},
+            {"mip POINT max 3: level 3 ff760102", D3DTEXF_POINT, 3, 3},
+            {"mip POINT max 0 restored: level 1 ff2e0102", D3DTEXF_POINT, 0, 1},
+        };
+        if (CALL(device->SetTexture(0, c.texture))) {
+            for (const auto &test : cases) {
+                if (CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, test.filter)) &&
+                    CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, test.clamp)) &&
+                    CALL(draw(c.texture, inside, false)))
+                    compare(test.name, c, test.expected_level, inside);
+            }
+            CALL(device->SetTexture(0, nullptr));
+        }
+    }
+    if (c.texture) c.texture->Release();
+}
+
+// Solid chains for the mip filter cases: every texel of a level has one colour,
+// so the readback names the level, or the blend of two, by itself. R5G6B5 is a
+// widened format and DXT1 a block-compressed one; the A8R8G8B8 colours are
+// those of texel(level, 0, 0). The DXT1 chain is 256x256 and its colours differ
+// from every R5G6B5 level in green and blue, so a draw that still reads the
+// R5G6B5 chain released before it, or an undecoded allocation, cannot match.
+static WORD solid_565(D3DFORMAT format, UINT level)
+{
+    return static_cast<WORD>(format == D3DFMT_DXT1 ? ((29u - 3u * level) << 11) | (40u << 5) | 20u
+                                                   : ((2u + 4u * level) << 11) | (8u << 5) | 4u);
+}
+
+static DWORD expand_565(WORD v)
+{
+    const UINT r = v >> 11, g = (v >> 5) & 63u, b = v & 31u;
+    return 0xff000000u | (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+}
+
+static DWORD solid_colour(D3DFORMAT format, UINT level)
+{
+    return format == D3DFMT_A8R8G8B8 ? texel(level, 0, 0) : expand_565(solid_565(format, level));
+}
+
+// (1 - weight) * a + weight * b per channel.
+static DWORD blend(DWORD a, DWORD b, double weight)
+{
+    DWORD out = 0;
+    for (UINT i = 0; i < 4; ++i)
+        out |= static_cast<DWORD>(channel(a, i) * (1 - weight) + channel(b, i) * weight + 0.5) << (8u * i);
+    return out;
+}
+
+static bool fill_solid_level(IDirect3DTexture9 *texture, D3DFORMAT format, UINT level, DWORD argb, WORD rgb565)
+{
+    D3DSURFACE_DESC desc = {};
+    D3DLOCKED_RECT lock = {};
+    if (!CALL(texture->GetLevelDesc(level, &desc)) || !CALL(texture->LockRect(level, &lock, nullptr, 0)))
+        return false;
+    if (format == D3DFMT_DXT1) {
+        // color0 == color1 and every index 0: each block decodes to color0.
+        const UINT bw = (desc.Width + 3) / 4, bh = (desc.Height + 3) / 4;
+        for (UINT y = 0; y < bh; ++y) {
+            WORD *row = reinterpret_cast<WORD *>(static_cast<BYTE *>(lock.pBits) + y * lock.Pitch);
+            for (UINT x = 0; x < bw; ++x) {
+                row[4 * x] = row[4 * x + 1] = rgb565;
+                row[4 * x + 2] = row[4 * x + 3] = 0;
+            }
+        }
+    } else {
+        for (UINT y = 0; y < desc.Height; ++y) {
+            BYTE *row = static_cast<BYTE *>(lock.pBits) + y * lock.Pitch;
+            for (UINT x = 0; x < desc.Width; ++x) {
+                if (format == D3DFMT_A8R8G8B8) reinterpret_cast<DWORD *>(row)[x] = argb;
+                else reinterpret_cast<WORD *>(row)[x] = rgb565;
+            }
+        }
+    }
+    return CALL(texture->UnlockRect(level));
+}
+
+static IDirect3DTexture9 *make_solid_chain(D3DFORMAT format, UINT size)
+{
+    IDirect3DTexture9 *texture = nullptr;
+    if (!CALL(device->CreateTexture(size, size, 0, 0, format, D3DPOOL_MANAGED, &texture, nullptr)))
+        return nullptr;
+    printf("solid chain %ux%u format=%lu levels=%lu\n", size, size, static_cast<unsigned long>(format),
+           static_cast<unsigned long>(texture->GetLevelCount()));
+    for (UINT level = 0; level < texture->GetLevelCount(); ++level)
+        if (!fill_solid_level(texture, format, level, texel(level, 0, 0), solid_565(format, level))) {
+            texture->Release();
+            return nullptr;
+        }
+    return texture;
+}
+
+// Every pixel of the target must be `want` within `tolerance` per channel.
+static void compare_solid(const char *name, DWORD want, UINT tolerance)
+{
+    D3DLOCKED_RECT lock = {};
+    ++judged;
+    if (!CALL(device->GetRenderTargetData(target, readback)) ||
+        !CALL(readback->LockRect(&lock, nullptr, D3DLOCK_READONLY)))
+        return;
+    unsigned wrong = 0, largest = 0, untouched = 0;
+    DWORD first = 0;
+    for (UINT y = 0; y < extent; ++y) {
+        const DWORD *row = reinterpret_cast<const DWORD *>(static_cast<const BYTE *>(lock.pBits) + y * lock.Pitch);
+        for (UINT x = 0; x < extent; ++x) {
+            untouched += row[x] == background;
+            UINT difference = 0;
+            for (UINT i = 0; i < 4; ++i) {
+                const int d = static_cast<int>(channel(row[x], i)) - static_cast<int>(channel(want, i));
+                if (static_cast<UINT>(d < 0 ? -d : d) > difference) difference = d < 0 ? -d : d;
+            }
+            if (difference > largest) largest = difference;
+            if (difference > tolerance && !wrong++) first = row[x];
+        }
+    }
+    const DWORD centre = reinterpret_cast<const DWORD *>(
+        static_cast<const BYTE *>(lock.pBits) + (extent / 2) * lock.Pitch)[extent / 2];
+    CALL(readback->UnlockRect());
+    printf("%s %s: want=%08lx centre=%08lx wrong=%u untouched=%u tolerance=%u largest=%u",
+           wrong ? "FAIL" : "ok  ", name, static_cast<unsigned long>(want),
+           static_cast<unsigned long>(centre), wrong, untouched, tolerance, largest);
+    if (wrong) printf(" first_wrong=%08lx", static_cast<unsigned long>(first));
+    putchar('\n');
+    if (wrong) ++failures;
+}
+
+static DWORD float_bits(float f)
+{
+    DWORD bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+struct mip_case {
+    D3DTEXTUREFILTERTYPE filter;
+    DWORD max_level;
+    float bias;
+    UINT low;      // expected level, or the finer of two blended levels
+    double weight; // weight of level low + 1
+};
+
+// One bound chain; MIPFILTER, MAXMIPLEVEL and MIPMAPLODBIAS change between
+// draws. A 128x128 chain over the 64x64 quad has rho=2, so LOD = 1 + bias, and
+// a 256x256 one rho=4, so LOD = 2 + bias, clamped below by MAXMIPLEVEL. POINT
+// picks the nearest level, LINEAR blends.
+static void run_mip_set(D3DFORMAT format, const char *format_name, UINT size, const mip_case *cases, UINT count)
+{
+    IDirect3DTexture9 *texture = make_solid_chain(format, size);
+    if (!texture) return;
+    if (CALL(device->SetTexture(0, texture))) {
+        for (UINT i = 0; i < count; ++i) {
+            const mip_case &t = cases[i];
+            const DWORD want = t.weight == 0 ? solid_colour(format, t.low)
+                : blend(solid_colour(format, t.low), solid_colour(format, t.low + 1), t.weight);
+            char name[128];
+            snprintf(name, sizeof(name), "%s mip %s max %lu bias %+.2f: level %u%s", format_name,
+                     t.filter == D3DTEXF_POINT ? "POINT" : "LINEAR",
+                     static_cast<unsigned long>(t.max_level), t.bias, t.low,
+                     t.weight == 0 ? "" : t.weight == 0.5 ? "/+1 at 0.50" : t.weight == 0.25 ? "/+1 at 0.25" : "/+1 at 0.75");
+            if (CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, t.filter)) &&
+                CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, t.max_level)) &&
+                CALL(device->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, float_bits(t.bias))) &&
+                CALL(draw(texture, inside, false)))
+                compare_solid(name, want, t.filter == D3DTEXF_POINT && format == D3DFMT_A8R8G8B8 ? 0 : 2);
+        }
+        if (format == D3DFMT_A8R8G8B8) {
+            // Rewrite level 1 of the bound managed chain between two draws. A
+            // managed texture records dirty regions for level 0 only, so the
+            // whole chain is marked dirty after the lock.
+            const DWORD fresh = 0xffc01122u;
+            if (fill_solid_level(texture, format, 1, fresh, 0) && CALL(texture->AddDirtyRect(nullptr))) {
+                CALL(device->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, 0));
+                CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0));
+                CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT));
+                if (CALL(draw(texture, inside, false)))
+                    compare_solid("A8R8G8B8 rewritten level 1, mip POINT: ffc01122", fresh, 0);
+                CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR));
+                CALL(device->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, float_bits(0.5f)));
+                if (CALL(draw(texture, inside, false)))
+                    compare_solid("A8R8G8B8 rewritten level 1, mip LINEAR bias +0.50: half level 2",
+                                  blend(fresh, solid_colour(format, 2), 0.5), 2);
+                // The same after the application binds the texture again.
+                CALL(device->SetTexture(0, nullptr));
+                if (CALL(draw(texture, inside, true)))
+                    compare_solid("A8R8G8B8 rewritten level 1 rebound, mip LINEAR bias +0.50: half level 2",
+                                  blend(fresh, solid_colour(format, 2), 0.5), 2);
+            }
+        }
+        CALL(device->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, 0));
+        CALL(device->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0));
+        CALL(device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
+        CALL(device->SetTexture(0, nullptr));
+    }
+    texture->Release();
+}
+
+static void run_mip_filter_cases(const D3DCAPS9 &caps)
+{
+    printf("RasterCaps=0x%08lx MIPMAPLODBIAS=%u MIPFPOINT=%u MIPFLINEAR=%u\n",
+           static_cast<unsigned long>(caps.RasterCaps), !!(caps.RasterCaps & D3DPRASTERCAPS_MIPMAPLODBIAS),
+           !!(caps.TextureFilterCaps & D3DPTFILTERCAPS_MIPFPOINT),
+           !!(caps.TextureFilterCaps & D3DPTFILTERCAPS_MIPFLINEAR));
+    if (!(caps.TextureFilterCaps & D3DPTFILTERCAPS_MIPFLINEAR) ||
+        !(caps.RasterCaps & D3DPRASTERCAPS_MIPMAPLODBIAS)) {
+        puts("FAIL: LINEAR mip filtering or the LOD bias is absent from the caps");
+        ++failures;
+    }
+    run_point_mip_cases(caps);
+    const mip_case argb[] = {
+        {D3DTEXF_POINT, 0, 1.0f, 2, 0},   {D3DTEXF_POINT, 0, -1.0f, 0, 0},
+        {D3DTEXF_POINT, 0, 0.4f, 1, 0},   {D3DTEXF_POINT, 0, 0.6f, 2, 0},
+        {D3DTEXF_POINT, 2, -1.0f, 2, 0},  {D3DTEXF_LINEAR, 0, 0.0f, 1, 0},
+        {D3DTEXF_LINEAR, 0, 0.5f, 1, 0.5}, {D3DTEXF_LINEAR, 0, 0.25f, 1, 0.25},
+        {D3DTEXF_LINEAR, 3, 0.0f, 3, 0},  {D3DTEXF_LINEAR, 2, 0.5f, 2, 0},
+        {D3DTEXF_LINEAR, 1, 1.75f, 2, 0.75},
+    };
+    run_mip_set(D3DFMT_A8R8G8B8, "A8R8G8B8", 128, argb, sizeof(argb) / sizeof(argb[0]));
+    // POINT at bias +0.4 and +0.6 rounds to the nearer level, where LINEAR
+    // would blend two, so the two mip filters differ on the converted chains.
+    const mip_case widened[] = {
+        {D3DTEXF_POINT, 0, 0.0f, 1, 0}, {D3DTEXF_POINT, 0, 0.4f, 1, 0},
+        {D3DTEXF_POINT, 0, 0.6f, 2, 0}, {D3DTEXF_POINT, 3, 0.0f, 3, 0},
+        {D3DTEXF_LINEAR, 0, 0.5f, 1, 0.5},
+    };
+    run_mip_set(D3DFMT_R5G6B5, "R5G6B5", 128, widened, sizeof(widened) / sizeof(widened[0]));
+    const mip_case compressed[] = {
+        {D3DTEXF_POINT, 0, 0.0f, 2, 0}, {D3DTEXF_POINT, 0, 0.4f, 2, 0},
+        {D3DTEXF_POINT, 0, 0.6f, 3, 0}, {D3DTEXF_POINT, 4, 0.0f, 4, 0},
+        {D3DTEXF_LINEAR, 0, 0.5f, 2, 0.5},
+    };
+    run_mip_set(D3DFMT_DXT1, "DXT1", 256, compressed, sizeof(compressed) / sizeof(compressed[0]));
+}
+
 static void run_cases()
 {
     chain plain[2] = {{65, 9, 0, nullptr}, {64, 16, 0, nullptr}};
@@ -340,11 +604,20 @@ static IDirect3D9 *create_on_warp()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool adapter0 = false, on12 = false, setlod_only = false;
+    bool adapter0 = false, on12 = false, setlod_only = false, point_mip_only = false;
+    bool mip_filter_only = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--adapter0") && !adapter0 && !on12) adapter0 = true;
         else if (!strcmp(argv[i], "--warp-on12") && !adapter0 && !on12) on12 = true;
-        else if (!strcmp(argv[i], "--setlod-only") && !setlod_only) setlod_only = true;
+        else if (!strcmp(argv[i], "--setlod-only") && !setlod_only && !point_mip_only &&
+                 !mip_filter_only)
+            setlod_only = true;
+        else if (!strcmp(argv[i], "--point-mip-only") && !point_mip_only && !setlod_only &&
+                 !mip_filter_only)
+            point_mip_only = true;
+        else if (!strcmp(argv[i], "--mip-filter-only") && !point_mip_only && !setlod_only &&
+                 !mip_filter_only)
+            mip_filter_only = true;
         else return 2;
     }
     IDirect3D9 *d3d = on12 ? create_on_warp() : Direct3DCreate9(D3D_SDK_VERSION);
@@ -407,7 +680,9 @@ int main(int argc, char **argv)
         CALL(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
         CALL(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1));
         CALL(device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE));
-        if (setlod_only) run_setlod_cases();
+        if (mip_filter_only) run_mip_filter_cases(caps);
+        else if (point_mip_only) run_point_mip_cases(caps);
+        else if (setlod_only) run_setlod_cases();
         else run_cases();
     }
     printf("%s: %u judged cases, %u failure(s)\n", failures ? "FAIL" : "PASS", judged, failures);
