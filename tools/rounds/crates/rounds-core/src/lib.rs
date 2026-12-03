@@ -1,0 +1,33 @@
+// These dependencies seed the locked offline workspace for the upcoming schema code.
+use serde as _;
+use serde_json as _;
+
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+use toml as _;
+
+/// Returns the lowercase SHA-256 digest of a file.
+pub fn sha256_file(path: impl AsRef<Path>) -> io::Result<String> {
+    sha256(File::open(path)?)
+}
+
+fn sha256(mut reader: impl Read) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    io::copy(&mut reader, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sha256;
+
+    #[test]
+    fn hashes_empty_input() {
+        assert_eq!(
+            sha256(&b""[..]).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+}

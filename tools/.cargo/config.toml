@@ -1,0 +1,19 @@
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+# Set CARGO_ENCODED_RUSTFLAGS to remap the absolute tools directory to /tools
+# and CARGO_HOME to /cargo for reproducible builds in different checkouts.
+# For cross builds, include the selected target's flags below in that variable.
+[build]
+rustflags = ["-D", "warnings"]
+
+[target.x86_64-unknown-linux-musl]
+# Use rustc's default linker and self-contained musl CRT.
+rustflags = ["-D", "warnings", "-C", "target-feature=+crt-static"]
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-D", "warnings", "-C", "target-feature=+crt-static", "-C", "link-arg=-static", "-C", "link-arg=-Wl,--no-insert-timestamp"]

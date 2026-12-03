@@ -1,0 +1,2 @@
+/// Version of the NVOS tool.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
