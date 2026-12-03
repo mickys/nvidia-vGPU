@@ -1,3 +1,6 @@
+# Link the per-case LeakSanitizer hook in ctest.h.
+CTEST_LSAN_FLAGS := -fsanitize=leak -no-pie
+
 .PHONY: test-c
 
 test-c:

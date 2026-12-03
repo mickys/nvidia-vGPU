@@ -1,0 +1,25 @@
+hardware markers complete for fence 7, query returned 7, interrupts 1
+Query reported DMA fence 8 before preemption 20 reported LastCompletedFenceId 8
+late-sync-error
+late-false-callback
+late-penultimate
+late-overlap
+late-no-semaphore
+late-no-gpget
+late-stop-before
+late-stop-after
+query-before-final-return
+query-after-final-return
+stale generation cannot arm a replacement with the same fence ID
+Stop during accepted head report preserves first publication and blocks successor
+DMA 7 then preempt 20/7, after 41 sync errors and one false routine result
+Stop detached an armed idle retry without notification
+idle preempt accepted and retried without fabricated DMA fence
+combined-normal
+combined-overlap
+combined-stop-dma
+combined-stop-preempt
+combined-early-query-first
+combined-early-timer-first
+residual: overlapping IDs overwrite
+residual: 64 arrivals postpone preempt

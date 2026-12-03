@@ -16,7 +16,7 @@ $(BUILD)/fake-wdk/test_wddm_ddi_table_trace.o: tests/host/test_wddm_ddi_table.c 
 
 $(BUILD)/c_test_wddm_ddi_table: $(BUILD)/fake-wdk/test_wddm_ddi_table.o \
 		$(BUILD)/fake-wdk/test_wddm_ddi_table_trace.o $(FAKE_WDK_OBJECTS)
-	$(CC) -o $@ $^
+	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
 
 test test-c: $(BUILD)/c_test_wddm_ddi_table
 HOST_TEST_CASES += c_test_wddm_ddi_table

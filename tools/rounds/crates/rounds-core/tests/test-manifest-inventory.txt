@@ -221,7 +221,6 @@ wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; rec
 
 # Group 3: entry-point sources without a make goal. Paths are relative to windrivers2/.
 tests/browser/sm41.cpp	source-only; no make goal.
-tests/host/ctest_deadline_probe.c	source-only; compiled and executed manually per tests/host/README.md. No make goal.
 tests/shaders/tessellation.c	source-only; no make goal.
 tests/spirv/check.c	source-only; no make goal.
 tests/spirv/compute-resources.c	source-only; no make goal.

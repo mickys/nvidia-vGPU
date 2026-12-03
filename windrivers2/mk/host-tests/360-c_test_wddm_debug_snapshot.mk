@@ -3,7 +3,7 @@ $(BUILD)/fake-wdk/test_wddm_debug_snapshot.o: tests/host/test_wddm_debug_snapsho
 	$(fake-wdk-compile)
 
 $(BUILD)/c_test_wddm_debug_snapshot: $(BUILD)/fake-wdk/test_wddm_debug_snapshot.o $(FAKE_WDK_OBJECTS)
-	$(CC) -o $@ $^
+	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
 
 test test-c: $(BUILD)/c_test_wddm_debug_snapshot
 HOST_TEST_CASES += c_test_wddm_debug_snapshot

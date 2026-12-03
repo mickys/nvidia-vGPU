@@ -211,6 +211,16 @@ static osvgpu_wddm_adapter *setup(void)
     return new_adapter();
 }
 
+static void teardown(osvgpu_wddm_adapter *adapter)
+{
+    free(adapter);
+    MmFreePagesFromMdl(backing);
+    ExFreePool(backing);
+    backing = NULL;
+    fake_rm_detach(&device);
+    CHECK(fake_contiguous_live() == 0 && fake_mdl_live() == 0 && fake_pool_live() == 0);
+}
+
 static void fresh(osvgpu_wddm_allocation *a)
 {
     memset(a, 0, sizeof(*a));
@@ -368,6 +378,7 @@ static void test_churn_past_handle_space(void)
     CHECKF(mapped == 200001u && freed == 200001u, "%u mapped, %u freed", mapped, freed);
     CHECK(va.last_va == kept_address);
     CHECK(fake_locks_held() == 0 && fake_irql() == PASSIVE_LEVEL);
+    teardown(adapter);
 }
 
 /* The limit is on live allocations, not on allocations made. */
@@ -395,6 +406,7 @@ static void test_limit_on_live_allocations(void)
         CHECKF(osvgpu_wddm_free_gpu_backing(adapter, &all[i]) == STATUS_SUCCESS, "free %u", i);
     CHECK(!held(adapter) && !rm->live_objects);
     free(all);
+    teardown(adapter);
 }
 
 /* A host that refuses any allocation step holds nothing after cleanup. */
@@ -416,6 +428,7 @@ static void test_refused_allocation_step_holds_nothing(void)
         CHECKF(!held(adapter) && !rm->live_objects, "stage %d", s);
         CHECK(!adapter->rpc_poisoned);
     }
+    teardown(adapter);
 }
 
 /* A refused free keeps the suffix until a later free succeeds. */
@@ -430,6 +443,7 @@ static void test_refused_free_keeps_suffix(void)
     CHECK(held(adapter) == 1u && rm->live_objects == 2u);
     CHECK(osvgpu_wddm_free_gpu_backing(adapter, &one) == STATUS_SUCCESS);
     CHECK(!held(adapter) && !rm->live_objects);
+    teardown(adapter);
 }
 
 /* An uncertain reply poisons the channel: the suffix is never reused. */
@@ -447,8 +461,7 @@ static void test_uncertain_reply_poisons_channel(void)
         CHECKF(held(lost) == 1u && one.handle_suffix, "stage %d", s);
         CHECKF(!fake_registry_value("RpcFailureTrace", NULL, NULL, 0, NULL),
                "stage %d: no RpcFailureTrace", s);
-        free(lost);
-        fake_rm_detach(&device);
+        teardown(lost);
     }
 }
 

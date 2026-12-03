@@ -1,0 +1,24 @@
+cold start unchanged
+mock host keeps the session like the 535 plugin
+free at stop: three disable/enable cycles reach a working start
+free refused at stop: the start frees, three cycles
+old session freed at start; parent = client form used when parent 0 is refused
+duplicate root after a reported free: freed again and retried once
+client free refused everywhere: start fails at ALLOC_ROOT, traced
+after an unload the adopted rings get no reply, as natively
+a lost free reply poisons and records nothing
+missing record refused
+record consumed once
+wrong instance refused
+stale record refused and deleted
+mismatched PFNs and mappings refused
+out-of-range and busy positions refused
+malformed, retired-arm and undeletable records refused
+warm reboot never adopts
+cold start deletes a leftover record
+both incompatible version directions and a layout mismatch refused
+context checks refuse
+ordinary RPC rejected before and immediately after the stop FREE
+stop frees and records only with intact rings at rest
+50 cycles return to the three-page baseline; a refused FREE retains live pages
+same-boot adopt arm C passed

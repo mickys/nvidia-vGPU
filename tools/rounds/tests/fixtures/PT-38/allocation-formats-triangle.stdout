@@ -1,0 +1,15 @@
+vs.sph: 128 bytes, SHA-256 82885b2a96db587787c2c13a98dcca81fc280f39470cdeba5f586657cb8a0660
+vs.code: 80 bytes, SHA-256 ad3bbb1b285200d8804bb91d1fb7b51f66c63a8b0c4a04cae348da1e56bc2487
+gs.sph: 128 bytes, SHA-256 c46eb1bbd6cea8dee04b32d05c567810c1510a2e6ea9021db11a3893591ea68c
+gs.code: 304 bytes, SHA-256 323a75a96f61c7648f41acb02a5aa33c4454f221313b684f536f41503d5cd047
+ps.sph: 128 bytes, SHA-256 fa27f4df306143bb53f826885d08ab18239f520ce48f6338288572a4c87b88e9
+ps.code: 112 bytes, SHA-256 a7a84ea22f5c2a523bc4f249c32e8a02704895be9a97c00ca135ffc67815bbad
+WDDM section-backed allocation: fresh zeroed pages, no caller memory: passed
+WDDM allocation residency flags: accessed physically only under GPU-MMU: passed
+WDDM section-backed paging: the GPU reaches only pages the driver holds: passed
+render-target admission: large backing 0, large render 0: ok
+render-target admission: large backing 1, large render 0: ok
+render-target admission: large backing 0, large render 1: ok
+render-target admission: large backing 1, large render 1: ok
+WDDM allocation formats and modeled PROGRAM storage passed
+VS/GS/PS copies match verified SPH/code bytes and have zero page padding

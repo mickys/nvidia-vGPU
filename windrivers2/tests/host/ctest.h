@@ -30,6 +30,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <sanitizer/lsan_interface.h>
+
 typedef struct ctest_case {
     const char *name;
     void (*run)(void);
@@ -165,6 +167,9 @@ static int ctest_run_case(const ctest_case *test)
         if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
             _exit(1);
         test->run();
+        /* _exit bypasses the sanitizer's normal process-exit check. */
+        if (__lsan_do_recoverable_leak_check())
+            ctest_fail("LeakSanitizer detected a leak");
         fflush(NULL);
         _exit(0);
     }
@@ -233,7 +238,8 @@ static int ctest_main(const char *suite, const ctest_case *cases, size_t count, 
 {
     int list = 0;
     size_t selected = 0, total = 0, passed = 0;
-    const char **only = calloc((size_t)argc + 1u, sizeof(*only));
+    /* Compact the selected names into the already parsed part of argv. */
+    char **only = argv + 1;
 
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--list")) {
@@ -270,7 +276,6 @@ static int ctest_main(const char *suite, const ctest_case *cases, size_t count, 
         passed += (size_t)ctest_run_case(&cases[c]);
         fflush(stdout);
     }
-    free(only);
     if (list)
         return 0;
     printf("SUITE %s total=%zu passed=%zu failed=%zu\n", suite, total, passed, total - passed);

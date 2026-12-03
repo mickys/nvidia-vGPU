@@ -10,7 +10,7 @@ $(BUILD)/fake-wdk/rpc_capture_wire.o: src/wire.c $(BUILD)/fake-wdk/switch.config
 
 $(BUILD)/c_test_wddm_rpc_failure: $(BUILD)/fake-wdk/test_wddm_rpc_failure.o \
 		$(BUILD)/fake-wdk/rpc_capture_wire.o $(filter-out $(BUILD)/fake-wdk/wire.o,$(FAKE_WDK_OBJECTS))
-	$(CC) -o $@ $^
+	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
 
 test: $(BUILD)/c_test_wddm_rpc_failure
 test-c: $(BUILD)/c_test_wddm_rpc_failure

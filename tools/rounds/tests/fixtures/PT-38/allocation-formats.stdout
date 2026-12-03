@@ -1,0 +1,8 @@
+WDDM section-backed allocation: fresh zeroed pages, no caller memory: passed
+WDDM allocation residency flags: accessed physically only under GPU-MMU: passed
+WDDM section-backed paging: the GPU reaches only pages the driver holds: passed
+render-target admission: large backing 0, large render 0: ok
+render-target admission: large backing 1, large render 0: ok
+render-target admission: large backing 0, large render 1: ok
+render-target admission: large backing 1, large render 1: ok
+WDDM allocation formats and modeled PROGRAM storage passed

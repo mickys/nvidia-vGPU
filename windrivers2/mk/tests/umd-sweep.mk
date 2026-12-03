@@ -40,7 +40,7 @@ $(BUILD)/tessellation_fixtures.exe: tools/tessellation_fixtures.c src/compiler/o
 $(BUILD)/c_run_umd_sweep: tests/host/run_umd_sweep.c tests/host/ctest.h \
     tests/host/test_umd_sweep_cases.h
 	@mkdir -p "$(@D)"
-	$(CC) $(CFLAGS) -o "$@" $<
+	$(CC) $(CFLAGS) $(CTEST_LSAN_FLAGS) -o "$@" $<
 
 .PHONY: umd-sweep
 umd-sweep: $(UMD_SWEEP_TESTS:%=$(BUILD)/test_umd_%.exe) $(BUILD)/osvgpu-wddm-umd.dll \

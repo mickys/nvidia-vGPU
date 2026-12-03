@@ -251,7 +251,7 @@ PMDL MmAllocatePagesForMdlEx(PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high, PHYSIC
     PVOID pages = aligned_alloc(PAGE_SIZE, rounded);
     if (!pages)
         fake_fatal("host out of memory for %zu MDL bytes", (size_t)bytes);
-    memset(pages, 0, rounded);
+    memset(pages, 0xa5, rounded);
     PMDL mdl = mdl_describe(pages, rounded, 1);
     if (!mdl) {
         free(pages);
@@ -853,6 +853,8 @@ unsigned fake_run_work_items(void)
 /* ---- Registry ------------------------------------------------------------- */
 typedef struct fake_key { ULONG fake_type; } fake_key;
 static fake_key the_key = {FAKE_KEY};
+static unsigned key_handles;
+unsigned fake_registry_open_handles(void) { return key_handles; }
 typedef struct registry_value {
     char name[96];
     ULONG type, size;
@@ -929,6 +931,7 @@ static NTSTATUS key_open(PHANDLE key)
 {
     if (fault_hit(FAKE_FAULT_REGISTRY_OPEN))
         return STATUS_ACCESS_DENIED;
+    ++key_handles;
     *key = &the_key;
     return STATUS_SUCCESS;
 }
@@ -957,11 +960,11 @@ NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type
     (void)index;
     if (key != &the_key)
         fake_fatal("ZwSetValueKey on a handle that is not an open key");
+    if (irql != PASSIVE_LEVEL)
+        fake_fatal("ZwSetValueKey above PASSIVE_LEVEL");
     if (fault_hit(FAKE_FAULT_REGISTRY_SET))
         return STATUS_ACCESS_DENIED;
     ascii_name(name, ascii, sizeof(ascii));
-    if (irql != PASSIVE_LEVEL)
-        fake_fatal("ZwSetValueKey above PASSIVE_LEVEL");
     ++registry_store(ascii, type, data, size)->writes;
     ++registry_writes;
     return STATUS_SUCCESS;
@@ -1004,8 +1007,12 @@ NTSTATUS ZwDeleteValueKey(HANDLE key, PUNICODE_STRING name)
 NTSTATUS ZwClose(HANDLE handle)
 {
     FAKE_DISPATCHER_HEADER *header = handle;
-    if (handle == &the_key)
+    if (handle == &the_key) {
+        if (!key_handles)
+            fake_fatal("ZwClose without an open registry key");
+        --key_handles;
         return STATUS_SUCCESS;
+    }
     if (header && header->fake_type == FAKE_THREAD) {
         fake_ob_dereference(handle);
         return STATUS_SUCCESS;
@@ -1239,6 +1246,7 @@ void fake_reset(void)
     for (size_t i = 0; i < registry_count; ++i)
         free(registry[i].data);
     registry_count = 0;
+    key_handles = 0;
     registry_writes = 0;
     while (threads) {
         fake_thread *next = threads->next;

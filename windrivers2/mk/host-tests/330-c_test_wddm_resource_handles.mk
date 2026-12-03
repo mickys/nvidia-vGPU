@@ -31,7 +31,7 @@ $(BUILD)/fake-wdk/test_wddm_resource_handles.o: tests/host/test_wddm_resource_ha
 
 $(BUILD)/c_test_wddm_resource_handles: $(BUILD)/fake-wdk/test_wddm_resource_handles.o \
 		$(FAKE_WDK_OBJECTS)
-	$(CC) -o $@ $^
+	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
 
 -include $(wildcard $(BUILD)/fake-wdk/*.d)
 

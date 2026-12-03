@@ -1,5 +1,4 @@
 tests/browser/sm41.cpp
-tests/host/ctest_deadline_probe.c
 tests/shaders/tessellation.c
 tests/spirv/check.c
 tests/spirv/compute-resources.c

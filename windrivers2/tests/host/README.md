@@ -3,15 +3,28 @@
 Card PT-37. These tests build the real miniport sources (`src/kmd/wddm.c`,
 `src/wire.c`, `src/draw.c`, `src/kmd/osvgpu_wddm_stretch.c`) with the host
 compiler. They link them against a fake kernel and run them as ordinary
-programs under `make test` or `make test-c`. No driver source is edited,
-extracted or preprocessed by a script. A test includes `wddm.c` whole, so its `static`
-functions are reachable, and it is built with the same feature defines as
-the default driver build (`$(call feature_defines,$(SYS_FEATURE_SWITCHES))`).
+programs under `make test` or `make test-c`. Most driver-facing tests include
+`wddm.c` whole so its static functions are reachable. The host build uses
+the default driver feature defines, with explicit overrides for cases
+that exercise optional paths.
+
+Three make fragments use `sed` to prepare host-only includes:
+
+- Lifecycle compiles the full miniport and redirects hardware object,
+  channel and copy setup calls inside StartDevice to fixture functions.
+- Fence notification compiles the full miniport and redirects graphics
+  packet starts and snapshot queue requests to the fixture so it can
+  control publication and observe snapshots.
+- Allocation formats inserts observations around allocation admission
+  and backing in a full miniport copy. It also extracts paging callbacks,
+  GPU-MMU residency assignments, and UMD upload and geometry checks for
+  fixtures that supply their types and hardware responses. The PROGRAM
+  fixture reuses the legacy storage model with its standalone main removed.
 
 ```
 tests/host/
   case-map.toml                  mapping from script-style Python suites to C case IDs
-  ctest_deadline_probe.c         regression probe for the case runner
+  test_ctest_runner.c            deadline and process cleanup self-tests
   ctest.h                         case runner, prints the rounds-ctest format
   fake/include/ntifs.h            fake <ntifs.h>: types, NTSTATUS, Rtl/Ke/Ex/Mm/Zw/Io/Ps declarations
   fake/include/dispmprt.h         fake <dispmprt.h>: D3DDDI/D3DKMDT/DXGK types the miniport uses
@@ -134,14 +147,23 @@ SUITE <suite> total=<n> passed=<n> failed=<n>
 (Unity, greatest, cmocka) would bring its own output format to adapt, and
 none of them isolates cases by process. The runner depends only on POSIX.
 
-Compile `ctest_deadline_probe.c` with `cc -std=gnu11 -Wall -Wextra -Werror`
-and an output path in the run directory. Run it under a four-second outer
-`timeout`. Expect exit 1, a one-second timeout for the case that blocks
-SIGALRM and forks a descendant, a passing following case, and the final
-`SUITE deadline_probe total=3 passed=2 failed=1` line. On Linux, also run
-`timeout 5 <probe> --check-cleanup`. It must exit 0 after the successful case
-leaves a sleeping descendant. The probe checks that the stderr pipe closes
-promptly and reaps the descendant to verify that the runner killed it.
+The passing `c_test_ctest_runner` suite runs the deadline and cleanup probes
+under `make test-c`. It captures the inner results and checks the timeout,
+signal, and descendant exit status. A descendant that leaves the case's
+process group (for example via `setsid` or `setpgid`) escapes the cleanup kill.
+
+The fence suite keeps the legacy scenario names and uses the full miniport
+with threaded synchronization callbacks and a deterministic timer and clock.
+The fixture substitutes successor hardware publication and observes snapshot
+requests at their call boundaries, as the legacy scenarios do.
+
+The same-boot suite builds the full miniport with arm C enabled. It keeps
+the legacy script's single case and uses a stable synthetic PFN pool and RM
+ring peer across successive adapter starts. Registry operations and locks use
+the fake WDK. At raised IRQL the actual miniport refuses adoption without a
+registry trace write, so the C case checks the returned refusal reason, preservation of the
+record, and the absence of a write. It runs with ASan and UBSan and checks
+registry handle balance and lock ordering.
 
 ## Adding a suite
 
@@ -229,3 +251,40 @@ the fake kernel at registration. It compiles the miniport twice with shared-map
 tracing forced off and on. Host-only compiler instrumentation checks the order
 of DMA tracking and the inner callbacks for both variants. A source check also
 rejects redundant slot assignments that leave the registered pointer unchanged.
+
+### Lifecycle, release and delivery
+
+The lifecycle script maps to seven C cases in `case-map.toml`. The C fixture
+uses the miniport's actual Add/Start/Stop/Remove callbacks, fake WDK allocation
+and timer faults, and the fake RM host. At the doorbell it reads the ring PFNs
+the guest published. Its host build substitutes the hardware-only object,
+channel and copy setup calls inside StartDevice, matching the legacy fixture.
+The refused POST callback checks that admission was open when POST started.
+
+The release and delivery binaries keep the nine and seventeen corresponding
+unittest method names. They use the actual Make recipes and package tool APIs.
+The release binary calls the legacy production functions through an argv
+adapter and compares captured Make arguments, stamps, and records in C. The
+delivery binary runs the legacy guest CLI with a PATH containing only its
+local QGA/SSH stand-in. The stand-in records requests and supplies responses;
+no guest is contacted. The signed package and selector are fixtures.
+These two C harnesses still need the packaging and guest implementations
+available until the replacement tools are wired in during cutover.
+
+Set `TMPDIR` to an absolute, private workspace directory for package test
+fixtures and captured child output. Each command runs inside the existing
+C case deadline. Fixture builds use explicit local output paths.
+
+## test_wddm_allocation_formats
+
+The script-level case maps to six runner cases. The port compiles the full
+miniport against the fake WDK for allocation backing, descriptor admission
+and the legacy feature matrix. Admission checks stop just before MDL allocation.
+Section-backed and ordinary allocations run through the actual backing
+and residency-flag paths with a responding fake RM host. The extra GPU-MMU
+residency check compiles the production flag assignments with GPU-MMU enabled.
+
+The paging fixture tracks PFN locks during the production map and unmap
+callbacks, including refused free and uncertain registration. The synthetic and
+hash-verified triangle PROGRAM cases share the legacy storage model and check
+the real miniport's admission verdict and the public UMD geometry gate.

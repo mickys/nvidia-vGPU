@@ -77,6 +77,7 @@ unsigned fake_system_threads(void);
 int fake_registry_value(const char *name, ULONG *type, void *data, ULONG capacity,
                         ULONG *size);
 unsigned long fake_registry_writes(void);
+unsigned fake_registry_open_handles(void);
 unsigned long fake_registry_value_writes(const char *name);
 /* Seed a value that ZwQueryValueKey will return. */
 void fake_registry_seed(const char *name, ULONG type, const void *data, ULONG size);

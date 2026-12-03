@@ -3,7 +3,7 @@
 $(BUILD)/c_test_umd_sweep_list: tests/host/test_umd_sweep_list.c \
         tests/host/test_umd_sweep_cases.h tests/host/ctest.h
 	@mkdir -p "$(@D)"
-	$(CC) $(CFLAGS) -o "$@" $<
+	$(CC) $(CFLAGS) $(CTEST_LSAN_FLAGS) -o "$@" $<
 
 test: $(BUILD)/c_test_umd_sweep_list
 test-c: $(BUILD)/c_test_umd_sweep_list
