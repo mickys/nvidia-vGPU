@@ -115,6 +115,49 @@ static UINT osvgpu_update_row_pitch(const struct osvgpu_copy_view *view,
     return (view->compressed ? osvgpu_bc3_blocks(width) : width) * view->bpp;
 }
 
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+/* The probe arms one synchronous update on its calling thread. Keep observable
+ * branch state separate from the flag that controls routing. */
+static __thread UINT osvgpu_level_zero_armed;
+static __thread UINT osvgpu_level_zero_active;
+static __thread osvgpu_level_zero_branch osvgpu_level_zero_branch_receipt;
+
+__declspec(dllexport) BOOL WINAPI OsvgpuLevelZeroUploadProbe(
+    UINT sequence, osvgpu_level_zero_branch *receipt)
+{
+    if (sequence && !receipt) {
+        osvgpu_level_zero_armed = sequence;
+        memset(&osvgpu_level_zero_branch_receipt, 0,
+            sizeof(osvgpu_level_zero_branch_receipt));
+        return TRUE;
+    }
+    osvgpu_level_zero_armed = 0;
+    if (!receipt || !osvgpu_level_zero_branch_receipt.sequence) return FALSE;
+    *receipt = osvgpu_level_zero_branch_receipt;
+    osvgpu_level_zero_branch_receipt.sequence = 0;
+    return TRUE;
+}
+
+static void osvgpu_level_zero_record(UINT sequence, const osvgpu_umd_resource *resource,
+    UINT route, HRESULT status)
+{
+    if (!sequence) return;
+    osvgpu_level_zero_branch branch = {sequence, resource->desc.format,
+        !!resource->device->direct_upload, route, (UINT)status, ERROR_NOT_READY};
+    static const ULONGLONG keyword = 0x2ull;
+    InitOnceExecuteOnce(&osvgpu_present_trace_once, osvgpu_register_present_trace, NULL, NULL);
+    if (osvgpu_present_trace_handle &&
+        EventProviderEnabled(osvgpu_present_trace_handle, 4, keyword)) {
+        WCHAR line[200];
+        _snwprintf(line, ARRAYSIZE(line),
+            L"osvgpu-level-zero-v2 seq=%u format=%u direct_upload=%u route=%u status=0x%08x",
+            branch.sequence, branch.format, branch.direct_upload, branch.route, branch.status);
+        branch.trace_status = EventWriteString(osvgpu_present_trace_handle, 4, keyword, line);
+    }
+    osvgpu_level_zero_branch_receipt = branch;
+}
+#endif
+
 /* CPU uploads target the real runtime allocation. They never write a stale
  * creation-time mapping after VidMm has moved or locked the resource. */
 static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
@@ -148,11 +191,23 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     }
     if (!osvgpu_source_pitch_valid(bottom - top, (right - left) * view.bpp, row_pitch))
         return E_INVALIDARG;
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+    const UINT sequence = osvgpu_level_zero_armed;
+    osvgpu_level_zero_armed = 0;
+#endif
     HRESULT status=osvgpu_submit_pending_render(device);
     if (FAILED(status))return status;
     if (!view.compressed) {
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+        osvgpu_level_zero_active = sequence;
+#endif
         status = osvgpu_upload_through_ring(device, resource, subresource, left, top,
             right - left, bottom - top, data, row_pitch);
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+        osvgpu_level_zero_active = 0;
+        if (status != S_FALSE)
+            osvgpu_level_zero_record(sequence, resource, OSVGPU_LEVEL_ZERO_ROUTE_RING, status);
+#endif
         if (status != S_FALSE) {
 #if OSVGPU_DDI_TRACE
             osvgpu_trace_status("379 update ring status", status);
@@ -194,6 +249,11 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     D3DDDICB_UNLOCK unlock={0};unlock.NumAllocations=1;unlock.phAllocations=&lock.hAllocation;
     HRESULT released=owned?S_OK:
         device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+    osvgpu_level_zero_record(sequence, resource,
+        owned ? OSVGPU_LEVEL_ZERO_ROUTE_OWNED : OSVGPU_LEVEL_ZERO_ROUTE_LOCK,
+        FAILED(status) ? status : released);
+#endif
     return FAILED(status)?status:released;
 }
 

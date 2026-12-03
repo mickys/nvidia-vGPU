@@ -244,6 +244,31 @@ typedef struct osvgpu_wddm_level_copy {
     osvgpu_wddm_color_copy copy;
     uint32_t destination_level;
 } osvgpu_wddm_level_copy;
+
+/* #147 diagnostic trial receipt. This is a registry record, separate from the
+ * render protocol. Keep the probe's rectangle within one upload-ring surface. */
+#ifndef OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+#define OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE 0
+#endif
+#define OSVGPU_LEVEL_ZERO_TRACE_WIDTH 320u
+#define OSVGPU_LEVEL_ZERO_TRACE_HEIGHT 240u
+#define OSVGPU_LEVEL_ZERO_TRACE_VALUE L"LevelZeroUploadRenderTrace"
+#define OSVGPU_LEVEL_ZERO_TRACE_VERSION 2u
+#define OSVGPU_LEVEL_ZERO_ROUTE_RING 1u
+#define OSVGPU_LEVEL_ZERO_ROUTE_LOCK 2u
+#define OSVGPU_LEVEL_ZERO_ROUTE_OWNED 3u
+typedef struct osvgpu_level_zero_branch {
+    uint32_t sequence, format, direct_upload, route, status, trace_status;
+} osvgpu_level_zero_branch;
+typedef struct osvgpu_level_zero_copy {
+    osvgpu_wddm_level_copy level;
+    uint32_t sequence, probe_pid;
+} osvgpu_level_zero_copy;
+typedef struct osvgpu_level_zero_render_trace {
+    uint64_t utc_100ns;
+    uint32_t version, pid, tid, operation, level, format, x, y, width, height;
+    uint32_t sequence, probe_pid;
+} osvgpu_level_zero_render_trace;
 /* COPY_COLOR_LEVEL whose source is one smaller level of a linear BGRA8 mip
  * chain (OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE, card #296): level.copy.size
  * is the size of this structure, source_level is 1 or more, and the source

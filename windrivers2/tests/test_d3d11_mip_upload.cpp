@@ -24,7 +24,9 @@
 // driver makes no BGRX8 staging texture). The control is the shared BGRA8
 // texture.
 //
-// Usage: test_d3d11_mip_upload [--bgrx]
+// --level-zero runs only the #147 attribution probe. See the trial handoff
+// for collecting the matching UMD events and preserving the raw readbacks.
+// Usage: test_d3d11_mip_upload [--bgrx | --level-zero paired|warp output-directory]
 // Level 0 is larger than the driver's ring (8 surfaces of 512x256), so its
 // upload may wait; its time is printed and not judged.
 // A judged upload whose load came out too short to tell is repeated with a longer
@@ -34,6 +36,8 @@
 // the vGPU waited and the control did.
 // Exit 1: any of that not so. Exit 2: setup failure.
 #include <windows.h>
+#include <evntrace.h>
+#include <evntcons.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
@@ -41,7 +45,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
+#include "../include/osvgpu/umd_protocol.h"
 #include "../src/um/osvgpu_test_adapter.hpp"
 
 static const UINT WIDTH = 1280, HEIGHT = 800, LOAD_SIZE = 2048;
@@ -433,6 +439,12 @@ static std::vector<Pixels> chain_of(Reduce reduce, const Pixels &base, UINT widt
     return chain;
 }
 
+// #193's WARP oracle. Each step reads the previous quantized level.
+static std::vector<Pixels> warp_box_chain(const Pixels &base, UINT width, UINT height)
+{
+    return chain_of(reduce_box, base, width, height);
+}
+
 static unsigned differing(const Pixels &a, const Pixels &b);
 
 // The vGPU's generated levels against its rule, which is judged, or WARP's
@@ -440,8 +452,8 @@ static unsigned differing(const Pixels &a, const Pixels &b);
 static void judge_rule(const Gpu &gpu, const char *what, const std::vector<Pixels> &generated,
     const Pixels &base, UINT width, UINT height)
 {
-    const std::vector<Pixels> want =
-        chain_of(gpu.warp ? reduce_box : reduce_linear, base, width, height);
+    const std::vector<Pixels> want = gpu.warp ? warp_box_chain(base, width, height)
+        : chain_of(reduce_linear, base, width, height);
     unsigned apart = 0, levels_apart = 0;
     for (size_t level = 0; level < want.size(); ++level) {
         const unsigned here = differing(generated[level], want[level]);
@@ -733,6 +745,274 @@ static void compare_generated(const char *name, const std::vector<Pixels> &ours,
     }
 }
 
+struct LevelZeroReceipt {
+    bool present;
+    osvgpu_level_zero_render_trace data;
+};
+
+static LevelZeroReceipt level_zero_receipt()
+{
+    LevelZeroReceipt receipt = {};
+    DWORD bytes = sizeof(receipt.data);
+    const LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters",
+        OSVGPU_LEVEL_ZERO_TRACE_VALUE, RRF_RT_REG_BINARY, nullptr, &receipt.data, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return {};
+    if (status != ERROR_SUCCESS || bytes != sizeof(receipt.data) ||
+        receipt.data.version != OSVGPU_LEVEL_ZERO_TRACE_VERSION) {
+        std::printf("Invalid level-zero KMD receipt: status=%ld bytes=%lu version=%u\n",
+            status, bytes, receipt.data.version);
+        std::exit(2);
+    }
+    receipt.present = true;
+    return receipt;
+}
+
+static UINT64 utc_100ns()
+{
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    return (static_cast<UINT64>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+}
+
+static void save_probe_file(const char *directory, const char *name,
+    const void *data, DWORD bytes)
+{
+    const std::string file_name = std::string(directory) + "\\" + name;
+    const HANDLE file = CreateFileA(file_name.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        check(HRESULT_FROM_WIN32(GetLastError()), "Create raw level file");
+    DWORD written = 0;
+    const bool saved = WriteFile(file, data, bytes, &written, nullptr) && written == bytes;
+    const bool closed = CloseHandle(file) != FALSE;
+    if (!saved || !closed) check(E_FAIL, "Save raw level file");
+}
+
+static void save_level_zero_bytes(const char *directory, const char *path, const char *adapter,
+    const char *format, UINT level, UINT width, UINT height, const Pixels &pixels)
+{
+    char name[128];
+    std::snprintf(name, sizeof(name), "%s-%s-%s-l%02u-%ux%u.raw", path, adapter,
+        format, level, width, height);
+    save_probe_file(directory, name, pixels.data(),
+        static_cast<DWORD>(pixels.size() * sizeof(UINT)));
+}
+
+static bool same_receipt(const LevelZeroReceipt &a, const LevelZeroReceipt &b)
+{
+    return a.present && b.present && !std::memcmp(&a.data, &b.data, sizeof(a.data));
+}
+
+using LevelZeroProbe = BOOL (WINAPI *)(UINT, osvgpu_level_zero_branch *);
+
+static bool branch_matches(const osvgpu_level_zero_branch &branch, UINT sequence,
+    UINT format, bool lock)
+{
+    return branch.sequence == sequence && branch.format == format &&
+        branch.direct_upload == !lock && branch.status == S_OK &&
+        branch.trace_status == ERROR_SUCCESS &&
+        branch.route == (lock ? OSVGPU_LEVEL_ZERO_ROUTE_LOCK : OSVGPU_LEVEL_ZERO_ROUTE_RING);
+}
+
+static bool receipt_matches(const LevelZeroReceipt &previous, const LevelZeroReceipt &current,
+    UINT sequence, UINT pid, UINT format, UINT64 begin, UINT64 end)
+{
+    const auto &r = current.data;
+    return current.present && !same_receipt(previous, current) &&
+        r.utc_100ns >= begin && r.utc_100ns <= end && r.probe_pid == pid &&
+        r.sequence == sequence && r.operation == OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL &&
+        r.level == 0 && r.format == format && r.x == 0 && r.y == 0 &&
+        r.width == OSVGPU_LEVEL_ZERO_TRACE_WIDTH && r.height == OSVGPU_LEVEL_ZERO_TRACE_HEIGHT;
+}
+
+struct LevelZeroTrace {
+    ULONG pid;
+    unsigned counts[4] = {};
+    unsigned invalid = 0;
+};
+
+static VOID WINAPI level_zero_trace_event(EVENT_RECORD *event)
+{
+    static const GUID provider =
+        {0xbf351d43, 0x6f0d, 0x405a, {0x93, 0x55, 0xfa, 0x1f, 0x39, 0x0d, 0xd3, 0xc9}};
+    auto &trace = *static_cast<LevelZeroTrace *>(event->UserContext);
+    const auto &header = event->EventHeader;
+    if (header.ProcessId != trace.pid || !IsEqualGUID(header.ProviderId, provider) ||
+        !(header.Flags & EVENT_HEADER_FLAG_STRING_ONLY) || !event->UserData)
+        return;
+    if (event->UserDataLength % sizeof(WCHAR)) return;
+    const std::wstring payload(static_cast<const WCHAR *>(event->UserData),
+        event->UserDataLength / sizeof(WCHAR));
+    if (payload.find(L"osvgpu-level-zero-v2 ") != 0) return;
+    osvgpu_level_zero_branch branch = {};
+    int end = 0;
+    const int fields = std::swscanf(payload.c_str(),
+        L"osvgpu-level-zero-v2 seq=%u format=%u direct_upload=%u route=%u status=0x%x%n",
+        &branch.sequence, &branch.format, &branch.direct_upload, &branch.route,
+        &branch.status, &end);
+    if (fields != 5 || !end || payload.c_str()[end] ||
+        branch.sequence < 1 || branch.sequence > 4) {
+        ++trace.invalid;
+        return;
+    }
+    const bool lock = branch.sequence % 2 == 0;
+    const UINT format = branch.sequence <= 2 ? DXGI_FORMAT_R8G8B8A8_UNORM
+                                            : DXGI_FORMAT_B8G8R8A8_UNORM;
+    ++trace.counts[branch.sequence - 1];
+    trace.invalid += !branch_matches(branch, branch.sequence, format, lock);
+    std::printf("ETL pid=%lu tid=%lu %ls\n", header.ProcessId, header.ThreadId, payload.c_str());
+}
+
+static int validate_level_zero_trace(char *path, ULONG pid)
+{
+    LevelZeroTrace trace = {pid};
+    EVENT_TRACE_LOGFILEA log = {};
+    log.LogFileName = path;
+    log.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD;
+    log.EventRecordCallback = level_zero_trace_event;
+    log.Context = &trace;
+    TRACEHANDLE handle = OpenTraceA(&log);
+    if (handle == INVALID_PROCESSTRACE_HANDLE) {
+        std::printf("FAIL OpenTrace: %lu\n", GetLastError());
+        return 2;
+    }
+    const ULONG status = ProcessTrace(&handle, 1, nullptr, nullptr);
+    const ULONG close_status = CloseTrace(handle);
+    const bool passed = status == ERROR_SUCCESS && close_status == ERROR_SUCCESS &&
+        !log.EventsLost && !log.LogfileHeader.EventsLost && !log.LogfileHeader.BuffersLost &&
+        !trace.invalid && std::all_of(std::begin(trace.counts), std::end(trace.counts),
+            [](unsigned count) { return count == 1; });
+    std::printf("%s level-zero ETL: counts=%u/%u/%u/%u invalid=%u events_lost=%lu/%lu "
+        "buffers_lost=%lu process=%lu close=%lu\n", passed ? "PASS" : "FAIL",
+        trace.counts[0], trace.counts[1], trace.counts[2], trace.counts[3], trace.invalid,
+        log.EventsLost, log.LogfileHeader.EventsLost, log.LogfileHeader.BuffersLost,
+        status, close_status);
+    return passed ? 0 : 1;
+}
+
+static int level_zero_self_test()
+{
+    // Each number is the low byte of a texel. The first pair averages to
+    // 0.5 -> 0 and the second to 1.5 -> 2. Drop the trailing 255.
+    // The next level reduces 0 and 2 to 1, with the height fixed at one.
+    const std::vector<Pixels> expected = {{0, 1, 1, 2, 255}, {0, 2}, {1}};
+    const auto chain = warp_box_chain(expected[0], 5, 1);
+    const osvgpu_level_zero_branch branch = {7, 28, 1, OSVGPU_LEVEL_ZERO_ROUTE_RING, 0, 0};
+    const LevelZeroReceipt receipt = {true, {15, OSVGPU_LEVEL_ZERO_TRACE_VERSION, 1, 2,
+        OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL, 0, 28, 0, 0, 320, 240, 7, 1}};
+    const bool box_ok = chain == expected;
+    const bool bytes_ok = differing(chain[1], expected[1]) == 0;
+    const bool route_ok = branch_matches(branch, 7, 28, false);
+    const bool receipt_ok = receipt_matches({}, receipt, 7, 1, 28, 10, 20);
+    const bool passed = box_ok && bytes_ok && route_ok && receipt_ok;
+    std::printf("%s level-zero self-test box=%u bytes=%u route=%u receipt=%u\n",
+        passed ? "PASS" : "FAIL", unsigned(box_ok), unsigned(bytes_ok),
+        unsigned(route_ok), unsigned(receipt_ok));
+    return passed ? 0 : 1;
+}
+
+static std::vector<Pixels> probe_level_zero(Gpu &gpu, DXGI_FORMAT format, const char *name,
+    bool expect_lock, const char *directory, LevelZeroReceipt &positive,
+    LevelZeroProbe probe, UINT sequence)
+{
+    const UINT width = OSVGPU_LEVEL_ZERO_TRACE_WIDTH, height = OSVGPU_LEVEL_ZERO_TRACE_HEIGHT;
+    const UINT count = levels_of(width, height);
+    const char *path = expect_lock ? "lock" : "ring";
+    const char *adapter = gpu.warp ? "warp" : "vgpu";
+    std::vector<Pixels> before(count);
+    std::vector<D3D11_SUBRESOURCE_DATA> initial(count);
+    for (UINT level = 0; level < count; ++level) {
+        before[level] = filled(1, level, side(width, level), side(height, level));
+        initial[level] = {before[level].data(), side(width, level) * 4, 0};
+    }
+    const Pixels base = mip_base(width, height);
+    ID3D11Texture2D *chain = texture(gpu, width, height, count, 1, format, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0,
+        D3D11_RESOURCE_MISC_GENERATE_MIPS, initial.data());
+    ID3D11ShaderResourceView *view;
+    check(gpu.device->CreateShaderResourceView(chain, nullptr, &view), "LevelZeroSRV");
+    draw(gpu, gpu.before_view, 1, 1, gpu.witness, view, 0, 1, nullptr);
+    gpu.context->Flush();
+
+    const LevelZeroReceipt previous = gpu.warp ? LevelZeroReceipt{} : level_zero_receipt();
+    const UINT64 begin = utc_100ns();
+    const bool armed = gpu.warp || (probe && probe(sequence, nullptr));
+    gpu.context->UpdateSubresource(chain, 0, nullptr, base.data(), width * 4, 0);
+    osvgpu_level_zero_branch branch = {};
+    const bool observed = armed && probe && probe(0, &branch);
+    if (expect_lock) gpu.context->Flush();
+    const UINT64 end = utc_100ns();
+    const LevelZeroReceipt current = gpu.warp ? LevelZeroReceipt{} : level_zero_receipt();
+    gpu.context->GenerateMips(view);
+
+    if (!gpu.warp) {
+        const auto &receipt = current.data;
+        const bool changed = !same_receipt(previous, current);
+        const bool matched = receipt_matches(previous, current, sequence, GetCurrentProcessId(),
+            static_cast<UINT>(format), begin, end);
+        const bool correlated = observed &&
+            branch_matches(branch, sequence, static_cast<UINT>(format), expect_lock);
+        const bool accepted = correlated && (expect_lock
+            ? same_receipt(positive, previous) && same_receipt(positive, current) &&
+                positive.data.utc_100ns < begin
+            : matched);
+        std::printf("branch %s %s pid=%lu tid=%lu seq=%u observed=%u branch_seq=%u "
+            "format=%u direct_upload=%u route=%u status=0x%08x etw=%u\n",
+            path, name, GetCurrentProcessId(), GetCurrentThreadId(), sequence, unsigned(observed),
+            branch.sequence, branch.format, branch.direct_upload, branch.route, branch.status,
+            branch.trace_status);
+        if (!expect_lock) positive = matched ? current : LevelZeroReceipt{};
+        if (previous.present) {
+            char file[96];
+            std::snprintf(file, sizeof(file), "%s-%s-before.receipt", path, name);
+            save_probe_file(directory, file, &previous.data, sizeof(previous.data));
+        }
+        if (current.present) {
+            char file[96];
+            std::snprintf(file, sizeof(file), "%s-%s-after.receipt", path, name);
+            save_probe_file(directory, file, &current.data, sizeof(current.data));
+        }
+        std::printf("update %s %s pid=%lu tid=%lu begin=%llu end=%llu "
+            "previous=%llu present=%u changed=%u kmd=%llu pid=%u tid=%u "
+            "op=%u level=%u format=%u x=%u y=%u width=%u height=%u kmd_seq=%u probe_pid=%u accepted=%u\n",
+            path, name, GetCurrentProcessId(), GetCurrentThreadId(),
+            static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end),
+            static_cast<unsigned long long>(previous.data.utc_100ns),
+            static_cast<unsigned>(current.present), static_cast<unsigned>(changed),
+            static_cast<unsigned long long>(receipt.utc_100ns), receipt.pid, receipt.tid,
+            receipt.operation, receipt.level, receipt.format, receipt.x, receipt.y,
+            receipt.width, receipt.height, receipt.sequence, receipt.probe_pid,
+            static_cast<unsigned>(accepted));
+        failures += !accepted;
+    }
+
+    const UINT witness_value = read_pixel(gpu, gpu.pixel_before);
+    const UINT old_texel = sampled(format, before[0][0]);
+    std::printf("%s %s %s prior GPU witness=0x%08x expected=0x%08x\n",
+        adapter, path, name, witness_value, old_texel);
+    failures += witness_value != old_texel;
+
+    const std::vector<Pixels> reference = gpu.warp ? warp_box_chain(base, width, height)
+        : chain_of(reduce_linear, base, width, height);
+    std::vector<Pixels> actual;
+    for (UINT level = 0; level < count; ++level) {
+        const UINT w = side(width, level), h = side(height, level);
+        actual.push_back(read_level(gpu, chain, level, w, h, format));
+        save_level_zero_bytes(directory, path, adapter, name, level, w, h, actual.back());
+        save_level_zero_bytes(directory, path, gpu.warp ? "box" : "linear",
+            name, level, w, h, reference[level]);
+        const unsigned wrong = differing(actual.back(), reference[level]);
+        std::printf("%s %s %s level %u %ux%u vs %s: differ=%u\n",
+            adapter, path, name, level, w, h, gpu.warp ? "box" : "linear", wrong);
+        failures += wrong != 0;
+    }
+    check_device(gpu, name);
+    view->Release();
+    chain->Release();
+    return actual;
+}
+
 // B8G8R8X8_UNORM (cards #179 and #250). The driver creates it as a sampled
 // DEFAULT texture only, with creation data: there is no BGRX8 staging texture,
 // so its bytes are seen by drawing it. A shader reads its alpha as one, and the
@@ -895,6 +1175,35 @@ static std::vector<Pixels> run_bgrx(Gpu &gpu)
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && !std::strcmp(argv[1], "--level-zero-self-test"))
+        return level_zero_self_test();
+    if (argc == 4 && !std::strcmp(argv[1], "--validate-level-zero-trace")) {
+        char *end = nullptr;
+        const ULONG pid = std::strtoul(argv[3], &end, 10);
+        return pid && !*end ? validate_level_zero_trace(argv[2], pid) : 2;
+    }
+    const bool level_zero = argc == 4 && !std::strcmp(argv[1], "--level-zero");
+    const bool warp_only = level_zero && !std::strcmp(argv[2], "warp");
+    if (level_zero && !warp_only && std::strcmp(argv[2], "paired")) return 2;
+    if (level_zero) {
+        const DWORD attributes = GetFileAttributesA(argv[3]);
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            std::puts("The raw-output directory must already exist");
+            return 2;
+        }
+    }
+    const struct { DXGI_FORMAT format; const char *name; } formats[] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8"}};
+    if (warp_only) {
+        Gpu warp;
+        if (!open_gpu(warp, nullptr, true)) return 2;
+        for (const auto &f : formats) {
+            LevelZeroReceipt unused = {};
+            probe_level_zero(warp, f.format, f.name, false, argv[3], unused, nullptr, 0);
+        }
+        std::printf("%s level-zero WARP: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
     IDXGIFactory *factory = nullptr;
     IDXGIAdapter *adapter = nullptr;
     check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
@@ -907,6 +1216,46 @@ int main(int argc, char **argv)
         adapter = nullptr;
     }
     if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
+    if (level_zero) {
+        Gpu ring, lock;
+        // The UMD reads the flag at device creation. Each device retains its own value.
+        if (!SetEnvironmentVariableW(L"OSVGPU_DIRECT_UPLOAD", L"1"))
+            check(HRESULT_FROM_WIN32(GetLastError()), "Enable direct upload");
+        if (!open_gpu(ring, adapter, false)) return 2;
+        if (!SetEnvironmentVariableW(L"OSVGPU_DIRECT_UPLOAD", L"0"))
+            check(HRESULT_FROM_WIN32(GetLastError()), "Disable direct upload");
+        if (!open_gpu(lock, adapter, false)) return 2;
+        const HMODULE umd = GetModuleHandleW(L"osvgpu-wddm-umd.dll");
+        const auto address = umd ? GetProcAddress(umd, "OsvgpuLevelZeroUploadProbe") : nullptr;
+        LevelZeroProbe probe = nullptr;
+        static_assert(sizeof(probe) == sizeof(address));
+        std::memcpy(&probe, &address, sizeof(probe));
+        if (!probe) {
+            std::puts("FAIL level-zero paired: loaded UMD has no probe export");
+            return 2;
+        }
+        WCHAR path[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(umd, path, ARRAYSIZE(path));
+        if (!length || length >= ARRAYSIZE(path)) return 2;
+        std::printf("loaded_umd=%ls\n", path);
+        UINT sequence = 0;
+        for (const auto &f : formats) {
+            LevelZeroReceipt positive = {};
+            const auto uploaded = probe_level_zero(ring, f.format, f.name, false,
+                argv[3], positive, probe, ++sequence);
+            const auto locked = probe_level_zero(lock, f.format, f.name, true,
+                argv[3], positive, probe, ++sequence);
+            for (size_t level = 0; level < uploaded.size(); ++level) {
+                const unsigned apart = differing(uploaded[level], locked[level]);
+                std::printf("%s level %zu ring vs lock: differ=%u\n", f.name, level, apart);
+                failures += apart != 0;
+            }
+        }
+        std::printf("%s level-zero byte and KMD checks: %u failure(s)\n",
+            failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
+
     Gpu vgpu, warp;
     if (!open_gpu(vgpu, adapter, false) || !open_gpu(warp, nullptr, true)) return 2;
 
@@ -924,10 +1273,11 @@ int main(int argc, char **argv)
         std::printf("%s bgrx upload: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
         return failures ? 1 : 0;
     }
-    if (argc != 1) { std::puts("usage: test_d3d11_mip_upload [--bgrx]"); return 2; }
+    if (argc != 1) {
+        std::puts("usage: test_d3d11_mip_upload [--bgrx | --level-zero paired|warp output-directory]");
+        return 2;
+    }
 
-    const struct { DXGI_FORMAT format; const char *name; } formats[] = {
-        {DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8"}};
     for (const auto &f : formats) {
         const Result ours = run_format(vgpu, f.format, f.name);
         const Result theirs = run_format(warp, f.format, f.name);

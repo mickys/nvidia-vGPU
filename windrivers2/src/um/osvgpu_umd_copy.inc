@@ -47,6 +47,16 @@ static HRESULT osvgpu_submit_level_copy(osvgpu_umd_device *device,
     osvgpu_umd_resource *src, osvgpu_umd_resource *dst, UINT level,
     UINT x, UINT y, UINT width, UINT height)
 {
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+    if (osvgpu_level_zero_active) {
+        const osvgpu_level_zero_copy traced = {
+            {{OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(traced),
+              OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL, 0, 0, x, y, width, height}, level},
+            osvgpu_level_zero_active, GetCurrentProcessId(),
+        };
+        return osvgpu_submit_copy_packet(device, src, dst, &traced, sizeof(traced));
+    }
+#endif
     const osvgpu_wddm_level_copy command = {
         {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(command),
          OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL, 0, 0, x, y, width, height},

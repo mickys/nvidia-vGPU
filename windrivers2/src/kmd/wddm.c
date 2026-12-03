@@ -13142,6 +13142,10 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     uint32_t push[OSVGPU_TWOD_BYTE_COPY_DWORDS];
     C_ASSERT(OSVGPU_TWOD_BYTE_COPY_DWORDS >= OSVGPU_TWOD_COPY_DWORDS);
     size_t words;
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+    osvgpu_level_zero_copy traced = {0};
+    const BOOLEAN trace_copy = !buffer_copy && args && args->CommandLength == sizeof(traced);
+#endif
     /* The level copy is COPY_COLOR with a destination level behind it. The
      * operation word, read below, has to agree with the length. */
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -13149,16 +13153,23 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     osvgpu_wddm_level_source_copy from_level;
     const BOOLEAN level_source = !buffer_copy && args &&
         args->CommandLength == sizeof(from_level);
-    const BOOLEAN level_copy = level_source ||
-        (!buffer_copy && args && args->CommandLength == sizeof(leveled));
-#else
-    const BOOLEAN level_copy = !buffer_copy && args && args->CommandLength == sizeof(leveled);
 #endif
+    const BOOLEAN level_copy =
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+        trace_copy ||
+#endif
+#if OSVGPU_INTERNAL_D3D9_HAL
+        level_source ||
+#endif
+        (!buffer_copy && args && args->CommandLength == sizeof(leveled));
 
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
         !context->device->adapter ||
         args->CommandLength != (buffer_copy ? sizeof(buffer) :
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+            trace_copy ? sizeof(traced) :
+#endif
 #if OSVGPU_INTERNAL_D3D9_HAL
             level_source ? sizeof(from_level) :
 #endif
@@ -13176,6 +13187,12 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     __try {
         if (buffer_copy)
             RtlCopyMemory(&buffer, args->pCommand, sizeof(buffer));
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+        else if (trace_copy) {
+            RtlCopyMemory(&traced, args->pCommand, sizeof(traced));
+            leveled = traced.level;
+        }
+#endif
 #if OSVGPU_INTERNAL_D3D9_HAL
         else if (level_source) {
             RtlCopyMemory(&from_level, args->pCommand, sizeof(from_level));
@@ -13224,11 +13241,18 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         command = leveled.copy;
         if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
-#if OSVGPU_INTERNAL_D3D9_HAL
-            command.size != (level_source ? sizeof(from_level) : sizeof(leveled)) ||
-#else
-            command.size != sizeof(leveled) ||
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+            (trace_copy ? command.size != sizeof(traced) || !traced.sequence || !traced.probe_pid :
 #endif
+#if OSVGPU_INTERNAL_D3D9_HAL
+            command.size != (level_source ? sizeof(from_level) : sizeof(leveled))
+#else
+            command.size != sizeof(leveled)
+#endif
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
+            )
+#endif
+            ||
             command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR_LEVEL ||
             source == destination ||
             !osvgpu_wddm_copy_surface(source, &color_src) || color_src.tiled ||
@@ -13309,6 +13333,32 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     if (buffer_copy)
         args->pDmaBufferPrivateData = (PUCHAR)args->pDmaBufferPrivateData + sizeof(*private_data);
     osvgpu_wddm_record_qword(L"WddmColorCopyDmaBytesTrace", private_data->dma_bytes);
+#if OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE && !defined(OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK)
+    /* Record only the ordinary level packet for the probe rectangle, after
+     * validation and DMA encoding. The readback checks actual GPU results. */
+    if (level_copy &&
+#if OSVGPU_INTERNAL_D3D9_HAL
+        !level_source &&
+#endif
+        !leveled.destination_level && !command.destination_x && !command.destination_y &&
+        command.width == OSVGPU_LEVEL_ZERO_TRACE_WIDTH &&
+        command.height == OSVGPU_LEVEL_ZERO_TRACE_HEIGHT &&
+        destination->desc.width == command.width && destination->desc.height == command.height &&
+        (destination->desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+         destination->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM)) {
+        LARGE_INTEGER now;
+        KeQuerySystemTimePrecise(&now);
+        osvgpu_level_zero_render_trace receipt = {
+            (ULONGLONG)now.QuadPart, OSVGPU_LEVEL_ZERO_TRACE_VERSION,
+            (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), (ULONG)(ULONG_PTR)PsGetCurrentThreadId(),
+            command.operation, leveled.destination_level, destination->desc.format,
+            command.destination_x, command.destination_y, command.width, command.height,
+            traced.sequence, traced.probe_pid,
+        };
+        osvgpu_wddm_record_value(OSVGPU_LEVEL_ZERO_TRACE_VALUE, REG_BINARY,
+            &receipt, sizeof(receipt));
+    }
+#endif
     return STATUS_SUCCESS;
 }
 
