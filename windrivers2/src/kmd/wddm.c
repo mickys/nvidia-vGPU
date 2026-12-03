@@ -50,20 +50,41 @@ typedef struct {
     ULONGLONG send, recv;
 } osvgpu_wddm_ring_pair;
 
-/* Version 2 records (arms A and B) are refused. */
-#define OSVGPU_ADOPT_RECORD_VERSION 3u
+/* Accept only a format this reader implements. Bump when the record or
+ * retained transport changes incompatibly. Package versions may share a format. */
+#define OSVGPU_ADOPT_RECORD_VERSION 4u
 #define OSVGPU_ADOPT_MODE 3u /* Arm C: no function 47; the root client freed or not. */
 #define OSVGPU_ROOT_CLIENT 0xc1d00001u
+
+typedef struct {
+    ULONG page_bytes, ring_bytes, entry_bytes;
+    ULONG send_pages, recv_pages, message_pages;
+    ULONG message_lo_offset, message_hi_offset, put_offset, get_offset;
+    ULONG desc_valid, desc_in_page;
+    ULONG rpc_version, rpc_header_bytes, rpc_signature, rpc_free, rpc_free_bytes;
+    ULONG root_client, vgx_major, vgx_minor;
+} osvgpu_wddm_adopt_layout;
+
+static const osvgpu_wddm_adopt_layout osvgpu_wddm_adopt_layout_v4 = {
+    PAGE_SIZE, OSVGPU_RING_BYTES, OSVGPU_RING_ENTRY_BYTES,
+    1, 1, 1, 0, 4, 8, 12, OSVGPU_DESC_VALID, OSVGPU_DESC_IN_PAGE,
+    OSVGPU_RPC_VERSION_V03_00, OSVGPU_RPC_HEADER_BYTES, OSVGPU_RPC_SIGNATURE,
+    OSVGPU_FN_FREE, OSVGPU_FREE_MESSAGE, OSVGPU_ROOT_CLIENT,
+    OSVGPU_VGX_MAJOR_535, OSVGPU_VGX_MINOR_535,
+};
 
 typedef struct {
     ULONG version, flags;
     uint64_t send_pfn, recv_pfn, message_pfn;
     uint64_t send_va, recv_va, message_va;
     ULONG send_put, recv_put; /* At rest when written: put == get on both. */
-    ULONG rpc_sequence;
+    ULONG rpc_sequence; /* Runtime counter before the 0x1000 wire bias. */
     ULONG session_state; /* 0: StopDevice freed the root client; else RM's refusal. */
+    osvgpu_wddm_adopt_layout layout;
 } osvgpu_wddm_adopt_record;
-_Static_assert(sizeof(osvgpu_wddm_adopt_record) == 72, "Adopt record layout");
+_Static_assert(sizeof(osvgpu_wddm_adopt_layout) == 80, "Adopt transport layout");
+_Static_assert(offsetof(osvgpu_wddm_adopt_record, layout) == 72, "Adopt layout offset");
+_Static_assert(sizeof(osvgpu_wddm_adopt_record) == 152, "Adopt record layout");
 
 /* RingAdoptTrace: what the last start decided about inherited rings. */
 enum {
@@ -75,6 +96,8 @@ enum {
     OSVGPU_ADOPT_MAPPING = 5,        /* A kept mapping no longer maps its PFN. */
     OSVGPU_ADOPT_POSITIONS = 6,      /* Ring positions out of range or not at rest. */
     OSVGPU_ADOPT_CONTEXT = 7,        /* Not at PASSIVE_LEVEL, or no instance ID. */
+    OSVGPU_ADOPT_MESSAGE_ENTRY = 8,  /* Retained send entry names a different message. */
+    OSVGPU_ADOPT_FREE_REPLY = 9,     /* Record does not match the retained FREE reply. */
 };
 
 /* SessionResumeTrace bits 32..39: how the start re-created the root client. */
@@ -562,6 +585,8 @@ typedef struct osvgpu_wddm_adapter {
     BOOLEAN rings_published;
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
     BOOLEAN rings_adopted;
+    BOOLEAN rpc_closing; /* Under rpc_mutex. Only the stop-side root free may pass. */
+    BOOLEAN adopt_client_freed; /* Stop got an acknowledged root free. */
     ULONG adopt_session_state; /* The record's session_state. */
 #endif
     BOOLEAN message_published;
@@ -1842,6 +1867,8 @@ static BOOLEAN osvgpu_wddm_adopt_record_valid(const osvgpu_wddm_adopt_record *re
 {
     return record->version == OSVGPU_ADOPT_RECORD_VERSION &&
         record->flags == OSVGPU_ADOPT_MODE &&
+        RtlCompareMemory(&record->layout, &osvgpu_wddm_adopt_layout_v4,
+                         sizeof(record->layout)) == sizeof(record->layout) &&
         record->message_pfn != 0 && record->message_pfn != record->send_pfn &&
         record->message_pfn != record->recv_pfn;
 }
@@ -1971,6 +1998,7 @@ static ULONG osvgpu_wddm_adopt_rings(osvgpu_wddm_adapter *adapter,
     PVOID send, recv, message;
     ULONGLONG send_positions, recv_positions;
     ULONG result;
+    uint32_t message_hi, message_lo;
     const BOOLEAN inherited = ((observed.send | observed.recv) & OSVGPU_DESC_VALID) != 0;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !adapter->source_identity_chars)
@@ -2007,8 +2035,26 @@ static ULONG osvgpu_wddm_adopt_rings(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_record_qword(L"RingAdoptSequenceTrace", record.rpc_sequence);
     osvgpu_wddm_record_qword(L"RingAdoptSessionTrace", record.session_state);
     if (!osvgpu_wddm_ring_at_rest(send_positions) ||
-        !osvgpu_wddm_ring_at_rest(recv_positions))
+        !osvgpu_wddm_ring_at_rest(recv_positions) ||
+        record.send_put != (ULONG)send_positions || record.recv_put != (ULONG)recv_positions)
         return OSVGPU_ADOPT_POSITIONS;
+
+    /* Every retained exchange publishes its message descriptor at offset
+     * zero. The matched BAR0 send page independently identifies the DMA page. */
+    if (osvgpu_ring_desc_encode(record.message_pfn, 0, &message_hi, &message_lo) != OSVGPU_OK ||
+        *(volatile ULONG *)send != message_lo ||
+        *(volatile ULONG *)((PUCHAR)send + 4) != message_hi)
+        return OSVGPU_ADOPT_MESSAGE_ENTRY;
+
+    /* The stop exchange validated and acknowledged this reply. Compare the
+     * fields the record carries before guest info overwrites the message. */
+    const volatile ULONG *reply = message;
+    if (reply[0] != OSVGPU_RPC_VERSION_V03_00 || reply[1] != OSVGPU_RPC_SIGNATURE ||
+        reply[2] != OSVGPU_FREE_MESSAGE || reply[3] != OSVGPU_FN_FREE ||
+        reply[4] != record.session_state || reply[4] == OSVGPU_RPC_RESULT_PENDING ||
+        (reply[5] != 0 && reply[5] != OSVGPU_RPC_RESULT_PENDING) ||
+        reply[6] != 0x1000u + record.rpc_sequence)
+        return OSVGPU_ADOPT_FREE_REPLY;
 
     adapter->send_page = send;
     adapter->recv_page = recv;
@@ -2606,9 +2652,20 @@ static void osvgpu_wddm_capture_rpc_note(osvgpu_wddm_adapter *adapter,
 }
 #endif
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+static BOOLEAN osvgpu_wddm_rpc_admitted(const osvgpu_wddm_adapter *adapter,
+                                       BOOLEAN closing_free)
+{
+    return !adapter->rpc_poisoned && adapter->rpc_closing == closing_free;
+}
+
+static NTSTATUS osvgpu_wddm_rpc_exchange_internal(osvgpu_wddm_adapter *adapter,
+    ULONG function, ULONG length, ULONG sequence, BOOLEAN closing_free)
+#else
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
                                          ULONG sequence)
+#endif
 {
     osvgpu_store stores[5];
     uint32_t message_hi, message_lo, put = 0, get = 0, put_after;
@@ -2627,7 +2684,11 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
     if (adapter == NULL)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&adapter->rpc_mutex);
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    if (!osvgpu_wddm_rpc_admitted(adapter, closing_free)) {
+#else
     if (adapter->rpc_poisoned) {
+#endif
         ExReleaseFastMutex(&adapter->rpc_mutex);
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
@@ -2754,6 +2815,13 @@ static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *adapter, ULONG step,
 }
 
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
+                                         ULONG function, ULONG length,
+                                         ULONG sequence)
+{
+    return osvgpu_wddm_rpc_exchange_internal(adapter, function, length, sequence, FALSE);
+}
+
 /* RM's result for the exchange that just returned, from the reply left in the
  * message page; OSVGPU_RPC_RESULT_PENDING if the exchange got no valid reply. */
 static ULONG osvgpu_wddm_rm_result(const osvgpu_wddm_adapter *adapter, NTSTATUS status)
@@ -2772,7 +2840,7 @@ static ULONG osvgpu_wddm_rm_result(const osvgpu_wddm_adapter *adapter, NTSTATUS 
  * sent). Returns STATUS_SUCCESS once freed, STATUS_UNSUCCESSFUL if RM refused
  * both, or the exchange's transport failure, which poisons the channel. */
 static NTSTATUS osvgpu_wddm_free_root_client(osvgpu_wddm_adapter *adapter,
-                                             ULONGLONG *results)
+                                             ULONGLONG *results, BOOLEAN closing_free)
 {
     static const ULONG parents[2] = {0, OSVGPU_ROOT_CLIENT};
     NTSTATUS status = STATUS_DEVICE_PROTOCOL_ERROR;
@@ -2787,8 +2855,8 @@ static NTSTATUS osvgpu_wddm_free_root_client(osvgpu_wddm_adapter *adapter,
                 OSVGPU_ROOT_CLIENT, parents[i], sequence) != OSVGPU_OK)
             return STATUS_DATA_ERROR;
         KeMemoryBarrier();
-        status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_FREE,
-                                          OSVGPU_FREE_MESSAGE, sequence);
+        status = osvgpu_wddm_rpc_exchange_internal(adapter, OSVGPU_FN_FREE,
+                                          OSVGPU_FREE_MESSAGE, sequence, closing_free);
         const ULONGLONG result = osvgpu_wddm_rm_result(adapter, status);
         *results = i == 0 ? (*results & ~0xffffffffull) | result
                           : (*results & 0xffffffffull) | (result << 32);
@@ -2827,7 +2895,7 @@ static NTSTATUS osvgpu_wddm_resume_session(osvgpu_wddm_adapter *adapter)
 
     if (adapter->adopt_session_state != 0) {
         path = OSVGPU_RESUME_FREED_AT_START;
-        free_status = osvgpu_wddm_free_root_client(adapter, &freed);
+        free_status = osvgpu_wddm_free_root_client(adapter, &freed, FALSE);
     }
     status = free_status;
     if (!adapter->rpc_poisoned) {
@@ -2835,7 +2903,7 @@ static NTSTATUS osvgpu_wddm_resume_session(osvgpu_wddm_adapter *adapter)
         root_result = osvgpu_wddm_rm_result(adapter, status);
         if (status == STATUS_UNSUCCESSFUL && path == OSVGPU_RESUME_DIRECT) {
             path = OSVGPU_RESUME_RETRIED;
-            free_status = osvgpu_wddm_free_root_client(adapter, &freed);
+            free_status = osvgpu_wddm_free_root_client(adapter, &freed, FALSE);
             status = free_status;
             root_result = OSVGPU_RPC_RESULT_PENDING;
             if (!adapter->rpc_poisoned) {
@@ -6152,9 +6220,14 @@ static void osvgpu_wddm_record_adopt_state(osvgpu_wddm_adapter *adapter)
         osvgpu_wddm_ring_descriptors(adapter->send_pfn, adapter->recv_pfn, &expected) &&
         osvgpu_wddm_read_ring_pair(adapter, &before) &&
         osvgpu_wddm_same_ring_pair(before, expected)) {
-        status = osvgpu_wddm_free_root_client(adapter, &freed);
+        /* Preserve unload -> escape -> RPC ordering. Escape serializes runtime
+         * encoders. Taking rpc_mutex drains a running exchange and closes
+         * admission before encoding FREE. Only this call can bypass the gate. */
+        ExAcquireFastMutex(&adapter->rpc_mutex);
+        adapter->rpc_closing = TRUE;
+        ExReleaseFastMutex(&adapter->rpc_mutex);
+        status = osvgpu_wddm_free_root_client(adapter, &freed, TRUE);
         adapter->graphics_restart_blocked = TRUE;
-        /* Under rpc_mutex no exchange is in flight, and none starts after. */
         ExAcquireFastMutex(&adapter->rpc_mutex);
         adapter->rpc_poisoned = TRUE;
         send_positions = osvgpu_wddm_ring_positions(adapter->send_page);
@@ -6166,8 +6239,10 @@ static void osvgpu_wddm_record_adopt_state(osvgpu_wddm_adapter *adapter)
             osvgpu_wddm_same_ring_pair(after, expected) &&
             osvgpu_wddm_ring_at_rest(send_positions) &&
             osvgpu_wddm_ring_at_rest(recv_positions)) {
+            adapter->adopt_client_freed = status == STATUS_SUCCESS;
             record.version = OSVGPU_ADOPT_RECORD_VERSION;
             record.flags = OSVGPU_ADOPT_MODE;
+            record.layout = osvgpu_wddm_adopt_layout_v4;
             record.send_pfn = adapter->send_pfn;
             record.recv_pfn = adapter->recv_pfn;
             record.message_pfn = (uint64_t)MmGetPhysicalAddress(
@@ -6248,6 +6323,35 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     return STATUS_SUCCESS;
 }
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+static void osvgpu_wddm_release_adopt_session_pages(osvgpu_wddm_adapter *adapter)
+{
+    PVOID *const pages[] = {
+        &adapter->system_memory_page, &adapter->destination_page,
+        &adapter->ce_userd_page, &adapter->ce_gpfifo_page, &adapter->ce_push_page,
+        &adapter->graphics_userd_page, &adapter->graphics_gpfifo_page, &adapter->graphics_push_page,
+        &adapter->nvenc_userd_page, &adapter->nvenc_gpfifo_page, &adapter->nvenc_push_page,
+        &adapter->shared_compute.userd_page, &adapter->shared_compute.gpfifo_page,
+        &adapter->shared_compute.push_page, &adapter->graphics_target_page,
+    };
+    ULONG released = 0;
+
+    /* The acknowledged root free retires the channels, GPU maps and RM
+     * memory objects that refer to these adapter-owned pages. Retain the
+     * pages on uncertain/refused teardown, and leave the transport live. */
+    if (!adapter->adopt_client_freed)
+        return;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(pages); ++i) {
+        if (*pages[i]) {
+            MmFreeContiguousMemory(*pages[i]);
+            *pages[i] = NULL;
+            ++released;
+        }
+    }
+    osvgpu_wddm_record_qword(L"SessionPagesReleasedTrace", released);
+}
+#endif
+
 static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter = miniport_context;
@@ -6283,6 +6387,9 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
     if (adapter->graphics_snapshot_work_item != NULL)
         IoFreeWorkItem(adapter->graphics_snapshot_work_item);
     IoFreeWorkItem(adapter->graphics_timeout_work_item);
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    osvgpu_wddm_release_adopt_session_pages(adapter);
+#endif
     ExFreePoolWithTag(adapter, OSVGPU_WDDM_TAG);
     osvgpu_wddm_record_teardown_status(L"RemoveDeviceStatusTrace",
         L"RemoveDeviceTime100nsTrace", STATUS_SUCCESS);

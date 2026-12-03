@@ -57,6 +57,12 @@ if capture_drain in source:
     print("#if OSVGPU_INTERNAL_SCREEN_CAPTURE")
     print(source[start:source.index("\n}", start) + 2])
     print("#endif")
+adopt_release = "static void osvgpu_wddm_release_adopt_session_pages("
+if adopt_release in source:
+    start = source.index(adopt_release)
+    print("#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT")
+    print(source[start:source.index("\n}", start) + 2])
+    print("#endif")
 for signature in (
     "static const osvgpu_wddm_display_mode *osvgpu_wddm_preferred_mode(",
     "static ULONGLONG osvgpu_wddm_edid_pixel_rate(",

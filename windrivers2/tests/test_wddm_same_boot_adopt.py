@@ -16,8 +16,9 @@ descriptor write, accepts 0x40, allocates the root again and reaches a working
 start, three cycles in a row; a refused or ignored free at stop is repaired at
 start (each parent form, one retry); a refused free everywhere and a lost reply
 fail in a traced, bounded way; the old refusal rules for records, mappings,
-positions, warm reboots and context still hold; the old pages are never
-freed."""
+positions, warm reboots and context still hold. Also checked: record version
+and transport layout, the message descriptor and last FREE reply, admission
+during StopDevice, and retirement of adapter pages over 50 cycles."""
 import os
 from pathlib import Path
 import shlex
@@ -46,6 +47,7 @@ STUBS = r"""
 #include <string.h>
 #include <wchar.h>
 #include "osvgpu/wire.h"
+#include "osvgpu/rpc_poll.h"
 #define TRUE 1
 #define FALSE 0
 #define VOID void
@@ -53,6 +55,7 @@ STUBS = r"""
 #define APC_LEVEL 1
 typedef int32_t NTSTATUS;
 typedef int32_t LONG;
+typedef int64_t LONGLONG;
 typedef uint32_t ULONG, *PULONG;
 typedef uint64_t ULONGLONG;
 typedef unsigned char UCHAR, *PUCHAR;
@@ -69,6 +72,7 @@ typedef struct { ULONG TitleIndex, Type, DataLength; UCHAR Data[1]; }
 #define REG_QWORD 11u
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
 #define STATUS_SUCCESS 0
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000du)
 #define STATUS_PENDING 0x103
 #define STATUS_ALERTED ((NTSTATUS)0x101)
 #define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011u)
@@ -85,6 +89,12 @@ typedef struct { ULONG TitleIndex, Type, DataLength; UCHAR Data[1]; }
 #define PAGE_SHIFT 12
 #define PAGE_SIZE 4096u
 #define RtlCopyMemory memcpy
+static size_t RtlCompareMemory(const void *x, const void *y, size_t n)
+{
+    size_t i = 0;
+    while (i < n && ((const UCHAR *)x)[i] == ((const UCHAR *)y)[i]) ++i;
+    return i;
+}
 #define RtlZeroMemory(d, n) memset(d, 0, n)
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
@@ -93,13 +103,23 @@ typedef struct { ULONG TitleIndex, Type, DataLength; UCHAR Data[1]; }
 #define KeMemoryBarrier() __sync_synchronize()
 typedef struct { int held; } FAST_MUTEX, KMUTEX;
 """ + TYPES + r"""
+typedef struct { ULONG waited_us; } osvgpu_wddm_rpc_failure;
+typedef struct { PVOID userd_page, gpfifo_page, push_page; } test_channel;
 typedef struct osvgpu_wddm_adapter {
     PVOID bar0; ULONG bar0_length; PHYSICAL_ADDRESS bar0_physical; ULONG pci_bar0[2];
     ULONG source_identity_chars; wchar_t source_identity_instance[200];
     PVOID send_page, recv_page, message_page;
     uint64_t send_pfn, recv_pfn;
     BOOLEAN rings_published, rings_adopted, message_published, guest_info_complete;
-    BOOLEAN rpc_poisoned, graphics_restart_blocked;
+    BOOLEAN rpc_poisoned, graphics_restart_blocked, rpc_closing, adopt_client_freed;
+    BOOLEAN rpc_failure_waiting;
+    osvgpu_wddm_rpc_failure rpc_failure;
+    ULONG rpc_latency_buckets[OSVGPU_RPC_LATENCY_BUCKETS], rpc_latency_max_us;
+    PVOID system_memory_page, destination_page, graphics_target_page;
+    PVOID ce_userd_page, ce_gpfifo_page, ce_push_page;
+    PVOID graphics_userd_page, graphics_gpfifo_page, graphics_push_page;
+    PVOID nvenc_userd_page, nvenc_gpfifo_page, nvenc_push_page;
+    test_channel shared_compute;
     FAST_MUTEX escape_mutex, rpc_mutex;
     volatile LONG rpc_sequence;
     ULONG adopt_session_state, object_stage;
@@ -113,13 +133,29 @@ static void KeWaitForSingleObject(KMUTEX *m, int a, int b, int c, void *d)
 { (void)a; (void)b; (void)c; (void)d; assert(!m->held && !fast_held); m->held = 1; }
 static void KeReleaseMutex(KMUTEX *m, int w) { (void)w; assert(m->held); m->held = 0; }
 static void ExAcquireFastMutex(FAST_MUTEX *m) { assert(!m->held); m->held = 1; ++fast_held; }
-static void ExReleaseFastMutex(FAST_MUTEX *m) { assert(m->held); m->held = 0; --fast_held; }
+static void (*after_unlock)(FAST_MUTEX *);
+static void ExReleaseFastMutex(FAST_MUTEX *m)
+{
+    assert(m->held); m->held = 0; --fast_held;
+    if (after_unlock) after_unlock(m);
+}
 static void osvgpu_wddm_escape_unlock(osvgpu_wddm_adapter *a) { ExReleaseFastMutex(&a->escape_mutex); }
 static void RtlInitUnicodeString(UNICODE_STRING *u, const wchar_t *s)
 { u->Buffer = s; u->Length = (unsigned short)(wcslen(s) * 2); u->MaximumLength = u->Length + 2; }
 static void KeQuerySystemTimePrecise(LARGE_INTEGER *t) { t->QuadPart = 1; }
+static LONGLONG clock_ticks;
+static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *frequency)
+{
+    if (frequency) frequency->QuadPart = 1000000;
+    return (LARGE_INTEGER){++clock_ticks};
+}
+static void KeStallExecutionProcessor(uint32_t us) { clock_ticks += us; }
 static NTSTATUS KeDelayExecutionThread(int mode, int alertable, LARGE_INTEGER *delay)
-{ (void)mode; (void)alertable; (void)delay; return STATUS_SUCCESS; }
+{ (void)mode; (void)alertable; clock_ticks -= delay->QuadPart / 10; return STATUS_SUCCESS; }
+static void osvgpu_wddm_fill_rpc_failure(const osvgpu_wddm_adapter *a,
+    osvgpu_wddm_rpc_failure *f, ULONG step, ULONG function, ULONG length, ULONG sequence)
+{ (void)a; (void)f; (void)step; (void)function; (void)length; (void)sequence; }
+static void osvgpu_wddm_write_rpc_failure(osvgpu_wddm_adapter *a) { (void)a; }
 
 /* Traces: the last value of each name. */
 static struct { wchar_t name[64]; ULONGLONG value; } traces[128];
@@ -145,7 +181,7 @@ static void osvgpu_wddm_record_bootstrap_failure(osvgpu_wddm_adapter *a, ULONG s
 static ULONG osvgpu_wddm_next_rpc_sequence(osvgpu_wddm_adapter *a) { return 0x1000u + (ULONG)++a->rpc_sequence; }
 
 /* Guest RAM: page i has PFN pfn_base + i + pfn_shift[i] while mapped. */
-#define POOL 16
+#define POOL 32
 static unsigned char pages[POOL][PAGE_SIZE] __attribute__((aligned(4096)));
 static int allocated[POOL], mapped[POOL], freed[POOL], pfn_shift[POOL];
 static const uint64_t pfn_base = 0x27ffc0;
@@ -162,7 +198,14 @@ static void *osvgpu_wddm_alloc_page(void)
         if (!allocated[i]) { allocated[i] = mapped[i] = 1; memset(pages[i], 0x5a, PAGE_SIZE); return pages[i]; }
     return NULL;
 }
-static void MmFreeContiguousMemory(void *p) { int i = page_index(p); assert(i >= 0); freed[i] = 1; }
+static int host_refs[POOL];
+static void MmFreeContiguousMemory(void *p)
+{
+    int i = page_index(p);
+    assert(i >= 0 && allocated[i] && !host_refs[i]);
+    allocated[i] = mapped[i] = 0;
+    freed[i] = 1;
+}
 static BOOLEAN MmIsAddressValid(PVOID p)
 { assert((unsigned char *)p >= pages[0]); int i = page_index(p); return i >= 0 && mapped[i]; }
 static PHYSICAL_ADDRESS MmGetPhysicalAddress(void *p)
@@ -196,7 +239,7 @@ static ULONG bar[OSVGPU_BAR0_BYTES / 4];
 static unsigned descriptor_writes, doorbells, host_messages;
 static uint64_t host_send_pfn, host_recv_pfn;
 static int host_alive = 1, host_vgx_set;
-static ULONG host_last_function, host_last_sequence, host_last_put;
+static ULONG host_last_function;
 #define HOST_DUPLICATE 0xff100004u
 #define HOST_VGX_ALREADY 0x40u
 #define HOST_BAD_CLIENT 0x19u       /* stand-in for RM's refusal codes */
@@ -204,6 +247,7 @@ static ULONG host_last_function, host_last_sequence, host_last_put;
 static struct { ULONG handle, parent; int live; } objects[32];
 static unsigned host_free_forms = 1;  /* bit 0: parent 0 accepted; bit 1: parent = client */
 static int host_free_ignored, host_drop_next, host_frees, host_allocs;
+static int rpc_changes_descriptors, rpc_leaves_reply;
 static int live(ULONG handle)
 {
     for (unsigned i = 0; i < 32; ++i) if (objects[i].live && objects[i].handle == handle) return 1;
@@ -235,7 +279,6 @@ static ULONG host_handle(uint32_t *m)
 {
     const uint32_t *payload = m + OSVGPU_RPC_HEADER_BYTES / 4;
     host_last_function = m[3];
-    host_last_sequence = m[6];
     switch (m[3]) {
     case OSVGPU_FN_NOP: return 0;
     case OSVGPU_FN_SET_GUEST_SYSTEM_INFO:
@@ -248,6 +291,15 @@ static ULONG host_handle(uint32_t *m)
     case OSVGPU_FN_ALLOC_SUBDEVICE:
         return live(payload[2]) ? host_add(payload[4], payload[3]) : HOST_BAD_CLIENT;
     case OSVGPU_FN_GET_STATIC_INFO: return live(0xc1d20001u) ? 0 : HOST_BAD_CLIENT;
+    case OSVGPU_FN_ALLOC_MEMORY: {
+        const uint64_t pfn = (uint64_t)payload[0x38 / 4] |
+            ((uint64_t)payload[0x3c / 4] << 32);
+        const int i = page_index(page_of_pfn(pfn));
+        assert(payload[0x28 / 4] == 1 && i >= 0);
+        const ULONG result = host_add(payload[2], payload[1]);
+        if (result == 0) host_refs[i] = 1;
+        return result;
+    }
     case OSVGPU_FN_FREE:
         ++host_frees;
         assert(payload[0] == payload[2]);                 /* only client frees here */
@@ -256,19 +308,13 @@ static ULONG host_handle(uint32_t *m)
         if (!live(payload[0])) return HOST_BAD_CLIENT;
         if (host_free_ignored) { host_free_ignored = 0; return 0; }
         host_drop(payload[0]);
+        memset(host_refs, 0, sizeof(host_refs));
         return 0;
     case OSVGPU_FN_UNLOADING_GUEST_DRIVER:
         host_alive = 0; host_vgx_set = 0;                 /* "RPC RINGs are not valid" after */
         return 0;
     default: assert(0); return 0;
     }
-}
-/* A disable/enable without any client free (the arm B driver): the session
- * the host keeps is a live root with its device and subdevice. */
-static void host_seed_session(void)
-{
-    assert(host_add(0xc1d00001u, 0) == 0 && host_add(0xc1d10001u, 0xc1d00001u) == 0 &&
-           host_add(0xc1d20001u, 0xc1d10001u) == 0);
 }
 static ULONG reg(ULONG offset) { return bar[(OSVGPU_BAR0_RPC + offset) / 4]; }
 static void host_doorbell(void)
@@ -283,7 +329,14 @@ static void host_doorbell(void)
         assert(!in_page);
         uint32_t *message = page_of_pfn(message_pfn);
         assert(message != NULL);
-        host_last_put = *pos(send, 8);
+        if (host_drop_next && message[3] != OSVGPU_FN_SET_GUEST_SYSTEM_INFO) {
+            host_drop_next = 0;
+            /* Result dword appeared without a consumed send or posted reply. */
+            message[4] = HOST_BAD_PARENT;
+            return;
+        }
+        if (rpc_changes_descriptors && message[3] == OSVGPU_FN_FREE)
+            bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_SEND_LO) / 4] = 0;
         message[4] = host_handle(message);                /* RM result */
         *pos(send, 12) = osvgpu_ring_advance_put(*pos(send, 12));
         *pos(recv, 8) = osvgpu_ring_advance_put(*pos(recv, 8));
@@ -309,36 +362,9 @@ static void WRITE_REGISTER_ULONG(PULONG r, ULONG v)
     if (offset == OSVGPU_RPC_DOORBELL) host_doorbell();
 }
 
-/* The runtime exchange, reduced to what the host does to the rings and the
- * session. It returns what the real one does: success, STATUS_UNSUCCESSFUL
- * for an RM refusal with the reply drained, or a poisoned channel. */
-static int rpc_calls, rpc_changes_descriptors, rpc_leaves_reply;
-static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a, ULONG fn, ULONG len, ULONG s)
-{
-    /* StopDevice holds both locks; StartDevice neither. */
-    assert(a->escape_mutex.held == osvgpu_wddm_unload_mutex.held);
-    assert(KeGetCurrentIrql() == (a->escape_mutex.held ? APC_LEVEL : PASSIVE_LEVEL));
-    assert(!a->rpc_poisoned && fn != OSVGPU_FN_UNLOADING_GUEST_DRIVER);
-    uint32_t *h = a->message_page;
-    assert(h[3] == fn && h[2] == len && h[6] == s && h[4] == OSVGPU_RPC_RESULT_PENDING);
-    ++rpc_calls;
-    if (!host_alive || host_drop_next) {                  /* no reply */
-        host_drop_next = 0;
-        a->rpc_poisoned = TRUE;
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-    *pos(a->send_page, 8) = osvgpu_ring_advance_put(*pos(a->send_page, 8));
-    *pos(a->send_page, 12) = *pos(a->send_page, 8);
-    *pos(a->recv_page, 8) = osvgpu_ring_advance_put(*pos(a->recv_page, 8));
-    if (!rpc_leaves_reply) *pos(a->recv_page, 12) = *pos(a->recv_page, 8);
-    if (rpc_changes_descriptors) bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_SEND_LO) / 4] = 0;
-    h[4] = host_handle(h);
-    return h[4] == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-}
-
 /* The volatile HARDWARE key: a few named values. */
 static int key_open_ok = 1, key_handles;
-static struct { wchar_t name[200]; int present; ULONG type, len; unsigned char data[128] __attribute__((aligned(8))); } values[4];
+static struct { wchar_t name[200]; int present; ULONG type, len; unsigned char data[sizeof(osvgpu_wddm_adopt_record)] __attribute__((aligned(8))); } values[4];
 static NTSTATUS delete_override;
 static NTSTATUS osvgpu_wddm_open_unload_key(PHANDLE key, BOOLEAN create)
 { (void)create; if (!key_open_ok) return STATUS_ACCESS_DENIED; ++key_handles; *key = (HANDLE)1; return STATUS_SUCCESS; }
@@ -382,7 +408,14 @@ static NTSTATUS ZwSetValueKey(HANDLE k, UNICODE_STRING *n, ULONG ti, ULONG type,
 { (void)k; (void)ti; put_value(n->Buffer, type, d, len); return STATUS_SUCCESS; }
 """
 
-BODY = "\n".join(function(sig) for sig in (
+RPC_WAIT = SRC[SRC.index("typedef struct osvgpu_wddm_rpc_waiter {"):
+               SRC.index("/* Why an exchange poisoned the channel")]
+
+RPC_EXCHANGE = SRC[SRC.index("#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT\n"
+                             "static BOOLEAN osvgpu_wddm_rpc_admitted("):
+                   SRC.index("/* RM's result for the exchange")] + "#endif\n"
+
+BODY = RPC_WAIT + "\n".join(function(sig) for sig in (
     "static void osvgpu_wddm_free_unpublished(",
     "static BOOLEAN osvgpu_wddm_bar_has_dword(",
     "static ULONG osvgpu_wddm_read_bar_dword(",
@@ -398,12 +431,15 @@ BODY = "\n".join(function(sig) for sig in (
     "static NTSTATUS osvgpu_wddm_prepare_rings(",
     "static NTSTATUS osvgpu_wddm_ack_rpc_reply(",
     "static NTSTATUS osvgpu_wddm_rpc_guest_info(",
+)) + "\n" + RPC_EXCHANGE + "\n".join(function(sig) for sig in (
     "static ULONG osvgpu_wddm_rm_result(",
     "static NTSTATUS osvgpu_wddm_free_root_client(",
     "static NTSTATUS osvgpu_wddm_alloc_root_client(",
     "static NTSTATUS osvgpu_wddm_resume_session(",
     "static NTSTATUS osvgpu_wddm_setup_objects(",
+    "static NTSTATUS osvgpu_wddm_alloc_system_page(",
     "static void osvgpu_wddm_record_adopt_state(",
+    "static void osvgpu_wddm_release_adopt_session_pages(",
 ))
 
 CASES = r"""
@@ -422,7 +458,9 @@ static void reset_world(void)
     descriptor_writes = doorbells = host_messages = 0;
     host_send_pfn = host_recv_pfn = 0; host_alive = 1; host_vgx_set = 0;
     host_free_forms = 1; host_free_ignored = host_drop_next = host_frees = host_allocs = 0;
-    rpc_calls = rpc_changes_descriptors = rpc_leaves_reply = 0;
+    rpc_changes_descriptors = rpc_leaves_reply = 0;
+    memset(host_refs, 0, sizeof(host_refs));
+    after_unlock = NULL; clock_ticks = 0;
     key_open_ok = 1; delete_override = 0; raised = 0; trace_count = 0;
 }
 static void fresh(osvgpu_wddm_adapter *a, const wchar_t *id)
@@ -461,11 +499,45 @@ static void run(osvgpu_wddm_adapter *a, unsigned count)
         *pos(a->recv_page, 12) = *pos(a->recv_page, 8);
     }
 }
-/* StopDevice then RemoveDevice: the adapter goes, the published pages stay. */
+/* Offer a competing ordinary exchange precisely when StopDevice releases
+ * rpc_mutex, both before its FREE and immediately after the FREE reply. */
+static osvgpu_wddm_adapter *interleaved;
+static unsigned interleave_attempts;
+static void interleave_rpc(FAST_MUTEX *mutex)
+{
+    if (mutex != &interleaved->rpc_mutex || interleave_attempts == 2)
+        return;
+    if (interleave_attempts == 1 && host_last_function != OSVGPU_FN_FREE)
+        return;
+    ++interleave_attempts;
+    const unsigned before = doorbells;
+    after_unlock = NULL;
+    assert(osvgpu_wddm_rpc_exchange(interleaved, OSVGPU_FN_NOP,
+        OSVGPU_RPC_HEADER_BYTES, 0) == STATUS_DEVICE_PROTOCOL_ERROR);
+    assert(doorbells == before);
+    after_unlock = interleave_rpc;
+}
+
+static osvgpu_wddm_adapter *late_reply_adapter;
+static void leave_late_reply(FAST_MUTEX *mutex)
+{
+    if (mutex == &late_reply_adapter->rpc_mutex && host_last_function == OSVGPU_FN_FREE) {
+        *pos(late_reply_adapter->recv_page, 8) =
+            osvgpu_ring_advance_put(*pos(late_reply_adapter->recv_page, 8));
+        after_unlock = NULL;
+    }
+}
+
+/* StopDevice then RemoveDevice. The published transport pages stay. */
 static void stop_and_remove(osvgpu_wddm_adapter *a)
 {
+    if (rpc_leaves_reply) {
+        late_reply_adapter = a;
+        after_unlock = leave_late_reply;
+    }
     osvgpu_wddm_record_adopt_state(a);
     osvgpu_wddm_free_unpublished(a);
+    osvgpu_wddm_release_adopt_session_pages(a);
     assert(key_handles == 0 && !osvgpu_wddm_unload_mutex.held && fast_held == 0);
 }
 static osvgpu_wddm_adopt_record *stored(const wchar_t *id)
@@ -503,6 +575,44 @@ static NTSTATUS enable(osvgpu_wddm_adapter *n)
     return status;
 }
 
+/* V3 reader's registry contract from card #393. It requires the exact
+ * byte count, then reads a binary record with version 3 and mode 3. */
+static BOOLEAN v3_reader_accepts(void)
+{
+    enum { record_size = 72 };
+    ULONG storage[(offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) + record_size) / sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)storage;
+    UNICODE_STRING name;
+    ULONG bytes;
+    RtlInitUnicodeString(&name, ID);
+    return ZwQueryValueKey((HANDLE)1, &name, KeyValuePartialInformation, value,
+                           sizeof(storage), &bytes) == STATUS_SUCCESS &&
+        bytes == sizeof(storage) && value->Type == REG_BINARY &&
+        value->DataLength == record_size && value->Data[0] == 3 &&
+        value->Data[4] == OSVGPU_ADOPT_MODE;
+}
+
+static void allocate_session_pages(osvgpu_wddm_adapter *a)
+{
+    PVOID *const pages[] = {
+        &a->ce_userd_page, &a->ce_gpfifo_page, &a->ce_push_page,
+        &a->graphics_userd_page, &a->graphics_gpfifo_page, &a->graphics_push_page,
+        &a->nvenc_userd_page, &a->nvenc_gpfifo_page, &a->nvenc_push_page,
+        &a->shared_compute.userd_page, &a->shared_compute.gpfifo_page, &a->shared_compute.push_page,
+        &a->destination_page, &a->system_memory_page, &a->graphics_target_page,
+    };
+    for (unsigned i = 0; i < RTL_NUMBER_OF(pages); ++i)
+        assert(osvgpu_wddm_alloc_system_page(a, pages[i], 0xc1d80000u + i,
+            osvgpu_wddm_next_rpc_sequence(a)) == STATUS_SUCCESS);
+}
+
+static unsigned guest_pages(void)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < POOL; ++i) count += allocated[i] != 0;
+    return count;
+}
+
 int main(void)
 {
     osvgpu_wddm_adapter old, n, m;
@@ -511,7 +621,7 @@ int main(void)
     /* Cold start: no descriptors, no record, no session work. */
     reset_world(); fresh(&n, ID);
     assert(start(&n) == STATUS_SUCCESS && trace(L"RingAdoptTrace") == OSVGPU_ADOPT_NONE);
-    assert(!n.rings_adopted && descriptor_writes == 4 && host_messages == 1 && working(&n));
+    assert(!n.rings_adopted && descriptor_writes == 4 && host_messages == 5 && working(&n));
     assert(trace(L"SessionResumeTrace") == ~0ull && host_frees == 0);
     puts("cold start unchanged");
 
@@ -526,7 +636,7 @@ int main(void)
      * for message 1, allocates the root again and starts. Three cycles. */
     stopped(&old);
     r = *stored(ID);
-    assert(r.version == 3 && r.flags == OSVGPU_ADOPT_MODE && r.session_state == 0);
+    assert(r.version == 4 && r.flags == OSVGPU_ADOPT_MODE && r.session_state == 0);
     assert(r.send_pfn == old.send_pfn && r.recv_pfn == old.recv_pfn &&
            r.message_pfn == pfn_of(old.message_page));
     assert(r.send_va == (uint64_t)(ULONG_PTR)old.send_page && r.message_va == (uint64_t)(ULONG_PTR)old.message_page);
@@ -548,7 +658,7 @@ int main(void)
             assert(trace(L"SessionResumeTrace") == ((ULONGLONG)OSVGPU_RESUME_DIRECT << 32));
             assert(trace(L"SessionFreeStartTrace") == ~0ull && trace(L"SessionResumeStatusTrace") == 0);
             assert(trace(L"RingAdoptSendPositionsTrace") == ((ULONGLONG)put << 32 | put));
-            assert(reg(OSVGPU_RPC_SEND_PUT) == osvgpu_ring_advance_put(put));
+            assert(reg(OSVGPU_RPC_SEND_PUT) == *pos(send, 8));
             assert(*pos(recv, 8) == *pos(recv, 12));        /* replies drained */
             run(&n, 5);
             fresh(&m, ID);                                    /* record not yet written */
@@ -580,10 +690,10 @@ int main(void)
     }
     puts("free refused at stop: the start frees, three cycles");
 
-    /* A session left by a driver that never freed it (the native arm B
-     * state): the start frees it, with the parent form RM takes. */
-    stopped(&old); r = *stored(ID); r.session_state = HOST_DUPLICATE;
-    put_value(ID, REG_BINARY, &r, sizeof(r)); host_seed_session(); host_free_forms = 2;
+    /* A refusal at stop leaves the session live. At start only the second
+     * parent form is accepted. */
+    reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
+    host_free_forms = 0; stop_and_remove(&old); host_free_forms = 2;
     assert(enable(&n) == STATUS_SUCCESS && working(&n));
     assert(trace(L"SessionFreeStartTrace") == ((ULONGLONG)0 << 32 | HOST_BAD_PARENT));
     assert(trace(L"SessionResumeTrace") == ((ULONGLONG)OSVGPU_RESUME_FREED_AT_START << 32));
@@ -640,11 +750,13 @@ int main(void)
     stopped(&old); host_drop_next = 1;
     assert(enable(&n) == STATUS_DEVICE_PROTOCOL_ERROR);   /* stop freed: ALLOC_ROOT direct */
     assert(n.rpc_poisoned && trace(L"SessionResumeTrace") == ((ULONGLONG)OSVGPU_RESUME_DIRECT << 32 | OSVGPU_RPC_RESULT_PENDING));
-    stopped(&old); r = *stored(ID); r.session_state = 1; put_value(ID, REG_BINARY, &r, sizeof(r));
-    host_seed_session(); host_drop_next = 1;
+    reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
+    host_free_forms = 0; stop_and_remove(&old); host_drop_next = 1;
     assert(enable(&n) == STATUS_DEVICE_PROTOCOL_ERROR && n.rpc_poisoned && live(ROOT));
     assert(trace(L"SessionResumeTrace") == ((ULONGLONG)OSVGPU_RESUME_FREED_AT_START << 32 | OSVGPU_RPC_RESULT_PENDING));
     assert(trace(L"SessionFreeStartTrace") == ~0ull);
+    /* Keep the original request on a transport failure. */
+    assert(*(ULONG *)((PUCHAR)n.message_page + 12) == OSVGPU_FN_FREE);
     puts("a lost free reply poisons and records nothing");
 
     /* Missing record: refused. */
@@ -689,6 +801,26 @@ int main(void)
     stopped(&old); mapped[page_index(old.message_page)] = 0; fresh(&n, ID);
     refuse(&n, OSVGPU_ADOPT_MAPPING);
     puts("mismatched PFNs and mappings refused");
+
+    /* Coherent VA and PFN naming an unrelated page still fail. */
+    stopped(&old); r = *stored(ID);
+    void *unrelated = osvgpu_wddm_alloc_page();
+    r.message_va = (uint64_t)(ULONG_PTR)unrelated;
+    r.message_pfn = pfn_of(unrelated);
+    put_value(ID, REG_BINARY, &r, sizeof(r)); fresh(&n, ID);
+    refuse(&n, OSVGPU_ADOPT_MESSAGE_ENTRY);
+    assert(*(ULONG *)unrelated == 0x5a5a5a5au);
+
+    /* Each dynamic field has a live check, even for an in-range position. */
+    for (int which = 0; which < 4; ++which) {
+        stopped(&old); r = *stored(ID);
+        if (which == 0) r.send_put = osvgpu_ring_advance_put(r.send_put);
+        if (which == 1) r.recv_put = osvgpu_ring_advance_put(r.recv_put);
+        if (which == 2) ++r.rpc_sequence;
+        if (which == 3) ++r.session_state;
+        put_value(ID, REG_BINARY, &r, sizeof(r)); fresh(&n, ID);
+        refuse(&n, which < 2 ? OSVGPU_ADOPT_POSITIONS : OSVGPU_ADOPT_FREE_REPLY);
+    }
 
     /* Positions: out of range, unaligned, or not at rest. */
     for (int which = 0; which < 5; ++which) {
@@ -739,6 +871,21 @@ int main(void)
     assert(start(&n) == STATUS_SUCCESS && stored(ID) == NULL && !n.rings_adopted && host_frees == 0);
     puts("cold start deletes a leftover record");
 
+    /* Upgrade across an incompatible format in both directions. The first
+     * 72 bytes of v4 deliberately preserve the v3 field layout. */
+    stopped(&old); r = *stored(ID);
+    assert(!v3_reader_accepts());                              /* new writer, old reader */
+    r.version = 3;
+    put_value(ID, REG_BINARY, &r, offsetof(osvgpu_wddm_adopt_record, layout));
+    assert(v3_reader_accepts());
+    fresh(&n, ID); refuse(&n, OSVGPU_ADOPT_BAD_RECORD);          /* old writer, new reader */
+    assert(stored(ID) == NULL);
+    stopped(&old); r = *stored(ID); ++r.version;                /* unknown future version */
+    put_value(ID, REG_BINARY, &r, sizeof(r)); fresh(&n, ID); refuse(&n, OSVGPU_ADOPT_BAD_RECORD);
+    stopped(&old); r = *stored(ID); ++r.layout.entry_bytes;     /* known version, wrong ABI */
+    put_value(ID, REG_BINARY, &r, sizeof(r)); fresh(&n, ID); refuse(&n, OSVGPU_ADOPT_BAD_RECORD);
+    puts("both incompatible version directions and a layout mismatch refused");
+
     /* Context: elevated IRQL, no instance ID, truncated BAR. */
     stopped(&old); raised = 1; fresh(&n, ID); refuse(&n, OSVGPU_ADOPT_CONTEXT); raised = 0;
     assert(stored(ID) != NULL);
@@ -747,16 +894,26 @@ int main(void)
     assert(osvgpu_wddm_prepare_rings(&n) == STATUS_DEVICE_CONFIGURATION_ERROR && stored(ID) != NULL);
     puts("context checks refuse");
 
+    /* Stop drains under rpc_mutex and keeps ordinary exchanges out on both
+     * sides of the FREE, including an exchange without escape_mutex. */
+    reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
+    interleaved = &old; interleave_attempts = 0; after_unlock = interleave_rpc;
+    stop_and_remove(&old);
+    after_unlock = NULL;
+    assert(interleave_attempts == 2 && stored(ID) != NULL && host_frees == 1);
+    assert(enable(&n) == STATUS_SUCCESS);
+    puts("ordinary RPC rejected before and immediately after the stop FREE");
+
     /* Stop: no free and no record unless the rings are intact. */
     reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
-    rpc_calls = 0; old.rpc_poisoned = TRUE; stop_and_remove(&old);
-    assert(stored(ID) == NULL && rpc_calls == 0 && live(ROOT));
+    old.rpc_poisoned = TRUE; stop_and_remove(&old);
+    assert(stored(ID) == NULL && host_frees == 0 && live(ROOT));
     reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
-    rpc_calls = 0; bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_RECV_LO) / 4] ^= 0x1000; stop_and_remove(&old);
-    assert(stored(ID) == NULL && rpc_calls == 0);
+    bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_RECV_LO) / 4] ^= 0x1000; stop_and_remove(&old);
+    assert(stored(ID) == NULL && host_frees == 0);
     reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
-    rpc_calls = 0; key_open_ok = 0; stop_and_remove(&old);
-    assert(rpc_calls == 0 && !old.graphics_restart_blocked);
+    key_open_ok = 0; stop_and_remove(&old);
+    assert(host_frees == 0 && !old.graphics_restart_blocked);
     reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
     rpc_changes_descriptors = 1; stop_and_remove(&old); assert(stored(ID) == NULL && old.rpc_poisoned);
     reset_world(); fresh(&old, ID); assert(start(&old) == STATUS_SUCCESS);
@@ -766,6 +923,26 @@ int main(void)
     put_value(ID, REG_BINARY, &r, sizeof(r)); old.rpc_poisoned = TRUE;
     stop_and_remove(&old); assert(stored(ID) == NULL);
     puts("stop frees and records only with intact rings at rest");
+
+    /* Populate every adapter-owned slot using the real registration
+     * exchange. The allocator asserts that the host dropped its reference
+     * before freeing a page and can return pages to subsequent starts. */
+    stopped(&old);
+    const unsigned baseline = guest_pages();
+    assert(baseline == 3);
+    for (unsigned cycle = 0; cycle < 50; ++cycle) {
+        assert(enable(&n) == STATUS_SUCCESS && working(&n));
+        allocate_session_pages(&n);
+        assert(guest_pages() == baseline + 15);
+        stop_and_remove(&n);
+        assert(guest_pages() == baseline && live_count() == 0);
+        assert(trace(L"SessionPagesReleasedTrace") == 15);
+    }
+    assert(enable(&n) == STATUS_SUCCESS);
+    allocate_session_pages(&n);
+    host_free_forms = 0; stop_and_remove(&n);
+    assert(guest_pages() == baseline + 15 && live(ROOT));
+    puts("50 cycles return to the three-page baseline; a refused FREE retains live pages");
 
     assert(key_handles == 0 && !osvgpu_wddm_unload_mutex.held && fast_held == 0);
     puts("same-boot adopt arm C passed");

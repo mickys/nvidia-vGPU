@@ -69,6 +69,9 @@ refusal = re.search(r"^static void osvgpu_wddm_record_ce_token_refusal\([^;{]*\{
 token_step = block("    if (adapter->ce_stage == 6) {\n", "        adapter->ce_stage = 7;\n    }\n")
 body = re.search(r"^static NTSTATUS osvgpu_wddm_rpc_exchange\([^;{]*\{.*?^\}",
                  kmd, re.M | re.S)[0]
+# This fixture compiles the switch-off signature, which ends the signature
+# selection before the common function body.
+body = body.replace("\n#endif\n{", "\n{", 1)
 def function(name):
     return re.search(rf"^static (?:NTSTATUS|void) {name}\([^;{{]*\{{.*?^\}}",
                      kmd, re.M | re.S)[0]
