@@ -115,10 +115,10 @@ static void osvgpu_d3d12_encode_release(UINT32 *words, UINT64 address, UINT32 va
     words[4] = OSVGPU_HOST_SEMA_D & ~(1u << 20);
 }
 
-static BOOL osvgpu_d3d12_paging_done(const struct osvgpu_d3d12_queue *queue, UINT64 value)
+static BOOL osvgpu_d3d12_paging_done(const volatile UINT64 *fence, UINT64 value)
 {
     const ULONGLONG start = GetTickCount64();
-    while (*queue->paging_fence < value) {
+    while (*fence < value) {
         if (GetTickCount64() - start >= osvgpu_d3d12_wait_ms)
             return FALSE;
         Sleep(1);
@@ -226,7 +226,7 @@ static BOOL osvgpu_d3d12_make_buffer(struct osvgpu_d3d12_queue *queue,
     if (!buffer->address || buffer->address % 4096u ||
         buffer->address >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         OSVGPU_D3D12_BUFFER_BYTES > OSVGPU_GPFIFO_GPU_VA_LIMIT - buffer->address ||
-        (status == E_PENDING && !osvgpu_d3d12_paging_done(queue, map.PagingFenceValue)))
+        (status == E_PENDING && !osvgpu_d3d12_paging_done(queue->paging_fence, map.PagingFenceValue)))
         return FALSE;
 
     D3DDDI_MAKERESIDENT resident = {
@@ -238,7 +238,7 @@ static BOOL osvgpu_d3d12_make_buffer(struct osvgpu_d3d12_queue *queue,
     if (FAILED(status) && status != E_PENDING)
         return FALSE;
     return status != E_PENDING ||
-        osvgpu_d3d12_paging_done(queue, resident.PagingFenceValue);
+        osvgpu_d3d12_paging_done(queue->paging_fence, resident.PagingFenceValue);
 }
 
 /* Also takes down a queue that was only partly made. Where the GPU may still be

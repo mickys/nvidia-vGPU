@@ -152,14 +152,14 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     CHECK(core.pfnCreateHeapAndResource(device, NULL, (D3D12DDI_HHEAP){0},
         (D3D12DDI_HRTRESOURCE){0}, NULL, NULL, (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){0},
         (D3D12DDI_HRESOURCE){0}) == E_OUTOFMEMORY);
-    CHECK(core.pfnMapHeap(device, (D3D12DDI_HHEAP){0}, NULL) == E_NOTIMPL);
+    CHECK(core.pfnMapHeap(device, (D3D12DDI_HHEAP){0}, NULL) == E_INVALIDARG);
     const D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes = core.pfnCalcPrivateHeapAndResourceSizes(
         device, NULL, NULL, (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){0});
     CHECK(!sizes.Heap && !sizes.Resource);
 
     UINT support = 123, levels = 123, nodes[2] = {7, 7};
     core.pfnCheckFormatSupport(device, DXGI_FORMAT_R8G8B8A8_UNORM, &support);
-    CHECK(!support);
+    CHECK(support == D3D12DDI_FORMAT_SUPPORT_RENDERTARGET);
     core.pfnCheckMultisampleQualityLevels(device, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0, &levels);
     CHECK(levels == 1);
     core.pfnCheckMultisampleQualityLevels(device, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0, &levels);

@@ -7,8 +7,8 @@
  * pipeline states of its own, makes them resident and creates a command pool:
  * those calls, and the notice of a fence, succeed and make nothing. Other create
  * calls refuse and every other function answers E_NOTIMPL (functions without a
- * result do nothing). There are no heaps, resources, descriptors, copies,
- * clears, barriers, draws or dispatches. */
+ * result do nothing) except for the linear heap and resource DDIs below.
+ * Descriptors and GPU clear/copy commands are separate from resource creation. */
 #include <stddef.h>
 
 #define OSVGPU_D3D12_VERSION D3D12DDI_SUPPORTED_0062
@@ -33,6 +33,7 @@ static struct osvgpu_d3d12_device *osvgpu_d3d12_device_from(D3D12DDI_HDEVICE han
 }
 
 #include "osvgpu_umd_d3d12_queue.inc"
+#include "osvgpu_umd_d3d12_resource.inc"
 
 /* The caps types here are those the runtime asked for during device creation.
  * A member not set below says "not supported". The values that are set are ones
@@ -81,8 +82,7 @@ static HRESULT APIENTRY osvgpu_d3d12_get_caps(D3D12DDI_HADAPTER adapter,
         ((D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041 *)args->pData)->IOCoherent = TRUE;
     } else if (args->Type == D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS &&
         args->DataSize >= sizeof(D3D12DDI_ROW_MAJOR_LAYOUT_CAPS)) {
-        /* Required non-zero powers of two, at most 512, 256 and 256. No
-         * row-major texture is offered. */
+        /* Pitch-linear resources and copy footprints share these bounds. */
         D3D12DDI_ROW_MAJOR_LAYOUT_CAPS *layout = args->pData;
         for (unsigned i = 0; i < 2; ++i) {
             layout->SubCaps[i].MaxElementSize = 16;
@@ -180,14 +180,6 @@ static UINT APIENTRY osvgpu_d3d12_descriptor_size(void)
 
 /* These two return a structure, which amd64 writes through a hidden argument,
  * so each needs its own signature. */
-static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY osvgpu_d3d12_heap_sizes(
-    D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATEHEAP_0001 *heap,
-    const D3D12DDIARG_CREATERESOURCE_0003 *resource, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session)
-{
-    (void)device; (void)heap; (void)resource; (void)session;
-    return (D3D12DDI_HEAP_AND_RESOURCE_SIZES){0};
-}
-
 static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY osvgpu_d3d12_opened_heap_sizes(
     D3D12DDI_HDEVICE device, const D3D12DDIARG_OPENHEAP_0003 *heap,
     D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session)
@@ -196,15 +188,15 @@ static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY osvgpu_d3d12_opened_heap_sizes(
     return (D3D12DDI_HEAP_AND_RESOURCE_SIZES){0};
 }
 
-/* No format can be used yet, and every format has the one sample all resources
- * have. Claiming 4x here fails device creation unless the format table agrees. */
+/* Trial format for the linear clear target. Sampling, blending and
+ * multisample features are still separate from this path. */
 static void APIENTRY osvgpu_d3d12_check_format_support(D3D12DDI_HDEVICE device,
     DXGI_FORMAT format, UINT *support)
 {
     (void)device;
-    (void)format;
     if (support)
-        *support = 0;
+        *support = format == DXGI_FORMAT_R8G8B8A8_UNORM ?
+            D3D12DDI_FORMAT_SUPPORT_RENDERTARGET : 0;
 }
 
 static void APIENTRY osvgpu_d3d12_check_multisample(D3D12DDI_HDEVICE device,
@@ -263,7 +255,6 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_SIZE(pfnCalcPrivateStateObjectSize);
 #define OSVGPU_D3D12_REFUSE(member) OSVGPU_D3D12_SLOT(member, osvgpu_d3d12_cannot_create)
     OSVGPU_D3D12_REFUSE(pfnCreateDescriptorHeap);
-    OSVGPU_D3D12_REFUSE(pfnCreateHeapAndResource);
     OSVGPU_D3D12_REFUSE(pfnOpenHeapAndResource);
     OSVGPU_D3D12_REFUSE(pfnCreateQueryHeap);
     OSVGPU_D3D12_REFUSE(pfnCreateCommandSignature);
@@ -285,6 +276,15 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     core->pfnCheckMultisampleQualityLevels = osvgpu_d3d12_check_multisample;
     core->pfnQueryNodeMap = osvgpu_d3d12_query_node_map;
     core->pfnCalcPrivateHeapAndResourceSizes = osvgpu_d3d12_heap_sizes;
+    core->pfnCreateHeapAndResource = osvgpu_d3d12_create_heap_resource;
+    core->pfnDestroyHeapAndResource = osvgpu_d3d12_destroy_heap_resource;
+    core->pfnMapHeap = osvgpu_d3d12_map_heap;
+    core->pfnUnmapHeap = osvgpu_d3d12_unmap_heap;
+    core->pfnCheckResourceVirtualAddress = osvgpu_d3d12_resource_address;
+    core->pfnCheckResourceAllocationHandle = osvgpu_d3d12_resource_allocation;
+    core->pfnCheckResourceAllocationInfo = osvgpu_d3d12_check_allocation_info;
+    core->pfnCheckExistingResourceAllocationInfo = osvgpu_d3d12_check_existing_allocation_info;
+    core->pfnCheckSubresourceInfo = osvgpu_d3d12_check_subresource;
     core->pfnCalcPrivateOpenedHeapAndResourceSizes = osvgpu_d3d12_opened_heap_sizes;
     osvgpu_d3d12_fill_queue_slots(core);
 }
