@@ -16,12 +16,20 @@
 /* The queue's trace lines (card #29): how many, and the last refusal. */
 static int trace_lines;
 static char trace_refusal[96];
+static char trace_close[96];
+static HRESULT trace_close_status;
+static char trace_pipeline[144];
 static void test_trace(const char *label, HRESULT value)
 {
-    (void)value;
     ++trace_lines;
     if (!strncmp(label, "D3D12 queue refused", 19))
         snprintf(trace_refusal, sizeof(trace_refusal), "%s", label);
+    if (!strncmp(label, "D3D12 list SetPipelineState ", sizeof("D3D12 list SetPipelineState ") - 1))
+        snprintf(trace_pipeline, sizeof(trace_pipeline), "%s", label);
+    if (!strncmp(label, "D3D12 list Close", sizeof("D3D12 list Close") - 1)) {
+        snprintf(trace_close, sizeof(trace_close), "%s", label);
+        trace_close_status = value;
+    }
 }
 #define OSVGPU_D3D12_TRACE(label, value) test_trace((label), (HRESULT)(value))
 
@@ -145,7 +153,11 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     const D3D12DDI_HDEVICE device = {&storage};
 
     /* What the runtime needs while creating a device succeeds... */
-    CHECK(core.pfnCreateRootSignature(device, NULL, (D3D12DDI_HROOTSIGNATURE){0}) == S_OK);
+    UINT64 root_storage = 0;
+    const D3D12DDI_HROOTSIGNATURE root = {&root_storage};
+    const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 root_args = {0};
+    CHECK(core.pfnCreateRootSignature(device, &root_args, root) == S_OK && root_storage);
+    core.pfnDestroyRootSignature(device, root);
     CHECK(core.pfnCreateCommandPool(device, NULL, (D3D12DDI_HCOMMANDPOOL_0040){0}) == S_OK);
     CHECK(core.pfnCreateFence(device, (D3D12DDI_HFENCE){0}, NULL) == S_OK);
     CHECK(core.pfnCalcPrivateShaderSize(device, NULL) == sizeof(void *));

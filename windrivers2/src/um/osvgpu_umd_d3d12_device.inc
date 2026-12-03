@@ -282,6 +282,94 @@ OSVGPU_D3D12_VALUE(pfnGetShaderStackSize, UINT, 0)
 OSVGPU_D3D12_VALUE(pfnGetPipelineStackSize, UINT, 0)
 #undef OSVGPU_D3D12_VALUE
 
+static void osvgpu_d3d12_trace_object(const char *operation, const void *handle,
+    UINT64 tag, HRESULT status)
+{
+#if OSVGPU_D3D12_TRACE_ENABLED
+    char label[128];
+    snprintf(label, sizeof(label), "D3D12 %s handle=%p kind=%s", operation, handle,
+        tag == OSVGPU_D3D12_ROOT_TAG ? "root" : osvgpu_d3d12_pipeline_kind(tag));
+    OSVGPU_D3D12_TRACE(label, status);
+#else
+    (void)operation;
+    (void)handle;
+    (void)tag;
+    (void)status;
+#endif
+}
+
+static UINT64 osvgpu_d3d12_pipeline_tag(const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 *args)
+{
+    return args && args->hComputeShader.pDrvPrivate ?
+        OSVGPU_D3D12_COMPUTE_PSO : OSVGPU_D3D12_GRAPHICS_PSO;
+}
+
+static SIZE_T APIENTRY osvgpu_d3d12_pipeline_size(D3D12DDI_HDEVICE device,
+    const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 *args)
+{
+    (void)device;
+    osvgpu_d3d12_trace_object("CalcPrivatePipelineStateSize bytes=8", NULL,
+        osvgpu_d3d12_pipeline_tag(args), S_OK);
+    return sizeof(UINT64);
+}
+
+static HRESULT APIENTRY osvgpu_d3d12_create_pipeline(D3D12DDI_HDEVICE device,
+    const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 *args, D3D12DDI_HPIPELINESTATE handle,
+    D3D12DDI_HRTPIPELINESTATE runtime)
+{
+    (void)device;
+    (void)runtime;
+    const UINT64 tag = osvgpu_d3d12_pipeline_tag(args);
+    const HRESULT status = handle.pDrvPrivate ? S_OK : E_OUTOFMEMORY;
+    if (SUCCEEDED(status))
+        memcpy(handle.pDrvPrivate, &tag, sizeof(tag));
+    osvgpu_d3d12_trace_object("CreatePipelineState", handle.pDrvPrivate, tag, status);
+    return status;
+}
+
+static void APIENTRY osvgpu_d3d12_destroy_pipeline(D3D12DDI_HDEVICE device,
+    D3D12DDI_HPIPELINESTATE handle)
+{
+    (void)device;
+#if OSVGPU_D3D12_TRACE_ENABLED
+    osvgpu_d3d12_trace_object("DestroyPipelineState", handle.pDrvPrivate,
+        osvgpu_d3d12_private_tag(handle.pDrvPrivate), S_OK);
+#endif
+    if (handle.pDrvPrivate)
+        memset(handle.pDrvPrivate, 0, sizeof(UINT64));
+}
+
+static SIZE_T APIENTRY osvgpu_d3d12_root_size(D3D12DDI_HDEVICE device,
+    const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 *args)
+{
+    (void)device;
+    (void)args;
+    osvgpu_d3d12_trace_object("CalcPrivateRootSignatureSize bytes=8", NULL, OSVGPU_D3D12_ROOT_TAG, S_OK);
+    return sizeof(UINT64);
+}
+
+static HRESULT APIENTRY osvgpu_d3d12_create_root(D3D12DDI_HDEVICE device,
+    const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 *args, D3D12DDI_HROOTSIGNATURE handle)
+{
+    (void)device;
+    (void)args;
+    const UINT64 tag = OSVGPU_D3D12_ROOT_TAG;
+    const HRESULT status = handle.pDrvPrivate ? S_OK : E_OUTOFMEMORY;
+    if (SUCCEEDED(status))
+        memcpy(handle.pDrvPrivate, &tag, sizeof(tag));
+    osvgpu_d3d12_trace_object("CreateRootSignature", handle.pDrvPrivate, tag, status);
+    return status;
+}
+
+static void APIENTRY osvgpu_d3d12_destroy_root(D3D12DDI_HDEVICE device,
+    D3D12DDI_HROOTSIGNATURE handle)
+{
+    (void)device;
+    osvgpu_d3d12_trace_object("DestroyRootSignature", handle.pDrvPrivate, OSVGPU_D3D12_ROOT_TAG, S_OK);
+    if (handle.pDrvPrivate)
+        memset(handle.pDrvPrivate, 0, sizeof(UINT64));
+}
+
 static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
 {
 #define OSVGPU_D3D12_SLOT(member, function) do { \
@@ -296,10 +384,8 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_SIZE(pfnCalcPrivateShaderSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateGeometryShaderWithStreamOutput);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateTessellationShaderSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivatePipelineStateSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateFenceSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateDescriptorHeapSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateRootSignatureSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateQueryHeapSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateCommandSignatureSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivatePipelineLibrarySize);
@@ -317,8 +403,6 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_REFUSE(pfnCreateMetaCommand);
     OSVGPU_D3D12_REFUSE(pfnCreateStateObject);
 #undef OSVGPU_D3D12_REFUSE
-    OSVGPU_D3D12_SLOT(pfnCreateRootSignature, osvgpu_d3d12_placeholder);
-    OSVGPU_D3D12_SLOT(pfnCreatePipelineState, osvgpu_d3d12_placeholder);
     /* A fence is a monitored fence the runtime gets from the kernel; the driver
      * is told of it, and the runtime removes the device if it refuses. */
     OSVGPU_D3D12_SLOT(pfnCreateFence, osvgpu_d3d12_placeholder);
@@ -336,6 +420,12 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_SLOT(pfnGetPipelineStackSize, osvgpu_d3d12_default_pfnGetPipelineStackSize);
 #undef OSVGPU_D3D12_SIZE
 #undef OSVGPU_D3D12_SLOT
+    core->pfnCalcPrivatePipelineStateSize = osvgpu_d3d12_pipeline_size;
+    core->pfnCreatePipelineState = osvgpu_d3d12_create_pipeline;
+    core->pfnDestroyPipelineState = osvgpu_d3d12_destroy_pipeline;
+    core->pfnCalcPrivateRootSignatureSize = osvgpu_d3d12_root_size;
+    core->pfnCreateRootSignature = osvgpu_d3d12_create_root;
+    core->pfnDestroyRootSignature = osvgpu_d3d12_destroy_root;
     core->pfnCheckFormatSupport = osvgpu_d3d12_check_format_support;
     core->pfnCheckMultisampleQualityLevels = osvgpu_d3d12_check_multisample;
     core->pfnQueryNodeMap = osvgpu_d3d12_query_node_map;
@@ -365,7 +455,7 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     static void APIENTRY osvgpu_d3d12_stub_##table##_##slot(D3D12DDI_HCOMMANDLIST list) \
     { \
         osvgpu_d3d12_trace_slot(#table, (slot) * sizeof(void *)); \
-        osvgpu_d3d12_unsupported_command(list); \
+        osvgpu_d3d12_unsupported_command(list, (slot) * sizeof(void *)); \
     }
 #define OSVGPU_D3D12_STUB_SLOT(table, slot) (const void *)osvgpu_d3d12_stub_##table##_##slot,
 

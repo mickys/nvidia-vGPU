@@ -63,7 +63,7 @@ static void APIENTRY osvgpu_d3d12_copy_buffer_region(D3D12DDI_HCOMMANDLIST handl
     D3D12DDIARG_BUFFER_PLACEMENT dst, D3D12DDIARG_BUFFER_PLACEMENT src, UINT64 bytes)
 {
     struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(handle);
-    if (!list || list->failed)
+    if (!list || FAILED(list->recording_error))
         return;
     if (!list->recording) {
         osvgpu_d3d12_fail_list(list, E_INVALIDARG);
