@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]";
+pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds toolchain <import|verify|list>";
 
 #[derive(Serialize)]
 struct ErrorDocument<'a> {
@@ -36,7 +36,7 @@ enum Work<'a> {
     Drop(&'a OsStr, bool),
 }
 
-fn error(code: u8, reason: impl Into<String>) -> Error {
+pub(super) fn error(code: u8, reason: impl Into<String>) -> Error {
     Error {
         code,
         reason: reason.into(),
@@ -46,9 +46,20 @@ fn error(code: u8, reason: impl Into<String>) -> Error {
 
 pub fn run(args: &[OsString]) -> u8 {
     let mut args_left = args;
-    let json = args_left.first().is_some_and(|s| s == "--json");
-    if json {
-        args_left = &args_left[1..];
+    let mut json = false;
+    let mut root = None;
+    loop {
+        match args_left {
+            [flag, tail @ ..] if flag == "--json" && !json => {
+                json = true;
+                args_left = tail;
+            }
+            [flag, path, tail @ ..] if flag == "--root" && root.is_none() => {
+                root = Some(Path::new(path));
+                args_left = tail;
+            }
+            _ => break,
+        }
     }
     if json && args_left == ["--version"] {
         return match emit(&Version {
@@ -63,31 +74,41 @@ pub fn run(args: &[OsString]) -> u8 {
             Err(error) => report(json, &error),
         };
     }
-    let root = match args_left {
-        [flag, path, tail @ ..] if flag == "--root" => {
-            args_left = tail;
-            Some(Path::new(path))
-        }
-        _ => None,
-    };
     let result = (|| {
-        let work = parse(args_left)?;
+        #[cfg(target_os = "linux")]
+        let toolchain = match args_left {
+            [command, rest @ ..] if command == "toolchain" => Some(rest),
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let toolchain: Option<&[OsString]> = None;
+        let work = if toolchain.is_none() {
+            Some(parse(args_left)?)
+        } else {
+            None
+        };
         let root = resolve_root(root)?;
         let state = State::open_with_registry(&root, Registry::new(vec![]))?;
         let caller = caller()?;
-        let result = execute(&state, &caller, work, json);
+        let result = match work {
+            Some(work) => execute(&state, &caller, work, json).map(|output| (output, 0)),
+            #[cfg(target_os = "linux")]
+            None => super::toolchain::execute(&state, &root, &caller, toolchain.unwrap(), json),
+            #[cfg(not(target_os = "linux"))]
+            None => unreachable!("toolchain commands are Linux-only"),
+        };
         let argv = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        let code = result.as_ref().map_or_else(|error| error.code, |_| 0);
+        let code = result.as_ref().map_or_else(|error| error.code, |(_, code)| *code);
         state.audit(&caller, None, &argv, code)?;
         result
     })();
     match result {
-        Ok(output) => {
+        Ok((output, code)) => {
             print!("{output}");
-            0
+            code
         }
         Err(error) => report(json, &error),
     }
@@ -218,7 +239,7 @@ fn caller() -> Result<Caller, Error> {
     Ok(Caller { role, agent, card })
 }
 
-fn json_output(value: &impl Serialize) -> Result<String, Error> {
+pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
     let mut output = serde_json::to_string_pretty(value).map_err(|e| error(70, e.to_string()))?;
     output.push('\n');
     Ok(output)

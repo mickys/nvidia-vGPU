@@ -515,7 +515,7 @@ wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/o
 	  $(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu shader compiler dependency" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -out "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" && \
 	  mv "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" "$(OSVGPU_PACKAGE_DIR)/$$dll" || exit 1; \
 	done
-	python3 tools/check_wddm_version.py --windres "$(WINRC)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
+	python3 tools/check_wddm_version.py --windres "$(firstword $(WINRC))" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
 	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll osvgpu-vulkan-icd.dll osvgpu-vulkan-x64.json $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe $(OSVGPU_D3D10_PACKAGE_HELPERS)
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"

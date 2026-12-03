@@ -1,4 +1,6 @@
 pub mod runner_wire;
+#[cfg(target_os = "linux")]
+pub mod toolchain;
 
 // These dependencies seed the locked offline workspace for the upcoming schema code.
 use serde as _;

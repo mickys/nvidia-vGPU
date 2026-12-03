@@ -54,8 +54,8 @@ mod work {
     struct Fixture(PathBuf);
 
     impl Fixture {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("rounds-work-test-{}", std::process::id()));
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("rounds-cli-{name}-{}", std::process::id()));
             fs::create_dir(&root).unwrap();
             fs::create_dir(root.join("tmp")).unwrap();
             fs::create_dir(root.join("src")).unwrap();
@@ -126,7 +126,7 @@ mod work {
 
     #[test]
     fn concurrent_clones_keep_private_git_state_and_only_drop_submitted_work() {
-        let test = Fixture::new();
+        let test = Fixture::new("work");
         let launch = |user| test.start(user).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let alice = launch("alice");
         let bob = launch("bob");
@@ -227,6 +227,42 @@ mod work {
         assert!(src.exists() && mirror.exists());
         let audit = fs::read_to_string(test.0.join("tmp/state/audit.jsonl")).unwrap();
         assert_eq!(audit.lines().count(), 10);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn toolchain_commands_share_role_checks_and_audit() {
+        let test = Fixture::new("toolchain");
+        let denied = test
+            .command("alice")
+            .args(["toolchain", "import", "staging", "--system-list", "inputs"])
+            .output()
+            .unwrap();
+        assert_eq!(denied.status.code(), Some(2));
+        assert_eq!(
+            denied.stderr,
+            b"refused: toolchain import requires owner or coordinator role\n"
+        );
+        assert!(!test.0.join("tmp/toolchain").exists());
+
+        let missing = test
+            .command("alice")
+            .args(["--json", "toolchain", "verify", &"b".repeat(64)])
+            .output()
+            .unwrap();
+        assert_eq!(missing.status.code(), Some(2));
+        let result: Value = serde_json::from_slice(&missing.stdout).unwrap();
+        assert_eq!(result["schema"], "rounds.toolchain/1");
+        assert_eq!(result["mismatches"].as_array().unwrap().len(), 1);
+        let audit = fs::read_to_string(test.0.join("tmp/state/audit.jsonl")).unwrap();
+        let rows: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        for (row, subcommand) in rows.iter().zip(["import", "verify"]) {
+            assert_eq!(row["agent"], "alice");
+            assert_eq!(row["role"], "worker");
+            assert_eq!(row["exit_code"], 2);
+            assert!(row["argv"].as_array().unwrap().contains(&Value::from(subcommand)));
+        }
     }
 
     #[test]

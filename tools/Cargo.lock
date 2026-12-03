@@ -125,6 +125,7 @@ dependencies = [
  "rounds-core",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
