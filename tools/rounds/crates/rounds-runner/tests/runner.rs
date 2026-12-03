@@ -1,9 +1,751 @@
-use std::process::Command;
+#![cfg(unix)]
+
+use rounds_core::runner_client::{Client, Transfers};
+use rounds_core::runner_session::{ErrorCode, Hello, SessionIds, WorkVolume, request};
+use rounds_core::runner_wire::{Frame, MAX_DATA_PAYLOAD};
+use rounds_runner::{Exec, Execution, Failure, Output, Platform, Reply, Session, Upload, serve};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::{self, Cursor, Read, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Fixture {
+    file: Arc<Mutex<Vec<u8>>>,
+    shutdown: bool,
+}
+
+struct Pending(Vec<u8>, Arc<Mutex<Vec<u8>>>);
+impl Write for Pending {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Upload for Pending {
+    fn commit(self: Box<Self>) -> Result<(), Failure> {
+        *self.1.lock().unwrap() = self.0;
+        Ok(())
+    }
+}
+
+impl Platform for Fixture {
+    fn exec(
+        &mut self,
+        args: Exec,
+        input: Option<Vec<u8>>,
+        started: Instant,
+        timeout: Duration,
+        output: &dyn Output,
+    ) -> Result<Execution, Failure> {
+        assert!(started.elapsed() < timeout);
+        let session = match args.session {
+            Session::System => b"system".to_vec(),
+            Session::Interactive => b"interactive".to_vec(),
+        };
+        for bytes in input.as_deref().unwrap_or(&session).chunks(MAX_DATA_PAYLOAD) {
+            output.chunk(1, bytes)?;
+        }
+        output.chunk(1, &[])?;
+        output.chunk(2, &[0, 255, 10])?;
+        output.chunk(2, &[])?;
+        Ok(Execution {
+            exit_code: 0xc0000005,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
+    }
+
+    fn open_put(&mut self, path: &str) -> Result<Box<dyn Upload>, Failure> {
+        if path != "fixture" {
+            return Err(Failure::new(ErrorCode::AccessDenied, "fixture path refused"));
+        }
+        Ok(Box::new(Pending(Vec::new(), Arc::clone(&self.file))))
+    }
+
+    fn operation(&mut self, _: u64, op: &str, _: Value, _: Instant, _: Duration) -> Result<Reply, Failure> {
+        match op {
+            "get" => Ok(Reply {
+                result: json!({}),
+                payload: Some(Box::new(io::Cursor::new(self.file.lock().unwrap().clone()))),
+            }),
+            "screenshot" => Ok(Reply {
+                result: json!({}),
+                payload: Some(Box::new(b"prefix".as_slice().chain(BrokenPayload))),
+            }),
+            "hash" => Ok(json!({"files": []}).into()),
+            _ => Err(Failure::new(ErrorCode::BadRequest, "unsupported test operation")),
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<(), Failure> {
+        self.shutdown = true;
+        Ok(())
+    }
+
+    fn utc_now(&self) -> String {
+        "2026-12-03T00:00:00Z".into()
+    }
+}
+
+struct BrokenPayload;
+impl Read for BrokenPayload {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("fixture read failure"))
+    }
+}
+
+struct Pipe {
+    incoming: Receiver<Vec<u8>>,
+    outgoing: Sender<Vec<u8>>,
+    buffered: Cursor<Vec<u8>>,
+}
+
+impl Read for Pipe {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        if self.buffered.position() == self.buffered.get_ref().len() as u64 {
+            self.buffered = match self.incoming.recv_timeout(WAIT) {
+                Ok(bytes) => Cursor::new(bytes),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+            };
+        }
+        self.buffered.read(data)
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.outgoing
+            .send(data.to_vec())
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pair() -> (Pipe, Pipe) {
+    let (to_runner, runner) = mpsc::channel();
+    let (to_host, host) = mpsc::channel();
+    (
+        Pipe {
+            incoming: host,
+            outgoing: to_runner,
+            buffered: Cursor::default(),
+        },
+        Pipe {
+            incoming: runner,
+            outgoing: to_host,
+            buffered: Cursor::default(),
+        },
+    )
+}
+
+fn hello() -> Hello {
+    Hello {
+        protocol: 1,
+        runner_tool_id: "fixture".into(),
+        runner_sha256: "a".repeat(64),
+        windows_build: "26100.1".into(),
+        boot_id: "b".repeat(32),
+        session_ids: SessionIds { console: Some(2) },
+        work_volume: WorkVolume::W,
+    }
+}
+
+fn stdin_meta(data: &[u8]) -> Value {
+    json!({"sha256":format!("{:x}",Sha256::digest(data)),"bytes":data.len()})
+}
+
+fn exec_args(session: &str, stdin: Value) -> Value {
+    json!({"path":"fixture","args":[],"env":{},"cwd":"fixture","session":session,"stdin":stdin})
+}
 
 #[test]
-fn skeleton_exits_silently() {
-    let output = Command::new(env!("CARGO_BIN_EXE_rounds-runner")).output().unwrap();
-    assert!(output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
+fn exact_exit_code_and_session_selection() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        for session in ["system", "interactive"] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let result = client
+                .call(
+                    "exec",
+                    exec_args(session, Value::Null),
+                    3000,
+                    Transfers {
+                        stdout: Some(&mut stdout),
+                        stderr: Some(&mut stderr),
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(result["exit_code"], 3221225477u32);
+            assert_eq!(stdout, session.as_bytes());
+            assert_eq!(stderr, [0, 255, 10]);
+        }
+        drop(client);
+        runner.join().unwrap();
+    });
+}
+
+#[test]
+fn upload_timeout_and_refusal_drain_before_next_request() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        let data = vec![0x81; MAX_DATA_PAYLOAD + 21];
+        let mut input = data.as_slice();
+        let reply = client
+            .call(
+                "exec",
+                exec_args("system", stdin_meta(&data)),
+                0,
+                Transfers {
+                    upload: Some(&mut input),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(reply.code, ErrorCode::Timeout);
+        let mut input = data.as_slice();
+        let reply = client
+            .call(
+                "exec",
+                exec_args("invalid", stdin_meta(&data)),
+                3000,
+                Transfers {
+                    upload: Some(&mut input),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(reply.code, ErrorCode::BadRequest);
+        let mut input = data.as_slice();
+        let mut output = Vec::new();
+        client
+            .call(
+                "exec",
+                exec_args("interactive", stdin_meta(&data)),
+                3000,
+                Transfers {
+                    upload: Some(&mut input),
+                    stdout: Some(&mut output),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, data);
+        let mut denied = stdin_meta(&data);
+        denied["guest_path"] = "denied".into();
+        let mut input = data.as_slice();
+        let reply = client
+            .call(
+                "put",
+                denied,
+                3000,
+                Transfers {
+                    upload: Some(&mut input),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(reply.code, ErrorCode::AccessDenied);
+        client
+            .call(
+                "hash",
+                json!({"guest_paths":[]}),
+                3000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn put_get_digest_and_shutdown() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(move || {
+            let mut platform = Fixture::default();
+            serve(&mut guest, &hello(), &mut platform).unwrap();
+            assert!(platform.shutdown);
+        });
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        for payload in [Vec::new(), vec![1; MAX_DATA_PAYLOAD + 1]] {
+            let mut args = stdin_meta(&payload);
+            args["guest_path"] = "fixture".into();
+            let mut input = payload.as_slice();
+            client
+                .call(
+                    "put",
+                    args.clone(),
+                    3000,
+                    Transfers {
+                        upload: Some(&mut input),
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            args["sha256"] = "bogus".into();
+            let mut input = payload.as_slice();
+            let refusal = client
+                .call(
+                    "put",
+                    args,
+                    3000,
+                    Transfers {
+                        upload: Some(&mut input),
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::DigestMismatch);
+            let mut output = Vec::new();
+            client
+                .call(
+                    "get",
+                    json!({"guest_path":"fixture","max_bytes":payload.len()}),
+                    3000,
+                    Transfers {
+                        payload: Some(&mut output),
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(output, payload);
+        }
+        let mut events = Vec::new();
+        let result = client
+            .call(
+                "power",
+                json!({"action":"shutdown"}),
+                3000,
+                Transfers::default(),
+                |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, json!({"accepted":true}));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "session-closing");
+        assert_eq!(events[0]["reason"], "power");
+        assert!(
+            client
+                .call("hash", json!({}), 1000, Transfers::default(), |_| Ok(()))
+                .is_err()
+        );
+        runner.join().unwrap();
+    });
+}
+
+#[test]
+fn protocol_error_event_on_non_hello() {
+    let (mut host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let error = serve(&mut guest, &hello(), &mut Fixture::default()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        });
+        request(0, "get", json!({}), 3000).write(&mut host).unwrap();
+        let Some(Frame::Event(event)) = Frame::read(host).unwrap() else {
+            panic!("missing event");
+        };
+        assert_eq!(event["event"], "session-closing");
+        assert_eq!(event["reason"], "protocol-error");
+    });
+}
+
+#[test]
+fn malformed_stdin_shapes_keep_session_in_sync() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        for bad in [json!({"sha256":5}), json!("abc"), json!([])] {
+            let mut input = b"discard me".as_slice();
+            let upload = if bad.is_object() {
+                Some(&mut input as &mut dyn Read)
+            } else {
+                None
+            };
+            let refused = client
+                .call(
+                    "exec",
+                    exec_args("system", bad),
+                    1000,
+                    Transfers {
+                        upload,
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::BadRequest);
+            client
+                .call("hash", json!({}), 1000, Transfers::default(), |_| Ok(()))
+                .unwrap()
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn bad_timeout_is_a_protocol_error() {
+    let (mut host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            assert_eq!(
+                serve(&mut guest, &hello(), &mut Fixture::default()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            )
+        });
+        let Frame::Request(mut frame) = request(0, "hello", json!({"protocol":1,"host_tool_id":"host"}), 1000) else {
+            unreachable!()
+        };
+        frame["timeout_ms"] = json!(-1);
+        Frame::Request(frame).write(&mut host).unwrap();
+        let Some(Frame::Event(event)) = Frame::read(host).unwrap() else {
+            panic!("missing closing event");
+        };
+        assert_eq!(event["reason"], "protocol-error");
+    });
+}
+
+#[test]
+fn wrong_upload_direction_closes_session() {
+    let (mut host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            assert_eq!(
+                serve(&mut guest, &hello(), &mut Fixture::default()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            )
+        });
+        rounds_core::runner_session::host_hello(&mut host, "host").unwrap();
+        request(
+            1,
+            "put",
+            json!({"guest_path":"fixture","sha256":"bogus","bytes":0}),
+            1000,
+        )
+        .write(&mut host)
+        .unwrap();
+        Frame::Data {
+            request_id: 1,
+            stream: 3,
+            sequence: 0,
+            bytes: Vec::new(),
+        }
+        .write(&mut host)
+        .unwrap();
+        let Some(Frame::Event(event)) = Frame::read(host).unwrap() else {
+            panic!("missing closing event");
+        };
+        assert_eq!(event["reason"], "protocol-error");
+    });
+}
+
+#[test]
+fn rejects_sequence_gaps_repeats_and_data_after_end() {
+    for sequences in [
+        vec![(1, b"x".as_slice())],
+        vec![(0, b"x"), (0, b"y")],
+        vec![(0, b""), (1, b"x")],
+    ] {
+        let (mut host, mut guest) = pair();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                assert_eq!(
+                    serve(&mut guest, &hello(), &mut Fixture::default()).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            });
+            rounds_core::runner_session::host_hello(&mut host, "host").unwrap();
+            request(
+                1,
+                "put",
+                json!({"guest_path":"fixture","sha256":"bogus","bytes":2}),
+                1000,
+            )
+            .write(&mut host)
+            .unwrap();
+            for (sequence, data) in sequences {
+                Frame::Data {
+                    request_id: 1,
+                    stream: 0,
+                    sequence,
+                    bytes: data.into(),
+                }
+                .write(&mut host)
+                .unwrap();
+            }
+            let mut frame = Frame::read(&mut host).unwrap();
+            if matches!(frame, Some(Frame::Response(_))) {
+                frame = Frame::read(&mut host).unwrap();
+            }
+            let Some(Frame::Event(event)) = frame else {
+                panic!("missing closing event")
+            };
+            assert_eq!(event["reason"], "protocol-error");
+            assert!(Frame::read(&mut host).unwrap().is_none());
+        });
+    }
+}
+
+#[test]
+fn requires_sequential_requests() {
+    for wrong in [1, 3] {
+        let (mut host, mut guest) = pair();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                assert_eq!(
+                    serve(&mut guest, &hello(), &mut Fixture::default()).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            });
+            rounds_core::runner_session::host_hello(&mut host, "host").unwrap();
+            request(1, "hash", json!({}), 1000).write(&mut host).unwrap();
+            let Some(Frame::Response(reply)) = Frame::read(&mut host).unwrap() else {
+                panic!("missing hash response")
+            };
+            assert_eq!(reply["id"], 1);
+            request(wrong, "hash", json!({}), 1000).write(&mut host).unwrap();
+            let Some(Frame::Event(event)) = Frame::read(host).unwrap() else {
+                panic!("missing closing event")
+            };
+            assert_eq!(event["reason"], "protocol-error");
+        });
+    }
+}
+
+#[test]
+fn stdin_cap_and_digest_are_checked_after_drain() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        for (meta, code) in [
+            (
+                json!({"bytes":64 * 1024 * 1024 + 1,"sha256":"a".repeat(64)}),
+                ErrorCode::TooLarge,
+            ),
+            (stdin_meta(b"b"), ErrorCode::DigestMismatch),
+        ] {
+            let refusal = client
+                .call(
+                    "exec",
+                    exec_args("system", meta),
+                    1000,
+                    Transfers {
+                        upload: Some(&mut b"a".as_slice()),
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, code);
+            client
+                .call("hash", json!({}), 1000, Transfers::default(), |_| Ok(()))
+                .unwrap()
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn rejects_lying_transfer_results() {
+    use rounds_core::runner_client::send_stream;
+    use rounds_core::runner_session::{response, runner_hello};
+    for op in ["put", "get"] {
+        for field in ["sha256", "bytes"] {
+            let (host, mut guest) = pair();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    assert!(runner_hello(&mut guest, &hello()).unwrap());
+                    assert!(matches!(Frame::read(&mut guest).unwrap(), Some(Frame::Request(_))));
+                    if op == "put" {
+                        for sequence in 0..=1 {
+                            let Some(Frame::Data {
+                                bytes,
+                                sequence: actual,
+                                ..
+                            }) = Frame::read(&mut guest).unwrap()
+                            else {
+                                panic!("missing upload")
+                            };
+                            assert_eq!(actual, sequence);
+                            assert_eq!(bytes, if sequence == 0 { b"data".as_slice() } else { b"" });
+                        }
+                    } else {
+                        send_stream(&mut guest, 1, 0, b"data".as_slice()).unwrap();
+                    }
+                    let mut result = stdin_meta(b"data");
+                    result[field] = if field == "sha256" {
+                        json!("0".repeat(64))
+                    } else {
+                        json!(5)
+                    };
+                    response(1, result).write(guest).unwrap();
+                });
+                let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+                let mut data = b"data".as_slice();
+                let error = client
+                    .call(
+                        op,
+                        json!({}),
+                        1000,
+                        Transfers {
+                            upload: (op == "put").then_some(&mut data),
+                            ..Default::default()
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("length or digest mismatch"));
+            });
+        }
+    }
+}
+
+#[test]
+fn payload_read_failure_ends_stream_and_keeps_session() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        let mut prefix = Vec::new();
+        let refusal = client
+            .call(
+                "screenshot",
+                json!({}),
+                1000,
+                Transfers {
+                    payload: Some(&mut prefix),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::Io);
+        assert_eq!(refusal.message, "fixture read failure");
+        assert_eq!(prefix, b"prefix");
+        client
+            .call("hash", json!({}), 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn post_upload_grace_is_armed_after_the_end_frame() {
+    struct TimedPipe {
+        pipe: Pipe,
+        upload_ended: bool,
+        response_budget: Option<Duration>,
+    }
+
+    impl Read for TimedPipe {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            if self.upload_ended {
+                assert!(
+                    self.response_budget
+                        .is_some_and(|budget| budget >= Duration::from_secs(30))
+                );
+            }
+            self.pipe.read(data)
+        }
+    }
+
+    impl Write for TimedPipe {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if matches!(Frame::read(data).unwrap(), Some(Frame::Data { bytes, .. }) if bytes.is_empty()) {
+                self.upload_ended = true;
+            }
+            self.pipe.write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.pipe.flush()
+        }
+    }
+
+    let (pipe, mut guest) = pair();
+    let host = TimedPipe {
+        pipe,
+        upload_ended: false,
+        response_budget: None,
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect_with_deadlines(
+            host,
+            "host",
+            |host, budget| {
+                if host.upload_ended {
+                    host.response_budget = Some(budget);
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        let data = b"upload";
+        let mut args = stdin_meta(data);
+        args["guest_path"] = "fixture".into();
+        client
+            .call(
+                "put",
+                args,
+                1000,
+                Transfers {
+                    upload: Some(&mut data.as_slice()),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+    });
 }

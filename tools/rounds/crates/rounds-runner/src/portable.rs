@@ -1,0 +1,393 @@
+//! Platform-independent runner operation logic.
+
+use crate::{Failure, Output, Upload};
+use rounds_core::{png, runner_session::ErrorCode};
+use serde_json::{Value, json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+pub const MAX_OUTPUT: usize = 64 * 1024 * 1024;
+
+const CREATE_SUSPENDED: u32 = 0x4;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const PROCESS_FLAGS: u32 = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+pub const WORKER_PROCESS_FLAGS: u32 = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+pub const HIDDEN_PROCESS_FLAGS: u32 = WORKER_PROCESS_FLAGS | CREATE_SUSPENDED;
+
+pub fn service_pipe_closed(result: &io::Result<()>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| matches!(error.raw_os_error(), Some(109 | 233)))
+}
+
+pub fn capture(mut file: impl Read, stream: u8, sink: Option<&dyn Output>) -> io::Result<(Vec<u8>, bool)> {
+    let mut output = Vec::new();
+    let mut buffer = [0; 65536];
+    let mut sent = 0;
+    let mut truncated = false;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        let keep = n.min(MAX_OUTPUT - sent);
+        if let Some(sink) = sink {
+            if keep != 0 {
+                sink.chunk(stream, &buffer[..keep])?;
+            }
+        } else {
+            output.extend_from_slice(&buffer[..keep]);
+        }
+        sent += keep;
+        truncated |= keep < n;
+    }
+    if let Some(sink) = sink {
+        sink.chunk(stream, &[])?;
+    }
+    Ok((output, truncated))
+}
+
+pub fn as_text(data: &[u8]) -> String {
+    let utf16 = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|part| u16::from_le_bytes([part[0], part[1]]))
+        .collect::<Vec<_>>();
+    String::from_utf16_lossy(&utf16).trim_end_matches('\0').into()
+}
+
+fn hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(data.len() * 2);
+    for byte in data {
+        write!(output, "{byte:02x}").unwrap();
+    }
+    output
+}
+
+pub fn registry_value(kind: u32, bytes: Vec<u8>) -> io::Result<(String, Value)> {
+    let result = match kind {
+        1 => ("REG_SZ".into(), json!(as_text(&bytes))),
+        2 => ("REG_EXPAND_SZ".into(), json!(as_text(&bytes))),
+        4 => (
+            "REG_DWORD".into(),
+            json!(u32::from_le_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| io::Error::other("invalid REG_DWORD size"))?
+            )),
+        ),
+        7 => {
+            let text = as_text(&bytes);
+            let values = if text.is_empty() {
+                Vec::new()
+            } else {
+                text.split('\0').collect::<Vec<_>>()
+            };
+            ("REG_MULTI_SZ".into(), json!(values))
+        }
+        11 => (
+            "REG_QWORD".into(),
+            json!(
+                u64::from_le_bytes(
+                    bytes
+                        .try_into()
+                        .map_err(|_| io::Error::other("invalid REG_QWORD size"))?
+                )
+                .to_string()
+            ),
+        ),
+        0 => ("REG_NONE".into(), json!(hex(&bytes))),
+        3 => ("REG_BINARY".into(), json!(hex(&bytes))),
+        n => (format!("REG_{n}"), json!(hex(&bytes))),
+    };
+    Ok(result)
+}
+
+pub trait BootIdStore {
+    fn load(&self) -> io::Result<Option<(u32, Vec<u8>)>>;
+    fn generate(&self) -> io::Result<[u8; 16]>;
+    fn save(&mut self, id: &str) -> io::Result<()>;
+}
+
+pub fn boot_id(store: &mut impl BootIdStore) -> io::Result<String> {
+    if let Some((1, bytes)) = store.load()? {
+        let id = as_text(&bytes);
+        if id.len() == 32 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+            return Ok(id);
+        }
+    }
+    let id = hex(&store.generate()?);
+    store.save(&id)?;
+    Ok(id)
+}
+
+pub fn screenshot_error(code: u32, stderr: &str) -> Failure {
+    let fields = stderr.split_whitespace().collect::<Vec<_>>();
+    let (code, detail) = match (code, fields.as_slice()) {
+        (3, ["SIZE", w, h]) => {
+            let width = w.parse::<u32>().ok();
+            let height = h.parse::<u32>().ok();
+            let png_bytes = width.zip(height).and_then(|(w, h)| png::encoded_len(w, h));
+            (
+                ErrorCode::TooLarge,
+                json!({"width":width,"height":height,"png_bytes":png_bytes}),
+            )
+        }
+        (4, ["FAIL", function, error]) => (
+            ErrorCode::Io,
+            json!({"function":function,"win32_error":error.parse::<u32>().ok()}),
+        ),
+        (code, _) => (ErrorCode::Internal, json!({"helper_exit":code,"stderr":stderr})),
+    };
+    Failure {
+        code,
+        message: "console screenshot helper failed".into(),
+        detail,
+    }
+}
+
+pub struct Partial {
+    file: Option<File>,
+    staging: PathBuf,
+    destination: PathBuf,
+    replace: fn(&Path, &Path) -> io::Result<()>,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.staging);
+    }
+}
+
+impl Write for Partial {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.as_mut().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().unwrap().flush()
+    }
+}
+
+impl Upload for Partial {
+    fn commit(mut self: Box<Self>) -> Result<(), Failure> {
+        let file = self.file.take().unwrap();
+        file.sync_all()?;
+        drop(file);
+        (self.replace)(&self.staging, &self.destination)?;
+        Ok(())
+    }
+}
+
+impl Partial {
+    pub fn open(destination: PathBuf, replace: fn(&Path, &Path) -> io::Result<()>) -> io::Result<Self> {
+        fs::create_dir_all(destination.parent().unwrap())?;
+        let mut staging = destination.as_os_str().to_os_string();
+        staging.push(".rounds-partial");
+        let staging = PathBuf::from(staging);
+        // Unlink stale staging rather than truncating a path that could refer
+        // to an unrelated file. A single session owns the destination.
+        remove_file_if_present(&staging)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(&staging)?;
+        Ok(Self {
+            file: Some(file),
+            staging,
+            destination,
+            replace,
+        })
+    }
+}
+
+fn remove_file_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn verifier_query(raw: &str, raw_sha256: String) -> io::Result<Value> {
+    let flags = match crate::adapters::field(raw, "Verifier Flags") {
+        Some(flags) => flags
+            .strip_prefix("0x")
+            .and_then(|n| u32::from_str_radix(n.trim(), 16).ok())
+            .ok_or_else(|| io::Error::other("invalid Verifier Flags"))?,
+        None => 0,
+    };
+    let drivers: Vec<_> = raw
+        .lines()
+        .skip_while(|line| !line.trim().eq_ignore_ascii_case("Verified Drivers:"))
+        .skip(1)
+        .map(str::trim)
+        .take_while(|line| !line.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    Ok(json!({"flags":format!("0x{flags:08x}"),"drivers":drivers,"raw_sha256":raw_sha256}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::Mutex;
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn service_pipe_disconnect_codes() {
+        for code in [109, 233] {
+            assert!(service_pipe_closed(&Err(io::Error::from_raw_os_error(code))), "{code}");
+        }
+        assert!(!service_pipe_closed(&Ok(())));
+        assert!(!service_pipe_closed(&Err(io::Error::from_raw_os_error(5))));
+    }
+
+    #[test]
+    fn worker_flags_match_unicode_environment_block() {
+        assert_eq!(WORKER_PROCESS_FLAGS, 0x0800_0400);
+    }
+
+    #[test]
+    fn hidden_process_creation_flags() {
+        assert_eq!(HIDDEN_PROCESS_FLAGS, 0x0800_0404);
+    }
+
+    #[test]
+    fn registry_type_encodings() {
+        for (kind, bytes, name, value) in [
+            (0, vec![0, 255], "REG_NONE", json!("00ff")),
+            (1, utf16("name\0"), "REG_SZ", json!("name")),
+            (2, utf16("%TEMP%\0"), "REG_EXPAND_SZ", json!("%TEMP%")),
+            (3, vec![0, 128], "REG_BINARY", json!("0080")),
+            (4, vec![1, 2, 3, 4], "REG_DWORD", json!(0x04030201)),
+            (7, utf16("a\0b\0\0"), "REG_MULTI_SZ", json!(["a", "b"])),
+            (7, utf16("\0\0"), "REG_MULTI_SZ", json!([])),
+            (
+                11,
+                u64::MAX.to_le_bytes().to_vec(),
+                "REG_QWORD",
+                json!(u64::MAX.to_string()),
+            ),
+            (19, vec![254], "REG_19", json!("fe")),
+        ] {
+            assert_eq!(registry_value(kind, bytes).unwrap(), (name.into(), value));
+        }
+        assert!(registry_value(4, vec![0; 3]).is_err());
+        assert!(registry_value(11, vec![0; 7]).is_err());
+    }
+
+    #[test]
+    fn verifier_settings_output() {
+        let raw = "Verifier Flags: 0x123\r\nVerified Drivers:\r\n OSVGPU.sys\r\n NVLDDMKM.SYS\r\n\r\nSummary";
+        assert_eq!(
+            verifier_query(raw, "digest".into()).unwrap(),
+            json!({"flags":"0x00000123","drivers":["osvgpu.sys","nvlddmkm.sys"],"raw_sha256":"digest"})
+        );
+        assert_eq!(
+            verifier_query("No drivers are currently verified", String::new()).unwrap()["flags"],
+            "0x00000000"
+        );
+        assert!(verifier_query("Verifier Flags: invalid", String::new()).is_err());
+    }
+
+    #[test]
+    fn screenshot_helper_exit_mapping() {
+        let too_large = screenshot_error(3, "SIZE 8000 9000\r\n");
+        assert_eq!(too_large.code, ErrorCode::TooLarge);
+        assert_eq!(
+            too_large.detail,
+            json!({"width":8000,"height":9000,"png_bytes":png::encoded_len(8000,9000)})
+        );
+        let io = screenshot_error(4, "FAIL BitBlt 5");
+        assert_eq!(io.code, ErrorCode::Io);
+        assert_eq!(io.detail, json!({"function":"BitBlt","win32_error":5}));
+        let internal = screenshot_error(7, "unexpected");
+        assert_eq!(internal.code, ErrorCode::Internal);
+        assert_eq!(internal.detail["helper_exit"], 7);
+    }
+
+    #[test]
+    fn boot_identity_survives_service_restart_and_changes_after_cold_boot() {
+        struct Store {
+            saved: Option<(u32, Vec<u8>)>,
+            random: u8,
+        }
+        impl BootIdStore for Store {
+            fn load(&self) -> io::Result<Option<(u32, Vec<u8>)>> {
+                Ok(self.saved.clone())
+            }
+            fn generate(&self) -> io::Result<[u8; 16]> {
+                Ok([self.random; 16])
+            }
+            fn save(&mut self, id: &str) -> io::Result<()> {
+                self.saved = Some((1, utf16(id)));
+                Ok(())
+            }
+        }
+        let mut store = Store {
+            saved: Some((1, utf16("invalid"))),
+            random: 0x1f,
+        };
+        assert_eq!(boot_id(&mut store).unwrap(), "1f".repeat(16));
+        store.random = 0xaa;
+        assert_eq!(boot_id(&mut store).unwrap(), "1f".repeat(16));
+        store.saved = None;
+        assert_eq!(boot_id(&mut store).unwrap(), "aa".repeat(16));
+    }
+
+    #[test]
+    fn output_cap_drains_both_streams_and_emits_end_frames() {
+        #[derive(Default)]
+        struct Sink(Mutex<(usize, usize)>);
+        impl Output for Sink {
+            fn chunk(&self, stream: u8, bytes: &[u8]) -> io::Result<()> {
+                let mut seen = self.0.lock().unwrap();
+                assert!((1..=2).contains(&stream));
+                seen.0 += bytes.len();
+                seen.1 += usize::from(bytes.is_empty());
+                Ok(())
+            }
+            fn failed(&self) -> bool {
+                false
+            }
+        }
+        for (stream, size, truncated) in [(1, MAX_OUTPUT, false), (2, MAX_OUTPUT + 1, true)] {
+            let sink = Sink::default();
+            let mut source = io::repeat(0).take(size as u64);
+            assert_eq!(
+                capture(&mut source, stream, Some(&sink)).unwrap(),
+                (Vec::new(), truncated)
+            );
+            assert_eq!(source.limit(), 0);
+            assert_eq!(sink.0.into_inner().unwrap(), (MAX_OUTPUT, 1));
+        }
+        assert_eq!(capture(Cursor::new(b"abc"), 2, None).unwrap(), (b"abc".to_vec(), false));
+    }
+
+    #[test]
+    fn stale_partial_can_be_replaced_and_cancelled_without_touching_target() {
+        let dir = std::env::temp_dir().join(format!("rounds-partial-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("target");
+        let staging = dir.join("target.rounds-partial");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&staging, b"stale").unwrap();
+        let replace = |from: &Path, to: &Path| fs::rename(from, to);
+        let mut partial = Partial::open(target.clone(), replace).unwrap();
+        partial.write_all(b"cancelled").unwrap();
+        drop(partial);
+        assert!(!staging.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let mut partial = Partial::open(target.clone(), replace).unwrap();
+        partial.write_all(b"new").unwrap();
+        Box::new(partial).commit().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

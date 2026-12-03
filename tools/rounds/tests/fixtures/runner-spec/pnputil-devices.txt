@@ -1,0 +1,7 @@
+Microsoft PnP Utility
+
+Instance ID: PCI\VEN_10DE&DEV_1234&SUBSYS_12345678\0
+Device Description: Fixture Display Adapter
+Driver Name: oem27.inf
+Driver Version: 12/03/2026 1.2.3.4
+Status: Started

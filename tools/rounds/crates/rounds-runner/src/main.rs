@@ -1,6 +1,22 @@
 #[cfg(windows)]
-fn main() {
-    // The guest service is implemented in PT-19.
+mod win32;
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = match args.as_slice() {
+        [] => win32::service(),
+        [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen()),
+        [mode, pipe, pid] if mode == "--interactive-worker" => {
+            win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
+        }
+        _ => Err(std::io::Error::other("invalid service arguments")),
+    };
+    if result.is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }
 
 #[cfg(not(windows))]

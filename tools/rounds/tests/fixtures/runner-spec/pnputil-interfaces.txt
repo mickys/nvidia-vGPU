@@ -1,0 +1,6 @@
+Microsoft PnP Utility
+
+Interface Path: \\?\PCI#fixture
+Device Instance ID: pci\ven_10de&dev_1234&subsys_12345678\0
+
+Interface Path: \\?\PCI#incomplete

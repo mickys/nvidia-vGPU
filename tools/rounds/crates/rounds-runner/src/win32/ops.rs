@@ -1,0 +1,737 @@
+use super::*;
+use rounds_core::runner_session::ErrorCode;
+use rounds_runner::{Session, arguments};
+use serde::Deserialize;
+use std::os::windows::fs::MetadataExt;
+
+fn denied() -> Failure {
+    Failure::new(
+        ErrorCode::AccessDenied,
+        "path outside permitted roots or through a reparse point",
+    )
+}
+
+fn bad(message: &str) -> Failure {
+    Failure::new(ErrorCode::BadRequest, message)
+}
+
+fn beneath(path: &Path, root: &Path) -> bool {
+    let path = path.to_string_lossy().to_uppercase();
+    let root = root.to_string_lossy().to_uppercase();
+    path.strip_prefix(&root).is_some_and(|tail| tail.starts_with('\\'))
+}
+
+fn check_reparse(path: &Path) -> Result<(), Failure> {
+    for component in path.ancestors().filter(|ancestor| ancestor.has_root()) {
+        match fs::symlink_metadata(component) {
+            Ok(meta) if meta.file_attributes() & 0x400 != 0 => return Err(denied()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn tool_failed(output: &Execution) -> Failure {
+    let bytes = if output.stderr.is_empty() {
+        &output.stdout
+    } else {
+        &output.stderr
+    };
+    let mut failure = Failure::new(
+        ErrorCode::ToolFailed,
+        String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]),
+    );
+    failure.detail = json!({"exit_code":output.exit_code});
+    failure
+}
+
+pub(super) fn text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
+        let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+        String::from_utf16_lossy(
+            &bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(key, value)| key.trim().eq_ignore_ascii_case(name).then_some(value.trim()))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct ScratchFile {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Read for ScratchFile {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.file.as_mut().unwrap().read(data)
+    }
+}
+
+pub(super) fn scratch_result(path: PathBuf, result: Value) -> Result<Reply, Failure> {
+    let mut file = ScratchFile { file: None, path };
+    file.file = Some(File::open(&file.path)?);
+    Ok(Reply {
+        result,
+        payload: Some(Box::new(file)),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Get {
+    guest_path: String,
+    max_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hash {
+    guest_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    key: String,
+    values: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Device {
+    instance_id: String,
+    action: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DriverFiles {
+    instance_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Install {
+    package_guest_dir: String,
+    driver_ver: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ringlog {
+    package_guest_dir: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Eventlog {
+    channel: String,
+    since_utc: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cleanup {
+    keep_job_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Desktop {
+    umd_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum Verifier {
+    Query {},
+    Reset {},
+    Set { flags: String, drivers: Vec<String> },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum Trace {
+    Start { name: String, providers: Vec<Provider> },
+    Stop { name: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Provider {
+    guid: String,
+    level: u32,
+    keywords: Value,
+}
+
+impl Windows {
+    pub(super) fn allowed_path(&self, input: &str, write: bool) -> Result<PathBuf, Failure> {
+        let path = normalize(input)?;
+        let allowed = if write {
+            ["media", "tests"]
+                .iter()
+                .any(|name| beneath(&path, &self.root.join(name)))
+        } else {
+            beneath(&path, &self.root)
+                || [
+                    r"C:\ProgramData\rounds",
+                    r"C:\Windows\Minidump",
+                    r"C:\Windows\System32\DriverStore\FileRepository",
+                    r"C:\Windows\System32\drivers",
+                    r"C:\Windows\LiveKernelReports",
+                ]
+                .iter()
+                .any(|root| beneath(&path, Path::new(root)))
+                || [
+                    r"C:\Windows\MEMORY.DMP",
+                    r"C:\Windows\INF\setupapi.dev.log",
+                    r"C:\Windows\INF\setupapi.app.log",
+                ]
+                .iter()
+                .any(|exact| path.to_string_lossy().eq_ignore_ascii_case(exact))
+        };
+        if !allowed {
+            return Err(denied());
+        }
+        check_reparse(&path)?;
+        Ok(path)
+    }
+
+    pub(super) fn in_box(
+        &self,
+        program: &str,
+        args: Vec<String>,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Execution, Failure> {
+        self.run_system(format!(r"C:\Windows\System32\{program}"), args, started, timeout)
+    }
+
+    fn run_system(
+        &self,
+        path: String,
+        args: Vec<String>,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Execution, Failure> {
+        process::execute(
+            Exec {
+                path,
+                args,
+                env: Default::default(),
+                cwd: self.scratch.to_string_lossy().into_owned(),
+                session: Session::System,
+                stdin: None,
+            },
+            None,
+            started,
+            timeout,
+            None,
+        )
+    }
+
+    pub(super) fn successful(
+        &self,
+        program: &str,
+        args: Vec<String>,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Execution, Failure> {
+        let output = self.in_box(program, args, started, timeout)?;
+        if output.exit_code != 0 || output.stdout_truncated || output.stderr_truncated {
+            return Err(tool_failed(&output));
+        }
+        Ok(output)
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        id: u64,
+        op: &str,
+        args: Value,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Reply, Failure> {
+        if started.elapsed() >= timeout {
+            return Err(Failure::new(ErrorCode::Timeout, "operation deadline expired"));
+        }
+        match op {
+            "get" => {
+                let args: Get = arguments(args)?;
+                let file = File::open(self.allowed_path(&args.guest_path, false)?)?;
+                let bytes = file.metadata()?.len();
+                if bytes > args.max_bytes {
+                    return Err(Failure::new(ErrorCode::TooLarge, "file exceeds max_bytes"));
+                }
+                Ok(Reply {
+                    result: json!({}),
+                    payload: Some(Box::new(file.take(bytes))),
+                })
+            }
+            "hash" => {
+                let args: Hash = arguments(args)?;
+                let mut files = Vec::new();
+                for path in args.guest_paths {
+                    let result = self.allowed_path(&path, false).and_then(|path| {
+                        use sha2::{Digest, Sha256};
+                        let mut file = File::open(path)?;
+                        let bytes = file.metadata()?.len();
+                        let mut digest = Sha256::new();
+                        let mut buffer = [0; 65536];
+                        loop {
+                            if started.elapsed() >= timeout {
+                                return Err(Failure::new(ErrorCode::Timeout, "hash deadline expired"));
+                            }
+                            let count = file.read(&mut buffer)?;
+                            if count == 0 {
+                                break;
+                            }
+                            digest.update(&buffer[..count]);
+                        }
+                        Ok((bytes, format!("{:x}", digest.finalize())))
+                    });
+                    files.push(match result {
+                        Ok((bytes, sha256)) => json!({"path":path,"bytes":bytes,"sha256":sha256}),
+                        Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::AccessDenied) => {
+                            json!({"path":path,"error":error.code})
+                        }
+                        Err(error) => return Err(error),
+                    });
+                }
+                Ok(json!({"files":files}).into())
+            }
+            "registry_get" => {
+                let args: Registry = arguments(args)?;
+                Ok(registry::values(&args.key, args.values)?.into())
+            }
+            "device" => {
+                let args: Device = arguments(args)?;
+                let action = match args.action.as_str() {
+                    "disable" => "/disable-device",
+                    "enable" => "/enable-device",
+                    "restart" => "/restart-device",
+                    _ => return Err(bad("unsupported device action")),
+                };
+                validate_instance(&args.instance_id)?;
+                self.successful(
+                    "pnputil.exe",
+                    vec![action.into(), args.instance_id.clone()],
+                    started,
+                    timeout,
+                )?;
+                let device = self.device_info(args.instance_id, started, timeout)?;
+                let data = text(&device.stdout);
+                let problem_code = if let Some(raw) = field(&data, "Problem Code") {
+                    let token = raw.split_whitespace().next().unwrap_or("");
+                    token
+                        .strip_prefix("0x")
+                        .map_or_else(|| token.parse(), |raw| u32::from_str_radix(raw, 16))
+                        .map_err(|_| tool_failed(&device))?
+                } else if field(&data, "Status") == Some("Disabled") {
+                    22
+                } else {
+                    0
+                };
+                Ok(json!({"problem_code":problem_code}).into())
+            }
+            "driver_files" => {
+                let args: DriverFiles = arguments(args)?;
+                self.driver_files(args.instance_id, started, timeout).map(Reply::from)
+            }
+            "install" => {
+                let args: Install = arguments(args)?;
+                let package = self.allowed_path(&args.package_guest_dir, true)?;
+                let installer = package.join("osvgpu-install-wddm.exe");
+                let inf = package.join("osvgpu-wddm.inf");
+                check_reparse(&installer)?;
+                check_reparse(&inf)?;
+                let output = self.run_system(
+                    installer.to_string_lossy().into_owned(),
+                    vec![inf.to_string_lossy().into_owned()],
+                    started,
+                    timeout,
+                )?;
+                let published = if matches!(output.exit_code, 0 | 3) {
+                    let drivers = self.successful("pnputil.exe", vec!["/enum-drivers".into()], started, timeout)?;
+                    let matching: Vec<_> = pnp_blocks(&text(&drivers.stdout))
+                        .into_iter()
+                        .filter_map(|block| {
+                            let version = field(&block, "Driver Version")?.split_whitespace().last()?;
+                            (version == args.driver_ver
+                                && field(&block, "Original Name")?.eq_ignore_ascii_case("osvgpu-wddm.inf"))
+                            .then(|| field(&block, "Published Name").map(str::to_owned))
+                            .flatten()
+                        })
+                        .collect();
+                    if matching.len() == 1 {
+                        matching.into_iter().next()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok(json!({"installer_exit":output.exit_code,"reboot_required":output.exit_code == 3,"published_name":published}).into())
+            }
+            "eventlog" => {
+                let args: Eventlog = arguments(args)?;
+                if args.channel.is_empty()
+                    || args.channel.starts_with(['/', '-'])
+                    || !args.since_utc.ends_with('Z')
+                    || !args
+                        .since_utc
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || b"-:TZ.".contains(&c))
+                {
+                    return Err(bad("invalid event channel or UTC time"));
+                }
+                let path = self.scratch.join("events.evtx");
+                self.successful(
+                    "wevtutil.exe",
+                    vec![
+                        "epl".into(),
+                        args.channel,
+                        path.to_string_lossy().into_owned(),
+                        format!("/q:*[System[TimeCreated[@SystemTime>='{}']]]", args.since_utc),
+                    ],
+                    started,
+                    timeout,
+                )?;
+                scratch_result(path, json!({"format":"evtx"}))
+            }
+            "dumps" => {
+                let _: Empty = arguments(args)?;
+                dumps().map(Reply::from)
+            }
+            "adapters" => {
+                let _: Empty = arguments(args)?;
+                luid::query(self, started, timeout).map(Reply::from)
+            }
+            "screenshot" => {
+                let _: Empty = arguments(args)?;
+                capture::screenshot(self, id, started, timeout)
+            }
+            "desktop" => {
+                let args: Desktop = arguments(args)?;
+                desktop::inspect(&args.umd_name, &mut self.logs).map(Reply::from)
+            }
+            "verifier" => self.verifier(arguments(args)?, started, timeout).map(Reply::from),
+            "trace" => self.trace(arguments(args)?, started, timeout),
+            "ringlog" => {
+                let args: Ringlog = arguments(args)?;
+                let package = self.allowed_path(&args.package_guest_dir, false)?;
+                let program = package.join("osvgpu-ringlog.exe");
+                check_reparse(&program)?;
+                if !program.is_file() {
+                    return Err(Failure::new(ErrorCode::NoProvider, "ringlog provider absent"));
+                }
+                let path = self.scratch.join("ringlog");
+                let output = self.run_system(
+                    program.to_string_lossy().into_owned(),
+                    vec!["--out".into(), path.to_string_lossy().into_owned()],
+                    started,
+                    timeout,
+                )?;
+                if output.exit_code != 0 {
+                    return Err(tool_failed(&output));
+                }
+                let raw = text(&output.stdout);
+                let events: u32 = raw
+                    .trim_end()
+                    .strip_prefix("EVENTS ")
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| tool_failed(&output))?;
+                scratch_result(path, json!({"events":events}))
+            }
+            "cleanup" => {
+                if args.get("keep_job_id").is_none() {
+                    return Err(bad("missing keep_job_id"));
+                }
+                let args: Cleanup = arguments(args)?;
+                self.cleanup(args.keep_job_id.as_deref()).map(Reply::from)
+            }
+            _ => Err(bad("unsupported operation")),
+        }
+    }
+
+    fn device_info(&self, instance: String, started: Instant, timeout: Duration) -> Result<Execution, Failure> {
+        validate_instance(&instance)?;
+        self.successful(
+            "pnputil.exe",
+            vec!["/enum-devices".into(), "/instanceid".into(), instance],
+            started,
+            timeout,
+        )
+    }
+
+    fn driver_files(&self, instance: String, started: Instant, timeout: Duration) -> Result<Value, Failure> {
+        let device = self.device_info(instance, started, timeout)?;
+        let raw = text(&device.stdout);
+        let bound = field(&raw, "Driver Name").ok_or_else(|| tool_failed(&device))?;
+        let packages = self.successful(
+            "pnputil.exe",
+            vec!["/enum-drivers".into(), "/files".into()],
+            started,
+            timeout,
+        )?;
+        let block = pnp_blocks(&text(&packages.stdout))
+            .into_iter()
+            .find(|block| field(block, "Published Name") == Some(bound))
+            .ok_or_else(|| Failure::new(ErrorCode::NotFound, "bound package absent from pnputil inventory"))?;
+        let mut files = block
+            .lines()
+            .filter_map(|line| {
+                let item = line.trim().strip_prefix("Driver Files:").unwrap_or(line).trim();
+                item.to_ascii_lowercase()
+                    .starts_with(r"c:\windows\system32\driverstore\filerepository\")
+                    .then_some(item)
+            })
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        let inf = files
+            .iter()
+            .find(|path| path.to_ascii_lowercase().ends_with(".inf"))
+            .ok_or_else(|| tool_failed(&packages))?;
+        let inf = text(&fs::read(self.allowed_path(inf, false)?)?);
+        let service = inf
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| {
+                name.trim()
+                    .eq_ignore_ascii_case("ServiceBinary")
+                    .then_some(value.split(';').next().unwrap_or("").trim())
+            })
+            .ok_or_else(|| tool_failed(&packages))?;
+        let name = service.rsplit('\\').next().unwrap_or("");
+        let sys_path = if service.starts_with("%12%\\") {
+            format!(r"C:\Windows\System32\drivers\{name}")
+        } else {
+            files
+                .iter()
+                .find(|file| {
+                    file.rsplit('\\')
+                        .next()
+                        .is_some_and(|file| file.eq_ignore_ascii_case(name))
+                })
+                .ok_or_else(|| tool_failed(&packages))?
+                .to_string()
+        };
+        let umd_names: Vec<_> = inf
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().contains(",usermodedrivername"))
+            .flat_map(|line| line.split('"').skip(1).step_by(2))
+            .filter_map(|path| path.rsplit('\\').next())
+            .filter(|file| file.to_ascii_lowercase().ends_with(".dll"))
+            .collect();
+        let umd_paths: Vec<_> = files
+            .into_iter()
+            .filter(|path| {
+                path.rsplit('\\')
+                    .next()
+                    .is_some_and(|file| umd_names.iter().any(|name| file.eq_ignore_ascii_case(name)))
+            })
+            .collect();
+        Ok(json!({"sys_path":sys_path,"umd_paths":umd_paths}))
+    }
+
+    fn verifier(&self, request: Verifier, started: Instant, timeout: Duration) -> Result<Value, Failure> {
+        let (query, args) = match request {
+            Verifier::Query {} => (true, vec!["/querysettings".into()]),
+            Verifier::Reset {} => (false, vec!["/reset".into()]),
+            Verifier::Set { flags, drivers } => {
+                if drivers.is_empty()
+                    || drivers.iter().any(|name| !name.ends_with(".sys") || !simple_name(name))
+                    || flags
+                        .strip_prefix("0x")
+                        .and_then(|n| u32::from_str_radix(n, 16).ok())
+                        .is_none()
+                {
+                    return Err(bad("invalid verifier flags or drivers"));
+                }
+                let mut args = vec!["/flags".into(), flags, "/driver".into()];
+                args.extend(drivers);
+                (false, args)
+            }
+        };
+        let output = self.successful("verifier.exe", args, started, timeout)?;
+        let raw_sha256 = digest(&output.stdout);
+        if !query {
+            return Ok(json!({"reboot_required":true,"raw_sha256":raw_sha256}));
+        }
+        rounds_runner::portable::verifier_query(&text(&output.stdout), raw_sha256).map_err(|_| tool_failed(&output))
+    }
+
+    fn trace(&mut self, trace: Trace, started: Instant, timeout: Duration) -> Result<Reply, Failure> {
+        match trace {
+            Trace::Start { name, providers }
+                if simple_name(&name) && !providers.is_empty() && !self.trace_names.contains(&name) =>
+            {
+                let path = self.scratch.join(format!("{name}.etl"));
+                let mut args = vec![
+                    "start".into(),
+                    name.clone(),
+                    "-ets".into(),
+                    "-o".into(),
+                    path.to_string_lossy().into_owned(),
+                ];
+                for Provider { guid, level, keywords } in providers {
+                    let keywords = if let Some(mask) = keywords.as_u64() {
+                        format!("0x{mask:x}")
+                    } else if let Some(mask) = keywords
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("0x"))
+                        .and_then(|s| u64::from_str_radix(s, 16).ok())
+                    {
+                        format!("0x{mask:x}")
+                    } else {
+                        return Err(bad("invalid provider keyword mask"));
+                    };
+                    if guid.len() != 38
+                        || !guid.starts_with('{')
+                        || !guid.ends_with('}')
+                        || !guid[1..37].bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                        || level > 255
+                    {
+                        return Err(bad("invalid trace provider"));
+                    }
+                    args.extend(["-p".into(), guid, keywords, level.to_string()]);
+                }
+                self.successful("logman.exe", args, started, timeout)?;
+                self.trace_names.push(name);
+                Ok(json!({}).into())
+            }
+            Trace::Stop { name } if self.trace_names.contains(&name) => {
+                self.successful(
+                    "logman.exe",
+                    vec!["stop".into(), name.clone(), "-ets".into()],
+                    started,
+                    timeout,
+                )?;
+                self.trace_names.retain(|entry| entry != &name);
+                scratch_result(self.scratch.join(format!("{name}.etl")), json!({"format":"etl"}))
+            }
+            _ => Err(bad("invalid trace name, state, or providers")),
+        }
+    }
+
+    fn cleanup(&self, keep: Option<&str>) -> Result<Value, Failure> {
+        let mut removed = Vec::new();
+        let mut bytes = 0u64;
+        for category in ["media", "tests"] {
+            let root = self.root.join(category);
+            check_reparse(&root)?;
+            let entries = match fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if keep.is_some_and(|id| id.eq_ignore_ascii_case(&name)) {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(entry.path())?;
+                if meta.is_dir() {
+                    bytes += dir_bytes(&entry.path(), &meta)?;
+                    fs::remove_dir_all(entry.path())?;
+                    removed.push(name);
+                }
+            }
+        }
+        removed.sort();
+        removed.dedup();
+        Ok(json!({"removed":removed,"removed_bytes":bytes}))
+    }
+}
+
+fn dir_bytes(path: &Path, meta: &fs::Metadata) -> io::Result<u64> {
+    if meta.file_attributes() & 0x400 != 0 {
+        return Ok(0);
+    }
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut sum = 0;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        sum += dir_bytes(&entry.path(), &fs::symlink_metadata(entry.path())?)?;
+    }
+    Ok(sum)
+}
+
+fn simple_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+fn validate_instance(id: &str) -> Result<(), Failure> {
+    if id.is_empty() || id.starts_with(['-', '/']) || id.contains(['\0', '\r', '\n']) {
+        return Err(bad("invalid instance ID"));
+    }
+    Ok(())
+}
+
+fn pnp_blocks(raw: &str) -> Vec<String> {
+    raw.replace("\r\n", "\n").split("\n\n").map(str::to_owned).collect()
+}
+
+fn dumps() -> Result<Value, Failure> {
+    let mut paths = Vec::new();
+    let full = PathBuf::from(r"C:\Windows\MEMORY.DMP");
+    if full.is_file() {
+        paths.push((full, "full"));
+    }
+    match fs::read_dir(r"C:\Windows\Minidump") {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dmp")) {
+                    paths.push((path, "mini"));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    paths.sort_unstable();
+    let mut result = Vec::new();
+    for (path, kind) in paths {
+        let meta = fs::metadata(&path)?;
+        let mtime = super::file_mtime(meta.last_write_time())?;
+        result.push(json!({"guest_path":path,"kind":kind,"bytes":meta.len(),"mtime_utc":mtime}));
+    }
+    Ok(json!({"dumps":result}))
+}

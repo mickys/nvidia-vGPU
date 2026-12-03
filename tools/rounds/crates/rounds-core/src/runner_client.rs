@@ -1,0 +1,259 @@
+//! Sequential post-hello calls and their data streams (DESIGN §9).
+use crate::runner_proto::upload_streams;
+use crate::runner_session::{ErrorCode, Hello, host_hello_with_events, protocol_error, request};
+use crate::runner_wire::{Frame, MAX_DATA_PAYLOAD};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Deserialize)]
+pub struct Refusal {
+    pub code: ErrorCode,
+    pub message: String,
+    pub detail: Value,
+}
+
+#[derive(Default)]
+pub struct Stream {
+    sequence: u32,
+    digest: Sha256,
+    bytes: u64,
+    ended: bool,
+}
+
+impl Stream {
+    pub fn accept(&mut self, sequence: u32, bytes: &[u8]) -> io::Result<()> {
+        if self.ended || self.sequence != sequence {
+            return Err(protocol_error("unexpected stream sequence"));
+        }
+        self.ended = bytes.is_empty();
+        if !self.ended {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| protocol_error("stream sequence overflow"))?;
+        }
+        self.bytes += bytes.len() as u64;
+        self.digest.update(bytes);
+        Ok(())
+    }
+
+    pub fn next_sequence(&self) -> u32 {
+        self.sequence
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    pub fn matches(&self, bytes: &Value, digest: &Value) -> bool {
+        self.ended && bytes.as_u64() == Some(self.bytes) && digest.as_str() == Some(&self.digest())
+    }
+
+    pub fn digest(&self) -> String {
+        format!("{:x}", self.digest.clone().finalize())
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+pub fn send_stream(writer: &mut impl Write, id: u64, stream: u8, input: impl Read) -> io::Result<Stream> {
+    send_stream_with(writer, id, stream, input, |_| Ok(()))
+}
+
+fn send_stream_with<W: Write>(
+    writer: &mut W,
+    id: u64,
+    stream: u8,
+    mut input: impl Read,
+    mut progress: impl FnMut(&mut W) -> io::Result<()>,
+) -> io::Result<Stream> {
+    let mut state = Stream::default();
+    let mut buffer = vec![0; MAX_DATA_PAYLOAD];
+    loop {
+        let n = input.read(&mut buffer)?;
+        let sequence = state.sequence;
+        state.accept(sequence, &buffer[..n])?;
+        Frame::Data {
+            request_id: id,
+            stream,
+            sequence,
+            bytes: buffer[..n].to_vec(),
+        }
+        .write(&mut *writer)?;
+        progress(writer)?;
+        if state.ended {
+            return Ok(state);
+        }
+    }
+}
+
+type Deadline<T> = fn(&mut T, Duration) -> io::Result<()>;
+
+/// One connection. The caller records connection errors as runner-lost.
+/// An event callback can append each event to the job's runner-events.jsonl.
+pub struct Client<T> {
+    transport: Option<T>,
+    next_id: u64,
+    deadline: Option<Deadline<T>>,
+    pub hello: Hello,
+}
+
+/// Upload and download files can be passed as readers and writers without
+/// accumulating entire transfers in memory.
+#[derive(Default)]
+pub struct Transfers<'a> {
+    pub upload: Option<&'a mut dyn Read>,
+    pub payload: Option<&'a mut dyn Write>,
+    pub stdout: Option<&'a mut dyn Write>,
+    pub stderr: Option<&'a mut dyn Write>,
+}
+
+impl<T: Read + Write> Client<T> {
+    pub fn connect(transport: T, tool_id: &str, event: impl FnMut(Value) -> io::Result<()>) -> io::Result<Self> {
+        Self::connect_inner(transport, tool_id, None, event)
+    }
+
+    /// The hook arms one absolute transport deadline for hello and for every
+    /// subsequent call. Upload progress extends the deadline as needed.
+    pub fn connect_with_deadlines(
+        transport: T,
+        tool_id: &str,
+        deadline: fn(&mut T, Duration) -> io::Result<()>,
+        event: impl FnMut(Value) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::connect_inner(transport, tool_id, Some(deadline), event)
+    }
+
+    fn connect_inner(
+        mut transport: T,
+        tool_id: &str,
+        deadline: Option<Deadline<T>>,
+        event: impl FnMut(Value) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if let Some(deadline) = deadline {
+            deadline(&mut transport, Duration::from_secs(150))?;
+        }
+        let hello = host_hello_with_events(&mut transport, tool_id, event)?;
+        Ok(Self {
+            transport: Some(transport),
+            next_id: 1,
+            deadline,
+            hello,
+        })
+    }
+
+    /// Calls any §9.4 op with its wire args. A remote refusal preserves the
+    /// session. I/O and protocol errors discard it, and are never retried.
+    pub fn call(
+        &mut self,
+        op: &str,
+        args: Value,
+        timeout_ms: u64,
+        transfers: Transfers<'_>,
+        mut event: impl FnMut(Value) -> io::Result<()>,
+    ) -> io::Result<Result<Value, Refusal>> {
+        let mut transport = self
+            .transport
+            .take()
+            .ok_or_else(|| protocol_error("runner session closed"))?;
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| protocol_error("request id exhausted"))?;
+        let upload = upload_streams(op, &args);
+        let expected = match op {
+            "exec" => [false, true, true],
+            "get" | "eventlog" | "ringlog" | "screenshot" => [true, false, false],
+            "trace" if args["action"] == "stop" => [true, false, false],
+            _ => [false; 3],
+        };
+        if upload.is_some() != transfers.upload.is_some() {
+            self.next_id = id;
+            self.transport = Some(transport);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "upload source mismatch"));
+        }
+        let budget = Duration::from_millis(timeout_ms);
+        let grace = Duration::from_secs(30);
+        if let Some(deadline) = self.deadline {
+            deadline(&mut transport, budget + grace)?;
+        }
+        request(id, op, args, timeout_ms).write(&mut transport)?;
+        let sent = Instant::now();
+        let arm = |transport: &mut T| {
+            if let Some(deadline) = self.deadline {
+                deadline(transport, budget.saturating_sub(sent.elapsed()) + grace)?;
+            }
+            Ok(())
+        };
+        arm(&mut transport)?;
+        let uploaded = if let (Some(stream), Some(source)) = (upload, transfers.upload) {
+            Some(send_stream_with(&mut transport, id, stream, source, arm)?)
+        } else {
+            None
+        };
+        transport.flush()?;
+        if uploaded.is_some() {
+            arm(&mut transport)?;
+        }
+        let mut sinks = [transfers.payload, transfers.stdout, transfers.stderr];
+        let mut streams: [Stream; 3] = Default::default();
+        let reply = loop {
+            match Frame::read(&mut transport)? {
+                Some(Frame::Event(value)) => event(value)?,
+                Some(Frame::Data {
+                    request_id,
+                    stream,
+                    sequence,
+                    bytes,
+                }) if request_id == id && expected.get(stream as usize) == Some(&true) => {
+                    let stream = stream as usize;
+                    streams[stream].accept(sequence, &bytes)?;
+                    if let Some(sink) = &mut sinks[stream] {
+                        sink.write_all(&bytes)?;
+                    }
+                }
+                Some(Frame::Response(value)) if value["id"] == id => break value,
+                None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "runner response missing")),
+                _ => return Err(protocol_error("unexpected runner frame")),
+            }
+        };
+        let result = match reply["ok"].as_bool() {
+            Some(true) if reply["result"].is_object() => {
+                let result = reply["result"].clone();
+                if op == "put" && !uploaded.is_some_and(|stream| stream.matches(&result["bytes"], &result["sha256"])) {
+                    return Err(protocol_error("runner put length or digest mismatch"));
+                }
+                for (index, (bytes, digest)) in [
+                    ("bytes", "sha256"),
+                    ("stdout_bytes", "stdout_sha256"),
+                    ("stderr_bytes", "stderr_sha256"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if expected[index] && !streams[index].matches(&result[bytes], &result[digest]) {
+                        return Err(protocol_error("runner stream length or digest mismatch"));
+                    }
+                }
+                Ok(result)
+            }
+            Some(false) => Err(serde_json::from_value(reply["error"].clone()).map_err(protocol_error)?),
+            _ => return Err(protocol_error("invalid runner response")),
+        };
+        if op == "power" && result.is_ok() {
+            while let Ok(Some(frame)) = Frame::read(&mut transport) {
+                if let Frame::Event(value) = frame {
+                    event(value)?;
+                }
+            }
+        } else {
+            self.transport = Some(transport);
+        }
+        Ok(result)
+    }
+}
