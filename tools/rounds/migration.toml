@@ -850,7 +850,7 @@ purpose = "Validate amd64 package contents and integrity before creating install
 callers = ["import:windrivers2/tests/test_wddm_delivery.py", "import:windrivers2/tools/package_wddm_wow64.py", "import:windrivers2/tools/w11_guest.py", "make:wddm-package"]
 dest_kind = "tool-command"
 dest_detail = "WDDM media validation"
-owner_card = "PT-39"
+owner_card = "PT-09"
 status = "open"
 
 [[script]]
@@ -861,7 +861,7 @@ purpose = "Compare the packaged miniport's embedded file version with its INF."
 callers = ["import:windrivers2/tests/test_vgpu_rounds.py", "import:windrivers2/tools/package_wddm_wow64.py", "make:wddm-package"]
 dest_kind = "tool-command"
 dest_detail = "WDDM package version validation"
-owner_card = "PT-39"
+owner_card = "PT-06"
 status = "open"
 
 [[script]]
@@ -1582,8 +1582,8 @@ lines = 41
 purpose = "Calculate host resource headroom from measured usage and guest allocations."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Resource headroom accounting for retention and reclamation."
-owner_card = "PT-33"
+dest_detail = "Edi admission headroom snapshot (DESIGN 8.6)"
+owner_card = "PT-22"
 status = "open"
 sha256 = "8510e5bd36c0f5387b5f433706d888acd478aa7b447b5384032fd845348e68fa"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/8510e5bd36c0f5387b5f433706d888acd478aa7b447b5384032fd845348e68fa/headroom.py"
@@ -1634,7 +1634,7 @@ lines = 2
 purpose = "Provide packaging-specific build overrides."
 callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"]
 dest_kind = "tool-command"
-dest_detail = "Typed build environment and packaging input configuration."
+dest_detail = "obsolete input: switch registration now in windrivers2/mk/trial-switches.mk; no toolchain input (DESIGN 4.4)"
 owner_card = "PT-07"
 status = "open"
 sha256 = "6e8ba4b9ec7fc5fd825347f64b04ef16097aa369c7760ab6f683b5ece9fae7d8"
@@ -1751,8 +1751,8 @@ lines = 2
 purpose = "Wrap windres for the trial package build."
 callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"]
 dest_kind = "tool-command"
-dest_detail = "Resource compiler invocation in the signed artifact pipeline."
-owner_card = "PT-09"
+dest_detail = "WINRC make argument from the toolchain (DESIGN 8.5)"
+owner_card = "PT-07"
 status = "open"
 sha256 = "7c83863841849f6e3c7556e2bc5708ef2b150c257704f5a4e5731d18d70ddc62"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/7c83863841849f6e3c7556e2bc5708ef2b150c257704f5a4e5731d18d70ddc62/windres"
@@ -1808,3 +1808,16 @@ owner_card = "PT-17"
 status = "open"
 sha256 = "6f5d21b2089f5593af79a7f2b6d1698e08115f96f2815b9642a40d651031536a"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/6f5d21b2089f5593af79a7f2b6d1698e08115f96f2815b9642a40d651031536a/qualify.sh"
+
+[[untracked_helper]]
+path = "tmp/toolchains/windows-10.0.26100.0/generate-cat-file/gencat.sh"
+kind = "sh"
+lines = 165
+purpose = "Build the driver package catalogue file by calling generate-cat-file."
+callers = ["make:wddm-package"]
+dest_kind = "tool-command"
+dest_detail = "rounds-core::catgen, multicall osvgpu-catgen (DESIGN 4.4)"
+owner_card = "PT-07"
+status = "open"
+sha256 = "b922bd15f7be71ab07e9329ac593176cb37ee2dddefd0e0050e6eae2296882d1"
+preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/b922bd15f7be71ab07e9329ac593176cb37ee2dddefd0e0050e6eae2296882d1/gencat.sh"
