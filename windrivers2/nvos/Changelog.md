@@ -14,9 +14,9 @@ Trial 2026.11.30.6144 passed the opaque FLIPEX case on c01 with the loaded KMD a
 
 Trial 2026.12.2.1326 on c03 matched WARP on all 45 rows, including the combined depth-and-stencil case. The added case was BGRA8, LESS depth and EQUAL stencil at 9×5 with D24S8. One boot and one run per backend; other formats, stencil states and oversize draws remain open.
 
-## Bound Texture1D.GetDimensions readback (card #216) · NATIVE, evidence only
+## Bound Texture1D.GetDimensions readback (card #216, merge `d2267fc0`, 2026-12-03T06:13:07+02:00) · NATIVE
 
-Trial 2026.12.3.1216 on c02 matched WARP on all 4,096 bound readback pixels. This covers one bound Texture1D size-query case; the accepted compiler patch is awaiting merge and has no offline test yet.
+Trial 2026.12.3.1216 on c02 matched WARP on all 4,096 bound readback pixels. This covers one bound Texture1D size-query case. The patch is merged; the native result is limited to this one shape and the internal tiled-RGBA32 1D switch.
 
 ## Texture1D sample comparison (card #360) · NATIVE, evidence only
 
