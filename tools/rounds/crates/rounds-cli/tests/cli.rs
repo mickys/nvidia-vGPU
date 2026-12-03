@@ -49,7 +49,8 @@ mod work {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
 
     struct Fixture(PathBuf);
 
@@ -224,6 +225,10 @@ mod work {
         let discarded = document(json_drop("bob", b, true));
         assert_eq!(discarded["discarded"], true);
         assert!(!b.exists());
+        for doc in [&alice, &bob] {
+            let n = doc["n"].as_u64().unwrap();
+            assert!(!test.0.join(format!("tmp/state/locks/work-457-{n}.lock")).exists());
+        }
         assert!(src.exists() && mirror.exists());
         let audit = fs::read_to_string(test.0.join("tmp/state/audit.jsonl")).unwrap();
         assert_eq!(audit.lines().count(), 10);
@@ -263,6 +268,88 @@ mod work {
             assert_eq!(row["exit_code"], 2);
             assert!(row["argv"].as_array().unwrap().contains(&Value::from(subcommand)));
         }
+    }
+
+    #[test]
+    fn scheduler_passes_live_reservation_and_recovers_dead_reservation() {
+        use rounds_core::state::{Event, Op, State};
+
+        let test = Fixture::new("reservation");
+        let state = State::open(&test.0).unwrap();
+        let mirror = state.lock("mirror", Duration::ZERO).unwrap();
+        let mut start = test
+            .start("alice")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let reservation = state.tmp().join("state/locks/work-457-1.lock");
+        let probe = || state.lock("scheduler", Duration::ZERO);
+        let result = || {
+            let intent = loop {
+                let ledger = state.ledger().unwrap();
+                if let Some(intent) = ledger.events().iter().find(|event| event.kind == "work") {
+                    break intent.clone();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "start waited for mirror before publishing intent"
+                );
+                drop(ledger);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let mut mirror_intent = Event::path(
+                "mirror",
+                "vgpu-drivers",
+                &state.path("mirror/vgpu-drivers.git").unwrap(),
+            );
+            state.ledger().unwrap().record(&mut mirror_intent, Op::Intent).unwrap();
+            for _ in 0..2 {
+                // Acquire the same scheduler lock and run the same recovery as another command.
+                loop {
+                    match probe() {
+                        Ok(lock) => {
+                            drop(lock);
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::TimedOut && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("start holds scheduler while waiting for mirror: {error}"),
+                    }
+                }
+                drop(state.scheduler().unwrap());
+                let latest = state.ledger().unwrap().latest();
+                assert_eq!(latest[&("work".into(), intent.id.clone())].op, Op::Intent);
+                assert_eq!(latest[&("mirror".into(), "vgpu-drivers".into())].op, Op::Intent);
+            }
+            assert!(reservation.is_file());
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(result));
+        start.kill().unwrap();
+        start.wait().unwrap();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        drop(state.scheduler().unwrap());
+        let ops: Vec<_> = state
+            .ledger()
+            .unwrap()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "work")
+            .map(|event| event.op)
+            .collect();
+        assert_eq!(
+            state.ledger().unwrap().latest()[&("mirror".into(), "vgpu-drivers".into())].op,
+            Op::Failed
+        );
+        assert_eq!(ops, [Op::Intent, Op::Failed]);
+        assert!(!reservation.exists());
+        drop(mirror);
+        let restarted = document(test.start("alice").output().unwrap());
+        assert_eq!(restarted["n"], 1);
     }
 
     #[test]

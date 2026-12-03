@@ -103,6 +103,20 @@ impl State {
         let path = self.path(path)?;
         fs::create_dir_all(parent(&path)?)?;
         let file = open_state(&path)?;
+        Self::lock_file(file, &path, wait)
+    }
+
+    pub(crate) fn lock_existing_path(&self, path: &Path) -> io::Result<File> {
+        let path = self.path(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        Self::lock_file(file, &path, Duration::ZERO)
+    }
+
+    fn lock_file(file: File, path: &Path, wait: Duration) -> io::Result<File> {
         let started = Instant::now();
         loop {
             match file.try_lock() {
@@ -152,13 +166,16 @@ impl State {
 
     pub fn remove(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = self.path(path)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&path)?,
-            Ok(_) => fs::remove_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+        let removed = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(error) => Err(error),
+        };
+        match removed {
+            Ok(()) => File::open(parent(&path)?)?.sync_all(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !path.try_exists()? => Ok(()),
+            Err(error) => Err(error),
         }
-        File::open(parent(&path)?)?.sync_all()
     }
 
     pub fn publish(&self, partial: &Path, destination: &Path, lock: &File) -> io::Result<bool> {
@@ -353,6 +370,23 @@ impl Ledger<'_> {
             .iter()
             .map(|event| ((event.kind.clone(), event.id.clone()), event.clone()))
             .collect()
+    }
+
+    pub(crate) fn current(&self, event: &Event) -> Option<&Event> {
+        self.events
+            .iter()
+            .rev()
+            .find(|current| current.kind == event.kind && current.id == event.id)
+    }
+
+    pub(crate) fn record_removed(&mut self, event: &mut Event) -> io::Result<()> {
+        if self
+            .current(event)
+            .is_some_and(|current| current.op == Op::Removing && current.seq == event.seq)
+        {
+            self.record(event, Op::Removed)?;
+        }
+        Ok(())
     }
 
     pub fn record(&mut self, event: &mut Event, op: Op) -> io::Result<()> {

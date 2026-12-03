@@ -3,10 +3,9 @@ use crate::result::{Caller, Inputs, Role, Timings, Tool};
 use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const ID: &str = "test-20261203T125900Z-12345678";
 static FIXTURE_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
-struct Fixture(PathBuf);
+struct Fixture(PathBuf, String);
 
 impl Fixture {
     fn new() -> Self {
@@ -15,7 +14,10 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("tmp")).unwrap();
         fs::create_dir_all(root.join("src/.git")).unwrap();
-        Self(root)
+        let pid = std::process::id();
+        assert!(pid < 1 << 22 && n < 1 << 10);
+        let suffix = (pid << 10) | n;
+        Self(root, format!("test-20261203T125900Z-{suffix:08x}"))
     }
 }
 
@@ -25,7 +27,7 @@ impl Drop for Fixture {
     }
 }
 
-fn spec() -> Document {
+fn spec(id: &str) -> Document {
     let planned = Bounds { cpus: 4, mem_gib: 8 };
     let (_, admission) = Measurement {
         cpu_percent: 5.0,
@@ -38,7 +40,7 @@ fn spec() -> Document {
     Document {
         schema: "rounds.result/1".into(),
         kind: "test".into(),
-        job_id: ID.into(),
+        job_id: id.into(),
         status: Status::Infra,
         exit_code: 4,
         summary: String::new(),
@@ -73,6 +75,25 @@ fn spec() -> Document {
         evidence: Vec::new(),
         binding: None,
         block: std::collections::BTreeMap::from([("test".into(), serde_json::json!({}))]),
+    }
+}
+
+fn wait_for_job_unlock(state: &State, job_dir: &Path) {
+    let path = job_dir.join("job.lock");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match state.lock_existing_path(&path) {
+            Ok(lock) => {
+                // Release the flock even if a concurrent fork inherited this probe.
+                lock.unlock().unwrap();
+                return;
+            }
+            // A sibling test's fork may briefly retain the close-on-exec fd.
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("waiting for {}: {error}", path.display()),
+        }
     }
 }
 
@@ -132,9 +153,10 @@ fn projected_admission_includes_recent_jobs_and_disk_floor() {
 #[test]
 fn recovery_cleans_exact_intents_and_queue_mismatches() {
     let fixture = Fixture::new();
+    let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
     let work = state.path("work/457-1").unwrap();
-    let partial = state.path(format!("artifacts/key.partial.{ID}")).unwrap();
+    let partial = state.path(format!("artifacts/key.partial.{id}")).unwrap();
     let removing = state.path("work/457-2").unwrap();
     {
         let mut ledger = state.ledger().unwrap();
@@ -166,17 +188,17 @@ fn recovery_cleans_exact_intents_and_queue_mismatches() {
             .keep,
         None
     );
-    let job = scheduler.create_admitted(spec()).unwrap();
-    state.write(format!("state/queue/{ID}.json"), b"{}").unwrap();
+    let job = scheduler.create_admitted(spec(id)).unwrap();
+    state.write(format!("state/queue/{id}.json"), b"{}").unwrap();
     state.write("state/queue/waiting.json", b"{}").unwrap();
     drop(scheduler);
     drop(state.scheduler().unwrap());
-    assert!(!state.path(format!("state/queue/{ID}.json")).unwrap().exists());
+    assert!(!state.path(format!("state/queue/{id}.json")).unwrap().exists());
     assert!(state.path("state/queue/waiting.json").unwrap().exists());
     job.finish(Status::Pass, "passed").unwrap();
-    state.write(format!("state/queue/{ID}.json"), b"{}").unwrap();
+    state.write(format!("state/queue/{id}.json"), b"{}").unwrap();
     drop(state.scheduler().unwrap());
-    assert!(!state.path(format!("state/queue/{ID}.json")).unwrap().exists());
+    assert!(!state.path(format!("state/queue/{id}.json")).unwrap().exists());
 }
 
 #[test]
@@ -200,8 +222,9 @@ fn killed_jobs_recover_at_transaction_boundaries() {
         "finishing",
         "done",
         "run-intent",
-        "job-archived",
         "steps-archived",
+        "job-archived",
+        "wine-stopped",
         "scratch-removed",
         "result-published",
         "result",
@@ -209,29 +232,20 @@ fn killed_jobs_recover_at_transaction_boundaries() {
         "job-removed",
     ] {
         let fixture = Fixture::new();
+        let id = fixture.1.as_str();
         let state = State::open(&fixture.0).unwrap();
         let marker = state.path("checkpoint").unwrap();
-        let mut child = ChildCleanup(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "job::tests::job_child", "--nocapture"])
-                .env("ROUNDS_TEST_ROOT", &fixture.0)
-                .env("ROUNDS_TEST_CHECKPOINT", stage)
-                .env("ROUNDS_TEST_MARKER", &marker)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let start = Instant::now();
-        while !marker.is_file() {
-            if child.0.try_wait().unwrap().is_some() || start.elapsed() >= Duration::from_secs(5) {
-                let _ = child.0.kill();
-                let _ = child.0.wait();
-                panic!("worker did not reach {stage}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let _guard = MarkerCleanup(format!("{id}:0"));
+        let _finish_guard = MarkerCleanup(format!("{id}:1"));
+        let mut child = checkpoint_child(&fixture, "job_child", stage, &marker);
+        wait_marker(&mut child, &marker, stage);
+        let paths = JobPaths::new(&state, id).unwrap();
+        if stage == "job-archived" {
+            assert!(paths.log.join("steps.jsonl").is_file(), "job archived before steps");
         }
-        let paths = JobPaths::new(&state, ID).unwrap();
+        if stage == "steps-archived" {
+            assert!(paths.job.join("job.json").is_file(), "job archived before steps");
+        }
         let steps = steps_for(&paths).unwrap();
         let group = steps.last().and_then(|step| {
             step.process.as_ref().map(|process| process.pgid).or_else(|| {
@@ -265,6 +279,16 @@ fn killed_jobs_recover_at_transaction_boundaries() {
         }
         assert!(!paths.job.exists(), "{stage}");
         let result = paths.run.join("result.json");
+        let before_start = matches!(
+            stage,
+            "intent" | "mkdir" | "locked" | "atomic-before-rename" | "atomic-after-rename" | "admitted"
+        );
+        let expected = if before_start {
+            &[Op::Intent, Op::Failed][..]
+        } else {
+            &[Op::Intent, Op::Created, Op::Removing, Op::Removed][..]
+        };
+        assert_eq!(job_ops(&state, id), expected, "{stage}");
         if stage == "intent" {
             assert!(!result.exists());
             continue;
@@ -276,6 +300,7 @@ fn killed_jobs_recover_at_transaction_boundaries() {
                 | "run-intent"
                 | "job-archived"
                 | "steps-archived"
+                | "wine-stopped"
                 | "scratch-removed"
                 | "result-published"
                 | "result"
@@ -287,13 +312,22 @@ fn killed_jobs_recover_at_transaction_boundaries() {
             if completed { Status::Pass } else { Status::Infra },
             "{stage}"
         );
+        if completed {
+            assert_eq!(parsed.summary, "passed", "{stage}");
+        }
         if !completed {
             assert!(
-                parsed.infra_events.iter().any(|e| e.kind == "tool-recovered"),
+                parsed
+                    .infra_events
+                    .iter()
+                    .any(|e| e.kind == "tool-recovered" && (!before_start || e.detail == "before-start")),
                 "{stage}"
             );
         }
-        if matches!(stage, "mid-step" | "multi-member" | "leader-exited" | "marker-only") {
+        if matches!(
+            stage,
+            "mid-step" | "multi-member" | "leader-exited" | "marker-only" | "finishing"
+        ) {
             assert!(parsed.infra_events.iter().any(|e| e.kind == "orphan-killed"));
         }
     }
@@ -304,9 +338,11 @@ fn job_child() {
     let Some(root) = std::env::var_os("ROUNDS_TEST_ROOT") else {
         return;
     };
+    let id = std::env::var("ROUNDS_TEST_JOB_ID").unwrap();
+    let id = id.as_str();
     let state = State::open(Path::new(&root)).unwrap();
     let scheduler = state.scheduler().unwrap();
-    let mut job = scheduler.create_admitted(spec()).unwrap();
+    let mut job = scheduler.create_admitted(spec(id)).unwrap();
     drop(scheduler);
     let stage = std::env::var("ROUNDS_TEST_CHECKPOINT").unwrap();
     let mode = match stage.as_str() {
@@ -327,6 +363,36 @@ fn job_child() {
     assert!(
         matches!(job.run_step(&step, &std::env::current_exe().unwrap()).unwrap(), StepOutcome::Exited(status) if status.success())
     );
+    if stage == "finishing" {
+        // Exercise the transition after normal finish has stopped an unfinished step.
+        let marker = format!("{id}:1");
+        let child = ChildCleanup(
+            Command::new("/usr/bin/sleep")
+                .arg("300")
+                .env("ROUNDS_STEP", &marker)
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = i32::try_from(child.0.id()).unwrap();
+        append(
+            &job.paths.job.join("steps.jsonl"),
+            &Step {
+                step: "unfinished".into(),
+                ts: utc_now(),
+                op: StepOp::Start,
+                marker: Some(marker),
+                process: Some(Process {
+                    pid,
+                    pgid: pid,
+                    starttime: proc_starttime(pid).unwrap().unwrap(),
+                }),
+            },
+        )
+        .unwrap();
+        job.finish(Status::Pass, "passed").unwrap();
+        return;
+    }
     job.finish(Status::Pass, "passed").unwrap();
 }
 
@@ -384,6 +450,18 @@ impl Drop for GroupCleanup {
     }
 }
 
+// Fallback for a worker that fails before the test can read the group ID.
+// Declared before the worker so the worker is stopped before scanning.
+struct MarkerCleanup(String);
+
+impl Drop for MarkerCleanup {
+    fn drop(&mut self) {
+        for group in marked_groups(&self.0).unwrap_or_default() {
+            drop(GroupCleanup(Some(group)));
+        }
+    }
+}
+
 struct ChildCleanup(Child);
 
 impl Drop for ChildCleanup {
@@ -396,9 +474,10 @@ impl Drop for ChildCleanup {
 #[test]
 fn disk_limit_stops_running_group() {
     let fixture = Fixture::new();
+    let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
     let scheduler = state.scheduler().unwrap();
-    let mut request = spec();
+    let mut request = spec(id);
     request.job_id = "test-20261203T125900Z-12345679".into();
     let mut job = scheduler.create_admitted(request).unwrap();
     drop(scheduler);
@@ -462,9 +541,10 @@ fn publishes_directory_once_and_removes_loser() {
 #[test]
 fn admission_removes_pending_queue_entry_and_records_only_pending_fields() {
     let fixture = Fixture::new();
+    let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
-    let spec = spec();
-    let queue = state.path(format!("state/queue/{ID}.json")).unwrap();
+    let spec = spec(id);
+    let queue = state.path(format!("state/queue/{id}.json")).unwrap();
     let scheduler = state.scheduler().unwrap();
     scheduler.enqueue(&Pending::from(&spec)).unwrap();
     let job = scheduler.create_admitted(spec).unwrap();
@@ -494,9 +574,10 @@ fn admission_removes_pending_queue_entry_and_records_only_pending_fields() {
 fn unfinished_group_is_stopped_before_normal_and_done_recovery_cleanup() {
     for recover in [false, true] {
         let fixture = Fixture::new();
+        let id = fixture.1.as_str();
         let state = State::open(&fixture.0).unwrap();
         let scheduler = state.scheduler().unwrap();
-        let mut job = scheduler.create_admitted(spec()).unwrap();
+        let mut job = scheduler.create_admitted(spec(id)).unwrap();
         drop(scheduler);
         fs::create_dir(&job.paths.scratch).unwrap();
         let mut child = ChildCleanup(
@@ -529,6 +610,7 @@ fn unfinished_group_is_stopped_before_normal_and_done_recovery_cleanup() {
             job.record.completed = Some(job.result.clone());
             state.json(job.paths.job.join("job.json"), &job.record).unwrap();
             drop(job);
+            wait_for_job_unlock(&state, scratch.parent().unwrap());
             assert!(state.scheduler().unwrap().recovery_errors.is_empty());
         } else {
             job.finish(Status::Infra, "after error").unwrap();
@@ -552,7 +634,8 @@ impl crate::recovery::RecoveryHook for TestHook {
         res: &Resource,
         ctx: &mut RecoveryCtx<'_>,
     ) -> io::Result<crate::recovery::HookOutcome> {
-        // A hook must be able to append its own ledger events.
+        // Recovery holds neither mirror nor ledger custody during hooks.
+        let _mirror = ctx.state.lock("mirror", Duration::ZERO)?;
         let _ledger = ctx.state.lock("ledger", Duration::ZERO)?;
         Ok(crate::recovery::HookOutcome {
             quarantine: Some(res.slot.clone()),
@@ -564,9 +647,10 @@ impl crate::recovery::RecoveryHook for TestHook {
 #[test]
 fn missing_hook_stops_only_its_job_and_registered_hook_runs_without_ledger_lock() {
     let fixture = Fixture::new();
+    let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
     let scheduler = state.scheduler().unwrap();
-    let mut stuck = scheduler.create_admitted(spec()).unwrap();
+    let mut stuck = scheduler.create_admitted(spec(id)).unwrap();
     stuck
         .record_resource(Resource {
             kind: "test-resource".into(),
@@ -576,20 +660,24 @@ fn missing_hook_stops_only_its_job_and_registered_hook_runs_without_ledger_lock(
         .unwrap();
     let saved = fs::read(stuck.paths.job.join("job.json")).unwrap();
     let stuck_path = stuck.paths.job.clone();
-    let mut other = spec();
-    other.job_id = "test-20261203T125900Z-12345680".into();
+    let other_fixture = Fixture::new();
+    let other = spec(&other_fixture.1);
     let other_path = JobPaths::new(&state, &other.job_id).unwrap().run;
-    drop(scheduler.create_admitted(other).unwrap());
+    let other_job = scheduler.create_admitted(other).unwrap();
+    let other_job_dir = other_job.paths.job.clone();
+    drop(other_job);
+    wait_for_job_unlock(&state, &other_job_dir);
     drop(stuck);
+    wait_for_job_unlock(&state, &stuck_path);
     drop(scheduler);
     let scheduler = state.scheduler().unwrap();
-    assert!(scheduler.recovery_errors.contains_key(ID));
+    assert!(scheduler.recovery_errors.contains_key(id));
     assert!(other_path.join("result.json").exists());
     assert_eq!(fs::read(stuck_path.join("job.json")).unwrap(), saved);
     drop(scheduler);
     let registry = Registry::new(vec![Box::new(TestHook)]);
     assert!(state.scheduler_with(&registry).unwrap().recovery_errors.is_empty());
-    let result: Document = read_json(&JobPaths::new(&state, ID).unwrap().run.join("result.json"))
+    let result: Document = read_json(&JobPaths::new(&state, id).unwrap().run.join("result.json"))
         .unwrap()
         .unwrap();
     assert_eq!(result.status, Status::Quarantined);
@@ -598,9 +686,10 @@ fn missing_hook_stops_only_its_job_and_registered_hook_runs_without_ledger_lock(
 #[test]
 fn leaderless_group_without_marker_is_left_alive_with_scratch() {
     let fixture = Fixture::new();
+    let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
     let scheduler = state.scheduler().unwrap();
-    let job = scheduler.create_admitted(spec()).unwrap();
+    let job = scheduler.create_admitted(spec(id)).unwrap();
     drop(scheduler);
     fs::create_dir(&job.paths.scratch).unwrap();
     let mut child = ChildCleanup(
@@ -628,15 +717,23 @@ fn leaderless_group_without_marker_is_left_alive_with_scratch() {
             step: "unmarked".into(),
             ts: utc_now(),
             op: StepOp::Start,
-            marker: Some("test-20261203T125900Z-87654321:0".into()),
+            marker: Some(format!("{id}:0")),
             process: Some(identity),
         },
     )
     .unwrap();
     let scratch = job.paths.scratch.clone();
     drop(job);
+    wait_for_job_unlock(&state, scratch.parent().unwrap());
     let scheduler = state.scheduler().unwrap();
-    assert!(scheduler.recovery_errors[ID].to_string().contains("has no step marker"));
+    let detail = scheduler.recovery_errors[id].to_string();
+    assert!(detail.contains("has no step marker"));
+    for member in live_members(pid) {
+        assert!(
+            detail.contains(&format!("PID {member} (/usr/bin/sleep 300)")),
+            "{detail}"
+        );
+    }
     assert!(scratch.exists());
     assert!(!live_members(pid).is_empty());
 }
@@ -644,9 +741,10 @@ fn leaderless_group_without_marker_is_left_alive_with_scratch() {
 #[test]
 fn wine_cleanup_requires_success_before_scratch_removal() {
     let fixture = Fixture::new();
+    let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
     let scheduler = state.scheduler().unwrap();
-    let job = scheduler.create_admitted(spec()).unwrap();
+    let job = scheduler.create_admitted(spec(id)).unwrap();
     drop(scheduler);
     let server = state
         .path(format!("toolchain/{}/bin/wineserver", job.record.spec.inputs.toolchain))
@@ -654,12 +752,532 @@ fn wine_cleanup_requires_success_before_scratch_removal() {
     fs::create_dir_all(server.parent().unwrap()).unwrap();
     fs::copy("/usr/bin/false", &server).unwrap();
     let scratch = job.paths.scratch.clone();
+    let archived = job.paths.log.join("job.json");
     fs::create_dir_all(scratch.join("wine")).unwrap();
     assert!(job.finish(Status::Pass, "passed").is_err());
+    wait_for_job_unlock(&state, scratch.parent().unwrap());
+    assert!(archived.is_file(), "Wine stopped before job archiving");
     assert!(scratch.is_dir());
-    assert!(state.scheduler().unwrap().recovery_errors.contains_key(ID));
+    assert!(state.scheduler().unwrap().recovery_errors.contains_key(id));
     assert!(scratch.is_dir());
     fs::copy("/usr/bin/true", &server).unwrap();
     assert!(state.scheduler().unwrap().recovery_errors.is_empty());
     assert!(!scratch.exists());
+}
+
+fn job_ops(state: &State, id: &str) -> Vec<Op> {
+    state
+        .ledger()
+        .unwrap()
+        .events()
+        .iter()
+        .filter(|e| e.kind == "job" && e.id == id)
+        .map(|e| e.op)
+        .collect()
+}
+
+/// X1 (S6): a leaderless unmarked group must survive even when an unrelated
+/// process in another group carries the step's marker.
+#[test]
+fn marker_on_foreign_group_does_not_authorize_kill() {
+    let fixture = Fixture::new();
+    let id = fixture.1.as_str();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(id)).unwrap();
+    drop(scheduler);
+    fs::create_dir(&job.paths.scratch).unwrap();
+    let marker = format!("{id}:0");
+    let mut unmarked = ChildCleanup(
+        Command::new("/bin/sh")
+            .args(["-c", "/usr/bin/sleep 300 & exit 0"])
+            .env_remove("ROUNDS_STEP")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = i32::try_from(unmarked.0.id()).unwrap();
+    let _c1 = GroupCleanup(Some(pid));
+    let identity = Process {
+        pid,
+        pgid: pid,
+        starttime: proc_starttime(pid).unwrap().unwrap(),
+    };
+    unmarked.0.wait().unwrap();
+    let marked = ChildCleanup(
+        Command::new("/usr/bin/sleep")
+            .arg("300")
+            .env("ROUNDS_STEP", &marker)
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let other = i32::try_from(marked.0.id()).unwrap();
+    let _c2 = GroupCleanup(Some(other));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(marked_groups(&marker).unwrap().contains(&other));
+    append(
+        &job.paths.job.join("steps.jsonl"),
+        &Step {
+            step: "s".into(),
+            ts: utc_now(),
+            op: StepOp::Start,
+            marker: Some(marker),
+            process: Some(identity),
+        },
+    )
+    .unwrap();
+    let scratch = job.paths.scratch.clone();
+    drop(job);
+    wait_for_job_unlock(&state, scratch.parent().unwrap());
+    let scheduler = state.scheduler().unwrap();
+    assert!(
+        scheduler.recovery_errors.contains_key(id),
+        "{:?}",
+        scheduler.recovery_errors
+    );
+    assert!(scratch.exists());
+    assert!(!live_members(pid).is_empty(), "unmarked group was killed");
+    assert!(!live_members(other).is_empty(), "foreign marked group was killed");
+}
+
+/// X2 (S6): pgid <= 1 is refused at every entry, and the tool's own group is
+/// never selected even when it carries the marker.
+#[test]
+fn special_and_own_groups_are_never_selected() {
+    for pgid in [1, 0, -1] {
+        assert!(
+            recorded_group(
+                &Process {
+                    pid: pgid,
+                    pgid,
+                    starttime: 0
+                },
+                Some("x:0")
+            )
+            .is_err()
+        );
+    }
+    let fixture = Fixture::new();
+    let marker = format!("{}:0", fixture.1);
+    let own = ChildCleanup(
+        Command::new("/usr/bin/sleep")
+            .arg("300")
+            .env("ROUNDS_STEP", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(marked_groups(&marker).unwrap().is_empty(), "own group selected");
+    stop_active_steps(
+        &[Step {
+            step: "s".into(),
+            ts: utc_now(),
+            op: StepOp::Spawning,
+            marker: Some(marker),
+            process: None,
+        }],
+        &mut Vec::new(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let pid = i32::try_from(own.0.id()).unwrap();
+    assert!(proc_stat(pid).unwrap().is_some_and(|s| !s.zombie));
+}
+
+/// X3 (V5): a live leader with a different start time (simulated PID reuse) is foreign.
+#[test]
+fn reused_leader_pid_is_not_killed() {
+    let child = ChildCleanup(
+        Command::new("/usr/bin/sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = i32::try_from(child.0.id()).unwrap();
+    let _c = GroupCleanup(Some(pid));
+    let starttime = proc_starttime(pid).unwrap().unwrap() + 1;
+    assert_eq!(
+        recorded_group(
+            &Process {
+                pid,
+                pgid: pid,
+                starttime
+            },
+            None
+        )
+        .unwrap(),
+        None
+    );
+    stop_active_steps(
+        &[Step {
+            step: "s".into(),
+            ts: utc_now(),
+            op: StepOp::Start,
+            marker: None,
+            process: Some(Process {
+                pid,
+                pgid: pid,
+                starttime,
+            }),
+        }],
+        &mut Vec::new(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(!live_members(pid).is_empty());
+}
+
+#[test]
+fn recovery_child() {
+    let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+        return;
+    };
+    let state = State::open(Path::new(&root)).unwrap();
+    drop(state.scheduler().unwrap());
+}
+
+fn checkpoint_child(fixture: &Fixture, test: &str, stage: &str, marker: &Path) -> ChildCleanup {
+    let root_var = if test == "job_child" {
+        "ROUNDS_TEST_ROOT"
+    } else {
+        "ROUNDS_TEST_RECOVERY_ROOT"
+    };
+    ChildCleanup(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("job::tests::{test}"), "--nocapture"])
+            .env(root_var, &fixture.0)
+            .env("ROUNDS_TEST_JOB_ID", &fixture.1)
+            .env("ROUNDS_TEST_CHECKPOINT", stage)
+            .env("ROUNDS_TEST_MARKER", marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn wait_marker(child: &mut ChildCleanup, marker: &Path, what: &str) {
+    let start = Instant::now();
+    while fs::read_to_string(marker).as_deref().ok() != Some(what) {
+        if child.0.try_wait().unwrap().is_some() || start.elapsed() >= Duration::from_secs(10) {
+            panic!("did not reach {what}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// X4 (R1/N3): kill the *recovery* at each of its finish steps after a
+/// mid-step kill, then recover twice more.
+#[test]
+fn recovery_killed_at_each_finish_step() {
+    for stage in [
+        "recovery-before-kill",
+        "recovery-after-signal",
+        "recovery-after-kill",
+        "recovery-done",
+        "run-intent",
+        "steps-archived",
+        "job-archived",
+        "wine-spawned",
+        "wine-stopped",
+        "scratch-removed",
+        "result-published",
+        "result",
+        "removing",
+        "job-removed",
+    ] {
+        let fixture = Fixture::new();
+        let id = fixture.1.as_str();
+        let state = State::open(&fixture.0).unwrap();
+        let marker = state.path("checkpoint").unwrap();
+        let _guard = MarkerCleanup(format!("{id}:0"));
+        let _wine_guard = MarkerCleanup(format!("{id}:1"));
+        let mut job = checkpoint_child(&fixture, "job_child", "multi-member", &marker);
+        wait_marker(&mut job, &marker, "multi-member");
+        let paths = JobPaths::new(&state, id).unwrap();
+        let group = steps_for(&paths)
+            .unwrap()
+            .last()
+            .unwrap()
+            .process
+            .as_ref()
+            .unwrap()
+            .pgid;
+        let _cleanup = GroupCleanup(Some(group));
+        drop(job);
+        if matches!(stage, "wine-spawned" | "wine-stopped") {
+            let server = state
+                .path(format!("toolchain/{}/bin/wineserver", spec(id).inputs.toolchain))
+                .unwrap();
+            fs::create_dir_all(server.parent().unwrap()).unwrap();
+            fs::copy("/usr/bin/true", server).unwrap();
+            fs::create_dir_all(paths.scratch.join("wine")).unwrap();
+        }
+        fs::remove_file(&marker).unwrap();
+        let mut recovery = checkpoint_child(&fixture, "recovery_child", stage, &marker);
+        wait_marker(&mut recovery, &marker, stage);
+        drop(recovery);
+        let first = fs::read(paths.run.join("result.json")).ok();
+        for _ in 0..2 {
+            let s = state.scheduler().unwrap();
+            assert!(s.recovery_errors.is_empty(), "{stage}: {:?}", s.recovery_errors);
+        }
+        assert!(live_members(group).is_empty(), "{stage}");
+        assert!(!paths.job.exists(), "{stage}");
+        let bytes = fs::read(paths.run.join("result.json")).unwrap();
+        if let Some(first) = first {
+            assert_eq!(first, bytes, "{stage}: result overwritten");
+        }
+        let parsed: Document = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.status, Status::Infra, "{stage}");
+        let kinds: Vec<_> = parsed.infra_events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "orphan-killed").count(),
+            1,
+            "{stage}: {kinds:?}"
+        );
+        assert!(!kinds.contains(&"orphan-kill-intent"), "{stage}: {kinds:?}");
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "tool-recovered").count(),
+            1,
+            "{stage}: {kinds:?}"
+        );
+        let ops = job_ops(&state, id);
+        assert!(!ops.contains(&Op::Failed), "{stage}: {ops:?}");
+        assert_eq!(ops.last(), Some(&Op::Removed), "{stage}: {ops:?}");
+    }
+}
+
+/// X7 / v6 case 5: replay on both sides of removing the never-started job.
+#[test]
+fn before_start_recovery_killed_after_publish() {
+    for stage in ["result-published", "before-start-removed"] {
+        let fixture = Fixture::new();
+        let id = fixture.1.as_str();
+        let state = State::open(&fixture.0).unwrap();
+        let marker = state.path("checkpoint").unwrap();
+        let mut job = checkpoint_child(&fixture, "job_child", "locked", &marker);
+        wait_marker(&mut job, &marker, "locked");
+        drop(job);
+        fs::remove_file(&marker).unwrap();
+        let mut recovery = checkpoint_child(&fixture, "recovery_child", stage, &marker);
+        wait_marker(&mut recovery, &marker, stage);
+        drop(recovery);
+        let paths = JobPaths::new(&state, id).unwrap();
+        let first = fs::read(paths.run.join("result.json")).unwrap();
+        assert_eq!(paths.job.is_dir(), stage == "result-published", "{stage}");
+        let result: Document = serde_json::from_slice(&first).unwrap();
+        assert_eq!(result.status, Status::Infra);
+        assert!(
+            result
+                .infra_events
+                .iter()
+                .any(|e| e.kind == "tool-recovered" && e.detail == "before-start")
+        );
+        for _ in 0..2 {
+            assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+        }
+        assert_eq!(fs::read(paths.run.join("result.json")).unwrap(), first);
+        assert!(!paths.job.exists());
+        assert_eq!(job_ops(&state, id), [Op::Intent, Op::Failed]);
+    }
+}
+
+#[test]
+fn published_result_with_scratch_takes_precedence_over_job_records() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = &fixture.1;
+    let scheduler = state.scheduler().unwrap();
+    let mut job = scheduler.create_admitted(spec(id)).unwrap();
+    drop(scheduler);
+    set_completion(&mut job.record, &mut job.result, Status::Pass, "published");
+    write_result(&state, &job.paths, &job.result).unwrap();
+    let published = job.paths.run.join("result.json");
+    let bytes = fs::read(&published).unwrap();
+    let archived = job.paths.log.join("job.json");
+    state.write(&archived, b"preserve this archived file").unwrap();
+    let journal = job.paths.log.join("steps.jsonl");
+    state.write(&journal, b"preserve this archived journal").unwrap();
+    let server = state
+        .path(format!("toolchain/{}/bin/wineserver", job.result.inputs.toolchain))
+        .unwrap();
+    fs::create_dir_all(server.parent().unwrap()).unwrap();
+    fs::copy("/usr/bin/false", &server).unwrap();
+    fs::create_dir_all(job.paths.scratch.join("wine")).unwrap();
+    let paths = JobPaths::new(&state, id).unwrap();
+    drop(job);
+    wait_for_job_unlock(&state, &paths.job);
+    let scheduler = state.scheduler().unwrap();
+    let errors = &scheduler.recovery_errors;
+    assert!(errors[id].to_string().contains("wineserver -k failed"), "{errors:?}");
+    drop(scheduler);
+    assert!(paths.scratch.exists());
+    fs::copy("/usr/bin/true", &server).unwrap();
+    assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+    assert!(!paths.job.exists());
+    assert_eq!(fs::read(published).unwrap(), bytes);
+    assert_eq!(fs::read(archived).unwrap(), b"preserve this archived file");
+    assert_eq!(fs::read(journal).unwrap(), b"preserve this archived journal");
+}
+
+#[test]
+fn intent_with_unreadable_job_record_is_preserved() {
+    let fixture = Fixture::new();
+    let id = &fixture.1;
+    let state = State::open(&fixture.0).unwrap();
+    let paths = JobPaths::new(&state, id).unwrap();
+    let mut event = Event::path("job", id, &paths.job);
+    event.spec = Some(serde_json::to_value(Pending::from(&spec(id))).unwrap());
+    state.ledger().unwrap().record(&mut event, Op::Intent).unwrap();
+    let record = paths.job.join("job.json");
+    state.write(&record, b"invalid json").unwrap();
+    assert!(state.scheduler().unwrap().recovery_errors.contains_key(id));
+    assert_eq!(fs::read(record).unwrap(), b"invalid json");
+    assert!(!paths.run.join("result.json").exists());
+    assert!(!paths.job.join("job.lock").exists(), "recovery created the job lock");
+    assert_eq!(job_ops(&state, id), [Op::Intent]);
+}
+
+#[test]
+fn finish_publishes_the_archived_completion() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = &fixture.1;
+    let scheduler = state.scheduler().unwrap();
+    let mut job = scheduler.create_admitted(spec(id)).unwrap();
+    drop(scheduler);
+    let mut event = Event::path("job", id, &job.paths.job);
+    let archived_file = job.paths.log.join("job.json");
+    fs::remove_file(job.paths.job.join("job.json")).unwrap();
+    assert!(finish(&state, &mut event, &job.paths, &job.result).is_err());
+    state.json(&archived_file, &job.record).unwrap();
+    assert!(finish(&state, &mut event, &job.paths, &job.result).is_err());
+    assert!(!job.paths.run.join("result.json").exists());
+    let mut archived = job.result.clone();
+    set_completion(&mut job.record, &mut archived, Status::Pass, "archived completion");
+    job.record.completed = Some(archived.clone());
+    state.json(&archived_file, &job.record).unwrap();
+    let journal = job.paths.log.join("steps.jsonl");
+    fs::remove_file(&journal).unwrap();
+    let error = finish(&state, &mut event, &job.paths, &job.result).unwrap_err();
+    assert!(error.to_string().contains("missing live and archived steps.jsonl"));
+    state.write(journal, b"").unwrap();
+    finish(&state, &mut event, &job.paths, &job.result).unwrap();
+    assert_eq!(
+        fs::read(job.paths.run.join("result.json")).unwrap(),
+        archived.encode().unwrap()
+    );
+}
+
+#[test]
+fn recovery_rechecks_ledger_after_taking_job_lock() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    let mut snapshot = state.ledger().unwrap().events().last().unwrap().clone();
+    assert_eq!(snapshot.kind, "job");
+    let mut latest = snapshot.clone();
+    let paths = JobPaths::new(&state, &fixture.1).unwrap();
+    state.ledger().unwrap().record(&mut latest, Op::Removing).unwrap();
+    drop(job);
+    wait_for_job_unlock(&state, &paths.job);
+    scheduler.recover_job(&mut snapshot, &Registry::default()).unwrap();
+    assert!(paths.job.is_dir());
+    assert_eq!(job_ops(&state, &fixture.1), [Op::Intent, Op::Created, Op::Removing]);
+}
+
+#[test]
+fn owner_and_recovery_append_removed_once() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let marker = state.path("checkpoint").unwrap();
+    let mut owner = checkpoint_child(&fixture, "job_child", "job-removed", &marker);
+    wait_marker(&mut owner, &marker, "job-removed");
+    let paths = JobPaths::new(&state, &fixture.1).unwrap();
+    assert!(!paths.job.exists());
+    let mut snapshot = state
+        .ledger()
+        .unwrap()
+        .latest()
+        .remove(&("job".into(), fixture.1.clone()))
+        .unwrap();
+    assert_eq!(snapshot.op, Op::Removing);
+    assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+    // Replay the remaining owner operation using its pre-recovery snapshot.
+    remove_job(&state, &mut snapshot, &paths).unwrap();
+    assert_eq!(
+        job_ops(&state, &fixture.1),
+        [Op::Intent, Op::Created, Op::Removing, Op::Removed]
+    );
+}
+
+#[test]
+fn published_result_recovery_stops_orphaned_wine_retry() {
+    let fixture = Fixture::new();
+    let id = &fixture.1;
+    let state = State::open(&fixture.0).unwrap();
+    let marker = state.path("checkpoint").unwrap();
+    let mut owner = checkpoint_child(&fixture, "job_child", "result", &marker);
+    wait_marker(&mut owner, &marker, "result");
+    drop(owner);
+    let paths = JobPaths::new(&state, id).unwrap();
+    let published = paths.run.join("result.json");
+    let original = fs::read(&published).unwrap();
+    let server = state
+        .path(format!("toolchain/{}/bin/wineserver", spec(id).inputs.toolchain))
+        .unwrap();
+    fs::create_dir_all(server.parent().unwrap()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(&server, b"#!/bin/sh\nexec /usr/bin/sleep 300\n").unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(paths.scratch.join("wine")).unwrap();
+    fs::remove_file(&marker).unwrap();
+    let mut recovery = checkpoint_child(&fixture, "recovery_child", "wine-spawned", &marker);
+    wait_marker(&mut recovery, &marker, "wine-spawned");
+    let journal = read_lines::<Step>(&paths.job.join("steps.jsonl")).unwrap();
+    let step_marker = journal.last().unwrap().marker.as_ref().unwrap();
+    let _cleanup = MarkerCleanup(step_marker.clone());
+    let groups = marked_groups(step_marker).unwrap();
+    assert_eq!(groups.len(), 1);
+    drop(recovery);
+    fs::rename(&server, server.with_file_name("sleeping-server")).unwrap();
+    fs::copy("/usr/bin/true", &server).unwrap();
+    assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+    assert!(
+        live_members(*groups.first().unwrap()).is_empty(),
+        "orphan Wine retry survived"
+    );
+    assert!(!paths.job.exists());
+    assert!(!paths.scratch.exists());
+    assert_eq!(fs::read(published).unwrap(), original);
+    assert_eq!(
+        job_ops(&state, id),
+        [Op::Intent, Op::Created, Op::Removing, Op::Removed]
+    );
+}
+
+#[test]
+fn simulated_owner_exit_waits_for_inherited_lock() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    let job_dir = job.paths.job.clone();
+    let inherited = job._lock.try_clone().unwrap();
+    drop(job);
+    assert_eq!(
+        state.lock_existing_path(&job_dir.join("job.lock")).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(inherited);
+    });
+    wait_for_job_unlock(&state, &job_dir);
+    assert!(state.lock_existing_path(&job_dir.join("job.lock")).is_ok());
+    releaser.join().unwrap();
 }

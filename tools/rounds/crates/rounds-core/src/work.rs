@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -153,8 +154,46 @@ pub fn start(state: &State, caller: &Caller, card: u32, queue_ref: Option<&str>)
         return Err(Error::new(64, "invalid card or queue ref"));
     }
     let scheduler = state.scheduler()?;
+    fs::create_dir_all(state.path("work")?)?;
+    let mut next = None;
+    for n in 1..=9999 {
+        let id = format!("{card}-{n}");
+        let path = state.path(format!("work/{id}"))?;
+        if path.try_exists()? {
+            continue;
+        }
+        let lock_path = reservation_path(state, &id)?;
+        match state.lock_path(&lock_path, Duration::ZERO) {
+            Ok(lock) => {
+                // A drop can unlink its locked inode while we are opening it.
+                // A preceding start can also publish the clone before try_lock.
+                let locked = lock.metadata()?;
+                match fs::metadata(&lock_path) {
+                    Ok(named) if (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {}
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                if path.try_exists()? {
+                    continue;
+                }
+                next = Some((id, n, path, lock));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (id, n, path, _reservation) = next.ok_or_else(|| Error::new(2, "no free work clone number"))?;
+    eprintln!("{}", path.display());
+    let mut event = Event::path("work", &id, &path);
+    event.card = Some(card);
+    event.owner = Some(caller.agent.clone());
+    state.ledger()?.record(&mut event, Op::Intent)?;
+    drop(scheduler);
+    crate::job::checkpoint("work-reserved");
     let _mirror_lock = state.lock("mirror", GIT_WAIT)?;
-    let _src_lock = state.lock("src-main", GIT_WAIT)?;
+    let src_lock = state.lock("src-main", GIT_WAIT)?;
     let source = state.tmp().with_file_name("src");
     let email = git_text(&source, ["config", "--local", "--get", "user.email"])?;
     if email.is_empty() || email.contains(['\n', '\r']) {
@@ -172,31 +211,11 @@ pub fn start(state: &State, caller: &Caller, card: u32, queue_ref: Option<&str>)
             OsStr::new("refs/heads/main:refs/heads/main"),
         ],
     )?;
+    drop(src_lock);
     let reference = queue_ref.unwrap_or("refs/heads/main");
     let base_commit = git_text(&mirror, ["rev-parse", "--verify", &format!("{reference}^{{commit}}")])?;
     let base_tree = git_text(&mirror, ["rev-parse", "--verify", &format!("{base_commit}^{{tree}}")])?;
-    let mut next = None;
-    for n in 1..=9999 {
-        let id = format!("{card}-{n}");
-        let path = state.path(format!("work/{id}"))?;
-        if !path.try_exists()? {
-            next = Some((id, n, path));
-            break;
-        }
-    }
-    let (id, n, path) = next.ok_or_else(|| Error::new(2, "no free work clone number"))?;
-    eprintln!("{}", path.display());
-    fs::create_dir_all(state.path("work")?)?;
-    let mut event = Event::path("work", &id, &path);
-    event.card = Some(card);
-    event.owner = Some(caller.agent.clone());
-    state.ledger()?.record(&mut event, Op::Intent)?;
     fs::create_dir(&path)?;
-    // The mirror lock protects the reservation from recovery and keeps the
-    // checkout objects stable. Listing only needs the ledger.
-    drop(_src_lock);
-    drop(scheduler);
-    crate::job::checkpoint("work-reserved");
     let cloned = (|| {
         git(
             state.tmp(),
@@ -238,6 +257,16 @@ pub fn start(state: &State, caller: &Caller, card: u32, queue_ref: Option<&str>)
         base_tree,
         exit_code: 0,
     })
+}
+
+pub(crate) fn reservation_path(state: &State, id: &str) -> io::Result<PathBuf> {
+    if !id
+        .split_once('-')
+        .is_some_and(|(card, n)| parse_card(card).is_some() && n.len() <= 4 && parse_card(n).is_some())
+    {
+        return Err(io::Error::other("invalid work reservation ID"));
+    }
+    state.path(format!("state/locks/work-{id}.lock"))
 }
 
 fn initialize_mirror(state: &State) -> Result<PathBuf> {
@@ -392,10 +421,8 @@ pub struct Dropped {
 
 pub fn drop_clone(state: &State, caller: &Caller, path: &Path, discard: bool) -> Result<Dropped> {
     authorize(caller, "drop")?;
-    let _scheduler = state.scheduler()?;
-    let _mirror_lock = state.lock("mirror", GIT_WAIT)?;
-    let mut ledger = state.ledger()?;
-    let mut event = work_event(state, &ledger, path)?;
+    let scheduler = state.scheduler()?;
+    let mut event = work_event(state, &state.ledger()?, path)?;
     if event.owner.as_deref() != Some(&caller.agent) && caller.role != Role::Coordinator {
         return Err(Error::new(2, "only the clone owner or coordinator may drop it"));
     }
@@ -405,6 +432,10 @@ pub fn drop_clone(state: &State, caller: &Caller, path: &Path, discard: bool) ->
         .split_once('-')
         .and_then(|(card, n)| Some((parse_card(card)?, parse_card(n)?)))
         .ok_or_else(|| Error::new(70, "invalid work clone ledger ID"))?;
+    let lock_path = reservation_path(state, &event.id)?;
+    let _reservation = state.lock_path(&lock_path, Duration::ZERO)?;
+    drop(scheduler);
+    crate::job::checkpoint("work-drop-check");
     let conflict = drop_conflict(state, &path, card);
     let discarded = match conflict {
         Ok(()) => false,
@@ -412,10 +443,12 @@ pub fn drop_clone(state: &State, caller: &Caller, path: &Path, discard: bool) ->
         Err(error) => return Err(error),
     };
     let bytes = crate::job::directory_size(&path)?;
-    ledger.record(&mut event, Op::Removing)?;
+    state.ledger()?.record(&mut event, Op::Removing)?;
+    crate::job::checkpoint("work-drop-removal");
     state.remove(&path)?;
     event.bytes = Some(bytes);
-    ledger.record(&mut event, Op::Removed)?;
+    state.ledger()?.record_removed(&mut event)?;
+    state.remove(lock_path)?;
     Ok(Dropped {
         schema: "rounds.work-drop/1",
         path,
@@ -435,6 +468,7 @@ fn drop_conflict(state: &State, path: &Path, card: u32) -> Result<()> {
     }
     if status.head != status.base_commit || !status.staged.is_empty() {
         let tree = git_text(path, ["write-tree"])?;
+        let _mirror = state.lock("mirror", GIT_WAIT)?;
         let mirror = state.path(MIRROR)?;
         let refs = git_text(
             &mirror,
@@ -602,14 +636,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_completes_while_start_holds_mirror_reservation() {
-        let root = std::env::temp_dir().join(format!("rounds-work-lock-{}", std::process::id()));
-        if std::env::var_os("ROUNDS_TEST_WORK_CHILD").is_some() {
-            let root = std::env::var_os("ROUNDS_TEST_WORK_ROOT").unwrap();
+    fn ledger_remains_available_during_work_operations() {
+        let test_name = "work::tests::ledger_remains_available_during_work_operations";
+        if let Some(root) = std::env::var_os("ROUNDS_TEST_WORK_ROOT") {
             let state = State::open(Path::new(&root)).unwrap();
-            let _ = start(&state, &caller(), 457, None);
+            let checkpoint = std::env::var("ROUNDS_TEST_CHECKPOINT").unwrap();
+            if checkpoint == "work-reserved" {
+                start(&state, &caller(), 457, None).unwrap();
+            } else {
+                drop_clone(&state, &caller(), &state.path("work/457-1").unwrap(), false).unwrap();
+            }
             return;
         }
+        let root = std::env::temp_dir().join(format!("rounds-work-lock-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         struct Fixture(PathBuf);
         impl Drop for Fixture {
@@ -627,33 +666,37 @@ mod tests {
         git(&source, ["commit", "--allow-empty", "-m", "fixture"]).unwrap();
 
         let state = State::open(&fixture.0).unwrap();
-        let marker = state.path("reserved").unwrap();
-        let mut starter = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "work::tests::list_completes_while_start_holds_mirror_reservation",
-            ])
-            .env("ROUNDS_TEST_WORK_CHILD", "1")
-            .env("ROUNDS_TEST_WORK_ROOT", &fixture.0)
-            .env("ROUNDS_TEST_CHECKPOINT", "work-reserved")
-            .env("ROUNDS_TEST_MARKER", &marker)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let start = Instant::now();
-        while !marker.is_file() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
+        let marker = state.path("checkpoint").unwrap();
+        for (stage, expected) in [("work-reserved", 0), ("work-drop-check", 1), ("work-drop-removal", 0)] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name])
+                .env("ROUNDS_TEST_WORK_ROOT", &fixture.0)
+                .env("ROUNDS_TEST_CHECKPOINT", stage)
+                .env("ROUNDS_TEST_MARKER", &marker)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fs::read_to_string(&marker).as_deref().ok() != Some(stage)
+                && Instant::now() < deadline
+                && child.try_wait().unwrap().is_none()
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let reached = fs::read_to_string(&marker).as_deref().ok() == Some(stage);
+            let unlocked = state.lock("ledger", Duration::ZERO).is_ok();
+            let listed = (reached && unlocked).then(|| list(&state, &caller()));
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert!(reached, "{stage}");
+            assert!(unlocked, "{stage}: work held the ledger");
+            assert_eq!(listed.unwrap().unwrap().clones.len(), expected, "{stage}");
+            fs::remove_file(&marker).unwrap();
+            if stage == "work-reserved" {
+                start(&state, &caller(), 457, None).unwrap();
+            }
         }
-        let reached = marker.is_file();
-        // Inspect the exact lock list needs, then call list while start is paused.
-        let unlocked = state.lock("ledger", Duration::ZERO).is_ok();
-        let listed = (reached && unlocked).then(|| list(&state, &caller()));
-        let _ = starter.kill();
-        starter.wait().unwrap();
-        assert!(reached);
-        assert!(unlocked, "work start held the ledger across clone reservation");
-        assert!(listed.unwrap().unwrap().clones.is_empty());
     }
 
     fn caller() -> Caller {

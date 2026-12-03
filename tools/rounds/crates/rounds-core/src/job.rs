@@ -311,6 +311,8 @@ impl<'a> Scheduler<'a> {
         checkpoint("mkdir");
         let lock = self.state.lock_path(&paths.job.join("job.lock"), Duration::ZERO)?;
         checkpoint("locked");
+        // Even a zero-step job has a complete journal to archive.
+        self.state.write(paths.job.join("steps.jsonl"), b"")?;
         let record = JobRecord {
             spec: Pending::from(&spec),
             state: "admitted".into(),
@@ -335,7 +337,6 @@ impl<'a> Scheduler<'a> {
     }
 
     fn recover(&mut self, registry: &Registry) -> io::Result<()> {
-        let _mirror = self.state.lock("mirror", Duration::from_secs(300))?;
         let events = self.state.ledger()?.latest();
         for ((kind, id), mut event) in events {
             // Recovering a job can finish its run entry from this snapshot.
@@ -355,13 +356,54 @@ impl<'a> Scheduler<'a> {
                     self.recovery_errors.insert(id, error);
                 }
             } else if let Some(path) = event.path.clone() {
+                let lock_path = if event.kind == "work"
+                    && event.op != Op::Created
+                    && path.parent() == Some(self.state.path("work")?.as_path())
+                {
+                    Some(crate::work::reservation_path(self.state, &event.id)?)
+                } else {
+                    None
+                };
+                let _reservation = if let Some(lock_path) = &lock_path {
+                    let lock = match self.state.lock_existing_path(lock_path) {
+                        Ok(lock) => Some(lock),
+                        Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(error),
+                    };
+                    if !self
+                        .state
+                        .ledger()?
+                        .current(&event)
+                        .is_some_and(|current| current.seq == event.seq)
+                    {
+                        continue;
+                    }
+                    lock
+                } else {
+                    None
+                };
+                // Initialization can only begin while a work start holds its
+                // reservation. Let that owner publish the mirror without
+                // taking mirror in rule (a).
+                if event.kind == "mirror"
+                    && event.op == Op::Intent
+                    && (self.work_start_is_live()?
+                        || !self
+                            .state
+                            .ledger()?
+                            .current(&event)
+                            .is_some_and(|current| current.seq == event.seq))
+                {
+                    continue;
+                }
                 let path = self.state.path(path)?;
                 let exists = path.try_exists()?;
                 match event.op {
                     Op::Removing => {
                         self.state.remove(&path)?;
                         event.bytes.get_or_insert(0);
-                        self.state.ledger()?.record(&mut event, Op::Removed)?;
+                        self.state.ledger()?.record_removed(&mut event)?;
                     }
                     Op::Intent => {
                         if matches!(event.kind.as_str(), "artifact-partial" | "toolchain-partial") {
@@ -372,6 +414,11 @@ impl<'a> Scheduler<'a> {
                         self.state.ledger()?.record(&mut event, Op::Failed)?;
                     }
                     _ => {}
+                }
+                if let Some(lock_path) = lock_path
+                    && matches!(event.op, Op::Failed | Op::Removed)
+                {
+                    self.state.remove(lock_path)?;
                 }
                 if matches!(event.kind.as_str(), "artifact-partial" | "toolchain-partial")
                     && event.op == Op::Created
@@ -389,7 +436,7 @@ impl<'a> Scheduler<'a> {
                         self.state.ledger()?.record(&mut event, Op::Removing)?;
                         self.state.remove(&path)?;
                         event.bytes = Some(bytes);
-                        self.state.ledger()?.record(&mut event, Op::Removed)?;
+                        self.state.ledger()?.record_removed(&mut event)?;
                     }
                 }
                 if path.is_dir() && event.kind != "work" {
@@ -398,10 +445,11 @@ impl<'a> Scheduler<'a> {
             } else if let Some(reference) = event.git_ref.as_deref()
                 && matches!(event.op, Op::Intent | Op::Removing)
             {
+                let _mirror = self.state.lock("mirror", Duration::from_secs(300))?;
                 let exists = crate::work::recover_ref(self.state, reference, event.op == Op::Removing)?;
                 if event.op == Op::Removing {
                     event.bytes = Some(0);
-                    self.state.ledger()?.record(&mut event, Op::Removed)?;
+                    self.state.ledger()?.record_removed(&mut event)?;
                 } else {
                     event.keep = exists.then_some(true);
                     self.state.ledger()?.record(&mut event, Op::Failed)?;
@@ -429,12 +477,31 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
-    fn job_is_live(&self, paths: &JobPaths) -> io::Result<bool> {
-        if !paths.job.try_exists()? {
-            return Ok(false);
+    fn work_start_is_live(&self) -> io::Result<bool> {
+        let work = self.state.path("work")?;
+        let entries = self.state.ledger()?.latest();
+        for event in entries.values() {
+            if event.kind != "work"
+                || event.op != Op::Intent
+                || event.path.as_deref().and_then(Path::parent) != Some(work.as_path())
+            {
+                continue;
+            }
+            let lock_path = crate::work::reservation_path(self.state, &event.id)?;
+            match self.state.lock_existing_path(&lock_path) {
+                Ok(lock) => lock.unlock()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(true),
+                Err(error) => return Err(error),
+            }
         }
-        match self.state.lock_path(&paths.job.join("job.lock"), Duration::ZERO) {
+        Ok(false)
+    }
+
+    fn job_is_live(&self, paths: &JobPaths) -> io::Result<bool> {
+        match self.state.lock_existing_path(&paths.job.join("job.lock")) {
             Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(true),
             Err(error) => Err(error),
         }
@@ -448,29 +515,49 @@ impl<'a> Scheduler<'a> {
         if event.path.as_deref() != Some(&paths.job) {
             return Err(invalid("job ledger path mismatch"));
         }
-        let exists = paths.job.try_exists()?;
-        let _lock = if exists {
-            match self.state.lock_path(&paths.job.join("job.lock"), Duration::ZERO) {
-                Ok(lock) => Some(lock),
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(()),
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
+        let _lock = match self.state.lock_existing_path(&paths.job.join("job.lock")) {
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(()),
+            // Admission and ledger reconciliation run under the scheduler.
+            // An intent can precede lock creation. A removing entry can outlive
+            // the lock and still needs rule (a) to complete its removal.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match event.op {
+                Op::Intent | Op::Removing => None,
+                _ => return Ok(()),
+            },
+            Err(error) => return Err(error),
         };
+        // Finish can remove the directory while recovery is opening its lock.
+        // Recheck the ledger after taking custody, including when the lock was unlinked.
+        if self
+            .state
+            .ledger()?
+            .events()
+            .iter()
+            .rev()
+            .find(|current| current.kind == "job" && current.id == event.id)
+            .is_some_and(|current| current.seq != event.seq)
+        {
+            return Ok(());
+        }
         let published = paths.run.join("result.json");
         if let Some(result) = read_json::<Document>(&published)? {
             if result.job_id != event.id {
                 return Err(io::Error::other("published job ID mismatch"));
             }
             result.encode()?;
-            // Publication happens after scratch cleanup. An unexpected scratch
-            // directory still needs the safety checks below.
-            if !paths.scratch.try_exists()? {
-                record_published_run(self.state, &paths, &result)?;
-                remove_job(self.state, event, &paths)?;
-                return Ok(());
+            if paths.scratch.try_exists()? {
+                // The published run is immutable. Journal any Wine retry in
+                // the job directory, even when the archived journal exists.
+                let journal = paths.job.join("steps.jsonl");
+                stop_active_steps(&read_lines(&journal)?, &mut Vec::new(), |_| Ok(()))?;
+                cleanup_scratch(self.state, &paths, &result, &journal)?;
             }
+            record_published_run(self.state, &paths, &result)?;
+            if event.op == Op::Intent {
+                return remove_before_start(self.state, event, &paths);
+            }
+            return remove_job(self.state, event, &paths);
         }
         let job_file = paths.job.join("job.json");
         let archived_file = paths.log.join("job.json");
@@ -479,32 +566,18 @@ impl<'a> Scheduler<'a> {
         } else {
             &job_file
         };
-        let record = read_json::<JobRecord>(record_path);
-        let record = match record {
-            Ok(record) => record,
-            Err(error) if event.op == Op::Intent && record_path == &job_file => {
-                if fs::read(&job_file).is_ok() {
-                    None
-                } else {
-                    return Err(error);
-                }
+        let record = read_json::<JobRecord>(record_path)?;
+        if let Some(mut record) =
+            record.filter(|record| event.op != Op::Intent || record_path != &job_file || record.state != "admitted")
+        {
+            if record_path == &archived_file {
+                completed_result(&record)?;
             }
-            Err(error) => return Err(error),
-        };
-        if let Some(mut record) = record {
             let mut result = record.completed.clone().unwrap_or_else(|| record.spec.clone().result());
-            let hooks = registry.ordered(&record.resources)?;
             let steps = steps_for(&paths)?;
+            stop_job_steps(self.state, record_path, &mut record, &steps)?;
             result.infra_events.append(&mut record.recovery_events);
-            let previous_events = result.infra_events.len();
-            stop_active_steps(&steps, &mut result)?;
-            if result.infra_events.len() != previous_events || previous_events > 0 {
-                let completed_events = record.completed.as_ref().map_or(0, |doc| doc.infra_events.len());
-                record.recovery_events = result.infra_events[completed_events..].to_vec();
-                self.state.json(record_path, &record)?;
-            }
-            checkpoint("recovery-after-kill");
-            stop_wine(self.state, &paths, &record.spec)?;
+            let hooks = registry.ordered(&record.resources)?;
             if !record.state.starts_with("done:") || !hooks.is_empty() {
                 let last = steps.last().map_or("before-start", |step| step.step.as_str());
                 event_for(&mut result, "tool-recovered", last, last);
@@ -528,9 +601,9 @@ impl<'a> Scheduler<'a> {
                 set_completion(&mut record, &mut result, status, "Recovered interrupted job");
                 record.resources.clear();
             }
-            record.recovery_events.clear();
             record.completed = Some(result.clone());
             self.state.json(record_path, &record)?;
+            checkpoint("recovery-done");
             clean_temps(self.state, &paths.job)?;
             clean_temps(self.state, &paths.log)?;
             if event.op == Op::Intent {
@@ -549,22 +622,21 @@ impl<'a> Scheduler<'a> {
                     .and_then(|e| e.spec.clone())
                     .ok_or_else(|| io::Error::other("job intent has no spec"))?
             };
-            // Even a corrupt job record must not authorize removing live scratch.
+            // A missing record cannot authorize removing evidence of a running step.
             if !steps_for(&paths)?.is_empty() || paths.scratch.try_exists()? {
-                return Err(io::Error::other("job record unreadable after a step was recorded"));
+                return Err(io::Error::other("job record missing after a step was recorded"));
             }
             let pending: Pending = serde_json::from_value(spec)?;
             let mut result = pending.result();
             // An intent with no directory has no admitted job and normally needs only a failed line.
             // If recovery already wrote a result, replaying this branch leaves that result intact.
-            if exists {
+            if paths.job.try_exists()? {
                 result.summary = "Recovered job before start".into();
                 result.finished_utc = utc_now();
                 event_for(&mut result, "tool-recovered", "", "before-start");
                 write_result(self.state, &paths, &result)?;
             }
-            self.state.remove(&paths.job)?;
-            self.state.ledger()?.record(event, Op::Failed)?;
+            remove_before_start(self.state, event, &paths)?;
         } else {
             return Err(io::Error::other(
                 "admitted job has no readable live or archived job record",
@@ -878,11 +950,12 @@ impl Job<'_> {
         if !self.record.resources.is_empty() {
             return Err(io::Error::other("job has unreleased resources"));
         }
-        stop_active_steps(&steps_for(&self.paths)?, &mut self.result)?;
-        stop_wine(self.state, &self.paths, &self.record.spec)?;
+        let steps = steps_for(&self.paths)?;
+        stop_job_steps(self.state, &self.paths.job.join("job.json"), &mut self.record, &steps)?;
         self.record.state = "finishing".into();
         self.state.json(self.paths.job.join("job.json"), &self.record)?;
         checkpoint("finishing");
+        self.result.infra_events.append(&mut self.record.recovery_events);
         set_completion(&mut self.record, &mut self.result, status, summary);
         self.result.timings.total_ms = millis(self.started.elapsed());
         self.result.encode()?;
@@ -1069,12 +1142,27 @@ fn recorded_group(process: &Process, marker: Option<&str>) -> io::Result<Option<
     {
         return Ok(Some(process.pgid));
     }
-    if group_members(process.pgid)?.iter().all(|member| member.zombie) {
+    let members: Vec<_> = group_members(process.pgid)?
+        .into_iter()
+        .filter(|member| !member.zombie)
+        .map(|member| {
+            let cmdline = fs::read(format!("/proc/{}/cmdline", member.pid))
+                .map(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .trim_end_matches('\0')
+                        .replace('\0', " ")
+                })
+                .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+            format!("PID {} ({cmdline})", member.pid)
+        })
+        .collect();
+    if members.is_empty() {
         return Ok(None);
     }
     Err(io::Error::other(format!(
-        "live leaderless process group {} has no step marker",
-        process.pgid
+        "live leaderless process group {} has no step marker: {}",
+        process.pgid,
+        members.join(", ")
     )))
 }
 
@@ -1121,7 +1209,21 @@ fn step_journal(paths: &JobPaths) -> io::Result<PathBuf> {
     })
 }
 
-fn stop_active_steps(steps: &[Step], result: &mut Document) -> io::Result<()> {
+fn stop_job_steps(state: &State, path: &Path, record: &mut JobRecord, steps: &[Step]) -> io::Result<()> {
+    let mut events = std::mem::take(&mut record.recovery_events);
+    stop_active_steps(steps, &mut events, |events| {
+        record.recovery_events = events.to_vec();
+        state.json(path, &record)
+    })?;
+    record.recovery_events = events;
+    Ok(())
+}
+
+fn stop_active_steps(
+    steps: &[Step],
+    events: &mut Vec<InfraEvent>,
+    mut persist: impl FnMut(&[InfraEvent]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut active = std::collections::BTreeMap::new();
     for step in steps {
         if step.op == StepOp::End {
@@ -1131,12 +1233,38 @@ fn stop_active_steps(steps: &[Step], result: &mut Document) -> io::Result<()> {
         }
     }
     for step in active.into_values() {
-        let mut killed = std::collections::BTreeSet::new();
-        let mut zombies = std::collections::BTreeSet::new();
+        let mut stop = |pgid| {
+            let detail = format!("PGIDs [{pgid}]");
+            let index = events.iter().position(|event| {
+                event.kind == "orphan-kill-intent" && event.step == step.step && event.detail == detail
+            });
+            let index = match index {
+                Some(index) => index,
+                None => {
+                    let index = events.len();
+                    events.push(InfraEvent {
+                        kind: "orphan-kill-intent".into(),
+                        at_utc: utc_now(),
+                        step: step.step.clone(),
+                        detail: detail.clone().into(),
+                        evidence: None,
+                    });
+                    persist(events)?;
+                    index
+                }
+            };
+            checkpoint("recovery-before-kill");
+            signal_group(pgid, libc::SIGKILL)?;
+            checkpoint("recovery-after-signal");
+            let zombies = wait_empty(pgid)?;
+            events[index].kind = "orphan-killed".into();
+            events[index].detail = format!("{detail}, zombie PIDs {zombies:?}").into();
+            persist(events)?;
+            Ok::<(), io::Error>(())
+        };
         if let Some(process) = &step.process {
             if let Some(group) = recorded_group(process, step.marker.as_deref())? {
-                zombies.extend(stop_empty_group(group)?);
-                killed.insert(group);
+                stop(group)?;
             }
         } else if let Some(marker) = &step.marker {
             let start = Instant::now();
@@ -1149,40 +1277,40 @@ fn stop_active_steps(steps: &[Step], result: &mut Document) -> io::Result<()> {
                     return Err(io::Error::other("marked step still live after 30 seconds"));
                 }
                 for group in groups {
-                    zombies.extend(stop_empty_group(group)?);
-                    killed.insert(group);
+                    stop(group)?;
                 }
             }
         } else {
             return Err(io::Error::other("step has neither a process identity nor a marker"));
         }
-        if !killed.is_empty() {
-            event_for(
-                result,
-                "orphan-killed",
-                &step.step,
-                &format!("PGIDs {killed:?}, zombie PIDs {zombies:?}"),
-            );
-        }
     }
+    // A previous pass can have signalled the group and died before recording
+    // the outcome. Identity checks above still govern every new signal.
+    for event in events.iter_mut().filter(|event| event.kind == "orphan-kill-intent") {
+        event.kind = "orphan-killed".into();
+    }
+    checkpoint("recovery-after-kill");
     Ok(())
 }
 
-fn stop_wine(state: &State, paths: &JobPaths, pending: &Pending) -> io::Result<()> {
+fn stop_wine(state: &State, paths: &JobPaths, document: &Document, journal: &Path) -> io::Result<()> {
     let prefix = state.path(paths.scratch.join("wine"))?;
     if !prefix.try_exists()? {
         return Ok(());
     }
-    let digest = &pending.inputs.toolchain;
+    let digest = &document.inputs.toolchain;
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(io::Error::other("invalid Wine toolchain digest"));
     }
     let server = state.path(format!("toolchain/{digest}/bin/wineserver"))?;
-    let journal = state.path(step_journal(paths)?)?;
+    let journal = state.path(journal)?;
     let marker = format!(
         "{}:{}",
-        pending.job_id,
-        steps_for(paths)?.iter().filter(|s| s.op == StepOp::Spawning).count()
+        document.job_id,
+        read_lines::<Step>(&journal)?
+            .iter()
+            .filter(|s| s.op == StepOp::Spawning)
+            .count()
     );
     let mut entry = Step {
         step: "wineserver -k".into(),
@@ -1203,6 +1331,7 @@ fn stop_wine(state: &State, paths: &JobPaths, pending: &Pending) -> io::Result<(
         .stdin(Stdio::null())
         .process_group(0)
         .spawn()?;
+    checkpoint("wine-spawned");
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -1307,7 +1436,7 @@ fn finish(state: &State, event: &mut Event, paths: &JobPaths, document: &Documen
     run_intent(state, paths, document)?;
     checkpoint("run-intent");
     fs::create_dir_all(&paths.log)?;
-    for name in ["job.json", "steps.jsonl"] {
+    for name in ["steps.jsonl", "job.json"] {
         let source = state.path(paths.job.join(name))?;
         let destination = state.path(paths.log.join(name))?;
         if source.try_exists()? {
@@ -1318,14 +1447,43 @@ fn finish(state: &State, event: &mut Event, paths: &JobPaths, document: &Documen
             });
             File::open(&paths.log)?.sync_all()?;
             File::open(&paths.job)?.sync_all()?;
+        } else if !destination.try_exists()? {
+            return Err(io::Error::other(format!("missing live and archived {name}")));
         }
     }
-    state.remove(&paths.scratch)?;
-    checkpoint("scratch-removed");
+    let archived = read_json::<JobRecord>(&paths.log.join("job.json"))?
+        .ok_or_else(|| io::Error::other("archived job record missing"))?;
+    let result = completed_result(&archived)?;
+    if result.job_id != event.id {
+        return Err(io::Error::other("archived job ID mismatch"));
+    }
+    cleanup_scratch(state, paths, result, &paths.log.join("steps.jsonl"))?;
     clean_temps(state, &paths.run)?;
-    write_result(state, paths, document)?;
+    write_result(state, paths, result)?;
     checkpoint("result");
     remove_job(state, event, paths)
+}
+
+fn completed_result(record: &JobRecord) -> io::Result<&Document> {
+    record
+        .completed
+        .as_ref()
+        .filter(|_| record.state.starts_with("done:"))
+        .ok_or_else(|| io::Error::other("archived job record is incomplete"))
+}
+
+fn cleanup_scratch(state: &State, paths: &JobPaths, result: &Document, journal: &Path) -> io::Result<()> {
+    stop_wine(state, paths, result, journal)?;
+    checkpoint("wine-stopped");
+    state.remove(&paths.scratch)?;
+    checkpoint("scratch-removed");
+    Ok(())
+}
+
+fn remove_before_start(state: &State, event: &mut Event, paths: &JobPaths) -> io::Result<()> {
+    state.remove(&paths.job)?;
+    checkpoint("before-start-removed");
+    state.ledger()?.record(event, Op::Failed)
 }
 
 fn remove_job(state: &State, event: &mut Event, paths: &JobPaths) -> io::Result<()> {
@@ -1337,7 +1495,7 @@ fn remove_job(state: &State, event: &mut Event, paths: &JobPaths) -> io::Result<
     state.remove(&paths.job)?;
     checkpoint("job-removed");
     event.bytes = Some(bytes);
-    state.ledger()?.record(event, Op::Removed)
+    state.ledger()?.record_removed(event)
 }
 
 #[inline]
