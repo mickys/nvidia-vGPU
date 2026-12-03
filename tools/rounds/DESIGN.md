@@ -1,6 +1,7 @@
 # `rounds`: design note and command contract (PT-01, card #443)
 
-Status: contract v7.1, 2026-12-03. Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
+Status: contract v7.2, 2026-12-03 (v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
+PT-23-2, PT-06-2, PT-18-2, PT-19-5 and PT-20-3; revision 2 after review PT-01-9, revision 3 after review PT-01-10; see the changelog). Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
 (B1, N1–N9), PT-01-4 (R1–R2, S1–S9, N1–N8), PT-01-5 (R1–R3, N1–N6), PT-01-6 (R1–R5, N1–N5) and PT-01-7 (F1–F4, N2, N3, N5), review PT-15-3 (findings 1, 3, 4, 6, 7), PT-19's contract
 requests 1–5 and its three §9 questions of PT-19-2, PT-07's byte-identity, Clang and build-path findings (#449),
 PT-06-1's contract questions, PT-20-1's contract questions and its review (findings 1, 6, 9), the v5 conformance list
@@ -60,7 +61,8 @@ tools/                                Cargo workspace root
     crates/
       rounds-core/                    library: schemas, IDs and keys, hashing, atomic files, locks, process control
                                       with timeouts, admission, path guard, runner protocol codec, host-command
-                                      replay layer. Platform calls only in src/sys_unix.rs (1.4).
+                                      replay layer, source generators (`gen`, 4.18, v7.2). Platform calls only in
+                                      src/sys_unix.rs (1.4).
       rounds-cli/                     binary `rounds`: argument parsing and every command in section 4, including
                                       the `host` group run on Edi, `serve` and `mcp`
       rounds-runner/                  binary `rounds-runner.exe`: guest service (PT-19), Windows only
@@ -185,6 +187,14 @@ W/tmp/toolchain/rust-1.100.0/MANIFEST.sha256  one line: the SHA-256 of MANIFEST 
     features, and `Cargo.lock` holds one `regex-syntax` (the one `regex` uses). `#![forbid(unsafe_code)]` holds in
     `regex-syntax`; the other three contain `unsafe` internally, which the workspace rule (no `unsafe` in our own
     code) does not cover.
+  - `roxmltree` 0.20.0, default features (v7.2, PT-39): the Vulkan generators (4.18) read the 3.3 MB `vk.xml` and its
+    supplement as a read-only tree with element order, attributes and text, as the legacy `ElementTree` code does; a
+    hand-written XML reader would be an untested second parser. It has no dependencies and is
+    `#![forbid(unsafe_code)]`. Only `rounds-core` uses it. PT-39 vendors exactly 0.20.0 (`tools/vendor/roxmltree-0.20.0/` with
+    `.cargo-checksum.json` and the `Cargo.lock` entry), from a `.crate` copied into its run directory and checked
+    against the crates.io index checksum (never by writing to `/root/.cargo`; if no verifiable copy exists, the
+    coordinator fetches one), and shows both properties (`Cargo.lock` edges, the crate's `lib.rs`) and
+    `cargo build --offline --locked`; if either property does not hold, PT-39 stops and reports.
 - **Not approved**, with the replacements to use:
   - `clap`: the grammar in section 4 is fixed and exit code 64 must be exact, so `rounds-core::args` is a small
     hand-written parser.
@@ -197,12 +207,15 @@ W/tmp/toolchain/rust-1.100.0/MANIFEST.sha256  one line: the SHA-256 of MANIFEST 
 - Any other crate needs a one-line justification in the handoff and a changelog line in this note.
 - **`unsafe` is allowed in exactly two files.** Each has `#![allow(unsafe_code)]` at the top, and every block carries
   a `// SAFETY:` comment stating the invariant.
-  - `tools/rounds/crates/rounds-core/src/sys_unix.rs`, under `cfg(unix)`. It holds exactly two `libc` calls, each
-    behind a safe wrapper. Nothing else in the workspace calls `libc` directly.
+  - `tools/rounds/crates/rounds-core/src/sys_unix.rs`, under `cfg(unix)`. It calls exactly two `libc` functions
+    (`statvfs`, `kill`), each behind a safe wrapper. Nothing else in the workspace calls `libc` directly.
     - `statvfs(path) -> {free_bytes, total_bytes}`.
     - `kill_group(pgid: i32, sig) -> Result<(), Errno>`, which calls `kill(-pgid, sig)`. It MUST return an error
       without calling `kill` when `pgid <= 1`, because `kill(-1, sig)` signals every process. Its `// SAFETY:`
-      comment states that invariant, and a unit test covers `pgid` values 1, 0 and −5.
+      comment states that invariant, and a unit test covers `pgid` values 1, 0 and −5. Signal 0 is not used
+      (v7.2 revision 3, N4: v7.2 r2 had allowed it for 9.8; 8.3 b and 9.8 test groups through `/proc`).
+    - `raise_self(sig)` (v7.2 r2, the recorder of 9.8), which calls `kill(pid, sig)` with `pid` from
+      `std::process::id()` (no `getpid` call); the same `kill` function, on the process's own PID only.
     - Another call (for example `getpgid` or `setsid`) needs a changelog line here that names its use.
   - `tools/rounds/crates/rounds-runner/src/win32.rs`, under `cfg(windows)`. It holds the Win32 declarations and calls.
   - Brief-common rule 3 carries the same limits.
@@ -477,7 +490,8 @@ steps.jsonl       one line per step start and end, appended and fsynced. A start
                   the child gets ROUNDS_STEP=<marker> (= <job-id>:<step index>) in its environment, which its
                   descendants inherit. A host step also carries {edi_slot_lock: true|false} (10.1).
 scratch/          TMPDIR=TMP=TEMP=scratch/tmp, WINEPREFIX=scratch/wine, CARGO_HOME, CARGO_TARGET_DIR,
-                  build dirs, clones. Removed when the job ends, whatever its status.
+                  build dirs, clones; logs/multicall.jsonl of a build (6.2, v7.2). Removed when the job ends,
+                  whatever its status.
 ```
 
 At the end of the job (v5, review PT-01-4 R1), the tool first stops every step process group that is still running
@@ -624,7 +638,7 @@ nvos [--json] [--root <W>] <command> [<sub>] [args...]
 | Code | Name | Meaning |
 |---:|---|---|
 | 0 | `ok`/`pass` | Done; for a job, status `pass`. Also `--help` and `--version`. |
-| 1 | `fail` | The job ran and its verdict is `fail` (a test or suite failed, a mutant survived, a test passed on base). |
+| 1 | `fail` | The job ran and its verdict is `fail` (a test or suite failed, a mutant survived, a test passed on base), or a non-job check's verdict is negative (`migration check`, `rounds gen` `differs`/`error`; v7.2). |
 | 2 | `refused` | A rule, role, precondition or limit forbade it. Nothing was changed. |
 | 3 | `invalid` | The job ran, but its result cannot be trusted: binding mismatch, unrecorded base, stale tree. |
 | 4 | `infra` | Infrastructure failure: timeout of an external step, boot failure after retries, host command failure, lost guest, disk limit, tool crash recovery, push failure. |
@@ -897,7 +911,7 @@ not exist in the view; the Wine measurement below passes without them.
   - `/usr/share/doc/gcc-mingw-w64-base/copyright` (`87eb47f8…`) and `/usr/share/doc/mingw-w64-x86-64-dev/copyright`
     (`43270e85…`): copied into the shipped `osvgpu-compiler-notices.txt` by `stage_shader_compiler.py:78,84`, which
     skips a missing one *silently*;
-  - `/usr/share/vulkan/registry/vk.xml` (`VK_REGISTRY`, `Makefile:1559`, goal `vulkan-unsupported-table`);
+  - `/usr/share/vulkan/registry/vk.xml` (`VK_REGISTRY`, the `VK_REGISTRY ?=` line, `Makefile:1560` at `0baec4d00`, goal `vulkan-unsupported-table`);
   - `/etc/ssl/openssl.cnf`, `/etc/ssl/certs/ca-certificates.crt` (read by `openssl`/`osslsigncode`);
   - `/usr/lib/locale/locale-archive`, `/usr/share/zoneinfo/Etc/UTC`;
   - `/usr/lib/python3/dist-packages/distutils-precedence.pth` and `/usr/lib/python3/dist-packages/_distutils_hack/`
@@ -959,7 +973,7 @@ bwrap --die-with-parent --unshare-net --unshare-ipc --unshare-uts --proc /proc -
   (`--args <fd>`), and golden-tested. No `--new-session`: the step's process group (3.3, 8.3 b) contains `bwrap`
   and everything below it.
 - **The `rounds` binary in the view (v5, review PT-01-4 R2).** The multicall links in `<scratch>/bin`
-  (`x86_64-w64-mingw32-gcc-posix`, `osvgpu-catgen`, `osvgpu-sign` (v6); `deny-bin/` for `make-test`, 6.4) point to
+  (`x86_64-w64-mingw32-gcc-posix`, `osvgpu-catgen`, `osvgpu-sign` (v6), `osvgpu-gen` (v7.2, 4.18); `deny-bin/` for `make-test`, 6.4) point to
   the running `rounds` binary, so `view_args` takes its path as an argument (`rounds_exe: &Path`) and binds it read-only at the same path.
   It is a static binary (1.2), so nothing else is needed. In production the path is `std::env::current_exe()`
   canonicalized, which is `tmp/tool/<tool-id>/rounds`. PT-07's integration tests pass `env!("CARGO_BIN_EXE_rounds")`
@@ -1032,8 +1046,8 @@ ext4 filesystem, which has no reflink). The measured `wddm-trial-package` build 
 
 - **Restricted `PATH`.** `tmp/toolchain/<digest>/bin/` contains one symlink per `system` program and per copied
   program. Driver builds run with `PATH=<scratch>/bin:<toolchain>/bin` (8.5); `<scratch>/bin` holds only the
-  multicall links `osvgpu-catgen`, `osvgpu-sign` (v6) and `x86_64-w64-mingw32-gcc-posix`, which resolve inside the
-  view because the running `rounds` binary is bound there (v5, R2).
+  multicall links `osvgpu-catgen`, `osvgpu-sign` (v6), `osvgpu-gen` (v7.2, 4.18) and `x86_64-w64-mingw32-gcc-posix`,
+  which resolve inside the view because the running `rounds` binary is bound there (v5, R2).
 - **Verification.** `toolchain verify` rehashes `file` and `system` lines, checks every `link` target, checks that
   `host` paths exist, and checks that no extra file exists in the copied part **or below a system directory root**
   (v5, review PT-01-4 N1: a file added to a root after import, outside the excluded directories, fails `verify`;
@@ -1045,6 +1059,23 @@ ext4 filesystem, which has no reflink). The measured `wddm-trial-package` build 
 - **Current toolchain.** Named in 5.1 (`[toolchain] driver = "<digest>"`).
 - **Import staging.** `toolchain import` writes `tmp/toolchain/<digest>.partial.<job>/` (ledger kind
   `toolchain-partial`), then renames it to `tmp/toolchain/<digest>/` (kind `toolchain`).
+- **Import lock (v7.2, review PT-07-1r finding 3).** `toolchain import` does **not** take `mirror`: it reads no Git
+  repository and updates no ref, and holding `mirror` for up to 3,600 s would make any `work start` or merge that
+  waits on `mirror` fail after its 300 s limit (8.2). It holds the lock `toolchain` instead, for the whole command:
+  1. it takes `scheduler` (8.2) and runs recovery (8.3), as every `scheduler` user does;
+  2. still holding `scheduler`, it takes `toolchain` with `LOCK_NB`, then releases `scheduler`. Recovery handles
+     `toolchain-partial` entries only under `scheduler`, so a held `toolchain` here means another import, or a
+     `gc --apply` removing toolchains. The import releases `scheduler` and is refused (2):
+     `refused: toolchain lock held (another import or gc)`. Nothing has been created at that point (v7.2 revision 2,
+     review PT-01-9 R2);
+  3. it holds `toolchain` through the staging copy, the Wine base step, hashing and the publish rename, and releases
+     it on exit (the kernel releases it if the process dies). It holds no other lock except `ledger` around each
+     append.
+
+  What `toolchain` protects is the live import's partial and scratch directories against recovery (8.3 a skips
+  kinds `toolchain-partial` while `toolchain` is held), and the publish rename against `gc --apply` (4.14). Builds and
+  `toolchain verify` do not take it: they read only published toolchain directories, which an import never changes
+  (8.1 directory publish: an existing `<digest>/` means the import reuses it and removes its own partial).
 - **`gencat.sh`** (165 lines of bash) is what the build runs through `OSVGPU_CATGEN` today. Its ledger helper row is
   on main, owned by PT-07 (12.2). The Makefile's default `OSVGPU_CATGEN ?= vendor/generate-cat-file/gencat.sh`
   (`Makefile:411`) names a path that does not exist in the tree (`windrivers2/vendor/` is absent), so a build without
@@ -1438,8 +1469,15 @@ clones. Each is kept while at least one *live reference* holds it. A live refere
 5. for a reference capture: a kept run that used it;
 6. for a WIP ref: a kept run or a gate pointer naming its tree;
 7. for a work clone: its card not being Done, or the clone holding unsubmitted changes;
-8. for a driver toolchain: a kept artifact built with it (a rebuild and `--verify-repro` of that key need it), or
-   being named in 5.1.
+8. for a driver toolchain: a kept artifact built with it (a rebuild and `--verify-repro` of that key need it),
+   being named in 5.1, or having been imported by a `toolchain import` job whose `caller.card` is not Done (its
+   result names the digest; v7.2 revision 3, F6, PT-33). An import with `caller.card` null has no such reference, so
+   the coordinator imports with `ROUNDS_CARD` set to the card that will name the digest in 5.1.
+
+**Toolchain removal (v7.2).** `gc --apply` removes toolchain directories in one batch. It takes `toolchain` with
+`LOCK_NB` before the first removal and releases it after the last one. It releases `toolchain` before it takes any
+other lock except `ledger`, in particular before the mirror maintenance. If `toolchain` is held, this run removes no
+toolchain directory and continues with the rest.
 
 **Named exception D7-E1 (owner, 2026-12-03): the compare base.** The artifacts of the mirror's current `main` tree,
 one per profile built for it, and the `build` results that produced them are kept *while that tree is the mirror's
@@ -1551,6 +1589,229 @@ nvos assets prune --dry-run
 - `assets prune` has no non-dry-run form until the owner decides on the unreferenced assets.
 - PT-41 may add fields to the preview document as an amendment to this note.
 
+### 4.18 `rounds gen`: source generators (PT-39; v7.2)
+
+A **generator** turns checked-in inputs, and optionally files of the driver toolchain's system part, into one text
+file that a build compiles. Each one is a Rust function in `rounds-core`. It is reached in two ways that share one code
+path:
+
+- a build step, the multicall `osvgpu-gen`, which make calls (below). This is how generators run in the round loop; no
+  interpreter runs;
+- the command `rounds gen`, for an agent that changed a generator's input and needs the checked-in output rewritten in
+  its work clone. The agent never edits a generated file by hand, and never runs the legacy script.
+
+**Code location.** Module `rounds-core::gen` (`tools/rounds/crates/rounds-core/src/gen/`):
+
+- `mod.rs`: the registry `GENERATORS` (one entry per row of the table below, in table order), the `Generator` trait
+  (`name()`, `kind()`, `generate(&Inputs) -> Result<Vec<u8>, GenError>`), the canonical-output assertion, the
+  atomic write (8.1) and the byte comparison;
+- `vulkan_registry.rs`: the shared model of `vk.xml` plus supplement (the legacy `Registry` class, `prune`, `closure`,
+  `choose`, `vulkan_api`), used by both Vulkan generators;
+- one file per generator, named after it with `-` replaced by `_` (`vulkan_unsupported.rs`,
+  `vulkan_catalog_sweep.rs`).
+
+The CLI part is `rounds-cli/src/gen.rs`. `GenError` carries the legacy message text; it is a property of the inputs
+(exit 1), never a panic. XML is read with `roxmltree` (1.4, v7.2); JSON with `serde_json`.
+
+**Generator table.** This table is the contract. A new generator is a new row here (a contract change), a module, a
+Makefile recipe using `$(OSVGPU_GEN)`, and fixtures. After PT-43 no Makefile recipe runs a script. The generators of
+this table are PT-39's: the two Vulkan registry generators and, from v7.2 revision 2 (review PT-01-9 R6, F3),
+`windrivers2/tools/extract_gl_fragment.py` and `windrivers2/tools/record_vulkan_argv.py` (rows `gl-fragment` and
+`vulkan-icd-argv`). Other recipe scripts that write a build input are ported by the card that owns their ledger row
+(12.2), not as rows here unless an amendment adds them: `windrivers2/tests/extract_stop_callbacks.py`,
+`extract_present_callbacks.py`, `extract_c6_types.py`, `extract_c6_render.py` and `extract_c6_queue.py` (`c-test`,
+PT-38), and `windrivers2/tools/gen_windows_version.py` (PT-06). `nvos catalog generate` (4.17) is a separate command.
+(v7.2 revision 3, N2.)
+
+| Name | Legacy script (until PT-43) | Multicall argv after the name (= the legacy argv) | Output | Kind |
+|---|---|---|---|---|
+| `vulkan-unsupported` | `windrivers2/tools/gen_vulkan_unsupported.py` | `[--check] <vk.xml> <commands.txt> <table.inc>`; the supplement is `<dirname of commands.txt>/vulkan_registry_supplement.xml` when that file exists, as in the legacy script | `windrivers2/tests/vulkan_unsupported_table.inc` | `checked-in` |
+| `vulkan-catalog-sweep` | `windrivers2/tools/gen_vulkan_catalog_sweep.py` | `<catalog.json> <vk.xml> <supplement.xml> <out>` | `$(BUILD)/vulkan_catalog_sweep.inc` | `build` |
+| `gl-fragment` (v7.2 r2) | `windrivers2/tools/extract_gl_fragment.py` | `--source <cpp> --output <out>`, exactly in this order and spelling (the Makefile's form; no `=` forms, no abbreviations) | `$(BUILD)/production_gl_fragment.h` | `build` |
+| `vulkan-icd-argv` (v7.2 r2) | `windrivers2/tools/record_vulkan_argv.py` | `--output <out> -- <token>...`, exactly this form (zero or more tokens) | `$(BUILD)/vulkan-icd-argv.record.new` (the recipe's `$@.new`; the recipe's `cmp`/`mv` stays in make) | `build` |
+
+For `rounds gen` and the gate, the inputs are fixed: `<vk.xml>` is `/usr/share/vulkan/registry/vk.xml` (the
+Makefile's `VK_REGISTRY` default, the `VK_REGISTRY ?=` line (`Makefile:1560` at `0baec4d00`), a `system` line of the driver toolchain, 4.4);
+`<commands.txt>` is `windrivers2/tests/vulkan_unsupported_commands.txt`; `<supplement.xml>` is
+`windrivers2/tests/vulkan_registry_supplement.xml`; `<catalog.json>` is `windrivers2/nvos/catalog.json`. Before it
+reads `vk.xml`, the tool checks the file's SHA-256 against that `system` line of the current driver toolchain (5.1);
+a mismatch is refused (2): `refused: toolchain <digest> modified: <path>`. For `gl-fragment`, `<cpp>` is
+`windrivers2/src/um/osvgpu_gl_icd.cpp`. `vulkan-icd-argv` has no file input: its input is the make-expanded
+`$(vulkan_icd_compile_args)`, so `gen-parity` does not cover it; its real-input proof is the build itself, because
+its output ships in the `default` package as `VULKAN-ICD-ARGV` (`Makefile:478`, v7.2 revision 3, nit 1), so 6.8 `default-unchanged` and
+PT-39's byte-identity comparison (brief rule 6) cover it.
+
+`windrivers2/tools/gen_wsi_profile_table.py` is **not** a generator (v7.2). It has no caller. It is an 18-line filter
+that wrapped six named lines of a registry sweep in `#ifndef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT`, and that sweep's
+generator is not in the tree (`git log --all --diff-filter=D` names none). Its one output,
+`windrivers2/tests/vulkan_unsupported_commands.inc`, is maintained as source and compiled by the Vulkan tests
+(`tests/vulkan_unsupported_checks.hpp:48`). Its ledger row becomes `dest_kind = "obsolete"` (12.2).
+
+**Specification of each generator.** The legacy script at the commit the PT-39 patch is based on is the
+specification of its output bytes and of its error cases. Where this note and the script differ, the script wins until
+PT-43, and the note is amended. Points a port must keep:
+
+- `sorted()` on names is code-point order, which is byte order of the UTF-8 text (Rust `Ord` on `str`).
+- Document order: the supplement's `commands` and `extensions` children that the registry lacks are appended after
+  the registry's own children of the same section (legacy `add_missing`), so they come last in every "registry
+  order" list (`providers`, extension iteration).
+- The header line of `vulkan-unsupported` carries `VK_HEADER_VERSION` from the last matching `define` type of the
+  merged document, and the supplement comment line is present only when the supplement added at least one element.
+- `vulkan-catalog-sweep` writes C string literals with `json.dumps` escaping. A port refuses as a `GenError` any name
+  that contains a byte outside `0x20..0x7E`, `"` or `\`, so that plain quoting equals the legacy escaping; the real
+  inputs contain none (shown by `gen-parity`, 6.4).
+- Legacy `fail()` messages and `ValueError`/`assert` failures become `GenError`s whose text is the comparable legacy
+  message defined below.
+- `gl-fragment` (v7.2 r2, review PT-01-9 F3). The source is read as UTF-8 text with Python's universal newlines
+  (`\r\n` and a lone `\r` become `\n`). `start` is the index of `        const char source[] =` (eight spaces)
+  searched from the index of `bool initialize_draw(`; `end` is the index of `        if (shader) {` (eight spaces)
+  searched from `start`. In `text[start:end]` the tokens are found left to right with the alternation
+  `"(?:\\.|[^"\\])*"` | `//[^\n]*` | `/\*.*?\*/` (`.` matches `\n`; the first alternative that matches at a position
+  wins, as in Python `re`); only the string tokens are kept, each decoded as a JSON string (JSON escapes only: `\"`,
+  `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` with surrogate pairs), and concatenated. If the result does
+  not contain both `cbuffer Fragment` and `float4 blend_rgba_ps`, the error is
+  `Production fragment source was not identified`. The output is the bytes
+  `static const char production_gl_shader[] = `, then the shader in Python `json.dumps` form (`ensure_ascii=True`:
+  enclosing `"`; `"` → `\"`, `\` → `\\`; `\n`, `\r`, `\t`, `\b`, `\f` for those controls; every other code point
+  outside `0x20..0x7E` (so `0x7F` and every non-ASCII code point too) as `\uXXXX` with lowercase hex, a non-BMP code
+  point as a surrogate pair; `/` unescaped (v7.2 revision 3, N1)), then `;\n`. The legacy script creates the output's parent directory; the
+  multicall does the same. A string token that is not a valid JSON string (for example a C escape `\x41`) is a
+  `GenError`; its message is not compared and it is not a required fixture.
+- `vulkan-icd-argv` (v7.2 r2). The output is the ASCII line `[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n`, then one line
+  `<byte length in decimal>:<lowercase hex of the token's UTF-8 bytes>\n` per token, in argv order. A token that is
+  not valid UTF-8 is a `GenError` (legacy: `UnicodeEncodeError`; this case is not a required fixture and its message
+  is not compared). The legacy script does not create the parent directory (the recipe's `mkdir -p` does); the
+  multicall does not either.
+
+**Comparable legacy message (v7.2 r2, review PT-01-9 R7).** The comparable legacy message of a failing legacy run is:
+- for `fail()`, the stderr text without the `gen_vulkan_unsupported: ` prefix and the final newline;
+- for an uncaught exception, the text after the first `: ` on the last stderr line (after the exception's possibly
+  qualified name). For the catalogue sweep's `ValueError((name, kind))` this is Python's tuple repr,
+  `('<name>', '<kind>')` or `('<name>', None)`; for `gl-fragment`'s missing markers it is `substring not found`, and
+  for its fragment check `Production fragment source was not identified`. The port produces that exact text.
+
+`expected.err` holds this comparable message, not the raw stderr. `RECORDING.txt` keeps the raw stderr's SHA-256.
+`gen-parity` compares the same extraction. A `GenError`'s text is the comparable message.
+
+**Canonical output bytes** (every generator): the bytes `generate()` returns, exactly. They MUST be non-empty, valid
+UTF-8 with no byte `0x0D` and no BOM, use `\n` line endings, and end with exactly one `\n`. `mod.rs` asserts this
+after every `generate()`; a violation is a tool bug (70), never written. No normalisation is applied when comparing:
+`--check` and the gate compare the file's bytes with the generated bytes. (The legacy `--check` reads in text mode
+and accepts CRLF; the port does not. This is accepted as stricter, and `gen-parity` compares generated outputs, not
+check verdicts.) An output is written atomically (8.1, temporary file in the output's directory, `rename`); on any
+error nothing is written. The legacy catalogue-sweep script opened its output first and could leave a truncated file.
+
+**Multicall `osvgpu-gen` (the build step).** The job creates `<scratch>/bin/osvgpu-gen` as a symlink to the running
+`rounds` binary, beside `osvgpu-catgen` and `osvgpu-sign` (4.4), and passes `OSVGPU_GEN=<scratch>/bin/osvgpu-gen` as a
+make argument to **every** make invocation it runs: both `rounds build` invocations (4.3) and every `make` gate suite
+(6.4) (8.5). Invoked under that name, `rounds`:
+
+- takes the generator name as its first argument and the rest exactly as in the table (the legacy argv). Any other
+  argv, a `build`-kind generator given `--check`, or an unknown name: exit 127 with
+  `rounds osvgpu-gen: unexpected call: <argv>` on stderr;
+- reads the inputs from the paths given (make resolves them relative to `windrivers2/`), without the toolchain digest
+  check: inside the build view, the system part is verified before the build (4.4);
+- writes: exit 0, nothing on stdout (also where the legacy script printed: `gl-fragment` printed the resolved
+  output path; make logs only, and `gen-parity` does not compare stdout); `--check`: exit 0 (nothing on stdout; the
+  legacy `--check` printed `table matches the registry`) when the named file's bytes equal the generated bytes, else exit
+  1 with `rounds osvgpu-gen <name>: <output> differs` on stderr; a `GenError`: exit 1 with
+  `rounds osvgpu-gen <name>: <message>` on stderr; an I/O error: exit 1 with `rounds osvgpu-gen <name>: <path>:
+  <error>`; a broken canonical-output invariant: exit 70.
+
+The job creates the `osvgpu-gen` link for every job that runs make, gate jobs included. The link is used by absolute
+path, so it works under `deny-bin` as well (v7.2 r2, review PT-01-9 R3). `osvgpu-gen` does not read
+`ROUNDS_DRIVER_TOOLCHAIN` (8.5) and needs no toolchain.
+
+**Makefile (PT-39; the side-by-side form until PT-43).** PT-39 adds the line `OSVGPU_GEN ?=` and changes exactly the
+recipe lines of the targets `vulkan-unsupported-table`, `vulkan-unsupported-table-check` and
+`$(VULKAN_CATALOG_TABLE)` (`Makefile:1565`, `:1568`, `:1575` at `0baec4d00`), and, for the v7.2 r2 rows, the recipe
+lines of `$(BUILD)/production_gl_fragment.h` and `$(BUILD)/vulkan-icd-argv.record` (`Makefile:1854` and `:1047` at
+`0baec4d00`; the latter keeps its `@` prefix), so that the program is chosen by the variable and the argv is
+unchanged:
+
+```make
+OSVGPU_GEN ?=
+vulkan-unsupported-table:
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-unsupported,python3 tools/gen_vulkan_unsupported.py) "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+vulkan-unsupported-table-check:
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-unsupported,python3 tools/gen_vulkan_unsupported.py) --check "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+$(VULKAN_CATALOG_TABLE): ...unchanged prerequisites...
+	@mkdir -p "$(@D)"
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-catalog-sweep,python3 -B tools/gen_vulkan_catalog_sweep.py) nvos/catalog.json "$(VK_CATALOG_REGISTRY)" tests/vulkan_registry_supplement.xml "$@"
+$(BUILD)/production_gl_fragment.h: ...unchanged prerequisites...
+	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) gl-fragment,python3 -B tools/extract_gl_fragment.py) --source src/um/osvgpu_gl_icd.cpp --output $@
+$(BUILD)/vulkan-icd-argv.record: FORCE
+	@mkdir -p "$(BUILD)"
+	@$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-icd-argv,python3 tools/record_vulkan_argv.py) --output "$@.new" -- $(vulkan_icd_compile_args)
+	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
+```
+
+A hand-run `make` (no `OSVGPU_GEN`) keeps the legacy route; the tool always passes the variable, so the round loop
+runs no interpreter for these steps. The `default` package does not depend on the two Vulkan registry outputs or
+on `production_gl_fragment.h` (no `wddm-trial-package` prerequisite reaches them); it does contain
+`vulkan-icd-argv.record` (as `VULKAN-ICD-ARGV`). PT-39's handoff shows the rule-6 comparison set (4.4) unchanged, and
+`$(BUILD)/vulkan_catalog_sweep.inc`, `$(BUILD)/production_gl_fragment.h` and `$(BUILD)/vulkan-icd-argv.record`
+byte-identical with and without `OSVGPU_GEN`. PT-43 deletes the `python3` branches, the `$(if …)` and the two
+`tools/*.py` prerequisites of `$(VULKAN_CATALOG_TABLE)` (`tools/gen_vulkan_catalog_sweep.py`,
+`tools/gen_vulkan_unsupported.py`; `Makefile:1573` at `0baec4d00`) and the `tools/extract_gl_fragment.py`
+prerequisite of `$(BUILD)/production_gl_fragment.h` (`Makefile:1853`), leaving `$(OSVGPU_GEN) <name>`; otherwise
+make stops with "No rule to make target" once the scripts are deleted (v7.2 r2, review PT-01-9 F4). Adding
+`OSVGPU_GEN` to the make arguments changes the golden argv. Whichever of PT-09 and PT-39 lands second adds
+`OSVGPU_GEN` to PT-09's golden argv test. If PT-09 is already on main, the PT-39 patch also increments
+`BUILD_RECIPE` (2.1) (v7.2 r2, review PT-01-9 R5).
+
+**Command.**
+
+```
+rounds gen list                                     -> {schema:"rounds.gen-list/1", generators:[{name, kind, output, legacy (string or null)}], exit_code: 0}
+rounds gen <name> [--check] [--path <work-clone>]   -> {schema:"rounds.gen/1", name, mode, path, output, sha256, bytes, status, error, exit_code}
+```
+
+- `<name>` must be a `checked-in` generator. A `build` generator is refused (2): `refused: generator <name> writes a
+  build output; it runs only inside a build`. An unknown name is refused (2).
+- It runs in a work clone (the current directory or `--path`), and is refused (2) when the directory is `W/src` or not
+  a work clone (4.2), the same rule as `nvos catalog generate` (4.17). It reads the inputs and writes the output in
+  that clone's working tree. Staging the result is the agent's `git add`.
+- Fields: `mode` is `"write"` or `"check"`; `path` the clone; `output` the repository path; `sha256` and `bytes`
+  describe the generated bytes (null when `status` is `"error"`); `status` is one of `written` (write, file changed),
+  `unchanged` (write, file already equal; the file is not rewritten), `matches` (check, equal), `differs` (check, not
+  equal or missing), `error` (a `GenError`); `error` is the message (string) or null.
+- Exit codes: 0 for `written`, `unchanged`, `matches`; 1 for `differs` and `error` (verdicts, printed as the output
+  object, 4.0); 2 refused (above; toolchain modified); 4 an I/O error on an input or the output (error document,
+  `detail: {step: "gen", timeout_s: null}`) or the 120 s timeout (8.4); 64 usage; 70 internal.
+- It is not a job: no `tmp/jobs/`, no ledger entry (the output is a file of the clone). It appends to `audit.jsonl`
+  (4.0).
+
+**Gate.** Two builtin suites (6.4): `generated` checks every `checked-in` output of the tree against its generated
+bytes; `gen-parity` (until PT-43) proves the port against the legacy script on the tree's real inputs, for every
+generator with a legacy script and file inputs, `build` kind included (`vulkan-icd-argv` is proven by the build,
+above).
+
+**Proof before cutover** (testing rule 3; ledger rows to `verified`):
+
+1. **Recorded fixtures**, `tools/rounds/tests/fixtures/gen/<name>/<case>/`: input files (`.xml`, `.txt`, `.json`; a
+   reduced `vk.xml` may be edited by hand, as data), and either `expected` (the legacy output bytes) or `expected.err`
+   (the legacy stderr) with `expected.exit`. Every expected file is recorded by running the legacy script with
+   `python3 -B` from `windrivers2/tools/` of the base checkout; `RECORDING.txt` in each generator's directory lists the
+   exact command, the base commit and the SHA-256 of each recorded file. Each generator has at least one output case
+   and the error cases its legacy script can reach with small inputs (for `vulkan-unsupported`: a duplicate command, a
+   command not in the registry, a Vulkan 1.0 command, an unknown extension in `depends`, more than `MAX_PROVIDERS`
+   providers; for `vulkan-catalog-sweep`: an extension of a type other than `device`/`instance`, and one without a `type`; for
+`gl-fragment`: a missing `bool initialize_draw(` marker, a missing end marker, a fragment without `cbuffer Fragment`;
+for `vulkan-icd-argv`: no error case, and output cases with zero tokens and with a token containing a space and a
+non-ASCII character). Unit tests in
+   `rounds-core` run `generate()` on each case and compare bytes or message.
+2. **Real inputs**, in the gate on the candidate tree: `generated` passes (the checked-in
+   `vulkan_unsupported_table.inc` was written by the legacy script; legacy `--check` passes on main `6eb5592b4`), and
+   `gen-parity` passes for every generator it covers; `vulkan-icd-argv` is proven by the byte-identical
+   `default` package (above).
+3. **Determinism**: a test runs each generator twice on the same fixture from two different working directories and
+   compares bytes.
+4. **Mutants**: at least two per generator, each caught by a fixture case (for example: providers in sorted instead
+   of document order; the supplement line printed unconditionally; `choose` without the name tie-break).
+5. The ledger rows move to `ported` when the patch merges, and to `verified` with `evidence` naming the gate job on
+   `main` in which `generated` and `gen-parity` passed.
+
 ## 5. Configuration, roles and access
 
 ### 5.1 `tools/rounds/config/rounds.toml` (checked in)
@@ -1618,6 +1879,8 @@ argv = ["gc", "--apply"]
 | `queue cancel` of the caller's own waiting job | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | `queue priority`, `queue cancel` (any job), `run --slot/--no-post`, `result post` | | | | ✓ | | ✓ |
 | `child *`, `slot quarantine-release`, `custody take`, `host-admission resume`, `base build/publish`, `self *`, `gc --apply`, `toolchain import` | | | | ✓ | | ✓ |
+| `gen <name>` (with or without `--check`; writes only in a work clone, 4.18, v7.2) | ✓ | ✓ | ✓ | ✓ | | ✓ |
+| `gen list` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `nvos catalog generate`, `nvos changelog add` (both write only in a work clone; the result is submitted like any change) | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | `nvos release prepare/preview`, `nvos assets list`, `nvos assets prune --dry-run` | | | | ✓ | ✓ | ✓ |
 | `nvos release approve` | | | | ✓ | | ✓ |
@@ -1701,12 +1964,18 @@ A gate `pass` requires every suite to be `pass`. A `timeout` suite is `fail`, an
 ```
 { "artifact": {"key","key_text","path","manifest_sha256","reused": bool,
                "versions": {"driver_ver","file_version","iso_label"}},
-  "repro": {"checked": bool, "identical": bool,
-            "differences": [{"path","sha256_a","sha256_b","unsigned_sha256_a","unsigned_sha256_b"}]} | null,
+  "repro": {"checked": bool, "identical": bool, "outcome": "identical|masked-codeview|different",
+            "differences": [{"path","sha256_a","sha256_b","unsigned_sha256_a","unsigned_sha256_b",
+                             "masked": bool, "masked_sha256_a","masked_sha256_b"}]} | null,
   "compare": [{"profile","base_key","base_identity": {"seq","driver_ver","source_date_epoch"},
                "candidate_tree","files": [{"path","sha256","bytes","role"}],
-               "differs": [{"path","base_sha256","candidate_sha256","gated": bool}]}] | null }
+               "differs": [{"path","base_sha256","candidate_sha256","gated": bool, "masked": bool}]}] | null }
 ```
+
+v7.2 (PT-08-1): `repro.outcome`, and `masked` on every `differences` and `differs` entry (`false` except under the
+CodeView mask of 6.2); `masked_sha256_*` are `null` except on the signed SYS entry under 6.2's mask, where they are
+the masked digests of the two unsigned images (6.2 step 1). `outcome` is `identical` when
+`identical` is true, `masked-codeview` under 6.2's mask, otherwise `different`.
 
 v6 (review PT-01-5 R1): `repro.differences` and `compare[].differs` are objects (v5 had paths only), so a
 difference names both digests; `unsigned_sha256_*` are `null` for files that are not signed PE files.
@@ -1766,6 +2035,50 @@ signature. It never makes two builds identical. `repro.signature_rule_applied` i
 least one second apart and requires every file identical; its mutants make the `osvgpu-sign` multicall drop
 `-time`, and make the ISO step skip the time fixing, and each must fail `--verify-repro`.
 
+**Symbol-enabled profiles: the CodeView mask (v7.2, PT-08-1; coordinator decision 2026-12-03).** With
+`OSVGPU_KMD_SYMBOLS=1` the linker gives the PDB the absolute build paths and a path-dependent GUID; the age stays 1.
+PT-08-1 measured that the unsigned SYS then differs only in the 16-byte GUID of its CodeView `RSDS` record (PT-08-1
+measured 8 of the 16 GUID bytes differing), and the signed SYS, the catalogue, `SHA256SUMS` and the ISO differ only as
+a result. Driver build flags do not change outside PT-31 without owner sign-off, so for a profile whose switches set
+`OSVGPU_KMD_SYMBOLS=1` (6.6), and only there, the repro check (`--verify-repro` and the `--compare` file pairs, 4.3)
+accepts exactly this difference (v7.2 revision 2, review PT-01-9 R1):
+
+1. **SYS image.** The mask needs both sides built in the job's scratch: always true for `--verify-repro` (4.3); in
+   `--compare` only when the base key was built, not reused, in the same job. A reused base side keeps neither the
+   unsigned SYS nor `logs/multicall.jsonl`, so its entries stay `masked: false` (they never gate:
+   `default-unchanged` compares only `default`, 6.8) (v7.2 revision 3, N7). On a side built in the job's scratch,
+   the unsigned linker output `<scratch-x>/build/osvgpu-wddm.sys` exists. Each has exactly one debug directory entry of type
+   `IMAGE_DEBUG_TYPE_CODEVIEW` whose record starts with `RSDS`, at the same file offset on both sides. The two
+   unsigned files MUST have the same length and the same bytes except the 16 GUID bytes at record offset 4.
+   `masked_sha256_a`/`_b` are the SHA-256 of each unsigned file with those 16 bytes zeroed (equal under this rule,
+   recorded for diagnosis). The age (record offset 20) and the PDB file name that follows are not masked.
+2. **Files derived from the SYS.** The signed SYS, the catalogue (`cat`), `SHA256SUMS` and the ISO (`iso`) are each
+   made again, **for each side**, in the job's scratch from that side's own inputs, by the step the build ran:
+   - `osvgpu-sign` for the SYS;
+   - `osvgpu-catgen` then `osvgpu-sign` for the catalogue;
+   - for `SHA256SUMS`, the `sha256sum` text format over `DRIVER-VER`, `select.exe` and the package files in C-locale
+     glob order;
+   - the 4.3 ISO step with its fixed times.
+
+   Each re-made file MUST be byte-identical to that side's file. Together with step 1 and item 4, this proves that
+   the two sides' derived files differ only through the SYS and the PDB, without parsing a signature, a catalogue or
+   an ISO. For this purpose the `osvgpu-catgen` and `osvgpu-sign` multicalls append their exact argv and working
+   directory (relative to `<scratch>/src/windrivers2`) to `<scratch>/logs/multicall.jsonl` during every build (PT-07
+   records them, PT-08 replays them).
+3. **PDB.** The `pdb` file of that SYS is recorded with both digests and not compared (it carries the absolute
+   paths).
+4. **Everything else** is compared exactly as above. Any other difference makes the files different. So does a
+   missing, second or differently placed `RSDS` record, or a failure of step 1 or 2.
+
+When the only differing files are the signed SYS, the PDB, the catalogue, `SHA256SUMS` and the ISO, and steps 1 and
+2 hold, `repro.outcome` is `"masked-codeview"` (6.1) and the verdict is `pass`. `identical` stays `false`. Those
+entries keep both raw digests, carry `masked: true`, and on the signed SYS entry also `masked_sha256_a`/`_b` of
+step 1. In `--compare`, such entries carry `masked: true` and never fail `default-unchanged`. The `default` profile
+sets no symbols, so it is unaffected and stays exact. PT-31 may later make the PDB and its GUID deterministic; it
+then removes this mask with a contract change. PT-08's tests for the mask include three mutants, each of which MUST
+give `different`: side B's SYS signed without `-time`; side B's catalogue corrupted by one byte; one extra differing
+byte of the unsigned SYS outside the GUID.
+
 ### 6.3 Binding block (PT-11)
 
 ```
@@ -1809,6 +2122,7 @@ These suite names are fixed:
 
 - `make-test`, `wddm-check`, `test-umd` and `present-pitch` (target `test-wddm-present-pitch`);
 - `python-tests`, until PT-43;
+- `generated` and, until PT-43, `gen-parity` (v7.2, 4.18), both `builtin`, entries below;
 - `c-tests` (PT-37+), `tool-lint` and `tool-tests` (1.1, 1.5);
 - `manifests`, which validates every `*.test.toml` and `profiles.toml`, checks each manifest's make target (6.9), and
   checks switch names (6.6);
@@ -1818,6 +2132,36 @@ These suite names are fixed:
 
 `builtin` suites are implemented in the tool. The tool sets `BUILD`, `TMPDIR`, `WINEPREFIX` and the toolchain
 variables (8.5). A suite cannot set its own environment, and no suite command passes through a shell.
+
+**Generator suites (v7.2, 4.18).**
+
+```toml
+[[suite]]
+name = "generated"
+needs = ["host"]
+builtin = "generated"
+timeout_s = 300
+results = "exit"
+[[suite]]
+name = "gen-parity"          # removed by PT-43 with `python-tests`
+needs = ["host"]
+builtin = "gen-parity"
+timeout_s = 600
+results = "exit"
+```
+
+- `generated`: for every `checked-in` generator, generates from the gated tree's inputs (4.18 fixed inputs, `vk.xml`
+  from the verified driver toolchain) in memory and compares with the tree's output file. It fails on any `differs`
+  or `error`. Its log `evidence/gate/generated/generated.json` is
+  `{schema:"rounds.gen-check/1", outputs:[{name, output, expected_sha256 (null if missing), actual_sha256 (null on error), status, error}], exit_code}`
+  with the 4.18 `status` values.
+- `gen-parity`: for every generator with a legacy script and file inputs (every row except `vulkan-icd-argv`, 4.18), runs the legacy script (`python3 -B <script> <the table
+  argv>`, from `<scratch>/src/windrivers2`, output into `<scratch>/gen-parity/<name>/legacy`) and `generate()` on the
+  same inputs, and compares bytes. A legacy failure and a Rust `GenError` with the same comparable message (4.18)
+  agree; anything else
+  fails. Its log has the same shape with `expected_sha256` = legacy, `actual_sha256` = Rust.
+- Both run without `make`, so `OSVGPU_GEN` does not apply. PT-12 adds the entries; PT-39 implements the builtins
+  (`rounds-core::gen`) and PT-12 wires them, in whichever order they land (as for `c-tests`, 13).
 
 **Host-only isolation for `make-test` (PT-12, from the PT-04-2 review).** The static `check-host-test` guard can be
 evaded, so the `make-test` suite also runs with `PATH=<scratch>/deny-bin:<toolchain>/bin` and no `WINEPREFIX`.
@@ -1879,6 +2223,20 @@ Other lines are ignored. A missing `SUITE` line makes the suite fail. Case names
   probes (a hung case, a signal, fork-then-return, fork-then-fail) through `ctest_run_case` in a child with stdout
   and stderr captured, and assert the timeout, the signal kill and that no descendant survives; no inner `CASE` or
   `SUITE` line reaches the gate's stdout. There are no expected-failure suites.
+  **C-only infrastructure suites (v7.2, review PT-23-2 finding 3).** The rule generalises: a `test-c` suite that tests
+  test infrastructure and ports no Python module (today `test_native_harness`, PT-23-2) is declared in
+  `windrivers2/tests/host/case-map.toml` as
+
+  ```toml
+  [[c_only]]
+  suite = "test_native_harness"     # the SUITE name; for such a suite, the binary name without a `c_` prefix if any
+  reason = "PT-23 native probe harness self-test; no Python counterpart"   # non-empty
+  ```
+
+  Such a suite, and every `test_ctest_*` suite (undeclared, as above), must pass like any other; its cases are listed
+  in `case-compare`'s `c_only` and are not a `case-compare` failure. `case-compare` fails when a `[[c_only]]` suite
+  names a Python module that exists (`python-tests::<suite>::…`), when it names a suite that `test-c` did not print,
+  or when it repeats a suite. Any other suite whose name is not a Python module fails `case-compare` as before.
 - **Case IDs (request 3).** A C case's ID is `c-tests::<suite>::<case>` (it matches the suite case regex of 2),
   for example `c-tests::test_wddm_resource_handles::test_churn_past_handle_space`. Case names need be unique only
   within their binary. `change.toml` `new_tests` and mutant `test` (6.8) use this three-part form. The Python side
@@ -1999,7 +2357,9 @@ test = "c-tests::test_fence::test_fence_wrap"          # must fail with the muta
   R3) fails the check; `gated: false` entries (test programs and the ISO) are listed and never fail it. The gate
   result lists every entry with both digests and `gated`. With `gated = false` the differences are reported and the
   check passes. PT-10 implements `--compare`, the check and
-  the gate block `default_unchanged`; PT-12's gate runs the check like any other (v6, review PT-01-5 R1).
+  the gate block `default_unchanged`; PT-12's gate runs the check like any other (v6, review PT-01-5 R1). The
+  `default` profile sets no symbols, so 6.2's CodeView mask never applies here; an entry with `masked: true` (another
+  profile's `--compare`) never fails the check (v7.2).
 
 ### 6.9 Test manifest, `windrivers2/tests/<name>.test.toml` (PT-20)
 
@@ -2076,8 +2436,16 @@ any other field. Rules:
   media root. Anything else is refused (2) (`bad program path: <name>`).
 - **Regular expressions** in `judged` and `compare` use the syntax of the Rust `regex` crate 1.x as parsed by
   `regex-syntax` 0.8 with default flags (Unicode on, case-sensitive, no multi-line or dot-all flag unless the pattern
-  sets one inline). The `manifests` suite validates with `regex-syntax`; the verdict (PT-23, PT-24, PT-21) matches
-  with `regex::bytes::Regex::is_match` from the same locked `regex` version, so both use one dialect (1.4). Patterns
+  sets one inline). The verdict (PT-23, PT-24, PT-21) matches with `regex::bytes::Regex::is_match` from the same
+  locked `regex` version (1.4). **Validator and matcher (v7.2 r2, PT-20-3 review note).** One function,
+  `rounds-core::verdict::compile(pattern) -> Result<regex::bytes::Regex, String>`, builds every pattern with
+  `regex::bytes::RegexBuilder::new(pattern).build()` and the builder's defaults (Unicode on, UTF-8 mode off, the
+  default size limits); the `manifests` suite validates by calling it, and `judge` matches with what it returns, so
+  a pattern is valid exactly when the verdict can use it (a pattern over the size limit fails validation, and
+  `(?-u:\xFF)` is accepted by both). Until `regex` is vendored, the `manifests` suite validates with
+  `regex_syntax::Parser::new()`, which accepts a subset of that dialect and never accepts a pattern the matcher
+  would refuse except by size; the card that vendors `regex` (PT-23-3) adds `compile` and switches the validator to
+  it in the same patch, with a test for `(?-u:\xFF)` (valid) and an over-size pattern (invalid). Patterns
   are unanchored unless they use `^`/`$`. **Lines:** stdout is split on `\n`; one trailing `\r` is removed from each
   line; a final segment without `\n` is a line; an empty segment after the last `\n` is not. Each line is matched
   on its own, so `^` and `$` mean line start and end. "Non-empty" (rule 2) means at least one byte after the `\r`
@@ -2118,6 +2486,14 @@ or 2); its dispositions are `host` or `source-only`.
 Otherwise the test is `fail`. A test killed at `timeout_s` is `fail` (it hung). A test that could not be started is
 `infra`. Each judged line's `ok` is true when the line matched (rule 3) and, for `compare` patterns, equals its
 reference line (rule 4).
+
+**Who delivers the verdict (v7.2, review PT-23-2 finding 2).** The probe side (the `EXIT` line, `--reference`,
+`ROUNDS_OUT_DIR`) is PT-23-2, merged. The tool side is **PT-23-3**, on the same card: a pure module
+`rounds-core::verdict` with `judge(manifest, stdout: &[u8], exit_code: Option<i32>, reference: Option<&Capture>) ->
+Verdict`, which fills `exit_code`, `exit_line_ok`, `judged[]` (with `ok` and `reference_line`) and
+`unmatched_patterns` of 6.1 by rules 1–4, with the line splitting and `regex::bytes` matching above. It needs no
+guest: its tests use recorded stdout (PT-23-2's fixture and probe output recorded under testing rule 3). PT-21 calls
+`judge` from `rounds run` and does not reimplement it; PT-24 relies on it for its ported probes. `judge` matches with `verdict::compile` (above).
 
 **Reference pass (PT-26).**
 
@@ -2215,19 +2591,49 @@ never leaves a stale lock.
 |---|---|---|
 | `ledger` | ledger appends | 30 s, then 4 |
 | `mirror` | mirror fetch, ref updates, `git gc` | 300 s, then 4 |
-| `artifact-<key>` | one build per key | build timeout + 60 s, then 4 |
+| `artifact-<key>` | one build per key; its `artifact-partial` against recovery (8.3 a, v7.2) | build timeout + 60 s, then 4; recovery only `LOCK_NB` |
 | `versions` | version allocation | 30 s, then 4 |
-| `slot-<slot>` | one writer per guest on the aiswarm side (the lease) | held for the job |
+| `slot-<slot>` | one writer per guest on the aiswarm side (the lease) | held for the job; taken `LOCK_NB` by the job the scheduler leased the slot to (v7.2) |
 | `scheduler` | queue, admission and slot state transitions; job creation (3.3 steps 1–5); the `work start` choice of `n` and its `intent` (4.2, v7.1); never held across a clone or other git command | 30 s, then 4 |
 | `work-<card>-<n>` | one `work start` reservation from `intent` to `created` (4.2, v7.1) | not waited (`LOCK_NB`) |
 | `src-main` | fast-forward of `W/src` | 300 s, then 4 |
 | `serve` | one `serve` instance | not waited; a second `serve` is refused (2) |
+| `toolchain` | one `toolchain import` at a time, its partial directories against recovery, and its publish against `gc --apply` (4.4, v7.2) | not waited (`LOCK_NB`): an import is refused (2) when it is held; recovery skips `toolchain-partial` entries; `gc` removes no toolchain in that run |
 
-**Lock order (v7.1, review PT-01-7 F2).** A process that holds more than one of these locks takes them in the order
-`scheduler`, `work-<card>-<n>`, `mirror`, `src-main`, and never waits for an earlier one while holding a later one
-(`work-<card>-<n>` is only ever tried `LOCK_NB`). `ledger` is innermost and held only around an append, or an
-append with its 3.3 `removed` check (8.1); no command holds it across a git command or a removal. `work start` (4.2), recovery (8.3) and merge (4.8 step 4, 8.3 e)
-follow it.
+**Lock order (v7.1, review PT-01-7 F2; completed in v7.2).** A process that holds more than one of these locks takes
+them in the order
+
+`serve`, `scheduler`, `slot-<slot>`, `work-<card>-<n>`, `mirror`, `src-main`, `artifact-<key>`, `versions`,
+`toolchain`, `ledger`
+
+and never waits for an earlier one while holding a later one. A lock taken only with `LOCK_NB` (`serve`,
+`work-<card>-<n>`, `toolchain`, `slot-<slot>`, and `artifact-<key>` in recovery) never waits, so it cannot close a
+wait cycle; its place in the order says which locks its holder may still wait for.
+
+- `serve` is held for the daemon's lifetime; everything `serve` does follows the rest of the order.
+- `slot-<slot>` is taken `LOCK_NB` by the job that admission (under `scheduler`) marked as the slot's lease, and held
+  for that job. A run job holding it may later wait for `scheduler` for a slot state transition: this is allowed
+  because `slot-<slot>` is never waited for (v7.2).
+- `artifact-<key>` and `versions` (v7.2 revision 2, F1; PT-06-2 review finding 4). A build job takes
+  `artifact-<key>` after admission has released `scheduler`, and does whatever it needs under `mirror` (for example
+  reading the tree into `<scratch>/src`) before it takes `artifact-<key>`. A holder of `artifact-<key>` may take
+  `versions` and `ledger`, and nothing else; `versions` nests only `ledger`. Neither is taken or waited for while
+  holding `scheduler`, `mirror`, `src-main` or `toolchain`, except recovery's `LOCK_NB` test of `artifact-<key>`
+  under `scheduler` (8.3 a). The build releases `artifact-<key>` after the publish rename (or after removing its own
+  partial on failure) and before the job's end steps (3.3). A requester that waits for `artifact-<key>` holds no
+  other lock while it waits. A build passes its admission, including 8.6's heavy-step check before the compile,
+  under `scheduler` before it takes `artifact-<key>`, and never waits for `scheduler` while holding it. Once it holds
+  `artifact-<key>`, it checks again whether the key is published and, if so, reuses it (4.3). A run job does its
+  artifact step (4.9 step 2) before its slot lease (step 3), so it holds no lock while it waits for
+  `artifact-<key>`; in particular a holder of `slot-<slot>` never waits for `artifact-<key>`, although `slot-<slot>`
+  comes earlier in the order. The same holds for the base side of `--compare` (4.3) (v7.2 revision 3, N6, nit 4).
+- `toolchain import` takes `toolchain` while it still holds `scheduler`, and afterwards holds only `toolchain` and
+  `ledger`. Recovery and `gc --apply` hold `toolchain` only around their `toolchain-partial` or toolchain removals,
+  and take no lock but `ledger` while holding it.
+- `ledger` is innermost and held only around an append, or an append with its 3.3 `removed` check (8.1); no command
+  holds it across a git command or a removal.
+
+`work start` (4.2), recovery (8.3), merge (4.8 step 4, 8.3 e), builds (4.3, PT-09) and `gc` (4.14) follow it.
 
 On Edi, the tool uses the existing `/mnt/vgpu/ledger.lock` and a per-slot lock on `slots/<slot>/slot.json` (10.1).
 
@@ -2249,7 +2655,16 @@ the whole pass (v6, review PT-15-2 A5). Every rule (a)–(f) is idempotent and d
   - An `intent` without `created`, for a path that does not exist: append `failed`.
   - An `intent` without `created`, for a path that exists:
     - kind `job` is handled by (b);
-    - kind `artifact-partial` or `toolchain-partial`: remove the path, then append `failed`;
+    - kind `artifact-partial` or `toolchain-partial`: remove the path, then append `failed`. For kind
+      `toolchain-partial`, recovery takes `toolchain` with `LOCK_NB` before the first such entry of the pass. It
+      holds it until it has handled every `toolchain-partial` entry, and releases it before any other rule. Recovery
+      handles all `toolchain-partial` entries of the pass together, after the other rule (a) entries, so no
+      `artifact-partial` test or other rule (a) entry falls inside the hold (v7.2 revision 3, F7). If it is
+      held (a live import, or `gc --apply` removing toolchains), every `toolchain-partial` entry is skipped in this
+      pass (v7.2; v7.1 had no liveness test). For kind `artifact-partial` (`tmp/artifacts/<key>.partial.<job>/`),
+      recovery likewise tries `artifact-<key>` with `LOCK_NB` for that entry and releases it right after the entry;
+      held means a live build of that key, and the entry is skipped in this pass (v7.2 revision 2, F1: v7.1 had the
+      same gap for a live build's partial);
     - any other kind: append `failed` with `keep = true`, and report it in `status`. The coordinator decides; nothing
       is guessed.
   - A `removing` without `removed`: remove the path again (exact path), then append `removed` under the 3.3 "One
@@ -2394,6 +2809,7 @@ listed status. For a host call, the timeout covers the whole SSH command, includ
 | artifact build (one key) | 3600 s | infra on timeout; fail on a compile error |
 | repro second build | 3600 s | infra |
 | toolchain verify | 600 s | infra on timeout; refused (2) on a mismatch |
+| `gen` (whole command, 4.18; also each generator inside `generated` and `gen-parity`) | 120 s | infra (4) for `rounds gen`; the suite fails |
 | `toolchain import` (copy and hash, whole command) | 3600 s | infra; the partial `tmp/toolchain/<digest>.partial.<job>/` (kind `toolchain-partial`) is removed by recovery (8.3 a) |
 | `toolchain import` Wine base (`wineboot --init` + `wineserver --wait`) | 600 s | infra |
 | `self install` tool build (both targets) | 1800 s | infra on timeout; fail on a compile error |
@@ -2446,7 +2862,7 @@ For every job, the environment is built from scratch rather than inherited:
 
 | Variable | Value |
 |---|---|
-| `PATH` | Driver builds and driver gate suites: `<scratch>/bin:<driver toolchain>/bin`, inside the build view (4.4). `<scratch>/bin` holds only the multicall links `osvgpu-catgen`, `osvgpu-sign` (v6) and `x86_64-w64-mingw32-gcc-posix`, which point to the running `rounds` binary bound read-only in the view (4.4, v5). Tool suites and `self install`: `<rust toolchain>/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin:<driver toolchain>/bin`, without the view; the driver toolchain's `bin/` supplies `cc` and `ld`, which the musl link needs (1.2, 4.4). `make-test` adds `deny-bin` first (6.4). |
+| `PATH` | Driver builds and driver gate suites: `<scratch>/bin:<driver toolchain>/bin`, inside the build view (4.4). `<scratch>/bin` holds only the multicall links `osvgpu-catgen`, `osvgpu-sign` (v6), `osvgpu-gen` (v7.2, 4.18) and `x86_64-w64-mingw32-gcc-posix`, which point to the running `rounds` binary bound read-only in the view (4.4, v5). Tool suites and `self install`: `<rust toolchain>/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin:<driver toolchain>/bin`, without the view; the driver toolchain's `bin/` supplies `cc` and `ld`, which the musl link needs (1.2, 4.4). `make-test` adds `deny-bin` first (6.4). |
 | `HOME` | `scratch/home` |
 | `TMPDIR`, `TMP`, `TEMP` | `scratch/tmp` |
 | `WINEPREFIX` | `scratch/wine`. Before the first step that may run Wine (driver build, gate suites with `needs` `wine`), the tool copies `<driver toolchain>/wine-base/` to `scratch/wine/` in full: regular files with their mode and mtime, symlinks as symlinks, no hard links. The copy counts against the job's 10 GiB limit (8.7) and is removed with `scratch/`. Jobs that never run Wine get no copy. A job never uses `/root/.wine`. Also `WINEDEBUG=-all` and `WINEDLLOVERRIDES=mscoree,mshtml=d`. |
@@ -2456,6 +2872,10 @@ For every job, the environment is built from scratch rather than inherited:
 | `OSVGPU_CATGEN` | `<scratch>/bin/osvgpu-catgen` always, passed explicitly as a make argument: the Makefile default `vendor/generate-cat-file/gencat.sh` does not exist (v6; the multicall runs the copied `gencat.sh` with `-G`/`-T` before the `catgen` port, 4.4) |
 | `OSVGPU_SIGN` | `<scratch>/bin/osvgpu-sign` (v6, 4.4 "Deterministic signing time"): adds `-time <SOURCE_DATE_EPOCH>` to every `sign` call |
 | `OSVGPU_COMPILER_STAGE_ARGS` | `--standalone <toolchain>/shader-compiler/build <toolchain>/shader-compiler/vkd3d <toolchain>/shader-compiler/libvkd3d-shader-1.dll <toolchain>/shader-compiler/libgcc_s_seh-1.dll`, one make argument. `libwinpthread-1.dll` comes from the `pthread-query` multicall (4.4). Part of PT-09's golden argv. |
+| `OSVGPU_GEN` | `<scratch>/bin/osvgpu-gen` (v7.2, 4.18), passed as a make argument to every make invocation of `rounds build` and of every `make` gate suite, so that no generator recipe runs `python3` in the round loop |
+| `ROUNDS_DRIVER_TOOLCHAIN` | `tmp/toolchain/<digest>` (absolute), for driver builds and driver gate suites: the multicalls `osvgpu-catgen`, `osvgpu-sign` and `x86_64-w64-mingw32-gcc-posix` find the toolchain through it and exit 127 without it. `osvgpu-gen` does not read it (4.18) (v7.2, review PT-07-1r N1; r2, review PT-01-9 R3) |
+| `CCACHE_CONFIGPATH`, `CCACHE_TEMPDIR` | `/dev/null` (no host ccache configuration is read) and `scratch/tmp` (v7.2, review PT-07-1r N1) |
+| `PYTHONDONTWRITEBYTECODE` | `1`, until PT-43: the Makefile's remaining `python3` steps write no `__pycache__` into the tree (v7.2, review PT-07-1r N1) |
 | `CARGO_HOME`, `CARGO_TARGET_DIR` | under `scratch/` |
 | `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` | 1.3 |
 | `CARGO_ENCODED_RUSTFLAGS` | 1.5 |
@@ -2463,14 +2883,15 @@ For every job, the environment is built from scratch rather than inherited:
 | `LC_ALL` | `C` |
 | `TZ` | `UTC` |
 | `MAKEFLAGS` | `-j<build_jobs>` |
-| driver kit variables, passed as make arguments | `SDK_SHARED=<tc>/sdk/shared`, `SDK_UM=<tc>/sdk/um`, `WDK_SHARED=<tc>/wdk/shared`, `WDK_UM=<tc>/wdk/um`, `WDK_KM=<tc>/wdk/km`, `WDK_KM_LIB=<tc>/wdk/km-lib-x64` (`<tc>` = `tmp/toolchain/<digest>`; the layout of `tmp/toolchains/windows-10.0.26100.0/make.env`), `VULKAN_HEADERS=/usr/include`, `OSVGPU_KEY=<tree>/windrivers2/keys/osvgpu-key.pem`, `OSVGPU_CERT=<tree>/windrivers2/keys/osvgpu-test-leaf.pem`, `OSVGPU_CA_CERT=<tree>/windrivers2/keys/osvgpu-test-ca.pem`, `WDDM_DRIVER_VER=<mm/dd/yyyy>,<version>` (2.3), `BUILD=../../build` (v7, review PT-01-6 R1; relative to make's working directory `<scratch>/src/windrivers2` (`make -C <scratch>/src/windrivers2`), so it names `<scratch>/build` (PT-07 #449 13:56Z). GNU ld derives a DLL's automatic image base from the `-o` spelling, and `vulkan-icd-argv.record` (packaged as `VULKAN-ICD-ARGV`, `Makefile:477`) records the compile argv including `-o`. With an absolute `BUILD`, both differ between scratch paths. With this spelling they do not (measured by PT-07: `tmp/runs/PT-07/r1-20261203T1540Z/logs/relative-driver-output-repro.txt`, equal `osvgpu-vulkan-icd.dll` `88ac6337…` and `vulkan-icd-argv.record` `eda268ed…` across two checkouts). Test-program goals are spelled `../../build/<program>` (4.3). No other make argument may put a `<scratch>` path into a shipped file. PT-08's two-path test is the proof), `OSVGPU_PACKAGE_DIR=<scratch>/stage/wddm`, plus `OSVGPU_CATGEN`, `OSVGPU_SIGN`, `OSVGPU_COMPILER_STAGE_ARGS` and `WINRC` above. These replace `make.env` and `env.sh`. No `extra.mk` is included (4.4). A measured `wddm-trial-package` build of base `26ec255bb` with these values (and `$(firstword $(WINRC))` at line 518) succeeded (`tmp/runs/PT-01/r4-20261203T1300Z/logs/package.log`); without the line-518 change it fails with `No such file or directory: '<windres> --preprocessor=…'`. |
+| driver kit variables, passed as make arguments | `SDK_SHARED=<tc>/sdk/shared`, `SDK_UM=<tc>/sdk/um`, `WDK_SHARED=<tc>/wdk/shared`, `WDK_UM=<tc>/wdk/um`, `WDK_KM=<tc>/wdk/km`, `WDK_KM_LIB=<tc>/wdk/km-lib-x64` (`<tc>` = `tmp/toolchain/<digest>`; the layout of `tmp/toolchains/windows-10.0.26100.0/make.env`), `VULKAN_HEADERS=/usr/include`, `OSVGPU_KEY=<tree>/windrivers2/keys/osvgpu-key.pem`, `OSVGPU_CERT=<tree>/windrivers2/keys/osvgpu-test-leaf.pem`, `OSVGPU_CA_CERT=<tree>/windrivers2/keys/osvgpu-test-ca.pem`, `WDDM_DRIVER_VER=<mm/dd/yyyy>,<version>` (2.3), `BUILD=../../build` (v7, review PT-01-6 R1; relative to make's working directory `<scratch>/src/windrivers2` (`make -C <scratch>/src/windrivers2`), so it names `<scratch>/build` (PT-07 #449 13:56Z). GNU ld derives a DLL's automatic image base from the `-o` spelling, and `vulkan-icd-argv.record` (packaged as `VULKAN-ICD-ARGV`, `Makefile:478`) records the compile argv including `-o`. With an absolute `BUILD`, both differ between scratch paths. With this spelling they do not (measured by PT-07: `tmp/runs/PT-07/r1-20261203T1540Z/logs/relative-driver-output-repro.txt`, equal `osvgpu-vulkan-icd.dll` `88ac6337…` and `vulkan-icd-argv.record` `eda268ed…` across two checkouts). Test-program goals are spelled `../../build/<program>` (4.3). No other make argument may put a `<scratch>` path into a shipped file. PT-08's two-path test is the proof), `OSVGPU_PACKAGE_DIR=<scratch>/stage/wddm`, plus `OSVGPU_CATGEN`, `OSVGPU_SIGN`, `OSVGPU_COMPILER_STAGE_ARGS` and `WINRC` above. These replace `make.env` and `env.sh`. No `extra.mk` is included (4.4). A measured `wddm-trial-package` build of base `26ec255bb` with these values (and `$(firstword $(WINRC))` at line 518) succeeded (`tmp/runs/PT-01/r4-20261203T1300Z/logs/package.log`); without the line-518 change it fails with `No such file or directory: '<windres> --preprocessor=…'`. |
 
 Before the job starts, the tool resolves every output path, prints it, and refuses (2) any path outside `W/tmp/`
 (PT-15 runtime, 13.1).
 
 ### 8.6 Admission (aiswarm: PT-15 runtime; Edi: PT-22 and PT-18)
 
-**aiswarm.** Before a job starts, and before each heavy step (build, gate suite batch, guest start), the tool measures,
+**aiswarm.** Before a job starts, and before each heavy step (build, gate suite batch, guest start; for a build:
+before `artifact-<key>`, 8.2, v7.2 revision 3, N6), the tool measures,
 under the `scheduler` lock:
 
 - CPU busy % over 1 s, from `/proc/stat`;
@@ -2989,6 +3410,8 @@ helper's stdout.
 - [MS-CREATEPROCASUSER] `/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw`
   (`bInheritHandles`, "Terminal Services")
 - [MS-PROCFLAGS] `/windows/win32/procthread/process-creation-flags` (`CREATE_NO_WINDOW`)
+- [MS-SCHTASKS-CREATE] `/windows-server/administration/windows-commands/schtasks-create` (`/tr`, `/xml`; v7.2 r2)
+- [MS-CMDLIMIT] `/troubleshoot/windows-client/shell-experience/command-line-string-limitation` (8,191 characters; v7.2 r2)
 
 ### 9.5 Guest paths, access and lifetimes
 
@@ -3026,6 +3449,13 @@ helper's stdout.
   (`cmd_install` with its exit and the `pnputil` read-back, adapter enumeration, event log export, device restart),
   run once on c04 against one artifact. They land in `tools/rounds/tests/fixtures/guest/`. PT-19 uses them for
   semantic equivalence (installer exit mapping, `published_name`, adapter fields) once they exist.
+- **Transport adapter (v7.2 r2; coordinator decision 2026-12-03, PT-18-2).** `w11_guest.py` runs on aiswarm and
+  reaches Edi through a fixed `ssh … edi <remote command>`, so a `PATH` change on aiswarm would bypass the recorder.
+  In the one recording session only, the old helper is run through an in-memory Python transport adapter (a
+  `python3 -B -c '<text>'` program that only prefixes the remote command with the recorder environment, PT-18
+  recording plan). This is allowed because it records the old tool; it is not part of the new tool or the round
+  loop. Its exact text is approved on PT-18 (#460) with its SHA-256 before the session, is never added to the
+  repository as a file, and is used nowhere else. Its digest is in every guest fixture header (9.8).
 - **What PT-19 proves offline now** (no recordings needed): protocol conformance in `rounds-core` and `rounds-runner`
   over an in-process pipe with a fake op backend, using byte vectors written from this section and reviewed
   (`tools/rounds/tests/fixtures/runner-spec/`; these are specification vectors, not recordings, and are named as
@@ -3057,7 +3487,7 @@ guest uncertain (8.8).
 | `registry` | `registry_get HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion [CurrentBuild, UBR]` agrees with `hello.windows_build` |
 | `exec-system` | `C:\Windows\System32\whoami.exe` in `system` prints `nt authority\system` |
 | `exec-interactive` | `whoami.exe` in `interactive` prints the console user from `desktop`; `skipped` when `console` is null, then `no-interactive-session` is required instead |
-| `exec-service-kill` (v7.1, F3) | A crashed service leaves no interactive child (9.4.1 step 4). Requests are sequential (9.3), so the kill comes from a SYSTEM scheduled task: (1) `system` exec `schtasks.exe /create /f /ru SYSTEM /sc once /st 00:00 /tn RoundsCheckServiceKill /tr "<cmd>"`, where `<cmd>` runs `cmd.exe /c` with `mkdir <work>\tests\<job-id>\service-kill\out`, then `ping -n 6 127.0.0.1 >NUL`, then `taskkill.exe /f /fi "SERVICES eq RoundsRunner"`, then `ping -n 3 127.0.0.1 >NUL`, then `tasklist.exe /fi "imagename eq ping.exe" /v /fo csv /nh` with its output redirected to `<work>\tests\<job-id>\service-kill\out\tasklist.csv`, then `sc.exe start RoundsRunner`; then `schtasks.exe /run /tn RoundsCheckServiceKill`. (2) `interactive` exec `cmd.exe /c ping -n 60 127.0.0.1 >NUL` with `timeout_ms` 90000: it ends `runner-lost` or, when the host side does not see the port close, `timeout`; the tool ends that session either way (9.1). (3) Open a new session (new `hello`, same `boot_id`), `get` the CSV: no row whose user is the console user (the silent child is gone within 2 s of the kill). (4) `system` exec `schtasks.exe /delete /f /tn RoundsCheckServiceKill`. `skipped` when `console` is null |
+| `exec-service-kill` (v7.1, F3; task XML v7.2 r2, PT-19-5) | A crashed service leaves no interactive child (9.4.1 step 4). Requests are sequential (9.3), so the kill comes from a SYSTEM scheduled task, registered from XML so that no `/tr` action exists (Microsoft documents a 262-character limit for `/tr` [MS-SCHTASKS-CREATE]; the v7.1 action was 349 and 383 characters on the two work roots). Let `<d>` = `<work>\tests\<job-id>\service-kill`. (1) `put` `<d>\task.xml` (data, not a script): UTF-16LE with BOM, `<?xml version="1.0" encoding="UTF-16"?>`, a Task Scheduler 1.2 `Task` with `Principals/Principal` `UserId` `S-1-5-18` and `RunLevel` `HighestAvailable`, no triggers, `Settings` `MultipleInstancesPolicy` `IgnoreNew`, `DisallowStartIfOnBatteries` and `StopIfGoingOnBatteries` `false`, `ExecutionTimeLimit` `PT5M`, `Enabled` `true`, and one `Actions/Exec` with `Command` `C:\Windows\System32\cmd.exe` and `Arguments` (XML-escaped) `/c mkdir "<d>\out" 2>NUL & ping -n 6 127.0.0.1 >NUL & taskkill.exe /f /fi "SERVICES eq RoundsRunner" & ping -n 3 127.0.0.1 >NUL & tasklist.exe /fi "imagename eq ping.exe" /v /fo csv /nh > "<d>\out\tasklist.csv" & sc.exe start RoundsRunner`; then `system` exec `schtasks.exe /create /f /tn RoundsCheckServiceKill /xml <d>\task.xml` and `schtasks.exe /run /tn RoundsCheckServiceKill`. (2) `interactive` exec `cmd.exe /c ping -n 60 127.0.0.1 >NUL` with `timeout_ms` 90000: it ends `runner-lost` or, when the host side does not see the port close, `timeout`; the tool ends that session either way (9.1). (3) Open a new session (new `hello`, same `boot_id`), `get` the CSV: no row whose user is the console user (the silent child is gone within 2 s of the kill). (4) `system` exec `schtasks.exe /delete /f /tn RoundsCheckServiceKill`. `skipped` when `console` is null. **Offline test (PT-19):** `rounds-core` builds the XML and the three `schtasks` argv for both work roots (`W:\rounds\` and `C:\ProgramData\rounds\work\`) with the longest job ID (31 characters, 2); a golden test asserts the bytes, that the XML parses (`roxmltree`) with the fields above, that no argv contains `/tr`, that every argv element is at most 260 characters, and that `Arguments` decoded is at most 8,191 characters (the documented `cmd.exe` command-line limit [MS-CMDLIMIT]). The live check (wave 3) confirms registration on both work volumes |
 | `exec-exit` | `cmd.exe /c exit 3` → 3; `cmd.exe /c exit -1073741819` → 3221225477 |
 | `exec-env` | `cmd.exe /c echo %Rounds_Check%` with `env {"ROUNDS_CHECK": "<nonce>"}` prints the nonce |
 | `exec-streams` | `cmd.exe /c "echo out& echo err 1>&2"`: stdout `out\r\n`, stderr `err \r\n`, each with its own end frame |
@@ -3079,7 +3509,15 @@ PT-11's live binding check is the `install` case's `driver_files`/`hash` compari
 ### 9.8 Recorded fixtures (testing rule 3)
 
 - **Host commands.** Fixtures go in `tools/rounds/tests/fixtures/host/<path-name>.jsonl`, one line per external command:
-  `{argv: [..], stdin_sha256, exit, stdout, stderr, duration_ms, depth}` (`depth` v7, below).
+  `{argv: [..], call, stdin_sha256, exit, signal, cancelled, stdout, stderr, duration_ms, depth}` (`depth` v7;
+  `signal`, `cancelled` v7.2 r2, below). `call` (v7.2 revision 3, N5): the call's token `<t>` (string, 16 lowercase
+  hex characters, "Cancellation" below), on the line from `W` and on the line from `R`; a line written before it
+  reads `call` as null, and replay does not match on it. **How the command ended** is exactly one of: `exit` (int) with `signal` and
+  `cancelled` null, when the real command exited; `signal` (int, the terminating signal number from the wait status)
+  with `exit` and `cancelled` null, when a signal ended it; `cancelled` (object, "Cancellation" below) with `exit` and
+  `signal` null, when the wrapper itself ended before the real command did. The shell form `128 + n` is never used,
+  because it collides with a real exit status. A line written before v7.2 r2 without `signal`/`cancelled` reads them
+  as null (as `depth` defaults to 0).
 - **Recording host commands.** The recorder is the `rounds` binary, invoked through a symlink named after the command
   (`virsh`, `qemu-img`, `mdevctl`, `systemctl`, `journalctl`, `nvidia-smi`, `swtpm`, and from v7 `systemd-run`,
   `chown`, `sha256sum`, `nice`, `ionice`), placed first on `PATH`. v7 (PT-18-1 recording plan): the deployed tool
@@ -3108,11 +3546,96 @@ PT-11's live binding check is the `install` case's `driver_files`/`hash` compari
     one `write` on an `O_APPEND` descriptor, because nested wrappers append to the same log (v7.1, review PT-01-7 N2).
   - PT-18 records the **deployed** `/usr/local/sbin/vgpu-rounds` on Edi this way (10.1), not the tracked file, in
     one coordinator-scheduled recording session before custody is taken (10.2).
-  - The replay layer in `rounds-core` serves the same file to the port.
+  - The replay layer in `rounds-core` serves the same file to the port. A `depth` 0 line with `signal` set is served
+    as a signal death, and one with `cancelled` set as a cancellation (`ReplayEnd::Cancelled`), never as an exit
+    status: the port maps it to its own timeout or cancellation status (8.4), and the port's replay test asserts
+    that mapping. Deeper `cancelled` lines are evidence, like other deeper lines.
   - Each fixture file starts with a header line
     `{recorded_utc, recorder_tool_id, old_tool: "<path>@<sha256>", command: [..]}`.
+- **Cancellation (v7.2 r2, PT-18-2).** The caller of a wrapper (the old tool) may end it at any time; Python's
+  `subprocess.run(timeout=)` sends `SIGKILL` to the wrapper alone, which no handler can catch. The recorder therefore
+  keeps the guarantee in a second process, without signal handlers:
+  1. The wrapper `W` (in its caller's process group) first starts the **reaper** `R`: its own binary,
+     `rounds record-reaper --token <t> --log <ROUNDS_RECORD_LOG> --depth <d> -- <argv>` (valid only in recorder mode,
+     that is with `ROUNDS_RECORD_LOG` and `ROUNDS_RECORD_REAL_PATH` both set (v7.2 revision 3, nit 3); otherwise 64;
+     no role, not an agent command), with `process_group(0)` and with `ROUNDS_RECORD_TOKEN` removed from its
+     environment (it gets `<t>` only through `--token`), so no reaper carries a token and no outer reaper signals an
+     inner one. Each nested reaper writes its own line, possibly after the outer one (v7.2 revision 3, N3). Its stdin
+     is a pipe whose write end only `W` holds; stdout and stderr are null. `<t>` is 16 lowercase hex characters from
+     8 bytes of `/dev/urandom`. If `R` cannot be started, `W` runs nothing and exits 70 with
+     `rounds recorder: reaper failed` on stderr.
+  2. `W` starts the real command with `process_group(0)`, `ROUNDS_RECORD_DEPTH=<d+1>` and
+     `ROUNDS_RECORD_TOKEN=<inherited>:<t>` (just `<t>` when none is inherited), then writes `P <pgid>\n` to `R`.
+  3. `W` copies the real command's stdout and stderr to its own while recording them, waits for it, appends the line
+     (with `call` = `<t>`), writes `D\n` to `R` and closes the pipe. It then ends as the real command ended: it exits
+     with the same status, or, after a signal death, sends itself the same signal (`raise_self`, 1.4) and exits
+     `128 + n` only if it is still alive. A failed write to `R` prints `rounds recorder: reaper lost` on stderr; the
+     session stops on it.
+     - **`SIGPIPE` (v7.2 revision 3, F5).** The Rust runtime starts `W` with `SIGPIPE` ignored, `Command` restores
+       the default only in children, and `sigaction` is not allowed (1.4). So `raise_self(SIGPIPE)` does nothing,
+       and for a real command killed by `SIGPIPE` the line says `signal: 13` while the caller sees exit 141 (a Python
+       caller sees `141`, not `-13`). This is the one signal death `W` does not reproduce; the replay serves the
+       line's `signal: 13`, and the port's replay test uses that.
+     - **`EPIPE` towards the caller (F5).** When a write of a forwarded stream to `W`'s own stdout or stderr fails
+       with `EPIPE`, `W` stops forwarding that stream and closes its read end of the real command's pipe for it, so
+       the real command sees the broken pipe it would have seen without the recorder. The line's `stdout`/`stderr`
+       holds the bytes `W` read before the close. The other stream and the wait continue unchanged.
+  4. `R` exits 0 on `D`. On end of file without `D` (`W` died, however), `R` scans `/proc/*/environ` for processes
+     whose `ROUNDS_RECORD_TOKEN` has `<t>` as a `:`-separated component, reads each one's process group from field 5
+     of `/proc/<pid>/stat` (no `getpgid`, 1.4), and sends `SIGTERM` to each such group. It rescans every 100 ms for
+     10 s and signals newly found groups the same way. Then it sends `SIGKILL` to the group of every process that a
+     fresh scan still finds carrying the token, and rescans for up to 10 s more. A group is signalled only while a
+     scan shows a member carrying the token (the proof rule of 8.3 b). The `pgid` from `P` is recorded, never
+     signalled on its own. This also covers a kill between the spawn and `P`, and nested wrappers' groups below it.
+     Group kills go through `kill_group` (`pgid <= 1` refused) (v7.2 revision 3, N4). Before appending, `R` reads
+     `ROUNDS_RECORD_LOG`; if a line with `call` equal to `<t>` already exists (`W` appended and died before `D`), it
+     appends nothing (v7.2 revision 3, N5). Then it appends the line with `call` = `<t>`, `exit`, `signal`,
+     `stdin_sha256`, `stdout`, `stderr` null and `cancelled: {cause: "wrapper-ended", pgid (int or null), term_sent:
+     bool, kill_sent: bool, survivors: [pid..], units: [..]}`. `term_sent`/`kill_sent` mean that at least one group
+     was signalled with that signal. `survivors` lists the processes still carrying the token after the last rescan
+     (normally empty; non-empty stops the session).
+  5. **Units.** A transient unit started by `systemd-run` runs under the service manager, outside the process tree
+     and without the token, so neither `W` nor `R` stops it. For a `systemd-run` line `cancelled.units` (and, on a
+     normal end, the line's argv) names the unit from `--unit <name>`, `--unit=<name>` or `-u <name>`, or
+     `"<unnamed>"`. The recorder never stops a unit itself; a cancelled `systemd-run` line stops the session, and the
+     coordinator accounts for the unit (PT-18 recording plan).
+
+  **Guarantee.** Whatever ends `W` (`SIGKILL` to `W` alone, a signal to the caller's group, a crash), no process
+  that carries `W`'s token survives `W` by more than 20 s plus scan time, and the fixture says so in one line.
+  Outside the guarantee: service-manager units (recorded in `units`), effects carried out by a daemon on the command's
+  behalf (for example a domain that `libvirtd` started for a killed `virsh`; v7.2 revision 3, nit 5), and a
+  descendant that clears its environment (none among the deployed tool's commands). **Signal primitives** (1.4):
+  only `kill` (`kill_group` and `raise_self`) and `process_group(0)`; no signal 0, `sigaction`, `signalfd`, `prctl`
+  (`PR_SET_PDEATHSIG`), `pidfd`, `getpgid` or `setsid`. **Tests (PT-18)**: a three-level nested call (`nice` →
+  `ionice` → a sleeping real command) with (a) `SIGKILL` to the outer `W` alone, (b) `SIGTERM` to the caller's
+  group, (c) a `#[cfg(test)]` stop between the spawn and `P`, each leaving no token-carrying process and the
+  `cancelled` lines; (d) a real command killed by `SIGTERM` (or `SIGKILL`) gives `signal: n` and the caller sees the
+  same signal death (not `SIGPIPE`, F5); (e) `W` stopped (`#[cfg(test)]`) between its append and `D` leaves exactly
+  one line for the call (v7.2 revision 3, N5). Mutants: no token scan; `R` in the caller's group; `128 + n` written
+  as `exit`; `SIGKILL` to the `P` group without a token-carrying member (v7.2 revision 3, N4).
 - **Guest runs.** Fixtures go in `tools/rounds/tests/fixtures/guest/<name>.jsonl`. They record the old QGA exchanges
   (`virsh qemu-agent-command` argv and reply) the same way, in the same session (9.6).
+  - **Header (v7.2 r2).** A guest fixture's header line has the host fields plus
+    `helpers: [{path, sha256}]`, sorted by `path`, exactly the pinned old helpers the session ran
+    (`windrivers2/tools/w11_guest.py` and `windrivers2/tools/check_wddm_media.py`, repository paths, SHA-256 of the
+    files at the recorded commit), and `transport_adapter: {sha256, bytes}`, the SHA-256 and length of the adapter's
+    program text (9.6) exactly as approved on #460. Host and board fixtures have neither field. The replay test
+    checks that both are present and well formed and that `transport_adapter.sha256` equals the digest approved on
+    #460, which PT-18 copies into `tools/rounds/tests/fixtures/guest/APPROVED.txt`.
+  - **Payloads are digest-backed (v7.2 r2; coordinator decision 2026-12-03).** Push and pull bytes (driver package
+    `guest-file-write` `arguments.buf-b64`; EVTX and other `guest-file-read` `return.buf-b64`) are not stored in Git.
+    In the fixture line the base64 string is replaced by the string `@payload:<sha256 of the decoded bytes>:<decoded
+    size>`, and the line gets `payloads: [{in: "argv"|"stdout", field: "arguments.buf-b64"|"return.buf-b64",
+    sha256, size}]`. The raw exchange and bytes stay in the session's access-restricted evidence outside Git, with
+    their digests. **Who rewrites (v7.2 revision 3, F8):** the recorder itself (`rounds` as the `virsh` wrapper),
+    at record time, when it writes the line. It forwards the real bytes to its caller unchanged, writes each decoded
+    payload to `<directory of ROUNDS_RECORD_LOG>/payloads/<sha256>` (written to a temporary name in that directory,
+    `fsync`ed and renamed; an existing file of that name is kept), and only then appends the rewritten line. No
+    later step rewrites a fixture: no post-processing command exists, and testing rule 3 forbids writing fixtures
+    from new code. The directory of the session's `ROUNDS_RECORD_LOG` is that evidence and stays outside Git. Replay: for a push, it decodes the port's `buf-b64` and requires the same SHA-256 and size (else
+    the replay fails the test); for a pull, it serves the reply only when the test supplied bytes with that digest
+    and size (`supply_payload(bytes)`), and otherwise fails with `payload not supplied: <sha256>`; it never invents
+    bytes. A committed guest fixture is at most 1 MiB.
 - **Board.** Fixtures go in `tools/rounds/tests/fixtures/board/<name>.jsonl`. They record `t3-kb` argv and replies
   (PT-34).
 
@@ -3361,7 +3884,7 @@ evidence = "..."                            # same rule as [[script]]
 ### 12.2 Content and owners on main
 
 - **Script rows.** One `[[script]]` row per file in `git ls-files '*.py' '*.ps1' '*.sh' '*.cmd'` at `generated_from`:
-  139 rows (108 `py`, 25 `ps1`, 4 `sh`, 2 `cmd`). One row is `obsolete`
+  139 rows (108 `py`, 25 `ps1`, 4 `sh`, 2 `cmd`). One row was `obsolete` at PT-03
   (`windrivers2/tools/decode_vgpu_plugin_dispatch.py`).
 - **Helper rows.** 22 `[[untracked_helper]]` rows (9 `py`, 7 `sh`, 3 `ps1`, 2 `cmd`, 1 `mk`; `kind` values), on main
   since the PT-03 ledger follow-up `429788bd9` (v6), which added the `gencat.sh` row.
@@ -3377,6 +3900,13 @@ evidence = "..."                            # same rule as [[script]]
     PT-09; `headroom.py` (Edi admission snapshot, 8.6) and `resources.sh` → PT-22; `observe-domain.py` and `soak.py` → PT-30; `controller.py`, `session.py`,
     `session-armC.py` → PT-21; `install.ps1`, `health.ps1` → PT-19; `replay.sh` → PT-12; `qualify.sh` → PT-17;
     `job1.cmd`, `job2.cmd`, `reader.ps1`, `run.py` → PT-35.
+- **Generator rows (v7.2, 4.18).** `gen_vulkan_unsupported.py`, `gen_vulkan_catalog_sweep.py`,
+  `extract_gl_fragment.py` and `record_vulkan_argv.py` (v7.2 r2) stay `tool-command` → PT-39 (`rounds-core::gen`,
+  multicall `osvgpu-gen`; generators `vulkan-unsupported`, `vulkan-catalog-sweep`, `gl-fragment`,
+  `vulkan-icd-argv`). PT-39's ledger follow-up changes
+  `gen_wsi_profile_table.py` to `dest_kind = "obsolete"` with `reason = "no caller; filter of a registry sweep whose
+  generator is not in the tree; its output windrivers2/tests/vulkan_unsupported_commands.inc is maintained as
+  source"` and `dest_detail` to match (`callers = []`, so 12.3 item 9 holds).
 - **Pending ledger follow-up** (v6; the others merged in `429788bd9`): a `run_forced.py` helper row, owned by PT-18,
   added when PT-18 captures the deployed Edi copy.
 - **Status moves forward only:** `open → ported → verified → removed`. An `obsolete` row goes `open → verified`, when
@@ -3420,7 +3950,8 @@ names PT-18's recording).
 
 ## 13. Migration and cutover plan
 
-The new tool is built and tested beside the old scripts. Old scripts are not edited; the exceptions are PT-04, the
+The new tool is built and tested beside the old scripts. Old scripts are not edited; the exceptions are PT-04, PT-39's `OSVGPU_GEN ?=` line and its five generator recipe
+lines (4.18, v7.2), PT-23-2's additive `WINAR ?=` line (`Makefile:120`), the
 side-by-side C tests in PT-37..PT-39, and the Makefile lines named in this note (8.5 `WINRC`). Offline, the old
 patch handoff (brief-common rule 8) stays the way changes reach `main` until the coordinator switches merging to
 `rounds merge`. On Edi there is no coexistence: from the first live use (wave 3) the new tool has exclusive custody
@@ -3486,23 +4017,23 @@ and Edi admission; PT-33 with `gc` and `--report`; PT-16/PT-17 with recovery rul
 | PT-04 | 6.4 suites `make-test`, `wddm-check` and `test-umd` unchanged; 6.9 make targets; the fragment layout `windrivers2/mk/**` is PT-04's own |
 | PT-05 | 6.6, 4.3 `--profile` |
 | PT-06 | 2.3 (v6: `n` ≤ 65534, clock-regression rule with infra event `clock-behind-registry`), 2.1 build identity fields, 8.5 `SOURCE_DATE_EPOCH` |
-| PT-07 | 1.3 verify, 3.1 `toolchain/` and `cache/cc/`, 4.4 (manifest kinds `file`/`system`/`link`/`host`, `shader-compiler/` layout, `pthread-query` multicall, required content, all-ELF library closure, Wine wrapper chain, build view with the bound `rounds` binary, root masks and the argument limit, completeness proof with Wine in the view, exact identity with the unrestricted build and its six mutants made through `view_args` (v6 adds (f)), `verify` of root extras, host packages, Wine base, the `osvgpu-catgen` multicall with the derived `-G`/`-T` before and after the `gencat.sh` port, the `osvgpu-sign` multicall with `-time`, the rule-6 comparison set with the same relative `BUILD` on both sides; v7: `-G` from `rounds-cat-guid v2` with the `-o` basename), 8.5 (`PATH`, kit values with `BUILD=../../build` (v7), `OSVGPU_COMPILER_STAGE_ARGS`, `WINEPREFIX` copy, `WINRC`, `CCACHE_*` with `CLANGXX --sysroot=/usr`, `OSVGPU_CATGEN`, `OSVGPU_SIGN`), 8.3 a `toolchain-partial`, D8 |
-| PT-08 | 4.3 `--verify-repro` (same identity, exact bytes for every role, the same relative `BUILD=../../build` in two scratch paths, v7), 6.2 repro rule (v6: no normalisation, `unsigned_sha256` diagnostic only) and its two mutants, 6.1 `repro` block, 4.16 `[[schedule]]` |
-| PT-09 | 2.1 (key and build identity), 3.1 `artifacts/`, 4.3 (two make invocations, distinct programs, the ISO step with its fixed times and `genisoimage` argv; the golden argv asserts the explicit `OSVGPU_CATGEN` and `OSVGPU_SIGN`; v7: it asserts `BUILD=../../build` and goals `../../build/<program>`, ISO inputs are copies never hard links, `program` subdirectory paths), 6.1 `build` block, 6.2; uses the job runtime (13.1) |
-| PT-10 | 4.3 `--compare` (v6: compare build with the base key's identity, never an artifact; v7: the gated set, `differs[].gated`, and the three tests named there), 6.1 `compare` block, 6.8 `gated` and `default-unchanged` (v7: only `gated: true` entries fail), gate block `default_unchanged` (v7 entry shape) |
+| PT-07 | 1.3 verify, 3.1 `toolchain/` and `cache/cc/`, 4.4 (manifest kinds `file`/`system`/`link`/`host`, `shader-compiler/` layout, `pthread-query` multicall, required content, all-ELF library closure, Wine wrapper chain, build view with the bound `rounds` binary, root masks and the argument limit, completeness proof with Wine in the view, exact identity with the unrestricted build and its six mutants made through `view_args` (v6 adds (f)), `verify` of root extras, host packages, Wine base, the `osvgpu-catgen` multicall with the derived `-G`/`-T` before and after the `gencat.sh` port, the `osvgpu-sign` multicall with `-time`, the rule-6 comparison set with the same relative `BUILD` on both sides; v7: `-G` from `rounds-cat-guid v2` with the `-o` basename), 8.5 (`PATH`, kit values with `BUILD=../../build` (v7), `OSVGPU_COMPILER_STAGE_ARGS`, `WINEPREFIX` copy, `WINRC`, `CCACHE_*` with `CLANGXX --sysroot=/usr`, `OSVGPU_CATGEN`, `OSVGPU_SIGN`), 8.3 a `toolchain-partial`, D8; v7.2: import takes the `toolchain` lock (`LOCK_NB`) while still holding `scheduler`, refused (2) with `refused: toolchain lock held (another import or gc)` if held, never `mirror` (4.4 "Import lock", 8.2; PT-07-3), the 8.5 rows `ROUNDS_DRIVER_TOOLCHAIN` (not read by `osvgpu-gen`), `CCACHE_CONFIGPATH`, `CCACHE_TEMPDIR`, `PYTHONDONTWRITEBYTECODE`; the `osvgpu-catgen`/`osvgpu-sign` multicalls record argv and cwd in `logs/multicall.jsonl` (6.2); the `osvgpu-gen` link in `<scratch>/bin` (4.4, 4.18) |
+| PT-08 | 4.3 `--verify-repro` (same identity, exact bytes for every role, the same relative `BUILD=../../build` in two scratch paths, v7), 6.2 repro rule (v6: no normalisation, `unsigned_sha256` diagnostic only) and its two mutants, 6.1 `repro` block, 4.16 `[[schedule]]`; v7.2: the CodeView mask for symbol-enabled profiles (6.2: masked unsigned images, per-side re-make of signed SYS, catalogue, `SHA256SUMS` and ISO from `logs/multicall.jsonl`, PDB recorded only, `repro.outcome`, the three mask mutants) |
+| PT-09 | 2.1 (key and build identity), 3.1 `artifacts/`, 4.3 (two make invocations, distinct programs, the ISO step with its fixed times and `genisoimage` argv; the golden argv asserts the explicit `OSVGPU_CATGEN` and `OSVGPU_SIGN`; v7: it asserts `BUILD=../../build` and goals `../../build/<program>`, ISO inputs are copies never hard links, `program` subdirectory paths), 6.1 `build` block, 6.2; uses the job runtime (13.1); v7.2: the golden argv asserts `OSVGPU_GEN` (4.18; whichever of PT-09 and PT-39 lands second adds it); 8.2 lock order: `mirror` work before `artifact-<key>`, which nests only `versions` and `ledger`, released before the end steps; v7.2 r3 (N6): admission, including the heavy-step check before the compile, under `scheduler` before `artifact-<key>`, never waiting for `scheduler` while holding it; re-check published after taking it |
+| PT-10 | 4.3 `--compare` (v6: compare build with the base key's identity, never an artifact; v7: the gated set, `differs[].gated`, and the three tests named there), 6.1 `compare` block, 6.8 `gated` and `default-unchanged` (v7: only `gated: true` entries fail), gate block `default_unchanged` (v7 entry shape); v7.2: `differs[].masked` under 6.2's mask, never failing `default-unchanged`; v7.2 r3 (N7): a reused base side keeps `masked: false` entries (no unsigned SYS, no `multicall.jsonl`); the mask applies only to a base side built in the same job |
 | PT-11 | 6.3 (block, comparison, writer rule), 9.4 `hash`/`driver_files`; live: 9.7 `install` case |
-| PT-12 | 4.5 (`needs` detection), 4.15 and 12.3 `rounds migration check` as the `migration-ledger` suite (v6: key order, special targets; PT-03 is Done), 6.8 `default-unchanged` run as a gate check, 6.4 (`make-test` isolation, the `c-tests` suite entry, its `SUITES`/`SUITE` summing and three-part case IDs, rule in 13), 6.1 gate and `self` blocks, 4.16 `self install`, 8.5 tool-suite `PATH`; uses the job runtime (13.1) and the toolchain (PT-07) |
+| PT-12 | 4.5 (`needs` detection), 4.15 and 12.3 `rounds migration check` as the `migration-ledger` suite (v6: key order, special targets; PT-03 is Done), 6.8 `default-unchanged` run as a gate check, 6.4 (`make-test` isolation, the `c-tests` suite entry, its `SUITES`/`SUITE` summing and three-part case IDs, rule in 13), 6.1 gate and `self` blocks, 4.16 `self install`, 8.5 tool-suite `PATH`; uses the job runtime (13.1) and the toolchain (PT-07); v7.2: suites `generated` and `gen-parity` (6.4) and `OSVGPU_GEN` for every make suite (8.5) |
 | PT-13 | 6.8, gate block `fails_on_base`/`mutants` |
 | PT-14 | 6.7, 4.7 `override`, `check_run_allowed` (13); PT-21 wires it into 4.9 |
-| PT-15 | 3.1 `mirror/`, `work/`; 4.0 error document (exits 4, 6); 4.2 (`work drop` document); the job runtime 13.1 (2 `test` kind, 3.2 ledger and pending envelope, 3.3 five-step finish order with the full `done:<status>` `job.json` and `spawning` marker (v6: groups stopped first, idempotent step 2, Wine stop at step 3, result read back from `logs/job.json`, the two ledger sequences), 6.1 envelope, 8.1–8.3 a–d with evidence-ordered dead-job classification (v6: case 5 result first, case 1 literal, unparseable `job.json` is 70, `job.lock` never created by recovery, `mirror` only in rule e; v7: `ENOENT` read with the ledger, creation under `scheduler`, `work start` reservation under `scheduler` (4.2); v7.1: `admitted` without `created` is case 5, one `removed` per entry (3.3), case 1 stops a Wine retry step, reservation lock `work-<card>-<n>` with `scheduler` released before the clone, `work drop` holds `ledger` only per append), marker-proven leader-absent kill, `ledger` lock per append, group identity, zombies and `wineserver -k`, 8.3 f hook registry, 8.5 guard, 8.6 aiswarm one-shot, 8.7) |
+| PT-15 | 3.1 `mirror/`, `work/`; 4.0 error document (exits 4, 6); 4.2 (`work drop` document); the job runtime 13.1 (2 `test` kind, 3.2 ledger and pending envelope, 3.3 five-step finish order with the full `done:<status>` `job.json` and `spawning` marker (v6: groups stopped first, idempotent step 2, Wine stop at step 3, result read back from `logs/job.json`, the two ledger sequences), 6.1 envelope, 8.1–8.3 a–d with evidence-ordered dead-job classification (v6: case 5 result first, case 1 literal, unparseable `job.json` is 70, `job.lock` never created by recovery, `mirror` only in rule e; v7: `ENOENT` read with the ledger, creation under `scheduler`, `work start` reservation under `scheduler` (4.2); v7.1: `admitted` without `created` is case 5, one `removed` per entry (3.3), case 1 stops a Wine retry step, reservation lock `work-<card>-<n>` with `scheduler` released before the clone, `work drop` holds `ledger` only per append), marker-proven leader-absent kill, `ledger` lock per append, group identity, zombies and `wineserver -k`, 8.3 f hook registry, 8.5 guard, 8.6 aiswarm one-shot, 8.7); v7.2: 8.3 a holds `toolchain` (`LOCK_NB`) across its `toolchain-partial` entries and skips them while it is held, and skips an `artifact-partial` while its `artifact-<key>` is held; v7.2 r3 (F7): all `toolchain-partial` entries of a pass handled together after the other rule (a) entries; 8.6 heavy-step admission for a build before `artifact-<key>` (N6) |
 | PT-16 | 4.6, 4.7, 6.5, 3.2 `queue-refs/` (lifecycle state plus `reviews`/`native_jobs`), 8.3 e (submit) |
 | PT-17 | 4.8 (precondition `gated` + accepted review; `merging` at step 4; gate failure keeps `gated`), 8.3 e (merge), D3 |
-| PT-18 | 10.1 (locks, cancellation), 10.2 (custody check/take with idempotence, c00 leftovers, trigger check; foreign-change check; v7: owner approval of evidence preservation before closing a round with retained children), 9.6 guest recordings, 9.8 (v7: wrappers `systemd-run`, `chown`, `sha256sum`, `nice`, `ionice`, `depth`, the `systemd-run` swtpm argv, the owner-approved recorder install path), 3.4 (evidence path), 4.11, 4.12, 8.6 Edi; 8.3 f hook `host-step` |
-| PT-19 | 9 (all of 9.1–9.7: framing with the stream byte and direction rule, messages, `hello` with the fixed `schema`, `boot_id`, `upload_streams` and the drain in every outcome, ops including the LUID join (9.4.7; v7: `STATUS_BUFFER_TOO_SMALL` retry) and the console screenshot helper (9.4.8), the interactive worker and session-local job objects (9.4.1, v7; v7.1: the worker exits when `PeekNamedPipe` or a frame write reports its pipe closed, never opens the service process; 9.7 `exec-service-kill`), paths, `child runner-check`), 1.2 allowlist; live: 9.7 in wave 3; 8.3 f hook `runner-session` (with PT-21) |
-| PT-20 | 6.9 (v6: several manifests per program, duplicate-invocation refusal, coverage by any manifest; v7: `steps` in the duplicate tuple, `run:<name>` checks, `risk` ≥ profile, `program` subpaths, regex dialect validated with `regex-syntax`, the inventory groups 1–3 and dispositions), 1.4 `regex-syntax` |
-| PT-21 | 4.9, 6.1 `run`, 8.4, 6.9 `run:<name>` prerequisite (v7); calls PT-11's binding check and PT-14's `check_run_allowed` |
+| PT-18 | 10.1 (locks, cancellation), 10.2 (custody check/take with idempotence, c00 leftovers, trigger check; foreign-change check; v7: owner approval of evidence preservation before closing a round with retained children), 9.6 guest recordings, 9.8 (v7: wrappers `systemd-run`, `chown`, `sha256sum`, `nice`, `ionice`, `depth`, the `systemd-run` swtpm argv, the owner-approved recorder install path; v7.2: `signal`/`cancelled` line fields, the reaper `rounds record-reaper` and its cancellation guarantee, tests and mutants, `raise_self`; guest header `helpers` and `transport_adapter`; digest-backed payloads; 9.6 transport adapter), 3.4 (evidence path), 4.11, 4.12, 8.6 Edi; 8.3 f hook `host-step`; v7.2 r3: reaper started without `ROUNDS_RECORD_TOKEN` (N3), group kills only with a token-carrying member found via `/proc/<pid>/stat` field 5, no signal 0 (N4), line field `call` and the duplicate check, test (e) (N5), `SIGPIPE` exception and `EPIPE` forwarding (F5), the recorder rewrites payloads at record time into `payloads/` beside the log (F8), recorder mode defined (nit 3), daemon effects outside the guarantee (nit 5), fourth mutant |
+| PT-19 | 9 (all of 9.1–9.7: framing with the stream byte and direction rule, messages, `hello` with the fixed `schema`, `boot_id`, `upload_streams` and the drain in every outcome, ops including the LUID join (9.4.7; v7: `STATUS_BUFFER_TOO_SMALL` retry) and the console screenshot helper (9.4.8), the interactive worker and session-local job objects (9.4.1, v7; v7.1: the worker exits when `PeekNamedPipe` or a frame write reports its pipe closed, never opens the service process; 9.7 `exec-service-kill`; v7.2: registered from task XML, no `/tr`, offline length test), paths, `child runner-check`), 1.2 allowlist; live: 9.7 in wave 3; 8.3 f hook `runner-session` (with PT-21) |
+| PT-20 | 6.9 (v6: several manifests per program, duplicate-invocation refusal, coverage by any manifest; v7: `steps` in the duplicate tuple, `run:<name>` checks, `risk` ≥ profile, `program` subpaths, regex dialect validated with `regex-syntax`, the inventory groups 1–3 and dispositions), 1.4 `regex-syntax`; v7.2: the validator switches to `verdict::compile` when PT-23-3 vendors `regex` |
+| PT-21 | 4.9, 6.1 `run`, 8.4, 6.9 `run:<name>` prerequisite (v7); calls PT-11's binding check and PT-14's `check_run_allowed`; v7.2: calls PT-23-3's `rounds-core::verdict::judge` (6.9), never reimplements the verdict |
 | PT-22 | 4.10, 4.16 `serve`, 8.6 (scheduler, Edi), 3.2 `queue/`, `slots/`; extends 13.1; 8.3 f hook `slot-lease` |
-| PT-23 | 6.9 verdict (`EXIT <code>` last; `--reference <kind>`; `ROUNDS_OUT_DIR`; v7: line splitting and `regex::bytes` matching, 1.4 `regex`) |
+| PT-23 | PT-23-2 (merged): the probe side of 6.9 (`EXIT <code>` last, `--reference <kind>`, `ROUNDS_OUT_DIR`, `ROUNDS_REFERENCE_DIR`). PT-23-3 (v7.2): the tool-side verdict `rounds-core::verdict::judge` (6.9 rules 1–4, line splitting, `regex::bytes`, 1.4 `regex`; 6.1 `exit_line_ok`, `judged`, `unmatched_patterns`) with offline tests on recorded stdout; `verdict::compile` shared with the `manifests` validator (6.9, v7.2) |
 | PT-24 | 6.9 |
 | PT-25 | 2 snapshot key, 3.4 snapshots, 6.1 `snapshot`, 4.9 `--cold` |
 | PT-26 | 2.2, 6.9 reference pass, 3.1 `artifacts/references/` |
@@ -3510,19 +4041,19 @@ and Edi admission; PT-33 with `gc` and `--report`; PT-16/PT-17 with recovery rul
 | PT-28 | 4.9 `--batch`, 6.1 `batch` |
 | PT-29 | 4.12, 3.4 channel (D5) and `slot define` (4.11), 6.3 `base_recorded`; wave 3 (13), including the named c00-on-c01 exception of 10.2 step 4 |
 | PT-30 | 8.8, 4.11 quarantine, 6.1 `quarantine`, 10.1 `journal follow`; 8.3 f hook `xid` |
-| PT-31 | 9.4.4 `osvgpu-ringlog.exe` provider, 6.1 `ring_log` |
+| PT-31 | 9.4.4 `osvgpu-ringlog.exe` provider, 6.1 `ring_log`; v7.2: may make the PDB and its GUID deterministic, then removes 6.2's CodeView mask by contract change |
 | PT-32 | 5.2, 5.3, 4.16 `serve` credentials/`mcp`; D2, D4 |
-| PT-33 | 4.14 (D7, D7-E1, `gc-daily`), `gc --report`; extends 13.1 |
+| PT-33 | 4.14 (D7, D7-E1, `gc-daily`), `gc --report`; extends 13.1; v7.2: toolchain removal only under the `toolchain` lock (4.14 "Toolchain removal": `LOCK_NB` around the batch, released before the mirror maintenance); v7.2 r3: a toolchain imported by a job whose `caller.card` is not Done is kept (4.14 item 8, F6) |
 | PT-34 | 6.1, 7, 4.13, 5.1 `[board]` |
 | PT-35 | 6.9 `collectors`, 6.1 `collectors`, 12 |
 | PT-36 | 6.9, 9.4 `exec` interactive, `screenshot`, `trace` |
 | PT-37 | 6.4 `rounds-ctest`, the `test-c` target with `C_HOST_TEST_CASES` and `SUITES <n>`, one `SUITE` line per binary, case IDs `c-tests::<suite>::<case>`; the `c-tests` entry rule (13). PT-37 designs the fake WDK header set itself and submits the design with its first patch for architect review; there is no separate note |
-| PT-38 | 6.4 `case-compare`, case IDs and `windrivers2/tests/host/case-map.toml` for script-style Python suites; the v6 direction rule (`agree`/`c-stricter`/`c-weaker`, owner decision D13; v7: `survived-both` and the gate block's `case_compare.mutants`) |
-| PT-39 | 12 destinations, 6.4 |
+| PT-38 | 6.4 `case-compare`, case IDs and `windrivers2/tests/host/case-map.toml` for script-style Python suites; the v6 direction rule (`agree`/`c-stricter`/`c-weaker`, owner decision D13; v7: `survived-both` and the gate block's `case_compare.mutants`); v7.2: `[[c_only]]` infrastructure suites in `case-map.toml` (6.4) |
+| PT-39 | 12 destinations, 6.4; v7.2: 4.18 (`rounds-core::gen`, `rounds gen`, multicall `osvgpu-gen`, the generator table with `gl-fragment` and `vulkan-icd-argv`, canonical bytes, the comparable legacy message, the five Makefile recipe lines, the `BUILD_RECIPE` rule, fixtures, determinism, mutants, ledger moves), 1.4 `roxmltree` 0.20.0 vendored, 6.4 builtins `generated`/`gen-parity`, 12.2 (`gen_wsi_profile_table.py` obsolete); v7.2 r3: `gl-fragment` escapes every code point outside `0x20..0x7E` (N1); the generator lead-in names the other recipe scripts and their owners (N2) |
 | PT-40 | 1.1 `nvos` crate, 4.17 |
 | PT-41 | 4.17, 5.2 publisher rows; the NVOS interface contract is PT-41's own addendum to this note |
 | PT-42 | 13 (rehearsal root, recorded old-route times), 8.3 drills, 10.2 foreign-change drill |
-| PT-43 | 12.3 `--cutover`, 6.4 `script-ban` |
+| PT-43 | 12.3 `--cutover`, 6.4 `script-ban`; v7.2: 4.18 deletes the `python3` branches, the `$(if …)`, the two `tools/*.py` prerequisites of `$(VULKAN_CATALOG_TABLE)` and the `tools/extract_gl_fragment.py` prerequisite of `$(BUILD)/production_gl_fragment.h` |
 | PT-44 | 5.2, 11, 3.1 shared cache deviation, 10.2 (AGENTS.md lane rules replaced) |
 
 ## 15. Decisions
@@ -3774,3 +4305,32 @@ None.
   without `created` is case 5 (finding 1); 3.3 one `removed` per entry (finding 3); `work start` reservation lock
   `work-<card>-<n>`, `scheduler` no longer held across the clone (finding 4); `work drop` holds `ledger` only per
   append (finding 6); case 1 stops a Wine retry step (finding 7). No other change.
+- 2026-12-03, v7.2: amendment PT-01-9, revision 2 PT-01-10 (review PT-01-9 R1–R7, F1–F4, nits). **Generators
+  (PT-39, #481):** new 4.18 `rounds gen` and the `osvgpu-gen` multicall in `rounds-core::gen`, the generator table
+  (`vulkan-unsupported` checked-in; `vulkan-catalog-sweep`, `gl-fragment`, `vulkan-icd-argv` build), canonical output
+  bytes, the comparable legacy message, the side-by-side recipes of five Makefile targets with `OSVGPU_GEN` (8.5),
+  the `osvgpu-gen` link for every make job and in both multicall lists, gate builtins `generated` and `gen-parity`
+  (6.4), the `BUILD_RECIPE` rule for whichever of PT-09/PT-39 lands second, parity proof and ledger moves, PT-43's
+  prerequisite removal; `gen_wsi_profile_table.py` becomes obsolete (12.2); 1.4 approves `roxmltree` 0.20.0; roles
+  (5.2), the 120 s timeout (8.4), Makefile line numbers at `0baec4d00`. **Locks (PT-07-1r finding 3, #449; PT-06-2
+  finding 4):** `toolchain import` takes the new `toolchain` lock (`LOCK_NB`) while holding `scheduler`, not
+  `mirror`; recovery holds it across its `toolchain-partial` entries and tests `artifact-<key>` before removing an
+  `artifact-partial`; `gc` holds it only around toolchain removal; the global order is `serve`, `scheduler`,
+  `slot-<slot>`, `work-<card>-<n>`, `mirror`, `src-main`, `artifact-<key>`, `versions`, `toolchain`, `ledger` (4.4,
+  4.14, 8.2, 8.3 a). 8.5 lists `ROUNDS_DRIVER_TOOLCHAIN`, `CCACHE_CONFIGPATH`, `CCACHE_TEMPDIR`,
+  `PYTHONDONTWRITEBYTECODE` (PT-07-1r N1). **Repro (PT-08-1):** symbol-enabled profiles mask exactly the CodeView
+  `RSDS` GUID of the unsigned SYS; signed SYS, catalogue, `SHA256SUMS` and ISO are re-made per side from
+  `logs/multicall.jsonl`; the PDB is recorded only; `repro.outcome` `masked-codeview`, `masked` entries (6.1, 6.2,
+  6.8); PT-31 may remove the mask. **Verdict (PT-23-2 findings 2–3, PT-20-3):** PT-23-3 owns
+  `rounds-core::verdict::judge` and `compile`, which the `manifests` validator shares; `[[c_only]]` infrastructure
+  suites in `case-map.toml`. **Recorder (PT-18-2):** `signal` and `cancelled` fixture fields, the reaper and its
+  cancellation guarantee with `kill` and process groups only (`raise_self` added to `sys_unix.rs`), guest header
+  `helpers` and `transport_adapter`, the recording-session-only transport adapter, digest-backed payloads (9.6, 9.8,
+  1.4). **Runner (PT-19-5):** 9.7 `exec-service-kill` registers its task from XML, no `/tr`. 4.1 row 1 covers non-job
+  checks. 13 and 14 updated.
+- 2026-12-03, v7.2 revision 3: PT-01-12 (review PT-01-10 N1–N7, F5–F8, nits 1–6): `gl-fragment` escapes outside
+  `0x20..0x7E` (4.18); generator lead-in names the other recipe scripts and owners (4.18); 9.8 reaper without the
+  token, group kills only with a token-carrying member (`/proc/<pid>/stat` field 5, no signal 0 in 1.4), line field
+  `call` with the duplicate check, `SIGPIPE`/`EPIPE` rules, recorder-time payload rewrite, recorder mode, daemon
+  effects; 8.2/8.6 build admission before `artifact-<key>`; 6.2 mask only on scratch-built sides; 4.14 item 8 keeps
+  a toolchain imported for a non-Done card; 8.3 a `toolchain-partial` batch last; `Makefile:478`; 14 rows.
