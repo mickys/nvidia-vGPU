@@ -179,7 +179,7 @@ impl Verified {
         Ok(verified)
     }
 
-    fn open_inventory(toolchains: &Path, name: &str) -> io::Result<Self> {
+    pub(crate) fn open_inventory(toolchains: &Path, name: &str) -> io::Result<Self> {
         let rust = name.strip_prefix("rust-").is_some_and(|version| {
             let components: Vec<_> = version.split('.').collect();
             components.len() == 3
@@ -314,6 +314,70 @@ impl Verified {
             digest,
             manifest: Manifest { entries },
         })
+    }
+
+    /// Return the bin entry after checking that its entire resolution is inventoried.
+    pub fn program(&self, name: &str) -> io::Result<PathBuf> {
+        let mut components = Path::new(name).components();
+        if !matches!(components.next(), Some(Component::Normal(part)) if part == name) || components.next().is_some() {
+            return Err(invalid("invalid toolchain program name"));
+        }
+        let relative = Path::new("bin").join(name);
+        let entry = self.root.join(&relative);
+        let mismatch = || {
+            invalid(format!(
+                "refused: toolchain {} modified: {}",
+                self.digest,
+                relative.display()
+            ))
+        };
+        let mut pending = entry.clone();
+        // Follow at most the kernel's symlink limit, checking directory links too.
+        'resolve: for _ in 0..=40 {
+            let mut resolved = PathBuf::new();
+            let mut components = pending.components();
+            while let Some(component) = components.next() {
+                resolved.push(component.as_os_str());
+                let metadata = fs::symlink_metadata(&resolved).map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        mismatch()
+                    } else {
+                        error
+                    }
+                })?;
+                let local = resolved.strip_prefix(&self.root).ok();
+                let key = local.unwrap_or(&resolved);
+                if metadata.is_symlink() {
+                    let target = fs::read_link(&resolved)?;
+                    if !safe_path(&target)
+                        || !self
+                            .manifest
+                            .entries
+                            .get(&("link", key.to_owned()))
+                            .is_some_and(|expected| target.as_os_str() == expected.as_str())
+                    {
+                        return Err(mismatch());
+                    }
+                    pending = resolved
+                        .parent()
+                        .ok_or_else(mismatch)?
+                        .join(target)
+                        .join(components.as_path());
+                    continue 'resolve;
+                }
+                if components.as_path().as_os_str().is_empty() {
+                    let kind = if local.is_some() { "file" } else { "system" };
+                    if metadata.is_file()
+                        && mode(&metadata) & 0o111 != 0
+                        && self.manifest.entries.contains_key(&(kind, key.to_owned()))
+                    {
+                        return Ok(entry);
+                    }
+                    return Err(mismatch());
+                }
+            }
+        }
+        Err(mismatch())
     }
 
     pub fn digest(&self) -> &str {

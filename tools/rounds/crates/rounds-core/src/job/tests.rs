@@ -1,6 +1,6 @@
 use super::*;
 use crate::result::{Caller, Inputs, Role, Timings, Tool};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static FIXTURE_SEQUENCE: AtomicU32 = AtomicU32::new(0);
@@ -23,6 +23,16 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let toolchains = self.0.join("tmp/toolchain");
+        if let Ok(entries) = fs::read_dir(toolchains) {
+            for entry in entries {
+                let root = entry.unwrap().path();
+                if root.is_dir() {
+                    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+                    fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+        }
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
@@ -101,6 +111,9 @@ fn wait_for_job_unlock(state: &State, job_dir: &Path) {
 fn rejects_output_escapes_and_repairs_torn_ledger_tail() {
     let fixture = Fixture::new();
     let state = State::open(&fixture.0).unwrap();
+    let within_state = state.tmp().join("state");
+    symlink(within_state, state.tmp().join("state-alias")).unwrap();
+    assert!(state.path("state-alias/ledger.jsonl").is_err());
     let outside = fixture.0.join("src");
     symlink(&outside, state.tmp().join("escape")).unwrap();
     for path in [
@@ -342,7 +355,11 @@ fn job_child() {
     let id = id.as_str();
     let state = State::open(Path::new(&root)).unwrap();
     let scheduler = state.scheduler().unwrap();
-    let mut job = scheduler.create_admitted(spec(id)).unwrap();
+    let mut document = spec(id);
+    if let Ok(digest) = std::env::var("ROUNDS_TEST_WINE_TOOLCHAIN") {
+        document.inputs.toolchain = digest;
+    }
+    let mut job = scheduler.create_admitted(document).unwrap();
     drop(scheduler);
     let stage = std::env::var("ROUNDS_TEST_CHECKPOINT").unwrap();
     let mode = match stage.as_str() {
@@ -738,19 +755,115 @@ fn leaderless_group_without_marker_is_left_alive_with_scratch() {
     assert!(!live_members(pid).is_empty());
 }
 
+#[derive(Clone, Copy)]
+enum WineTarget {
+    Copied,
+    System,
+    UnlistedSystem,
+}
+
+fn wine_toolchain(state: &State, script: &str, target_kind: WineTarget) -> String {
+    let target = state.tmp().join("wineserver-stable");
+    let link = state.tmp().join("wineserver-link");
+    let hash = crate::sha256(script.as_bytes()).unwrap();
+    let (manifest, bin_link) = match target_kind {
+        WineTarget::Copied => (
+            format!("file  {hash}  555  bin/wineserver-stable\nlink  wineserver-stable  bin/wineserver\n"),
+            PathBuf::from("wineserver-stable"),
+        ),
+        WineTarget::System | WineTarget::UnlistedSystem => {
+            // PT-07 import links bin/wineserver through the host's recorded links.
+            fs::write(&target, script).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+            symlink(&target, &link).unwrap();
+            let links = format!(
+                "link  {}  {}\nlink  {}  bin/wineserver\n",
+                target.display(),
+                link.display(),
+                link.display(),
+            );
+            let manifest = if matches!(target_kind, WineTarget::System) {
+                format!("{links}system  {hash}  555  {}\n", target.display())
+            } else {
+                links
+            };
+            (manifest, link)
+        }
+    };
+    let digest = crate::sha256(manifest.as_bytes()).unwrap();
+    let root = state.tmp().join("toolchain").join(&digest);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    if matches!(target_kind, WineTarget::Copied) {
+        let target = root.join("bin/wineserver-stable");
+        fs::write(&target, script).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    symlink(bin_link, root.join("bin/wineserver")).unwrap();
+    for (name, contents) in [("MANIFEST", manifest.as_str()), ("MANIFEST.sha256", &digest)] {
+        let path = root.join(name);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    for path in [root.join("bin"), root] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    digest
+}
+
+#[test]
+fn wine_cleanup_runs_inventoried_server_with_private_prefix() {
+    for target in [WineTarget::System, WineTarget::Copied] {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let mut document = spec(&fixture.1);
+        document.inputs.toolchain = wine_toolchain(
+            &state,
+            concat!(
+                "#!/bin/sh\n",
+                "[ \"$#\" = 1 ] && [ \"$1\" = -k ] && [ \"$WINEPREFIX\" = \"$PWD/wine\" ] ",
+                "&& [ -d \"$WINEPREFIX\" ] || exit 1\n",
+                "printf invoked > ../../../../wine-stopped\n"
+            ),
+            target,
+        );
+        let scheduler = state.scheduler().unwrap();
+        let job = scheduler.create_admitted(document).unwrap();
+        drop(scheduler);
+        let paths = JobPaths::new(&state, &fixture.1).unwrap();
+        fs::create_dir_all(paths.scratch.join("wine")).unwrap();
+        assert_eq!(job.finish(Status::Pass, "passed").unwrap().status, Status::Pass);
+        assert_eq!(fs::read_to_string(fixture.0.join("wine-stopped")).unwrap(), "invoked");
+        assert!(paths.run.join("result.json").is_file());
+        assert!(!paths.job.exists());
+    }
+}
+
+#[test]
+fn wine_cleanup_refuses_unlisted_system_target() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let mut document = spec(&fixture.1);
+    document.inputs.toolchain = wine_toolchain(&state, "#!/bin/sh\nexit 0\n", WineTarget::UnlistedSystem);
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(document).unwrap();
+    drop(scheduler);
+    let scratch = job.paths.scratch.clone();
+    fs::create_dir_all(scratch.join("wine")).unwrap();
+    let error = job.finish(Status::Pass, "passed").unwrap_err();
+    assert!(error.to_string().ends_with(": bin/wineserver"), "{error}");
+    assert!(scratch.is_dir());
+}
+
 #[test]
 fn wine_cleanup_requires_success_before_scratch_removal() {
     let fixture = Fixture::new();
     let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
     let scheduler = state.scheduler().unwrap();
-    let job = scheduler.create_admitted(spec(id)).unwrap();
+    let mut document = spec(id);
+    document.inputs.toolchain = wine_toolchain(&state, "#!/bin/sh\n[ -f retry ]\n", WineTarget::System);
+    let job = scheduler.create_admitted(document).unwrap();
     drop(scheduler);
-    let server = state
-        .path(format!("toolchain/{}/bin/wineserver", job.record.spec.inputs.toolchain))
-        .unwrap();
-    fs::create_dir_all(server.parent().unwrap()).unwrap();
-    fs::copy("/usr/bin/false", &server).unwrap();
     let scratch = job.paths.scratch.clone();
     let archived = job.paths.log.join("job.json");
     fs::create_dir_all(scratch.join("wine")).unwrap();
@@ -760,7 +873,7 @@ fn wine_cleanup_requires_success_before_scratch_removal() {
     assert!(scratch.is_dir());
     assert!(state.scheduler().unwrap().recovery_errors.contains_key(id));
     assert!(scratch.is_dir());
-    fs::copy("/usr/bin/true", &server).unwrap();
+    fs::write(scratch.join("retry"), "").unwrap();
     assert!(state.scheduler().unwrap().recovery_errors.is_empty());
     assert!(!scratch.exists());
 }
@@ -944,8 +1057,16 @@ fn checkpoint_child(fixture: &Fixture, test: &str, stage: &str, marker: &Path) -
     } else {
         "ROUNDS_TEST_RECOVERY_ROOT"
     };
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    // Wine tests install exactly one toolchain before spawning the job owner.
+    if root_var == "ROUNDS_TEST_ROOT"
+        && let Ok(mut entries) = fs::read_dir(fixture.0.join("tmp/toolchain"))
+        && let Some(root) = entries.next()
+    {
+        command.env("ROUNDS_TEST_WINE_TOOLCHAIN", root.unwrap().file_name());
+    }
     ChildCleanup(
-        Command::new(std::env::current_exe().unwrap())
+        command
             .args(["--exact", &format!("job::tests::{test}"), "--nocapture"])
             .env(root_var, &fixture.0)
             .env("ROUNDS_TEST_JOB_ID", &fixture.1)
@@ -994,6 +1115,10 @@ fn recovery_killed_at_each_finish_step() {
         let marker = state.path("checkpoint").unwrap();
         let _guard = MarkerCleanup(format!("{id}:0"));
         let _wine_guard = MarkerCleanup(format!("{id}:1"));
+        let wine = matches!(stage, "wine-spawned" | "wine-stopped");
+        if wine {
+            wine_toolchain(&state, "#!/bin/sh\nexit 0\n", WineTarget::System);
+        }
         let mut job = checkpoint_child(&fixture, "job_child", "multi-member", &marker);
         wait_marker(&mut job, &marker, "multi-member");
         let paths = JobPaths::new(&state, id).unwrap();
@@ -1007,12 +1132,7 @@ fn recovery_killed_at_each_finish_step() {
             .pgid;
         let _cleanup = GroupCleanup(Some(group));
         drop(job);
-        if matches!(stage, "wine-spawned" | "wine-stopped") {
-            let server = state
-                .path(format!("toolchain/{}/bin/wineserver", spec(id).inputs.toolchain))
-                .unwrap();
-            fs::create_dir_all(server.parent().unwrap()).unwrap();
-            fs::copy("/usr/bin/true", server).unwrap();
+        if wine {
             fs::create_dir_all(paths.scratch.join("wine")).unwrap();
         }
         fs::remove_file(&marker).unwrap();
@@ -1091,7 +1211,9 @@ fn published_result_with_scratch_takes_precedence_over_job_records() {
     let state = State::open(&fixture.0).unwrap();
     let id = &fixture.1;
     let scheduler = state.scheduler().unwrap();
-    let mut job = scheduler.create_admitted(spec(id)).unwrap();
+    let mut document = spec(id);
+    document.inputs.toolchain = wine_toolchain(&state, "#!/bin/sh\n[ -f retry ]\n", WineTarget::System);
+    let mut job = scheduler.create_admitted(document).unwrap();
     drop(scheduler);
     set_completion(&mut job.record, &mut job.result, Status::Pass, "published");
     write_result(&state, &job.paths, &job.result).unwrap();
@@ -1101,11 +1223,6 @@ fn published_result_with_scratch_takes_precedence_over_job_records() {
     state.write(&archived, b"preserve this archived file").unwrap();
     let journal = job.paths.log.join("steps.jsonl");
     state.write(&journal, b"preserve this archived journal").unwrap();
-    let server = state
-        .path(format!("toolchain/{}/bin/wineserver", job.result.inputs.toolchain))
-        .unwrap();
-    fs::create_dir_all(server.parent().unwrap()).unwrap();
-    fs::copy("/usr/bin/false", &server).unwrap();
     fs::create_dir_all(job.paths.scratch.join("wine")).unwrap();
     let paths = JobPaths::new(&state, id).unwrap();
     drop(job);
@@ -1115,7 +1232,7 @@ fn published_result_with_scratch_takes_precedence_over_job_records() {
     assert!(errors[id].to_string().contains("wineserver -k failed"), "{errors:?}");
     drop(scheduler);
     assert!(paths.scratch.exists());
-    fs::copy("/usr/bin/true", &server).unwrap();
+    fs::write(paths.scratch.join("retry"), "").unwrap();
     assert!(state.scheduler().unwrap().recovery_errors.is_empty());
     assert!(!paths.job.exists());
     assert_eq!(fs::read(published).unwrap(), bytes);
@@ -1221,19 +1338,17 @@ fn published_result_recovery_stops_orphaned_wine_retry() {
     let id = &fixture.1;
     let state = State::open(&fixture.0).unwrap();
     let marker = state.path("checkpoint").unwrap();
+    wine_toolchain(
+        &state,
+        "#!/bin/sh\n[ -f retry ] || exec /usr/bin/sleep 300\n",
+        WineTarget::System,
+    );
     let mut owner = checkpoint_child(&fixture, "job_child", "result", &marker);
     wait_marker(&mut owner, &marker, "result");
     drop(owner);
     let paths = JobPaths::new(&state, id).unwrap();
     let published = paths.run.join("result.json");
     let original = fs::read(&published).unwrap();
-    let server = state
-        .path(format!("toolchain/{}/bin/wineserver", spec(id).inputs.toolchain))
-        .unwrap();
-    fs::create_dir_all(server.parent().unwrap()).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(&server, b"#!/bin/sh\nexec /usr/bin/sleep 300\n").unwrap();
-    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(paths.scratch.join("wine")).unwrap();
     fs::remove_file(&marker).unwrap();
     let mut recovery = checkpoint_child(&fixture, "recovery_child", "wine-spawned", &marker);
@@ -1244,8 +1359,7 @@ fn published_result_recovery_stops_orphaned_wine_retry() {
     let groups = marked_groups(step_marker).unwrap();
     assert_eq!(groups.len(), 1);
     drop(recovery);
-    fs::rename(&server, server.with_file_name("sleeping-server")).unwrap();
-    fs::copy("/usr/bin/true", &server).unwrap();
+    fs::write(paths.scratch.join("retry"), "").unwrap();
     assert!(state.scheduler().unwrap().recovery_errors.is_empty());
     assert!(
         live_members(*groups.first().unwrap()).is_empty(),

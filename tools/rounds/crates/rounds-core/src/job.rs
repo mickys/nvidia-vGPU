@@ -1302,7 +1302,10 @@ fn stop_wine(state: &State, paths: &JobPaths, document: &Document, journal: &Pat
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(io::Error::other("invalid Wine toolchain digest"));
     }
-    let server = state.path(format!("toolchain/{digest}/bin/wineserver"))?;
+    let toolchains = state.path("toolchain")?;
+    state.path(toolchains.join(digest))?;
+    // Cleanup depends on the recorded executable inventory, including during recovery.
+    let server = crate::toolchain::Verified::open_inventory(&toolchains, digest)?.program("wineserver")?;
     let journal = state.path(journal)?;
     let marker = format!(
         "{}:{}",
