@@ -7,8 +7,21 @@
  * runs host semaphore releases that wait for idle and faults on anything
  * else. */
 
+#include "standin_methods.inc"
+
 #define MOCK_BUFFERS 40
 #define MOCK_SUBMISSIONS 2048
+/* Buffers the copy tests name (card #264): pieces of one mapped range, given
+ * out as resources. */
+#define MOCK_DATA_ADDRESS 0x7100000000ull
+#define MOCK_DATA_BYTES (512u * 1024u)
+#define MOCK_RT_ADAPTER ((HANDLE)1)
+
+enum mock_copy { MOCK_COPY_BIND, MOCK_COPY_REFUSE, MOCK_COPY_REFUSE_STATUS,
+    MOCK_COPY_NO_CALLBACK,
+    MOCK_COPY_RUNTIME_NULL_DEVICE, /* the runtime refuses hDevice NULL */
+    MOCK_COPY_RUNTIME_ADAPTER,     /* the runtime refuses the adapter handle */
+};
 #define MOCK_TARGET_ADDRESS 0x7000000000ull
 #define MOCK_TARGET_DWORDS 2048
 
@@ -45,7 +58,15 @@ static struct {
     HANDLE error_device, error_list;
     BYTE *leaked;
     UINT32 target[MOCK_TARGET_DWORDS];
+    enum mock_copy copy; /* what the miniport answers */
+    int escape_calls, twod_bound;
+    HANDLE escape_context;
+    HANDLE escape_devices[4]; /* hDevice of each escape */
+    struct { const char *label; UINT value; } traces[16];
+    int trace_count;
+    unsigned copies, copied_bytes;
 } mock;
+static DECLSPEC_ALIGN(4096) BYTE mock_data[MOCK_DATA_BYTES];
 
 #define MOCK_RT_DEVICE ((HANDLE)0x1111)
 #define MOCK_RT_QUEUE ((HANDLE)0x2222)
@@ -53,6 +74,9 @@ static struct {
 
 static BYTE *mock_translate(D3DGPU_VIRTUAL_ADDRESS address, UINT bytes)
 {
+    if (address >= MOCK_DATA_ADDRESS && address - MOCK_DATA_ADDRESS <= MOCK_DATA_BYTES &&
+        bytes <= MOCK_DATA_BYTES - (address - MOCK_DATA_ADDRESS))
+        return mock_data + (address - MOCK_DATA_ADDRESS);
     if (address >= MOCK_TARGET_ADDRESS &&
         address + bytes <= MOCK_TARGET_ADDRESS + sizeof(mock.target))
         return (BYTE *)mock.target + (address - MOCK_TARGET_ADDRESS);
@@ -65,32 +89,44 @@ static BYTE *mock_translate(D3DGPU_VIRTUAL_ADDRESS address, UINT bytes)
     return NULL;
 }
 
+static unsigned char *mock_translate_byte(void *context, uint64_t address)
+{
+    (void)context;
+    return mock_translate(address, 1);
+}
+
+/* Counted before the last release lets the driver reuse the slot. */
+static void mock_count_executed(void *context)
+{
+    (void)context;
+    InterlockedIncrement(&mock.executed);
+    MemoryBarrier();
+}
+
+/* Releases that wait for idle and, where the channel has the copy object,
+ * NV902D copies (standin_methods.inc); anything else is a fault. */
 static void mock_execute_next(void)
 {
     const LONG index = mock.executed;
     const UINT bytes = mock.submissions[index].bytes;
     const UINT32 *words =
         (const UINT32 *)mock_translate(mock.submissions[index].address, bytes);
-    if (!words || bytes % 20u) {
+    if (!words || bytes % 4u) {
         InterlockedExchange(&mock.fault, 1);
         InterlockedIncrement(&mock.executed);
         return;
     }
-    for (UINT at = 0; at < bytes / 4u; at += 5) {
-        UINT32 command[5];
-        memcpy(command, words + at, sizeof(command));
-        BYTE *to = command[0] == 0x20040004u && command[4] == 0x01000002u ?
-            mock_translate(((UINT64)command[1] << 32) | command[2], 4) : NULL;
-        /* Counted before the last release lets the driver reuse the slot. */
-        if (at + 5 >= bytes / 4u)
-            InterlockedIncrement(&mock.executed);
-        if (!to) {
-            InterlockedExchange(&mock.fault, 1);
-            continue;
-        }
-        MemoryBarrier();
-        *(volatile UINT32 *)to = command[3];
-    }
+    struct standin_run run = {
+        .twod_bound = mock.twod_bound, .before_last_release = mock_count_executed,
+    };
+    standin_execute(words, bytes / 4u, mock_translate_byte, NULL, &run);
+    mock.copies += run.copies;
+    mock.copied_bytes += run.copied_bytes;
+    if (run.fault)
+        InterlockedExchange(&mock.fault, 1);
+    /* Counted once in any case: before the last release, or here. */
+    if (mock.executed == index)
+        InterlockedIncrement(&mock.executed);
 }
 
 static DWORD WINAPI mock_gpu_thread(void *unused)
@@ -325,7 +361,72 @@ static void APIENTRY mock_set_list_error(D3D12DDI_HRTCOMMANDLIST list, HRESULT s
     mock.error_list = list.handle;
 }
 
+/* OSVGPU_ESCAPE_BIND_PROCESS_COPY as the miniport answers it: on the
+ * runtime's adapter, naming one of the queues' contexts. */
+static HRESULT APIENTRY mock_escape(HANDLE adapter, const D3DDDICB_ESCAPE *args)
+{
+    if (mock.escape_calls < 4)
+        mock.escape_devices[mock.escape_calls] = args->hDevice;
+    ++mock.escape_calls;
+    osvgpu_escape_packet *packet = args->pPrivateDriverData;
+    /* A runtime that refuses a handle answers before the miniport sees the
+     * packet. */
+    if (mock.copy == MOCK_COPY_RUNTIME_ADAPTER ||
+        (mock.copy == MOCK_COPY_RUNTIME_NULL_DEVICE && !args->hDevice))
+        return E_INVALIDARG;
+    if (adapter != MOCK_RT_ADAPTER ||
+        (args->hDevice && args->hDevice != MOCK_RT_DEVICE) || args->Flags.Value ||
+        args->PrivateDriverDataSize != sizeof(*packet) || !packet ||
+        packet->magic != OSVGPU_ESCAPE_MAGIC || packet->version != OSVGPU_ESCAPE_VERSION ||
+        packet->operation != OSVGPU_ESCAPE_BIND_PROCESS_COPY || packet->status ||
+        packet->payload[0] || packet->payload[1] || packet->payload[2] ||
+        packet->payload[3] || (ULONG_PTR)args->hContext <= 0x5000u ||
+        (ULONG_PTR)args->hContext > 0x5000u + (ULONG_PTR)mock.context_calls) {
+        InterlockedExchange(&mock.bad_call, __LINE__);
+        return E_INVALIDARG;
+    }
+    mock.escape_context = args->hContext;
+    if (mock.copy == MOCK_COPY_BIND && args->hDevice)
+        InterlockedExchange(&mock.bad_call, __LINE__); /* no second call needed */
+    if (mock.copy == MOCK_COPY_REFUSE) {
+        packet->status = 0xc0000001u; /* STATUS_UNSUCCESSFUL: the host said no */
+        return E_FAIL;
+    }
+    if (mock.copy == MOCK_COPY_REFUSE_STATUS) {
+        packet->status = 0xc00000bbu; /* refused in the packet only */
+        return S_OK;
+    }
+    packet->payload[0] = OSVGPU_TWOD_CLASS;
+    mock.twod_bound = 1;
+    return S_OK;
+}
+
+static void test_copy_trace(const char *label, UINT value)
+{
+    if (mock.trace_count < (int)(sizeof(mock.traces) / sizeof(*mock.traces))) {
+        mock.traces[mock.trace_count].label = label;
+        mock.traces[mock.trace_count].value = value;
+    }
+    ++mock.trace_count;
+}
+
+/* The value of the trace line `label`, or ~0u if there is none. */
+static UINT traced(const char *label)
+{
+    for (int i = 0; i < mock.trace_count && i < (int)(sizeof(mock.traces) / sizeof(*mock.traces)); ++i)
+        if (!strcmp(mock.traces[i].label, label))
+            return mock.traces[i].value;
+    return ~0u;
+}
+
 static const D3DDDI_DEVICECALLBACKS mock_kernel = {
+    .pfnMapGpuVirtualAddressCb = mock_map,
+    .pfnFreeGpuVirtualAddressCb = mock_unmap,
+    .pfnMakeResidentCb = mock_make_resident,
+    .pfnSubmitCommandCb = mock_submit,
+    .pfnEscapeCb = mock_escape,
+};
+static const D3DDDI_DEVICECALLBACKS mock_kernel_no_escape = {
     .pfnMapGpuVirtualAddressCb = mock_map,
     .pfnFreeGpuVirtualAddressCb = mock_unmap,
     .pfnMakeResidentCb = mock_make_resident,
@@ -371,7 +472,8 @@ static int open_test_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTE
         .hRTDevice = {MOCK_RT_DEVICE},
         .Interface = (UINT)(D3D12DDI_SUPPORTED_0062 >> 32),
         .Version = 0x00020000,
-        .pKTCallbacks = with_callbacks ? &mock_kernel : NULL,
+        .pKTCallbacks = !with_callbacks ? NULL :
+            mock.copy == MOCK_COPY_NO_CALLBACK ? &mock_kernel_no_escape : &mock_kernel,
         .hDrvDevice = {storage},
         .p12UMCallbacks_0062 = with_callbacks ? &mock_core : NULL,
     };
@@ -834,14 +936,14 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
     CHECK(!check_list_is_not_run(funcs, adapter, list));
     CHECK(!mock.target[0]);
 
-    /* Every slot but these four is the one that fails the list. */
+    /* Every slot but these five is the one that fails the list. */
     const void *const *slots = (const void *const *)&list_funcs;
     const void *unsupported;
     memcpy(&unsupported, &list_funcs.pfnDrawInstanced, sizeof(unsupported));
     unsigned others = 0;
     for (size_t i = 0; i < sizeof(list_funcs) / sizeof(void *); ++i)
         others += slots[i] != unsupported;
-    CHECK(others == 4);
+    CHECK(others == 5 && (const void *)list_funcs.pfnCopyBufferRegion != unsupported);
 
     /* Reset clears the failure. */
     reset_list(list);
@@ -925,6 +1027,278 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
     drop_queue(queue);
     CHECK(nothing_left() && !mock.bad_call);
     CHECK(!check_list_is_not_run(funcs, adapter, list));
+    free(list.pDrvPrivate);
+    return 0;
+}
+
+/* CopyBufferRegion (card #264). The buffers are pieces of mock_data at
+ * MOCK_DATA_ADDRESS, named the way card #29's resources will be named. */
+struct mock_resource { UINT64 address, bytes, mapped; };
+static struct mock_resource mock_resources[6];
+
+static BOOL osvgpu_d3d12_buffer_span(struct osvgpu_d3d12_device *device,
+    D3D12DDI_HRESOURCE handle, struct osvgpu_d3d12_span *span)
+{
+    const struct mock_resource *resource = handle.pDrvPrivate;
+    if (!device || !resource || resource < mock_resources ||
+        resource >= mock_resources + 6 || !resource->bytes)
+        return FALSE;
+    *span = (struct osvgpu_d3d12_span){resource->address, resource->bytes, resource->mapped};
+    return TRUE;
+}
+
+static D3D12DDIARG_BUFFER_PLACEMENT place(int resource, UINT64 offset)
+{
+    D3D12DDIARG_BUFFER_PLACEMENT placement;
+    memset(&placement, 0, sizeof(placement));
+    placement.BaseAddress.UMD.hResource.pDrvPrivate =
+        resource < 0 ? NULL : &mock_resources[resource];
+    placement.BaseAddress.UMD.Offset = offset;
+    return placement;
+}
+
+static void copy_region(D3D12DDI_HCOMMANDLIST list, int dst, UINT64 dst_offset, int src,
+    UINT64 src_offset, UINT64 bytes)
+{
+    list_funcs.pfnCopyBufferRegion(list, place(dst, dst_offset), place(src, src_offset), bytes);
+}
+
+static BYTE *resource_bytes(int resource)
+{
+    return mock_data + (mock_resources[resource].address - MOCK_DATA_ADDRESS);
+}
+
+static BYTE pattern(UINT64 i)
+{
+    return (BYTE)(i * 13u + 1u);
+}
+
+/* A request that fails its list with `status` and nothing else. */
+static int copy_refused(D3D12DDI_HCOMMANDLIST list, int dst, UINT64 dst_offset, int src,
+    UINT64 src_offset, UINT64 bytes, HRESULT status)
+{
+    reset_list(list);
+    mock.list_errors = 0;
+    copy_region(list, dst, dst_offset, src, src_offset, bytes);
+    CHECK(mock.list_errors == 1 && mock.list_error == status && !mock.errors);
+    list_funcs.pfnCloseCommandList(list);
+    return 0;
+}
+
+static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
+{
+    D3D12DDI_HCOMMANDQUEUE queue, second;
+    D3D12DDI_HCOMMANDLIST list, other;
+    const struct mock_resource layout[6] = {
+        {MOCK_DATA_ADDRESS, 200000, 0x40000},           /* 0: source */
+        {MOCK_DATA_ADDRESS + 0x40000, 200000, 0x30d80}, /* 1: mapped to 128 bytes past */
+        {MOCK_DATA_ADDRESS + 0x71000, 1000, 0x1000},    /* 2 */
+        {MOCK_DATA_ADDRESS + 0x72050, 64, 0x100},       /* 3: not 128-byte aligned */
+        {MOCK_DATA_ADDRESS + 0x73000, 100, 100},        /* 4: mapped short of 128 */
+        {0, 0, 0},                                      /* 5: not a buffer */
+    };
+    memcpy(mock_resources, layout, sizeof(layout));
+    for (UINT i = 0; i < 0x40000; ++i)
+        mock_data[i] = pattern(i);
+    memset(mock_data + 0x40000, 0xee, MOCK_DATA_BYTES - 0x40000);
+
+    /* Before the device has a queue it has not asked: a copy fails its list,
+     * and the device stays. */
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_list(&list) == S_OK && make_list(&other) == S_OK);
+    CHECK(!copy_refused(list, 1, 0, 0, 0, 64, E_OUTOFMEMORY) && !mock.escape_calls);
+
+    /* Asked once, by the first queue, naming its context. */
+    CHECK(make_queue(&queue) == S_OK && mock.escape_calls == 1 &&
+          mock.escape_context == (HANDLE)0x5001 && mock.twod_bound &&
+          !mock.escape_devices[0]);
+    CHECK(traced("D3D12 copy escape (hDevice NULL) call") == S_OK &&
+          traced("D3D12 copy escape (hDevice NULL) packet status") == 0 &&
+          traced("D3D12 copy escape (hDevice NULL) class") == OSVGPU_TWOD_CLASS &&
+          traced("D3D12 copy escape (hDevice runtime) call") == ~0u &&
+          traced("D3D12 copy object bound") == 1);
+    CHECK(make_queue(&second) == S_OK && mock.escape_calls == 1 && !mock.bad_call);
+
+    /* 1000 bytes from an odd source offset to an odd destination offset, then
+     * a write. One submission: the copy's words, the write, the release. */
+    reset_list(list);
+    mock.list_errors = 0;
+    copy_region(list, 1, 77, 0, 3, 1000);
+    write_word(list, 0, 0x264);
+    list_funcs.pfnCloseCommandList(list);
+    CHECK(!mock.list_errors);
+    LONG at = mock.submitted;
+    execute_one(queue, list);
+    CHECK(!mock.fault && !mock.errors && mock.copies == 1 && mock.copied_bytes == 1000 &&
+          mock.target[0] == 0x264);
+    CHECK(mock.submissions[at].bytes ==
+          (OSVGPU_TWOD_COPY_DWORDS + 2u * OSVGPU_HOST_SEMA_DWORDS) * 4u);
+    const UINT32 *words = (const UINT32 *)mock_translate(mock.submissions[at].address, 4);
+    CHECK(words && words[0] == 0x20016000u && words[1] == OSVGPU_TWOD_CLASS);
+    for (UINT i = 0; i < 0x30d80; ++i)
+        CHECK(resource_bytes(1)[i] == (i >= 77 && i < 1077 ? pattern(i - 77 + 3) : 0xee));
+
+    /* 200000 bytes, four pieces; nothing past the buffer is written. */
+    reset_list(list);
+    copy_region(list, 1, 0, 0, 0, 200000);
+    list_funcs.pfnCloseCommandList(list);
+    execute_one(queue, list);
+    CHECK(!mock.fault && !mock.errors && !mock.list_errors && mock.copies == 5 &&
+          mock.copied_bytes == 201000);
+    CHECK(!memcmp(resource_bytes(1), resource_bytes(0), 200000));
+    for (UINT i = 200000; i < MOCK_DATA_BYTES - 0x40000 && i < 0x31000; ++i)
+        CHECK(resource_bytes(1)[i] == 0xee);
+
+    /* Two lists in one call, the second reading what the first wrote; then
+     * disjoint ranges of one buffer. */
+    reset_list(list);
+    copy_region(list, 2, 0, 0, 1000, 1000);
+    list_funcs.pfnCloseCommandList(list);
+    reset_list(other);
+    copy_region(other, 1, 150000, 2, 0, 1000);
+    copy_region(other, 1, 199000, 1, 150000, 1000);
+    list_funcs.pfnCloseCommandList(other);
+    const D3D12DDI_HCOMMANDLIST pair[2] = {list, other};
+    queue_funcs.pfnExecuteCommandLists(queue, 2, pair);
+    CHECK(!mock.fault && !mock.errors && !mock.list_errors && mock.copies == 8);
+    CHECK(!memcmp(resource_bytes(1) + 150000, resource_bytes(0) + 1000, 1000) &&
+          !memcmp(resource_bytes(1) + 199000, resource_bytes(0) + 1000, 1000));
+
+    /* Requests that fail their list, and only their list. */
+    CHECK(!copy_refused(list, 1, 0, 5, 0, 16, E_INVALIDARG));   /* not a buffer */
+    CHECK(!copy_refused(list, -1, 0, 0, 0, 16, E_INVALIDARG));  /* no resource */
+    CHECK(!copy_refused(list, 1, 199990, 0, 0, 11, E_INVALIDARG));
+    CHECK(!copy_refused(list, 1, 0, 0, 199999, 2, E_INVALIDARG));
+    CHECK(!copy_refused(list, 1, 200001, 0, 0, 0, E_INVALIDARG));
+    CHECK(!copy_refused(list, 1, 0, 0, ~0ull, 2, E_INVALIDARG));
+    CHECK(!copy_refused(list, 1, 500, 1, 0, 1000, E_INVALIDARG)); /* overlap */
+    /* Overlapping over the whole range, though each of its two pieces is not:
+     * only the device's own check sees it (review N1). */
+    CHECK(!copy_refused(list, 1, 70000, 1, 0, 130000, E_INVALIDARG));
+    CHECK(!copy_refused(list, 3, 0, 0, 0, 16, E_INVALIDARG));
+    CHECK(!copy_refused(list, 0, 0, 3, 0, 16, E_INVALIDARG));
+    CHECK(!copy_refused(list, 4, 0, 0, 0, 16, E_INVALIDARG));
+    /* On a closed list. */
+    reset_list(list);
+    list_funcs.pfnCloseCommandList(list);
+    mock.list_errors = 0;
+    copy_region(list, 1, 0, 0, 0, 16);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+    /* Nothing to copy records nothing: the submission is the release alone. */
+    reset_list(list);
+    mock.list_errors = 0;
+    copy_region(list, 1, 0, 0, 0, 0);
+    list_funcs.pfnCloseCommandList(list);
+    at = mock.submitted;
+    execute_one(queue, list);
+    CHECK(!mock.list_errors && mock.submissions[at].bytes == OSVGPU_HOST_SEMA_DWORDS * 4u);
+    /* Twenty 200000-byte copies (four pieces each) fit a list; the 21st does
+     * not, and fails it without recording part of itself. */
+    reset_list(list);
+    mock.list_errors = 0;
+    for (int i = 0; i < 20; ++i)
+        copy_region(list, 1, 0, 0, 0, 200000);
+    CHECK(!mock.list_errors);
+    const UINT recorded = ((struct osvgpu_d3d12_list *)list.pDrvPrivate)->count;
+    CHECK(recorded == 20u * 4u * OSVGPU_TWOD_COPY_DWORDS);
+    copy_region(list, 1, 0, 0, 0, 200000);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY &&
+          ((struct osvgpu_d3d12_list *)list.pDrvPrivate)->count == recorded);
+    list_funcs.pfnCloseCommandList(list);
+    /* The device was never reported removed, and goes on working. */
+    reset_list(list);
+    write_word(list, 1, 0x2641);
+    list_funcs.pfnCloseCommandList(list);
+    execute_one(second, list);
+    CHECK(mock.target[1] == 0x2641 && !mock.errors && !mock.fault && !mock.bad_call);
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    device_funcs.pfnDestroyCommandList(test_device, other);
+    free(list.pDrvPrivate);
+    free(other.pDrvPrivate);
+    drop_queue(second);
+    drop_queue(queue);
+    CHECK(nothing_left() && !mock.bad_call);
+
+    /* The miniport refuses (the host refused the class), answers only in the
+     * packet, or the runtime has no escape callback: queues are made as before,
+     * the device is not asked again, a copy fails its list, and everything
+     * else still runs. */
+    const enum mock_copy refusals[] = {MOCK_COPY_REFUSE, MOCK_COPY_REFUSE_STATUS,
+        MOCK_COPY_NO_CALLBACK, MOCK_COPY_RUNTIME_ADAPTER};
+    for (unsigned k = 0; k < sizeof(refusals) / sizeof(*refusals); ++k) {
+        mock_reset(MOCK_GPU_AT_ONCE);
+        mock.copy = refusals[k];
+        CHECK(!open_test_device(funcs, adapter, 1));
+        CHECK(make_list(&list) == S_OK);
+        CHECK(make_queue(&queue) == S_OK && make_queue(&second) == S_OK);
+        CHECK(mock.escape_calls == (refusals[k] == MOCK_COPY_NO_CALLBACK ? 0 :
+                  refusals[k] == MOCK_COPY_RUNTIME_ADAPTER ? 2 : 1) &&
+              !mock.twod_bound && !mock.bad_call);
+        CHECK(traced("D3D12 copy object bound") == 0);
+        CHECK(!copy_refused(list, 1, 0, 0, 0, 64, E_OUTOFMEMORY));
+        /* A copy of nothing is still checked, and then records nothing, with
+         * no object (review N5). */
+        CHECK(!copy_refused(list, 1, 200001, 0, 0, 0, E_INVALIDARG));
+        reset_list(list);
+        mock.list_errors = 0;
+        copy_region(list, 1, 0, 0, 0, 0);
+        list_funcs.pfnCloseCommandList(list);
+        LONG zero_at = mock.submitted;
+        execute_one(queue, list);
+        CHECK(!mock.list_errors && !mock.errors &&
+              mock.submissions[zero_at].bytes == OSVGPU_HOST_SEMA_DWORDS * 4u);
+        reset_list(list);
+        write_word(list, 2, 0x2642);
+        list_funcs.pfnCloseCommandList(list);
+        execute_one(queue, list);
+        CHECK(mock.target[2] == 0x2642 && !mock.errors && !mock.fault && !mock.copies);
+        device_funcs.pfnDestroyCommandList(test_device, list);
+        drop_queue(second);
+        drop_queue(queue);
+        CHECK(nothing_left() && !mock.bad_call);
+        free(list.pDrvPrivate);
+        /* What the trace says for each (review N2). */
+        if (refusals[k] == MOCK_COPY_RUNTIME_ADAPTER)
+            CHECK(traced("D3D12 copy escape (hDevice NULL) call") == (UINT)E_INVALIDARG &&
+                  traced("D3D12 copy escape (hDevice runtime) call") == (UINT)E_INVALIDARG &&
+                  traced("D3D12 copy escape (hDevice runtime) packet status") == 0 &&
+                  !mock.escape_devices[0] && mock.escape_devices[1] == MOCK_RT_DEVICE);
+        if (refusals[k] == MOCK_COPY_REFUSE)
+            CHECK(traced("D3D12 copy escape (hDevice NULL) call") == (UINT)E_FAIL &&
+                  traced("D3D12 copy escape (hDevice NULL) packet status") == 0xc0000001u &&
+                  traced("D3D12 copy escape (hDevice runtime) call") == ~0u);
+        if (refusals[k] == MOCK_COPY_REFUSE_STATUS)
+            CHECK(traced("D3D12 copy escape (hDevice NULL) call") == S_OK &&
+                  traced("D3D12 copy escape (hDevice NULL) packet status") == 0xc00000bbu &&
+                  traced("D3D12 copy escape (hDevice runtime) call") == ~0u);
+        if (refusals[k] == MOCK_COPY_NO_CALLBACK)
+            CHECK(traced("D3D12 copy escape not made (no callback, adapter or context)") == 6 &&
+                  traced("D3D12 copy escape (hDevice NULL) call") == ~0u);
+    }
+
+    /* A runtime that refuses hDevice NULL but takes its own device handle:
+     * the second call binds the object, and the trace shows both. */
+    mock_reset(MOCK_GPU_AT_ONCE);
+    mock.copy = MOCK_COPY_RUNTIME_NULL_DEVICE;
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_list(&list) == S_OK && make_queue(&queue) == S_OK);
+    CHECK(mock.escape_calls == 2 && !mock.escape_devices[0] &&
+          mock.escape_devices[1] == MOCK_RT_DEVICE && mock.twod_bound && !mock.bad_call);
+    CHECK(traced("D3D12 copy escape (hDevice NULL) call") == (UINT)E_INVALIDARG &&
+          traced("D3D12 copy escape (hDevice NULL) packet status") == 0 &&
+          traced("D3D12 copy escape (hDevice runtime) call") == S_OK &&
+          traced("D3D12 copy escape (hDevice runtime) class") == OSVGPU_TWOD_CLASS &&
+          traced("D3D12 copy object bound") == 1);
+    reset_list(list);
+    mock.list_errors = 0;
+    copy_region(list, 1, 0, 0, 0, 64);
+    list_funcs.pfnCloseCommandList(list);
+    execute_one(queue, list);
+    CHECK(!mock.list_errors && !mock.errors && !mock.fault && mock.copies == 1);
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    drop_queue(queue);
+    CHECK(nothing_left() && !mock.bad_call);
     free(list.pDrvPrivate);
     return 0;
 }

@@ -55,6 +55,8 @@ static ULONGLONG host_refuse_fixed_below;
 /* The free of the reservation at this address is refused. */
 static ULONGLONG host_refuse_free_va;
 
+/* While set, every ALLOC_OBJECT of this class is refused (card #264). */
+static ULONG host_refuse_class;
 /* Every message in order, for checking the order of a teardown. */
 static struct { ULONG function, handle; } host_log[512];
 
@@ -239,6 +241,9 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         host_refuse_function = 0;
         return STATUS_UNSUCCESSFUL;
     }
+    if (function == OSVGPU_FN_ALLOC_OBJECT && host_refuse_class &&
+        host_u32(p + 12) == host_refuse_class)
+        return STATUS_UNSUCCESSFUL;
     switch (function) {
     case OSVGPU_FN_ALLOC_OBJECT: {
         const ULONG parent = host_u32(p + 4), handle = host_u32(p + 8);
@@ -265,6 +270,8 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
             CHECK(host_objects[i].vas == host_objects[tsg].vas);
         } else {
             (void)host_expect(parent, HOST_CHANNEL);
+            /* FERMI_TWOD_A takes no parameters (card #264). */
+            CHECK(hclass != OSVGPU_TWOD_CLASS || host_u32(p + 0x10) == 0);
             const ULONG i = host_add(HOST_CLASS, handle, 0);
             host_objects[i].hclass = hclass;
             /* A channel's classes go with it. */
@@ -462,4 +469,5 @@ static void host_reset(void)
     host_overlap_takes = 0;
     host_refuse_fixed_below = 0;
     host_refuse_free_va = 0;
+    host_refuse_class = 0;
 }

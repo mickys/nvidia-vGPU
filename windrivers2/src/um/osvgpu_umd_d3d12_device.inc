@@ -20,6 +20,10 @@ struct osvgpu_d3d12_device {
     const D3DDDI_DEVICECALLBACKS *kernel;
     const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *core;
     volatile LONG removed; /* reported to the runtime once */
+    HANDLE runtime_adapter; /* for pfnEscapeCb */
+    /* Whether the miniport gave the process's channel its copy object, asked
+     * by the first queue that gets a context (OSVGPU_D3D12_COPY_*, card #264). */
+    volatile LONG copy;
 };
 
 static struct osvgpu_d3d12_device *osvgpu_d3d12_device_from(D3D12DDI_HDEVICE handle)
@@ -104,7 +108,6 @@ static SIZE_T APIENTRY osvgpu_d3d12_calc_private_device_size(D3D12DDI_HADAPTER a
 static HRESULT APIENTRY osvgpu_d3d12_create_device(D3D12DDI_HADAPTER adapter,
     const D3D12DDIARG_CREATEDEVICE_0003 *args)
 {
-    (void)adapter;
     /* A version token is the interface version over the runtime's version, whose
      * low 16 bits are a revision. */
     if (!args || !args->hDrvDevice.pDrvPrivate ||
@@ -119,6 +122,7 @@ static HRESULT APIENTRY osvgpu_d3d12_create_device(D3D12DDI_HADAPTER adapter,
         .runtime_device = args->hRTDevice.handle,
         .kernel = args->pKTCallbacks,
         .core = args->p12UMCallbacks_0062,
+        .runtime_adapter = osvgpu_d3d12_runtime_adapter(adapter),
     };
     return S_OK;
 }
@@ -319,3 +323,16 @@ static HRESULT APIENTRY osvgpu_d3d12_fill_table(D3D12DDI_HADAPTER adapter,
             osvgpu_d3d12_extended_features;
     return S_OK;
 }
+
+#ifndef OSVGPU_D3D12_BUFFER_SPAN_DEFINED
+/* No resources yet (card #29): a copy names no buffer this driver made, so
+ * every copy fails its list. Card #29's resources define this instead. */
+static BOOL osvgpu_d3d12_buffer_span(struct osvgpu_d3d12_device *device,
+    D3D12DDI_HRESOURCE resource, struct osvgpu_d3d12_span *span)
+{
+    (void)device;
+    (void)resource;
+    (void)span;
+    return FALSE;
+}
+#endif

@@ -11,8 +11,15 @@
 
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
+#include "osvgpu/escape.h"
 
 #define OSVGPU_INTERNAL_D3D12 1
+/* The queue tests name buffers of their own (card #264), as card #29's
+ * resources will. */
+#define OSVGPU_D3D12_BUFFER_SPAN_DEFINED 1
+/* The copy escape's trace lines (card #264), recorded by the queue tests. */
+static void test_copy_trace(const char *label, UINT value);
+#define OSVGPU_D3D12_COPY_TRACE(label, value) test_copy_trace((label), (UINT)(value))
 #include "../src/um/osvgpu_umd_d3d12.inc"
 
 #define CHECK(expr) do { \
@@ -205,10 +212,14 @@ int main(void)
         check_submission(&funcs, args.hAdapter) ||
         check_submissions_ahead(&funcs, args.hAdapter) ||
         check_slow_gpu(&funcs, args.hAdapter) ||
-        check_device_removed(&funcs, args.hAdapter) || check_lists(&funcs, args.hAdapter))
+        check_device_removed(&funcs, args.hAdapter) || check_lists(&funcs, args.hAdapter) ||
+        check_copies(&funcs, args.hAdapter))
         return 1;
     CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
     puts("D3D12 switched-on adapter, caps and device tables passed");
     puts("D3D12 queues, command lists, submission and device removal passed");
+    puts("D3D12 CopyBufferRegion on a direct list (card #264): the copy object asked "
+         "for once per device, exact bytes in pieces before the release, refusals "
+         "that fail only the list passed");
     return 0;
 }

@@ -520,7 +520,7 @@ test-wddm-virtual: $(BUILD)/test_wddm_virtual.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
 C6_VIRTUAL_CFLAGS = $(C6_WDDM_CFLAGS) -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1
-C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/wire.h
+C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
 $(BUILD)/test_wddm_virtual.exe: $(C6_VIRTUAL_INPUTS)
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual.obj tests/test_wddm_c6_callbacks.c
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-virtual-wire.obj src/wire.c
@@ -767,6 +767,11 @@ UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context
 	src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_upload_ring.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h \
 	include/osvgpu/shader.h include/osvgpu/compiler.h include/osvgpu/spirv_compute.h include/osvgpu/umd_protocol.h \
 	include/osvgpu/wire.h include/dxmini.h
+# D3D12 buffer copies (card #264) use the wire encoders.
+ifeq ($(strip $(OSVGPU_INTERNAL_D3D12)),1)
+UMD_SOURCES += src/wire.c
+endif
+UMD_HEADERS += src/um/osvgpu_umd_d3d12_copy.inc
 
 # Use MinGW's default DLL base for reproducibility while retaining ASLR
 # and base relocations.
@@ -1037,7 +1042,10 @@ $(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c tests/test_umd
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -o $@ $<
+	  -o $@ $< src/wire.c
+# CopyBufferRegion (card #264) and the stand-in GPU's method interpreter.
+$(BUILD)/test_umd_d3d12_device.exe: src/um/osvgpu_umd_d3d12_copy.inc tests/standin_methods.inc \
+  include/osvgpu/escape.h src/wire.c
 
 # Test the exported D3D9 entry point with mocked runtime adapter callbacks.
 $(BUILD)/test_umd_d3d9_caps.exe: tests/test_umd_d3d9_caps.c include/osvgpu/umd_protocol.h $(BUILD)/osvgpu-wddm-umd.dll

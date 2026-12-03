@@ -14,7 +14,20 @@
 
 #define VIRTUAL_VA 0x200000ull
 
+#include "standin_methods.inc"
+
 static struct { UINT count; ULONG dword[64]; } executed;
+/* Set by the copy cases (card #264): a command buffer is run as methods by
+ * standin_methods.inc instead of being recorded in `executed`. */
+static BOOLEAN gpu_methods;
+static struct standin_run gpu_standin;
+static ULONG gpu_vas;
+
+static unsigned char *gpu_translate(void *context, uint64_t address)
+{
+    (void)context;
+    return host_translate(gpu_vas, address);
+}
 static osvgpu_wddm_device virtual_devices[8];
 static UINT virtual_device_count;
 
@@ -57,6 +70,17 @@ static void gpu_run(const osvgpu_wddm_compute_channel *state)
                 ((ULONGLONG)(sema[1] & 0xffu) << 32) | sema[2]);
             CHECK(target != NULL);
             *target = sema[3];
+        } else if (gpu_methods) {
+            static uint32_t words[4096];
+            CHECK(dwords <= RTL_NUMBER_OF(words));
+            for (ULONG i = 0; i < dwords; ++i) {
+                const ULONG *word =
+                    (const ULONG *)host_translate(vas, at + i * 4u);
+                CHECK(word != NULL);
+                words[i] = *word;
+            }
+            gpu_vas = vas;
+            standin_execute(words, dwords, gpu_translate, NULL, &gpu_standin);
         } else {
             for (ULONG i = 0; i < dwords; ++i) {
                 const ULONG *word =
@@ -515,6 +539,273 @@ static void virtual_running_counts(void)
           !osvgpu_wddm_dma_may_be_queued(&adapter, 1));
 }
 
+/* The copy consumer of the process channel (card #264). */
+static NTSTATUS copy_escape(osvgpu_wddm_device *device, osvgpu_wddm_context *context,
+    osvgpu_escape_packet *packet)
+{
+    DXGKARG_ESCAPE args;
+    memset(&args, 0, sizeof(args));
+    memset(packet, 0, sizeof(*packet));
+    packet->magic = OSVGPU_ESCAPE_MAGIC;
+    packet->version = OSVGPU_ESCAPE_VERSION;
+    packet->operation = OSVGPU_ESCAPE_BIND_PROCESS_COPY;
+    args.hDevice = device;
+    args.hContext = context;
+    args.pPrivateDriverData = packet;
+    args.PrivateDriverDataSize = sizeof(*packet);
+    const NTSTATUS status = osvgpu_wddm_bind_process_copy(&adapter, &args, packet);
+    CHECK(!locks && !mutex_depth);
+    return status;
+}
+
+/* FERMI_TWOD_A objects the stand-in host holds on a channel. */
+static ULONG twod_objects_on(const osvgpu_wddm_compute_channel *state)
+{
+    ULONG n = 0;
+    for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+        n += host_objects[i].kind == HOST_CLASS &&
+            host_objects[i].hclass == OSVGPU_TWOD_CLASS &&
+            host_objects[i].channel == state->channel_handle;
+    return n;
+}
+
+#define COPY_SRC_VA 0x300000ull
+#define COPY_DST_VA 0x310000ull
+#define COPY_PROGRESS 0xf00u
+
+/* What D3D12's CopyBufferRegion records (osvgpu_umd_d3d12_copy.inc), then
+ * the release of the submission's number, at `offset` of RAM page 0. Returns
+ * the bytes. */
+static UINT copy_commands(ULONG offset, ULONGLONG src_offset, ULONGLONG dst_offset,
+    UINT bytes, ULONG number)
+{
+    const osvgpu_twod_buffer src = {COPY_SRC_VA, PAGE_SIZE};
+    const osvgpu_twod_buffer dst = {COPY_DST_VA, 2u * PAGE_SIZE};
+    uint32_t words[OSVGPU_TWOD_BYTE_COPY_DWORDS + OSVGPU_HOST_SEMA_DWORDS];
+    size_t n = 0;
+    CHECK(osvgpu_encode_twod_bytes(&src, &dst, src_offset, dst_offset, bytes, words,
+        OSVGPU_TWOD_BYTE_COPY_DWORDS, &n) == OSVGPU_OK && n == OSVGPU_TWOD_COPY_DWORDS);
+    const ULONGLONG progress = VIRTUAL_VA + COPY_PROGRESS;
+    words[n++] = OSVGPU_HOST_SEMA_HDR;
+    words[n++] = (uint32_t)(progress >> 32);
+    words[n++] = (uint32_t)progress;
+    words[n++] = number;
+    words[n++] = OSVGPU_HOST_SEMA_D & ~(1u << 20);
+    memcpy(host_ram[0] + offset, words, n * sizeof(*words));
+    return (UINT)(n * sizeof(*words));
+}
+
+/* Runs the channel's GPFIFO as methods; the copy object is there or not as
+ * the stand-in host says. */
+static void gpu_run_methods(const osvgpu_wddm_compute_channel *state)
+{
+    memset(&gpu_standin, 0, sizeof(gpu_standin));
+    gpu_standin.twod_bound = twod_objects_on(state) == 1;
+    gpu_methods = TRUE;
+    gpu_run(state);
+    gpu_methods = FALSE;
+}
+
+static void virtual_copy(void)
+{
+    osvgpu_wddm_context *context_a, *context_b, *context_s, *other;
+    osvgpu_escape_packet packet;
+
+    virtual_adapter();
+    virtual_device_count = 0;
+    osvgpu_wddm_process *paging = new_process(0x500, TRUE);
+    osvgpu_wddm_process *a = new_process(0x600, FALSE);
+    osvgpu_wddm_process *b = new_process(0x700, FALSE);
+    /* Commands at VIRTUAL_VA, a source page and two destination pages. */
+    vidmm_maps(a, VIRTUAL_VA, 0, 1, FALSE);
+    vidmm_maps(a, COPY_SRC_VA, 4, 1, FALSE);
+    vidmm_maps(a, COPY_DST_VA, 5, 2, FALSE);
+    vidmm_maps(b, VIRTUAL_VA, 8, 1, FALSE);
+    osvgpu_wddm_device *device_a = new_device(a);
+    osvgpu_wddm_device *device_b = new_device(b);
+    osvgpu_wddm_device *device_s = new_device(paging);
+    CHECK(open_context(device_a, TRUE, &context_a) == STATUS_SUCCESS);
+    CHECK(open_context(device_s, TRUE, &context_s) == STATUS_SUCCESS &&
+          !context_s->virtual_process);
+    CHECK(a->virtual_channel.copy_state == OSVGPU_VIRTUAL_COPY_NONE &&
+          !twod_objects_on(&a->virtual_channel));
+
+    /* Malformed requests are refused before anything is asked. */
+    ULONG calls = host_calls;
+    DXGKARG_ESCAPE bad;
+    memset(&bad, 0, sizeof(bad));
+    CHECK(copy_escape(device_b, context_a, &packet) == STATUS_INVALID_PARAMETER);
+    CHECK(copy_escape(NULL, NULL, &packet) == STATUS_INVALID_PARAMETER);
+    bad.hContext = context_a;
+    bad.pPrivateDriverData = &packet;
+    bad.PrivateDriverDataSize = sizeof(packet) - 4u;
+    CHECK(osvgpu_wddm_bind_process_copy(&adapter, &bad, &packet) ==
+          STATUS_INVALID_PARAMETER);
+    packet.payload[1] = 1;
+    bad.PrivateDriverDataSize = sizeof(packet);
+    CHECK(osvgpu_wddm_bind_process_copy(&adapter, &bad, &packet) ==
+          STATUS_INVALID_PARAMETER);
+    /* The paging process has no virtual channel. */
+    CHECK(copy_escape(device_s, context_s, &packet) == STATUS_NOT_SUPPORTED &&
+          packet.status == (ULONG)STATUS_NOT_SUPPORTED && !packet.payload[0]);
+    /* The escape never makes a channel: only CreateContext does, after card
+     * #175's verdict in a probe build. B has no virtual context yet. */
+    CHECK(copy_escape(device_b, NULL, &packet) == STATUS_DEVICE_NOT_READY &&
+          packet.status == (ULONG)STATUS_DEVICE_NOT_READY && !packet.payload[0] &&
+          b->virtual_channel.stage == 0 && !b->virtual_channel.channel_handle &&
+          b->virtual_channel.copy_state == OSVGPU_VIRTUAL_COPY_NONE);
+    CHECK(host_calls == calls);
+
+    /* Bound through the D3D12 queue's context: one object, a child of the
+     * process's own channel. A second request asks the host nothing. */
+    CHECK(copy_escape(NULL, context_a, &packet) == STATUS_SUCCESS &&
+          !packet.status && packet.payload[0] == OSVGPU_TWOD_CLASS);
+    CHECK(host_calls == calls + 1 && twod_objects_on(&a->virtual_channel) == 1 &&
+          a->virtual_channel.copy_state == OSVGPU_VIRTUAL_COPY_BOUND &&
+          a->virtual_channel.copy_wanted);
+    CHECK(traced_value(L"GpuVaVirtualCopyStatusTrace") == 0 &&
+          traced_value(L"GpuVaVirtualCopyStateTrace") ==
+              (((ULONGLONG)OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE << 32) |
+               OSVGPU_VIRTUAL_COPY_BOUND));
+    CHECK(copy_escape(device_a, NULL, &packet) == STATUS_SUCCESS &&
+          packet.payload[0] == OSVGPU_TWOD_CLASS && host_calls == calls + 1);
+
+    /* A copy through VidMm's addresses: 300 bytes from an odd source offset
+     * into the destination across its page boundary, then the progress
+     * release. Every other destination byte stays. */
+    for (ULONG i = 0; i < PAGE_SIZE; ++i)
+        host_ram[4][i] = (UCHAR)(i * 7u + 3u);
+    memset(host_ram[5], 0xee, PAGE_SIZE);
+    memset(host_ram[6], 0xee, PAGE_SIZE);
+    UINT bytes = copy_commands(0x100, 5, 4000, 300, 0x2640001u);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x100, bytes, 301) == STATUS_SUCCESS);
+    gpu_run_methods(&a->virtual_channel);
+    CHECK(!gpu_standin.fault && gpu_standin.copies == 1 &&
+          gpu_standin.copied_bytes == 300 && gpu_standin.releases == 1);
+    for (ULONG i = 0; i < 2u * PAGE_SIZE; ++i) {
+        const UCHAR got = i < PAGE_SIZE ? host_ram[5][i] : host_ram[6][i - PAGE_SIZE];
+        CHECK(got == (i >= 4000 && i < 4300 ? (UCHAR)((i - 4000 + 5) * 7u + 3u) : 0xee));
+    }
+    CHECK(*(ULONG *)(host_ram[0] + COPY_PROGRESS) == 0x2640001u);
+    tick();
+    fences_are(301, 301);
+    CHECK(!adapter.graphics_queue_count);
+
+    /* The same words on a channel without the object: the stand-in faults at
+     * SET_OBJECT, as a channel would. So the request is what makes them safe. */
+    memset(&gpu_standin, 0, sizeof(gpu_standin));
+    gpu_vas = a->virtual_channel.vas_handle;
+    standin_execute((const uint32_t *)(host_ram[0] + 0x100), bytes / 4u,
+        gpu_translate, NULL, &gpu_standin);
+    CHECK(gpu_standin.fault == 2 && !gpu_standin.copies);
+
+    /* A host that refuses the class: the request fails, nothing else does.
+     * The channel and its context go on, the adapter is not stopped, and the
+     * host is not asked again for that channel. */
+    CHECK(open_context(device_b, TRUE, &context_b) == STATUS_SUCCESS);
+    host_refuse_class = OSVGPU_TWOD_CLASS;
+    calls = host_calls;
+    const UINT faults = fault_notifications;
+    CHECK(copy_escape(NULL, context_b, &packet) == STATUS_UNSUCCESSFUL &&
+          packet.status == (ULONG)STATUS_UNSUCCESSFUL && !packet.payload[0]);
+    CHECK(host_calls == calls + 1 && !twod_objects_on(&b->virtual_channel) &&
+          b->virtual_channel.copy_state == OSVGPU_VIRTUAL_COPY_REFUSED &&
+          !b->virtual_channel.copy_wanted && !adapter.rpc_poisoned &&
+          b->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE);
+    CHECK(traced_value(L"GpuVaVirtualCopyStatusTrace") == (ULONG)STATUS_UNSUCCESSFUL);
+    CHECK(copy_escape(device_b, NULL, &packet) == STATUS_NOT_SUPPORTED &&
+          host_calls == calls + 1);
+    host_refuse_class = 0;
+    for (ULONG i = 0; i < 8; ++i) /* B's command page is RAM page 8 */
+        ((ULONG *)(host_ram[8] + 0x10))[i] = 0xc0de0400u + i;
+    CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 302) == STATUS_SUCCESS);
+    gpu_run(&b->virtual_channel);
+    ran(8, 0xc0de0400u);
+    tick();
+    fences_are(302, 302);
+    CHECK(fault_notifications == faults && adapter.graphics_accepting_submissions);
+    /* Another context of the process opens as before. */
+    CHECK(open_context(device_b, TRUE, &other) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS);
+
+    /* A reset frees the channel and its objects. The channel made again for
+     * the next context gets the copy object back before the context has it;
+     * if the host refuses it then, there is no context. */
+    osvgpu_wddm_submit_packet reset_packet;
+    memset(&reset_packet, 0, sizeof(reset_packet));
+    reset_packet.compute_channel = &a->virtual_channel;
+    CHECK(osvgpu_wddm_quiesce_scheduled_channel(&adapter, &reset_packet) == STATUS_SUCCESS);
+    CHECK(a->virtual_channel.stage == 5 && !twod_objects_on(&a->virtual_channel) &&
+          a->virtual_channel.copy_state == OSVGPU_VIRTUAL_COPY_NONE &&
+          a->virtual_channel.copy_wanted);
+    host_refuse_class = OSVGPU_TWOD_CLASS;
+    /* CreateContext reports a failed virtual channel as STATUS_NO_MEMORY. */
+    CHECK(open_context(device_a, TRUE, &other) == STATUS_NO_MEMORY);
+    CHECK(a->virtual_channel.copy_state == OSVGPU_VIRTUAL_COPY_REFUSED);
+    /* The channel was made again, but without the object that the process's
+     * older contexts may still name (review B1): their D3D12 lists record
+     * SET_OBJECT 0x902d, a class error on the channel. So a channel that once
+     * had the object takes nothing until it has it again: the submission is
+     * refused, its fence completes, and nothing reaches the channel. */
+    CHECK(a->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE &&
+          !twod_objects_on(&a->virtual_channel) && a->virtual_channel.copy_wanted);
+    {
+        const UINT refused_faults = fault_notifications;
+        const UINT refused_bytes = copy_commands(0x400, 0, 0, 128, 0x2640003u);
+        refused(virtual_args(context_a, VIRTUAL_VA + 0x400, refused_bytes, 0),
+            OSVGPU_VIRTUAL_REFUSE_CHANNEL, 303);
+        CHECK(fault_notifications == refused_faults &&
+              adapter.graphics_accepting_submissions &&
+              *(ULONG *)(host_ram[0] + COPY_PROGRESS) == 0x2640001u);
+    }
+    /* That refusal is kept for this channel; a channel made again asks anew. */
+    CHECK(osvgpu_wddm_quiesce_scheduled_channel(&adapter, &reset_packet) == STATUS_SUCCESS);
+    host_refuse_class = 0;
+    CHECK(open_context(device_a, TRUE, &other) == STATUS_SUCCESS &&
+          twod_objects_on(&a->virtual_channel) == 1 &&
+          a->virtual_channel.copy_state == OSVGPU_VIRTUAL_COPY_BOUND);
+    bytes = copy_commands(0x400, 0, 0, 128, 0x2640002u);
+    CHECK(submit(other, VIRTUAL_VA + 0x400, bytes, 304) == STATUS_SUCCESS);
+    gpu_run_methods(&a->virtual_channel);
+    CHECK(!gpu_standin.fault && gpu_standin.copies == 1 &&
+          !memcmp(host_ram[5], host_ram[4], 128) &&
+          *(ULONG *)(host_ram[0] + COPY_PROGRESS) == 0x2640002u);
+    tick();
+    fences_are(304, 304);
+    /* With the object back, the older context runs copies again. */
+    bytes = copy_commands(0x600, 0, 128, 64, 0x2640004u);
+    CHECK(submit(context_a, VIRTUAL_VA + 0x600, bytes, 305) == STATUS_SUCCESS);
+    gpu_run_methods(&a->virtual_channel);
+    CHECK(!gpu_standin.fault && gpu_standin.copies == 1 &&
+          !memcmp(host_ram[5] + 128, host_ram[4], 64) &&
+          *(ULONG *)(host_ram[0] + COPY_PROGRESS) == 0x2640004u);
+    tick();
+    fences_are(305, 305);
+
+    /* Teardown: the object goes with its channel. */
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(context_a) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(context_b) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(context_s) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, a) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, b) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, paging) == STATUS_SUCCESS);
+    osvgpu_wddm_release_process(device_a->process);
+    osvgpu_wddm_release_process(device_b->process);
+    osvgpu_wddm_release_process(device_s->process);
+    for (ULONG kind = HOST_VAS; kind <= HOST_CLASS; ++kind)
+        CHECK(!host_count(kind));
+    for (ULONG i = 0; i < HOST_PAGES; ++i)
+        CHECK(!host_page_used[i]);
+    CHECK(!adapter.gpuva_handles && !mutex_depth && !locks);
+    puts("WDDM virtual submission: the process channel's copy object (card #264): "
+         "bound on request through a context, a byte copy through VidMm's "
+         "addresses before the progress release and the fence, a refused bind "
+         "that fails only the request, no channel made by the request, older "
+         "contexts refused while a rebuilt channel lacks the object, and the "
+         "object back after a reset passed");
+}
+
 #if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
 #include "test_wddm_virtual_probe_cases.inc"
 #endif
@@ -948,6 +1239,7 @@ static void virtual_submission(void)
 #if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
     virtual_overlap_probe();
 #endif
+    virtual_copy();
     virtual_host = FALSE;
     puts("WDDM virtual submission: a running virtual packet still counts for "
          "the free wait passed");

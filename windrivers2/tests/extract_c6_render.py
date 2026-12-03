@@ -58,6 +58,12 @@ match = re.search(r"^static NTSTATUS osvgpu_wddm_setup_virtual_channel\([^;]+?\n
 if not match:
     raise SystemExit("missing production callback osvgpu_wddm_setup_virtual_channel")
 print("#if OSVGPU_INTERNAL_GPUMMU")
+# The copy consumer comes ahead of it, as in wddm.c (card #264).
+copy = re.search(r"^enum \{\n    OSVGPU_VIRTUAL_COPY_NONE = 0,.*?^static NTSTATUS osvgpu_wddm_bind_virtual_copy\([^;]+?\n\{",
+                 source, re.M | re.S)
+if not copy:
+    raise SystemExit("missing production callback osvgpu_wddm_bind_virtual_copy")
+print(source[copy.start():source.index("\n}", copy.end()) + 2])
 print(source[match.start():source.index("\n}", match.end()) + 2])
 print("#endif")
 for name in (
@@ -115,6 +121,13 @@ for name in (
 
 print("#if OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE")
 match = re.search(r"^static NTSTATUS osvgpu_wddm_bind_compute_process\([^;]+?\n\{", source, re.M)
+print(source[match.start():source.index("\n}", match.end()) + 2])
+print("#endif")
+
+print("#if OSVGPU_INTERNAL_GPUMMU")
+match = re.search(r"^static NTSTATUS osvgpu_wddm_bind_process_copy\([^;]+?\n\{", source, re.M)
+if not match:
+    raise SystemExit("missing production callback osvgpu_wddm_bind_process_copy")
 print(source[match.start():source.index("\n}", match.end()) + 2])
 print("#endif")
 

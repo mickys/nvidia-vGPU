@@ -4134,6 +4134,14 @@ int osvgpu_encode_twod_stretch(const osvgpu_twod_surface *source,
     uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t *push,
     size_t capacity, size_t *written);
 int osvgpu_encode_alloc_twod(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
+#if defined(OSVGPU_INTERNAL_GPUMMU) && OSVGPU_INTERNAL_GPUMMU
+/* The same class as a child of a process's own channel (card #264): the
+ * channel is `h_parent` and the object `h_object`, both in the process handle
+ * range. param_len 0 as for the shared channel's object. Built only with
+ * OSVGPU_INTERNAL_GPUMMU, so the default miniport is unchanged. */
+int osvgpu_encode_alloc_twod_isolated(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_parent, uint32_t h_object, uint32_t sequence);
+#endif
 int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,
     uint32_t destination_x, uint32_t destination_y, uint32_t width,

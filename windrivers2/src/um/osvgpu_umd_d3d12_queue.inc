@@ -15,9 +15,10 @@
  * may be waiting for a fence that the thread submitting to it signals later.
  * It waits only when it has all the buffers it may have, or cannot make one.
  *
- * The only command that is recorded is WriteBufferImmediate. Apart from it,
- * SetMarker, Reset and Close, a command list function marks its list failed. The
- * driver's
+ * The commands that are recorded are WriteBufferImmediate and, once the
+ * miniport has bound the copy object (card #264), CopyBufferRegion between
+ * buffers (osvgpu_umd_d3d12_copy.inc). Apart from them, SetMarker, Reset and
+ * Close, a command list function marks its list failed. The driver's
  * Signal and Wait only name the one adapter: the design takes the runtime to
  * signal and wait its monitored fences on the queue's context itself.
  *
@@ -25,6 +26,8 @@
  * list that is not a closed, unfailed one and a GPU that does not release a
  * slot, or finish a destroyed queue's work, in time. No wait here is
  * unbounded. None of this has run under Windows or on a GPU. */
+
+#include "osvgpu/escape.h"
 
 #define OSVGPU_D3D12_QUEUE_MAGIC 0x51323144u
 #define OSVGPU_D3D12_LIST_MAGIC 0x4c323144u
@@ -290,6 +293,92 @@ static BOOL osvgpu_d3d12_build_queue(struct osvgpu_d3d12_queue *queue)
     return TRUE;
 }
 
+/* The copy object (card #264). Every queue of a process runs on that
+ * process's one virtual channel, so the first queue to have a context asks the
+ * miniport to bind FERMI_TWOD_A there, naming its context, and the answer holds
+ * for the device. A refusal, a runtime without the callback, or no answer
+ * fails only the lists that copy; nothing else changes. */
+enum { OSVGPU_D3D12_COPY_UNKNOWN, OSVGPU_D3D12_COPY_BOUND, OSVGPU_D3D12_COPY_REFUSED };
+
+/* Each escape's answer leaves trace lines in a build with OSVGPU_DDI_TRACE
+ * (osvgpu_trace_status in osvgpu_umd_stub.c); a test may supply its own. */
+#ifndef OSVGPU_D3D12_COPY_TRACE
+#if defined(OSVGPU_DDI_TRACE) && OSVGPU_DDI_TRACE
+#define OSVGPU_D3D12_COPY_TRACE(label, value) osvgpu_trace_status((label), (HRESULT)(value))
+#else
+#define OSVGPU_D3D12_COPY_TRACE(label, value) ((void)0)
+#endif
+#endif
+
+/* One OSVGPU_ESCAPE_BIND_PROCESS_COPY through the runtime: its call result,
+ * then the miniport's status and class from the packet, each traced under
+ * `label`. TRUE if the object is bound. */
+static BOOL osvgpu_d3d12_copy_escape(struct osvgpu_d3d12_device *device,
+    struct osvgpu_d3d12_queue *queue, HANDLE runtime_device, const char *const labels[3],
+    HRESULT *call, UINT32 *status)
+{
+    osvgpu_escape_packet packet = {
+        .magic = OSVGPU_ESCAPE_MAGIC, .version = OSVGPU_ESCAPE_VERSION,
+        .operation = OSVGPU_ESCAPE_BIND_PROCESS_COPY,
+    };
+    D3DDDICB_ESCAPE escape = {
+        .hDevice = runtime_device,
+        .pPrivateDriverData = &packet,
+        .PrivateDriverDataSize = sizeof(packet),
+        .hContext = queue->context,
+    };
+    (void)labels; /* used only by the trace */
+    *call = device->kernel->pfnEscapeCb(device->runtime_adapter, &escape);
+    OSVGPU_D3D12_COPY_TRACE(labels[0], *call);
+    OSVGPU_D3D12_COPY_TRACE(labels[1], packet.status);
+    OSVGPU_D3D12_COPY_TRACE(labels[2], packet.payload[0]);
+    *status = packet.status;
+    return SUCCEEDED(*call) && !packet.status && packet.payload[0] == OSVGPU_TWOD_CLASS;
+}
+
+/* Assumed, not yet measured on a guest (assumption 4 in
+ * notes/d3d12-process-copy-20261203.md): that D3D12's pfnEscapeCb takes the
+ * runtime's adapter handle (hRTAdapter) with hDevice NULL and the queue's
+ * context. If that call itself fails and the miniport has written no answer
+ * into the packet, it is made once more naming the runtime device. The trace
+ * then tells the cases apart: the second call bound the object (the runtime
+ * refused the NULL device handle), both calls failed alike (it refused the
+ * adapter handle, or the escape), or the packet carries the miniport's own
+ * refusal (GpuVaVirtualCopyStatusTrace in the miniport's registry key). */
+static void osvgpu_d3d12_bind_copy(struct osvgpu_d3d12_queue *queue)
+{
+    static const char *const null_device[3] = {
+        "D3D12 copy escape (hDevice NULL) call",
+        "D3D12 copy escape (hDevice NULL) packet status",
+        "D3D12 copy escape (hDevice NULL) class",
+    };
+    static const char *const runtime_device[3] = {
+        "D3D12 copy escape (hDevice runtime) call",
+        "D3D12 copy escape (hDevice runtime) packet status",
+        "D3D12 copy escape (hDevice runtime) class",
+    };
+    struct osvgpu_d3d12_device *device = queue->device;
+    if (InterlockedCompareExchange(&device->copy, 0, 0) != OSVGPU_D3D12_COPY_UNKNOWN)
+        return;
+    LONG answer = OSVGPU_D3D12_COPY_REFUSED;
+    if (device->kernel->pfnEscapeCb && device->runtime_adapter && queue->context) {
+        HRESULT call = S_OK;
+        UINT32 status = 0;
+        if (osvgpu_d3d12_copy_escape(device, queue, NULL, null_device, &call, &status))
+            answer = OSVGPU_D3D12_COPY_BOUND;
+        else if (FAILED(call) && !status && device->runtime_device &&
+                 osvgpu_d3d12_copy_escape(device, queue, device->runtime_device,
+                     runtime_device, &call, &status))
+            answer = OSVGPU_D3D12_COPY_BOUND;
+    } else {
+        OSVGPU_D3D12_COPY_TRACE("D3D12 copy escape not made (no callback, adapter or context)",
+            (device->kernel->pfnEscapeCb ? 1u : 0u) | (device->runtime_adapter ? 2u : 0u) |
+            (queue->context ? 4u : 0u));
+    }
+    OSVGPU_D3D12_COPY_TRACE("D3D12 copy object bound", answer == OSVGPU_D3D12_COPY_BOUND);
+    InterlockedCompareExchange(&device->copy, answer, OSVGPU_D3D12_COPY_UNKNOWN);
+}
+
 /* One direct queue (3D, with or without compute and copy) or a copy queue. */
 static BOOL osvgpu_d3d12_queue_kind(D3D12DDI_COMMAND_QUEUE_FLAGS flags)
 {
@@ -337,6 +426,7 @@ static HRESULT APIENTRY osvgpu_d3d12_create_queue(D3D12DDI_HDEVICE device_handle
         osvgpu_d3d12_close_queue(queue);
         return E_OUTOFMEMORY;
     }
+    osvgpu_d3d12_bind_copy(queue);
     return S_OK;
 }
 
@@ -665,6 +755,8 @@ static void osvgpu_d3d12_fill_queue_slots(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     core->pfnDestroyCommandList = osvgpu_d3d12_destroy_list;
 }
 
+#include "osvgpu_umd_d3d12_copy.inc"
+
 /* `size` is the table's, a multiple of the pointer size. */
 static void osvgpu_d3d12_fill_list_table(void *table, SIZE_T size)
 {
@@ -677,6 +769,7 @@ static void osvgpu_d3d12_fill_list_table(void *table, SIZE_T size)
     funcs->pfnCloseCommandList = osvgpu_d3d12_close_list;
     funcs->pfnResetCommandList = osvgpu_d3d12_reset_list;
     funcs->pfnWriteBufferImmediate = osvgpu_d3d12_write_buffer_immediate;
+    funcs->pfnCopyBufferRegion = osvgpu_d3d12_copy_buffer_region;
     funcs->pfnSetMarker = osvgpu_d3d12_set_marker;
 }
 

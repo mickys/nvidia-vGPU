@@ -2,6 +2,9 @@
 struct adapter12 {
     struct adapter12 *next;
     UINT_PTR id;
+#if defined(OSVGPU_INTERNAL_D3D12) && OSVGPU_INTERNAL_D3D12
+    HANDLE runtime; /* the runtime's adapter, which pfnEscapeCb takes */
+#endif
 };
 
 static SRWLOCK adapter_lock = SRWLOCK_INIT;
@@ -12,6 +15,17 @@ static UINT_PTR last_adapter_id;
 #define OSVGPU_INTERNAL_D3D12 0
 #endif
 #if OSVGPU_INTERNAL_D3D12
+/* The runtime's handle of an adapter that is open, else NULL. */
+static HANDLE osvgpu_d3d12_runtime_adapter(D3D12DDI_HADAPTER handle)
+{
+    HANDLE runtime = NULL;
+    AcquireSRWLockShared(&adapter_lock);
+    for (const struct adapter12 *adapter = adapters; adapter; adapter = adapter->next)
+        if (adapter->id == (UINT_PTR)handle.pDrvPrivate)
+            runtime = adapter->runtime;
+    ReleaseSRWLockShared(&adapter_lock);
+    return runtime;
+}
 #include "osvgpu_umd_d3d12_device.inc"
 #endif
 
@@ -102,6 +116,9 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
     }
     const UINT_PTR id = ++last_adapter_id;
     adapter->id = id;
+#if OSVGPU_INTERNAL_D3D12
+    adapter->runtime = args->hRTAdapter.handle;
+#endif
     adapter->next = adapters;
     adapters = adapter;
     ReleaseSRWLockExclusive(&adapter_lock);

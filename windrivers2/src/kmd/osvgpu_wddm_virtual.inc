@@ -47,13 +47,19 @@ static VOID osvgpu_wddm_begin_graphics_head(osvgpu_wddm_adapter *adapter);
 static NTSTATUS osvgpu_wddm_start_graphics_packet(
     osvgpu_wddm_adapter *adapter, const osvgpu_wddm_submit_packet *packet);
 
+/* A channel that once had its copy object (card #264) is ready only while it
+ * has it: the process's D3D12 lists may name FERMI_TWOD_A, and a SET_OBJECT
+ * of a class the channel lacks is a channel error. After a reset the channel
+ * is made again before the object is asked for, and the host may refuse it. */
 static BOOLEAN osvgpu_wddm_virtual_channel_ready(
     const osvgpu_wddm_compute_channel *state)
 {
     return state->graphics_handle != 0 &&
         state->stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE &&
         state->work_token != 0 && state->userd_page != NULL &&
-        state->gpfifo_page != NULL && state->push_page != NULL;
+        state->gpfifo_page != NULL && state->push_page != NULL &&
+        (!state->copy_wanted ||
+         state->copy_state == OSVGPU_VIRTUAL_COPY_BOUND);
 }
 
 /* Whether the host's space can still be taken to match VidMm's. A failed

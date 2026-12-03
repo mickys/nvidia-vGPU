@@ -225,6 +225,13 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
  * then A again, then release everything. */
 #define OSVGPU_ESCAPE_VA_REMAP_PROBE 12u
 #define OSVGPU_ESCAPE_CAPTURE_SETUP_PROBE 13u
+/* Miniport built with OSVGPU_INTERNAL_GPUMMU (card #264): give the process
+ * of the escape's context (else of its device) a FERMI_TWOD_A object on its
+ * virtual channel, made first if need be, so that the commands of its virtual
+ * contexts may copy with that class on subchannel 3. osvgpu_escape_packet with
+ * a zero status and payload; out: status, and payload[0] = the class once it
+ * is bound. A refusal leaves the channel and its contexts as they were. */
+#define OSVGPU_ESCAPE_BIND_PROCESS_COPY 14u
 #define OSVGPU_CAPTURE_PROBE_ABI 1u
 #define OSVGPU_CAPTURE_PROBE_RPC_COUNT 12u
 #define OSVGPU_CAPTURE_PROBE_INSTANCE_CHARS 200u

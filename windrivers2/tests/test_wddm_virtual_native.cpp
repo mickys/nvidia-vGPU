@@ -14,7 +14,7 @@
 // Needs a miniport built with OSVGPU_INTERNAL_GPUMMU=1. The adapter reset and
 // host Xid checks belong to the session that runs this, not to the program.
 //
-// Usage: test_wddm_virtual_native [--no-unmapped | --map-only | --context-only]
+// Usage: test_wddm_virtual_native [--no-unmapped | --map-only | --context-only | --copy]
 // --map-only maps the two buffers, makes them resident, frees everything and
 // exits: no context and no submission, so no work reaches the GPU (card #182:
 // what the miniport does with VidMm's mappings, and with the process's exit).
@@ -26,14 +26,33 @@
 // first page beside a control at its free neighbour, and where the host places
 // a page of its own with VidMm's page where it placed one before. The program
 // prints the probe's GpuVaOverlap* traces from the registry.
+// --copy (card #264) first requires the probe's verdict 1 in the registry (run
+// --context-only earlier in the same boot), then runs write and empty, then
+// asks the miniport through the context for the process channel's copy object
+// (escape 14) and, once bound, submits one FERMI_TWOD_A byte copy of 300 bytes
+// from the commands buffer to the target, followed in the same submission by
+// the release the D3D12 queue uses (a semaphore release that waits for idle):
+//
+//   copy      the release's payload must reach the target, and at that moment
+//             the 300 bytes must be there with the bytes either side untouched;
+//             then the fence must complete and the bytes must still be right,
+//             with the device still active. Both checks are printed separately.
+//
+// A refused bind submits nothing; the device must stay active (exit 4).
 //
 // Every run prints the program's own SHA-256 first (exe_sha256=), and after
 // the context is gone the miniport's count of virtual submissions
 // (GpuVaVirtualSubmitTrace), so that a zero-length submission that Windows
-// completes without calling the miniport is not taken for one that ran.
+// completes without calling the miniport is not taken for one that ran. It
+// also prints the host refusal traces (GpuVaRefusedFunctionTrace,
+// GpuVaHostResultTrace); a VidMm map refused by the host (function 14, result
+// 0x51) prints STOP_VIDMM_MAP_REFUSED and exits 6: stop and report (card #175).
 // Exit 0: every case that ran passed (--map-only: every setup step; --context-only:
 // the context was made). 1: a case failed. 2: a setup step failed (also: VidMm put
 // a --context-only page elsewhere). 3: Windows did not make the virtual context.
+// 4 (--copy): the miniport refused the copy object and the device stayed active.
+// 5 (--copy): no overlap-probe verdict 1 in the registry; nothing was made.
+// 6: the host refused a VidMm map with 0x51 (see above).
 #define WIN32_NO_STATUS
 #include <dxgi1_4.h>
 #undef WIN32_NO_STATUS
@@ -46,6 +65,9 @@
 #include <initializer_list>
 #include "osvgpu_vulkan_wddm.hpp"
 #include "osvgpu/wire.h"
+#include "osvgpu/escape.h"
+
+#include "wddm_virtual_copy_words.h"
 
 namespace {
 
@@ -324,7 +346,86 @@ void close_session(session &s)
     // The pages go last: an allocation that outlived its destroy still names them.
 }
 
-int run(session &s, bool unmapped_case, bool context_only)
+// Card #264: the process channel's copy object, then one byte copy. The
+// submission and the two looks at the bytes are tests/wddm_virtual_copy_words.c,
+// which test_wddm_virtual_copy_words also runs offline through the stand-in.
+constexpr uint32_t copy_payload = 0x264c0de1u;
+constexpr UINT copy_source = 2048u + 5u, copy_destination = 1024u + 77u, copy_bytes = 300u;
+
+struct copy_device {
+    session *s;
+};
+
+int copy_submit(void *context, uint32_t bytes)
+{
+    session &s = *static_cast<copy_device *>(context)->s;
+    FlushProcessWriteBuffers();
+    return submit(s, s.commands.gpu, bytes) == STATUS_SUCCESS;
+}
+
+int copy_fence(void *context)
+{
+    return fence_completes(*static_cast<copy_device *>(context)->s, 3, "copy");
+}
+
+int copy_active(void *context)
+{
+    return execution_state(*static_cast<copy_device *>(context)->s) ==
+        D3DKMT_DEVICEEXECUTION_ACTIVE;
+}
+
+uint64_t copy_now(void *) { return GetTickCount64(); }
+void copy_pause(void *) { YieldProcessor(); }
+
+int copy_case(session &s)
+{
+    osvgpu_escape_packet bind{OSVGPU_ESCAPE_MAGIC, OSVGPU_ESCAPE_VERSION,
+        OSVGPU_ESCAPE_BIND_PROCESS_COPY, 0, {}};
+    D3DKMT_ESCAPE request{};
+    request.hAdapter = s.adapter;
+    request.hDevice = s.device;
+    request.hContext = s.context;
+    request.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    request.pPrivateDriverData = &bind;
+    request.PrivateDriverDataSize = sizeof(bind);
+    const NTSTATUS bound = report("Escape(BIND_PROCESS_COPY)", D3DKMTEscape(&request));
+    std::printf("copy_bind status=0x%08lx packet_status=0x%08x class=0x%x\n",
+        static_cast<unsigned long>(bound), bind.status, bind.payload[0]);
+    print_trace(L"GpuVaVirtualCopyStatusTrace");
+    print_trace(L"GpuVaVirtualCopyStateTrace");
+    if (bound != STATUS_SUCCESS || bind.status || bind.payload[0] != 0x902du) {
+        const bool active = execution_state(s) == D3DKMT_DEVICEEXECUTION_ACTIVE;
+        std::printf("case=copy REFUSED device_active=%d\n", active ? 1 : 0);
+        return active ? 4 : 1;
+    }
+
+    copy_device device{&s};
+    const osvgpu_native_copy_io io{&device, copy_submit, copy_fence, copy_active, copy_now,
+        copy_pause};
+    const osvgpu_native_copy_layout layout{s.commands.gpu, s.target.gpu,
+        osvgpu_probe_buffer_bytes, copy_source, copy_destination, copy_bytes, copy_payload,
+        fence_wait_ms};
+    osvgpu_native_copy_result r{};
+    const int code = osvgpu_native_copy_run(&io, &layout,
+        static_cast<unsigned char *>(s.commands.cpu),
+        static_cast<volatile unsigned char *>(s.target.cpu), &r);
+    if (code == 2)
+        return 2;
+    std::printf("copy at_release submitted=%d release_seen=%d after_ms=%llu release=0x%08x "
+        "wrong_bytes=%u first_wrong=%u guards=%d\n", r.submitted, r.release_seen,
+        static_cast<unsigned long long>(r.release_ms), r.at_release.release,
+        r.at_release.wrong, r.at_release.first_wrong, r.at_release.guards);
+    std::printf("copy after_fence fence=%d release=0x%08x expected=0x%08x wrong_bytes=%u "
+        "first_wrong=%u guards=%d device_active=%d\n", r.fenced, r.after_fence.release,
+        copy_payload, r.after_fence.wrong, r.after_fence.first_wrong, r.after_fence.guards,
+        r.active);
+    std::printf("case=copy at_release=%s after_fence=%s %s\n",
+        r.at_release_pass ? "PASS" : "FAIL", r.after_fence_pass ? "PASS" : "FAIL",
+        code == 0 ? "PASS" : "FAIL");
+    return code;
+}
+
+int run(session &s, bool unmapped_case, bool context_only, bool copy)
 {
     D3DKMT_CREATECONTEXTVIRTUAL context{};
     context.hDevice = s.device;
@@ -392,6 +493,8 @@ int run(session &s, bool unmapped_case, bool context_only)
         fence2 ? "COMPLETED" : "NOT_COMPLETED");
     if (!wrote || !empty || !still_active)
         return 1;
+    if (copy)
+        return copy_case(s);
     if (!unmapped_case)
         return 0;
 
@@ -419,7 +522,8 @@ int main(int argc, char **argv)
 {
     const bool map_only = argc == 2 && !std::strcmp(argv[1], "--map-only");
     const bool context_only = argc == 2 && !std::strcmp(argv[1], "--context-only");
-    const bool unmapped_case = !(argc == 2 && !std::strcmp(argv[1], "--no-unmapped"));
+    const bool copy = argc == 2 && !std::strcmp(argv[1], "--copy");
+    const bool unmapped_case = !copy && !(argc == 2 && !std::strcmp(argv[1], "--no-unmapped"));
     if (argc > 2 || (argc == 2 && unmapped_case && !map_only && !context_only))
         return 2;
     print_own_hash();
@@ -445,8 +549,19 @@ int main(int argc, char **argv)
         return 2;
     }
     session s;
-    const int code = open_session(s, luid, context_only) ?
-        map_only ? 0 : run(s, unmapped_case, context_only) : 2;
+    // --copy is the card #175 gate's client: no context without verdict 1.
+    unsigned long long verdict = 0;
+    const bool has_verdict = read_trace(L"GpuVaOverlapVerdictTrace", verdict);
+    if (copy) {
+        std::printf("trace GpuVaOverlapVerdictTrace=%s0x%llx\n", has_verdict ? "" : "absent:",
+            verdict);
+        if (!has_verdict || verdict != 1) {
+            std::puts("VIRTUAL_NATIVE=NO_VERDICT exit=5");
+            return 5;
+        }
+    }
+    const int run_code = open_session(s, luid, context_only) ?
+        map_only ? 0 : run(s, unmapped_case, context_only, copy) : 2;
     close_session(s);
     // Written by the miniport when a virtual context is destroyed; it counts
     // the virtual submissions that reached DxgkDdiSubmitCommandVirtual this boot.
@@ -456,9 +571,24 @@ int main(int argc, char **argv)
         static_cast<long long>(submits_after - submits_before));
     print_trace(L"GpuVaVirtualRefusedTrace");
     print_trace(L"GpuVaVirtualRefusalTrace");
+    // Card #175's conditions: the channel addresses and the host refusals.
+    print_trace(L"GpuVaOverlapLaterGpfifoVaTrace");
+    print_trace(L"GpuVaOverlapLaterPushVaTrace");
+    print_trace(L"GpuVaOverlapGpfifoVaTrace");
+    print_trace(L"GpuVaOverlapPushVaTrace");
+    unsigned long long refused_function = 0, host_result = 0;
+    const bool has_function = read_trace(L"GpuVaRefusedFunctionTrace", refused_function);
+    const bool has_result = read_trace(L"GpuVaHostResultTrace", host_result);
+    std::printf("trace GpuVaRefusedFunctionTrace=%s0x%llx\n", has_function ? "" : "absent:",
+        refused_function);
+    std::printf("trace GpuVaHostResultTrace=%s0x%llx\n", has_result ? "" : "absent:", host_result);
+    const bool map_refused = refused_function == 14 && host_result == 0x51;
+    if (map_refused)
+        std::puts("STOP_VIDMM_MAP_REFUSED function=14 result=0x51: stop and report (card #175)");
+    const int code = map_refused ? 6 : run_code;
     std::printf("VIRTUAL_NATIVE=%s exit=%d\n", code == 0 ? map_only ? "MAPPED_ONLY" :
         context_only ? "CONTEXT_ONLY" : "PASS" :
-        code == 3 ? "NO_CONTEXT" :
+        code == 3 ? "NO_CONTEXT" : code == 4 ? "COPY_REFUSED" : code == 6 ? "STOP_MAP_REFUSED" :
         code == 1 ? "FAIL" : "SETUP_FAILED", code);
     return code;
 }

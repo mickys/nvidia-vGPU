@@ -465,6 +465,12 @@ typedef struct osvgpu_wddm_compute_channel {
     ULONG class_handle;
 #if OSVGPU_INTERNAL_GPUMMU
     ULONG graphics_handle; /* 0 for a compute channel */
+    /* A virtual channel's FERMI_TWOD_A object (card #264): its handle, kept
+     * once given; whether the channel has it now (OSVGPU_VIRTUAL_COPY_*); and
+     * whether it has ever had it, so that a channel made again gets it back. */
+    ULONG copy_handle;
+    ULONG copy_state;
+    BOOLEAN copy_wanted;
 #endif
     ULONG userd_handle;
     ULONG gpfifo_handle;
@@ -4080,6 +4086,56 @@ static NTSTATUS osvgpu_wddm_setup_process_compute(osvgpu_wddm_process *process)
 }
 
 #if OSVGPU_INTERNAL_GPUMMU
+/* The copy consumer of a process's virtual channel (card #264): FERMI_TWOD_A,
+ * the class the shared graphics channel binds for its byte and color copies
+ * (osvgpu_wddm_setup_twod_locked), here as a child of the process's own
+ * channel. Assumed, not yet measured on a guest: that the host accepts the
+ * class under an isolated process channel, and that the object then
+ * translates through that channel's space, the one VidMm's mappings for the
+ * process are in (notes/d3d12-process-copy-20261203.md, assumptions 1 and 2).
+ * Bound once per channel; a host refusal is kept, so the host is not asked
+ * again for that channel. Freed with the channel. Under escape_mutex. */
+enum {
+    OSVGPU_VIRTUAL_COPY_NONE = 0,
+    OSVGPU_VIRTUAL_COPY_BOUND,
+    OSVGPU_VIRTUAL_COPY_REFUSED,
+};
+
+static NTSTATUS osvgpu_wddm_bind_virtual_copy(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_compute_channel *state)
+{
+    if (state->stage != OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE ||
+        state->channel_handle == 0)
+        return STATUS_DEVICE_NOT_READY;
+    if (state->copy_state == OSVGPU_VIRTUAL_COPY_BOUND)
+        return STATUS_SUCCESS;
+    if (state->copy_state == OSVGPU_VIRTUAL_COPY_REFUSED)
+        return STATUS_NOT_SUPPORTED;
+    if (adapter->rpc_poisoned || adapter->message_page == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (state->copy_handle == 0) {
+        state->copy_handle = osvgpu_wddm_compute_handle(adapter);
+        if (state->copy_handle == 0)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+    if (osvgpu_encode_alloc_twod_isolated(adapter->message_page, PAGE_SIZE,
+            state->channel_handle, state->copy_handle, sequence) != OSVGPU_OK)
+        return STATUS_DATA_ERROR;
+    KeMemoryBarrier();
+    const NTSTATUS status = osvgpu_wddm_rpc_exchange(adapter,
+        OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    if (NT_SUCCESS(status)) {
+        state->copy_state = OSVGPU_VIRTUAL_COPY_BOUND;
+        state->copy_wanted = TRUE;
+    } else if (!adapter->rpc_poisoned) {
+        /* An answer: the host has no such object. After a lost reply nothing
+         * more is asked of the host anyway. */
+        state->copy_state = OSVGPU_VIRTUAL_COPY_REFUSED;
+    }
+    return status;
+}
+
 /* The process's virtual channel, in the address space the mapping layer fills.
  * `asked` and `space` report the host's answer if this asked for the space.
  * Under escape_mutex. */
@@ -4100,7 +4156,14 @@ static NTSTATUS osvgpu_wddm_setup_virtual_channel(
         if (state->graphics_handle == 0)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
-    return osvgpu_wddm_setup_isolated_channel(adapter, state);
+    NTSTATUS status = osvgpu_wddm_setup_isolated_channel(adapter, state);
+    /* Commands recorded once the copy object was bound name its class. A
+     * channel made again, after a reset freed the old one and its objects, has
+     * to have it before any context runs on it: a SET_OBJECT of a class the
+     * channel lacks is a channel error. */
+    if (NT_SUCCESS(status) && state->copy_wanted)
+        status = osvgpu_wddm_bind_virtual_copy(adapter, state);
+    return status;
 }
 #endif
 
@@ -9223,6 +9286,57 @@ done:
     return status;
 }
 
+#if OSVGPU_INTERNAL_GPUMMU
+/* OSVGPU_ESCAPE_BIND_PROCESS_COPY (card #264). The process is that of the
+ * escape's context when it names one (the D3D12 queue's), else of its device.
+ * A context or device of the paging process, which the mapping layer does not
+ * follow, has no virtual channel. The escape binds the object on a channel a
+ * virtual context has already made; it never makes the channel itself, so a
+ * channel exists only by way of CreateContext and, in a build with card
+ * #175's probe, only after its verdict (STATUS_DEVICE_NOT_READY otherwise).
+ * Nothing here stops a context or the adapter: a refusal is the caller's
+ * answer, and its contexts go on as before. */
+static NTSTATUS osvgpu_wddm_bind_process_copy(osvgpu_wddm_adapter *adapter,
+    const DXGKARG_ESCAPE *escape, osvgpu_escape_packet *packet)
+{
+    const osvgpu_wddm_context *context = escape->hContext;
+    const osvgpu_wddm_device *device = escape->hDevice;
+    if (context != NULL) {
+        if (context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
+            (device != NULL && device != context->device))
+            return STATUS_INVALID_PARAMETER;
+        device = context->device;
+    }
+    if (escape->PrivateDriverDataSize != sizeof(*packet) || packet->status ||
+        packet->payload[0] || packet->payload[1] || packet->payload[2] ||
+        packet->payload[3] || device == NULL ||
+        device->magic != OSVGPU_WDDM_DEVICE_MAGIC || device->adapter != adapter ||
+        device->process == NULL)
+        return STATUS_INVALID_PARAMETER;
+    osvgpu_wddm_process *process = device->process;
+    NTSTATUS status;
+
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    if (!process->gpuva_listed)
+        status = STATUS_NOT_SUPPORTED;
+    else if (!NT_SUCCESS(process->gpuva.failure))
+        status = process->gpuva.failure; /* a failed space takes nothing */
+    else
+        status = osvgpu_wddm_bind_virtual_copy(adapter,
+            &process->virtual_channel);
+    const ULONG stage = process->virtual_channel.stage;
+    const ULONG copy_state = process->virtual_channel.copy_state;
+    osvgpu_wddm_escape_unlock(adapter);
+
+    osvgpu_wddm_record_qword(L"GpuVaVirtualCopyStatusTrace", (ULONG)status);
+    osvgpu_wddm_record_qword(L"GpuVaVirtualCopyStateTrace",
+        ((ULONGLONG)stage << 32) | copy_state);
+    packet->status = (ULONG)status;
+    packet->payload[0] = NT_SUCCESS(status) ? OSVGPU_TWOD_CLASS : 0;
+    return status;
+}
+#endif
+
 #if OSVGPU_INTERNAL_VA_REMAP_PROBE
 #define OSVGPU_VA_PROBE_BYTES    0x10000u
 
@@ -9549,6 +9663,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
 #endif
     if (operation == OSVGPU_ESCAPE_BIND_COMPUTE_PROCESS)
         return osvgpu_wddm_bind_compute_process(adapter, escape, packet16);
+#if OSVGPU_INTERNAL_GPUMMU
+    if (operation == OSVGPU_ESCAPE_BIND_PROCESS_COPY)
+        return osvgpu_wddm_bind_process_copy(adapter, escape, packet16);
+#endif
     if (operation >= OSVGPU_ESCAPE_NVENC_INFO && operation <= OSVGPU_ESCAPE_NVENC_RESET)
         return osvgpu_wddm_nvenc_escape(adapter, escape);
     if (operation == OSVGPU_ESCAPE_COPY16) {
@@ -10177,6 +10295,9 @@ static NTSTATUS osvgpu_wddm_destroy_channel(osvgpu_wddm_process *process,
         if (!NT_SUCCESS(status))
             goto done;
         state->stage = 5;
+#if OSVGPU_INTERNAL_GPUMMU
+        state->copy_state = 0; /* the channel's objects went with it */
+#endif
     }
     while (state == &process->compute &&
            !IsListEmpty(&process->compute_aliases)) {
@@ -16242,6 +16363,11 @@ static NTSTATUS osvgpu_wddm_quiesce_scheduled_channel(osvgpu_wddm_adapter *adapt
         RtlZeroMemory(state->push_page, PAGE_SIZE);
         state->work_token = 0;
         state->stage = 5;
+#if OSVGPU_INTERNAL_GPUMMU
+        /* Its objects went with the channel; copy_wanted brings the copy
+         * object back when the channel is made again. */
+        state->copy_state = 0;
+#endif
         if (state == &adapter->shared_compute)
             adapter->graphics_restore_compute = TRUE;
         return STATUS_SUCCESS;
