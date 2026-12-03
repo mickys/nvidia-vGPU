@@ -17,6 +17,7 @@
 struct osvgpu_d3d12_device {
     UINT magic;
     HANDLE runtime_device;
+    D3D12DDI_HADAPTER adapter;
     const D3DDDI_DEVICECALLBACKS *kernel;
     const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *core;
     volatile LONG removed; /* reported to the runtime once */
@@ -30,6 +31,34 @@ static struct osvgpu_d3d12_device *osvgpu_d3d12_device_from(D3D12DDI_HDEVICE han
 {
     struct osvgpu_d3d12_device *device = handle.pDrvPrivate;
     return device && device->magic == OSVGPU_D3D12_DEVICE_MAGIC ? device : NULL;
+}
+
+/* Fill identifies an adapter, and the runtime can offer fresh handles
+ * during each device creation. Both list tables use the same implementation. */
+static void osvgpu_d3d12_update_list_table(D3D12DDI_HADAPTER handle, D3D12DDI_HRTTABLE table)
+{
+    AcquireSRWLockExclusive(&adapter_lock);
+    for (struct adapter12 *adapter = adapters; adapter; adapter = adapter->next) {
+        if (adapter->id == (UINT_PTR)handle.pDrvPrivate) {
+            adapter->list_table = table;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&adapter_lock);
+}
+
+static D3D12DDI_HRTTABLE osvgpu_d3d12_list_table(D3D12DDI_HADAPTER handle)
+{
+    D3D12DDI_HRTTABLE table = {0};
+    AcquireSRWLockShared(&adapter_lock);
+    for (const struct adapter12 *adapter = adapters; adapter; adapter = adapter->next) {
+        if (adapter->id == (UINT_PTR)handle.pDrvPrivate) {
+            table = adapter->list_table;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&adapter_lock);
+    return table;
 }
 
 #include "osvgpu_umd_d3d12_queue.inc"
@@ -120,6 +149,7 @@ static HRESULT APIENTRY osvgpu_d3d12_create_device(D3D12DDI_HADAPTER adapter,
     *device = (struct osvgpu_d3d12_device){
         .magic = OSVGPU_D3D12_DEVICE_MAGIC,
         .runtime_device = args->hRTDevice.handle,
+        .adapter = adapter,
         .kernel = args->pKTCallbacks,
         .core = args->p12UMCallbacks_0062,
         .runtime_adapter = osvgpu_d3d12_runtime_adapter(adapter),
@@ -143,14 +173,6 @@ static HRESULT APIENTRY osvgpu_d3d12_get_optional_tables(D3D12DDI_HADAPTER adapt
         return E_INVALIDARG;
     *entries = 0;
     return S_OK;
-}
-
-/* Functions of any signature: on amd64 the caller owns the arguments, so one
- * body serves every slot that returns a status, a pointer-sized value or
- * nothing. */
-static HRESULT APIENTRY osvgpu_d3d12_not_implemented(void)
-{
-    return E_NOTIMPL;
 }
 
 /* Refuses to create an object. A DDI create call may fail only with
@@ -228,6 +250,38 @@ static HRESULT APIENTRY osvgpu_d3d12_extended_features(D3D12DDI_HDEVICE device,
     return S_OK;
 }
 
+static void osvgpu_d3d12_trace_slot(const char *table, SIZE_T offset)
+{
+#if OSVGPU_D3D12_TRACE_ENABLED
+    char label[96];
+    snprintf(label, sizeof(label), "D3D12 unsupported %s offset=0x%zx", table, offset);
+    OSVGPU_D3D12_TRACE(label, E_NOTIMPL);
+#else
+    (void)table;
+    (void)offset;
+#endif
+}
+
+/* These amd64 return values must use their own type rather than HRESULT.
+ * The two larger struct returns are implemented explicitly above. */
+#define OSVGPU_D3D12_VALUE(member, type, value) \
+    static type APIENTRY osvgpu_d3d12_default_##member(void) \
+    { \
+        osvgpu_d3d12_trace_slot("DEVICE_CORE", offsetof(D3D12DDI_DEVICE_FUNCS_CORE_0062, member)); \
+        return value; \
+    }
+OSVGPU_D3D12_VALUE(pfnGetCPUDescriptorHandleForHeapStart, D3D12DDI_CPU_DESCRIPTOR_HANDLE, (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0})
+OSVGPU_D3D12_VALUE(pfnGetGPUDescriptorHandleForHeapStart, D3D12DDI_GPU_DESCRIPTOR_HANDLE, (D3D12DDI_GPU_DESCRIPTOR_HANDLE){0})
+OSVGPU_D3D12_VALUE(pfnCheckResourceVirtualAddress, D3D12DDI_GPU_VIRTUAL_ADDRESS, 0)
+OSVGPU_D3D12_VALUE(pfnGetImplicitPhysicalAdapterMask, UINT, 1)
+OSVGPU_D3D12_VALUE(pfnGetPresentPrivateDriverDataSize, UINT, 0)
+OSVGPU_D3D12_VALUE(pfnCheckResourceAllocationHandle, D3DKMT_HANDLE, 0)
+OSVGPU_D3D12_VALUE(pfnCheckDriverMatchingIdentifier, D3D12DDI_DRIVER_MATCHING_IDENTIFIER_STATUS, D3D12DDI_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE)
+OSVGPU_D3D12_VALUE(pfnGetShaderIdentifier, void *, NULL)
+OSVGPU_D3D12_VALUE(pfnGetShaderStackSize, UINT, 0)
+OSVGPU_D3D12_VALUE(pfnGetPipelineStackSize, UINT, 0)
+#undef OSVGPU_D3D12_VALUE
+
 static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
 {
 #define OSVGPU_D3D12_SLOT(member, function) do { \
@@ -270,6 +324,16 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_SLOT(pfnCreateFence, osvgpu_d3d12_placeholder);
     OSVGPU_D3D12_SLOT(pfnMakeResident, osvgpu_d3d12_placeholder);
     OSVGPU_D3D12_SLOT(pfnGetDescriptorSizeInBytes, osvgpu_d3d12_descriptor_size);
+    OSVGPU_D3D12_SLOT(pfnGetCPUDescriptorHandleForHeapStart, osvgpu_d3d12_default_pfnGetCPUDescriptorHandleForHeapStart);
+    OSVGPU_D3D12_SLOT(pfnGetGPUDescriptorHandleForHeapStart, osvgpu_d3d12_default_pfnGetGPUDescriptorHandleForHeapStart);
+    OSVGPU_D3D12_SLOT(pfnCheckResourceVirtualAddress, osvgpu_d3d12_default_pfnCheckResourceVirtualAddress);
+    OSVGPU_D3D12_SLOT(pfnGetImplicitPhysicalAdapterMask, osvgpu_d3d12_default_pfnGetImplicitPhysicalAdapterMask);
+    OSVGPU_D3D12_SLOT(pfnGetPresentPrivateDriverDataSize, osvgpu_d3d12_default_pfnGetPresentPrivateDriverDataSize);
+    OSVGPU_D3D12_SLOT(pfnCheckResourceAllocationHandle, osvgpu_d3d12_default_pfnCheckResourceAllocationHandle);
+    OSVGPU_D3D12_SLOT(pfnCheckDriverMatchingIdentifier, osvgpu_d3d12_default_pfnCheckDriverMatchingIdentifier);
+    OSVGPU_D3D12_SLOT(pfnGetShaderIdentifier, osvgpu_d3d12_default_pfnGetShaderIdentifier);
+    OSVGPU_D3D12_SLOT(pfnGetShaderStackSize, osvgpu_d3d12_default_pfnGetShaderStackSize);
+    OSVGPU_D3D12_SLOT(pfnGetPipelineStackSize, osvgpu_d3d12_default_pfnGetPipelineStackSize);
 #undef OSVGPU_D3D12_SIZE
 #undef OSVGPU_D3D12_SLOT
     core->pfnCheckFormatSupport = osvgpu_d3d12_check_format_support;
@@ -289,39 +353,179 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     osvgpu_d3d12_fill_queue_slots(core);
 }
 
-static HRESULT APIENTRY osvgpu_d3d12_fill_table(D3D12DDI_HADAPTER adapter,
-    D3D12DDI_TABLE_TYPE type, void *table, SIZE_T size, UINT number, D3D12DDI_HRTTABLE rt_table)
+/* The WDDM UMD here targets amd64. Void and HRESULT fallbacks can ignore
+ * arguments. Command-list fallbacks still report a recording failure. */
+#define OSVGPU_D3D12_STUB(table, slot) \
+    static HRESULT APIENTRY osvgpu_d3d12_stub_##table##_##slot(void) \
+    { \
+        osvgpu_d3d12_trace_slot(#table, (slot) * sizeof(void *)); \
+        return E_NOTIMPL; \
+    }
+#define OSVGPU_D3D12_LIST_STUB(table, slot) \
+    static void APIENTRY osvgpu_d3d12_stub_##table##_##slot(D3D12DDI_HCOMMANDLIST list) \
+    { \
+        osvgpu_d3d12_trace_slot(#table, (slot) * sizeof(void *)); \
+        osvgpu_d3d12_unsupported_command(list); \
+    }
+#define OSVGPU_D3D12_STUB_SLOT(table, slot) (const void *)osvgpu_d3d12_stub_##table##_##slot,
+
+#define OSVGPU_D3D12_DEVICE_CORE_SLOTS(X) \
+    X(DEVICE_CORE, 0) X(DEVICE_CORE, 1) X(DEVICE_CORE, 2) X(DEVICE_CORE, 3) \
+    X(DEVICE_CORE, 4) X(DEVICE_CORE, 5) X(DEVICE_CORE, 6) X(DEVICE_CORE, 7) \
+    X(DEVICE_CORE, 8) X(DEVICE_CORE, 9) X(DEVICE_CORE, 10) X(DEVICE_CORE, 11) \
+    X(DEVICE_CORE, 12) X(DEVICE_CORE, 13) X(DEVICE_CORE, 14) X(DEVICE_CORE, 15) \
+    X(DEVICE_CORE, 16) X(DEVICE_CORE, 17) X(DEVICE_CORE, 18) X(DEVICE_CORE, 19) \
+    X(DEVICE_CORE, 20) X(DEVICE_CORE, 21) X(DEVICE_CORE, 22) X(DEVICE_CORE, 23) \
+    X(DEVICE_CORE, 24) X(DEVICE_CORE, 25) X(DEVICE_CORE, 26) X(DEVICE_CORE, 27) \
+    X(DEVICE_CORE, 28) X(DEVICE_CORE, 29) X(DEVICE_CORE, 30) X(DEVICE_CORE, 31) \
+    X(DEVICE_CORE, 32) X(DEVICE_CORE, 33) X(DEVICE_CORE, 34) X(DEVICE_CORE, 35) \
+    X(DEVICE_CORE, 36) X(DEVICE_CORE, 37) X(DEVICE_CORE, 38) X(DEVICE_CORE, 39) \
+    X(DEVICE_CORE, 40) X(DEVICE_CORE, 41) X(DEVICE_CORE, 42) X(DEVICE_CORE, 43) \
+    X(DEVICE_CORE, 44) X(DEVICE_CORE, 45) X(DEVICE_CORE, 46) X(DEVICE_CORE, 47) \
+    X(DEVICE_CORE, 48) X(DEVICE_CORE, 49) X(DEVICE_CORE, 50) X(DEVICE_CORE, 51) \
+    X(DEVICE_CORE, 52) X(DEVICE_CORE, 53) X(DEVICE_CORE, 54) X(DEVICE_CORE, 55) \
+    X(DEVICE_CORE, 56) X(DEVICE_CORE, 57) X(DEVICE_CORE, 58) X(DEVICE_CORE, 59) \
+    X(DEVICE_CORE, 60) X(DEVICE_CORE, 61) X(DEVICE_CORE, 62) X(DEVICE_CORE, 63) \
+    X(DEVICE_CORE, 64) X(DEVICE_CORE, 65) X(DEVICE_CORE, 66) X(DEVICE_CORE, 67) \
+    X(DEVICE_CORE, 68) X(DEVICE_CORE, 69) X(DEVICE_CORE, 70) X(DEVICE_CORE, 71) \
+    X(DEVICE_CORE, 72) X(DEVICE_CORE, 73) X(DEVICE_CORE, 74) X(DEVICE_CORE, 75) \
+    X(DEVICE_CORE, 76) X(DEVICE_CORE, 77) X(DEVICE_CORE, 78) X(DEVICE_CORE, 79) \
+    X(DEVICE_CORE, 80) X(DEVICE_CORE, 81) X(DEVICE_CORE, 82) X(DEVICE_CORE, 83) \
+    X(DEVICE_CORE, 84) X(DEVICE_CORE, 85) X(DEVICE_CORE, 86) X(DEVICE_CORE, 87) \
+    X(DEVICE_CORE, 88) X(DEVICE_CORE, 89) X(DEVICE_CORE, 90) X(DEVICE_CORE, 91) \
+    X(DEVICE_CORE, 92) X(DEVICE_CORE, 93) X(DEVICE_CORE, 94) X(DEVICE_CORE, 95) \
+    X(DEVICE_CORE, 96) X(DEVICE_CORE, 97) X(DEVICE_CORE, 98) X(DEVICE_CORE, 99) \
+    X(DEVICE_CORE, 100) X(DEVICE_CORE, 101) X(DEVICE_CORE, 102) X(DEVICE_CORE, 103) \
+    X(DEVICE_CORE, 104) X(DEVICE_CORE, 105) X(DEVICE_CORE, 106) X(DEVICE_CORE, 107) \
+    X(DEVICE_CORE, 108) X(DEVICE_CORE, 109) X(DEVICE_CORE, 110) X(DEVICE_CORE, 111) \
+    X(DEVICE_CORE, 112) X(DEVICE_CORE, 113) X(DEVICE_CORE, 114)
+OSVGPU_D3D12_DEVICE_CORE_SLOTS(OSVGPU_D3D12_STUB)
+static const void *const osvgpu_d3d12_stubs_DEVICE_CORE[] = {
+    OSVGPU_D3D12_DEVICE_CORE_SLOTS(OSVGPU_D3D12_STUB_SLOT)
+};
+#undef OSVGPU_D3D12_DEVICE_CORE_SLOTS
+
+#define OSVGPU_D3D12_COMMAND_LIST_3D_SLOTS(X) \
+    X(COMMAND_LIST_3D, 0) X(COMMAND_LIST_3D, 1) X(COMMAND_LIST_3D, 2) X(COMMAND_LIST_3D, 3) \
+    X(COMMAND_LIST_3D, 4) X(COMMAND_LIST_3D, 5) X(COMMAND_LIST_3D, 6) X(COMMAND_LIST_3D, 7) \
+    X(COMMAND_LIST_3D, 8) X(COMMAND_LIST_3D, 9) X(COMMAND_LIST_3D, 10) X(COMMAND_LIST_3D, 11) \
+    X(COMMAND_LIST_3D, 12) X(COMMAND_LIST_3D, 13) X(COMMAND_LIST_3D, 14) X(COMMAND_LIST_3D, 15) \
+    X(COMMAND_LIST_3D, 16) X(COMMAND_LIST_3D, 17) X(COMMAND_LIST_3D, 18) X(COMMAND_LIST_3D, 19) \
+    X(COMMAND_LIST_3D, 20) X(COMMAND_LIST_3D, 21) X(COMMAND_LIST_3D, 22) X(COMMAND_LIST_3D, 23) \
+    X(COMMAND_LIST_3D, 24) X(COMMAND_LIST_3D, 25) X(COMMAND_LIST_3D, 26) X(COMMAND_LIST_3D, 27) \
+    X(COMMAND_LIST_3D, 28) X(COMMAND_LIST_3D, 29) X(COMMAND_LIST_3D, 30) X(COMMAND_LIST_3D, 31) \
+    X(COMMAND_LIST_3D, 32) X(COMMAND_LIST_3D, 33) X(COMMAND_LIST_3D, 34) X(COMMAND_LIST_3D, 35) \
+    X(COMMAND_LIST_3D, 36) X(COMMAND_LIST_3D, 37) X(COMMAND_LIST_3D, 38) X(COMMAND_LIST_3D, 39) \
+    X(COMMAND_LIST_3D, 40) X(COMMAND_LIST_3D, 41) X(COMMAND_LIST_3D, 42) X(COMMAND_LIST_3D, 43) \
+    X(COMMAND_LIST_3D, 44) X(COMMAND_LIST_3D, 45) X(COMMAND_LIST_3D, 46) X(COMMAND_LIST_3D, 47) \
+    X(COMMAND_LIST_3D, 48) X(COMMAND_LIST_3D, 49) X(COMMAND_LIST_3D, 50) X(COMMAND_LIST_3D, 51) \
+    X(COMMAND_LIST_3D, 52) X(COMMAND_LIST_3D, 53) X(COMMAND_LIST_3D, 54) X(COMMAND_LIST_3D, 55) \
+    X(COMMAND_LIST_3D, 56) X(COMMAND_LIST_3D, 57) X(COMMAND_LIST_3D, 58) X(COMMAND_LIST_3D, 59) \
+    X(COMMAND_LIST_3D, 60) X(COMMAND_LIST_3D, 61) X(COMMAND_LIST_3D, 62) X(COMMAND_LIST_3D, 63) \
+    X(COMMAND_LIST_3D, 64) X(COMMAND_LIST_3D, 65) X(COMMAND_LIST_3D, 66)
+OSVGPU_D3D12_COMMAND_LIST_3D_SLOTS(OSVGPU_D3D12_LIST_STUB)
+static const void *const osvgpu_d3d12_stubs_COMMAND_LIST_3D[] = {
+    OSVGPU_D3D12_COMMAND_LIST_3D_SLOTS(OSVGPU_D3D12_STUB_SLOT)
+};
+#undef OSVGPU_D3D12_COMMAND_LIST_3D_SLOTS
+
+#define OSVGPU_D3D12_COMMAND_QUEUE_3D_SLOTS(X) \
+    X(COMMAND_QUEUE_3D, 0) X(COMMAND_QUEUE_3D, 1) X(COMMAND_QUEUE_3D, 2) X(COMMAND_QUEUE_3D, 3) \
+    X(COMMAND_QUEUE_3D, 4) X(COMMAND_QUEUE_3D, 5) X(COMMAND_QUEUE_3D, 6)
+OSVGPU_D3D12_COMMAND_QUEUE_3D_SLOTS(OSVGPU_D3D12_STUB)
+static const void *const osvgpu_d3d12_stubs_COMMAND_QUEUE_3D[] = {
+    OSVGPU_D3D12_COMMAND_QUEUE_3D_SLOTS(OSVGPU_D3D12_STUB_SLOT)
+};
+#undef OSVGPU_D3D12_COMMAND_QUEUE_3D_SLOTS
+
+#define OSVGPU_D3D12_DXGI_SLOTS(X) \
+    X(DXGI, 0) X(DXGI, 1) X(DXGI, 2) X(DXGI, 3) \
+    X(DXGI, 4) X(DXGI, 5) X(DXGI, 6) X(DXGI, 7) \
+    X(DXGI, 8) X(DXGI, 9) X(DXGI, 10) X(DXGI, 11) \
+    X(DXGI, 12) X(DXGI, 13) X(DXGI, 14) X(DXGI, 15) \
+    X(DXGI, 16) X(DXGI, 17) X(DXGI, 18) X(DXGI, 19) \
+    X(DXGI, 20) X(DXGI, 21) X(DXGI, 22) X(DXGI, 23) \
+    X(DXGI, 24) X(DXGI, 25) X(DXGI, 26) X(DXGI, 27) \
+    X(DXGI, 28) X(DXGI, 29) X(DXGI, 30) X(DXGI, 31)
+OSVGPU_D3D12_DXGI_SLOTS(OSVGPU_D3D12_STUB)
+static const void *const osvgpu_d3d12_stubs_DXGI[] = {
+    OSVGPU_D3D12_DXGI_SLOTS(OSVGPU_D3D12_STUB_SLOT)
+};
+#undef OSVGPU_D3D12_DXGI_SLOTS
+
+#define OSVGPU_D3D12_EXTENDED_FEATURES_SLOTS(X) \
+    X(EXTENDED_FEATURES, 0) X(EXTENDED_FEATURES, 1) X(EXTENDED_FEATURES, 2) X(EXTENDED_FEATURES, 3)
+OSVGPU_D3D12_EXTENDED_FEATURES_SLOTS(OSVGPU_D3D12_STUB)
+static const void *const osvgpu_d3d12_stubs_EXTENDED_FEATURES[] = {
+    OSVGPU_D3D12_EXTENDED_FEATURES_SLOTS(OSVGPU_D3D12_STUB_SLOT)
+};
+#undef OSVGPU_D3D12_EXTENDED_FEATURES_SLOTS
+
+#undef OSVGPU_D3D12_STUB_SLOT
+#undef OSVGPU_D3D12_LIST_STUB
+#undef OSVGPU_D3D12_STUB
+
+static HRESULT osvgpu_d3d12_init_table(D3D12DDI_HADAPTER adapter,
+    D3D12DDI_TABLE_TYPE type, void *table, SIZE_T size, D3D12DDI_HRTTABLE rt_table)
 {
-    (void)adapter;
-    (void)number;
-    (void)rt_table;
+    const void *const *stubs;
+    SIZE_T stub_bytes;
+#define OSVGPU_D3D12_TABLE(ddi_type, family) \
+    case ddi_type: \
+        stubs = osvgpu_d3d12_stubs_##family; \
+        stub_bytes = sizeof(osvgpu_d3d12_stubs_##family); \
+        break
     switch (type) {
-    case D3D12DDI_TABLE_TYPE_DEVICE_CORE:
-    case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D:
-    case D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D:
-    case D3D12DDI_TABLE_TYPE_DXGI:
-    case D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES:
-        break;
+    OSVGPU_D3D12_TABLE(D3D12DDI_TABLE_TYPE_DEVICE_CORE, DEVICE_CORE);
+    OSVGPU_D3D12_TABLE(D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, COMMAND_LIST_3D);
+    OSVGPU_D3D12_TABLE(D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D, COMMAND_QUEUE_3D);
+    OSVGPU_D3D12_TABLE(D3D12DDI_TABLE_TYPE_DXGI, DXGI);
+    OSVGPU_D3D12_TABLE(D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES, EXTENDED_FEATURES);
     default:
         return E_NOTIMPL;
     }
-    if (!table || !size || size % sizeof(void *) ||
+#undef OSVGPU_D3D12_TABLE
+    /* Type 8 has a 24-byte 0020 prefix and a 32-byte 0021 layout.
+     * The runtime requests the latter even though the type name says 0020. */
+    _Static_assert(sizeof(D3D12DDI_EXTENDED_FEATURES_FUNCS_0021) ==
+        sizeof(osvgpu_d3d12_stubs_EXTENDED_FEATURES), "extended feature slots");
+    if (!table || !size || size % sizeof(void *) || size > stub_bytes ||
         (type == D3D12DDI_TABLE_TYPE_DEVICE_CORE &&
-         size != sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0062)))
+         size != sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0062)) ||
+        (type == D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D &&
+         size != sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062)) ||
+        (type == D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES &&
+         size != sizeof(D3D12DDI_EXTENDED_FEATURES_FUNCS_0020) &&
+         size != sizeof(D3D12DDI_EXTENDED_FEATURES_FUNCS_0021)))
         return E_INVALIDARG;
-    const void *const stub = (const void *)osvgpu_d3d12_not_implemented;
-    for (SIZE_T offset = 0; offset < size; offset += sizeof(stub))
-        memcpy((char *)table + offset, &stub, sizeof(stub));
-    if (type == D3D12DDI_TABLE_TYPE_DEVICE_CORE)
+    memcpy(table, stubs, size);
+    if (type == D3D12DDI_TABLE_TYPE_DEVICE_CORE) {
         osvgpu_d3d12_fill_core(table);
-    else if (type == D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D)
-        osvgpu_d3d12_fill_list_table(table, size);
-    else if (type == D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D)
+    } else if (type == D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D) {
+        osvgpu_d3d12_fill_list_table(table);
+        osvgpu_d3d12_update_list_table(adapter, rt_table);
+    } else if (type == D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D) {
         osvgpu_d3d12_fill_queue_table(table, size);
-    else if (type == D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES)
+    } else if (type == D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES) {
         ((D3D12DDI_EXTENDED_FEATURES_FUNCS_0020 *)table)->pfnGetSupportedExtendedFeatures =
             osvgpu_d3d12_extended_features;
+    }
     return S_OK;
+}
+
+static HRESULT APIENTRY osvgpu_d3d12_fill_table(D3D12DDI_HADAPTER adapter,
+    D3D12DDI_TABLE_TYPE type, void *table, SIZE_T size, UINT number, D3D12DDI_HRTTABLE rt_table)
+{
+    const HRESULT result = osvgpu_d3d12_init_table(adapter, type, table, size, rt_table);
+#if OSVGPU_D3D12_TRACE_ENABLED
+    char label[160];
+    snprintf(label, sizeof(label), "D3D12 FillDDITable type=%u size=%zu number=%u handle=%p",
+        (unsigned)type, size, number, (void *)rt_table.handle);
+    OSVGPU_D3D12_TRACE(label, result);
+#else
+    (void)number;
+#endif
+    return result;
 }
 
 #ifndef OSVGPU_D3D12_BUFFER_SPAN_DEFINED

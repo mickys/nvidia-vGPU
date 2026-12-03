@@ -471,9 +471,28 @@ static const D3DDDI_DEVICECALLBACKS mock_kernel_paging = {
     .pfnEscapeCb = mock_escape,
 };
 
+static const D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 *mock_selected_list;
+static D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 list_funcs_alternate;
+static D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 list_funcs;
+
+static void APIENTRY mock_select_list(D3D12DDI_HRTCOMMANDLIST list, D3D12DDI_HRTTABLE table)
+{
+    if (list.handle != MOCK_RT_LIST) {
+        mock.bad_call = 1;
+        return;
+    }
+    if (table.handle == (HANDLE)0x398)
+        mock_selected_list = &list_funcs;
+    else if (table.handle == (HANDLE)0x5f0)
+        mock_selected_list = &list_funcs_alternate;
+    else
+        mock.bad_call = 1;
+}
+
 static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 mock_core = {
     .pfnSetErrorCb = mock_set_error,
     .pfnSetCommandListErrorCb = mock_set_list_error,
+    .pfnSetCommandListDDITableCb = mock_select_list,
     .pfnCreateContextVirtualCb = mock_create_context,
     .pfnDestroyContextCb = mock_destroy_context,
     .pfnCreatePagingQueueCb = mock_create_paging_queue,
@@ -488,6 +507,7 @@ static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 mock_core = {
 static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 mock_core_guest = {
     .pfnSetErrorCb = mock_set_error,
     .pfnSetCommandListErrorCb = mock_set_list_error,
+    .pfnSetCommandListDDITableCb = mock_select_list,
     .pfnCreateContextVirtualCb = mock_create_context,
     .pfnDestroyContextCb = mock_destroy_context,
     .pfnAllocateCb = mock_allocate,
@@ -503,7 +523,6 @@ enum mock_callbacks {
 };
 
 static D3D12DDI_DEVICE_FUNCS_CORE_0062 device_funcs;
-static D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 list_funcs;
 static D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue_funcs;
 static D3D12DDI_HDEVICE test_device;
 static D3D12DDI_HCOMMANDRECORDER_0040 test_recorder;
@@ -543,11 +562,15 @@ static int open_test_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTE
     test_device = create.hDrvDevice;
     const D3D12DDI_HRTTABLE rt = {0};
     CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_DEVICE_CORE, &device_funcs,
-        sizeof(device_funcs), 0, rt) == S_OK);
+        sizeof(device_funcs), 0, rt) == S_OK && every_slot_set(&device_funcs, sizeof(device_funcs)));
     CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, &list_funcs,
-        sizeof(list_funcs), 0, rt) == S_OK);
+        sizeof(list_funcs), 0, (D3D12DDI_HRTTABLE){(HANDLE)0x398}) == S_OK &&
+        every_slot_set(&list_funcs, sizeof(list_funcs)));
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, &list_funcs_alternate,
+        sizeof(list_funcs_alternate), 1, (D3D12DDI_HRTTABLE){(HANDLE)0x5f0}) == S_OK &&
+        every_slot_set(&list_funcs_alternate, sizeof(list_funcs_alternate)));
     CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D, &queue_funcs,
-        sizeof(queue_funcs), 0, rt) == S_OK);
+        sizeof(queue_funcs), 0, rt) == S_OK && every_slot_set(&queue_funcs, sizeof(queue_funcs)));
 
     const D3D12DDIARG_CREATE_COMMAND_POOL_0040 pool_args = {0};
     const D3D12DDIARG_CREATE_COMMAND_RECORDER_0040 recorder_args = {
@@ -1008,7 +1031,7 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
     free(list.pDrvPrivate);
     CHECK(make_list(&list) == S_OK);
 
-    /* Made closed and never recorded: not executable. */
+    /* An initial recording has not been closed yet. */
     CHECK(!check_list_is_not_run(funcs, adapter, list));
     /* Still recording. */
     reset_list(list);
@@ -1027,15 +1050,6 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
     CHECK(mock.list_errors == 1);
     CHECK(!check_list_is_not_run(funcs, adapter, list));
     CHECK(!mock.target[0]);
-
-    /* Every slot but these five is the one that fails the list. */
-    const void *const *slots = (const void *const *)&list_funcs;
-    const void *unsupported;
-    memcpy(&unsupported, &list_funcs.pfnDrawInstanced, sizeof(unsupported));
-    unsigned others = 0;
-    for (size_t i = 0; i < sizeof(list_funcs) / sizeof(void *); ++i)
-        others += slots[i] != unsupported;
-    CHECK(others == 5 && (const void *)list_funcs.pfnCopyBufferRegion != unsupported);
 
     /* Reset clears the failure. */
     reset_list(list);
@@ -1480,5 +1494,60 @@ static int check_guest_callbacks(const D3D12DDI_ADAPTERFUNCS *funcs,
           mock.paging_queues == 1);
     drop_queue(queues[0]);
     CHECK(nothing_left() && !mock.bad_call && !mock.errors && trace_lines > 0);
+    return 0;
+}
+
+static int check_empty_list_dispatch(const D3D12DDI_ADAPTERFUNCS *funcs,
+    D3D12DDI_HADAPTER adapter)
+{
+    mock_reset(MOCK_GPU_AT_ONCE);
+    mock_selected_list = NULL;
+    CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_CALLBACKS));
+    D3D12DDI_HCOMMANDQUEUE queue;
+    CHECK(make_queue(&queue) == S_OK);
+
+    const D3D12DDIARG_CREATE_COMMAND_POOL_0040 pool_args = {0};
+    D3D12DDI_HCOMMANDPOOL_0040 pool = {calloc(1,
+        device_funcs.pfnCalcPrivateCommandPoolSize(test_device, &pool_args))};
+    CHECK(pool.pDrvPrivate && device_funcs.pfnCreateCommandPool(test_device, &pool_args, pool) == S_OK);
+
+    D3D12DDI_HCOMMANDLIST list;
+    CHECK(make_list(&list) == S_OK);
+    /* The selector must pick the most recently filled table. */
+    CHECK(mock_selected_list == &list_funcs_alternate && !mock.bad_call);
+    mock_selected_list->pfnSetMarker(list, 1);
+    mock_selected_list->pfnCloseCommandList(list);
+    mock_selected_list->pfnResetCommandList(list, &(D3D12DDIARG_RESETCOMMANDLIST_0040){0});
+    mock_selected_list->pfnCloseCommandList(list);
+    execute_one(queue, list);
+    D3D12DDIARG_FENCE_OPERATION fence = {.Value = 1};
+    queue_funcs.pfnSignalFence(queue, &fence);
+    CHECK(fence.PhysicalAdapterMask == 1);
+    fence.PhysicalAdapterMask = 0;
+    queue_funcs.pfnWaitForFence(queue, &fence);
+    CHECK(fence.PhysicalAdapterMask == 1 && fence.Value == 1);
+    CHECK(mock.submit_calls == 1 && !mock.errors && !mock.list_errors && !mock.bad_call);
+
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    device_funcs.pfnDestroyCommandPool(test_device, pool);
+    free(list.pDrvPrivate);
+    free(pool.pDrvPrivate);
+    drop_queue(queue);
+    CHECK(nothing_left());
+
+    /* A later device on the same adapter can get a different handle. */
+    funcs->pfnDestroyDevice(test_device);
+    free(test_device.pDrvPrivate);
+    mock_reset(MOCK_GPU_AT_ONCE);
+    mock_selected_list = NULL;
+    CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_CALLBACKS));
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, &list_funcs,
+        sizeof(list_funcs), 0, (D3D12DDI_HRTTABLE){(HANDLE)0x398}) == S_OK);
+    CHECK(make_list(&list) == S_OK);
+    CHECK(mock_selected_list == &list_funcs && !mock.bad_call);
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    free(list.pDrvPrivate);
+    funcs->pfnDestroyDevice(test_device);
+    free(test_device.pDrvPrivate);
     return 0;
 }

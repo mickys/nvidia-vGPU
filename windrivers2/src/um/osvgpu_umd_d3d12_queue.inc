@@ -35,12 +35,14 @@
 /* Queue creation leaves a line per step and per refusal in a build with
  * OSVGPU_DDI_TRACE (osvgpu_trace_status in osvgpu_umd_stub.c); a test may
  * supply its own. */
-#ifndef OSVGPU_D3D12_TRACE
-#if defined(OSVGPU_DDI_TRACE) && OSVGPU_DDI_TRACE
+#if defined(OSVGPU_D3D12_TRACE)
+#define OSVGPU_D3D12_TRACE_ENABLED 1
+#elif defined(OSVGPU_DDI_TRACE) && OSVGPU_DDI_TRACE
+#define OSVGPU_D3D12_TRACE_ENABLED 1
 #define OSVGPU_D3D12_TRACE(label, value) osvgpu_trace_status((label), (HRESULT)(value))
 #else
+#define OSVGPU_D3D12_TRACE_ENABLED 0
 #define OSVGPU_D3D12_TRACE(label, value) ((void)0)
-#endif
 #endif
 
 /* A paging operation that did not finish in osvgpu_d3d12_wait_ms. */
@@ -763,9 +765,22 @@ static HRESULT APIENTRY osvgpu_d3d12_create_list(D3D12DDI_HDEVICE device_handle,
         !osvgpu_d3d12_queue_kind(args->QueueFlags) || args->NodeMask > 1 ||
         !device->core || !device->core->pfnSetCommandListErrorCb)
         return E_OUTOFMEMORY;
+    const D3D12DDI_HRTTABLE table = osvgpu_d3d12_list_table(device->adapter);
+    if (!table.handle || !device->core->pfnSetCommandListDDITableCb) {
+        OSVGPU_D3D12_TRACE("D3D12 list missing dispatch table or selector", E_OUTOFMEMORY);
+        return E_OUTOFMEMORY;
+    }
     list->magic = OSVGPU_D3D12_LIST_MAGIC;
+    list->recording = TRUE;
     list->device = device;
     list->runtime = runtime;
+    device->core->pfnSetCommandListDDITableCb(runtime, table);
+#if OSVGPU_D3D12_TRACE_ENABLED
+    char label[72];
+    snprintf(label, sizeof(label), "D3D12 list dispatch table selected handle=%p",
+        (void *)table.handle);
+    OSVGPU_D3D12_TRACE(label, S_OK);
+#endif
     return S_OK;
 }
 
@@ -789,6 +804,7 @@ static void APIENTRY osvgpu_d3d12_reset_list(D3D12DDI_HCOMMANDLIST handle,
     list->executable = FALSE;
     list->failed = FALSE;
     list->count = 0;
+    OSVGPU_D3D12_TRACE("D3D12 list Reset", S_OK);
 }
 
 static void APIENTRY osvgpu_d3d12_close_list(D3D12DDI_HCOMMANDLIST handle)
@@ -802,6 +818,7 @@ static void APIENTRY osvgpu_d3d12_close_list(D3D12DDI_HCOMMANDLIST handle)
     }
     list->recording = FALSE;
     list->executable = !list->failed;
+    OSVGPU_D3D12_TRACE("D3D12 list Close", list->failed ? E_FAIL : S_OK);
 }
 
 /* Every mode is recorded as the strongest one: the release waits for the work
@@ -873,15 +890,8 @@ static void osvgpu_d3d12_fill_queue_slots(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
 
 #include "osvgpu_umd_d3d12_copy.inc"
 
-/* `size` is the table's, a multiple of the pointer size. */
-static void osvgpu_d3d12_fill_list_table(void *table, SIZE_T size)
+static void osvgpu_d3d12_fill_list_table(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 *funcs)
 {
-    const void *const unsupported = (const void *)osvgpu_d3d12_unsupported_command;
-    for (SIZE_T offset = 0; offset < size; offset += sizeof(unsupported))
-        memcpy((char *)table + offset, &unsupported, sizeof(unsupported));
-    if (size < offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfnSetViewInstanceMask))
-        return;
-    D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 *funcs = table;
     funcs->pfnCloseCommandList = osvgpu_d3d12_close_list;
     funcs->pfnResetCommandList = osvgpu_d3d12_reset_list;
     funcs->pfnWriteBufferImmediate = osvgpu_d3d12_write_buffer_immediate;

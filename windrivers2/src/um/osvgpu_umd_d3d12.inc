@@ -4,6 +4,7 @@ struct adapter12 {
     UINT_PTR id;
 #if defined(OSVGPU_INTERNAL_D3D12) && OSVGPU_INTERNAL_D3D12
     HANDLE runtime; /* the runtime's adapter, which pfnEscapeCb takes */
+    D3D12DDI_HRTTABLE list_table;
 #endif
 };
 
@@ -118,6 +119,7 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
     adapter->id = id;
 #if OSVGPU_INTERNAL_D3D12
     adapter->runtime = args->hRTAdapter.handle;
+    adapter->list_table = (D3D12DDI_HRTTABLE){0};
 #endif
     adapter->next = adapters;
     adapters = adapter;

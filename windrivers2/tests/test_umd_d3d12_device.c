@@ -176,17 +176,35 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     core.pfnQueryNodeMap(device, 2, nodes);
     CHECK(nodes[0] == 0 && nodes[1] == 1);
 
-    static D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 list;
-    static D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue;
-    D3D12DDI_EXTENDED_FEATURES_FUNCS_0020 extended;
-    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D, &list,
-        sizeof(list), 0, rt) == S_OK && every_slot_set(&list, sizeof(list)));
-    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D, &queue,
-        sizeof(queue), 0, rt) == S_OK && every_slot_set(&queue, sizeof(queue)));
-    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES, &extended,
-        sizeof(extended), 0, rt) == S_OK && every_slot_set(&extended, sizeof(extended)));
+    /* Fill sequence from the Windows D3D12Core trial with interface 0062. */
+    static D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 list[2];
+    D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue;
+    D3D12DDI_EXTENDED_FEATURES_FUNCS_0021 extended;
+    CHECK(sizeof(core) == 920 && sizeof(list[0]) == 536 &&
+          sizeof(queue) == 56 && sizeof(extended) == 32);
+    CHECK(funcs->pfnFillDDITable(adapter, 0, &core, 920, 0, rt) == S_OK &&
+          every_slot_set(&core, sizeof(core)));
+    CHECK(funcs->pfnFillDDITable(adapter, 1, &list[0], 536, 0,
+        (D3D12DDI_HRTTABLE){(HANDLE)0x398}) == S_OK && every_slot_set(&list[0], sizeof(list[0])));
+    CHECK(funcs->pfnFillDDITable(adapter, 1, &list[1], 536, 1,
+        (D3D12DDI_HRTTABLE){(HANDLE)0x5f0}) == S_OK && every_slot_set(&list[1], sizeof(list[1])));
+    CHECK(funcs->pfnFillDDITable(adapter, 2, &queue, 56, 0, rt) == S_OK &&
+          every_slot_set(&queue, sizeof(queue)));
+    CHECK(funcs->pfnFillDDITable(adapter, 8, &extended, 32, 0, rt) == S_OK &&
+          every_slot_set(&extended, sizeof(extended)));
     UINT32 features = 5;
     CHECK(extended.pfnGetSupportedExtendedFeatures(device, &features, NULL) == S_OK && !features);
+    CHECK(extended.pfnSetExtendedFeatureCallbacks(device,
+        D3D12DDI_TABLE_TYPE_DEVICE_CORE, NULL, 0) == E_NOTIMPL);
+
+    D3D12DDI_EXTENDED_FEATURES_FUNCS_0020 legacy;
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES, &legacy,
+        sizeof(legacy), 0, rt) == S_OK && every_slot_set(&legacy, sizeof(legacy)));
+    DXGI1_6_1_DDI_BASE_FUNCTIONS dxgi;
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_DXGI, &dxgi,
+        sizeof(dxgi), 0, rt) == S_OK && every_slot_set(&dxgi, sizeof(dxgi)));
+    CHECK(funcs->pfnFillDDITable(adapter, D3D12DDI_TABLE_TYPE_DXGI, &dxgi,
+        sizeof(dxgi) - sizeof(void *), 0, rt) == S_OK);
     funcs->pfnDestroyDevice(device);
     return 0;
 }
@@ -204,8 +222,7 @@ int main(void)
         .pAdapterFuncs = &funcs,
     };
     CHECK(OpenAdapter12(&args) == S_OK);
-    CHECK(funcs.pfnCalcPrivateDeviceSize && funcs.pfnCreateDevice && funcs.pfnGetCaps &&
-          funcs.pfnGetOptionalDDITables && funcs.pfnFillDDITable && funcs.pfnDestroyDevice);
+    CHECK(every_slot_set(&funcs, sizeof(funcs)));
 
     UINT32 entries = 0;
     UINT64 versions[2] = {1, 2};
@@ -218,7 +235,8 @@ int main(void)
           entries == 1 && versions[0] == D3D12DDI_SUPPORTED_0062 && versions[1] == 2);
 
     if (check_caps(&funcs, args.hAdapter) || check_device(&funcs, args.hAdapter) ||
-        check_resources() || check_queue_creation(&funcs, args.hAdapter) ||
+        check_resources() || check_empty_list_dispatch(&funcs, args.hAdapter) ||
+        check_queue_creation(&funcs, args.hAdapter) ||
         check_submission(&funcs, args.hAdapter) ||
         check_submissions_ahead(&funcs, args.hAdapter) ||
         check_slow_gpu(&funcs, args.hAdapter) ||
