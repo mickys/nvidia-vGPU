@@ -1,0 +1,21 @@
+# Trial 6381, tmp/runs/G01/takeover-381-20261203T035438Z.
+# native/cube-head-1.txt and cube-head-2.txt record the current probe's WARP comparison.
+schema = 1
+name = "d3d11-cube-readback"
+program = "test_d3d11_cube_readback.exe"
+profile = "fp16-cube-storage"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = true
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 240
+risk = "memory-management"
+judged = ["^PASS: WARP expected mismatches=0 vGPU differences=0 pixels=384$"]
+cards = [381]
+cold = false
+steps = []
+collectors = []

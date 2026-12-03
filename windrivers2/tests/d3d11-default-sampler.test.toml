@@ -1,0 +1,20 @@
+# Trial 2651, tmp/runs/G03/265-20261203T105700Z/native-out/sampler.{txt,exit}.
+schema = 1
+name = "d3d11-default-sampler"
+program = "test_d3d11_default_sampler.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = true
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 300
+risk = "user-mode"
+judged = ['^PASS: 0 check\(s\) failed$', '^device_removed_reason=0x00000000$']
+cards = [265]
+cold = false
+steps = []
+collectors = []

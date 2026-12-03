@@ -1,0 +1,19 @@
+schema = 1
+name = "wddm-virtual-native-copy"
+program = "test_wddm_virtual_native.exe"
+profile = "d3d12-overlap-trace"
+session = "system"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = true
+precondition = "driver-code0"
+args = ["--copy"]
+expected_exit = 0
+timeout_s = 600
+risk = "kernel-submit"
+judged = ["^case=copy at_release=PASS after_fence=PASS PASS$", "^VIRTUAL_NATIVE=PASS exit=0$"]
+cards = [264]
+cold = true
+steps = ["run:wddm-virtual-native-context-only"]
+collectors = []

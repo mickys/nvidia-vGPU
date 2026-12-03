@@ -1,0 +1,321 @@
+# Groups 1–2: Windows make goals without a manifest. A manifest is an implicit disposition.
+# Each row is program<TAB>disposition; reason.
+debug-chains/test_vulkan_debug_chains.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. linked ICD fixture with mocked WDDM callbacks and a sibling compiler stub.
+osvgpu-angle-rgba8-probe.exe	unresolved; PT-21: src/um/osvgpu_angle_rgba8_probe.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-angle-window-test.exe	unresolved; PT-21: src/um/osvgpu_angle_window_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-api-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-capture-setup-probe.exe	tool; capture setup utility (src/um/osvgpu_capture_setup_probe.c); no test verdict.
+osvgpu-d2d-scene-test.exe	unresolved; PT-21: src/um/osvgpu_d2d_scene_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-buffer-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_buffer_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-cbuf-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_draw_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-clear-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_clear_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-draw-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_draw_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-geometry-probe.exe	unresolved; PT-21: src/um/osvgpu_d3d10_geometry_probe.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-present-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_present_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-raster-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_draw_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-sequence-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_clear_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d10-texture-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_texture_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-buffers-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-clear-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_clear_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-d2d-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-device-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-flags-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-fp16-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_fp16_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-present-srgb-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_present_srgb_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-residency-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_residency_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-rgba8-4x-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_rgba8_4x_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-shared-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_shared_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-srgb-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_srgb_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-staging-mip-copy-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_staging_mip_copy_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-d3d11-surface-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_surface_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-dcomp-surface-update-test.exe	unresolved; PT-21: src/um/osvgpu_dcomp_surface_update_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-display-modes-test.exe	unresolved; PT-21: src/um/osvgpu_display_modes_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-dxgi-resize-lifetime-test.exe	unresolved; PT-21: src/um/osvgpu_dxgi_resize_lifetime_test.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-graphics-clear-test.exe	unresolved; PT-21: src/um/osvgpu_graphics_clear_test.c; record native invocation, profile, session, deadline and judged lines.
+osvgpu-nvenc-test.exe	unresolved; PT-21: src/um/osvgpu_nvenc_test.c; record native invocation, profile, session, deadline and judged lines.
+osvgpu-umd-probe.exe	unresolved; PT-21: src/um/osvgpu_umd_probe.c; record native invocation, profile, session, deadline and judged lines.
+osvgpu-vsync-test.exe	unresolved; PT-21: src/um/osvgpu_vsync_test.c; record native invocation, profile, session, deadline and judged lines.
+osvgpu-vulkan-copy-probe.exe	unresolved; PT-21: src/um/osvgpu_vulkan_copy_probe.cpp; record native invocation, profile, session, deadline and judged lines.
+osvgpu-wgl-test.exe	unresolved; PT-21: src/um/osvgpu_wgl_test.c; record native invocation, profile, session, deadline and judged lines.
+probe29e.exe	unresolved; PT-21: trial 2913 ran standard and --custom interactively after SYSTEM --context-only. Record a passing context verdict and both mode verdicts in the same interactive session on d3d12-overlap-trace before declaring a run: step targeting an interactive context-only manifest (also record current build drift).
+test_active_display_paths.exe	offline; test-active-display-paths runs this program. executes the collector with stub display-config calls and explicit scenarios.
+test_capture_program_compile.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_compiler_null_multisample.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. shader compiler unit program with local inputs.
+test_d3d10_default_sampler.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d10_present_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_aperture_pressure.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_array_sample.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_bc1_srgb_slots.exe	unresolved; PT-21:  trial 6321 is the default WARP match but lacks a session/deadline receipt. The 300 s interactive receipt used trial 1386 from a different branch and profile.
+test_d3d11_bc_mips.exe	unresolved; PT-21:  #366 decode invocation needs a guest fixture path; qualify an independent mode or declare fixture staging.
+test_d3d11_byte_targets.exe	unresolved; PT-21:  #212 trial 1386 produced a WARP match but predates changes to byte-target update/copy routes. Requalify current cases.
+test_d3d11_byte_textures.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_device_cycle.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_dynamic_buffers.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_format_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_fp16_hdr.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_large_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_mip_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_one_row_pitch.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_opened_surfaces.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_rgba32f_staging.exe	unresolved; PT-21:  retained #257 PASS on trial 6320 or 1386 predates the current creation/copy/update routes. Requalify and record the deadline.
+test_d3d11_shared_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_short_update.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_srgb_border.exe	unresolved; PT-21:  add a verdict for the in-process WARP comparison. The present probe exits 0 after printing divergences.
+test_d3d11_srgb_precision.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_texarray_read.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_unorm_clear.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_upload_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_vertex_formats.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d12_device.exe	unresolved; PT-21:  update rejection assertions for native queues and committed buffers after b256a330f and b81ae3918, then requalify.
+test_d3d12_device_harness.exe	unresolved; PT-21: the PT-23 harness port retains the pre-#29 queue and committed-buffer rejection assertions. Update them and requalify.
+test_d3d9_alpha_test.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_app_calls.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_max_mip_level.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_reference.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_surface_ops.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_textured_draw.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_unbound_stage.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_untransformed.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_window_ops.exe	unresolved; PT-21 and PT-26:  #376 flipex-opaque-argb used a patched binary. Record the current interactive invocation and Microsoft comparison.
+test_desktop_adapter_identity.exe	offline; test-desktop-adapter-identity runs this program. asserts joins against synthetic Snapshot and DesktopPrimary data.
+test_gl_attribute_groups.exe	offline; test-gl-attribute-groups runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_client_array_pixels.exe	offline; test-gl-client-array-types runs this program. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_client_array_types.exe	offline; test-gl-client-array-types runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_copy_pixels.exe	offline; test-gl-pixels runs this program. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_copytex_formats.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_draw_pixels.exe	offline; test-gl-pixels runs this program. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_evaluator_attrib.exe	offline; test-gl-evaluator-attrib runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_feedback_edges.exe	offline; test-gl-pixels runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_fragment_compile.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD shader-source fixture, compiling synthetic fragment programs.
+test_gl_hint.exe	offline; test-gl-hint runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_line_width_pixels.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_line_width_state.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_query_conversion.exe	offline; test-gl-query-conversion runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_selection.exe	offline; test-gl-selection runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_texgen_pixels.exe	offline; test-gl-texgen runs this program. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_texgen_state.exe	offline; test-gl-texgen runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_texlevel_components.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_texture1d.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_texture1d_pixels.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_gl_texture_upload_types.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
+test_nvenc_backend_wait.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. backend wait unit fixture with mocked wait behavior.
+test_sampler_lod_pixels.exe	tool; generates a Microsoft WARP sampler-LOD reference image (PT-26). It has no OSVGPU adapter mode.
+test_umd_adapter_record.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_compiler_reload.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_counters.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_d3d11_table.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_d3d12_adapter.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_d3d12_device.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_d3d9_caps.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_d3d9_context.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_draw.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_format_query.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_multisample_query.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_opened_trace.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_probe_record.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_shader_ownership.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_shader_ownership_geometry.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_spirv.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_umd_tessellation.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
+test_vulkan_adapter_record_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_allocation_churn.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_barrier2_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_calibrated_timestamps.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_calibrated_timestamps_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_catalog_sweep.exe	unresolved; PT-21:  generated catalogue sweep uses the unsupported probe's external loader/ICD path, not its linked offline mode.
+test_vulkan_clear_depth_stencil_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_compute_pipeline.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_compute_sync_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_copy_compat.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_core_basics.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_core_lifetime.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_debug_marker.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_debug_marker_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_depth_clear_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_depth_clip_control.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_depth_clip_enable.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_descriptor_bind_points.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_descriptor_bind_points_compute.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_descriptor_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_descriptor_native_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_dispatch_indirect_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_dispatch_indirect_gate0_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_draw_indirect.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_draw_indirect_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_dynamic_state.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_dynamic_state_core13_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_dynamic_state_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_dynamic_state_stock_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_events_queries.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_events_queries_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_fragment_restriction.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_fragment_restriction_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_headless_surface.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_headless_surface_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_host_image_copy.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_host_image_copy_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_host_objects.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_host_objects_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_host_query_reset.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_host_query_reset_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_icd.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_images.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_images_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_index_type_uint8.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_large_framebuffer.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_large_framebuffer_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_limit_values_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_linear_formats.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_linear_formats_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_list_restart.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_loader_runtime_native.exe	unresolved; PT-21:  needs loader/installed-ICD paths and a private guest work directory.
+test_vulkan_maintenance3_execution.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_memory.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_memory_allocation_boundary.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_memory_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_msaa_resolve_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_native_subpass.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_native_subpass_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_objects.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_objects_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_output_state.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_output_state_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_pipeline_introspection.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_pipeline_introspection_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_push_constants_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_query_marker_priority.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_query_marker_priority_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_queue_worker_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_raster_state.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_raster_state_fixture.exe	offline; vulkan-raster-state-replay runs this program. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_recording.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_recording_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_sampled_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_sampled_native_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_storage_images.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_synchronization2.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_timestamp.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_timestamp_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_transfer2.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_transfer2_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_transfer_commands.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_transfer_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_transfer_qualification.exe	unresolved; PT-21:  needs loader/ICD paths, boot-specific adapter LUID and a timeout input.
+test_vulkan_unsupported.exe	unresolved; PT-21:  native completeness check requires loader and selected ICD paths. The linked _fixture has its own offline row.
+test_vulkan_unsupported_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_validation_cache.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_validation_cache_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_wddm.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_wddm_spirv_draw.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_wsi_debug.exe	unresolved; PT-21:  select and stage the direct or loader DLL and record native WSI and debug mode verdicts.
+test_wddm_c6_callbacks.exe	offline; test-wddm-c6-callbacks runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_capture_native.exe	unresolved; PT-21:  record the necessary capture setup, profile and output.
+test_wddm_d16_msaa_native.exe	unresolved; PT-21:  record native depth/MSAA outputs and profile on the current stack.
+test_wddm_gpummu.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. CPU replay or compile fixture in the host test rules.
+test_wddm_gpuva.exe	offline; test-wddm-gpuva runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_gpuva_host.exe	offline; test-wddm-gpuva-host runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_mpo.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. CPU replay or compile fixture in the host test rules.
+test_wddm_present_pitch.exe	offline; test-wddm-present-pitch runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_stop.exe	offline; test-wddm-stop runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_virtual.exe	offline; test-wddm-virtual runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_virtual_probe.exe	offline; test-wddm-virtual-probe runs this program. CPU replay or compile fixture in the host test rules.
+test_wgl_resize_exit.exe	unresolved; PT-21:  qualify the interactive OSVGPU ICD mode with the expected ICD path, monitor, window geometry and output path.
+wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.
+
+# Group 3: entry-point sources without a make goal. Paths are relative to windrivers2/.
+tests/browser/sm41.cpp	source-only; no make goal.
+tests/host/ctest_deadline_probe.c	source-only; compiled and executed manually per tests/host/README.md. No make goal.
+tests/shaders/tessellation.c	source-only; no make goal.
+tests/spirv/check.c	source-only; no make goal.
+tests/spirv/compute-resources.c	source-only; no make goal.
+tests/spirv/compute.c	source-only; no make goal.
+tests/spirv/graphics-resources.c	source-only; no make goal.
+tests/spirv/graphics-sampled.c	source-only; no make goal.
+tests/spirv/physical_probe.c	source-only; no make goal.
+tests/spirv/pipeline.c	source-only; no make goal.
+tests/spirv/pixels.c	source-only; no make goal.
+tests/test_d3d11_centroid.cpp	source-only; no make goal.
+tests/test_d3d11_interpolation.cpp	source-only; no make goal.
+tests/test_d3d11_mixed_interpolation.cpp	source-only; no make goal.
+tests/test_d3d11_staging_1d.cpp	source-only; no make goal.
+tests/test_d3d9_colorfill_pixels.cpp	source-only; no make goal.
+tests/test_gl_call_lists.cpp	source-only; no make goal.
+tests/test_gl_clear_accum.cpp	source-only; no make goal.
+tests/test_gl_color_attrib.cpp	source-only; no make goal.
+tests/test_gl_edge_array.cpp	source-only; no make goal.
+tests/test_gl_evalcoord2.cpp	source-only; no make goal.
+tests/test_gl_evalmesh1.cpp	source-only; no make goal.
+tests/test_gl_evalmesh2.cpp	source-only; no make goal.
+tests/test_gl_evaluator1.cpp	source-only; no make goal.
+tests/test_gl_getteximage.cpp	source-only; no make goal.
+tests/test_gl_index_mask.cpp	source-only; no make goal.
+tests/test_gl_index_pointer.cpp	source-only; no make goal.
+tests/test_gl_index_state.cpp	source-only; no make goal.
+tests/test_gl_line_stipple.cpp	source-only; no make goal.
+tests/test_gl_line_stipple_pixels.cpp	source-only; no make goal.
+tests/test_gl_logic_op_pixels.cpp	source-only; no make goal.
+tests/test_gl_map2.cpp	source-only; no make goal.
+tests/test_gl_mapgrid.cpp	source-only; no make goal.
+tests/test_gl_material_integer.cpp	source-only; no make goal.
+tests/test_gl_pixel_store_float.cpp	source-only; no make goal.
+tests/test_gl_pixel_transfer_readback.cpp	source-only; no make goal.
+tests/test_gl_pixel_zoom.cpp	source-only; no make goal.
+tests/test_gl_point_size.cpp	source-only; no make goal.
+tests/test_gl_point_size_pixels.cpp	source-only; no make goal.
+tests/test_gl_tex_parameter_iv.cpp	source-only; no make goal.
+tests/test_gl_texparam_list.cpp	source-only; no make goal.
+tests/test_gl_texparam_vectors.cpp	source-only; no make goal.
+tests/test_gl_vertex_values.cpp	source-only; no make goal.
+tests/test_gl_wide_stipple_pixels.cpp	source-only; no make goal.
+tests/test_graphics_escape_tools.c	source-only; no make goal.
+tests/test_opencl_context_from_type.c	source-only; no make goal.
+tests/test_opencl_context_from_type_win.c	source-only; no make goal.
+tests/test_opencl_discovery.c	host; compiled and run by opencl-discovery-linux (also through opencl-discovery-test).
+tests/test_opencl_unload_compiler.c	host; compiled and run by opencl-unload-linux.
+tests/test_opencl_unload_compiler_win.c	source-only; built within the phony opencl-unload-windows recipe without a file goal.
+tests/test_opencl_vendor_win.c	source-only; no make goal.
+tests/test_rgba8_4x_resolve.c	source-only; no make goal.
+tests/test_sampler_lod.c	host; compiled and exercised by test_sampler_lod.py.
+tests/test_spirv_compute_uav_view.c	source-only; no make goal.
+tests/test_vulkan_adapter_identity.cpp	source-only; no make goal.
+tests/test_vulkan_compute_storage_bank.c	source-only; no make goal.
+tests/test_vulkan_compute_sync_scopes.cpp	source-only; no make goal.
+tests/test_vulkan_core11_dedicated_allocation.cpp	source-only; no make goal.
+tests/test_vulkan_core11_device_commands.cpp	source-only; no make goal.
+tests/test_vulkan_core11_device_group_inputs.cpp	source-only; no make goal.
+tests/test_vulkan_core11_optional_features.c	source-only; no make goal.
+tests/test_vulkan_core11_point_clipping_property.c	source-only; no make goal.
+tests/test_vulkan_core11_queries.cpp	source-only; no make goal.
+tests/test_vulkan_core11_relaxed_storage.c	source-only; no make goal.
+tests/test_vulkan_core11_singleton_render_area.cpp	source-only; no make goal.
+tests/test_vulkan_dispatch_base.c	source-only; no make goal.
+tests/test_vulkan_dispatch_base_d16_readback.c	source-only; no make goal.
+tests/test_vulkan_ext_pci_bus_info.cpp	source-only; no make goal.
+tests/test_vulkan_gdi_present.cpp	source-only; no make goal.
+tests/test_vulkan_general_dispatch_base.c	source-only; no make goal.
+tests/test_vulkan_graphics_push_layout.cpp	source-only; no make goal.
+tests/test_vulkan_idle_fault_native.c	source-only; no make goal.
+tests/test_vulkan_khr_device_group.c	source-only; no make goal.
+tests/test_vulkan_khr_device_group_inputs.cpp	source-only; no make goal.
+tests/test_vulkan_khr_device_group_render_area.cpp	source-only; no make goal.
+tests/test_vulkan_khr_timeline_semaphore.cpp	source-only; no make goal.
+tests/test_vulkan_maintenance3.c	source-only; no make goal.
+tests/test_vulkan_present_pixels.cpp	source-only; no make goal.
+tests/test_vulkan_singleton_device_group.c	source-only; no make goal.
+tests/test_vulkan_spirv_compute.c	source-only; no make goal.
+tests/test_vulkan_spirv_triangle.c	source-only; no make goal.
+tests/test_vulkan_storage_buffer_range.c	source-only; no make goal.
+tests/test_vulkan_subgroup.c	source-only; no make goal.
+tests/test_vulkan_swapchain_readback.cpp	source-only; no make goal.
+tests/test_wddm_compute_general.cpp	source-only; no make goal.
+tests/test_wddm_compute_native.cpp	source-only; no make goal.
+tests/test_wddm_stretch.c	host; compiled and exercised by mk/host-tests/210-test_wddm_stretch.mk.
+tests/test_wgl_boundary.c	source-only; no make goal.
+tests/test_wgl_color_slots.c	source-only; no make goal.
+tests/test_wgl_depth24.c	source-only; no make goal.
+tests/test_wgl_material_query.c	source-only; no make goal.
+tests/test_wgl_point_size.c	source-only; no make goal.
+tests/test_wgl_tex_env_query.c	source-only; no make goal.
+tests/test_wgl_tex_parameter_query.c	source-only; no make goal.
+tests/test_wgl_texture2d.c	source-only; no make goal.
+tests/test_wgl_vertex_dispatch.c	source-only; no make goal.

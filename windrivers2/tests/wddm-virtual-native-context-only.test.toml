@@ -1,0 +1,19 @@
+schema = 1
+name = "wddm-virtual-native-context-only"
+program = "test_wddm_virtual_native.exe"
+profile = "d3d12-overlap-trace"
+session = "system"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = true
+precondition = "driver-code0"
+args = ["--context-only"]
+expected_exit = 0
+timeout_s = 600
+risk = "kernel-submit"
+judged = ["^trace GpuVaOverlapVerdictTrace=0x1$", "^VIRTUAL_NATIVE=CONTEXT_ONLY exit=0$"]
+cards = [264]
+cold = true
+steps = []
+collectors = []

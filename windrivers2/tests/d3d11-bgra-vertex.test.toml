@@ -1,0 +1,20 @@
+schema = 1
+name = "d3d11-bgra-vertex"
+program = "test_d3d11_bgra_vertex.exe"
+profile = "default"
+session = "system"
+# The executable opens WARP itself and compares pictures inside the process.
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = true
+precondition = "driver-code0"
+args = []
+expected_exit = 0
+timeout_s = 600
+risk = "user-mode"
+judged = ["^PASS: pictures=6 of 6 failures=0$"]
+cards = [363]
+cold = false
+steps = []
+collectors = []
