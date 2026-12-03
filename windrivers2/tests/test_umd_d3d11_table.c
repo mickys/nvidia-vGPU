@@ -164,6 +164,80 @@ static void audit(void)
     check(errors == before + 1 && last_status == D3DDDIERR_DEVICEREMOVED, \
         "refused: " #call); } while (0)
 
+/* Minimal framed SM5 streams exercise DDI ownership without compiling. */
+static void tessellation_shader_lifecycle(const D3D11DDI_DEVICEFUNCS *t, D3D10DDI_HDEVICE h)
+{
+    osvgpu_umd_device *device = h.pDrvPrivate;
+    osvgpu_umd_shader *previous = device->shader_list;
+    for (UINT stage = 3; stage <= 4; ++stage) {
+        UINT code[] = {(stage << 16) | 0x50, 3, 0x0100003e};
+        D3D10DDIARG_SIGNATURE_ENTRY entries[] = {
+            {.Register = 1, .Mask = 7},
+            {.Register = 2, .Mask = 3},
+            {.Register = 3, .Mask = 1},
+        };
+        D3D11DDIARG_TESSELLATION_IO_SIGNATURES io = {
+            .pInputSignature = &entries[0], .NumInputSignatureEntries = 1,
+            .pOutputSignature = &entries[1], .NumOutputSignatureEntries = 1,
+            .pPatchConstantSignature = &entries[2], .NumPatchConstantSignatureEntries = 1,
+        };
+        const SIZE_T size = t->pfnCalcPrivateTessellationShaderSize(h, code, &io);
+        check(size == sizeof(osvgpu_umd_shader) + sizeof(code) + sizeof(entries),
+            "tessellation size covers tokens and all three signatures");
+        unsigned char *storage = malloc(size + 1);
+        check(storage != NULL, "runtime shader allocation");
+        memset(storage, 0xa5, size + 1);
+        D3D10DDI_HSHADER handle = {storage};
+        D3D10DDI_HRTSHADER runtime = {&io};
+        if (stage == 3) {
+            REFUSED(t->pfnCreateDomainShader(h, code, handle, runtime, &io));
+            QUIET(t->pfnCreateHullShader(h, code, handle, runtime, &io));
+        } else {
+            REFUSED(t->pfnCreateHullShader(h, code, handle, runtime, &io));
+            QUIET(t->pfnCreateDomainShader(h, code, handle, runtime, &io));
+        }
+        osvgpu_umd_shader *shader = handle.pDrvPrivate;
+        memset(code, 0, sizeof(code));
+        memset(entries, 0, sizeof(entries));
+        check(device->shader_list == shader && shader->next == previous &&
+            shader->stage == stage && shader->dwords == 3 && shader->native_status == E_PENDING &&
+            !memcmp(&shader->runtime_shader, &runtime, sizeof(runtime)) &&
+            shader->code[0] == ((stage << 16) | 0x50) && shader->code[2] == 0x0100003e,
+            "tessellation shader linked with owned tokens");
+        const D3D11DDIARG_TESSELLATION_IO_SIGNATURES *owned = &shader->tessellation_signatures;
+        check(owned->NumInputSignatureEntries == 1 &&
+            owned->NumOutputSignatureEntries == 1 && owned->NumPatchConstantSignatureEntries == 1 &&
+            owned->pInputSignature[0].Register == 1 && owned->pInputSignature[0].Mask == 7 &&
+            owned->pOutputSignature[0].Register == 2 && owned->pOutputSignature[0].Mask == 3 &&
+            owned->pPatchConstantSignature[0].Register == 3 &&
+            owned->pPatchConstantSignature[0].Mask == 1, "all signature entries are owned");
+        check(storage[size] == 0xa5, "creation stops at the runtime allocation boundary");
+        QUIET(t->pfnDestroyShader(h, handle));
+        for (SIZE_T i = 0; i < size; ++i)
+            check(storage[i] == 0, "destroy clears private shader storage");
+        check(device->shader_list == previous && storage[size] == 0xa5,
+            "destroy unlinks and stays within the allocation");
+        free(storage);
+    }
+
+    const UINT bad_tokens[] = {0x30050, 3, 0x0200003e};
+    const UINT hull[] = {0x30050, 3, 0x0100003e};
+    const UINT vertex[] = {0x10050, 3, 0x0100003e};
+    D3D11DDIARG_TESSELLATION_IO_SIGNATURES missing_patch = {
+        .NumPatchConstantSignatureEntries = 1,
+    };
+    check(t->pfnCalcPrivateTessellationShaderSize(h, bad_tokens, NULL) == OSVGPU_REFUSED_SIZE &&
+        t->pfnCalcPrivateTessellationShaderSize(h, vertex, NULL) == OSVGPU_REFUSED_SIZE &&
+        t->pfnCalcPrivateTessellationShaderSize(h, hull, &missing_patch) == OSVGPU_REFUSED_SIZE,
+        "size refuses truncated instructions, other stages and missing signature arrays");
+    osvgpu_umd_shader unused = {0};
+    D3D10DDI_HSHADER invalid = {&unused};
+    D3D10DDI_HRTSHADER runtime = {0};
+    REFUSED(t->pfnCreateHullShader(h, hull, invalid, runtime, &missing_patch));
+    check(device->shader_list == previous && !unused.magic,
+        "failed creation publishes no shader");
+}
+
 /* Every stubbed slot, called through the runtime's table: unbinding forms and
  * releases are quiet, anything that needs the missing feature is refused, size
  * queries name some storage. */
@@ -215,15 +289,12 @@ static void stubs_behave(const D3D11DDI_DEVICEFUNCS *t, D3D10DDI_HDEVICE h)
 #undef IFACES
 
     check(t->pfnCalcPrivateGeometryShaderWithStreamOutput(h, NULL, NULL) >= sizeof(void *) &&
-        t->pfnCalcPrivateTessellationShaderSize(h, code, NULL) >= sizeof(void *) &&
         t->pfnCalcDeferredContextHandleSize(h, D3D11DDI_HT_COMMANDLIST, &object) >=
             sizeof(void *) &&
         t->pfnCalcPrivateDeferredContextSize(h, NULL) >= sizeof(void *) &&
         t->pfnCalcPrivateCommandListSize(h, NULL) >= sizeof(void *),
         "each size query names some storage");
     REFUSED(t->pfnCreateGeometryShaderWithStreamOutput(h, NULL, shader, runtime_shader, NULL));
-    REFUSED(t->pfnCreateHullShader(h, code, shader, runtime_shader, NULL));
-    REFUSED(t->pfnCreateDomainShader(h, code, shader, runtime_shader, NULL));
     REFUSED(t->pfnCreateComputeShader(h, code, shader, runtime_shader));
 
     REFUSED(t->pfnDrawAuto(h));
@@ -314,6 +385,7 @@ int main(void)
             check(slot_of(&table.eleven, slots[s].offset) != NULL,
                 "the created table has no empty slot");
         D3D10DDI_HDEVICE handle = {&device};
+        tessellation_shader_lifecycle(&table.eleven, handle);
         stubs_behave(&table.eleven, handle);
         check(errors && device.last_error == D3DDDIERR_DEVICEREMOVED,
             "a refusal is the device's last error");

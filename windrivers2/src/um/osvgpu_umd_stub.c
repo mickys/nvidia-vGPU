@@ -2188,6 +2188,9 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     functions->pfnDrawInstancedIndirect = osvgpu_draw_instanced_indirect;
     functions->pfnDrawIndexedInstancedIndirect = osvgpu_draw_indexed_instanced_indirect;
 #if OSVGPU_INTERNAL_D3D11_DDI
+    functions->pfnCalcPrivateTessellationShaderSize = osvgpu_11_calc_tessellation_shader_size;
+    functions->pfnCreateHullShader = osvgpu_11_create_hull_shader;
+    functions->pfnCreateDomainShader = osvgpu_11_create_domain_shader;
     osvgpu_fill_11_stubs(functions); /* last: only what is still empty */
     /* Over the 10.x size query, which refuses compute (card #316). */
     functions->pfnCalcPrivateShaderSize = osvgpu_11_calc_shader_size;

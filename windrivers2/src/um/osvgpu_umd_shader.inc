@@ -24,6 +24,9 @@ struct osvgpu_umd_shader {
     UINT so_stride;
     UINT so_count;
     D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY so_entries[OSVGPU_SO_MAX_DECLARATIONS];
+#if OSVGPU_INTERNAL_D3D11_DDI
+    D3D11DDIARG_TESSELLATION_IO_SIGNATURES tessellation_signatures;
+#endif
     UINT code[];
 };
 
@@ -543,6 +546,101 @@ OSVGPU_CREATE_SHADER(osvgpu_create_ps, OSVGPU_SHADER_PIXEL)
 OSVGPU_CREATE_SHADER(osvgpu_create_gs, OSVGPU_SHADER_GEOMETRY)
 #undef OSVGPU_CREATE_SHADER
 
+#if OSVGPU_INTERNAL_D3D11_DDI
+/* Tokenized SM5 program types, distinct from the native compiler's stages. */
+#define OSVGPU_DDI_SHADER_HULL 3u
+#define OSVGPU_DDI_SHADER_DOMAIN 4u
+
+static SIZE_T APIENTRY osvgpu_11_calc_tessellation_shader_size(D3D10DDI_HDEVICE handle,
+    CONST UINT *code, CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io)
+{
+    const UINT inputs = io ? io->NumInputSignatureEntries : 0;
+    const UINT outputs = io ? io->NumOutputSignatureEntries : 0;
+    const UINT patches = io ? io->NumPatchConstantSignatureEntries : 0;
+    if (osvgpu_device_from_handle(handle) == NULL || code == NULL ||
+        (code[0] != ((OSVGPU_DDI_SHADER_HULL << 16) | 0x50u) &&
+         code[0] != ((OSVGPU_DDI_SHADER_DOMAIN << 16) | 0x50u)) ||
+        osvgpu_shader_validate_framing(code, code[1]) != 0 ||
+        inputs > OSVGPU_SHADER_MAX_SIGNATURES ||
+        outputs > OSVGPU_SHADER_MAX_SIGNATURES ||
+        patches > OSVGPU_SHADER_MAX_SIGNATURES ||
+        (inputs && !io->pInputSignature) ||
+        (outputs && !io->pOutputSignature) ||
+        (patches && !io->pPatchConstantSignature))
+        return OSVGPU_REFUSED_SIZE;
+
+    return sizeof(osvgpu_umd_shader) + code[1] * sizeof(UINT) +
+        (inputs + outputs + patches) * sizeof(D3D10DDIARG_SIGNATURE_ENTRY);
+}
+
+static D3D10DDIARG_SIGNATURE_ENTRY *osvgpu_copy_tessellation_signature(
+    D3D10DDIARG_SIGNATURE_ENTRY **next, const D3D10DDIARG_SIGNATURE_ENTRY *source, UINT count)
+{
+    if (!count) return NULL;
+    D3D10DDIARG_SIGNATURE_ENTRY *entries = *next;
+    memcpy(entries, source, count * sizeof(*entries));
+    *next += count;
+    return entries;
+}
+
+static void osvgpu_11_create_tessellation_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
+    D3D10DDI_HSHADER shader_handle, D3D10DDI_HRTSHADER runtime_shader,
+    CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io, UINT stage)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_shader *shader = shader_handle.pDrvPrivate;
+    if (!shader || !code || (code[0] >> 16) != stage) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    const SIZE_T size = osvgpu_11_calc_tessellation_shader_size(handle, code, io);
+    if (size == (SIZE_T)-1) {
+        osvgpu_shader_error(device);
+        return;
+    }
+
+    memset(shader, 0, size);
+    shader->magic = OSVGPU_SHADER_HANDLE_MAGIC;
+    shader->device = device;
+    shader->runtime_shader = runtime_shader;
+    shader->stage = stage;
+    shader->dwords = code[1];
+    /* The eventual draw path compiles the two stages together. */
+    shader->native_status = E_PENDING;
+    memcpy(shader->code, code, shader->dwords * sizeof(*code));
+    if (io) {
+        D3D10DDIARG_SIGNATURE_ENTRY *next =
+            (D3D10DDIARG_SIGNATURE_ENTRY *)(shader->code + shader->dwords);
+        D3D11DDIARG_TESSELLATION_IO_SIGNATURES *owned = &shader->tessellation_signatures;
+        owned->NumInputSignatureEntries = io->NumInputSignatureEntries;
+        owned->NumOutputSignatureEntries = io->NumOutputSignatureEntries;
+        owned->NumPatchConstantSignatureEntries = io->NumPatchConstantSignatureEntries;
+        owned->pInputSignature = osvgpu_copy_tessellation_signature(
+            &next, io->pInputSignature, owned->NumInputSignatureEntries);
+        owned->pOutputSignature = osvgpu_copy_tessellation_signature(
+            &next, io->pOutputSignature, owned->NumOutputSignatureEntries);
+        owned->pPatchConstantSignature = osvgpu_copy_tessellation_signature(
+            &next, io->pPatchConstantSignature, owned->NumPatchConstantSignatureEntries);
+    }
+    shader->next = device->shader_list;
+    device->shader_list = shader;
+}
+
+static void APIENTRY osvgpu_11_create_hull_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
+    D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime,
+    CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io)
+{
+    osvgpu_11_create_tessellation_shader(handle, code, shader, runtime, io, OSVGPU_DDI_SHADER_HULL);
+}
+
+static void APIENTRY osvgpu_11_create_domain_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
+    D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime,
+    CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *io)
+{
+    osvgpu_11_create_tessellation_shader(handle, code, shader, runtime, io, OSVGPU_DDI_SHADER_DOMAIN);
+}
+#endif
+
 /* Keep these typed callbacks internal until a draw packet can capture shader
  * output. Validation and ownership are prerequisites, not capture support. */
 static BOOL osvgpu_validate_so_decl_10(
@@ -688,7 +786,7 @@ static void APIENTRY osvgpu_destroy_shader(D3D10DDI_HDEVICE handle,
     if (device == NULL || shader == NULL ||
         shader->magic != OSVGPU_SHADER_HANDLE_MAGIC || shader->device != device)
         return;
-    if (device->shaders[shader->stage] == shader)
+    if (shader->stage < ARRAYSIZE(device->shaders) && device->shaders[shader->stage] == shader)
         device->shaders[shader->stage] = NULL;
     osvgpu_umd_shader **link = &device->shader_list;
     while (*link && *link != shader) link = &(*link)->next;
@@ -696,7 +794,13 @@ static void APIENTRY osvgpu_destroy_shader(D3D10DDI_HDEVICE handle,
     osvgpu_release_shader_allocation(shader);
     if (device->free_native && shader->program.code)
         device->free_native(&shader->program);
+    UINT signatures = shader->signatures.NumInputSignatureEntries +
+        shader->signatures.NumOutputSignatureEntries;
+#if OSVGPU_INTERNAL_D3D11_DDI
+    signatures += shader->tessellation_signatures.NumInputSignatureEntries +
+        shader->tessellation_signatures.NumOutputSignatureEntries +
+        shader->tessellation_signatures.NumPatchConstantSignatureEntries;
+#endif
     memset(shader, 0, sizeof(*shader) + shader->dwords * sizeof(UINT) +
-        (shader->signatures.NumInputSignatureEntries +
-         shader->signatures.NumOutputSignatureEntries) * sizeof(D3D10DDIARG_SIGNATURE_ENTRY));
+        signatures * sizeof(D3D10DDIARG_SIGNATURE_ENTRY));
 }

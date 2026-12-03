@@ -1,18 +1,10 @@
 #include "osvgpu/shader.h"
 #include <string.h>
 
-int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
-    uint32_t *stage, uint32_t *dwords)
+int osvgpu_shader_validate_framing(const uint32_t *code, size_t available_dwords)
 {
-    uint32_t count, offset, type, version;
-    if (!code || !stage || !dwords || available_dwords < 2) return -1;
-    *stage = *dwords = 0;
-    type = code[0] >> 16;
-    version = code[0] & 0xffffu;
-    if (type > OSVGPU_SHADER_GEOMETRY ||
-        (version != 0x40u && version != 0x41u &&
-         version != 0x50u))
-        return -1;
+    uint32_t count, offset;
+    if (!code || available_dwords < 2) return -1;
     count = code[1];
     if (count < 3 || count > OSVGPU_SHADER_MAX_DWORDS || count > available_dwords)
         return -1;
@@ -30,8 +22,25 @@ int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
         if (length > count - offset) return -1;
         offset += length;
     }
+    return 0;
+}
+
+int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
+    uint32_t *stage, uint32_t *dwords)
+{
+    uint32_t type, version;
+    if (!code || !stage || !dwords || available_dwords < 2) return -1;
+    *stage = *dwords = 0;
+    type = code[0] >> 16;
+    version = code[0] & 0xffffu;
+    if (type > OSVGPU_SHADER_GEOMETRY ||
+        (version != 0x40u && version != 0x41u &&
+         version != 0x50u))
+        return -1;
+    if (osvgpu_shader_validate_framing(code, available_dwords) != 0)
+        return -1;
     *stage = type;
-    *dwords = count;
+    *dwords = code[1];
     return 0;
 }
 

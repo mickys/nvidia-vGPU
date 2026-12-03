@@ -131,26 +131,6 @@ static void APIENTRY osvgpu_11_create_gs_stream_output(D3D10DDI_HDEVICE device,
     (void)signatures;
     osvgpu_11_refuse(device);
 }
-static SIZE_T APIENTRY osvgpu_11_calc_tessellation(D3D10DDI_HDEVICE device,
-    CONST UINT *code, CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *signatures)
-{
-    OSVGPU_11_REACHED();
-    (void)device;
-    (void)code;
-    (void)signatures;
-    return sizeof(void *);
-}
-static void APIENTRY osvgpu_11_create_tessellation(D3D10DDI_HDEVICE device,
-    CONST UINT *code, D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime_shader,
-    CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *signatures)
-{
-    OSVGPU_11_REACHED();
-    (void)code;
-    (void)shader;
-    (void)runtime_shader;
-    (void)signatures;
-    osvgpu_11_refuse(device);
-}
 static void APIENTRY osvgpu_11_create_compute(D3D10DDI_HDEVICE device,
     CONST UINT *code, D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime_shader)
 {
@@ -335,8 +315,6 @@ static void osvgpu_fill_11_stubs(D3D11DDI_DEVICEFUNCS *functions)
     OSVGPU_11_STUB(pfnDsSetShader, osvgpu_11_set_shader);
     OSVGPU_11_STUB(pfnDsSetSamplers, osvgpu_11_set_samplers);
     OSVGPU_11_STUB(pfnDsSetConstantBuffers, osvgpu_11_set_constant_buffers);
-    OSVGPU_11_STUB(pfnCreateHullShader, osvgpu_11_create_tessellation);
-    OSVGPU_11_STUB(pfnCreateDomainShader, osvgpu_11_create_tessellation);
     OSVGPU_11_STUB(pfnCheckDeferredContextHandleSizes, osvgpu_11_check_deferred_handle_sizes);
     OSVGPU_11_STUB(pfnCalcDeferredContextHandleSize, osvgpu_11_calc_deferred_handle_size);
     OSVGPU_11_STUB(pfnCalcPrivateDeferredContextSize, osvgpu_11_calc_deferred_context_size);
@@ -345,7 +323,6 @@ static void osvgpu_fill_11_stubs(D3D11DDI_DEVICEFUNCS *functions)
     OSVGPU_11_STUB(pfnCalcPrivateCommandListSize, osvgpu_11_calc_command_list_size);
     OSVGPU_11_STUB(pfnCreateCommandList, osvgpu_11_create_command_list);
     OSVGPU_11_STUB(pfnDestroyCommandList, osvgpu_11_destroy_command_list);
-    OSVGPU_11_STUB(pfnCalcPrivateTessellationShaderSize, osvgpu_11_calc_tessellation);
     OSVGPU_11_STUB(pfnPsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
     OSVGPU_11_STUB(pfnVsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
     OSVGPU_11_STUB(pfnGsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
