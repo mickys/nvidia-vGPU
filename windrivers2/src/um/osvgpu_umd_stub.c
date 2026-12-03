@@ -4443,13 +4443,23 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     if (!renamable && !view.compressed && (view.bpp == 4u || view.bpp == 1u)) {
         status = osvgpu_upload_through_ring(device, resource, subresource, left, top,
             right - left, bottom - top, data, source_pitch);
-        if (status != S_FALSE) goto failed;
+        if (status != S_FALSE) {
+#if OSVGPU_DDI_TRACE
+            osvgpu_trace_status("379 update ring status", status);
+            osvgpu_trace_status("379 update ring gpu_referenced", resource->gpu_referenced);
+#endif
+            goto failed;
+        }
     }
     memset(&lock, 0, sizeof(lock));
     lock.hAllocation = resource->allocation;
     lock.Flags.LockEntire = TRUE;
     lock.Flags.WriteOnly = TRUE;
     const BOOL owned = osvgpu_cpu_owned(resource);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("379 update lock pre gpu_referenced", resource->gpu_referenced);
+    osvgpu_trace_status("379 update cpu_owned", owned);
+#endif
     if (owned) {
         lock.pData = resource->pixels;
         status = S_OK;
@@ -4460,6 +4470,9 @@ static void osvgpu_update_untimed(D3D10DDI_HDEVICE device_handle,
     /* The lock waited, or none was needed: until the GPU is given the resource
      * again, the next update need not wait (card #300). */
     resource->gpu_referenced = FALSE;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("379 update lock cleared gpu_referenced", resource->gpu_referenced);
+#endif
     if (lock.pData != NULL)
         for (y = top; y < bottom; ++y)
             memcpy((BYTE *)lock.pData + view.base + (SIZE_T)y * view.pitch +

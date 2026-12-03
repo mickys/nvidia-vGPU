@@ -227,8 +227,17 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         status = osvgpu_upload_through_ring(device, dst, dst_sub, x, y, width, height,
             (const BYTE *)src->pixels + sv.base + (SIZE_T)top * sv.pitch +
                 (SIZE_T)left * 4u, sv.pitch);
-        if (status != S_FALSE) return status;
+        if (status != S_FALSE) {
+#if OSVGPU_DDI_TRACE
+            osvgpu_trace_status("379 copy ring status", status);
+#endif
+            return status;
+        }
     }
+    #if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("379 copy lock src gpu_referenced", src->gpu_referenced);
+    osvgpu_trace_status("379 copy lock dst gpu_referenced", dst->gpu_referenced);
+#endif
     src_lock.hAllocation = src->allocation;
     src_lock.Flags.LockEntire = TRUE; src_lock.Flags.ReadOnly = !same;
     if (osvgpu_cpu_owned(src)) {

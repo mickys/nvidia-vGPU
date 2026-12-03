@@ -153,16 +153,29 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     if (!view.compressed) {
         status = osvgpu_upload_through_ring(device, resource, subresource, left, top,
             right - left, bottom - top, data, row_pitch);
-        if (status != S_FALSE) return status;
+        if (status != S_FALSE) {
+#if OSVGPU_DDI_TRACE
+            osvgpu_trace_status("379 update ring status", status);
+            osvgpu_trace_status("379 update ring gpu_referenced", resource->gpu_referenced);
+#endif
+            return status;
+        }
     }
     D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
     lock.Flags.LockEntire=TRUE;lock.Flags.WriteOnly=TRUE;
     const BOOL owned=osvgpu_cpu_owned(resource);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("379 update lock pre gpu_referenced", resource->gpu_referenced);
+    osvgpu_trace_status("379 update cpu_owned", owned);
+#endif
     if (owned) lock.pData=resource->pixels;
     else {
         status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
         if (FAILED(status))return status;
         resource->gpu_referenced = FALSE; /* The lock waited. */
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("379 update lock cleared gpu_referenced", resource->gpu_referenced);
+#endif
     }
     if (!lock.pData) status=E_FAIL;
     else if (view.compressed) {
