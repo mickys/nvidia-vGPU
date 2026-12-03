@@ -1,0 +1,13 @@
+schema = 1
+
+[[map]]
+python = "python-tests::test_wddm_resource_handles::test_wddm_resource_handles"
+c = [
+    "c-tests::test_wddm_resource_handles::test_fixed_handles_asserted",
+    "c-tests::test_wddm_resource_handles::test_no_bare_fixed_handles",
+    "c-tests::test_wddm_resource_handles::test_churn_past_handle_space",
+    "c-tests::test_wddm_resource_handles::test_limit_on_live_allocations",
+    "c-tests::test_wddm_resource_handles::test_refused_allocation_step_holds_nothing",
+    "c-tests::test_wddm_resource_handles::test_refused_free_keeps_suffix",
+    "c-tests::test_wddm_resource_handles::test_uncertain_reply_poisons_channel",
+]

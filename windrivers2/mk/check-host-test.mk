@@ -1,10 +1,10 @@
 .PHONY: check-host-test
 
 # Audit before make can start any prerequisites, including prerequisites added
-# to check-host-test itself. The probe traverses both goals without re-entering
-# the audit.
+# to check-host-test itself. The probe traverses all audited goals without
+# re-entering the audit.
 ifeq ($(host-test-probe),)
-ifneq ($(filter test check-host-test,$(MAKECMDGOALS)),)
+ifneq ($(filter test test-c check-host-test,$(MAKECMDGOALS)),)
 host-test-quote = '$(subst ','"'"',$(1))'
 host-test-options := $(foreach var,$(.VARIABLES),$(if $(filter command line,$(origin $(var))),$(call host-test-quote,$(var)=$(value $(var)))))
 host-test-denied-tools := MAKE CLANG CLANGXX LLD_LINK WINCC WINCXX WINRC WIN32CC WIN32CXX \
@@ -18,7 +18,7 @@ host-test-deny = $$(error host test plan expands forbidden tool $(1))
 # Use a failing shell for those lines and inspect the rest of the dry run for
 # literal commands, cross-target operands, and Windows artifacts.
 host-test-plan-errors := $(shell \
-  plan="$$(MAKEFLAGS= MFLAGS= $(MAKE) --no-print-directory -nB test check-host-test \
+  plan="$$(MAKEFLAGS= MFLAGS= $(MAKE) --no-print-directory -nB test test-c check-host-test \
     $(host-test-options) host-test-probe=1 SHELL=/bin/false \
     $(foreach var,$(host-test-denied-tools),$(call host-test-quote,$(var)=$(call host-test-deny,$(var)))) \
     $(foreach var,$(host-test-denied-paths),$(var)=/host-test-forbidden/$(var)) 2>&1)" || \
@@ -29,7 +29,7 @@ host-test-plan-errors := $(shell \
     -e '\.(exe|sys|dll|cat)([^[:alnum:]_.-]|$$)|/(sdk|wdk)/'; \
   test "$$?" -eq 1)
 ifneq ($(.SHELLSTATUS),0)
-$(error make test must be independent of WDK and Wine: $(host-test-plan-errors))
+$(error host test goals must be independent of WDK and Wine: $(host-test-plan-errors))
 endif
 endif
 endif

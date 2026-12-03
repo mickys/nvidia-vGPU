@@ -20,12 +20,14 @@
 #define OSVGPU_CTEST_H
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct ctest_case {
@@ -42,7 +44,7 @@ static int ctest_report_fd = -1;
 static const char *ctest_root_dir = ".";
 
 /* Fail the running case with a printf-style reason; does not return. */
-static void ctest_fail(const char *format, ...) __attribute__((format(printf, 1, 2), noreturn));
+static void ctest_fail(const char *format, ...) __attribute__((format(printf, 1, 2), noreturn, unused));
 static void ctest_fail(const char *format, ...)
 {
     char reason[400];
@@ -80,7 +82,7 @@ static void ctest_fail(const char *format, ...)
     } while (0)
 
 /* A repository path under --root, in a static buffer that the next call reuses. */
-static const char *ctest_path(const char *relative)
+static inline const char *ctest_path(const char *relative)
 {
     static char path[4096];
     snprintf(path, sizeof(path), "%s/%s", ctest_root_dir, relative);
@@ -89,7 +91,7 @@ static const char *ctest_path(const char *relative)
 
 /* Read a whole file into a NUL-terminated heap buffer; fails the case if it
  * cannot. */
-static char *ctest_read_file(const char *path, size_t *bytes)
+static inline char *ctest_read_file(const char *path, size_t *bytes)
 {
     FILE *file = fopen(path, "rb");
     if (!file)
@@ -124,12 +126,27 @@ static int ctest_run_case(const ctest_case *test)
 {
     int pipe_fds[2];
     char reason[512] = "";
-    size_t used = 0;
-    int status = 0;
+    struct timespec deadline, now;
+    const unsigned timeout = test->timeout_seconds ? test->timeout_seconds : CTEST_DEFAULT_TIMEOUT;
+    int status;
+    pid_t waited;
+    int timed_out = 0;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) < 0) {
+        printf("CASE %s FAIL runner could not read the clock\n", test->name);
+        return 0;
+    }
+    deadline.tv_sec += timeout;
 
     fflush(NULL);
     if (pipe(pipe_fds) != 0) {
         printf("CASE %s FAIL runner could not create a pipe\n", test->name);
+        return 0;
+    }
+    if (fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        printf("CASE %s FAIL runner could not configure the report pipe\n", test->name);
         return 0;
     }
     const pid_t child = fork();
@@ -142,8 +159,8 @@ static int ctest_run_case(const ctest_case *test)
     if (child == 0) {
         close(pipe_fds[0]);
         ctest_report_fd = pipe_fds[1];
-        signal(SIGALRM, SIG_DFL);
-        alarm(test->timeout_seconds ? test->timeout_seconds : CTEST_DEFAULT_TIMEOUT);
+        if (setpgid(0, 0) < 0)
+            ctest_fail("runner could not create the case process group");
         /* Keep stdout for the result lines; diagnostics go to stderr. */
         if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
             _exit(1);
@@ -152,35 +169,50 @@ static int ctest_run_case(const ctest_case *test)
         _exit(0);
     }
     close(pipe_fds[1]);
-    for (;;) {
-        const ssize_t n = read(pipe_fds[0], reason + used, sizeof(reason) - 1u - used);
-        if (n > 0 && used + (size_t)n < sizeof(reason) - 1u) {
-            used += (size_t)n;
-            continue;
+    /* Establish the group even if the child has not yet been scheduled. The
+     * child also establishes it before running any test code. */
+    (void)setpgid(child, child);
+    do {
+        waited = waitpid(child, &status, WNOHANG);
+        if (waited == child || (waited < 0 && errno != EINTR))
+            break;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0 ||
+            now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            timed_out = 1;
+            /* The leader is still unreaped, so its group ID cannot be reused.
+             * Also kill the leader directly if group setup never completed. */
+            (void)kill(-child, SIGKILL);
+            (void)kill(child, SIGKILL);
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            break;
         }
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n > 0)
-            used += (size_t)n;
-        break;
-    }
+        nanosleep(&(const struct timespec){.tv_nsec = 10000000}, NULL);
+    } while (1);
+
+    /* Each failure report fits in an atomic pipe write. Never wait for EOF:
+     * a descendant may still hold the writing end. */
+    ssize_t used;
+    do {
+        used = read(pipe_fds[0], reason, sizeof(reason) - 1u);
+    } while (used < 0 && errno == EINTR);
     close(pipe_fds[0]);
-    reason[used] = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && used == 0) {
+    if (timed_out) {
+        snprintf(reason, sizeof(reason), "timed out after %u s", timeout);
+    } else if (waited != child) {
+        snprintf(reason, sizeof(reason), "runner could not wait for case");
+    } else if (used > 0) {
+        reason[used] = 0;
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         printf("CASE %s PASS\n", test->name);
         return 1;
-    }
-    if (used == 0) {
-        if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)
-            snprintf(reason, sizeof(reason), "timed out after %u s",
-                     test->timeout_seconds ? test->timeout_seconds : CTEST_DEFAULT_TIMEOUT);
-        else if (WIFSIGNALED(status))
-            snprintf(reason, sizeof(reason), "killed by signal %d (%s)", WTERMSIG(status),
-                     strsignal(WTERMSIG(status)));
-        else
-            snprintf(reason, sizeof(reason), "exited with status %d", WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        snprintf(reason, sizeof(reason), "killed by signal %d (%s)", WTERMSIG(status),
+                 strsignal(WTERMSIG(status)));
+    } else {
+        snprintf(reason, sizeof(reason), "exited with status %d", WEXITSTATUS(status));
     }
     ctest_sanitize(reason);
     printf("CASE %s FAIL %s\n", test->name, reason);

@@ -65,8 +65,12 @@ static void load_fixed_handles(void)
         ctest_fail("cannot list %s", ctest_path("include/osvgpu"));
     for (struct dirent *entry; (entry = readdir(dir));) {
         const size_t n = strlen(entry->d_name);
-        if (n > 2 && !strcmp(entry->d_name + n - 2, ".h") && name_count < 512)
-            names[name_count++] = strdup(entry->d_name);
+        if (n > 2 && !strcmp(entry->d_name + n - 2, ".h")) {
+            CHECKF(name_count < sizeof(names) / sizeof(*names), "too many headers in include/osvgpu");
+            names[name_count] = strdup(entry->d_name);
+            CHECK(names[name_count] != NULL);
+            ++name_count;
+        }
     }
     closedir(dir);
     qsort(names, name_count, sizeof(*names), by_name);
@@ -74,7 +78,7 @@ static void load_fixed_handles(void)
                    REG_EXTENDED | REG_NEWLINE));
     fixed_count = 0;
     for (size_t f = 0; f < name_count; ++f) {
-        char relative[256];
+        char relative[sizeof("include/osvgpu/") + sizeof(((struct dirent *)0)->d_name)];
         snprintf(relative, sizeof(relative), "include/osvgpu/%s", names[f]);
         char *text = ctest_read_file(ctest_path(relative), NULL);
         regmatch_t m[3];
@@ -82,8 +86,10 @@ static void load_fixed_handles(void)
              at += m[0].rm_eo) {
             CHECK(fixed_count < FIXED_MAX);
             fixed_handle *h = &fixed[fixed_count++];
-            snprintf(h->name, sizeof(h->name), "%.*s", (int)(m[1].rm_eo - m[1].rm_so),
-                     at + m[1].rm_so);
+            const size_t length = (size_t)(m[1].rm_eo - m[1].rm_so);
+            CHECKF(length < sizeof(h->name), "fixed handle name exceeds storage");
+            memcpy(h->name, at + m[1].rm_so, length);
+            h->name[length] = 0;
             h->value = (uint32_t)strtoul(at + m[2].rm_so, NULL, 16);
         }
         free(text);
@@ -258,15 +264,15 @@ static void test_fixed_handles_asserted(void)
     for (size_t i = 0; i < fixed_count; ++i) {
         char line[160];
         for (size_t j = 0; j < i; ++j)
-            CHECKF(fixed[i].value != fixed[j].value, "%s and %s are both %08x",
+            CHECKF(fixed[i].value != fixed[j].value, "%.79s and %.79s are both %08x",
                    fixed[i].name, fixed[j].name, fixed[i].value);
-        snprintf(line, sizeof(line), "\nOSVGPU_ASSERT_FIXED_HANDLE(%s);\n", fixed[i].name);
-        CHECKF(strstr(kmd, line) != NULL, "no C_ASSERT for %s", fixed[i].name);
+        snprintf(line, sizeof(line), "\nOSVGPU_ASSERT_FIXED_HANDLE(%.79s);\n", fixed[i].name);
+        CHECKF(strstr(kmd, line) != NULL, "no C_ASSERT for %.79s", fixed[i].name);
     }
     free(kmd);
 }
 
-/* Comments removed: C block and line comments, outside string literals. */
+/* Strip C block and line comments using the same lexical scan as Python. */
 static void strip_comments(char *code)
 {
     char *out = code;
@@ -292,12 +298,17 @@ static void test_no_bare_fixed_handles(void)
     size_t count = 0;
     regex_t literal;
     names[count++] = strdup("wddm.c");
+    CHECK(names[0] != NULL);
     DIR *dir = opendir(ctest_path("src/kmd"));
     if (!dir)
         ctest_fail("cannot list %s", ctest_path("src/kmd"));
     for (struct dirent *entry; (entry = readdir(dir));)
-        if (!strncmp(entry->d_name, "osvgpu_wddm_", 12) && count < 256)
-            names[count++] = strdup(entry->d_name);
+        if (!strncmp(entry->d_name, "osvgpu_wddm_", 12)) {
+            CHECKF(count < sizeof(names) / sizeof(*names), "too many WDDM source files in src/kmd");
+            names[count] = strdup(entry->d_name);
+            CHECK(names[count] != NULL);
+            ++count;
+        }
     closedir(dir);
     qsort(names + 1, count - 1, sizeof(*names), by_name);
     CHECK(count > 1);

@@ -1,8 +1,9 @@
 # The unmodified miniport sources built for the host against the fake kernel
 # in tests/host (card PT-37; see tests/host/README.md). Later C suites reuse
 # FAKE_WDK_CFLAGS and FAKE_WDK_OBJECTS. Each binary prints CASE/SUITE lines.
+# Clang's Windows MSVC target uses relaxed aliasing for the shipped miniport.
 FAKE_WDK_CFLAGS := -std=gnu11 -fshort-wchar -fms-extensions -Wall -Wextra -Werror \
-	-Wno-multichar -Iinclude -Itests/host -Itests/host/fake -Itests/host/fake/include \
+	-fno-strict-aliasing -Wno-multichar -Iinclude -Itests/host -Itests/host/fake -Itests/host/fake/include \
 	-DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_9 -DOSVGPU_WDDM_MINIPORT \
 	$(call feature_defines,$(SYS_FEATURE_SWITCHES))
 FAKE_WDK_OBJECTS := $(BUILD)/fake-wdk/fakewdk.o $(BUILD)/fake-wdk/wire.o \
@@ -35,5 +36,7 @@ $(BUILD)/c_test_wddm_resource_handles: $(BUILD)/fake-wdk/test_wddm_resource_hand
 -include $(wildcard $(BUILD)/fake-wdk/*.d)
 
 test: $(BUILD)/c_test_wddm_resource_handles
+test-c: $(BUILD)/c_test_wddm_resource_handles
 HOST_TEST_CASES += c_test_wddm_resource_handles
+C_HOST_TEST_CASES += c_test_wddm_resource_handles
 host-test-c_test_wddm_resource_handles = $(BUILD)/c_test_wddm_resource_handles

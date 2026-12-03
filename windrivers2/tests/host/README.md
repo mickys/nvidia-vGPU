@@ -3,13 +3,15 @@
 Card PT-37. These tests build the real miniport sources (`src/kmd/wddm.c`,
 `src/wire.c`, `src/draw.c`, `src/kmd/osvgpu_wddm_stretch.c`) with the host
 compiler. They link them against a fake kernel and run them as ordinary
-programs under `make test`. No driver source is edited, extracted or
-preprocessed by a script. A test includes `wddm.c` whole, so its `static`
+programs under `make test` or `make test-c`. No driver source is edited,
+extracted or preprocessed by a script. A test includes `wddm.c` whole, so its `static`
 functions are reachable, and it is built with the same feature defines as
 the default driver build (`$(call feature_defines,$(SYS_FEATURE_SWITCHES))`).
 
 ```
 tests/host/
+  case-map.toml                  mapping from script-style Python suites to C case IDs
+  ctest_deadline_probe.c         regression probe for the case runner
   ctest.h                         case runner, prints the rounds-ctest format
   fake/include/ntifs.h            fake <ntifs.h>: types, NTSTATUS, Rtl/Ke/Ex/Mm/Zw/Io/Ps declarations
   fake/include/dispmprt.h         fake <dispmprt.h>: D3DDDI/D3DKMDT/DXGK types the miniport uses
@@ -94,6 +96,12 @@ case fails with the fake's message.
 - `IoGetDevicePropertyData` finds nothing.
 - PCI config space reads return zeros.
 - Security checks always pass.
+- Mutex waits are nonrecursive. Absolute wait and delay times do not advance
+  the fake clock, and delays do not check IRQL.
+- Timer callbacks must keep their timer alive until `fake_fire_timers()`
+  returns. Use process isolation to clean up MDL and contiguous allocations.
+- Fault injection and the RM actions for unconsumed requests, bad headers,
+  and missing ring posts are available for later suites to cover.
 
 Each of these is a stub that a later suite can grow, using the same names.
 
@@ -109,7 +117,9 @@ SUITE <suite> total=<n> passed=<n> failed=<n>
 
 - **Isolation.** Each case runs in its own forked process with a timeout
   (120 s by default). A crash, an abort, a fake bug check or a timeout fails
-  only that case, and no fake state carries over to the next one.
+  only that case, and no fake state carries over to the next one. The parent
+  enforces the deadline with a monotonic clock and kills the case process
+  group on timeout.
 - **Output.** The case's own stdout is redirected to stderr, so stdout holds
   only result lines.
 - **Exit status.** The binary exits 0 only if every selected case passed.
@@ -122,8 +132,13 @@ SUITE <suite> total=<n> passed=<n> failed=<n>
 
 `ctest.h` is written here rather than vendored. A vendored framework
 (Unity, greatest, cmocka) would bring its own output format to adapt, and
-none of them isolates cases by process. The runner is about 240 lines with no
-dependencies beyond POSIX.
+none of them isolates cases by process. The runner depends only on POSIX.
+
+Compile `ctest_deadline_probe.c` with `cc -std=gnu11 -Wall -Wextra -Werror`
+and an output path in the run directory. Run it under a four-second outer
+`timeout`. Expect exit 1, a one-second timeout for the case that blocks
+SIGALRM and forks a descendant, a passing following case, and the final
+`SUITE deadline_probe total=2 passed=1 failed=1` line.
 
 ## Adding a suite
 
@@ -134,15 +149,20 @@ dependencies beyond POSIX.
    `FAKE_WDK_CFLAGS` is defined. Add a compile rule using
    `$(fake-wdk-compile)`, link the object with `$(FAKE_WDK_OBJECTS)`, make the
    binary a prerequisite of `test:`, and register it with `HOST_TEST_CASES`
-   and `host-test-<case>`.
-3. Run `make check-host-test` and `make test`.
+   and `host-test-<case>`. Also make it a prerequisite of `test-c:` and
+   register it with `C_HOST_TEST_CASES`.
+3. Run `make check-host-test`, `make test-c` and `make test`. The C-only
+   target prints `SUITES <n>` before running the registered binaries in order.
 
 ## test_wddm_resource_handles: case mapping
 
 `tests/test_wddm_resource_handles.py` is a script. It has no unittest cases,
 so it counts as one case named after its file. Each C case carries over one
 section of it, with the same assertions, against the real RPC path instead
-of a stubbed `rpc_exchange`:
+of a stubbed `rpc_exchange`. The C cases each start with a fresh adapter. Python
+reuses one adapter, so its live-allocation limit section starts with a
+nonzero cursor. The C churn and reuse cases still exercise cursor wrap.
+The C header scan checks each definition, while Python deduplicates by name.
 
 | C case | Python section |
 | --- | --- |
