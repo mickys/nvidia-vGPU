@@ -1,6 +1,6 @@
 /* Heap and resource lifetime with stand-in VidMm callbacks. */
 enum { F_NONE, F_ALLOC, F_PQ, F_RESERVE, F_MAP, F_MAP_PENDING_TIMEOUT, F_MAP_MISMATCH, F_RESIDENT,
-       F_DESTROY_PQ, F_DEALLOC, F_FREEVA, F_ALLOC_REMOVED, F_MAP_REMOVED };
+       F_DESTROY_PQ, F_DEALLOC, F_FREEVA, F_ALLOC_REMOVED, F_MAP_REMOVED, F_RESIDENT_PENDING_TIMEOUT };
 static struct {
     int fail;
     volatile UINT64 fence;
@@ -8,6 +8,7 @@ static struct {
     UINT64 reserved_va, reserved_size, freed_va, freed_size, map_base, map_pages;
     BYTE *pages;
     int pages_committed_at_dealloc;
+    UINT allocation_version;
 } resource_mock;
 static BOOL pages_committed(const void *p)
 {
@@ -75,7 +76,9 @@ static HRESULT APIENTRY k_resident(HANDLE d, D3DDDI_MAKERESIDENT *a)
     ++resource_mock.residents;
     if (resource_mock.fail == F_RESIDENT)
         return E_OUTOFMEMORY;
-    a->PagingFenceValue = ++resource_mock.fence;
+    a->PagingFenceValue = resource_mock.fence + 1;
+    if (resource_mock.fail != F_RESIDENT_PENDING_TIMEOUT)
+        resource_mock.fence++;
     return E_PENDING;
 }
 static HRESULT APIENTRY c_alloc(D3D12DDI_HRTDEVICE d, D3D12DDICB_ALLOCATE_0022 *a)
@@ -83,6 +86,7 @@ static HRESULT APIENTRY c_alloc(D3D12DDI_HRTDEVICE d, D3D12DDICB_ALLOCATE_0022 *
     (void)d;
     const osvgpu_umd_resource_desc *desc = a->pAllocationInfo->pPrivateDriverData;
     resource_mock.pages = (BYTE *)(ULONG_PTR)desc->user_address;
+    resource_mock.allocation_version = desc->version;
     if (resource_mock.fail == F_ALLOC)
         return E_INVALIDARG;
     if (resource_mock.fail == F_ALLOC_REMOVED)
@@ -159,8 +163,156 @@ static int retained_count(void)
         ++count;
     return count;
 }
+/* Translated buffer heap properties for a non-UMA adapter. Drive the DDI
+ * table in the order captured by trial 2911. Heap properties are the
+ * non-UMA translation, since trial 2911 stopped at allocation info. */
+static int check_committed_buffers(void)
+{
+    static const D3D12DDI_CPU_PAGE_PROPERTY properties[] = {
+        D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+        D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK, /* READBACK */
+        D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK, /* CUSTOM L0 */
+    };
+    static const struct {
+        int failure;
+        HRESULT status;
+    } cases[] = {
+        {F_NONE, S_OK},
+        {F_ALLOC, E_OUTOFMEMORY},
+        {F_PQ, E_OUTOFMEMORY},
+        {F_RESERVE, E_OUTOFMEMORY},
+        {F_MAP, E_OUTOFMEMORY},
+        {F_RESIDENT, E_OUTOFMEMORY},
+        {F_RESIDENT_PENDING_TIMEOUT, D3DDDIERR_DEVICEREMOVED},
+        {F_MAP_REMOVED, D3DDDIERR_DEVICEREMOVED},
+    };
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 table;
+    osvgpu_d3d12_fill_core(&table);
+    for (UINT i = 0; i < ARRAYSIZE(properties); i++) {
+        D3D12DDIARG_CREATERESOURCE_0003 buffer = buffer_args(65536);
+        buffer.Flags = D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE |
+            D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
+        D3D12DDIARG_CREATEHEAP_0001 heap = heap_args(65536, properties[i]);
+        heap.Flags = D3D12DDI_HEAP_FLAG_BUFFERS;
+        for (UINT j = 0; j < ARRAYSIZE(cases); j++) {
+            const int before = retained_count();
+            reset_resource_mock(cases[j].failure);
+            D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 info;
+            for (UINT query = 0; query < 2; query++) {
+                table.pfnCheckResourceAllocationInfo(resource_handle, &buffer,
+                    D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_SHADER_RESOURCE |
+                    D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_UNORDERED_ACCESS |
+                    D3D12DDI_RESOURCE_OPTIMIZATION_FLAG_DETERMINISTIC, 65536, 1, &info);
+                CHECK(info.ResourceDataSize == 65536 && info.ResourceDataAlignment == 65536 &&
+                    info.Layout == D3D12DDI_TL_ROW_MAJOR && !info.AdditionalDataSize &&
+                    !info.AdditionalDataAlignment && !info.AdditionalDataHeaderSize &&
+                    !info.AdditionalDataHeaderAlignment);
+            }
+            const D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session = {0};
+            const D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes =
+                table.pfnCalcPrivateHeapAndResourceSizes(resource_handle, &heap, &buffer, session);
+            CHECK(sizes.Heap && sizes.Resource);
+            const D3D12DDI_HHEAP h = {calloc(1, sizes.Heap)};
+            const D3D12DDI_HRESOURCE r = {calloc(1, sizes.Resource)};
+            CHECK(h.pDrvPrivate && r.pDrvPrivate);
+            const HRESULT result = table.pfnCreateHeapAndResource(resource_handle, &heap, h,
+                (D3D12DDI_HRTRESOURCE){0}, &buffer, NULL, session, r);
+            CHECK(result == cases[j].status);
+            if (result == S_OK) {
+                CHECK(resource_mock.fence == 2 && !resource_mock.pq_live);
+                MEMORY_BASIC_INFORMATION memory;
+                CHECK(VirtualQuery(resource_mock.pages, &memory, sizeof(memory)) == sizeof(memory));
+                const BOOL wc = properties[i] == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+                /* Wine accepts PAGE_WRITECOMBINE but does not report it. */
+                if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))
+                    CHECK(!!(memory.Protect & PAGE_WRITECOMBINE) == wc);
+                CHECK(resource_mock.allocation_version == (wc ?
+                    OSVGPU_UMD_RESOURCE_WRITE_COMBINE_VERSION : OSVGPU_UMD_RESOURCE_VERSION));
+                void *cpu = NULL;
+                if (properties[i] == D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE) {
+                    CHECK(table.pfnMapHeap(resource_handle, h, &cpu) == E_INVALIDARG && !cpu);
+                } else {
+                    CHECK(table.pfnMapHeap(resource_handle, h, &cpu) == S_OK &&
+                        cpu == resource_mock.pages);
+                    ((volatile BYTE *)cpu)[65535] = 0x7d;
+                    table.pfnUnmapHeap(resource_handle, h);
+                    CHECK(table.pfnMapHeap(resource_handle, h, &cpu) == S_OK &&
+                        ((const volatile BYTE *)cpu)[65535] == 0x7d);
+                    table.pfnUnmapHeap(resource_handle, h);
+                }
+                table.pfnDestroyHeapAndResource(resource_handle, h, r);
+                CHECK(resource_mock.deallocs == 1 && resource_mock.frees == 1 &&
+                    !pages_committed(resource_mock.pages));
+            } else if (result == D3DDDIERR_DEVICEREMOVED) {
+                CHECK(resource_device.removed && resource_mock.set_error == 1 &&
+                    retained_count() == before + 1 && resource_mock.pq_live &&
+                    pages_committed(resource_mock.pages) && !resource_mock.deallocs &&
+                    !resource_mock.frees);
+                void *cpu = resource_mock.pages;
+                CHECK(table.pfnMapHeap(resource_handle, h, &cpu) == result && !cpu);
+            } else {
+                CHECK(!resource_mock.pq_live && !pages_committed(resource_mock.pages) &&
+                    retained_count() == before && !resource_device.removed);
+            }
+            free(r.pDrvPrivate);
+            free(h.pDrvPrivate);
+        }
+    }
+    return 0;
+}
+
+static int check_buffer_flags(void)
+{
+    static const D3D12DDI_RESOURCE_FLAGS_0003 refused[] = {
+        D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET,
+        D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL,
+        D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER,
+        D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS,
+        D3D12DDI_RESOURCE_FLAG_0020_VIDEO_DECODE_REFERENCE_ONLY,
+        D3D12DDI_RESOURCE_FLAG_0020_CONTENT_PROTECTION,
+        D3D12DDI_RESOURCE_FLAG_0041_ONLY_NON_RT_DS_TEXTURE_PLACEMENT,
+        D3D12DDI_RESOURCE_FLAG_0041_ONLY_RT_DS_TEXTURE_PLACEMENT,
+        D3D12DDI_RESOURCE_FLAG_0041_4MB_ALIGNED,
+        D3D12DDI_RESOURCE_FLAG_0073_SAMPLER_FEEDBACK,
+        D3D12DDI_RESOURCE_FLAG_0080_VIDEO_ENCODE_REFERENCE_ONLY,
+        D3D12DDI_RESOURCE_FLAG_0088_RAYTRACING_ACCELERATION_STRUCTURE,
+    };
+    reset_resource_mock(F_NONE);
+    D3D12DDIARG_CREATERESOURCE_0003 buffer = buffer_args(65536);
+    D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 info;
+    D3D12DDIARG_CREATEHEAP_0001 heap = heap_args(65536, D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
+    struct osvgpu_d3d12_heap h;
+    struct osvgpu_d3d12_resource r;
+
+    static const D3D12DDI_RESOURCE_FLAGS_0003 accepted[] = {
+        D3D12DDI_RESOURCE_FLAG_0003_NONE,
+        D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE,
+        D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS,
+    };
+    for (UINT i = 0; i < ARRAYSIZE(accepted); i++) {
+        buffer.Flags = accepted[i];
+        osvgpu_d3d12_check_allocation_info(resource_handle, &buffer, 0, 0, 1, &info);
+        CHECK(info.ResourceDataSize == 65536 && info.ResourceDataAlignment == 65536);
+        CHECK(create_resource(&heap, &h, &buffer, &r) == S_OK);
+        destroy_resource(&h, &r);
+    }
+    osvgpu_d3d12_check_allocation_info(resource_handle, &buffer, 0, 4194304, 1, &info);
+    CHECK(info.ResourceDataSize == ~(UINT64)0);
+    for (UINT i = 0; i < ARRAYSIZE(refused); i++) {
+        buffer.Flags = D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE |
+            D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS | refused[i];
+        osvgpu_d3d12_check_allocation_info(resource_handle, &buffer, 0, 65536, 1, &info);
+        CHECK(info.ResourceDataSize == ~(UINT64)0);
+        CHECK(create_resource(&heap, &h, &buffer, &r) == E_OUTOFMEMORY);
+        CHECK(!h.backing && !r.backing);
+    }
+    return 0;
+}
+
 static int check_resources(void)
 {
+    CHECK(check_buffer_flags() == 0);
     struct osvgpu_d3d12_heap heap;
     struct osvgpu_d3d12_resource res, placed, tex;
     D3D12DDIARG_CREATEHEAP_0001 h;

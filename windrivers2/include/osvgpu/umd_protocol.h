@@ -127,6 +127,8 @@
 #define OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION 2u
 #define OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION 3u
 #define OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION 4u
+/* D3D12 upload buffer with existing write-combined process pages. */
+#define OSVGPU_UMD_RESOURCE_WRITE_COMBINE_VERSION 5u
 /* D3D10 texture dimension bound; the independent allocation byte cap applies. */
 #define OSVGPU_UMD_MAX_TEXTURE_DIMENSION 8192u
 #define OSVGPU_UMD_ROW_ALIGNMENT 256u

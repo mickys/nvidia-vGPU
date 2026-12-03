@@ -35,3 +35,8 @@ $(BUILD)/test_wddm_virtual_copy_words: tests/test_wddm_virtual_copy_words.c \
 	@mkdir -p "$(@D)"
 	$(CC) $(CFLAGS) -Itests -o "$@" src/wire.c tests/wddm_virtual_copy_words.c \
 	  tests/test_wddm_virtual_copy_words.c
+
+# Card #29 native D3D12 committed-buffer qualification probe.
+$(BUILD)/probe29e.exe: tests/probe29e.cpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -ld3d12 -ldxgi -luuid

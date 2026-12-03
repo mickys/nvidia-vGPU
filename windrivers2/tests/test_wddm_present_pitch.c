@@ -2,6 +2,10 @@
 /* Real WDDM callbacks with WDK types, simulated MDLs and GPU publication. */
 #include <ntddk.h>
 #include <dispmprt.h>
+#if OSVGPU_INTERNAL_GPUMMU
+#include "../src/kmd/osvgpu_wddm_gpuva.inc"
+#include "../src/kmd/osvgpu_wddm_gpummu.inc"
+#endif
 #include "../src/kmd/osvgpu_wddm_primary.inc"
 #include "../src/kmd/osvgpu_wddm_va_history.inc"
 #if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
@@ -284,7 +288,13 @@ static PVOID allocate_pool(SIZE_T bytes)
 #undef GetExceptionCode
 #define GetExceptionCode() STATUS_UNSUCCESSFUL
 #define MmAllocatePagesForMdl(low, high, skip, bytes) allocate_owned(bytes)
-#define MmMapLockedPagesSpecifyCache(mdl, ...) ((mdl)->MappedSystemVa)
+static MEMORY_CACHING_TYPE last_alias_cache;
+static PVOID map_locked_pages(PMDL mdl, MEMORY_CACHING_TYPE cache)
+{
+    last_alias_cache = cache;
+    return mdl->MappedSystemVa;
+}
+#define MmMapLockedPagesSpecifyCache(mdl, mode, cache, ...) map_locked_pages(mdl, cache)
 #undef MmGetSystemAddressForMdlSafe
 #define MmGetSystemAddressForMdlSafe(mdl, priority) ((mdl)->MappedSystemVa)
 #define IoAllocateMdl(address, bytes, ...) allocate_external(address, bytes)
@@ -518,13 +528,15 @@ static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *allocation)
 
 static osvgpu_wddm_allocation *opening;
 static D3DKMT_HANDLE duplicate_open_handle;
+static unsigned handle_process, opening_process;
 
 static PVOID APIENTRY acquire_data(const DXGKARGCB_GETHANDLEDATA *args,
     DXGKARG_RELEASE_HANDLE *release)
 {
     CHECK(args->Type == DXGK_HANDLE_ALLOCATION);
-    if (args->hObject != published &&
-        (!duplicate_open_handle || args->hObject != duplicate_open_handle))
+    if (handle_process != opening_process ||
+        (args->hObject != published &&
+         (!duplicate_open_handle || args->hObject != duplicate_open_handle)))
         return NULL;
     ++acquired;
     *release = opening;
@@ -1820,7 +1832,11 @@ static void check_shared_lifetime(int producer_first, ULONG shared_format)
               e[0].status == (ULONG)STATUS_INVALID_PARAMETER && !e[0].allocation_id);
         CHECK(e[1].operation == OSVGPU_ALLOCATION_CREATE && e[1].status == STATUS_SUCCESS);
         const ULONGLONG id = e[1].allocation_id;
-        CHECK(id == shared->trace_id && id != 0 && e[1].allocation_flags == 0x15 &&
+        DXGK_ALLOCATIONINFO expected = {0};
+        expected.FlagsWddm2.Value = 0x15;
+        expected.FlagsWddm2.AccessedPhysically = OSVGPU_INTERNAL_GPUMMU;
+        CHECK(id == shared->trace_id && id != 0 &&
+              e[1].allocation_flags == expected.FlagsWddm2.Value &&
               e[1].input_flags == 1 && e[1].backing_class == 1 && e[1].private_bytes == sizeof(desc));
         for (unsigned i = 2; i < allocation_event_count; i += 2) {
             CHECK(e[i].call_id == e[i+1].call_id && e[i].call_id > e[i-1].call_id);
@@ -2234,6 +2250,92 @@ static void check_buffer_va_copyback(void)
     CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
     CHECK(!desc.gpu_virtual_address && !info.hAllocation && IsListEmpty(&adapter.allocations));
     puts("Vulkan buffer callback VA copy-back and rejection pass");
+}
+
+static void check_write_combined_buffer(void)
+{
+    ULONG message[8] = {0}, send[4] = {0};
+    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    osvgpu_wddm_device device = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter};
+    adapter.dxgk.DxgkCbAcquireHandleData = acquire_data;
+    adapter.dxgk.DxgkCbReleaseHandleData = release_data;
+    InitializeListHead(&adapter.allocations);
+    const osvgpu_umd_resource_desc stock = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC,
+        .version = OSVGPU_UMD_RESOURCE_WRITE_COMBINE_VERSION,
+        .size = sizeof(stock), .width = PAGE_SIZE, .height = 1, .pitch = PAGE_SIZE,
+        .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = PAGE_SIZE,
+        .user_address = (ULONG_PTR)external_storage,
+    };
+    osvgpu_umd_resource_desc desc = stock;
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
+    const unsigned before_probes = probe_calls, before_external = external_calls;
+    const unsigned before_owned = owned_calls;
+
+#define REJECT_WC(label, change) do { \
+        puts("write-combined buffer rejects " label); \
+        desc = stock; \
+        change; \
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER); \
+        CHECK(!info.hAllocation && IsListEmpty(&adapter.allocations)); \
+        CHECK(probe_calls == before_probes && external_calls == before_external && \
+            owned_calls == before_owned); \
+    } while (0)
+    if (!OSVGPU_INTERNAL_D3D12) {
+        REJECT_WC("tag with D3D12 disabled", (void)0);
+        return;
+    }
+    REJECT_WC("short descriptor", desc.size--);
+    REJECT_WC("oversized descriptor", desc.size++);
+    REJECT_WC("short width", desc.width--);
+    REJECT_WC("oversized width", desc.width++);
+    REJECT_WC("oversized pitch with room in backing",
+        desc.width = PAGE_SIZE / 2; desc.pitch = PAGE_SIZE / 2 + 1);
+    REJECT_WC("short pitch", desc.pitch--);
+    REJECT_WC("oversized pitch", desc.pitch++);
+    REJECT_WC("extra row", desc.height++);
+    REJECT_WC("non-buffer format", desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM);
+    REJECT_WC("non-buffer flags", desc.flags = 0);
+    REJECT_WC("missing user address", desc.user_address = 0);
+    REJECT_WC("unaligned user address", desc.user_address++);
+    REJECT_WC("wrapping user range", desc.user_address = MAXULONGLONG - PAGE_SIZE + 1);
+    REJECT_WC("supplied GPU VA", desc.gpu_virtual_address = PAGE_SIZE);
+    REJECT_WC("zero backing", desc.width = desc.pitch = desc.allocation_bytes = 0);
+    REJECT_WC("unaligned backing", desc.width = desc.pitch = --desc.allocation_bytes);
+    REJECT_WC("backing over page cap", desc.width = desc.pitch =
+        desc.allocation_bytes = MAXULONG & ~(PAGE_SIZE - 1u));
+#undef REJECT_WC
+
+    desc = stock;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS);
+    CHECK(info.hAllocation && info.Size == PAGE_SIZE && info.FlagsWddm2.ExistingSysMem);
+    CHECK(!info.FlagsWddm2.Cached);
+    CHECK(last_alias_cache == MmWriteCombined);
+    CHECK(probe_calls == before_probes + 1);
+    opening = info.hAllocation;
+    osvgpu_umd_resource_desc opened = stock;
+    DXGK_OPENALLOCATIONINFO open_info = {.hAllocation = published,
+        .pPrivateDriverData = &opened, .PrivateDriverDataSize = sizeof(opened)};
+    DXGKARG_OPENALLOCATION open = {.NumAllocations = 1, .pOpenAllocation = &open_info};
+    open.Flags.Create = TRUE;
+    CHECK(osvgpu_wddm_open_allocation(&device, &open) == STATUS_SUCCESS);
+    CHECK(open_info.hDeviceSpecificAllocation == opening && opened.gpu_virtual_address);
+    open_info.hDeviceSpecificAllocation = NULL;
+    opened = stock;
+    open_info.hAllocation = MAXULONG;
+    CHECK(osvgpu_wddm_open_allocation(&device, &open) == STATUS_INVALID_HANDLE);
+    open_info.hAllocation = published;
+    /* Model VidMm's process-local handle lookup, with the same numeric handle. */
+    opening_process = 1;
+    CHECK(osvgpu_wddm_open_allocation(&device, &open) == STATUS_INVALID_HANDLE);
+    opening_process = 0;
+    CHECK(!open_info.hDeviceSpecificAllocation && !opened.gpu_virtual_address);
+    retiring = opening;
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation};
+    CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(IsListEmpty(&adapter.allocations));
+    puts("write-combined buffer cache flags and private handle checks pass");
 }
 
 static void check_fp16_cube_allocation(void)
@@ -2655,6 +2757,7 @@ void mainCRTStartup(void)
     check_va_drain();
     check_compute_allocation_ownership();
     check_buffer_va_copyback();
+    check_write_combined_buffer();
     check_bc1_draw_allocation();
     check_bc3_srgb_draw_gate();
     ULONG message[8] = {0}, send[4] = {0};

@@ -90,6 +90,8 @@ static HRESULT APIENTRY osvgpu_d3d12_get_caps(D3D12DDI_HADAPTER adapter,
         support->MaximumDriverSupportedFeatureLevel = D3D12DDI_3DPIPELINELEVEL_11_0;
         return S_OK;
     }
+    OSVGPU_D3D12_TRACE("D3D12 GetCaps type", args->Type);
+    OSVGPU_D3D12_TRACE("D3D12 GetCaps bytes", args->DataSize);
     memset(args->pData, 0, args->DataSize);
     if (args->Type == D3D12DDICAPS_TYPE_3DPIPELINESUPPORT &&
         args->DataSize >= sizeof(D3D12DDI_3DPIPELINELEVEL)) {
@@ -99,6 +101,7 @@ static HRESULT APIENTRY osvgpu_d3d12_get_caps(D3D12DDI_HADAPTER adapter,
         D3D12DDI_D3D12_OPTIONS_DATA_0052 *options = args->pData;
         options->ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_1;
         options->ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_1;
+        OSVGPU_D3D12_TRACE("D3D12 GetCaps resource heap tier", options->ResourceHeapTier);
     } else if (args->Type == D3D12DDICAPS_TYPE_SHADER &&
         args->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0042)) {
         /* Lane counts are required although wave operations are not offered. */
@@ -109,6 +112,7 @@ static HRESULT APIENTRY osvgpu_d3d12_get_caps(D3D12DDI_HADAPTER adapter,
         args->DataSize >= sizeof(D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041)) {
         /* IO coherence is required on amd64: PCIe is coherent. */
         ((D3D12DDI_MEMORY_ARCHITECTURE_CAPS_0041 *)args->pData)->IOCoherent = TRUE;
+        OSVGPU_D3D12_TRACE("D3D12 GetCaps memory architecture UMA=0 IOCoherent=1", S_OK);
     } else if (args->Type == D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS &&
         args->DataSize >= sizeof(D3D12DDI_ROW_MAJOR_LAYOUT_CAPS)) {
         /* Pitch-linear resources and copy footprints share these bounds. */
@@ -122,6 +126,7 @@ static HRESULT APIENTRY osvgpu_d3d12_get_caps(D3D12DDI_HADAPTER adapter,
     } else if (args->Type == D3D12DDICAPS_TYPE_GPUVA_CAPS &&
         args->DataSize >= sizeof(D3D12DDI_GPUVA_CAPS_0004)) {
         ((D3D12DDI_GPUVA_CAPS_0004 *)args->pData)->MaxGPUVirtualAddressBitsPerResource = 40;
+        OSVGPU_D3D12_TRACE("D3D12 GetCaps GPUVA bits per resource", 40);
     }
     return S_OK;
 }
@@ -216,9 +221,11 @@ static void APIENTRY osvgpu_d3d12_check_format_support(D3D12DDI_HDEVICE device,
     DXGI_FORMAT format, UINT *support)
 {
     (void)device;
+    OSVGPU_D3D12_TRACE("D3D12 CheckFormatSupport enter format", format);
     if (support)
         *support = format == DXGI_FORMAT_R8G8B8A8_UNORM ?
             D3D12DDI_FORMAT_SUPPORT_RENDERTARGET : 0;
+    OSVGPU_D3D12_TRACE("D3D12 CheckFormatSupport exit", support ? *support : 0);
 }
 
 static void APIENTRY osvgpu_d3d12_check_multisample(D3D12DDI_HDEVICE device,
@@ -227,16 +234,30 @@ static void APIENTRY osvgpu_d3d12_check_multisample(D3D12DDI_HDEVICE device,
 {
     (void)device;
     (void)format;
+    OSVGPU_D3D12_TRACE("D3D12 CheckMultisampleQualityLevels enter format", format);
+    OSVGPU_D3D12_TRACE("D3D12 CheckMultisampleQualityLevels samples", samples);
+    OSVGPU_D3D12_TRACE("D3D12 CheckMultisampleQualityLevels flags", flags);
     if (levels)
         *levels = !flags && samples == 1;
+    OSVGPU_D3D12_TRACE("D3D12 CheckMultisampleQualityLevels exit", levels ? *levels : 0);
+}
+
+static UINT APIENTRY osvgpu_d3d12_implicit_adapter_mask(D3D12DDI_HDEVICE device)
+{
+    (void)device;
+    OSVGPU_D3D12_TRACE("D3D12 GetImplicitPhysicalAdapterMask enter", S_OK);
+    OSVGPU_D3D12_TRACE("D3D12 GetImplicitPhysicalAdapterMask exit", 1);
+    return 1;
 }
 
 static void APIENTRY osvgpu_d3d12_query_node_map(D3D12DDI_HDEVICE device, UINT nodes,
     UINT *map)
 {
     (void)device;
+    OSVGPU_D3D12_TRACE("D3D12 QueryNodeMap enter count", nodes);
     for (UINT node = 0; map && node < nodes; ++node)
         map[node] = node;
+    OSVGPU_D3D12_TRACE("D3D12 QueryNodeMap exit", map ? S_OK : E_POINTER);
 }
 
 static HRESULT APIENTRY osvgpu_d3d12_extended_features(D3D12DDI_HDEVICE device,
@@ -273,7 +294,6 @@ static void osvgpu_d3d12_trace_slot(const char *table, SIZE_T offset)
 OSVGPU_D3D12_VALUE(pfnGetCPUDescriptorHandleForHeapStart, D3D12DDI_CPU_DESCRIPTOR_HANDLE, (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0})
 OSVGPU_D3D12_VALUE(pfnGetGPUDescriptorHandleForHeapStart, D3D12DDI_GPU_DESCRIPTOR_HANDLE, (D3D12DDI_GPU_DESCRIPTOR_HANDLE){0})
 OSVGPU_D3D12_VALUE(pfnCheckResourceVirtualAddress, D3D12DDI_GPU_VIRTUAL_ADDRESS, 0)
-OSVGPU_D3D12_VALUE(pfnGetImplicitPhysicalAdapterMask, UINT, 1)
 OSVGPU_D3D12_VALUE(pfnGetPresentPrivateDriverDataSize, UINT, 0)
 OSVGPU_D3D12_VALUE(pfnCheckResourceAllocationHandle, D3DKMT_HANDLE, 0)
 OSVGPU_D3D12_VALUE(pfnCheckDriverMatchingIdentifier, D3D12DDI_DRIVER_MATCHING_IDENTIFIER_STATUS, D3D12DDI_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE)
@@ -370,6 +390,14 @@ static void APIENTRY osvgpu_d3d12_destroy_root(D3D12DDI_HDEVICE device,
         memset(handle.pDrvPrivate, 0, sizeof(UINT64));
 }
 
+/* The runtime owns the monitored fence. The UMD allocates no private state. */
+static void APIENTRY osvgpu_d3d12_destroy_fence(D3D12DDI_HDEVICE device,
+    D3D12DDI_HFENCE fence)
+{
+    (void)device;
+    (void)fence;
+}
+
 static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
 {
 #define OSVGPU_D3D12_SLOT(member, function) do { \
@@ -406,12 +434,13 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     /* A fence is a monitored fence the runtime gets from the kernel; the driver
      * is told of it, and the runtime removes the device if it refuses. */
     OSVGPU_D3D12_SLOT(pfnCreateFence, osvgpu_d3d12_placeholder);
+    core->pfnDestroyFence = osvgpu_d3d12_destroy_fence;
     OSVGPU_D3D12_SLOT(pfnMakeResident, osvgpu_d3d12_placeholder);
     OSVGPU_D3D12_SLOT(pfnGetDescriptorSizeInBytes, osvgpu_d3d12_descriptor_size);
     OSVGPU_D3D12_SLOT(pfnGetCPUDescriptorHandleForHeapStart, osvgpu_d3d12_default_pfnGetCPUDescriptorHandleForHeapStart);
     OSVGPU_D3D12_SLOT(pfnGetGPUDescriptorHandleForHeapStart, osvgpu_d3d12_default_pfnGetGPUDescriptorHandleForHeapStart);
     OSVGPU_D3D12_SLOT(pfnCheckResourceVirtualAddress, osvgpu_d3d12_default_pfnCheckResourceVirtualAddress);
-    OSVGPU_D3D12_SLOT(pfnGetImplicitPhysicalAdapterMask, osvgpu_d3d12_default_pfnGetImplicitPhysicalAdapterMask);
+    core->pfnGetImplicitPhysicalAdapterMask = osvgpu_d3d12_implicit_adapter_mask;
     OSVGPU_D3D12_SLOT(pfnGetPresentPrivateDriverDataSize, osvgpu_d3d12_default_pfnGetPresentPrivateDriverDataSize);
     OSVGPU_D3D12_SLOT(pfnCheckResourceAllocationHandle, osvgpu_d3d12_default_pfnCheckResourceAllocationHandle);
     OSVGPU_D3D12_SLOT(pfnCheckDriverMatchingIdentifier, osvgpu_d3d12_default_pfnCheckDriverMatchingIdentifier);

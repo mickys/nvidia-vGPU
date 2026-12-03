@@ -37,36 +37,52 @@ static UINT64 osvgpu_d3d12_align_bytes(UINT bytes, UINT64 alignment)
     return ((UINT64)bytes + alignment - 1) & ~(alignment - 1);
 }
 
-static BOOL osvgpu_d3d12_resource_layout(const D3D12DDIARG_CREATERESOURCE_0003 *args,
+/* NULL means that the backing can represent the requested layout. */
+static const char *osvgpu_d3d12_resource_layout(const D3D12DDIARG_CREATERESOURCE_0003 *args,
     struct osvgpu_d3d12_resource *layout)
 {
-    if (!args || !args->Width || args->Width > OSVGPU_RESOURCE_MAX_BYTES ||
-        args->DepthOrArraySize != 1 || args->MipLevels != 1 ||
-        args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
-        (args->Layout != D3D12DDI_TL_ROW_MAJOR && args->Layout != D3D12DDI_TL_UNDEFINED))
-        return FALSE;
+    if (!args)
+        return "missing-resource";
+    if (!args->Width || args->Width > OSVGPU_RESOURCE_MAX_BYTES)
+        return "width";
+    if (args->Layout != D3D12DDI_TL_ROW_MAJOR && args->Layout != D3D12DDI_TL_UNDEFINED)
+        return "layout";
 
     *layout = (struct osvgpu_d3d12_resource){
         .height = args->Height,
         .format = args->Format, .type = args->ResourceType,
     };
     if (args->ResourceType == D3D12DDI_RT_BUFFER) {
-        if (args->Format != DXGI_FORMAT_UNKNOWN || args->Height != 1 ||
-            args->pRowMajorLayout ||
-            (args->Flags & ~D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE))
-            return FALSE;
+        /* The runtime can set SRV and UAV capability bits even for a
+         * buffer created for copies. Neither changes its linear backing. */
+        const UINT buffer_flags = D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE |
+            D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
+        if (args->Flags & ~buffer_flags)
+            return "buffer-flags";
+        if (args->Format != DXGI_FORMAT_UNKNOWN)
+            return "buffer-format";
+        if (args->pRowMajorLayout &&
+            (args->Layout != D3D12DDI_TL_ROW_MAJOR ||
+             args->pRowMajorLayout->RowPitch != args->Width))
+            return "buffer-pitch";
+        layout->height = 1;
         layout->width = (UINT)args->Width;
         layout->bytes = layout->pitch = layout->width;
-        return TRUE;
+        return NULL;
     }
 
     /* The first clear path consumes an ordinary pitch-linear RGBA8 target. */
-    if (args->ResourceType != D3D12DDI_RT_TEXTURE2D ||
-        args->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
-        !args->Height || args->Width > 16384 || args->Height > 16384 ||
-        (args->Flags & ~(D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
-                         D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE)))
-        return FALSE;
+    if (args->ResourceType != D3D12DDI_RT_TEXTURE2D)
+        return "resource-type";
+    if (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+        return "texture-format";
+    if (args->DepthOrArraySize != 1 || args->MipLevels != 1 ||
+        args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
+        !args->Height || args->Width > 16384 || args->Height > 16384)
+        return "texture-shape";
+    if (args->Flags & ~(D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
+                        D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE))
+        return "texture-flags";
 
     const UINT row_bytes = (UINT)args->Width * 4u;
     UINT64 pitch = osvgpu_d3d12_align_bytes(row_bytes, OSVGPU_D3D12_ROW_ALIGNMENT);
@@ -74,18 +90,65 @@ static BOOL osvgpu_d3d12_resource_layout(const D3D12DDIARG_CREATERESOURCE_0003 *
         if (args->Layout != D3D12DDI_TL_ROW_MAJOR ||
             args->pRowMajorLayout->RowPitch < row_bytes ||
             args->pRowMajorLayout->RowPitch % OSVGPU_D3D12_ROW_ALIGNMENT)
-            return FALSE;
+            return "texture-pitch";
         pitch = args->pRowMajorLayout->RowPitch;
     }
     if (pitch > (UINT64)OSVGPU_RESOURCE_MAX_BYTES / args->Height)
-        return FALSE;
+        return "texture-size";
     const UINT64 bytes = pitch * args->Height;
     /* SlicePitch describes the distance between depth levels in a 3D texture. */
     layout->width = (UINT)args->Width;
     layout->pitch = (UINT)pitch;
     layout->bytes = (UINT)bytes;
-    return TRUE;
+    return NULL;
 }
+
+#if OSVGPU_D3D12_TRACE_ENABLED
+static void osvgpu_d3d12_trace_resource_args(const char *entry,
+    const D3D12DDIARG_CREATEHEAP_0001 *heap, const D3D12DDIARG_CREATERESOURCE_0003 *resource)
+{
+    char label[320];
+    OSVGPU_D3D12_TRACE(entry, (heap ? 1 : 0) | (resource ? 2 : 0));
+    if (heap) {
+        snprintf(label, sizeof(label),
+            "D3D12 heap bytes=%llu align=%llu flags=%#x page=%u pool=%u create_node=%#x visible_node=%#x",
+            (unsigned long long)heap->ByteSize, (unsigned long long)heap->Alignment,
+            (UINT)heap->Flags, (UINT)heap->CPUPageProperty, (UINT)heap->MemoryPool,
+            heap->CreationNodeMask, heap->VisibleNodeMask);
+        OSVGPU_D3D12_TRACE(label, S_OK);
+    }
+    if (resource) {
+        snprintf(label, sizeof(label),
+            "D3D12 resource dimension=%u width=%llu height=%u depth=%u mips=%u flags=%#x format=%u layout=%u samples=%u quality=%u row_layout=%u state=%#x",
+            (UINT)resource->ResourceType, (unsigned long long)resource->Width,
+            resource->Height, (UINT)resource->DepthOrArraySize, (UINT)resource->MipLevels,
+            (UINT)resource->Flags, (UINT)resource->Format, (UINT)resource->Layout,
+            resource->SampleDesc.Count, resource->SampleDesc.Quality,
+            resource->pRowMajorLayout != NULL, (UINT)resource->InitialResourceState);
+        OSVGPU_D3D12_TRACE(label, S_OK);
+    }
+}
+
+static void osvgpu_d3d12_trace_allocation_info(const char *entry,
+    const D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *info, const char *reason)
+{
+    char label[320];
+    if (!info) {
+        OSVGPU_D3D12_TRACE(entry, E_POINTER);
+        return;
+    }
+    snprintf(label, sizeof(label),
+        "%s data=%llu align=%u header=%llu header_align=%u additional=%llu additional_align=%u layout=%u reason=%s",
+        entry, (unsigned long long)info->ResourceDataSize, info->ResourceDataAlignment,
+        (unsigned long long)info->AdditionalDataHeaderSize, info->AdditionalDataHeaderAlignment,
+        (unsigned long long)info->AdditionalDataSize, info->AdditionalDataAlignment,
+        (UINT)info->Layout, reason ? reason : "ok");
+    OSVGPU_D3D12_TRACE(label, S_OK);
+}
+#else
+#define osvgpu_d3d12_trace_resource_args(entry, heap, resource) ((void)0)
+#define osvgpu_d3d12_trace_allocation_info(entry, info, reason) ((void)0)
+#endif
 
 static void osvgpu_d3d12_allocation_info(const struct osvgpu_d3d12_resource *layout,
     D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *info)
@@ -102,12 +165,26 @@ static void APIENTRY osvgpu_d3d12_check_allocation_info(D3D12DDI_HDEVICE device,
     const D3D12DDIARG_CREATERESOURCE_0003 *args, D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS flags,
     UINT32 alignment, UINT nodes, D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *info)
 {
+    osvgpu_d3d12_trace_resource_args("D3D12 CheckResourceAllocationInfo enter", NULL, args);
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceAllocationInfo optimization flags", flags);
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceAllocationInfo alignment restriction", alignment);
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceAllocationInfo visible nodes", nodes);
     (void)flags;
     struct osvgpu_d3d12_resource layout;
+    const char *reason;
+    if (!osvgpu_d3d12_device_from(device))
+        reason = "device";
+    else if (nodes > 1)
+        reason = "nodes";
+    /* Legacy non-MSAA buffer allocation uses 64 KiB. Zero selects
+     * the default; the 4 MiB MSAA alignment is outside this path. */
+    else if (alignment && alignment != OSVGPU_D3D12_RESOURCE_ALIGNMENT)
+        reason = "alignment";
+    else
+        reason = osvgpu_d3d12_resource_layout(args, &layout);
     if (info)
-        osvgpu_d3d12_allocation_info(osvgpu_d3d12_device_from(device) && nodes <= 1 &&
-            (!alignment || alignment == OSVGPU_D3D12_RESOURCE_ALIGNMENT) &&
-            osvgpu_d3d12_resource_layout(args, &layout) ? &layout : NULL, info);
+        osvgpu_d3d12_allocation_info(reason ? NULL : &layout, info);
+    osvgpu_d3d12_trace_allocation_info("D3D12 CheckResourceAllocationInfo exit", info, reason);
 }
 
 static struct osvgpu_d3d12_resource *osvgpu_d3d12_resource_from(
@@ -121,9 +198,12 @@ static struct osvgpu_d3d12_resource *osvgpu_d3d12_resource_from(
 static void APIENTRY osvgpu_d3d12_check_existing_allocation_info(D3D12DDI_HDEVICE device,
     D3D12DDI_HRESOURCE resource, D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *info)
 {
+    OSVGPU_D3D12_TRACE("D3D12 CheckExistingResourceAllocationInfo enter", S_OK);
     if (info)
         osvgpu_d3d12_allocation_info(
             osvgpu_d3d12_resource_from(osvgpu_d3d12_device_from(device), resource), info);
+    osvgpu_d3d12_trace_allocation_info("D3D12 CheckExistingResourceAllocationInfo exit", info,
+        info && info->ResourceDataSize == ~(UINT64)0 ? "resource" : NULL);
 }
 
 static D3D12DDI_GPU_VIRTUAL_ADDRESS APIENTRY osvgpu_d3d12_resource_address(
@@ -131,7 +211,11 @@ static D3D12DDI_GPU_VIRTUAL_ADDRESS APIENTRY osvgpu_d3d12_resource_address(
 {
     const struct osvgpu_d3d12_resource *resource =
         osvgpu_d3d12_resource_from(osvgpu_d3d12_device_from(device), handle);
-    return resource ? resource->backing->address + resource->offset : 0;
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceVirtualAddress enter", handle.pDrvPrivate != NULL);
+    const UINT64 address = resource ? resource->backing->address + resource->offset : 0;
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceVirtualAddress high", address >> 32);
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceVirtualAddress exit low", address);
+    return address;
 }
 
 static D3DKMT_HANDLE APIENTRY osvgpu_d3d12_resource_allocation(
@@ -140,7 +224,10 @@ static D3DKMT_HANDLE APIENTRY osvgpu_d3d12_resource_allocation(
     const struct osvgpu_d3d12_resource *resource =
         osvgpu_d3d12_resource_from(osvgpu_d3d12_device_from(device),
             (D3D12DDI_HRESOURCE){handle.pDrvPrivate});
-    return resource ? resource->backing->allocation : 0;
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceAllocationHandle enter", handle.pDrvPrivate != NULL);
+    const D3DKMT_HANDLE allocation = resource ? resource->backing->allocation : 0;
+    OSVGPU_D3D12_TRACE("D3D12 CheckResourceAllocationHandle exit", allocation);
+    return allocation;
 }
 
 /* CopyBufferRegion's view of a buffer (card #264): its address, size and
@@ -232,6 +319,7 @@ static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backin
     const HANDLE runtime = device->runtime_device;
     D3DDDICB_CREATEPAGINGQUEUE paging = {.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL};
     HRESULT status = kernel->pfnCreatePagingQueueCb(runtime, &paging);
+    OSVGPU_D3D12_TRACE("D3D12 heap CreatePagingQueueCb", status);
     backing->paging_queue = paging.hPagingQueue;
     if (status == D3DDDIERR_DEVICEREMOVED)
         return status;
@@ -249,6 +337,7 @@ static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backin
         .Size = backing->bytes, .MaximumAddress = OSVGPU_GPFIFO_GPU_VA_LIMIT,
     };
     const HRESULT reserved = kernel->pfnReserveGpuVirtualAddressCb(runtime, &reserve);
+    OSVGPU_D3D12_TRACE("D3D12 heap ReserveGpuVirtualAddressCb", reserved);
     if (reserved == D3DDDIERR_DEVICEREMOVED) {
         status = reserved;
         goto done;
@@ -268,6 +357,7 @@ static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backin
     };
     map.Protection.Write = 1;
     HRESULT result = kernel->pfnMapGpuVirtualAddressCb(runtime, &map);
+    OSVGPU_D3D12_TRACE("D3D12 heap MapGpuVirtualAddressCb", result);
     if (result == D3DDDIERR_DEVICEREMOVED)
         return result;
     if (FAILED(result) && result != E_PENDING)
@@ -286,6 +376,7 @@ static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backin
         .AllocationList = &backing->allocation,
     };
     result = kernel->pfnMakeResidentCb(runtime, &resident);
+    OSVGPU_D3D12_TRACE("D3D12 heap MakeResidentCb", result);
     if (result == D3DDDIERR_DEVICEREMOVED)
         return result;
     if (result == E_PENDING) {
@@ -330,8 +421,9 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
     backing->references = 1;
     backing->cpu_property = args->CPUPageProperty;
     backing->bytes = (UINT)bytes;
+    const BOOL write_combined = args->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE;
     backing->memory = VirtualAlloc(NULL, backing->bytes, MEM_RESERVE | MEM_COMMIT,
-        PAGE_READWRITE);
+        PAGE_READWRITE | (write_combined ? PAGE_WRITECOMBINE : 0));
     HRESULT status = E_OUTOFMEMORY;
     if (!backing->memory)
         goto fail;
@@ -339,7 +431,9 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
     /* The KMD sees a flat byte allocation. Views and copy commands consume
      * dimensions and pitch from the resource, including for placed textures. */
     osvgpu_umd_resource_desc desc = {
-        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC,
+        .version = write_combined ? OSVGPU_UMD_RESOURCE_WRITE_COMBINE_VERSION :
+            OSVGPU_UMD_RESOURCE_VERSION,
         .size = sizeof(desc), .width = backing->bytes, .height = 1,
         .pitch = backing->bytes, .flags = OSVGPU_UMD_RESOURCE_BUFFER,
         .allocation_bytes = backing->bytes, .user_address = (UINT64)(ULONG_PTR)backing->memory,
@@ -351,6 +445,7 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
     D3D12DDICB_ALLOCATE_0022 allocate = {.NumAllocations = 1, .pAllocationInfo = &info};
     const HRESULT allocated = core->pfnAllocateCb(
         (D3D12DDI_HRTDEVICE){device->runtime_device}, &allocate);
+    OSVGPU_D3D12_TRACE("D3D12 heap AllocateCb", allocated);
     backing->allocation = info.hAllocation;
     if (allocated == D3DDDIERR_DEVICEREMOVED) {
         osvgpu_d3d12_retain_backing(backing, allocated);
@@ -384,13 +479,17 @@ static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY osvgpu_d3d12_heap_sizes(
 {
     (void)device;
     (void)session;
-    return (D3D12DDI_HEAP_AND_RESOURCE_SIZES){
+    osvgpu_d3d12_trace_resource_args("D3D12 CalcPrivateHeapAndResourceSizes enter", heap, resource);
+    const D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes = {
         .Heap = heap ? sizeof(struct osvgpu_d3d12_heap) : 0,
         .Resource = resource ? sizeof(struct osvgpu_d3d12_resource) : 0,
     };
+    OSVGPU_D3D12_TRACE("D3D12 CalcPrivateHeapAndResourceSizes exit heap", sizes.Heap);
+    OSVGPU_D3D12_TRACE("D3D12 CalcPrivateHeapAndResourceSizes exit resource", sizes.Resource);
+    return sizes;
 }
 
-static HRESULT APIENTRY osvgpu_d3d12_create_heap_resource(D3D12DDI_HDEVICE handle,
+static HRESULT osvgpu_d3d12_create_heap_resource_impl(D3D12DDI_HDEVICE handle,
     const D3D12DDIARG_CREATEHEAP_0001 *heap_args, D3D12DDI_HHEAP heap_handle,
     D3D12DDI_HRTRESOURCE runtime, const D3D12DDIARG_CREATERESOURCE_0003 *args,
     const D3D12DDI_CLEAR_VALUES *clear, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session,
@@ -411,7 +510,7 @@ static HRESULT APIENTRY osvgpu_d3d12_create_heap_resource(D3D12DDI_HDEVICE handl
         return D3DDDIERR_DEVICEREMOVED;
 
     struct osvgpu_d3d12_resource layout = {0};
-    if (args && !osvgpu_d3d12_resource_layout(args, &layout))
+    if (args && osvgpu_d3d12_resource_layout(args, &layout))
         return E_OUTOFMEMORY;
     if (clear && (!args || layout.type != D3D12DDI_RT_TEXTURE2D ||
             !(args->Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET) ||
@@ -431,7 +530,8 @@ static HRESULT APIENTRY osvgpu_d3d12_create_heap_resource(D3D12DDI_HDEVICE handl
              heap_args->MemoryPool != D3D12DDI_MEMORY_POOL_L1) ||
             (heap_args->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
              (heap_args->MemoryPool != D3D12DDI_MEMORY_POOL_L0 ||
-              heap_args->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK ||
+              (heap_args->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK &&
+               heap_args->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE) ||
               (args && layout.type != D3D12DDI_RT_BUFFER))) ||
             (args && (args->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate ||
                       args->ReuseBufferGPUVA.BaseAddress.UMD.Offset)))
@@ -467,6 +567,19 @@ static HRESULT APIENTRY osvgpu_d3d12_create_heap_resource(D3D12DDI_HDEVICE handl
     return S_OK;
 }
 
+static HRESULT APIENTRY osvgpu_d3d12_create_heap_resource(D3D12DDI_HDEVICE handle,
+    const D3D12DDIARG_CREATEHEAP_0001 *heap_args, D3D12DDI_HHEAP heap_handle,
+    D3D12DDI_HRTRESOURCE runtime, const D3D12DDIARG_CREATERESOURCE_0003 *args,
+    const D3D12DDI_CLEAR_VALUES *clear, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session,
+    D3D12DDI_HRESOURCE resource_handle)
+{
+    osvgpu_d3d12_trace_resource_args("D3D12 CreateHeapAndResource enter", heap_args, args);
+    const HRESULT status = osvgpu_d3d12_create_heap_resource_impl(handle, heap_args,
+        heap_handle, runtime, args, clear, session, resource_handle);
+    OSVGPU_D3D12_TRACE("D3D12 CreateHeapAndResource exit", status);
+    return status;
+}
+
 static void APIENTRY osvgpu_d3d12_destroy_heap_resource(D3D12DDI_HDEVICE handle,
     D3D12DDI_HHEAP heap_handle, D3D12DDI_HRESOURCE resource_handle)
 {
@@ -488,24 +601,28 @@ static void APIENTRY osvgpu_d3d12_destroy_heap_resource(D3D12DDI_HDEVICE handle,
 static HRESULT APIENTRY osvgpu_d3d12_map_heap(D3D12DDI_HDEVICE handle,
     D3D12DDI_HHEAP heap_handle, void **out)
 {
-    const struct osvgpu_d3d12_device *device = osvgpu_d3d12_device_from(handle);
+    struct osvgpu_d3d12_device *device = osvgpu_d3d12_device_from(handle);
     const struct osvgpu_d3d12_heap *heap = heap_handle.pDrvPrivate;
     if (!out)
         return E_INVALIDARG;
     *out = NULL;
+    if (device && InterlockedCompareExchange(&device->removed, 0, 0))
+        return D3DDDIERR_DEVICEREMOVED;
     if (!device || !heap || !heap->backing || heap->backing->device != device ||
         heap->backing->cpu_property == D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
         return E_INVALIDARG;
-    /* PAGE_READWRITE and the KMD's cached ExistingSysMem backing provide
-     * a write-back CPU alias that stays valid across unmaps. */
+    /* The CPU alias shares the pinned allocation and stays valid across unmaps. */
     *out = heap->backing->memory;
     return S_OK;
 }
 
 static void APIENTRY osvgpu_d3d12_unmap_heap(D3D12DDI_HDEVICE handle, D3D12DDI_HHEAP heap)
 {
-    (void)handle;
-    (void)heap;
+    const struct osvgpu_d3d12_device *device = osvgpu_d3d12_device_from(handle);
+    const struct osvgpu_d3d12_heap *mapped = heap.pDrvPrivate;
+    if (device && mapped && mapped->backing && mapped->backing->device == device &&
+        mapped->backing->cpu_property == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+        MemoryBarrier();
 }
 
 static void APIENTRY osvgpu_d3d12_check_subresource(D3D12DDI_HDEVICE handle,
@@ -513,11 +630,16 @@ static void APIENTRY osvgpu_d3d12_check_subresource(D3D12DDI_HDEVICE handle,
 {
     const struct osvgpu_d3d12_resource *resource =
         osvgpu_d3d12_resource_from(osvgpu_d3d12_device_from(handle), resource_handle);
-    if (!info)
+    OSVGPU_D3D12_TRACE("D3D12 CheckSubresourceInfo enter index", subresource);
+    if (!info) {
+        OSVGPU_D3D12_TRACE("D3D12 CheckSubresourceInfo exit", E_POINTER);
         return;
+    }
     *info = (D3D12DDI_SUBRESOURCE_INFO){0};
     if (!subresource && resource) {
         info->RowStride = resource->pitch;
         info->DepthStride = resource->bytes;
     }
+    OSVGPU_D3D12_TRACE("D3D12 CheckSubresourceInfo exit row stride", info->RowStride);
+    OSVGPU_D3D12_TRACE("D3D12 CheckSubresourceInfo exit depth stride", info->DepthStride);
 }

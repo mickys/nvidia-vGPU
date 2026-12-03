@@ -10788,6 +10788,18 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         osvgpu_wddm_record_qword(L"CreateAllocationDescBytesTrace",
                                  desc->allocation_bytes);
     }
+#if OSVGPU_INTERNAL_D3D12
+    /* Normalize the D3D12 wire tag before common buffer validation. */
+    const BOOLEAN write_combined = desc->version == OSVGPU_UMD_RESOURCE_WRITE_COMBINE_VERSION;
+    if (write_combined) {
+        if (owns_backing_pages || !desc->user_address ||
+            desc->flags != OSVGPU_UMD_RESOURCE_BUFFER || desc->format ||
+            desc->height != 1 || desc->width != desc->allocation_bytes ||
+            desc->pitch != desc->allocation_bytes)
+            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        desc->version = OSVGPU_UMD_RESOURCE_VERSION;
+    }
+#endif
     /* A linear Vulkan array enters as a BUFFER with one plane per row.
      * Check the plane range before handing the flat allocation to existing
      * buffer operations. The ICD adds no new copy command. */
@@ -10971,8 +10983,19 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             IoFreeMdl(backing_mdl);
             return osvgpu_wddm_mode_result(1, GetExceptionCode());
         }
-        backing_system_address = MmGetSystemAddressForMdlSafe(backing_mdl,
-            NormalPagePriority | MdlMappingNoExecute);
+#if OSVGPU_INTERNAL_D3D12
+        if (write_combined) {
+            /* The process pages are write-combined. Request the same type for
+             * the system alias. MmUnlockPages releases this mapping. */
+            backing_system_address = MmMapLockedPagesSpecifyCache(backing_mdl,
+                KernelMode, MmWriteCombined, NULL, FALSE,
+                NormalPagePriority | MdlMappingNoExecute);
+        } else
+#endif
+        {
+            backing_system_address = MmGetSystemAddressForMdlSafe(backing_mdl,
+                NormalPagePriority | MdlMappingNoExecute);
+        }
         if (backing_system_address == NULL) {
             MmUnlockPages(backing_mdl);
             IoFreeMdl(backing_mdl);
@@ -11132,6 +11155,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
      * Shared primaries must not carry either ExistingSysMem or Cached. */
     allocation_info->FlagsWddm2.ExistingSysMem = !owns_backing_pages;
     allocation_info->FlagsWddm2.Cached = !owns_backing_pages;
+#if OSVGPU_INTERNAL_D3D12
+    if (write_combined)
+        allocation_info->FlagsWddm2.Cached = FALSE;
+#endif
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     allocation_info->FlagsWddm2.AccessedPhysically =
         osvgpu_wddm_clear_reference_register(adapter, allocation);

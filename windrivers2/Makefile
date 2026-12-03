@@ -344,6 +344,12 @@ override UMD_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_D3D10_1
 override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
 override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D12
+# Retain the GPUMMU wire helper in GPUMMU trial UMDs for 2910 binary parity.
+# Remove this registration when a new native trial can qualify its removal.
+ifeq ($(strip $(OSVGPU_INTERNAL_GPUMMU)),1)
+override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_GPUMMU
+endif
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D12
 override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D11_DDI
 # The miniport accepts the D3D9 trial's timestamp packet only with the switch.
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
@@ -479,7 +485,7 @@ $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/osvgpu_wddm_stretch.c src/kmd/osvgpu_wddm_va_history.inc src/kmd/osvgpu_wddm_va_tags.inc src/kmd/osvgpu_wddm_post.inc $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_stretch.c src/kmd/osvgpu_wddm_va_history.inc src/kmd/osvgpu_wddm_va_tags.inc src/kmd/osvgpu_wddm_post.inc $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /stack:1048576,1048576 /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \

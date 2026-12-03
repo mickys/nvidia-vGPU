@@ -67,7 +67,7 @@ for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
     "begin_allocation_trace", "emit_allocation_trace",
     "create_allocation_impl", "create_allocation",
-    "detach_compute_owner", "post_drop", "destroy_allocation", "open_allocation",
+    "detach_compute_owner", "post_drop", "mark_allocations_destroying", "destroy_allocation", "open_allocation",
     "close_allocation", "twod_surface", "copy_surface", "present_source", "control_etw_logging", "present_rect_valid",
     "present_describe", "present_kind", "present_covers", "present_frame",
     "present_mmio_flip", "present",

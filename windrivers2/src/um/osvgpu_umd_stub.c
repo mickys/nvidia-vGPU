@@ -196,10 +196,10 @@ static void osvgpu_trace_format(UINT format)
 static void osvgpu_trace_status(const char *label, HRESULT status)
 {
     static const char digits[] = "0123456789abcdef";
-    char line[128];
+    char line[352];
     DWORD n = 0;
     DWORD i;
-    while (label[n] != '\0' && n < 70) {
+    while (n < sizeof(line) - 32 && label[n] != '\0') {
         line[n] = label[n];
         ++n;
     }
