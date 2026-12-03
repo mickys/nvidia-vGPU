@@ -1,0 +1,35 @@
+.PHONY: check-host-test
+
+# Audit before make can start any prerequisites, including prerequisites added
+# to check-host-test itself. The probe traverses both goals without re-entering
+# the audit.
+ifeq ($(host-test-probe),)
+ifneq ($(filter test check-host-test,$(MAKECMDGOALS)),)
+host-test-quote = '$(subst ','"'"',$(1))'
+host-test-options := $(foreach var,$(.VARIABLES),$(if $(filter command line,$(origin $(var))),$(call host-test-quote,$(var)=$(value $(var)))))
+host-test-denied-tools := MAKE CLANG CLANGXX LLD_LINK WINCC WINCXX WINRC WIN32CC WIN32CXX \
+  WIN32RC OPENCL_WINCC WINDOWS_TEST_RUNNER OSVGPU_CATGEN OSVGPU_SIGN
+host-test-denied-paths := SDK_SHARED SDK_UM WDK_SHARED WDK_UM WDK_KM WDK_KM_LIB WIN_KERNEL32_IMPORT
+# Expanding a Windows tool fails inside make even when another variable
+# aliases it. SDK/WDK paths are used in immediate flag assignments, so
+# substitute nonexistent paths and check whether they reach a recipe.
+host-test-deny = $$(error host test plan expands forbidden tool $(1))
+# GNU make can execute + and explicit recursive recipe lines even with -n.
+# Use a failing shell for those lines and inspect the rest of the dry run for
+# literal commands, cross-target operands, and Windows artifacts.
+host-test-plan-errors := $(shell \
+  plan="$$(MAKEFLAGS= MFLAGS= $(MAKE) --no-print-directory -nB test check-host-test \
+    $(host-test-options) host-test-probe=1 SHELL=/bin/false \
+    $(foreach var,$(host-test-denied-tools),$(call host-test-quote,$(var)=$(call host-test-deny,$(var)))) \
+    $(foreach var,$(host-test-denied-paths),$(var)=/host-test-forbidden/$(var)) 2>&1)" || \
+    { printf '%s\n' "$$plan" | tail -n 3; exit 1; }; \
+  printf '%s\n' "$$plan" | LC_ALL=C grep -Ei \
+    -e 'host-test-forbidden|mingw|--?target[=[:space:]]+[^[:space:]]*windows' \
+    -e '(^|[[:space:]/"'"'"';&|])(g?make|wine[[:alnum:]_-]*|lld-link|osslsigncode)([[:space:]"'"'"';&|]|$$)' \
+    -e '\.(exe|sys|dll|cat)([^[:alnum:]_.-]|$$)|/(sdk|wdk)/'; \
+  test "$$?" -eq 1)
+ifneq ($(.SHELLSTATUS),0)
+$(error make test must be independent of WDK and Wine: $(host-test-plan-errors))
+endif
+endif
+endif

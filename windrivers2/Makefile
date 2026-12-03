@@ -27,41 +27,13 @@ DRAW_INTERNAL_HEADERS := include/osvgpu/draw_batch.h src/osvgpu_rgba8_4x_resolve
 
 FORCE:
 
-test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_wire_capture $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_draw_batch $(BUILD)/test_draw_bgra8_4x $(BUILD)/test_capture_program $(BUILD)/test_wddm_program_callbacks $(BUILD)/test_d3d9_combiner
-	$(BUILD)/test_video_layout
-	$(BUILD)/test_mip_layout
-	$(BUILD)/test_texture
-	$(BUILD)/test_wire
-	$(BUILD)/test_wire_capture
-	$(BUILD)/test_twod_bytes
-	$(BUILD)/test_ioctl_access
-	$(BUILD)/test_shader
-	$(BUILD)/test_draw
-	$(BUILD)/test_draw_batch
-	$(BUILD)/test_draw_bgra8_4x
-	$(BUILD)/test_capture_program
-	$(BUILD)/test_wddm_program_callbacks
-	$(BUILD)/test_d3d9_combiner
-	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
-	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
-	CC="$(CC)" python3 tests/test_wddm_resource_handles.py
-	CC="$(CC)" python3 tests/test_wddm_rpc_failure.py
-	CC="$(CC)" python3 tests/test_wddm_same_boot_adopt.py
-	CC="$(CC)" python3 tests/test_wddm_ddi_table.py
-	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
-	  -fno-sanitize-recover=undefined tests/test_wddm_stretch.c -o $(BUILD)/test_wddm_stretch
-	$(BUILD)/test_wddm_stretch
-	python3 tests/test_va_history.py
-	CC="$(CC) $(HOST_TEST_SWITCH)" python3 tests/test_sampler_lod.py
-	python3 tests/test_firefox_gpu_activity.py
-	python3 tests/test_wddm_release.py
-	python3 tests/test_vgpu_rounds.py
-	python3 tests/test_logon_ddi_trace.py
-	python3 tests/test_publish_nvos.py
-	python3 tests/test_wddm_adapter_bits.py
-	python3 tests/run_umd_sweep.py --check-list
-	CC="$(CC)" python3 tests/test_wddm_fence_notification.py
-	CC="$(CC)" python3 tests/test_wddm_debug_snapshot.py
+test:
+	$(foreach case,$(HOST_TEST_CASES),$(host-test-$(case))$(host-test-newline))
+
+define host-test-newline
+
+
+endef
 
 # The screen stream's colour pass, interpreted and compared with the NVENC
 # client's CPU conversion.
@@ -174,113 +146,15 @@ CLANGXX ?= clang++
 SDK_SHARED ?=
 SDK_UM ?=
 WDK_UM ?=
-OSVGPU_D3D_UMD_INTERFACE_VERSION ?= 0xB003
-OSVGPU_ENABLE_D3D10_CLEAR ?= 1
-OSVGPU_INTERNAL_RGBA8_4X ?= 0
-# D3D9 HAL (card #18): off, the D3D9 adapter reports no HAL, as release 357 does.
-OSVGPU_INTERNAL_D3D9_HAL ?= 0
-# make test's host programs whose source this switch changes take the value make
-# was run with: test_texture, test_draw, test_draw_batch, test_draw_bgra8_4x and
-# the program tests/test_sampler_lod.py builds (card #341 compared the
-# preprocessed source of every compile; test_d3d9_opaque_view sets the switch in
-# its source, and the other compiles came out the same). The config file
-# rebuilds the four make programs when the value changes.
-HOST_TEST_SWITCH = -DOSVGPU_INTERNAL_D3D9_HAL=$(strip $(OSVGPU_INTERNAL_D3D9_HAL))
-# D3D12 user-mode device (card #27): off, the D3D12 adapter offers no DDI version.
-OSVGPU_INTERNAL_D3D12 ?= 0
-# D3D11 device table (card #284): off, CreateDevice refuses an 11.0 interface. On, it builds the
-# D3D11 table for one. GetSupportedVersions offers no 11.0 version either way (card #282).
-OSVGPU_INTERNAL_D3D11_DDI ?= 0
-OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ?= 0
-OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR ?= 0
-OSVGPU_INTERNAL_RG32_VERTICAL_BLUR ?= 0
-OSVGPU_INTERNAL_RG32_SCENE_DRAW ?= 0
-OSVGPU_INTERNAL_BC3_SCENE_DRAW ?= 0
-OSVGPU_INTERNAL_FP16_CUBE_STORAGE ?= 0
-OSVGPU_INTERNAL_BC3_SAMPLE ?= 1
-OSVGPU_INTERNAL_BC3_MIP_SAMPLE ?= 0
-OSVGPU_INTERNAL_D32_SHADOW_STORAGE ?= 0
-OSVGPU_INTERNAL_BC1_SRGB_SAMPLE ?= 1
-OSVGPU_INTERNAL_BC1_SRGB_MIP_SAMPLE ?= 0
-OSVGPU_INTERNAL_BC1_PITCH_ANISO ?= 0
-OSVGPU_INTERNAL_BGRA_SRGB_ARRAY ?= 0
-OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE ?= 0
-OSVGPU_INTERNAL_ALPHA_COVERAGE_1X ?= 0
-OSVGPU_INTERNAL_TILED_RGBA32_1D ?= 0
-OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV ?= 0
-OSVGPU_INTERNAL_BC3_SRGB_SRV ?= 0
-OSVGPU_INTERNAL_BC3_SRGB_DRAW ?= 0
-OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
-# Miniport only: take the tessellation draw command (card #301). Nothing sends it.
-OSVGPU_INTERNAL_TESSELLATION_DRAW ?= 0
-# Miniport only: the setup of the screen capture's own compute channel (card
-# #324). Nothing calls it yet.
-OSVGPU_INTERNAL_SCREEN_CAPTURE ?= 0
-OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE ?= 0
-OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
-OSVGPU_INTERNAL_VULKAN_OCCLUSION ?= 0
-OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS ?= 0
-OSVGPU_INTERNAL_VULKAN_TIMESTAMP ?= 0
-# Matched KMD/ICD trial only. The pinned compute profile is not a Vulkan core queue.
-OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
-OSVGPU_INTERNAL_GENERAL_DISPATCH_BASE ?= 0
-OSVGPU_INTERNAL_SUBGROUP_BASIC ?= 0
-OSVGPU_INTERNAL_PROCESS_COMPUTE ?= 0
-OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ?= 0
-OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS ?= 0
-OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE ?= 0
-VULKAN_ICD_STORAGE_FLAGS += -DOSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE=$(OSVGPU_INTERNAL_VULKAN_COMPUTE_STORAGE)
-# Cull, front face and triangle topology packet; needs both switches above/below.
-OSVGPU_INTERNAL_SPIRV_RASTER_STATE ?= 0
-OSVGPU_INTERNAL_POINT_LIST ?= 0
-# Primitive restart, polygon mode and colour blend packet; needs the raster one.
-OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE ?= 0
-OSVGPU_INTERNAL_SPIRV_UINT8_INDEX ?= 0
-OSVGPU_INTERNAL_SPIRV_LIST_RESTART ?= 0
-OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE ?= 0
-OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL ?= 0
-# Fragment textures and samplers; needs the output state packet.
-OSVGPU_INTERNAL_SPIRV_SAMPLED ?= 0
-OSVGPU_INTERNAL_SPIRV_SPATIAL_TEXTURES ?= 0
-OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR ?= 0
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT ?= 0
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS ?= 0
-OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?= 0
-OSVGPU_INTERNAL_GPUMMU ?= 0
-# Test-only (card #175): ask the host about overlaps before the first virtual
-# channel; needs OSVGPU_INTERNAL_GPUMMU=1.
-OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE ?= 0
-OSVGPU_INTERNAL_FULL_CUBE_BACKING ?= 0
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED ?= 0
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_RGBA8_TARGET ?= 0
-OSVGPU_INTERNAL_LARGE_RENDER_TARGET ?= 0
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_16BIT_TARGET ?= 0
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_32BIT_TARGET ?= 0
-OSVGPU_INTERNAL_VULKAN_OPTIMAL_PACKED_TARGET ?= 0
-OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED ?= 0
-OSVGPU_INTERNAL_VULKAN_FLOAT_SAMPLED ?= 0
-OSVGPU_INTERNAL_VULKAN_INTEGER_SAMPLED ?= 0
-OSVGPU_INTERNAL_VULKAN_PACKED_FLOAT_SAMPLED ?= 0
-OSVGPU_INTERNAL_D16_UPLOAD ?= 0
-OSVGPU_INTERNAL_D16_READBACK ?= 0
-OSVGPU_INTERNAL_D16_MSAA4 ?= 0
-OSVGPU_INTERNAL_RGBA8_MSAA4 ?= 0
-OSVGPU_INTERNAL_D24S8 ?= 0
-OSVGPU_DDI_TRACE ?= 0
-# Paired trial diagnostics for the isolated D3D11 level-zero upload.
-OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE ?= 0
-# Test-only escape: map, read, unmap and remap a page at a chosen GPU address.
-OSVGPU_INTERNAL_VA_REMAP_PROBE ?= 0
-OSVGPU_EXPERIMENTAL_D3D10_1 ?= 1
 WDK_SHARED ?=
 WDK_KM ?=
 WDK_KM_LIB ?=
 LLD_LINK ?= lld-link
-OSVGPU_KMD_SYMBOLS ?= 0
-OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE ?= 0
-OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER ?= 0
-OSVGPU_DIAGNOSTIC_FN80_PROFILE ?= 0
+include mk/trial-switches.mk
+trial-switch-fragments := $(sort $(wildcard mk/trial-switches/*.mk))
+include $(trial-switch-fragments)
+$(foreach fragment,$(trial-switch-fragments),$(if $(filter $(basename $(notdir $(fragment))),$(SYS_FEATURE_SWITCHES) $(UMD_FEATURE_SWITCHES)),,$(error $(fragment) must register its switch with override SYS_FEATURE_SWITCHES or override UMD_FEATURE_SWITCHES)))
+
 WDDM_OUTPUTS := $(BUILD)/osvgpu-wddm.sys
 ifeq ($(strip $(OSVGPU_KMD_SYMBOLS)),1)
 WDDM_OUTPUTS += $(BUILD)/osvgpu-wddm.pdb
@@ -288,112 +162,6 @@ WDDM_DEBUG_CFLAGS := -g -gcodeview
 # Keep unreferenced WDK metadata sections out of the symbol-enabled image.
 WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltpath:%_PDB%
 endif
-override SYS_FEATURE_SWITCHES := \
-	OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER \
-	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_VULKAN_OCCLUSION OSVGPU_INTERNAL_SPIRV_COMPUTE OSVGPU_INTERNAL_VULKAN_BUFFER_COPY OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS OSVGPU_INTERNAL_D16_UPLOAD OSVGPU_INTERNAL_D16_READBACK \
-	OSVGPU_INTERNAL_SPIRV_RASTER_STATE OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE \
-	OSVGPU_INTERNAL_RG32_ARRAY_STORAGE OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR \
-	OSVGPU_INTERNAL_BC3_SCENE_DRAW OSVGPU_INTERNAL_RG32_SCENE_DRAW \
-	OSVGPU_INTERNAL_RG32_VERTICAL_BLUR OSVGPU_INTERNAL_FP16_CUBE_STORAGE \
-	OSVGPU_INTERNAL_BC3_SAMPLE OSVGPU_INTERNAL_BC3_SRGB_DRAW OSVGPU_INTERNAL_GEOMETRY_DRAW \
-	OSVGPU_INTERNAL_BC3_MIP_SAMPLE OSVGPU_INTERNAL_BC1_SRGB_SAMPLE \
-	OSVGPU_INTERNAL_BC1_SRGB_MIP_SAMPLE OSVGPU_INTERNAL_BC1_PITCH_ANISO \
-	OSVGPU_INTERNAL_ALPHA_COVERAGE_1X \
-	OSVGPU_INTERNAL_TILED_RGBA32_1D \
-	OSVGPU_INTERNAL_BGRA_SRGB_ARRAY OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_UINT8_INDEX
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_LIST_RESTART
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_TIMESTAMP
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_PROCESS_COMPUTE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VA_REMAP_PROBE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_LARGE_IMAGE_BACKING
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_GPUMMU
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_SAMPLED
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D16_MSAA4
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_RGBA8_MSAA4
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_GENERAL_DISPATCH_BASE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D24S8
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_SPATIAL_TEXTURES
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_FULL_CUBE_BACKING
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_OPTIMAL_SAMPLED
-OSVGPU_INTERNAL_SPIRV_MIP_CHAINS ?= 0
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_MIP_CHAINS
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_OPTIMAL_RGBA8_TARGET
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_LARGE_RENDER_TARGET
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_OPTIMAL_16BIT_TARGET
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_OPTIMAL_32BIT_TARGET
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_OPTIMAL_PACKED_TARGET
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_EXPANDED_SAMPLED
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_FLOAT_SAMPLED
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INTEGER_SAMPLED
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_PACKED_FLOAT_SAMPLED
-override UMD_FEATURE_SWITCHES := \
-	OSVGPU_INTERNAL_SPIRV_SUBMIT \
-	OSVGPU_ENABLE_D3D10_CLEAR OSVGPU_INTERNAL_RGBA8_4X \
-	OSVGPU_INTERNAL_BC3_SAMPLE OSVGPU_INTERNAL_BC3_SRGB_DRAW OSVGPU_INTERNAL_GEOMETRY_DRAW \
-	OSVGPU_INTERNAL_BC3_MIP_SAMPLE OSVGPU_INTERNAL_BC3_SRGB_SRV \
-	OSVGPU_INTERNAL_D32_SHADOW_STORAGE OSVGPU_INTERNAL_BC1_SRGB_SAMPLE \
-	OSVGPU_INTERNAL_BC1_SRGB_MIP_SAMPLE OSVGPU_INTERNAL_BC1_PITCH_ANISO \
-	OSVGPU_INTERNAL_ALPHA_COVERAGE_1X \
-	OSVGPU_INTERNAL_TILED_RGBA32_1D \
-	OSVGPU_INTERNAL_BGRA_SRGB_ARRAY OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE \
-	OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV OSVGPU_DDI_TRACE \
-	OSVGPU_EXPERIMENTAL_D3D10_1
-override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
-override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D12
-# Retain the GPUMMU wire helper in GPUMMU trial UMDs for 2910 binary parity.
-# Remove this registration when a new native trial can qualify its removal.
-ifeq ($(strip $(OSVGPU_INTERNAL_GPUMMU)),1)
-override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_GPUMMU
-endif
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D12
-override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D11_DDI
-override UMD_FEATURE_SWITCHES += OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE
-# The miniport accepts the D3D9 trial's timestamp packet only with the switch.
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_D3D9_HAL
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SUBGROUP_BASIC
-
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_POINT_LIST
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_TESSELLATION_DRAW
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SCREEN_CAPTURE OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
-
-# Several D3D10/11 draws in one command (card #91). Off: the miniport and the
-# user-mode driver do not use it; the switch builds the batch validator only.
-OSVGPU_INTERNAL_DRAW_BATCH ?= 0
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_DRAW_BATCH
-# Diagnostics for card #96, off: the miniport records where the aperture mapping
-# of section-backed and standard surfaces stands at Render and Patch
-# (SharedMapTrace; notes/shared-surface-map-trace-20261130.md).
-OSVGPU_INTERNAL_SHARED_MAP_TRACE ?= 0
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SHARED_MAP_TRACE
-# Diagnostics for card #255, off: the miniport counts what the wait before a
-# GPU address is freed was asked with (VaDrainTagTrace;
-# notes/aperture-overcommit-20261130.md).
-OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG ?= 0
-override SYS_FEATURE_SWITCHES += OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
-# Diagnostics for card #240, off: the miniport keeps an ordered record of the
-# display mode calls and of what the framebuffer copy thread saw
-# (DisplayLogTrace; notes/gpummu-black-console-20261130.md).
-OSVGPU_DIAGNOSTIC_DISPLAY_LOG ?= 0
-override SYS_FEATURE_SWITCHES += OSVGPU_DIAGNOSTIC_DISPLAY_LOG
-# The D3D10/11 4x qualification profile: the miniport takes BGRA8 4x colour
-# targets only with it (card #140). RGBA8 4x does not depend on it.
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_RGBA8_4X
-# Card #393, off: a driver restart in the same Windows boot adopts the RPC
-# rings of the previous driver instance (arm C). With 1, StopDevice frees the
-# RM root client instead of sending function 47 and records the rings in a
-# volatile key; the next start adopts them and re-creates the RM session.
-OSVGPU_INTERNAL_SAME_BOOT_ADOPT ?= 0
-override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SAME_BOOT_ADOPT
-
-VULKAN_ICD_POINT_FLAGS += -DOSVGPU_INTERNAL_POINT_LIST=$(OSVGPU_INTERNAL_POINT_LIST)
 
 override feature_defines = $(foreach flag,$(1),-D$(flag)=$(strip $($(flag))))
 override feature_values = $(foreach flag,$(1),$(call release_shell_quote,$(flag)=$(strip $($(flag)))))
@@ -2128,6 +1896,9 @@ $(BUILD)/test_gl_texgen_state.exe: tests/test_gl_texgen_state.cpp src/um/osvgpu_
 $(BUILD)/test_gl_texgen_pixels.exe: tests/test_gl_texgen_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
+
+include $(sort $(wildcard mk/host-tests/*.mk))
+include mk/check-host-test.mk
 
 # Independent test rules avoid parallel additions at the same Makefile location.
 -include $(sort $(wildcard tests/gl_rules/*.mk))
