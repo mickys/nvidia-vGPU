@@ -71,10 +71,29 @@ tried here:
    ring positions. It needs the same proof, and the ring state would have to
    survive the driver being unloaded.
 
-The first means writing the BAR0 ring registers while they hold valid
-descriptors, which the current driver refuses to do. `windrivers2/AGENTS.md`
-asks for specific authorization for direct BAR0 writes, so that experiment is
-for the owner to decide.
+## Route 1 was tried: the host refuses new rings (card #197, 2026-12-03)
 
-The diagnostic is not merged. The patch and the run's traces are in the card's
-qualification queue folder.
+The owner authorized the BAR0 writes for one run. Trial 2026.12.3.6197, built
+from the #197 patch with `OSVGPU_INTERNAL_SAME_BOOT_UNLOAD=1`, ran on c01 in
+one Windows boot:
+
+- Cold start: Code 0, and the control draw and readback passed.
+- Disable: function 47 returned status 0 and the plugin logged `Guest driver
+  unloaded!`. Both descriptors were unchanged across the RPC. The proof (one
+  24-byte volatile value with the two old PFNs) was written.
+- Enable: the proof was read and deleted, new rings were allocated and their
+  descriptors written to BAR0, and BAR0 read back the new values.
+- The plugin logged `Ring (0x2) is already valid: new PA=0x27ffae000, current
+  PA:0x27ffce000` and the same for ring `0x3`, and kept the old pages.
+- The first RPC of the new start timed out. The device showed Code 0 for about
+  2 seconds, then Code 43. The draw failed with "adapter not found".
+- No bugcheck in the guest and no Xid on the host.
+
+So after an accepted unload the host still treats the old rings as current and
+ignores new descriptors. Route 1 is closed on this host (vGPU manager
+535.309.01). Route 2 is untested. Limits: one disable and enable on one slot;
+the proof's guard cases were checked offline only (review on #197).
+
+The patch is not merged. It, the review and the run's evidence are on card
+#197; the run directory was
+`tmp/runs/G01/takeover-197-20261203T032144Z/`.
