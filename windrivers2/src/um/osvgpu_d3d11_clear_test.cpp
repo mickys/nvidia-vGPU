@@ -13,7 +13,7 @@ static bool check(const char *name, HRESULT result)
 }
 
 static bool bind_draw_pipeline(ID3D11Device *device, ID3D11DeviceContext *context,
-    bool sample_mip, bool mrt, bool textured_mrt, bool indexed)
+    bool sample_mip, bool mrt, bool textured_mrt, bool indexed, bool budget_mrt = false)
 {
     const char shader[] = R"(
 struct Vertex { float4 position : SV_Position; float4 color : COLOR0; };
@@ -32,6 +32,18 @@ Targets mrt_ps(Vertex v)
     targets.first = v.color;
     targets.second = float4(1,1,0,1);
     return targets;
+}
+struct BudgetTargets {
+    float4 a : SV_Target0; float4 b : SV_Target1;
+    float4 c : SV_Target2; float4 d : SV_Target3;
+    float4 e : SV_Target4; float4 f : SV_Target5;
+    float4 g : SV_Target6; float4 h : SV_Target7;
+};
+BudgetTargets budget_ps(Vertex v)
+{
+    BudgetTargets t;
+    t.a = t.b = t.c = t.d = t.e = t.f = t.g = t.h = v.color;
+    return t;
 }
 Texture2D source : register(t0);
 SamplerState point_sampler : register(s0);
@@ -78,7 +90,7 @@ Targets textured_mrt_ps(Vertex v)
     if (!check("CompileVS", D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,
             "vs","vs_4_0",0,0,&vs_code,nullptr))) goto cleanup;
     if (!check("CompilePS", D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,
-            textured_mrt ? "textured_mrt_ps" : mrt ? "mrt_ps" : sample_mip ? "sample_ps" : "ps","ps_4_0",0,0,&ps_code,nullptr))) goto cleanup;
+            budget_mrt ? "budget_ps" : textured_mrt ? "textured_mrt_ps" : mrt ? "mrt_ps" : sample_mip ? "sample_ps" : "ps","ps_4_0",0,0,&ps_code,nullptr))) goto cleanup;
     if (!check("CreateVS", device->CreateVertexShader(vs_code->GetBufferPointer(),
             vs_code->GetBufferSize(),nullptr,&vs))) goto cleanup;
     if (!check("CreatePS", device->CreatePixelShader(ps_code->GetBufferPointer(),
@@ -106,8 +118,97 @@ cleanup:
     return success;
 }
 
+static bool test_mrt_word_budget(ID3D11Device *device, ID3D11DeviceContext *context, bool warp)
+{
+    constexpr UINT width = 64, height = 32, count = 8;
+    ID3D11Texture2D *targets[count] = {}, *staging = nullptr, *depth = nullptr;
+    ID3D11RenderTargetView *views[count] = {};
+    ID3D11DepthStencilView *dsv = nullptr;
+    ID3D11DepthStencilState *stencil = nullptr;
+    ID3D11BlendState *blend = nullptr;
+    D3D11_TEXTURE2D_DESC desc = {width, height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+        {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    D3D11_DEPTH_STENCIL_DESC depth_state = {};
+    depth_state.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    depth_state.StencilEnable = TRUE;
+    depth_state.StencilReadMask = depth_state.StencilWriteMask = 0xff;
+    depth_state.FrontFace = depth_state.BackFace = {D3D11_STENCIL_OP_KEEP,
+        D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS};
+    D3D11_BLEND_DESC blend_desc = {};
+    auto &rt = blend_desc.RenderTarget[0];
+    rt.BlendEnable = TRUE;
+    rt.SrcBlend = rt.DestBlend = rt.SrcBlendAlpha = rt.DestBlendAlpha = D3D11_BLEND_ONE;
+    rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    const D3D11_VIEWPORT viewport = {0, 0, width, height, 0, 1};
+    const UINT draws[] = {5, 6, 8, 5};
+    const FLOAT initial[] = {0, 0, 1, 1};
+    bool success = false;
+    for (UINT i = 0; i < count; ++i)
+        if (!check("Create MRT texture", device->CreateTexture2D(&desc, nullptr, &targets[i])) ||
+            !check("Create RTV", device->CreateRenderTargetView(targets[i], nullptr, &views[i])))
+            goto cleanup;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (!check("Create readback", device->CreateTexture2D(&desc, nullptr, &staging))) goto cleanup;
+    desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    desc.CPUAccessFlags = 0;
+    if (!check("Create D24S8", device->CreateTexture2D(&desc, nullptr, &depth)) ||
+        !check("Create DSV", device->CreateDepthStencilView(depth, nullptr, &dsv)) ||
+        !check("Create stencil state", device->CreateDepthStencilState(&depth_state, &stencil)) ||
+        !check("Create blend state", device->CreateBlendState(&blend_desc, &blend)) ||
+        !bind_draw_pipeline(device, context, false, false, false, false, true)) goto cleanup;
+
+    context->RSSetViewports(1, &viewport);
+    context->OMSetBlendState(blend, nullptr, UINT_MAX);
+    context->OMSetDepthStencilState(stencil, 1);
+    context->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
+    for (UINT active : draws) {
+        const UINT expected = warp || active == 5 ? 0xffff00ffu : 0xffff0000u;
+        for (UINT i = 0; i < count; ++i) context->ClearRenderTargetView(views[i], initial);
+        context->OMSetRenderTargets(active, views, dsv);
+        context->Draw(3, 0);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT wanted = i < active ? expected : 0xffff0000u;
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            context->CopyResource(staging, targets[i]);
+            if (!check("Map MRT readback", context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))
+                goto cleanup;
+            UINT mismatches = 0;
+            for (UINT y = 0; y < height; ++y) {
+                const auto *row = reinterpret_cast<const UINT *>(
+                    static_cast<const BYTE *>(mapped.pData) + y * mapped.RowPitch);
+                for (UINT x = 0; x < width; ++x) mismatches += row[x] != wanted;
+            }
+            context->Unmap(staging, 0);
+            printf("MRT=%u slot=%u expected=%08x mismatches=%u/%u\n",
+                active, i, wanted, mismatches, width * height);
+            if (mismatches) goto cleanup;
+        }
+        if (!check("GetDeviceRemovedReason", device->GetDeviceRemovedReason())) goto cleanup;
+    }
+    puts("PASS: blended 1x MRT word-budget and same-device recovery");
+    success = true;
+cleanup:
+    if (blend) blend->Release();
+    if (stencil) stencil->Release();
+    if (dsv) dsv->Release();
+    if (depth) depth->Release();
+    if (staging) staging->Release();
+    for (UINT i = 0; i < count; ++i) {
+        if (views[i]) views[i]->Release();
+        if (targets[i]) targets[i]->Release();
+    }
+    return success;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
+    const bool budget_mrt = argc >= 2 && wcscmp(argv[1], L"--mrt-word-budget") == 0;
     const bool warp = argc == 3 && wcscmp(argv[2], L"--warp") == 0;
     const bool fractional = argc >= 2 && wcscmp(argv[1], L"--draw-mip-fractional") == 0;
     const bool viewport_only = fractional || (argc >= 2 && wcscmp(argv[1], L"--draw-mip-viewport") == 0);
@@ -150,7 +251,7 @@ int wmain(int argc, wchar_t **argv)
     ID3D11DepthStencilView *depth_src_view = nullptr, *depth_dst_view = nullptr;
     ID3D11DepthStencilState *depth_equal = nullptr;
     D3D11_TEXTURE2D_DESC desc = {};
-    const D3D_FEATURE_LEVEL levels[] = {depth_copy || mrt ? D3D_FEATURE_LEVEL_10_1 : D3D_FEATURE_LEVEL_10_0};
+    const D3D_FEATURE_LEVEL levels[] = {depth_copy || mrt || budget_mrt ? D3D_FEATURE_LEVEL_10_1 : D3D_FEATURE_LEVEL_10_0};
     D3D_FEATURE_LEVEL selected = static_cast<D3D_FEATURE_LEVEL>(0);
     int result = 1;
     if (!warp) {
@@ -174,6 +275,10 @@ int wmain(int argc, wchar_t **argv)
             &device, &selected, &context))) goto cleanup;
     printf("FeatureLevel=0x%x\n", static_cast<UINT>(selected));
     if (!warp && !osvgpu_test_adapter_identity(device, adapter)) goto cleanup;
+    if (budget_mrt) {
+        result = test_mrt_word_budget(device, context, warp) ? 0 : 1;
+        goto cleanup;
+    }
     desc.Width = 64; desc.Height = 32; desc.MipLevels = 1; desc.ArraySize = 1;
     desc.Format = mixed_mrt ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;

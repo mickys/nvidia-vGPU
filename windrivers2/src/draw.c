@@ -329,6 +329,10 @@ static uint32_t vertex_attribute(uint32_t format)
 static void vertex_method(uint32_t *push,size_t *n,uint32_t method,
     const uint32_t *v,uint32_t count)
 {
+    if (!push) {
+        *n += 1u + count;
+        return;
+    }
     push[(*n)++]=0x20000000u|(count<<16)|(method>>2);
     for(uint32_t i=0;i<count;i++)push[(*n)++]=v[i];
 }
@@ -810,6 +814,8 @@ static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
     const struct osvgpu_draw_allocation *target)
 {
     const uint32_t method = 0x0800 + slot*64;
+    const struct osvgpu_draw_allocation empty = {0};
+    if (!target) target = &empty; /* Count-only pass. */
     const int tiled = target->flags != 0;
     const uint32_t address[] = { (uint32_t)(target->gpu_va >> 32),(uint32_t)target->gpu_va };
     const osvgpu_typed_color_target typed = spirv_typed_target(target);
@@ -837,12 +843,27 @@ static uint32_t color_write_mask(uint32_t mask)
     return value;
 }
 
-int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *targets,
-    const uint32_t *write_masks, unsigned count, uint32_t *push,size_t capacity,size_t *written)
+static void emit_color_attachments(const struct osvgpu_draw_allocation *targets,
+    const uint32_t *write_masks, unsigned count, uint32_t *push, size_t *written)
 {
-    if (written) *written=0;
-    if (!targets || !write_masks || !push || !written || !count || count>8 ||
-        capacity < 8u + 15u*count)
+    const uint32_t c997=0xc997, enable=1, disable=0;
+    vertex_method(push,written,0,&c997,1);
+    vertex_method(push,written,0x0fac,&enable,1);
+    vertex_method(push,written,0x0f90,&disable,1);
+    uint32_t route=count;
+    for (unsigned i=0;i<count;i++) {
+        emit_color_target(push,written,i,targets ? &targets[i] : NULL);
+        const uint32_t mask=write_masks ? color_write_mask(write_masks[i]) : 0;
+        vertex_method(push,written,0x1a00+i*4,&mask,1);
+        route|=i<<(4+i*3);
+    }
+    vertex_method(push,written,0x121c,&route,1);
+}
+
+static int validate_color_attachments(const struct osvgpu_draw_allocation *targets,
+    const uint32_t *write_masks, unsigned count)
+{
+    if (!targets || !write_masks || !count || count>8)
         return OSVGPU_DRAW_INVALID;
     for (unsigned i=0;i<count;i++) {
         const struct osvgpu_draw_allocation *a=&targets[i];
@@ -859,18 +880,17 @@ int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *ta
                 return OSVGPU_DRAW_INVALID;
         }
     }
-    const uint32_t c997=0xc997, enable=1, disable=0;
-    vertex_method(push,written,0,&c997,1);
-    vertex_method(push,written,0x0fac,&enable,1);
-    vertex_method(push,written,0x0f90,&disable,1);
-    uint32_t route=count;
-    for (unsigned i=0;i<count;i++) {
-        emit_color_target(push,written,i,&targets[i]);
-        const uint32_t mask=color_write_mask(write_masks[i]);
-        vertex_method(push,written,0x1a00+i*4,&mask,1);
-        route|=i<<(4+i*3);
-    }
-    vertex_method(push,written,0x121c,&route,1);
+    return 0;
+}
+
+int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *targets,
+    const uint32_t *write_masks, unsigned count, uint32_t *push,size_t capacity,size_t *written)
+{
+    if (written) *written = 0;
+    if (!push || !written || capacity < 8u + 15u*count ||
+        validate_color_attachments(targets, write_masks, count))
+        return OSVGPU_DRAW_INVALID;
+    emit_color_attachments(targets, write_masks, count, push, written);
     return 0;
 }
 
@@ -931,6 +951,18 @@ int osvgpu_encode_c997_target_state(const struct osvgpu_wddm_draw *d,
 static uint32_t blend_coefficient(uint32_t factor)
 {return factor==20?0xc003u:factor==21?0xc004u:factor;}
 
+static void emit_blend_equation(unsigned target, const struct osvgpu_draw_blend *blend,
+    uint32_t *push, size_t *written)
+{
+    if (!blend->enable) return;
+    const uint32_t equation[] = {
+        1, blend->color_op, blend_coefficient(blend->color_src),
+        blend_coefficient(blend->color_dst), blend->alpha_op,
+        blend_coefficient(blend->alpha_src), blend_coefficient(blend->alpha_dst),
+    };
+    vertex_method(push,written,0x1e00 + target*32,equation,7);
+}
+
 int osvgpu_encode_c997_blend_equation(unsigned target,
     const struct osvgpu_draw_blend *blend, uint32_t *push, size_t capacity,
     size_t *written)
@@ -942,12 +974,7 @@ int osvgpu_encode_c997_blend_equation(unsigned target,
     if (capacity < OSVGPU_C997_BLEND_EQUATION_DWORDS)
         return OSVGPU_DRAW_INVALID;
 
-    const uint32_t equation[] = {
-        1, blend->color_op, blend_coefficient(blend->color_src),
-        blend_coefficient(blend->color_dst), blend->alpha_op,
-        blend_coefficient(blend->alpha_src), blend_coefficient(blend->alpha_dst),
-    };
-    vertex_method(push,written,0x1e00 + target*32,equation,7);
+    emit_blend_equation(target, blend, push, written);
     return 0;
 }
 
@@ -1003,6 +1030,115 @@ static int encode_tessellation_state(const struct tessellation_state *tess,
     return 0;
 }
 
+static int draw_bias_enabled(const struct osvgpu_wddm_draw *d)
+{
+    return d->topology >= 4 &&
+        ((d->depth_bias | d->slope_scaled_depth_bias) & 0x7fffffffu);
+}
+
+static int emit_draw_control(const struct osvgpu_wddm_draw *d,
+    const struct c997_vulkan *vulkan, int bias_enabled, uint32_t blend_enable,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    size_t n = *written, part;
+    static const uint32_t state[][2]={
+        {0x16a8,0x00030003}, /* SPH current/oldest = 3 */
+        {0x1794,0x00020002}, /* AAM current/oldest = 2 */
+        {0x114c,0}, /* mesh off */
+        {0x2000,0}, {0x2080,0x20}, {0x20c0,0x30}, {0x2100,0x40},
+        {0x037c,1}, /* raster enabled */
+        {0x0744,0}, /* stream output off */
+        {0x0de8,0}, /* non-indexed primitive restart off */
+        {0x12cc,0}, {0x12e8,0}, {0x12ec,0}, /* depth test/write, alpha test */
+        {0x1380,0}, {0x1538,0}, /* stencil off, no depth target */
+        {0x1360,0}, {0x19c4,0}, /* target-zero blend and logic op off */
+        {0x1308,1}, /* reset D3D cull alias before explicit GL raster state */
+        {0x020c,1}, /* aliased width enabled */
+        {0x15e4,1}, /* enable polygon edges for triangle wireframe */
+        {0x13b0,0x3f800000}, {0x13b4,0x3f800000}, /* one-pixel widths */
+        {0x1418,0}, {0x1570,0}, {0x166c,0}, /* line mode, smoothing and stipple */
+        {0x0dc0,0}, {0x0dc4,0}, {0x0dc8,0}, /* depth bias off */
+        {0x0210,0}, {0x0f1c,0}, {0x196c,0}, /* ordinary PS coverage/depth */
+        {0x0360,0x20164010}, {0x0364,0x20}, /* NVK PS subtile limits */
+        {0x1118,0}, /* zero-based nonindexed vertex ID */
+        {0x161c,0}, /* no vertex-ID-to-attribute copy */
+        {0x1948,0}, /* topology from draw-control begin state */
+        {0x021c,0x1017}, /* invalidate instruction/data/constant caches */
+    };
+    /* Fetch start is independent of the shader-visible draw ordinal. */
+    for(size_t i=0;i<sizeof(state)/sizeof(state[0]);i++) {
+        uint32_t method=state[i][0];
+        uint32_t value=method==0x1360?blend_enable:state[i][1];
+        /* Direct3D aliased lines (line lists and strips, and triangle edges
+         * in wireframe) use diamond-exit coverage, not one pixel wide quads. */
+        if(method==0x1418 && (d->topology==2 || d->topology==3 ||
+                              (d->flags&OSVGPU_DRAW_WIREFRAME)))
+            value=1;
+        if(method==0x1570 && (d->flags&OSVGPU_DRAW_SMOOTH_LINE))
+            value=1;
+        if(bias_enabled && (method==0x0dc4 || method==0x0dc8))
+            value=1;
+        if(d->depth_control){
+            if(method==0x12cc || method==0x12e8 || method==0x1538)continue;
+            if(method==0x1380){
+                const struct osvgpu_stencil_state *stencil =
+                    (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ? &d->stencil : NULL;
+                const struct osvgpu_spirv_stencil_face *back =
+                    stencil && vulkan && vulkan->depth_stencil ?
+                    &vulkan->depth_stencil->back : NULL;
+                if (push) {
+                    const int status = encode_stencil_state(stencil, back, push+n, capacity-n, &part);
+                    if (status) return status;
+                } else {
+                    part = stencil ? OSVGPU_C997_STENCIL_STATE_DWORDS : 1u;
+                }
+                n+=part;
+                continue;
+            }
+            /* Inline small state values to keep the worst-case depth draw
+             * within the existing 768-dword scheduler buffer. */
+            if(value<=0x1fffu){
+                if (push) push[n]=0x80000000u|(value<<16)|(method>>2);
+                ++n;
+                continue;
+            }
+        }
+        vertex_method(push,&n,method,&value,1);
+    }
+    *written = n;
+    return 0;
+}
+
+static size_t draw_tail_words(const struct osvgpu_wddm_draw *d, int indexed,
+    int msaa, int geometry, int tess, const struct c997_vulkan *vulkan, int bias_enabled,
+    int blend_enabled)
+{
+    /* Count the variable tail before writing to the scheduler buffer. */
+    size_t tail=16u + (indexed?11u:3u) + OSVGPU_C997_PROGRAM_DWORDS +
+        (d->ps==OSVGPU_DRAW_UNBOUND?2u:OSVGPU_C997_PROGRAM_DWORDS);
+    const int alpha_coverage = !!(d->flags & OSVGPU_DRAW_ALPHA_COVERAGE);
+    if (alpha_coverage) tail += 8u;
+    if (geometry) tail += OSVGPU_C997_PROGRAM_DWORDS + 2u + OSVGPU_DRAW_CBUF_SLOTS;
+    if (tess) tail += 4u + 2u * (OSVGPU_C997_PROGRAM_DWORDS + OSVGPU_DRAW_CBUF_SLOTS);
+    tail+=blend_enabled?7u + OSVGPU_C997_BLEND_EQUATION_DWORDS:0u;
+    tail+=bias_enabled?7u:0u;
+    /* Points of a point topology or of point polygon mode. */
+    const int points=d->topology==1 || (vulkan && vulkan->polygon_mode==0x1b00u);
+    tail+=points?5u:0u;
+    const uint32_t sample_mask =
+        (d->flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
+    const int msaa_stencil = msaa && (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE);
+    if (msaa) tail += 15u;
+    if (msaa_stencil) tail += 2u;
+    if (msaa && sample_mask) tail += 5u;
+    for(uint32_t stage=0;stage<OSVGPU_DRAW_CBUF_STAGES;stage++){
+        tail+=OSVGPU_DRAW_CBUF_SLOTS;
+        uint32_t mask=d->cb_mask[stage];
+        while(mask){tail+=4;mask&=mask-1;}
+    }
+    return tail;
+}
+
 static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
     uint32_t *push,size_t capacity,size_t *written,const uint32_t *pool_bind,
@@ -1031,67 +1167,9 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     }
     encode_target_state(d,alloc,allocation_count,push+n,capacity-n,&part,depth_packet);n+=part;
     encode_viewport_state(d,alloc,allocation_count,push+n,capacity-n,&part,vulkan);n+=part;
-    const int bias_enabled=d->topology>=4 &&
-        ((d->depth_bias|d->slope_scaled_depth_bias)&0x7fffffffu);
-    static const uint32_t state[][2]={
-        {0x16a8,0x00030003}, /* SPH current/oldest = 3 */
-        {0x1794,0x00020002}, /* AAM current/oldest = 2 */
-        {0x114c,0}, /* mesh off */
-        {0x2000,0}, {0x2080,0x20}, {0x20c0,0x30}, {0x2100,0x40},
-        {0x037c,1}, /* raster enabled */
-        {0x0744,0}, /* stream output off */
-        {0x0de8,0}, /* non-indexed primitive restart off */
-        {0x12cc,0}, {0x12e8,0}, {0x12ec,0}, /* depth test/write, alpha test */
-        {0x1380,0}, {0x1538,0}, /* stencil off, no depth target */
-        {0x1360,0}, {0x19c4,0}, /* target-zero blend and logic op off */
-        {0x1308,1}, /* reset D3D cull alias before explicit GL raster state */
-        {0x020c,1}, /* aliased width enabled */
-        {0x15e4,1}, /* enable polygon edges for triangle wireframe */
-        {0x13b0,0x3f800000}, {0x13b4,0x3f800000}, /* one-pixel widths */
-        {0x1418,0}, {0x1570,0}, {0x166c,0}, /* line mode, smoothing and stipple */
-        {0x0dc0,0}, {0x0dc4,0}, {0x0dc8,0}, /* depth bias off */
-        {0x0210,0}, {0x0f1c,0}, {0x196c,0}, /* ordinary PS coverage/depth */
-        {0x0360,0x20164010}, {0x0364,0x20}, /* NVK PS subtile limits */
-        {0x1118,0}, /* zero-based nonindexed vertex ID */
-        {0x161c,0}, /* no vertex-ID-to-attribute copy */
-        {0x1948,0}, /* topology from draw-control begin state */
-        {0x021c,0x1017}, /* invalidate instruction/data/constant caches */
-    };
-    /* Fetch start is independent of the shader-visible draw ordinal. */
-    for(size_t i=0;i<sizeof(state)/sizeof(state[0]);i++) {
-        uint32_t method=state[i][0];
-        uint32_t value=method==0x1360?d->blend.enable:state[i][1];
-        /* Direct3D aliased lines (line lists and strips, and triangle edges
-         * in wireframe) use diamond-exit coverage, not one pixel wide quads. */
-        if(method==0x1418 && (d->topology==2 || d->topology==3 ||
-                              (d->flags&OSVGPU_DRAW_WIREFRAME)))
-            value=1;
-        if(method==0x1570 && (d->flags&OSVGPU_DRAW_SMOOTH_LINE))
-            value=1;
-        if(bias_enabled && (method==0x0dc4 || method==0x0dc8))
-            value=1;
-        if(d->depth_control){
-            if(method==0x12cc || method==0x12e8 || method==0x1538)continue;
-            if(method==0x1380){
-                const struct osvgpu_stencil_state *stencil =
-                    (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ? &d->stencil : NULL;
-                const struct osvgpu_spirv_stencil_face *back =
-                    stencil && vulkan && vulkan->depth_stencil ?
-                    &vulkan->depth_stencil->back : NULL;
-                status = encode_stencil_state(stencil, back, push+n, capacity-n, &part);
-                if (status) return status;
-                n+=part;
-                continue;
-            }
-            /* Inline small state values to keep the worst-case depth draw
-             * within the existing 768-dword scheduler buffer. */
-            if(value<=0x1fffu){
-                push[n++]=0x80000000u|(value<<16)|(method>>2);
-                continue;
-            }
-        }
-        vertex_method(push,&n,method,&value,1);
-    }
+    const int bias_enabled = draw_bias_enabled(d);
+    status = emit_draw_control(d, vulkan, bias_enabled, d->blend.enable, push, capacity, &n);
+    if (status) return status;
     const int msaa = alloc[d->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     if(d->depth_control){
         const struct osvgpu_draw_allocation *zs=
@@ -1102,31 +1180,15 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         if(status)return status;
         n+=part;
     }
-    /* Count the variable tail before writing to the scheduler buffer. */
-    size_t tail=16u + (indexed?11u:3u) + OSVGPU_C997_PROGRAM_DWORDS +
-        (d->ps==OSVGPU_DRAW_UNBOUND?2u:OSVGPU_C997_PROGRAM_DWORDS);
+    if(draw_tail_words(d, indexed != NULL, msaa, geometry != NULL, tess != NULL, vulkan,
+            bias_enabled, d->blend.enable) + mrt_words > capacity - n)
+        return OSVGPU_DRAW_UNSUPPORTED;
     const int alpha_coverage = !!(d->flags & OSVGPU_DRAW_ALPHA_COVERAGE);
-    if (alpha_coverage) tail += 8u;
-    if (geometry) tail += OSVGPU_C997_PROGRAM_DWORDS + 2u + OSVGPU_DRAW_CBUF_SLOTS;
-    if (tess) tail += 4u + 2u * (OSVGPU_C997_PROGRAM_DWORDS + OSVGPU_DRAW_CBUF_SLOTS);
-    tail+=d->blend.enable?15u:0u;
-    tail+=bias_enabled?7u:0u;
-    /* Points of a point topology or of point polygon mode. */
-    const int points=d->topology==1 || (vulkan && vulkan->polygon_mode==0x1b00u);
-    tail+=points?5u:0u;
+    const int points = d->topology == 1 || (vulkan && vulkan->polygon_mode == 0x1b00u);
     const uint32_t sample_mask =
         (d->flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
     const int msaa_stencil = msaa && (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE);
-    if (msaa) tail += 15u;
-    if (msaa_stencil) tail += 2u;
-    if (sample_mask) tail += 5u;
     const uint32_t full_mask[4] = {0xffffu, 0xffffu, 0xffffu, 0xffffu};
-    for(uint32_t stage=0;stage<OSVGPU_DRAW_CBUF_STAGES;stage++){
-        tail+=OSVGPU_DRAW_CBUF_SLOTS;
-        uint32_t mask=d->cb_mask[stage];
-        while(mask){tail+=4;mask&=mask-1;}
-    }
-    if(tail+mrt_words>capacity-n)return OSVGPU_DRAW_UNSUPPORTED;
     if(points){
         const uint32_t point_size=0x3f800000;
         vertex_method(push,&n,0x1518,&point_size,1);
@@ -2549,6 +2611,50 @@ int osvgpu_encode_c997_tessellation_draw(const struct osvgpu_wddm_draw *draw,
 #define MRT_STATE_DWORDS (8+15*OSVGPU_DRAW_COLOR_TARGETS+1+OSVGPU_DRAW_COLOR_TARGETS+ \
     7+OSVGPU_C997_BLEND_EQUATION_DWORDS*OSVGPU_DRAW_COLOR_TARGETS)
 
+static size_t emit_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
+    const struct osvgpu_draw_blend *primary, const struct osvgpu_draw_allocation *targets, const uint32_t *masks,
+    const uint32_t *enables, const uint32_t *constants, uint32_t *state)
+{
+    size_t n = 0;
+    emit_color_attachments(targets, masks, packet->target_count, state, &n);
+    vertex_method(state, &n, 0x1360, enables, packet->target_count);
+    if (constants) {
+        const uint32_t enabled = 1;
+        vertex_method(state, &n, 0x12e4, &enabled, 1);
+        vertex_method(state, &n, 0x131c, constants, 4);
+        for (unsigned i = 0; i < packet->target_count; ++i)
+            emit_blend_equation(i, i ? &packet->additional_blend[i-1] : primary,
+                state, &n);
+    }
+    return n;
+}
+
+size_t osvgpu_c997_draw_words(const struct osvgpu_wddm_draw *draw,
+    const struct osvgpu_wddm_mrt_draw *mrt, int textured, int indexed, int msaa)
+{
+    size_t mrt_words = 0;
+    if (mrt) {
+        const uint32_t *constants = draw->blend.enable ? draw->blend.constant : NULL;
+        for (unsigned i = 1; !constants && i < mrt->target_count; ++i)
+            if (mrt->additional_blend[i-1].enable)
+                constants = mrt->additional_blend[i-1].constant;
+        mrt_words = emit_mrt_state(mrt, &draw->blend, NULL, NULL, NULL, constants, NULL);
+    }
+    size_t words = OSVGPU_C997_VERTEX_STATE_DWORDS + OSVGPU_C997_VIEWPORT_STATE_DWORDS +
+        OSVGPU_C997_TARGET_STATE_DWORDS;
+    if (draw->flags & OSVGPU_DRAW_DEPTH_ONLY) {
+        size_t color_words = 0;
+        emit_color_target(NULL, &color_words, 0, NULL);
+        words -= color_words;
+    }
+    if (textured || (indexed && !mrt)) words += OSVGPU_TEXTURE_POOL_BIND_WORDS;
+    const int bias = draw_bias_enabled(draw);
+    const uint32_t blend_enable = mrt ? 0 : draw->blend.enable;
+    emit_draw_control(draw, NULL, bias, blend_enable, NULL, 0, &words);
+    if (draw->depth_control) words += OSVGPU_C997_DEPTH_STATE_DWORDS;
+    return words + mrt_words + draw_tail_words(draw, indexed, msaa, 0, 0, NULL, bias, blend_enable);
+}
+
 static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
     const struct osvgpu_draw_index *index, const struct osvgpu_draw_allocation *alloc,
     size_t allocation_count, struct osvgpu_wddm_draw *base,
@@ -2602,27 +2708,11 @@ static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
             constants=blend->constant;
         }
     }
-    /* Attachment routing, independent enable/equations, and shared constants. */
-    size_t n,part;
-    status=osvgpu_encode_c997_color_attachments(targets,masks,packet->target_count,
-        state,MRT_STATE_DWORDS,&n);
-    if(status)return status;
-    vertex_method(state,&n,0x1360,enables,packet->target_count);
-    if(constants){
-        const uint32_t enabled=1;
-        vertex_method(state,&n,0x12e4,&enabled,1);
-        vertex_method(state,&n,0x131c,constants,4);
-        for(unsigned i=0;i<packet->target_count;i++){
-            const struct osvgpu_draw_blend *blend=i ? &packet->additional_blend[i-1] : &base->blend;
-            status=osvgpu_encode_c997_blend_equation(i,blend,state+n,
-                MRT_STATE_DWORDS-n,&part);
-            if(status)return status;
-            n+=part;
-        }
-    }
+    status = validate_color_attachments(targets, masks, packet->target_count);
+    if (status) return status;
+    *state_words = emit_mrt_state(packet, &packet->draw.blend, targets, masks, enables, constants, state);
     /* The attachment block sets all masks and blend state just before draw. */
     base->blend=(struct osvgpu_draw_blend){0};
-    *state_words=n;
     return 0;
 }
 

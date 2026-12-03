@@ -724,6 +724,103 @@ static void test_mrt_draw(void)
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
 }
 
+static void test_mrt_word_budget(void)
+{
+    enum { DEPTH = 11, TEXTURE, ALLOCATIONS };
+    struct osvgpu_draw_allocation views[ALLOCATIONS] = {
+        {0x100000, 4096, OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            32, 16, 128, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x110000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 512, 1, 512, 0},
+        {0x120000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 512, 1, 512, 0},
+        {0x130000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 512, 1, 512, 0},
+        [DEPTH] = {0x1b0000, 4096, OSVGPU_UMD_RESOURCE_DEPTH, 32, 16, 128,
+            OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+        [TEXTURE] = {0x1c0000, 4096, 0, 32, 16, 128, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+    };
+    for (unsigned i = 4; i < DEPTH; ++i) {
+        views[i] = views[0];
+        views[i].gpu_va += i * 0x10000u;
+    }
+    const struct osvgpu_draw_blend enabled = {1, 15, 2, 1, 1, 2, 1, 1, {0}};
+    static struct osvgpu_wddm_textured_mrt_draw packet;
+    static struct osvgpu_texture_pools pools;
+    uint32_t push[1024];
+    unsigned fitted = 0, oversized = 0, exact = 0;
+    for (unsigned targets = 2; targets <= 8; ++targets)
+    for (unsigned blend = 0; blend < 4; ++blend)
+    for (unsigned zs = 0; zs < 3; ++zs)
+    for (unsigned buffers = 0; buffers <= 28; ++buffers)
+    for (unsigned streams = 1; streams <= 2; ++streams)
+    for (unsigned form = 0; form < 4; ++form)
+    for (unsigned samplers = 0; samplers <= (form >= 2 ? 2u : 0u); ++samplers) {
+        const int indexed = form & 1u;
+        const int textured = form >= 2;
+        memset(&packet, 0, sizeof(packet));
+        struct osvgpu_wddm_mrt_draw *mrt = &packet.draw.mrt;
+        struct osvgpu_wddm_draw *draw = &mrt->draw;
+        *draw = fixture();
+        mrt->target_count = targets;
+        for (unsigned i = 0; i < targets; ++i) {
+            if (i) mrt->additional_targets[i-1] = i + 3;
+            struct osvgpu_draw_blend *state = i ? &mrt->additional_blend[i-1] : &draw->blend;
+            *state = (blend == 3 || (blend == 1 && i != 0) || (blend == 2 && i == 0)) ?
+                enabled : (struct osvgpu_draw_blend){.write_mask = 15};
+        }
+        if (zs) draw->depth_control = (DEPTH + 1u) |
+            (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) | OSVGPU_DRAW_DEPTH_WRITE;
+        if (zs == 2) {
+            draw->depth_control |= OSVGPU_DRAW_STENCIL_ENABLE;
+            draw->stencil = (struct osvgpu_stencil_state){
+                {1, 1, 3, 8}, {1, 1, 3, 8}, 1, 0xff, 0xff, 0};
+        }
+        for (unsigned i = 0; i < buffers; ++i) {
+            draw->cb_mask[i / 14] |= 1u << (i % 14);
+            draw->cbufs[i / 14][i % 14] = (struct osvgpu_draw_cbuf){3, 0, 512};
+        }
+        if (streams == 2) {
+            draw->buffer_count = 2;
+            draw->buffers[1] = draw->buffers[0];
+            draw->attributes[1].slot = 1;
+        }
+        if (indexed) packet.draw.index = (struct osvgpu_draw_index){3, 0, 57, 0};
+        if (textured) {
+            packet.textures.srv_mask[1][0] = 1;
+            packet.textures.allocations[1][0] = TEXTURE;
+            for (unsigned i = 0; i < samplers; ++i) {
+                packet.textures.sampler_mask[1] |= 1u << i;
+                packet.textures.samplers[1][i] = (struct osvgpu_texture_sampler){
+                    .address_u = 3, .address_v = 3, .address_w = 3, .mip_filter = 1,
+                };
+            }
+        }
+        draw->operation = textured ? OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW :
+            indexed ? OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW : OSVGPU_WDDM_COMMAND_MRT_DRAW;
+        draw->size = textured ? sizeof(packet) : indexed ? sizeof(packet.draw) : sizeof(*mrt);
+        const size_t predicted = osvgpu_c997_draw_words(draw, mrt, textured, indexed, 0);
+        for (unsigned limited = 0; limited < 2; ++limited) {
+            const size_t capacity = limited ? OSVGPU_C997_DRAW_MAX_DWORDS :
+                sizeof(push) / sizeof(push[0]);
+            size_t words;
+            const int status = textured ?
+                osvgpu_textured_mrt_draw_prepare(&packet, draw->size, views, ALLOCATIONS,
+                    0x200000, &pools, push, capacity, &words, NULL) :
+                indexed ? osvgpu_encode_c997_indexed_mrt_draw(&packet.draw, draw->size,
+                    views, ALLOCATIONS, push, capacity, &words) :
+                osvgpu_encode_c997_mrt_draw(mrt, draw->size, views, ALLOCATIONS, push, capacity, &words);
+            if (predicted <= capacity) {
+                assert(status == OSVGPU_OK && words == predicted);
+            } else {
+                assert(limited && status == OSVGPU_DRAW_UNSUPPORTED && !words);
+            }
+        }
+        fitted += predicted <= OSVGPU_C997_DRAW_MAX_DWORDS;
+        oversized += predicted > OSVGPU_C997_DRAW_MAX_DWORDS;
+        exact += predicted == OSVGPU_C997_DRAW_MAX_DWORDS;
+    }
+    assert(fitted && oversized && exact);
+    printf("1x MRT size: %u fitting (%u exact limit), %u oversized\n", fitted, exact, oversized);
+}
+
 static void test_textured_mrt_draw(void)
 {
     struct osvgpu_wddm_textured_mrt_draw packet={0};
@@ -1658,6 +1755,7 @@ int main(void)
     test_packed_hdr_vertex_color();
     test_mrt_draw();
     test_textured_mrt_draw();
+    test_mrt_word_budget();
     test_backed_draw();
     test_rgba8_4x_draw();
     test_depth_state();

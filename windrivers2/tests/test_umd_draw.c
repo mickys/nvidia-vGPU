@@ -2160,6 +2160,42 @@ static HRESULT APIENTRY capture_mrt_draw(HANDLE handle,D3DDDICB_RENDER *render)
     return S_OK;
 }
 
+static unsigned budget_draws;
+
+static HRESULT APIENTRY capture_budget_mrt(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device = handle;
+    const struct osvgpu_wddm_mrt_draw *packet = device->command_buffer;
+    const struct osvgpu_wddm_draw *draw = &packet->draw;
+    struct osvgpu_draw_allocation views[OSVGPU_DRAW_MAX_ALLOCATIONS] = {0};
+    for (UINT i = 0; i < render->NumAllocations; ++i) {
+        const D3DKMT_HANDLE allocation = device->allocation_list[i].hAllocation;
+        const uint64_t va = 0x100000 + i * 0x10000;
+        if (allocation == 402)
+            views[i] = (struct osvgpu_draw_allocation){va, 8192,
+                OSVGPU_UMD_RESOURCE_DEPTH, 64, 32, 256, OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT};
+        else if (allocation >= 101 && allocation <= 103)
+            views[i] = (struct osvgpu_draw_allocation){va, 4096,
+                OSVGPU_UMD_RESOURCE_BUFFER, 384, 1, 384, 0};
+        else
+            views[i] = (struct osvgpu_draw_allocation){va, 8192,
+                OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+                64, 32, 256, DXGI_FORMAT_R8G8B8A8_UNORM};
+    }
+    assert(draw->operation == OSVGPU_WDDM_COMMAND_MRT_DRAW);
+    assert(!draw->cb_mask[0] && !draw->cb_mask[1]);
+    uint32_t push[1024];
+    size_t words;
+    assert(!osvgpu_encode_c997_mrt_draw(packet, render->CommandLength, views,
+        render->NumAllocations, push, ARRAYSIZE(push), &words));
+    printf("1x MRT RenderCb: %u targets, %zu words (limit %u)\n",
+        packet->target_count, words, OSVGPU_C997_DRAW_MAX_DWORDS);
+    ++budget_draws;
+    const int status = osvgpu_encode_c997_mrt_draw(packet, render->CommandLength,
+        views, render->NumAllocations, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words);
+    return status ? E_INVALIDARG : S_OK;
+}
+
 static void test_open_color_resource(void)
 {
     osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
@@ -6890,6 +6926,52 @@ int main(int argc, char **argv)
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==12);
     device.shader_resources[1][3]=NULL;device.samplers[1][5]=NULL;
     ps.program.srv_mask[0]=0;ps.program.sampler_mask=0;
+    /* The callback models a miniport refusing an oversized packet. */
+    osvgpu_umd_resource extra[7];
+    osvgpu_umd_rtv extra_views[7];
+    const UINT saved_target_flags = target.desc.flags;
+    target.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    for (UINT i = 0; i < ARRAYSIZE(extra); ++i) {
+        extra[i] = target;
+        extra[i].allocation = 600 + i;
+        extra_views[i] = second_view;
+        extra_views[i].mip = 0;
+        extra_views[i].format = rtv.format;
+        extra_views[i].resource = &extra[i];
+        device.render_targets[i + 1] = &extra_views[i];
+    }
+    device.render_target_count = 8;
+    device.depth_view = &stencil_view;
+    depth.desc.StencilEnable = TRUE;
+    osvgpu_umd_blend budget_blend = {.magic = OSVGPU_BLEND_MAGIC, .device = &device};
+    budget_blend.desc.RenderTarget[0].BlendEnable = TRUE;
+    budget_blend.desc.RenderTarget[0].RenderTargetWriteMask = 15;
+    budget_blend.desc.RenderTarget[0].BlendOp = budget_blend.desc.RenderTarget[0].BlendOpAlpha =
+        D3D10_DDI_BLEND_OP_ADD;
+    budget_blend.desc.RenderTarget[0].SrcBlend = budget_blend.desc.RenderTarget[0].SrcBlendAlpha =
+        D3D10_DDI_BLEND_ONE;
+    budget_blend.desc.RenderTarget[0].DestBlend = budget_blend.desc.RenderTarget[0].DestBlendAlpha =
+        D3D10_DDI_BLEND_ONE;
+    osvgpu_set_blend_state(h, (D3D10DDI_HBLENDSTATE){&budget_blend}, NULL, UINT_MAX);
+    callbacks.pfnRenderCb = capture_budget_mrt;
+    const UINT old_refusals = device.refused_draws;
+    osvgpu_draw(h, 3, 2);
+    printf("1x MRT result: calls=%u last_error=%#lx pending=%d\n",
+        budget_draws, (unsigned long)device.last_error, device.render_pending);
+    fflush(stdout);
+    assert(!budget_draws && !device.render_pending &&
+        device.last_error == DXGI_ERROR_UNSUPPORTED && device.refused_draws == old_refusals + 1 &&
+        device.refusal_line && device.refusal_reason);
+    for (UINT i = 5; i < 8; ++i) device.render_targets[i] = NULL;
+    device.render_target_count = 5;
+    osvgpu_draw(h, 3, 2);
+    assert(budget_draws == 1 && !device.render_pending &&
+        device.refused_draws == old_refusals + 1);
+    for (UINT i = 1; i < 5; ++i) device.render_targets[i] = NULL;
+    device.depth_view = NULL;
+    depth.desc.StencilEnable = FALSE;
+    target.desc.flags = saved_target_flags;
+    osvgpu_set_blend_state(h, (D3D10DDI_HBLENDSTATE){0}, NULL, UINT_MAX);
     callbacks.pfnRenderCb=previous_render;
     device.render_target_count=1;device.render_targets[1]=NULL;
     /* Destroy bound state clears the retained pointer; foreign state is rejected. */

@@ -289,7 +289,7 @@ static void test_stencil_size(void)
     }
 }
 
-/* Card #307: osvgpu_c997_4x_draw_words, which the user-mode driver drops
+/* Card #307: osvgpu_c997_draw_words, which the user-mode driver drops
  * oversize draws with, against the encoder: the plain, textured and indexed
  * packets, the last two with no texture and with one bound; no depth, depth, stencil alone and both; blend; no
  * depth bias, a constant one, a sloped one and a clamp alone; the sample mask;
@@ -351,7 +351,7 @@ static void test_size_predicate(void)
             d.cbufs[i / 14][i % 14] = (struct osvgpu_draw_cbuf){5, 0, 256};
         }
         const unsigned predicted =
-            osvgpu_c997_4x_draw_words(&d, form == TEXTURED, form == INDEXED);
+            osvgpu_c997_draw_words(&d, NULL, form == TEXTURED, form == INDEXED, 1);
         for (unsigned i = 0; i < OSVGPU_C997_4X_DRAW_MAX_DWORDS + GUARD; ++i)
             push[i] = 0xa5a5a5a5u;
         size_t words = 1;

@@ -763,7 +763,7 @@ $(BUILD)/umd-trace.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_D3D_UMD_INTERFACE_VERSION $(UMD_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c
+UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c src/draw.c src/wire.c
 UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
   src/um/osvgpu_umd_d3d11_stubs.inc \
   src/um/osvgpu_umd_d3d9_draw.inc src/um/osvgpu_d3d9_combiner.h \
@@ -773,11 +773,7 @@ UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context
 	src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_upload_ring.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h \
 	include/osvgpu/shader.h include/osvgpu/compiler.h include/osvgpu/spirv_compute.h include/osvgpu/umd_protocol.h \
 	include/osvgpu/wire.h include/dxmini.h
-# D3D12 buffer copies (card #264) use the wire encoders.
-ifeq ($(strip $(OSVGPU_INTERNAL_D3D12)),1)
-UMD_SOURCES += src/wire.c
-endif
-UMD_HEADERS += src/um/osvgpu_umd_d3d12_copy.inc
+UMD_HEADERS += src/um/osvgpu_umd_d3d12_copy.inc $(DRAW_INTERNAL_HEADERS)
 
 # Use MinGW's default DLL base for reproducibility while retaining ASLR
 # and base relocations.
