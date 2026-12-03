@@ -118,7 +118,7 @@ fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<Strin
         }
         Ok(())
     })?;
-    check_manifest_requirements(root, &system.entries)?;
+    check_manifest_requirements(root, &system.entries, import_program_error)?;
     let manifest = manifest_text(&system.entries)?;
     let digest = sha256(manifest.as_bytes())?;
     write_read_only(&root.join(MANIFEST), manifest.as_bytes())?;
@@ -440,7 +440,15 @@ fn check_staging(staging: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn check_manifest_requirements(root: &Path, entries: &Entries) -> io::Result<()> {
+fn import_program_error(name: &str, reason: &str) -> io::Error {
+    invalid(format!("refused: toolchain program {name} does not resolve: {reason}"))
+}
+
+pub(super) fn check_manifest_requirements(
+    root: &Path,
+    entries: &Entries,
+    program_error: impl Fn(&str, &str) -> io::Error,
+) -> io::Result<()> {
     for directory in inputs::DIRECTORIES {
         if !root.join(directory).is_dir() {
             return Err(invalid(*directory));
@@ -458,12 +466,9 @@ pub(super) fn check_manifest_requirements(root: &Path, entries: &Entries) -> io:
     for name in inputs::PROGRAMS.split_whitespace() {
         let program = Path::new("bin").join(name);
         if !entries.contains_key(&("link", program)) {
-            return Err(invalid(format!(
-                "refused: toolchain program {name} does not resolve: missing bin link"
-            )));
+            return Err(program_error(name, "missing bin link"));
         }
-        resolve_program(root, entries, name)
-            .map_err(|error| invalid(format!("refused: toolchain program {name} does not resolve: {error}")))?;
+        resolve_program(root, entries, name).map_err(|error| program_error(name, &error.to_string()))?;
     }
     for path in inputs::SYSTEM_FILES {
         let physical = system.resolve(Path::new(path)).map_err(|error| {
@@ -842,7 +847,7 @@ mod requirements {
         symlink("../../escape", root.join(&program)).unwrap();
         entries.insert(("link", program), "../../escape".into());
         entries.insert(("system", target.clone()), hash_mode(&target).unwrap());
-        let error = check_manifest_requirements(&root, &entries).unwrap_err();
+        let error = check_manifest_requirements(&root, &entries, import_program_error).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(
             error.to_string().contains(&format!(
@@ -854,7 +859,17 @@ mod requirements {
 
     #[test]
     fn import_system_list_requires_recipe_programs() {
-        for program in ["x86_64-w64-mingw32-ar", "grep", "tail", "as", "spirv-as", "realpath"] {
+        for program in [
+            "x86_64-w64-mingw32-ar",
+            "grep",
+            "tail",
+            "as",
+            "spirv-as",
+            "realpath",
+            "timeout",
+            "spirv-val",
+            "x86_64-w64-mingw32-dlltool",
+        ] {
             let omitted = Path::new("/usr/bin").join(program);
             let paths = inputs::PROGRAMS
                 .split_whitespace()

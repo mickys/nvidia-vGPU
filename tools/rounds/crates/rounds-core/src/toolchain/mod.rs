@@ -191,12 +191,14 @@ impl Verified {
         let now = Instant::now;
         let verified = Self::open_inventory_until(toolchains, name, deadline, now)?;
         if !name.starts_with("rust-") {
-            provision::check_manifest_requirements(&verified.root, &verified.manifest.entries).map_err(|error| {
+            provision::check_manifest_requirements(&verified.root, &verified.manifest.entries, |program, _| {
+                invalid(format!("bin/{program}"))
+            })
+            .map_err(|error| {
                 if error.kind() == io::ErrorKind::InvalidData {
-                    invalid(format!("refused: toolchain {name} modified: {error}"))
-                } else {
-                    error
+                    return invalid(format!("refused: toolchain {name} modified: {error}"));
                 }
+                error
             })?;
         }
         check_deadline(deadline, now())?;
@@ -735,17 +737,32 @@ fn terminate_step(child: &mut Child) -> io::Result<()> {
 }
 
 fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
-    use std::os::unix::process::CommandExt as _;
     let local = Mutex::new(None);
-    let active = IMPORT_STEP.get().unwrap_or(&local);
-    let mut step = active.lock().expect("step lock poisoned");
-    assert!(step.is_none(), "import steps must run one at a time");
-    *step = Some(command.process_group(0).spawn()?);
-    drop(step);
-    wait_step(command, timeout, active)
+    run_step(command, timeout, IMPORT_STEP.get().unwrap_or(&local), terminate_step)
 }
 
-fn wait_step(command: &Command, timeout: Duration, active: &Mutex<Option<Child>>) -> io::Result<()> {
+fn run_step(
+    command: &mut Command,
+    timeout: Duration,
+    active: &Mutex<Option<Child>>,
+    terminate: impl FnOnce(&mut Child) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let mut step = active.lock().expect("step lock poisoned");
+    if step.is_some() {
+        return Err(io::Error::other("previous import step is still registered"));
+    }
+    *step = Some(command.process_group(0).spawn()?);
+    drop(step);
+    wait_step(command, timeout, active, terminate)
+}
+
+fn wait_step(
+    command: &Command,
+    timeout: Duration,
+    active: &Mutex<Option<Child>>,
+    terminate: impl FnOnce(&mut Child) -> io::Result<()>,
+) -> io::Result<()> {
     let start = Instant::now();
     loop {
         let mut step = active.lock().expect("step lock poisoned");
@@ -759,7 +776,8 @@ fn wait_step(command: &Command, timeout: Duration, active: &Mutex<Option<Child>>
             };
         }
         if start.elapsed() >= timeout {
-            terminate_step(child)?;
+            // Keep the child registered on failure so the EOF monitor can retry.
+            terminate(child)?;
             *step = None;
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{command:?}")));
         }
@@ -1064,12 +1082,76 @@ mod tests {
         if alive {
             crate::sys_unix::kill_group(leader.trim().parse().unwrap(), libc::SIGKILL).unwrap();
         }
+        let elapsed = start.elapsed();
         assert!(
-            start.elapsed() < Duration::from_secs(14),
-            "step waited for natural exit"
+            elapsed >= Duration::from_secs(11),
+            "SIGKILL before the 10 s TERM grace: {elapsed:?}"
         );
+        assert!(elapsed < Duration::from_secs(14), "step waited for natural exit");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(!alive, "grandchild survived the timeout");
+    }
+
+    #[test]
+    fn step_termination_failure_keeps_child_registered_and_refuses_next_step() {
+        let active = Mutex::new(None);
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let failure = run_step(&mut command, Duration::ZERO, &active, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected termination failure",
+            ))
+        });
+        let mut child = active.lock().unwrap().take().expect("child registration lost");
+        terminate_step(&mut child).unwrap();
+        // Keep the already reaped handle in the slot to exercise refusal without
+        // leaking a live process if the refusal regresses to a panic.
+        *active.lock().unwrap() = Some(child);
+        assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let refusal = run_step(&mut Command::new("/bin/true"), Duration::ZERO, &active, terminate_step);
+        assert_eq!(
+            refusal.unwrap_err().to_string(),
+            "previous import step is still registered"
+        );
+    }
+
+    // A hop whose destination is an unrecorded directory that
+    // is not an ancestor of any system line is refused, even when later `..`
+    // components lead back to a recorded executable.
+    #[test]
+    fn program_refuses_hop_into_unrecorded_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = Temporary::new();
+        let host = temp.0.join("host");
+        fs::create_dir_all(host.join("opt/hidden")).unwrap();
+        fs::create_dir_all(host.join("usr/lib")).unwrap();
+        let real = host.join("opt/real");
+        fs::write(&real, "").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let dir_link = host.join("usr/lib/d");
+        symlink(host.join("opt/hidden"), &dir_link).unwrap();
+        let root = temp.0.join("toolchain");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let target = host.join("usr/lib/d/../real");
+        symlink(&target, root.join("bin/x")).unwrap();
+        let mut entries = Entries::from([
+            (("link", "bin/x".into()), target.to_str().unwrap().into()),
+            (
+                ("link", dir_link.clone()),
+                host.join("opt/hidden").to_str().unwrap().into(),
+            ),
+            (("system", real.clone()), hash_mode(&real).unwrap()),
+        ]);
+        let error = resolve_program(&root, &entries, "x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("outside allowed roots"), "{error}");
+        // Recording a system file below the directory makes it an allowed root.
+        let below = host.join("opt/hidden/f");
+        fs::write(&below, "").unwrap();
+        entries.insert(("system", below.clone()), hash_mode(&below).unwrap());
+        resolve_program(&root, &entries, "x").unwrap();
     }
 
     #[test]
