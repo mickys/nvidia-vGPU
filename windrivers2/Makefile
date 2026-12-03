@@ -117,6 +117,7 @@ $(BUILD)/test_ioctl_access: tests/test_ioctl_access.c include/osvgpu/ioctl.h
 	$(CC) $(CFLAGS) -o $@ tests/test_ioctl_access.c
 
 WINCC := x86_64-w64-mingw32-gcc
+WINAR ?= x86_64-w64-mingw32-ar
 # Opt-in host build. Keep the binary and compiler temporaries in one run directory.
 native-etw-collector:
 	@set -eu; \

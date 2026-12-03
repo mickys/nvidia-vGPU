@@ -1,0 +1,16 @@
+Retained legacy observation from 62d640d33203da47dd5e99d69556ca0fd55cda0c
+
+Source: windrivers2/notes/d3d12-device-step-20261130.md (native evidence section). This is the recorded summary, not raw stdout.
+
+`tests/test_d3d12_device.cpp` (`make d3d12-device-test`) and `osvgpu-api-probe d3d12`, run in the desktop user's
+session:
+
+| trial | `OSVGPU_INTERNAL_D3D12` | `OSVGPU_INTERNAL_GPUMMU` | result |
+|---|---|---|---|
+| 2026.11.29.5341 | 1 | 1 | all checks pass; D3D10 and D3D11 clear/readback probes pass |
+| 2026.11.29.5342 | 1 | 0 | the same |
+
+In both: the device is created at 11_0 (the highest level reported), a command queue and a committed buffer fail with
+`E_OUTOFMEMORY`, a fence takes a signal from the CPU, the device is not removed, release leaves no reference, and a
+second creation and release work. **So device creation does not need the GPU-MMU switch of card #26.** With `--warp` the
+creation and release checks pass.
