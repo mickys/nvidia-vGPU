@@ -143,6 +143,78 @@ static void test_alloc_root(void)
                OSVGPU_ERR_RANGE);
 }
 
+static void test_unloading_guest_driver(void)
+{
+    uint8_t msg[OSVGPU_UNLOADING_MESSAGE + 8];
+    osvgpu_header header;
+    size_t i;
+
+    expect_u32("unloading length", OSVGPU_UNLOADING_MESSAGE, 40);
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("encode unloading",
+               osvgpu_encode_unloading_guest_driver(msg, OSVGPU_UNLOADING_MESSAGE, 0x1234),
+               OSVGPU_OK);
+    expect_int("read unloading", osvgpu_header_read(msg, sizeof msg, &header), OSVGPU_OK);
+    expect_u32("unloading version", header.version, OSVGPU_RPC_VERSION_V03_00);
+    expect_u32("unloading signature", header.signature, OSVGPU_RPC_SIGNATURE);
+    expect_u32("unloading header length", header.length, 40);
+    expect_u32("unloading fn", header.function, 47);
+    expect_u32("unloading pending", header.rpc_result, OSVGPU_RPC_RESULT_PENDING);
+    expect_u32("unloading seq", header.sequence, 0x1234);
+    /* bInPMTransition, bGc6Entering, padding and newLevel: all zero. */
+    for (i = OSVGPU_RPC_HEADER_BYTES; i < OSVGPU_UNLOADING_MESSAGE; ++i)
+        expect_u32("unloading payload", msg[i], 0);
+    for (i = OSVGPU_UNLOADING_MESSAGE; i < sizeof msg; ++i)
+        expect_u32("unloading tail untouched", msg[i], 0xa5);
+
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("unloading null", osvgpu_encode_unloading_guest_driver(NULL, sizeof msg, 1),
+               OSVGPU_ERR_ARGUMENT);
+    expect_int("unloading short",
+               osvgpu_encode_unloading_guest_driver(msg, OSVGPU_UNLOADING_MESSAGE - 1, 1),
+               OSVGPU_ERR_RANGE);
+    expect_u32("unloading short untouched", msg[0], 0xa5);
+}
+
+static void test_free_client(void)
+{
+    uint8_t msg[OSVGPU_FREE_MESSAGE + 8];
+    osvgpu_header header;
+    static const uint32_t parents[2] = {0, 0xc1d00001u};
+    size_t i, form;
+
+    /* Card #393: a root client is freed as itself, with parent 0 or itself. */
+    for (form = 0; form < 2; ++form) {
+        memset(msg, 0xa5, sizeof msg);
+        expect_int("encode free client",
+                   osvgpu_encode_free_client(msg, OSVGPU_FREE_MESSAGE, 0xc1d00001u,
+                                             parents[form], 0x1007), OSVGPU_OK);
+        expect_int("read free client", osvgpu_header_read(msg, sizeof msg, &header), OSVGPU_OK);
+        expect_u32("free client length", header.length, OSVGPU_RPC_HEADER_BYTES + 0x10u);
+        expect_u32("free client fn", header.function, OSVGPU_FN_FREE);
+        expect_u32("free client pending", header.rpc_result, OSVGPU_RPC_RESULT_PENDING);
+        expect_u32("free client seq", header.sequence, 0x1007);
+        expect_u32("free hRoot", *(uint32_t *)(msg + 32), 0xc1d00001u);
+        expect_u32("free hObjectParent", *(uint32_t *)(msg + 36), parents[form]);
+        expect_u32("free hObjectOld", *(uint32_t *)(msg + 40), 0xc1d00001u);
+        expect_u32("free status", *(uint32_t *)(msg + 44), 0);
+        for (i = OSVGPU_FREE_MESSAGE; i < sizeof msg; ++i)
+            expect_u32("free client tail untouched", msg[i], 0xa5);
+    }
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("free client null", osvgpu_encode_free_client(NULL, sizeof msg, 1, 0, 1),
+               OSVGPU_ERR_ARGUMENT);
+    expect_int("free client zero", osvgpu_encode_free_client(msg, sizeof msg, 0, 0, 1),
+               OSVGPU_ERR_ARGUMENT);
+    expect_int("free client other parent",
+               osvgpu_encode_free_client(msg, sizeof msg, 0xc1d00001u, 0xc1d10001u, 1),
+               OSVGPU_ERR_ARGUMENT);
+    expect_int("free client short",
+               osvgpu_encode_free_client(msg, OSVGPU_FREE_MESSAGE - 1, 0xc1d00001u, 0, 1),
+               OSVGPU_ERR_RANGE);
+    expect_u32("free client rejected untouched", msg[0], 0xa5);
+}
+
 static void test_share_device(void)
 {
     uint8_t msg[OSVGPU_SHARE_DEVICE_MESSAGE];
@@ -9226,6 +9298,8 @@ int main(void)
     test_ring_vector();
     test_guest_info();
     test_alloc_root();
+    test_unloading_guest_driver();
+    test_free_client();
     test_share_device();
     test_subdevice();
     test_static_info();

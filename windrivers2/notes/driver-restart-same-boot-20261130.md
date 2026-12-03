@@ -97,3 +97,112 @@ the proof's guard cases were checked offline only (review on #197).
 The patch is not merged. It, the review and the run's evidence are on card
 #197; the run directory was
 `tmp/runs/G01/takeover-197-20261203T032144Z/`.
+
+## Route 2: adopt the old rings (card #393, offline)
+
+What the host leaves and what only the driver knew, from #197's evidence and
+the source:
+
+- BAR0 keeps both descriptors after an accepted unload (send `0x27ffce80b`,
+  receive `0x27ffcd80b` in #197). They carry IN_PAGE (`0x800`), so the live
+  ring positions are in the ring pages, not in BAR0: put at +8, get at +12 of
+  each page. The guest writes send put and receive get; the host writes send
+  get and receive put. The message descriptor of the last RPC sits at
+  send-page offset 0 (`osvgpu_build_retained_next`).
+- BAR0 `SEND_PUT` is only the guest's doorbell copy of send put. The one BAR0
+  index read in #197 (`RpcBarIndexTrace` 0x8 at the failed start) showed the
+  guest's own put and a `SEND_GET` of 0, so BAR0 does not mirror the host's
+  get.
+- The page contents after the unload were not captured. The last positions
+  seen were 0x298/0x298 (`CreateAllocationRpcIndicesTrace` at disable); the
+  unload RPC moves both rings one entry further.
+- Kept only in the driver's memory: the kernel mappings of the send, receive
+  and message pages, the message page's PFN (the host sees it only in ring
+  entries), and the RPC sequence counter. Startup RPCs use fixed sequences
+  1 to 5 and fixed RM handles, so a fresh start repeats them as after a cold
+  boot. The host-visible pages of the old session's channels and memory are
+  never freed either.
+- Windows will not map these PFNs again: a November build that tried
+  `MmMapIoSpace` on inherited ring PFNs in guest RAM got `0xc000009a`
+  (`RingMapSendStatusTrace`). The contiguous allocations, and their kernel
+  mappings, outlive the driver image (DriverEntry ran again between disable
+  and enable in #197).
+
+The switch `OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1` (off by default) replaces
+#197's publish step. StopDevice leaves a 72-byte volatile record (#197's key,
+value named by the instance ID): the three PFNs and kernel addresses, the
+positions and the sequence counter. The next start reads and deletes it. It
+adopts only if BAR0 names the record's ring pages, each kept address is still
+a valid kernel mapping of its PFN, and both rings are at rest in range. It then
+writes no descriptor and sends guest info at the host's position with the
+descriptor at offset 0. `RingAdoptTrace` says why a start did or did not adopt
+(0 cold, 1 adopted, 2 no record, 3 bad record, 4 descriptors, 5 mapping,
+6 positions, 7 context).
+
+### Native result of arms A and B (G03, c03, 2026-12-03)
+
+Both arms adopted the rings on the guest side (`RingAdoptTrace=1`, positions
+in the pages equal to the record and to BAR0) and both ended at Code 43.
+
+- Arm A sent function 47 on disable. After `Guest driver unloaded!` the
+  plugin logged `RPC RINGs are not valid` and ignored the kick on the adopted
+  rings: guest info timed out (stage 11). No guest-only route exists after an
+  accepted unload; the host would have to re-arm its ring mapping.
+- Arm B sent no function 47. The host processed RPCs on the adopted rings
+  (replies, positions advanced). Message 1 was answered `guest VGX version is
+  already initialized`, result 0x40, which the driver already accepts, and
+  ALLOC_ROOT of 0xc1d00001 failed with `Trying to add a duplicate resource
+  entry`, result 0xff100004 (stage 12). The transport works; the old RM
+  session is still alive.
+
+### Arm C: free the old session, then start as usual
+
+Arms A and B are retired (records of version 2 are refused). With the switch
+on, StopDevice sends no function 47. It frees the root client 0xc1d00001
+(function 10, hRoot = hObjectOld = the client), first with hObjectParent 0
+(NV01_NULL_OBJECT, the form the 535 guest RM uses for a client) and, if RM
+refuses that, with hObjectParent = the client (the NvRmFree form). RM frees
+every object below a client with it: the device 0xc1d10001, the subdevice,
+the TSGs and channels, system and video memory, context DMAs, VA spaces and
+the GPU-MMU builds' per-process spaces, all of which this driver allocates
+under the one client. The record carries the result (0 freed, else RM's
+refusal) and is written whenever the free got a valid reply.
+
+On the next start over adopted rings, guest info's 0x40 is accepted as before.
+Then, before ALLOC_ROOT: if StopDevice did not free the client, the start frees
+it the same way. If StopDevice reported the free but ALLOC_ROOT is still
+refused, the start frees once more and retries ALLOC_ROOT once. A refused free
+still sends ALLOC_ROOT, so the trace shows what the host kept. Everything
+after ALLOC_ROOT is the cold-start sequence with new pages and the same fixed
+handles.
+
+Why free rather than reuse the old handles: a restarted driver knows nothing
+of the old channels' GPFIFO and semaphore state, its system pages, its video
+memory heap or its GPU VA layout, all of which it would have to reconstruct
+exactly; and a session that is never freed leaks the vGPU's framebuffer with
+every restart. A client free is the path every guest process exit takes on
+the host, it touches no ring or guest-info state (those belong to the VM's
+plugin instance, not to an RM client), and after it the startup is the
+tested cold-start path.
+
+Why free at StopDevice and again at start: freeing at stop returns the
+framebuffer and channels to the host as soon as the driver goes, leaves no
+stale session while the device is disabled, and matches what a Linux guest
+driver does before it unloads. The start-side free covers a stop whose free RM
+refused, and a host that acknowledged a free but still holds the client.
+
+Traces: `SessionFreeStopTrace` and `SessionFreeStartTrace` (RM result per
+parent form, low dword parent 0, high dword parent = client, 0xffffffff not
+sent or no reply), `UnloadRpcStatusTrace` (NTSTATUS of the stop-side free),
+`RingAdoptSessionTrace` (the record's result), `RingAdoptGuestInfoTrace`
+(message 1's result on adopted rings), `SessionResumeTrace` (bits 32..39:
+1 ALLOC_ROOT direct, 2 freed at start first, 3 freed and retried after a
+refused ALLOC_ROOT; low dword: ALLOC_ROOT's RM result) and
+`SessionResumeStatusTrace`.
+
+Uncertain until a native run: which parent form the plugin accepts for a
+client free; whether its resource table drops the child entries of a freed
+client (if not, ALLOC_SHARE_DEVICE of 0xc1d10001 is the next duplicate); and
+whether freeing the client while the console still shows this driver's
+primary has side effects. Function 47 is no longer sent by any build; real
+unloads (shutdown, removal) send none, as before #197.

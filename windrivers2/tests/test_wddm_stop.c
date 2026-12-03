@@ -250,6 +250,12 @@ static ULONG va_tags_save_reason;
 #define osvgpu_wddm_va_tags_save(adapter, reason) \
     ((void)(adapter), ++va_tags_saves, va_tags_save_reason = (reason))
 #endif
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+/* The adopt record and its guards are test_wddm_same_boot_adopt.py's
+ * (card #393); here StopDevice only has to reach it. */
+static unsigned adopt_state_records;
+#define osvgpu_wddm_record_adopt_state(adapter) ((void)(adapter), ++adopt_state_records)
+#endif
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
 static void capture_wait(PEX_RUNDOWN_REF rundown);
 #undef ExWaitForRundownProtectionRelease

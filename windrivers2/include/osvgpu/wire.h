@@ -3133,6 +3133,24 @@ int osvgpu_encode_free_object(uint8_t *dst, size_t dst_bytes,
                               const osvgpu_free_object *object,
                               uint32_t sequence);
 
+/* Function 10 for a root client: hRoot = hObjectOld = the client. The 535
+ * guest RM sends hObjectParent = NV01_NULL_OBJECT (0) for a client, and
+ * NvRmFree callers pass the client as its own parent; h_parent must be one of
+ * the two. RM frees every object below the client with it (card #393). */
+int osvgpu_encode_free_client(uint8_t *dst, size_t dst_bytes, uint32_t h_client,
+                              uint32_t h_parent, uint32_t sequence);
+
+/* Function 47, UNLOADING_GUEST_DRIVER, with the payload of NVIDIA's open
+ * 535.309.01 rpc_unloading_guest_driver_v1F_07: bInPMTransition and
+ * bGc6Entering (one byte each), two bytes of padding, newLevel (32 bits). All
+ * zero: the driver is unloading, not changing power state. By static analysis
+ * the 535.309.01 plugin's handler (file 0xbbc30) takes exactly this length. */
+#define OSVGPU_FN_UNLOADING_GUEST_DRIVER 47u
+#define OSVGPU_UNLOADING_PAYLOAD 8u
+#define OSVGPU_UNLOADING_MESSAGE (OSVGPU_RPC_HEADER_BYTES + OSVGPU_UNLOADING_PAYLOAD)
+int osvgpu_encode_unloading_guest_driver(uint8_t *dst, size_t dst_bytes,
+                                         uint32_t sequence);
+
 /* Legacy surface RPC v07_07 and cleanup v03_00. These encode the wire
  * fields only. The caller must establish host backing and ownership. */
 #define OSVGPU_SET_SURFACE_MESSAGE (OSVGPU_RPC_HEADER_BYTES + 0x4cu)

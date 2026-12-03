@@ -46,6 +46,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
 	CC="$(CC)" python3 tests/test_wddm_resource_handles.py
 	CC="$(CC)" python3 tests/test_wddm_rpc_failure.py
+	CC="$(CC)" python3 tests/test_wddm_same_boot_adopt.py
 	CC="$(CC)" python3 tests/test_wddm_ddi_table.py
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined \
 	  -fno-sanitize-recover=undefined tests/test_wddm_stretch.c -o $(BUILD)/test_wddm_stretch
@@ -371,6 +372,12 @@ override SYS_FEATURE_SWITCHES += OSVGPU_DIAGNOSTIC_DISPLAY_LOG
 # The D3D10/11 4x qualification profile: the miniport takes BGRA8 4x colour
 # targets only with it (card #140). RGBA8 4x does not depend on it.
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_RGBA8_4X
+# Card #393, off: a driver restart in the same Windows boot adopts the RPC
+# rings of the previous driver instance (arm C). With 1, StopDevice frees the
+# RM root client instead of sending function 47 and records the rings in a
+# volatile key; the next start adopts them and re-creates the RM session.
+OSVGPU_INTERNAL_SAME_BOOT_ADOPT ?= 0
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SAME_BOOT_ADOPT
 
 VULKAN_ICD_POINT_FLAGS += -DOSVGPU_INTERNAL_POINT_LIST=$(OSVGPU_INTERNAL_POINT_LIST)
 

@@ -457,6 +457,38 @@ int osvgpu_encode_free_object(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_free_client(uint8_t *dst, size_t dst_bytes, uint32_t h_client,
+                              uint32_t h_parent, uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || h_client == 0 || (h_parent != 0 && h_parent != h_client))
+        return OSVGPU_ERR_ARGUMENT;
+    if (dst_bytes < OSVGPU_FREE_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+
+    memset(dst, 0, OSVGPU_FREE_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_FREE, OSVGPU_FREE_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload, h_client);
+    put_u32(payload + 4, h_parent);
+    put_u32(payload + 8, h_client);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_unloading_guest_driver(uint8_t *dst, size_t dst_bytes,
+                                         uint32_t sequence)
+{
+    if (dst == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (dst_bytes < OSVGPU_UNLOADING_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_UNLOADING_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_UNLOADING_GUEST_DRIVER,
+                        OSVGPU_UNLOADING_MESSAGE, sequence);
+    return OSVGPU_OK;
+}
+
 int osvgpu_encode_set_surface_properties(uint8_t *dst, size_t dst_bytes,
     const osvgpu_surface_properties *surface, uint32_t sequence)
 {

@@ -19,6 +19,76 @@
 #error "Compute tiles and D16 readback require distinct WDDM commands"
 #endif
 
+#ifndef OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+#define OSVGPU_INTERNAL_SAME_BOOT_ADOPT 0
+#endif
+#if defined(OSVGPU_INTERNAL_SAME_BOOT_KEEP_SESSION) && OSVGPU_INTERNAL_SAME_BOOT_KEEP_SESSION
+#error "Card #393 arms A and B are retired: OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1 is arm C"
+#endif
+
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+/* Card #393: a driver restart in the same Windows boot adopts the RPC rings
+ * the previous driver instance published (notes/driver-restart-same-boot-
+ * 20261130.md). The host keeps the old ring descriptors after an unload and
+ * ignores new ones (#197), so the next start reuses the old pages as they are.
+ * The descriptors carry IN_PAGE: the live ring positions are in the pages
+ * (put at +8, get at +12), which stay allocated for the rest of the boot.
+ * Windows will not map RAM as I/O space (an earlier build got 0xc000009a from
+ * MmMapIoSpace on these PFNs), so the record keeps the old kernel mappings,
+ * which outlive the driver image, and the new start checks each one against
+ * its PFN before use.
+ *
+ * Arm C. The host refuses any RPC on the old rings once function 47 has been
+ * accepted ("RPC RINGs are not valid", G03 arm A), so StopDevice sends no
+ * function 47. Without it the host keeps processing the adopted rings, but the
+ * old RM session is still alive: guest info is answered 0x40 ("already
+ * initialized", accepted as before) and a second ALLOC_ROOT of 0xc1d00001 is a
+ * duplicate, 0xff100004 (G03 arm B). StopDevice therefore frees the root
+ * client, which frees every RM object below it, and the next start frees it
+ * again if StopDevice could not, before it allocates the root afresh. */
+typedef struct {
+    ULONGLONG send, recv;
+} osvgpu_wddm_ring_pair;
+
+/* Version 2 records (arms A and B) are refused. */
+#define OSVGPU_ADOPT_RECORD_VERSION 3u
+#define OSVGPU_ADOPT_MODE 3u /* Arm C: no function 47; the root client freed or not. */
+#define OSVGPU_ROOT_CLIENT 0xc1d00001u
+
+typedef struct {
+    ULONG version, flags;
+    uint64_t send_pfn, recv_pfn, message_pfn;
+    uint64_t send_va, recv_va, message_va;
+    ULONG send_put, recv_put; /* At rest when written: put == get on both. */
+    ULONG rpc_sequence;
+    ULONG session_state; /* 0: StopDevice freed the root client; else RM's refusal. */
+} osvgpu_wddm_adopt_record;
+_Static_assert(sizeof(osvgpu_wddm_adopt_record) == 72, "Adopt record layout");
+
+/* RingAdoptTrace: what the last start decided about inherited rings. */
+enum {
+    OSVGPU_ADOPT_NONE = 0,           /* No valid descriptors: cold ring setup. */
+    OSVGPU_ADOPT_DONE = 1,           /* The old rings were adopted. */
+    OSVGPU_ADOPT_NO_RECORD = 2,      /* No record, or it could not be read and deleted. */
+    OSVGPU_ADOPT_BAD_RECORD = 3,     /* Wrong size, type, version, mode or PFNs. */
+    OSVGPU_ADOPT_DESCRIPTORS = 4,    /* BAR0 descriptors do not name the record's pages. */
+    OSVGPU_ADOPT_MAPPING = 5,        /* A kept mapping no longer maps its PFN. */
+    OSVGPU_ADOPT_POSITIONS = 6,      /* Ring positions out of range or not at rest. */
+    OSVGPU_ADOPT_CONTEXT = 7,        /* Not at PASSIVE_LEVEL, or no instance ID. */
+};
+
+/* SessionResumeTrace bits 32..39: how the start re-created the root client. */
+enum {
+    OSVGPU_RESUME_DIRECT = 1,        /* StopDevice had freed it: ALLOC_ROOT only. */
+    OSVGPU_RESUME_FREED_AT_START = 2, /* StopDevice had not: free, then ALLOC_ROOT. */
+    OSVGPU_RESUME_RETRIED = 3,       /* ALLOC_ROOT refused after all: free, retry once. */
+};
+
+/* Serialize read/delete and invalidate/RPC/write across adapter contexts.
+ * A kernel mutex keeps the registry calls at PASSIVE_LEVEL. */
+static KMUTEX osvgpu_wddm_unload_mutex;
+#endif
+
 #define OSVGPU_WDDM_TAG '2gvO'
 #define OSVGPU_PREEMPT_RECORDS 256u
 /* Version 1 is a pointer-free, append-only snapshot. state: empty, writing,
@@ -484,6 +554,10 @@ typedef struct osvgpu_wddm_adapter {
     uint64_t system_gpu_va;
     uint64_t destination_gpu_va;
     BOOLEAN rings_published;
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    BOOLEAN rings_adopted;
+    ULONG adopt_session_state; /* The record's session_state. */
+#endif
     BOOLEAN message_published;
     BOOLEAN guest_info_complete;
     BOOLEAN rpc_poisoned;
@@ -1705,6 +1779,243 @@ static void osvgpu_wddm_free_unpublished(osvgpu_wddm_adapter *adapter)
     adapter->recv_pfn = 0;
 }
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+static BOOLEAN osvgpu_wddm_bar_has_dword(const osvgpu_wddm_adapter *adapter,
+                                         ULONG offset)
+{
+    return adapter->bar0 != NULL && adapter->bar0_length >= sizeof(ULONG) &&
+        offset <= adapter->bar0_length - sizeof(ULONG) &&
+        (((ULONG_PTR)adapter->bar0 + offset) & (sizeof(ULONG) - 1)) == 0;
+}
+
+static ULONG osvgpu_wddm_read_bar_dword(const osvgpu_wddm_adapter *adapter,
+                                       ULONG offset)
+{
+    return READ_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 + offset));
+}
+
+static BOOLEAN osvgpu_wddm_read_ring_pair(const osvgpu_wddm_adapter *adapter,
+                                         osvgpu_wddm_ring_pair *pair)
+{
+    const ULONG base = OSVGPU_BAR0_RPC;
+    if (!osvgpu_wddm_bar_has_dword(adapter, base + OSVGPU_RPC_RECV_HI))
+        return FALSE;
+    const ULONG send_hi = osvgpu_wddm_read_bar_dword(adapter, base + OSVGPU_RPC_SEND_HI);
+    const ULONG send_lo = osvgpu_wddm_read_bar_dword(adapter, base + OSVGPU_RPC_SEND_LO);
+    const ULONG recv_hi = osvgpu_wddm_read_bar_dword(adapter, base + OSVGPU_RPC_RECV_HI);
+    const ULONG recv_lo = osvgpu_wddm_read_bar_dword(adapter, base + OSVGPU_RPC_RECV_LO);
+    pair->send = ((ULONGLONG)send_hi << 32) | send_lo;
+    pair->recv = ((ULONGLONG)recv_hi << 32) | recv_lo;
+    return TRUE;
+}
+
+static BOOLEAN osvgpu_wddm_same_ring_pair(osvgpu_wddm_ring_pair a,
+                                         osvgpu_wddm_ring_pair b)
+{
+    return a.send == b.send && a.recv == b.recv;
+}
+
+static BOOLEAN osvgpu_wddm_ring_descriptors(uint64_t send_pfn, uint64_t recv_pfn,
+                                            osvgpu_wddm_ring_pair *pair)
+{
+    uint32_t send_hi, send_lo, recv_hi, recv_lo;
+
+    if (send_pfn == 0 || recv_pfn == 0 || send_pfn == recv_pfn ||
+        osvgpu_ring_desc_encode(send_pfn, 1, &send_hi, &send_lo) != OSVGPU_OK ||
+        osvgpu_ring_desc_encode(recv_pfn, 1, &recv_hi, &recv_lo) != OSVGPU_OK)
+        return FALSE;
+    pair->send = ((ULONGLONG)send_hi << 32) | send_lo;
+    pair->recv = ((ULONGLONG)recv_hi << 32) | recv_lo;
+    return TRUE;
+}
+
+static BOOLEAN osvgpu_wddm_adopt_record_valid(const osvgpu_wddm_adopt_record *record)
+{
+    return record->version == OSVGPU_ADOPT_RECORD_VERSION &&
+        record->flags == OSVGPU_ADOPT_MODE &&
+        record->message_pfn != 0 && record->message_pfn != record->send_pfn &&
+        record->message_pfn != record->recv_pfn;
+}
+
+/* An in-page ring keeps put at +8 and get at +12. Packed as put | get << 32. */
+static ULONGLONG osvgpu_wddm_ring_positions(PVOID page)
+{
+    KeMemoryBarrier();
+    return (ULONGLONG)*(volatile ULONG *)((PUCHAR)page + 8) |
+           ((ULONGLONG)*(volatile ULONG *)((PUCHAR)page + 12) << 32);
+}
+
+static BOOLEAN osvgpu_wddm_ring_at_rest(ULONGLONG positions)
+{
+    const ULONG put = (ULONG)positions, get = (ULONG)(positions >> 32);
+    return put < OSVGPU_RING_BYTES && (put % OSVGPU_RING_ENTRY_BYTES) == 0 &&
+        put == get;
+}
+
+/* The previous instance's mapping of a page it never freed. Use it only if
+ * it is still a valid kernel mapping of exactly that PFN. */
+static PVOID osvgpu_wddm_kept_mapping(uint64_t va, uint64_t pfn)
+{
+    PVOID page = (PVOID)(ULONG_PTR)va;
+
+    if (va == 0 || (va & (PAGE_SIZE - 1)) != 0 || pfn == 0 ||
+        page < MM_SYSTEM_RANGE_START || !MmIsAddressValid(page) ||
+        (uint64_t)MmGetPhysicalAddress(page).QuadPart != (pfn << PAGE_SHIFT))
+        return NULL;
+    return page;
+}
+
+static NTSTATUS osvgpu_wddm_open_unload_key(PHANDLE key, BOOLEAN create)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\HARDWARE\\OSVGPU-Unload");
+    SECURITY_DESCRIPTOR descriptor;
+    OBJECT_ATTRIBUTES attributes;
+    ACL empty_acl;
+    ULONG security[32], bytes;
+    PSID owner;
+    PACL dacl;
+    BOOLEAN present, defaulted;
+    const ACCESS_MASK access = KEY_QUERY_VALUE | KEY_SET_VALUE | READ_CONTROL;
+    NTSTATUS status;
+
+    /* HARDWARE is a volatile hive. The instance ID is the value name.
+     * Restrict user-mode access even if the hive grants inherited access. */
+    status = RtlCreateSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION);
+    if (status != STATUS_SUCCESS)
+        return status;
+    status = RtlCreateAcl(&empty_acl, sizeof(empty_acl), ACL_REVISION);
+    if (status != STATUS_SUCCESS)
+        return status;
+    status = RtlSetDaclSecurityDescriptor(&descriptor, TRUE, &empty_acl, FALSE);
+    if (status != STATUS_SUCCESS)
+        return status;
+    status = RtlSetOwnerSecurityDescriptor(&descriptor, SeExports->SeLocalSystemSid, FALSE);
+    if (status != STATUS_SUCCESS)
+        return status;
+    descriptor.Control |= SE_DACL_PROTECTED;
+    InitializeObjectAttributes(&attributes, &path,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, &descriptor);
+    status = create ? ZwCreateKey(key, access, &attributes, 0, NULL,
+                                 REG_OPTION_VOLATILE | REG_OPTION_OPEN_LINK, NULL)
+                    : ZwOpenKeyEx(key, access, &attributes, REG_OPTION_OPEN_LINK);
+    if (status != STATUS_SUCCESS)
+        return status;
+
+    /* A pre-existing key must have the same restrictive security. */
+    status = ZwQuerySecurityObject(*key, OWNER_SECURITY_INFORMATION |
+        DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)security,
+        sizeof(security), &bytes);
+    if (status == STATUS_SUCCESS &&
+        RtlGetOwnerSecurityDescriptor((PSECURITY_DESCRIPTOR)security,
+                                      &owner, &defaulted) == STATUS_SUCCESS &&
+        owner != NULL && RtlEqualSid(owner, SeExports->SeLocalSystemSid) &&
+        RtlGetDaclSecurityDescriptor((PSECURITY_DESCRIPTOR)security, &present,
+                                     &dacl, &defaulted) == STATUS_SUCCESS &&
+        present && dacl != NULL && dacl->AceCount == 0)
+        return STATUS_SUCCESS;
+    ZwClose(*key);
+    return STATUS_ACCESS_DENIED;
+}
+
+/* Read and delete this instance's record. Every start that reaches ring setup
+ * consumes it, so a record cannot outlive a cold start or serve twice. */
+static ULONG osvgpu_wddm_consume_adopt_record(const osvgpu_wddm_adapter *adapter,
+                                              osvgpu_wddm_adopt_record *record)
+{
+    UNICODE_STRING name;
+    HANDLE key;
+    ULONG bytes = 0;
+    ULONG storage[(offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) +
+                   sizeof(osvgpu_wddm_adopt_record)) / sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)storage;
+    ULONG result = OSVGPU_ADOPT_NO_RECORD;
+
+    RtlInitUnicodeString(&name, adapter->source_identity_instance);
+    KeWaitForSingleObject(&osvgpu_wddm_unload_mutex, Executive, KernelMode, FALSE, NULL);
+    if (osvgpu_wddm_open_unload_key(&key, FALSE) == STATUS_SUCCESS) {
+        const NTSTATUS query = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                               value, sizeof(storage), &bytes);
+        const NTSTATUS deleted = ZwDeleteValueKey(key, &name);
+        const NTSTATUS closed = ZwClose(key);
+        if (query != STATUS_OBJECT_NAME_NOT_FOUND && deleted == STATUS_SUCCESS &&
+            closed == STATUS_SUCCESS) {
+            result = OSVGPU_ADOPT_BAD_RECORD;
+            if (query == STATUS_SUCCESS && bytes == sizeof(storage) &&
+                value->Type == REG_BINARY && value->DataLength == sizeof(*record)) {
+                RtlCopyMemory(record, value->Data, sizeof(*record));
+                result = OSVGPU_ADOPT_NONE;
+            }
+        }
+    }
+    KeReleaseMutex(&osvgpu_wddm_unload_mutex, FALSE);
+    return result;
+}
+
+/* Adopt the rings named by valid BAR0 descriptors if this boot's record for
+ * this instance names the same pages, their kept mappings still map them, and
+ * both rings are at rest. Writes no BAR0 register. Returns OSVGPU_ADOPT_*. */
+static ULONG osvgpu_wddm_adopt_rings(osvgpu_wddm_adapter *adapter,
+                                     osvgpu_wddm_ring_pair observed)
+{
+    osvgpu_wddm_adopt_record record = {0};
+    osvgpu_wddm_ring_pair expected;
+    PVOID send, recv, message;
+    ULONGLONG send_positions, recv_positions;
+    ULONG result;
+    const BOOLEAN inherited = ((observed.send | observed.recv) & OSVGPU_DESC_VALID) != 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !adapter->source_identity_chars)
+        return inherited ? OSVGPU_ADOPT_CONTEXT : OSVGPU_ADOPT_NONE;
+    result = osvgpu_wddm_consume_adopt_record(adapter, &record);
+    if (!inherited)
+        return OSVGPU_ADOPT_NONE;
+    if (result != OSVGPU_ADOPT_NONE)
+        return result;
+    if (!osvgpu_wddm_adopt_record_valid(&record) ||
+        !osvgpu_wddm_ring_descriptors(record.send_pfn, record.recv_pfn, &expected))
+        return OSVGPU_ADOPT_BAD_RECORD;
+    if (!osvgpu_wddm_same_ring_pair(expected, observed))
+        return OSVGPU_ADOPT_DESCRIPTORS;
+    send = osvgpu_wddm_kept_mapping(record.send_va, record.send_pfn);
+    recv = osvgpu_wddm_kept_mapping(record.recv_va, record.recv_pfn);
+    message = osvgpu_wddm_kept_mapping(record.message_va, record.message_pfn);
+    if (send == NULL || recv == NULL || message == NULL)
+        return OSVGPU_ADOPT_MAPPING;
+
+    send_positions = osvgpu_wddm_ring_positions(send);
+    recv_positions = osvgpu_wddm_ring_positions(recv);
+    osvgpu_wddm_record_qword(L"RingAdoptSendPositionsTrace", send_positions);
+    osvgpu_wddm_record_qword(L"RingAdoptRecvPositionsTrace", recv_positions);
+    osvgpu_wddm_record_qword(L"RingAdoptRecordPositionsTrace",
+                             (ULONGLONG)record.send_put |
+                             ((ULONGLONG)record.recv_put << 32));
+    osvgpu_wddm_record_qword(L"RingAdoptBarIndexTrace",
+        (ULONGLONG)osvgpu_wddm_read_bar_dword(adapter, OSVGPU_BAR0_RPC + OSVGPU_RPC_SEND_PUT) |
+        ((ULONGLONG)osvgpu_wddm_read_bar_dword(adapter, OSVGPU_BAR0_RPC + OSVGPU_RPC_SEND_GET) << 32));
+    osvgpu_wddm_record_qword(L"RingAdoptEntryTrace",
+                             (ULONGLONG)*(volatile ULONG *)send |
+                             ((ULONGLONG)*(volatile ULONG *)((PUCHAR)send + 4) << 32));
+    osvgpu_wddm_record_qword(L"RingAdoptSequenceTrace", record.rpc_sequence);
+    osvgpu_wddm_record_qword(L"RingAdoptSessionTrace", record.session_state);
+    if (!osvgpu_wddm_ring_at_rest(send_positions) ||
+        !osvgpu_wddm_ring_at_rest(recv_positions))
+        return OSVGPU_ADOPT_POSITIONS;
+
+    adapter->send_page = send;
+    adapter->recv_page = recv;
+    adapter->message_page = message;
+    adapter->send_pfn = record.send_pfn;
+    adapter->recv_pfn = record.recv_pfn;
+    adapter->rings_published = TRUE;
+    adapter->message_published = TRUE;
+    adapter->rings_adopted = TRUE;
+    adapter->adopt_session_state = record.session_state;
+    osvgpu_wddm_record_qword(L"RingAllocatedSendPfnTrace", record.send_pfn);
+    osvgpu_wddm_record_qword(L"RingAllocatedRecvPfnTrace", record.recv_pfn);
+    return OSVGPU_ADOPT_DONE;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
 {
     ULONG send_lo, send_hi, recv_lo, recv_hi;
@@ -1725,6 +2036,10 @@ static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_record_qword(L"RingAllocRecvStatusTrace", STATUS_PENDING);
     osvgpu_wddm_record_qword(L"RingPrepareStatusTrace", STATUS_PENDING);
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    if (!osvgpu_wddm_bar_has_dword(adapter, OSVGPU_BAR0_RPC + OSVGPU_RPC_RECV_HI))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+#endif
     send_lo = READ_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
                             OSVGPU_BAR0_RPC + OSVGPU_RPC_SEND_LO));
     send_hi = READ_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
@@ -1743,6 +2058,21 @@ static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
     /* A warm reboot can retain the host's descriptors after Windows has
      * lost ownership of the pages. A fresh adapter can neither adopt those
      * PFNs nor replace live rings without a host worker reset. */
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    {
+        const osvgpu_wddm_ring_pair observed = {
+            ((ULONGLONG)send_hi << 32) | send_lo, ((ULONGLONG)recv_hi << 32) | recv_lo
+        };
+        const ULONG adopt = osvgpu_wddm_adopt_rings(adapter, observed);
+
+        osvgpu_wddm_record_qword(L"RingAdoptTrace", adopt);
+        if (adopt == OSVGPU_ADOPT_DONE) {
+            osvgpu_wddm_record_qword(L"RingInheritedDescriptorTrace", 1);
+            osvgpu_wddm_record_qword(L"RingPreparePathTrace", 4);
+            return STATUS_SUCCESS;
+        }
+    }
+#endif
     if (((send_lo | recv_lo) & OSVGPU_DESC_VALID) != 0) {
         osvgpu_wddm_record_qword(L"RingInheritedDescriptorTrace", 1);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1937,7 +2267,11 @@ static void osvgpu_wddm_record_bootstrap_failure(
 static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_guest_info guest = {0};
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    osvgpu_store stores[5];
+#else
     osvgpu_store stores[4];
+#endif
     size_t store_count = 0;
     uint32_t message_hi, message_lo;
     uint32_t put_after = 0;
@@ -2013,6 +2347,16 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
                                  ((PUCHAR)adapter->send_page + put) |
                              ((ULONGLONG)*(volatile ULONG *)
                                  ((PUCHAR)adapter->send_page + put + 4) << 32));
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    /* Adopted rings continue at the host's position. As for every RPC after
+     * the first, the message descriptor goes at send-page offset 0. */
+    if (adapter->rings_adopted) {
+        if (osvgpu_build_retained_next(stores, RTL_NUMBER_OF(stores), &store_count,
+                                       put, message_hi, message_lo,
+                                       &put_after) != OSVGPU_OK)
+            return STATUS_DATA_ERROR;
+    } else
+#endif
     if (osvgpu_build_send_kick(stores, RTL_NUMBER_OF(stores), &store_count, 1,
                                put, message_hi, message_lo,
                                &put_after) != OSVGPU_OK)
@@ -2036,8 +2380,13 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
                 status = STATUS_DATA_ERROR;
                 goto failed;
             }
+            /* The retained-next program stores SEND_PUT itself. */
             if (stores[i].offset == OSVGPU_BAR0_RPC +
-                                    OSVGPU_RPC_DOORBELL) {
+                                    OSVGPU_RPC_DOORBELL
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+                && !adapter->rings_adopted
+#endif
+                ) {
                 WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
                                      OSVGPU_BAR0_RPC + OSVGPU_RPC_SEND_PUT),
                                      put_after);
@@ -2075,6 +2424,11 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
         if (result != OSVGPU_RPC_RESULT_PENDING)
             break;
     }
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    /* Message 1 on adopted rings: 0x40 means the host kept the session. */
+    if (adapter->rings_adopted)
+        osvgpu_wddm_record_qword(L"RingAdoptGuestInfoTrace", result);
+#endif
     if (result == OSVGPU_RPC_RESULT_PENDING) {
         ULONG ring_put = *(volatile ULONG *)((PUCHAR)adapter->send_page + 8);
         ULONG ring_get = *(volatile ULONG *)((PUCHAR)adapter->send_page + 12);
@@ -2390,6 +2744,106 @@ static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *adapter, ULONG step,
     osvgpu_wddm_write_rpc_failure(adapter);
 }
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+/* RM's result for the exchange that just returned, from the reply left in the
+ * message page; OSVGPU_RPC_RESULT_PENDING if the exchange got no valid reply. */
+static ULONG osvgpu_wddm_rm_result(const osvgpu_wddm_adapter *adapter, NTSTATUS status)
+{
+    if (status != STATUS_SUCCESS && status != STATUS_UNSUCCESSFUL)
+        return OSVGPU_RPC_RESULT_PENDING;
+    KeMemoryBarrier();
+    return *(volatile ULONG *)((PUCHAR)adapter->message_page + 16);
+}
+
+/* Free the root client 0xc1d00001 and with it the device, subdevice,
+ * channels, memory and VA spaces below it. The 535 guest RM frees a client
+ * with parent NV01_NULL_OBJECT; NvRmFree callers pass the client itself. Try
+ * the first and, if RM refuses it, the second. *results gets each form's RM
+ * result (low: parent 0, high: parent = client; PENDING = no reply or not
+ * sent). Returns STATUS_SUCCESS once freed, STATUS_UNSUCCESSFUL if RM refused
+ * both, or the exchange's transport failure, which poisons the channel. */
+static NTSTATUS osvgpu_wddm_free_root_client(osvgpu_wddm_adapter *adapter,
+                                             ULONGLONG *results)
+{
+    static const ULONG parents[2] = {0, OSVGPU_ROOT_CLIENT};
+    NTSTATUS status = STATUS_DEVICE_PROTOCOL_ERROR;
+    ULONG i;
+
+    *results = ~0ull;
+    for (i = 0; i < RTL_NUMBER_OF(parents); ++i) {
+        if (adapter->rpc_poisoned || adapter->message_page == NULL)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        if (osvgpu_encode_free_client(adapter->message_page, PAGE_SIZE,
+                OSVGPU_ROOT_CLIENT, parents[i], sequence) != OSVGPU_OK)
+            return STATUS_DATA_ERROR;
+        KeMemoryBarrier();
+        status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_FREE,
+                                          OSVGPU_FREE_MESSAGE, sequence);
+        const ULONGLONG result = osvgpu_wddm_rm_result(adapter, status);
+        *results = i == 0 ? (*results & ~0xffffffffull) | result
+                          : (*results & 0xffffffffull) | (result << 32);
+        if (status != STATUS_UNSUCCESSFUL)
+            break;
+    }
+    return status;
+}
+
+static NTSTATUS osvgpu_wddm_alloc_root_client(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_alloc_root root = {0};
+
+    root.h_client = OSVGPU_ROOT_CLIENT;
+    root.process_id = 4;
+    root.process_name = "osvgpu";
+    if (osvgpu_encode_alloc_root(adapter->message_page, PAGE_SIZE, &root, 2) !=
+        OSVGPU_OK)
+        return STATUS_DATA_ERROR;
+    KeMemoryBarrier();
+    return osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_ALLOC_ROOT,
+                                    OSVGPU_ALLOC_ROOT_MESSAGE, 2);
+}
+
+/* Arm C on adopted rings: the host still has the previous instance's session.
+ * Free its root client unless StopDevice did, then allocate the root again.
+ * If ALLOC_ROOT is refused although StopDevice reported the free, free here
+ * once and retry. A refused free still sends ALLOC_ROOT, whose result shows
+ * what the host kept. The rest of the startup then runs as on a cold start. */
+static NTSTATUS osvgpu_wddm_resume_session(osvgpu_wddm_adapter *adapter)
+{
+    ULONGLONG freed = ~0ull;
+    ULONG path = OSVGPU_RESUME_DIRECT;
+    ULONG root_result = OSVGPU_RPC_RESULT_PENDING;
+    NTSTATUS free_status = STATUS_SUCCESS, status;
+
+    if (adapter->adopt_session_state != 0) {
+        path = OSVGPU_RESUME_FREED_AT_START;
+        free_status = osvgpu_wddm_free_root_client(adapter, &freed);
+    }
+    status = free_status;
+    if (!adapter->rpc_poisoned) {
+        status = osvgpu_wddm_alloc_root_client(adapter);
+        root_result = osvgpu_wddm_rm_result(adapter, status);
+        if (status == STATUS_UNSUCCESSFUL && path == OSVGPU_RESUME_DIRECT) {
+            path = OSVGPU_RESUME_RETRIED;
+            free_status = osvgpu_wddm_free_root_client(adapter, &freed);
+            status = free_status;
+            root_result = OSVGPU_RPC_RESULT_PENDING;
+            if (!adapter->rpc_poisoned) {
+                status = osvgpu_wddm_alloc_root_client(adapter);
+                root_result = osvgpu_wddm_rm_result(adapter, status);
+            }
+        }
+    }
+    osvgpu_wddm_record_qword(L"SessionFreeStartTrace", freed);
+    osvgpu_wddm_record_qword(L"SessionFreeStartStatusTrace", (ULONG)free_status);
+    osvgpu_wddm_record_qword(L"SessionResumeTrace",
+                             ((ULONGLONG)path << 32) | root_result);
+    osvgpu_wddm_record_qword(L"SessionResumeStatusTrace", (ULONG)status);
+    return status;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_alloc_root root = {0};
@@ -2399,6 +2853,14 @@ static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
 
     if (adapter->rpc_poisoned)
         return STATUS_DEVICE_PROTOCOL_ERROR;
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    if (adapter->object_stage == 0 && adapter->rings_adopted) {
+        status = osvgpu_wddm_resume_session(adapter);
+        if (!NT_SUCCESS(status))
+            return status;
+        adapter->object_stage = 1;
+    }
+#endif
     if (adapter->object_stage == 0) {
         root.h_client = 0xc1d00001u;
         root.process_id = 4;
@@ -5637,6 +6099,97 @@ static void osvgpu_wddm_record_teardown_status(PCWSTR status_name,
     osvgpu_wddm_record_qword(time_name, (ULONGLONG)system_time.QuadPart);
 }
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+/* Leave a record that lets the next start in this boot adopt the rings.
+ * Arm C sends no function 47: after it the host refuses the old rings. It
+ * frees the root client instead, so the host drops this instance's RM objects
+ * while the transport stays live. It records only if that exchange got a
+ * valid reply (freed, or refused by RM: the next start frees again), the
+ * descriptors still name this context's pages and both rings are at rest, and
+ * it leaves this context unable to send another RPC or to start again: a fresh
+ * AddDevice adopts. The record lives in the volatile HARDWARE hive, so no
+ * reboot, warm or after a crash, can see it. */
+static void osvgpu_wddm_record_adopt_state(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_adopt_record record = {0};
+    osvgpu_wddm_ring_pair expected, before = {0}, after = {0};
+    ULONGLONG send_positions = 0, recv_positions = 0, freed = ~0ull;
+    UNICODE_STRING name;
+    HANDLE key;
+    NTSTATUS status, record_status = STATUS_DEVICE_NOT_READY;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !adapter->source_identity_chars ||
+        adapter->bar0 == NULL)
+        return;
+    RtlInitUnicodeString(&name, adapter->source_identity_instance);
+    KeWaitForSingleObject(&osvgpu_wddm_unload_mutex, Executive, KernelMode, FALSE, NULL);
+    status = osvgpu_wddm_open_unload_key(&key, TRUE);
+    if (status != STATUS_SUCCESS)
+        goto done;
+
+    status = ZwDeleteValueKey(key, &name);
+    if (status != STATUS_SUCCESS && status != STATUS_OBJECT_NAME_NOT_FOUND)
+        goto close;
+    status = STATUS_DEVICE_NOT_READY;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    if (!adapter->graphics_restart_blocked && adapter->rings_published &&
+        adapter->message_published && adapter->guest_info_complete &&
+        !adapter->rpc_poisoned && adapter->send_page != NULL &&
+        adapter->recv_page != NULL && adapter->message_page != NULL &&
+        osvgpu_wddm_bar_has_dword(adapter, OSVGPU_BAR0_RPC + OSVGPU_RPC_DOORBELL) &&
+        osvgpu_wddm_ring_descriptors(adapter->send_pfn, adapter->recv_pfn, &expected) &&
+        osvgpu_wddm_read_ring_pair(adapter, &before) &&
+        osvgpu_wddm_same_ring_pair(before, expected)) {
+        status = osvgpu_wddm_free_root_client(adapter, &freed);
+        adapter->graphics_restart_blocked = TRUE;
+        /* Under rpc_mutex no exchange is in flight, and none starts after. */
+        ExAcquireFastMutex(&adapter->rpc_mutex);
+        adapter->rpc_poisoned = TRUE;
+        send_positions = osvgpu_wddm_ring_positions(adapter->send_page);
+        recv_positions = osvgpu_wddm_ring_positions(adapter->recv_page);
+        record.rpc_sequence = (ULONG)adapter->rpc_sequence;
+        ExReleaseFastMutex(&adapter->rpc_mutex);
+        if ((status == STATUS_SUCCESS || status == STATUS_UNSUCCESSFUL) &&
+            osvgpu_wddm_read_ring_pair(adapter, &after) &&
+            osvgpu_wddm_same_ring_pair(after, expected) &&
+            osvgpu_wddm_ring_at_rest(send_positions) &&
+            osvgpu_wddm_ring_at_rest(recv_positions)) {
+            record.version = OSVGPU_ADOPT_RECORD_VERSION;
+            record.flags = OSVGPU_ADOPT_MODE;
+            record.send_pfn = adapter->send_pfn;
+            record.recv_pfn = adapter->recv_pfn;
+            record.message_pfn = (uint64_t)MmGetPhysicalAddress(
+                adapter->message_page).QuadPart >> PAGE_SHIFT;
+            record.send_va = (uint64_t)(ULONG_PTR)adapter->send_page;
+            record.recv_va = (uint64_t)(ULONG_PTR)adapter->recv_page;
+            record.message_va = (uint64_t)(ULONG_PTR)adapter->message_page;
+            record.send_put = (ULONG)send_positions;
+            record.recv_put = (ULONG)recv_positions;
+            /* Refused by RM in both forms: the last form's nonzero result. */
+            record.session_state = status == STATUS_SUCCESS ? 0 : (ULONG)(freed >> 32);
+            record_status = STATUS_SUCCESS;
+        }
+    }
+    osvgpu_wddm_escape_unlock(adapter);
+    if (record_status == STATUS_SUCCESS)
+        record_status = ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&record,
+                                      sizeof(record));
+close:
+    ZwClose(key);
+done:
+    KeReleaseMutex(&osvgpu_wddm_unload_mutex, FALSE);
+    osvgpu_wddm_record_qword(L"SessionFreeStopTrace", freed);
+    osvgpu_wddm_record_qword(L"UnloadRpcStatusTrace", (ULONG)status);
+    osvgpu_wddm_record_qword(L"UnloadProofStatusTrace", (ULONG)record_status);
+    osvgpu_wddm_record_qword(L"UnloadDescriptorBeforeSend", before.send);
+    osvgpu_wddm_record_qword(L"UnloadDescriptorBeforeRecv", before.recv);
+    osvgpu_wddm_record_qword(L"UnloadDescriptorAfterSend", after.send);
+    osvgpu_wddm_record_qword(L"UnloadDescriptorAfterRecv", after.recv);
+    osvgpu_wddm_record_qword(L"UnloadSendPositionsTrace", send_positions);
+    osvgpu_wddm_record_qword(L"UnloadRecvPositionsTrace", recv_positions);
+}
+#endif
+
 static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter = miniport_context;
@@ -5671,6 +6224,9 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     osvgpu_wddm_record_binary(L"StopDevicePreemptReceiptTrace",
         &adapter->graphics_stop_preempt_receipt,
         sizeof(adapter->graphics_stop_preempt_receipt));
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    osvgpu_wddm_record_adopt_state(adapter);
+#endif
     osvgpu_wddm_unmap_bar(adapter);
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
@@ -15783,6 +16339,9 @@ NTSTATUS NTAPI DriverEntry(
 {
     DRIVER_INITIALIZATION_DATA initialization = {0};
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+    KeInitializeMutex(&osvgpu_wddm_unload_mutex, 0);
+#endif
     initialization.Version = DXGKDDI_INTERFACE_VERSION;
     initialization.DxgkDdiAddDevice = osvgpu_wddm_add_device;
     initialization.DxgkDdiStartDevice = osvgpu_wddm_start_device;
