@@ -69,6 +69,11 @@ static void APIENTRY osvgpu_d3d12_copy_buffer_region(D3D12DDI_HCOMMANDLIST handl
         osvgpu_d3d12_fail_list(list, E_INVALIDARG);
         return;
     }
+    if (bytes && (list->predication || list->protected_session)) {
+        osvgpu_d3d12_unsupported_command(handle,
+            offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfnCopyBufferRegion));
+        return;
+    }
     struct osvgpu_d3d12_device *device = list->device;
     struct osvgpu_d3d12_span from, to;
     osvgpu_twod_buffer source, destination;

@@ -95,7 +95,8 @@ struct osvgpu_d3d12_list {
     BOOL executable; /* closed after a recording */
     HRESULT recording_error; /* first error, until the next Reset */
     SIZE_T unsupported_offset; /* zero unless an unsupported slot caused it */
-    D3D12DDI_HPIPELINESTATE pipeline;
+    BOOL predication;
+    BOOL protected_session;
     UINT count;
     UINT32 words[OSVGPU_D3D12_LIST_DWORDS];
 };
@@ -104,10 +105,14 @@ struct osvgpu_d3d12_list {
 struct osvgpu_d3d12_pool { void *unused; };
 struct osvgpu_d3d12_recorder { void *unused; };
 
-static void osvgpu_d3d12_remove_device(struct osvgpu_d3d12_device *device)
+static void osvgpu_d3d12_remove_device(struct osvgpu_d3d12_device *device,
+    HRESULT reason)
 {
-    if (!InterlockedExchange(&device->removed, 1) && device->core &&
-        device->core->pfnSetErrorCb)
+    (void)reason;
+    if (InterlockedExchange(&device->removed, 1))
+        return;
+    OSVGPU_D3D12_TRACE("D3D12 device marked removed, reason", reason);
+    if (device->core && device->core->pfnSetErrorCb)
         device->core->pfnSetErrorCb((D3D10DDI_HRTDEVICE){device->runtime_device},
             D3DDDIERR_DEVICEREMOVED);
 }
@@ -294,7 +299,7 @@ static void osvgpu_d3d12_close_queue(struct osvgpu_d3d12_queue *queue)
     const BOOL idle = !queue->submitted || osvgpu_d3d12_released(queue, queue->submitted,
         InterlockedCompareExchange(&device->removed, 0, 0) ? 0 : osvgpu_d3d12_wait_ms);
     if (!idle)
-        osvgpu_d3d12_remove_device(device);
+        osvgpu_d3d12_remove_device(device, DXGI_ERROR_DEVICE_HUNG);
     BOOL release = idle;
     if (queue->context) {
         const D3DDDICB_DESTROYCONTEXT destroy = {.hContext = queue->context};
@@ -610,13 +615,13 @@ static BOOL osvgpu_d3d12_take_slot(struct osvgpu_d3d12_queue *queue, UINT *slot_
 
 /* One submission: a list's words, then the release of the submission's number.
  * The caller holds the queue's lock. */
-static BOOL osvgpu_d3d12_submit(struct osvgpu_d3d12_queue *queue, const UINT32 *words,
+static HRESULT osvgpu_d3d12_submit(struct osvgpu_d3d12_queue *queue, const UINT32 *words,
     UINT count)
 {
     const UINT32 number = queue->submitted + 1u;
     UINT at;
     if (!osvgpu_d3d12_take_slot(queue, &at))
-        return FALSE;
+        return E_OUTOFMEMORY;
     struct osvgpu_d3d12_buffer *buffer = &queue->buffers[at / OSVGPU_D3D12_SLOTS];
     const UINT slot = at % OSVGPU_D3D12_SLOTS;
     const UINT offset = slot * OSVGPU_D3D12_SLOT_BYTES;
@@ -631,45 +636,70 @@ static BOOL osvgpu_d3d12_submit(struct osvgpu_d3d12_queue *queue, const UINT32 *
         .BroadcastContextCount = 1,
     };
     submit.BroadcastContext[0] = queue->context;
-    if (FAILED(queue->device->kernel->pfnSubmitCommandCb(
-            queue->device->runtime_device, &submit)))
-        return FALSE;
+    const HRESULT status = queue->device->kernel->pfnSubmitCommandCb(
+        queue->device->runtime_device, &submit);
+    OSVGPU_D3D12_TRACE("D3D12 queue kernel SubmitCommandCb", status);
+    if (FAILED(status))
+        return status;
     buffer->taken[slot] = TRUE;
     buffer->used[slot] = number;
     queue->next = at + 1u;
     queue->submitted = number;
-    return TRUE;
+    return status;
 }
 
 static void APIENTRY osvgpu_d3d12_execute_command_lists(D3D12DDI_HCOMMANDQUEUE handle,
     UINT count, const D3D12DDI_HCOMMANDLIST *lists)
 {
     struct osvgpu_d3d12_queue *queue = osvgpu_d3d12_queue_from(handle);
-    if (!queue)
-        return;
-    struct osvgpu_d3d12_device *device = queue->device;
-    BOOL failed = count && !lists;
-    AcquireSRWLockExclusive(&queue->lock);
-    for (UINT i = 0; !failed && i < count &&
-         !InterlockedCompareExchange(&device->removed, 0, 0); ++i) {
-        const struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(lists[i]);
-        /* Skipping a list would let the fence behind it report work as done. */
-        failed = !list || !list->executable ||
-            !osvgpu_d3d12_submit(queue, list->words, list->count);
+    HRESULT status = E_INVALIDARG;
+    if (queue) {
+        struct osvgpu_d3d12_device *device = queue->device;
+        status = count && !lists ? E_INVALIDARG : S_OK;
+        AcquireSRWLockExclusive(&queue->lock);
+        for (UINT i = 0; SUCCEEDED(status) && i < count; ++i) {
+            if (InterlockedCompareExchange(&device->removed, 0, 0)) {
+                status = D3DDDIERR_DEVICEREMOVED;
+                break;
+            }
+            const struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(lists[i]);
+            /* A skipped list would let its following fence report completion. */
+            status = list && list->executable ? osvgpu_d3d12_submit(queue, list->words,
+                list->count) : E_INVALIDARG;
+        }
+        ReleaseSRWLockExclusive(&queue->lock);
+        if (FAILED(status))
+            osvgpu_d3d12_remove_device(device, status);
     }
-    ReleaseSRWLockExclusive(&queue->lock);
-    if (failed)
-        osvgpu_d3d12_remove_device(device);
+#if OSVGPU_D3D12_TRACE_ENABLED
+    char label[64];
+    snprintf(label, sizeof(label), "D3D12 queue Execute count=%u", count);
+    OSVGPU_D3D12_TRACE(label, status);
+#endif
 }
 
-/* The runtime is taken to signal and wait on the queue's context itself. The
- * mask names the adapters to do it on: the only one. */
-static void APIENTRY osvgpu_d3d12_fence_operation(D3D12DDI_HCOMMANDQUEUE queue,
+/* The runtime performs the fence operation on the queue context. The DDI
+ * returns the adapter mask, so these traces describe mask preparation. */
+static void osvgpu_d3d12_fence_operation(const char *label, D3D12DDIARG_FENCE_OPERATION *operation)
+{
+    (void)label;
+    if (operation)
+        operation->PhysicalAdapterMask = 1;
+    OSVGPU_D3D12_TRACE(label, operation ? S_OK : E_INVALIDARG);
+}
+
+static void APIENTRY osvgpu_d3d12_signal_fence(D3D12DDI_HCOMMANDQUEUE queue,
     D3D12DDIARG_FENCE_OPERATION *operation)
 {
     (void)queue;
-    if (operation)
-        operation->PhysicalAdapterMask = 1;
+    osvgpu_d3d12_fence_operation("D3D12 queue Signal", operation);
+}
+
+static void APIENTRY osvgpu_d3d12_wait_for_fence(D3D12DDI_HCOMMANDQUEUE queue,
+    D3D12DDIARG_FENCE_OPERATION *operation)
+{
+    (void)queue;
+    osvgpu_d3d12_fence_operation("D3D12 queue Wait", operation);
 }
 
 static SIZE_T APIENTRY osvgpu_d3d12_pool_size(D3D12DDI_HDEVICE device,
@@ -807,7 +837,8 @@ static void APIENTRY osvgpu_d3d12_reset_list(D3D12DDI_HCOMMANDLIST handle,
     list->executable = FALSE;
     list->recording_error = S_OK;
     list->unsupported_offset = 0;
-    list->pipeline = (D3D12DDI_HPIPELINESTATE){0};
+    list->predication = FALSE;
+    list->protected_session = FALSE;
     list->count = 0;
     OSVGPU_D3D12_TRACE("D3D12 list Reset", S_OK);
 }
@@ -833,6 +864,15 @@ static void APIENTRY osvgpu_d3d12_close_list(D3D12DDI_HCOMMANDLIST handle)
 #endif
 }
 
+static void osvgpu_d3d12_unsupported_command(D3D12DDI_HCOMMANDLIST handle, SIZE_T offset)
+{
+    struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(handle);
+    if (list && SUCCEEDED(list->recording_error)) {
+        list->unsupported_offset = offset;
+        osvgpu_d3d12_fail_list(list, E_OUTOFMEMORY);
+    }
+}
+
 /* Every mode is recorded as the strongest one: the release waits for the work
  * before it. Nothing is recorded unless every parameter is usable. */
 static void APIENTRY osvgpu_d3d12_write_buffer_immediate(D3D12DDI_HCOMMANDLIST handle,
@@ -844,6 +884,11 @@ static void APIENTRY osvgpu_d3d12_write_buffer_immediate(D3D12DDI_HCOMMANDLIST h
         return;
     if (!list->recording || (count && !params)) {
         osvgpu_d3d12_fail_list(list, E_INVALIDARG);
+        return;
+    }
+    if (count && list->protected_session) {
+        osvgpu_d3d12_unsupported_command(handle,
+            offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfnWriteBufferImmediate));
         return;
     }
     if (count > (OSVGPU_D3D12_LIST_DWORDS - list->count) / OSVGPU_HOST_SEMA_DWORDS) {
@@ -863,29 +908,6 @@ static void APIENTRY osvgpu_d3d12_write_buffer_immediate(D3D12DDI_HCOMMANDLIST h
         list->count += OSVGPU_HOST_SEMA_DWORDS;
     }
 }
-
-static void osvgpu_d3d12_unsupported_command(D3D12DDI_HCOMMANDLIST handle, SIZE_T offset)
-{
-    struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(handle);
-    if (list && SUCCEEDED(list->recording_error)) {
-        list->unsupported_offset = offset;
-        osvgpu_d3d12_fail_list(list, E_OUTOFMEMORY);
-    }
-}
-
-/* The empty forms never bind state or append push buffer words. */
-static void osvgpu_d3d12_empty_state(D3D12DDI_HCOMMANDLIST list, const char *label,
-    SIZE_T offset, BOOL empty)
-{
-    OSVGPU_D3D12_TRACE(label, empty ? S_OK : E_OUTOFMEMORY);
-    (void)label;
-    if (!empty)
-        osvgpu_d3d12_unsupported_command(list, offset);
-}
-
-#define OSVGPU_D3D12_EMPTY_STATE(member, empty) \
-    osvgpu_d3d12_empty_state(list, "D3D12 list " #member, \
-        offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfn##member), (empty))
 
 #define OSVGPU_D3D12_GRAPHICS_PSO UINT64_C(0x4f5356504750534f)
 #define OSVGPU_D3D12_COMPUTE_PSO  UINT64_C(0x4f5356504350534f)
@@ -910,98 +932,334 @@ static const char *osvgpu_d3d12_pipeline_kind(UINT64 tag)
 }
 #endif
 
-/* A PSO only takes effect when a draw, dispatch or indirect execution
- * consumes it. Those slots still fail recording. */
-static void APIENTRY osvgpu_d3d12_set_pipeline_state(D3D12DDI_HCOMMANDLIST handle,
-    D3D12DDI_HPIPELINESTATE pipeline)
+/* These calls do not emit commands. The two bits below keep supported
+ * memory operations from running under unsupported execution state. */
+static void APIENTRY osvgpu_d3d12_list_SetPredication(D3D12DDI_HCOMMANDLIST handle,
+    D3D12DDI_HRESOURCE resource, UINT64 offset,
+    D3D12DDI_PREDICATION_OP op)
+{
+    (void)offset;
+    (void)op;
+    struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(handle);
+    if (list)
+        list->predication = resource.pDrvPrivate != NULL;
+    OSVGPU_D3D12_TRACE("D3D12 list SetPredication", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetProtectedResourceSession(D3D12DDI_HCOMMANDLIST handle,
+    D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session)
 {
     struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(handle);
-    if (!list)
-        return;
-    list->pipeline = pipeline;
+    if (list)
+        list->protected_session = session.pDrvPrivate != NULL;
+    OSVGPU_D3D12_TRACE("D3D12 list SetProtectedResourceSession", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetPipelineState(D3D12DDI_HCOMMANDLIST list,
+    D3D12DDI_HPIPELINESTATE pipeline)
+{
+    (void)list;
+    (void)pipeline;
 #if OSVGPU_D3D12_TRACE_ENABLED
-    const UINT64 tag = osvgpu_d3d12_private_tag(pipeline.pDrvPrivate);
-    const BOOL tagged = tag == OSVGPU_D3D12_GRAPHICS_PSO || tag == OSVGPU_D3D12_COMPUTE_PSO;
-    char label[144];
-    snprintf(label, sizeof(label), "D3D12 list SetPipelineState handle=%p kind=%s tag=%s",
-        pipeline.pDrvPrivate, osvgpu_d3d12_pipeline_kind(tag),
-        tagged ? "valid" : pipeline.pDrvPrivate ? "warning: missing" : "none");
+    char label[70];
+    snprintf(label, sizeof(label), "D3D12 list SetPipelineState handle=%p", pipeline.pDrvPrivate);
     OSVGPU_D3D12_TRACE(label, S_OK);
 #endif
 }
 
-static void APIENTRY osvgpu_d3d12_set_descriptor_heaps(D3D12DDI_HCOMMANDLIST list,
-    UINT count, D3D12DDI_HDESCRIPTORHEAP *heaps)
+/* The remaining setters have no consumer in the implemented command set. */
+static void APIENTRY osvgpu_d3d12_list_IaSetTopology(D3D12DDI_HCOMMANDLIST list,
+    D3D12DDI_PRIMITIVE_TOPOLOGY topology)
 {
-    (void)heaps;
-    OSVGPU_D3D12_EMPTY_STATE(SetDescriptorHeaps, !count);
+    (void)list;
+    (void)topology;
+    OSVGPU_D3D12_TRACE("D3D12 list IaSetTopology", S_OK);
 }
 
-static void APIENTRY osvgpu_d3d12_set_predication(D3D12DDI_HCOMMANDLIST list,
-    D3D12DDI_HRESOURCE resource, UINT64 offset, D3D12DDI_PREDICATION_OP op)
+static void APIENTRY osvgpu_d3d12_list_RsSetViewports(D3D12DDI_HCOMMANDLIST list,
+    UINT Count, const D3D12DDI_VIEWPORT *value)
 {
-    (void)offset;
-    (void)op;
-    OSVGPU_D3D12_EMPTY_STATE(SetPredication, !resource.pDrvPrivate);
+    (void)list;
+    (void)Count;
+    (void)value;
+    OSVGPU_D3D12_TRACE("D3D12 list RsSetViewports", S_OK);
 }
 
-static void APIENTRY osvgpu_d3d12_set_compute_root_signature(D3D12DDI_HCOMMANDLIST list,
-    D3D12DDI_HROOTSIGNATURE signature)
+static void APIENTRY osvgpu_d3d12_list_RsSetScissorRects(D3D12DDI_HCOMMANDLIST list,
+    UINT Count, const D3D12DDI_RECT *value)
 {
-    OSVGPU_D3D12_EMPTY_STATE(SetComputeRootSignature, !signature.pDrvPrivate);
+    (void)list;
+    (void)Count;
+    (void)value;
+    OSVGPU_D3D12_TRACE("D3D12 list RsSetScissorRects", S_OK);
 }
 
-static void APIENTRY osvgpu_d3d12_set_graphics_root_signature(D3D12DDI_HCOMMANDLIST list,
-    D3D12DDI_HROOTSIGNATURE signature)
+static void APIENTRY osvgpu_d3d12_list_OmSetBlendFactor(D3D12DDI_HCOMMANDLIST list,
+    const FLOAT *factor)
 {
-    OSVGPU_D3D12_EMPTY_STATE(SetGraphicsRootSignature, !signature.pDrvPrivate);
+    (void)list;
+    (void)factor;
+    OSVGPU_D3D12_TRACE("D3D12 list OmSetBlendFactor", S_OK);
 }
 
-static void APIENTRY osvgpu_d3d12_clear_root_arguments(D3D12DDI_HCOMMANDLIST list)
+static void APIENTRY osvgpu_d3d12_list_OmSetStencilRef(D3D12DDI_HCOMMANDLIST list,
+    UINT ref)
+{
+    (void)list;
+    (void)ref;
+    OSVGPU_D3D12_TRACE("D3D12 list OmSetStencilRef", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetDescriptorHeaps(D3D12DDI_HCOMMANDLIST list,
+    UINT NumDescriptorHeaps, D3D12DDI_HDESCRIPTORHEAP *value)
+{
+    (void)list;
+    (void)NumDescriptorHeaps;
+    (void)value;
+    OSVGPU_D3D12_TRACE("D3D12 list SetDescriptorHeaps", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetComputeRootSignature(D3D12DDI_HCOMMANDLIST list,
+    D3D12DDI_HROOTSIGNATURE value)
+{
+    (void)list;
+    (void)value;
+    OSVGPU_D3D12_TRACE("D3D12 list SetComputeRootSignature", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetGraphicsRootSignature(D3D12DDI_HCOMMANDLIST list,
+    D3D12DDI_HROOTSIGNATURE value)
+{
+    (void)list;
+    (void)value;
+    OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRootSignature", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetComputeRootDescriptorTable(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BaseDescriptor;
+    OSVGPU_D3D12_TRACE("D3D12 list SetComputeRootDescriptorTable", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetGraphicsRootDescriptorTable(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BaseDescriptor;
+    OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRootDescriptorTable", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetComputeRoot32BitConstant(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, UINT SrcData,
+    UINT DestOffsetIn32BitValues)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)SrcData;
+    (void)DestOffsetIn32BitValues;
+    OSVGPU_D3D12_TRACE("D3D12 list SetComputeRoot32BitConstant", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetGraphicsRoot32BitConstant(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, UINT SrcData,
+    UINT DestOffsetIn32BitValues)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)SrcData;
+    (void)DestOffsetIn32BitValues;
+    OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRoot32BitConstant", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetComputeRoot32BitConstants(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, UINT Num32BitValuesToSet,
+    const void *pSrcData, UINT DestOffsetIn32BitValues)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)Num32BitValuesToSet;
+    (void)pSrcData;
+    (void)DestOffsetIn32BitValues;
+    OSVGPU_D3D12_TRACE("D3D12 list SetComputeRoot32BitConstants", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetGraphicsRoot32BitConstants(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, UINT Num32BitValuesToSet,
+    const void *pSrcData, UINT DestOffsetIn32BitValues)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)Num32BitValuesToSet;
+    (void)pSrcData;
+    (void)DestOffsetIn32BitValues;
+    OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRoot32BitConstants", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetComputeRootConstantBufferView(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_VIRTUAL_ADDRESS BufferLocation)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BufferLocation;
+    OSVGPU_D3D12_TRACE("D3D12 list SetComputeRootConstantBufferView", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetGraphicsRootConstantBufferView(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_VIRTUAL_ADDRESS BufferLocation)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BufferLocation;
+    OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRootConstantBufferView", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetComputeRootShaderResourceView(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_VIRTUAL_ADDRESS BufferLocation)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BufferLocation;
+    OSVGPU_D3D12_TRACE("D3D12 list SetComputeRootShaderResourceView", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetGraphicsRootShaderResourceView(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_VIRTUAL_ADDRESS BufferLocation)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BufferLocation;
+    OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRootShaderResourceView", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetComputeRootUnorderedAccessView(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_VIRTUAL_ADDRESS BufferLocation)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BufferLocation;
+    OSVGPU_D3D12_TRACE("D3D12 list SetComputeRootUnorderedAccessView", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetGraphicsRootUnorderedAccessView(D3D12DDI_HCOMMANDLIST list,
+    UINT RootParameterIndex, D3D12DDI_GPU_VIRTUAL_ADDRESS BufferLocation)
+{
+    (void)list;
+    (void)RootParameterIndex;
+    (void)BufferLocation;
+    OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRootUnorderedAccessView", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_IASetIndexBuffer(D3D12DDI_HCOMMANDLIST list,
+    const D3D12DDI_INDEX_BUFFER_VIEW *pDesc)
+{
+    (void)list;
+    (void)pDesc;
+    OSVGPU_D3D12_TRACE("D3D12 list IASetIndexBuffer", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_IASetVertexBuffers(D3D12DDI_HCOMMANDLIST list,
+    UINT StartSlot, UINT NumViews,
+    const D3D12DDI_VERTEX_BUFFER_VIEW *pViews)
+{
+    (void)list;
+    (void)StartSlot;
+    (void)NumViews;
+    (void)pViews;
+    OSVGPU_D3D12_TRACE("D3D12 list IASetVertexBuffers", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SOSetTargets(D3D12DDI_HCOMMANDLIST list,
+    UINT StartSlot, UINT NumViews,
+    const D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW *pViews)
+{
+    (void)list;
+    (void)StartSlot;
+    (void)NumViews;
+    (void)pViews;
+    OSVGPU_D3D12_TRACE("D3D12 list SOSetTargets", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_OMSetRenderTargets(D3D12DDI_HCOMMANDLIST list,
+    UINT NumRenderTargetDescriptors, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *pRenderTargetDescriptors,
+    BOOL RTsSingleHandleToDescriptorRange, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *pDepthStencilDescriptor)
+{
+    (void)list;
+    (void)NumRenderTargetDescriptors;
+    (void)pRenderTargetDescriptors;
+    (void)RTsSingleHandleToDescriptorRange;
+    (void)pDepthStencilDescriptor;
+    OSVGPU_D3D12_TRACE("D3D12 list OMSetRenderTargets", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetMarker(D3D12DDI_HCOMMANDLIST list,
+    UINT64 marker)
+{
+    (void)list;
+    (void)marker;
+    OSVGPU_D3D12_TRACE("D3D12 list SetMarker", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_ClearRootArguments(D3D12DDI_HCOMMANDLIST list)
 {
     (void)list;
     OSVGPU_D3D12_TRACE("D3D12 list ClearRootArguments", S_OK);
 }
 
-static void APIENTRY osvgpu_d3d12_set_viewports(D3D12DDI_HCOMMANDLIST list,
-    UINT count, const D3D12DDI_VIEWPORT *viewports)
-{
-    (void)viewports;
-    OSVGPU_D3D12_EMPTY_STATE(RsSetViewports, !count);
-}
-
-static void APIENTRY osvgpu_d3d12_set_scissors(D3D12DDI_HCOMMANDLIST list,
-    UINT count, const D3D12DDI_RECT *rects)
-{
-    (void)rects;
-    OSVGPU_D3D12_EMPTY_STATE(RsSetScissorRects, !count);
-}
-
-static void APIENTRY osvgpu_d3d12_set_topology(D3D12DDI_HCOMMANDLIST list,
-    D3D12DDI_PRIMITIVE_TOPOLOGY topology)
-{
-    OSVGPU_D3D12_EMPTY_STATE(IaSetTopology, topology == 0);
-}
-
-static void APIENTRY osvgpu_d3d12_set_stencil_ref(D3D12DDI_HCOMMANDLIST list, UINT ref)
-{
-    OSVGPU_D3D12_EMPTY_STATE(OmSetStencilRef, !ref);
-}
-
-static void APIENTRY osvgpu_d3d12_set_blend_factor(D3D12DDI_HCOMMANDLIST list,
-    const FLOAT factor[4])
-{
-    OSVGPU_D3D12_EMPTY_STATE(OmSetBlendFactor,
-        factor && !factor[0] && !factor[1] && !factor[2] && !factor[3]);
-}
-#undef OSVGPU_D3D12_EMPTY_STATE
-
-/* 0062 exposes a marker slot, with no separate BeginEvent or EndEvent DDI. */
-static void APIENTRY osvgpu_d3d12_set_marker(D3D12DDI_HCOMMANDLIST list, UINT64 marker)
+static void APIENTRY osvgpu_d3d12_list_OMSetDepthBounds(D3D12DDI_HCOMMANDLIST list,
+    FLOAT Min, FLOAT Max)
 {
     (void)list;
-    (void)marker;
-    OSVGPU_D3D12_TRACE("D3D12 list SetMarker", S_OK);
+    (void)Min;
+    (void)Max;
+    OSVGPU_D3D12_TRACE("D3D12 list OMSetDepthBounds", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetSamplePositions(D3D12DDI_HCOMMANDLIST list,
+    UINT NumSamplesPerPixel, UINT NumPixels,
+    __in_ecount(NumSamplesPerPixel*NumPixels) D3D12DDI_SAMPLE_POSITION *pSamplePositions)
+{
+    (void)list;
+    (void)NumSamplesPerPixel;
+    (void)NumPixels;
+    (void)pSamplePositions;
+    OSVGPU_D3D12_TRACE("D3D12 list SetSamplePositions", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetViewInstanceMask(D3D12DDI_HCOMMANDLIST list,
+    UINT Mask)
+{
+    (void)list;
+    (void)Mask;
+    OSVGPU_D3D12_TRACE("D3D12 list SetViewInstanceMask", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_SetPipelineState1(D3D12DDI_HCOMMANDLIST list,
+    D3D12DDI_HSTATEOBJECT_0054 state)
+{
+    (void)list;
+    (void)state;
+    OSVGPU_D3D12_TRACE("D3D12 list SetPipelineState1", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_RSSetShadingRate(D3D12DDI_HCOMMANDLIST list,
+    D3D12DDI_SHADING_RATE_0062 ShadingRate, const D3D12DDI_SHADING_RATE_COMBINER_0062 *Combiners)
+{
+    (void)list;
+    (void)ShadingRate;
+    (void)Combiners;
+    OSVGPU_D3D12_TRACE("D3D12 list RSSetShadingRate", S_OK);
+}
+
+static void APIENTRY osvgpu_d3d12_list_RSSetShadingRateImage(D3D12DDI_HCOMMANDLIST list,
+    D3D12DDI_HRESOURCE hShadingRateImage)
+{
+    (void)list;
+    (void)hShadingRateImage;
+    OSVGPU_D3D12_TRACE("D3D12 list RSSetShadingRateImage", S_OK);
 }
 
 static void osvgpu_d3d12_fill_queue_slots(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
@@ -1030,18 +1288,41 @@ static void osvgpu_d3d12_fill_list_table(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 *fu
     funcs->pfnResetCommandList = osvgpu_d3d12_reset_list;
     funcs->pfnWriteBufferImmediate = osvgpu_d3d12_write_buffer_immediate;
     funcs->pfnCopyBufferRegion = osvgpu_d3d12_copy_buffer_region;
-    funcs->pfnSetPipelineState = osvgpu_d3d12_set_pipeline_state;
-    funcs->pfnSetDescriptorHeaps = osvgpu_d3d12_set_descriptor_heaps;
-    funcs->pfnSetPredication = osvgpu_d3d12_set_predication;
-    funcs->pfnSetComputeRootSignature = osvgpu_d3d12_set_compute_root_signature;
-    funcs->pfnSetGraphicsRootSignature = osvgpu_d3d12_set_graphics_root_signature;
-    funcs->pfnClearRootArguments = osvgpu_d3d12_clear_root_arguments;
-    funcs->pfnRsSetViewports = osvgpu_d3d12_set_viewports;
-    funcs->pfnRsSetScissorRects = osvgpu_d3d12_set_scissors;
-    funcs->pfnIaSetTopology = osvgpu_d3d12_set_topology;
-    funcs->pfnOmSetStencilRef = osvgpu_d3d12_set_stencil_ref;
-    funcs->pfnOmSetBlendFactor = osvgpu_d3d12_set_blend_factor;
-    funcs->pfnSetMarker = osvgpu_d3d12_set_marker;
+    funcs->pfnSetPredication = osvgpu_d3d12_list_SetPredication;
+    funcs->pfnIaSetTopology = osvgpu_d3d12_list_IaSetTopology;
+    funcs->pfnRsSetViewports = osvgpu_d3d12_list_RsSetViewports;
+    funcs->pfnRsSetScissorRects = osvgpu_d3d12_list_RsSetScissorRects;
+    funcs->pfnOmSetBlendFactor = osvgpu_d3d12_list_OmSetBlendFactor;
+    funcs->pfnOmSetStencilRef = osvgpu_d3d12_list_OmSetStencilRef;
+    funcs->pfnSetPipelineState = osvgpu_d3d12_list_SetPipelineState;
+    funcs->pfnSetDescriptorHeaps = osvgpu_d3d12_list_SetDescriptorHeaps;
+    funcs->pfnSetComputeRootSignature = osvgpu_d3d12_list_SetComputeRootSignature;
+    funcs->pfnSetGraphicsRootSignature = osvgpu_d3d12_list_SetGraphicsRootSignature;
+    funcs->pfnSetComputeRootDescriptorTable = osvgpu_d3d12_list_SetComputeRootDescriptorTable;
+    funcs->pfnSetGraphicsRootDescriptorTable = osvgpu_d3d12_list_SetGraphicsRootDescriptorTable;
+    funcs->pfnSetComputeRoot32BitConstant = osvgpu_d3d12_list_SetComputeRoot32BitConstant;
+    funcs->pfnSetGraphicsRoot32BitConstant = osvgpu_d3d12_list_SetGraphicsRoot32BitConstant;
+    funcs->pfnSetComputeRoot32BitConstants = osvgpu_d3d12_list_SetComputeRoot32BitConstants;
+    funcs->pfnSetGraphicsRoot32BitConstants = osvgpu_d3d12_list_SetGraphicsRoot32BitConstants;
+    funcs->pfnSetComputeRootConstantBufferView = osvgpu_d3d12_list_SetComputeRootConstantBufferView;
+    funcs->pfnSetGraphicsRootConstantBufferView = osvgpu_d3d12_list_SetGraphicsRootConstantBufferView;
+    funcs->pfnSetComputeRootShaderResourceView = osvgpu_d3d12_list_SetComputeRootShaderResourceView;
+    funcs->pfnSetGraphicsRootShaderResourceView = osvgpu_d3d12_list_SetGraphicsRootShaderResourceView;
+    funcs->pfnSetComputeRootUnorderedAccessView = osvgpu_d3d12_list_SetComputeRootUnorderedAccessView;
+    funcs->pfnSetGraphicsRootUnorderedAccessView = osvgpu_d3d12_list_SetGraphicsRootUnorderedAccessView;
+    funcs->pfnIASetIndexBuffer = osvgpu_d3d12_list_IASetIndexBuffer;
+    funcs->pfnIASetVertexBuffers = osvgpu_d3d12_list_IASetVertexBuffers;
+    funcs->pfnSOSetTargets = osvgpu_d3d12_list_SOSetTargets;
+    funcs->pfnOMSetRenderTargets = osvgpu_d3d12_list_OMSetRenderTargets;
+    funcs->pfnSetMarker = osvgpu_d3d12_list_SetMarker;
+    funcs->pfnClearRootArguments = osvgpu_d3d12_list_ClearRootArguments;
+    funcs->pfnOMSetDepthBounds = osvgpu_d3d12_list_OMSetDepthBounds;
+    funcs->pfnSetSamplePositions = osvgpu_d3d12_list_SetSamplePositions;
+    funcs->pfnSetProtectedResourceSession = osvgpu_d3d12_list_SetProtectedResourceSession;
+    funcs->pfnSetViewInstanceMask = osvgpu_d3d12_list_SetViewInstanceMask;
+    funcs->pfnSetPipelineState1 = osvgpu_d3d12_list_SetPipelineState1;
+    funcs->pfnRSSetShadingRate = osvgpu_d3d12_list_RSSetShadingRate;
+    funcs->pfnRSSetShadingRateImage = osvgpu_d3d12_list_RSSetShadingRateImage;
 }
 
 static void osvgpu_d3d12_fill_queue_table(void *table, SIZE_T size)
@@ -1050,6 +1331,6 @@ static void osvgpu_d3d12_fill_queue_table(void *table, SIZE_T size)
         return;
     D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *funcs = table;
     funcs->pfnExecuteCommandLists = osvgpu_d3d12_execute_command_lists;
-    funcs->pfnSignalFence = osvgpu_d3d12_fence_operation;
-    funcs->pfnWaitForFence = osvgpu_d3d12_fence_operation;
+    funcs->pfnSignalFence = osvgpu_d3d12_signal_fence;
+    funcs->pfnWaitForFence = osvgpu_d3d12_wait_for_fence;
 }

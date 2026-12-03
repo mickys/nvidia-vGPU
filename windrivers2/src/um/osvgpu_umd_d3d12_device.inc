@@ -287,8 +287,8 @@ static void osvgpu_d3d12_trace_object(const char *operation, const void *handle,
 {
 #if OSVGPU_D3D12_TRACE_ENABLED
     char label[128];
-    snprintf(label, sizeof(label), "D3D12 %s handle=%p kind=%s", operation, handle,
-        tag == OSVGPU_D3D12_ROOT_TAG ? "root" : osvgpu_d3d12_pipeline_kind(tag));
+    snprintf(label, sizeof(label), "D3D12 %s kind=%s handle=%p", operation,
+        tag == OSVGPU_D3D12_ROOT_TAG ? "root" : osvgpu_d3d12_pipeline_kind(tag), handle);
     OSVGPU_D3D12_TRACE(label, status);
 #else
     (void)operation;

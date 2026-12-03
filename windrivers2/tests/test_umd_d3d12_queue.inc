@@ -692,12 +692,49 @@ static void drop_queue(D3D12DDI_HCOMMANDQUEUE queue)
     free(queue.pDrvPrivate);
 }
 
-static void bind_dummy_pipeline(D3D12DDI_HCOMMANDLIST list, UINT flags)
+static void replay_default_state(D3D12DDI_HCOMMANDLIST list, UINT flags)
 {
-    if (flags & D3D12DDI_COMMAND_QUEUE_FLAG_3D)
-        mock_selected_list->pfnSetPipelineState(list, dummy_graphics);
-    else if (flags & D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE)
-        mock_selected_list->pfnSetPipelineState(list, dummy_compute);
+    const D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 *ddi = mock_selected_list;
+    const BOOL direct = (flags & D3D12DDI_COMMAND_QUEUE_FLAG_3D) != 0;
+    if (!(flags & D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE))
+        return;
+
+    ddi->pfnSetPipelineState(list, direct ? dummy_graphics : dummy_compute);
+    if (direct)
+        ddi->pfnIaSetTopology(list, 0);
+    ddi->pfnSetDescriptorHeaps(list, 0, NULL);
+    if (direct) {
+        _Static_assert(offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfnIASetVertexBuffers)
+            == 0x170, "trial 2908 vertex buffer slot");
+        ddi->pfnIASetVertexBuffers(list, 0, 32, NULL);
+        ddi->pfnIASetIndexBuffer(list, NULL);
+    }
+    ddi->pfnSetPredication(list, (D3D12DDI_HRESOURCE){0}, 0, 0);
+    if (direct) {
+        ddi->pfnRsSetViewports(list, 0, NULL);
+        ddi->pfnRsSetScissorRects(list, 0, NULL);
+        ddi->pfnOmSetBlendFactor(list, (const FLOAT[4]){1, 1, 1, 1});
+        ddi->pfnOmSetStencilRef(list, 0);
+    }
+    ddi->pfnSetComputeRootSignature(list, (D3D12DDI_HROOTSIGNATURE){0});
+    ddi->pfnSetComputeRootSignature(list, dummy_root);
+    if (direct) {
+        ddi->pfnSetGraphicsRootSignature(list, (D3D12DDI_HROOTSIGNATURE){0});
+        ddi->pfnSetGraphicsRootSignature(list, dummy_root);
+        ddi->pfnSOSetTargets(list, 0, 4, NULL);
+        ddi->pfnOMSetRenderTargets(list, 0, NULL, FALSE, NULL);
+    }
+    ddi->pfnClearRootArguments(list);
+    if (direct) {
+        ddi->pfnOMSetDepthBounds(list, 0, 1);
+        ddi->pfnSetSamplePositions(list, 0, 0, NULL);
+    }
+    ddi->pfnSetProtectedResourceSession(list, (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){0});
+    if (direct) {
+        ddi->pfnSetViewInstanceMask(list, 0);
+        ddi->pfnRSSetShadingRate(list, 0, NULL);
+        ddi->pfnRSSetShadingRateImage(list, (D3D12DDI_HRESOURCE){0});
+    }
 }
 
 static HRESULT make_list_with(const D3D12DDIARG_CREATE_COMMAND_LIST_0040 *args,
@@ -709,7 +746,7 @@ static HRESULT make_list_with(const D3D12DDIARG_CREATE_COMMAND_LIST_0040 *args,
     const HRESULT status = device_funcs.pfnCreateCommandList(test_device, args, *list,
         (D3D12DDI_HRTCOMMANDLIST){MOCK_RT_LIST});
     if (SUCCEEDED(status))
-        bind_dummy_pipeline(*list, args->QueueFlags);
+        replay_default_state(*list, args->QueueFlags);
     return status;
 }
 
@@ -725,7 +762,7 @@ static void reset_list_with(D3D12DDI_HCOMMANDLIST list, UINT flags)
 {
     const D3D12DDIARG_RESETCOMMANDLIST_0040 args = {.hDrvCommandRecorder = test_recorder};
     mock_selected_list->pfnResetCommandList(list, &args);
-    bind_dummy_pipeline(list, flags);
+    replay_default_state(list, flags);
 }
 
 static void reset_list(D3D12DDI_HCOMMANDLIST list)
@@ -1525,7 +1562,7 @@ static int check_guest_callbacks(const D3D12DDI_ADAPTERFUNCS *funcs,
         D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
     };
     D3D12DDI_HCOMMANDQUEUE queues[3];
-    D3D12DDI_HCOMMANDLIST lists[3], empty;
+    D3D12DDI_HCOMMANDLIST lists[3];
     mock_reset(MOCK_GPU_AT_ONCE);
     CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_CALLBACKS));
     trace_refusal[0] = 0;
@@ -1536,41 +1573,39 @@ static int check_guest_callbacks(const D3D12DDI_ADAPTERFUNCS *funcs,
         const D3D12DDIARG_CREATE_COMMAND_LIST_0040 list_args = {
             .Type = D3D12DDI_COMMAND_LIST_TYPE_DIRECT,
             .QueueFlags = (D3D12DDI_COMMAND_QUEUE_FLAGS)kinds[i], .NodeMask = 1};
-        static const char *const bindings[] = {"kind=graphics tag=valid", "kind=compute tag=valid", ""};
         trace_pipeline[0] = 0;
         CHECK(make_list_with(&list_args, &lists[i]) == S_OK);
-        CHECK(i == 2 ? !trace_pipeline[0] : strstr(trace_pipeline, bindings[i]) != NULL);
         CHECK(mock_selected_list == &list_funcs_alternate);
-        trace_pipeline[0] = 0;
-        reset_list_with(lists[i], kinds[i]);
-        CHECK(i == 2 ? !trace_pipeline[0] : strstr(trace_pipeline, bindings[i]) != NULL);
-        mock_selected_list->pfnCloseCommandList(lists[i]);
-        CHECK(!mock.list_errors && trace_close_status == S_OK &&
-              !strcmp(trace_close, "D3D12 list Close"));
+        for (int recording = 0; recording < 2; ++recording) {
+            if (recording) {
+                trace_pipeline[0] = 0;
+                reset_list_with(lists[i], kinds[i]);
+            }
+            CHECK(i == 2 ? !trace_pipeline[0] : strstr(trace_pipeline, "handle=") != NULL);
+            mock_selected_list->pfnCloseCommandList(lists[i]);
+            CHECK(!mock.list_errors && trace_close_status == S_OK &&
+                  !strcmp(trace_close, "D3D12 list Close"));
+            execute_one(queues[i], lists[i]);
+        }
     }
     CHECK(!trace_refusal[0] && mock.kernel_paging_calls == 3 && mock.paging_queues == 3 &&
           mock.contexts == 3 && mock.allocations == 3 && mock.mappings == 3 && !mock.bad_call);
-    CHECK(make_list(&empty) == S_OK);
-    reset_list(empty);
-    list_funcs.pfnCloseCommandList(empty);
     for (int i = 0; i < 3; ++i) {
         reset_list_with(lists[i], kinds[i]);
         write_word(lists[i], (UINT)i, 0x290 + (UINT32)i);
         list_funcs.pfnCloseCommandList(lists[i]);
         execute_one(queues[i], lists[i]);
-        execute_one(queues[i], empty);
         CHECK(mock.target[i] == 0x290 + (UINT32)i);
     }
-    CHECK(mock.submitted == 6 && !mock.fault && !mock.bad_call && !mock.errors &&
+    CHECK(mock.submitted == 9 && !mock.fault && !mock.bad_call && !mock.errors &&
           !mock.list_errors);
     for (int i = 0; i < 3; ++i) {
-        CHECK(mock.submissions[2 * i].context == mock.submissions[2 * i + 1].context);
+        CHECK(mock.submissions[2 * i].context == mock.submissions[2 * i + 1].context &&
+              mock.submissions[2 * i].context == mock.submissions[6 + i].context);
         device_funcs.pfnDestroyCommandList(test_device, lists[i]);
         free(lists[i].pDrvPrivate);
         drop_queue(queues[i]);
     }
-    device_funcs.pfnDestroyCommandList(test_device, empty);
-    free(empty.pDrvPrivate);
     CHECK(nothing_left() && !mock.bad_call && !mock.errors);
 
     /* A failed kernel paging queue is reported as the callback's failure and
@@ -1612,7 +1647,7 @@ static BOOL rejected_list_call(D3D12DDI_HCOMMANDLIST list, SIZE_T offset)
         !strcmp(trace_close, expected);
 }
 
-static int check_unsupported_list_state(D3D12DDI_HCOMMANDLIST list)
+static int check_list_action_refusals(D3D12DDI_HCOMMANDLIST list)
 {
     UINT64 storage = 0;
     D3D12DDI_HDESCRIPTORHEAP heap = {&storage};
@@ -1621,24 +1656,66 @@ static int check_unsupported_list_state(D3D12DDI_HCOMMANDLIST list)
     const D3D12DDI_RECT scissor = {0, 0, 16, 16};
     const FLOAT blend[4] = {1, 0, 0, 1};
 
+    mock.list_errors = 0;
+    reset_list(list);
+    mock_selected_list->pfnSetDescriptorHeaps(list, 1, &heap);
+    mock_selected_list->pfnSetPredication(list, resource, 0, D3D12DDI_PREDICATION_OP_EQUAL_ZERO);
+    mock_selected_list->pfnSetComputeRootSignature(list, dummy_root);
+    mock_selected_list->pfnSetGraphicsRootSignature(list, dummy_root);
+    mock_selected_list->pfnIaSetTopology(list, D3D12DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    mock_selected_list->pfnRsSetViewports(list, 1, &viewport);
+    mock_selected_list->pfnRsSetScissorRects(list, 1, &scissor);
+    mock_selected_list->pfnOmSetStencilRef(list, 1);
+    mock_selected_list->pfnOmSetBlendFactor(list, blend);
+    mock_selected_list->pfnCloseCommandList(list);
+    CHECK(!mock.list_errors && trace_close_status == S_OK);
+
+    reset_list(list);
+    mock_selected_list->pfnSetPredication(list, resource, 0,
+        D3D12DDI_PREDICATION_OP_EQUAL_ZERO);
+    CHECK(!mock.list_errors);
+    mock_selected_list->pfnCopyBufferRegion(list, (D3D12DDIARG_BUFFER_PLACEMENT){0},
+        (D3D12DDIARG_BUFFER_PLACEMENT){0}, 4);
+    CHECK(rejected_list_call(list, offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062,
+        pfnCopyBufferRegion)));
+
+    mock.list_errors = 0;
+    reset_list(list);
+    mock_selected_list->pfnSetProtectedResourceSession(list,
+        (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){&storage});
+    CHECK(!mock.list_errors);
+    write_word(list, 0, 0x2909);
+    CHECK(rejected_list_call(list, offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062,
+        pfnWriteBufferImmediate)));
+
 #define REJECT(member, ...) do { \
     mock.list_errors = 0; \
     reset_list(list); \
+    CHECK(!mock.list_errors); \
     mock_selected_list->pfn##member(list, __VA_ARGS__); \
     CHECK(rejected_list_call(list, offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfn##member))); \
 } while (0)
-    REJECT(SetDescriptorHeaps, 1, &heap);
-    REJECT(SetPredication, resource, 0, D3D12DDI_PREDICATION_OP_EQUAL_ZERO);
-    REJECT(SetComputeRootSignature, dummy_root);
-    REJECT(SetGraphicsRootSignature, dummy_root);
-    REJECT(IaSetTopology, D3D12DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    REJECT(RsSetViewports, 1, &viewport);
-    REJECT(RsSetScissorRects, 1, &scissor);
-    REJECT(OmSetStencilRef, 1);
-    REJECT(OmSetBlendFactor, blend);
     REJECT(Dispatch, 1, 1, 1);
+    REJECT(ExecuteBundle, list);
     REJECT(ExecuteIndirect, (D3D12DDI_HCOMMANDSIGNATURE){&storage}, 1,
         (D3D12DDIARG_BUFFER_PLACEMENT){0}, (D3D12DDIARG_BUFFER_PLACEMENT){0});
+    REJECT(ClearRenderTargetView, (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0}, blend, 0, NULL);
+    REJECT(ClearDepthStencilView, (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0}, 1, 1, 0, 0, NULL);
+    REJECT(ClearUnorderedAccessViewUint, (D3D12DDI_GPU_DESCRIPTOR_HANDLE){0},
+        (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0}, resource, (const UINT[4]){0}, 0, NULL);
+    REJECT(ResourceCopy, resource, resource);
+    REJECT(CopyTextureRegion, NULL, (D3D12DDIARG_PLACED_RESOURCE){0}, 0, 0, 0,
+        NULL, (D3D12DDIARG_PLACED_RESOURCE){0}, NULL);
+    REJECT(AtomicCopyBufferRegion, (D3D12DDIARG_BUFFER_PLACEMENT){0},
+        (D3D12DDIARG_BUFFER_PLACEMENT){0}, 4);
+    REJECT(ResourceResolveSubresource, resource, 0, resource, 0, DXGI_FORMAT_UNKNOWN);
+    REJECT(DiscardResource, resource, NULL);
+    REJECT(ResourceBarrier, 1, &(const D3D12DDIARG_RESOURCE_BARRIER_0022){0});
+    REJECT(Blt, NULL);
+    REJECT(Present, (D3D12DDI_HCOMMANDQUEUE){0}, NULL, NULL, NULL, NULL);
+    REJECT(BeginQuery, (D3D12DDI_HQUERYHEAP){0}, 0, 0);
+    REJECT(DispatchRays, NULL);
+    REJECT(InitializeMetaCommand, (D3D12DDI_HMETACOMMAND_0052){0}, NULL, 0);
 #undef REJECT
 
     mock.list_errors = 0;
@@ -1701,7 +1778,7 @@ static int check_empty_list_dispatch(const D3D12DDI_ADAPTERFUNCS *funcs,
     const UINT64 unknown_pso = 0;
     mock_selected_list->pfnSetPipelineState(list,
         (D3D12DDI_HPIPELINESTATE){(void *)&unknown_pso});
-    CHECK(!mock.list_errors && strstr(trace_pipeline, "warning: missing"));
+    CHECK(!mock.list_errors && strstr(trace_pipeline, "handle="));
     mock_selected_list->pfnSetPipelineState(list, dummy_graphics);
     mock_selected_list->pfnDrawInstanced(list, 3, 1, 0, 0);
     CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY &&
@@ -1735,7 +1812,7 @@ static int check_empty_list_dispatch(const D3D12DDI_ADAPTERFUNCS *funcs,
     CHECK(osvgpu_d3d12_list_from(list)->executable);
     mock_selected_list->pfnDrawInstanced(list, 3, 1, 0, 0);
     CHECK(mock.list_errors == 1 && !osvgpu_d3d12_list_from(list)->executable);
-    CHECK(!check_unsupported_list_state(list));
+    CHECK(!check_list_action_refusals(list));
 
     device_funcs.pfnDestroyCommandList(test_device, list);
     device_funcs.pfnDestroyCommandPool(test_device, pool);

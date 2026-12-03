@@ -169,7 +169,8 @@ static BOOL osvgpu_d3d12_buffer_span(struct osvgpu_d3d12_device *device,
  * both. DestroyDevice is a UMD callback and does not prove VidMm has drained. */
 static PVOID volatile osvgpu_d3d12_retained_backings;
 
-static void osvgpu_d3d12_retain_backing(struct osvgpu_d3d12_heap_backing *backing)
+static void osvgpu_d3d12_retain_backing(struct osvgpu_d3d12_heap_backing *backing,
+    HRESULT reason)
 {
     struct osvgpu_d3d12_device *device = backing->device;
     backing->device = NULL;
@@ -182,7 +183,7 @@ static void osvgpu_d3d12_retain_backing(struct osvgpu_d3d12_heap_backing *backin
         head = InterlockedCompareExchangePointer(&osvgpu_d3d12_retained_backings,
             backing, previous);
     } while (head != previous);
-    osvgpu_d3d12_remove_device(device);
+    osvgpu_d3d12_remove_device(device, reason);
 }
 
 static void osvgpu_d3d12_release_backing(struct osvgpu_d3d12_heap_backing *backing)
@@ -190,13 +191,15 @@ static void osvgpu_d3d12_release_backing(struct osvgpu_d3d12_heap_backing *backi
     if (InterlockedDecrement(&backing->references))
         return;
     struct osvgpu_d3d12_device *device = backing->device;
+    HRESULT status;
     if (backing->allocation) {
         const D3D12DDICB_DEALLOCATE_0022 deallocate = {
             .NumAllocations = 1, .HandleList = &backing->allocation,
             .Flags = D3D12DDI_DEALLOCATE_FLAGS_0022_SYNCHRONOUS_DESTROY,
         };
-        if (FAILED(device->core->pfnDeallocateCb(
-                (D3D12DDI_HRTDEVICE){device->runtime_device}, &deallocate)))
+        status = device->core->pfnDeallocateCb(
+            (D3D12DDI_HRTDEVICE){device->runtime_device}, &deallocate);
+        if (FAILED(status))
             goto uncertain;
         backing->allocation = 0;
     }
@@ -210,7 +213,8 @@ static void osvgpu_d3d12_release_backing(struct osvgpu_d3d12_heap_backing *backi
         const D3DDDICB_FREEGPUVIRTUALADDRESS unmap = {
             .BaseAddress = backing->address, .Size = backing->bytes,
         };
-        if (FAILED(device->kernel->pfnFreeGpuVirtualAddressCb(device->runtime_device, &unmap)))
+        status = device->kernel->pfnFreeGpuVirtualAddressCb(device->runtime_device, &unmap);
+        if (FAILED(status))
             goto uncertain;
         backing->address = 0;
     }
@@ -218,7 +222,7 @@ static void osvgpu_d3d12_release_backing(struct osvgpu_d3d12_heap_backing *backi
     return;
 
 uncertain:
-    osvgpu_d3d12_retain_backing(backing);
+    osvgpu_d3d12_retain_backing(backing, status);
 }
 
 static HRESULT osvgpu_d3d12_map_backing(struct osvgpu_d3d12_heap_backing *backing)
@@ -349,7 +353,7 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
         (D3D12DDI_HRTDEVICE){device->runtime_device}, &allocate);
     backing->allocation = info.hAllocation;
     if (allocated == D3DDDIERR_DEVICEREMOVED) {
-        osvgpu_d3d12_retain_backing(backing);
+        osvgpu_d3d12_retain_backing(backing, allocated);
         return allocated;
     }
     if (FAILED(allocated) || !backing->allocation)
@@ -359,7 +363,7 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
     if (status == D3DDDIERR_DEVICEREMOVED) {
         /* A pending operation or an undestroyed paging queue is owned by the
          * kernel until teardown. Do not unmap or free its backing here. */
-        osvgpu_d3d12_retain_backing(backing);
+        osvgpu_d3d12_retain_backing(backing, status);
         return status;
     }
     if (FAILED(status))
