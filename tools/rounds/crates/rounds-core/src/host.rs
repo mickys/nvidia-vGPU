@@ -628,7 +628,18 @@ mod tests {
         )
         .unwrap();
         let lock = File::open(&lock_path).unwrap();
-        lock.try_lock().unwrap();
+        // A child forked by a concurrent test can briefly inherit the open file description
+        // that the clean check above locked; wait (bounded) for it to exec and drop it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("ledger.lock: {error:?}"),
+            }
+        }
         fake.busy = true;
         let findings = custody_check_with(&root, &proc, &keys, &mut fake).unwrap();
         for expected in [

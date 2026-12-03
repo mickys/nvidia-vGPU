@@ -1254,7 +1254,7 @@ fn event_for(spec: &mut Document, kind: &str, step: &str, detail: &str) {
         kind: kind.into(),
         at_utc: utc_now(),
         step: step.into(),
-        detail: detail.into(),
+        detail: serde_json::Value::String(detail.into()),
         evidence: None,
     });
 }

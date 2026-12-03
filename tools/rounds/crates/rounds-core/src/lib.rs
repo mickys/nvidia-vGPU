@@ -13,6 +13,9 @@ use std::path::Path;
 
 pub mod manifests;
 pub mod profile;
+#[cfg(unix)]
+pub mod versions;
+pub mod windows_version;
 
 /// Returns the lowercase SHA-256 digest of a file.
 pub fn sha256_file(path: impl AsRef<Path>) -> io::Result<String> {

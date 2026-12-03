@@ -150,12 +150,7 @@ impl Profiles {
         let mut profiles = BTreeMap::new();
         for (name, entry) in document.profile {
             // Profile names appear verbatim in newline-delimited key material.
-            if name.len() > 40
-                || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            {
+            if !valid_name(&name) {
                 return Err(Error::Invalid(format!("invalid profile name {name:?}")));
             }
             if entry.description.trim().is_empty() {
@@ -199,6 +194,14 @@ impl Profiles {
     pub fn iter(&self) -> impl Iterator<Item = &Profile> {
         self.0.values()
     }
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    name.len() <= 40
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 const TOOL_OWNED: &[&str] = &[

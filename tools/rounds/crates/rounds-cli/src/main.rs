@@ -62,7 +62,9 @@ fn main() -> ExitCode {
             return ExitCode::from(host::run(tail, true));
         }
         #[cfg(unix)]
-        [first, ..] if ["--json", "--root", "work", "toolchain"].contains(&first.to_str().unwrap_or_default()) => {
+        [first, ..]
+            if ["--json", "--root", "work", "build", "toolchain"].contains(&first.to_str().unwrap_or_default()) =>
+        {
             return ExitCode::from(local::run(&args));
         }
         _ => {

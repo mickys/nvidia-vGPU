@@ -1,12 +1,13 @@
 use rounds_core::recovery::Registry;
 use rounds_core::result::{Caller, Role};
 use rounds_core::state::State;
+use rounds_core::versions;
 use rounds_core::work::{self, Error};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds toolchain <import|verify|list>";
+pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>";
 
 #[derive(Serialize)]
 struct ErrorDocument<'a> {
@@ -29,7 +30,8 @@ struct Version {
     rust_toolchain: Option<&'static str>,
 }
 
-enum Work<'a> {
+enum Command<'a> {
+    Which(&'a str),
     Start(u32, Option<&'a str>),
     Status(Option<&'a OsStr>),
     List,
@@ -82,7 +84,7 @@ pub fn run(args: &[OsString]) -> u8 {
         };
         #[cfg(not(target_os = "linux"))]
         let toolchain: Option<&[OsString]> = None;
-        let work = if toolchain.is_none() {
+        let command = if toolchain.is_none() {
             Some(parse(args_left)?)
         } else {
             None
@@ -90,8 +92,8 @@ pub fn run(args: &[OsString]) -> u8 {
         let root = resolve_root(root)?;
         let state = State::open_with_registry(&root, Registry::new(vec![]))?;
         let caller = caller()?;
-        let result = match work {
-            Some(work) => execute(&state, &caller, work, json).map(|output| (output, 0)),
+        let result = match command {
+            Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
             None => super::toolchain::execute(&state, &root, &caller, toolchain.unwrap(), json),
             #[cfg(not(target_os = "linux"))]
@@ -156,12 +158,19 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
     Ok(())
 }
 
-fn parse(args: &[OsString]) -> Result<Work<'_>, Error> {
+fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     let [command, sub, tail @ ..] = args else {
-        return Err(error(64, "expected work subcommand"));
+        return Err(error(64, "expected a subcommand"));
     };
+    if command == "build"
+        && sub == "--which"
+        && let [version] = tail
+        && let Some(version) = version.to_str().filter(|_| is_path(version))
+    {
+        return Ok(Command::Which(version));
+    }
     if command != "work" {
-        return Err(error(64, "expected work command"));
+        return Err(error(64, "invalid command"));
     }
     match (sub.to_str(), tail) {
         (Some("start"), [card]) => start_args(card, None),
@@ -172,11 +181,11 @@ fn parse(args: &[OsString]) -> Result<Work<'_>, Error> {
                 .ok_or_else(|| error(64, "invalid queue ref"))?;
             start_args(card, Some(reference))
         }
-        (Some("list"), []) => Ok(Work::List),
-        (Some("status"), []) => Ok(Work::Status(None)),
-        (Some("status"), [path]) if is_path(path) => Ok(Work::Status(Some(path))),
-        (Some("drop"), [path]) if is_path(path) => Ok(Work::Drop(path, false)),
-        (Some("drop"), [path, flag]) if is_path(path) && flag == "--discard" => Ok(Work::Drop(path, true)),
+        (Some("list"), []) => Ok(Command::List),
+        (Some("status"), []) => Ok(Command::Status(None)),
+        (Some("status"), [path]) if is_path(path) => Ok(Command::Status(Some(path))),
+        (Some("drop"), [path]) if is_path(path) => Ok(Command::Drop(path, false)),
+        (Some("drop"), [path, flag]) if is_path(path) && flag == "--discard" => Ok(Command::Drop(path, true)),
         _ => Err(error(64, "invalid work arguments")),
     }
 }
@@ -185,10 +194,10 @@ fn is_path(path: &OsStr) -> bool {
     !path.is_empty() && !path.as_encoded_bytes().starts_with(b"-")
 }
 
-fn start_args<'a>(card: &OsStr, reference: Option<&'a str>) -> Result<Work<'a>, Error> {
+fn start_args<'a>(card: &OsStr, reference: Option<&'a str>) -> Result<Command<'a>, Error> {
     card.to_str()
         .and_then(work::parse_card)
-        .map(|card| Work::Start(card, reference))
+        .map(|card| Command::Start(card, reference))
         .ok_or_else(|| error(64, "invalid card"))
 }
 
@@ -236,6 +245,9 @@ fn caller() -> Result<Caller, Error> {
                 .ok_or_else(|| error(2, "invalid ROUNDS_CARD"))
         })
         .transpose()?;
+    if agent.trim().is_empty() {
+        return Err(error(2, "ROUNDS_AGENT is required"));
+    }
     Ok(Caller { role, agent, card })
 }
 
@@ -245,9 +257,23 @@ pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
     Ok(output)
 }
 
-fn execute(state: &State, caller: &Caller, work: Work<'_>, json: bool) -> Result<String, Error> {
-    match work {
-        Work::Start(card, reference) => {
+fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
+    match command {
+        Command::Which(version) => {
+            if caller.role == Role::Publisher {
+                return Err(error(2, "role publisher may not call build --which"));
+            }
+            let found = versions::which(state, version)
+                .map_err(|err| error(4, err.to_string()))?
+                .ok_or_else(|| error(2, format!("unknown version {version}")))?;
+            if json {
+                json_output(&found)
+            } else {
+                let row = serde_json::to_string(&found.registry).map_err(|e| error(70, e.to_string()))?;
+                Ok(format!("{row}\n"))
+            }
+        }
+        Command::Start(card, reference) => {
             let result = work::start(state, caller, card, reference)?;
             if json {
                 json_output(&result)
@@ -255,7 +281,7 @@ fn execute(state: &State, caller: &Caller, work: Work<'_>, json: bool) -> Result
                 Ok(format!("{}\n", result.path.display()))
             }
         }
-        Work::Status(path) => {
+        Command::Status(path) => {
             let path = work::absolute(path.unwrap_or_else(|| OsStr::new(".")))?;
             let result = work::status(state, caller, &path)?;
             if json {
@@ -264,7 +290,7 @@ fn execute(state: &State, caller: &Caller, work: Work<'_>, json: bool) -> Result
                 Ok(format!("{}\n", result.summary()))
             }
         }
-        Work::List => {
+        Command::List => {
             let result = work::list(state, caller)?;
             if json {
                 json_output(&result)
@@ -276,7 +302,7 @@ fn execute(state: &State, caller: &Caller, work: Work<'_>, json: bool) -> Result
                     .collect())
             }
         }
-        Work::Drop(path, discard) => {
+        Command::Drop(path, discard) => {
             let path = work::absolute(path)?;
             let result = work::drop_clone(state, caller, &path, discard)?;
             if json {

@@ -99,7 +99,7 @@ pub struct InfraEvent {
     pub kind: String,
     pub at_utc: String,
     pub step: String,
-    pub detail: String,
+    pub detail: serde_json::Value,
     pub evidence: Option<String>,
 }
 
