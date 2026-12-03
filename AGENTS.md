@@ -11,7 +11,14 @@ Keep combined project CPU and memory use at or below 85% of each machine. Count 
 
 ## Active plan
 
-Work follows `windrivers2/PLAN6.md`: Windows guests are disposable children on a gated base image, managed with `vgpu-rounds` on `edi` (root `/mnt/vgpu`). Lanes G01–G04 map to slots `vgpu-round-c01`..`c04`; the old `windrivers-w11-*` guests are retired.
+Use `plan8.md` for sprint assignments and `windrivers2/PLAN6.md` for the managed VM lifecycle. Windows guests are disposable children on a gated base image, managed with `vgpu-rounds` on `edi` (root `/mnt/vgpu`). Lanes G01–G04 map to slots `vgpu-round-c01`..`c04`.
+
+## Coordinator dispatch
+
+- At the start of every turn and after each handoff, check live c01–c04 state and ownership first, then all other workers and the Review queue. Dispatch **all independent ready assignments in the same pass**, before reporting status. Give each available native lane a distinct eligible card and start available reviewers, fixers, sole merger X01, and publisher concurrently within the sprint limits. The coordinator assigns the work; lane owners execute it. Honor a sprint pause or stop.
+- Check the driver already installed and the card's acceptance criteria when selecting native work. If one card needs different media or a retained child, look for a compatible test that can run on the available slot while a separate fixer handles the dependency. Preserve guest custody and evidence. Count a VM as occupied only during active native work. Offline testing is allowed only while all four VMs are doing native work.
+- Dispatch a separate fixer as soon as a card stalls. Record each attempt and outcome on the parent card across turns and workers. After three failed fixer attempts on the same blocker, mark the card on hold with the `blocked` label, record what clears it, stop retries, and dispatch the next eligible native card.
+- Route completed handoffs to independent review and accepted patches to X01. Keep offline-only cards open with `needs-native` until a reviewer verifies native evidence against the acceptance criteria. Leave Done cards alone.
 
 ## Memory balloon statistics (done 2026-11-29)
 
