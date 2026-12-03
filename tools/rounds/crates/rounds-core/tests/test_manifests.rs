@@ -1,5 +1,6 @@
 use rounds_core::manifests::{Reference, Session, TestManifest, check_manifests, load_plan_inputs};
 use rounds_core::profile::Profiles;
+use rounds_core::verdict::{Status, judge};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -275,6 +276,28 @@ fn uses_rust_regex_syntax() {
                 .to_string()
                 .contains("invalid judged pattern")
         );
+    }
+}
+
+#[test]
+fn validator_and_judge_share_the_byte_regex_dialect() {
+    let profiles = Profiles::load(&windrivers()).unwrap();
+    let path = Path::new("d3d11-bgra-vertex.test.toml");
+    let stdout = b"\xff\nRESULT bgra pictures PASS\nEXIT 0\n";
+
+    // A compact Unicode repetition exceeds the builder's default compiled size limit.
+    for (pattern, expected) in [(r"(?-u:\xFF)", Status::Pass), (r"\w{100000}", Status::Infra)] {
+        let input = REAL_MANIFEST.replace(r#""^PASS: pictures=6 of 6 failures=0$""#, &format!("'{pattern}'"));
+        let parsed = TestManifest::parse(path, &input, &profiles);
+        assert_eq!(parsed.is_ok(), expected == Status::Pass, "{pattern}: {parsed:?}");
+        let manifest = parsed.unwrap_or_else(|error| {
+            assert!(error.to_string().contains("invalid judged pattern"), "{error}");
+            // Bypass validation to exercise the judge's rejection path.
+            let mut manifest = TestManifest::parse(path, REAL_MANIFEST, &profiles).unwrap();
+            manifest.judged[0] = pattern.into();
+            manifest
+        });
+        assert_eq!(judge(&manifest, stdout, Some(0), None).status, expected, "{pattern}");
     }
 }
 

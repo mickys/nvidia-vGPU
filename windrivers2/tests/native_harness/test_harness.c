@@ -25,6 +25,13 @@ static int parse_size(int argc, char *const argv[], void *data)
     return 2;
 }
 
+static int parse_too_many(int argc, char *const argv[], void *data)
+{
+    (void)argv;
+    (void)data;
+    return argc + 1;
+}
+
 static const char *test_args(void)
 {
     struct probe_options options;
@@ -54,6 +61,14 @@ static const char *test_args(void)
     CHECK(!PARSE(unknown_kind, NULL, NULL, &options));
     CHECK(!PARSE(unknown_arg, NULL, NULL, &options));
     CHECK(!PARSE(trailing, NULL, NULL, &options));
+    CHECK(!PARSE(unknown_arg, parse_too_many, NULL, &options));
+
+    const struct probe_options before = {PROBE_BASIC_RENDER, "existing output", "existing reference"};
+    options = before;
+    CHECK(!PARSE(trailing, NULL, NULL, &options));
+    CHECK(options.adapter == before.adapter);
+    CHECK(options.out_dir == before.out_dir);
+    CHECK(options.reference_dir == before.reference_dir);
 
     CHECK(setenv("ROUNDS_OUT_DIR", "", 1) == 0);
     CHECK(setenv("ROUNDS_REFERENCE_DIR", "", 1) == 0);
@@ -168,6 +183,17 @@ static const char *test_pixels(void)
     CHECK(probe_compare_rgba8(actual, 16, expected, 12, 3, 3, NULL, 5, &diff));
     CHECK(diff.edge.mismatches == 2 && diff.edge.max_delta == 255);
     CHECK(diff.interior.mismatches == 1 && diff.interior.max_delta == 200);
+
+    // A non-square mask marks (2,1) in row-major order.
+    uint8_t wide_actual[3][16] = {{0}};
+    uint8_t wide_expected[3][16] = {{0}};
+    uint8_t wide_edges[3][4] = {{0}};
+    wide_actual[1][8] = 9;
+    wide_edges[1][2] = 1;
+    CHECK(probe_compare_rgba8(wide_actual, 16, wide_expected, 16, 4, 3,
+                             &wide_edges[0][0], 0, &diff));
+    CHECK(diff.edge.pixels == 1 && diff.edge.mismatches == 1 && diff.edge.max_delta == 9);
+    CHECK(diff.interior.pixels == 11 && diff.interior.mismatches == 0);
 
     CHECK(!probe_compare_rgba8(actual, 11, expected, 12, 3, 3, NULL, 0, &diff));
     CHECK(!probe_compare_rgba8(actual, 16, expected, 12, 0, 3, NULL, 0, &diff));

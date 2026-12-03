@@ -1,5 +1,9 @@
 schema = 1
 
+[[c_only]]
+suite = "test_native_harness"
+reason = "PT-23 native probe harness self-test; no Python counterpart"
+
 [[map]]
 python = "python-tests::test_wddm_resource_handles::test_wddm_resource_handles"
 c = [

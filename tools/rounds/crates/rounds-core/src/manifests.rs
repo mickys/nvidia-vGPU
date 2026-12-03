@@ -176,9 +176,7 @@ impl TestManifest {
             if pattern.is_empty() {
                 return Err("judged patterns must be nonempty".into());
             }
-            regex_syntax::Parser::new()
-                .parse(pattern)
-                .map_err(|error| format!("invalid judged pattern {pattern:?}: {error}"))?;
+            crate::verdict::compile(pattern).map_err(|error| format!("invalid judged pattern {pattern:?}: {error}"))?;
         }
         if self.compare.iter().any(|pattern| !self.judged.contains(pattern)) {
             return Err("compare must be a subset of judged".into());
