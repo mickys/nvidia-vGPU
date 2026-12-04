@@ -1296,6 +1296,7 @@ fn follow_journal(
     feed: &mut dyn xid::Feed,
     stop: &AtomicBool,
     ready: std::sync::mpsc::SyncSender<()>,
+    requests: std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<()>>,
 ) -> io::Result<()> {
     let mut parser = xid::Attribution::default();
     let mut window = std::collections::VecDeque::new();
@@ -1314,11 +1315,18 @@ fn follow_journal(
         }
         Ok(())
     };
+    let mut reply = None;
     let followed = (|| {
         journal_boundary(feed, &mut poll)?;
         let _ = ready.send(());
         while !stop.load(Ordering::Acquire) {
-            poll(feed)?;
+            if let Ok(request) = requests.try_recv() {
+                reply = Some(request);
+                journal_boundary(feed, &mut poll)?;
+                let _ = reply.take().expect("pending catch-up request").send(());
+            } else {
+                poll(feed)?;
+            }
         }
         journal_boundary(feed, &mut poll)?;
         Ok::<(), io::Error>(())
@@ -1362,7 +1370,9 @@ fn run_leased(
             match backend.journal(&job.result_mut().started_utc) {
                 Ok(Some(mut feed)) => {
                     let stop = &stop;
-                    Some(scope.spawn(move || follow_journal(state, feed.as_mut(), stop, ready)))
+                    let (send, requests) = std::sync::mpsc::channel();
+                    job.journal_requests = Some(send);
+                    Some(scope.spawn(move || follow_journal(state, feed.as_mut(), stop, ready, requests)))
                 }
                 Ok(None) => None,
                 Err(error) => {

@@ -338,6 +338,8 @@ pub struct Job<'a> {
     tree_checked: bool,
     reset_slots: std::collections::BTreeSet<String>,
     base_host_refused: bool,
+    final_guest_stopped: bool,
+    pub(crate) journal_requests: Option<std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>>,
     _lock: crate::state::StateLock,
 }
 
@@ -468,6 +470,8 @@ impl<'a> Scheduler<'a> {
             tree_checked: false,
             reset_slots: Default::default(),
             base_host_refused: false,
+            final_guest_stopped: false,
+            journal_requests: None,
             _lock: lock,
         })
     }
@@ -1208,6 +1212,21 @@ impl<'a> Job<'a> {
         self.base_host_refused
     }
 
+    pub(crate) fn record_final_guest_stop(&mut self) {
+        self.final_guest_stopped = true;
+    }
+
+    /// Sample the host journal tail and wait for the lease watcher to process it.
+    pub fn catch_up_host_journal(&self) -> io::Result<()> {
+        if let Some(requests) = &self.journal_requests {
+            let (reply, caught_up) = std::sync::mpsc::sync_channel(1);
+            let watcher_failed = || io::Error::other("journal watcher failed during catch-up");
+            requests.send(reply).map_err(|_| watcher_failed())?;
+            caught_up.recv().map_err(|_| watcher_failed())?;
+        }
+        Ok(())
+    }
+
     pub fn host_interruption_requested(&self) -> io::Result<bool> {
         Ok(crate::host::xid::incident(self.state, &self.record.spec.job_id)?.is_some())
     }
@@ -1818,6 +1837,14 @@ impl<'a> Job<'a> {
                 // Consume only under scheduler, alongside the terminal job record.
                 let host_status = crate::host::xid::apply(&mut self.result, incident.clone());
                 if host_status == Status::Quarantined {
+                    if self.final_guest_stopped {
+                        crate::host::xid::note(
+                            &mut self.result,
+                            "runner-lost",
+                            "Xid detected after final guest stop boundary; host evidence only for this incident",
+                            Some(incident.journal.path.clone()),
+                        );
+                    }
                     self.record.xid = Some(serde_json::json!({
                         "xid": incident.xid, "pid": incident.pid, "mdev": incident.mdev,
                         "journal": incident.journal.path,

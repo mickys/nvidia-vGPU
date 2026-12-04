@@ -418,33 +418,14 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     fn execute(mut self, reset: bool) -> io::Result<(Status, String)> {
         let mut outcome = self.work(reset);
         let interrupted = self.job.host_interruption_requested()?;
-        if interrupted && self.runner.is_none() {
-            match self
-                .dispatch
-                .backend
-                .connect(self.slot, &self.job.result_mut().tool.tool_id, Duration::from_secs(30))
-            {
-                Ok(runner) => self.runner = Some(runner),
-                Err(error) => self.event("runner-lost", "incident-connect", error),
-            }
-        }
         if self.child_touched || interrupted {
-            if let Err(error) = self.collect_logs() {
-                self.event("runner-lost", "collect-logs", error);
+            if interrupted {
+                self.reconnect_for_incident();
             }
-            let interrupted = self.job.host_interruption_requested()?;
-            if interrupted
-                && let Some(client) = &mut self.runner
-                && let Err(error) = collect_guest_dumps(self.dispatch.state, self.job, client)
-            {
-                self.event("runner-lost", "collect-dumps", error);
-            }
+            let had_runner = self.runner.is_some();
+            self.collect_available_logs();
+            let stop = self.final_stop(had_runner, interrupted);
             self.runner = None;
-            let stop = if interrupted {
-                Ok(())
-            } else {
-                self.lifecycle("child-stop", Lifecycle::Stop, false)
-            };
             let pull = self.pull_evidence();
             if let Err(error) = stop.and(pull) {
                 outcome = Err(error);
@@ -476,6 +457,57 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         Ok((status, summary))
     }
 
+    fn reconnect_for_incident(&mut self) {
+        if self.runner.is_none() {
+            match self
+                .dispatch
+                .backend
+                .connect(self.slot, &self.job.result_mut().tool.tool_id, Duration::from_secs(30))
+            {
+                Ok(runner) => self.runner = Some(runner),
+                Err(error) => self.event("runner-lost", "incident-connect", error),
+            }
+        }
+    }
+
+    fn collect_available_logs(&mut self) {
+        if let Err(error) = self.collect_logs() {
+            self.event("runner-lost", "collect-logs", error);
+        }
+    }
+
+    fn final_stop(&mut self, had_runner: bool, interrupted: bool) -> StepResult<()> {
+        let caught_up = self.stop_boundary();
+        if self.job.host_interruption_requested()? {
+            if !interrupted {
+                self.reconnect_for_incident();
+                if !had_runner {
+                    self.collect_available_logs();
+                }
+            }
+            if let Some(client) = &mut self.runner
+                && let Err(error) = collect_guest_dumps(self.dispatch.state, self.job, client)
+            {
+                self.event("runner-lost", "collect-dumps", error);
+            }
+            return Ok(());
+        }
+        caught_up?;
+        self.lifecycle("child-stop", Lifecycle::Stop, false)?;
+        self.job.record_final_guest_stop();
+        Ok(())
+    }
+
+    // The host relay owns the slot lock. Close it before Stop, and catch up
+    // again to cover faults published during relay teardown.
+    fn stop_boundary(&mut self) -> io::Result<()> {
+        self.job.catch_up_host_journal()?;
+        if !self.job.host_interruption_requested()? && self.runner.take().is_some() {
+            self.job.catch_up_host_journal()?;
+        }
+        Ok(())
+    }
+
     fn save_block(&mut self) -> io::Result<()> {
         self.job
             .result_mut()
@@ -498,6 +530,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             return Err(StepError::infra("artifact profile differs from requested profile"));
         }
 
+        self.package_dir = Some(package.guest_directory.clone());
+        self.job.catch_up_host_journal()?;
         self.boundary("child-prepare")?;
         let start = Instant::now();
         let child = self.dispatch.backend.prepare(
@@ -521,7 +555,6 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
         self.lifecycle("media-insert", Lifecycle::InsertMedia, true)?;
         self.connect("install-hello")?;
-        self.package_dir = Some(package.guest_directory.clone());
         self.install(&package)?;
         let boot_id = self.runner()?.hello.boot_id.clone();
         self.restart()?;
@@ -579,7 +612,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
 
     fn restart(&mut self) -> StepResult<()> {
         self.boundary("restart-stop")?;
-        self.runner = None;
+        self.stop_boundary()?;
+        self.boundary("restart-stop")?;
         self.lifecycle("restart-stop", Lifecycle::Stop, false)?;
         self.lifecycle("restart-start", Lifecycle::Start, true)?;
         self.connect("runner-hello")

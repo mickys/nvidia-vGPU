@@ -209,6 +209,7 @@ impl SlotBackend for Backend<'_> {
                 return Err(io::Error::other(format!("unexpected domain state: {before}")));
             }
             if reset {
+                session.job.catch_up_host_journal()?;
                 session.check_interruption()?;
                 host_call(&["child", "reset", slot], 300)?;
                 session.job.record_slot_reset(slot);
@@ -257,12 +258,13 @@ impl SlotBackend for Backend<'_> {
             runner_check = serde_json::to_value(report)?;
             Ok::<_, io::Error>(verdict)
         })();
+        let caught_up = session.job.catch_up_host_journal();
         if session.job.host_interruption_requested()? {
             session.capture_interruption();
         }
         session.index_log("evidence/guest/runner-events.jsonl")?;
         session.index_log("evidence/guest/runner.jsonl")?;
-        let (status, summary) = match result {
+        let (status, summary) = match result.and_then(|status| caught_up.map(|()| status)) {
             Ok(status) => {
                 if status == Status::Infra {
                     session.infra(
@@ -607,6 +609,7 @@ impl<T: Read + Write> Session<'_, '_, T> {
             .ok_or_else(|| io::Error::other("runner not connected"))?
             .hello
             .clone();
+        self.job.catch_up_host_journal()?;
         let shutdown = self.call_ok("power", json!({"action":"shutdown"}), 30_000, None)?;
         if shutdown.result["accepted"] != true {
             return Err(io::Error::other("shutdown was not accepted after install"));

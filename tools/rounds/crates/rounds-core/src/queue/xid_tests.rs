@@ -109,7 +109,14 @@ fn replay(journal: &str, active: &[&str], quarantined: &[&str], stopped: bool, k
         .into(),
         stop: &stop,
     };
-    follow_journal(&state, &mut feed, &stop, std::sync::mpsc::sync_channel(1).0).unwrap();
+    follow_journal(
+        &state,
+        &mut feed,
+        &stop,
+        std::sync::mpsc::sync_channel(1).0,
+        std::sync::mpsc::channel().1,
+    )
+    .unwrap();
     let host: Value = read_json(&state.path("state/host.json").unwrap()).unwrap().unwrap();
     assert_eq!(host["admission"], if stopped { "stopped" } else { "open" });
     for (slot, job, records) in jobs {
