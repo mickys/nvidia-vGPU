@@ -1,10 +1,12 @@
 //! Offline analysis of per-process logon DDI logs and boot collection output.
 use regex::Regex;
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
 
 static STATUS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A(.*?) 0x([0-9a-f]{8}) PID=0x[0-9a-f]{8}\z").expect("status pattern"));
+static DECIMAL_DIGIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A\p{Nd}\z").expect("Unicode decimal digit pattern"));
 const RESULTS: &[&str] = &[
     "SetErrorCb status",
     "RenderCb",
@@ -80,7 +82,7 @@ pub fn process_of(log_name: &str) -> Result<(&str, u32), Error> {
         .strip_suffix(".log")
         .and_then(|stem| stem.rsplit_once('-'))
         .ok_or(Error::ProcessName)?;
-    Ok((name, pid.parse().map_err(|_| Error::ProcessId)?))
+    Ok((name, parse_pid(pid.trim(), false)?))
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -103,19 +105,67 @@ pub struct Collection<'a> {
     pub driver: Option<&'a str>,
 }
 
-fn parse_pid(pid: &str) -> Result<u32, Error> {
-    let value = pid.strip_prefix('+').unwrap_or(pid);
-    let (digits, radix) = match value.get(..2).map(str::to_ascii_lowercase).as_deref() {
-        Some("0x") => (&value[2..], 16),
-        Some("0o") => (&value[2..], 8),
-        Some("0b") => (&value[2..], 2),
-        _ if value.starts_with('0') && value.bytes().any(|b| b != b'0') => return Err(Error::ProcessId),
-        _ => (value, 10),
+// Python's int() converts Unicode decimal digits to ASCII before parsing.
+// Unicode assigns decimal digits in consecutive groups of ten, zero first.
+fn ascii_decimal_digit(digit: char) -> char {
+    let is_decimal = |digit: char| DECIMAL_DIGIT.is_match(digit.encode_utf8(&mut [0; 4]));
+    if digit.is_ascii() || !is_decimal(digit) {
+        return digit;
+    }
+    let code = u32::from(digit);
+    let mut start = code;
+    while char::from_u32(start - 1).is_some_and(is_decimal) {
+        start -= 1;
+    }
+    char::from(b'0' + ((code - start) % 10) as u8)
+}
+
+fn parse_pid(pid: &str, auto_radix: bool) -> Result<u32, Error> {
+    let pid = if pid.is_ascii() {
+        Cow::Borrowed(pid)
+    } else {
+        Cow::Owned(pid.chars().map(ascii_decimal_digit).collect())
     };
-    if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
+    let negative = pid.starts_with('-');
+    let value = pid.strip_prefix(['+', '-']).unwrap_or(&pid);
+    let radix = if auto_radix {
+        match value.as_bytes() {
+            [b'0', b'x' | b'X', ..] => 16,
+            [b'0', b'o' | b'O', ..] => 8,
+            [b'0', b'b' | b'B', ..] => 2,
+            _ => 10,
+        }
+    } else {
+        10
+    };
+    let digits = if radix == 10 {
+        value
+    } else {
+        value[2..].strip_prefix('_').unwrap_or(&value[2..])
+    };
+
+    let mut count = 0;
+    let mut pid = 0_u32;
+    for group in digits.split('_') {
+        if group.is_empty() {
+            return Err(Error::ProcessId);
+        }
+        for digit in group.chars() {
+            let digit = digit.to_digit(radix).ok_or(Error::ProcessId)?;
+            pid = pid
+                .checked_mul(radix)
+                .and_then(|pid| pid.checked_add(digit))
+                .ok_or(Error::ProcessId)?;
+            count += 1;
+        }
+    }
+    // CPython's default limit applies to decimal digits, excluding signs and separators.
+    if (radix == 10 && count > 4300)
+        || (pid != 0 && (negative || (auto_radix && radix == 10 && digits.starts_with('0'))))
+    {
         return Err(Error::ProcessId);
     }
-    u32::from_str_radix(digits, radix).map_err(|_| Error::ProcessId)
+    Ok(pid)
 }
 
 pub fn parse_collect(text: &str) -> Result<Collection<'_>, Error> {
@@ -143,7 +193,7 @@ pub fn parse_collect(text: &str) -> Result<Collection<'_>, Error> {
                     module,
                     code,
                     offset,
-                    pid: parse_pid(pid)?,
+                    pid: parse_pid(pid, true)?,
                     at_s: seconds.parse().map_err(|_| Error::FaultTime)?,
                 });
             }
@@ -199,17 +249,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_signs_and_empty_hex_pid_digits() {
-        for pid in ["0x+4a0", "0x-4a0", "0x"] {
-            assert_eq!(collect_pid(pid), Err(Error::ProcessId), "{pid}");
+    fn legacy_pid_spellings() {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Spelling {
+            Literal(String),
+            Zeroes(usize),
         }
-        assert_eq!(collect_pid("+0X4a0"), Ok(1184));
-    }
 
-    #[test]
-    fn rejects_second_sign_in_other_pid_radices() {
-        for pid in ["0o+4", "0b+1", "++1184"] {
-            assert_eq!(collect_pid(pid), Err(Error::ProcessId), "{pid}");
+        // Recorded from the unchanged Python parse_collect and process_of.
+        for line in fixture!("pid_spellings.jsonl").lines() {
+            let (spelling, fault, filename): (Spelling, Option<i64>, Option<i64>) = serde_json::from_str(line).unwrap();
+            let pid = match spelling {
+                Spelling::Literal(pid) => pid,
+                Spelling::Zeroes(count) => "0".repeat(count),
+            };
+            let expected = |value: Option<i64>| value.and_then(|pid| u32::try_from(pid).ok()).ok_or(Error::ProcessId);
+            assert_eq!(collect_pid(&pid), expected(fault), "fault PID {pid:?}");
+            assert_eq!(
+                process_of(&format!("app-{pid}.log")).map(|(_, pid)| pid),
+                expected(filename),
+                "filename PID {pid:?}",
+            );
         }
     }
 
