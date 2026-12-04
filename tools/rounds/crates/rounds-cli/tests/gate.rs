@@ -408,7 +408,7 @@ fn invalid_declared_case_fails_the_suite_without_starting_a_trial() {
 }
 
 #[test]
-fn unavailable_default_compare_is_a_failed_gate_with_a_skip_reason() {
+fn default_compare_without_driver_toolchain_is_a_failed_gate_with_a_skip_reason() {
     let fixture = Fixture::new("compare", MANIFESTS);
     fixture.declare_change(EMPTY_CHANGE);
     let result = fixture.result(
@@ -416,7 +416,7 @@ fn unavailable_default_compare_is_a_failed_gate_with_a_skip_reason() {
         1,
     );
     assert_eq!(result["gate"]["suites"][0]["status"], "skipped-missing");
-    assert_eq!(result["gate"]["suites"][0]["skip_reason"], "compare-unavailable");
+    assert_eq!(result["gate"]["suites"][0]["skip_reason"], "no-driver-toolchain");
     assert_eq!(result["gate"]["default_unchanged"], Value::Null);
 }
 
