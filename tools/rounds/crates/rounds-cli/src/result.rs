@@ -130,7 +130,10 @@ fn show(state: &State, id: &str, candidate: &str, json: bool) -> Result<(String,
     }
     let (path, bytes) = read(state, id)?;
     let mut doc = decode(id, &path, &bytes)?;
-    annotate_ancestor(state, &mut doc, candidate);
+    if doc.binding.is_some() {
+        let candidate = resolve_ancestry_candidate(state, candidate);
+        annotate_ancestor(&mut doc.binding, doc.inputs.commit.as_deref(), &candidate);
+    }
     let output = if json {
         json_output(&doc)?
     } else {
@@ -139,13 +142,16 @@ fn show(state: &State, id: &str, candidate: &str, json: bool) -> Result<(String,
     Ok((output, 0))
 }
 
-fn annotate_ancestor(state: &State, doc: &mut Document, candidate: &str) {
-    let binding = doc.binding.as_mut().and_then(Value::as_object_mut);
-    let value = match (doc.inputs.commit.as_deref(), binding.is_some()) {
-        (None, _) => Err("result has no commit".into()),
-        (Some(commit), true) => ancestry(state, commit, candidate),
-        (Some(_), false) => return,
+const ANCESTRY_FIELD: &str = "tree_is_ancestor_of_candidate";
+
+fn annotate_ancestor(binding: &mut Option<Value>, commit: Option<&str>, candidate: &Result<(PathBuf, String), String>) {
+    let Some(binding) = binding.as_mut().and_then(Value::as_object_mut) else {
+        return;
     };
+    let value = commit
+        .ok_or("result has no commit")
+        .map_err(str::to_owned)
+        .and_then(|commit| ancestry(commit, candidate));
     let value = match value {
         Ok(ancestor) => Some(ancestor),
         Err(reason) => {
@@ -153,23 +159,35 @@ fn annotate_ancestor(state: &State, doc: &mut Document, candidate: &str) {
             None
         }
     };
-    if let Some(binding) = binding {
-        binding.insert("tree_is_ancestor_of_candidate".into(), json!(value));
-    }
+    binding.insert(ANCESTRY_FIELD.into(), json!(value));
 }
 
-fn ancestry(state: &State, commit: &str, candidate: &str) -> Result<bool, String> {
-    if !oid(commit) {
-        return Err("result inputs.commit is not a commit ID".into());
-    }
+fn resolve_ancestry_candidate(state: &State, candidate: &str) -> Result<(PathBuf, String), String> {
     let mirror = state.path(rounds_core::work::MIRROR).map_err(|err| err.to_string())?;
-    if oid(candidate) {
-        let object = ancestry_git(&mirror, &["git", "cat-file", "-t", candidate])?;
+    let commit = if oid(candidate) {
+        let candidate = candidate.to_ascii_lowercase();
+        let object = ancestry_git(&mirror, &["git", "cat-file", "-t", &candidate])?;
         if object.exit != Some(0) || object.stdout.as_deref().map(str::trim) != Some("commit") {
             return Err(format!("candidate {candidate} is not a commit in the mirror"));
         }
+        candidate
+    } else {
+        let revision = format!("{candidate}^{{commit}}");
+        let resolved = ancestry_git(&mirror, &["git", "rev-parse", "--verify", &revision])?;
+        match resolved.stdout.as_deref().map(str::trim) {
+            Some(commit) if resolved.exit == Some(0) && oid(commit) => commit.to_owned(),
+            _ => return Err(format!("candidate {candidate} is not a commit in the mirror")),
+        }
+    };
+    Ok((mirror, commit))
+}
+
+fn ancestry(commit: &str, candidate: &Result<(PathBuf, String), String>) -> Result<bool, String> {
+    if !oid(commit) {
+        return Err("result inputs.commit is not a commit ID".into());
     }
-    let exchange = ancestry_git(&mirror, &["git", "merge-base", "--is-ancestor", commit, candidate])?;
+    let (mirror, candidate) = candidate.as_ref().map_err(Clone::clone)?;
+    let exchange = ancestry_git(mirror, &["git", "merge-base", "--is-ancestor", commit, candidate])?;
     match exchange.exit {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -212,14 +230,17 @@ pub fn execute(state: &State, root: &Path, role: Role, action: Action<'_>, json:
                 docs.push(decode(id, &path, &bytes)?);
             }
             let right = docs.pop().unwrap();
-            let mut left = docs.pop().unwrap();
+            let left = docs.pop().unwrap();
             if left.kind != right.kind {
                 return Err(error(2, "cannot diff results of different kinds"));
             }
-            if left.binding != right.binding {
-                annotate_ancestor(state, &mut left, candidate);
+            let mut output = diff(&left, &right);
+            if let Some(binding) = &mut output.binding {
+                let candidate = resolve_ancestry_candidate(state, candidate);
+                annotate_ancestor(&mut binding.a, left.inputs.commit.as_deref(), &candidate);
+                annotate_ancestor(&mut binding.b, right.inputs.commit.as_deref(), &candidate);
             }
-            Ok((json_output(&diff(&left, &right))?, 0))
+            Ok((json_output(&output)?, 0))
         }
         Action::Verify(id) => {
             if let Some(status) = job_state(state, id)? {
@@ -292,9 +313,15 @@ struct ResultDiff<'a> {
     a: DiffHeader<'a>,
     b: DiffHeader<'a>,
     tests: Vec<DiffEntry<'a>>,
-    binding: Value,
+    binding: Option<BindingDiff>,
     judged: Vec<DiffEntry<'a>>,
     exit_code: u8,
+}
+
+#[derive(Serialize)]
+struct BindingDiff {
+    a: Option<Value>,
+    b: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -347,16 +374,24 @@ fn diff<'a>(a: &'a Document, b: &'a Document) -> ResultDiff<'a> {
             judged.push(DiffEntry { name, a, b });
         }
     }
+    let without_ancestry = |binding: &Option<Value>| {
+        let mut binding = binding.clone();
+        if let Some(fields) = binding.as_mut().and_then(Value::as_object_mut) {
+            fields.remove(ANCESTRY_FIELD);
+        }
+        binding
+    };
+    let binding_a = without_ancestry(&a.binding);
+    let binding_b = without_ancestry(&b.binding);
     ResultDiff {
         schema: "rounds.result-diff/1",
         a: a.into(),
         b: b.into(),
         tests: verdicts,
-        binding: if a.binding == b.binding {
-            Value::Null
-        } else {
-            json!({"a": a.binding, "b": b.binding})
-        },
+        binding: (binding_a != binding_b).then_some(BindingDiff {
+            a: binding_a,
+            b: binding_b,
+        }),
         judged,
         exit_code: 0,
     }
@@ -1187,6 +1222,17 @@ mod tests {
         suite["cases"] = Value::Null;
         raw["gate"]["suites"].as_array_mut().unwrap().push(suite);
         decode_value(&raw).unwrap();
+        for status in ["pass", "fail"] {
+            let mut invalid = raw.clone();
+            invalid["gate"]["suites"][0]["status"] = json!(status);
+            assert!(
+                decode_value(&invalid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("suite log disagrees with suite status"),
+                "{status} suite accepted without its log"
+            );
+        }
         raw["gate"]["suites"][1]["log"] = json!({"path": "log.txt", "sha256": "fixture"});
         assert!(decode_value(&raw).is_err());
     }

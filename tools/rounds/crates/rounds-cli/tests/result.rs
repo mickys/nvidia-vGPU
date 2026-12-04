@@ -98,6 +98,7 @@ fn recovered_and_timed_out_results_with_string_detail_show_verify_and_diff() {
     for (id, kind, detail) in [
         (GATE, "tool-recovered", "before-start"),
         ("gate-20261203T233000Z-00000002", "timeout", "gate deadline exceeded"),
+        ("gate-20261203T233000Z-00000003", "tree-removed", "tree removed"),
     ] {
         result["job_id"] = json!(id);
         result["status"] = json!("infra");
@@ -107,7 +108,9 @@ fn recovered_and_timed_out_results_with_string_detail_show_verify_and_diff() {
             "step": "gate", "evidence": null
         }]);
         workspace.install(id, &serde_json::to_vec(&result).unwrap());
-        assert_eq!(workspace.result(&["show", id], 0)["infra_events"][0]["detail"], detail);
+        let shown = workspace.result(&["show", id], 0);
+        assert_eq!(shown["infra_events"][0]["kind"], kind);
+        assert_eq!(shown["infra_events"][0]["detail"], detail);
         assert_eq!(workspace.result(&["verify", id], 0)["bad"], json!([]));
         ids.push(id);
     }
@@ -485,12 +488,127 @@ fn show_uses_mirror_main_and_explicit_candidate() {
         );
     }
     let id = id.to_owned();
+    let mut other = run.clone();
+    other["job_id"] = json!(QUEUED);
+    other["binding"]["tree_is_ancestor_of_candidate"] = json!(true);
+    workspace.install(QUEUED, &serde_json::to_vec(&other).unwrap());
+    // An invalid candidate would warn if the equal bindings triggered ancestry.
+    let output = workspace
+        .command(
+            env!("CARGO_BIN_EXE_rounds").as_ref(),
+            "reviewer",
+            &["diff", &id, QUEUED, "--candidate", &tree],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let delta: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(delta["binding"].is_null());
+
+    run["inputs"]["commit"] = json!(root);
+    other["binding"]["checked_utc"] = json!("2026-12-03T23:30:01Z");
+    workspace.install(&id, &serde_json::to_vec(&run).unwrap());
+    workspace.install(QUEUED, &serde_json::to_vec(&other).unwrap());
+    let delta = workspace.result(&["diff", &id, QUEUED, "--candidate", "main"], 0);
+    assert_eq!(delta["binding"]["a"]["tree_is_ancestor_of_candidate"], true);
+    assert_eq!(delta["binding"]["b"]["tree_is_ancestor_of_candidate"], false);
+
+    run["inputs"]["commit"] = Value::Null;
+    workspace.install(&id, &serde_json::to_vec(&run).unwrap());
+    let diff_output = || {
+        workspace
+            .command(
+                env!("CARGO_BIN_EXE_rounds").as_ref(),
+                "reviewer",
+                &["diff", &id, QUEUED, "--candidate", &tree],
+            )
+            .output()
+            .unwrap()
+    };
+    let output = diff_output();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "warning: ancestry unavailable: result has no commit\nwarning: ancestry unavailable: candidate {tree} is not a commit in the mirror\n"
+        )
+    );
+    let delta: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for side in ["a", "b"] {
+        assert_eq!(
+            delta["binding"][side].get("tree_is_ancestor_of_candidate"),
+            Some(&Value::Null)
+        );
+    }
+
     run["inputs"]["commit"] = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     workspace.install(&id, &serde_json::to_vec(&run).unwrap());
     assert_warning(&["show", &id], "warning: ancestry unavailable:");
     run["inputs"]["commit"] = Value::Null;
     workspace.install(&id, &serde_json::to_vec(&run).unwrap());
     assert_warning(&["show", &id], "warning: ancestry unavailable: result has no commit");
+
+    run["binding"] = Value::Null;
+    run["status"] = json!("infra");
+    run["exit_code"] = json!(4);
+    run["run"]["tests"][0]["status"] = json!("not-run");
+    run["run"]["tests"][0]["exit_code"] = Value::Null;
+    workspace.install(&id, &serde_json::to_vec(&run).unwrap());
+    let output = diff_output();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("warning: ancestry unavailable: candidate {tree} is not a commit in the mirror\n")
+    );
+    let delta: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(delta["binding"]["a"], Value::Null);
+    assert_eq!(
+        delta["binding"]["b"].get("tree_is_ancestor_of_candidate"),
+        Some(&Value::Null)
+    );
+}
+
+#[test]
+fn show_skips_ancestry_without_a_binding() {
+    let workspace = Workspace::new();
+    let mut run: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    run["status"] = json!("infra");
+    run["exit_code"] = json!(4);
+    run["binding"] = Value::Null;
+    run["run"]["tests"][0]["status"] = json!("not-run");
+    run["run"]["tests"][0]["exit_code"] = Value::Null;
+    let gate: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/gate.json")).unwrap();
+    let build: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/build.json")).unwrap();
+    let mut base = gate.clone();
+    base["kind"] = json!("base");
+    base["job_id"] = json!("base-20261203T233000Z-00000001");
+    base["status"] = json!("fail");
+    base["exit_code"] = json!(1);
+    base.as_object_mut().unwrap().remove("gate");
+    base["base"] = json!({
+        "base_id": null, "recipe": "fixture", "recipe_sha256": "fixture",
+        "components": null,
+        "gate": {"result": "fail", "ts": "fixture", "detail": {"pins": []}, "mismatches": []}
+    });
+
+    for mut fixture in [run, gate, build, base] {
+        fixture["inputs"]["commit"] = Value::Null;
+        let id = fixture["job_id"].as_str().unwrap();
+        workspace.install(id, &serde_json::to_vec(&fixture).unwrap());
+        let output = workspace
+            .command(
+                env!("CARGO_BIN_EXE_rounds").as_ref(),
+                "reviewer",
+                &["show", id, "--candidate", "main"],
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(shown["binding"], Value::Null);
+    }
 }
 
 #[test]

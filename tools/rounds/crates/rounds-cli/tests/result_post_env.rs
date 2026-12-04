@@ -136,6 +136,15 @@ fn main() {
     let comment = fs::read_to_string(home.join("comment")).unwrap();
     assert!(comment.starts_with(&format!("rounds run {id}: INFRA\n")));
     assert!(comment.contains("infra: 1 events (tool-recovered)"));
+    assert!(!comment.lines().any(|line| line.starts_with("tree ")), "{comment}");
+    for test in doc["run"]["tests"].as_array().unwrap() {
+        let prefix = format!(
+            "  {}: not-run (exit null, expected {})",
+            test["name"].as_str().unwrap(),
+            test["expected_exit"]
+        );
+        assert!(comment.lines().any(|line| line.starts_with(&prefix)), "{comment}");
+    }
     let vars: serde_json::Value = serde_json::from_slice(&fs::read(home.join("env.json")).unwrap()).unwrap();
     assert_eq!(
         vars,
