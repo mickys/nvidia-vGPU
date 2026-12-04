@@ -37,7 +37,7 @@ const COMMAND_HELP: &[&str] = &[
     "rounds migration check [--cutover] [--tree <tree>]",
     "rounds --version",
     "rounds status",
-    "rounds gc [--apply | --report]",
+    "rounds gc [--apply] [--report]",
     "rounds serve",
     "rounds recover --retry <job-id>",
     "rounds child start <slot>",

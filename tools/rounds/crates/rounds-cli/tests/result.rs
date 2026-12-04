@@ -783,7 +783,7 @@ fn help_lists_commands_in_design_order() {
             "rounds migration check [--cutover] [--tree <tree>]\n",
             "rounds --version\n",
             "rounds status\n",
-            "rounds gc [--apply | --report]\n",
+            "rounds gc [--apply] [--report]\n",
             "rounds serve\n",
             "rounds recover --retry <job-id>\n",
             "rounds child start <slot>\n",

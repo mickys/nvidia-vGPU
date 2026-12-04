@@ -2120,6 +2120,49 @@ fn show_result_leaves_unfinished_job_to_recovery() {
     assert!(matches!(show_result(&state, id), Ok(ShownResult::Complete)));
 }
 
+#[test]
+fn show_result_refuses_run_journaled_removing() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = &fixture.1;
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(id)).unwrap();
+    drop(scheduler);
+    job.finish(Status::Pass, "completed").unwrap();
+
+    let paths = JobPaths::new(&state, id).unwrap();
+    assert!(matches!(show_result(&state, id), Ok(ShownResult::Complete)));
+    let mut ledger = state.ledger().unwrap();
+    let mut event = ledger.current(&Event::path("run", id, &paths.run)).unwrap().clone();
+    ledger.record(&mut event, Op::Removing).unwrap();
+    drop(ledger);
+
+    assert!(paths.run.join("result.json").is_file());
+    assert!(matches!(
+        show_result(&state, id),
+        Err(error) if error.code == 2 && error.reason == "removed by gc; see the card comment"
+    ));
+}
+
+#[test]
+fn scheduler_recovery_cleans_orphan_card_temps() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let card = state.path("state/cards/457.json").unwrap();
+    fs::create_dir_all(card.parent().unwrap()).unwrap();
+    fs::write(&card, b"card snapshot").unwrap();
+    let orphan = card.with_file_name("457.json.tmp.0.00000000");
+    let active = card.with_file_name(format!("457.json.tmp.{}.00000000", std::process::id()));
+    fs::write(&orphan, b"incomplete").unwrap();
+    fs::write(&active, b"in progress").unwrap();
+
+    drop(state.scheduler().unwrap());
+
+    assert!(!orphan.exists(), "scheduler left an orphan card temp");
+    assert_eq!(fs::read(active).unwrap(), b"in progress");
+    assert_eq!(fs::read(card).unwrap(), b"card snapshot");
+}
+
 /// PT-15-8 review: a step HOME outside the job's scratch is refused before any spawn.
 #[test]
 fn step_home_outside_job_scratch_is_refused() {
