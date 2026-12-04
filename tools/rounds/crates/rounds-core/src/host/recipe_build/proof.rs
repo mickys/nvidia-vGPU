@@ -43,13 +43,24 @@ enum Outcome {
 struct Check {
     step: Step,
     outcome: Outcome,
+    build_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileProof {
+    build_id: String,
+    digest: String,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Proof {
+    build_id: String,
+    final_boot: u32,
     steps: Vec<Check>,
     tidy: Vec<Value>,
-    sha256: BTreeMap<String, String>,
+    sha256: BTreeMap<String, FileProof>,
 }
 
 const FILES: [&str; 5] = [
@@ -61,8 +72,10 @@ const FILES: [&str; 5] = [
 ];
 
 impl Proof {
-    pub(super) fn prepared() -> Self {
+    pub(super) fn prepared(id: &str) -> Self {
         let mut proof = Self {
+            build_id: id.into(),
+            final_boot: 0,
             steps: Vec::new(),
             tidy: Vec::new(),
             sha256: BTreeMap::new(),
@@ -79,44 +92,55 @@ impl Proof {
         proof
     }
 
-    pub(super) fn guest_configured(&mut self, media: bool, tidy: &[Value]) {
+    pub(super) fn guest_configured(&mut self, media: bool, tidy: &[Value], final_boot: u32) {
         self.passed(Step::UpdatePolicy);
         self.passed(Step::RunnerBootstrap);
-        self.steps.push(Check {
-            step: Step::Balloon,
-            outcome: if media { Outcome::Pass } else { Outcome::Inherited },
-        });
+        self.record(
+            Step::Balloon,
+            if media { Outcome::Pass } else { Outcome::Inherited },
+            None,
+        );
         self.passed(Step::FastStartup);
-        self.steps.push(Check {
-            step: Step::Tidy,
-            outcome: if tidy.iter().all(|row| row["exit_code"] == 0) {
-                Outcome::Pass
-            } else {
-                // DESIGN §16.1 allows tidy failures when recorded.
-                Outcome::RecordedFailure
-            },
-        });
+        // DESIGN §16.1 allows tidy failures when recorded.
+        let outcome = if tidy.iter().all(|row| row["exit_code"] == 0) {
+            Outcome::Pass
+        } else {
+            Outcome::RecordedFailure
+        };
+        self.record(Step::Tidy, outcome, None);
         self.tidy = tidy.to_vec();
-        self.passed(Step::Restart);
-        self.passed(Step::FinalUpdateVerification);
+        self.final_boot = final_boot;
+        self.record(Step::Restart, Outcome::Pass, Some(final_boot));
+        self.record(Step::FinalUpdateVerification, Outcome::Pass, Some(final_boot));
+    }
+
+    fn record(&mut self, step: Step, outcome: Outcome, boot: Option<u32>) {
+        self.steps.push(Check {
+            step,
+            outcome,
+            build_id: self.build_id.clone(),
+            boot,
+        });
     }
 
     pub(super) fn passed(&mut self, step: Step) {
-        self.steps.push(Check {
-            step,
-            outcome: Outcome::Pass,
-        });
+        self.record(step, Outcome::Pass, None);
     }
 
-    pub(super) fn seal(mut self, root: &Path, id: &str) -> io::Result<Value> {
-        let dir = root.join("evidence/build").join(id);
-        for name in FILES {
-            self.sha256.insert(name.into(), crate::sha256_file(dir.join(name))?);
+    pub(super) fn seal(mut self, root: &Path) -> io::Result<Value> {
+        let evidence = root.join("evidence/build").join(&self.build_id);
+        let base = root.join("bases").join(&self.build_id);
+        for (dir, names) in [(&evidence, FILES.as_slice()), (&base, &["base.json", "disk.qcow2"][..])] {
+            for &name in names {
+                self.sha256.insert(
+                    name.into(),
+                    FileProof {
+                        build_id: self.build_id.clone(),
+                        digest: crate::sha256_file(dir.join(name))?,
+                    },
+                );
+            }
         }
-        self.sha256.insert(
-            "base.json".into(),
-            crate::sha256_file(root.join("bases").join(id).join("base.json"))?,
-        );
         Ok(json!({"proof": self}))
     }
 }
@@ -140,19 +164,28 @@ pub(super) fn publishable(root: &Path, ledger: &Ledger, id: &str) -> io::Result<
             entry["kind"] == "build" && entry["tool"] == "rounds" && entry["op"] == "removed" && entry["keep"].is_null()
         })
         .ok_or_else(|| invalid("did not complete builder cleanup"))?;
-    let proof: Proof =
-        serde_json::from_value(build["proof"].clone()).map_err(|_| invalid("has no complete build proof"))?;
+    let proof: Proof = serde_json::from_value(build["proof"].clone())
+        .map_err(|_| invalid("has no complete build proof; run a fresh qualified build"))?;
     let slot = root.join("slots/c00");
     let paths = build["paths"]
         .as_array()
         .ok_or_else(|| invalid("has no builder paths"))?;
     let media = paths.contains(&json!(slot.join("media")));
-    let mut expected = Proof::prepared();
-    expected.guest_configured(media, &proof.tidy);
+    if build["paths"] != json!(lifecycle::builder_paths(&slot, media)) {
+        return Err(invalid("has incomplete or inconsistent builder paths"));
+    }
+    // The first boot is 1. Media installation adds one restart before the final restart.
+    let final_boot = if media { 3 } else { 2 };
+    let mut expected = Proof::prepared(id);
+    expected.guest_configured(media, &proof.tidy, final_boot);
     for step in [Step::RunnerGate, Step::CleanShutdown, Step::BaseCopy, Step::Cleanup] {
         expected.passed(step);
     }
-    if proof.steps != expected.steps || !valid_tidy(&proof.tidy) {
+    if proof.build_id != id
+        || proof.final_boot != final_boot
+        || proof.steps != expected.steps
+        || !valid_tidy(&proof.tidy)
+    {
         return Err(invalid("has missing or inconsistent build steps"));
     }
     let evidence = root.join("evidence/build").join(id);
@@ -165,6 +198,23 @@ pub(super) fn publishable(root: &Path, ledger: &Ledger, id: &str) -> io::Result<
         return Err(invalid("has inconsistent ledger paths"));
     }
 
+    if proof.sha256.values().any(|file| file.build_id != id) {
+        return Err(invalid("has file proof from another build"));
+    }
+    let digest = |name: &str| proof.sha256.get(name).map(|file| &file.digest);
+    let disk = (|| {
+        let path = lifecycle::fixed_dir(root, &base_dir)?.join("disk.qcow2");
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(io::Error::other("expected a nonempty regular file"));
+        }
+        if digest("disk.qcow2") != Some(&crate::sha256_file(path)?) {
+            return Err(io::Error::other("SHA-256 mismatch"));
+        }
+        Ok(())
+    })();
+    disk.map_err(|error| refuse(format!("{id} invalid disk.qcow2: {error}")))?;
+
     let checked = |dir: &Path, name: &str| -> io::Result<Vec<u8>> {
         (|| {
             let path = lifecycle::fixed_dir(root, dir)?.join(name);
@@ -172,7 +222,7 @@ pub(super) fn publishable(root: &Path, ledger: &Ledger, id: &str) -> io::Result<
                 return Err(io::Error::other("expected a regular file"));
             }
             let bytes = fs::read(&path)?;
-            if bytes.is_empty() || proof.sha256.get(name) != Some(&crate::sha256(bytes.as_slice())?) {
+            if bytes.is_empty() || digest(name) != Some(&crate::sha256(bytes.as_slice())?) {
                 return Err(io::Error::other("empty file or SHA-256 mismatch"));
             }
             Ok(bytes)
@@ -192,13 +242,22 @@ pub(super) fn publishable(root: &Path, ledger: &Ledger, id: &str) -> io::Result<
         || build["parent"] != parent
         || build["recipe"] != record.recipe
         || build["recipe_sha256"] != record.recipe_sha256
-        || proof.sha256.get("recipe.json") != Some(&record.recipe_sha256)
+        || digest("recipe.json") != Some(&record.recipe_sha256)
         || build["runner_input"] != format!("input/runner/{}", recipe.runner_tool_id())
     {
         return Err(invalid("has inconsistent recipe metadata"));
     }
     checked(&evidence, "qga.jsonl")?;
-    checked(&evidence, "final-update.jsonl")?;
+    let verification = checked(&evidence, "final-update.jsonl")?;
+    let transcript =
+        std::str::from_utf8(&verification).map_err(|_| invalid("has unreadable final Windows Update evidence"))?;
+    for line in transcript.lines() {
+        let row: Value =
+            serde_json::from_str(line).map_err(|_| invalid("has unreadable final Windows Update evidence"))?;
+        if row["build_id"] != id || row["boot"] != final_boot {
+            return Err(invalid("has Windows Update evidence from a different build or boot"));
+        }
+    }
     checked(&evidence, "wuauserv-original.sddl")?;
     let gate: Value = serde_json::from_slice(&checked(&evidence, "runner-gate.json")?)
         .map_err(|_| invalid("has unreadable runner gate evidence"))?;

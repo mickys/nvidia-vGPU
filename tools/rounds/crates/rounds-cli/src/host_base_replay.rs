@@ -597,6 +597,8 @@ fn final_cold_boot_policy_drift_is_read_only_and_blocks_publication() {
         result,
         "UsoSvc Start: expected REG_DWORD 4, read back Some(3)",
     );
+    let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
+    assert_eq!(exit, 2, "{result}");
 }
 
 fn assert_failed(root: &Path, fake: &Fake, result: rounds_core::base::build::Completion, detail: &str) {
@@ -821,8 +823,11 @@ fn base_publish_requires_each_part_of_the_completed_proof() {
     let original_record = fs::read(&record_path).unwrap();
 
     let assert_refused = |fake: &mut Fake, case: &str| {
+        let before = fs::read(&ledger).unwrap();
         let (exit, result) = response(dispatch(root, &["base", "publish", "b0004"], fake, &|| false));
+        eprintln!("{case}: publish exit={exit}");
         assert_eq!(exit, 2, "{case}: {result}");
+        assert_eq!(fs::read(&ledger).unwrap(), before, "{case} changed the ledger");
         assert_eq!(
             lifecycle::read_state(root).unwrap()["base/b0004"]["op"],
             "created",
@@ -912,7 +917,99 @@ fn base_publish_requires_each_part_of_the_completed_proof() {
         fs::write(&path, bytes).unwrap();
     }
 
+    fs::remove_file(root.join("s")).unwrap();
+    let (mut second, thread) = with_runner(root, false);
+    assert_eq!(
+        run_adapter(root, &mut second, false).status,
+        rounds_core::result::Status::Pass
+    );
+    thread.join().unwrap().unwrap();
+    let original_ledger = fs::read_to_string(&ledger).unwrap();
+    let foreign = lifecycle::read_state(root).unwrap()["build/b0005"]["proof"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["step"] == "final-update-verification")
+        .unwrap()
+        .clone();
+    assert_eq!(foreign["build_id"], "b0005");
+
+    let transcript = root.join("evidence/build/b0004/final-update.jsonl");
+    let final_readback = fs::read_to_string(&transcript).unwrap();
+    // The successful readback would have the same guest replies on boot 1
+    // of the fake that drifts on boot 2. Carry boot 1's identity and rehash it.
+    let mut stale_readback = String::new();
+    for line in final_readback.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["boot"], 2);
+        row["boot"] = json!(1);
+        stale_readback.push_str(&row.to_string());
+        stale_readback.push('\n');
+    }
+    let disk = root.join("bases/b0004/disk.qcow2");
+    let saved_disk = root.join("saved-disk.qcow2");
+    for case in [
+        "earlier boot transcript with matching digest",
+        "foreign build step",
+        "missing primary disk",
+        "empty builder paths",
+        "changed primary disk",
+        "missing builder path",
+        "foreign evidence entry",
+    ] {
+        let mut rewritten = String::new();
+        for line in original_ledger.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["id"] == "build/b0004" && row["op"] == "removed" {
+                match case {
+                    "earlier boot transcript with matching digest" => {
+                        fs::write(&transcript, &stale_readback).unwrap();
+                        row["proof"]["sha256"]["final-update.jsonl"]["digest"] =
+                            json!(rounds_core::sha256(stale_readback.as_bytes()).unwrap());
+                    }
+                    "foreign build step" => {
+                        let check = row["proof"]["steps"]
+                            .as_array_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|row| row["step"] == "final-update-verification")
+                            .unwrap();
+                        *check = foreign.clone();
+                    }
+                    "missing primary disk" => fs::rename(&disk, &saved_disk).unwrap(),
+                    "empty builder paths" => row["paths"] = json!([]),
+                    "changed primary disk" => {
+                        fs::rename(&disk, &saved_disk).unwrap();
+                        fs::write(&disk, b"changed qcow2").unwrap();
+                    }
+                    "missing builder path" => (),
+                    "foreign evidence entry" => {
+                        row["proof"]["sha256"]["runner-gate.json"]["build_id"] = json!("b0005");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if case == "missing builder path"
+                && row["id"] == "build/b0004"
+                && let Some(paths) = row["paths"].as_array_mut()
+            {
+                paths.pop().unwrap();
+            }
+            rewritten.push_str(&row.to_string());
+            rewritten.push('\n');
+        }
+        fs::write(&ledger, rewritten).unwrap();
+        assert_refused(&mut fake, case);
+        match case {
+            "missing primary disk" | "changed primary disk" => fs::rename(&saved_disk, &disk).unwrap(),
+            "earlier boot transcript with matching digest" => fs::write(&transcript, &final_readback).unwrap(),
+            _ => (),
+        }
+    }
+    fs::write(&ledger, &original_ledger).unwrap();
+
     let (exit, result) = response(dispatch(root, &["base", "publish", "b0004"], &mut fake, &|| false));
+    eprintln!("complete build: publish exit={exit}");
     assert_eq!(exit, 0, "{result}");
     assert_eq!(lifecycle::read_state(root).unwrap()["base/b0004"]["op"], "published");
 }

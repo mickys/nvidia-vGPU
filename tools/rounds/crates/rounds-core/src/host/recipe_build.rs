@@ -134,30 +134,30 @@ pub fn build_recipe(
     };
     let mut step = "guest-configuration";
     let mut tidy = Vec::new();
-    let mut proof = proof::Proof::prepared();
+    let mut proof = proof::Proof::prepared(id);
 
     let evidence_id = format!("evidence/{build}");
     let result: io::Result<(u8, Value)> = (|| {
         journal.append("evidence", &evidence_id, "intent", json!({"path":evidence}))?;
         fs::create_dir_all(&evidence)?;
         write_new(&evidence.join("recipe.json"), &recipe.canonical()?)?;
-        let mut guest = GuestEvidence::new(commands, &evidence)?;
+        let mut guest = GuestEvidence::new(commands, &evidence, id)?;
         super::configure_base_guest(
             &mut guest,
             &runner,
             |sddl| write_new(&evidence.join("wuauserv-original.sddl"), sddl.as_bytes()),
             media.then_some(|guest: &mut GuestEvidence<'_, _>| {
                 install_balloon(guest)?;
-                restart(guest.commands)
+                guest.restart(restart)
             }),
             |guest| {
                 tidy = tidy_guest(guest);
-                restart(guest.commands)?;
+                guest.restart(restart)?;
                 guest.start_final_verification(&evidence)?;
                 Ok(())
             },
         )?;
-        proof.guest_configured(media, &tidy);
+        proof.guest_configured(media, &tidy, guest.boot);
         journal.append("evidence", &evidence_id, "created", json!({}))?;
         step = "runner-lost";
         let gate = gate::evaluate(commands, recipe, runner_digest, &parent)?;
@@ -185,7 +185,7 @@ pub fn build_recipe(
         proof.passed(proof::Step::BaseCopy);
         cleanup_builder(journal, &build, &dir)?;
         proof.passed(proof::Step::Cleanup);
-        journal.append("build", &build, "removed", proof.seal(root, id)?)?;
+        journal.append("build", &build, "removed", proof.seal(root)?)?;
         step = "publish";
         if publish {
             publish_base(root, journal, id)?;
@@ -243,14 +243,24 @@ fn stop_failed_builder(commands: &mut impl Commands) -> io::Result<()> {
 struct GuestEvidence<'a, C> {
     commands: &'a mut C,
     log: File,
+    build_id: &'a str,
+    boot: u32,
 }
 
 impl<'a, C> GuestEvidence<'a, C> {
-    fn new(commands: &'a mut C, evidence: &Path) -> io::Result<Self> {
+    fn new(commands: &'a mut C, evidence: &Path, build_id: &'a str) -> io::Result<Self> {
         Ok(Self {
             commands,
+            build_id,
+            boot: 1,
             log: Self::open_log(evidence, "qga.jsonl")?,
         })
+    }
+
+    fn restart(&mut self, restart: impl FnOnce(&mut C) -> io::Result<()>) -> io::Result<()> {
+        restart(self.commands)?;
+        self.boot += 1;
+        Ok(())
     }
 
     fn start_final_verification(&mut self, evidence: &Path) -> io::Result<()> {
@@ -281,10 +291,12 @@ impl<C: Commands> Commands for GuestEvidence<'_, C> {
             request["execute"].as_str(),
             Some("guest-file-write" | "guest-file-read")
         ) {
-            let row = match &reply {
+            let mut row = match &reply {
                 Ok(reply) => json!({"request":request,"exit":reply.exit,"stdout":reply.stdout,"stderr":reply.stderr}),
                 Err(error) => json!({"request":request,"error":error.to_string()}),
             };
+            row["build_id"] = json!(self.build_id);
+            row["boot"] = json!(self.boot);
             serde_json::to_writer(&mut self.log, &row)?;
             self.log.write_all(b"\n")?;
             self.log.sync_data()?;

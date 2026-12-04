@@ -649,6 +649,21 @@ pub(super) struct RecipeBuild<'a> {
     pub fields: Value,
 }
 
+pub(super) fn builder_paths(dir: &Path, media: bool) -> Vec<PathBuf> {
+    [
+        "disk.qcow2",
+        "nvram.fd",
+        "tpm-state",
+        "work.qcow2",
+        "domain.xml.tmp",
+        "media",
+    ]
+    .into_iter()
+    .filter(|name| media || *name != "media")
+    .map(|name| dir.join(name))
+    .collect()
+}
+
 pub(super) fn prepare_build(
     commands: &mut impl Commands,
     journal: &mut Journal,
@@ -722,15 +737,10 @@ pub(super) fn prepare_build(
     {
         return Err(refuse("support ISO digest differs"));
     }
-    let names = [
-        "disk.qcow2",
-        "nvram.fd",
-        "tpm-state",
-        "work.qcow2",
-        "domain.xml.tmp",
-        "media",
-    ];
-    if names.iter().any(|name| dir.join(name).symlink_metadata().is_ok()) {
+    if builder_paths(&dir, true)
+        .iter()
+        .any(|path| path.symlink_metadata().is_ok())
+    {
         return Err(refuse("leftover builder state; run gc --apply"));
     }
     let gib = 1u64 << 30;
@@ -802,13 +812,7 @@ pub(super) fn prepare_build(
     let iso_digest = recipe.as_ref().map(|recipe| recipe.iso_digest);
     let mut fields = recipe.map_or_else(|| json!({}), |recipe| recipe.fields);
     fields["parent"] = json!(parent);
-    fields["paths"] = json!(
-        names
-            .iter()
-            .filter(|name| media || **name != "media")
-            .map(|name| dir.join(name))
-            .collect::<Vec<_>>()
-    );
+    fields["paths"] = json!(builder_paths(&dir, media));
     let check_uuid = |commands: &mut _| {
         let uuid = output(commands, &["virsh", "domuuid", domain])?;
         if uuid.trim().is_empty() || text("uuid") != Some(uuid.trim()) {
