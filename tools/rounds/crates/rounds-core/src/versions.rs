@@ -19,6 +19,9 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 pub enum RegistryError {
     Exhausted { date: String },
     InvalidInput(&'static str),
+    Corrupt(io::Error),
+    Conflict(String),
+    AllocationData(io::Error),
     Io(io::Error),
 }
 
@@ -27,7 +30,8 @@ impl std::fmt::Display for RegistryError {
         match self {
             Self::Exhausted { date } => write!(f, "version counter exhausted for {date}"),
             Self::InvalidInput(field) => write!(f, "invalid {field}"),
-            Self::Io(error) => error.fmt(f),
+            Self::Conflict(reason) => f.write_str(reason),
+            Self::Corrupt(error) | Self::AllocationData(error) | Self::Io(error) => error.fmt(f),
         }
     }
 }
@@ -37,9 +41,14 @@ impl std::error::Error for RegistryError {}
 impl From<RegistryError> for crate::work::Error {
     fn from(error: RegistryError) -> Self {
         match error {
-            RegistryError::Io(error) if error.kind() == io::ErrorKind::InvalidData => Self {
+            RegistryError::Corrupt(error) | RegistryError::AllocationData(error) => Self {
                 code: 4,
                 reason: error.to_string(),
+                detail: None,
+            },
+            RegistryError::Conflict(reason) => Self {
+                code: 70,
+                reason,
                 detail: None,
             },
             RegistryError::Io(error) => error.into(),
@@ -214,26 +223,31 @@ fn is_lower_hex(text: &str, len: usize) -> bool {
 }
 
 impl Registry {
-    fn read(bytes: &[u8]) -> io::Result<Self> {
+    fn read(bytes: &[u8]) -> Result<Self, RegistryError> {
         let mut registry = Self::default();
         let mut keys = HashSet::new();
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
             if !line.ends_with(b"\n") {
                 break;
             }
-            let record: Allocation = serde_json::from_slice(line).map_err(invalid)?;
-            Date::parse(&record.date)?;
+            let record: Allocation =
+                serde_json::from_slice(line).map_err(|error| RegistryError::Corrupt(invalid(error)))?;
+            Date::parse(&record.date).map_err(RegistryError::Corrupt)?;
             if !is_lower_hex(&record.key, 64) {
-                return Err(invalid("invalid artifact key in versions registry"));
+                return Err(RegistryError::Corrupt(invalid(
+                    "invalid artifact key in versions registry",
+                )));
             }
             if !is_lower_hex(&record.tree, 40) {
-                return Err(invalid("invalid tree ID in versions registry"));
+                return Err(RegistryError::Corrupt(invalid("invalid tree ID in versions registry")));
             }
             if !crate::profile::valid_name(&record.profile) {
-                return Err(invalid("invalid profile name in versions registry"));
+                return Err(RegistryError::Corrupt(invalid(
+                    "invalid profile name in versions registry",
+                )));
             }
             if registry.records.last().is_some_and(|last| record.date < last.date) {
-                return Err(invalid("date regressed in versions registry"));
+                return Err(RegistryError::Corrupt(invalid("date regressed in versions registry")));
             }
             let previous = registry.counters.insert(record.date.clone(), record.n);
             let expected = previous.map_or(Some(FIRST_TRIAL), |n| n.checked_add(1));
@@ -242,7 +256,7 @@ impl Registry {
                 || expected != Some(record.n)
                 || !keys.insert(record.key.clone())
             {
-                return Err(invalid("inconsistent versions registry"));
+                return Err(RegistryError::Corrupt(invalid("inconsistent versions registry")));
             }
             registry.records.push(record);
             registry.complete_bytes += line.len();
@@ -287,7 +301,10 @@ fn allocate_with_clock(
     let registry = Registry::read(&bytes)?;
     if let Some(record) = registry.records.iter().find(|record| record.key == key) {
         if record.tree != tree || record.profile != profile {
-            return Err(invalid("artifact key has different tree or profile").into());
+            return Err(RegistryError::Conflict(format!(
+                "artifact key {key} has registered tree {} and profile {}; requested tree {tree} and profile {profile}",
+                record.tree, record.profile
+            )));
         }
         sync_registry(&path, &file)?;
         return Ok(AllocationResult {
@@ -295,8 +312,11 @@ fn allocate_with_clock(
             infra_event: None,
         });
     }
-    let epoch = now().duration_since(UNIX_EPOCH).map_err(invalid)?.as_secs();
-    let utc_date = Date::from_epoch(epoch)?.iso();
+    let epoch = now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| RegistryError::AllocationData(invalid(error)))?
+        .as_secs();
+    let utc_date = Date::from_epoch(epoch).map_err(RegistryError::AllocationData)?.iso();
     let date = registry
         .counters
         .keys()
@@ -325,7 +345,7 @@ fn allocate_with_clock(
         tree: tree.to_owned(),
         profile: profile.to_owned(),
     };
-    let mut line = serde_json::to_vec(&record).map_err(invalid)?;
+    let mut line = serde_json::to_vec(&record).map_err(|error| RegistryError::AllocationData(invalid(error)))?;
     line.push(b'\n');
     // Only an incomplete, uncommitted tail can be removed. A reader can see
     // either the previous record set or the full new line.
@@ -363,7 +383,7 @@ pub fn which(state: &State, version: &str) -> io::Result<Option<Which>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    for record in Registry::read(&bytes)?.records {
+    for record in Registry::read(&bytes).map_err(invalid)?.records {
         if record.file_version()? == version {
             return Ok(Some(Which {
                 schema: "rounds.which/1",
@@ -448,7 +468,13 @@ mod tests {
         let second = at(&state, "two", DATE + DAY - 1).unwrap();
         let next = at(&state, "three", DATE + DAY).unwrap();
         assert_eq!(at(&state, "one", DATE + DAY).unwrap(), first);
-        assert!(allocate(&state, &key("one"), &"a".repeat(40), "default").is_err());
+        let path = state.path(REGISTRY_PATH).unwrap();
+        let before = fs::read(&path).unwrap();
+        for (tree, profile) in [("a".repeat(40).as_str(), "default"), (TREE, "other")] {
+            let error: crate::work::Error = allocate(&state, &first.key, tree, profile).unwrap_err().into();
+            assert_eq!(error.code, 70);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
         assert_eq!((first.n, second.n, next.n), (20000, 20001, 20000));
         assert_eq!(first.allocated_utc, "2026-12-03T23:59:59Z");
         assert_eq!(first.make_arg().unwrap(), "WDDM_DRIVER_VER=12/03/2026,2026.12.3.20000");
@@ -602,7 +628,9 @@ mod tests {
             matches!(&lookup, Err(error) if error.kind() == io::ErrorKind::InvalidData),
             "lookup accepted a corrupt registry: {lookup:?}"
         );
-        let error: crate::work::Error = allocation.unwrap_err().into();
+        let error = allocation.unwrap_err();
+        assert!(matches!(error, RegistryError::Corrupt(_)), "{error:?}");
+        let error: crate::work::Error = error.into();
         assert_eq!(error.code, 4);
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
@@ -610,11 +638,13 @@ mod tests {
     #[test]
     fn rejects_invalid_registry_key() {
         rejects_corrupt_record(|record| record.key = "A".repeat(64));
+        rejects_corrupt_record(|record| record.key = "a".repeat(63));
     }
 
     #[test]
     fn rejects_invalid_registry_tree() {
         rejects_corrupt_record(|record| record.tree = "b".repeat(39));
+        rejects_corrupt_record(|record| record.tree = "B".repeat(40));
     }
 
     #[test]
