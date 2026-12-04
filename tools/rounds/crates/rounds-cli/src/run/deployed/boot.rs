@@ -41,6 +41,7 @@ enum Class {
     Internal,
     Timeout,
     Reconcile,
+    Destroyed,
     Failed,
 }
 
@@ -55,7 +56,7 @@ impl Class {
             Self::Admission => "admission-wait",
             Self::Internal => "internal",
             Self::Timeout => "timeout",
-            Self::Reconcile | Self::Failed => "host-command-failed",
+            Self::Reconcile | Self::Destroyed | Self::Failed => "host-command-failed",
         }
     }
 }
@@ -78,6 +79,7 @@ fn classify(reply: &io::Result<HostReply>) -> Class {
             Class::Running
         }
         (1, Some("tpm-stopped"), Some("shut off (destroyed)")) => Class::Foreign,
+        (1, Some("destroyed"), _) => Class::Destroyed,
         (1, Some("left" | "failed"), _) => Class::Uncertain,
         (2, _, _) if !reply.data["admission"].is_null() => Class::Admission,
         (64, _, _) => Class::Internal,
@@ -216,6 +218,7 @@ fn start(
     request: &mut Request<'_>,
     job: &str,
     slot: &str,
+    deadline: Instant,
     mut proceed: impl FnMut(Duration) -> io::Result<bool>,
 ) -> io::Result<(Class, Outcome)> {
     let path = format!("jobs/{job}/boot.json");
@@ -226,10 +229,13 @@ fn start(
     };
     let mut outcome = Outcome::default();
     let journal = state.path(format!("jobs/{job}/steps.jsonl"))?;
-    let mut admission_wait = false;
-    while proceed(Duration::ZERO)? {
+    let mut admission_wait: Option<usize> = None;
+    loop {
         let n = boot.attempts.len() as u32 + 1;
         let step = format!("child-start#{n}");
+        if !proceed(Duration::ZERO)? {
+            return Ok((Class::Failed, outcome));
+        }
         let started_utc = utc_now();
         let started = Instant::now();
         boot.attempts.push(Attempt {
@@ -240,6 +246,17 @@ fn start(
             finished_utc: None,
         });
         state.json(&path, &boot)?;
+        if Instant::now() >= deadline {
+            boot.attempts.pop();
+            state.json(&path, &boot)?;
+            outcome.events.push(event(
+                "timeout",
+                &step,
+                json!("job deadline exceeded before child start"),
+                None,
+            ));
+            return Ok((Class::Failed, outcome));
+        }
         let reply = request(
             &["child", "start", slot, "--job", job, "--attempt", &n.to_string()],
             START_LIMIT,
@@ -249,18 +266,26 @@ fn start(
         if class == Class::Admission {
             boot.attempts.pop();
             state.json(&path, &boot)?;
-            if !admission_wait {
-                outcome
-                    .events
-                    .push(event(class.name(), &step, json!({"last_reason":"edi"}), None));
-                admission_wait = true;
+            let at = utc_now();
+            if let Some(index) = admission_wait {
+                let detail = &mut outcome.events[index].detail;
+                detail["last_utc"] = json!(at);
+                detail["count"] = json!(detail["count"].as_u64().unwrap() + 1);
+            } else {
+                admission_wait = Some(outcome.events.len());
+                outcome.events.push(event(
+                    class.name(),
+                    &step,
+                    json!({"first_utc":at,"last_utc":at,"count":1,"last_reason":"edi"}),
+                    None,
+                ));
             }
-            if proceed(Duration::from_secs(30))? {
+            if proceed(Duration::from_secs(30).min(deadline.saturating_duration_since(Instant::now())))? {
                 continue;
             }
             return Ok((Class::Failed, outcome));
         }
-        admission_wait = false;
+        admission_wait = None;
         rounds_core::state::append(&journal, &json!({"step":step,"op":"start","ts":started_utc}))?;
         rounds_core::state::append(
             &journal,
@@ -317,7 +342,6 @@ fn start(
             return Ok((terminal, outcome));
         }
     }
-    Ok((Class::Failed, outcome))
 }
 
 fn completion_status(class: Class) -> Status {
@@ -395,10 +419,10 @@ fn start_leased(
     };
     let (class, outcome) = if reset_exit == 0 {
         let deadline = Instant::now() + START_LIMIT * ATTEMPTS;
-        start(state, request, &id, slot, |delay| {
+        start(state, request, &id, slot, deadline, |delay| {
             let until = Instant::now() + delay;
             while Instant::now() < until {
-                if Instant::now() >= deadline || job.cancellation_requested()? {
+                if job.cancellation_requested()? {
                     return Ok(false);
                 }
                 std::thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
@@ -419,7 +443,9 @@ fn start_leased(
     let status = completion_status(class);
     let after = match class {
         Class::Ready => "running",
-        Class::Ended | Class::Running | Class::Foreign | Class::Timeout | Class::Reconcile => "shut off",
+        Class::Ended | Class::Running | Class::Foreign | Class::Timeout | Class::Reconcile | Class::Destroyed => {
+            "shut off"
+        }
         _ => "unknown",
     };
     result.block.insert(
@@ -592,6 +618,7 @@ mod tests {
                 },
                 JOB,
                 "c04",
+                Instant::now() + START_LIMIT * ATTEMPTS,
                 |_| Ok(true),
             )
             .unwrap();
@@ -677,6 +704,7 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();
@@ -708,6 +736,7 @@ mod tests {
                 },
                 JOB,
                 "c04",
+                Instant::now() + START_LIMIT * ATTEMPTS,
                 |_| Ok(true),
             )
             .unwrap();
@@ -743,6 +772,7 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();
@@ -824,6 +854,7 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();
@@ -878,6 +909,7 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();
@@ -913,6 +945,7 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();
@@ -959,7 +992,7 @@ mod tests {
             &mut |args, _| {
                 assert_eq!(args, ["child", "start", "c04", "--job", JOB, "--attempt", "1"]);
                 starts += 1;
-                Ok(if starts == 1 {
+                Ok(if starts <= 2 {
                     reply(2, json!({"admission":{}}))
                 } else {
                     reply(0, Value::Null)
@@ -967,13 +1000,98 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();
         assert_eq!(class.name(), "ready");
         assert_eq!(outcome.attempts, 1);
         assert_eq!(outcome.events.len(), 1);
-        assert_eq!(outcome.events[0].kind, "admission-wait");
+        let event = &outcome.events[0];
+        assert_eq!(event.kind, "admission-wait");
+        assert_eq!(event.step, "child-start#1");
+        assert_eq!(event.detail["last_reason"], "edi");
+        assert_eq!(event.detail["count"], 2);
+        assert!(event.detail["first_utc"].as_str().unwrap() <= event.detail["last_utc"].as_str().unwrap());
+    }
+
+    #[test]
+    fn capacity_wait_expires_without_another_start() {
+        for admitted in [false, true] {
+            let fixture = Fixture::new(if admitted {
+                "capacity-deadline"
+            } else {
+                "expired-before-start"
+            });
+            let deadline = Instant::now()
+                + if admitted {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                };
+            let mut starts = 0;
+            let (class, outcome) = start(
+                &fixture.1,
+                &mut |args, limit| {
+                    assert_eq!(limit, START_LIMIT);
+                    starts += 1;
+                    assert!(admitted && starts == 1, "start at or after deadline: {args:?}");
+                    Ok(reply(2, json!({"admission":{}})))
+                },
+                JOB,
+                "c04",
+                deadline,
+                |delay| {
+                    std::thread::sleep(delay);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(completion_status(class), Status::Infra);
+            assert_eq!(starts, usize::from(admitted));
+            assert_eq!(outcome.attempts, 0);
+            assert!(fixture.boot().attempts.is_empty());
+            assert_eq!(outcome.events.last().unwrap().kind, "timeout");
+            assert_eq!(outcome.events.last().unwrap().step, "child-start#1");
+            assert_eq!(outcome.events.len(), 1 + usize::from(admitted));
+        }
+    }
+
+    #[test]
+    fn host_usage_failure_publishes_internal_exit() {
+        let fixture = Fixture::new("host-usage");
+        let mut spec: rounds_core::result::Document =
+            serde_json::from_str(include_str!("../../../../../tests/fixtures/results/build.json")).unwrap();
+        spec.kind = "child".into();
+        spec.job_id = JOB.into();
+        spec.request = json!({"action":"start","slot":"c04"});
+        spec.block.clear();
+        spec.evidence.clear();
+        spec.infra_events.clear();
+        spec.timings.steps.clear();
+        spec.block.insert("child".into(), json!({}));
+        let mut job = fixture.1.scheduler().unwrap().create_admitted(spec).unwrap();
+        let lease = LeasedSlot {
+            slot: "c04".into(),
+            reset: false,
+        };
+        let (status, summary) = start_leased(
+            &fixture.1,
+            &mut |args, _| {
+                assert_eq!(&args[..3], ["child", "start", "c04"]);
+                Ok(reply(64, Value::Null))
+            },
+            &lease,
+            &mut job,
+        )
+        .unwrap();
+        let result = job.finish(status, &summary).unwrap();
+        let published: Value = serde_json::from_slice(
+            &fs::read(fixture.1.path(format!("runs/{}/result.json", result.job_id)).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(published["exit_code"], 70);
+        assert_eq!(published["summary"], "internal");
     }
 
     #[test]
@@ -995,6 +1113,7 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();
@@ -1041,6 +1160,7 @@ mod tests {
             },
             JOB,
             "c04",
+            Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
         )
         .unwrap();

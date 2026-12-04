@@ -224,6 +224,15 @@ impl Document {
         if self.kind == "merge" && status == Status::Fail && matches!(self.exit_code, 2 | 6) {
             return self.exit_code;
         }
+        if self.kind == "child"
+            && status == Status::Infra
+            && self
+                .block
+                .get("child")
+                .is_some_and(|child| child["action"] == "start" && child["host_exit"] == 64)
+        {
+            return 70;
+        }
         status.exit_code()
     }
 
