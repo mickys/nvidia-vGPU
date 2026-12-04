@@ -1,6 +1,6 @@
 use crate::exchange::{Exchange, Replay, ReplayEnd, process};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -8,6 +8,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+pub mod admission;
+pub mod guest;
+pub mod lifecycle;
+mod start;
+pub use start::{StartCleanup, StartConfig, StartFailure, StartOutcome, start_child};
+mod stop;
+pub use stop::stop_child;
 
 pub const SLOTS: [&str; 5] = ["c00", "c01", "c02", "c03", "c04"];
 const LEFTOVERS: [&str; 4] = ["disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2"];
@@ -207,6 +215,11 @@ pub trait Commands {
     fn run_with_timeout(&mut self, argv: &[&str], _timeout: Duration) -> io::Result<Exchange> {
         self.run(argv)
     }
+
+    /// Reconcile host state after a failed or cancelled command.
+    fn cleanup(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+        self.run_with_timeout(argv, timeout)
+    }
 }
 
 impl Commands for Replay {
@@ -241,7 +254,10 @@ fn command_exit(result: &Exchange, argv: &[&str]) -> io::Result<i32> {
 }
 
 fn output(commands: &mut impl Commands, argv: &[&str]) -> io::Result<String> {
-    let result = commands.run(argv)?;
+    checked_output(commands.run(argv)?, argv)
+}
+
+fn checked_output(result: Exchange, argv: &[&str]) -> io::Result<String> {
     match command_exit(&result, argv)? {
         0 => Ok(result.stdout.unwrap_or_default()),
         exit => Err(io::Error::other(format!(
@@ -510,6 +526,97 @@ pub fn custody_check(root: &Path, commands: &mut impl Commands) -> io::Result<BT
     )
 }
 
+/// Take exclusive host custody after checking the old route under the slot and ledger locks.
+pub fn custody_take(
+    root: &Path,
+    commands: &mut impl Commands,
+    reason: &str,
+    agent: &str,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<Value> {
+    custody_take_with(
+        root,
+        commands,
+        reason,
+        agent,
+        cancelled,
+        |commands, state| match state {
+            Some(state) => custody_findings(
+                root,
+                state,
+                Path::new("/proc"),
+                Path::new("/root/.ssh/authorized_keys"),
+                Path::new("/etc"),
+                commands,
+                |path| fs::read(path),
+            ),
+            None => custody_check(root, commands),
+        },
+    )
+}
+
+fn custody_take_with<C: Commands>(
+    root: &Path,
+    commands: &mut C,
+    reason: &str,
+    agent: &str,
+    cancelled: &impl Fn() -> bool,
+    check: impl Fn(&mut C, Option<&Ledger>) -> io::Result<BTreeSet<String>>,
+) -> io::Result<Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let busy = |commands: &mut _| {
+        let mut findings = check(commands, None)?;
+        findings.insert("ledger.lock is held".into());
+        Ok(json!({"findings": findings}))
+    };
+    let path = root.join("ledger.lock");
+    let ledger_lock = File::open(path)?;
+    match ledger_lock.try_lock() {
+        Ok(()) => ledger_lock.unlock()?,
+        Err(TryLockError::WouldBlock) => return busy(commands),
+        Err(TryLockError::Error(err)) => return Err(err),
+    }
+    // Other host mutations acquire slot locks before ledger.lock.
+    let mut slot_locks = Vec::new();
+    for slot in &SLOTS[1..] {
+        let path = lifecycle::slot_dir(root, slot)?.join("slot.json");
+        slot_locks.push(lifecycle::lock(&path, remaining(), cancelled)?);
+    }
+    match ledger_lock.try_lock() {
+        Ok(()) => (),
+        Err(TryLockError::WouldBlock) => return busy(commands),
+        Err(TryLockError::Error(err)) => return Err(err),
+    }
+    lifecycle::check_cancel(cancelled)?;
+    let mut journal = lifecycle::Journal::open(root)?;
+    let id = "custody/rounds";
+    if let Some(event) = journal.state.get(id).filter(|event| live(event)) {
+        if event["agent"] != agent {
+            return Ok(json!({"findings": ["custody already held by another agent"]}));
+        }
+        let seq = event["seq"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("custody event lacks seq"))?;
+        return Ok(json!({"seq": seq, "already": true}));
+    }
+    let findings = check(commands, Some(&journal.state))?;
+    if !findings.is_empty() {
+        return Ok(json!({"findings": findings}));
+    }
+    lifecycle::check_cancel(cancelled)?;
+    if remaining().is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "custody take timed out"));
+    }
+    journal.append(
+        "custody",
+        id,
+        "created",
+        json!({"agent": agent, "reason": reason, "slots": &SLOTS[1..], "builder": SLOTS[0]}),
+    )?;
+    Ok(json!({"seq": journal.state[id]["seq"], "already": false}))
+}
+
 fn custody_check_with(
     root: &Path,
     proc_root: &Path,
@@ -537,10 +644,23 @@ fn custody_check_with_proc_reader(
     let contents = fs::read_to_string(root.join("ledger.jsonl"))?;
     drop(lock);
     let state = ledger(&contents)?;
-    let mut findings = ledger_findings(&state);
+    let mut findings = custody_findings(root, &state, proc_root, keys_path, etc, commands, read_cmdline)?;
     if held {
         findings.insert("ledger.lock is held".into());
     }
+    Ok(findings)
+}
+
+fn custody_findings(
+    root: &Path,
+    state: &Ledger,
+    proc_root: &Path,
+    keys_path: &Path,
+    etc: &Path,
+    commands: &mut impl Commands,
+    read_cmdline: impl Fn(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<BTreeSet<String>> {
+    let mut findings = ledger_findings(state);
     for slot in SLOTS {
         for path in optional_entries(&root.join("slots").join(slot))? {
             let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
@@ -548,7 +668,7 @@ fn custody_check_with_proc_reader(
                 findings.insert(format!("leftover: {}", path.display()));
             }
         }
-        match status(commands, &state, slot) {
+        match status(commands, state, slot) {
             Ok(status) if status.domain_state == "shut off" => (),
             Ok(status) => {
                 findings.insert(format!("{slot}: {}", status.domain_state));
@@ -561,7 +681,7 @@ fn custody_check_with_proc_reader(
     for path in optional_entries(&root.join(".admission"))? {
         findings.insert(format!("admission fence: {}", path.display()));
     }
-    let config = audit(root, &state, commands, &mut findings)?;
+    let config = audit(root, state, commands, &mut findings)?;
     let domains = output(commands, &["virsh", "list", "--all", "--name"])?;
     let running = output(commands, &["virsh", "list", "--state-running", "--name"])?;
     for domain in domains.lines().filter(|domain| domain.starts_with("vgpu-round-")) {
@@ -1021,6 +1141,79 @@ mod tests {
     }
 
     #[test]
+    fn custody_take_checks_exclusivity_and_keeps_the_first_holder() {
+        let (sandbox, _) = clean_custody_sandbox();
+        let root = sandbox.0.join("vgpu");
+        let ledger_path = root.join("ledger.jsonl");
+        let initial = SLOTS[1..].iter().enumerate().fold(
+            fs::read_to_string(&ledger_path).unwrap() + "\n",
+            |mut text, (index, slot)| {
+                let dir = root.join("slots").join(slot);
+                fs::create_dir(&dir).unwrap();
+                let path = dir.join("slot.json");
+                fs::write(&path, "{}").unwrap();
+                text.push_str(&format!(
+                    "{}\n",
+                    json!({"id":format!("slot/{slot}"),"kind":"slot","op":"created","path":path,"seq":index+1})
+                ));
+                text
+            },
+        );
+        fs::write(&ledger_path, &initial).unwrap();
+        let take = |fake: &mut Fake, reason, agent| {
+            custody_take_with(&root, fake, reason, agent, &|| false, |commands, state| {
+                let state = state.expect("take must hold ledger.lock while checking");
+                for path in std::iter::once(root.join("ledger.lock")).chain(
+                    SLOTS[1..]
+                        .iter()
+                        .map(|slot| root.join("slots").join(slot).join("slot.json")),
+                ) {
+                    assert!(matches!(File::open(path)?.try_lock(), Err(TryLockError::WouldBlock)));
+                }
+                custody_findings(
+                    &root,
+                    state,
+                    &sandbox.0.join("proc"),
+                    &sandbox.0.join("authorized_keys"),
+                    &sandbox.0.join("etc"),
+                    commands,
+                    |path| fs::read(path),
+                )
+            })
+            .unwrap()
+        };
+        let mut fake = Fake {
+            busy: true,
+            ..Fake::default()
+        };
+        let refused = take(&mut fake, "cutover", "first");
+        assert!(
+            refused["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding.as_str().unwrap().starts_with("enabled old-route trigger:"))
+        );
+        assert_eq!(fs::read_to_string(&ledger_path).unwrap(), initial);
+        fake.busy = false;
+        assert_eq!(take(&mut fake, "cutover", "first"), json!({"seq":5,"already":false}));
+        let taken = fs::read_to_string(&ledger_path).unwrap();
+        let event = ledger(&taken).unwrap().remove("custody/rounds").unwrap();
+        assert_eq!(event["agent"], "first");
+        assert_eq!(event["reason"], "cutover");
+        assert_eq!(event["slots"], json!(&SLOTS[1..]));
+        assert_eq!(event["builder"], "c00");
+        assert_eq!(event["tool"], "rounds");
+        fake.busy = true;
+        assert_eq!(take(&mut fake, "repeat", "first"), json!({"seq":5,"already":true}));
+        assert_eq!(
+            take(&mut fake, "second take", "second")["findings"],
+            json!(["custody already held by another agent"])
+        );
+        assert_eq!(fs::read_to_string(&ledger_path).unwrap(), taken);
+    }
+
+    #[test]
     fn custody_blocks_running_builder_domain() {
         let (sandbox, _) = clean_custody_sandbox();
         let mut fake = Fake {
@@ -1364,21 +1557,26 @@ const WINDOWS_UPDATE_VALUES: [(&str, &str, u32); 6] = [
     (r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc", "Start", 4),
 ];
 
-fn builder_reg(commands: &mut impl Commands, args: &[&str]) -> io::Result<(i64, Value)> {
+fn builder_exec(
+    commands: &mut impl Commands,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<(i64, Value)> {
     let exec = builder_qga_call(
         commands,
         30,
         serde_json::json!({
             "execute": "guest-exec",
             "arguments": {
-                "path": r"C:\Windows\System32\reg.exe", "arg": args, "capture-output": true
+                "path": program, "arg": args, "capture-output": true
             }
         }),
     )?;
     let pid = exec
         .and_then(|reply| reply["pid"].as_u64())
-        .ok_or_else(|| io::Error::other("QGA reg.exe launch failed or returned no PID"))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        .ok_or_else(|| io::Error::other(format!("QGA {program} launch failed or returned no PID")))?;
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         let reply = builder_qga_call(
             commands,
@@ -1387,21 +1585,30 @@ fn builder_reg(commands: &mut impl Commands, args: &[&str]) -> io::Result<(i64, 
                 "execute": "guest-exec-status", "arguments": {"pid": pid}
             }),
         )?
-        .ok_or_else(|| io::Error::other("QGA reg.exe status failed"))?;
+        .ok_or_else(|| io::Error::other(format!("QGA {program} status failed")))?;
         match reply["exited"].as_bool() {
             Some(true) => {
                 let exit = reply["exitcode"]
                     .as_i64()
-                    .ok_or_else(|| io::Error::other("QGA reg.exe terminated without an exit code"))?;
+                    .ok_or_else(|| io::Error::other(format!("QGA {program} terminated without an exit code")))?;
                 return Ok((exit, reply));
             }
             Some(false) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_secs(1));
             }
-            Some(false) => return Err(io::Error::new(io::ErrorKind::TimedOut, "QGA reg.exe timed out")),
+            Some(false) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("QGA {program} timed out"),
+                ));
+            }
             None => return Err(io::Error::other("QGA reg.exe status lacks exited")),
         }
     }
+}
+
+fn builder_reg(commands: &mut impl Commands, args: &[&str]) -> io::Result<(i64, Value)> {
+    builder_exec(commands, r"C:\Windows\System32\reg.exe", args, Duration::from_secs(60))
 }
 
 /// Apply the mandatory base policy, run the builder's cold restart, then verify the policy.
