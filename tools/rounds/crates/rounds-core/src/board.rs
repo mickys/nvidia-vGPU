@@ -175,15 +175,8 @@ impl PostRecord {
                 SystemTime::UNIX_EPOCH
                     + parse_utc_seconds(&raw).ok_or_else(|| invalid("invalid first post attempt timestamp"))?
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // Older attempted posts stored the clock on the permanent lock.
-                let path = state.path(format!("state/locks/post-{}.lock", self.job_id))?;
-                match fs::metadata(path) {
-                    Ok(metadata) => metadata.modified()?,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-                    Err(err) => return Err(err),
-                }
-            }
+            // An attempted legacy post without a durable clock has no known retry deadline.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(err) => return Err(err),
         };
         Ok(now.duration_since(first).unwrap_or_default() >= POST_RETRY_WINDOW)

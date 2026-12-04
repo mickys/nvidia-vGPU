@@ -1286,6 +1286,51 @@ mod tests {
     }
 
     #[test]
+    fn attempted_legacy_post_with_lost_lock_expires() {
+        check_attempted_legacy_post_expires("legacy-lock-loss", false);
+    }
+
+    #[test]
+    fn attempted_legacy_post_with_recreated_lock_expires() {
+        check_attempted_legacy_post_expires("legacy-lock-recreated", true);
+    }
+
+    fn check_attempted_legacy_post_expires(name: &str, recreate_lock: bool) {
+        let scratch = Scratch::new(name);
+        let state = State::open(&scratch.0).unwrap();
+        let doc = Document::decode(RUN).unwrap();
+        let id = &doc.job_id;
+        state.write(format!("runs/{id}/result.json"), RUN).unwrap();
+        let mut record = PostRecord::pending(&doc, 476, RUN);
+        record.attempts = 1;
+        record.comment = PostState::Started;
+        let record_path = state.path(format!("state/posts/{id}.json")).unwrap();
+        state.json(&record_path, &record).unwrap();
+        let lock_path = state.path(format!("state/locks/post-{id}.lock")).unwrap();
+        assert!(!lock_path.exists());
+        if recreate_lock {
+            // GC can leave a newly created lock behind before the retry runs.
+            drop(post_lock(&state, id, Duration::ZERO).unwrap());
+            assert!(lock_path.exists());
+        }
+        let now = SystemTime::now();
+        fs::File::open(record_path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(25 * 60 * 60))
+            .unwrap();
+
+        let board = || Ok(FakeBoard(scratch.0.clone()));
+        retry_post(&state, id, now, board).unwrap();
+        assert!(
+            !board().unwrap().entry("comment").exists(),
+            "a 25-hour-old legacy post dispatched again (lock recreated before retry: {recreate_lock})"
+        );
+        let (saved, timing) = retry_state(&state, id, now).unwrap();
+        assert_eq!(saved.attempts, 1);
+        assert!(timing == Retry::Expired);
+    }
+
+    #[test]
     fn unavailable_board_leaves_result_and_retry_record() {
         let scratch = Scratch::new("board-unavailable");
         let state = State::open(&scratch.0).unwrap();
