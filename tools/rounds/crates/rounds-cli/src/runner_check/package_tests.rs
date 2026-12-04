@@ -1,0 +1,270 @@
+use super::*;
+use rounds_core::runner_client::send_stream;
+use rounds_core::runner_session::{ErrorCode, refusal, response};
+use rounds_core::runner_wire::Frame;
+use std::collections::BTreeMap;
+use std::io::Cursor;
+
+const JOB: &str = "child-20261204T000000Z-00000001";
+const BUILD: &str = "26100.123";
+const SYS: &str = r"C:\Windows\System32\drivers\fixture.sys";
+const UMD: &str = r"C:\Windows\System32\fixture.dll";
+
+#[derive(Default)]
+struct Fixture<const EOF: bool> {
+    request: Value,
+    upload: Vec<u8>,
+    reply: Cursor<Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl<const EOF: bool> Fixture<EOF> {
+    fn connect(_: &str, tool: &str, _: Rc<Cell<Instant>>, _: &Path) -> io::Result<Client<Self>> {
+        Client::connect(Self::default(), tool, |_| Ok(()))
+    }
+
+    fn send(&mut self, stream: u8, data: &[u8]) -> Value {
+        let id = self.request["id"].as_u64().unwrap();
+        let data = send_stream(self.reply.get_mut(), id, stream, data).unwrap();
+        json!({"bytes":data.bytes(), "sha256":data.digest()})
+    }
+
+    fn exec(&mut self) -> Result<Value, ErrorCode> {
+        let args = &self.request["args"];
+        if args["session"] == "interactive" {
+            return Err(ErrorCode::NoInteractiveSession);
+        }
+        let path = args["path"].as_str().unwrap();
+        let argv = args["args"].as_array().unwrap();
+        let (exit, stdout, stderr): (u32, &[u8], &[u8]) = if path.ends_with("whoami.exe") {
+            (0, b"nt authority\\system\r\n", b"")
+        } else if path.ends_with("findstr.exe") {
+            if args["stdin"]["sha256"] != rounds_core::sha256(self.upload.as_slice()).unwrap() {
+                return Err(ErrorCode::DigestMismatch);
+            }
+            (0, &self.upload, b"")
+        } else if path.ends_with("ping.exe") {
+            return Err(ErrorCode::Timeout);
+        } else if path.ends_with("tasklist.exe") {
+            (
+                0,
+                b"INFO: No tasks are running which match the specified criteria.\r\n",
+                b"",
+            )
+        } else if argv[1] == "exit" {
+            (if argv[2] == "3" { 3 } else { 3221225477 }, b"", b"")
+        } else if argv[1] == "echo %Rounds_Check%" {
+            (0, JOB.as_bytes(), b"")
+        } else {
+            assert_eq!(argv, &["/c", "echo out& echo err 1>&2"]);
+            (0, b"out\r\n", b"err \r\n")
+        };
+        let stdout = stdout.to_vec();
+        let stdout = self.send(1, &stdout);
+        let stderr = self.send(2, stderr);
+        Ok(json!({
+            "exit_code":exit, "stdout_bytes":stdout["bytes"], "stdout_sha256":stdout["sha256"],
+            "stderr_bytes":stderr["bytes"], "stderr_sha256":stderr["sha256"]
+        }))
+    }
+
+    fn reply(&mut self) -> Result<Value, ErrorCode> {
+        let args = &self.request["args"];
+        Ok(match self.request["op"].as_str().unwrap() {
+            "hello" => json!({
+                "protocol":1, "runner_tool_id":"fixture", "runner_sha256":"a".repeat(64),
+                "windows_build":BUILD, "boot_id":"b".repeat(32), "session_ids":{"console":null},
+                "work_volume":"W"
+            }),
+            "adapters" => {
+                json!({"adapters":[{"vendor_id":"10DE","luid":"0:42","instance_id":"fixture"}],"unmatched_luids":[]})
+            }
+            "registry_get" => json!({"values":[{"name":"CurrentBuild","value":"26100"},{"name":"UBR","value":123}]}),
+            "exec" => self.exec()?,
+            "put" => {
+                let digest = rounds_core::sha256(self.upload.as_slice()).unwrap();
+                if args["sha256"] != digest {
+                    return Err(ErrorCode::DigestMismatch);
+                }
+                let bytes = std::mem::take(&mut self.upload);
+                let length = bytes.len();
+                self.files.insert(args["guest_path"].as_str().unwrap().into(), bytes);
+                json!({"bytes":length, "sha256":digest})
+            }
+            "get" => {
+                let path = args["guest_path"].as_str().unwrap();
+                if path.ends_with("SAM") {
+                    return Err(ErrorCode::AccessDenied);
+                }
+                let bytes = self.files.get(path).ok_or(ErrorCode::NotFound)?;
+                if bytes.len() as u64 > args["max_bytes"].as_u64().unwrap() {
+                    return Err(ErrorCode::TooLarge);
+                }
+                self.send(0, &bytes.clone())
+            }
+            "hash" => {
+                let files: Vec<_> = args["guest_paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|path| {
+                        let path = path.as_str().unwrap();
+                        let bytes = match path {
+                            SYS => b"sys",
+                            UMD => b"umd",
+                            _ => self.files[path].as_slice(),
+                        };
+                        json!({"path":path,"bytes":bytes.len(),"sha256":rounds_core::sha256(bytes).unwrap()})
+                    })
+                    .collect();
+                json!({"files":files})
+            }
+            "eventlog" => {
+                let mut result = self.send(0, b"ElfFile\0");
+                result["format"] = json!("evtx");
+                result
+            }
+            "desktop" => json!({"ready":false}),
+            "screenshot" => return Err(ErrorCode::NoInteractiveSession),
+            "dumps" => json!({"dumps":[]}),
+            "install" => json!({"installer_exit":0,"published_name":"oem1.inf"}),
+            "driver_files" => json!({"sys_path":SYS,"umd_paths":[UMD]}),
+            "device" => json!({"problem_code":0}),
+            "verifier" => json!({}),
+            "trace" if args["action"] == "start" => json!({}),
+            "trace" => {
+                let mut result = self.send(0, b"fixture etl");
+                result["format"] = json!("etl");
+                result
+            }
+            "ringlog" => return Err(ErrorCode::ToolFailed),
+            "cleanup" => json!({"removed":[]}),
+            op => panic!("unexpected operation {op}"),
+        })
+    }
+}
+
+impl<const EOF: bool> Read for Fixture<EOF> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.reply.read(output)
+    }
+}
+
+impl<const EOF: bool> Write for Fixture<EOF> {
+    fn write(&mut self, mut input: &[u8]) -> io::Result<usize> {
+        let length = input.len();
+        match Frame::read(&mut input)?.unwrap() {
+            Frame::Request(request) => {
+                self.request = request;
+                self.upload.clear();
+            }
+            Frame::Data { bytes, .. } => self.upload.extend(bytes),
+            _ => panic!("expected request or upload"),
+        }
+        assert!(input.is_empty());
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.reply = Cursor::default();
+        if EOF && self.request["op"] == "ringlog" {
+            return Ok(());
+        }
+        let id = self.request["id"].as_u64().unwrap();
+        let frame = match self.reply() {
+            Ok(result) => response(id, result),
+            Err(code) => refusal(id, code, "fixture refusal", Value::Null),
+        };
+        frame.write(self.reply.get_mut())
+    }
+}
+
+fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
+    let root = std::env::temp_dir().join(format!("rounds-package-check-{}-{EOF}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let _temp = Temp(root.clone());
+    fs::create_dir_all(root.join("src/.git")).unwrap();
+    fs::create_dir(root.join("tmp")).unwrap();
+    let state = State::open(&root).unwrap();
+    let key = "a".repeat(64);
+    let artifact = PathBuf::from("artifacts").join(&key);
+    let files: Vec<_> = [
+        ("DRIVER-VER", "metadata", b"fixture".as_slice()),
+        ("fixture.sys", "sys", b"sys"),
+        ("fixture.dll", "umd", b"umd"),
+        ("osvgpu-ringlog.exe", "tool", b"provider"),
+    ]
+    .into_iter()
+    .map(|(name, role, bytes)| {
+        let path = format!("package/{name}");
+        state.write(artifact.join(&path), bytes).unwrap();
+        json!({"path":path,"role":role,"bytes":bytes.len(),"sha256":rounds_core::sha256(bytes).unwrap()})
+    })
+    .collect();
+    state
+        .json(artifact.join("manifest.json"), &json!({"key":key,"files":files}))
+        .unwrap();
+    let document: Document = serde_json::from_value(json!({
+        "schema":"rounds.result/1", "kind":"child", "job_id":JOB, "created_utc":"",
+        "status":"infra", "exit_code":4, "summary":"", "started_utc":"", "finished_utc":"",
+        "timings":{"total_ms":0,"steps":[]}, "infra_events":[], "evidence":[], "binding":null, "child":{},
+        "tool":{"tool_id":"fixture","commit":"","binary_sha256":"","rust_toolchain":""},
+        "caller":{"role":"coordinator","agent":"fixture","card":null}, "request":{},
+        "inputs":{"tree":"","commit":null,"base_tree":null,"profile":null,"toolchain":"none"},
+        "admission":{"checked_utc":"","cpu_percent":0,"mem_percent":0,"mem_available_gib":0,
+            "free_gib":0,"job_dir_gib_max":0,"waited_ms":0,"planned":{"cpus":0,"mem_gib":0},
+            "recent_admitted":[],"edi":null}
+    }))
+    .unwrap();
+    let mut job = state.scheduler().unwrap().create_admitted(document).unwrap();
+    let mut session = Session {
+        slot: "c04",
+        tool: "fixture".into(),
+        id: JOB.into(),
+        state: &state,
+        job: &mut job,
+        client: None,
+        connect: Fixture::<EOF>::connect,
+        package: Some(&key),
+        deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
+    };
+    let (status, report) = suite::run(&mut session, JOB, &"a".repeat(64), BUILD, false, true);
+    (
+        status,
+        json!(report),
+        std::mem::take(&mut job.result_mut().infra_events),
+    )
+}
+
+#[test]
+fn ringlog_eof_stops_runner_check_at_install() {
+    let (status, report, events) = package_check::<true>();
+    assert_eq!(status, Status::Infra, "{report}");
+    let cases = report["cases"].as_array().unwrap();
+    let install = cases.last().unwrap();
+    assert_eq!(install["name"], "install", "{report}");
+    assert_eq!(install["status"], "fail");
+    assert_eq!(install["detail"], "ringlog: runner response missing");
+    assert!(!cases.iter().any(|case| case["name"] == "cleanup"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "runner-lost");
+}
+
+#[test]
+fn ringlog_refusal_fails_install_and_runs_cleanup() {
+    let (status, report, events) = package_check::<false>();
+    assert_eq!(status, Status::Fail, "{report}");
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.last().unwrap()["name"], "cleanup", "{report}");
+    assert_eq!(cases.last().unwrap()["status"], "pass");
+    let install = cases.iter().find(|case| case["name"] == "install").unwrap();
+    assert_eq!(install["status"], "fail");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].detail["code"], "tool-failed");
+}

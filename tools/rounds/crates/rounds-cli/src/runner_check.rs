@@ -189,6 +189,7 @@ impl SlotBackend for Backend<'_> {
             state: self.state,
             job,
             client: None,
+            connect: Relay::client,
             package: self.options.package,
             deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
         };
@@ -348,18 +349,29 @@ impl Drop for Relay {
     }
 }
 
-struct Session<'a, 'job> {
+type Connect<T> = fn(&str, &str, Rc<Cell<Instant>>, &Path) -> io::Result<Client<T>>;
+
+impl Relay {
+    fn client(slot: &str, tool: &str, deadline: Rc<Cell<Instant>>, events: &Path) -> io::Result<Client<Self>> {
+        Client::connect_with_deadlines(Self::connect(slot, deadline)?, tool, Self::arm, |event| {
+            rounds_core::state::append(events, &event)
+        })
+    }
+}
+
+struct Session<'a, 'job, T> {
     slot: &'a str,
     tool: String,
     id: String,
     state: &'a State,
     job: &'a mut Job<'job>,
-    client: Option<Client<Relay>>,
+    client: Option<Client<T>>,
+    connect: Connect<T>,
     package: Option<&'a str>,
     deadline: Rc<Cell<Instant>>,
 }
 
-impl Session<'_, '_> {
+impl<T: Read + Write> Session<'_, '_, T> {
     fn start(&mut self) -> io::Result<()> {
         host_call(
             &["child", "start", self.slot, "--job", &self.id, "--attempt", "1"],
@@ -406,19 +418,14 @@ impl Session<'_, '_> {
     }
 }
 
-impl Runner for Session<'_, '_> {
+impl<T: Read + Write> Runner for Session<'_, '_, T> {
     fn open(&mut self) -> io::Result<Hello> {
         let guest = self.state.path(self.run_dir().join("evidence/guest"))?;
         fs::create_dir_all(&guest)?;
         let events = self
             .state
             .path(self.run_dir().join("evidence/guest/runner-events.jsonl"))?;
-        let client = Client::connect_with_deadlines(
-            Relay::connect(self.slot, Rc::clone(&self.deadline))?,
-            &self.tool,
-            Relay::arm,
-            |event| rounds_core::state::append(&events, &event),
-        )?;
+        let client = (self.connect)(self.slot, &self.tool, Rc::clone(&self.deadline), &events)?;
         let hello = client.hello.clone();
         rounds_core::state::append(&guest.join("runner.jsonl"), &json!({"hello":hello}))?;
         self.client = Some(client);
@@ -520,7 +527,7 @@ impl Runner for Session<'_, '_> {
     }
 }
 
-impl Session<'_, '_> {
+impl<T: Read + Write> Session<'_, '_, T> {
     fn reboot_after_install(&mut self) -> io::Result<()> {
         let identity = self
             .client
@@ -716,7 +723,8 @@ impl Session<'_, '_> {
             .ok_or_else(|| io::Error::other("runner not connected"))?;
         rounds_core::ringlog::collect(client, self.state, &run_dir, result, &package, |event| {
             rounds_core::state::append(&events, &event)
-        })?;
+        })
+        .map_err(|error| io::Error::other(format!("ringlog: {error}")))?;
         let capture = result
             .block
             .get_mut("child")
@@ -766,3 +774,6 @@ mod tests {
         assert!(error.to_string().contains("custody"));
     }
 }
+
+#[cfg(test)]
+mod package_tests;
