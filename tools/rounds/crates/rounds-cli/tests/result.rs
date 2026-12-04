@@ -48,6 +48,17 @@ impl Workspace {
         command
     }
 
+    fn ancestry_output(&self, args: &[&str]) -> std::process::Output {
+        // The gate's tool-tests PATH excludes Git.
+        let output = self
+            .command(env!("CARGO_BIN_EXE_rounds").as_ref(), "reviewer", args)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        output
+    }
+
     fn install(&self, id: &str, fixture: &[u8]) -> PathBuf {
         let dir = self.0.join("tmp/runs").join(id);
         let doc: Value = serde_json::from_slice(fixture).unwrap();
@@ -417,6 +428,28 @@ fn kept_without_result_is_refused_by_all_commands() {
 }
 
 #[test]
+fn show_warns_with_git_diagnostic_when_mirror_is_missing() {
+    let workspace = Workspace::new();
+    let mut run: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    run["inputs"]["commit"] = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let id = run["job_id"].as_str().unwrap();
+    workspace.install(id, &serde_json::to_vec(&run).unwrap());
+
+    for candidate in ["main", "refs/queue/476/1"] {
+        let output = workspace.ancestry_output(&["show", id, "--candidate", candidate]);
+        let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            shown["binding"].get("tree_is_ancestor_of_candidate"),
+            Some(&Value::Null)
+        );
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(warning.starts_with("warning: ancestry unavailable:"), "{warning}");
+        assert!(warning.contains("fatal: not a git repository:"), "{warning}");
+        assert!(!warning.contains("not a commit in the mirror"), "{warning}");
+    }
+}
+
+#[test]
 fn show_uses_mirror_main_and_explicit_candidate() {
     use serde_json::json;
 
@@ -454,7 +487,9 @@ fn show_uses_mirror_main_and_explicit_candidate() {
     run["inputs"]["commit"] = json!(candidate);
     let id = run["job_id"].as_str().unwrap();
     workspace.install(id, &serde_json::to_vec(&run).unwrap());
-    let ancestry = |args: &[&str]| workspace.result(args, 0)["binding"]["tree_is_ancestor_of_candidate"].clone();
+    let ancestry_json =
+        |args: &[&str]| serde_json::from_slice::<Value>(&workspace.ancestry_output(args).stdout).unwrap();
+    let ancestry = |args: &[&str]| ancestry_json(args)["binding"]["tree_is_ancestor_of_candidate"].clone();
     assert_eq!(ancestry(&["show", id]), false);
     assert_eq!(ancestry(&["show", id, "--candidate", &candidate]), true);
     let queue_ref = "refs/queue/476/1";
@@ -472,16 +507,17 @@ fn show_uses_mirror_main_and_explicit_candidate() {
     git(mirror, &["tag", "-a", "candidate-tag", "-m", "candidate", &candidate]);
     let tag = git(mirror, &["rev-parse", "refs/tags/candidate-tag"]);
     let assert_warning = |args: &[&str], warning: &str| {
-        let output = workspace
-            .command(env!("CARGO_BIN_EXE_rounds").as_ref(), "reviewer", args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let output = workspace.ancestry_output(args);
         assert!(String::from_utf8_lossy(&output.stderr).contains(warning), "{output:?}");
         let show: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(show["binding"].get("tree_is_ancestor_of_candidate"), Some(&Value::Null));
     };
-    for non_commit in [&tree, &tag, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+    let missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert_warning(
+        &["show", id, "--candidate", &missing.to_ascii_uppercase()],
+        &format!("warning: ancestry unavailable: candidate {missing} is not a commit in the mirror"),
+    );
+    for non_commit in [&tree, &tag] {
         assert_warning(
             &["show", id, "--candidate", non_commit],
             "warning: ancestry unavailable:",
@@ -493,15 +529,8 @@ fn show_uses_mirror_main_and_explicit_candidate() {
     other["binding"]["tree_is_ancestor_of_candidate"] = json!(true);
     workspace.install(QUEUED, &serde_json::to_vec(&other).unwrap());
     // An invalid candidate would warn if the equal bindings triggered ancestry.
-    let output = workspace
-        .command(
-            env!("CARGO_BIN_EXE_rounds").as_ref(),
-            "reviewer",
-            &["diff", &id, QUEUED, "--candidate", &tree],
-        )
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let diff_output = || workspace.ancestry_output(&["diff", &id, QUEUED, "--candidate", &tree]);
+    let output = diff_output();
     assert!(output.stderr.is_empty(), "{output:?}");
     let delta: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(delta["binding"].is_null());
@@ -510,24 +539,13 @@ fn show_uses_mirror_main_and_explicit_candidate() {
     other["binding"]["checked_utc"] = json!("2026-12-03T23:30:01Z");
     workspace.install(&id, &serde_json::to_vec(&run).unwrap());
     workspace.install(QUEUED, &serde_json::to_vec(&other).unwrap());
-    let delta = workspace.result(&["diff", &id, QUEUED, "--candidate", "main"], 0);
+    let delta = ancestry_json(&["diff", &id, QUEUED, "--candidate", "main"]);
     assert_eq!(delta["binding"]["a"]["tree_is_ancestor_of_candidate"], true);
     assert_eq!(delta["binding"]["b"]["tree_is_ancestor_of_candidate"], false);
 
     run["inputs"]["commit"] = Value::Null;
     workspace.install(&id, &serde_json::to_vec(&run).unwrap());
-    let diff_output = || {
-        workspace
-            .command(
-                env!("CARGO_BIN_EXE_rounds").as_ref(),
-                "reviewer",
-                &["diff", &id, QUEUED, "--candidate", &tree],
-            )
-            .output()
-            .unwrap()
-    };
     let output = diff_output();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
@@ -556,7 +574,6 @@ fn show_uses_mirror_main_and_explicit_candidate() {
     run["run"]["tests"][0]["exit_code"] = Value::Null;
     workspace.install(&id, &serde_json::to_vec(&run).unwrap());
     let output = diff_output();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!("warning: ancestry unavailable: candidate {tree} is not a commit in the mirror\n")
@@ -608,6 +625,47 @@ fn show_skips_ancestry_without_a_binding() {
         assert!(output.stderr.is_empty(), "{output:?}");
         let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(shown["binding"], Value::Null);
+    }
+}
+
+#[test]
+fn result_commands_refuse_missing_required_nullable_fields() {
+    let workspace = Workspace::new();
+    let tool = workspace.0.join("tmp/tool/fixture");
+    fs::create_dir_all(&tool).unwrap();
+    let binary = tool.join("rounds");
+    fs::hard_link(env!("CARGO_BIN_EXE_rounds"), &binary).unwrap();
+
+    // DESIGN 6.1 and 16.10 D1 require these baseline keys even when their values are null.
+    let mut run: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    run["status"] = json!("infra");
+    run["exit_code"] = json!(4);
+    run["binding"] = Value::Null;
+    run["caller"]["card"] = Value::Null;
+    run["run"]["tests"][0]["status"] = json!("not-run");
+    run["run"]["tests"][0]["exit_code"] = Value::Null;
+    let id = run["job_id"].as_str().unwrap();
+    workspace.install(id, &serde_json::to_vec(&run).unwrap());
+    workspace.result(&["verify", id], 0);
+    for (pointer, key) in [("", "binding"), ("/caller", "card"), ("/inputs", "commit")] {
+        let mut invalid = run.clone();
+        let fields = invalid.pointer_mut(pointer).unwrap().as_object_mut().unwrap();
+        assert_eq!(fields.remove(key), Some(Value::Null));
+        workspace.install(id, &serde_json::to_vec(&invalid).unwrap());
+        for args in [&["show", id][..], &["verify", id], &["diff", id, id], &["post", id]] {
+            let refused = workspace.run(&binary, "coordinator", args, 3);
+            let reason = if args[0] == "verify" {
+                assert_eq!(refused["bad"][0]["path"], "result.json");
+                &refused["bad"][0]["actual"]
+            } else {
+                assert_eq!(refused["name"], "invalid");
+                &refused["reason"]
+            };
+            assert!(
+                reason.as_str().unwrap().contains(&format!("missing field `{key}`")),
+                "{args:?} {pointer}/{key}: {refused}"
+            );
+        }
     }
 }
 

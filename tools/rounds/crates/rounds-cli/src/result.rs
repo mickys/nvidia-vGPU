@@ -174,8 +174,15 @@ fn resolve_ancestry_candidate(state: &State, candidate: &str) -> Result<(PathBuf
     } else {
         let revision = format!("{candidate}^{{commit}}");
         let resolved = ancestry_git(&mirror, &["git", "rev-parse", "--verify", &revision])?;
+        if resolved.exit != Some(0) {
+            return Err(format!(
+                "git rev-parse for candidate {candidate} exited {:?}: {}",
+                resolved.exit,
+                resolved.stderr.as_deref().unwrap_or_default().trim()
+            ));
+        }
         match resolved.stdout.as_deref().map(str::trim) {
-            Some(commit) if resolved.exit == Some(0) && oid(commit) => commit.to_owned(),
+            Some(commit) if oid(commit) => commit.to_owned(),
             _ => return Err(format!("candidate {candidate} is not a commit in the mirror")),
         }
     };
