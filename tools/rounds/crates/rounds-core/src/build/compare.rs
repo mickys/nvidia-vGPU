@@ -710,6 +710,18 @@ mod tests {
     }
 
     #[test]
+    fn package_checksum_change_fails_a_declared_gate() {
+        let path = "package/SHA256SUMS";
+        let base = [file(path, "other", "old")];
+        let candidate = [file(path, "other", "new")];
+        let differs = differences(&base, &candidate, false, None).unwrap().0;
+        assert_eq!(differs.len(), 1);
+        assert_eq!(differs[0].path, path);
+        assert!(differs[0].gated && !differs[0].masked);
+        assert!(!verdict(differs, true).accepted);
+    }
+
+    #[test]
     fn test_program_and_iso_differences_are_reported_but_pass() {
         let suite = |digest| {
             [
@@ -738,6 +750,49 @@ mod qualification {
     use crate::gate::default_unchanged;
     use crate::job::Measurement;
     use crate::state::utc_now;
+
+    #[test]
+    #[ignore = "requires the PT-10 gate fixture refs, an imported driver toolchain, and Bubblewrap"]
+    fn dispatcher_maps_default_comparison_to_gate_status() -> Result<(), Box<dyn std::error::Error>> {
+        let root = PathBuf::from(std::env::var("ROUNDS_COMPARE_ROOT")?);
+        let rounds = PathBuf::from(std::env::var("ROUNDS_COMPARE_BINARY")?);
+        for (case, expected, code) in [("tooling", "pass", 0), ("driver", "fail", 1), ("test", "pass", 0)] {
+            let tree = format!("pt10-gate-{case}");
+            let output = Command::new(&rounds)
+                .arg("--root")
+                .arg(&root)
+                .args([
+                    "--json",
+                    "gate",
+                    &tree,
+                    "--base",
+                    "main",
+                    "--card",
+                    "452",
+                    "--suite",
+                    "default-unchanged",
+                    "--no-cache",
+                ])
+                .env("ROUNDS_ROLE", "worker")
+                .env("ROUNDS_AGENT", "pt-10")
+                .env_remove("ROUNDS_CARD")
+                .output()?;
+            let result: Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("{case}: {error}: {}", String::from_utf8_lossy(&output.stderr)));
+            let gate = &result["gate"];
+            let report = &gate["default_unchanged"];
+            assert_eq!(report["declared_gated"], true, "{case}: {result}");
+            assert_eq!(report["accepted"], expected == "pass", "{case}: {report}");
+            let suites = gate["suites"].as_array().unwrap();
+            assert_eq!(suites.len(), 1, "{case}: {result}");
+            assert_eq!(suites[0]["name"], "default-unchanged", "{case}");
+            assert_eq!(suites[0]["status"], expected, "{case}: suite status");
+            assert_eq!(result["status"], expected, "{case}: gate status");
+            assert_eq!(output.status.code(), Some(code), "{case}: CLI exit code");
+            println!("{case}: suite and gate {expected}, exit {code}");
+        }
+        Ok(())
+    }
 
     fn record_gate(job: &mut Job<'_>, status: Status, report: Value, log_sha256: String, digest: &str) {
         job.result_mut().block.insert(
