@@ -175,8 +175,11 @@ fn repro_build<'a>(root: &'a Path, toolchain: &'a Verified) -> ScratchBuild<'a> 
 #[test]
 #[ignore = "requires a local imported driver toolchain"]
 fn repro_codeview_replay() -> io::Result<()> {
-    let import =
-        PathBuf::from(std::env::var_os("ROUNDS_REPLAY_TOOLCHAIN").expect("imported toolchain")).canonicalize()?;
+    let Some(import) = std::env::var_os("ROUNDS_REPLAY_TOOLCHAIN").map(PathBuf::from) else {
+        eprintln!("skipped CodeView replay: ROUNDS_REPLAY_TOOLCHAIN does not name an imported driver toolchain");
+        return Ok(());
+    };
+    let import = import.canonicalize()?;
     let run = std::env::temp_dir().join(format!("repro-codeview-{}", std::process::id()));
     eprintln!("replay outputs (including private Wine prefixes): {}", run.display());
     fs::create_dir(&run)?;
@@ -321,19 +324,44 @@ fn repro_codeview_replay() -> io::Result<()> {
     let result = compare(true, true);
     fs::write(&key, original_key)?;
     let result = result?;
+    let reason = result.reason_detail.as_deref().expect("key mismatch detail");
+    assert!(
+        reason.starts_with("replay differs: ") && reason.contains("osvgpu-key.pem"),
+        "{reason}"
+    );
     assert_different(&result, Some(Reason::ReplayMismatch), "side B signing key differs");
-    let reason = result.reason_detail.expect("key mismatch detail");
-    assert!(reason.contains("osvgpu-key.pem"), "{reason}");
 
-    let changed_identity = ScratchBuild { epoch: EPOCH + 1, ..b };
-    let result = compare_builds(
-        &digests(&files_a),
-        &digests(&inventory(&scratch_b)?),
-        true,
-        Some([&a, &changed_identity]),
-    )?;
-    assert_different(&result, Some(Reason::ReplayMismatch), "side B build identity differs");
-    assert_eq!(result.reason_detail.as_deref(), Some("build identities differ"));
+    let files_b = inventory(&scratch_b)?;
+    for (field, changed_identity) in [
+        ("epoch", ScratchBuild { epoch: EPOCH + 1, ..b }),
+        (
+            "iso_label",
+            ScratchBuild {
+                iso_label: "OTHER",
+                ..b
+            },
+        ),
+        (
+            "programs",
+            ScratchBuild {
+                programs: &["openssl"],
+                ..b
+            },
+        ),
+    ] {
+        let result = compare_builds(
+            &digests(&files_a),
+            &digests(&files_b),
+            true,
+            Some([&a, &changed_identity]),
+        )?;
+        assert_eq!(
+            result.reason_detail.as_deref(),
+            Some("build identities differ"),
+            "{field}"
+        );
+        assert_different(&result, Some(Reason::ReplayMismatch), field);
+    }
 
     let catalogue = scratch_b.join("stage/wddm/osvgpu-wddm.cat");
     let saved_catalogue = scratch_b.join("saved.cat");
