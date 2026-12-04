@@ -39,6 +39,33 @@ impl Edi {
         ssh
     }
 
+    pub(super) fn request(
+        &self,
+        args: &[&str],
+        contents: &[u8],
+        timeout: Duration,
+    ) -> io::Result<rounds_core::base::build::HostReply> {
+        let mut input = serde_json::to_vec(args)?;
+        input.push(b'\n');
+        input.extend_from_slice(contents);
+        let wire = ["--json", "host", "--stdin-argv"];
+        let report = process::run_with_input(
+            self.command(&wire),
+            args.iter().take(2).map(|arg| (*arg).into()).collect(),
+            &input,
+            timeout,
+            true,
+        )?;
+        let value: Value = serde_json::from_str(report.stdout.as_deref().unwrap_or_default())?;
+        if value["schema"] != "rounds.host/1"
+            || value["exit"].as_i64() != report.exit.map(i64::from)
+            || value["ok"] != (report.exit == Some(0))
+        {
+            return Err(invalid("invalid host response envelope"));
+        }
+        Ok(serde_json::from_value(value)?)
+    }
+
     pub(super) fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
         if !rounds_core::host::SLOTS[1..].contains(&slot) {
             return Err(invalid("invalid lifecycle slot"));
@@ -59,6 +86,21 @@ impl Edi {
             return Err(io::Error::other(format!("host child {action:?} failed: {reply}")));
         }
         Ok(())
+    }
+}
+
+impl rounds_core::base::build::Host for &Edi {
+    fn put_runner(&mut self, path: &str, contents: &[u8]) -> io::Result<rounds_core::base::build::HostReply> {
+        let digest = rounds_core::sha256(contents)?;
+        self.request(
+            &["put", path, &contents.len().to_string(), &digest],
+            contents,
+            Duration::from_secs(120),
+        )
+    }
+
+    fn build(&mut self, args: &[&str]) -> io::Result<rounds_core::base::build::HostReply> {
+        self.request(args, &[], Duration::from_secs(7200))
     }
 }
 

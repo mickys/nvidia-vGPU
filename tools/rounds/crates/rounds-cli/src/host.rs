@@ -34,12 +34,21 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
             }
         };
     }
-    let result = operands(args).and_then(|operands| {
+    let mut input = io::stdin().lock();
+    let result = operands(args, &mut input).and_then(|operands| {
         let args: Vec<_> = operands.iter().map(String::as_str).collect();
+        if let ["put", path, size, digest] = args.as_slice() {
+            return transfer_put(root, path, size, digest, &mut input);
+        }
+        drop(input);
         let cancelled = Arc::new(AtomicBool::new(false));
         if matches!(
             args.as_slice(),
-            ["child", "start" | "stop" | "reset" | "release", ..] | ["gc", "--apply"] | ["custody", "take", ..]
+            ["child", "start" | "stop" | "reset" | "release", ..]
+                | ["gc", "--apply"]
+                | ["custody", "take", ..]
+                | ["base", "build", ..]
+                | ["slot", "define", ..]
         ) {
             let cancelled = Arc::clone(&cancelled);
             std::thread::spawn(move || {
@@ -133,10 +142,10 @@ fn response(result: io::Result<(u8, Value)>) -> (u8, Value) {
     (exit, reply)
 }
 
-fn operands(args: &[OsString]) -> io::Result<Vec<String>> {
+fn operands(args: &[OsString], input: &mut impl BufRead) -> io::Result<Vec<String>> {
     if args == ["--stdin-argv"] {
         let mut line = Vec::new();
-        io::stdin().lock().take(1 << 20).read_until(b'\n', &mut line)?;
+        input.take(1 << 20).read_until(b'\n', &mut line)?;
         return serde_json::from_slice(&line).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error));
     }
     args.iter()
@@ -277,17 +286,154 @@ fn dispatch(
             lifecycle::replay_round(&lifecycle::read_state(root)?)?;
             Err(lifecycle::refuse("legacy round operations are replay-only"))
         }
-        ["base", operation @ ("build" | "publish"), ..] => {
+        [
+            "base",
+            "build",
+            "--recipe-json",
+            canonical,
+            "--runner-sha256",
+            digest,
+            "--recipe-name",
+            name,
+            options @ ..,
+        ] if options.is_empty() || *options == ["--publish"] => {
+            let recipe = rounds_core::base::recipe::Recipe::parse_canonical(name, canonical.as_bytes())
+                .map_err(|error| lifecycle::refuse(error.to_string()))?;
+            let limit = Duration::from_secs(7200);
+            let dir = lifecycle::slot_dir(root, "c01")?;
+            let _slot = lifecycle::lock(&dir.join("slot.json"), limit, cancelled)?;
+            let _ledger = lifecycle::lock(&root.join("ledger.lock"), limit, cancelled)?;
+            let mut journal = lifecycle::Journal::open(root)?;
+            let mut commands = Cancellable {
+                commands,
+                cancelled,
+                start_lock: None,
+            };
+            host::build_recipe(
+                root,
+                &mut commands,
+                &mut journal,
+                name,
+                &recipe,
+                digest,
+                !options.is_empty(),
+            )
+        }
+        ["base", "publish", id] => {
             if let Some(refusal) = mutation_preflight(root)? {
                 return Ok(refusal);
             }
-            if *operation == "build" {
-                lifecycle::builder_preflight(&lifecycle::read_state(root)?)?;
+            let _ledger = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(1800), cancelled)?;
+            host::publish_base(root, &mut lifecycle::Journal::open(root)?, id)?;
+            Ok((0, json!({"message":format!("published {id}")})))
+        }
+        ["slot", "define", "--slot", slot, "--job", job] => {
+            host::slot_define_argv(slot, job)?;
+            let limit = Duration::from_secs(120);
+            let dir = lifecycle::slot_dir(root, slot)?;
+            let _slot = lifecycle::lock(&dir.join("slot.json"), limit, cancelled)?;
+            let _ledger = lifecycle::lock(&root.join("ledger.lock"), limit, cancelled)?;
+            let mut commands = Cancellable {
+                commands,
+                cancelled,
+                start_lock: None,
+            };
+            host::define_slot(root, &mut commands, &mut lifecycle::Journal::open(root)?, slot, job)
+                .map(|data| (0, data))
+        }
+        ["get", path] => {
+            let relative = path
+                .strip_prefix("/mnt/vgpu/")
+                .ok_or_else(|| lifecycle::refuse("invalid evidence path"))?;
+            let path = root.join(relative);
+            let real = path.canonicalize()?;
+            if !real.starts_with(root.canonicalize()?.join("evidence")) || !real.is_file() {
+                return Err(lifecycle::refuse("invalid evidence path"));
             }
-            Err(io::Error::other("host base lifecycle requires the builder port"))
+            let data = fs::read_to_string(real)?;
+            Ok((
+                0,
+                json!({"sha256":rounds_core::sha256(data.as_bytes())?,"contents":data}),
+            ))
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported host command")),
     }
+}
+
+fn transfer_put(root: &Path, path: &str, size: &str, digest: &str, input: &mut impl Read) -> io::Result<(u8, Value)> {
+    let relative = path
+        .strip_prefix("/mnt/vgpu/")
+        .ok_or_else(|| lifecycle::refuse("invalid runner input path"))?;
+    let tool = relative
+        .strip_prefix("inputs/runner/")
+        .and_then(|path| path.strip_suffix("/rounds-runner.exe"))
+        .filter(|tool| tool.len() == 40 && tool.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| lifecycle::refuse("invalid runner input path"))?;
+    let size = size
+        .parse::<usize>()
+        .ok()
+        .filter(|size| (1..=64 * 1024 * 1024).contains(size))
+        .ok_or_else(|| lifecycle::refuse("invalid runner input size"))?;
+    let mut bytes = vec![0; size];
+    input.read_exact(&mut bytes)?;
+    if rounds_core::sha256(bytes.as_slice())? != digest {
+        return Err(lifecycle::refuse("runner input digest differs"));
+    }
+    let _ledger = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(120), &|| false)?;
+    let mut journal = lifecycle::Journal::open(root)?;
+    if !host::custody_taken(&journal.state) {
+        return Err(lifecycle::refuse("custody not taken (10.2)"));
+    }
+    let id = format!("input/runner/{tool}");
+    let root = root.canonicalize()?;
+    let directories = [
+        root.join("inputs"),
+        root.join("inputs/runner"),
+        root.join("inputs/runner").join(tool),
+    ];
+    for dir in &directories {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(lifecycle::refuse("unexpected runner input directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let path = root.join(relative);
+    let exists = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && rounds_core::sha256_file(&path)? == digest => true,
+        Ok(_) => return Err(lifecycle::refuse("existing runner input digest differs")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if journal.state.get(&id).is_some_and(|entry| entry["op"] == "created") && exists {
+        return Ok((0, json!({"sha256":digest})));
+    }
+    journal.append("input", &id, "intent", json!({"paths":[path]}))?;
+    if !exists {
+        use std::io::Write;
+        for dir in &directories {
+            match fs::create_dir(dir) {
+                Ok(()) => fs::File::open(dir.parent().unwrap())?.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let dir = &directories[2];
+        let temp = dir.join("rounds-runner.exe.tmp");
+        match fs::remove_file(&temp) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(temp, &path)?;
+        fs::File::open(dir)?.sync_all()?;
+    }
+    journal.append("input", &id, "created", json!({}))?;
+    Ok((0, json!({"sha256":digest})))
 }
 
 fn mutation_preflight(root: &Path) -> io::Result<Option<(u8, Value)>> {
@@ -719,3 +865,7 @@ mod start_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "host_base_replay.rs"]
+mod base_replay;

@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod host;
+pub(crate) mod managed;
 
 #[derive(Deserialize)]
 struct Settings {
@@ -89,11 +90,11 @@ impl<'a> Deployment<'a> {
     }
 }
 
-fn job_id() -> io::Result<String> {
+fn job_id(kind: &str) -> io::Result<String> {
     let now = utc_now().replace(['-', ':'], "");
     let mut nonce = [0; 4];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-    Ok(format!("run-{}Z-{:08x}", &now[..15], u32::from_be_bytes(nonce)))
+    Ok(format!("{kind}-{}Z-{:08x}", &now[..15], u32::from_be_bytes(nonce)))
 }
 
 pub(super) fn execute(
@@ -155,7 +156,7 @@ pub(super) fn execute(
         let mut spec = Pending {
             schema: "rounds.result/1".into(),
             kind: "run".into(),
-            job_id: job_id()?,
+            job_id: job_id("run")?,
             created_utc: utc_now(),
             caller: caller.clone(),
             tool: deployment.tool.clone(),
@@ -252,6 +253,23 @@ impl SlotBackend for DaemonBackend<'_> {
         super::super::result::post_run(self.0, result)
     }
 
+    fn supports(&self, kind: &str) -> bool {
+        matches!(kind, "run" | "base" | "child")
+    }
+
+    fn execute(&self, slots: &[queue::LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+        let deployment = Deployment::load(self.0).map_err(|err| io::Error::other(err.reason))?;
+        let spec = job.result_mut();
+        if spec.tool.tool_id != deployment.tool.tool_id
+            || spec.tool.binary_sha256 != deployment.tool.binary_sha256
+            || spec.tool.rust_toolchain != deployment.tool.rust_toolchain
+            || spec.inputs.toolchain != deployment.settings.toolchain.driver
+        {
+            return Err(invalid("queued job was submitted under a different tool or toolchain"));
+        }
+        SlotBackend::execute(&deployment, slots, job)
+    }
+
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
         let deployment = Deployment::load(self.0).map_err(|err| io::Error::other(err.reason))?;
         let spec = job.result_mut();
@@ -273,6 +291,23 @@ impl SlotBackend for Deployment<'_> {
 
     fn post_run_result(&self, result: &rounds_core::result::Document) -> io::Result<()> {
         super::super::result::post_run(self.state, result)
+    }
+
+    fn supports(&self, kind: &str) -> bool {
+        matches!(kind, "run" | "base" | "child")
+    }
+
+    fn execute(&self, slots: &[queue::LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+        match job.result_mut().kind.as_str() {
+            "base" => self.execute_base(slots, job),
+            "child" => self.execute_define(slots, job),
+            _ => {
+                let [slot] = slots else {
+                    return Err(invalid("run requires one slot"));
+                };
+                SlotBackend::run(self, &slot.slot, slot.reset, job)
+            }
+        }
     }
 
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
