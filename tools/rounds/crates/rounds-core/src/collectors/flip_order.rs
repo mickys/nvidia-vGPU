@@ -64,7 +64,7 @@ impl Report {
     }
 }
 
-fn csv_row(input: &mut &str) -> Result<Vec<String>, Error> {
+pub(super) fn csv_row(input: &mut &str) -> Result<Vec<String>, Error> {
     let mut row = Vec::new();
     loop {
         *input = input.trim_start_matches(' ');

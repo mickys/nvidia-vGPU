@@ -79,18 +79,89 @@ pub fn write_bgrx(mut output: impl Write, width: u32, height: u32, bgrx: &[u8]) 
     chunk(&mut output, b"IEND", &[])
 }
 
-fn chunk(output: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> io::Result<()> {
+fn crc32(bytes: impl IntoIterator<Item = u8>) -> u32 {
     let mut crc = !0u32;
-    for byte in kind.iter().chain(data) {
-        crc ^= u32::from(*byte);
+    for byte in bytes {
+        crc ^= u32::from(byte);
         for _ in 0..8 {
             crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
         }
     }
+    !crc
+}
+
+fn chunk(output: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> io::Result<()> {
     output.write_all(&(data.len() as u32).to_be_bytes())?;
     output.write_all(kind)?;
     output.write_all(data)?;
-    output.write_all(&(!crc).to_be_bytes())
+    output.write_all(&crc32(kind.iter().chain(data).copied()).to_be_bytes())
+}
+
+type RgbImage = (usize, usize, Vec<[u8; 3]>);
+
+/// Decode only the RGB PNG format emitted by the console screenshot helper.
+pub(crate) fn read_rgb(bytes: &[u8]) -> io::Result<RgbImage> {
+    let (width, height) = dimensions(bytes)?;
+    let (width, height) = (width as usize, height as usize);
+    let corrupt = || invalid("invalid runner screenshot PNG payload");
+    let be = |data: &[u8]| u32::from_be_bytes(data.try_into().unwrap());
+    if crc32(bytes[12..29].iter().copied()) != be(&bytes[29..33]) {
+        return Err(corrupt());
+    }
+    let mut chunks = &bytes[33..bytes.len() - 12];
+    let mut zlib = Vec::new();
+    while !chunks.is_empty() {
+        let header = chunks.get(..8).ok_or_else(corrupt)?;
+        let n = be(&header[..4]) as usize;
+        let (chunk, rest) = chunks
+            .split_at_checked(n.checked_add(12).ok_or_else(corrupt)?)
+            .ok_or_else(corrupt)?;
+        if &header[4..] != b"IDAT"
+            || n == 0
+            || n > IDAT
+            || crc32(chunk[4..n + 8].iter().copied()) != be(&chunk[n + 8..])
+        {
+            return Err(corrupt());
+        }
+        zlib.extend_from_slice(&chunk[8..n + 8]);
+        chunks = rest;
+    }
+    let mut stream = zlib.strip_prefix(&[0x78, 0x01]).ok_or_else(corrupt)?;
+    let stride = 1 + width * 3;
+    let mut remaining = stride * height;
+    let mut raw = Vec::with_capacity(remaining);
+    let mut adler_a = 1u32;
+    let mut adler_b = 0u32;
+    while remaining > 0 {
+        let n = remaining.min(BLOCK);
+        remaining -= n;
+        let (header, block) = stream.split_at_checked(5).ok_or_else(corrupt)?;
+        let (block, rest) = block.split_at_checked(n).ok_or_else(corrupt)?;
+        let length = n as u16;
+        if header[0] != u8::from(remaining == 0)
+            || header[1..3] != length.to_le_bytes()
+            || header[3..5] != (!length).to_le_bytes()
+        {
+            return Err(corrupt());
+        }
+        for byte in block {
+            adler_a = (adler_a + u32::from(*byte)) % 65521;
+            adler_b = (adler_b + adler_a) % 65521;
+        }
+        raw.extend_from_slice(block);
+        stream = rest;
+    }
+    if stream != ((adler_b << 16) | adler_a).to_be_bytes() {
+        return Err(corrupt());
+    }
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in raw.chunks_exact(stride) {
+        if row[0] != 0 {
+            return Err(corrupt());
+        }
+        pixels.extend_from_slice(row[1..].as_chunks::<3>().0);
+    }
+    Ok((width, height, pixels))
 }
 
 #[cfg(test)]

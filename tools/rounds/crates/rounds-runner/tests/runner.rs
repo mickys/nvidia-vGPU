@@ -3,7 +3,7 @@
 use rounds_core::runner_client::{Client, Transfers};
 use rounds_core::runner_session::{ErrorCode, Hello, SessionIds, WorkVolume, request};
 use rounds_core::runner_wire::{Frame, MAX_DATA_PAYLOAD};
-use rounds_runner::{Exec, Execution, Failure, Output, Platform, Reply, Session, Upload, serve};
+use rounds_runner::{Exec, Execution, Failure, Output, Platform, Reply, Screenshot, Session, Upload, serve};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{self, Cursor, Read, Write};
@@ -17,6 +17,7 @@ const WAIT: Duration = Duration::from_secs(5);
 struct Fixture {
     file: Arc<Mutex<Vec<u8>>>,
     shutdown: bool,
+    capture: Option<Vec<u8>>,
 }
 
 struct Pending(Vec<u8>, Arc<Mutex<Vec<u8>>>);
@@ -78,6 +79,10 @@ impl Platform for Fixture {
             "get" => Ok(Reply {
                 result: json!({}),
                 payload: Some(Box::new(io::Cursor::new(self.file.lock().unwrap().clone()))),
+            }),
+            "screenshot" if let Some(png) = self.capture.take() => Ok(Reply {
+                result: json!({"width":1,"height":1,"format":"png"}),
+                payload: Some(Box::new(Cursor::new(png))),
             }),
             "screenshot" => Ok(Reply {
                 result: json!({}),
@@ -646,6 +651,66 @@ fn rejects_lying_transfer_results() {
             });
         }
     }
+}
+
+#[test]
+fn interactive_exec_followed_by_typed_screenshot() {
+    let (host, mut guest) = pair();
+    let mut expected = Vec::new();
+    rounds_core::png::write_bgrx(&mut expected, 1, 1, &[10, 20, 30, 0]).unwrap();
+    let mut fixture = Fixture {
+        capture: Some(expected.clone()),
+        ..Default::default()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut fixture).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        let mut stdout = Vec::new();
+        client
+            .call(
+                "exec",
+                exec_args("interactive", Value::Null),
+                1000,
+                Transfers {
+                    stdout: Some(&mut stdout),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(stdout, b"interactive");
+        let bad = client
+            .call(
+                "screenshot",
+                json!({"path":"ignored"}),
+                1000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, ErrorCode::BadRequest);
+        let mut png = Vec::new();
+        let args = serde_json::to_value(Screenshot::default()).unwrap();
+        let reply = client
+            .call(
+                "screenshot",
+                args,
+                1000,
+                Transfers {
+                    payload: Some(&mut png),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["format"], "png");
+        assert_eq!(reply["width"], 1);
+        assert_eq!(reply["height"], 1);
+        assert_eq!(png, expected);
+    });
 }
 
 #[test]
