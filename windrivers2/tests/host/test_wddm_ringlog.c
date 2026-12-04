@@ -5,6 +5,8 @@
 
 static void copy_checked(void *dest, const void *source, size_t bytes);
 static void acquire_for_export_test(PKSPIN_LOCK lock, PKIRQL old);
+static void release_for_export_test(PKSPIN_LOCK lock, KIRQL old);
+#define KeReleaseSpinLock release_for_export_test
 #define KeAcquireSpinLock acquire_for_export_test
 #undef RtlCopyMemory
 #define RtlCopyMemory(d, s, n) copy_checked((d), (s), (n))
@@ -15,6 +17,7 @@ static void acquire_for_export_test(PKSPIN_LOCK lock, PKIRQL old);
 
 #undef RtlCopyMemory
 #undef KeAcquireSpinLock
+#undef KeReleaseSpinLock
 
 static unsigned ring_copies;
 
@@ -157,12 +160,11 @@ static void await_export_round(void)
     CHECK(wait == 0 || wait == PTHREAD_BARRIER_SERIAL_THREAD);
 }
 
-static _Thread_local int append_before_acquire;
+static _Thread_local int export_in_progress;
 
 static void acquire_for_export_test(PKSPIN_LOCK lock, PKIRQL old)
 {
-    if (lock == &osvgpu_ringlog_lock && append_before_acquire) {
-        append_before_acquire = 0;
+    if (lock == &osvgpu_ringlog_lock && export_in_progress) {
         /* Let the writer complete an append before the snapshot takes the lock. */
         await_export_round();
         await_export_round();
@@ -170,10 +172,21 @@ static void acquire_for_export_test(PKSPIN_LOCK lock, PKIRQL old)
     KeAcquireSpinLock(lock, old);
 }
 
+static void release_for_export_test(PKSPIN_LOCK lock, KIRQL old)
+{
+    KeReleaseSpinLock(lock, old);
+    if (lock == &osvgpu_ringlog_lock && export_in_progress) {
+        export_in_progress = 0;
+        /* The exported header must still describe the snapshot taken under the lock. */
+        await_export_round();
+        await_export_round();
+    }
+}
+
 static void *export_writer(void *arg)
 {
     (void)arg;
-    for (unsigned i = 0; i < 64; ++i) {
+    for (unsigned i = 0; i < 128; ++i) {
         await_export_round();
         osvgpu_ringlog_append(OSVGPU_RINGLOG_SUBMIT, 1, i);
         await_export_round();
@@ -193,9 +206,9 @@ static void test_concurrent_export(void)
     ring_copies = 0;
     for (unsigned i = 0; i < 64; ++i) {
         osvgpu_ringlog_escape packet;
-        append_before_acquire = 1;
+        export_in_progress = 1;
         snapshot(&adapter, &packet);
-        CHECK(packet.header.last_sequence == 66 + i);
+        CHECK(packet.header.last_sequence == 66 + 2 * i);
         CHECK(packet.header.count == 64);
         const uint64_t first = packet.header.last_sequence - packet.header.count + 1;
         for (unsigned j = 0; j < packet.header.count; ++j)

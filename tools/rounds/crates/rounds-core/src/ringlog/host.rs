@@ -27,11 +27,13 @@ pub fn collect<T: Read + Write>(
         .ok_or_else(|| crate::state::invalid("missing result block"))?;
     block.insert("ring_log".into(), Value::Null);
     match fetch(client, package_guest_dir, event).and_then(|capture| {
-        let Some((raw, text, events)) = capture else {
+        let Some((raw, reported_events)) = capture else {
             return Ok(None);
         };
         let mut write_evidence = |path: &str, bytes: &[u8]| {
-            state.write(job_dir.join(path), bytes).map_err(io_detail)?;
+            state
+                .write(job_dir.join(path), bytes)
+                .map_err(|error| ringlog_failure("write", None, error.to_string()))?;
             let sha256 = crate::sha256(bytes).expect("in-memory SHA-256");
             document.evidence.retain(|entry| entry.path != path);
             document.evidence.push(Evidence {
@@ -43,6 +45,10 @@ pub fn collect<T: Read + Write>(
             Ok(sha256)
         };
         let sha256 = write_evidence(RAW, &raw)?;
+        let (events, text) = decode(&raw).map_err(|error| ringlog_failure("decode", None, error.to_string()))?;
+        if reported_events != Some(u64::from(events)) {
+            return Err(ringlog_failure("decode", None, "ring log event count mismatch"));
+        }
         write_evidence(TEXT, text.as_bytes())?;
         Ok(Some((sha256, events)))
     }) {
@@ -67,15 +73,13 @@ pub fn collect<T: Read + Write>(
 }
 
 type CollectionError = (&'static str, Value);
-type Capture = (Vec<u8>, String, u32);
+type Capture = (Vec<u8>, Option<u64>);
 
-fn io_detail(error: io::Error) -> CollectionError {
-    let kind = if error.kind() == io::ErrorKind::TimedOut {
-        "timeout"
-    } else {
-        "host-command-failed"
-    };
-    (kind, json!({"message": error.to_string()}))
+fn ringlog_failure(code: impl serde::Serialize, exit_code: Option<i64>, message: impl AsRef<str>) -> CollectionError {
+    (
+        "ringlog-failed",
+        json!({"code": code, "exit_code": exit_code, "message": message.as_ref()}),
+    )
 }
 
 struct Payload(Vec<u8>);
@@ -112,28 +116,24 @@ fn fetch<T: Read + Write>(
             event,
         )
         .map_err(|error| {
-            let (kind, detail) = io_detail(error);
-            (if kind == "timeout" { kind } else { "runner-lost" }, detail)
+            let message = error.to_string();
+            match error.kind() {
+                io::ErrorKind::TimedOut => ("timeout", json!({"message": message})),
+                io::ErrorKind::InvalidData => ringlog_failure("protocol", None, message),
+                _ => ("runner-lost", json!({"message": message})),
+            }
         })?;
     match reply {
-        Ok(result) => {
-            let (events, text) = decode(&payload.0).map_err(io_detail)?;
-            if result["events"].as_u64() != Some(u64::from(events)) {
-                return Err((
-                    "host-command-failed",
-                    json!({"message":"ring log event count mismatch"}),
-                ));
-            }
-            Ok(Some((payload.0, text, events)))
-        }
+        Ok(result) => Ok(Some((payload.0, result["events"].as_u64()))),
         Err(refusal) if refusal.code == ErrorCode::NoProvider => Ok(None),
-        Err(refusal) => Err((
-            if refusal.code == ErrorCode::Timeout {
-                "timeout"
-            } else {
-                "host-command-failed"
-            },
+        Err(refusal) if refusal.code == ErrorCode::Timeout => Err((
+            "timeout",
             json!({"code":refusal.code, "message":refusal.message, "detail":refusal.detail}),
+        )),
+        Err(refusal) => Err(ringlog_failure(
+            refusal.code,
+            refusal.detail["exit_code"].as_i64(),
+            refusal.message,
         )),
     }
 }
@@ -187,18 +187,28 @@ mod tests {
         fs::create_dir_all(root.join("src/.git")).unwrap();
         fs::create_dir(root.join("tmp")).unwrap();
         let state = State::open(&root).unwrap();
-        let raw = super::super::fixture(2);
+        let full = super::super::fixture(67);
+        assert_eq!(full.len(), 2_080);
         let oversized = vec![0; MAX_BYTES + 1];
         for case in [
             "success",
+            "full",
             "no-provider",
             "timeout",
             "wrong-count",
             "oversize",
             "tool-failed",
             "deadline",
+            "lost",
+            "invalid-snapshot",
             "text-write",
         ] {
+            let raw = match case {
+                "full" => full.clone(),
+                "invalid-snapshot" => vec![0; MAX_BYTES],
+                _ => super::super::fixture(2),
+            };
+            let events = if case == "full" { 64 } else { 2 };
             let mut replies = Vec::new();
             let hello = Hello {
                 protocol: 1,
@@ -210,7 +220,7 @@ mod tests {
                 work_volume: WorkVolume::W,
             };
             response(0, json!(hello)).write(&mut replies).unwrap();
-            if case != "deadline" {
+            if !matches!(case, "deadline" | "lost") {
                 let reply = match case {
                     "no-provider" => refusal(1, ErrorCode::NoProvider, "absent", Value::Null),
                     "timeout" => refusal(1, ErrorCode::Timeout, "expired", Value::Null),
@@ -222,7 +232,7 @@ mod tests {
                             1,
                             json!({
                                 "bytes": stream.bytes(), "sha256": stream.digest(),
-                                "events": if case == "wrong-count" { 1 } else { 2 },
+                                "events": if case == "wrong-count" { 1 } else { events },
                             }),
                         )
                     }
@@ -256,14 +266,43 @@ mod tests {
             collect(&mut client, &state, &job, &mut document, r"W:\package", |_| Ok(())).unwrap();
             assert_eq!(document.status, Status::Pass);
             assert_eq!(document.exit_code, 0);
-            if case == "success" {
+            let expected_failure = match case {
+                "oversize" => Some(("protocol", None, "ring log too large")),
+                "wrong-count" => Some(("decode", None, "ring log event count mismatch")),
+                "invalid-snapshot" => Some(("decode", None, "")),
+                "tool-failed" => Some(("tool-failed", Some(1), "escape failed")),
+                "text-write" => Some(("write", None, "")),
+                _ => None,
+            };
+            if let Some((code, exit_code, message)) = expected_failure {
+                assert_eq!(document.infra_events.len(), 1, "{case}");
+                let failure = &document.infra_events[0];
+                assert_eq!(failure.kind, "ringlog-failed", "{case}");
+                assert_eq!(failure.step, "ringlog");
+                let actual = failure.detail["message"].as_str().unwrap();
+                assert!(!actual.is_empty(), "{case}");
+                if !message.is_empty() {
+                    assert_eq!(actual, message, "{case}");
+                }
+                assert_eq!(
+                    failure.detail,
+                    json!({"code":code, "exit_code":exit_code, "message":actual}),
+                    "{case}"
+                );
+            }
+            if matches!(case, "success" | "full") {
+                assert!(
+                    document.infra_events.is_empty(),
+                    "{case}: {:?}",
+                    document.infra_events[0].detail
+                );
                 assert_eq!(fs::read(state.tmp().join(&job).join(RAW)).unwrap(), raw);
                 let text = fs::read_to_string(state.tmp().join(&job).join("evidence/guest/ringlog.txt")).unwrap();
                 assert_eq!(text, decode(&raw).unwrap().1);
                 let sha256 = crate::sha256(raw.as_slice()).unwrap();
                 assert_eq!(
                     document.block["run"]["ring_log"],
-                    json!({"path":"evidence/guest/ringlog.bin","sha256":sha256,"events":2})
+                    json!({"path":"evidence/guest/ringlog.bin","sha256":sha256,"events":events})
                 );
                 assert_eq!(document.evidence.len(), 2);
                 for entry in &document.evidence {
@@ -272,10 +311,8 @@ mod tests {
                     assert_eq!(entry.sha256, crate::sha256_file(&path).unwrap());
                     assert_eq!(entry.bytes, fs::metadata(path).unwrap().len());
                 }
-                assert!(document.infra_events.is_empty());
-            } else if case == "text-write" {
+            } else if matches!(case, "text-write" | "wrong-count" | "invalid-snapshot") {
                 assert_eq!(document.block["run"]["ring_log"], Value::Null);
-                assert_eq!(document.infra_events[0].kind, "host-command-failed");
                 assert_eq!(document.evidence.len(), 1);
                 let entry = &document.evidence[0];
                 assert_eq!(entry.path, "evidence/guest/ringlog.bin");
@@ -297,8 +334,8 @@ mod tests {
                 match case {
                     "no-provider" => assert!(document.infra_events.is_empty()),
                     "timeout" | "deadline" => assert_eq!(document.infra_events[0].kind, "timeout"),
-                    "oversize" => assert_eq!(document.infra_events[0].kind, "runner-lost"),
-                    _ => assert_eq!(document.infra_events[0].kind, "host-command-failed"),
+                    "lost" => assert_eq!(document.infra_events[0].kind, "runner-lost"),
+                    _ => assert!(expected_failure.is_some(), "{case}"),
                 }
             }
             drop(client);
