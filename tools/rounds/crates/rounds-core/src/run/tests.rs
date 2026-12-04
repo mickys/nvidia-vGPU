@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const TEST: &str = "d3d11-bgra-vertex";
 const PROGRAM: &str = "test_d3d11_bgra_vertex.exe";
 const PROBE: &str = r"W:\tests\test_d3d11_bgra_vertex.exe";
+const GUEST_PACKAGE: &str = r"W:\selected-package";
 const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu.sys";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -20,6 +21,7 @@ enum Case {
     Pass,
     Fail,
     Boot,
+    InstallFailed,
     Binding,
     BindingTimeout,
     Cancel,
@@ -57,6 +59,12 @@ impl Write for Replay<'_> {
                     }
                     _ => {}
                 }
+            }
+            if request["op"] == "install" {
+                assert_eq!(
+                    request["args"],
+                    json!({"package_guest_dir":GUEST_PACKAGE,"driver_ver":"1.0.0.0"})
+                );
             }
             if request["op"] == "exec" {
                 assert_eq!(request["args"]["path"], PROBE);
@@ -121,7 +129,7 @@ impl<'a> Backend for &'a Fake<'a> {
                          {"path":test,"sha256":DIGEST,"bytes":1,"role":"test"}]
             }))?,
             directory,
-            guest_directory: r"W:\package".into(),
+            guest_directory: GUEST_PACKAGE.into(),
             test_paths: [(test, PROBE.into())].into(),
         })
     }
@@ -190,8 +198,17 @@ impl<'a> Backend for &'a Fake<'a> {
             reply(
                 &mut wire,
                 1,
-                json!({"installer_exit":3,"reboot_required":true,"published_name":"oem1.inf"}),
+                if self.case == Case::InstallFailed {
+                    json!({"installer_exit":1})
+                } else {
+                    json!({"installer_exit":3,"reboot_required":true,"published_name":"oem1.inf"})
+                },
             );
+            if self.case == Case::InstallFailed {
+                refusal(2, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
+                let capture = send_stream(&mut wire, 3, 0, b"recorded event data".as_slice())?;
+                reply(&mut wire, 3, json!({"bytes":capture.bytes(),"sha256":capture.digest()}));
+            }
         } else {
             reply(&mut wire, 1, json!({"sys_path":SYS,"umd_paths":[]}));
             let sys_digest = if self.case == Case::Binding {
@@ -386,6 +403,28 @@ fn boot_failure() {
         TestStatus::NotRun,
         &["host-command-failed"],
         &["artifact", "prepare", "Start", "Stop", "PullEvidence"],
+    );
+}
+
+#[test]
+fn failed_install_keeps_evidence_without_rebooting_or_running_the_probe() {
+    check(
+        Case::InstallFailed,
+        Status::Infra,
+        TestStatus::NotRun,
+        &[],
+        &[
+            "artifact",
+            "prepare",
+            "Start",
+            "InsertMedia",
+            "hello",
+            "install",
+            "ringlog",
+            "eventlog",
+            "Stop",
+            "PullEvidence",
+        ],
     );
 }
 

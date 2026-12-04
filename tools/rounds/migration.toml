@@ -170,7 +170,7 @@ lines = 78
 purpose = "Exercise the PnP collector's package and device matching with mocked Windows observations."
 callers = ["doc:windrivers2/README.md"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of WDDM device and driver-store receipts. Pending PT-19 runner-check install and full PnP receipt."
+dest_detail = "Runner-check install and runner device inventory landed. PT-19 still owns the boot-bounded PnP event and error receipt contract."
 owner_card = "PT-39"
 status = "open"
 
@@ -247,7 +247,7 @@ lines = 773
 purpose = "Test bounded paint evidence recovery and guest orchestration under partial writes and failures."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of desktop paint recovery and guest evidence. Pending PT-36 desktop paint verdict, PT-35 guest evidence and PT-21 rounds run."
+dest_detail = "Rounds run now pulls generic evidence. PT-35 guest evidence and PT-36 desktop-paint verdict and recovery receipts remain pending."
 owner_card = "PT-39"
 status = "open"
 
@@ -258,7 +258,7 @@ lines = 134
 purpose = "Check DWM soak parsing and verdicts under clean use, process restart and PID reuse."
 callers = ["doc:windrivers2/notes/dwm-soak-20261129.md"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of the DWM soak verdict. Pending PT-36 DWM soak, PT-19 DWM receipt and PT-21 rounds run."
+dest_detail = "Runner-check desktop observations landed. PT-36 still owns the soak verdict and PT-19 the required receipt coverage."
 owner_card = "PT-39"
 status = "open"
 
@@ -412,7 +412,7 @@ lines = 171
 purpose = "Replay consumption and refusal of scoped, one-use custody receipts."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of lifecycle mutation admission. Pending PT-18 custody mutation/admission, PT-22 scheduler integration and disposition of old receipt cases."
+dest_detail = "Host custody, headroom and scheduler admission landed. PT-18 and PT-22 still own disposition of the legacy one-use receipt and publication-failure cases."
 owner_card = "PT-39"
 status = "open"
 
@@ -423,7 +423,7 @@ lines = 708
 purpose = "Test c04 mutation and custody protocol against simulated host observations."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of the child lifecycle broker and custody transport. Pending PT-18 lifecycle/custody transport, PT-29 slot/TPM integration and PT-32 forced SSH authorization."
+dest_detail = "Host lifecycle and runner relay landed. PT-18, PT-29 and PT-32 still own disposition of broker-only keeper, epoch and TPM provenance cases."
 owner_card = "PT-39"
 status = "open"
 
@@ -434,7 +434,7 @@ lines = 222
 purpose = "Test c04 placement apply and rollback with simulated libvirt and systemd failures."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of retained child placement. Pending PT-18 custody plus PT-29 slot definition and retained-child disposition."
+dest_detail = "Single-slot definition landed. PT-29 and PT-18 still own retained placement rollback and fence disposition."
 owner_card = "PT-39"
 status = "open"
 
@@ -445,7 +445,7 @@ lines = 259
 purpose = "Test exact c04 custody transfer, evidence retention and admission refusals."
 callers = ["import:windrivers2/tests/test_vgpu_c04_admission.py"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of child custody transfer. Pending PT-18 custody take and retained-evidence transaction."
+dest_detail = "Host custody check and take landed. PT-18 still owns disposition of legacy retained-source pins, approvals and interrupted publication."
 owner_card = "PT-39"
 status = "open"
 
@@ -456,7 +456,7 @@ lines = 1243
 purpose = "Exercise round lifecycle and recovery against a temporary root and simulated host."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of rounds host and rounds child/base. Pending PT-18 lifecycle mutations, PT-29 base/slot operations, PT-19 runner-check installs."
+dest_detail = "Host and child/base lifecycle landed. PT-39-10 adds clean-stop replay coverage. PT-18 and PT-29 still own remaining case mapping for base and slot/TPM lifecycle."
 owner_card = "PT-39"
 status = "open"
 
@@ -511,7 +511,7 @@ lines = 217
 purpose = "Verify trial staging, safe paths and digest-checked transfer with a simulated guest."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of WDDM trial staging and guest transfer. Pending PT-21 run trial delivery, PT-19 install check and PT-09 package/media validation."
+dest_detail = "Rounds run install/binding and runner-check landed. PT-39-10 adds selected-package and failed-install ordering coverage. Package/media and transfer receipt parity remains pending."
 owner_card = "PT-39"
 status = "open"
 
@@ -544,7 +544,7 @@ lines = 159
 purpose = "Verify release packager compiler argument forwarding and staging refusals without signing."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of rounds build WDDM release packaging. Pending PT-09 signed release packaging and PT-07 compiler staging boundary."
+dest_detail = "The Vulkan argv reader landed with round-trip coverage. PT-09 and PT-07 still own remaining release packaging and compiler staging cases."
 owner_card = "PT-39"
 status = "open"
 
@@ -1229,7 +1229,7 @@ lines = 43
 purpose = "Relink a Windows shader compiler from candidate sources using existing Mesa build objects."
 callers = ["script:windrivers2/tools/umd_sweep.sh"]
 dest_kind = "tool-command"
-dest_detail = "UMD sweep compiler rebuild. Pending PT-12 main gate proof and PT-43 legacy caller cutover. Retain the PT-39 row until the coordinator resolves §15.2 item 4."
+dest_detail = "Gate offline-goals landed. PT-12 main gate proof and PT-43 disposition of the live umd_sweep.sh caller are pending under DESIGN §15.2 item 4."
 owner_card = "PT-39"
 status = "open"
 
