@@ -40,14 +40,16 @@ A pass requires the named test to execute and pass. The evidence is
 | swapped-binary | rounds-core | `swapped_and_missing_binaries_are_invalid` | Swapped and missing guest binaries are named and the binding is invalid. |
 | disk-limit | rounds-core | `disk_limit_stops_running_group` | Crossing the private disk allowance stops the running process group. |
 | killed-job | rounds-core | `killed_jobs_recover_at_transaction_boundaries` | A killed job is finalized by recovery at each tested transaction boundary. |
-| crash-recovery | rounds-core | `recovery_before_and_after_mirror_update` | An interrupted merge is reconciled on either side of the mirror update, and another recovery leaves consistent state. |
+| crash-recovery | rounds-core | `scheduler_recovers_submit_after_kill_at_each_publication_boundary` | Kill the submitting process at nine checkpoints. Scheduler recovery reconciles the ref, gate and ledger. Resubmission succeeds and a second recovery adds no ledger entries. |
 | boot-failure | rounds-core | `run::tests::boot_failure` | The fake exhausted boot produces infra and a not-run test, stops the child and pulls logs. |
 | simulated-xid | rounds-core | `quarantine_copies_xid_to_slot_record` | The fake Xid quarantines the slot and the persisted slot record carries code 31. |
 
 Also run `drill submit-gate rounds-cli submit_propagates_a_failed_gate_without_writing_any_ref`
 to verify submit's failure path and
 `drill invalid-run rounds-core run::tests::invalid_binding` to verify that an
-invalid binding prevents the probe from executing. For a positive workflow
+invalid binding prevents the probe from executing.
+`drill merge-recovery rounds-core recovery_before_and_after_mirror_update`
+checks recovery on either side of the mirror update. For a positive workflow
 control run
 `drill submit-success rounds-cli submit_hands_off_index_and_every_changed_tree_requires_review`
 and
