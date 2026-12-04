@@ -1110,6 +1110,107 @@ fn test_start_refuses_a_domain_that_is_not_shut_off_before_any_tpm() {
     }
 }
 
+#[test]
+fn test_slot_mdev_in_use_elsewhere_blocks_round() {
+    // The legacy round-open fake reported this running domain and exact c01 mdev.
+    const MDEV: &str = "8de4b9d9-50d8-413d-82e6-1562d3f03743";
+    struct ForeignDomain {
+        xml_reads: usize,
+    }
+
+    impl host::Commands for ForeignDomain {
+        fn run(&mut self, argv: &[&str]) -> std::io::Result<Exchange> {
+            let stdout = match argv {
+                ["virsh", "list", "--all", "--name"] => "vgpu-round-c01\nwindrivers-w11-01".into(),
+                ["virsh", "domstate", "vgpu-round-c01"] => "shut off".into(),
+                ["virsh", "domstate", "windrivers-w11-01"] => "running".into(),
+                ["virsh", "dumpxml", "windrivers-w11-01"] => {
+                    self.xml_reads += 1;
+                    format!(
+                        "<domain><devices><hostdev type='mdev'><source><address uuid='{MDEV}'/></source></hostdev></devices></domain>"
+                    )
+                }
+                _ => panic!("unexpected command after foreign mdev conflict: {argv:?}"),
+            };
+            Ok(Exchange {
+                exit: Some(0),
+                stdout: Some(stdout),
+                ..Exchange::default()
+            })
+        }
+    }
+
+    let config = host::StartConfig {
+        slot: "c01",
+        mdev: MDEV,
+        root: Path::new("/fixture/vgpu"),
+        swtpm_root: Path::new("/fixture/swtpm"),
+        agent_timeout: Duration::ZERO,
+    };
+    let mut commands = ForeignDomain { xml_reads: 0 };
+    let error = host::start_child(
+        &mut commands,
+        &config,
+        |_| panic!("unexpected TPM socket probe"),
+        |_| panic!("unexpected start wait"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "mdev in use by windrivers-w11-01");
+    assert_eq!(commands.xml_reads, 1);
+}
+
+#[test]
+fn test_remove_exact_refuses_outside_root() {
+    struct OffBuilder;
+
+    impl host::Commands for OffBuilder {
+        fn run(&mut self, argv: &[&str]) -> std::io::Result<Exchange> {
+            let stdout = match argv {
+                ["virsh", "list", "--all", "--name"] => "vgpu-round-c00",
+                ["virsh", "domstate", "vgpu-round-c00"] => "shut off",
+                ["systemctl", "stop" | "reset-failed", "vgpu-round-c00-tpm"] => "",
+                _ => panic!("unexpected builder command {argv:?}"),
+            };
+            Ok(Exchange {
+                exit: Some(0),
+                stdout: Some(stdout.into()),
+                ..Exchange::default()
+            })
+        }
+    }
+
+    let scratch = std::env::temp_dir().join(format!("pt39-gc-boundary-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    let root = scratch.join("managed");
+    fs::create_dir_all(root.join("slots/c00")).unwrap();
+    let outside = scratch.join("disk.qcow2");
+    let inside = root.join("slots/c00/disk.qcow2");
+    fs::write(&outside, b"outside root").unwrap();
+    fs::write(&inside, b"managed disk").unwrap();
+
+    let ledger = root.join("ledger.jsonl");
+    for target in [&outside, &root] {
+        fs::write(&ledger, b"").unwrap();
+        let mut journal = host::lifecycle::Journal::open(&root).unwrap();
+        journal
+            .append(
+                "build",
+                "build/b0001",
+                "intent",
+                serde_json::json!({"paths": [&inside, target]}),
+            )
+            .unwrap();
+        let before = fs::read(&ledger).unwrap();
+        let error = host::lifecycle::gc_builds(&mut OffBuilder, &root, &mut journal, true).unwrap_err();
+        assert_eq!(error.to_string(), "invalid failed build path", "{target:?}");
+        assert_eq!(fs::read(&outside).unwrap(), b"outside root");
+        assert_eq!(fs::read(&inside).unwrap(), b"managed disk");
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+    }
+    fs::remove_dir_all(scratch).unwrap();
+}
+
 mod pt39_capacity {
     use super::*;
     use serde_json::{Value, json};
@@ -1165,28 +1266,19 @@ mod pt39_capacity {
     }
 
     #[test]
-    #[ignore = "requires a private cgroup fixture mount and PT39_CAPACITY_ROOT with at least 110 GiB available"]
+    #[ignore = "requires private cgroup and exact-size disk fixtures under PT39_CAPACITY_ROOT"]
     fn test_capacity_checks_reviewed_gpu_and_disk_floors() {
         let fixture = fixture();
         let root = PathBuf::from(std::env::var_os("PT39_CAPACITY_ROOT").unwrap());
+        let approved = config(&fixture);
         for case in fixture["capacity"].as_array().unwrap() {
             let gpu = case[0].as_u64().unwrap();
-            let legacy_disk_gib = case[1].as_u64().unwrap();
-            let mut config = config(&fixture);
-            // Legacy controls available blocks. Here the real statvfs reads the
-            // private run filesystem, so move the threshold relative to it.
-            let (_, sample) = host::admission::check(&mut Host { gpu_free: gpu }, &root, &config, "c04").unwrap();
-            let available_gib = sample["disk_free"].as_u64().unwrap() >> 30;
-            let floor = fixture["disk_floor_gib"].as_u64().unwrap();
-            // Leave room for concurrent writes in other project runs.
-            config["min_disk_gib"] = json!(if legacy_disk_gib == floor {
-                floor
-            } else {
-                available_gib + 2
-            });
+            let disk_gib = case[1].as_u64().unwrap();
+            let disk_root = root.join(disk_gib.to_string());
             let (admitted, details) =
-                host::admission::check(&mut Host { gpu_free: gpu }, &root, &config, "c04").unwrap();
-            assert_eq!(details["gpu_free_mib"], gpu);
+                host::admission::check(&mut Host { gpu_free: gpu }, &disk_root, &approved, "c04").unwrap();
+            assert_eq!(details["disk_free"], disk_gib << 30, "{case}");
+            assert_eq!(details["gpu_free_mib"], gpu, "{case}");
             assert_eq!(admitted, case[2].as_bool().unwrap(), "{case}");
         }
     }
@@ -1200,12 +1292,17 @@ mod pt39_capacity {
             gpu_free: fixture["gpu_floor"].as_u64().unwrap(),
         };
         let approved = config(&fixture);
-        assert!(host::admission::check(&mut host, &root, &approved, "c04").unwrap().0);
+        let disk_root = root.join(fixture["disk_floor_gib"].as_u64().unwrap().to_string());
+        assert!(
+            host::admission::check(&mut host, &disk_root, &approved, "c04")
+                .unwrap()
+                .0
+        );
 
         let mut mismatched = approved;
         let delta = fixture["mismatched_quota"].as_u64().unwrap() - fixture["approved_caps"][0].as_u64().unwrap();
         mismatched["cpu_quota"] = json!(mismatched["cpu_quota"].as_u64().unwrap() + delta);
-        let error = host::admission::check(&mut host, &root, &mismatched, "c04").unwrap_err();
+        let error = host::admission::check(&mut host, &disk_root, &mismatched, "c04").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("effective kernel caps differ"));
     }
