@@ -21,7 +21,7 @@ impl Payload {
     }
 }
 
-fn decode(text: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn decode(text: &str) -> io::Result<Vec<u8>> {
     fn value(byte: u8) -> Option<u8> {
         Some(match byte {
             b'A'..=b'Z' => byte - b'A',
@@ -57,7 +57,7 @@ fn decode(text: &str) -> io::Result<Vec<u8>> {
     Ok(decoded)
 }
 
-fn encode(bytes: &[u8]) -> String {
+pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut text = String::new();
     for chunk in bytes.chunks(3) {
         let a = chunk[0];

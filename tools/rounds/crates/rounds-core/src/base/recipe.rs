@@ -182,7 +182,6 @@ impl Recipe {
             };
             return Err(refusal(name, format!("registry[{index}].{problem}")));
         }
-        // TODO(Q1): confirm Windows Update's inherited pin record-then-check policy.
         Ok(())
     }
 }
@@ -241,7 +240,7 @@ mod tests {
     #[test]
     fn canonical_recipe_rejects_noncanonical_wire_encoding() {
         let bytes = Recipe::parse("test", RECIPE).unwrap().canonical().unwrap();
-        let golden = r#"{"autologon":{"user":"micky"},"parent":"b0003","power":{"fast_startup":false},"registry":[{"hive":"HKLM","key":"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU","name":"NoAutoUpdate","type":"REG_DWORD"}],"runner":{"tool_id":"0123456789abcdef0123456789abcdef01234567"},"schema":"rounds.base-recipe/1","signing":{"testsigning":true},"virtio_win":{"balloon_driver_version":"100.103.104.30200","iso":"/mnt/support/virtio-win-0.1.302.iso","sha256":"303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"},"windows":{"build":26300}}"#;
+        let golden = r#"{"autologon":{"user":"micky"},"parent":"b0003","power":{"fast_startup":false},"registry":[{"hive":"HKLM","key":"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services","name":"fDenyTSConnections","type":"REG_DWORD"}],"runner":{"tool_id":"0123456789abcdef0123456789abcdef01234567"},"schema":"rounds.base-recipe/1","signing":{"testsigning":true},"virtio_win":{"balloon_driver_version":"100.103.104.30200","iso":"/mnt/support/virtio-win-0.1.302.iso","sha256":"303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"},"windows":{"build":26300}}"#;
         assert_eq!(bytes, golden.as_bytes());
         assert_eq!(
             Recipe::parse_canonical("test", &bytes).unwrap().canonical().unwrap(),

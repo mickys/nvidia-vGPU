@@ -1157,34 +1157,33 @@ pub trait BalloonProbe {
 
 pub struct BuilderBalloonProbe<'a, C>(pub &'a mut C);
 
-impl<C: Commands> BuilderBalloonProbe<'_, C> {
-    fn call(&mut self, timeout: u64, request: Value) -> io::Result<Option<Value>> {
-        let budget = timeout.to_string();
-        let body = request.to_string();
-        let argv = [
-            "virsh",
-            "qemu-agent-command",
-            "vgpu-round-c00",
-            "--timeout",
-            &budget,
-            &body,
-        ];
-        let result = self.0.run_with_timeout(&argv, Duration::from_secs(timeout + 30))?;
-        if command_exit(&result, &argv)? != 0 {
-            return Ok(None);
-        }
-        let reply: Value = serde_json::from_str(result.stdout.as_deref().unwrap_or_default())?;
-        reply
-            .get("return")
-            .cloned()
-            .map(Some)
-            .ok_or_else(|| io::Error::other("QGA reply lacks return"))
+fn builder_qga_call(commands: &mut impl Commands, timeout: u64, request: Value) -> io::Result<Option<Value>> {
+    let budget = timeout.to_string();
+    let body = request.to_string();
+    let argv = [
+        "virsh",
+        "qemu-agent-command",
+        "vgpu-round-c00",
+        "--timeout",
+        &budget,
+        &body,
+    ];
+    let result = commands.run_with_timeout(&argv, Duration::from_secs(timeout + 30))?;
+    if command_exit(&result, &argv)? != 0 {
+        return Ok(None);
     }
+    let reply: Value = serde_json::from_str(result.stdout.as_deref().unwrap_or_default())?;
+    reply
+        .get("return")
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| io::Error::other("QGA reply lacks return"))
 }
 
 impl<C: Commands> BalloonProbe for BuilderBalloonProbe<'_, C> {
     fn open(&mut self, path: &str) -> io::Result<Option<u64>> {
-        self.call(
+        builder_qga_call(
+            self.0,
             30,
             serde_json::json!({"execute":"guest-file-open","arguments":{"path":path,"mode":"rb"}}),
         )?
@@ -1197,13 +1196,14 @@ impl<C: Commands> BalloonProbe for BuilderBalloonProbe<'_, C> {
     }
 
     fn ping(&mut self) -> io::Result<()> {
-        self.call(5, serde_json::json!({"execute":"guest-ping"}))?
+        builder_qga_call(self.0, 5, serde_json::json!({"execute":"guest-ping"}))?
             .ok_or_else(|| io::Error::other("guest-ping failed"))?;
         Ok(())
     }
 
     fn close(&mut self, handle: u64) -> io::Result<()> {
-        self.call(
+        builder_qga_call(
+            self.0,
             30,
             serde_json::json!({"execute":"guest-file-close","arguments":{"handle":handle}}),
         )?
@@ -1231,6 +1231,125 @@ pub fn balloon_locate(probe: &mut impl BalloonProbe) -> io::Result<String> {
         return Err(io::Error::other(format!("balloon media not found ({})", hits.len())));
     }
     Ok(hits.pop().expect("exactly one balloon disk"))
+}
+
+const WINDOWS_UPDATE_VALUES: [(&str, &str, u32); 6] = [
+    (
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+        "NoAutoUpdate",
+        1,
+    ),
+    (
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+        "AUOptions",
+        1,
+    ),
+    (
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+        "DisableWindowsUpdateAccess",
+        1,
+    ),
+    (r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4),
+    (r"HKLM\SYSTEM\CurrentControlSet\Services\UsoSvc", "Start", 4),
+    (r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc", "Start", 4),
+];
+
+fn builder_reg(commands: &mut impl Commands, args: &[&str]) -> io::Result<(i64, Value)> {
+    let exec = builder_qga_call(
+        commands,
+        30,
+        serde_json::json!({
+            "execute": "guest-exec",
+            "arguments": {
+                "path": r"C:\Windows\System32\reg.exe", "arg": args, "capture-output": true
+            }
+        }),
+    )?;
+    let pid = exec
+        .and_then(|reply| reply["pid"].as_u64())
+        .ok_or_else(|| io::Error::other("QGA reg.exe launch failed or returned no PID"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let reply = builder_qga_call(
+            commands,
+            30,
+            serde_json::json!({
+                "execute": "guest-exec-status", "arguments": {"pid": pid}
+            }),
+        )?
+        .ok_or_else(|| io::Error::other("QGA reg.exe status failed"))?;
+        match reply["exited"].as_bool() {
+            Some(true) => {
+                let exit = reply["exitcode"]
+                    .as_i64()
+                    .ok_or_else(|| io::Error::other("QGA reg.exe terminated without an exit code"))?;
+                return Ok((exit, reply));
+            }
+            Some(false) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Some(false) => return Err(io::Error::new(io::ErrorKind::TimedOut, "QGA reg.exe timed out")),
+            None => return Err(io::Error::other("QGA reg.exe status lacks exited")),
+        }
+    }
+}
+
+/// Apply the mandatory base policy, run the builder's cold restart, then verify the policy.
+/// A flow without a restart can supply a no-op callback.
+pub fn builder_disable_windows_update<C: Commands>(
+    commands: &mut C,
+    restart: impl FnOnce(&mut C) -> io::Result<()>,
+) -> io::Result<()> {
+    for (key, name, value) in WINDOWS_UPDATE_VALUES {
+        // reg add creates the key if it doesn't exist.
+        let (exit, _) = builder_reg(
+            commands,
+            &[
+                "add",
+                key,
+                "/v",
+                name,
+                "/t",
+                "REG_DWORD",
+                "/d",
+                &value.to_string(),
+                "/f",
+            ],
+        )?;
+        if exit != 0 {
+            return Err(io::Error::other(format!("reg add {key} {name} exited {exit}")));
+        }
+    }
+    restart(commands)?;
+    for (key, name, value) in WINDOWS_UPDATE_VALUES {
+        let (exit, reply) = builder_reg(commands, &["query", key, "/v", name])?;
+        let actual = if exit == 0 && reply["out-truncated"] != true {
+            let encoded = reply["out-data"].as_str().unwrap_or_default();
+            let bytes = crate::exchange::decode_qga_output(encoded)?;
+            let output = String::from_utf8_lossy(&bytes);
+            output.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (Some(observed_name), Some(kind), Some(data), None) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                else {
+                    return None;
+                };
+                if !observed_name.eq_ignore_ascii_case(name) || kind != "REG_DWORD" {
+                    return None;
+                }
+                u32::from_str_radix(data.strip_prefix("0x")?, 16).ok()
+            })
+        } else {
+            None
+        };
+        if actual != Some(value) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{key} {name}: expected REG_DWORD {value}, read back {actual:?} (reg query exit {exit})"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn slot_define_argv<'a>(slot: &'a str, job: &'a str) -> io::Result<[&'a str; 6]> {
@@ -1284,11 +1403,45 @@ mod base_tests {
         opens: usize,
         pings: usize,
         closes: usize,
+        registry: BTreeMap<String, BTreeMap<String, u32>>,
+        pending_reg: Option<Value>,
+    }
+
+    impl FakeQga {
+        fn reg(&mut self, arguments: &Value) -> Value {
+            assert_eq!(arguments["path"], r"C:\Windows\System32\reg.exe");
+            assert_eq!(arguments["capture-output"], true);
+            let args: Vec<&str> = arguments["arg"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap())
+                .collect();
+            match args.as_slice() {
+                ["add", key, "/v", name, "/t", "REG_DWORD", "/d", data, "/f"] => {
+                    self.registry
+                        .entry((*key).into())
+                        .or_default()
+                        .insert((*name).into(), data.parse().unwrap());
+                    serde_json::json!({"exited":true,"exitcode":0})
+                }
+                ["query", key, "/v", name] => {
+                    if let Some(data) = self.registry.get(*key).and_then(|values| values.get(*name)) {
+                        let output = format!("\r\n{key}\r\n    {name}    REG_DWORD    {data:#x}\r\n");
+                        serde_json::json!({"exited":true,"exitcode":0,
+                            "out-data":crate::exchange::encode_qga_output(output.as_bytes())})
+                    } else {
+                        serde_json::json!({"exited":true,"exitcode":1})
+                    }
+                }
+                _ => panic!("unexpected reg.exe argv {args:?}"),
+            }
+        }
     }
 
     impl Commands for FakeQga {
         fn run(&mut self, _: &[&str]) -> io::Result<Exchange> {
-            panic!("balloon requests must set explicit process limits");
+            panic!("builder requests must set explicit process limits");
         }
 
         fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
@@ -1314,6 +1467,15 @@ mod base_tests {
                     assert_eq!(arguments["handle"], 17);
                     (30, Some(serde_json::json!({"return":{}})))
                 }
+                "guest-exec" => {
+                    assert!(self.pending_reg.is_none());
+                    self.pending_reg = Some(self.reg(arguments));
+                    (30, Some(serde_json::json!({"return":{"pid":41}})))
+                }
+                "guest-exec-status" => {
+                    assert_eq!(arguments["pid"], 41);
+                    (30, Some(serde_json::json!({"return":self.pending_reg.take().unwrap()})))
+                }
                 other => panic!("unexpected QGA operation {other}"),
             };
             assert_eq!(argv[4], limit.to_string());
@@ -1324,6 +1486,71 @@ mod base_tests {
                 ..Exchange::default()
             })
         }
+    }
+
+    #[test]
+    fn windows_update_sets_all_six_values_before_restart() {
+        let mut qga = FakeQga::default();
+        builder_disable_windows_update(&mut qga, |qga| {
+            assert_eq!(
+                qga.registry,
+                BTreeMap::from([
+                    (
+                        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU".into(),
+                        BTreeMap::from([("NoAutoUpdate".into(), 1), ("AUOptions".into(), 1)])
+                    ),
+                    (
+                        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate".into(),
+                        BTreeMap::from([("DisableWindowsUpdateAccess".into(), 1)])
+                    ),
+                    (
+                        r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv".into(),
+                        BTreeMap::from([("Start".into(), 4)])
+                    ),
+                    (
+                        r"HKLM\SYSTEM\CurrentControlSet\Services\UsoSvc".into(),
+                        BTreeMap::from([("Start".into(), 4)])
+                    ),
+                    (
+                        r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc".into(),
+                        BTreeMap::from([("Start".into(), 4)])
+                    ),
+                ])
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn windows_update_fails_if_readback_differs_after_restart() {
+        let mut qga = FakeQga::default();
+        let error = builder_disable_windows_update(&mut qga, |qga| {
+            qga.registry
+                .entry(r"HKLM\SYSTEM\CurrentControlSet\Services\UsoSvc".into())
+                .or_default()
+                .insert("Start".into(), 3);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error
+                .to_string()
+                .contains(r"Services\UsoSvc Start: expected REG_DWORD 4, read back Some(3)")
+        );
+    }
+
+    #[test]
+    fn windows_update_creates_a_missing_policy_key_without_restart() {
+        let key = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+        let mut qga = FakeQga::default();
+        assert!(!qga.registry.contains_key(key));
+        builder_disable_windows_update(&mut qga, |_| Ok(())).unwrap();
+        assert_eq!(
+            qga.registry.get(key).and_then(|values| values.get("NoAutoUpdate")),
+            Some(&1)
+        );
     }
 
     #[test]
